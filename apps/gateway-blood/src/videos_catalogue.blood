@@ -1,0 +1,222 @@
+/// What the catalogue says about models that make videos, written by `scripts/export/videos.mjs`.
+namespace gateway.videos_catalogue
+
+/// How a mapping is asked for a video, where its provider alone does not settle it.
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    Plain,
+    Sora,
+    Seedance,
+    /// Follows a first frame's ratio, and takes longer lists of references.
+    SeedanceLong,
+    Fabric,
+    Luma,
+    Kling,
+    KlingOmni,
+    KlingPreview,
+    MinimaxV2,
+    Wan,
+    HappyHorse,
+    /// Takes reference pictures at Google Vertex.
+    VeoReferences,
+    Flux,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Orientation { Landscape, Portrait, Square }
+
+/// One of the sizes a request may ask for.
+pub struct Size {
+    pub size: str,
+    pub width: u64,
+    pub height: u64,
+    pub resolution: str,
+    pub orientation: Orientation,
+}
+
+/// Where the pictures and videos of a request go.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    None,
+    Frames,
+    Reference,
+    /// A video to edit or to go on with.
+    Source,
+    Draft,
+}
+
+pub fn Mode.name(mode: Mode) -> view str {
+    match mode {
+        .None => "none",
+        .Frames => "frames",
+        .Reference => "reference",
+        .Source => "source",
+        .Draft => "draft",
+    }
+}
+
+/// A price with a part that grows with the length of the video.
+@derive(Copy)
+pub struct Line {
+    pub fixed: gateway.scores.Num,
+    pub second: gateway.scores.Num,
+}
+
+pub struct Prices {
+    pub resolution: str,
+    /// What a job reserves.
+    pub reserved: Line,
+    /// What routing weighs, with sound and without.
+    pub loud: Line,
+    pub silent: Line,
+}
+
+/// Another name of the model at its provider for some requests.
+pub struct Renamed {
+    pub mode: str,
+    pub resolution: str,
+    pub name: str,
+}
+
+/// What a mapping can do.
+pub struct Deployment {
+    pub shape: Shape = .Plain,
+    /// Empty when every size is taken.
+    pub sizes: Vec<str> = [],
+    /// In seconds. Empty when every length is taken.
+    pub durations: Vec<u64> = [],
+    /// Whether the model may choose the length.
+    pub picks_length: bool = false,
+    pub speaks: bool = true,
+    pub stays_silent: bool = false,
+    pub refuses_last_frame: bool = false,
+    pub drafts: bool = false,
+    /// Whether the video is as long as the audio sent with it.
+    pub follows_audio: bool = false,
+    pub max_images: Option<u64> = .None,
+    /// Reference videos, and audio clips, at most.
+    pub max_media: u64 = 0,
+    pub upstream: Vec<Renamed> = [],
+    /// Whether the provider wants to hear about sound.
+    pub takes_sound: bool = true,
+    pub prices: Vec<Prices> = [],
+    pub image_price: gateway.scores.Num = gateway.scores.ZERO,
+    /// Never chosen over another provider.
+    pub unstable: bool = false,
+    /// Whether routing notes that its provider caches.
+    pub caches: bool = false,
+}
+
+/// What a model that makes videos can do with any provider.
+pub struct Limits {
+    pub max_seconds: Option<u64> = .None,
+    pub needs_image: bool = false,
+}
+
+pub fn parse_deployment(node: std.json.DocNode) -> Deployment fails { gateway.catalogue.Invalid } {
+    let durations: Vec<u64> = []
+    let lengths = gateway.catalogue.array(node, "durations")?
+    let seconds = lengths.elems()
+    while seconds.next(lengths) is .Some(length) {
+        let .Some(n) = length.as_u64() else { fail gateway.catalogue.Invalid { field: "durations" } }
+        durations.push(n)
+    }
+    let upstream: Vec<Renamed> = []
+    let names = gateway.catalogue.array(node, "upstream")?
+    let each = names.elems()
+    while each.next(names) is .Some(found) {
+        upstream.push(Renamed {
+            mode: gateway.catalogue.text(found, "mode")?
+            resolution: gateway.catalogue.text(found, "resolution")?
+            name: gateway.catalogue.text(found, "name")?
+        })
+    }
+    let prices: Vec<Prices> = []
+    let rows = gateway.catalogue.array(node, "prices")?
+    let entries = rows.elems()
+    while entries.next(rows) is .Some(entry) {
+        prices.push(Prices {
+            resolution: gateway.catalogue.text(entry, "resolution")?
+            reserved: parse_line(entry, "reserved")?
+            loud: parse_line(entry, "loud")?
+            silent: parse_line(entry, "silent")?
+        })
+    }
+    Deployment {
+        shape: parse_shape(gateway.catalogue.text(node, "shape")?)?
+        sizes: gateway.catalogue.texts(node, "sizes")?
+        durations: move durations
+        picks_length: gateway.catalogue.flag(node, "picksLength")?
+        speaks: gateway.catalogue.flag(node, "speaks")?
+        stays_silent: gateway.catalogue.flag(node, "staysSilent")?
+        refuses_last_frame: gateway.catalogue.flag(node, "refusesLastFrame")?
+        drafts: gateway.catalogue.flag(node, "drafts")?
+        follows_audio: gateway.catalogue.flag(node, "followsAudio")?
+        max_images: gateway.catalogue.optional_count(node, "maxImages")?
+        max_media: gateway.catalogue.optional_count(node, "maxMedia")? ?? 0
+        upstream: move upstream
+        takes_sound: gateway.catalogue.flag(node, "takesSound")?
+        prices: move prices
+        image_price: parse_number(node, "imagePrice")?
+        unstable: is_set(node, "unstable")
+        caches: is_set(node, "caches")
+    }
+}
+
+/// A flag few mappings have.
+priv fn is_set(node: std.json.DocNode, name: str) -> bool { if node.get(name) is .Some(found) { found.as_bool() ?? false } else { false } }
+
+pub fn parse_limits(node: std.json.DocNode) -> Limits fails { gateway.catalogue.Invalid } {
+    Limits { max_seconds: gateway.catalogue.optional_count(node, "maxSeconds")?, needs_image: gateway.catalogue.flag(node, "needsImage")? }
+}
+
+/// Every size a request may ask for, in the order the refusals name them.
+pub fn parse_sizes(list: std.json.DocNode) -> Vec<Size> fails { gateway.catalogue.Invalid } {
+    let sizes: Vec<Size> = []
+    let each = list.elems()
+    while each.next(list) is .Some(node) {
+        sizes.push(Size {
+            size: gateway.catalogue.text(node, "size")?
+            width: gateway.catalogue.optional_count(node, "width")? ?? 0
+            height: gateway.catalogue.optional_count(node, "height")? ?? 0
+            resolution: gateway.catalogue.text(node, "resolution")?
+            orientation: match gateway.catalogue.text(node, "orientation")? {
+                "landscape" => .Landscape,
+                "portrait" => .Portrait,
+                "square" => .Square,
+                _ => fail gateway.catalogue.Invalid { field: "orientation" },
+            }
+        })
+    }
+    sizes
+}
+
+priv fn parse_line(node: std.json.DocNode, field: str) -> Line fails { gateway.catalogue.Invalid } {
+    let .Some(line) = node.get(field) else { fail gateway.catalogue.Invalid { field: field.clone() } }
+    Line { fixed: parse_number(line, "fixed")?, second: parse_number(line, "second")? }
+}
+
+priv fn parse_number(node: std.json.DocNode, field: str) -> gateway.scores.Num fails { gateway.catalogue.Invalid } {
+    let .Some(number) = gateway.scores.Num.parse(gateway.catalogue.text(node, field)?) else { fail gateway.catalogue.Invalid { field: field.clone() } }
+    number
+}
+
+priv fn parse_shape(name: str) -> Shape fails { gateway.catalogue.Invalid } {
+    match name {
+        "plain" => .Plain,
+        "sora" => .Sora,
+        "seedance" => .Seedance,
+        "seedance-long" => .SeedanceLong,
+        "fabric" => .Fabric,
+        "luma" => .Luma,
+        "kling" => .Kling,
+        "kling-omni" => .KlingOmni,
+        "kling-preview" => .KlingPreview,
+        "minimax-v2" => .MinimaxV2,
+        "wan" => .Wan,
+        "happy-horse" => .HappyHorse,
+        "veo-references" => .VeoReferences,
+        "flux" => .Flux,
+        _ => fail gateway.catalogue.Invalid { field: "shape" },
+    }
+}

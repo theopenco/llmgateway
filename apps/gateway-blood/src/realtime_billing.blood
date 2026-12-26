@@ -1,0 +1,126 @@
+/// Rows of usage: the pure part of `realtime/billing.ts`.
+namespace gateway.realtime_billing
+
+/// `unifiedFinishReasonForStatus`.
+priv fn unified(status: str) -> str {
+    match status {
+        "completed" => "completed",
+        "cancelled" => "canceled",
+        "incomplete" => "length_limit",
+        "failed" => "upstream_error",
+        _ => "unknown",
+    }
+}
+
+/// How much of a finish reason a row keeps, in UTF-16 units.
+priv const MAX_FINISH_REASON: u64 = 512
+
+/// `recordRealtimeResponse`: one answer of the session's own model. `costs` have the discount taken off.
+pub fn answer(
+    about: gateway.realtime.About,
+    response_id: str,
+    status: str,
+    duration_ms: f64,
+    size: u64,
+    counts: gateway.realtime_pricing.Counts,
+    costs: gateway.realtime.Costs,
+    prices: gateway.realtime_pricing.Snapshot,
+    discount: gateway.scores.Num,
+) -> gateway.realtime.Usage {
+    gateway.realtime.Usage {
+        model: .Own,
+        requested_model: about.requested_model.clone(),
+        key: "response:$response_id",
+        request: response_id.clone(),
+        duration_ms,
+        response_size: size,
+        status: status.clone(),
+        finish_reason: .Some(gateway.realtime.head(status, MAX_FINISH_REASON)),
+        unified_finish_reason: unified(status),
+        has_error: status == "failed",
+        canceled: status == "cancelled",
+        is_response: true,
+        tokens: gateway.realtime.Tokens {
+            prompt: counts.input,
+            completion: counts.output,
+            total: counts.total,
+            cached: counts.cached,
+            audio_input: counts.input_audio,
+            audio_output: counts.output_audio,
+            image_input: counts.input_image,
+        },
+        costs,
+        discount,
+        counts: counts.named(),
+        pricing: prices.named(),
+    }
+}
+
+/// The row of transcribed speech (`recordRealtimeTranscription`). `item` is the item's id and the index of its
+/// content behind a colon.
+pub fn transcript(
+    model: gateway.realtime.Which,
+    requested_model: str,
+    item: str,
+    size: u64,
+    usage: gateway.realtime_transcription.Usage,
+    costs: gateway.realtime_transcription.Costs,
+    prices: gateway.realtime_transcription.Prices,
+    discount: gateway.scores.Num,
+) -> gateway.realtime.Usage {
+    gateway.realtime.Usage {
+        model,
+        requested_model: requested_model.clone(),
+        key: "transcription:$item",
+        request: item.clone(),
+        response_size: size,
+        status: "completed",
+        finish_reason: .Some("completed"),
+        unified_finish_reason: "completed",
+        tokens: gateway.realtime.Tokens {
+            prompt: usage.input_tokens,
+            completion: usage.output_tokens,
+            total: usage.total_tokens,
+            audio_input: usage.input_audio_tokens,
+        },
+        costs: gateway.realtime.Costs { input: costs.input, audio_input: costs.audio_input, output: costs.output, total: costs.total },
+        discount,
+        counts: usage.counts(),
+        pricing: prices.list(),
+    }
+}
+
+/// The row of time in a Live session (`recordLiveUsage`). `total` is what the new seconds cost after the discount.
+pub fn live_time(
+    about: gateway.realtime.About,
+    usage: gateway.realtime_live_pricing.Usage,
+    more: gateway.realtime_live_pricing.Increment,
+    status: str,
+    total: gateway.scores.Num,
+    prices: gateway.realtime_live_pricing.Prices,
+    discount: gateway.scores.Num,
+) -> gateway.realtime.Usage {
+    let seconds = std.bytes.Bytes.with_capacity(24)
+    gateway.js.push_number(mut seconds, usage.seconds)
+    let key = "live:${seconds.to_str() ?? "0"}"
+    gateway.realtime.Usage {
+        model: .Own,
+        requested_model: about.requested_model.clone(),
+        key: key.clone(),
+        request: key,
+        duration_ms: (more.active + more.paused) * 1000.0,
+        status: status.clone(),
+        finish_reason: .Some("completed"),
+        unified_finish_reason: "completed",
+        costs: gateway.realtime.Costs { audio_input: total, total },
+        discount,
+        counts: [
+            ("seconds", usage.seconds),
+            ("activeSeconds", usage.active),
+            ("pausedSeconds", usage.paused),
+            ("billedActiveSeconds", more.active),
+            ("billedPausedSeconds", more.paused),
+        ],
+        pricing: prices.list(),
+    }
+}

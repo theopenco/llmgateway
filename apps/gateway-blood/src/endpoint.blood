@@ -1,0 +1,664 @@
+/// Where an attempt goes: `getProviderEndpoint`, `getProviderHeaders` and `getUpstreamModelId`. Nothing
+/// here knows a provider. `scripts/export/endpoints.mjs` finds out by calling the TypeScript how each
+/// mapping's URL, headers and model name are put together, and exports that as cases with placeholders.
+namespace gateway.endpoint
+
+/// Where a setting may be found.
+@derive(Copy, Eq, Show)
+pub enum Place {
+    /// The base URL stored with an organization's key.
+    Own
+    /// `options` of a stored key.
+    Option
+    /// `config` of a managed key.
+    Config
+    /// The provider's variable, for a credential from the environment only.
+    Env
+    /// The provider's variable, whatever the credential.
+    Always
+    /// The variable of the mapping's region, then the provider's.
+    Zone
+    /// The project Google named for an API key.
+    Found
+    /// The project named in the service account that is the credential.
+    Token
+    /// The one named in the provider's own service account.
+    Service
+    /// `key` itself.
+    Fixed
+}
+
+pub struct Source {
+    pub place: Place,
+    /// Name of the option, setting or variable, or the text itself.
+    pub key: str,
+    /// The only values accepted from here, if any are listed.
+    pub only: Vec<str> = [],
+}
+
+/// What a value must look like to become part of a host or path.
+@derive(Copy, Eq, Show)
+pub enum Shape { Any, Label, Account }
+
+pub struct Setting {
+    pub name: str,
+    pub shape: Shape = .Any,
+    /// Whether TypeScript refuses another shape even where a base URL from the environment takes the setting's
+    /// place.
+    pub is_checked: bool = false,
+    /// First hit first.
+    pub from: Vec<Source>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Match { Present, Equal, Contains }
+
+@derive(Eq)
+pub struct Test {
+    pub name: str,
+    pub kind: Match,
+    pub text: str = "",
+}
+
+/// Applies when all of `when` hold. Without a text TypeScript throws `error`.
+@derive(Eq)
+pub struct Case {
+    pub when: Vec<Test> = [],
+    pub text: Option<str> = .None,
+    /// The API behind a URL.
+    pub wire: gateway.types.Wire = .OpenAi,
+    pub error: str = "",
+    /// Whether the error blames a setting of the key (`ProviderConfigError`).
+    pub blames_setting: bool = false,
+}
+
+/// How to reach one mapping. In each list the first case that applies counts.
+@derive(Eq)
+pub struct Plan {
+    pub hosts: Vec<Case>,
+    pub urls: Vec<Case>,
+    /// Set when streams are asked for elsewhere.
+    pub streams: Option<Vec<Case>> = .None,
+    /// Set when the model is not always called by the mapping's external id.
+    pub models: Option<Vec<Case>> = .None,
+    /// Header lines, each after its `\r\n`.
+    pub headers: Vec<Case>,
+    /// By setting, what TypeScript throws when its value has another shape than it must have.
+    pub misshapen: Vec<(str, Case)> = [],
+    /// Whether an organization's base URL that already names `/chat/completions` is called as it is.
+    pub takes_whole_urls: bool = false,
+    pub client_request_id_header: Option<str> = .None,
+    /// Where an organization's own key runs, when that is not the mapping's `inference_location`.
+    pub own_inference_location: Option<str> = .None,
+}
+
+/// How a provider's regions bind its keys.
+pub struct Zones {
+    /// The option of an organization's key that names its region.
+    pub option: str,
+    pub default: str,
+    /// Whether every key works in one region only.
+    pub scoped: bool,
+    pub known: Vec<str>,
+    /// Regions that cannot be reached without a workspace id.
+    pub needs_workspace: Vec<str>,
+}
+
+/// A provider's credentials: its variables and where its settings come from.
+pub struct Access {
+    pub api_key: str,
+    /// Another provider's variable, read when none of this one's is set.
+    pub fallback_api_key: Option<str> = .None,
+    /// Variables without which a key from the environment is refused.
+    pub required: Vec<str>,
+    /// Setting and variable.
+    pub variables: Vec<(str, str)>,
+    pub settings: Vec<Setting>,
+    /// Whether the key is a service account that buys the token sent.
+    pub service_account: bool,
+    pub zones: Option<Zones> = .None,
+    /// Whether only credentials of the default region carry a processing tier.
+    pub binds_tiers: bool = false,
+}
+
+/// One attempt's destination.
+pub struct Endpoint {
+    pub secure: bool,
+    pub host: str,
+    pub port: u16,
+    /// `Host` header value.
+    pub authority: str,
+    /// With the query. It can hold the key: never log it.
+    pub path: str,
+    /// `\r\nname: value` lines that carry the credential and fixed names. They follow the request ids.
+    pub headers: str,
+    /// The header for the attempt's own id. Only with one is the provider's `x-request-id` logged.
+    pub client_request_id_header: Option<str>,
+    /// Whether `headers` hold characters outside ASCII, which are sent as Latin-1.
+    pub is_wide: bool = false,
+    /// Set when nothing can be sent there.
+    pub fault: Option<Fault> = .None,
+    /// Why nobody goes there where hosts are checked. Only for a base URL that comes with the key.
+    pub refusal: Option<gateway.refused_url.Why> = .None,
+    /// The model name in the body.
+    pub model: str,
+    /// An organization named the host, so its address has to be checked before connecting.
+    pub guarded: bool,
+    /// The base URL at which TypeScript first asks for the project of this API key.
+    pub projectless: Option<str>,
+}
+
+/// What `fetch` throws before it connects to anybody.
+@derive(Eq, Show)
+pub struct Fault {
+    pub text: str = "fetch failed",
+    /// The error behind it, as Node.js logs that.
+    pub why: Option<str> = .None,
+}
+
+/// There is no address: TypeScript throws `message`.
+@derive(Eq, Show)
+pub struct Astray {
+    pub message: str = "",
+    pub blames_setting: bool = false,
+    /// Instead of that, the settings ask for another API than the mapping's.
+    pub is_elsewhere: bool = false,
+    /// Instead of that, the address is outside the EU, where this gateway may not send anything (`EuResidencyError`).
+    pub is_abroad: bool = false,
+}
+
+/// What a case's tests and placeholders are answered from.
+@derive(Copy)
+priv struct Lookup {
+    mapping: view gateway.types.Mapping,
+    access: view Access,
+    credential: view gateway.credentials.Credential,
+    environment: view gateway.credentials.Environment,
+}
+
+/// Where a request goes with `credential`.
+pub fn resolve(
+    mapping: gateway.types.Mapping,
+    access: Access,
+    credential: gateway.credentials.Credential,
+    environment: gateway.credentials.Environment,
+    streaming: bool,
+) -> Endpoint fails { Astray } {
+    let .Some(plan) = mapping.endpoint else { fail Astray {} }
+    let with = Lookup { mapping, access, credential, environment }
+    let brings_base = credential.base_url is .Some(_) || gateway.credentials.entry(credential.config, "baseUrl") is .Some(_)
+    for setting in access.settings {
+        if setting.is_checked && !brings_base && picks_host(plan, setting.name) && look_up(setting.name, with) is .Some(value) && !fits(value, setting.shape) {
+            fail misshapen(plan, setting.name, value)
+        }
+    }
+    let host = fill(plan, chosen(plan.hosts, with)?, with, "")?
+    let whole: Option<str> = if plan.takes_whole_urls && credential.base_url is .Some(given) && !given.is_empty() && is_chat_url(given)? { .Some(given.clone()) } else { .None }
+    let url: str = if whole is .Some(given) {
+        given.clone()
+    } else {
+        let case = chosen(if streaming && plan.streams is .Some(streams) { streams } else { plan.urls }, with)?
+        if case.text is .Some(_) && case.wire != mapping.wire { fail Astray { is_elsewhere: true } }
+        fill(plan, case, with, host)?
+    }
+    let lines = chosen(plan.headers, with)?
+    let secret = credential.sent()
+    let is_plain = fits_header(secret)
+    let odd = if is_plain { Odd {} } else { odd_headers(lines.text ?? "", secret) }
+    let headers = if is_plain { fill(plan, lines, with, host)? } else { odd.lines.clone() }
+    let model = mapping.external_id.clone()
+    if plan.models is .Some(models) { model = fill(plan, chosen(models, with)?, with, host)? }
+    let target = target_of(url)
+    let fault = if odd.unspeakable is .Some(_) {
+        odd.unspeakable.clone()
+    } else if target.fault is .Some(_) && (target.is_nowhere || odd.broken is .None) {
+        target.fault.clone()
+    } else if odd.broken is .Some(_) {
+        odd.broken.clone()
+    } else {
+        odd.late.clone()
+    }
+    let asks_project = access.settings.any { setting => setting.from.any { source => source.place is .Found } }
+    Endpoint {
+        projectless: if asks_project && !target.is_nowhere && url.contains("/v1/publishers/google/models/") && !is_regional(target.host) { .Some(host) } else { .None },
+        is_wide: !is_plain,
+        fault,
+        refusal: if (credential.base_url ?? "").is_empty() { .None } else { gateway.refused_url.of_request(url) },
+        secure: target.secure,
+        host: target.host.clone(),
+        port: target.port,
+        authority: target.authority.clone(),
+        path: target.path.clone(),
+        headers,
+        client_request_id_header: plan.client_request_id_header.clone(),
+        model,
+        guarded: credential.kind is .Own && !(credential.base_url ?? "").is_empty(),
+    }
+}
+
+/// `isChatCompletionsUrl`.
+priv fn is_chat_url(url: str) -> bool fails { Astray } {
+    let path: str = if split_url(url) is .Some(plain) {
+        plain.path[..std.text.find_byte_in(plain.path, 0, plain.path.len(), '?')].clone()
+    } else if gateway.url.parse(url) is .Some(found) {
+        found.path.clone()
+    } else {
+        fail Astray { message: "Invalid URL" }
+    }
+    path.ends_with("/chat/completions") || path.ends_with("/chat/completions/")
+}
+
+/// `getLogInferenceLocation`, for the log row.
+pub fn inference_location(mapping: gateway.types.Mapping, own_key: bool) -> Option<view str> from { mapping } {
+    if own_key && mapping.endpoint is .Some(plan) && plan.own_inference_location is .Some(place) { return .Some(place) }
+    if mapping.inference_location is .Some(place) { .Some(place) } else { .None }
+}
+
+/// The first case that applies.
+priv fn chosen(cases: Vec<Case>, with: Lookup) -> Case fails { Astray } {
+    for case in cases { if holds(case.when, with) { return case.clone() } }
+    fail Astray {}
+}
+
+priv fn misshapen(plan: Plan, name: str, value: str) -> Astray {
+    for (setting, case) in plan.misshapen {
+        if setting == name { return Astray { message: case.error.replace("{$name}", value), blames_setting: case.blames_setting } }
+    }
+    Astray {}
+}
+
+priv fn holds(tests: Vec<Test>, with: Lookup) -> bool {
+    for check in tests {
+        let .Some(value) = look_up(check.name, with) else { return false }
+        let met = match check.kind {
+            .Present => true,
+            .Equal => value == check.text,
+            .Contains => value.contains(check.text),
+        }
+        if !met { return false }
+    }
+    true
+}
+
+/// Replaces `{name}` by the setting's value and `{%name}` by its percent-encoded form.
+priv fn fill(plan: Plan, case: Case, with: Lookup, host: str) -> str fails { Astray } {
+    let .Some(text) = case.text else { fail Astray { message: case.error.clone(), blames_setting: case.blames_setting } }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
+    let src: [u8] = text
+    let at: u64 = 0
+    while at < src.len() {
+        let open = std.text.find_byte_in(text, at, text.len(), '{')
+        out.push_bytes(src[at..open])
+        if open == src.len() { break }
+        let close = std.text.find_byte_in(text, open, text.len(), '}')
+        if close == src.len() { fail Astray {} }
+        let encoded = src[open + 1] == '%'
+        let name: view str = text[(if encoded { open + 2 } else { open + 1 })..close]
+        if name == "host" {
+            out.push_str(host)
+        } else if name == "key" {
+            out.push_str(with.credential.key)
+        } else if name == "access" {
+            out.push_str(with.credential.sent())
+        } else {
+            let .Some(value) = look_up(name, with) else { fail Astray {} }
+            if !fits(value, shape_of(name, with)) { fail misshapen(plan, name, value) }
+            if encoded { push_encoded(mut out, value) } else { out.push_str(value) }
+        }
+        at = close + 1
+    }
+    out.into_str_lossy()
+}
+
+/// Header lines with a secret that is no plain text, as `fetch` sends them.
+priv struct Odd {
+    lines: str = "",
+    /// What is thrown before `fetch` looks at the URL, after it has, and when the request is about to be sent.
+    unspeakable: Option<Fault> = .None,
+    broken: Option<Fault> = .None,
+    late: Option<Fault> = .None,
+}
+
+priv fn odd_headers(text: str, secret: str) -> Odd {
+    let odd = Odd {}
+    for line in text.split("\r\n") {
+        let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+        if colon + 2 > line.len() { continue }
+        let name: view str = line[..colon]
+        let value: str = line[colon + 2..].clone().replace("{access}", secret)
+        let units: u64 = 0
+        for scalar in value.chars() {
+            let code = scalar.to_u64()
+            if code > 255 {
+                let unit = if code > 0xFFFF { 0xD800 + ((code - 0x10000) >> 10) } else { code }
+                odd.unspeakable = .Some(Fault { text: "Cannot convert argument to a ByteString because the character at index $units has a value of $unit which is greater than 255." })
+                return odd
+            }
+            units += 1
+        }
+        let bytes: [u8] = value
+        let from: u64 = 0
+        let to = bytes.len()
+        while from < to && is_one_of(bytes[from], b" \t\r\n") { from += 1 }
+        while to > from && is_one_of(bytes[to - 1], b" \t\r\n") { to -= 1 }
+        let kept: str = value[from..to].clone()
+        for b in bytes[from..to] {
+            if b == 0 || b == '\r' || b == '\n' {
+                odd.broken = .Some(Fault { text: "Headers.append: \"$kept\" is an invalid header value." })
+                return odd
+            }
+            if (b < ' ' && b != '\t') || b == 127 { odd.late = .Some(Fault { why: .Some("InvalidArgumentError: invalid $name header (code: UND_ERR_INVALID_ARG)") }) }
+        }
+        odd.lines = "${odd.lines}\r\n$name: $kept"
+    }
+    odd
+}
+
+/// Whether the host depends on a setting. That of a mapping with a region of its own does not.
+priv fn picks_host(plan: Plan, name: str) -> bool {
+    plan.hosts.any { case => case.when.any { asked => asked.name == name } || (case.text is .Some(text) && text.contains("{$name}")) }
+}
+
+priv fn shape_of(name: str, with: Lookup) -> Shape {
+    for setting in with.access.settings {
+        if setting.name == name { return setting.shape }
+    }
+    .Any
+}
+
+/// The setting's value. A base URL loses its trailing slashes.
+priv fn look_up(name: str, with: Lookup) -> Option<str> {
+    for setting in with.access.settings {
+        if setting.name != name { continue }
+        for source in setting.from {
+            let .Some(value) = read(source, with) else { continue }
+            if value.is_empty() { continue }
+            if !source.only.is_empty() && !source.only.contains(value) { continue }
+            if name == "base" { return .Some(without_slashes(value)) }
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+priv fn without_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[..end].clone()
+}
+
+priv fn read(source: Source, with: Lookup) -> Option<str> {
+    if source.place is .Env | .Zone && !(with.credential.kind is .Environment) { return .None }
+    match source.place {
+        .Own => with.credential.base_url.clone(),
+        .Option => gateway.credentials.entry(with.credential.options, source.key),
+        .Config => gateway.credentials.entry(with.credential.config, source.key),
+        .Found => with.credential.project.clone(),
+        .Token => gateway.gcp.project_of(with.credential.key),
+        .Service => {
+            let .Some(json) = with.environment.variable(with.access.api_key, with.credential.variant) else { return .None }
+            gateway.gcp.project_of(json)
+        },
+        .Fixed => .Some(source.key.clone()),
+        .Zone => with.environment.zone_entry(source.key, with.mapping.location, with.credential.variant, with.credential.index),
+        .Env | .Always => with.environment.entry(source.key, with.credential.variant, with.credential.index),
+    }
+}
+
+priv fn fits(value: str, shape: Shape) -> bool {
+    let bytes: [u8] = value
+    match shape {
+        .Any => true,
+        .Label => bytes.len() <= 64 && all(bytes, { b => is_alnum(b) || b == '-' }),
+        .Account => bytes.len() == 32 && all(bytes, { b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }),
+    }
+}
+
+priv fn all(bytes: [u8], keep: u8 -> bool) -> bool {
+    for b in bytes {
+        if !keep(b) { return false }
+    }
+    bytes.len() > 0
+}
+
+priv fn is_one_of(b: u8, set: [u8]) -> bool {
+    for other in set { if other == b { return true } }
+    false
+}
+
+priv fn is_alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Visible ASCII, which every HTTP client sends as it is.
+priv fn fits_header(value: str) -> bool { all(value, { b => b > ' ' && b < 127 }) }
+
+/// `encodeURIComponent`.
+pub fn push_encoded(mut out: std.bytes.Bytes, value: str) {
+    let bytes: [u8] = value
+    for b in bytes {
+        if is_alnum(b) || is_one_of(b, "-_.!~*'()") {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+}
+
+/// `VERTEX_REGIONAL_HOST`: such a host serves its own location only, so no project is asked for there.
+priv fn is_regional(host: str) -> bool {
+    let tail = "-aiplatform.googleapis.com"
+    if !host.ends_with(tail) { return false }
+    let label: view str = host[..host.len() - tail.len()]
+    all(label, { b => is_alnum(b) || b == '-' })
+}
+
+priv struct Target {
+    secure: bool = false,
+    host: str = "",
+    port: u16 = 0,
+    authority: str = "",
+    path: str = "",
+    /// What is wrong with it, and whether it names no place at all.
+    fault: Option<Fault> = .None,
+    is_nowhere: bool = false,
+}
+
+/// Takes any URL apart.
+priv fn target_of(url: str) -> Target {
+    let target = Target {}
+    if split_url(url) is .Some(plain) {
+        target = plain
+    } else {
+        let .Some(found) = gateway.url.parse(url) else {
+            return Target { fault: .Some(Fault { text: "Failed to parse URL from $url", why: .Some("TypeError: Invalid URL (code: ERR_INVALID_URL)") }), is_nowhere: true }
+        }
+        if !found.username.is_empty() || !found.password.is_empty() {
+            return Target { fault: .Some(Fault { text: "Request cannot be constructed from a URL that includes credentials: $url" }), is_nowhere: true }
+        }
+        target.secure = found.scheme == "https"
+        if !target.secure && found.scheme != "http" { return Target { fault: .Some(Fault { why: .Some("Error: unknown scheme") }) } }
+        let host = found.hostname()
+        target.host = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host }
+        target.port = (found.port ?? (if target.secure { 443 } else { 80 })).to_u16()
+        target.authority = found.host_and_port()
+        target.path = if found.query is .Some(query) && !query.is_empty() { "${found.path}?$query" } else { found.path.clone() }
+    }
+    if gateway.failure.is_bad_port(target.port) { target.fault = .Some(Fault { why: .Some("Error: bad port") }) }
+    target
+}
+
+/// Takes a URL apart that a URL parser would leave as it is, but for the case of the host and a default
+/// port.
+priv fn split_url(url: str) -> Option<Target> {
+    let secure = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") { return .None }
+    let from: u64 = if secure { 8 } else { 7 }
+    let slash = std.text.find_byte_in(url, from, url.len(), '/')
+    let place: view str = url[from..slash]
+    let path: view str = url[slash..]
+    let colon = std.text.find_byte_in(place, 0, place.len(), ':')
+    let host = std.text.ascii_lower_str(place[..colon].clone())
+    if !is_plain_host(host) || !is_plain_path(path) { return .None }
+    let usual: u16 = if secure { 443 } else { 80 }
+    let port = usual
+    if colon < place.len() {
+        let digits: view str = place[colon + 1..]
+        let given = std.num.parse_u64(digits) ?? 0
+        if given == 0 || given > 65_535 || !all(digits, { b => b >= '0' && b <= '9' }) { return .None }
+        port = given.to_u16()
+    }
+    .Some(Target {
+        secure,
+        authority: if port == usual { host.clone() } else { "$host:$port" },
+        host,
+        port,
+        path: path.to_owned(),
+    })
+}
+
+/// A DNS name or a dotted IPv4 address. URL parsers read a name that ends in a number as an address in
+/// one of several notations; only the usual one is taken here.
+priv fn is_plain_host(host: str) -> bool {
+    if !all(host, { b => is_alnum(b) || b == '-' || b == '.' || b == '_' }) { return false }
+    let labels = host.split(".")
+    let last = labels[labels.len() - 1].clone()
+    let bytes: [u8] = last
+    if bytes.len() == 0 || bytes[0] < '0' || bytes[0] > '9' { return !host.starts_with(".") && bytes.len() > 0 }
+    if labels.len() != 4 { return false }
+    for label in labels {
+        if !all(label, { b => b >= '0' && b <= '9' }) || label.len() > 3 { return false }
+        if label.len() > 1 && label.starts_with("0") { return false }
+        if (std.num.parse_u64(label) ?? 256) > 255 { return false }
+    }
+    true
+}
+
+priv fn is_plain_path(path: str) -> bool {
+    if !all(path, { b => b > ' ' && b < 127 && !is_one_of(b, "\"#<>`{}^\\'") }) { return false }
+    let name = std.text.ascii_lower_str(path[..std.text.find_byte_in(path, 0, path.len(), '?')].clone())
+    !name.contains("/./") && !name.contains("/../") && !name.ends_with("/.") && !name.ends_with("/..") && !name.contains("%2e")
+}
+
+// Reading the export.
+
+pub fn parse_plan(node: std.json.DocNode) -> Plan fails { gateway.catalogue.Invalid } {
+    Plan {
+        hosts: parse_cases(node, "hosts")?,
+        urls: parse_cases(node, "urls")?,
+        streams: if node.get("streams").is_some() { .Some(parse_cases(node, "streams")?) } else { .None },
+        models: if node.get("models").is_some() { .Some(parse_cases(node, "models")?) } else { .None },
+        headers: parse_cases(node, "headers")?,
+        misshapen: parse_misshapen(node)?,
+        takes_whole_urls: node.get("takesWholeUrls").is_some(),
+        client_request_id_header: gateway.catalogue.optional_text(node, "clientRequestIdHeader")?,
+        own_inference_location: gateway.catalogue.optional_text(node, "ownInferenceLocation")?,
+    }
+}
+
+priv fn parse_misshapen(node: std.json.DocNode) -> Vec<(str, Case)> fails { gateway.catalogue.Invalid } {
+    let found: Vec<(str, Case)> = []
+    let .Some(list) = node.get("misshapen") else { return found }
+    let fields = list.fields()
+    while fields.next(list) is .Some(field) {
+        found.push((field.key_str(), Case { error: gateway.catalogue.text(field.value, "error")?, blames_setting: field.value.get("isSetting").is_some() }))
+    }
+    found
+}
+
+priv fn parse_cases(node: std.json.DocNode, field: str) -> Vec<Case> fails { gateway.catalogue.Invalid } {
+    let list = gateway.catalogue.array(node, field)?
+    let cases: Vec<Case> = []
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        let when: Vec<Test> = []
+        if item.get("when").is_some() {
+            for check in gateway.catalogue.texts(item, "when")? { when.push(parse_test(check)) }
+        }
+        cases.push(Case {
+            when,
+            text: gateway.catalogue.optional_text(item, "text")?,
+            wire: if item.get("wire").is_some() { gateway.catalogue.parse_wire(gateway.catalogue.text(item, "wire")?)? } else { .OpenAi },
+            error: gateway.catalogue.optional_text(item, "error")? ?? "",
+            blames_setting: item.get("isSetting").is_some(),
+        })
+    }
+    cases
+}
+
+/// `name`, `name=text` or `name~text`.
+priv fn parse_test(text: str) -> Test {
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        if bytes[i] == '=' || bytes[i] == '~' {
+            return Test { name: text[..i].clone(), kind: if bytes[i] == '=' { .Equal } else { .Contains }, text: text[i + 1..].clone() }
+        }
+    }
+    Test { name: text.clone(), kind: .Present }
+}
+
+pub fn parse_access(node: std.json.DocNode) -> Access fails { gateway.catalogue.Invalid } {
+    let variables: Vec<(str, str)> = if node.get("variables") is .Some(found) { gateway.credentials.entries(found) } else { [] }
+    let settings: Vec<Setting> = []
+    if node.get("settings") is .Some(list) {
+        let fields = list.fields()
+        while fields.next(list) is .Some(field) {
+            let from: Vec<Source> = []
+            for source in gateway.catalogue.texts(field.value, "from")? { from.push(parse_source(source, variables)?) }
+            let shape = gateway.catalogue.optional_text(field.value, "shape")? ?? ""
+            settings.push(Setting {
+                name: field.key_str(),
+                shape: if shape == "label" { .Label } else if shape == "account" { .Account } else { .Any },
+                is_checked: field.value.get("checked") is .Some(_),
+                from,
+            })
+        }
+    }
+    Access {
+        api_key: gateway.catalogue.text(node, "apiKey")?,
+        fallback_api_key: gateway.catalogue.optional_text(node, "fallbackApiKey")?,
+        required: gateway.catalogue.texts(node, "required")?,
+        variables,
+        settings,
+        service_account: gateway.catalogue.flag(node, "serviceAccount")?,
+        zones: if node.get("region") is .Some(zones) { .Some(parse_zones(zones)?) } else { .None },
+        binds_tiers: node.get("bindsTiers") is .Some(_),
+    }
+}
+
+priv fn parse_zones(node: std.json.DocNode) -> Zones fails { gateway.catalogue.Invalid } {
+    Zones {
+        option: gateway.catalogue.text(node, "option")?,
+        default: gateway.catalogue.text(node, "default")?,
+        scoped: gateway.catalogue.flag(node, "scoped")?,
+        known: gateway.catalogue.texts(node, "known")?,
+        needs_workspace: gateway.catalogue.texts(node, "needsWorkspace")?,
+    }
+}
+
+/// `place.key:only,these`, or `=text`.
+priv fn parse_source(text: str, variables: Vec<(str, str)>) -> Source fails { gateway.catalogue.Invalid } {
+    if text.starts_with("=") { return Source { place: .Fixed, key: text[1..].clone() } }
+    let colon = std.text.find_byte_in(text, 0, text.len(), ':')
+    let only: Vec<str> = if colon < text.len() { text[colon + 1..].clone().split(",") } else { [] }
+    let dot = std.text.find_byte_in(text, 0, colon, '.')
+    let key: str = if dot < colon { text[dot + 1..colon].clone() } else { "" }
+    let place: Place = match text[..dot] {
+        "own" => .Own,
+        "option" => .Option,
+        "config" => .Config,
+        "env" => .Env,
+        "always" => .Always,
+        "zone" => .Zone,
+        "found" => .Found,
+        "token" => .Token,
+        "service" => .Service,
+        _ => fail gateway.catalogue.Invalid { field: "settings" },
+    }
+    if place is .Env | .Always | .Zone {
+        let .Some(variable) = gateway.credentials.entry(variables, key) else {
+            fail gateway.catalogue.Invalid { field: "settings" }
+        }
+        key = variable.clone()
+    }
+    Source { place, key, only }
+}

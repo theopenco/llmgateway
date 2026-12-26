@@ -1,0 +1,89 @@
+/// The content filter's settings as administrators store them (`contentFilterSettingsSchema`). As soon as one of them
+/// is out of bounds TypeScript takes the defaults for all.
+namespace gateway.filter_settings
+
+priv const CLASSIFIERS: [str; 3] = ["openai", "jev", "internal"]
+priv const GROUPS: [str; 3] = ["csam", "sexual", "cyber"]
+priv const SCOPES: [str; 2] = ["full", "latest_turn"]
+priv const FALLBACKS: [str; 3] = ["off", "monitor", "enforce"]
+priv const FAIL_MODES: [str; 3] = ["open", "closed_low_trust", "closed"]
+
+/// Whether every setting that is there has a value it can have.
+pub fn is_valid(settings: std.json.DocNode) -> bool {
+    all_fields(settings, { name, value => match name {
+        "enabled" | "enforce" | "enforceEnterprise" | "moderateImages" | "moderateEmbeddings" | "preserveFlaggedPayloads"
+            | "preserveFlaggedPayloadsEnterprise" | "preserveFlaggedImages" | "hashFlaggedPayloadImages" | "storeImageHashes"
+            | "storeVideoHashes" | "spreadModerationKeys" => value.is_bool(),
+        "providerIds" | "enforceProviderIds" | "devPassEnforceProviderIds" => all_items(value, { item => item.is_str() }),
+        "sampleRatePercent" | "enforceSampleRatePercent" => is_between(value, 0.0, 100.0),
+        "classifier" => is_one_of(value, CLASSIFIERS),
+        "shadowClassifiers" => all_items(value, { item => is_one_of(item, CLASSIFIERS) }),
+        "decidingFailureFallback" => is_one_of(value, FALLBACKS),
+        "internalScope" | "openaiScope" => is_one_of(value, SCOPES),
+        "blockGroups" => value.is_null() || all_items(value, { item => is_one_of(item, GROUPS) }),
+        // Those it does not know are left out.
+        "additionalBlockGroups" => value.is_array(),
+        "decidingFailureFallbackGroups" | "preserveFlaggedGroups" => all_items(value, { item => is_one_of(item, GROUPS) }),
+        "csamScoreThreshold" | "csamBlockScoreThreshold" | "lowTrustImageMinorsThreshold" => is_between(value, 0.0, 1.0),
+        "preserveImagesMinorsThreshold" => is_between(value, 0.5, 1.0),
+        "childSafetyReview" => all_fields(value, { part, of_part => is_review_setting(part, of_part) }),
+        "imageSafety" => all_fields(value, { part, of_part => is_safety_setting(part, of_part, 200.0, 10_000.0) }),
+        "videoSafety" => all_fields(value, { part, of_part => is_safety_setting(part, of_part, 1_000.0, 30_000.0) }),
+        "lowTrustSexualImages" => all_fields(value, { part, of_part => is_trust_setting(part, of_part) }),
+        _ => true,
+    } })
+}
+
+/// `childSafetyReviewSettingsSchema`.
+priv fn is_review_setting(name: str, value: std.json.DocNode) -> bool {
+    match name {
+        "enabled" | "autoSuspend" => value.is_bool(),
+        "imageSexualThreshold" | "imageTextMinorsThreshold" | "openaiMinorsThreshold" | "internalCsamThreshold" => is_between(value, 0.5, 1.0),
+        "autoSuspendMaxOrgAgeDays" => is_whole(value, 0.0, 3_650.0),
+        "autoSuspendMaxLifetimeSpend" => is_between(value, 0.0, std.f64.INFINITY),
+        "autoSuspendMinHits" => is_whole(value, 2.0, 1_000.0),
+        "autoSuspendMinHitRatePercent" => is_between(value, 0.01, 100.0),
+        _ => true,
+    }
+}
+
+/// `imageSafetySettingsSchema` and `videoSafetySettingsSchema`, which only differ in how long a scan may take.
+priv fn is_safety_setting(name: str, value: std.json.DocNode, least_ms: f64, most_ms: f64) -> bool {
+    match name {
+        "enabled" | "enforce" | "sendImages" | "sendVideos" | "allowInEu" => value.is_bool(),
+        "timeoutMs" => is_whole(value, least_ms, most_ms),
+        "failMode" => is_one_of(value, FAIL_MODES),
+        _ => true,
+    }
+}
+
+/// `lowTrustSexualImagesSettingsSchema`.
+priv fn is_trust_setting(name: str, value: std.json.DocNode) -> bool {
+    match name {
+        "enabled" => value.is_bool(),
+        "maxOrgAgeDays" => is_whole(value, 0.0, 3_650.0),
+        "minLifetimeSpend" => is_between(value, 0.0, std.f64.INFINITY),
+        "sexualThreshold" => is_between(value, 0.1, 1.0),
+        _ => true,
+    }
+}
+
+priv fn all_fields(node: std.json.DocNode, check: (str, std.json.DocNode) -> bool) -> bool {
+    if !node.is_object() { return false }
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) { if !check(field.key_str(), field.value) { return false } }
+    true
+}
+
+priv fn all_items(node: std.json.DocNode, check: std.json.DocNode -> bool) -> bool {
+    if !node.is_array() { return false }
+    let items = node.elems()
+    while items.next(node) is .Some(item) { if !check(item) { return false } }
+    true
+}
+
+priv fn is_between(node: std.json.DocNode, least: f64, most: f64) -> bool { if node.as_f64() is .Some(n) { n >= least && n <= most } else { false } }
+
+priv fn is_whole(node: std.json.DocNode, least: f64, most: f64) -> bool { is_between(node, least, most) && if node.as_f64() is .Some(n) { n.floor() == n } else { false } }
+
+priv fn is_one_of(node: std.json.DocNode, names: [str]) -> bool { if node.as_str() is .Some(name) { names.any({ known => known == name }) } else { false } }

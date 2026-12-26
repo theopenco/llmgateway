@@ -1,0 +1,228 @@
+/// What `JSON.parse` of Node.js says about a text that is no JSON. Clients and log rows get these
+/// sentences when a provider answers with a web page or a torn event.
+namespace gateway.json_error
+
+/// The message of the `SyntaxError`, or `None` when `text` is JSON.
+pub fn explain(text: [u8]) -> Option<str> {
+    if is_special(text) { return .Some(quoted("", text, "")) }
+    let open: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        // A value has to begin here.
+        at = skip_space(text, at)
+        if at >= text.len() { return .Some("Unexpected end of JSON input") }
+        let c = text[at]
+        let done = true
+        if c == '{' {
+            at = skip_space(text, at + 1)
+            if at < text.len() && text[at] == '}' {
+                at += 1
+            } else {
+                if at >= text.len() || text[at] != '"' { return .Some(located("Expected property name or '}'", text, at)) }
+                if read_key(text, mut at) is .Some(why) { return .Some(move why) }
+                open.push('{')
+                done = false
+            }
+        } else if c == '[' {
+            at = skip_space(text, at + 1)
+            if at < text.len() && text[at] == ']' {
+                at += 1
+            } else {
+                open.push('[')
+                done = false
+            }
+        } else if read_scalar(text, mut at) is .Some(why) {
+            return .Some(move why)
+        }
+        if !done { continue }
+        // Close what ends here, up to the next comma.
+        while true {
+            at = skip_space(text, at)
+            let last = open.len()
+            if last == 0 {
+                if at < text.len() { return .Some(located("Unexpected non-whitespace character after JSON", text, at)) }
+                return .None
+            }
+            let in_object = open[last - 1] == '{'
+            let next: u8 = if at < text.len() { text[at] } else { 0 }
+            if next == ',' {
+                at += 1
+                if in_object {
+                    at = skip_space(text, at)
+                    if at >= text.len() || text[at] != '"' { return .Some(located("Expected double-quoted property name", text, at)) }
+                    if read_key(text, mut at) is .Some(why) { return .Some(move why) }
+                }
+                break
+            }
+            if in_object && next != '}' { return .Some(located("Expected ',' or '}' after property value", text, at)) }
+            if !in_object && next != ']' { return .Some(located("Expected ',' or ']' after array element", text, at)) }
+            open.truncate(last - 1)
+            at += 1
+        }
+    }
+}
+
+/// What JavaScript prints for things that are no text, which V8 points out.
+priv fn is_special(text: [u8]) -> bool {
+    std.bytes.eq(text, b"undefined") || std.bytes.eq(text, b"NaN") || std.bytes.eq(text, b"Infinity") || std.bytes.eq(text, b"[object Object]")
+}
+
+priv fn skip_space(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && (text[at] == ' ' || text[at] == '\n' || text[at] == '\r' || text[at] == '\t') { at += 1 }
+    at
+}
+
+/// A key and its colon.
+priv fn read_key(text: [u8], mut at: u64) -> Option<str> {
+    if read_string(text, mut at) is .Some(why) { return .Some(move why) }
+    at = skip_space(text, at)
+    if at >= text.len() || text[at] != ':' { return .Some(located("Expected ':' after property name", text, at)) }
+    at += 1
+    .None
+}
+
+priv fn read_scalar(text: [u8], mut at: u64) -> Option<str> {
+    match text[at] {
+        '"' => read_string(text, mut at),
+        't' => read_word(text, b"true", mut at),
+        'f' => read_word(text, b"false", mut at),
+        'n' => read_word(text, b"null", mut at),
+        c => if c == '-' || is_digit(c) { read_number(text, mut at) } else { .Some(unexpected(text, at)) },
+    }
+}
+
+priv fn read_word(text: [u8], word: [u8], mut at: u64) -> Option<str> {
+    for c in word {
+        if at >= text.len() || text[at] != c { return .Some(unexpected(text, at)) }
+        at += 1
+    }
+    .None
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn digit_at(text: [u8], at: u64) -> bool { at < text.len() && is_digit(text[at]) }
+
+priv fn read_number(text: [u8], mut at: u64) -> Option<str> {
+    if text[at] == '-' {
+        at += 1
+        if !digit_at(text, at) { return .Some(located("No number after minus sign", text, at)) }
+    }
+    if text[at] == '0' {
+        at += 1
+        if digit_at(text, at) { return .Some(located("Unexpected number", text, at)) }
+    }
+    while digit_at(text, at) { at += 1 }
+    if at < text.len() && text[at] == '.' {
+        at += 1
+        if !digit_at(text, at) { return .Some(located("Unterminated fractional number", text, at)) }
+        while digit_at(text, at) { at += 1 }
+    }
+    if at < text.len() && (text[at] == 'e' || text[at] == 'E') {
+        at += 1
+        if at < text.len() && (text[at] == '+' || text[at] == '-') { at += 1 }
+        if !digit_at(text, at) { return .Some(located("Exponent part is missing a number", text, at)) }
+        while digit_at(text, at) { at += 1 }
+    }
+    .None
+}
+
+priv fn read_string(text: [u8], mut at: u64) -> Option<str> {
+    at += 1
+    while at < text.len() {
+        let c = text[at]
+        if c == '"' {
+            at += 1
+            return .None
+        }
+        if c < 32 { return .Some(located("Bad control character in string literal", text, at)) }
+        at += 1
+        if c != '\\' { continue }
+        if at >= text.len() { return .Some("Unexpected end of JSON input") }
+        let escape = text[at]
+        if escape == 'u' {
+            for _i in 0..4 {
+                at += 1
+                if at >= text.len() || !is_hex(text[at]) { return .Some(located("Bad Unicode escape", text, at)) }
+            }
+        } else if !is_escape(escape) {
+            // V8 looks up escapes among the first 256 characters only.
+            return .Some(if escape >= 0xc4 { unexpected(text, at) } else { located("Bad escaped character", text, at) })
+        }
+        at += 1
+    }
+    .Some(located("Unterminated string", text, at))
+}
+
+priv fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+priv fn is_escape(c: u8) -> bool {
+    c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't'
+}
+
+/// `why` with the place it happened, counted in UTF-16 units as JavaScript does.
+priv fn located(why: str, text: [u8], at: u64) -> str {
+    let line: u64 = 1
+    let line_from: u64 = 0
+    for i in 0..at {
+        let ends = text[i] == '\n' || (text[i] == '\r' && !(i + 1 < text.len() && text[i + 1] == '\n'))
+        if ends {
+            line += 1
+            line_from = i + 1
+        }
+    }
+    let position = gateway.js.utf16_len(text[..at])
+    let column = gateway.js.utf16_len(text[line_from..at]) + 1
+    let what: str = if why.ends_with("JSON") { "" } else { " in JSON" }
+    "$why$what at position $position (line $line column $column)"
+}
+
+/// Units of text shown on each side of an unexpected character.
+priv const CONTEXT: u64 = 10
+
+priv fn unexpected(text: [u8], at: u64) -> str {
+    if at >= text.len() { return "Unexpected end of JSON input" }
+    let c = text[at]
+    if is_digit(c) || c == '-' { return located("Unexpected number", text, at) }
+    if c == '"' { return located("Unexpected string", text, at) }
+    // V8 shows one UTF-16 unit, which is half of a character this long.
+    let head = if c >= 240 { "\u{fffd}" } else { std.text.from_utf8_lossy(text[at..after(text, at, 1)]) }
+    let lead = "Unexpected token '$head', "
+    if gateway.js.utf16_len(text) < 2 * CONTEXT + 1 { return quoted(lead, text, "") }
+    let from = before(text, at, CONTEXT)
+    let to = after(text, at, CONTEXT)
+    let cut_front = gateway.js.utf16_len(text[..at]) >= CONTEXT
+    let cut_back = gateway.js.utf16_len(text[at..]) > CONTEXT
+    if cut_front { lead.push("...") }
+    quoted(lead, text[(if cut_front { from } else { 0 })..(if cut_back { to } else { text.len() })], if cut_back { "..." } else { "" })
+}
+
+priv fn quoted(lead: str, shown: [u8], tail: str) -> str {
+    let text = std.text.from_utf8_lossy(shown)
+    "$lead\"$text\"$tail is not valid JSON"
+}
+
+/// The offset `units` UTF-16 units after `at`, never inside a character.
+priv fn after(text: [u8], at: u64, units: u64) -> u64 {
+    let used: u64 = 0
+    let to = at
+    while to < text.len() && used < units {
+        used += if text[to] >= 240 { 2 } else { 1 }
+        to += 1
+        while to < text.len() && text[to] >= 128 && text[to] < 192 { to += 1 }
+    }
+    to
+}
+
+/// The offset `units` UTF-16 units before `at`.
+priv fn before(text: [u8], at: u64, units: u64) -> u64 {
+    let used: u64 = 0
+    let from = at
+    while from > 0 && used < units {
+        from -= 1
+        while from > 0 && text[from] >= 128 && text[from] < 192 { from -= 1 }
+        used += if text[from] >= 240 { 2 } else { 1 }
+    }
+    from
+}

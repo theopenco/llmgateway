@@ -1,0 +1,138 @@
+/// Checks gateway.videos_rules against testdata/videos-rules.json, which the compiled TypeScript produced.
+namespace gateway.videos_rules_tests
+
+priv struct Broken { what: str }
+
+priv struct Known {
+    model: str,
+    provider: str,
+    external_id: str,
+    size: str,
+    audio: bool,
+    limits: gateway.videos_catalogue.Limits,
+    video: gateway.videos_catalogue.Deployment,
+}
+
+priv struct Golden {
+    doc: std.json.Doc,
+    sizes: Vec<gateway.videos_catalogue.Size>,
+    known: Vec<Known>,
+}
+
+priv fn golden() -> Golden needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, gateway.catalogue.Invalid, Broken } {
+    let doc = std.json.Doc.new()
+    doc.parse_into(std.sys.Fs.read_text("testdata/videos-rules.json")?)?
+    let known: Vec<Known> = []
+    let list = part(doc.root(), "known")?
+    let items = list.elems()
+    while items.next(list) is .Some(node) {
+        known.push(Known {
+            model: text(node, "model"), provider: text(node, "provider"), external_id: text(node, "externalId"), size: text(node, "size"), audio: is_true(node, "audio"),
+            limits: gateway.videos_catalogue.parse_limits(part(node, "limits")?)?,
+            video: gateway.videos_catalogue.parse_deployment(part(node, "video")?)?,
+        })
+    }
+    let sizes = gateway.videos_catalogue.parse_sizes(part(doc.root(), "sizes")?)?
+    Golden { doc, sizes, known }
+}
+
+priv fn part(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(name) else { fail Broken { what: name.clone() } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, name: str) -> str { if node.get(name) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn is_true(node: std.json.DocNode, name: str) -> bool { if node.get(name) is .Some(found) { found.as_bool() ?? false } else { false } }
+
+priv fn count(node: std.json.DocNode, name: str) -> u64 { if node.get(name) is .Some(found) { found.as_u64() ?? 0 } else { 0 } }
+
+priv fn seconds(node: std.json.DocNode) -> i64 { if node.get("seconds") is .Some(found) { found.as_i64() ?? 0 } else { 0 } }
+
+priv fn mode(name: str) -> gateway.videos_catalogue.Mode {
+    match name {
+        "frames" => .Frames,
+        "reference" => .Reference,
+        "source" => .Source,
+        "draft" => .Draft,
+        _ => .None,
+    }
+}
+
+test "every wish is refused in TypeScript's words, or taken under the provider's name" {
+    provide { std.sys.Host } {
+        let g = golden()?
+        let list = part(g.doc.root(), "wishes")?
+        assert list.len() >= 750
+        let items = list.elems()
+        while items.next(list) is .Some(node) {
+            let k = g.known[count(node, "at")]
+            let .Some(size) = gateway.videos_rules.find_size(g.sizes, text(node, "size")) else { fail Broken { what: "size" } }
+            let resolution = size.resolution.clone()
+            let wish = gateway.videos_rules.Wish {
+                size: size.to_owned(), seconds: seconds(node), mode: mode(text(node, "mode")), images: count(node, "images"),
+                videos: count(node, "videos"), audios: count(node, "audios"), audio: is_true(node, "audio"),
+            }
+            let reasons = gateway.videos_rules.complaints(k.model, k.provider, k.video, wish)
+            let said: str = if reasons.is_empty() { "" } else { gateway.videos_rules.summary(k.model, [(k.provider.clone(), reasons)]) }
+            std.test.assert_eq(k.model, said, text(node, "message"))
+            std.test.assert_eq(k.model, gateway.videos_rules.upstream_name(k.external_id, k.video, resolution, wish.mode), text(node, "name"))
+        }
+    }
+}
+
+test "defaults and lengths are TypeScript's" {
+    provide { std.sys.Host } {
+        let g = golden()?
+        assert g.known.len() >= 30
+        for k in g.known {
+            std.test.assert_eq(k.model, gateway.videos_rules.default_size(g.sizes, [k.video.sizes.clone()]), k.size)
+            std.test.assert_eq(k.model, k.video.speaks, k.audio)
+        }
+        assert gateway.videos_rules.default_size(g.sizes, []) == "1280x720"
+        let list = part(g.doc.root(), "lengths")?
+        let items = list.elems()
+        while items.next(list) is .Some(node) {
+            let k = g.known[count(node, "at")]
+            std.test.assert_eq(k.model, gateway.videos_rules.refused_length(k.model, k.limits, k.video.picks_length, seconds(node)) ?? "", text(node, "message"))
+        }
+    }
+}
+
+test "a job reserves what TypeScript reserves" {
+    provide { std.sys.Host } {
+        let g = golden()?
+        let list = part(g.doc.root(), "costs")?
+        assert list.len() >= 150
+        let items = list.elems()
+        while items.next(list) is .Some(node) {
+            let k = g.known[count(node, "at")]
+            let input = gateway.videos_rules.input_seconds(k.provider, k.video, k.limits, count(node, "videos"))
+            std.test.assert_eq(k.model, input, count(node, "input"))
+            let want = if node.get("cost") is .Some(cost) { cost.as_f64() ?? -1.0 } else { -1.0 }
+            std.test.assert_eq(k.model, gateway.videos_rules.reserved(k.video, text(node, "resolution"), seconds(node).to_u64(), count(node, "images"), input), want)
+        }
+    }
+}
+
+test "ratios and the sizes that have them are TypeScript's" {
+    provide { std.sys.Host } {
+        let g = golden()?
+        let list = part(g.doc.root(), "ratios")?
+        let items = list.elems()
+        while items.next(list) is .Some(node) {
+            let width = if node.at(0) is .Some(n) { n.as_u64() ?? 1 } else { 1 }
+            let height = if node.at(1) is .Some(n) { n.as_u64() ?? 1 } else { 1 }
+            let want = if node.at(2) is .Some(n) { n.as_str() ?? "" } else { "" }
+            std.test.assert_eq("${width}x$height", gateway.videos_rules.closest_ratio(width, height).to_owned(), want)
+        }
+        let turned = part(g.doc.root(), "turned")?
+        let each = turned.elems()
+        while each.next(turned) is .Some(node) {
+            let k = g.known[count(node, "at")]
+            let .Some(size) = gateway.videos_rules.find_size(g.sizes, text(node, "size")) else { fail Broken { what: "size" } }
+            let found: str = if gateway.videos_rules.size_for_ratio(g.sizes, k.video, size, text(node, "ratio")) is .Some(s) { s.size } else { "" }
+            std.test.assert_eq("${k.model} ${text(node, "size")}", found, text(node, "found"))
+        }
+    }
+}

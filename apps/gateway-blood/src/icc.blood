@@ -1,0 +1,881 @@
+/// Colours of a picture that brings a profile of its own, turned into sRGB as Little CMS 2 does it for `sharp`, with its
+/// tables, its rounding and its short cuts, so that a hash comes out the same. Only the way from 8 bits a channel to
+/// 8 bits of sRGB and the one from 16 to 16 of Display P3, with perceptual intent.
+namespace gateway.icc
+
+@derive(Copy, Eq)
+pub enum Space { Grey, Rgb, Cmyk }
+
+/// What is left to do for every pixel once a profile is read.
+pub enum Way {
+    /// The colours are sRGB already.
+    Same
+    /// Tables of 256 values, one after the other, from each channel to its own byte.
+    Curves(Vec<u8>)
+    /// Light by table, a matrix, and a byte by table. Fixed point with 14 bits.
+    Matrix { light: Vec<i64>, m: [i64; 9], bytes: Vec<u8> }
+    Lattice { before: Vec<Vec<u16>>, grid: Grid }
+}
+
+/// The same for 16 bits, which Little CMS has fewer short cuts for.
+pub enum WideWay {
+    Same,
+    /// A table a channel.
+    Curves(Vec<Vec<u16>>),
+    Lattice(Grid),
+}
+
+/// Colours at the nodes of a lattice, three 16-bit values each.
+pub struct Grid {
+    priv nodes: Vec<u64>
+    priv values: Vec<u16>
+}
+
+priv enum Curve {
+    Table(Vec<u16>)
+    /// Little CMS numbers its formulas from 1, and a formula turned around has the negative number.
+    Formula { kind: i64, p: [f64; 7] }
+}
+
+priv enum Stage {
+    Curves(Vec<Curve>)
+    Matrix { m: Vec<f64>, plus: Option<[f64; 3]>, is_plain: bool }
+    Lattice(Grid)
+    LabToXyz
+    XyzToLab
+}
+
+priv struct Profile {
+    space: Space
+    is_lab: bool
+    is_new: bool
+    tags: Vec<Tag>
+    bytes: Vec<u8>
+}
+
+@derive(Copy)
+priv struct Tag { name: u32, at: u64, size: u64 }
+
+/// White of the space profiles meet in.
+priv const WHITE: [f64; 3] = [0.9642, 1.0, 0.8249]
+priv const MOST_XYZ: f64 = 1.999_969_482_421_875
+/// sRGB as `libvips` brings it.
+priv const SRGB: [f64; 7] = [2.400_039_672_851_562_5, 0.947_860_717_773_437_5, 0.052_139_282_226_562_5, 0.077_392_578_125, 0.040_451_049_804_687_5, 0.0, 0.0]
+priv const SRGB_TO_XYZ: [f64; 9] = [
+    0.436_035_156_25, 0.385_101_318_359_375, 0.143_066_406_25,
+    0.222_442_626_953_125, 0.716_934_204_101_562_5, 0.060_623_168_945_312_5,
+    0.013_900_756_835_937_5, 0.097_076_416_015_625, 0.713_928_222_656_25,
+]
+/// Display P3 of `libvips`, with the curve of sRGB.
+priv const P3_TO_XYZ: [f64; 9] = [
+    0.515_121_459_960_937_5, 0.291_976_928_710_937_5, 0.157_104_492_187_5,
+    0.241_195_678_710_937_5, 0.692_245_483_398_437_5, 0.066_558_837_890_625,
+    0.0, 0.041_824_340_820_312_5, 0.783_081_054_687_5,
+]
+/// What a new profile takes for black in a picture that looks good.
+priv const PERCEPTUAL_BLACK: [f64; 3] = [0.00336, 0.0034731, 0.00287]
+priv const CURVE_POINTS: u64 = 4_096
+
+/// How to turn colours of a picture into sRGB. A profile that is broken or for other colours counts as none.
+pub fn way(profile: [u8], space: Space) -> Way {
+    if read(profile, space) is .Some(known) && stages_to(known, SRGB_TO_XYZ) is .Some(stages) { return compile(stages, channels_of(space)) }
+    match space {
+        // `sgrey` of libvips stands in: brightness on the curve of sRGB.
+        .Grey => compile(append(grey_to_xyz(srgb_curve(), false), from_xyz(SRGB_TO_XYZ)), 1),
+        _ => .Same,
+    }
+}
+
+/// Whether [[way]] can use the profile.
+pub fn fits(profile: [u8], space: Space) -> bool { if read(profile, space) is .Some(known) { stages_to(known, SRGB_TO_XYZ) is .Some(_) } else { false } }
+
+/// How `sharp` turns colours of 16 bits: into Display P3. Those with a broken profile it leaves as they are.
+pub fn wide_way(profile: [u8]) -> WideWay {
+    let .Some(known) = read(profile, .Rgb) else { return .Same }
+    let .Some(found) = stages_to(known, P3_TO_XYZ) else { return .Same }
+    let stages = shorter(found)
+    if are_curves(stages) {
+        let tables = ramp(stages)
+        return if are_straight(tables) { .Same } else { .Curves(tables) }
+    }
+    .Lattice(sampled(stages, 3, []))
+}
+
+/// Turns samples, three a pixel.
+pub fn apply_wide(way: WideWay, mut samples: [u16]) {
+    match way {
+        .Same => {},
+        .Curves(tables) => for i in 0u64..samples.len() { samples[i] = along(tables[i % 3], samples[i]) },
+        .Lattice(grid) => {
+            let at: u64 = 0
+            while at + 3 <= samples.len() {
+                let found = look_up(grid, [samples[at], samples[at + 1], samples[at + 2], 0])
+                for i in 0u64..3 { samples[at + i] = found[i] }
+                at += 3
+            }
+        },
+    }
+}
+
+priv fn srgb_curve() -> Curve { .Formula { kind: 4, p: SRGB } }
+
+priv fn channels_of(space: Space) -> u64 { match space { .Grey => 1, .Rgb => 3, .Cmyk => 4 } }
+
+priv fn be16(bytes: [u8], at: u64) -> u64 { if at + 2 <= bytes.len() { bytes[at].to_u64() * 256 + bytes[at + 1].to_u64() } else { 0 } }
+
+priv fn be32(bytes: [u8], at: u64) -> u64 { be16(bytes, at) * 65_536 + be16(bytes, at + 2) }
+
+priv fn fixed(bytes: [u8], at: u64) -> f64 { be32(bytes, at).to_u32().to_i32().to_f64() / 65_536.0f64 }
+
+priv fn name_of(name: [u8; 4]) -> u32 { be32(name, 0).to_u32() }
+
+priv fn read(bytes: [u8], space: Space) -> Option<Profile> {
+    if bytes.len() < 132 || be32(bytes, 36).to_u32() != name_of(b"acsp") || be32(bytes, 8) > 0x0500_0000 { return .None }
+    let colours = be32(bytes, 16).to_u32()
+    let wanted = match space {
+        .Grey => name_of(b"GRAY"),
+        .Rgb => name_of(b"RGB "),
+        .Cmyk => name_of(b"CMYK"),
+    }
+    if colours != wanted { return .None }
+    let class = be32(bytes, 12).to_u32()
+    if class != name_of(b"scnr") && class != name_of(b"mntr") && class != name_of(b"prtr") && class != name_of(b"spac") { return .None }
+    let meeting = be32(bytes, 20).to_u32()
+    if meeting != name_of(b"Lab ") && meeting != name_of(b"XYZ ") { return .None }
+    let count = be32(bytes, 128)
+    if count > 100 || bytes.len() < 132 + count * 12 { return .None }
+    let end = std.num.min(be32(bytes, 0), bytes.len())
+    let tags: Vec<Tag> = []
+    for i in 0u64..count {
+        let tag = Tag { name: be32(bytes, 132 + i * 12).to_u32(), at: be32(bytes, 136 + i * 12), size: be32(bytes, 140 + i * 12) }
+        if tag.size < 8 || tag.at == 0 || tag.at + tag.size > end { continue }
+        for other in tags {
+            if other.name == tag.name { return .None }
+        }
+        tags.push(tag)
+    }
+    .Some(Profile { space, is_lab: meeting == name_of(b"Lab "), is_new: be32(bytes, 8) >= 0x0400_0000, tags, bytes: bytes[..end].to_vec() })
+}
+
+priv fn tag_of(p: Profile, name: [u8; 4]) -> Option<[u8]> from { p } {
+    let from: u64 = 0
+    let to: u64 = 0
+    for tag in p.tags { if tag.name == name_of(name) { from = tag.at; to = tag.at + tag.size } }
+    let bytes: [u8] = p.bytes
+    if to == 0 { .None } else { .Some(bytes[from..to]) }
+}
+
+priv fn is_shaper(p: Profile) -> bool {
+    match p.space {
+        .Grey => tag_of(p, b"kTRC") is .Some(_),
+        .Rgb => tag_of(p, b"rXYZ") is .Some(_) && tag_of(p, b"gXYZ") is .Some(_) && tag_of(p, b"bXYZ") is .Some(_) && tag_of(p, b"rTRC") is .Some(_)
+            && tag_of(p, b"gTRC") is .Some(_) && tag_of(p, b"bTRC") is .Some(_),
+        .Cmyk => false,
+    }
+}
+
+/// The way to a space with the curve of sRGB, whose colours are the columns of `to_xyz`.
+priv fn stages_to(p: Profile, to_xyz: [f64; 9]) -> Option<Vec<Stage>> {
+    if tag_of(p, b"A2B0") is .None && !is_shaper(p) { return .None }
+    let .Some(stages) = stages_in(p, false) else { return .None }
+    if p.is_lab { stages.push(.LabToXyz) }
+    // Both are new profiles, so black is brought to black.
+    let black = black_of(p)
+    if black[0] != 0.0f64 || black[1] != 0.0f64 || black[2] != 0.0f64 {
+        let m: Vec<f64> = Vec.filled<f64>(9, 0.0)
+        let plus: [f64; 3] = [0.0; 3]
+        for i in 0u64..3 {
+            let below = black[i] - WHITE[i]
+            m[i * 4] = (0.0f64 - WHITE[i]) / below
+            plus[i] = WHITE[i] * black[i] / below / MOST_XYZ
+        }
+        stages.push(.Matrix { m, plus: .Some(plus), is_plain: true })
+    }
+    .Some(append(move stages, from_xyz(to_xyz)))
+}
+
+priv fn append(move stages: Vec<Stage>, move more: Vec<Stage>) -> Vec<Stage> {
+    stages.append_move(move more)
+    stages
+}
+
+/// The way of a profile to the space all meet in.
+priv fn stages_in(p: Profile, is_relative: bool) -> Option<Vec<Stage>> {
+    let table = tag_of(p, b"A2B0")
+    if is_relative && tag_of(p, b"A2B1") is .Some(relative) { table = .Some(relative) }
+    if table is .Some(found) { return lattice_stages(found, channels_of(p.space), p.is_lab) }
+    match p.space {
+        .Grey => {
+            let .Some(tag) = tag_of(p, b"kTRC") else { return .None }
+            let .Some(curve) = curve_at(tag, 0) else { return .None }
+            .Some(grey_to_xyz(move curve.0, p.is_lab))
+        },
+        .Rgb => {
+            let names: [[u8; 4]; 3] = [b"rXYZ", b"gXYZ", b"bXYZ"]
+            let curves_named: [[u8; 4]; 3] = [b"rTRC", b"gTRC", b"bTRC"]
+            let m: Vec<f64> = Vec.filled<f64>(9, 0.0)
+            let curves: Vec<Curve> = []
+            for i in 0u64..3 {
+                let .Some(light) = tag_of(p, names[i]) else { return .None }
+                if light.len() < 20 || be32(light, 0).to_u32() != name_of(b"XYZ ") { return .None }
+                for row in 0u64..3 { m[row * 3 + i] = fixed(light, 8 + row * 4) * (1.0f64 / MOST_XYZ) }
+                let .Some(tag) = tag_of(p, curves_named[i]) else { return .None }
+                let .Some(curve) = curve_at(tag, 0) else { return .None }
+                curves.push(move curve.0)
+            }
+            let stages: Vec<Stage> = [.Curves(move curves), .Matrix { m, plus: .None, is_plain: true }]
+            if p.is_lab { stages.push(.XyzToLab) }
+            .Some(stages)
+        },
+        .Cmyk => .None,
+    }
+}
+
+priv fn grey_to_xyz(move curve: Curve, is_lab: bool) -> Vec<Stage> {
+    if is_lab {
+        let middle: Vec<u16> = [0x8080, 0x8080]
+        let ones: Vec<f64> = [1.0, 1.0, 1.0]
+        return [.Matrix { m: ones, plus: .None, is_plain: true }, .Curves([move curve, .Table(middle.clone()), .Table(middle)])]
+    }
+    let light: Vec<f64> = [WHITE[0] / MOST_XYZ, WHITE[1] / MOST_XYZ, WHITE[2] / MOST_XYZ]
+    [.Curves([move curve]), .Matrix { m: light, plus: .None, is_plain: true }]
+}
+
+priv fn from_xyz(m: [f64; 9]) -> Vec<Stage> {
+    let c0 = m[4] * m[8] - m[5] * m[7]
+    let c1 = 0.0f64 - (m[3] * m[8] - m[5] * m[6])
+    let c2 = m[3] * m[7] - m[4] * m[6]
+    let det = m[0] * c0 + m[1] * c1 + m[2] * c2
+    let back: Vec<f64> = [
+        c0 / det, (m[2] * m[7] - m[1] * m[8]) / det, (m[1] * m[5] - m[2] * m[4]) / det,
+        c1 / det, (m[0] * m[8] - m[2] * m[6]) / det, (m[2] * m[3] - m[0] * m[5]) / det,
+        c2 / det, (m[1] * m[6] - m[0] * m[7]) / det, (m[0] * m[4] - m[1] * m[3]) / det,
+    ]
+    for value in mut back { value = value * MOST_XYZ }
+    let curves: Vec<Curve> = []
+    for _ in 0u64..3 { curves.push(.Formula { kind: -4, p: SRGB }) }
+    [.Matrix { m: back, plus: .None, is_plain: true }, .Curves(move curves)]
+}
+
+/// A curve and how many bytes it takes.
+priv fn curve_at(tag: [u8], at: u64) -> Option<(Curve, u64)> {
+    let kind = be32(tag, at).to_u32()
+    if kind == name_of(b"curv") {
+        if tag.len() < at + 12 { return .None }
+        let count = be32(tag, at + 8)
+        if count > 0x7fff || tag.len() < at + 12 + count * 2 { return .None }
+        let p: [f64; 7] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        if count == 0 { return .Some((.Formula { kind: 1, p }, 12)) }
+        if count == 1 {
+            p[0] = be16(tag, at + 12).to_f64() / 256.0f64
+            return .Some((.Formula { kind: 1, p }, 14))
+        }
+        return .Some((.Table(words(tag, at + 12, count)), 12 + count * 2))
+    }
+    if kind == name_of(b"para") {
+        let form = be16(tag, at + 8)
+        let counts: [u64; 5] = [1, 3, 4, 5, 7]
+        if form > 4 || tag.len() < at + 12 + counts[form] * 4 { return .None }
+        let p: [f64; 7] = [0.0; 7]
+        for i in 0u64..counts[form] { p[i] = fixed(tag, at + 12 + i * 4) }
+        return .Some((.Formula { kind: form.to_i64() + 1, p }, 12 + counts[form] * 4))
+    }
+    .None
+}
+
+priv fn words(bytes: [u8], at: u64, count: u64) -> Vec<u16> {
+    let table: Vec<u16> = Vec.with_capacity<u16>(count)
+    for i in 0u64..count { table.push(be16(bytes, at + i * 2).to_u16()) }
+    table
+}
+
+priv fn doubled(bytes: [u8]) -> Vec<u16> {
+    let table: Vec<u16> = Vec.with_capacity<u16>(bytes.len())
+    for byte in bytes { table.push(byte.to_u16() * 257) }
+    table
+}
+
+/// Nodes of a lattice with these many along each channel, times three. None when that is more than `most`.
+priv fn volume(nodes: [u64], most: u64) -> Option<u64> {
+    let total: u64 = 3
+    for count in nodes {
+        if count < 2 || count > 255 { return .None }
+        total *= count
+        if total > most { return .None }
+    }
+    .Some(total)
+}
+
+priv fn lattice_stages(tag: [u8], channels: u64, is_lab: bool) -> Option<Vec<Stage>> {
+    if tag.len() < 32 || tag[8].to_u64() != channels || tag[9] != 3 { return .None }
+    let kind = be32(tag, 0).to_u32()
+    if kind == name_of(b"mAB ") { return new_lattice_stages(tag, channels) }
+    let is_wide = kind == name_of(b"mft2")
+    if !is_wide && kind != name_of(b"mft1") || tag.len() < 52 { return .None }
+    let stages: Vec<Stage> = []
+    let m: Vec<f64> = Vec.with_capacity<f64>(9)
+    for i in 0u64..9 { m.push(fixed(tag, 12 + i * 4)) }
+    if channels == 3 && !is_identity(m) { stages.push(.Matrix { m, plus: .None, is_plain: true }) }
+    let at: u64 = if is_wide { 52 } else { 48 }
+    let (before, after) = if is_wide { (be16(tag, 48), be16(tag, 50)) } else { (256u64, 256u64) }
+    if before < 2 || after < 2 || before > 0x7fff || after > 0x7fff { return .None }
+    let width: u64 = if is_wide { 2 } else { 1 }
+    let nodes = Vec.filled<u64>(channels, tag[10].to_u64())
+    let count: u64 = 0
+    if tag[10] != 0 {
+        let .Some(found) = volume(nodes, tag.len()) else { return .None }
+        count = found
+    }
+    if tag.len() < at + (channels * before + count + 3 * after) * width { return .None }
+    let first: Vec<Curve> = []
+    for i in 0u64..channels { first.push(.Table(cells(tag, at + i * before * width, before, is_wide))) }
+    stages.push(.Curves(move first))
+    at += channels * before * width
+    if count > 0 {
+        stages.push(.Lattice(Grid { nodes, values: cells(tag, at, count, is_wide) }))
+        at += count * width
+    }
+    let last: Vec<Curve> = []
+    for i in 0u64..3 { last.push(.Table(cells(tag, at + i * after * width, after, is_wide))) }
+    stages.push(.Curves(move last))
+    if is_wide && is_lab {
+        let scale: f64 = 65_535.0f64 / 65_280.0f64
+        stages.push(.Matrix { m: [scale, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, scale], plus: .None, is_plain: false })
+    }
+    .Some(stages)
+}
+
+priv fn cells(tag: [u8], at: u64, count: u64, is_wide: bool) -> Vec<u16> { if is_wide { words(tag, at, count) } else { doubled(tag[at..at + count]) } }
+
+/// `mAB `: up to five parts, each at a place of its own.
+priv fn new_lattice_stages(tag: [u8], channels: u64) -> Option<Vec<Stage>> {
+    let stages: Vec<Stage> = []
+    if be32(tag, 28) != 0 {
+        let .Some(curves) = curves_at(tag, be32(tag, 28), channels) else { return .None }
+        stages.push(.Curves(move curves))
+    }
+    let at = be32(tag, 24)
+    if at != 0 {
+        if tag.len() < at + 20 { return .None }
+        let nodes: Vec<u64> = Vec.with_capacity<u64>(channels)
+        for i in 0u64..channels { nodes.push(tag[at + i].to_u64()) }
+        let .Some(count) = volume(nodes, tag.len()) else { return .None }
+        let is_wide = tag[at + 16] == 2
+        if !is_wide && tag[at + 16] != 1 || tag.len() < at + 20 + count * tag[at + 16].to_u64() { return .None }
+        stages.push(.Lattice(Grid { nodes, values: cells(tag, at + 20, count, is_wide) }))
+    } else if channels != 3 { return .None }
+    if be32(tag, 20) != 0 {
+        let .Some(curves) = curves_at(tag, be32(tag, 20), 3) else { return .None }
+        stages.push(.Curves(move curves))
+    }
+    let matrix = be32(tag, 16)
+    if matrix != 0 {
+        if tag.len() < matrix + 48 { return .None }
+        let m: Vec<f64> = Vec.with_capacity<f64>(9)
+        for i in 0u64..9 { m.push(fixed(tag, matrix + i * 4)) }
+        stages.push(.Matrix { m, plus: .Some([fixed(tag, matrix + 36), fixed(tag, matrix + 40), fixed(tag, matrix + 44)]), is_plain: true })
+    }
+    if be32(tag, 12) != 0 {
+        let .Some(curves) = curves_at(tag, be32(tag, 12), 3) else { return .None }
+        stages.push(.Curves(move curves))
+    }
+    .Some(stages)
+}
+
+priv fn curves_at(tag: [u8], from: u64, count: u64) -> Option<Vec<Curve>> {
+    let curves: Vec<Curve> = []
+    let at = from
+    for _ in 0u64..count {
+        let .Some(found) = curve_at(tag, at) else { return .None }
+        at += (found.1 + 3) / 4 * 4
+        curves.push(move found.0)
+    }
+    .Some(curves)
+}
+
+priv fn is_near(a: f64, b: f64) -> bool { std.f64.abs(b - a) < 1.0f64 / 65_535.0f64 }
+
+priv fn is_identity(m: [f64]) -> bool {
+    for i in 0u64..m.len() {
+        if !is_near(m[i], if i % 4 == 0 { 1.0 } else { 0.0 }) { return false }
+    }
+    m.len() == 9
+}
+
+/// The darkest colour of a profile, in XYZ.
+priv fn black_of(p: Profile) -> [f64; 3] {
+    let nothing: [f64; 3] = [0.0; 3]
+    let is_relative = p.is_new && is_shaper(p)
+    if p.is_new && !is_relative { return PERCEPTUAL_BLACK }
+    let .Some(stages) = stages_in(p, is_relative) else { return nothing }
+    if !p.is_lab { stages.push(.XyzToLab) }
+    let ink: f32 = if p.space is .Cmyk { 1.0 } else { 0.0 }
+    let seen = eval(stages, [ink, ink, ink, ink])
+    let lab: [f64; 3] = [0.0; 3]
+    // Read from a profile for Lab, which keeps 16 bits of it.
+    for i in 0u64..3 { lab[i] = round16(seen[i].to_f64() * 65_280.0f64).to_f64() / 65_280.0f64 }
+    let lightness = lab[0] * 100.0f64
+    if lightness > 95.0f64 || lightness < 0.0f64 { lightness = 0.0 } else if lightness > 50.0f64 { lightness = 50.0 }
+    xyz_of(lightness, lab[1] * 255.0f64 - 128.0f64, lab[2] * 255.0f64 - 128.0f64)
+}
+
+priv fn xyz_of(l: f64, a: f64, b: f64) -> [f64; 3] {
+    let y = (l + 16.0f64) / 116.0f64
+    [unbent(y + 0.002f64 * a) * WHITE[0], unbent(y) * WHITE[1], unbent(y - 0.005f64 * b) * WHITE[2]]
+}
+
+priv fn unbent(t: f64) -> f64 { if t <= 24.0f64 / 116.0f64 { 108.0f64 / 841.0f64 * (t - 16.0f64 / 116.0f64) } else { t * t * t } }
+
+priv fn bent(t: f64) -> f64 {
+    let limit = 24.0f64 / 116.0f64
+    if t <= limit * limit * limit { 841.0f64 / 108.0f64 * t + 16.0f64 / 116.0f64 } else { std.f64.pow(t, 1.0f64 / 3.0f64) }
+}
+
+/// `_cmsQuickSaturateWord` with its quick way to cut, which rounds to 1/65536 first.
+priv fn round16(value: f64) -> u16 {
+    let d = value + 0.5f64
+    if !(d > 0.0f64) { return 0 }
+    if d >= 65_535.0f64 { return 65_535 }
+    let magic: f64 = 103_079_215_104.0
+    let near = (d - 32_767.0f64 + magic) - magic
+    (std.f64.floor(near) + 32_767.0f64).to_u16()
+}
+
+priv fn to_fixed(value: u64) -> u64 { value + (value + 0x7fff) / 0xffff }
+
+priv fn between(rest: u64, low: u16, high: u16) -> u16 { ((((high.to_i64() - low.to_i64()) * rest.to_i64() + 0x8000) >> 16) + low.to_i64()).to_u16() }
+
+priv fn along(table: [u16], value: u16) -> u16 {
+    let last = table.len() - 1
+    if value == 0xffff || last == 0 { return table[last] }
+    let place = to_fixed(last * value.to_u64())
+    between(place & 0xffff, table[place >> 16], table[(place >> 16) + 1])
+}
+
+priv fn formula(kind: i64, p: [f64; 7], x: f64) -> f64 {
+    let least: f64 = 0.0001
+    match kind {
+        1 => if x < 0.0f64 { if std.f64.abs(p[0] - 1.0f64) < least { x } else { 0.0 } } else { std.f64.pow(x, p[0]) },
+        2 => {
+            if std.f64.abs(p[1]) < least { return 0.0 }
+            if x >= (0.0f64 - p[2]) / p[1] { power(p[1] * x + p[2], p[0]) } else { 0.0 }
+        },
+        3 => {
+            if std.f64.abs(p[1]) < least { return 0.0 }
+            let from = std.f64.max((0.0f64 - p[2]) / p[1], 0.0)
+            let e = p[1] * x + p[2]
+            if x < from { p[3] } else if e > 0.0f64 { std.f64.pow(e, p[0]) + p[3] } else { 0.0 }
+        },
+        4 => if x >= p[4] { power(p[1] * x + p[2], p[0]) } else { x * p[3] },
+        5 => {
+            let e = p[1] * x + p[2]
+            if x < p[4] { x * p[3] + p[6] } else if e > 0.0f64 { std.f64.pow(e, p[0]) + p[5] } else { p[5] }
+        },
+        // The fourth turned around, which only sRGB needs here.
+        _ => if x >= power(p[1] * p[4] + p[2], p[0]) { (std.f64.pow(x, 1.0f64 / p[0]) - p[2]) / p[1] } else { x / p[3] },
+    }
+}
+
+priv fn power(x: f64, by: f64) -> f64 { if x > 0.0f64 { std.f64.pow(x, by) } else { 0.0 } }
+
+priv fn bend(curve: Curve, x: f32) -> f32 {
+    match curve {
+        .Table(table) => (along(table, round16(x.to_f64() * 65_535.0f64)).to_f64() / 65_535.0f64).to_f32(),
+        .Formula { kind, p } => formula(kind, p, x.to_f64()).to_f32(),
+    }
+}
+
+/// One colour all the way, as the stages say it.
+priv fn eval(stages: [Stage], from: [f32; 4]) -> [f32; 3] {
+    let x = from
+    for stage in stages {
+        match stage {
+            .Curves(curves) => {
+                for i in 0u64..std.num.min(curves.len(), 4) { x[i] = bend(curves[i], x[i]) }
+            },
+            .Matrix { m, plus, .. } => {
+                let was = x
+                let cols = m.len() / 3
+                for row in 0u64..3 {
+                    let sum: f64 = 0.0
+                    for col in 0u64..cols { sum += was[col].to_f64() * m[row * cols + col] }
+                    if plus is .Some(more) { sum += more[row] }
+                    x[row] = sum.to_f32()
+                }
+            },
+            .Lattice(grid) => {
+                let words: [u16; 4] = [0; 4]
+                for i in 0u64..4 { words[i] = round16(x[i].to_f64() * 65_535.0f64) }
+                let found = look_up(grid, words)
+                for i in 0u64..3 { x[i] = found[i].to_f32() / 65_535.0f32 }
+            },
+            .LabToXyz => {
+                let xyz = xyz_of(x[0].to_f64() * 100.0f64, x[1].to_f64() * 255.0f64 - 128.0f64, x[2].to_f64() * 255.0f64 - 128.0f64)
+                for i in 0u64..3 { x[i] = (xyz[i] / MOST_XYZ).to_f32() }
+            },
+            .XyzToLab => {
+                let f: [f64; 3] = [0.0; 3]
+                for i in 0u64..3 { f[i] = bent(x[i].to_f64() * MOST_XYZ / WHITE[i]) }
+                x[0] = ((116.0f64 * f[1] - 16.0f64) / 100.0f64).to_f32()
+                x[1] = ((500.0f64 * (f[0] - f[1]) + 128.0f64) / 255.0f64).to_f32()
+                x[2] = ((200.0f64 * (f[1] - f[2]) + 128.0f64) / 255.0f64).to_f32()
+            },
+        }
+    }
+    [x[0], x[1], x[2]]
+}
+
+/// The colour at a place between the nodes: in a tetrahedron for three channels, between two of those for four.
+priv fn look_up(grid: Grid, at: [u16; 4]) -> [u16; 3] {
+    let count = grid.nodes.len()
+    if count == 1 {
+        let last = grid.nodes[0] - 1
+        let place = if at[0] == 0xffff { last << 16 } else { to_fixed(last * at[0].to_u64()) }
+        let low = (place >> 16) * 3
+        let high = if place & 0xffff == 0 { low } else { low + 3 }
+        let out: [u16; 3] = [0; 3]
+        for i in 0u64..3 { out[i] = between(place & 0xffff, grid.values[low + i], grid.values[high + i]) }
+        return out
+    }
+    if count == 3 { return tetrahedron(grid, 0, 0, at) }
+    let last = grid.nodes[0] - 1
+    let place = if at[0] == 0xffff { last << 16 } else { to_fixed(last * at[0].to_u64()) }
+    let size = grid.values.len() / grid.nodes[0]
+    let from = (place >> 16) * size
+    let rest: [u16; 4] = [at[1], at[2], at[3], 0]
+    let low = tetrahedron(grid, 1, from, rest)
+    if place & 0xffff == 0 { return low }
+    let high = tetrahedron(grid, 1, from + size, rest)
+    let out: [u16; 3] = [0; 3]
+    for i in 0u64..3 { out[i] = between(place & 0xffff, low[i], high[i]) }
+    out
+}
+
+priv fn tetrahedron(grid: Grid, first: u64, base: u64, at: [u16; 4]) -> [u16; 3] {
+    let steps: [u64; 3] = [grid.nodes[first + 1] * grid.nodes[first + 2] * 3, grid.nodes[first + 2] * 3, 3]
+    let rest: [i64; 3] = [0; 3]
+    let corner = base
+    for i in 0u64..3 {
+        let place = to_fixed((grid.nodes[first + i] - 1) * at[i].to_u64())
+        corner += (place >> 16) * steps[i]
+        rest[i] = (place & 0xffff).to_i64()
+        if at[i] == 0xffff { steps[i] = 0 }
+    }
+    // From the corner along the channels, the one with the largest rest first.
+    let order: [u64; 3] = [0, 1, 2]
+    if rest[order[0]] < rest[order[1]] { order = [order[1], order[0], order[2]] }
+    if rest[order[1]] < rest[order[2]] { order = [order[0], order[2], order[1]] }
+    if rest[order[0]] < rest[order[1]] { order = [order[1], order[0], order[2]] }
+    let out: [u16; 3] = [0; 3]
+    for i in 0u64..3 {
+        let node = corner + i
+        let start = grid.values[node].to_i64()
+        let before = start
+        let sum: i64 = 0x8001
+        for which in order {
+            // A rest of nothing has no node behind it at the edge.
+            if rest[which] == 0 { continue }
+            node += steps[which]
+            let value = grid.values[node].to_i64()
+            sum += (value - before) * rest[which]
+            before = value
+        }
+        out[i] = (start + ((sum + (sum >> 16)) >> 16)).to_u16()
+    }
+    out
+}
+
+priv fn byte_of(word: u16) -> u8 { ((word.to_u64() * 65_281 + 8_388_608) >> 24).to_u8() }
+
+/// `_cmsOptimizePipeline`: the first short cut that fits.
+priv fn compile(move long: Vec<Stage>, channels: u64) -> Way {
+    let stages = shorter(move long)
+    if channels == 3 {
+        if joined(stages) is .Some(way) { return way }
+        if shaped(stages) is .Some(way) { return way }
+        if straightened(stages) is .Some(way) { return way }
+    }
+    .Lattice { before: [], grid: sampled(stages, channels, []) }
+}
+
+/// Matrices one after the other become one, and one that changes nothing goes, as does a way to Lab and back.
+priv fn shorter(move long: Vec<Stage>) -> Vec<Stage> {
+    let out: Vec<Stage> = []
+    let is_free = true
+    for stage in move long {
+        if stage is .LabToXyz && out.len() > 0 && out[out.len() - 1] is .XyzToLab {
+            out.truncate(out.len() - 1)
+            continue
+        }
+        let merged: Option<Vec<f64>> = .None
+        if stage is .Matrix { m, plus, is_plain: true } && out.len() > 0 && out[out.len() - 1] is .Matrix { m: before, plus: plus_before, is_plain: true } {
+            // One with something to add ends all merging behind it too.
+            if plus is .Some(_) || plus_before is .Some(_) || before.len() != 9 || m.len() != 9 { is_free = false }
+            if is_free { merged = .Some(times(m, before)) }
+        }
+        if merged is .Some(product) {
+            out.truncate(out.len() - 1)
+            let is_nothing = true
+            for i in 0u64..9 {
+                if std.f64.abs(product[i] - (if i % 4 == 0 { 1.0f64 } else { 0.0f64 })) >= 0.00001f64 { is_nothing = false }
+            }
+            if !is_nothing { out.push(.Matrix { m: product.clone(), plus: .None, is_plain: true }) }
+            continue
+        }
+        out.push(move stage)
+    }
+    out
+}
+
+priv fn times(a: [f64], b: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(9)
+    for row in 0u64..3 {
+        for col in 0u64..3 { out.push(a[row * 3] * b[col] + a[row * 3 + 1] * b[3 + col] + a[row * 3 + 2] * b[6 + col]) }
+    }
+    out
+}
+
+/// The way of a ramp of grey through the stages, one table a channel.
+priv fn ramp(stages: [Stage]) -> Vec<Vec<u16>> {
+    let tables: Vec<Vec<u16>> = [[], [], []]
+    for i in 0u64..CURVE_POINTS {
+        let v = (i.to_f64() / (CURVE_POINTS - 1).to_f64()).to_f32()
+        let seen = eval(stages, [v, v, v, v])
+        for t in 0u64..3 { tables[t].push(round16(seen[t].to_f64() * 65_535.0f64)) }
+    }
+    tables
+}
+
+priv fn are_curves(stages: [Stage]) -> bool {
+    for stage in stages { if !(stage is .Curves(_)) { return false } }
+    true
+}
+
+priv fn are_straight(tables: [Vec<u16>]) -> bool {
+    for table in tables {
+        for i in 0u64..table.len() {
+            let ideal = round16(i.to_f64() * 65_535.0f64 / (table.len() - 1).to_f64()).to_i64()
+            if std.i64.abs(table[i].to_i64() - ideal) > 15 { return false }
+        }
+    }
+    true
+}
+
+/// `OptimizeByJoiningCurves`.
+priv fn joined(stages: [Stage]) -> Option<Way> {
+    if !are_curves(stages) { return .None }
+    let tables = ramp(stages)
+    if are_straight(tables) { return .Some(.Same) }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(768)
+    for table in tables {
+        for i in 0u64..256 { bytes.push(byte_of(along(table, (i * 257).to_u16()))) }
+    }
+    .Some(.Curves(move bytes))
+}
+
+/// `OptimizeMatrixShaper`: curves, one matrix, curves.
+priv fn shaped(stages: [Stage]) -> Option<Way> {
+    if stages.len() != 3 { return .None }
+    let .Curves(first) = stages[0] else { return .None }
+    let .Matrix { m, plus, .. } = stages[1] else { return .None }
+    let .Curves(last) = stages[2] else { return .None }
+    if m.len() != 9 || plus is .Some(_) || first.len() != 3 || last.len() != 3 { return .None }
+    if is_identity(m) { return joined([stages[0].clone(), stages[2].clone()]) }
+    let light: Vec<i64> = Vec.with_capacity<i64>(768)
+    for curve in first {
+        for i in 0u64..256 { light.push(fixed14(bend(curve, (i.to_f64() / 255.0f64).to_f32()).to_f64())) }
+    }
+    let exact: [i64; 9] = [0; 9]
+    for i in 0u64..9 { exact[i] = fixed14(m[i]) }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(16_385)
+    // All three curves of sRGB are the same.
+    for i in 0u64..16_385 {
+        let value = std.f32.min(std.f32.max(bend(last[0], (i.to_f64() / 16_384.0f64).to_f32()), 0.0f32), 1.0f32)
+        bytes.push(byte_of(round16(value.to_f64() * 65_535.0f64)))
+    }
+    .Some(.Matrix { light, m: exact, bytes })
+}
+
+priv fn fixed14(value: f64) -> i64 { if value < 131_072.0f64 { std.f64.floor(value * 16_384.0f64 + 0.5f64).to_i32().to_i64() } else { 0x7fff_ffff } }
+
+/// `OptimizeByComputingLinearization`: curves that make the way of grey straight, then a lattice for what is left.
+priv fn straightened(stages: [Stage]) -> Option<Way> {
+    let tables = ramp(stages)
+    for table in mut tables { limit_slope(mut table) }
+    for table in tables {
+        if !is_monotonic(table) || is_degenerated(table) { return .None }
+    }
+    let back: Vec<Curve> = []
+    for table in tables { back.push(.Table(reversed(table))) }
+    let grid = sampled(stages, 3, back)
+    let from: [u16; 4] = [along(tables[0], 0xffff), along(tables[1], 0xffff), along(tables[2], 0xffff), 0]
+    mend_white(mut grid, from)
+    .Some(.Lattice { before: tables, grid })
+}
+
+priv fn limit_slope(mut table: Vec<u16>) {
+    let count = table.len()
+    let (begin, end) = if table[0] > table[count - 1] { (65_535.0f64, 0.0f64) } else { (0.0f64, 65_535.0f64) }
+    let cut = std.f64.floor(count.to_f64() * 0.02f64 + 0.5f64).to_u64()
+    let slope = (table[cut].to_f64() - begin) / cut.to_f64()
+    let beta = table[cut].to_f64() - slope * cut.to_f64()
+    for i in 0u64..cut { table[i] = round16(i.to_f64() * slope + beta) }
+    let high = count - cut - 1
+    let value = table[high].to_f64()
+    slope = (end - value) / cut.to_f64()
+    beta = value - slope * high.to_f64()
+    for i in high..count { table[i] = round16(i.to_f64() * slope + beta) }
+}
+
+priv fn is_monotonic(table: [u16]) -> bool {
+    let is_falling = table[0] > table[table.len() - 1]
+    for i in 1u64..table.len() {
+        let (low, high) = if is_falling { (table[i], table[i - 1]) } else { (table[i - 1], table[i]) }
+        if low.to_i64() - high.to_i64() > 2 { return false }
+    }
+    true
+}
+
+priv fn is_degenerated(table: [u16]) -> bool {
+    let zeros: u64 = 0
+    let poles: u64 = 0
+    for value in table {
+        if value == 0 { zeros += 1 }
+        if value == 0xffff { poles += 1 }
+    }
+    if zeros == 1 && poles == 1 { return false }
+    zeros > table.len() / 20 || poles > table.len() / 20
+}
+
+/// `cmsReverseToneCurveEx` for a table.
+priv fn reversed(table: [u16]) -> Vec<u16> {
+    let last = table.len() - 1
+    let is_rising = table[0] < table[last]
+    let is_falling = table[0] > table[last]
+    let out: Vec<u16> = Vec.with_capacity<u16>(CURVE_POINTS)
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    // The place moves with y, so the search begins where the last one ended.
+    for i in 0u64..CURVE_POINTS {
+        let y = i.to_f64() * 65_535.0f64 / (CURVE_POINTS - 1).to_f64()
+        if interval(table, y, is_rising) is .Some(j) {
+            let (x1, x2) = (table[j].to_f64(), table[j + 1].to_f64())
+            let y1 = (j * 65_535).to_f64() / last.to_f64()
+            let y2 = ((j + 1) * 65_535).to_f64() / last.to_f64()
+            if x1 == x2 {
+                out.push(round16(if is_falling { y1 } else { y2 }))
+                continue
+            }
+            a = (y2 - y1) / (x2 - x1)
+            b = y2 - a * x2
+        }
+        out.push(round16(a * y + b))
+    }
+    out
+}
+
+/// `GetInterval`: from the end when the table rises, from the start otherwise. The tables here have at most ripples of
+/// two, so the halves of a table can be ruled out by their ends.
+priv fn interval(table: [u16], y: f64, is_rising: bool) -> Option<u64> {
+    let last = table.len() - 1
+    if is_rising {
+        let low: u64 = 0
+        let high = last
+        // Behind `high` every value is above y by more than a ripple.
+        while high - low > 8 {
+            let middle = (low + high) / 2
+            if table[middle].to_f64() > y + 2.0f64 { high = middle } else { low = middle }
+        }
+        let i = std.num.min(high + 1, last)
+        while i > 0 {
+            i -= 1
+            if holds(table, i, y) { return .Some(i) }
+        }
+        return .None
+    }
+    for i in 0u64..last {
+        if holds(table, i, y) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn holds(table: [u16], i: u64, y: f64) -> bool {
+    let (a, b) = (table[i].to_f64(), table[i + 1].to_f64())
+    if a <= b { y >= a && y <= b } else { y >= b && y <= a }
+}
+
+/// The colours of the stages at the nodes of a lattice, after `before`. White is made exact.
+priv fn sampled(stages: [Stage], channels: u64, before: [Curve]) -> Grid {
+    let side: u64 = if channels == 4 { 17 } else { 33 }
+    let total: u64 = 1
+    for _ in 0u64..channels { total *= side }
+    let steps: Vec<f32> = Vec.with_capacity<f32>(side)
+    for i in 0u64..side { steps.push((round16(i.to_f64() * 65_535.0f64 / (side - 1).to_f64()).to_f64() / 65_535.0f64).to_f32()) }
+    let values: Vec<u16> = Vec.with_capacity<u16>(total * 3)
+    for i in 0u64..total {
+        let x: [f32; 4] = [0.0; 4]
+        let rest = i
+        for t in 0u64..channels {
+            let which = channels - 1 - t
+            x[which] = steps[rest % side]
+            rest = rest / side
+            if which < before.len() { x[which] = bend(before[which], x[which]) }
+        }
+        let seen = eval(stages, x)
+        for value in seen { values.push(round16(value.to_f64() * 65_535.0f64)) }
+    }
+    let grid = Grid { nodes: Vec.filled<u64>(channels, side), values }
+    if before.len() == 0 { mend_white(mut grid, if channels == 4 { [0, 0, 0, 0] } else { [0xffff, 0xffff, 0xffff, 0xffff] }) }
+    grid
+}
+
+/// `FixWhiteMisalignment`: white of the picture is white, if it lies on a node and is not far from it anyway.
+priv fn mend_white(mut grid: Grid, at: [u16; 4]) {
+    let seen = look_up(grid, at)
+    for value in seen {
+        if 0xffff - value.to_u64() > 0xf000 { return }
+        if value != 0xffff { break }
+    }
+    if seen[0] == 0xffff && seen[1] == 0xffff && seen[2] == 0xffff { return }
+    let place: u64 = 0
+    for i in 0u64..grid.nodes.len() {
+        let scaled = at[i].to_u64() * (grid.nodes[i] - 1)
+        if scaled % 65_535 != 0 { return }
+        place = place * grid.nodes[i] + scaled / 65_535
+    }
+    for i in 0u64..3 { grid.values[place * 3 + i] = 0xffff }
+}
+
+/// Turns pixels of `step` bytes, their colours first, into sRGB. For grey the first byte is brightness, for all three
+/// bytes of the answer; for CMYK all four bytes are ink.
+pub fn apply(way: Way, mut pixels: [u8], step: u64) {
+    if step < 3 { return }
+    let at: u64 = 0
+    while at + step <= pixels.len() {
+        match way {
+            .Same => return,
+            .Curves(bytes) => {
+                for i in 0u64..3 { pixels[at + i] = bytes[i * 256 + pixels[at + i].to_u64()] }
+            },
+            .Matrix { light, m, bytes } => {
+                let r = light[pixels[at].to_u64()]
+                let g = light[256 + pixels[at + 1].to_u64()]
+                let b = light[512 + pixels[at + 2].to_u64()]
+                for i in 0u64..3 {
+                    let value = (m[i * 3] * r + m[i * 3 + 1] * g + m[i * 3 + 2] * b + 0x2000) >> 14
+                    pixels[at + i] = bytes[std.num.clamp(value, 0, 16_384).to_u64()]
+                }
+            },
+            .Lattice { before, grid } => {
+                let words: [u16; 4] = [0; 4]
+                for i in 0u64..std.num.min(grid.nodes.len(), step) {
+                    let word = pixels[at + i].to_u16() * 257
+                    words[i] = if i < before.len() { along(before[i], word) } else { word }
+                }
+                let found = look_up(grid, words)
+                for i in 0u64..3 { pixels[at + i] = byte_of(found[i]) }
+            },
+        }
+        at += step
+    }
+}

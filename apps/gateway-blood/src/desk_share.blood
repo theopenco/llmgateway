@@ -1,0 +1,362 @@
+/// Several things at once. A thread hands tasks out, threads that have nothing else to do take them, and it does the rest
+/// itself. So it never waits for a free thread, only for one that is at work, however few there are.
+namespace gateway.desk
+
+/// Tasks that belong together.
+priv struct Batch {
+    /// Those nobody has begun.
+    tasks: Vec<Option<gateway.tasks.Task>>,
+    answers: Vec<Option<gateway.tasks.Answer>>,
+    /// The seats of the threads that are at one, with its number.
+    at_work: Vec<(u64, u64)> = [],
+    /// Who handed them out, until it no longer cares.
+    owner: Option<u64>,
+    /// See [[Desk.whose]].
+    whose: gateway.refused_url.Whose,
+    /// Cached rows its tasks have read. In TypeScript they begin in one moment and share every read; threads may come one
+    /// after the other.
+    reads: Map<str, str> = Map.new<str, str>(),
+}
+
+/// The batch a task belongs to, and what it has read so far.
+pub struct Sharing {
+    batch: u64,
+    keys: Vec<str> = [],
+}
+
+/// The place of a read among those of a batch: what one task reads twice, all of them read twice.
+priv struct SharedRead {
+    batch: u64,
+    key: str,
+}
+
+priv fn shared_read(mut d: Desk, key: str) -> Option<SharedRead> {
+    let .Some(sharing) = d.sharing.clone() else { return .None }
+    let n = sharing.keys.filter({ known => known == key }).len()
+    sharing.keys.push(key.clone())
+    let batch = sharing.batch
+    d.sharing = .Some(sharing)
+    .Some(SharedRead { batch, key: "$n $key" })
+}
+
+/// What another task of the batch has read there.
+priv fn read_before(mut c: Common, place: Option<SharedRead>) -> Option<str> {
+    let .Some(at) = place else { return .None }
+    let .Some(b) = c.batches.remove(at.batch) else { return .None }
+    let known = b.reads.get_cloned(at.key)
+    c.batches.insert(at.batch, b)
+    known
+}
+
+priv fn keep_read(w: World, place: SharedRead, rows: str) {
+    w.common.with { mut c =>
+        let .Some(b) = c.batches.remove(place.batch) else { return }
+        b.reads.insert(place.key.clone(), rows.clone())
+        c.batches.insert(place.batch, b)
+    }
+}
+
+/// What a thread that looks at a task finds.
+priv enum Found {
+    Task(gateway.tasks.Task),
+    Answer(gateway.tasks.Answer),
+    AtWork,
+}
+
+/// Lets other threads begin with `tasks`. The first one is left to this thread for as long as there is another.
+pub fn hand_out(mut d: Desk, move tasks: Vec<gateway.tasks.Task>) -> u64 {
+    let n = tasks.len()
+    let answers: Vec<Option<gateway.tasks.Answer>> = []
+    let list: Vec<Option<gateway.tasks.Task>> = []
+    for task in move tasks {
+        answers.push(.None)
+        list.push(.Some(task))
+    }
+    let batch = Batch { tasks: list, answers, owner: .Some(d.seat), whose: d.whose.clone() }
+    let id = d.world.common.with { mut c =>
+        c.batches_made += 1
+        c.batches.insert(c.batches_made, batch)
+        c.batches_made
+    }
+    hold(d) { mut h => h.batches.push(id) }
+    for _i in 1..n { d.world.give(gateway.errands.Errand { slip: gateway.errands.NOBODY, job: .Help { batch: id } }) }
+    id
+}
+
+/// What came of task `at`. If nobody has begun with it this thread does it now, unless it only has until `until_ns`. Every
+/// answer is given once.
+pub fn answer_of(mut d: Desk, batch: u64, at: u64, until_ns: u64 = std.u64.MAX) -> Option<gateway.tasks.Answer> needs { Host } fails { Left } {
+    loop {
+        match look_at(d.world, d.seat, batch, at, until_ns == std.u64.MAX) {
+            .Task(task) => {
+                let outer = d.sharing.clone()
+                d.sharing = .Some(Sharing { batch })
+                let done: Option<gateway.tasks.Answer> = try gateway.tasks.run(mut d, task)
+                d.sharing = outer
+                let .Some(answer) = done else { fail Left {} }
+                end_task(d.world, d.seat, batch, at, .None)
+                return .Some(answer)
+            },
+            .Answer(answer) => return .Some(answer),
+            .AtWork => match wait_for(mut d, -1, false, until_ns, true, true) {
+                .Ready => {},
+                .Late => return .None,
+                .Unwanted => fail Left {},
+            },
+        }
+    }
+}
+
+/// The answers to all of them, in the order of the tasks.
+pub fn all_of(mut d: Desk, move tasks: Vec<gateway.tasks.Task>) -> Vec<gateway.tasks.Answer> needs { Host } fails { Left } {
+    let n = tasks.len()
+    let batch = hand_out(mut d, move tasks)
+    let list: Vec<gateway.tasks.Answer> = []
+    for at in 0..n { list.push(answer_of(mut d, batch, at)? ?? .Lost) }
+    put_away(d.world, batch)
+    hold(d) { mut h => h.batches.retain { id => id != batch } }
+    list
+}
+
+priv fn look_at(w: World, seat: u64, batch: u64, at: u64, takes: bool) -> Found {
+    w.common.with { mut c =>
+        let .Some(b) = c.batches.remove(batch) else { return .Answer(.Lost) }
+        let found: Found = if at >= b.tasks.len() {
+            .Answer(.Lost)
+        } else if b.tasks[at] is .Some(_) {
+            if takes && std.mem.take(mut b.tasks[at]) is .Some(task) {
+                b.at_work.push((seat, at))
+                .Task(task)
+            } else {
+                .AtWork
+            }
+        } else if std.mem.take(mut b.answers[at]) is .Some(answer) {
+            .Answer(answer)
+        } else if (b.at_work.any { known => known.1 == at }) {
+            .AtWork
+        } else {
+            .Answer(.Lost)
+        }
+        c.batches.insert(batch, b)
+        found
+    }
+}
+
+/// Another thread takes a task nobody has begun, the first one last.
+priv fn help(mut d: Desk, batch: u64) needs { Host } {
+    let seat = d.seat
+    d.world.seats[seat].tell_off(false)
+    let taken: Option<(u64, gateway.tasks.Task, gateway.refused_url.Whose)> = d.world.common.with { mut c =>
+        let .Some(b) = c.batches.remove(batch) else { return .None }
+        let taken: Option<(u64, gateway.tasks.Task, gateway.refused_url.Whose)> = .None
+        for i in 1..=b.tasks.len() {
+            if std.mem.take(mut b.tasks[i % b.tasks.len()]) is .Some(task) {
+                b.at_work.push((seat, i % b.tasks.len()))
+                taken = .Some((i % b.tasks.len(), task, b.whose.clone()))
+                break
+            }
+        }
+        c.batches.insert(batch, b)
+        taken
+    }
+    let .Some((at, task, whose)) = taken else { return }
+    d.whose = whose
+    hold(d) { mut h => h.helping = .Some((batch, at)) }
+    d.sharing = .Some(Sharing { batch })
+    let answer: gateway.tasks.Answer = gateway.tasks.run(mut d, task) catch { Left {} => .Lost }
+    d.sharing = .None
+    hold(d) { mut h => h.helping = .None }
+    end_task(d.world, seat, batch, at, .Some(answer))
+    d.world.seats[seat].tell_off(false)
+}
+
+/// Judges a request for the content filter.
+priv fn judge(mut d: Desk, ask: gateway.safety.Ask) needs { Host } {
+    d.world.seats[d.seat].tell_off(false)
+    hold(d) { mut h => h.judging = .Some((ask.case, ask.asker)) }
+    gateway.safety.run(mut d, ask)
+    hold(d) { mut h => h.judging = .None }
+    d.world.end()
+}
+
+/// A trap ended the thread that judged a request. It goes on as if nobody had looked at it, and its rows are written.
+priv fn give_up_case(w: World, case: gateway.safety_cases.Number, asker: gateway.safety.Asker) {
+    let notes = gateway.safety_cases.Notes {}
+    gateway.safety.tell(w, case, asker, gateway.safety_cases.Verdict {})
+    w.release(w.state.cases.with { mut cases => cases.settle(case, notes) })
+    w.end()
+}
+
+/// Has rows written that wait for nothing any more.
+priv fn World.release(w: World, move rows: Vec<(gateway.safety_cases.Row, gateway.safety_cases.Notes)>) {
+    for (row, notes) in move rows {
+        w.begin()
+        let _ = w.later.send(.Row { row, notes })
+    }
+}
+
+/// Scans files while the request goes on. The log rows of a `case` wait for what comes of it.
+priv fn scan_aside(mut d: Desk, ask: gateway.media_safety.Ask, case: Option<gateway.safety_cases.Number>) needs { Host } {
+    d.world.seats[d.seat].tell_off(false)
+    hold(d) { mut h => h.scanning = .Some(Scanning { case, is_drawn: ask.is_output, screen: ask.screen }) }
+    // Nobody can call this off.
+    let outcome: gateway.media_safety.Outcome = gateway.media_safety.scan(mut d, ask) catch { Left {} => gateway.media_safety.broken(ask.screen) }
+    hold(d) { mut h => h.scanning = .None }
+    end_scan(d.world, case, ask.is_output, outcome)
+}
+
+priv fn end_scan(w: World, case: Option<gateway.safety_cases.Number>, is_drawn: bool, outcome: gateway.media_safety.Outcome) {
+    let seen = gateway.safety_cases.Seen { hides: outcome.hides(), is_passed: outcome.action is .Passed }
+    if case is .Some(number) { w.release(w.state.cases.with { mut cases => cases.see(number, is_drawn, seen) }) }
+    w.end()
+}
+
+/// Has a video a model has made screened while the request for it goes on.
+pub fn watch_video(d: Desk, move look: gateway.videos_screen.Look) { d.world.screen(move look, true) }
+
+/// Waits for what comes of screening such a video, with all others who ask for it. The client is not missed when it leaves:
+/// TypeScript goes on, up to the call for the content.
+pub fn verdict_on_video(mut d: Desk, move look: gateway.videos_screen.Look) -> gateway.videos_screen.Verdict needs { Host } {
+    let seat = d.seat
+    let leads = d.world.state.videos.with { mut m => m.join(look.id, .Some(seat)) }
+    if leads { d.world.screen(move look, false) }
+    d.hears_client = true
+    defer d.hears_client = false
+    loop {
+        let found = d.world.state.videos.with { mut m => m.take(seat) }
+        if found is .Some(verdict) { return verdict }
+        let _ = wait_for(mut d, -1, false, std.u64.MAX, false, true)
+    }
+}
+
+priv fn World.screen(w: World, move look: gateway.videos_screen.Look, is_aside: bool) {
+    w.begin()
+    w.give(gateway.errands.Errand { slip: gateway.errands.NOBODY, job: .ScreenVideo { look, is_aside } })
+}
+
+/// Has a video screened, for all who wait for it. Without anybody who does, that is only done when nobody knows what comes of it
+/// and nobody is at it.
+priv fn screen_video(mut d: Desk, look: gateway.videos_screen.Look, is_aside: bool) needs { Host } {
+    d.world.seats[d.seat].tell_off(false)
+    if !is_aside || (gateway.videos_screen.kept(mut d, look.id) is .None && d.world.state.videos.with { mut m => m.join(look.id, .None) }) {
+        hold(d) { mut h => h.screening = .Some((look.id.clone(), look.ask.screen)) }
+        // Nobody can call this off.
+        let outcome: gateway.media_safety.Outcome = gateway.media_safety.scan(mut d, look.ask) catch { Left {} => gateway.media_safety.broken(look.ask.screen) }
+        let verdict = gateway.videos_screen.verdict_of(outcome)
+        gateway.videos_screen.keep(mut d, look.id, verdict)
+        hold(d) { mut h => h.screening = .None }
+        settle_video(d.world, look.id, verdict)
+    }
+    d.world.end()
+}
+
+priv fn settle_video(w: World, id: str, verdict: gateway.videos_screen.Verdict) {
+    let waiting = w.state.videos.with { mut m => m.settle(id, verdict) }
+    for seat in waiting { w.boxes[w.cfg.reactors + seat].ring() }
+}
+
+/// Leaves the row of a chat to the thread that judges it, or to another one if that is done.
+pub fn World.leave_row(w: World, case: gateway.safety_cases.Number, row: gateway.safety_cases.Row) {
+    let notes = w.state.cases.with { mut cases => cases.leave(case, row.clone()) }
+    if notes is .Some(known) {
+        w.begin()
+        let _ = w.later.send(.Row { row: row.clone(), notes: known })
+    }
+}
+
+/// Nobody waits for a verdict any more.
+pub fn World.drop_case(w: World, case: gateway.safety_cases.Number, parts: gateway.safety_cases.Parts) {
+    let told: Option<u64> = w.state.cases.with { mut cases =>
+        let seat = cases.drop(case, parts)
+        // While the case is held, so that this does not reach what the thread does next.
+        if seat is .Some(at) { w.seats[at].tell_off(true) }
+        seat
+    }
+    if told is .Some(seat) { w.boxes[w.cfg.reactors + seat].ring() }
+}
+
+/// Has another thread scan files while the request goes on. What it finds in pictures is told under the number of the case,
+/// which is there until [[World.drop_case]].
+pub fn scan_behind(mut d: Desk, move ask: gateway.media_safety.Ask) -> gateway.safety_cases.Number {
+    let number = next_case(mut d)
+    d.world.begin()
+    d.world.give(gateway.errands.Errand { slip: gateway.errands.NOBODY, job: .ScanAside { ask, case: .Some(number) } })
+    number
+}
+
+priv fn next_case(mut d: Desk) -> gateway.safety_cases.Number {
+    let n = d.world.common.with { mut c =>
+        c.batches_made += 1
+        c.batches_made
+    }
+    gateway.safety_cases.Number { from: d.world.cfg.reactors + d.seat, n }
+}
+
+/// Has another thread judge the request of this one, and answers with the number of the case. Rows left with
+/// [[World.leave_row]] wait for what comes of it. The case is closed when the request is over.
+pub fn judge_case(mut d: Desk, move ask: gateway.safety.Ask) -> gateway.safety_cases.Number {
+    let number = next_case(mut d)
+    let waits = ask.plan.holds()
+    let job = ask
+    job.case = number
+    job.asker = if waits { .Seat(d.seat) } else { .Nobody }
+    hold(d) { mut h => h.case = .Some((number, waits)) }
+    // Log rows wait for it, so the process does.
+    d.world.begin()
+    d.world.give(gateway.errands.Errand { slip: gateway.errands.NOBODY, job: .Judge(move job) })
+    number
+}
+
+/// Waits for the verdict on a case whose plan holds the request.
+pub fn verdict_of(mut d: Desk, case: gateway.safety_cases.Number) -> gateway.safety_cases.Verdict needs { Host } fails { Left } {
+    loop {
+        let found = d.world.state.cases.with { mut cases => cases.verdict(case) }
+        if found is .Some(verdict) {
+            hold(d) { mut h => h.case = .Some((case, false)) }
+            return verdict.clone()
+        }
+        if wait_for(mut d, -1, false, std.u64.MAX, true, true) is .Unwanted { fail Left {} }
+    }
+}
+
+/// The request writes no more rows. A verdict it still waits for is not wanted any more.
+priv fn end_case(w: World, case: gateway.safety_cases.Number, waits: bool) {
+    let parts = gateway.safety_cases.Parts { filter: true }
+    if waits { w.drop_case(case, parts) } else { w.state.cases.with { mut cases => cases.close(case, parts) } }
+}
+
+/// The thread at `seat` is done with a task. `answer` is for the thread that handed it out, unless that is the same.
+priv fn end_task(w: World, seat: u64, batch: u64, at: u64, move answer: Option<gateway.tasks.Answer>) {
+    let owner: Option<u64> = w.common.with { mut c =>
+        let .Some(b) = c.batches.remove(batch) else { return .None }
+        b.at_work.retain { known => known != (seat, at) }
+        let owner = b.owner
+        if owner is .Some(_) || !b.at_work.is_empty() {
+            if owner is .Some(_) && at < b.answers.len() { b.answers[at] = answer }
+            c.batches.insert(batch, b)
+        }
+        owner
+    }
+    if owner is .Some(waiting) && waiting != seat { w.boxes[w.cfg.reactors + waiting].ring() }
+}
+
+/// Nobody waits for the rest any more: tasks nobody has begun are dropped, and threads at work are told to stop.
+priv fn put_away(w: World, batch: u64) {
+    let told: Vec<u64> = w.common.with { mut c =>
+        let told: Vec<u64> = []
+        let .Some(b) = c.batches.remove(batch) else { return told }
+        // The thread that handed them out is done with its own when it says this, and goes on to another request.
+        if b.owner is .Some(own) { b.at_work.retain { known => known.0 != own } }
+        for (seat, _at) in b.at_work {
+            w.seats[seat].tell_off(true)
+            told.push(seat)
+        }
+        if !told.is_empty() {
+            b.owner = .None
+            b.tasks.clear()
+            c.batches.insert(batch, b)
+        }
+        told
+    }
+    for seat in told { w.boxes[w.cfg.reactors + seat].ring() }
+}

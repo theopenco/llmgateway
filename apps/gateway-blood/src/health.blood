@@ -1,0 +1,197 @@
+/// Which provider credentials work, learned from the answers they get: api-key-health.ts and the
+/// choice among several keys in round-robin-env.ts. One reactor owns the state, as one Node process
+/// owns its own; the clock is an argument.
+namespace gateway.health
+
+priv const ERROR_THRESHOLD: u64 = 3
+priv const PAUSE_MS: i64 = 30_000
+priv const WINDOW_MS: i64 = 300_000
+priv const MAX_HISTORY: u64 = 1000
+priv const UPTIME_THRESHOLD: f64 = 95.0
+/// Scores closer than this count as equal, and then the first key wins.
+priv const SCORE_EPSILON: f64 = 0.01
+
+@derive(Copy)
+priv struct Sample { at_ms: i64, ok: bool }
+
+priv struct Record {
+    consecutive_errors: u64 = 0,
+    last_error_ms: i64 = 0,
+    blocked: bool = false,
+    history: Vec<Sample> = [],
+    /// Where the part of `history` that still counts begins, and how much of it succeeded.
+    from: u64 = 0,
+    succeeded: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Metrics {
+    /// Percent of the requests of the last five minutes that succeeded.
+    pub uptime: f64,
+    pub requests: u64,
+    pub consecutive_errors: u64,
+    /// Refused for good: until the process ends.
+    pub blocked: bool,
+}
+
+pub struct Health { priv records: Map<str, Record> }
+
+pub fn Health.new() -> Health { Health { records: Map.new() } }
+
+/// Names the `index`-th key of an environment variable.
+pub fn env_key(variable: str, index: u64) -> str { "$variable:$index" }
+
+/// Names a key from the database.
+pub fn stored_key(id: str) -> str { "tracked:$id" }
+
+/// The record of a key for one model. A key that works for one model may be refused for another.
+priv fn scoped(key: str, model: str) -> str { if model.is_empty() { key.clone() } else { "$key:$model" } }
+
+priv fn Record.prune(mut r: Record, now_ms: i64) {
+    while r.from < r.history.len() && (r.history[r.from].at_ms < now_ms - WINDOW_MS || r.history.len() - r.from > MAX_HISTORY) {
+        if r.history[r.from].ok { r.succeeded -= 1 }
+        r.from += 1
+    }
+    if r.from > MAX_HISTORY {
+        r.history = r.history.slice(r.from, r.history.len())
+        r.from = 0
+    }
+}
+
+priv fn Record.add(mut r: Record, ok: bool, now_ms: i64) {
+    r.history.push(Sample { at_ms: now_ms, ok })
+    if ok { r.succeeded += 1 }
+    r.prune(now_ms)
+}
+
+/// Runs `change` on the record called `name`, which is made if there is none.
+priv fn change(mut h: Health, name: str, edit: (mut Record) -> ()) {
+    if !h.records.contains_str(name) { h.records.insert(name.clone(), Record {}) }
+    let _ = h.records.modify(name, edit)
+}
+
+priv fn Health.is_blocked(h: Health, name: str) -> bool {
+    if h.records.get_view_str(name) is .Some(r) { r.blocked } else { false }
+}
+
+/// `isKeyHealthy` and `isTrackedKeyHealthy`: false for a key that was refused, and for half a minute
+/// after three failures in a row.
+pub fn Health.is_healthy(mut h: Health, key: str, model: str, now_ms: i64) -> bool {
+    if h.is_blocked(key) { return false }
+    let name = scoped(key, model)
+    let rested = if h.records.get_view_str(name) is .Some(r) {
+        if r.blocked { return false }
+        if r.consecutive_errors >= ERROR_THRESHOLD && now_ms - r.last_error_ms < PAUSE_MS { return false }
+        r.consecutive_errors >= ERROR_THRESHOLD
+    } else {
+        false
+    }
+    if rested { change(mut h, name, { mut r => r.consecutive_errors = 0 }) }
+    true
+}
+
+/// `getKeyMetrics` and `getTrackedKeyMetrics`.
+pub fn Health.metrics(mut h: Health, key: str, model: str, now_ms: i64) -> Metrics {
+    let blocked = h.is_blocked(key)
+    let name = scoped(key, model)
+    if !h.records.contains_str(name) {
+        return Metrics { uptime: if blocked { 0.0 } else { 100.0 }, requests: 0, consecutive_errors: 0, blocked }
+    }
+    change(mut h, name, { mut r => r.prune(now_ms) })
+    let .Some(r) = h.records.get_view_str(name) else { return Metrics { uptime: 100.0, requests: 0, consecutive_errors: 0, blocked } }
+    let requests = r.history.len() - r.from
+    let uptime = if blocked || r.blocked {
+        0.0
+    } else if requests == 0 {
+        100.0
+    } else {
+        r.succeeded.to_f64() / requests.to_f64() * 100.0
+    }
+    Metrics { uptime, requests, consecutive_errors: r.consecutive_errors, blocked: blocked || r.blocked }
+}
+
+/// `reportKeySuccess` and `reportTrackedKeySuccess`.
+pub fn Health.report_success(mut h: Health, key: str, model: str, now_ms: i64) {
+    change(mut h, scoped(key, model), { mut r =>
+        if !r.blocked { r.consecutive_errors = 0 }
+        r.add(true, now_ms)
+    })
+}
+
+/// `reportKeyError` and `reportTrackedKeyError`. `status` is 0 when the provider was not reached and
+/// `None` when nobody knows it; `text` is what the provider answered, if that is known.
+pub fn Health.report_error(mut h: Health, key: str, model: str, status: Option<u64>, text: str, now_ms: i64) {
+    let t = gateway.retry.Text.of(text)
+    // Neither says anything about the key.
+    if t.contains("web search is not authorized for this identity") || gateway.retry.is_identifier_blocked(t) { return }
+    let refused = gateway.retry.is_credential_invalid(t)
+    let code = status ?? 0
+    if code >= 400 && code < 500 && !counts(code) && !refused && !gateway.retry.is_account_exhausted(t) { return }
+    let everywhere = refused || code == 401
+    if everywhere {
+        change(mut h, key, { mut r =>
+            r.blocked = true
+            r.last_error_ms = now_ms
+        })
+    }
+    let forever = everywhere || code == 403
+    change(mut h, scoped(key, model), { mut r =>
+        if forever {
+            r.blocked = true
+        } else {
+            r.consecutive_errors += 1
+            r.last_error_ms = now_ms
+        }
+        r.add(false, now_ms)
+    })
+}
+
+/// The refusals that are the provider's or the key's fault and not the caller's.
+priv fn counts(status: u64) -> bool {
+    match status {
+        401 | 402 | 403 | 404 | 408 | 409 | 424 | 429 => true,
+        _ => false,
+    }
+}
+
+/// `calculateUptimePenalty`.
+pub fn uptime_penalty(uptime: f64) -> f64 {
+    if uptime >= UPTIME_THRESHOLD { return 0.0 }
+    let missing = (UPTIME_THRESHOLD - uptime) / UPTIME_THRESHOLD * 5.0
+    missing * missing
+}
+
+/// `getRoundRobinValue`: which of the `count` keys of an environment variable is used next. The first
+/// one is, unless another has done clearly better; without a healthy one it is the first that is
+/// left. `None` when `excluded` leaves none.
+pub fn Health.pick(mut h: Health, variable: str, count: u64, model: str, excluded: [u64], now_ms: i64) -> Option<u64> {
+    let first_left: Option<u64> = .None
+    let left: u64 = 0
+    for i in 0..count {
+        if excluded.any({ x => x == i }) { continue }
+        if first_left is .None { first_left = .Some(i) }
+        left += 1
+    }
+    if left < 2 { return first_left }
+    // The best score of all, then the first key close to it that comes earliest in the list of scores.
+    let scores: Vec<(u64, f64)> = []
+    let best = std.f64.INFINITY
+    for i in 0..count {
+        if excluded.any({ x => x == i }) { continue }
+        let key = env_key(variable, i)
+        let metrics = h.metrics(key, model, now_ms)
+        if metrics.blocked || !h.is_healthy(key, model, now_ms) { continue }
+        let score = uptime_penalty(metrics.uptime)
+        if score < best { best = score }
+        scores.push((i, score))
+    }
+    if scores.is_empty() { return first_left }
+    let chosen: Option<(u64, f64)> = .None
+    for (i, score) in scores {
+        if score > best + SCORE_EPSILON { continue }
+        if i == 0 { return .Some(0) }
+        if chosen is .Some((_, least)) && least <= score { continue }
+        chosen = .Some((i, score))
+    }
+    if chosen is .Some((i, _)) { .Some(i) } else { first_left }
+}

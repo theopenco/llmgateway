@@ -12,6 +12,7 @@ import { adminAirsideCertification } from "./admin-airside-certification.js";
 import { adminAirsidePayouts } from "./admin-airside-payouts.js";
 import { adminAirside } from "./admin-airside.js";
 import { adminBenchmarks } from "./admin-benchmarks.js";
+import { adminBloodGateway } from "./admin-blood-gateway.js";
 import { adminChildSafetyReview } from "./admin-child-safety-review.js";
 import { adminChildSafetyStats } from "./admin-child-safety-stats.js";
 import { adminContentFilterClassifiers } from "./admin-content-filter-classifiers.js";
@@ -157,6 +158,7 @@ routes.route("/admin", adminCrmIntegrations);
 routes.route("/admin", adminCrmCalls);
 routes.route("/admin", adminGrowth);
 routes.route("/admin", adminCreditAlerts);
+routes.route("/admin", adminBloodGateway);
 routes.route("/admin", adminUserLimits);
 
 routes.route("/airside", airside);

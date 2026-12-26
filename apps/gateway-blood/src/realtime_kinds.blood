@@ -1,0 +1,69 @@
+/// The kinds of realtime sessions behind one type, so that a loop can hold them side by side.
+namespace gateway.realtime_kinds
+
+pub enum Session {
+    OpenAi(gateway.realtime_openai.Session),
+    Scribe(gateway.realtime_scribe.Session),
+    Live(gateway.realtime_live.Session),
+    Gemini(gateway.realtime_gemini.Session),
+    /// It is answering an event.
+    Away,
+}
+
+/// Which class of TypeScript serves a session, see `createSession` in `realtime/server.ts`.
+pub fn open(about: gateway.realtime.About, mut turn: gateway.realtime.Turn) -> Session {
+    if about.own.provider_id == "elevenlabs" { return .Scribe(gateway.realtime_scribe.open(about, mut turn)) }
+    if about.kind is .Live { return .Live(gateway.realtime_live.open(about, turn)) }
+    if about.own.provider_id == "google-ai-studio" { return .Gemini(gateway.realtime_gemini.open(about, turn)) }
+    .OpenAi(gateway.realtime_openai.open(about, turn))
+}
+
+impl gateway.realtime.Kind for Session {
+    fn on(mut s: Session, about: gateway.realtime.About, move event: gateway.realtime.Event, mut turn: gateway.realtime.Turn) {
+        let now = std.mem.replace(mut s, .Away)
+        match move now {
+            .OpenAi(kind) => {
+                let k = kind
+                k.on(about, event, mut turn)
+                s = .OpenAi(k)
+            },
+            .Scribe(kind) => {
+                let k = kind
+                k.on(about, event, mut turn)
+                s = .Scribe(k)
+            },
+            .Live(kind) => {
+                let k = kind
+                k.on(about, event, mut turn)
+                s = .Live(k)
+            },
+            .Gemini(kind) => {
+                let k = kind
+                k.on(about, event, mut turn)
+                s = .Gemini(k)
+            },
+            .Away => {},
+        }
+    }
+
+    fn wakes_at(s: Session) -> Option<i64> {
+        match s {
+            .OpenAi(k) => k.wakes_at(),
+            .Scribe(k) => k.wakes_at(),
+            .Live(k) => k.wakes_at(),
+            .Gemini(k) => k.wakes_at(),
+            .Away => .None,
+        }
+    }
+}
+
+/// The life of a thread that runs sessions, until the process ends.
+pub fn run(w: gateway.desk.World, id: u64) needs { gateway.desk.Host } {
+    let limit = w.cfg.realtime.limits.max_message
+    let settings = gateway.realtime_loop.Settings {
+        // `ws` makes a 32-bit number of it, and none of one that is too large.
+        most_message: if limit > 0x7fff_ffff { 0 } else { limit },
+        grace_ms: w.cfg.realtime_grace_ms.to_i64(),
+    }
+    gateway.realtime_loop.run<Session>(w.realtime, id, settings, open, w.stop, w.busy)
+}

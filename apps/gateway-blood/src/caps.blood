@@ -1,0 +1,408 @@
+/// Caps on the requests and tokens an organization, or everyone, sends to a provider for a model: the
+/// port of `getEffectiveRateLimit` (packages/db/src/rate-limit-helpers.ts), `provider-rate-limit.ts`
+/// and `rate-limit-windows.ts` (apps/gateway/src/lib).
+///
+/// Order: [[effective]] from the rows, [[Peek.of]], the commands of [[Caps.read_commands]] in one go,
+/// each reply into the peek, then what the caller decides from it. [[Peek.admit_commands]] counts a
+/// request that goes ahead, [[usage_commands]] its tokens once it is logged.
+namespace gateway.caps
+
+@derive(Copy, Eq, Show)
+pub enum Window { Rpm, Rpd, Tpm, Tpd }
+
+priv const WINDOWS: [Window; 4] = [.Rpm, .Rpd, .Tpm, .Tpd]
+
+/// Token windows are kept in this many buckets.
+priv const BUCKETS: i64 = 60
+
+pub fn Window.index(w: Window) -> u64 {
+    match w {
+        .Rpm => 0,
+        .Rpd => 1,
+        .Tpm => 2,
+        .Tpd => 3,
+    }
+}
+
+priv fn Window.seconds(w: Window) -> i64 { if w is .Rpm | .Tpm { 60 } else { 86_400 } }
+
+/// Whether it counts tokens, after the fact, instead of requests.
+pub fn Window.counts_tokens(w: Window) -> bool { w is .Tpm | .Tpd }
+
+priv fn Window.name(w: Window) -> view str {
+    match w {
+        .Rpm => "rpm",
+        .Rpd => "rpd",
+        .Tpm => "tpm",
+        .Tpd => "tpd",
+    }
+}
+
+priv fn Window.label(w: Window) -> view str {
+    match w {
+        .Rpm => "requests per minute",
+        .Rpd => "requests per day",
+        .Tpm => "tokens per minute",
+        .Tpd => "tokens per day",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Source { None, Admin, Carrier }
+
+/// Whom a full cap lets through: nobody, sessions the provider already has, or also requests that name
+/// it.
+@derive(Copy, Eq, Show)
+pub enum Yield { Strict, Soft, Lax }
+
+priv struct Cap {
+    limit: u64 = 0,
+    source: Source = .None,
+    /// Counted for everyone together, per provider and model of the rule.
+    shared: bool = false,
+    yields: Yield = .Strict,
+    provider: Option<str> = .None,
+    model: Option<str> = .None,
+}
+
+/// The four caps of one organization, provider and model.
+pub struct Caps {
+    priv caps: Vec<Cap>,
+}
+
+/// None at all.
+pub fn Caps.none() -> Caps { Caps { caps: [Cap {}, Cap {}, Cap {}, Cap {}] } }
+
+/// Columns of `queries.rate_limits`.
+priv const ORGANIZATION: u64 = 1
+priv const PROVIDER: u64 = 2
+priv const MODEL: u64 = 3
+priv const FIRST_LIMIT: u64 = 4
+priv const ENFORCEMENT: u64 = 8
+priv const MODE: u64 = 9
+
+/// `rows` are those of `queries.rate_limits`, `carrier` those of `queries.provider_draft`, which is only
+/// read when [[wants_carrier]].
+pub fn effective(rows: std.json.DocNode, carrier: Option<std.json.DocNode>, organization_id: str, provider: str, model: str) -> Caps {
+    let caps: Vec<Cap> = []
+    for window in WINDOWS { caps.push(pick(rows, FIRST_LIMIT + window.index(), organization_id, provider, model)) }
+    if carrier is .Some(found) && found.at(0) is .Some(row) {
+        for i in 0u64..2 {
+            if caps[i].source != .None { continue }
+            let .Some(limit) = count_at(row, i) else { continue }
+            caps[i] = Cap {
+                limit,
+                source: .Carrier,
+                shared: text_at(row, 2) == "global",
+                yields: yield_of(text_at(row, 3)),
+                provider: .Some(provider.clone()),
+                model: .Some(model.clone()),
+            }
+        }
+    }
+    Caps { caps }
+}
+
+/// Whether the admins left a request window open, so that the carrier's own caps count.
+pub fn wants_carrier(rows: std.json.DocNode, organization_id: str, provider: str, model: str) -> bool {
+    for i in 0u64..2 { if pick(rows, FIRST_LIMIT + i, organization_id, provider, model).source is .None { return true } }
+    false
+}
+
+/// The most specific rule that sets the cap in `column`; the first of equals.
+priv fn pick(rows: std.json.DocNode, column: u64, organization_id: str, provider: str, model: str) -> Cap {
+    let best: u64 = 6
+    let found = Cap {}
+    let items = rows.elems()
+    while items.next(rows) is .Some(row) {
+        let .Some(limit) = count_at(row, column) else { continue }
+        let rank = rank_of(row, organization_id, provider, model)
+        if rank >= best { continue }
+        best = rank
+        found = Cap {
+            limit,
+            source: .Admin,
+            shared: is_null(row, ORGANIZATION) && text_at(row, ENFORCEMENT) == "global",
+            yields: yield_of(text_at(row, MODE)),
+            provider: optional_at(row, PROVIDER),
+            model: optional_at(row, MODEL),
+        }
+    }
+    found
+}
+
+/// 0 to 5: the organization's rules before everyone's, and within each provider with model, provider,
+/// model. 6 when the rule is about something else.
+priv fn rank_of(row: std.json.DocNode, organization_id: str, provider: str, model: str) -> u64 {
+    let everyone = is_null(row, ORGANIZATION)
+    if !everyone && text_at(row, ORGANIZATION) != organization_id { return 6 }
+    let by_provider = !is_null(row, PROVIDER) && text_at(row, PROVIDER) == provider
+    let by_model = !is_null(row, MODEL) && text_at(row, MODEL) == model
+    let place: u64 = if by_provider && by_model { 0 } else if by_provider && is_null(row, MODEL) { 1 } else if by_model && is_null(row, PROVIDER) { 2 } else { return 6 }
+    if everyone { place + 3 } else { place }
+}
+
+priv fn yield_of(mode: str) -> Yield {
+    match mode {
+        "soft" => .Soft,
+        "lax" => .Lax,
+        _ => .Strict,
+    }
+}
+
+priv fn is_null(row: std.json.DocNode, at: u64) -> bool { if row.at(at) is .Some(cell) { cell.is_null() } else { true } }
+
+priv fn count_at(row: std.json.DocNode, at: u64) -> Option<u64> { if row.at(at) is .Some(cell) { cell.as_u64() } else { .None } }
+
+priv fn optional_at(row: std.json.DocNode, at: u64) -> Option<str> { if row.at(at) is .Some(cell) { cell.as_str() } else { .None } }
+
+priv fn text_at(row: std.json.DocNode, at: u64) -> str { optional_at(row, at) ?? "" }
+
+/// Whether the window is read at all. A carrier's zero means no limit, an admin's that nothing passes.
+priv fn Cap.is_set(c: Cap) -> bool { c.limit > 0 || c.source is .Admin }
+
+priv fn key_of(cap: Cap, window: Window, organization_id: str, provider: str, model: str) -> str {
+    let start = "rate_limit:provider_cap:${window.name()}"
+    if !cap.shared { return "$start:$organization_id:$provider:$model" }
+    "$start:__global__:${cap.provider ?? "__all_providers__"}:${cap.model ?? "__all_models__"}"
+}
+
+const READ_REQUESTS: str = """
+    redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+    local count = redis.call('ZCARD', KEYS[1])
+    local limit = tonumber(ARGV[2])
+    if limit <= 0 or count < limit then return {count} end
+    local rank = count - limit
+    local entry = redis.call('ZRANGE', KEYS[1], rank, rank, 'WITHSCORES')
+    return {count, entry[2]}
+    """
+
+/// A command that reads one window.
+pub struct WindowRead {
+    pub window: Window,
+    pub command: Vec<str>,
+}
+
+/// The commands that read the windows which are capped, sent together. Usually none.
+pub fn Caps.read_commands(c: Caps, organization_id: str, provider: str, model: str, now_ms: i64) -> Vec<WindowRead> {
+    let list: Vec<WindowRead> = []
+    for window in WINDOWS {
+        let cap = c.caps[window.index()]
+        if !cap.is_set() { continue }
+        let key = key_of(cap, window, organization_id, provider, model)
+        let command: Vec<str> = if window.counts_tokens() {
+            ["hgetall", key]
+        } else {
+            ["eval", READ_REQUESTS.trim(), "1", key, "${now_ms - window.seconds() * 1000}", "${cap.limit}"]
+        }
+        list.push(WindowRead { window, command })
+    }
+    list
+}
+
+@derive(Copy)
+priv struct State {
+    limit: u64 = 0,
+    yields: Yield = .Strict,
+    limited: bool = false,
+    retry_after: Option<i64> = .None,
+}
+
+/// What is known about a provider's caps for one request. As good as uncapped until replies are read.
+pub struct Peek {
+    pub provider: str,
+    priv states: Vec<State>,
+}
+
+pub fn Peek.of(provider: str, caps: Caps) -> Peek {
+    let states: Vec<State> = []
+    for cap in caps.caps { states.push(State { limit: cap.limit, yields: cap.yields }) }
+    Peek { provider: provider.clone(), states }
+}
+
+pub fn of(list: [Peek], provider: str) -> Option<view Peek> from { list } {
+    for peek in list { if peek.provider == provider { return .Some(peek) } }
+    .None
+}
+
+/// Takes the reply of a request window: the count and the time of the entry whose end frees a place.
+pub fn Peek.read_requests(mut p: Peek, window: Window, count: u64, frees_at: Option<str>, now_ms: i64) {
+    let state = p.states[window.index()]
+    if count < state.limit { return }
+    let wait = window.seconds()
+    if frees_at is .Some(text) {
+        let at = std.num.parse_f64(text) ?? std.f64.NAN
+        if !at.is_nan() { wait = seconds_until(at.to_i64().saturating_add(window.seconds() * 1000), now_ms) }
+    }
+    p.states[window.index()] = State { limited: true, retry_after: .Some(wait), ..state }
+}
+
+/// Takes the reply of a token window: start of a bucket in milliseconds, tokens. Returns the buckets
+/// that left the window, to be deleted (`hdel`) before anything else happens.
+pub fn Peek.read_tokens(mut p: Peek, window: Window, buckets: [(str, str)], now_ms: i64) -> Vec<str> {
+    let length = window.seconds() * 1000
+    let bucket = length / BUCKETS
+    let live: Vec<(i64, u64)> = []
+    let stale: Vec<str> = []
+    let count: u64 = 0
+    for entry in buckets {
+        let start = std.num.parse_i64(entry.0) catch { _ => { stale.push(entry.0.clone())
+            continue } }
+        if start.saturating_add(bucket) <= now_ms - length {
+            stale.push(entry.0.clone())
+            continue
+        }
+        let tokens = std.num.parse_u64(entry.1) ?? 0
+        if tokens == 0 { continue }
+        live.push((start, tokens))
+        count = count.saturating_add(tokens)
+    }
+    let state = p.states[window.index()]
+    if count >= state.limit {
+        live.sort_by_key { entry => entry.0 }
+        let left = count
+        let frees_at = now_ms + length
+        for (start, tokens) in live {
+            left = left.saturating_sub(tokens)
+            if left < state.limit {
+                frees_at = start.saturating_add(bucket + length)
+                break
+            }
+        }
+        p.states[window.index()] = State { limited: true, retry_after: .Some(seconds_until(frees_at, now_ms)), ..state }
+    }
+    stale
+}
+
+/// Whole seconds until `at`, at least one.
+priv fn seconds_until(at: i64, now_ms: i64) -> i64 {
+    if at <= now_ms { 1 } else { ((at - now_ms).to_u64() + 999).to_i64() / 1000 }
+}
+
+pub fn Peek.is_limited(p: Peek) -> bool {
+    for state in p.states { if state.limited { return true } }
+    false
+}
+
+/// Whether a full cap must hold even when nothing else could serve the request
+/// (`mustEnforceProviderRateLimit`).
+pub fn Peek.is_enforced(p: Peek) -> bool {
+    for state in p.states { if state.limited && (state.yields is .Lax || state.limit == 0) { return true } }
+    false
+}
+
+/// Whether every full cap lets sessions of this provider through.
+pub fn Peek.is_session_exempt(p: Peek) -> bool { p.is_exempt(true, false) }
+
+/// `getProviderRateLimitBypassReason`: whether a full cap lets the request through. `session` is
+/// whether its session is already with the provider, `named` whether the caller named the provider.
+pub fn Peek.is_exempt(p: Peek, session: bool, named: bool) -> bool {
+    if !p.is_limited() { return false }
+    for state in p.states {
+        if !state.limited { continue }
+        let passes = match state.yields {
+            .Strict => false,
+            .Soft => session,
+            .Lax => session || named,
+        }
+        if !passes { return false }
+    }
+    true
+}
+
+/// Counts a request that goes ahead: `zadd` and `expire` per capped request window. `id` is random.
+pub fn Peek.admit_commands(p: Peek, caps: Caps, organization_id: str, model: str, now_ms: i64, id: str) -> Vec<Vec<str>> {
+    let list: Vec<Vec<str>> = []
+    for window in WINDOWS {
+        let state = p.states[window.index()]
+        if window.counts_tokens() || (state.limit == 0 && !state.limited) { continue }
+        let key = key_of(caps.caps[window.index()], window, organization_id, p.provider, model)
+        list.push(["zadd", key.clone(), "$now_ms", "$now_ms:$id"])
+        list.push(["expire", key, "${window.seconds() * 2}"])
+    }
+    list
+}
+
+/// Counts the prompt and completion tokens of a logged request (`recordProviderTokenUsage`).
+pub fn usage_commands(caps: Caps, organization_id: str, provider: str, model: str, tokens: f64, now_ms: i64) -> Vec<Vec<str>> {
+    let list: Vec<Vec<str>> = []
+    if !(tokens > 0.0) { return list }
+    for window in WINDOWS {
+        let cap = caps.caps[window.index()]
+        if !window.counts_tokens() || cap.limit == 0 { continue }
+        let bucket = window.seconds() * 1000 / BUCKETS
+        let key = key_of(cap, window, organization_id, provider, model)
+        list.push(["hincrby", key.clone(), "${now_ms / bucket * bucket}", "${tokens.ceil().to_u64()}"])
+        list.push(["expire", key, "${window.seconds() * 2}"])
+    }
+    list
+}
+
+/// The windows that are full, as TypeScript names them.
+priv fn Peek.full(p: Peek) -> Vec<str> {
+    let names: Vec<str> = []
+    for window in WINDOWS { if p.states[window.index()].limited { names.push(window.name().to_owned()) } }
+    names
+}
+
+/// The line of the process log about full caps, whatever becomes of the request.
+pub fn Peek.full_line(p: Peek, organization_id: str, model: str) -> gateway.journal.Line {
+    let names: Vec<gateway.value.Value> = []
+    for name in p.full() { names.push(.Text(name.clone())) }
+    let line = gateway.journal.info("Provider rate limit exceeded").text("organizationId", organization_id).text("provider", p.provider).text("model", model)
+    line = line.json("blockedBy", gateway.value.to_json(.List(move names)))
+    if p.rejection(.None, model, false).retry_after is .Some(seconds) { line.number("retryAfter", seconds.to_f64()) } else { line }
+}
+
+/// The same when the request goes on although a cap is full: because its session is with the provider, because the caller has
+/// named the provider, or because nobody else can serve it (`why` is empty).
+pub fn Peek.passed_line(p: Peek, organization_id: str, model: str, why: str) -> gateway.journal.Line {
+    if !why.is_empty() {
+        return gateway.journal.info("Provider rate limit bypassed for pinned request").text("organizationId", organization_id).text("provider", p.provider).text("model", model).text("reason", why)
+    }
+    let line = gateway.journal.warn("Provider rate limit exceeded after routing (race condition), proceeding anyway").text("organizationId", organization_id)
+    line.text("provider", p.provider).text("model", model).text("blockedBy", std.text.ascii_upper_str(std.text.join(p.full(), " & ")).replace("&", "and"))
+}
+
+/// How a request at a full cap is turned away (`rejectProviderRateLimit`).
+pub struct Rejection {
+    pub refusal: gateway.auth.Refusal,
+    pub status_text: str,
+    /// Logged with the rejection.
+    pub cause: str,
+    /// Seconds. With it go `Retry-After` and `RateLimit-Reset`, and `X-RateLimit-Reset` as a time in
+    /// seconds; a 429 always has `RateLimit-Remaining: 0`.
+    pub retry_after: Option<i64> = .None,
+}
+
+/// `named` is the provider the caller named. For them a cap of zero is an outage, not a limit.
+pub fn Peek.rejection(p: Peek, named: Option<str>, model: str, no_fallback: bool) -> Rejection {
+    let parts: Vec<str> = []
+    let wait: Option<i64> = .None
+    for window in WINDOWS {
+        let state = p.states[window.index()]
+        if !state.limited { continue }
+        if named is .Some(provider) && state.limit == 0 {
+            return Rejection {
+                refusal: gateway.auth.Refusal { status: 503, message: unavailable(provider, model, no_fallback) },
+                status_text: "Service Unavailable",
+                cause: "pinned_provider_unavailable",
+            }
+        }
+        parts.push("${state.limit} ${window.label()}")
+        if state.retry_after is .Some(seconds) && seconds > (wait ?? 0) { wait = .Some(seconds) }
+    }
+    let limits = std.text.join(parts, " and ")
+    Rejection {
+        refusal: gateway.auth.Refusal { status: 429, message: "Rate limit exceeded: maximum $limits for this provider/model. Please try again later." },
+        status_text: "Too Many Requests",
+        cause: "rate_limit_exceeded",
+        retry_after: wait,
+    }
+}
+
+/// `pinnedProviderUnavailableMessage`, also the final error of a pinned request that was rerouted.
+pub fn unavailable(provider: str, model: str, no_fallback: bool) -> str {
+    let why: str = if no_fallback { "X-No-Fallback is set, so no other provider was tried." } else { "No other provider could serve this request." }
+    "Provider $provider is currently unavailable for $model. $why Please try again later or choose another provider."
+}

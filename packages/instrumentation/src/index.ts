@@ -161,6 +161,7 @@ export {
 	tokenUsage,
 	gatewayInflightRequests,
 	gatewayRequestsShedTotal,
+	gatewayBloodForwardsTotal,
 	gatewaySpendHoldsTotal,
 	gatewaySpendHoldReleasesTotal,
 	gatewaySpendHoldsExpiredTotal,

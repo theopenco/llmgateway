@@ -1,0 +1,186 @@
+/// `/v1/conversations` on the desk. Conversations are read and written like stored responses: with regular keys only, and they cost
+/// nothing. Mirrors `responses/conversations.ts`.
+namespace gateway.conversations_route
+
+/// Whether a request is one for this module. `path` is `Call.path`.
+pub fn asked(method: str, path: str) -> bool {
+    let parts = gateway.respond_route.parts_of(path, "/v1/conversations")
+    let reads = method == "GET" || method == "HEAD"
+    match parts.len() {
+        0 => method == "POST" && path == "/v1/conversations",
+        1 => reads || method == "POST" || method == "DELETE",
+        2 => parts[1] == "items" && (reads || method == "POST"),
+        3 => parts[1] == "items" && (reads || method == "DELETE"),
+        _ => false,
+    }
+}
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left } {
+
+    let parts: Vec<str> = []
+    for part in gateway.respond_route.parts_of(c.path, "/v1/conversations") { parts.push(gateway.hono.param(part)) }
+    route(mut d, mut c, parts) catch {
+        gateway.respond_storage.Lost { what } => fail gateway.desk.unexpected(d, what),
+        gateway.zod.Broken {} => fail gateway.refuse.unexpected(),
+        error => fail error,
+    }
+}
+
+priv fn route(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, parts: Vec<str>)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left, gateway.respond_storage.Lost, gateway.zod.Broken }
+{
+    let .Some(who) = gateway.respond_route.reader(mut d, mut c)? else { return }
+    let project_id = who.project.id.clone()
+    let is_post = c.method == "POST"
+    let is_delete = c.method == "DELETE"
+    if (parts.is_empty() || (is_post && parts.len() == 2)) && who.keeps_nothing() {
+        gateway.respond_route.say(mut d, mut c, 400, "Conversations are unavailable while zero data retention is active.", "zdr_storage_conflict")
+        return
+    }
+    if parts.is_empty() {
+        create(mut d, mut c, project_id)?
+        return
+    }
+    let id = parts[0].clone()
+    if parts.len() == 1 {
+        if is_post { update(mut d, mut c, project_id, id)? } else if is_delete { delete(mut d, mut c, project_id, id)? } else { read(mut d, mut c, project_id, id)? }
+    } else if parts.len() == 2 {
+        if is_post { add(mut d, mut c, project_id, id)? } else { list(mut d, mut c, project_id, id)? }
+    } else if is_delete {
+        delete_item(mut d, mut c, project_id, id, parts[2])?
+    } else {
+        read_item(mut d, mut c, project_id, id, parts[2])?
+    }
+}
+
+priv fn send_talk(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, talk: gateway.respond_talk.Talk) needs { gateway.desk.Host } {
+    gateway.respond_route.send(mut d, mut c, 200, .Object([
+        gateway.value.named("id", .Text(talk.id.clone())), gateway.value.named("object", .Text("conversation")), gateway.value.named("created_at", talk.created_at.clone()),
+        gateway.value.named("metadata", talk.metadata.clone()),
+    ]))
+}
+
+priv fn no_item(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, id: str) needs { gateway.desk.Host } {
+    gateway.respond_route.say(mut d, mut c, 404, "Item '$id' not found in this conversation", "item_not_found")
+}
+
+/// The body as zod leaves it. Nothing at all is an empty object. None when it was refused.
+priv fn read_body(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, rules: str) -> Option<gateway.value.Value>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Left, gateway.zod.Broken }
+{
+    let bytes = gateway.desk.body(mut d, mut c)?
+    let given: gateway.value.Value = .Object([])
+    let mark: [u8; 3] = b"\xef\xbb\xbf"
+    let from: u64 = if std.bytes.starts_with(bytes, mark) { 3 } else { 0 }
+    if !gateway.completion.trimmed(bytes.view_of()[from..]).is_empty() {
+        match move gateway.respond_route.parsed(bytes) {
+            .Read(value) => given = value,
+            .Malformed => {
+                gateway.respond_route.say(mut d, mut c, 400, "Invalid JSON in request body", "invalid_json")
+                return .None
+            },
+            .TooDeep => {
+                gateway.respond_route.invalid(mut d, mut c, gateway.respond_route.TOO_DEEP)
+                return .None
+            },
+        }
+    }
+    let read: gateway.value.Value = gateway.respond_schema.read(rules, given) catch {
+        gateway.respond_schema.Wrong { message, .. } => {
+            gateway.respond_route.invalid(mut d, mut c, "Invalid request: $message")
+            return .None
+        },
+        gateway.zod.Broken {} => fail gateway.zod.Broken {},
+    }
+    .Some(read)
+}
+
+/// The items of a body. References are looked up in the storage only, these endpoints never read the log.
+priv fn items_of(mut d: gateway.desk.Desk, project_id: str, body: gateway.value.Value) -> Vec<gateway.value.Value> needs { gateway.desk.Host } {
+    gateway.respond_state.resolve(mut d, project_id, gateway.respond_state.list_at(body, "items"), false)
+}
+
+priv fn create(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_id: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left, gateway.respond_storage.Lost, gateway.zod.Broken } {
+    let .Some(body) = read_body(mut d, mut c, gateway.respond_rules.CONVERSATION)? else { return }
+    let items = items_of(mut d, project_id, body)
+    let talk = gateway.respond_talk.create(mut d, project_id, gateway.value.or_undefined(gateway.value.get(body, "metadata")), items)?
+    send_talk(mut d, mut c, talk)
+}
+
+priv fn read(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_id: str, id: str) needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    if gateway.respond_talk.get(mut d, project_id, id)? is .Some(talk) { send_talk(mut d, mut c, talk) } else { gateway.respond_route.no_conversation(mut d, mut c, id) }
+}
+
+priv fn update(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_id: str, id: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left, gateway.respond_storage.Lost, gateway.zod.Broken } {
+    let .Some(body) = read_body(mut d, mut c, gateway.respond_rules.CONVERSATION_UPDATE)? else { return }
+    let talk = gateway.respond_talk.update(mut d, project_id, id, gateway.value.or_undefined(gateway.value.get(body, "metadata")))?
+    if talk is .Some(changed) { send_talk(mut d, mut c, changed) } else { gateway.respond_route.no_conversation(mut d, mut c, id) }
+}
+
+priv fn delete(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_id: str, id: str) needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    if !gateway.respond_talk.delete(mut d, project_id, id)? {
+        gateway.respond_route.no_conversation(mut d, mut c, id)
+        return
+    }
+    gateway.respond_route.send(mut d, mut c, 200, .Object([gateway.value.named("id", .Text(id.clone())), gateway.value.named("object", .Text("conversation.deleted")), gateway.value.named("deleted", .Bool(true))]))
+}
+
+priv fn list(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_id: str, id: str) needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let .Some(items) = gateway.respond_talk.items(mut d, project_id, id)? else {
+        gateway.respond_route.no_conversation(mut d, mut c, id)
+        return
+    }
+    let shows_all = gateway.respond_route.asks_for_encrypted(c)
+    let entries: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+    for item in items { entries.push(gateway.respond_items.entry(item.item, item.id.clone(), shows_all)) }
+    match gateway.respond_items.page(move entries, gateway.respond_route.page_asked(c), "item", "in this conversation") {
+        .Found(page) => gateway.respond_route.send(mut d, mut c, 200, page),
+        .Refused(why) => gateway.respond_route.invalid(mut d, mut c, why),
+    }
+}
+
+priv fn add(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_id: str, id: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left, gateway.respond_storage.Lost, gateway.zod.Broken } {
+    let .Some(body) = read_body(mut d, mut c, gateway.respond_rules.CONVERSATION_ITEMS)? else { return }
+    let items = items_of(mut d, project_id, body)
+    let (came, ids) = gateway.respond_talk.append(mut d, project_id, id, gateway.respond_talk.sent(items), "")?
+    if came == .Missing {
+        gateway.respond_route.no_conversation(mut d, mut c, id)
+        return
+    }
+    if came == .Full {
+        gateway.respond_route.full_conversation(mut d, mut c, id)
+        return
+    }
+    let shows_all = gateway.respond_route.asks_for_encrypted(c)
+    let entries: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+    for at in 0..std.num.min(items.len(), ids.len()) { entries.push(gateway.respond_items.entry(items[at], ids[at].clone(), shows_all)) }
+    gateway.respond_route.send(mut d, mut c, 200, gateway.respond_items.list(move entries, false))
+}
+
+priv fn read_item(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_id: str, id: str, item_id: str) needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let .Some(items) = gateway.respond_talk.items(mut d, project_id, id)? else {
+        gateway.respond_route.no_conversation(mut d, mut c, id)
+        return
+    }
+    let .Some(at) = items.find_index({ item => item.id == item_id }) else {
+        no_item(mut d, mut c, item_id)
+        return
+    }
+    let shows_all = gateway.respond_route.asks_for_encrypted(c)
+    gateway.respond_route.send(mut d, mut c, 200, gateway.respond_items.entry(items[at].item, items[at].id.clone(), shows_all))
+}
+
+/// Answers with the conversation the item was in.
+priv fn delete_item(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_id: str, id: str, item_id: str) needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let .Some(talk) = gateway.respond_talk.get(mut d, project_id, id)? else {
+        gateway.respond_route.no_conversation(mut d, mut c, id)
+        return
+    }
+    if !gateway.respond_talk.delete_item(mut d, project_id, id, item_id)? {
+        no_item(mut d, mut c, item_id)
+        return
+    }
+    send_talk(mut d, mut c, talk)
+}

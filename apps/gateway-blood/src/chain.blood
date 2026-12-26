@@ -1,0 +1,131 @@
+/// `models`: a chat that turns to another model when the one before is out of order (`model-chain.ts`).
+///
+/// TypeScript sends itself a request for each model, one after the other, all under the caller's id and with one id for
+/// the last log row. Here each model gets a fresh [[gateway.chat.Chat]] on the same flight, see [[gateway.chat.anew]].
+/// The next model only gets its turn while the client has seen nothing.
+namespace gateway.chain
+
+/// What the models of one request share.
+pub struct State {
+    /// In the caller's order, `model` first. Empty for every other request.
+    pub models: Vec<str> = [],
+    priv at: u64 = 0,
+    /// A limit, a rule or the budget of attempts turned an attempt away, which another model must not get around.
+    pub is_denied: bool = false,
+    /// The client has the head of a stream, so this model is the last.
+    pub is_open: bool = false,
+    /// The last failure is one after which the next model may try.
+    pub goes_on: bool = false,
+    /// When all of them have to be done.
+    pub deadline_ns: u64 = 0,
+}
+
+/// Attempts all models have together.
+priv const MOST_ATTEMPTS: u64 = 24
+
+pub fn State.new() -> State { State {} }
+
+pub fn State.is_on(s: State) -> bool { !s.models.is_empty() }
+
+/// The model whose turn it is.
+pub fn State.model(s: State) -> view str from { s } { if s.models.get_view(s.at) is .Some(name) { name } else { "" } }
+
+pub fn State.is_fallback(s: State) -> bool { s.at > 0 }
+
+/// Whether another model could still answer.
+pub fn State.has_next(s: State) -> bool { !s.is_open && s.at + 1 < s.models.len() }
+
+/// Whether an attempt after the one that just failed is left.
+pub fn has_attempts(c: gateway.chat.Chat) -> bool { c.attempt.list.len() + 1 < MOST_ATTEMPTS }
+
+/// Whether all attempts are used up. Then no other model gets a turn either.
+pub fn is_spent(mut c: gateway.chat.Chat) -> bool {
+    if !c.chain.is_on() || c.attempt.list.len() < MOST_ATTEMPTS { return false }
+    c.chain.is_denied = true
+    true
+}
+
+/// The refusal of a chain whose request another part of the gateway made, or somebody pays for.
+pub fn only_for_callers() -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status: 400, message: "Model chains require a direct chat completions request", early: true, cause: .Some("invalid_parameters") }
+}
+
+/// Turns to the first model.
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let named = gateway.bodies.trimmed(c.request.model)
+    let models: Vec<str> = if named.is_empty() { [] } else { [named] }
+    for name in c.request.models { models.push(name.clone()) }
+    c.chain.models = models
+    // TypeScript answers with what it answered itself, and that has no headers of the request window.
+    c.headers = .None
+    c.chain.deadline_ns = r.now_ns.saturating_add(r.cfg.whole_timeout_ms.saturating_mul(1_000_000))
+    serve(mut r, mut c, f)
+}
+
+/// Turns to the next model. What was reserved is the request's and stays.
+pub fn next_model(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.flight.leave_behind(mut r, f)
+    c.chain.at += 1
+    c.chain.goes_on = false
+    serve(mut r, mut c, f)
+}
+
+priv fn serve(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if r.flights[f].conn == gateway.server.NONE {
+        gateway.ending.end(mut r, mut c, f)
+        return
+    }
+    let body = body_for(gateway.attempt.sent_body(r, c, f), c.chain.model())
+    c = gateway.chat.anew(mut c, r.now_ms, gateway.ids.word(mut r.entropy), r.cfg.client_ip_header)
+    gateway.chat.go_on_with(mut r, mut c, f, body)
+}
+
+/// `{ ...input, model }`.
+pub fn body_for(body: [u8], model: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + model.len() + 16)
+    let value = gateway.value.parse(body) catch { std.json.Bad { .. } => return out }
+    let .Object(given) = value else { return out }
+    let fields = given.clone()
+    gateway.value.drop_key(mut fields, "models")
+    gateway.value.set(mut fields, "model", .Text(model.clone()))
+    gateway.value.append_json(mut out, .Object(fields))
+    out
+}
+
+/// `advancesModelChain`: whether the next model may try after an attempt that failed for good.
+pub fn advances(r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64, failed: gateway.retry.Failed) -> bool {
+    if !c.chain.has_next() || c.chain.is_denied || c.no_fallback || r.flights[f].conn == gateway.server.NONE { return false }
+    // The operator's filter has steered the request away from a provider, or the gateway has searched for this model.
+    if !c.safety.excluded.is_empty() || c.search.bill is .Some(_) { return false }
+    // Reasoning only one provider or one key can read keeps the conversation with its model.
+    if gateway.responses.holds_bound(c.request.messages_json) || gateway.bond.provider_for(r, c, r.catalogue.models[c.choice.model].id) is .Some(_) { return false }
+    r.now_ns < c.chain.deadline_ns && has_attempts(c) && is_outage(failed)
+}
+
+/// `canRetryChainAttempt`: whether the provider is out of order, and not the request or an account.
+pub fn is_outage(failed: gateway.retry.Failed) -> bool {
+    if failed.stage is .Body { return false }
+    if failed.stage is .Connect {
+        if failed.timed_out { return true }
+        let words = failed.why ?? ""
+        let why = gateway.retry.Text.of(words)
+        // The words and codes of a connection that ended, or never came to be.
+        return failed.text == "terminated" || ["socket", "other side closed", "und_err", "econnreset", "econnrefused", "eai_again", "etimedout", "epipe"].any({ word => why.contains(word) })
+    }
+    if !(failed.reason is .UpstreamError) { return false }
+    if !(failed.status == 500 || failed.status == 502 || failed.status == 503 || failed.status == 504 || failed.status == 529) { return false }
+    if failed.stage is .Opening && failed.status == 500 && !failed.code.is_empty()
+        && !["server_error", "overloaded_error", "internal_error", "internal_server_error"].any({ code => code == failed.code }) { return false }
+    let text = gateway.retry.Text.of(failed.text)
+    !gateway.retry.is_content_filtered(text) && !gateway.retry.is_credential_invalid(text) && !gateway.retry.is_account_exhausted(text) && !names_cause(text)
+}
+
+/// Words by which a failure with the status of an outage is something else after all, or came with a part of an answer.
+priv fn names_cause(text: gateway.retry.Text) -> bool {
+    if [
+        "policy", "safety", "content_filter", "content-filter", "content filter", "contentfilter", "moderation", "blocked", "authenticat", "authoriz", "forbidden",
+        "permission", "quota", "limit", "billing", "credit", "invalid_request", "invalid-request", "invalid request", "invalidrequest", "context_length",
+        "context-length", "context length", "contextlength", "resource_exhausted", "too many requests",
+    ].any({ word => text.contains(word) }) { return true }
+    ["\"choices\"", "\"output\"", "\"delta\"", "\"usage\"", "\"tool_calls\""].any({ key => text.names_key(key) })
+}

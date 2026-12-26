@@ -1,0 +1,414 @@
+/// Answers of every kind, good and bad, read the way each provider's are. Recorded from the TypeScript
+/// gateway by `golden/answer/generate.mjs`: the client's bytes and the log row.
+namespace gateway.answer_tests
+
+const WHOLE: str = "testdata/answer-whole.json"
+const STREAMS: str = "testdata/answer-streams.json"
+const JSON: str = "testdata/answer-json.json"
+
+priv struct Case {
+    name: str,
+    upstream: std.bytes.Bytes,
+    wants_json: bool,
+    after_tool: bool,
+    now_ms: i64,
+    estimate: u64,
+}
+
+priv fn case_of(root: std.json.DocNode, item: std.json.DocNode) -> Case fails { gateway.completion.Fault } {
+    let upstream = std.bytes.Bytes.new()
+    if item.get("upstream") is .Some(given) { upstream.push_bytes(given.as_str_bytes() ?? b"") }
+    if item.get("bytes") is .Some(list) {
+        let bytes = list.elems()
+        while bytes.next(list) is .Some(byte) { upstream.push_byte((byte.as_u64() ?? 0).to_u8()) }
+    }
+    let wants_json = item.get("json") is .Some(_)
+    let after_tool = item.get("afterTool") is .Some(_)
+    Case {
+        name: text(item, "name")
+        upstream
+        wants_json
+        after_tool
+        now_ms: (gateway.completion.count(root, "now")? ?? 0).to_i64()
+        estimate: gateway.completion.count(root, if after_tool { "toolEstimate" } else if wants_json { "jsonEstimate" } else { "estimate" })? ?? 0
+    }
+}
+
+/// The same answer by another model.
+priv fn named(case: Case, model: str) -> Case {
+    let upstream = std.bytes.Bytes.new()
+    upstream.push_str(std.text.from_utf8_lossy(case.upstream).replace("upstream/model", model))
+    Case { name: case.name.clone(), upstream, wants_json: case.wants_json, after_tool: case.after_tool, now_ms: case.now_ms, estimate: case.estimate }
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> str { gateway.completion_tests.optional_text(node, key) ?? "" }
+
+priv fn number(node: std.json.DocNode, key: str) -> Option<f64> { gateway.completion_tests.number(node, key) }
+
+priv fn flag(node: std.json.DocNode, key: str) -> bool {
+    if node.get(key) is .Some(value) { value.as_bool() ?? false } else { false }
+}
+
+/// Text that many outcomes have in common is stored once and given by its number.
+priv fn client_of(root: std.json.DocNode, outcome: std.json.DocNode) -> str {
+    let .Some(client) = outcome.get("client") else { return "" }
+    if client.as_str() is .Some(whole) { return move whole }
+    let out = std.bytes.Bytes.new()
+    let parts = client.elems()
+    while parts.next(client) is .Some(part) {
+        if part.as_str_bytes() is .Some(own) {
+            out.push_bytes(own)
+        } else if root.get("shared") is .Some(shared) && shared.at(part.as_u64() ?? 0) is .Some(common) {
+            out.push_bytes(common.as_str_bytes() ?? b"")
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn route_of(way: std.json.DocNode) -> gateway.types.Route fails { gateway.catalogue.Invalid } {
+    let provider = text(way, "provider")
+    let answers: Option<gateway.types.Traits> = if way.get("answers") is .Some(found) { .Some(gateway.catalogue.parse_answers(found)?) } else { .None }
+    gateway.types.Route {
+        model: gateway.types.Model { id: "m", name: "m", family: "f" }
+        mapping: gateway.types.Mapping { provider_id: provider.clone(), external_id: text(way, "externalId"), answers, input_price: .Some("0.000001"), output_price: .Some("0.000002") }
+        provider_id: provider.clone()
+        label: "$provider/m"
+    }
+}
+
+priv fn request_of(case: Case) -> gateway.types.ChatRequest {
+    gateway.types.ChatRequest {
+        model: "m"
+        messages_json: if case.after_tool { "[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"tool\",\"tool_call_id\":\"b\",\"content\":\"3\"}]" } else { "[{\"role\":\"user\",\"content\":\"a\"}]" }
+        prompt_text: "a"
+        prompt_tokens_estimate: case.estimate
+        response_format_type: if case.wants_json { "json_object" } else { "" }
+    }
+}
+
+priv fn meta_of(route: gateway.types.Route) -> gateway.completion.Meta {
+    gateway.completion.Meta {
+        request_id: "r"
+        log_id: "l"
+        organization_id: "o"
+        project_id: "j"
+        label: route.label.clone()
+        requested_model: "m"
+        requested_provider: .Some("p")
+        used_model: "m"
+        used_provider: "p"
+        routing: "[]"
+    }
+}
+
+/// The counts of the row and the bill, estimated where the provider was silent.
+priv fn settle(case: Case, route: gateway.types.Route, usage: gateway.types.Usage, content: str, tool_text: str, ending: gateway.costs.Ending) -> gateway.costs.Settled {
+    let .Some(prices) = gateway.costs.Prices.from_mapping(route.mapping) else { return gateway.costs.Settled.nothing() }
+    gateway.costs.settle(prices, usage, gateway.costs.Multiplier.full(), gateway.costs.Exchange {
+        prompt_tokens_estimate: case.estimate
+        prompt_text: "a"
+        completion_text: content
+        tool_text
+        ending
+        retain: true
+        sums_total: (route.mapping.answers ?? route.traits).sums_total_tokens
+    })
+}
+
+/// The costs the client was told, for the counts of `settled`. The prices are tested elsewhere.
+priv fn costs_of(outcome: std.json.DocNode, settled: gateway.costs.Settled) -> gateway.types.Costs {
+    let .Some(costs) = outcome.get("costs") else { return gateway.types.Costs {} }
+    gateway.types.Costs {
+        input: number(costs, "input_cost")
+        output: number(costs, "output_cost")
+        cached_input: number(costs, "cached_input_cost")
+        cache_write_input: number(costs, "cache_write_input_cost")
+        request: number(costs, "request_cost")
+        web_search: number(costs, "web_search_cost")
+        content_filter: number(costs, "content_filter_cost")
+        total: number(costs, "total_cost")
+        prompt_tokens: settled.costs.prompt_tokens
+        completion_tokens: settled.costs.completion_tokens
+        waived: flag(costs, "waived")
+        data_storage: if number(costs, "data_storage_cost") is .Some(cost) { "$cost" } else { "0" }
+    }
+}
+
+priv fn with_label(client: std.bytes.Bytes, route: gateway.types.Route) -> str {
+    let whole = std.text.from_utf8_lossy(client)
+    whole.replace("\"model\":\"${route.label}\"", "\"model\":\"p/m\"")
+}
+
+/// Differences found so far, so that one run shows all of them.
+priv struct Report {
+    found: Vec<str> = [],
+}
+
+priv fn Report.add(mut r: Report, what: str) { r.found.push(what.clone()) }
+
+/// Notes the bytes around the first difference.
+priv fn Report.same(mut r: Report, what: str, got: [u8], want: [u8]) {
+    if std.bytes.eq(got, want) { return }
+    let at: u64 = 0
+    while at < got.len() && at < want.len() && got[at] == want[at] { at += 1 }
+    let from = if at > 40 { at - 40 } else { 0 }
+    let near_got = std.text.from_utf8_lossy(got[from..std.num.min(got.len(), at + 60)])
+    let near_want = std.text.from_utf8_lossy(want[from..std.num.min(want.len(), at + 60)])
+    r.found.push("$what: byte $at\n got: $near_got\nwant: $near_want")
+}
+
+priv fn Report.count(mut r: Report, what: str, got: Option<u64>, row: std.json.DocNode, key: str) {
+    let want = gateway.completion_tests.tokens(row, key)
+    if got != want { r.found.push("$what: $key ${shown(got)}, not ${shown(want)}") }
+}
+
+priv fn shown(count: Option<u64>) -> str {
+    if count is .Some(n) { "$n" } else { "none" }
+}
+
+priv fn Report.done(r: Report) needs { std.test.Asserts } {
+    if r.found.is_empty() { return }
+    let shown: str = "${r.found.len()} differences, the first of each case:"
+    let names: Vec<str> = []
+    for found in r.found {
+        let name: str = found[..(found.find(" of ") catch { std.NotFound { .. } => found.len() })]
+        if names.contains(name) { continue }
+        names.push(name.clone())
+        shown.push("\n")
+        shown.push(found)
+    }
+    std.test.fail_msg(shown)
+}
+
+/// What a row says.
+priv struct Logged {
+    content: str = "",
+    reasoning: str = "",
+    finish_reason: str,
+    unified: str,
+    has_error: bool,
+    trouble: str,
+    usage: gateway.types.Usage = gateway.types.Usage {},
+    reasoning_tokens: Option<u64> = .None,
+    tier: str = "",
+    calls: str = "",
+    healing: str = "",
+    size: u64 = 0,
+}
+
+priv fn trouble_text(trouble: Option<gateway.completion.Trouble>) -> str {
+    if trouble is .Some(found) { "${found.status} ${found.status_text}: ${found.response_text}" } else { "" }
+}
+
+priv fn healing_text(healing: Option<gateway.heal.Healing>) -> str {
+    if healing is .Some(found) { "${found.healed} ${found.method}" } else { "" }
+}
+
+/// `errorDetails` of a row in one line.
+priv fn details_of(row: std.json.DocNode) -> str {
+    let .Some(details) = row.get("errorDetails") else { return "" }
+    if !details.is_object() { return "" }
+    "${(number(details, "statusCode") ?? 0.0).to_u64()} ${text(details, "statusText")}: ${text(details, "responseText")}"
+}
+
+priv fn check_row(mut r: Report, what: str, row: std.json.DocNode, got: Logged) {
+    let healing: str = ""
+    if row.get("healing") is .Some(found) && found.is_object() { healing = "${flag(found, "healed")} ${text(found, "healingMethod")}" }
+    // A list of parts is logged as one by TypeScript and as its text here.
+    let is_list = if row.get("content") is .Some(node) { node.is_array() } else { false }
+    if row.get("content") is .Some(node) && is_list { r.same("$what: content", got.content, gateway.completion.printed(node)) } else { r.same("$what: content", got.content, text(row, "content")) }
+    r.same("$what: reasoning", got.reasoning, text(row, "reasoning"))
+    r.same("$what: finish", got.finish_reason, text(row, "finishReason"))
+    r.same("$what: unified", got.unified, text(row, "unified"))
+    if got.has_error != flag(row, "hasError") { r.add("$what: error") }
+    r.same("$what: trouble", got.trouble, details_of(row))
+    r.same("$what: calls", got.calls, text(row, "calls"))
+    r.same("$what: healing", got.healing, healing)
+    r.same("$what: tier", got.tier, text(row, "tier"))
+    r.count(what, got.usage.cached_tokens, row, "cached")
+    r.count(what, got.usage.cache_write_tokens, row, "cacheWrite")
+    r.count(what, got.usage.cache_write_5m_tokens, row, "cacheWrite5m")
+    r.count(what, got.reasoning_tokens, row, "reasoningTokens")
+    r.count(what, .Some(got.size), row, "size")
+}
+
+priv fn check_counts(mut r: Report, what: str, row: std.json.DocNode, usage: gateway.types.Usage) {
+    r.count(what, usage.prompt_tokens, row, "prompt")
+    r.count(what, usage.completion_tokens, row, "completion")
+    r.count(what, usage.total_tokens, row, "total")
+}
+
+/// A body that is no answer: what the client and the row say about it.
+priv fn check_rejection(mut r: Report, what: str, case: Case, client: str, row: std.json.DocNode) {
+    let failed = gateway.completion.rejection(case.upstream, 200)
+    let doc = std.json.Doc.parse(client) catch {
+        std.json.Bad { .. } => {
+            r.add("$what: client")
+            return
+        }
+    }
+    let .Some(error) = doc.root().get("error") else {
+        r.add("$what: accepted by TypeScript")
+        return
+    }
+    r.same("$what: message", gateway.account_errors.failure_message("Failed to read response from provider", failed.message, true, false), text(error, "message"))
+    r.same("$what: type", failed.reason.name(), text(error, "type"))
+    check_row(mut r, what, row, Logged {
+        finish_reason: failed.reason.name().to_owned()
+        unified: failed.reason.name().to_owned()
+        has_error: true
+        trouble: "${failed.status} ${failed.status_text}: ${failed.text}"
+    })
+}
+
+priv fn check_whole(mut r: Report, what: str, case: Case, route: gateway.types.Route, outcome: std.json.DocNode, client: str, row: std.json.DocNode) {
+    let reply = gateway.completion.read_answer(case.upstream, request_of(case), route, case.now_ms) catch {
+        fault => {
+            if fault is .Unsupported { r.add("$what: not served") } else { check_rejection(mut r, what, case, client, row) }
+            return
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let settled = settle(case, route, reply.usage, reply.content ?? "", "", .Whole)
+    gateway.completion.push(mut out, reply, meta_of(route), costs_of(outcome, settled))
+    r.same("$what: client", with_label(out, route), client)
+    let verdict = gateway.completion.judge(reply, gateway.completion.transport_of(route), 200)
+    check_row(mut r, what, row, Logged {
+        content: reply.content ?? ""
+        reasoning: reply.reasoning ?? ""
+        finish_reason: verdict.finish_reason ?? ""
+        unified: verdict.unified.clone()
+        has_error: verdict.failed || verdict.trouble is .Some(_)
+        trouble: trouble_text(verdict.trouble)
+        usage: settled.usage.clone()
+        reasoning_tokens: reply.reasoning_tokens
+        tier: reply.served_tier ?? ""
+        calls: reply.tool_calls ?? ""
+        healing: healing_text(reply.healing)
+        size: reply.body_length
+    })
+    check_counts(mut r, what, row, settled.usage)
+}
+
+priv fn check_stream(mut r: Report, what: str, case: Case, cuts: [u64], route: gateway.types.Route, outcome: std.json.DocNode, client: str, row: std.json.DocNode) {
+    let s = gateway.stream.Stream.for_route(request_of(case), route)
+    s.hides = true
+    s.now_ms = case.now_ms
+    let out = std.bytes.Bytes.new()
+    let last: gateway.stream.Progress = .More
+    let from: u64 = 0
+    let upstream: [u8] = case.upstream
+    for i in 0..(cuts.len() + 1) {
+        let to = if i < cuts.len() { cuts[i] } else { upstream.len() }
+        last = gateway.stream.feed(mut s, upstream[from..to], mut out)
+        from = to
+        if !(last is .More | .FirstToken) { break }
+    }
+    if last is .More | .FirstToken { last = gateway.stream.end(mut s, mut out) }
+    if s.rejection is .Some(failed) {
+        // The caller may ask another provider now, so only the row can be compared.
+        if !(last is .Rejected) || !out.is_empty() { r.add("$what: $last") }
+        r.same("$what: rejection", "${failed.status} ${failed.status_text}: ${failed.text}", details_of(row))
+        r.same("$what: rejection", failed.reason.name(), text(row, "finishReason"))
+        return
+    }
+    let verdict = gateway.stream.judge(s, 200, "p", "m", case.now_ms, true)
+    let settled = settle(case, route, s.usage, gateway.stream.logged_content(s), gateway.stream.tool_text(s), gateway.stream.ending(s))
+    if last is .Done {
+        gateway.stream.finish(mut s, meta_of(route), costs_of(outcome, settled), case.now_ms, mut out)
+    } else if last is .Failed {
+        gateway.stream.push_failure(mut s, mut out, false, true)
+    } else {
+        r.add("$what: $last")
+        return
+    }
+    r.same("$what: client", with_label(out, route), client)
+    // Where a damaged event stood in its buffer depends on how the bytes came in.
+    if cuts.len() > 0 && s.fault is .Some(.Malformed) { return }
+    check_row(mut r, what, row, Logged {
+        content: gateway.stream.logged_content(s)
+        reasoning: std.text.from_utf8_lossy(s.reasoning)
+        finish_reason: verdict.finish_reason ?? ""
+        unified: verdict.unified.clone()
+        has_error: verdict.failed || verdict.trouble is .Some(_)
+        trouble: trouble_text(verdict.trouble)
+        usage: settled.usage.clone()
+        reasoning_tokens: gateway.stream.reasoning_tokens(s)
+        tier: s.served_tier.clone() ?? ""
+        calls: gateway.stream.tool_calls(s) ?? ""
+        healing: healing_text(s.healing)
+        size: gateway.stream.response_size(s)
+    })
+    if last is .Done { check_counts(mut r, what, row, settled.usage) }
+}
+
+/// How the bytes of a stream arrive.
+@derive(Copy, Eq)
+priv enum Cut { Never, Quarters, Bytes }
+
+priv fn replay(path: str, streamed: bool, cut: Cut) -> Report needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound, gateway.catalogue.Invalid, gateway.completion.Fault } {
+    let golden = std.sys.Fs.read_text(path)?
+    let doc = std.json.Doc.parse(golden)?
+    let root = doc.root()
+    let r = Report {}
+    let .Some(ways) = root.get("ways") else { fail std.NotFound {} }
+    let .Some(cases) = root.get("cases") else { fail std.NotFound {} }
+    if cases.len() < 100 { r.add("only ${cases.len()} cases") }
+    let items = cases.elems()
+    while items.next(cases) is .Some(item) {
+        let case = case_of(root, item)?
+        let cuts: Vec<u64> = []
+        if cut is .Quarters { for at in 1..4 { cuts.push(case.upstream.len() * at / 4) } }
+        if cut is .Bytes { for at in 1..case.upstream.len() { cuts.push(at) } }
+        let .Some(outcomes) = item.get("results") else { fail std.NotFound {} }
+        let list = outcomes.elems()
+        while list.next(outcomes) is .Some(outcome) {
+            let .Some(row) = outcome.get("row") else { fail std.NotFound {} }
+            let .Some(indexes) = outcome.get("ways") else { fail std.NotFound {} }
+            let client = client_of(root, outcome)
+            let numbers = indexes.elems()
+            while numbers.next(indexes) is .Some(index) {
+                let .Some(way) = ways.at(index.as_u64() ?? 0) else { fail std.NotFound {} }
+                let route = route_of(way)?
+                let case = if text(item, "only") == "" { case } else { named(case, route.mapping.external_id) }
+                let what = "${case.name} of ${route.provider_id}"
+                if streamed { check_stream(mut r, what, case, cuts, route, outcome, client, row) } else { check_whole(mut r, what, case, route, outcome, client, row) }
+            }
+        }
+    }
+    r
+}
+
+test "whole answers match TypeScript whatever they are" {
+    provide { std.sys.Host } { replay(WHOLE, false, .Never)?.done() }
+}
+
+test "streams match TypeScript whatever they bring" {
+    provide { std.sys.Host } { replay(STREAMS, true, .Never)?.done() }
+}
+
+test "it does not matter how a stream is cut up" {
+    provide { std.sys.Host } {
+        replay(STREAMS, true, .Quarters)?.done()
+        replay(STREAMS, true, .Bytes)?.done()
+    }
+}
+
+test "broken JSON is explained and repaired as in Node" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(JSON)?
+        let doc = std.json.Doc.parse(golden)?
+        let .Some(texts) = doc.root().get("texts") else { fail std.NotFound {} }
+        assert texts.len() >= 300
+        let r = Report {}
+        let items = texts.elems()
+        while items.next(texts) is .Some(item) {
+            let given = text(item, "text")
+            r.same("error of <$given>", gateway.json_error.explain(given) ?? "", text(item, "error"))
+            let (better, healing) = gateway.heal.heal(given)
+            r.same("repair of <$given>", better, text(item, "content"))
+            r.same("method of <$given>", healing.method, text(item, "method"))
+        }
+        r.done()
+    }
+}

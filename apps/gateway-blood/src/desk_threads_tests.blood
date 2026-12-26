@@ -1,0 +1,129 @@
+/// Every thread of the process at work at the same time. Redis and Postgres are sockets here that take a connection and
+/// say nothing at first, so whoever asks them stays where it is.
+namespace gateway.desk
+
+priv const REQUESTS: u64 = 40
+priv const ERRANDS: u64 = 40
+/// Two of them do what the warden wants at the start.
+priv const LATER: u64 = 8
+priv const LANES: u64 = 20
+priv const NAMES: u64 = 4
+priv const PATIENCE_NS: u64 = 8_000_000_000
+
+/// A socket on a port of its own, and that port.
+priv fn open_door() -> (i32, u16) needs { std.sys.Net } {
+    let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+    let .Ok(listener) = move opened else { return (-1, 0) }
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let port = std.sys.Net.local_port(listener) ?? 0
+    (std.os.into_raw(move listener), port)
+}
+
+/// Takes in whoever is at the door.
+priv fn admit_all(door: i32, mut guests: Vec<i32>) needs { std.sys.Net } {
+    let listener = std.os.from_raw(door)
+    loop {
+        let taken = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = move taken else { break }
+        guests.push(std.os.into_raw(move fd))
+    }
+    let _ = std.os.into_raw(move listener)
+}
+
+/// Answers whoever has asked Redis for something.
+priv fn say_pong(guests: Vec<i32>) needs { std.sys.Net } {
+    let word = std.bytes.Bytes.new()
+    word.push_str("+PONG\r\n")
+    for fd in guests {
+        let asked = std.bytes.Bytes.new()
+        if gateway.net.read(fd, mut asked, 65_536) is .Moved(_) { let _ = gateway.net.write(fd, word, 0) }
+    }
+}
+
+/// Waits until `is_so`, but not for ever.
+priv fn comes_true(is_so: () -> bool from { is_so }) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while !is_so() {
+        if std.sys.Clock.now() >= until { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    true
+}
+
+test "every thread works at the same time as all others, and each ends" {
+    provide { Host } {
+        let (redis, redis_port) = open_door()
+        let (postgres, postgres_port) = open_door()
+        let cfg = settings()
+        cfg.redis = gateway.config.RedisConfig { host: "127.0.0.1", port: redis_port }
+        cfg.storage_redis = cfg.redis.clone()
+        cfg.database_url = "postgres://nobody@127.0.0.1:$postgres_port/none?sslmode=disable"
+        cfg.deep_health_ms = 60_000
+        cfg.hash_secrets = ["secret"]
+        let threads = Threads { requests: REQUESTS, errands: ERRANDS, later: LATER }
+        let shared: std.sync.Shared<World> = std.sync.Shared.new<World>(World.new(cfg, gateway.video_source.settings { _ => .None }, gateway.catalogue.Catalogue.of([], [], []), gateway.route.Table {}, threads, -1))
+        let is_started = start_threads(shared, LANES, NAMES, 0, false)
+        let clients: Vec<i32> = []
+        let (is_full, answered, is_over) = std.sync.Shared.with(shared) { w =>
+            for _i in 0..REQUESTS {
+                let .Some(ends) = socket_pair() else { break }
+                clients.push(ends.theirs)
+                let rx = std.bytes.Bytes.new()
+                rx.push_str("GET /health/deep HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                w.begin()
+                w.receive(Visit { reactor: 0, fd: ends.mine, rx, since_ns: 0 })
+            }
+            for i in 0..ERRANDS { w.give(gateway.errands.Errand { slip: gateway.errands.Slip { reactor: 0, flight: i, gen: 0, part: 0 }, job: .Wait { ms: 60_000 } }) }
+            for _i in 2..LATER {
+                w.begin()
+                let _ = w.later.send(.Redis([["ping"]]))
+            }
+            let (at_redis, at_postgres): (Vec<i32>, Vec<i32>) = ([], [])
+            // Nobody is answered, so each guest is a thread that waits.
+            let is_full = comes_true { =>
+                admit_all(redis, mut at_redis)
+                admit_all(postgres, mut at_postgres)
+                w.common.with { mut c => c.errands.len() } == ERRANDS && at_redis.len() == REQUESTS + LATER && at_postgres.len() == LANES
+            }
+            gateway.net.close(postgres)
+            for fd in at_postgres { gateway.net.close(fd) }
+            for i in 0..ERRANDS { w.recall(gateway.errands.Slip { reactor: 0, flight: i, gen: 0, part: 0 }, 1) }
+            let answered: u64 = 0
+            for fd in clients {
+                let rx = std.bytes.Bytes.new()
+                let _ = comes_true { =>
+                    admit_all(redis, mut at_redis)
+                    say_pong(at_redis)
+                    gateway.net.read(fd, mut rx, 65_536) is .Ended
+                }
+                if rx.into_str_lossy().starts_with("HTTP/1.1 503 ") { answered += 1 }
+                gateway.net.close(fd)
+            }
+            w.finish()
+            let is_over = comes_true { =>
+                say_pong(at_redis)
+                w.is_empty()
+            }
+            for fd in at_redis { gateway.net.close(fd) }
+            gateway.net.close(redis)
+            (is_full, answered, is_over)
+        }
+        std.sync.Shared.release_with(move shared) { move w => w.close() }
+        assert is_started && is_full
+        assert answered == REQUESTS
+        assert is_over
+    }
+}
+
+test "memory is given back while large bodies come, and less and less often afterwards" {
+    let second: u64 = 1_000_000_000
+    let at = 5_000 * second
+    assert !is_trim_due(0, 0, at)
+    assert is_trim_due(at, 0, at)
+    assert !is_trim_due(at, at - 9 * second, at)
+    assert is_trim_due(at, at - 10 * second, at)
+    assert !is_trim_due(at, at + 40 * second, at + 60 * second)
+    assert is_trim_due(at, at + 40 * second, at + 80 * second)
+    // Nobody still works on a body from an hour ago.
+    assert !is_trim_due(at, at, at + 3_600 * second)
+}

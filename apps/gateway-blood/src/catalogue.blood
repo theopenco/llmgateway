@@ -1,0 +1,441 @@
+/// The model catalogue, read from the JSON `scripts/export-catalogue.mjs` writes. TypeScript owns the
+/// data; nothing here repeats a model id, a price or a provider name.
+namespace gateway.catalogue
+
+/// The export lacks `field` or holds the wrong kind of value there.
+pub struct Invalid {
+    pub field: str,
+}
+
+/// Every provider and model.
+pub struct Catalogue {
+    /// Namespaces the query cache keys shared with the TypeScript services.
+    pub schema_cache_version: str,
+    pub models: Vec<gateway.types.Model>,
+    pub providers: Vec<gateway.types.Provider>,
+    priv model_index: Map<str, u64>,
+    priv provider_index: Map<str, u64>,
+    priv aliases: Vec<Alias>,
+    pub agents: gateway.source.Agents = gateway.source.Agents {},
+    /// The providers organizations add themselves.
+    pub custom: Option<gateway.custom.Kind> = .None,
+    /// How deployments are asked that only carriers know.
+    pub wording: gateway.wording.Book = gateway.wording.Book {},
+    /// What rates requests for `smart` and for dynamic routes.
+    pub smart: Option<gateway.smart.Kind> = .None,
+    /// What log rows say of providers.
+    pub logging: gateway.log_row.Providers = gateway.log_row.Providers {},
+    /// What the content filter asks others.
+    pub moderation: Moderation = Moderation {},
+    /// Who searches the web for models that cannot.
+    pub engines: gateway.web_search.Engines = gateway.web_search.Engines {},
+    pub guardrails: gateway.guard.Texts = gateway.guard.Texts {},
+    /// What realtime sessions run on.
+    pub realtime: Vec<gateway.realtime_catalog.Entry> = [],
+    /// What providers are asked for models in regions only others have them in, by the model, see [[gateway.strays]].
+    pub strays: Map<str, Vec<(str, str)>> = Map.new(),
+    /// Models that take marks for a cache but keep the rest of a prompt as well.
+    pub keep_more: Vec<str> = [],
+    /// What binds a request because of its path.
+    pub gates: Vec<gateway.gates.Gate> = [],
+    /// The sizes a video may have, in the order the refusals name them.
+    pub video_sizes: Vec<gateway.videos_catalogue.Size> = [],
+    /// What the image endpoints check before they ask a chat.
+    pub images: gateway.images_catalogue.Images = gateway.images_catalogue.Images {},
+    pub plans: gateway.plans.Rules = gateway.plans.Rules {},
+    /// The model of `/v1/moderations`.
+    pub moderations: gateway.moderations_request.Facts = gateway.moderations_request.Facts {},
+    /// Where a search goes that names no model.
+    pub searches: gateway.single_request.Defaults = gateway.single_request.Defaults {},
+    /// Hosts of providers that compute in the EU wherever they are asked.
+    pub eu_hosts: Vec<str> = [],
+    /// Every model as it is listed for callers.
+    pub listing: gateway.listing.Shelf = gateway.listing.Shelf {},
+    /// The answers that are the same for everybody.
+    pub pages: Vec<gateway.pages.Page> = [],
+    /// What the MCP server says about models.
+    pub mcp: gateway.mcp.Book = gateway.mcp.Book {},
+    /// The colour profile for CMYK pictures without one, see [[gateway.pixels]].
+    pub inks: str = "",
+}
+
+/// A copy for the reactors, with what only they need. The rest stays for the threads.
+pub fn Catalogue.take_reactors_part(mut c: Catalogue) -> Catalogue {
+    let pages = std.mem.take(mut c.pages)
+    let mcp = std.mem.replace(mut c.mcp, gateway.mcp.Book {})
+    let inks = std.mem.take(mut c.inks)
+    let wording = std.mem.replace(mut c.wording, gateway.wording.Book {})
+    let strays = std.mem.take(mut c.strays)
+    let part = c.clone()
+    part.wording = wording
+    part.strays = strays
+    c.pages = pages
+    c.mcp = mcp
+    c.inks = inks
+    part
+}
+
+/// Another name of a model.
+pub struct Alias {
+    pub name: str,
+    pub model: str,
+    /// Whether requests may use it. TypeScript then routes them to the model it names.
+    pub virtual: bool,
+}
+
+pub fn parse(json: [u8]) -> Catalogue fails { std.json.Bad, Invalid } {
+    let doc = std.json.Doc.parse_bytes(json)?
+    let root = doc.root()
+    let model_nodes = array(root, "models")?
+    let models: Vec<gateway.types.Model> = Vec.with_capacity(model_nodes.len())
+    for i in 0..model_nodes.len() {
+        if model_nodes.at(i) is .Some(node) {
+            models.push(parse_model(node)?)
+        }
+    }
+    let providers: Vec<gateway.types.Provider> = []
+    let provider_nodes = array(root, "providers")?
+    for i in 0..provider_nodes.len() {
+        if provider_nodes.at(i) is .Some(node) {
+            providers.push(parse_provider(node)?)
+        }
+    }
+    let aliases: Vec<Alias> = []
+    let alias_nodes = array(root, "aliases")?
+    for i in 0..alias_nodes.len() {
+        if alias_nodes.at(i) is .Some(node) {
+            aliases.push(Alias { name: text(node, "name")?, model: optional_text(node, "model")? ?? "", virtual: flag(node, "virtual")? })
+        }
+    }
+    let catalogue = Catalogue.of(models, providers, aliases)
+    catalogue.schema_cache_version = text(root, "schemaCacheVersion")?
+    if root.get("agents") is .Some(node) { catalogue.agents = gateway.source.parse(node)? }
+    if root.get("keepMore") is .Some(_) { catalogue.keep_more = texts(root, "keepMore")? }
+    if root.get("strays") is .Some(_) { catalogue.strays = gateway.strays.parse(array(root, "strays")?) }
+    if root.get("custom") is .Some(node) { catalogue.custom = .Some(gateway.custom.parse_kind(node)?) }
+    if root.get("wording") is .Some(node) { catalogue.wording = gateway.wording.parse(node)? }
+    if root.get("smart") is .Some(node) { catalogue.smart = .Some(gateway.smart.parse_kind(node)?) }
+    if root.get("moderation") is .Some(node) { catalogue.moderation = moderation(node)? }
+    if root.get("engines") is .Some(node) { catalogue.engines = gateway.web_search.parse_engines(node)? }
+    if root.get("guardrails") is .Some(node) { catalogue.guardrails = guardrails(node)? }
+    if root.get("logging") is .Some(node) { catalogue.logging = gateway.log_row.parse_providers(node)? }
+    if root.get("realtime") is .Some(node) { catalogue.realtime = gateway.realtime_catalog.parse(node)? }
+    if root.get("videoSizes") is .Some(list) { catalogue.video_sizes = gateway.videos_catalogue.parse_sizes(list)? }
+    if root.get("imageEndpoints") is .Some(node) { catalogue.images = gateway.images_catalogue.parse(node)? }
+    if root.get("plans") is .Some(node) { catalogue.plans = gateway.plans.parse_rules(node)? }
+    if root.get("moderations") is .Some(node) { catalogue.moderations = gateway.moderations_request.parse(node)? }
+    if root.get("searches") is .Some(node) { catalogue.searches = gateway.single_request.parse_defaults(node)? }
+    if root.get("inks") is .Some(node) { catalogue.inks = node.as_str() ?? "" }
+    if root.get("euHosts").is_some() { catalogue.eu_hosts = texts(root, "euHosts")? }
+    if root.get("gates") is .Some(list) { catalogue.gates = gateway.gates.parse(list)? }
+    if root.get("listing") is .Some(node) { catalogue.listing = gateway.listing.parse(node)? }
+    if root.get("pages") is .Some(list) { catalogue.pages = gateway.pages.parse(list)? }
+    if root.get("mcp") is .Some(node) { catalogue.mcp = gateway.mcp.parse_book(node)? }
+    catalogue
+}
+
+/// A catalogue of these entries, without the versions.
+/// The classifiers outside the gateway, see [[gateway.safety_openai]] and [[gateway.safety_jev]].
+pub struct Moderation {
+    pub openai_model: str = "",
+    pub jev_model: str = "",
+    /// The questions as JSON, and the category each is about.
+    pub jev_questions: str = "{}",
+    pub jev_categories: Vec<str> = [],
+}
+
+priv fn moderation(node: std.json.DocNode) -> Moderation fails { Invalid } {
+    let found = Moderation { openai_model: text(node, "openAiModel")?, jev_model: text(node, "jevModel")? }
+    let .Some(questions) = node.get("jevQuestions") else { fail Invalid { field: "jevQuestions" } }
+    let json = std.bytes.Bytes.new()
+    gateway.js.push_node(mut json, questions)
+    found.jev_questions = json.into_str_lossy()
+    let fields = questions.fields()
+    while fields.next(questions) is .Some(field) { found.jev_categories.push(field.key_str()) }
+    found
+}
+
+priv fn guardrails(node: std.json.DocNode) -> gateway.guard.Texts fails { Invalid } {
+    let found = gateway.guard.Texts { injection: text(node, "injection")?, jailbreak: text(node, "jailbreak")? }
+    let questions = array(node, "harmful")?
+    for i in 0..questions.len() {
+        if questions.at(i) is .Some(pair) && pair.at(0) is .Some(name) && pair.at(1) is .Some(question) { found.harmful.push((name.as_str() ?? "", question.as_str() ?? "")) }
+    }
+    let letters = array(node, "letters")?
+    for i in 0..letters.len() { if letters.at(i) is .Some(code) { found.letters.push((code.as_u64() ?? 0).to_u32()) } }
+    found
+}
+
+pub fn Catalogue.of(move models: Vec<gateway.types.Model>, move providers: Vec<gateway.types.Provider>, move aliases: Vec<Alias>) -> Catalogue {
+    let model_index: Map<str, u64> = Map.new()
+    for i in 0..models.len() { model_index.insert(models[i].id.clone(), i) }
+    let provider_index: Map<str, u64> = Map.new()
+    for i in 0..providers.len() { provider_index.insert(providers[i].id.clone(), i) }
+    Catalogue { schema_cache_version: "", models, providers, model_index, provider_index, aliases }
+}
+
+/// The id of the model that `name` is an alias of.
+pub fn Catalogue.model_of_alias(c: Catalogue, name: str) -> Option<str> {
+    for alias in c.aliases { if alias.name == name { return .Some(alias.model.clone()) } }
+    .None
+}
+
+/// How many deployments are served here.
+pub fn Catalogue.native(c: Catalogue) -> u64 {
+    let n: u64 = 0
+    for model in c.models {
+        for mapping in model.providers { if mapping.native && gateway.costs.Prices.from_mapping(mapping) is .Some(_) { n += 1 } }
+    }
+    n
+}
+
+/// Where the model with this exact id stands in `models`.
+pub fn Catalogue.position(c: Catalogue, id: str) -> Option<u64> { c.model_index.lookup_str(id) }
+
+/// The model with this exact id; aliases do not match.
+pub fn Catalogue.model(c: Catalogue, id: str) -> Option<view gateway.types.Model> {
+    let .Some(i) = c.model_index.get_view_str(id) else { return .None }
+    c.models.get_view(i)
+}
+
+pub fn Catalogue.provider(c: Catalogue, id: str) -> Option<view gateway.types.Provider> {
+    let .Some(i) = c.provider_index.get_view_str(id) else { return .None }
+    c.providers.get_view(i)
+}
+
+/// What credentials of a provider are made up of. A carrier the catalogue does not know takes them like an organization's own
+/// provider: a key and a base URL, and nothing from the environment.
+pub fn Catalogue.access(c: Catalogue, id: str) -> Option<gateway.endpoint.Access> {
+    if c.provider(id) is .Some(known) { known.credentials.clone() } else if c.provider("custom") is .Some(own) { own.credentials.clone() } else { .None }
+}
+
+/// The model a virtual alias stands for.
+pub fn Catalogue.virtual_target(c: Catalogue, name: str) -> Option<view gateway.types.Model> from { c } {
+    for alias in c.aliases { if alias.virtual && alias.name == name { return c.model(alias.model) } }
+    .None
+}
+
+/// Every alias of a model, virtual or not.
+pub fn Catalogue.aliases_of(c: Catalogue, model: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for alias in c.aliases { if alias.model == model { names.push(alias.name.clone()) } }
+    names
+}
+
+pub fn Catalogue.is_alias_of(c: Catalogue, name: str, model: str) -> bool {
+    for alias in c.aliases { if alias.name == name && alias.model == model { return true } }
+    false
+}
+
+pub fn parse_model(node: std.json.DocNode) -> gateway.types.Model fails { Invalid } {
+    let mappings = array(node, "providers")?
+    let providers: Vec<gateway.types.Mapping> = Vec.with_capacity(mappings.len())
+    let searching: Vec<(u64, gateway.types.Mapping)> = []
+    let elsewhere: Vec<(u64, gateway.types.Mapping)> = []
+    let uncovered: Vec<(u64, gateway.types.Mapping)> = []
+    for i in 0..mappings.len() {
+        let .Some(mapping) = mappings.at(i) else { continue }
+        if mapping.get("searching") is .Some(other) { searching.push((providers.len(), parse_mapping(other)?)) }
+        if mapping.get("elsewhere") is .Some(other) { elsewhere.push((providers.len(), parse_mapping(other)?)) }
+        if mapping.get("uncovered") is .Some(other) { uncovered.push((providers.len(), parse_mapping(other)?)) }
+        providers.push(parse_mapping(mapping)?)
+    }
+    gateway.types.Model {
+        id: text(node, "id")?,
+        name: text(node, "name")?,
+        family: text(node, "family")?,
+        free: flag(node, "free")?,
+        free_of_charge: gateway.completion.is_truthy(node.get("freeOfCharge")),
+        has_high_allowance: gateway.completion.is_truthy(node.get("highAllowance")),
+        native: flag(node, "native")?,
+        refuses_chat: optional_text(node, "refusesChat")?,
+        emits_images: gateway.completion.is_truthy(node.get("emitsImages")),
+        needs_image: gateway.completion.is_truthy(node.get("needsImage")),
+        picture_tokens: optional_count(node, "pictureTokens")? ?? gateway.chat_request.TOKENS_PER_PART,
+        bills_all_pictures: gateway.completion.is_truthy(node.get("billsAllPictures")),
+        video: if node.get("video") is .Some(found) { .Some(gateway.videos_catalogue.parse_limits(found)?) } else { .None },
+        plans: if node.get("plans") is .Some(found) { gateway.plans.parse_access(found)? } else { gateway.plans.Access {} },
+        outputs: if node.get("outputs") is .Some(_) { texts(node, "outputs")? } else { ["text"] },
+        description: optional_text(node, "description")?,
+        providers,
+        searching,
+        elsewhere,
+        uncovered,
+    }
+}
+
+pub fn parse_mapping(node: std.json.DocNode) -> gateway.types.Mapping fails { Invalid } {
+    let wire = parse_wire(text(node, "wire")?)?
+    let traits = node.get("wireTraits")
+    gateway.types.Mapping {
+        routing: if node.get("routing") is .Some(found) { .Some(gateway.scores.parse_facts(found)?) } else { .None },
+        endpoint: if node.get("endpoint") is .Some(plan) { .Some(gateway.endpoint.parse_plan(plan)?) } else { .None },
+        wire,
+        framed: flag(node, "framed")?,
+        anthropic: if wire is .Anthropic && traits is .Some(found) { .Some(gateway.anthropic.parse_traits(found)?) } else { .None },
+        google: if wire is .Google && traits is .Some(found) { .Some(gateway.google.parse_traits(found)?) } else { .None },
+        responses: if wire is .Responses | .Image && traits is .Some(found) { .Some(gateway.responses.parse_traits(found)?) } else { .None },
+        converse: if wire is .Converse && traits is .Some(found) { .Some(gateway.converse.parse_traits(found)?) } else { .None },
+        openai: if wire is .OpenAi && traits is .Some(found) { .Some(gateway.chat_request.parse_traits(found)?) } else { .None },
+        whole: if node.get("whole") is .Some(found) { .Some(gateway.responses.parse_traits(found)?) } else { .None },
+        whole_search: if node.get("wholeSearch") is .Some(found) { gateway.search.parse_shape(found)? } else { gateway.search.Shape {} },
+        images: if node.get("images") is .Some(found) { .Some(gateway.image_body.parse_traits(found)?) } else { .None },
+        image_prices: if node.get("imagePrices") is .Some(found) { .Some(gateway.costs.parse_image_prices(found)?) } else { .None },
+        outlives_client: gateway.completion.is_truthy(node.get("outlivesClient")),
+        dropped_parameters: texts(node, "droppedParameters")?,
+        inlines_images: gateway.completion.is_truthy(node.get("inlinesImages")),
+        heard_as: if node.get("heardAs") is .Some(_) { .Some(parse_wire(text(node, "heardAs")?)?) } else { .None },
+        renames_developer: gateway.completion.is_truthy(node.get("renamesDeveloper")),
+        renames_system: gateway.completion.is_truthy(node.get("renamesSystem")),
+        takes_prefill: flag(node, "takesPrefill")?,
+        extras: if node.get("abilities") is .Some(found) { gateway.refuse.parse_extras(found)? } else { gateway.refuse.Extras {} },
+        offer: if node.get("offer") is .Some(found) { gateway.options.parse_offer(found)? } else { gateway.options.Offer {} },
+        search: if node.get("search") is .Some(found) { gateway.search.parse_shape(found)? } else { gateway.search.Shape {} },
+        decides: if node.get("decides") is .Some(found) { .Some(gateway.decisions_facts.parse(found)?) } else { .None },
+        prices: if node.get("prices") is .Some(found) { .Some(gateway.costs.parse_prices(found)?) } else { .None },
+        video: if node.get("video") is .Some(found) { .Some(gateway.videos_catalogue.parse_deployment(found)?) } else { .None },
+        audio: if node.get("audio") is .Some(found) { .Some(gateway.audio.parse(found)?) } else { .None },
+        embeds: if node.get("embeds") is .Some(found) { .Some(gateway.embeddings_request.parse(found)?) } else { .None },
+        single: if node.get("single") is .Some(found) { .Some(gateway.single_request.parse(found)?) } else { .None },
+        provider_id: text(node, "providerId")?,
+        external_id: text(node, "externalId")?,
+        location: optional_text(node, "region")?,
+        input_price: optional_text(node, "inputPrice")?,
+        output_price: optional_text(node, "outputPrice")?,
+        cached_input_price: optional_text(node, "cachedInputPrice")?,
+        request_price: optional_text(node, "requestPrice")?,
+        context_size: optional_count(node, "contextSize")?,
+        max_output: optional_count(node, "maxOutput")?,
+        catalogued_output: optional_count(node, "cataloguedOutput")?,
+        streaming: flag(node, "streaming")?,
+        tools: flag(node, "tools")?,
+        forces_function: node.get("forcesFunction") is .Some(_),
+        json_output: flag(node, "jsonOutput")?,
+        json_output_schema: flag(node, "jsonOutputSchema")?,
+        reasoning: flag(node, "reasoning")?,
+        answers: if node.get("answers") is .Some(found) { .Some(parse_answers(found)?) } else { .None },
+        max_temperature: optional_number(node, "maxTemperature")?,
+        deactivated_at_ms: optional_time(node, "deactivatedAtMs")?,
+        replaced_by: optional_text(node, "replacedBy")?,
+        caching: if node.get("caching") is .Some(found) { gateway.prompt_usage.parse_caching(found)? } else { gateway.prompt_usage.Caching {} },
+        charges: !gateway.completion.is_truthy(node.get("costsNothing")),
+        inference_location: optional_text(node, "inferenceLocation")?,
+        data_policy: if node.get("dataPolicy") is .Some(found) { .Some(gateway.compliance.parse_override(found)) } else { .None },
+        native: flag(node, "native")?,
+        regions: optional_count(node, "regions")? ?? 0,
+        is_aggregate: node.get("aggregate") is .Some(_),
+    }
+}
+
+pub fn parse_wire(name: str) -> gateway.types.Wire fails { Invalid } {
+    match name {
+        "openai" => .OpenAi,
+        "responses" => .Responses,
+        "anthropic" => .Anthropic,
+        "google" => .Google,
+        "converse" => .Converse,
+        "agent" => .Agent,
+        "image" => .Image,
+        _ => fail Invalid { field: "wire" },
+    }
+}
+
+priv fn parse_provider(node: std.json.DocNode) -> gateway.types.Provider fails { Invalid } {
+    gateway.types.Provider {
+        id: text(node, "id")?,
+        name: text(node, "name")?,
+        forwards_safety_identifier: flag(node, "forwardsSafetyIdentifier")?,
+        filters: node.get("filters").is_some() && flag(node, "filters")?,
+        credentials: if node.get("credentials") is .Some(access) { .Some(gateway.endpoint.parse_access(access)?) } else { .None },
+        video_base: optional_text(node, "videoBase")?,
+        compliance: if node.get("rules") is .Some(rules) { .Some(gateway.compliance.parse_facts(node, rules)) } else { .None },
+        eu: if node.get("rules") is .Some(rules) { gateway.eu.parse_places(rules)? } else { gateway.eu.Places {} },
+        call: if node.get("call") is .Some(call) { gateway.calls.parse(call)? } else { gateway.calls.Call {} },
+        cache: gateway.smart.Cache {
+            idle_seconds: optional_number(node, "cacheIdleSeconds")?,
+            extended_idle_seconds: optional_number(node, "cacheExtendedIdleSeconds")?,
+            survives_effort: gateway.completion.is_truthy(node.get("keepsCacheOnEffortChange")),
+        },
+    }
+}
+
+/// The `answers` of a mapping, written by `scripts/export/answers.mjs`.
+pub fn parse_answers(node: std.json.DocNode) -> gateway.types.Traits fails { Invalid } {
+    gateway.types.Traits {
+        reasoning: flag(node, "reasoning")?,
+        reads_service_tier: flag(node, "readsServiceTier")?,
+        rebuilds_without_id: flag(node, "rebuildsWithoutId")?,
+        unwraps_json_fences: flag(node, "unwrapsJsonFences")?,
+        sums_total_tokens: flag(node, "sumsTotalTokens")?,
+        maps_stream_finish_reasons: flag(node, "mapsStreamFinishReasons")?,
+        renames_tool_stops: flag(node, "renamesToolStops")?,
+        renames_streamed_tool_stops: flag(node, "renamesStreamedToolStops")?,
+        keeps_finish_reasons: flag(node, "keepsFinishReasons")?,
+        reads_first_choice: flag(node, "readsFirstChoice")?,
+        needs_choices: flag(node, "needsChoices")?,
+        keeps_annotations: flag(node, "keepsAnnotations")?,
+        takes_typed_text: flag(node, "takesTypedText")?,
+        streams_typed_text: flag(node, "streamsTypedText")?,
+        ignores_cache_writes: flag(node, "ignoresCacheWrites")?,
+        reads_cache_creation: flag(node, "readsCacheCreation")?,
+        adds_orchestration: flag(node, "addsOrchestration")?,
+        logs_client_calls: flag(node, "logsClientCalls")?,
+        knows_typed_events: flag(node, "knowsTypedEvents")?,
+        drops_filter_event: flag(node, "dropsFilterEvent")?,
+        reads_sources: flag(node, "readsSources")?,
+        takes_back_calls: flag(node, "takesBackCalls")?,
+        splits_thinking: flag(node, "splitsThinking")?,
+        heals_json: flag(node, "healsJson")?,
+        ignores_images: gateway.completion.is_truthy(node.get("ignoresImages")),
+    }
+}
+
+pub fn array(node: std.json.DocNode, field: str) -> std.json.DocNode from { node } fails { Invalid } {
+    if node.get(field) is .Some(value) && value.is_array() { return value }
+    fail Invalid { field: field.clone() }
+}
+
+pub fn texts(node: std.json.DocNode, field: str) -> Vec<str> fails { Invalid } {
+    let list = array(node, field)?
+    let found: Vec<str> = []
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        let .Some(value) = item.as_str() else { fail Invalid { field: field.clone() } }
+        found.push(move value)
+    }
+    found
+}
+
+pub fn text(node: std.json.DocNode, field: str) -> str fails { Invalid } {
+    let .Some(value) = optional_text(node, field)? else { fail Invalid { field: field.clone() } }
+    value
+}
+
+pub fn flag(node: std.json.DocNode, field: str) -> bool fails { Invalid } {
+    if node.get(field) is .Some(value) && value.as_bool() is .Some(set) { return set }
+    fail Invalid { field: field.clone() }
+}
+
+pub fn optional_text(node: std.json.DocNode, field: str) -> Option<str> fails { Invalid } {
+    let .Some(value) = node.get(field) else { return .None }
+    let .Some(found) = value.as_str() else { fail Invalid { field: field.clone() } }
+    .Some(found)
+}
+
+pub fn optional_count(node: std.json.DocNode, field: str) -> Option<u64> fails { Invalid } {
+    let .Some(value) = node.get(field) else { return .None }
+    let .Some(found) = value.as_u64() else { fail Invalid { field: field.clone() } }
+    .Some(found)
+}
+
+pub fn optional_number(node: std.json.DocNode, field: str) -> Option<f64> fails { Invalid } {
+    let .Some(value) = node.get(field) else { return .None }
+    let .Some(found) = value.as_f64() else { fail Invalid { field: field.clone() } }
+    .Some(found)
+}
+
+pub fn optional_time(node: std.json.DocNode, field: str) -> Option<i64> fails { Invalid } {
+    let .Some(value) = node.get(field) else { return .None }
+    let .Some(found) = value.as_i64() else { fail Invalid { field: field.clone() } }
+    .Some(found)
+}

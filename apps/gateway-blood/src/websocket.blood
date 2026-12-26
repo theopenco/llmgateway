@@ -1,0 +1,293 @@
+/// WebSocket frames the way `ws` reads and writes them (`receiver.js`, `sender.js`): its rules in its order, with its
+/// limits, close codes and messages. A [[Reader]] is fed whatever arrived and keeps nothing but the message it is in, so
+/// an idle connection costs no buffer.
+namespace gateway.websocket
+
+/// What the peer may send.
+@derive(Copy)
+pub struct Rules {
+    /// The peer is a client: its frames have to be masked, and ours must not be.
+    pub is_server: bool,
+    /// The most bytes of a message (`maxPayload`). 0 for no limit.
+    pub most_bytes: u64 = 8_388_608,
+    /// The most frames of a message.
+    pub most_fragments: u64 = 16_384,
+    /// The most reads a part of a frame may take.
+    pub most_reads: u64 = 262_144,
+}
+
+pub enum Incoming {
+    /// A whole message. Text is valid UTF-8.
+    Message { data: std.bytes.Bytes, is_binary: bool },
+    Ping(std.bytes.Bytes),
+    Pong,
+    /// The peer's close frame, with 1005 if it names no code. Whatever comes after it is ignored.
+    Goodbye { code: u16, reason: str },
+    /// The peer broke the rules. `code` is what it is to be told; whatever comes after it is ignored.
+    Broken { code: u16, message: str },
+}
+
+priv const CONTINUATION: u8 = 0
+pub const TEXT: u8 = 1
+pub const BINARY: u8 = 2
+pub const CLOSE: u8 = 8
+pub const PING: u8 = 9
+pub const PONG: u8 = 10
+
+/// What `ws` reports for a close frame without a code, and for a connection that ends without a close frame.
+pub const NO_CODE: u16 = 1005
+pub const NO_GOODBYE: u16 = 1006
+
+/// The part of a frame that is being read.
+@derive(Copy, Eq)
+priv enum Stage {
+    Info,
+    Length16,
+    Length64,
+    Mask,
+    Payload,
+}
+
+pub struct Reader {
+    rules: Rules,
+    /// There if `permessage-deflate` was agreed on.
+    inflater: Option<gateway.websocket_inflate.Inflater> = .None,
+    stage: Stage = .Info,
+    /// The bytes of a part of the header that have come so far.
+    held: [u8; 8] = [0; 8],
+    held_len: u64 = 0,
+    is_final: bool = false,
+    is_masked: bool = false,
+    /// The message is compressed, which its first frame says.
+    is_compressed: bool = false,
+    opcode: u8 = 0,
+    /// The opcode of the message whose frames are coming in, 0 between messages.
+    fragmented: u8 = 0,
+    key: [u8; 4] = [0; 4],
+    length: u64 = 0,
+    /// How much of the payload has come.
+    arrived: u64 = 0,
+    /// The payloads of the message together.
+    total: u64 = 0,
+    fragments: u64 = 0,
+    message: std.bytes.Bytes = std.bytes.Bytes.new(),
+    control: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Reads since a part was last complete, and where in the current one that was.
+    reads: u64 = 0,
+    mark: u64 = 0,
+    is_over: bool = false,
+}
+
+pub fn Reader.new(rules: Rules, move inflater: Option<gateway.websocket_inflate.Inflater> = .None) -> Reader { Reader { rules, inflater } }
+
+/// Whether nothing that still comes matters.
+pub fn Reader.is_done(r: Reader) -> bool { r.is_over }
+
+/// Takes the next thing out of `chunk`, which is what one read brought, from `at` on. Begin each chunk with an `at`
+/// of 0 and call again until it answers none: then the chunk is used up.
+pub fn Reader.next(mut r: Reader, chunk: [u8], mut at: u64) -> Option<Incoming> {
+    if at == 0 && !r.is_over && chunk.len() > 0 {
+        if r.rules.most_reads > 0 && r.reads >= r.rules.most_reads { return r.broken(1008, "Too many buffered chunks") }
+        r.mark = 0
+    }
+    while !r.is_over {
+        let stage = r.stage
+        let found: Option<Incoming> = match stage {
+            .Info => {
+                if !hold(mut r, chunk, mut at, 2) { break }
+                read_info(mut r)
+            },
+            .Length16 => {
+                if !hold(mut r, chunk, mut at, 2) { break }
+                r.length = std.bytes.load_u16_be(r.held, 0).to_u64()
+                have_length(mut r)
+            },
+            .Length64 => {
+                if !hold(mut r, chunk, mut at, 8) { break }
+                r.length = std.bytes.load_u64_be(r.held, 0)
+                // JavaScript cannot count further.
+                if r.length > 0x1f_ffff_ffff_ffff { r.broken(1009, "Unsupported WebSocket frame: payload length > 2^53 - 1") } else { have_length(mut r) }
+            },
+            .Mask => {
+                if !hold(mut r, chunk, mut at, 4) { break }
+                r.key = [r.held[0], r.held[1], r.held[2], r.held[3]]
+                r.stage = .Payload
+                .None
+            },
+            .Payload => {
+                let n = std.num.min(r.length - r.arrived, chunk.len() - at)
+                if n > 0 {
+                    let key: [u8; 4] = if r.is_masked { rotated(r.key, r.arrived) } else { [0; 4] }
+                    if r.opcode >= CLOSE { push_masked(mut r.control, chunk[at..(at + n)], key) } else { push_masked(mut r.message, chunk[at..(at + n)], key) }
+                    r.arrived += n
+                    at += n
+                }
+                if r.arrived < r.length { break }
+                r.reads = 0
+                r.mark = at
+                finish_frame(mut r)
+            },
+        }
+        if found is .Some(_) { return found }
+    }
+    if r.is_over {
+        at = chunk.len()
+    } else if at > r.mark {
+        r.reads += 1
+        r.mark = at
+    }
+    .None
+}
+
+/// Collects `n` bytes of the header.
+priv fn hold(mut r: Reader, chunk: [u8], mut at: u64, n: u64) -> bool {
+    while r.held_len < n && at < chunk.len() {
+        r.held[r.held_len] = chunk[at]
+        r.held_len += 1
+        at += 1
+    }
+    if r.held_len < n { return false }
+    r.held_len = 0
+    r.reads = 0
+    r.mark = at
+    true
+}
+
+/// Gives up on the peer.
+priv fn Reader.broken(mut r: Reader, code: u16, message: str) -> Option<Incoming> {
+    r.is_over = true
+    r.message = std.bytes.Bytes.new()
+    r.control = std.bytes.Bytes.new()
+    r.inflater = .None
+    .Some(.Broken { code, message: message.clone() })
+}
+
+priv fn Reader.misframed(mut r: Reader, what: str) -> Option<Incoming> { r.broken(1002, "Invalid WebSocket frame: $what") }
+
+/// The first two bytes of a frame.
+priv fn read_info(mut r: Reader) -> Option<Incoming> {
+    let first = r.held[0]
+    let second = r.held[1]
+    if first & 0x30 != 0 { return r.misframed("RSV2 and RSV3 must be clear") }
+    let is_compressed = first & 0x40 != 0
+    if is_compressed && r.inflater is .None { return r.misframed("RSV1 must be clear") }
+    r.is_final = first & 0x80 != 0
+    r.opcode = first & 0x0f
+    r.length = (second & 0x7f).to_u64()
+    if r.opcode == CONTINUATION {
+        if is_compressed { return r.misframed("RSV1 must be clear") }
+        if r.fragmented == 0 { return r.misframed("invalid opcode 0") }
+        r.opcode = r.fragmented
+    } else if r.opcode == TEXT || r.opcode == BINARY {
+        if r.fragmented != 0 { return r.misframed("invalid opcode ${r.opcode}") }
+        r.is_compressed = is_compressed
+    } else if r.opcode >= CLOSE && r.opcode <= PONG {
+        if !r.is_final { return r.misframed("FIN must be set") }
+        if is_compressed { return r.misframed("RSV1 must be clear") }
+        if r.length > 125 || (r.opcode == CLOSE && r.length == 1) { return r.misframed("invalid payload length ${r.length}") }
+    } else {
+        return r.misframed("invalid opcode ${r.opcode}")
+    }
+    if !r.is_final && r.fragmented == 0 { r.fragmented = r.opcode }
+    r.is_masked = second & 0x80 != 0
+    if r.rules.is_server && !r.is_masked { return r.misframed("MASK must be set") }
+    if !r.rules.is_server && r.is_masked { return r.misframed("MASK must be clear") }
+    if r.length < 126 { return have_length(mut r) }
+    r.stage = if r.length == 126 { .Length16 } else { .Length64 }
+    .None
+}
+
+priv fn have_length(mut r: Reader) -> Option<Incoming> {
+    if r.opcode < CLOSE {
+        // Without a limit the sum may grow, but not over the edge.
+        r.total = std.num.min(r.total, 1u64 << 60) + r.length
+        if r.rules.most_bytes > 0 && r.total > r.rules.most_bytes { return r.broken(1009, "Max payload size exceeded") }
+    }
+    r.arrived = 0
+    r.stage = if r.is_masked { .Mask } else { .Payload }
+    .None
+}
+
+/// The payload is complete.
+priv fn finish_frame(mut r: Reader) -> Option<Incoming> {
+    r.stage = .Info
+    if r.opcode >= CLOSE {
+        let data = std.mem.replace(mut r.control, std.bytes.Bytes.new())
+        if r.opcode == PING { return .Some(.Ping(data)) }
+        if r.opcode == PONG { return .Some(.Pong) }
+        return read_goodbye(mut r, data)
+    }
+    r.fragments += 1
+    if r.rules.most_fragments > 0 && r.fragments > r.rules.most_fragments { return r.broken(1008, "Too many message fragments") }
+    if !r.is_final { return .None }
+    let data = std.mem.replace(mut r.message, std.bytes.Bytes.new())
+    r.total = 0
+    r.fragments = 0
+    r.fragmented = 0
+    if r.is_compressed {
+        let .Some(inflater) = std.mem.replace(mut r.inflater, .None) else { return r.misframed("RSV1 must be clear") }
+        let most = if r.rules.most_bytes > 0 { r.rules.most_bytes } else { std.u64.MAX }
+        data = gateway.websocket_inflate.message(mut inflater, data, most) catch {
+            gateway.websocket_inflate.Fault.TooLarge => return r.broken(1009, "Max payload size exceeded"),
+            gateway.websocket_inflate.Fault.Invalid(what) => return r.broken(1007, what),
+        }
+        r.inflater = .Some(inflater)
+    }
+    let is_binary = r.opcode == BINARY
+    if !is_binary && !std.bytes.is_valid_utf8(data) { return r.broken(1007, "Invalid WebSocket frame: invalid UTF-8 sequence") }
+    .Some(.Message { data, is_binary })
+}
+
+priv fn read_goodbye(mut r: Reader, data: std.bytes.Bytes) -> Option<Incoming> {
+    if data.len() < 2 {
+        r.is_over = true
+        return .Some(.Goodbye { code: NO_CODE, reason: "" })
+    }
+    let code = std.bytes.load_u16_be(data, 0)
+    if !is_valid_code(code) { return r.misframed("invalid status code $code") }
+    let reason: str = std.bytes.to_str(data.view_of()[2..]) catch { _ => return r.broken(1007, "Invalid WebSocket frame: invalid UTF-8 sequence") }
+    r.is_over = true
+    .Some(.Goodbye { code, reason })
+}
+
+/// Whether a close frame may carry this code.
+pub fn is_valid_code(code: u16) -> bool { (code >= 1000 && code <= 1014 && code != 1004 && code != NO_CODE && code != NO_GOODBYE) || (code >= 3000 && code <= 4999) }
+
+/// The key for the bytes of a payload from `from` on.
+priv fn rotated(key: [u8; 4], from: u64) -> [u8; 4] { [key[from & 3], key[(from + 1) & 3], key[(from + 2) & 3], key[(from + 3) & 3]] }
+
+/// Appends `src` with each byte changed by the key, which repeats. A key of zeros changes nothing.
+priv fn push_masked(mut out: std.bytes.Bytes, src: [u8], key: [u8; 4]) {
+    if key[0] | key[1] | key[2] | key[3] == 0 {
+        out.push_bytes(src)
+        return
+    }
+    let pad: [u8; 256] = [0; 256]
+    for i in 0u64..256 { pad[i] = key[i & 3] }
+    let _ = out.write_spare(src.len()) { mut w =>
+        let at: u64 = 0
+        while at < src.len() {
+            let n = std.num.min(src.len() - at, 256u64)
+            w.push_xor(src[at..(at + n)], pad[0..n])
+            at += n
+        }
+    }
+}
+
+// Writing
+
+/// Appends a frame that is a message of its own. `mask` is for frames to a server.
+pub fn push_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8], mask: Option<[u8; 4]>) { http.ws_encode_frame_into(mut out, true, opcode, payload, mask) }
+
+/// The longest reason a close frame has room for. `ws` refuses to send a longer one.
+pub const MOST_REASON: u64 = 123
+
+/// Appends a close frame, an empty one for [[NO_CODE]].
+pub fn push_goodbye(mut out: std.bytes.Bytes, code: u16, reason: str, mask: Option<[u8; 4]>) {
+    let payload = std.bytes.Bytes.with_capacity(2 + reason.len())
+    if code != NO_CODE {
+        payload.push_u16_be(code)
+        payload.push_str(reason)
+    }
+    push_frame(mut out, CLOSE, payload, mask)
+}

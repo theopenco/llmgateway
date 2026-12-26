@@ -1,0 +1,111 @@
+/// What a client of the AI SDK gets of its chat: the second half of the handler of `aisdk.ts`. What it says is in
+/// [[gateway.aisdk]] and [[gateway.aisdk_stream]], this decides when.
+namespace gateway.aisdk_surface
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// The chat has not answered yet.
+    Asked,
+    /// It has refused, and its words are still coming.
+    Refused,
+    /// Its answer is one text.
+    Whole,
+    Events,
+    Over,
+}
+
+pub struct State {
+    /// The client has asked for a stream.
+    streamed: bool,
+    /// The model as the client named it.
+    model: str,
+    version: u64,
+    /// What of the call was left out, a JSON list.
+    warnings: std.bytes.Bytes,
+    search: Option<str>,
+    phase: Phase = .Asked,
+    status: u16 = 0,
+    /// The header lines the chat's answer adds to ours.
+    lines: str = "",
+    /// What has come and is no whole answer, or no whole line.
+    held: std.bytes.Bytes = std.bytes.Bytes.new(),
+    stream: gateway.aisdk_stream.State,
+}
+
+/// `repeats_raw` is the client's wish to see the chunks as they came.
+pub fn State.new(streamed: bool, model: str, version: u64, move built: gateway.aisdk.Built, repeats_raw: bool) -> State {
+    let stream = gateway.aisdk_stream.State.new(version, built.search.clone(), repeats_raw)
+    State { streamed, model: model.clone(), version, warnings: built.warnings, search: built.search, stream }
+}
+
+pub fn State.hear(mut s: State, news: gateway.surface.News, mut entropy: gateway.ids.Entropy, mut out: gateway.surface.Out) needs { std.sys.Random } {
+    match news {
+        .Head { status, headers } => {
+            s.status = status
+            s.lines = gateway.messages_surface.limit_lines(headers)
+            let is_good = status >= 200 && status < 300
+            s.phase = if !is_good { .Refused } else if s.streamed { .Events } else { .Whole }
+            if !(s.phase is .Events) { return }
+            for header in headers { if header.name == "x-llmgateway-cache" && !header.value.is_empty() { s.lines.push("x-llmgateway-cache: ${header.value}\r\n") } }
+            out.head = .Some(gateway.surface.Head { status: 200, lines: "${s.lines}${gateway.messages_surface.EVENTS}", is_stream: true })
+            let parts = gateway.aisdk_stream.Parts.new()
+            gateway.aisdk_stream.push_start(mut parts, s.warnings)
+            say(parts, mut out)
+        },
+        .Piece(bytes) => {
+            s.held.push_bytes(bytes)
+            if s.phase is .Events { feed(mut s, mut entropy, mut out) }
+        },
+        .Whole => {
+            if s.phase is .Events {
+                close(mut s, .None, mut out)
+            } else if s.phase is .Refused {
+                // The answer of a request within the process has no words for its status.
+                let words = gateway.aisdk.inner_message(s.held, "")
+                out.answer(gateway.aisdk.status_code(s.status.to_u64()).to_u16(), s.lines, gateway.aisdk.error_body(s.status.to_u64(), words, .Some(s.model.clone())))
+            } else if (try gateway.value.parse(s.held)).ok() is .Some(answer) {
+                out.answer(200, s.lines, gateway.aisdk.generate_result(answer, s.version, s.warnings, s.search, mut entropy))
+            } else {
+                fail_whole(s, mut out)
+            }
+        },
+        .Broken(why) => if s.phase is .Events { close(mut s, .Some(why.clone()), mut out) } else { fail_whole(s, mut out) },
+        .Tick | .Errand(_) => {},
+    }
+    if out.is_over { s.phase = .Over }
+}
+
+/// Nobody expected this: the answer of `app.onError`.
+priv fn fail_whole(s: State, mut out: gateway.surface.Out) { out.answer(500, s.lines, gateway.desk.error_body("", gateway.refuse.unexpected())) }
+
+/// Translates the lines that are whole.
+priv fn feed(mut s: State, mut entropy: gateway.ids.Entropy, mut out: gateway.surface.Out) needs { std.sys.Random } {
+    let parts = gateway.aisdk_stream.Parts.new()
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(s.held, from, s.held.len(), '\n')
+        if end >= s.held.len() { break }
+        s.stream.on_line(s.held.view_of()[from..end], mut parts, mut entropy)
+        from = end + 1
+    }
+    s.held.consume(from)
+    say(parts, mut out)
+}
+
+/// The last parts. Without a `finish` the AI SDK would wait forever, so it comes after an error as well.
+priv fn close(mut s: State, why: Option<str>, mut out: gateway.surface.Out) {
+    let parts = gateway.aisdk_stream.Parts.new()
+    if why is .Some(words) { gateway.aisdk_stream.push_error(mut parts, .Object([gateway.value.named("message", .Text(words.clone()))])) }
+    s.stream.finish(mut parts)
+    say(parts, mut out)
+    out.is_over = true
+}
+
+/// Each part is an event of its own.
+priv fn say(parts: gateway.aisdk_stream.Parts, mut out: gateway.surface.Out) {
+    for at in 0..parts.len() {
+        out.body.push_str("data: ")
+        out.body.push_bytes(parts.at(at))
+        out.body.push_str("\n\n")
+    }
+}

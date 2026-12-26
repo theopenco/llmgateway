@@ -1,0 +1,388 @@
+/// The Anthropic Messages API against the TypeScript gateway, recorded by `golden/anthropic/`.
+namespace gateway.anthropic_tests
+
+priv const BODIES: str = "testdata/anthropic-bodies.json"
+priv const ANSWERS: str = "testdata/anthropic-answers.json"
+priv const STREAMS: str = "testdata/anthropic-streams.json"
+priv const REPLAYS: str = "testdata/anthropic-replays.json"
+
+@derive(Copy)
+priv struct Broken {}
+
+priv fn load_catalogue() -> gateway.catalogue.Catalogue needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, gateway.catalogue.Invalid } {
+    gateway.catalogue.parse(std.sys.Fs.read("testdata/anthropic-catalogue.json")?)?
+}
+
+/// The route of `provider/model`.
+priv fn route_to(catalogue: gateway.catalogue.Catalogue, label: str) -> gateway.types.Route fails { Broken } {
+    for model in catalogue.models {
+        for mapping in model.providers {
+            if "${mapping.provider_id}/${model.id}" != label { continue }
+            return gateway.types.Route {
+                model: model.clone()
+                mapping: mapping.clone()
+                provider_id: mapping.provider_id.clone()
+                label: label.clone()
+            }
+        }
+    }
+    fail Broken {}
+}
+
+priv fn request(name: str, body: str) -> gateway.types.ChatRequest needs { std.test.Asserts } fails { Broken } {
+    match move gateway.chat_request.parse(body) {
+        .Native(found) => found,
+        _ => {
+            std.test.fail_msg("$name: not native")
+            fail Broken {}
+        },
+    }
+}
+
+/// The text number `key` of a case in `list`, with the names and the long runs written out.
+priv fn filled(root: std.json.DocNode, list: str, case: std.json.DocNode, key: str) -> str fails { Broken } {
+    let .Some(texts) = root.get(list) else { fail Broken {} }
+    let .Some(number) = case.get(key) else { fail Broken {} }
+    let .Some(node) = texts.at(number.as_u64() ?? std.u64.MAX) else { fail Broken {} }
+    let label = gateway.completion_tests.text(case, "label")
+    let slash = label.find("/") catch { std.NotFound { .. } => label.len() }
+    let text = (node.as_str() ?? "").replace("<<label>>", label).replace("<<signer>>", label[..slash])
+    text = text.replace("<<model>>", gateway.completion_tests.optional_text(case, "model") ?? "")
+    let .Some(fillers) = root.get("fillers") else { return text }
+    let fields = fillers.fields()
+    while fields.next(fillers) is .Some(field) { text = text.replace(field.key_str(), field.value.as_str() ?? "") }
+    text
+}
+
+priv fn check_bodies(path: str) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad, gateway.catalogue.Invalid, Broken } {
+    let catalogue = load_catalogue()?
+    let doc = std.json.Doc.parse(std.sys.Fs.read_text(path)?)?
+    let root = doc.root()
+    let .Some(cases) = root.get("cases") else { fail Broken {} }
+    let items = cases.elems()
+    while items.next(cases) is .Some(case) {
+        let label = gateway.completion_tests.text(case, "label")
+        let name = "$label ${gateway.completion_tests.text(case, "name")}"
+        let route = route_to(catalogue, label)?
+        let req = request(name, filled(root, "clients", case, "client")?)?
+        std.test.assert_eq("$name: refused", gateway.wire.refusal(req, route) is .Some(_), false)
+        let with = gateway.types.Outgoing {
+            safety_identifier: .Some(gateway.completion_tests.text(root, "safetyIdentifier"))
+            cache_mode: gateway.completion_tests.optional_text(case, "cacheMode") ?? "auto"
+            cache_ttl: gateway.completion_tests.optional_text(case, "cacheTtl") ?? "5m"
+        }
+        let out = std.bytes.Bytes.new()
+        gateway.anthropic.push_body(mut out, req, route, with)
+        gateway.completion_tests.check_same(name, out, filled(root, "bodies", case, "body")?)
+        out.clear()
+        gateway.anthropic.push_headers(mut out, req, route, with)
+        let betas = if gateway.completion_tests.optional_text(case, "betas") is .Some(names) { "\r\nanthropic-beta: $names" } else { "" }
+        gateway.completion_tests.check_same("$name: betas", out, betas)
+        std.test.assert_eq("$name: max_tokens", gateway.anthropic.max_tokens(req, route.mapping), gateway.completion_tests.number(case, "maxTokens") ?? 0.0)
+        std.test.assert_eq("$name: effort", gateway.anthropic.applied_effort(req, route.mapping), gateway.completion_tests.optional_text(case, "appliedEffort"))
+        let sampled = gateway.anthropic.sampling(req, route.mapping)
+        std.test.assert_eq("$name: temperature", sampled.temperature, gateway.completion_tests.number(case, "temperature"))
+        std.test.assert_eq("$name: top_p", sampled.top_p, gateway.completion_tests.number(case, "topP"))
+    }
+    cases.len()
+}
+
+test "bodies and beta headers match TypeScript's" {
+    provide { std.sys.Host } { assert check_bodies(BODIES)? > 200 }
+}
+
+// ---------------------------------------------------------------------------
+// Answers and streams
+// ---------------------------------------------------------------------------
+
+/// What a recorded answer went through: the caller's request, the route and the log row.
+priv struct Recorded {
+    name: str,
+    client: str,
+    upstream: str,
+    req: gateway.types.ChatRequest,
+    route: gateway.types.Route,
+}
+
+priv fn recorded(catalogue: gateway.catalogue.Catalogue, case: std.json.DocNode) -> Recorded needs { std.test.Asserts } fails { Broken } {
+    let name = gateway.completion_tests.text(case, "name")
+    let client = gateway.completion_tests.text(case, "client")
+    let route = route_to(catalogue, gateway.completion_tests.text(case, "label"))?
+    // The answer names the region too.
+    let from = client.find("\"model\":\"") catch { std.NotFound { .. } => client.len() }
+    if from + 9 < client.len() {
+        let to = client.find_from("\"", from + 9) catch { std.NotFound { .. } => from + 9 }
+        route.label = "${client[(from + 9)..to]}"
+    }
+    let req = request(name, gateway.completion_tests.text(case, "request"))?
+    Recorded { name: move name, client: move client, upstream: gateway.completion_tests.text(case, "upstream"), req: move req, route: move route }
+}
+
+priv fn row_of(case: std.json.DocNode) -> std.json.DocNode from { case } fails { Broken } {
+    let .Some(row) = case.get("row") else { fail Broken {} }
+    row
+}
+
+/// The client's bytes without the routing metadata, which the recording leaves out.
+priv fn without_metadata(client: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(client.len())
+    let from: u64 = 0
+    while from < client.len() {
+        let at = std.bytes.find(client, from, client.len(), b",\"metadata\":")
+        out.push_bytes(client[from..at])
+        from = std.bytes.find(client, at, client.len(), b"\nid: ")
+    }
+    out
+}
+
+/// A logged JSON value, `null` when there is none.
+priv fn logged_json(row: std.json.DocNode, key: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if row.get(key) is .Some(value) { gateway.completion.push_value(mut out, value) }
+    out
+}
+
+priv fn trouble_json(trouble: Option<gateway.completion.Trouble>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let .Some(found) = trouble else {
+        out.push_str("null")
+        return out
+    }
+    out.push_str("{\"statusCode\":${found.status},\"statusText\":")
+    gateway.js.push_str(mut out, found.status_text)
+    out.push_str(",\"responseText\":")
+    gateway.js.push_str(mut out, found.response_text)
+    out.push_byte('}')
+    out
+}
+
+/// Counts and costs as the caller settles them, which have to be the logged ones.
+priv fn priced(c: Recorded, row: std.json.DocNode, usage: gateway.types.Usage, content: str, tool_text: str, ending: gateway.costs.Ending, waived: bool) -> gateway.costs.Settled needs { std.test.Asserts } {
+    let discount = gateway.types.Discount { percent: "${gateway.completion_tests.number(row, "discount") ?? 0.0}" }
+    let .Some(prices) = c.route.mapping.prices else {
+        std.test.fail_msg("${c.name}: no prices")
+        return gateway.costs.Settled.nothing()
+    }
+    let settled = gateway.costs.settle(prices, usage, gateway.costs.Multiplier.from_discount(discount) ?? gateway.costs.Multiplier.full(), gateway.costs.Exchange {
+        prompt_tokens_estimate: c.req.prompt_tokens_estimate
+        prompt_text: c.req.prompt_text
+        completion_text: content
+        tool_text
+        ending
+        retain: true
+        sums_total: false
+        usage_after_finish: false
+    })
+    if waived { gateway.costs.waive(mut settled.costs) }
+    let want = gateway.completion_tests.costs_of(row)
+    std.test.assert_eq("${c.name}: input cost", settled.costs.input, want.input)
+    std.test.assert_eq("${c.name}: output cost", settled.costs.output, want.output)
+    std.test.assert_eq("${c.name}: cached cost", settled.costs.cached_input, want.cached_input)
+    std.test.assert_eq("${c.name}: write cost", settled.costs.cache_write_input, want.cache_write_input)
+    std.test.assert_eq("${c.name}: cost", settled.costs.total, want.total)
+    settled
+}
+
+/// The parts of a log row an answer decides, alike for whole answers and streams.
+priv fn check_row(name: str, row: std.json.DocNode, usage: gateway.types.Usage, reasoning_tokens: Option<u64>, verdict: gateway.completion.Verdict) needs { std.test.Asserts } {
+    std.test.assert_eq("$name: prompt", usage.prompt_tokens, gateway.completion_tests.tokens(row, "promptTokens"))
+    std.test.assert_eq("$name: completion", usage.completion_tokens, gateway.completion_tests.tokens(row, "completionTokens"))
+    std.test.assert_eq("$name: total", usage.total_tokens, gateway.completion_tests.tokens(row, "totalTokens"))
+    std.test.assert_eq("$name: reasoning tokens", reasoning_tokens, gateway.completion_tests.tokens(row, "reasoningTokens"))
+    std.test.assert_eq("$name: cached", usage.cached_tokens, gateway.completion_tests.tokens(row, "cachedTokens"))
+    std.test.assert_eq("$name: written", usage.cache_write_tokens, gateway.completion_tests.tokens(row, "cacheWriteTokens"))
+    std.test.assert_eq("$name: written for minutes", usage.cache_write_5m_tokens, gateway.completion_tests.tokens(row, "cacheWrite5mTokens"))
+    std.test.assert_eq("$name: written for an hour", usage.cache_write_1h_tokens, gateway.completion_tests.tokens(row, "cacheWrite1hTokens"))
+    std.test.assert_eq("$name: finish reason", verdict.finish_reason, gateway.completion_tests.optional_text(row, "finishReason"))
+    gateway.completion_tests.check_same("$name: unified", verdict.unified, gateway.completion_tests.text(row, "unifiedFinishReason"))
+    gateway.completion_tests.check_same("$name: failed", "${verdict.failed}", logged_json(row, "hasError"))
+    gateway.completion_tests.check_same("$name: error", until_buffer(trouble_json(verdict.trouble)), until_buffer(logged_json(row, "errorDetails")))
+}
+
+/// An error without the time and the state of the read buffer, which depends on how a stream was split.
+priv fn until_buffer(json: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(json[..std.bytes.find(json, 0, json.len(), b",\\\"bufferEnd")])
+    out
+}
+
+priv fn clock_in(root: std.json.DocNode) -> i64 {
+    if root.get("nowMs") is .Some(node) { node.as_i64() ?? 0 } else { 0 }
+}
+
+test "answers reach the client and the log as from TypeScript" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue()?
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(ANSWERS)?)?
+        let .Some(cases) = doc.root().get("cases") else { fail Broken {} }
+        let now_ms = clock_in(doc.root())
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let c = recorded(catalogue, case)?
+            let row = row_of(case)?
+            let reply = gateway.anthropic.read(c.upstream, c.route, now_ms) catch {
+                f => {
+                    let status = gateway.completion_tests.number(case, "status") ?? 0.0
+                    if status != 502.0 || f is .Unsupported { std.test.fail_msg("${c.name}: $f") }
+                    continue
+                }
+            }
+            if gateway.completion.should_heal(c.req, c.route) { gateway.completion.heal(mut reply) }
+            check_answer(c, reply, row)
+        }
+        assert cases.len() >= 60
+    }
+}
+
+/// Names and arguments of the calls in an answer, which are billed when nothing was counted.
+priv fn called_text(calls: str) -> str {
+    let all: str = ""
+    let doc = std.json.Doc.parse(calls) catch { std.json.Bad { .. } => return all }
+    let items = doc.root().elems()
+    while items.next(doc.root()) is .Some(call) {
+        let .Some(function) = call.get("function") else { continue }
+        all.push(gateway.completion_tests.optional_text(function, "name") ?? "")
+        all.push(gateway.completion_tests.optional_text(function, "arguments") ?? "")
+    }
+    all
+}
+
+priv fn check_answer(c: Recorded, reply: gateway.completion.Reply, row: std.json.DocNode) needs { std.test.Asserts } {
+    let verdict = gateway.completion.judge(reply, gateway.completion.transport_of(c.route), 200)
+    let meta = gateway.completion_tests.meta_of(row, "golden-request")
+    meta.label = c.route.label.clone()
+    let settled = priced(c, row, reply.usage, reply.content ?? "", called_text(reply.tool_calls ?? "[]"), .Whole, verdict.unbilled)
+    // The row stores the counts it shows, the client is told what storing the billed ones costs.
+    settled.costs.data_storage = gateway.costs.storage_cost(settled.costs.prompt_tokens, settled.costs.completion_tokens, true)
+    let out = std.bytes.Bytes.new()
+    gateway.completion.push(mut out, reply, meta, settled.costs)
+    gateway.completion_tests.check_same("${c.name}: client", without_metadata(out), without_metadata(c.client))
+    check_row(c.name, row, settled.usage, reply.reasoning_tokens, verdict)
+    std.test.assert_eq("${c.name}: content", reply.content, gateway.completion_tests.optional_text(row, "content"))
+    std.test.assert_eq("${c.name}: reasoning", reply.reasoning, gateway.completion_tests.optional_text(row, "reasoningContent"))
+    gateway.completion_tests.check_same("${c.name}: calls", reply.tool_calls ?? "null", logged_json(row, "toolResults"))
+    std.test.assert_eq("${c.name}: size", Option.Some(reply.body_length.to_f64()), gateway.completion_tests.number(row, "responseSize"))
+}
+
+// ---------------------------------------------------------------------------
+// Replayed thinking
+// ---------------------------------------------------------------------------
+
+/// The command `name` with the keys of `pins`, as recorded: one for all, or one for each.
+priv fn commands_for(name: str, prefix: str, pins: Vec<gateway.anthropic.ThinkingPin>) -> str {
+    let all: str = if name == "mget" { "[\"mget\"" } else { "" }
+    for pin in pins {
+        all.push(if name == "mget" { ",\"$prefix${pin.digest}\"" } else { "[\"set\",\"$prefix${pin.digest}\",\"{\\\"rejected\\\":true}\",\"EX\",\"86400\"]" })
+    }
+    if name == "mget" { all.push("]") }
+    all
+}
+
+test "refused thinking is remembered, asked for and left out like in TypeScript" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue()?
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(REPLAYS)?)?
+        let prefix = gateway.completion_tests.text(doc.root(), "keyPrefix")
+        let .Some(cases) = doc.root().get("cases") else { fail Broken {} }
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let name = gateway.completion_tests.text(case, "name")
+            let route = route_to(catalogue, gateway.completion_tests.text(case, "label"))?
+            let req = request(name, gateway.completion_tests.text(case, "request"))?
+            let pins = gateway.anthropic.thinking_pins(req)
+            let .Some(commands) = case.get("commands") else { fail Broken {} }
+            let raw = std.text.from_utf8_lossy(commands.raw_bytes())
+            assert raw.contains(commands_for("mget", prefix, pins))
+            if name.starts_with("refused") { assert raw.replace("],[", "][").contains(commands_for("set", prefix, pins)) }
+            // What Redis answered shows in the keys whose time starts anew.
+            let refused: Vec<str> = []
+            for pin in pins { if raw.contains("[\"expire\",\"$prefix${pin.digest}\",\"86400\"]") { refused.push(pin.signature.clone()) } }
+            assert refused.len() == (if name.starts_with("known as") { 3 } else if name.starts_with("known in part") { 2 } else { 0 })
+            let .Some(sent) = case.get("sent") else { fail Broken {} }
+            let bodies = sent.elems()
+            let nth: u64 = 0
+            while bodies.next(sent) is .Some(want) {
+                let with = gateway.types.Outgoing { safety_identifier: .Some("org_parity_t02"), without_thinking: nth > 0, rejected_thinking: refused.clone() }
+                let out = std.bytes.Bytes.new()
+                gateway.anthropic.push_body(mut out, req, route, with)
+                gateway.completion_tests.check_same("$name: body $nth", out, gateway.completion_tests.text(want, "body"))
+                out.clear()
+                gateway.anthropic.push_headers(mut out, req, route, with)
+                let betas = if gateway.completion_tests.optional_text(want, "betas") is .Some(names) { "\r\nanthropic-beta: $names" } else { "" }
+                gateway.completion_tests.check_same("$name: betas $nth", out, betas)
+                nth += 1
+            }
+        }
+        assert cases.len() == 8
+    }
+}
+
+/// Feeds a recorded stream in the given pieces and compares everything that comes of it.
+priv fn check_stream(c: Recorded, row: std.json.DocNode, cuts: [u64], now_ms: i64) needs { std.test.Asserts } {
+    let s = gateway.stream.Stream.for_route(c.req, c.route)
+    s.now_ms = now_ms
+    let bytes: [u8] = c.upstream
+    let out = std.bytes.Bytes.new()
+    let last: gateway.stream.Progress = .More
+    let from: u64 = 0
+    for cut in cuts {
+        last = gateway.stream.feed(mut s, bytes[from..cut], mut out)
+        from = cut
+        if !(last is .More | .FirstToken) { break }
+    }
+    if last is .More | .FirstToken { last = gateway.stream.feed(mut s, bytes[from..], mut out) }
+    if last is .More | .FirstToken { last = gateway.stream.end(mut s, mut out) }
+    let verdict = gateway.stream.judge(s, 200, c.route.provider_id, c.route.model.id, now_ms, true)
+    if last is .Rejected {
+        // An error at the start may be tried elsewhere, so the caller words it.
+        if s.rejection is .None { std.test.fail_msg("${c.name}: rejected without a reason, ${s.fault}") }
+        return
+    }
+    let settled = priced(c, row, s.usage, gateway.stream.logged_content(s), gateway.stream.tool_text(s), gateway.stream.ending(s), verdict.unbilled)
+    let meta = gateway.completion_tests.meta_of(row, "golden-request")
+    meta.label = c.route.label.clone()
+    match last {
+        .Done => gateway.stream.finish(mut s, meta, settled.costs, now_ms, mut out),
+        .Failed => gateway.stream.push_failure(mut s, mut out, false, true),
+        _ => std.test.fail_msg("${c.name}: no end"),
+    }
+    gateway.completion_tests.check_same("${c.name}: client", without_metadata(out), without_metadata(c.client))
+    check_row(c.name, row, settled.usage, gateway.stream.reasoning_tokens(s), verdict)
+    gateway.completion_tests.check_same("${c.name}: content", gateway.stream.logged_content(s), gateway.completion_tests.text(row, "content"))
+    let thoughts = std.text.from_utf8_lossy(s.reasoning)
+    gateway.completion_tests.check_same("${c.name}: reasoning", thoughts, gateway.completion_tests.optional_text(row, "reasoningContent") ?? "")
+    gateway.completion_tests.check_same("${c.name}: calls", gateway.stream.tool_calls(s) ?? "null", logged_json(row, "toolResults"))
+    std.test.assert_eq("${c.name}: size", Option.Some(gateway.stream.response_size(s).to_f64()), gateway.completion_tests.number(row, "responseSize"))
+}
+
+test "streams reach the client and the log as from TypeScript" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue()?
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(STREAMS)?)?
+        let .Some(cases) = doc.root().get("cases") else { fail Broken {} }
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) { check_stream(recorded(catalogue, case)?, row_of(case)?, [], clock_in(doc.root())) }
+        assert cases.len() >= 70
+    }
+}
+
+test "the split points of a stream do not change it" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue()?
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(STREAMS)?)?
+        let .Some(cases) = doc.root().get("cases") else { fail Broken {} }
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let c = recorded(catalogue, case)?
+            let cuts: Vec<u64> = []
+            for cut in 1..c.upstream.len() { cuts.push(cut) }
+            check_stream(c, row_of(case)?, cuts, clock_in(doc.root()))
+            let step = 1 + c.upstream.len() / 40
+            let cut: u64 = 1
+            while cut < c.upstream.len() {
+                check_stream(c, row_of(case)?, [cut], clock_in(doc.root()))
+                cut += step
+            }
+        }
+    }
+}

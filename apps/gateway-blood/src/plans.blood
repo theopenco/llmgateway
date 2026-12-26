@@ -1,0 +1,345 @@
+/// Subscriptions: DevPass for coding agents and the chat plans. What an organization may still spend, what its
+/// plan leaves out, and the words of each refusal (`resolve-provider-context.ts`, `dev-plans.ts`).
+///
+/// Everything here is pure, so that chats and the endpoints on the desk decide alike.
+namespace gateway.plans
+
+priv const HOUR_MS: i64 = 3_600_000
+priv const DAY_MS: i64 = 86_400_000
+priv const WEEK_MS: i64 = 604_800_000
+
+/// `organization.kind`: what the organization was made for. It never changes, also when its plan ends. A kind nobody here
+/// knows has the usual limits, but no caps on what it spends.
+@derive(Copy, Eq, Show)
+pub enum Kind { Default, Devpass, Chat, Other }
+
+pub fn Kind.of(name: str) -> Kind {
+    match name {
+        "default" => .Default,
+        "devpass" => .Devpass,
+        "chat" => .Chat,
+        _ => .Other,
+    }
+}
+
+/// What was spent since a moment. A window that is over, or was never opened, has nothing spent in it.
+@derive(Copy)
+pub struct Window {
+    pub used: f64 = 0.0,
+    pub since_ms: Option<i64> = .None,
+}
+
+/// The plans of an organization. The default is an organization that pays as it goes.
+pub struct Plans {
+    pub kind: Kind = .Default,
+    /// `lite`, `pro` or `max`; `none` without a coding plan.
+    pub dev: str = "none",
+    /// The credits of a cycle, as Postgres writes them: the shares below are taken from the exact number.
+    pub dev_limit: str = "0",
+    pub dev_used: f64 = 0.0,
+    pub dev_ends_ms: Option<i64> = .None,
+    /// Whether the organization goes on with its own credits once the plan is used up.
+    pub overflows: bool = false,
+    /// Whether requests that name no processing tier ask for `flex`.
+    pub prefers_flex: bool = false,
+    /// What went to premium models this week, and to all models today.
+    pub week: Window = Window {},
+    pub day: Window = Window {},
+    /// `starter`, `plus` or `pro`; `none` without a chat plan.
+    pub chat: str = "none",
+    pub chat_limit: f64 = 0.0,
+    pub chat_used: f64 = 0.0,
+    pub chat_ends_ms: Option<i64> = .None,
+    /// Set by [[without_credits]]: what the plans were still decides on models and keys.
+    pub was_coding: bool = false,
+    pub had_plan: bool = false,
+}
+
+/// What a coding plan of one tier may spend.
+pub struct Tier {
+    pub name: str,
+    /// Credits of a cycle where the organization has no stored limit, before the operator's multiplier.
+    pub price: f64,
+    /// Shares of a cycle's credits for premium models in a week, and for all models in a day.
+    pub weekly: gateway.scores.Num,
+    pub daily: gateway.scores.Num,
+}
+
+/// The rules of plans, which the catalogue has from TypeScript.
+@derive(Default)
+pub struct Rules {
+    pub tiers: Vec<Tier> = [],
+    /// USD per token from which on a model counts as premium.
+    pub premium_input: gateway.scores.Num = gateway.scores.ZERO,
+    pub premium_output: gateway.scores.Num = gateway.scores.ZERO,
+}
+
+pub fn parse_rules(node: std.json.DocNode) -> Rules fails { gateway.catalogue.Invalid } {
+    let rules = Rules { premium_input: number_at(node, "premiumInput")?, premium_output: number_at(node, "premiumOutput")? }
+    let list = gateway.catalogue.array(node, "tiers")?
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        rules.tiers.push(Tier {
+            name: gateway.catalogue.text(item, "name")?,
+            price: gateway.catalogue.optional_number(item, "price")? ?? 0.0,
+            weekly: number_at(item, "weekly")?,
+            daily: number_at(item, "daily")?,
+        })
+    }
+    rules
+}
+
+priv fn number_at(node: std.json.DocNode, field: str) -> gateway.scores.Num fails { gateway.catalogue.Invalid } {
+    let .Some(found) = gateway.scores.Num.parse(gateway.catalogue.text(node, field)?) else { fail gateway.catalogue.Invalid { field: field.clone() } }
+    found
+}
+
+/// Whether the rules of coding plans bind the organization's requests (`isDevPlan`).
+pub fn Plans.is_coding(p: Plans) -> bool { p.was_coding || (p.kind is .Devpass && p.dev != "none") }
+
+/// Whether models beyond the smallest chat plan are out of reach (`isStarterChatPlan`).
+pub fn Plans.is_starter(p: Plans) -> bool { p.kind is .Chat && p.chat == "starter" }
+
+/// Whether the platform's keys for plans serve the organization (`getOrganizationEnvVariant`).
+pub fn Plans.has_plan(p: Plans) -> bool { p.had_plan || p.is_coding() || (p.kind is .Chat && p.chat != "none") }
+
+/// The plans for a request the wallet of an end user pays, to which the developer's credits add nothing.
+pub fn Plans.without_credits(p: Plans) -> Plans { Plans { kind: p.kind, was_coding: p.is_coding(), had_plan: p.has_plan() } }
+
+/// Which of the flat limits count its requests (`getPlanClass`). One whose plan ended keeps them.
+pub fn Plans.class(p: Plans) -> Kind {
+    if p.kind is .Devpass | .Chat { return p.kind }
+    if p.dev != "none" { return .Devpass }
+    if p.chat != "none" { .Chat } else { .Default }
+}
+
+/// The credits a request may draw on, in USD.
+@derive(Copy)
+pub struct Credits {
+    pub regular: f64,
+    pub dev: f64,
+    pub chat: f64,
+    pub total: f64,
+}
+
+/// `getAvailableCredits`. `balance` is the organization's own, which a coding plan only touches when it was told
+/// that it may.
+pub fn Plans.credits(p: Plans, balance: f64) -> Credits {
+    let regular: f64 = if p.dev == "none" || p.overflows { balance } else { 0.0 }
+    let dev: f64 = if p.dev == "none" { 0.0 } else { number(p.dev_limit) - p.dev_used }
+    let chat: f64 = if p.chat == "none" { 0.0 } else { p.chat_limit - p.chat_used }
+    Credits { regular, dev, chat, total: regular + dev + chat }
+}
+
+/// Whether `findOrganizationById` reads the organization again: there the own balance always counts.
+pub fn Plans.is_exhausted(p: Plans, balance: f64) -> bool {
+    let left = p.credits(balance)
+    balance + left.dev + left.chat <= 0.0
+}
+
+priv fn number(text: str) -> f64 { std.num.parse_f64(text) catch { std.Malformed { .. } => 0.0 } }
+
+priv fn refuse(status: u16, move message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status, message } }
+
+// Allowances
+
+/// The refusal of an organization whose plan has nothing left. `None` without a plan, when only its balance is
+/// empty. Ask once nothing is left at all. `prefix` is what a hybrid project says first.
+pub fn Plans.exhausted_refusal(p: Plans, balance: f64, prefix: str) -> Option<gateway.auth.Refusal> {
+    let left = p.credits(balance)
+    if p.chat != "none" && left.chat <= 0.0 && left.dev <= 0.0 {
+        return .Some(refuse(402, "${prefix}Chat Plan credit limit reached. Upgrade your plan or wait for renewal on ${renewal(p.chat_ends_ms)}."))
+    }
+    if p.dev == "none" || left.dev > 0.0 { return .None }
+    let hint: str = if p.overflows {
+        " Your pay-as-you-go balance is empty — top up credits from your DevPass dashboard to keep going."
+    } else if balance > 0.0 {
+        " You have $$${gateway.js.cents(balance)} in credits waiting — enable pay-as-you-go overflow in your DevPass dashboard to spend them."
+    } else {
+        " Or enable pay-as-you-go overflow in your DevPass dashboard to keep going past your allowance."
+    }
+    .Some(refuse(402, "${prefix}Dev Plan credit limit reached. Upgrade your plan or wait for renewal on ${renewal(p.dev_ends_ms)}.$hint"))
+}
+
+/// Which share of a cycle a cap grants.
+@derive(Copy, Eq)
+priv enum Share { Weekly, Daily }
+
+/// What a cap allows in one window, in USD. `multiplier` is the operator's `DEV_PLAN_CREDITS_MULTIPLIER`. `None` for a
+/// tier nobody sells, on which TypeScript throws.
+priv fn allowance(p: Plans, rules: Rules, share: Share, multiplier: f64) -> Option<f64> {
+    for tier in rules.tiers {
+        if tier.name != p.dev { continue }
+        let cycle = gateway.scores.Num.parse(p.dev_limit) ?? gateway.scores.ZERO
+        if !cycle.is_positive() { cycle = gateway.scores.Num.from_f64(tier.price * multiplier) }
+        return .Some(cycle.times(if share is .Weekly { tier.weekly } else { tier.daily }).to_f64())
+    }
+    .None
+}
+
+priv fn is_open(window: Window, length_ms: i64, now_ms: i64) -> bool {
+    if window.since_ms is .Some(since) { now_ms.saturating_sub(since) < length_ms } else { false }
+}
+
+/// `getDevPlanPremiumWeeklyLimit` and `getDevPlanDailyLimit`, in USD. `limit` is the organization's stored one.
+pub fn caps(tier: str, limit: str, rules: Rules, multiplier: f64) -> Option<(f64, f64)> {
+    let p = Plans { dev: tier.clone(), dev_limit: limit.clone() }
+    .Some((allowance(p, rules, .Weekly, multiplier)?, allowance(p, rules, .Daily, multiplier)?))
+}
+
+/// Whether the organization's own money pays for what a cap no longer allows.
+priv fn pays_itself(p: Plans, balance: f64) -> bool {
+    if !p.overflows { return false }
+    let left = p.credits(balance)
+    left.dev <= 0.0 || left.regular > 0.0
+}
+
+/// How long it takes until the share of the week, or of the day, is a new one.
+pub fn Plans.ms_until_reset(p: Plans, is_weekly: bool, now_ms: i64) -> i64 {
+    let since = (if is_weekly { p.week.since_ms } else { p.day.since_ms }) ?? now_ms
+    std.num.max(since.saturating_add(if is_weekly { WEEK_MS } else { DAY_MS }).saturating_sub(now_ms), 0i64)
+}
+
+/// The refusal of a premium model once the week's share is used up (`assertDevPlanPremiumCapNotExceeded`). Ask only
+/// for a model that is one at public prices, see [[is_premium]].
+pub fn Plans.weekly_refusal(p: Plans, balance: f64, rules: Rules, multiplier: f64, now_ms: i64) -> Option<gateway.auth.Refusal> {
+    if p.dev == "none" { return .None }
+    let .Some(limit) = allowance(p, rules, .Weekly, multiplier) else { return .Some(gateway.refuse.unexpected()) }
+    let used: f64 = if is_open(p.week, WEEK_MS, now_ms) { p.week.used } else { 0.0 }
+    if limit - used > 0.0 || pays_itself(p, balance) { return .None }
+    let hint: str = if p.overflows { " Pay-as-you-go overflow is enabled but your credits balance is empty — top up from your DevPass dashboard to keep premium models flowing." } else { "" }
+    let left = (p.week.since_ms ?? now_ms).saturating_add(WEEK_MS).saturating_sub(now_ms)
+    .Some(refuse(402, "You've used your weekly allowance for premium-tier models on the ${p.dev} plan. Redeem a Reset Pass from your dashboard for an instant reset, upgrade for a higher allowance, or use any standard model now. Resets in ${time_until(left)}.$hint"))
+}
+
+/// The same for all models once the day's share is used up (`assertDevPlanDailyCapNotExceeded`).
+pub fn Plans.daily_refusal(p: Plans, balance: f64, rules: Rules, multiplier: f64, now_ms: i64) -> Option<gateway.auth.Refusal> {
+    if p.dev == "none" { return .None }
+    let .Some(limit) = allowance(p, rules, .Daily, multiplier) else { return .Some(gateway.refuse.unexpected()) }
+    let used: f64 = if is_open(p.day, DAY_MS, now_ms) { p.day.used } else { 0.0 }
+    if limit - used > 0.0 || pays_itself(p, balance) { return .None }
+    let ends = (p.day.since_ms ?? now_ms).saturating_add(DAY_MS)
+    let hint: str = if p.overflows {
+        " Pay-as-you-go overflow is enabled but your credits balance is empty — top up from your DevPass dashboard to keep going."
+    } else if balance <= 0.0 {
+        " Enable pay-as-you-go overflow and top up credits in your DevPass dashboard to keep going past the daily usage cap."
+    } else {
+        " Enable pay-as-you-go overflow in your DevPass dashboard to keep going past the daily usage cap."
+    }
+    let upgrade: str = if p.dev == "max" { "" } else { " Upgrade for a higher daily allowance." }
+    .Some(refuse(402, "You've reached the daily pacing allowance on the ${p.dev} plan (daily usage cap: $$${gateway.js.cents(limit)} per rolling 24 hours). This cap applies to all models, independently of your monthly and weekly premium allowances. Daily allowance resets at ${gateway.queries.iso_time(ends, "Z")} — resets in ${time_until(ends.saturating_sub(now_ms))}.$upgrade$hint"))
+}
+
+/// What plans say about a model. The default is one that every organization may use.
+@derive(Default)
+pub struct Access {
+    /// Whether coding plans include it (`isCodingModel`).
+    pub coding: bool = false,
+    /// Whether the smallest chat plan leaves it out (`isChatPlanModelAllowed`).
+    pub beyond_starter: bool = false,
+    pub enterprise_only: bool = false,
+    /// The deployments that make it a premium model at the listed prices.
+    pub dear: Vec<Dear> = [],
+}
+
+pub fn parse_access(node: std.json.DocNode) -> Access fails { gateway.catalogue.Invalid } {
+    let access = Access {
+        coding: gateway.catalogue.flag(node, "coding")?,
+        beyond_starter: gateway.catalogue.flag(node, "beyondStarter")?,
+        enterprise_only: gateway.catalogue.flag(node, "enterpriseOnly")?,
+    }
+    let list = gateway.catalogue.array(node, "dear")?
+    let items = list.elems()
+    while items.next(list) is .Some(item) { access.dear.push(parse_dear(item)?) }
+    access
+}
+
+/// A deployment dear enough to make its model a premium one (`isPremiumModel`).
+pub struct Dear {
+    pub provider: str,
+    pub input: gateway.scores.Num = gateway.scores.ZERO,
+    pub output: gateway.scores.Num = gateway.scores.ZERO,
+}
+
+priv fn parse_dear(node: std.json.DocNode) -> Dear fails { gateway.catalogue.Invalid } {
+    Dear { provider: gateway.catalogue.text(node, "providerId")?, input: number_at(node, "input")?, output: number_at(node, "output")? }
+}
+
+/// Whether the deployment still is one after the public discount of its provider: the decimal fraction
+/// [[gateway.discounts.resolve]] finds without an organization.
+pub fn Dear.stays(d: Dear, rules: Rules, percent: str) -> bool {
+    let fraction = gateway.scores.Num.parse(percent) ?? gateway.scores.ZERO
+    let left = gateway.scores.ONE
+    if fraction.is_positive() && !gateway.scores.ONE.less_than(fraction) { left = left.minus(fraction) }
+    !d.input.times(left).less_than(rules.premium_input) || !d.output.times(left).less_than(rules.premium_output)
+}
+
+// What a plan leaves out
+
+/// Coding plans sell the standard and the flex tier alone.
+pub fn priority_refusal() -> gateway.auth.Refusal { refuse(403, "Service tier 'priority' is not available on coding plans. Use 'flex' or 'default'.") }
+
+/// Refused by `rejectRoute`, which leaves a log row of its own.
+pub fn targets_refusal() -> gateway.auth.Refusal {
+    let refusal = refuse(400, "Latency and throughput preferences are not available on coding plans.")
+    refusal.logged = .Some(gateway.auth.Logged { status_text: "Bad Request", cause: "unsupported_performance_targets" })
+    refusal
+}
+
+/// Whether coding plans may route by `strategy`. Another one is refused when the caller asked for it, while a
+/// project's default falls back to `auto`.
+pub fn may_route_by(strategy: str) -> bool { strategy == "auto" || strategy == "price" }
+
+pub fn strategy_refusal(strategy: str) -> gateway.auth.Refusal {
+    refuse(400, "The \"$strategy\" routing strategy is not available on coding plans. Use \"auto\" (default) or \"price\".")
+}
+
+pub fn images_refusal() -> gateway.auth.Refusal {
+    refuse(403, "Image generation is not available for coding plans. Coding plans only include text-based inference.")
+}
+
+/// For a caller that is no known coding agent, where the operator wants one. `agents` is `getSupportedAgentsList`.
+pub fn source_refusal(agents: str) -> gateway.auth.Refusal {
+    refuse(403, "DevPass coding plans are restricted to recognized coding agents. Your request was not identified as coming from a supported tool. Please ensure your coding tool sends an identifiable User-Agent header or x-source header. Supported agents: $agents.")
+}
+
+/// For a request that names a provider, or one of the organization's own when `custom`.
+pub fn provider_refusal(model: str, custom: bool) -> gateway.auth.Refusal {
+    let what: str = if custom { "Custom" } else { "Direct" }
+    refuse(403, "$what provider routing is not available on coding plans. Use the canonical model id (e.g. `$model`) without a provider prefix and let the gateway handle routing.")
+}
+
+pub fn coding_refusal(model: str) -> gateway.auth.Refusal {
+    refuse(403, "Model $model is not available for coding plans. Coding plans only include models optimized for coding tasks with prompt caching, tool calling, JSON output, and streaming support.")
+}
+
+/// For a model none of whose allowed deployments has a price for cached input.
+pub fn caching_refusal(model: str) -> gateway.auth.Refusal {
+    refuse(403, "No provider with cached input pricing is available for model $model. Coding plans require providers with prompt caching support.")
+}
+
+pub fn starter_refusal(model: str) -> gateway.auth.Refusal {
+    refuse(403, "Model $model is not available on the Starter chat plan. Upgrade to Plus or Pro at lounge.llmgateway.io/pricing to access frontier models.")
+}
+
+// Words
+
+/// `toLocaleDateString()` on a server: American, in UTC.
+priv fn renewal(ends_ms: Option<i64>) -> str {
+    let .Some(ms) = ends_ms else { return "your next billing date" }
+    let date = std.time.civil_from_days(gateway.limits.utc_day(ms))
+    "${date.month.to_u64()}/${date.day.to_u64()}/${date.year}"
+}
+
+/// `formatTimeUntilReset`: whole days and hours, never less than it takes.
+priv fn time_until(ms: i64) -> str {
+    if ms < HOUR_MS { return "less than an hour" }
+    let hours = (ms - 1) / HOUR_MS + 1
+    let days = hours / 24
+    let rest = hours % 24
+    if rest == 0 { return counted(days, "day") }
+    if days == 0 { return counted(rest, "hour") }
+    "${counted(days, "day")} and ${counted(rest, "hour")}"
+}
+
+priv fn counted(n: i64, unit: str) -> str { if n == 1 { "$n $unit" } else { "$n ${unit}s" } }

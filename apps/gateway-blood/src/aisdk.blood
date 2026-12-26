@@ -1,0 +1,921 @@
+/// The wire format of the Vercel AI SDK's gateway provider, turned into chat completions and back (`aisdk/` of the TypeScript gateway):
+/// a call with its prompt and tools becomes the body of a chat request, the answer becomes a generate result.
+/// [[gateway.aisdk_stream]] does the same for streams. Nothing here touches the network.
+namespace gateway.aisdk
+
+/// JavaScript would throw a `TypeError` here, which the gateway answers with a plain 500.
+@derive(Copy)
+pub struct Thrown {}
+
+// ---------------------------------------------------------------------------
+// Versions and errors
+// ---------------------------------------------------------------------------
+
+/// The version a request without a known one is answered in.
+priv const DEFAULT_VERSION: u64 = 4
+
+/// `parseSpecVersion`: 2, 3 or 4 from the header `ai-language-model-specification-version`.
+pub fn spec_version(header: str) -> u64 {
+    let text = gateway.retry.trimmed(header)
+    let at: u64 = if text.len() > 0 && text[0] == '+' { 1 } else { 0 }
+    let n: u64 = 0
+    while at < text.len() && text[at] >= '0' && text[at] <= '9' && n < 10 {
+        n = n * 10 + (text[at] - '0').to_u64()
+        at += 1
+    }
+    if n >= 2 && n <= 4 { n } else { DEFAULT_VERSION }
+}
+
+priv fn error_type(status: u64) -> str {
+    match status {
+        401 => "authentication_error",
+        402 | 403 | 410 => "forbidden",
+        404 => "model_not_found",
+        429 => "rate_limit_exceeded",
+        424 => "failed_dependency",
+        _ => if status >= 500 { "internal_server_error" } else { "invalid_request_error" },
+    }
+}
+
+/// `buildGatewayErrorBody`. The model is only named when it is what was not found.
+pub fn error_body(status: u64, message: str, model: Option<str>) -> std.bytes.Bytes {
+    let kind = error_type(status)
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"error\":{\"message\":")
+    gateway.js.push_str(mut out, message)
+    out.push_str(",\"type\":\"$kind\"")
+    if kind == "model_not_found" && model is .Some(id) && id.len() > 0 {
+        out.push_str(",\"param\":{\"modelId\":")
+        gateway.js.push_str(mut out, id)
+        out.push_byte('}')
+    }
+    out.push_str("}}")
+    gateway.value.settle(mut out, 0)
+    out
+}
+
+/// `extractInnerErrorMessage`: the sentence in the answer of the chat endpoint, else the answer, else the name of its status.
+pub fn inner_message(body: [u8], status_text: str) -> str {
+    if (try gateway.value.parse(body)).ok() is .Some(parsed) {
+        if gateway.value.get(parsed, "error") is .Some(error) && gateway.value.text_at(error, "message") is .Some(text) { return text.to_owned() }
+        // JavaScript cannot look into null, and then takes the body as it is.
+        if !(parsed is .Null) && gateway.value.text_at(parsed, "message") is .Some(text) { return text.to_owned() }
+    }
+    if body.len() > 0 { std.text.from_utf8_lossy(body) } else { status_text.clone() }
+}
+
+/// `asStatusCode`.
+pub fn status_code(status: u64) -> u64 { if status >= 400 && status <= 599 { status } else { 500 } }
+
+// ---------------------------------------------------------------------------
+// JSON
+// ---------------------------------------------------------------------------
+
+/// Appends `"key":value` unless the value is undefined.
+pub fn push_member(mut out: std.bytes.Bytes, key: str, value: Option<view gateway.value.Value>, mut first: bool) {
+    if value is .Some(found) && !(found is .Undefined) {
+        gateway.value.push_key(mut out, key, mut first)
+        gateway.value.push(mut out, found)
+    }
+}
+
+/// The member `...(value && { key: value })` adds.
+pub fn push_if_set(mut out: std.bytes.Bytes, key: str, value: Option<view gateway.value.Value>, mut first: bool) {
+    if value is .Some(found) && gateway.value.is_truthy(found) { push_member(mut out, key, value, mut first) }
+}
+
+/// `String(value)`.
+pub fn js_text(value: gateway.value.Value) -> str {
+    match value {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool(on) => if on { "true" } else { "false" },
+        .Number(_) => {
+            let out = gateway.value.to_json(value)
+            if value is .Number(x) && !x.is_finite() { if x > 0.0 { "Infinity" } else { "-Infinity" } } else { out.into_str_lossy() }
+        },
+        .Text(text) => text.clone(),
+        .List(items) => {
+            let out: str = ""
+            for at in 0..items.len() {
+                if at > 0 { out.push(",") }
+                if !gateway.value.is_nullish(items[at]) { out.push(js_text(items[at])) }
+            }
+            out
+        },
+        .Object(_) => "[object Object]",
+    }
+}
+
+priv fn text_or_empty(value: gateway.value.Value, key: str) -> str { if gateway.value.text_at(value, key) is .Some(text) { text.to_owned() } else { "" } }
+
+/// `JSON.stringify(value)` as a text, halves as stand-ins.
+priv fn json(value: gateway.value.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    gateway.value.push(mut out, value)
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// The prompt
+// ---------------------------------------------------------------------------
+
+/// What a data URL of this type begins with, for a media type that only says `image`.
+priv const SIGNATURES: [(str, str); 6] = [
+    ("iVBORw0KGgo", "image/png"), ("/9j/", "image/jpeg"), ("R0lGODdh", "image/gif"), ("R0lGODlh", "image/gif"), ("UklGR", "image/webp"), ("PHN2Zw", "image/svg+xml"),
+]
+
+priv const AUDIO_FORMATS: [str; 12] = ["wav", "mp3", "aiff", "aac", "ogg", "flac", "m4a", "mpeg", "mpga", "mp4", "pcm", "webm"]
+
+/// The part before or after the slash of a media type, in lower case.
+priv fn media_part(media_type: str, at: u64) -> str {
+    let parts: Vec<str> = std.text.split(media_type, "/")
+    if parts.get_view(at) is .Some(part) { part.lower() } else { "" }
+}
+
+priv fn resolve_media_type(media_type: str, base64: str) -> str {
+    if media_type.contains("/") && !media_type.ends_with("/*") { return media_type.clone() }
+    for known in SIGNATURES { if base64.starts_with(known.0) { return known.1.clone() } }
+    if media_part(media_type, 0) == "image" { "image/png" } else { "application/octet-stream" }
+}
+
+/// `/^(https?|data):/i`.
+priv fn is_address(text: [u8]) -> bool {
+    for scheme in ["http:", "https:", "data:"] {
+        let bytes: [u8] = scheme
+        if text.len() >= bytes.len() && std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(text[..bytes.len()]), scheme) { return true }
+    }
+    false
+}
+
+priv enum File {
+    Address(str),
+    Text(str),
+    Unknown,
+}
+
+/// `normalizeFileData`: a bare text (version 2) or a tagged object (version 4).
+priv fn file_of(part: gateway.value.Value) -> File {
+    let media_type = text_or_empty(part, "mediaType")
+    let .Some(data) = gateway.value.get(part, "data") else { return .Unknown }
+    if data is .Text(text) { return .Address(addressed(text.clone(), media_type)) }
+    if gateway.value.says(data, "type", "url") && gateway.value.text_at(data, "url") is .Some(url) { return .Address(url.to_owned()) }
+    if gateway.value.says(data, "type", "text") && gateway.value.text_at(data, "text") is .Some(text) { return .Text(text.to_owned()) }
+    if gateway.value.says(data, "type", "data") && gateway.value.text_at(data, "data") is .Some(text) { return .Address(addressed(text.to_owned(), media_type)) }
+    .Unknown
+}
+
+priv fn addressed(move data: str, media_type: str) -> str {
+    if is_address(data) { return data }
+    let kind = resolve_media_type(media_type, data)
+    "data:$kind;base64,$data"
+}
+
+/// The messages of a chat request, with what had to be left out.
+priv struct Prompt {
+    out: std.bytes.Bytes,
+    warnings: Vec<str> = [],
+}
+
+priv fn Prompt.warn(mut p: Prompt, move message: str) { if !p.warnings.contains(message) { p.warnings.push(move message) } }
+
+priv fn parts_of(message: gateway.value.Value) -> Vec<gateway.value.Value> { if gateway.value.get(message, "content") is .Some(content) && content is .List(items) { items.clone() } else { [] } }
+
+/// `convertPromptToMessages`.
+priv fn push_prompt(mut p: Prompt, prompt: gateway.value.Value) fails { Thrown } {
+    let .List(messages) = prompt else { return }
+    let first = true
+    for message in messages {
+        let role = text_or_empty(message, "role")
+        if role == "tool" {
+            for part in parts_of(message) {
+                if gateway.value.says(part, "type", "tool-approval-response") {
+                    p.warn("Tool approval responses are not supported and were dropped.")
+                    continue
+                }
+                if !first { p.out.push_byte(',') }
+                first = false
+                p.out.push_str("{\"role\":\"tool\",\"tool_call_id\":")
+                gateway.js.push_str(mut p.out, text_or_empty(part, "toolCallId"))
+                p.out.push_str(",\"content\":")
+                let output = if gateway.value.get(part, "output") is .Some(found) { tool_output(found)? } else { "" }
+                gateway.js.push_str(mut p.out, output)
+                p.out.push_byte('}')
+            }
+            continue
+        }
+        if !first { p.out.push_byte(',') }
+        first = false
+        p.out.push_str("{\"role\":\"$role\",\"content\":")
+        let plain = gateway.value.text_at(message, "content")
+        if role == "assistant" {
+            push_assistant(mut p, parts_of(message))
+        } else if plain is .Some(text) {
+            gateway.js.push_str(mut p.out, text)
+        } else if role == "system" {
+            let text: str = ""
+            for part in parts_of(message) { text.push(text_or_empty(part, "text")) }
+            gateway.js.push_str(mut p.out, text)
+        } else {
+            push_user(mut p, parts_of(message))
+        }
+        p.out.push_byte('}')
+    }
+}
+
+/// `convertUserContent`: one text when there is nothing else, which providers treat differently from a list of one.
+priv fn push_user(mut p: Prompt, parts: Vec<gateway.value.Value>) {
+    let list = std.bytes.Bytes.new()
+    let joined: str = ""
+    let only_text = true
+    let count: u64 = 0
+    for part in parts {
+        let kind = text_or_empty(part, "type")
+        let text: Option<str> = .None
+        let address: str = ""
+        if kind == "text" {
+            text = .Some(text_or_empty(part, "text"))
+        } else if kind != "file" {
+            p.warn("Unsupported user content part \"$kind\" was dropped.")
+            continue
+        } else {
+            match file_of(part) {
+                .Unknown => {
+                    p.warn("File content part with unsupported data shape was dropped.")
+                    continue
+                },
+                .Text(inline) => text = .Some(inline.clone()),
+                .Address(found) => address = found.clone(),
+            }
+        }
+        let media_type = text_or_empty(part, "mediaType")
+        let top = media_part(media_type, 0)
+        let format = media_part(media_type, 1)
+        let sound: str = ""
+        if text is .None && top == "audio" {
+            if address.starts_with("data:") { sound = "${address[after_comma(address)..]}" }
+            if sound.is_empty() || !AUDIO_FORMATS.any({ known => known == format }) {
+                p.warn("Audio file part with media type \"$media_type\" was dropped; only inline audio with a known format is supported.")
+                continue
+            }
+        }
+        if count > 0 { list.push_byte(',') }
+        count += 1
+        if text is .Some(words) {
+            joined.push(words)
+            list.push_str("{\"type\":\"text\",\"text\":")
+            gateway.js.push_str(mut list, words)
+            list.push_byte('}')
+            continue
+        }
+        only_text = false
+        if top == "image" {
+            list.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":")
+            gateway.js.push_str(mut list, address)
+        } else if top == "audio" {
+            list.push_str("{\"type\":\"input_audio\",\"input_audio\":{\"data\":")
+            gateway.js.push_str(mut list, sound)
+            list.push_str(",\"format\":\"$format\"")
+        } else {
+            list.push_str("{\"type\":\"file\",\"file\":")
+            let first = true
+            list.push_byte('{')
+            push_if_set(mut list, "filename", gateway.value.get(part, "filename"), mut first)
+            gateway.value.push_key(mut list, "file_data", mut first)
+            gateway.js.push_str(mut list, address)
+        }
+        list.push_str("}}")
+    }
+    if only_text {
+        gateway.js.push_str(mut p.out, joined)
+        return
+    }
+    p.out.push_byte('[')
+    p.out.push_bytes(list)
+    p.out.push_byte(']')
+}
+
+/// JavaScript's `text.indexOf(",") + 1`.
+priv fn after_comma(text: [u8]) -> u64 {
+    let at = std.bytes.find_byte(text, 0, text.len(), ',')
+    if at < text.len() { at + 1 } else { 0 }
+}
+
+/// The rest of an assistant message, from its content on.
+priv fn push_assistant(mut p: Prompt, parts: Vec<gateway.value.Value>) {
+    let text: str = ""
+    let reasoning: str = ""
+    let calls = std.bytes.Bytes.new()
+    for part in parts {
+        let kind = text_or_empty(part, "type")
+        match kind {
+            "text" => text.push(text_or_empty(part, "text")),
+            "reasoning" => reasoning.push(text_or_empty(part, "text")),
+            "tool-call" => {
+                // The provider runs its own tools again, so what they did is not told again.
+                if gateway.value.get(part, "providerExecuted") is .Some(ran) && gateway.value.is_truthy(ran) { continue }
+                if calls.len() > 0 { calls.push_byte(',') }
+                calls.push_str("{\"id\":")
+                gateway.js.push_str(mut calls, text_or_empty(part, "toolCallId"))
+                calls.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                gateway.js.push_str(mut calls, text_or_empty(part, "toolName"))
+                calls.push_str(",\"arguments\":")
+                if gateway.value.get(part, "input") is .Some(input) && !(input is .Null) {
+                    if input is .Text(raw) { gateway.js.push_str(mut calls, raw) } else { gateway.js.push_str(mut calls, json(input)) }
+                } else {
+                    calls.push_str("\"{}\"")
+                }
+                calls.push_str("}}")
+            },
+            "tool-result" => (),
+            "file" | "reasoning-file" | "custom" => p.warn("Assistant content part \"$kind\" was dropped; chat completions has no equivalent."),
+            _ => p.warn("Unsupported assistant content part \"$kind\"."),
+        }
+    }
+    if text.is_empty() { p.out.push_str("null") } else { gateway.js.push_str(mut p.out, text) }
+    if reasoning.len() > 0 {
+        p.out.push_str(",\"reasoning\":")
+        gateway.js.push_str(mut p.out, reasoning)
+    }
+    if calls.len() > 0 {
+        p.out.push_str(",\"tool_calls\":[")
+        p.out.push_bytes(calls)
+        p.out.push_byte(']')
+    }
+}
+
+/// `stringifyToolOutput`.
+priv fn tool_output(output: gateway.value.Value) -> str fails { Thrown } {
+    if gateway.value.is_nullish(output) { return "" }
+    if !(output is .List(_) | .Object(_)) { return js_text(output) }
+    let value = gateway.value.get(output, "value")
+    let kind = text_or_empty(output, "type")
+    match kind {
+        "text" | "error-text" => {
+            let .Some(found) = value else { return "\"\"" }
+            if found is .Text(text) { text.clone() } else if found is .Null { "\"\"" } else { json(found) }
+        },
+        "json" | "error-json" => if value is .Some(found) { json(found) } else { "null" },
+        "execution-denied" => {
+            let out = std.bytes.Bytes.with_capacity(64)
+            let first = true
+            out.push_byte('{')
+            gateway.value.push_key(mut out, "error", mut first)
+            out.push_str("\"execution-denied\"")
+            push_if_set(mut out, "reason", gateway.value.get(output, "reason"), mut first)
+            out.push_byte('}')
+            out.into_str_lossy()
+        },
+        "content" => {
+            let text: str = ""
+            let .Some(found) = value else { return text }
+            let .List(entries) = found else { return text }
+            for at in 0..entries.len() {
+                if at > 0 { text.push("\n") }
+                if entries[at] is .Null { fail Thrown {} }
+                if gateway.value.says(entries[at], "type", "text") {
+                    if gateway.value.get(entries[at], "text") is .Some(words) && !(words is .Null) { text.push(js_text(words)) }
+                } else {
+                    let name = if gateway.value.get(entries[at], "type") is .Some(other) { js_text(other) } else { "undefined" }
+                    text.push("[$name]")
+                }
+            }
+            text
+        },
+        _ => json(output),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+/// The provider tools that stand for the gateway's own web search.
+priv const WEB_SEARCH_IDS: [str; 6] = [
+    "openai.web_search", "openai.web_search_preview", "anthropic.web_search_20250305", "anthropic.web_search_20260209", "google.google_search", "llmgateway.web_search",
+]
+
+priv struct Tools {
+    out: std.bytes.Bytes,
+    has_functions: bool = false,
+    /// The name the caller gave the web search.
+    search: Option<str> = .None,
+    /// Warnings about tools the gateway has nothing for.
+    warnings: Vec<std.bytes.Bytes> = [],
+}
+
+/// `convertToolsToChat` without the choice of a tool.
+priv fn tools_of(options: gateway.value.Value, version: u64, wants_none: bool) -> Tools {
+    let t = Tools { out: std.bytes.Bytes.new() }
+    let .Some(given) = gateway.value.get(options, "tools") else { return t }
+    let .List(tools) = given else { return t }
+    for tool in tools {
+        let kind = text_or_empty(tool, "type")
+        if kind == "function" {
+            if t.out.len() > 0 { t.out.push_byte(',') }
+            t.has_functions = true
+            t.out.push_str("{\"type\":\"function\",\"function\":{\"name\":")
+            gateway.js.push_str(mut t.out, text_or_empty(tool, "name"))
+            let first = false
+            push_if_set(mut t.out, "description", gateway.value.get(tool, "description"), mut first)
+            push_if_set(mut t.out, "parameters", gateway.value.get(tool, "inputSchema"), mut first)
+            t.out.push_str("}}")
+            continue
+        }
+        let id = text_or_empty(tool, "id")
+        if (kind == "provider" || kind == "provider-defined") && WEB_SEARCH_IDS.any({ known => known == id }) {
+            if wants_none { continue }
+            if t.out.len() > 0 { t.out.push_byte(',') }
+            push_search(mut t.out, tool)
+            t.search = if gateway.value.text_at(tool, "name") is .Some(name) { if name.is_empty() { .None } else { .Some(name.to_owned()) } } else { .Some("web_search") }
+            continue
+        }
+        t.warnings.push(unsupported_tool(tool, version))
+    }
+    t
+}
+
+/// `convertWebSearchArgs`.
+priv fn push_search(mut out: std.bytes.Bytes, tool: gateway.value.Value) {
+    let first = false
+    out.push_str("{\"type\":\"web_search\"")
+    if gateway.value.get(tool, "args") is .Some(args) {
+        if gateway.value.get(args, "userLocation") is .Some(place) && gateway.value.is_truthy(place) {
+            out.push_str(",\"user_location\":{")
+            let first_place = true
+            for key in ["city", "region", "country", "timezone"] { push_if_set(mut out, key, gateway.value.get(place, key), mut first_place) }
+            out.push_byte('}')
+        }
+        if gateway.value.text_at(args, "searchContextSize") is .Some(size) && (size == "low" || size == "medium" || size == "high") {
+            push_member(mut out, "search_context_size", gateway.value.get(args, "searchContextSize"), mut first)
+        }
+        if gateway.value.get(args, "maxUses") is .Some(uses) && uses is .Number(_) { push_member(mut out, "max_uses", gateway.value.get(args, "maxUses"), mut first) }
+        if gateway.value.get(args, "filters") is .Some(filters) {
+            for pair in [("allowed_domains", "allowedDomains"), ("blocked_domains", "blockedDomains")] {
+                if gateway.value.get(filters, pair.1) is .Some(domains) && domains is .List(_) { push_member(mut out, pair.0, gateway.value.get(filters, pair.1), mut first) }
+            }
+        }
+    }
+    out.push_byte('}')
+}
+
+/// `unsupportedToolWarning`: version 2 repeats the tool, later ones name it.
+priv fn unsupported_tool(tool: gateway.value.Value, version: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128)
+    if version == 2 {
+        out.push_str("{\"type\":\"unsupported-tool\",\"tool\":")
+        gateway.value.push(mut out, tool)
+    } else {
+        let name: str = "unknown"
+        if gateway.value.text_at(tool, "id") is .Some(id) { name = id.to_owned() } else if gateway.value.text_at(tool, "name") is .Some(own) { name = own.to_owned() }
+        out.push_str("{\"type\":\"unsupported\",\"feature\":")
+        gateway.js.push_str(mut out, "tool.$name")
+    }
+    out.push_str(",\"details\":\"The gateway has no equivalent for this provider-defined tool.\"}")
+    out
+}
+
+/// `unsupportedSettingWarning`.
+priv fn unsupported_setting(version: u64, setting: str, details: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str(if version == 2 { "{\"type\":\"unsupported-setting\",\"setting\":\"" } else { "{\"type\":\"unsupported\",\"feature\":\"" })
+    out.push_str("$setting\",\"details\":\"$details\"}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The request
+// ---------------------------------------------------------------------------
+
+/// `languageModelCallOptionsSchema.safeParse(body)`: the call, or the sentence it is refused with.
+pub enum Call {
+    Fine(gateway.value.Value),
+    Refused(str),
+}
+
+pub fn read_call(schema: gateway.zod.Schema, body: gateway.value.Value) -> Call {
+    let parsed = gateway.zod.parse(schema, body, gateway.zod.no_hooks())
+    if parsed.issues.is_empty() { return .Fine(parsed.value.clone()) }
+    let text: str = "Invalid call options: "
+    for at in 0..parsed.issues.len() {
+        if at > 0 { text.push("; ") }
+        text.push("${parsed.issues[at].dotted()}: ${parsed.issues[at].message}")
+    }
+    .Refused(move text)
+}
+
+/// A chat request.
+pub struct Built {
+    pub body: std.bytes.Bytes,
+    /// A JSON list, for the answer.
+    pub warnings: std.bytes.Bytes,
+    /// The name the caller gave the web search, if it asked for one.
+    pub search: Option<str>,
+}
+
+/// One key of the body with its JSON.
+priv struct Member {
+    key: str,
+    json: std.bytes.Bytes,
+}
+
+priv fn put(mut members: Vec<Member>, key: str, move json: std.bytes.Bytes) {
+    for member in mut members {
+        if member.key == key {
+            member.json = move json
+            return
+        }
+    }
+    members.push(Member { key: key.clone(), json: move json })
+}
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    out.push_str(text)
+    out
+}
+
+priv fn json_of(value: gateway.value.Value) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(32)
+    gateway.value.push(mut out, value)
+    out
+}
+
+/// Settings that go through under another name.
+priv const SETTINGS: [(str, str); 5] = [
+    ("max_tokens", "maxOutputTokens"), ("temperature", "temperature"), ("top_p", "topP"), ("frequency_penalty", "frequencyPenalty"), ("presence_penalty", "presencePenalty"),
+]
+
+/// Longest end-user name that is logged, in characters.
+priv const MAX_IDENTIFIER: u64 = 128
+
+/// `buildChatRequest`: the body for `/v1/chat/completions` of a call [[read_call]] took.
+pub fn build(options: gateway.value.Value, model: str, stream: bool, version: u64) -> Built fails { Thrown } {
+    let prompt = Prompt { out: std.bytes.Bytes.with_capacity(1_024) }
+    prompt.out.push_byte('[')
+    if gateway.value.get(options, "prompt") is .Some(messages) { push_prompt(mut prompt, messages)? }
+    prompt.out.push_byte(']')
+    let warnings: Vec<std.bytes.Bytes> = []
+    for message in prompt.warnings {
+        let line = bytes_of("{\"type\":\"other\",\"message\":")
+        gateway.js.push_str(mut line, message)
+        line.push_byte('}')
+        warnings.push(move line)
+    }
+    let choice: Option<gateway.value.Value> = if gateway.value.get(options, "toolChoice") is .Some(found) { .Some(found.to_owned()) } else { .None }
+    let wants_none = choice is .Some(asked) && gateway.value.says(asked, "type", "none")
+    let tools = tools_of(options, version, wants_none)
+    for warning in tools.warnings { warnings.push(warning.clone()) }
+    for setting in ["stopSequences", "seed", "topK"] {
+        if gateway.value.get(options, setting).is_some() { warnings.push(unsupported_setting(version, setting, "Not supported on the gateway chat completions surface.")) }
+    }
+
+    let members: Vec<Member> = Vec.with_capacity(12)
+    let name = std.bytes.Bytes.with_capacity(model.len() + 2)
+    gateway.js.push_str(mut name, model)
+    put(mut members, "model", move name)
+    put(mut members, "messages", std.mem.replace(mut prompt.out, std.bytes.Bytes.new()))
+    put(mut members, "stream", bytes_of(if stream { "true" } else { "false" }))
+    for setting in SETTINGS { if gateway.value.get(options, setting.1) is .Some(found) { put(mut members, setting.0, json_of(found)) } }
+    if tools.out.len() > 0 {
+        let list = std.bytes.Bytes.with_capacity(tools.out.len() + 2)
+        list.push_byte('[')
+        list.push_bytes(tools.out)
+        list.push_byte(']')
+        put(mut members, "tools", move list)
+    }
+    // Providers refuse a choice without tools, and the AI SDK always sends one.
+    if tools.has_functions && choice is .Some(asked) { put(mut members, "tool_choice", chosen(asked)) }
+    if gateway.value.text_at(options, "reasoning") is .Some(effort) && effort != "provider-default" {
+        if is_effort(effort) {
+            put(mut members, "reasoning_effort", bytes_of("\"$effort\""))
+        } else {
+            warnings.push(unsupported_setting(version, "reasoning", "Unsupported reasoning effort."))
+        }
+    }
+    if gateway.value.get(options, "responseFormat") is .Some(format) && gateway.value.says(format, "type", "json") { put(mut members, "response_format", response_format(format)) }
+    if gateway.value.get(options, "providerOptions") is .Some(more) {
+        if gateway.value.get(more, "llmgateway") is .Some(own) && own is .Object(fields) {
+            for field in fields {
+                if field.key == "model" || field.key == "messages" || field.key == "stream" { continue }
+                if wants_none && (field.key == "tools" || field.key == "tool_choice" || field.key == "web_search" || field.key == "web_search_options") { continue }
+                put(mut members, field.key, json_of(field.value))
+            }
+        }
+        // The field of Vercel's gateway for an end user. The chat endpoint only logs it.
+        let is_named = members.any({ member => member.key == "safety_identifier" && !std.bytes.eq(member.json, b"null") })
+        if !is_named && gateway.value.get(more, "gateway") is .Some(theirs) && gateway.value.text_at(theirs, "user") is .Some(user) {
+            if user.len() > 0 && user.char_count() <= MAX_IDENTIFIER {
+                let quoted = std.bytes.Bytes.with_capacity(user.len() + 2)
+                gateway.js.push_str(mut quoted, user)
+                put(mut members, "safety_identifier", move quoted)
+            }
+        }
+    }
+    Built { body: whole(members), warnings: listed(warnings), search: tools.search.clone() }
+}
+
+priv fn is_effort(effort: str) -> bool {
+    effort == "none" || effort == "minimal" || effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max"
+}
+
+priv fn chosen(choice: gateway.value.Value) -> std.bytes.Bytes {
+    let kind = text_or_empty(choice, "type")
+    if kind != "tool" { return bytes_of("\"$kind\"") }
+    let name = text_or_empty(choice, "toolName")
+    if name.is_empty() { return bytes_of("\"required\"") }
+    let out = bytes_of("{\"type\":\"function\",\"function\":{\"name\":")
+    gateway.js.push_str(mut out, name)
+    out.push_str("}}")
+    out
+}
+
+priv fn response_format(format: gateway.value.Value) -> std.bytes.Bytes {
+    let .Some(_) = gateway.value.get(format, "schema") else { return bytes_of("{\"type\":\"json_object\"}") }
+    let out = bytes_of("{\"type\":\"json_schema\",\"json_schema\":{\"name\":")
+    gateway.js.push_str(mut out, if gateway.value.text_at(format, "name") is .Some(name) { name.to_owned() } else { "response" })
+    let first = false
+    push_if_set(mut out, "description", gateway.value.get(format, "description"), mut first)
+    push_member(mut out, "schema", gateway.value.get(format, "schema"), mut first)
+    out.push_str("}}")
+    out
+}
+
+priv fn listed(items: Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('[')
+    for at in 0..items.len() {
+        if at > 0 { out.push_byte(',') }
+        out.push_bytes(items[at])
+    }
+    out.push_byte(']')
+    gateway.value.settle(mut out, 0)
+    out
+}
+
+/// The object with these members, keys that are array indexes first.
+priv fn whole(members: Vec<Member>) -> std.bytes.Bytes {
+    let size: u64 = 2
+    let indexes: Vec<(u64, u64)> = []
+    for at in 0..members.len() {
+        size += members[at].json.len() + members[at].key.len() + 4
+        if gateway.value.array_index(members[at].key) is .Some(index) { indexes.push((index, at)) }
+    }
+    indexes.sort_by { a, b => a.0.cmp(b.0) }
+    let out = std.bytes.Bytes.with_capacity(size)
+    let first = true
+    out.push_byte('{')
+    for entry in indexes {
+        gateway.value.push_key(mut out, members[entry.1].key, mut first)
+        out.push_bytes(members[entry.1].json)
+    }
+    for member in members {
+        if gateway.value.array_index(member.key) is .Some(_) { continue }
+        gateway.value.push_key(mut out, member.key, mut first)
+        out.push_bytes(member.json)
+    }
+    out.push_byte('}')
+    gateway.value.settle(mut out, 0)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The answer
+// ---------------------------------------------------------------------------
+
+/// A page an answer cites, once per address.
+pub struct Source {
+    pub id: str,
+    pub url: str,
+    pub title: str,
+}
+
+/// `annotationsToSources`.
+pub fn sources_of(annotations: Option<view gateway.value.Value>, mut seen: gateway.places.Places, mut e: gateway.ids.Entropy) -> Vec<Source> needs { std.sys.Random } {
+    let sources: Vec<Source> = []
+    let .Some(given) = annotations else { return sources }
+    let .List(items) = given else { return sources }
+    for item in items {
+        if !gateway.value.says(item, "type", "url_citation") { continue }
+        let .Some(cited) = gateway.value.get(item, "url_citation") else { continue }
+        let url = text_or_empty(cited, "url")
+        if url.is_empty() || !seen.adds(url.clone()) { continue }
+        sources.push(Source { id: gateway.ids.short_id(mut e, 16), url: move url, title: text_or_empty(cited, "title") })
+    }
+    sources
+}
+
+pub fn push_source(mut out: std.bytes.Bytes, source: Source) {
+    out.push_str("{\"type\":\"source\",\"sourceType\":\"url\",\"id\":\"${source.id}\",\"url\":")
+    push_page(mut out, source)
+}
+
+/// The address and the title, if there is one, and the end of the object.
+priv fn push_page(mut out: std.bytes.Bytes, source: Source) {
+    gateway.js.push_str(mut out, source.url)
+    if source.title.len() > 0 {
+        out.push_str(",\"title\":")
+        gateway.js.push_str(mut out, source.title)
+    }
+    out.push_byte('}')
+}
+
+/// The search the provider ran, as a tool call nobody has to run. Without it the client only sees the sources.
+pub fn push_search_call(mut out: std.bytes.Bytes, name: str, id: str) {
+    out.push_str("{\"type\":\"tool-call\",\"toolCallId\":\"$id\",\"toolName\":")
+    gateway.js.push_str(mut out, name)
+    out.push_str(",\"providerExecuted\":true,\"input\":\"{}\"}")
+}
+
+pub fn push_search_result(mut out: std.bytes.Bytes, name: str, id: str, sources: Vec<Source>) {
+    out.push_str("{\"type\":\"tool-result\",\"toolCallId\":\"$id\",\"toolName\":")
+    gateway.js.push_str(mut out, name)
+    out.push_str(",\"providerExecuted\":true,\"result\":{\"sources\":[")
+    for at in 0..sources.len() {
+        if at > 0 { out.push_byte(',') }
+        out.push_str("{\"type\":\"url\",\"url\":")
+        push_page(mut out, sources[at])
+    }
+    out.push_str("]}}")
+}
+
+/// `buildFinishReason`: a word in version 2, the word with the provider's own later.
+pub fn push_finish_reason(mut out: std.bytes.Bytes, version: u64, reason: Option<view str>) {
+    let given: str = if reason is .Some(text) { text.to_owned() } else { "" }
+    let unified: str = match given {
+        "stop" => "stop",
+        "length" => "length",
+        "tool_calls" | "function_call" => "tool-calls",
+        "content_filter" => "content-filter",
+        "error" => "error",
+        _ => if version == 2 { "unknown" } else { "other" },
+    }
+    if version == 2 {
+        out.push_str("\"$unified\"")
+        return
+    }
+    out.push_str("{\"unified\":\"$unified\"")
+    if reason is .Some(text) {
+        out.push_str(",\"raw\":")
+        gateway.js.push_str(mut out, text)
+    }
+    out.push_byte('}')
+}
+
+/// JavaScript's number for something that is there.
+priv fn count(value: Option<view gateway.value.Value>) -> f64 { if value is .Some(found) && found is .Number(x) { x } else { 0.0 } }
+
+priv fn push_rest(mut out: std.bytes.Bytes, key: str, x: f64, mut first: bool) {
+    gateway.value.push_key(mut out, key, mut first)
+    gateway.js.push_number(mut out, if x > 0.0 { x } else { 0.0 })
+}
+
+/// `usageFromChat`: flat in version 2, in two groups later.
+pub fn push_usage(mut out: std.bytes.Bytes, version: u64, usage: gateway.value.Value) {
+    let prompt = gateway.value.get(usage, "prompt_tokens")
+    let completion = gateway.value.get(usage, "completion_tokens")
+    let nothing: gateway.value.Value = .Undefined
+    let read = if gateway.value.get(usage, "prompt_tokens_details") is .Some(found) { found.to_owned() } else { nothing.clone() }
+    let written = if gateway.value.get(usage, "completion_tokens_details") is .Some(found) { found.to_owned() } else { nothing.clone() }
+    let cached = gateway.value.get(read, "cached_tokens")
+    let reasoning = gateway.value.get(written, "reasoning_tokens")
+    let first = true
+    out.push_byte('{')
+    if version == 2 {
+        push_member(mut out, "inputTokens", prompt, mut first)
+        push_member(mut out, "outputTokens", completion, mut first)
+        push_member(mut out, "totalTokens", gateway.value.get(usage, "total_tokens"), mut first)
+        push_member(mut out, "reasoningTokens", reasoning, mut first)
+        push_member(mut out, "cachedInputTokens", cached, mut first)
+        out.push_byte('}')
+        return
+    }
+    let stored = gateway.value.get(read, "cache_write_tokens")
+    if stored is .None { stored = gateway.value.get(read, "cache_creation_tokens") }
+    out.push_str("\"inputTokens\":{")
+    push_member(mut out, "total", prompt, mut first)
+    if prompt.is_some() { push_rest(mut out, "noCache", count(prompt) - count(cached) - count(stored), mut first) }
+    push_member(mut out, "cacheRead", cached, mut first)
+    push_member(mut out, "cacheWrite", stored, mut first)
+    out.push_str("},\"outputTokens\":{")
+    first = true
+    push_member(mut out, "total", completion, mut first)
+    if completion.is_some() { push_rest(mut out, "text", count(completion) - count(reasoning), mut first) }
+    push_member(mut out, "reasoning", reasoning, mut first)
+    out.push_str("}}")
+}
+
+/// What `providerMetadata` tells about a request.
+pub struct About {
+    pub cost: gateway.value.Value = .Undefined,
+    pub used_model: gateway.value.Value = .Undefined,
+    pub used_provider: gateway.value.Value = .Undefined,
+    pub cached: gateway.value.Value = .Undefined,
+    pub request_id: gateway.value.Value = .Undefined,
+}
+
+/// `,"providerMetadata":…` when there is something to tell. Apps written for Vercel's gateway look for the cost under `gateway`.
+pub fn push_metadata(mut out: std.bytes.Bytes, about: About) {
+    let own = std.bytes.Bytes.with_capacity(160)
+    let first = true
+    push_member(mut own, "cost", .Some(about.cost), mut first)
+    push_member(mut own, "usedModel", .Some(about.used_model), mut first)
+    push_member(mut own, "usedProvider", .Some(about.used_provider), mut first)
+    push_member(mut own, "cached", .Some(about.cached), mut first)
+    push_member(mut own, "requestId", .Some(about.request_id), mut first)
+    if own.is_empty() { return }
+    out.push_str(",\"providerMetadata\":{\"llmgateway\":{")
+    out.push_bytes(own)
+    out.push_byte('}')
+    if !(about.cost is .Undefined) {
+        out.push_str(",\"gateway\":{\"cost\":")
+        gateway.value.push(mut out, about.cost)
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+}
+
+pub fn copy_of(value: Option<view gateway.value.Value>) -> gateway.value.Value { if value is .Some(found) { found.to_owned() } else { .Undefined } }
+
+/// `a[key]` of something that may not be there.
+pub fn inside(value: Option<view gateway.value.Value>, key: str) -> Option<view gateway.value.Value> from { value } {
+    let .Some(found) = value else { return .None }
+    gateway.value.get(found, key)
+}
+
+/// `delta.reasoning ?? delta.reasoning_content`.
+pub fn reasoning_of(message: gateway.value.Value) -> Option<view gateway.value.Value> from { message } {
+    if gateway.value.get(message, "reasoning") is .Some(found) && !(found is .Null) { return .Some(found) }
+    gateway.value.get(message, "reasoning_content")
+}
+
+pub fn first_choice(answer: gateway.value.Value) -> Option<view gateway.value.Value> from { answer } {
+    let .Some(choices) = gateway.value.get(answer, "choices") else { return .None }
+    let .List(items) = choices else { return .None }
+    items.get_view(0)
+}
+
+/// `convertChatToGenerateResult`. `warnings` is the JSON list of [[build]].
+pub fn generate_result(answer: gateway.value.Value, version: u64, warnings: [u8], search: Option<str>, mut e: gateway.ids.Entropy) -> std.bytes.Bytes needs { std.sys.Random } {
+    let nothing: gateway.value.Value = .Undefined
+    let choice = first_choice(answer)
+    let message = copy_of(inside(choice, "message"))
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"content\":[")
+    let start = out.len()
+    if reasoning_of(message) is .Some(thought) && gateway.value.is_truthy(thought) {
+        out.push_str("{\"type\":\"reasoning\",\"text\":")
+        gateway.value.push(mut out, thought)
+        out.push_byte('}')
+    }
+    let seen = gateway.places.Places {}
+    let sources = sources_of(gateway.value.get(message, "annotations"), mut seen, mut e)
+    // The search came before the text that cites it, and parts are shown in their order.
+    if search is .Some(name) && sources.len() > 0 {
+        let id = gateway.ids.short_id(mut e, 24)
+        separate(mut out, start)
+        push_search_call(mut out, name, id)
+        out.push_byte(',')
+        push_search_result(mut out, name, id, sources)
+    }
+    for source in sources {
+        separate(mut out, start)
+        push_source(mut out, source)
+    }
+    if gateway.value.get(message, "content") is .Some(text) && gateway.value.is_truthy(text) {
+        separate(mut out, start)
+        out.push_str("{\"type\":\"text\",\"text\":")
+        gateway.value.push(mut out, text)
+        out.push_byte('}')
+    }
+    if gateway.value.get(message, "tool_calls") is .Some(calls) && calls is .List(items) {
+        for call in items {
+            separate(mut out, start)
+            let first = false
+            let function = gateway.value.get(call, "function")
+            out.push_str("{\"type\":\"tool-call\"")
+            push_member(mut out, "toolCallId", gateway.value.get(call, "id"), mut first)
+            push_member(mut out, "toolName", inside(function, "name"), mut first)
+            let arguments = inside(function, "arguments")
+            if arguments is .Some(text) && gateway.value.is_truthy(text) { push_member(mut out, "input", arguments, mut first) } else { out.push_str(",\"input\":\"{}\"") }
+            out.push_byte('}')
+        }
+    }
+    out.push_str("],\"finishReason\":")
+    push_finish_reason(mut out, version, if inside(choice, "finish_reason") is .Some(reason) && reason is .Text(text) { .Some(text) } else { .None })
+    out.push_str(",\"usage\":")
+    let usage = gateway.value.get(answer, "usage")
+    if usage is .Some(found) { push_usage(mut out, version, found) } else { push_usage(mut out, version, nothing) }
+    let metadata = gateway.value.get(answer, "metadata")
+    push_metadata(mut out, About {
+        cost: copy_of(inside(usage, "cost")), used_model: copy_of(inside(metadata, "used_model")), used_provider: copy_of(inside(metadata, "used_provider")),
+        cached: copy_of(gateway.value.get(answer, "cached")), request_id: copy_of(inside(metadata, "request_id")),
+    })
+    out.push_str(",\"warnings\":")
+    out.push_bytes(warnings)
+    out.push_byte('}')
+    gateway.value.settle(mut out, 0)
+    out
+}
+
+priv fn separate(mut out: std.bytes.Bytes, start: u64) { if out.len() > start { out.push_byte(',') } }

@@ -1,0 +1,160 @@
+/// What a chat in a reactor asks of the desk. The chat must not block, so a step that is long straight-line work
+/// (fetching a picture, asking a classifier) goes to a thread as an errand and comes back as its outcome:
+///
+///     gateway.errands.send(mut r, f, .Wait { ms: 5 })          // in a step of the chat, which then waits
+///     gateway.chat.on_errand(mut r, f, outcome)                // called with what came of it
+///
+/// To add one: a variant of [[Job]] with everything it needs, one of [[Outcome]], and a line in [[run]].
+namespace gateway.errands
+
+/// Which flight asked. The generation tells a flight from the next one in its slot.
+@derive(Copy, Eq)
+pub struct Slip {
+    pub reactor: u64,
+    pub flight: u64,
+    pub gen: u32,
+    /// Tells the errands of one flight apart.
+    pub part: u16 = 0,
+}
+
+/// What belongs to no flight and is told nobody.
+pub const NOBODY: Slip = Slip { reactor: std.u64.MAX, flight: 0, gen: 0 }
+
+pub fn Slip.is_same_flight(a: Slip, b: Slip) -> bool { a.reactor == b.reactor && a.flight == b.flight && a.gen == b.gen }
+
+pub struct Errand {
+    pub slip: Slip,
+    pub job: Job,
+}
+
+pub enum Job {
+    /// Does nothing for a while. It shows how errands work and tests them.
+    Wait { ms: u64 },
+    /// Fetches a picture of a message.
+    Picture(gateway.contents_fetch.Job),
+    /// Picks the model `smart` stands for.
+    Smart(gateway.smart_run.Job),
+    /// Rates a request for a dynamic route.
+    Rate(gateway.smart_run.RouteJob),
+    /// Brings in a picture a provider has drawn.
+    Download(gateway.drawing_fetch.Job),
+    /// Judges what the wallet of an end user can pay.
+    WalletHold(gateway.wallet_hold.Job),
+    /// Records that a compliance policy stopped a request.
+    PolicyBlock(gateway.policy_gate.Job),
+    /// Judges a request, see [[gateway.safety]]. This goes on when the flight ends, for the sake of its log rows.
+    Judge(gateway.safety.Ask),
+    /// Has its pictures or videos screened, which it waits for.
+    Scan(gateway.media_safety.Ask),
+    /// The same while it goes on. Only its log rows wait, under this number if there is one.
+    ScanAside { ask: gateway.media_safety.Ask, case: Option<gateway.safety_cases.Number> },
+    /// Has a video a model has made screened, see [[gateway.videos_screen]]. With `is_aside` nobody waits for it.
+    ScreenVideo { look: gateway.videos_screen.Look, is_aside: bool },
+    /// Has the operator's own content filter look at it.
+    Screen(gateway.safety.Screening),
+    /// Looks for the operator's keywords in long messages.
+    FindWords(str),
+    /// Searches the web for a model that has called for it, once for each query.
+    Searches(Vec<gateway.web_search.Job>),
+    /// Searches the web for a model that cannot call for it.
+    SearchAhead(gateway.search_plan.Job),
+    /// Holds it against the guardrails of its organization.
+    Guard(gateway.guard_errand.Job),
+    /// Finds what earlier coding sessions of the project were about.
+    Share(gateway.session_share.Job),
+    /// Takes a task another thread has handed out, see [[gateway.desk.hand_out]].
+    Help { batch: u64 },
+    /// Which project of Google's a key belongs to.
+    Project(gateway.vertex_project.Ask),
+    /// Makes a response of a whole answer, or keeps one.
+    Respond(gateway.respond_surface.Task),
+    /// Does what the middlewares do with the answer to a ride, see [[gateway.desk.settle_ride]].
+    Settle(gateway.desk.Settlement),
+    /// Undoes the compression of a body.
+    Unpack { packed: std.bytes.Bytes, codings: Vec<str> },
+    /// Looks into the response cache, or puts something there.
+    Cached(gateway.response_cache.Job),
+    /// Counts the prompt of a request whose client has left.
+    LeftPrompt(gateway.prompt_usage.Ask),
+    /// Whether the account behind a key is held back.
+    Vouch(gateway.unverified.Job),
+}
+
+pub enum Outcome {
+    Waited,
+    Picture(gateway.contents_fetch.Outcome),
+    Smart(gateway.smart.Outcome),
+    Rated(gateway.smart.Rating),
+    Download(gateway.drawing_fetch.Outcome),
+    WalletHold(gateway.wallet_hold.Outcome),
+    PolicyBlocked,
+    /// The content filter lets a request go on or not.
+    Verdict(gateway.safety_cases.Verdict),
+    Response(gateway.respond_surface.Outcome),
+    /// The answer to a ride may go out, with these lines.
+    Settled(str),
+    Screened(gateway.safety.Screened),
+    /// Whether one of the keywords is there.
+    FoundWords(bool),
+    Scanned { is_video: bool, outcome: gateway.media_safety.Outcome },
+    Project(Option<str>),
+    /// What each search found, and when it was over.
+    Searched { found: Vec<Option<gateway.web_search.Found>>, now_ms: i64 },
+    SearchedAhead(gateway.search_plan.Outcome),
+    Guarded(gateway.guard_errand.Outcome),
+    Unpacked(gateway.bodies.Opened),
+    Cached(gateway.response_cache.Outcome),
+    LeftPrompt(gateway.prompt_usage.Estimate),
+    /// Why the request is refused, if it is.
+    Vouched(Option<gateway.auth.Refusal>),
+    Shared(gateway.session_share.Outcome),
+    /// A trap ended it.
+    Failed(str),
+    /// The flight ended first. Nobody hears of this.
+    Unwanted,
+}
+
+/// Does `job` on a thread of the desk. `Left` passes up from whatever waits once the flight has ended.
+pub fn run(mut d: gateway.desk.Desk, move job: Job) -> Outcome needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    match move job {
+        .Wait { ms } => {
+            gateway.desk.pause(mut d, ms)?
+            .Waited
+        },
+        .Picture(picture) => .Picture(gateway.contents_fetch.run(mut d, picture)?),
+        .Project(ask) => .Project(gateway.vertex_project.run(mut d, ask)?),
+        .Smart(smart) => .Smart(gateway.smart_run.run(mut d, smart)?),
+        .Rate(route) => .Rated(gateway.smart_run.classify_route(mut d, route)?),
+        .Download(picture) => .Download(gateway.drawing_fetch.run(mut d, picture)?),
+        .Respond(task) => .Response(gateway.respond_surface.run(mut d, task)),
+        .Settle(settlement) => {
+            let lines = gateway.desk.settle_ride(mut d, move settlement)
+            .Settled(lines)
+        },
+        .WalletHold(hold) => .WalletHold(gateway.wallet_hold.run(mut d, hold)?),
+        .PolicyBlock(block) => {
+            gateway.policy_gate.run(mut d, block)
+            .PolicyBlocked
+        },
+        .Guard(job) => .Guarded(gateway.guard_errand.run(mut d, job)),
+        .Unpack { packed, codings } => .Unpacked(gateway.bodies.opened(packed, codings, gateway.refuse.MOST_BODY) ?? .Refused(gateway.refuse.body_too_large())),
+        .Cached(job) => .Cached(gateway.response_cache.run(mut d, move job)),
+        .Vouch(job) => .Vouched(gateway.unverified.run(mut d, job)),
+        .LeftPrompt(ask) => .LeftPrompt(gateway.prompt_usage.run(mut d, ask)),
+        .Share(job) => .Shared(gateway.session_share.run(mut d, move job)),
+        .Scan(ask) => .Scanned { is_video: ask.is_video, outcome: gateway.media_safety.scan(mut d, ask)? },
+        .Screen(screening) => .Screened(gateway.safety.screen(mut d, screening)?),
+        .FindWords(messages_json) => .FoundWords(if d.cfg.filter.rules is .Some(rules) { rules.finds_in(messages_json) } else { false }),
+        .Searches(jobs) => .Searched { found: gateway.web_search.run_all(mut d, jobs)?, now_ms: gateway.desk.now_ms(d) },
+        .SearchAhead(job) => .SearchedAhead(gateway.search_plan.search(mut d, job)?),
+        // Whoever takes errands does these without a word to the flight.
+        .Judge(_) | .ScanAside { .. } | .ScreenVideo { .. } | .Help { .. } => .Unwanted,
+    }
+}
+
+/// Sends flight `f` on an errand. Its outcome arrives through [[gateway.flight.on_errand]] as `part`, unless the flight
+/// has ended by then: that tells the errand to stop.
+pub fn send(mut r: gateway.server.Reactor, f: u64, move job: Job, part: u16 = 0) {
+    r.flights[f].errands += 1
+    r.outbox.push(.Errand(Errand { slip: Slip { reactor: r.id, flight: f, gen: r.flights[f].gen, part }, job }))
+}

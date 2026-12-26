@@ -1,0 +1,136 @@
+/// Holds gateway.prompts against testdata/prompts.json, which `applyPromptReference` itself produced.
+namespace gateway.prompts_tests
+
+priv fn text(node: std.json.DocNode, key: str) -> str { if node.get(key) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn has(node: std.json.DocNode, key: str) -> bool { if node.get(key) is .Some(found) { !found.is_null() } else { false } }
+
+/// The long texts are not in the file.
+priv fn whole(text: str) -> str {
+    if !text.contains("<") { return text.clone() }
+    text.replace("<x>", "x".repeat(100_000)).replace("<y>", "y".repeat(100_001)).replace("<face>", "\u{1F600}".repeat(50_000))
+}
+
+priv struct Made {
+    status: u16 = 0,
+    message: str = "",
+    body: str = "",
+    headers: str = "",
+}
+
+/// What a chat makes of the body, with the rows of the case.
+priv fn make(case: std.json.DocNode) -> Made fails { std.json.Bad } {
+    let sent = whole(text(case, "sent"))
+    let body = gateway.value.parse(sent)?
+    let made = Made {}
+    let expanded: Option<()> = try run(case, body, mut made)
+    if expanded is .None { made.body = "" }
+    made
+}
+
+priv fn run(case: std.json.DocNode, body: gateway.value.Value, mut made: Made) fails { std.json.Bad } {
+    let found = try gateway.prompts.reference(body)
+    match move found {
+        .Err(refusal) => refuse(mut made, refusal),
+        .Ok(named) => {
+            let .Some(reference) = named else {
+                made.body = gateway.value.to_json(body).into_str_lossy()
+                return
+            }
+            if text(case, "key") != "active" {
+                refuse(mut made, gateway.prompts.no_key())
+                return
+            }
+            search(case, body, reference, mut made)?
+        },
+    }
+}
+
+priv fn search(case: std.json.DocNode, body: gateway.value.Value, reference: gateway.prompts.Reference, mut made: Made) fails { std.json.Bad } {
+    let search = gateway.prompts.Search.of("project-1", reference.clone())
+    let query = search.first()
+    loop {
+        let rows = std.json.Doc.parse(rows_for(case, query))?
+        match move search.next(rows.root()) {
+            .Read(next) => query = next,
+            .Missing | .Broken => {
+                refuse(mut made, gateway.prompts.not_found(reference))
+                return
+            },
+            .Found(found) => {
+                let applied = gateway.prompts.Applied.of(found)
+                made.headers = applied.lines()
+                let whole = try gateway.prompts.expand(body.clone(), reference, found)
+                match move whole {
+                    .Ok(value) => {
+                        let out = std.bytes.Bytes.new()
+                        gateway.value.append_json(mut out, value)
+                        made.body = out.into_str_lossy()
+                    },
+                    .Err(refusal) => {
+                        made.headers = ""
+                        refuse(mut made, refusal)
+                    },
+                }
+                return
+            },
+        }
+    }
+}
+
+priv fn refuse(mut made: Made, refusal: gateway.auth.Refusal) {
+    made.status = refusal.status
+    made.message = refusal.message.clone()
+}
+
+priv fn rows_for(case: std.json.DocNode, query: gateway.queries.Query) -> str {
+    if query.tables[0] == "prompt" {
+        let .Some(prompt) = case.get("prompt") else { return "[]" }
+        if prompt.is_null() { return "[]" }
+        let latest = if prompt.get("latest") is .Some(n) { n.as_i64() ?? 0 } else { 0 }
+        return "[[\"${text(prompt, "id")}\",null,null,null,null,null,null,$latest]]"
+    }
+    if query.tables[0] == "prompt_label" { return if case.get("label") is .Some(set) && (set.as_bool() ?? false) { "[[2]]" } else { "[]" } }
+    let .Some(version) = case.get("version") else { return "[]" }
+    if version.is_null() { return "[]" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[[null,null,null,")
+    if version.get("version") is .Some(n) { out.push_i64(n.as_i64() ?? 0) }
+    out.push_str(",${text(version, "messages")},")
+    if has(version, "model") { gateway.js.push_str(mut out, text(version, "model")) } else { out.push_str("null") }
+    out.push_str(",${text(version, "parameters")},null,null,null]]")
+    out.into_str_lossy()
+}
+
+/// The lines as an object, the way the case has them.
+priv fn wanted_lines(case: std.json.DocNode) -> str {
+    let .Some(headers) = case.get("headers") else { return "" }
+    let out = ""
+    for name in ["x-llmgateway-prompt-id", "x-llmgateway-prompt-label", "x-llmgateway-prompt-version"] {
+        if has(headers, name) { out.push("$name: ${text(headers, name)}\r\n") }
+    }
+    out
+}
+
+test "bodies get what their prompt stands for" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/prompts.json")?)?
+        let count: u64 = 0
+        let wrong: u64 = 0
+        if doc.root().get("cases") is .Some(cases) {
+            let each = cases.elems()
+            while each.next(cases) is .Some(case) {
+                let made = make(case)?
+                let status: u16 = if case.get("status") is .Some(n) { (n.as_i64() ?? 0).to_u16() } else { 0 }
+                let same = made.status == status && made.message == text(case, "message") && made.body == whole(text(case, "body")) && made.headers == wanted_lines(case)
+                if !same {
+                    wrong += 1
+                    if wrong <= 6 { std.sys.Stdio.eprintln("${text(case, "sent")}\n got  ${made.status} ${made.message} ${made.body} ${made.headers}\n want $status ${text(case, "message")} ${text(case, "body")}") }
+                }
+                count += 1
+            }
+        }
+        assert wrong == 0
+        assert count == 174
+    }
+}

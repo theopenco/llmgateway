@@ -1,0 +1,292 @@
+/// Answers of every ported provider, replayed through the TypeScript gateway by
+/// `golden/transform/generate.mjs`: the client's bytes, the prices and the whole log row.
+namespace gateway.providers_tests
+
+const GOLDEN: str = "testdata/transform-providers.json"
+const CATALOGUE: str = "testdata/transform-providers-catalogue.json"
+const PROMPT: str = "Say hello in one sentence 😀."
+
+@derive(Copy)
+pub struct Broken {}
+
+/// The routes in the part of the catalogue at `path`.
+pub fn load_routes(path: str) -> Vec<gateway.types.Route> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, gateway.catalogue.Invalid } {
+    let catalogue = gateway.catalogue.parse(std.sys.Fs.read(path)?)?
+    gateway.route.Table.take(mut catalogue).routes
+}
+
+pub fn position(routes: Vec<gateway.types.Route>, label: str) -> Option<u64> {
+    for i in 0..routes.len() { if routes[i].label == label { return .Some(i) } }
+    .None
+}
+
+/// What the gateway knows once an answer is complete, streamed or not.
+priv struct Outcome {
+    content: str = "",
+    reasoning: Option<str> = .None,
+    finish_reason: Option<str> = .None,
+    usage: gateway.types.Usage = gateway.types.Usage {},
+    reasoning_tokens: Option<u64> = .None,
+    size: u64 = 0,
+    ending: gateway.costs.Ending = .Whole,
+    tool_calls: Option<str> = .None,
+    tool_text: str = "",
+    tier: Option<str> = .None,
+}
+
+/// The request every provider answers.
+priv fn question(estimate: u64) -> gateway.types.ChatRequest {
+    gateway.types.ChatRequest {
+        model: ""
+        messages_json: "[{\"role\":\"user\",\"content\":\"$PROMPT\"}]"
+        prompt_text: PROMPT
+        prompt_tokens_estimate: estimate
+    }
+}
+
+priv fn settle(route: gateway.types.Route, outcome: Outcome, row: std.json.DocNode, req: gateway.types.ChatRequest) -> gateway.costs.Settled fails { Broken } {
+    let .Some(prices) = gateway.costs.Prices.from_mapping(route.mapping) else { fail Broken {} }
+    let percent = if gateway.completion_tests.number(row, "discount") is .Some(cut) { "$cut" } else { "0" }
+    let .Some(discount) = gateway.costs.Multiplier.from_discount(gateway.types.Discount { percent }) else { fail Broken {} }
+    let settled = gateway.costs.settle(prices, outcome.usage, discount, gateway.costs.Exchange {
+        prompt_tokens_estimate: req.prompt_tokens_estimate
+        prompt_text: req.prompt_text
+        completion_text: outcome.content
+        tool_text: outcome.tool_text
+        ending: outcome.ending
+        retain: row.get("messages") is .Some(messages) && !messages.is_null()
+        terms: gateway.costs.Terms { now_ms: time_of(row, "enqueuedAt") ?? 0, service_tier: borrowed(outcome.tier) }
+        sums_total: (route.mapping.answers ?? route.traits).sums_total_tokens
+    })
+    settled.usage.reasoning_tokens = outcome.reasoning_tokens
+    settled
+}
+
+priv fn meta_of(route: gateway.types.Route, case: std.json.DocNode, row: std.json.DocNode) -> gateway.completion.Meta {
+    gateway.completion.Meta {
+        request_id: gateway.completion_tests.text(case, "requestId")
+        log_id: gateway.completion_tests.text(row, "id")
+        organization_id: gateway.completion_tests.text(row, "organizationId")
+        project_id: gateway.completion_tests.text(row, "projectId")
+        label: route.label.clone()
+        requested_model: route.label.clone()
+        requested_provider: .Some(route.provider_id.clone())
+        used_model: route.model.id.clone()
+        used_provider: route.provider_id.clone()
+        routing: if row.get("routingMetadata") is .Some(chosen) { printed(chosen, "routing") } else { "" }
+    }
+}
+
+/// `node[key]` as JSON.
+priv fn printed(node: std.json.DocNode, key: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if node.get(key) is .Some(value) { gateway.completion.push_value(mut out, value) }
+    out.into_str_lossy()
+}
+
+priv fn borrowed(value: Option<str>) -> Option<view str> from { value } {
+    if value is .Some(text) { .Some(text) } else { .None }
+}
+
+priv fn time_of(row: std.json.DocNode, name: str) -> Option<i64> {
+    if row.get(name) is .Some(ms) { ms.as_i64() } else { .None }
+}
+
+/// The row as Blood writes it; only ids, times and the routing metadata come from the recorded one.
+priv fn log_row(route: gateway.types.Route, outcome: Outcome, settled: gateway.costs.Settled, req: gateway.types.ChatRequest, row: std.json.DocNode) -> str {
+    let id = gateway.completion_tests.text(row, "id")
+    let request_id = gateway.completion_tests.text(row, "requestId")
+    let client_id = gateway.completion_tests.text(row, "upstreamClientRequestId")
+    let organization_id = gateway.completion_tests.text(row, "organizationId")
+    let project_id = gateway.completion_tests.text(row, "projectId")
+    let api_key_id = gateway.completion_tests.text(row, "apiKeyId")
+    let mode = gateway.completion_tests.text(row, "mode")
+    let routing = printed(row, "routingMetadata")
+    let trace_id = gateway.completion_tests.text(row, "traceId")
+    let names_requests = if route.mapping.endpoint is .Some(plan) { plan.client_request_id_header is .Some(_) } else { false }
+    let out = std.bytes.Bytes.new()
+    gateway.log_entry.push(mut out, gateway.log_entry.Entry {
+        streamed: outcome.ending != .Whole
+        retain: row.get("messages") is .Some(kept) && !kept.is_null()
+        id: id
+        request_id: request_id
+        upstream_client_request_id: if names_requests { .Some(client_id) } else { .None }
+        upstream_request_id: if names_requests { .Some("req_upstream") } else { .None }
+        organization_id: organization_id
+        project_id: project_id
+        api_key_id: api_key_id
+        used_model: route.label
+        used_model_mapping: route.mapping.external_id
+        used_service_tier: borrowed(outcome.tier)
+        used_provider: route.provider_id
+        requested_model: route.label
+        requested_provider: .Some(route.provider_id)
+        messages_json: req.messages_json
+        tools_json: gateway.chat_request.tools_json(req)
+        tool_choice_json: gateway.chat_request.tool_choice_json(req)
+        tool_results_json: borrowed(outcome.tool_calls)
+        project_mode: mode
+        routing_json: routing
+        trace_id: .Some(trace_id)
+        duration_ms: time_of(row, "duration") ?? 0
+        time_to_first_token_ms: if outcome.content != "" { time_of(row, "timeToFirstToken") } else { .None }
+        time_to_first_reasoning_token_ms: if (outcome.reasoning ?? "") != "" { time_of(row, "timeToFirstReasoningToken") } else { .None }
+        response_size: outcome.size
+        content: outcome.content
+        reasoning: borrowed(outcome.reasoning)
+        finish_reason: borrowed(outcome.finish_reason)
+        settled: settled
+        inference_location: borrowed(route.mapping.inference_location)
+        // Read from the database, which these tests do not have.
+        carrier: gateway.discounts.Snapshot {
+            margin_percent: gateway.completion_tests.number(row, "providerMarginPercent")
+            discount_percent: gateway.completion_tests.number(row, "providerDiscountPercent")
+        }
+        enqueued_at_ms: time_of(row, "enqueuedAt") ?? 0
+    })
+    out.into_str_lossy()
+}
+
+/// The time TypeScript stamped its own event ids with. Those of one stream may differ by a
+/// millisecond, so [[with_one_clock]] makes them equal before the comparison.
+priv fn clock_of(client: str) -> i64 {
+    let bytes: [u8] = client
+    let .Some(at) = std.bytes.rfind(bytes, b"\"chatcmpl-1") else { return 0 }
+    std.num.parse_i64(client[(at + 10)..(at + 23)]) ?? 0
+}
+
+priv fn with_one_clock(client: str, now_ms: i64) -> str {
+    let parts = client.split("\"chatcmpl-1")
+    let out: str = parts[0].clone()
+    for i in 1..parts.len() {
+        let tail: view str = parts[i][12..]
+        out.push("\"chatcmpl-$now_ms$tail")
+    }
+    // `created` follows the same clock where the provider left it out.
+    let second = now_ms / 1000
+    out.replace("\"created\":${second - 1}", "\"created\":$second")
+}
+
+pub fn feed(route: gateway.types.Route, upstream: [u8], step: u64, first: u64, estimate: u64, now_ms: i64, mut client: std.bytes.Bytes) -> gateway.stream.Stream {
+    let s = gateway.stream.Stream.for_route(question(estimate), route)
+    s.now_ms = now_ms
+    let from: u64 = 0
+    let to = std.num.min(first, upstream.len())
+    while from < upstream.len() {
+        let _ = gateway.stream.feed(mut s, upstream[from..to], mut client)
+        from = to
+        to = std.num.min(from + step, upstream.len())
+    }
+    let _ = gateway.stream.end(mut s, mut client)
+    s
+}
+
+pub fn check_stream(route: gateway.types.Route, case: std.json.DocNode, step: u64, first: u64, req: gateway.types.ChatRequest) needs { std.test.Asserts } fails { Broken, std.json.Bad } {
+    let name = gateway.completion_tests.text(case, "name")
+    let upstream = gateway.completion_tests.text(case, "upstream")
+    let want = gateway.completion_tests.text(case, "client")
+    let written = gateway.completion_tests.text(case, "row")
+    let row = std.json.Doc.parse(written)?
+    let now_ms = clock_of(want)
+    let client = std.bytes.Bytes.new()
+    let s = feed(route, upstream, step, first, req.prompt_tokens_estimate, now_ms, mut client)
+    if s.fault is .Some(fault) { std.test.fail_msg("$name: $fault") }
+    let outcome = Outcome {
+        content: gateway.stream.logged_content(s)
+        reasoning: if s.reasoning.len() > 0 { .Some(std.text.from_utf8_lossy(s.reasoning)) } else { .None }
+        finish_reason: s.finish_reason.clone()
+        usage: s.usage.clone()
+        reasoning_tokens: gateway.stream.reasoning_tokens(s)
+        size: gateway.stream.response_size(s)
+        ending: gateway.stream.ending(s)
+        tool_calls: gateway.stream.tool_calls(s)
+        tool_text: gateway.stream.tool_text(s)
+        tier: s.served_tier.clone()
+    }
+    let settled = settle(route, outcome, row.root(), req)?
+    gateway.stream.finish(mut s, meta_of(route, case, row.root()), settled.costs, now_ms, mut client)
+    gateway.completion_tests.check_same(name, with_one_clock(client.to_str() ?? "", now_ms), with_one_clock(want, now_ms))
+    gateway.completion_tests.check_same("$name: row", log_row(route, outcome, settled, req, row.root()), written)
+}
+
+pub fn check_completion(route: gateway.types.Route, case: std.json.DocNode, req: gateway.types.ChatRequest) needs { std.test.Asserts } fails { Broken, std.json.Bad } {
+    let name = gateway.completion_tests.text(case, "name")
+    let written = gateway.completion_tests.text(case, "row")
+    let row = std.json.Doc.parse(written)?
+    let upstream = gateway.completion_tests.text(case, "upstream")
+    let reply = gateway.completion.read_answer(upstream, req, route, clock_of(gateway.completion_tests.text(case, "client"))) catch {
+        fault => {
+            std.test.fail_msg("$name: $fault")
+            fail Broken {}
+        }
+    }
+    let outcome = Outcome {
+        content: reply.content.clone() ?? ""
+        reasoning: reply.reasoning.clone()
+        finish_reason: reply.finish_reason.clone()
+        usage: reply.usage.clone()
+        reasoning_tokens: reply.reasoning_tokens
+        // The recorded answers came without a Content-Length.
+        size: reply.body_length
+        tool_calls: reply.tool_calls.clone()
+        tier: reply.served_tier.clone()
+    }
+    let settled = settle(route, outcome, row.root(), req)?
+    let client = std.bytes.Bytes.new()
+    gateway.completion.push(mut client, reply, meta_of(route, case, row.root()), settled.costs)
+    gateway.completion_tests.check_same(name, client, gateway.completion_tests.text(case, "client"))
+    gateway.completion_tests.check_same("$name: row", log_row(route, outcome, settled, req, row.root()), written)
+}
+
+pub fn is_set(case: std.json.DocNode, key: str) -> bool {
+    if case.get(key) is .Some(value) { value.as_bool() ?? false } else { false }
+}
+
+test "every provider's answers become TypeScript's responses and log rows" {
+    provide { std.sys.Host } {
+        let routes = load_routes(CATALOGUE)?
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let estimate = gateway.completion.count(doc.root(), "promptTokensEstimate")? ?? 0
+        let req = question(estimate)
+        let .Some(cases) = doc.root().get("cases") else { fail Broken {} }
+        let served: u64 = 0
+        let providers: Vec<str> = []
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let .Some(at) = position(routes, gateway.completion_tests.text(case, "label")) else { fail Broken {} }
+            let route = routes[at]
+            if is_set(case, "stream") {
+                check_stream(route, case, 1 << 32, 1 << 32, req)?
+                check_stream(route, case, 1, 1, req)?
+            } else {
+                check_completion(route, case, req)?
+            }
+            if !providers.contains(route.provider_id) { providers.push(route.provider_id.clone()) }
+            served += 1
+        }
+        assert providers.len() >= 20
+        assert served >= 90
+    }
+}
+
+test "the split points of a reasoning stream do not change it" {
+    provide { std.sys.Host } {
+        let routes = load_routes(CATALOGUE)?
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let estimate = gateway.completion.count(doc.root(), "promptTokensEstimate")? ?? 0
+        let req = question(estimate)
+        let .Some(cases) = doc.root().get("cases") else { fail Broken {} }
+        let checked: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let name = gateway.completion_tests.text(case, "name")
+            let chosen = ["thinks", "together", "escapes", "reasoning alone", "usage everywhere"].any({ kind => name.ends_with(" stream $kind") })
+            if !chosen || checked >= 6 { continue }
+            let .Some(at) = position(routes, gateway.completion_tests.text(case, "label")) else { fail Broken {} }
+            let size = gateway.completion_tests.text(case, "upstream").len()
+            for cut in 1..size { check_stream(routes[at], case, size, cut, req)? }
+            checked += 1
+        }
+        assert checked == 6
+    }
+}

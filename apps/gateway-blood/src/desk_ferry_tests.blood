@@ -1,0 +1,180 @@
+/// The ferry between real sockets: a provider that answers in its own way, and a client that is slow, or leaves.
+namespace gateway.desk
+
+priv struct Trip {
+    /// What the provider sends, head and all. It hangs up afterwards.
+    answer: std.bytes.Bytes,
+    /// The client waits this long before it reads, and reads no more than `most` bytes before it leaves.
+    waits_ms: i64 = 0,
+    most: u64 = std.u64.MAX,
+}
+
+/// What the client got, and whether its connection came back to the reactor.
+priv struct Landed {
+    got: std.bytes.Bytes,
+    is_back: bool,
+    busy: u64,
+}
+
+priv const ASKED: str = "GET /v1/videos/a/content HTTP/1.1\r\nhost: a\r\n\r\n"
+
+priv fn provide_once(listener: std.os.Fd, answer: std.bytes.Bytes) needs { std.sys.Net } {
+    let taken = try std.sys.Net.accept(listener)
+    let .Ok(fd) = taken else { return }
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv(fd, mut rx) ?? 0
+        if got == 0 || std.bytes.find(rx, 0, rx.len(), "\r\n\r\n") < rx.len() { break }
+    }
+    std.sys.Net.send(fd, answer) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Asks the provider at `port` for the client at the other end of `fd` and leaves the answer to the ferry.
+priv fn embark(w: World, fd: i32, port: u16) needs { Host } {
+    let .Some(d) = Desk.open(w, 0) else { return }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(ASKED)
+    d.client = Client { fd, rx }
+    let .Whole { head, end } = gateway.heads.read(d.client.rx) else { return }
+    let c = call_of(mut d, head)
+    d.client.rx.consume(end)
+    w.begin()
+    let res = fetch(mut d, Request { url: "http://127.0.0.1:$port/file" }) catch { _ => return }
+    let status = res.status
+    pass_on(mut d, mut c, move res, status, "content-type: video/mp4\r\n")
+    clean_up(mut d)
+    w.end()
+}
+
+priv fn sail_with(trip: Trip) -> Landed needs { Host, std.tasks.Tasks } {
+    let landed = Landed { got: std.bytes.Bytes.new(), is_back: false, busy: 99 }
+    let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+    let .Ok(listener) = opened else { return landed }
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let w = world(ONE_EACH)
+    if socket_pair() is .Some(ends) {
+        scope {
+            let carrying = fork { work(w, w.threads.all() - 1) }
+            let answering = fork { provide_once(listener, trip.answer) }
+            embark(w, ends.theirs, port)
+            std.sys.Clock.sleep(std.time.millis(trip.waits_ms))
+            let until_ns = std.sys.Clock.now() + 10_000_000_000
+            while std.sys.Clock.now() < until_ns && landed.got.len() < trip.most {
+                match gateway.net.read(ends.mine, mut landed.got, 65_536) {
+                    .Moved(_) => {},
+                    .Blocked => {
+                        if w.boxes[0].done.len() > 0 { break }
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    },
+                    _ => break,
+                }
+            }
+            if landed.got.len() >= trip.most { gateway.net.close(ends.mine) }
+            while w.busy.load(.Acquire) > 0 && w.boxes[0].done.len() == 0 && std.sys.Clock.now() < until_ns { std.sys.Clock.sleep(std.time.millis(1)) }
+            if move w.boxes[0].done.try_recv() is .Ok(.Client { fd, .. }) {
+                landed.is_back = fd == ends.theirs
+                gateway.net.close(fd)
+                // The reactor counts it out once it has the client.
+                w.end()
+            }
+            landed.busy = w.busy.load(.Acquire)
+            answering.join_ok()
+            w.finish()
+            carrying.join_ok()
+        }
+        if landed.got.len() < trip.most { gateway.net.close(ends.mine) }
+    }
+    std.sys.Net.close_quiet(move listener)
+    w.close()
+    landed
+}
+
+/// The part of `got` behind the head.
+priv fn body_of(got: [u8]) -> [u8] from { got } { got[std.num.min(std.bytes.find(got, 0, got.len(), "\r\n\r\n") + 4, got.len())..] }
+
+priv fn pattern(n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { out.push_byte(((i * 7 + i / 251) & 255).to_u8()) }
+    out
+}
+
+priv fn with_head(head: str, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+    out.push_str(head)
+    out.push_bytes(body)
+    out
+}
+
+test "a long body reaches a slow client whole, and the client comes back" {
+    provide { Host, std.tasks.PoolTasks } {
+        let body = pattern(6_000_000)
+        let landed = sail_with(Trip { answer: with_head("HTTP/1.1 206 Partial Content\r\nContent-Length: ${body.len()}\r\n\r\n", body), waits_ms: 60 })
+        assert std.bytes.starts_with(landed.got, b"HTTP/1.1 206 Partial Content\r\ncontent-type: video/mp4\r\n")
+        assert std.bytes.find(landed.got, 0, 600, "\r\nContent-Length: 6000000\r\n") < 600
+        assert std.bytes.eq(body_of(landed.got), body)
+        assert landed.is_back && landed.busy == 0
+    }
+}
+
+test "a parked stream takes what is written to it, until its client leaves too much unread" {
+    provide { Host, std.tasks.PoolTasks } {
+        let w = world(ONE_EACH)
+        let boats: Vec<Passage> = [Passage { role: .Parked { serial: 1, session: "s" }, client: Client {}, res: nowhere() }]
+        if Desk.open(w, 0) is .Some(d) {
+            let letters: Vec<Letter> = []
+            let stream = Parked { api_key: "k", bearer: "k", serial: 1 }
+            send_parked(d, stream, ["hello"])
+            assert deliver(d, mut letters, mut boats).len() == 1
+            assert std.bytes.eq(boats[0].client.tx, b"5\r\nhello\r\n") && !boats[0].client.is_gone
+            send_parked(d, stream, [pattern(MOST_UNREAD).into_str_lossy()])
+            assert deliver(d, mut letters, mut boats).len() == 1
+            assert boats[0].client.is_gone && boats[0].client.tx.len() == 10
+            send_parked(d, Parked { api_key: "k", bearer: "k", serial: 2 }, ["nobody"])
+            assert deliver(d, mut letters, mut boats).is_empty() && letters.is_empty()
+        }
+        w.close()
+    }
+}
+
+test "a body without a length goes out in chunks" {
+    provide { Host, std.tasks.PoolTasks } {
+        for head in ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n1\r\n!\r\n0\r\n\r\n", "HTTP/1.1 200 OK\r\n\r\nhello!"] {
+            let landed = sail_with(Trip { answer: with_head(head, []) })
+            assert std.bytes.find(landed.got, 0, landed.got.len(), "\r\nTransfer-Encoding: chunked\r\n\r\n") < landed.got.len()
+            let plain = std.bytes.Bytes.new()
+            let chunks = http.ChunkedDecoder.new()
+            let _ = chunks.feed(body_of(landed.got), mut plain) catch { http.BadReply { .. } => 0 }
+            assert chunks.is_done() && std.bytes.eq(plain, b"hello!")
+            assert landed.is_back && landed.busy == 0
+        }
+    }
+}
+
+test "an empty body is over at once" {
+    provide { Host, std.tasks.PoolTasks } {
+        let landed = sail_with(Trip { answer: with_head("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n", []), most: 1 })
+        assert std.bytes.find(landed.got, 0, landed.got.len(), "\r\nContent-Length: 0\r\n") < landed.got.len()
+        assert landed.busy == 0
+    }
+}
+
+test "a client is hung up on when the provider breaks off" {
+    provide { Host, std.tasks.PoolTasks } {
+        for head in ["HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"] {
+            let landed = sail_with(Trip { answer: with_head(head, []) })
+            assert !landed.is_back && landed.busy == 0
+            assert !std.bytes.ends_with(landed.got, b"0\r\n\r\n")
+        }
+    }
+}
+
+test "a client that leaves ends its passage" {
+    // As in the gateway: writing to somebody who has hung up fails, and does not end the process.
+    provide { std.sys.Host } { std.sys.Process.ignore_sigpipe() }
+    provide { Host, std.tasks.PoolTasks } {
+        let body = pattern(6_000_000)
+        let landed = sail_with(Trip { answer: with_head("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n", body), most: 1_000 })
+        assert !landed.is_back && landed.busy == 0
+    }
+}

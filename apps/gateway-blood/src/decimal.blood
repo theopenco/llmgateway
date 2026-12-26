@@ -1,0 +1,263 @@
+/// Numbers with the arithmetic of decimal.js at its defaults, in which TypeScript counts money: operands are exact,
+/// and every result is rounded half up to 20 significant digits. For prices and amounts of the endpoints on the desk;
+/// chats have a faster one of their own in [[gateway.costs]].
+namespace gateway.decimal
+
+/// `0.d1d2d3… × 10^exponent`.
+@derive(Eq)
+pub struct Decimal {
+    priv minus: bool = false,
+    /// The most significant first, without zeros at either end. Zero has none.
+    priv digits: Vec<u8> = [],
+    priv exponent: i64 = 0,
+}
+
+priv const PRECISION: u64 = 20
+
+/// What `new Decimal` reads is never longer here, and exponents never further from zero.
+priv const MOST_DIGITS: u64 = 1_000
+priv const MOST_EXPONENT: i64 = 5_000
+
+pub fn zero() -> Decimal { Decimal {} }
+
+/// `new Decimal(x)` of a finite number: the digits JavaScript prints. Anything else reads as zero.
+pub fn of(x: f64) -> Decimal {
+    let text = std.bytes.Bytes.with_capacity(32)
+    gateway.js.push_number(mut text, x)
+    parse(text.to_str() ?? "0") ?? Decimal {}
+}
+
+/// `new Decimal(text)` of a decimal number, `None` for anything else, where TypeScript throws.
+pub fn parse(text: str) -> Option<Decimal> {
+    let s: [u8] = text
+    let at: u64 = 0
+    let minus = s.len() > 0 && s[0] == '-'
+    if s.len() > 0 && (s[0] == '-' || s[0] == '+') { at = 1 }
+    let digits: Vec<u8> = Vec.with_capacity(std.num.min(s.len(), 40))
+    let before: i64 = 0
+    let seen: u64 = 0
+    let point = false
+    while at < s.len() {
+        let c = s[at]
+        if c == '.' && !point {
+            point = true
+        } else if c >= '0' && c <= '9' {
+            digits.push(c - '0')
+            seen += 1
+            if !point { before += 1 }
+        } else {
+            break
+        }
+        at += 1
+    }
+    if seen == 0 || seen > MOST_DIGITS { return .None }
+    let power: i64 = 0
+    if at < s.len() {
+        if s[at] != 'e' && s[at] != 'E' { return .None }
+        at += 1
+        let down = at < s.len() && s[at] == '-'
+        if at < s.len() && (s[at] == '-' || s[at] == '+') { at += 1 }
+        if at == s.len() { return .None }
+        while at < s.len() {
+            if s[at] < '0' || s[at] > '9' { return .None }
+            if power < MOST_EXPONENT { power = power * 10 + (s[at] - '0').to_i64() }
+            at += 1
+        }
+        if power > MOST_EXPONENT { return .None }
+        if down { power = -power }
+    }
+    .Some(tidied(minus, move digits, before + power))
+}
+
+/// Drops the zeros at both ends.
+priv fn tidied(minus: bool, move digits: Vec<u8>, exponent: i64) -> Decimal {
+    while digits.len() > 0 && digits[digits.len() - 1] == 0 { digits.truncate(digits.len() - 1) }
+    let lead: u64 = 0
+    while lead < digits.len() && digits[lead] == 0 { lead += 1 }
+    if digits.is_empty() { return Decimal {} }
+    let kept: Vec<u8> = if lead == 0 { move digits } else { digits.view_of()[lead..].to_vec() }
+    Decimal { minus, digits: move kept, exponent: exponent - lead.to_i64() }
+}
+
+/// Keeps `count` digits, half up.
+priv fn rounded(x: Decimal, count: u64) -> Decimal {
+    if x.digits.len() <= count { return x.clone() }
+    // One more place in front for the carry.
+    let digits: Vec<u8> = Vec.with_capacity(count + 1)
+    digits.push(0)
+    for i in 0..count { digits.push(x.digits[i]) }
+    if x.digits[count] >= 5 {
+        let at = count
+        while digits[at] == 9 && at > 0 {
+            digits[at] = 0
+            at -= 1
+        }
+        digits[at] += 1
+    }
+    tidied(x.minus, move digits, x.exponent + 1)
+}
+
+pub fn Decimal.is_zero(x: Decimal) -> bool { x.digits.is_empty() }
+
+pub fn Decimal.is_positive(x: Decimal) -> bool { !x.minus && !x.digits.is_empty() }
+
+pub fn Decimal.negated(x: Decimal) -> Decimal { Decimal { minus: !x.minus && !x.is_zero(), digits: x.digits.clone(), exponent: x.exponent } }
+
+/// Compares without the signs.
+priv fn compare_sizes(a: Decimal, b: Decimal) -> Ordering {
+    if a.is_zero() || b.is_zero() { return a.digits.len().cmp(b.digits.len()) }
+    if a.exponent != b.exponent { return a.exponent.cmp(b.exponent) }
+    for i in 0..std.num.min(a.digits.len(), b.digits.len()) {
+        if a.digits[i] != b.digits[i] { return a.digits[i].cmp(b.digits[i]) }
+    }
+    a.digits.len().cmp(b.digits.len())
+}
+
+/// `a.comparedTo(b)`.
+pub fn Decimal.compare(a: Decimal, b: Decimal) -> Ordering {
+    if a.minus != b.minus { return if a.minus { .Less } else { .Greater } }
+    if a.minus { compare_sizes(b, a) } else { compare_sizes(a, b) }
+}
+
+/// The digit at `10^place`.
+priv fn digit_at(x: Decimal, place: i64) -> i64 {
+    let at = x.exponent - 1 - place
+    if at < 0 || at >= x.digits.len().to_i64() { return 0 }
+    x.digits[at.to_u64()].to_i64()
+}
+
+pub fn Decimal.plus(a: Decimal, b: Decimal) -> Decimal {
+    if a.is_zero() { return rounded(b, PRECISION) }
+    if b.is_zero() { return rounded(a, PRECISION) }
+    if compare_sizes(a, b) == .Less { added(b, a) } else { added(a, b) }
+}
+
+/// `large` is at least as far from zero as `small`.
+priv fn added(large: Decimal, small: Decimal) -> Decimal {
+    let little = small.clone()
+    // Far behind the last digit that counts it only matters that there is something.
+    let far = large.exponent - (large.digits.len() + PRECISION + 3).to_i64()
+    if little.exponent < far { little = Decimal { minus: small.minus, digits: [1], exponent: far } }
+    let low = std.num.min(large.exponent - large.digits.len().to_i64(), little.exponent - little.digits.len().to_i64())
+    let sign: i64 = if large.minus == little.minus { 1 } else { -1 }
+    let digits: Vec<u8> = []
+    let carry: i64 = 0
+    let place = low
+    while place < large.exponent || carry != 0 {
+        let sum = digit_at(large, place) + sign * digit_at(little, place) + carry
+        carry = if sum < 0 { -1 } else { sum / 10 }
+        digits.push((if sum < 0 { sum + 10 } else { sum % 10 }).to_u8())
+        place += 1
+    }
+    digits.reverse()
+    rounded(tidied(large.minus, move digits, place), PRECISION)
+}
+
+pub fn Decimal.minus(a: Decimal, b: Decimal) -> Decimal { a.plus(b.negated()) }
+
+pub fn Decimal.times(a: Decimal, b: Decimal) -> Decimal {
+    if a.is_zero() || b.is_zero() { return Decimal {} }
+    let n = a.digits.len() + b.digits.len()
+    let cells: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..a.digits.len() {
+        for j in 0..b.digits.len() { cells[i + j + 1] += a.digits[i].to_u64() * b.digits[j].to_u64() }
+    }
+    let digits: Vec<u8> = Vec.filled(n, 0)
+    let carry: u64 = 0
+    let at = n
+    while at > 0 {
+        at -= 1
+        let sum = cells[at] + carry
+        digits[at] = (sum % 10).to_u8()
+        carry = sum / 10
+    }
+    rounded(tidied(a.minus != b.minus, move digits, a.exponent + b.exponent), PRECISION)
+}
+
+/// `a.div(b)`, `None` when `b` is zero.
+pub fn Decimal.over(a: Decimal, b: Decimal) -> Option<Decimal> {
+    if b.is_zero() { return .None }
+    if a.is_zero() { return .Some(Decimal {}) }
+    let digits: Vec<u8> = []
+    // What is left to divide, one digit longer than `b`.
+    let width = b.digits.len() + 1
+    let left: Vec<u8> = Vec.filled(width, 0)
+    let whole = a.digits.len() + b.digits.len() + PRECISION + 2
+    for taken in 0..whole {
+        for i in 1..width { left[i - 1] = left[i] }
+        left[width - 1] = if taken < a.digits.len() { a.digits[taken] } else { 0 }
+        let times: u8 = 0
+        while reaches(left, b.digits) {
+            let borrow: i64 = 0
+            let at = width
+            while at > 0 {
+                at -= 1
+                let off: i64 = if at > 0 { b.digits[at - 1].to_i64() } else { 0 }
+                let rest = left[at].to_i64() - off + borrow
+                borrow = if rest < 0 { -1 } else { 0 }
+                left[at] = (if rest < 0 { rest + 10 } else { rest }).to_u8()
+            }
+            times += 1
+        }
+        digits.push(times)
+    }
+    // `a` as a whole number has its first digit in front of the point, and so has the result.
+    let exponent = a.exponent - b.exponent + b.digits.len().to_i64()
+    .Some(rounded(tidied(a.minus != b.minus, move digits, exponent), PRECISION))
+}
+
+/// Whether `left`, one digit longer, is at least `b`.
+priv fn reaches(left: Vec<u8>, b: Vec<u8>) -> bool {
+    if left[0] > 0 { return true }
+    for i in 0..b.len() { if left[i + 1] != b[i] { return left[i + 1] > b[i] } }
+    true
+}
+
+/// `x.toDecimalPlaces(places)`.
+pub fn Decimal.to_places(x: Decimal, places: u64) -> Decimal {
+    let keep = x.exponent + places.to_i64()
+    if keep < 0 { return Decimal {} }
+    rounded(x, keep.to_u64())
+}
+
+/// `x.toNumber()`.
+pub fn Decimal.to_f64(x: Decimal) -> f64 {
+    if x.is_zero() { return 0.0 }
+    let text: str = if x.minus { "-" } else { "" }
+    for d in x.digits { text.push_byte(d + '0') }
+    text.push("e${x.exponent - x.digits.len().to_i64()}")
+    std.num.parse_f64(text) ?? 0.0
+}
+
+/// `x.toFixed()`: every digit, without an exponent.
+pub fn Decimal.to_text(x: Decimal) -> str {
+    if x.is_zero() { return "0" }
+    let text: str = if x.minus { "-" } else { "" }
+    if x.exponent <= 0 {
+        text.push("0.")
+        for _i in 0..(-x.exponent) { text.push("0") }
+    }
+    let at: i64 = 0
+    for d in x.digits {
+        if at == x.exponent && at > 0 { text.push(".") }
+        text.push_byte(d + '0')
+        at += 1
+    }
+    while at < x.exponent {
+        text.push("0")
+        at += 1
+    }
+    text
+}
+
+/// `x.toFixed(places)`.
+pub fn Decimal.to_fixed(x: Decimal, places: u64) -> str {
+    let near = x.to_places(places)
+    // decimal.js goes by the sign before it rounds.
+    let text = if near.is_zero() && x.minus { "-0" } else { near.to_text() }
+    if places == 0 { return text }
+    let point = text.find(".") ?? text.len()
+    if point == text.len() { text.push(".") }
+    for _i in (text.len() - point - 1)..places { text.push("0") }
+    text
+}

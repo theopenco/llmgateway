@@ -1,0 +1,102 @@
+/// Function tools, replayed through the TypeScript gateway by `golden/transform/tools.mjs`:
+/// what goes upstream, what the client gets and the whole log row.
+namespace gateway.tools_tests
+
+const GOLDEN: str = "testdata/transform-tools.json"
+const CATALOGUE: str = "testdata/transform-tools-catalogue.json"
+
+@derive(Copy)
+priv struct Broken {}
+
+priv fn list(root: std.json.DocNode, key: str) -> std.json.DocNode from { root } fails { Broken } {
+    let .Some(found) = root.get(key) else { fail Broken {} }
+    found
+}
+
+priv fn request(name: str, body: str) -> gateway.types.ChatRequest needs { std.test.Asserts } fails { Broken } {
+    match move gateway.chat_request.parse(body) {
+        .Native(found) => found,
+        _ => {
+            std.test.fail_msg("$name: not native")
+            fail Broken {}
+        },
+    }
+}
+
+test "tools go upstream and into the log like TypeScript's" {
+    provide { std.sys.Host } {
+        let routes = gateway.providers_tests.load_routes(CATALOGUE)?
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let cases = list(doc.root(), "requests")?
+        let providers: Vec<str> = []
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let label = gateway.completion_tests.text(case, "label")
+            let name = "$label ${gateway.completion_tests.text(case, "name")}"
+            let body = gateway.completion_tests.text(case, "body")
+            let .Some(at) = gateway.providers_tests.position(routes, label) else { fail Broken {} }
+            let route = routes[at]
+            let req = request(name, body)?
+            let upstream = gateway.completion_tests.text(case, "upstream")
+            let sent = std.json.Doc.parse(upstream)?
+            let safety = gateway.completion_tests.optional_text(sent.root(), "safety_identifier")
+            let out = std.bytes.Bytes.new()
+            gateway.chat_request.push_body(mut out, req, route, gateway.types.Outgoing { safety_identifier: move safety })
+            gateway.completion_tests.check_same(name, out, upstream)
+            gateway.completion_tests.check_same("$name: messages", req.messages_json, gateway.completion_tests.text(case, "messages"))
+            gateway.completion_tests.check_same("$name: tools", gateway.chat_request.tools_json(req) ?? "", gateway.completion_tests.text(case, "tools"))
+            gateway.completion_tests.check_same("$name: choice", gateway.chat_request.tool_choice_json(req) ?? "", gateway.completion_tests.text(case, "toolChoice"))
+            let tokens = gateway.completion.count(case, "tokens")? ?? 0
+            let extra = gateway.completion.count(case, "extraTokens")? ?? 0
+            std.test.assert_eq("$name: tokens", req.prompt_tokens_estimate, tokens)
+            std.test.assert_eq("$name: held tokens", gateway.chat_request.input_tokens_estimate(req), tokens + extra)
+            if !providers.contains(route.provider_id) { providers.push(route.provider_id.clone()) }
+        }
+        assert cases.len() >= 55
+        assert providers.len() >= 4
+    }
+}
+
+test "tool calls reach the client and the log like TypeScript's" {
+    provide { std.sys.Host } {
+        let routes = gateway.providers_tests.load_routes(CATALOGUE)?
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let cases = list(doc.root(), "answers")?
+        let completions: u64 = 0
+        let streams: u64 = 0
+        let odd: u64 = 0
+        let split: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let name = gateway.completion_tests.text(case, "name")
+            let .Some(at) = gateway.providers_tests.position(routes, gateway.completion_tests.text(case, "label")) else { fail Broken {} }
+            let route = routes[at]
+            let req = request(name, gateway.completion_tests.text(case, "body"))?
+            let upstream = gateway.completion_tests.text(case, "upstream")
+            let streamed = gateway.providers_tests.is_set(case, "stream")
+            if gateway.providers_tests.is_set(case, "deferred") {
+                let client = std.bytes.Bytes.new()
+                let ended = gateway.providers_tests.feed(route, upstream, upstream.len(), upstream.len(), 1, 1, mut client)
+                // The others were odd once. `shape/` in the parity corpus compares what becomes of such.
+                if name.ends_with("then arguments") || name.ends_with("cut off") { std.test.assert_eq(name, ended.fault is .Some(_), true) }
+                odd += 1
+            } else if streamed {
+                gateway.providers_tests.check_stream(route, case, 1 << 32, 1 << 32, req)?
+                gateway.providers_tests.check_stream(route, case, 1, 1, req)?
+                let chosen = ["two calls", "odd bytes", "no usage", "Windows line ends"].any({ kind => name.ends_with(" stream $kind") })
+                if chosen && split < 6 {
+                    for cut in 1..upstream.len() { gateway.providers_tests.check_stream(route, case, upstream.len(), cut, req)? }
+                    split += 1
+                }
+                streams += 1
+            } else {
+                gateway.providers_tests.check_completion(route, case, req)?
+                completions += 1
+            }
+        }
+        assert completions >= 27
+        assert streams >= 48
+        assert odd >= 8
+        assert split >= 4
+    }
+}

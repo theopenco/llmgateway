@@ -1,0 +1,311 @@
+/// Long answers that only pass through: videos and other files a provider sends. Once the head of the provider's answer is
+/// there, a handler calls [[pass_on]] and its thread is free again. One thread carries the bytes of all of them, so a
+/// slow client costs a buffer and no thread. It reads no faster than the client takes.
+namespace gateway.desk
+
+/// A client on its way to somebody else, see [[take]].
+pub struct Handed {
+    pub fd: i32,
+    pub reactor: u64,
+    /// What it has sent since its request.
+    pub rx: std.bytes.Bytes,
+    /// What its request holds until the answer is out or the client gone: a place among the running ones, given back with
+    /// [[World.count_out]], and slots of its organization, given back with these commands.
+    pub is_counted: bool = false,
+    pub slots: Vec<Vec<str>> = [],
+}
+
+/// Takes the client away from this thread, which then does not answer, listen or close any more. The process counts it
+/// as busy until whoever has it calls [[World.end]].
+pub fn take(mut d: Desk) -> Handed {
+    let (is_counted, slots) = d.world.seats[d.seat].held.with { mut h => {
+        h.client = -1
+        (std.mem.replace(mut h.is_counted, false), std.mem.replace(mut h.slots, []))
+    } }
+    d.world.begin()
+    let Client { fd, reactor, rx, .. } = std.mem.replace(mut d.client, Client {})
+    Handed { fd, reactor, rx, is_counted, slots }
+}
+
+/// What the ferry does for a client.
+priv enum Role {
+    /// It carries the body of a provider's answer to it.
+    Relay,
+    /// It keeps its stream open, see `desk_parked`.
+    Parked { serial: u64, session: str },
+    /// There is none any more, only the call it was made for.
+    Drifting { until_ns: u64 },
+}
+
+/// One answer under way.
+priv struct Passage {
+    role: Role = .Relay,
+    client: Client,
+    sent: u64 = 0,
+    /// See [[Handed]].
+    is_counted: bool = false,
+    slots: Vec<Vec<str>> = [],
+    /// The client may ask for more afterwards.
+    is_kept: bool = false,
+    is_chunked: bool = false,
+    res: Response,
+    /// All of it is in the client's buffer, or no more of it will come.
+    is_over: bool = false,
+    is_cut: bool = false,
+    /// When the provider last sent something, or was last asked to go on.
+    moved_ns: u64 = 0,
+    gen: u32 = 0,
+    is_live: bool = true,
+    /// Its client sends no more, but still takes its answer, which is all there.
+    is_half: bool = false,
+    hears_client: bool = false,
+    hears_link: bool = false,
+    watch: Watch = Watch {},
+}
+
+/// What the two sockets are watched for.
+@derive(Copy)
+priv struct Watch {
+    to_client: bool = false,
+    from_client: bool = false,
+    from_link: bool = false,
+}
+
+/// How long the rest of the body is, as far as the provider has told. A length of packed bytes is not that of the unpacked ones.
+pub fn length_of(res: Response) -> Option<u64> {
+    if res.is_done { .Some(0) } else if res.coders.is_empty() && res.link.framing is .Sized { .Some(res.link.left) } else { .None }
+}
+
+/// Answers with `status` and the header lines `lines`, content type among them, and leaves the body of `res` to the ferry.
+/// It goes out with the length the provider has told, or in chunks when it told none.
+pub fn pass_on(mut d: Desk, mut c: Call, move res: Response, status: u16, lines: str) needs { Host } {
+    let answer = res
+    if !(c.told is .Nothing) { return }
+    let length = length_of(answer)
+    let _ = settle(mut d, mut c, status, b"", lines)
+    push_head_of(mut d, mut c, status, lines, if c.method == "HEAD" { .Nothing } else if length is .Some(n) { .Counted(n) } else { .Chunks })
+    c.told = .Everything
+    push_out(mut d)
+    if answer.is_done || c.method == "HEAD" || d.client.is_gone {
+        abandon(mut d, mut answer)
+        return
+    }
+    disown(d, answer.link)
+    let Handed { fd, reactor, rx, is_counted, slots } = take(mut d)
+    let p = Passage { client: Client { fd, reactor, rx }, is_counted, slots, is_kept: c.is_kept, is_chunked: length is .None && !c.is_bare, res: answer, moved_ns: std.sys.Clock.now() }
+    let _ = d.world.passages.send(move p)
+    d.world.boxes[d.world.cfg.reactors + d.world.threads.all() - 1].ring()
+}
+
+/// How often one passage may read before the others get their turn.
+priv const TURNS: u64 = 8
+
+/// Bodies that can only be unpacked as a whole are given up past this size.
+priv const MOST_PACKED: u64 = 268_435_456
+
+/// The life of the thread that carries them.
+priv fn ferry(mut d: Desk) needs { Host } {
+    // Kept for as long as the thread lives: `let_link_go` and the rest never wait for a socket.
+    let taken: Option<std.sys.Poller> = d.world.seats[d.seat].poll.with { mut slot => std.mem.replace(mut slot, .None) }
+    let .Some(poll) = taken else { return }
+    sail(mut d, mut poll)
+    let back: Option<std.sys.Poller> = .Some(poll)
+    d.world.seats[d.seat].poll.with { mut slot => std.mem.swap(mut slot, mut back) }
+}
+
+priv fn sail(mut d: Desk, mut poll: std.sys.Poller) needs { Host } {
+    let boats: Vec<Passage> = []
+    let free: Vec<u64> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let letters: Vec<Letter> = []
+    let swept_ns = std.sys.Clock.now()
+    loop {
+        let is_closed = d.world.passages.is_closed()
+        while move d.world.passages.try_recv() is .Ok(p) {
+            let boat = p
+            hold(d) { mut h => {
+                h.passengers += 1
+                if boat.client.fd >= 0 { h.sockets.push(boat.client.fd) }
+            } }
+            if boat.res.link.fd >= 0 { own(d, boat.res.link) }
+            let slot: u64 = if (try free.pop()) is .Ok(known) {
+                boat.gen = gateway.net.next_gen(boats[known].gen)
+                boats[known] = boat
+                known
+            } else {
+                boats.push(boat)
+                boats.len() - 1
+            }
+            move_on(mut d, mut poll, mut boats[slot], slot)
+            if !boats[slot].is_live { free.push(slot) }
+        }
+        for slot in deliver(d, mut letters, mut boats) {
+            if !boats[slot].is_live { continue }
+            move_on(mut d, mut poll, mut boats[slot], slot)
+            if !boats[slot].is_live { free.push(slot) }
+        }
+        let afloat = boats.len() - free.len()
+        if afloat == 0 && is_closed { return }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(if afloat == 0 { LONGEST_NS } else { SWEEP_NS })) catch { std.sys.IoError { .. } => 0 }
+        for ev in events {
+            let kind = gateway.net.kind_of(ev.token.raw)
+            let slot = gateway.net.slot_of(ev.token.raw)
+            if (kind != gateway.net.CLIENT && kind != gateway.net.LINK) || slot >= boats.len() { continue }
+            if !boats[slot].is_live || boats[slot].gen != gateway.net.gen_of(ev.token.raw) { continue }
+            if kind == gateway.net.CLIENT { hear_client(mut boats[slot]) }
+            move_on(mut d, mut poll, mut boats[slot], slot)
+            if !boats[slot].is_live { free.push(slot) }
+        }
+        let now = std.sys.Clock.now()
+        if now - swept_ns < SWEEP_NS { continue }
+        swept_ns = now
+        for slot in 0..boats.len() {
+            if boats[slot].is_live && boats[slot].role is .Drifting { .. } {
+                move_on(mut d, mut poll, mut boats[slot], slot)
+                if !boats[slot].is_live { free.push(slot) }
+                continue
+            }
+            if !boats[slot].is_live || !boats[slot].watch.from_link || now - boats[slot].moved_ns < boats[slot].res.idle_ns { continue }
+            boats[slot].is_cut = true
+            move_on(mut d, mut poll, mut boats[slot], slot)
+            if !boats[slot].is_live { free.push(slot) }
+        }
+    }
+}
+
+priv const SWEEP_NS: u64 = 1_000_000_000
+
+/// Reads what the client sends while it is being answered, and hears when it leaves.
+priv fn hear_client(mut p: Passage) needs { Host } {
+    if p.client.rx.len() >= MOST_AHEAD { return }
+    match gateway.net.read(p.client.fd, mut p.client.rx, gateway.net.READ_BYTES) {
+        .Moved(_) | .Blocked => {},
+        .Ended if p.is_over && !p.is_cut => {
+            p.is_half = true
+            p.is_kept = false
+        },
+        _ => p.client.is_gone = true,
+    }
+}
+
+/// Passes on what there is until one of the two sides has to be waited for.
+priv fn move_on(mut d: Desk, mut poll: std.sys.Poller, mut p: Passage, slot: u64) needs { Host } {
+    if !(p.role is .Relay) {
+        tend(mut d, mut poll, mut p, slot)
+        return
+    }
+    for _turn in 0..TURNS {
+        if !p.client.is_gone {
+            match gateway.net.drain(p.client.fd, mut p.client.tx, mut p.sent) {
+                .Moved(_) => {},
+                .Blocked => break,
+                _ => p.client.is_gone = true,
+            }
+        }
+        if p.client.is_gone || p.is_over || p.is_cut {
+            arrive(mut d, mut poll, mut p)
+            return
+        }
+        if !take_in(mut p) { break }
+        p.moved_ns = std.sys.Clock.now()
+    }
+    // With a load the provider waits, and the client's socket says when to come back.
+    let has_load = p.client.tx.len() > 0 || p.res.link.rx.len() > 0 || p.is_over || p.is_cut
+    let wanted = Watch { to_client: has_load, from_client: p.client.rx.len() < MOST_AHEAD && !p.is_half, from_link: !has_load }
+    if wanted.to_client != p.watch.to_client || wanted.from_client != p.watch.from_client {
+        gateway.net.rewatch(mut poll, p.client.fd, gateway.net.token(gateway.net.CLIENT, p.gen, slot), wanted.from_client, wanted.to_client, mut p.hears_client)
+    }
+    if wanted.from_link != p.watch.from_link {
+        gateway.net.rewatch(mut poll, p.res.link.fd, gateway.net.token(gateway.net.LINK, p.gen, slot), wanted.from_link, false, mut p.hears_link)
+        p.moved_ns = std.sys.Clock.now()
+    }
+    p.watch = wanted
+}
+
+/// Reads the next bytes of the provider into the client's empty buffer. False when there are none now.
+priv fn take_in(mut p: Passage) -> bool needs { Host } {
+    let is_plain = !p.is_chunked
+    if is_plain && p.res.link.rx.len() == 0 {
+        // A body with a length goes straight into the buffer it leaves from.
+        let got = if p.res.link.tls == gateway.secure.PLAIN { gateway.net.read(p.res.link.fd, mut p.client.tx, gateway.net.READ_BYTES) } else { gateway.secure.read(p.res.link.tls, mut p.client.tx) }
+        match got {
+            .Moved(_) => {
+                let n = p.client.tx.len()
+                if n > p.res.link.left {
+                    p.client.tx.truncate(p.res.link.left)
+                    // Whoever sends more than announced is not asked again on this connection.
+                    p.res.link.keep = false
+                    n = p.res.link.left
+                }
+                p.res.link.left -= n
+                p.is_over = p.res.link.left == 0
+            },
+            .Blocked => return false,
+            _ => p.is_cut = true,
+        }
+        return true
+    }
+    if p.res.link.rx.len() > 0 {
+        let raw = std.bytes.Bytes.new()
+        let state = p.res.link.take_body(mut raw)
+        send_on(mut p, raw, state is .Done)
+        if state is .Bad { p.is_cut = true }
+        return true
+    }
+    match read_link(mut p.res.link) {
+        .Moved(_) => {},
+        .Blocked => return false,
+        .Ended => if p.res.link.framing is .UntilClose {
+            p.res.link.keep = false
+            send_on(mut p, [], true)
+        } else {
+            p.is_cut = true
+        },
+        .Failed => p.is_cut = true,
+    }
+    true
+}
+
+/// Unpacks bytes of the body and puts them into the client's buffer as it was promised them.
+priv fn send_on(mut p: Passage, raw: [u8], is_last: bool) needs { Host } {
+    let out = std.bytes.Bytes.new()
+    decode(mut p.res, raw, is_last, mut out) catch { Undecodable { .. } => p.is_cut = true }
+    if p.res.coders.any({ coder => coder.held.len() > MOST_PACKED }) { p.is_cut = true }
+    if p.is_cut { return }
+    if p.is_chunked {
+        if out.len() > 0 { push_chunk(mut p.client.tx, out) }
+        if is_last { p.client.tx.push_str("0\r\n\r\n") }
+    } else {
+        p.client.tx.push_bytes(out)
+    }
+    p.is_over = is_last
+}
+
+/// Ends a passage. A client whose answer broke off is hung up on, so that it can tell.
+priv fn arrive(mut d: Desk, mut poll: std.sys.Poller, mut p: Passage) needs { Host } {
+    let fd = p.client.fd
+    if p.hears_client { gateway.net.unwatch(mut poll, fd) }
+    if p.hears_link { gateway.net.unwatch(mut poll, p.res.link.fd) }
+    p.hears_client = false
+    p.hears_link = false
+    p.is_live = false
+    hold(d) { mut h => {
+        h.passengers -= 1
+        h.sockets.retain { known => known != fd }
+    } }
+    let is_whole = p.is_over && !p.is_cut && !p.client.is_gone
+    if p.is_over && !p.is_cut { let_link_go(mut d, mut p.res) } else { abandon(mut d, mut p.res) }
+    let rx = std.mem.replace(mut p.client.rx, std.bytes.Bytes.new())
+    p.client.tx = std.bytes.Bytes.new()
+    let reactor = p.client.reactor
+    if p.is_counted { d.world.count_out() }
+    if !p.slots.is_empty() { later(d, .Redis(std.mem.replace(mut p.slots, []))) }
+    if !is_whole || !p.is_kept || (d.world.is_closing() && rx.len() == 0) || d.world.boxes[reactor].done.send(.Client { fd, rx }).is_err() {
+        gateway.net.close(fd)
+        d.world.end()
+    } else {
+        // The reactor counts it out once it has the client.
+        d.world.boxes[reactor].ring()
+    }
+}

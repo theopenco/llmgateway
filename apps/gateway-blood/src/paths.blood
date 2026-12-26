@@ -1,0 +1,214 @@
+/// Which requests the desk serves, and by whom. To add an endpoint: a variant of [[Path]], where [[of]] finds it, and a line
+/// in [[handle]].
+namespace gateway.paths
+
+@derive(Copy, Eq, Show)
+pub enum Path {
+    DeepHealth,
+    Messages,
+    OAuth(gateway.mcp_oauth_desk.Endpoint),
+    Mcp,
+    Embeddings,
+    Moderations,
+    /// Reranking, OCR and searches.
+    Single(gateway.single_request.Api),
+    Responses,
+    Conversations,
+    Models,
+    Key,
+    AiSdkModel,
+    AiSdkConfig,
+    Credits,
+    /// One of the answers that are the same for everybody.
+    Page,
+    Speech,
+    Transcription,
+    Decisions,
+    SystemOne,
+    Files,
+    Batches,
+    Images(gateway.images_request.Kind),
+    /// A new video. Those that exist are read elsewhere.
+    VideoCreation,
+    RealtimeSecrets,
+    /// The state of a video and all ways to its bytes.
+    Videos,
+    /// What the worker has carriers asked.
+    Airside,
+    /// Not for the desk, which only writes down that its client left in the middle of it.
+    Left,
+    /// A request to switch to WebSockets, whatever its path.
+    Socket,
+    /// No endpoint has that path and method.
+    Unknown,
+    /// The address or the host is none.
+    Nowhere,
+    /// It expects something of the server that Node.js does not know.
+    Unexpected,
+}
+
+/// What the reactor serves itself.
+priv const HERE: [str; 3] = ["GET /", "GET /livez", "POST /v1/chat/completions"]
+
+/// Where the request with this head goes at the desk, or none when the reactor serves it. `takes_sockets`
+/// says whether this process runs realtime sessions.
+pub fn of(head: gateway.heads.Head, rx: [u8], takes_sockets: bool) -> Option<Path> {
+    // Without anybody who takes sockets Node.js serves such a request like any other.
+    if head.upgrades && takes_sockets { return .Some(.Socket) }
+    if head.verdict(rx) is .Unexpected { return .Some(.Unexpected) }
+    let .Some(to) = target(head, rx) else { return .Some(.Nowhere) }
+    let method = method_of(head, rx)
+    if method == "GET" {
+        if to.path == "/health/deep" { return .Some(.DeepHealth) }
+        if to.path == "/v1/models" { return .Some(.Models) }
+        if to.path == "/v1/key" { return .Some(.Key) }
+        if to.path == "/v1/credits" { return .Some(.Credits) }
+        if is_ai_sdk(to.path, "config") { return .Some(.AiSdkConfig) }
+        if gateway.pages.is_page(to.path) { return .Some(.Page) }
+        if gateway.videos_read.asked(to.path) is .Some(_) { return .Some(.Videos) }
+    }
+    if method == "POST" {
+        if to.path == "/v1/messages" { return .Some(.Messages) }
+        if to.path == "/v1/embeddings" { return .Some(.Embeddings) }
+        if to.path == "/v1/moderations" { return .Some(.Moderations) }
+        if is_ai_sdk(to.path, "language-model") { return .Some(.AiSdkModel) }
+        if to.path == "/v1/audio/speech" { return .Some(.Speech) }
+        if to.path == "/v1/audio/transcriptions" { return .Some(.Transcription) }
+        if to.path == "/v1/decisions" { return .Some(.Decisions) }
+        if to.path == "/v1/systemone" { return .Some(.SystemOne) }
+        if to.path == "/v1/rerank" { return .Some(.Single(.Rerank)) }
+        if to.path == "/v1/ocr" { return .Some(.Single(.Ocr)) }
+        if to.path == "/v1/search" { return .Some(.Single(.Search)) }
+        if to.path == "/v1/images/generations" { return .Some(.Images(.Generation)) }
+        if to.path == "/v1/images/edits" { return .Some(.Images(.Edit)) }
+        if to.path == "/v1/videos" { return .Some(.VideoCreation) }
+        if to.path == "/v1/realtime/client_secrets" { return .Some(.RealtimeSecrets) }
+        if to.path == "/v1/internal/airside/inference" { return .Some(.Airside) }
+    }
+    if oauth(method, to.path) is .Some(endpoint) { return .Some(.OAuth(endpoint)) }
+    if to.path == "/mcp" { return .Some(.Mcp) }
+    if gateway.respond_route.asked(method, to.path) { return .Some(.Responses) }
+    if gateway.conversations_route.asked(method, to.path) { return .Some(.Conversations) }
+    if gateway.batch_files.asked(method, to.path) { return .Some(.Files) }
+    if gateway.batches.asked(method, to.path) { return .Some(.Batches) }
+    if HERE.any({ route => fits(route, method, to.path) }) { .None } else { .Some(.Unknown) }
+}
+
+/// Which of the endpoints an MCP client gets access with that is.
+priv fn oauth(method: str, path: str) -> Option<gateway.mcp_oauth_desk.Endpoint> {
+    if method == "DELETE" { return if fits("DELETE /oauth/register/:", method, path) { .Some(.Unregister) } else { .None } }
+    match "$method $path" {
+        "GET /.well-known/oauth-authorization-server" | "GET /.well-known/oauth-authorization-server/mcp" => .Some(.ServerMetadata),
+        "GET /.well-known/oauth-protected-resource" | "GET /.well-known/oauth-protected-resource/mcp" => .Some(.ResourceMetadata),
+        "GET /oauth/authorize" => .Some(.Authorize),
+        "POST /oauth/token" => .Some(.Token),
+        "POST /oauth/revoke" => .Some(.Revoke),
+        "POST /oauth/register" => .Some(.Register),
+        _ => .None,
+    }
+}
+
+/// The address a request asks for. None when it has none.
+pub fn target(head: gateway.heads.Head, rx: [u8]) -> Option<gateway.target.Target> {
+    let host: str = if head.host is .Some(at) { gateway.auth.latin1(gateway.heads.text_at(rx, at)) } else { "" }
+    gateway.target.read(gateway.heads.text_at(rx, head.target), host)
+}
+
+/// Whether the request asks for `path`, however it writes that.
+pub fn is_at(head: gateway.heads.Head, rx: [u8], path: str) -> bool {
+    if std.bytes.eq(head.path(rx), path) { return true }
+    if target(head, rx) is .Some(to) { to.path == path } else { false }
+}
+
+/// Hono looks for the route of a `HEAD` request as if it were a `GET`.
+priv fn method_of(head: gateway.heads.Head, rx: [u8]) -> str {
+    let name = std.text.from_utf8_lossy(gateway.heads.text_at(rx, head.method))
+    if name == "HEAD" { "GET" } else { name }
+}
+
+/// The AI SDK has a prefix for each version of its protocol.
+priv fn is_ai_sdk(path: str, end: str) -> bool { ["/v1/ai", "/v2/ai", "/v3/ai", "/v4/ai"].any({ version => path == "$version/$end" }) }
+
+/// Whether `route`, a method and a path whose parts with a colon stand for anything, is the one of a request.
+priv fn fits(route: str, method: str, path: str) -> bool {
+    let gap = std.text.find_byte_in(route, 0, route.len(), ' ')
+    if gap >= route.len() || (route[..gap] != method && route[..gap] != "*") { return false }
+    let known: [u8] = route[(gap + 1)..]
+    let asked: [u8] = path
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < known.len() {
+        if known[i] == ':' {
+            let from = j
+            while j < asked.len() && asked[j] != '/' { j += 1 }
+            if j == from { return false }
+            i += 1
+            continue
+        }
+        if j >= asked.len() || asked[j] != known[i] { return false }
+        i += 1
+        j += 1
+    }
+    j == asked.len()
+}
+
+/// Hands the request to its handler. One may fail with any of these, and need not say so when it cannot.
+priv fn handle(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, to: Path)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected, gateway.desk.Failed, gateway.desk.Left }
+{
+    match to {
+        .DeepHealth => gateway.health_routes.deep(mut d, mut c),
+        .Socket => gateway.realtime_server.upgrade(mut d, mut c)?,
+        .Messages => gateway.messages_route.serve(mut d, mut c)?,
+        .OAuth(endpoint) => gateway.mcp_oauth_desk.serve(mut d, mut c, endpoint)?,
+        .Mcp => gateway.mcp_desk.serve(mut d, mut c)?,
+        .Embeddings => gateway.embeddings.serve(mut d, mut c)?,
+        .Moderations => gateway.moderations.serve(mut d, mut c)?,
+        .Single(api) => gateway.single.serve(mut d, mut c, api)?,
+        .Responses => gateway.respond_route.serve(mut d, mut c)?,
+        .Conversations => gateway.conversations_route.serve(mut d, mut c)?,
+        .Models => gateway.listing_route.serve(mut d, mut c)?,
+        .Key => gateway.key_route.serve(mut d, mut c)?,
+        .AiSdkModel => gateway.aisdk_route.language_model(mut d, mut c)?,
+        .AiSdkConfig => gateway.aisdk_route.config(mut d, mut c)?,
+        .Credits => gateway.aisdk_route.credits(mut d, mut c)?,
+        .Page => gateway.pages.serve(mut d, mut c)?,
+        .Speech => gateway.speech.serve(mut d, mut c)?,
+        .Transcription => gateway.transcription.serve(mut d, mut c)?,
+        .Decisions => gateway.decisions.serve(mut d, mut c)?,
+        .SystemOne => gateway.decisions.serve_system_one(mut d, mut c)?,
+        .Files => gateway.batch_files.serve(mut d, mut c)?,
+        .Batches => gateway.batches.serve(mut d, mut c)?,
+        .Images(kind) => gateway.images.serve(mut d, mut c, kind)?,
+        .VideoCreation => gateway.videos_create.serve(mut d, mut c)?,
+        .RealtimeSecrets => gateway.realtime_mint.serve(mut d, mut c)?,
+        .Videos => gateway.videos_read.serve(mut d, mut c)?,
+        .Airside => gateway.airside.serve(mut d, mut c)?,
+        .Left => fail gateway.desk.Left {},
+        .Unknown | .Nowhere | .Unexpected => gateway.desk.send(mut d, mut c, 404, "text/plain; charset=UTF-8", b"404 Not Found"),
+    }
+}
+
+/// Serves the request. Whatever its handler fails with becomes the answer TypeScript gives for it.
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, to: Path) needs { gateway.desk.Host } fails { gateway.desk.Ending } {
+    handle(mut d, mut c, to) catch {
+        gateway.desk.Left {} => fail .Left,
+        gateway.desk.Unavailable {} => fail .Unavailable,
+        gateway.desk.Rejected { code, message } => fail .Broken("Postgres refused a statement: $code $message"),
+        gateway.desk.Failed { cause, refused, .. } => {
+            if refused is .Some(_) { fail .Refused(gateway.refuse.refused_base_url()) }
+            fail .Broken("a call failed: ${gateway.failure.unconnected(cause, gateway.failure.Peer {}).text}")
+        },
+        refusal => fail .Refused(refusal),
+    }
+}
+
+test "every route is found by its method and its path" {
+    assert fits("GET /v1/files/:/content", "GET", "/v1/files/file-1/content")
+    assert !fits("GET /v1/files/:/content", "GET", "/v1/files//content")
+    assert !fits("GET /v1/files/:", "GET", "/v1/files/a/b")
+    assert !fits("GET /v1/files/:", "POST", "/v1/files/a")
+    assert fits("* /mcp", "DELETE", "/mcp")
+    assert !fits("* /mcp", "GET", "/mcp/")
+}

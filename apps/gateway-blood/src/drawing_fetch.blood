@@ -1,0 +1,112 @@
+/// Brings in the pictures a provider has drawn and only points to (`convertImagesToBase64`), so that clients of
+/// every provider get data URLs.
+namespace gateway.drawing_fetch
+
+/// One picture, as an errand of a chat.
+pub struct Job {
+    pub url: str,
+    /// Its place among the pictures of the answer.
+    pub at: u64,
+    pub timeout_ms: u64 = 15_000,
+    /// Whether the addresses of hosts are checked, see [[gateway.desk.Guard]].
+    pub guards: bool = true,
+    /// The room there is for it. A customer's own server picks the URLs of its answer, and with them how much lands in
+    /// the memory all requests share.
+    pub most_bytes: Option<u64> = .None,
+    /// The trace of the chat, and whose it is.
+    pub trace: Option<gateway.trace.Trace> = .None,
+    pub whose: gateway.refused_url.Whose = gateway.refused_url.Whose {},
+}
+
+pub struct Outcome {
+    pub at: u64,
+    /// The picture as a data URL. `None` when it cannot be had: it keeps its URL then.
+    pub url: Option<str> = .None,
+    pub size: u64 = 0,
+}
+
+priv const TRIES: u64 = 3
+priv const BETWEEN_MS: u64 = 1_000
+
+/// What came of one try.
+priv enum Try {
+    Got(gateway.contents_fetch.Picture),
+    /// The host may have it in a moment. If this was the last try, the process log hears why its URL was refused.
+    Later(Option<gateway.refused_url.Why>),
+    Never,
+}
+
+pub fn run(mut d: gateway.desk.Desk, job: Job) -> Outcome needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    d.whose = job.whose.clone()
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        match move once(mut d, job)? {
+            .Got(picture) => return Outcome { at: job.at, url: .Some(data_url(picture)), size: picture.bytes.len() },
+            .Never => return Outcome { at: job.at },
+            .Later(why) => if tries == TRIES {
+                if why is .Some(refused) { gateway.desk.tell_refusal(d, refused) }
+                return Outcome { at: job.at }
+            },
+        }
+        gateway.desk.pause(mut d, BETWEEN_MS)?
+    }
+}
+
+priv fn once(mut d: gateway.desk.Desk, job: Job) -> Try needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let request = gateway.desk.Request {
+        url: job.url.clone(),
+        guard: if job.guards { .Content } else { .Provider },
+        redirects: .Shown,
+        is_quiet: true,
+        trace: job.trace.clone(),
+        total_ms: .Some(job.timeout_ms),
+    }
+    let res = gateway.desk.fetch(mut d, move request) catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        failed => {
+            let .Some(why) = failed.refused else { return if job.guards && failed.in_lookup { .Never } else { .Later(.None) } }
+            // Those are found out by asking.
+            if why.reason is .Login | .Redirect { return .Later(.Some(why.clone())) }
+            // An address nobody should be sent to stays one.
+            gateway.desk.tell_refusal(d, why)
+            return .Never
+        },
+    }
+    if !res.ok() {
+        let status = res.status
+        gateway.desk.abandon(mut d, mut res)
+        // A server that spreads its files may not have this one everywhere yet. `fetch` fails on a redirect.
+        return if status == 404 || status >= 500 || gateway.retry.is_redirect(status.to_u64()) { .Later(.None) } else { .Never }
+    }
+    let picture = read(mut d, mut res, job.most_bytes) catch { gateway.desk.Left {} => fail gateway.desk.Left {} }
+    if picture is .Later(_) | .Never { gateway.desk.abandon(mut d, mut res) }
+    picture
+}
+
+priv fn read(mut d: gateway.desk.Desk, mut res: gateway.desk.Response, most: Option<u64>) -> Try needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let room = most ?? std.u64.MAX
+    if res.header("content-length") is .Some(length) && gateway.js.number_of(length) > room.to_f64() { return .Never }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let piece = gateway.desk.read_some(mut d, mut res, mut bytes) catch {
+            gateway.desk.Left {} => fail gateway.desk.Left {},
+            _ => return .Later(.None),
+        }
+        if bytes.len() > room { return .Never }
+        if piece is .End { break }
+    }
+    let declared = gateway.contents_fetch.declared_type(res)
+    if declared.starts_with("image/") { return .Got(gateway.contents_fetch.Picture { mime: declared, bytes }) }
+    let .Some(format) = gateway.picture.format_of_bytes(bytes.view_of()) else { return .Never }
+    .Got(gateway.contents_fetch.Picture { mime: gateway.picture.mime_of(format), bytes })
+}
+
+priv fn data_url(picture: gateway.contents_fetch.Picture) -> str {
+    let out = std.bytes.Bytes.with_capacity(picture.bytes.len() / 3 * 4 + 64)
+    out.push_str("data:")
+    out.push_str(picture.mime)
+    out.push_str(";base64,")
+    out.push_str(std.enc.base64_str(picture.bytes, .Standard))
+    out.into_str_lossy()
+}

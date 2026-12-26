@@ -1,0 +1,510 @@
+/// The chat completions request behind a request to `/v1/responses`. Mirrors
+/// `responses/tools/convert-responses-to-chat.ts` and the middle of the handler in `responses.ts`.
+namespace gateway.respond_request
+
+/// A 400 with this message.
+pub struct Refused {
+    pub message: str,
+}
+
+/// What the ids of the compaction items this gateway makes start with.
+pub const COMPACTION_PREFIX: str = "cmp_gw_"
+
+/// Items chat completions has nothing for: what a client or another provider did, and tools that are lifted out.
+priv const SKIPPED: [str; 10] = [
+    "agent_message", "local_shell_call", "local_shell_call_output", "web_search_call", "tool_search_call", "tool_search_output", "compaction",
+    "compaction_trigger", "context_compaction", "additional_tools",
+]
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+/// Reasoning stands before the answer it belongs to, so it waits for the next message of the assistant.
+priv struct Waiting {
+    texts: Vec<str> = [],
+    details: Vec<gateway.value.Value> = [],
+    /// Pictures the model made, which go to it as the user's.
+    pictures: Vec<gateway.value.Value> = [],
+    /// The text and phase of a signed message right before a tool call. Both make one turn.
+    signed: Option<Signed> = .None,
+}
+
+priv struct Signed {
+    text: str,
+    phase: gateway.value.Value,
+}
+
+/// `convertResponsesInputToMessages`.
+pub fn messages(items: Vec<gateway.value.Value>, instructions: str) -> Vec<gateway.value.Value> fails { Refused } {
+    let out: Vec<gateway.value.Value> = []
+    if !instructions.is_empty() { out.push(message("system", .Text(instructions.clone()))) }
+    let w = Waiting {}
+    let at: u64 = 0
+    while at < items.len() {
+        if is_call(items.get_view(at)) {
+            at = push_calls(items, at, mut w, mut out)
+            continue
+        }
+        let item = items[at].clone()
+        at += 1
+        let kind: str = if gateway.value.text_at(item, "type") is .Some(name) { name.to_owned() } else { "" }
+        if kind == "reasoning" {
+            collect_reasoning(item, mut w)
+        } else if kind == "function_call_output" || kind == "custom_tool_call_output" {
+            out.push(.Object([
+                gateway.value.named("role", .Text("tool")),
+                gateway.value.named("content", tool_output(gateway.value.or_undefined(gateway.value.get(item, "output")))?),
+                gateway.value.named("tool_call_id", gateway.value.or_undefined(gateway.value.get(item, "call_id"))),
+            ]))
+        } else if kind == "image_generation_call" && is_text_at(item, "result") {
+            if gateway.value.text_at(item, "result") is .Some(base64) { w.pictures.push(picture("data:${media_type(base64)};base64,$base64")) }
+        } else if summary_of(item, kind) is .Some(summary) {
+            out.push(message("user", .Text("Summary of the earlier conversation:\n$summary")))
+        } else if !SKIPPED.any({ name => name == kind }) {
+            push_message(item, is_call(items.get_view(at)), mut w, mut out)?
+        }
+    }
+    if !w.pictures.is_empty() { out.push(message("user", .List(std.mem.take(mut w.pictures)))) }
+    out
+}
+
+priv fn message(role: str, move content: gateway.value.Value) -> gateway.value.Value {
+    .Object([gateway.value.named("role", .Text(role.clone())), gateway.value.named("content", move content)])
+}
+
+priv fn picture(move url: str) -> gateway.value.Value {
+    .Object([
+        gateway.value.named("type", .Text("image_url")),
+        gateway.value.named("image_url", .Object([gateway.value.named("url", .Text(move url))])),
+    ])
+}
+
+priv fn is_call(item: Option<view gateway.value.Value>) -> bool {
+    let .Some(found) = item else { return false }
+    gateway.value.says(found, "type", "function_call") || gateway.value.says(found, "type", "custom_tool_call")
+}
+
+/// Whether there is a text that is not empty.
+priv fn is_text_at(value: gateway.value.Value, key: str) -> bool { if gateway.value.text_at(value, key) is .Some(text) { !text.is_empty() } else { false } }
+
+priv fn truthy_at(value: gateway.value.Value, key: str) -> Option<view gateway.value.Value> from { value } {
+    let .Some(found) = gateway.value.get(value, key) else { return .None }
+    if gateway.value.is_truthy(found) { .Some(found) } else { .None }
+}
+
+/// One assistant message for calls that follow each other and the text right behind them. Strict providers refuse a
+/// message between a call and its result. Answers where the next item is.
+priv fn push_calls(items: Vec<gateway.value.Value>, from: u64, mut w: Waiting, mut out: Vec<gateway.value.Value>) -> u64 {
+    let at = from
+    let calls: Vec<gateway.value.Value> = []
+    while at < items.len() && is_call(items.get_view(at)) {
+        calls.push(call_of(items[at]))
+        at += 1
+    }
+    let text: Option<str> = .None
+    let phase: gateway.value.Value = .Undefined
+    if std.mem.replace(mut w.signed, .None) is .Some(signed) {
+        if !signed.text.is_empty() { text = .Some(signed.text.clone()) }
+        phase = signed.phase.clone()
+    }
+    let is_text_first = text.is_some()
+    while at < items.len() {
+        let next = items[at].clone()
+        let has_role = gateway.value.get(next, "role") is .Some(_)
+        if !gateway.value.says(next, "type", "message") || (has_role && !gateway.value.says(next, "role", "assistant")) { break }
+        collect_signatures(next, mut w)
+        let more = text_of(gateway.value.or_undefined(gateway.value.get(next, "content")))
+        if !more.is_empty() { text = .Some("${text ?? ""}$more") }
+        if gateway.value.says(next, "phase", "commentary") || gateway.value.says(next, "phase", "final_answer") {
+            phase = gateway.value.or_undefined(gateway.value.get(next, "phase"))
+        }
+        at += 1
+    }
+    let fields: Vec<gateway.value.Field> = [
+        gateway.value.named("role", .Text("assistant")),
+        gateway.value.named("content", if text is .Some(whole) { .Text(whole.clone()) } else { .Null }),
+        gateway.value.named("tool_calls", .List(move calls)),
+    ]
+    if gateway.value.is_truthy(phase) { fields.push(gateway.value.named("phase", move phase)) }
+    if is_text_first { fields.push(gateway.value.named("content_before_tool_calls", .Bool(true))) }
+    take_reasoning(mut w, mut fields)
+    out.push(.Object(move fields))
+    at
+}
+
+priv fn call_of(item: gateway.value.Value) -> gateway.value.Value {
+    let name: str = if gateway.value.text_at(item, "name") is .Some(text) { text.to_owned() } else { "" }
+    let space: str = if gateway.value.text_at(item, "namespace") is .Some(text) { text.to_owned() } else { "" }
+    let arguments: gateway.value.Value = .Text("")
+    if gateway.value.says(item, "type", "custom_tool_call") {
+        let input: gateway.value.Value = .Text("")
+        if gateway.value.get(item, "input") is .Some(given) && !gateway.value.is_nullish(given) { input = given.to_owned() }
+        arguments = .Text(gateway.value.to_json(.Object([gateway.value.named("input", move input)])).into_str_lossy())
+    } else if gateway.value.get(item, "arguments") is .Some(given) && !gateway.value.is_nullish(given) {
+        arguments = given.to_owned()
+    }
+    let call: Vec<gateway.value.Field> = [gateway.value.named("id", gateway.value.or_undefined(gateway.value.get(item, "call_id")))]
+    if truthy_at(item, "extra_content") is .Some(extra) { call.push(gateway.value.named("extra_content", extra.to_owned())) }
+    call.push(gateway.value.named("type", .Text("function")))
+    call.push(gateway.value.named("function", .Object([
+        gateway.value.named("name", .Text(gateway.respond_tools.flat_name(name, space))),
+        gateway.value.named("arguments", move arguments),
+    ])))
+    .Object(move call)
+}
+
+/// Encrypted reasoning goes back to the provider as it is, the readable text as the assistant's `reasoning`.
+priv fn collect_reasoning(item: gateway.value.Value, mut w: Waiting) {
+    if gateway.value.text_at(item, "encrypted_content") is .Some(data) && !data.is_empty() {
+        let detail: Vec<gateway.value.Field> = [
+            gateway.value.named("type", .Text("reasoning.encrypted")),
+            gateway.value.named("data", .Text(data.to_owned())),
+        ]
+        if gateway.value.text_at(item, "id") is .Some(id) { detail.push(gateway.value.named("id", .Text(id.to_owned()))) }
+        detail.push(gateway.value.named("format", .Text("openai-responses-v1")))
+        detail.push(gateway.value.named("index", .Number(w.details.len().to_f64())))
+        w.details.push(.Object(move detail))
+    }
+    for key in ["summary", "content"] {
+        let texts: Vec<str> = []
+        if gateway.value.get(item, key) is .Some(parts) && parts is .List(list) {
+            for part in list { if gateway.value.text_at(part, "text") is .Some(text) && !text.is_empty() { texts.push(text.to_owned()) } }
+        }
+        if !texts.is_empty() { w.texts.push(std.text.join(texts, "\n\n")) }
+    }
+}
+
+/// Keeps the entries that Google signed (`isGoogleReasoningDetail`). Answers whether there were any.
+priv fn collect_signatures(item: gateway.value.Value, mut w: Waiting) -> bool {
+    let before = w.details.len()
+    if gateway.value.get(item, "reasoning_details") is .Some(details) && details is .List(list) {
+        for detail in list { if is_google_detail(detail) { w.details.push(detail.clone()) } }
+    }
+    w.details.len() > before
+}
+
+pub fn is_google_detail(detail: gateway.value.Value) -> bool {
+    gateway.value.says(detail, "type", "reasoning.text") && gateway.value.says(detail, "format", "google-gemini-v1") && is_text_at(detail, "signature")
+}
+
+priv fn take_reasoning(mut w: Waiting, mut fields: Vec<gateway.value.Field>) {
+    let texts = std.mem.take(mut w.texts)
+    let details = std.mem.take(mut w.details)
+    if !texts.is_empty() { fields.push(gateway.value.named("reasoning", .Text(std.text.join(texts, "\n\n")))) }
+    if !details.is_empty() { fields.push(gateway.value.named("reasoning_details", .List(move details))) }
+}
+
+priv fn push_message(item: gateway.value.Value, before_call: bool, mut w: Waiting, mut out: Vec<gateway.value.Value>) fails { Refused } {
+    let role = gateway.value.or_undefined(gateway.value.get(item, "role"))
+    if gateway.value.says(item, "role", "developer") { role = .Text("system") }
+    let is_assistant = gateway.value.says(item, "role", "assistant")
+    if !is_assistant {
+        // The turn before ended with reasoning alone. Text without an answer is of no use to the provider.
+        if w.details.is_empty() {
+            w.texts.clear()
+        } else {
+            let carrier: Vec<gateway.value.Field> = [gateway.value.named("role", .Text("assistant")), gateway.value.named("content", .Null)]
+            take_reasoning(mut w, mut carrier)
+            out.push(.Object(move carrier))
+        }
+    }
+    let content = converted(gateway.value.or_undefined(gateway.value.get(item, "content")))?
+    if gateway.value.says(item, "role", "user") && !w.pictures.is_empty() {
+        let parts = std.mem.take(mut w.pictures)
+        if content is .Text(text) {
+            parts.push(.Object([gateway.value.named("type", .Text("text")), gateway.value.named("text", .Text(text.clone()))]))
+        } else if content is .List(list) {
+            for part in list { parts.push(part.clone()) }
+        }
+        content = .List(move parts)
+    }
+    if is_assistant && collect_signatures(item, mut w) && before_call {
+        w.signed = .Some(Signed { text: text_of(content), phase: gateway.value.or_undefined(gateway.value.get(item, "phase")) })
+        return
+    }
+    let fields: Vec<gateway.value.Field> = [gateway.value.named("role", move role), gateway.value.named("content", move content)]
+    if is_assistant {
+        take_reasoning(mut w, mut fields)
+        if truthy_at(item, "phase") is .Some(phase) { fields.push(gateway.value.named("phase", phase.to_owned())) }
+    }
+    if truthy_at(item, "name") is .Some(name) { fields.push(gateway.value.named("name", name.to_owned())) }
+    if gateway.value.get(item, "tool_calls") is .Some(calls) && calls is .List(list) && !list.is_empty() { fields.push(gateway.value.named("tool_calls", calls.to_owned())) }
+    if truthy_at(item, "tool_call_id") is .Some(id) { fields.push(gateway.value.named("tool_call_id", id.to_owned())) }
+    out.push(.Object(move fields))
+}
+
+/// The summary in a compaction item this gateway made. Nobody can read those from elsewhere.
+priv fn summary_of(item: gateway.value.Value, kind: str) -> Option<str> {
+    if kind != "compaction" { return .None }
+    let is_ours = if gateway.value.text_at(item, "id") is .Some(id) { id.starts_with(COMPACTION_PREFIX) } else { false }
+    if !is_ours || !is_text_at(item, "encrypted_content") { return .None }
+    let summary: str = if gateway.value.text_at(item, "encrypted_content") is .Some(text) { std.text.from_utf8_lossy(gateway.js.from_base64(text)) } else { "" }
+    if summary.is_empty() { .None } else { .Some(move summary) }
+}
+
+/// A list stays JSON in a text unless it has a picture, which the model could not see there.
+priv fn tool_output(output: gateway.value.Value) -> gateway.value.Value fails { Refused } {
+    if output is .List(parts) {
+        if !parts.any({ part => shows_picture(part) }) { return .Text(gateway.value.to_json(output).into_str_lossy()) }
+        let out: Vec<gateway.value.Value> = Vec.with_capacity(parts.len())
+        for part in parts {
+            if gateway.value.says(part, "type", "input_text") || shows_picture(part) {
+                out.push(converted_part(part)?)
+            } else {
+                out.push(.Object([gateway.value.named("type", .Text("text")), gateway.value.named("text", .Text(gateway.value.to_json(part).into_str_lossy()))]))
+            }
+        }
+        .List(move out)
+    } else {
+        output.clone()
+    }
+}
+
+/// `part.image_url ?? part.url` when that is a text that is not empty.
+priv fn picture_url(part: gateway.value.Value) -> Option<str> {
+    let key: str = "url"
+    if gateway.value.get(part, "image_url") is .Some(found) && !gateway.value.is_nullish(found) { key = "image_url" }
+    let .Some(url) = gateway.value.text_at(part, key) else { return .None }
+    if url.is_empty() { .None } else { .Some(url.to_owned()) }
+}
+
+priv fn shows_picture(part: gateway.value.Value) -> bool { gateway.value.says(part, "type", "input_image") && picture_url(part).is_some() }
+
+/// The texts of a message's content behind each other.
+priv fn text_of(content: gateway.value.Value) -> str {
+    let out: str = ""
+    if content is .Text(text) { out.push(text) }
+    if content is .List(parts) {
+        for part in parts {
+            let key: str = "refusal"
+            if gateway.value.get(part, "text") is .Some(found) && !gateway.value.is_nullish(found) { key = "text" }
+            if gateway.value.text_at(part, key) is .Some(text) { out.push(text) }
+        }
+    }
+    out
+}
+
+priv fn converted(content: gateway.value.Value) -> gateway.value.Value fails { Refused } {
+    if content is .List(parts) {
+        let out: Vec<gateway.value.Value> = Vec.with_capacity(parts.len())
+        for part in parts { out.push(converted_part(part)?) }
+        return .List(move out)
+    }
+    if gateway.value.is_nullish(content) { .Null } else { content.clone() }
+}
+
+priv fn converted_part(part: gateway.value.Value) -> gateway.value.Value fails { Refused } {
+    let kind: str = if gateway.value.text_at(part, "type") is .Some(name) { name.to_owned() } else { "" }
+    let out: Vec<gateway.value.Field> = []
+    match kind {
+        "input_text" | "output_text" | "text" => {
+            out.push(gateway.value.named("type", .Text("text")))
+            out.push(gateway.value.named("text", gateway.value.or_undefined(gateway.value.get(part, "text"))))
+            if truthy_at(part, "extra_content") is .Some(extra) { out.push(gateway.value.named("extra_content", extra.to_owned())) }
+        },
+        // Chat completions has no part for a refusal.
+        "refusal" => {
+            out.push(gateway.value.named("type", .Text("text")))
+            out.push(gateway.value.named("text", gateway.value.or_undefined(gateway.value.get(part, "refusal"))))
+        },
+        "input_image" => {
+            let .Some(url) = picture_url(part) else { fail Refused { message: "input_image.file_id is not supported; send input_image.image_url" } }
+            let inner: Vec<gateway.value.Field> = [gateway.value.named("url", .Text(move url))]
+            if gateway.value.says(part, "detail", "original") {
+                inner.push(gateway.value.named("detail", .Text("high")))
+            } else if truthy_at(part, "detail") is .Some(detail) {
+                inner.push(gateway.value.named("detail", detail.to_owned()))
+            }
+            out.push(gateway.value.named("type", .Text("image_url")))
+            out.push(gateway.value.named("image_url", .Object(move inner)))
+        },
+        "input_file" => {
+            if !is_text_at(part, "file_data") && !is_text_at(part, "file_id") {
+                fail Refused { message: "input_file requires file_data or file_id; file_url is not supported" }
+            }
+            let inner: Vec<gateway.value.Field> = []
+            if gateway.value.text_at(part, "filename") is .Some(name) { inner.push(gateway.value.named("filename", .Text(name.to_owned()))) }
+            for key in ["file_data", "file_id"] {
+                if gateway.value.text_at(part, key) is .Some(text) && !text.is_empty() { inner.push(gateway.value.named(key, .Text(text.to_owned()))) }
+            }
+            out.push(gateway.value.named("type", .Text("file")))
+            out.push(gateway.value.named("file", .Object(move inner)))
+        },
+        _ => return part.clone(),
+    }
+    if gateway.value.get(part, "prompt_cache_breakpoint") is .Some(mark) { out.push(gateway.value.named("prompt_cache_breakpoint", mark.to_owned())) }
+    .Object(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Kinds of pictures
+// ---------------------------------------------------------------------------
+
+/// The media type of a picture in base64, WebP when it is not known (`imageFormatFromBase64`).
+priv fn media_type(base64: str) -> str {
+    let head = gateway.js.from_base64(prefix(base64, 16))
+    if std.bytes.starts_with(head, b"\x89PNG\r\n\x1a\n") { return "image/png" }
+    if std.bytes.starts_with(head, b"\xff\xd8\xff") { return "image/jpeg" }
+    if std.bytes.starts_with(head, b"GIF87a") || std.bytes.starts_with(head, b"GIF89a") { return "image/gif" }
+    if !std.bytes.starts_with(head, b"RIFF") && is_svg(gateway.js.from_base64(prefix(base64, 2048))) { return "image/svg+xml" }
+    "image/webp"
+}
+
+priv fn prefix(text: str, most: u64) -> [u8] from { text } {
+    let bytes: [u8] = text
+    bytes[..std.num.min(bytes.len(), most)]
+}
+
+/// Whether the root of a document is `<svg>`, behind a byte order mark, white space, comments and declarations.
+priv fn is_svg(text: [u8]) -> bool {
+    let at: u64 = if std.bytes.starts_with(text, b"\xef\xbb\xbf") { 3 } else { 0 }
+    while at < text.len() {
+        let rest = text[at..]
+        let space = gateway.completion.space_at(rest)
+        let next: u64 = if space > 0 {
+            space
+        } else if starts_like(rest, b"<?xml") {
+            let end = std.bytes.find_byte(rest, 0, rest.len(), '>')
+            if end < rest.len() && end > 5 && rest[end - 1] == '?' { end + 1 } else { 0 }
+        } else if starts_like(rest, b"<!--") {
+            let end = std.bytes.find(rest, 4, rest.len(), b"-->")
+            if end < rest.len() { end + 3 } else { 0 }
+        } else if starts_like(rest, b"<!doctype") {
+            let end = std.bytes.find_byte(rest, 0, rest.len(), '>')
+            if end < rest.len() { end + 1 } else { 0 }
+        } else {
+            0
+        }
+        if next == 0 { break }
+        at += next
+    }
+    let rest = text[at..]
+    starts_like(rest, b"<svg") && rest.len() > 4 && (rest[4] == '/' || rest[4] == '>' || gateway.completion.space_at(rest[4..]) > 0)
+}
+
+/// Whether `text` starts with `lower`, whatever the case.
+priv fn starts_like(text: [u8], lower: [u8]) -> bool {
+    if text.len() < lower.len() { return false }
+    for at in 0..lower.len() {
+        let c = text[at]
+        if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != lower[at] { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// The request
+// ---------------------------------------------------------------------------
+
+/// Fields that go into the chat request under the same name when they are there.
+priv const COPIED: [str; 5] = ["prompt_cache_key", "prompt_cache_retention", "prompt_cache_options", "routing", "service_tier"]
+
+/// The chat request for `req`, a request as its schema leaves it, with the tools its input declared among its own.
+pub fn chat_request(req: gateway.value.Value, move messages: Vec<gateway.value.Value>) -> gateway.value.Value {
+    let out: Vec<gateway.value.Field> = [gateway.value.named("messages", .List(move messages)), gateway.value.named("stream", at(req, "stream"))]
+    if caller_id(req) is .Some(id) { out.push(gateway.value.named("safety_identifier", .Text(id))) }
+    copy(req, "model", "model", mut out)
+    if gateway.value.get(req, "prompt") is .Some(prompt) {
+        let fields: Vec<gateway.value.Field> = []
+        if prompt is .Object(given) { fields = given.clone() }
+        // OpenAI's libraries send the version as a text.
+        let version = at(prompt, "version")
+        if version is .Text(digits) { gateway.value.set(mut fields, "version", .Number(gateway.js.number_of(digits))) }
+        out.push(gateway.value.named("prompt", .Object(move fields)))
+    }
+    copy(req, "temperature", "temperature", mut out)
+    copy(req, "max_output_tokens", "max_tokens", mut out)
+    copy(req, "top_p", "top_p", mut out)
+    if gateway.value.get(req, "tools") is .Some(tools) && tools is .List(list) { push_tools(list, mut out) }
+    if truthy_at(req, "tool_choice") is .Some(choice) {
+        out.push(gateway.value.named("tool_choice", if gateway.value.get(choice, "name") is .Some(name) {
+            .Object([gateway.value.named("type", .Text("function")), gateway.value.named("function", .Object([gateway.value.named("name", name.to_owned())]))])
+        } else if gateway.value.says(choice, "type", "web_search_preview") {
+            .Object([gateway.value.named("type", .Text("web_search"))])
+        } else {
+            choice.to_owned()
+        }))
+    }
+    copy(req, "parallel_tool_calls", "parallel_tool_calls", mut out)
+    if gateway.value.get(req, "reasoning") is .Some(reasoning) {
+        if truthy_at(reasoning, "effort") is .Some(effort) { out.push(gateway.value.named("reasoning_effort", effort.to_owned())) }
+        let unified: Vec<gateway.value.Field> = []
+        for key in ["context", "mode"] { if truthy_at(reasoning, key) is .Some(found) { unified.push(gateway.value.named(key, found.to_owned())) } }
+        if !unified.is_empty() { out.push(gateway.value.named("reasoning", .Object(move unified))) }
+    }
+    if gateway.value.get(req, "text") is .Some(text) { copy(text, "verbosity", "verbosity", mut out) }
+    for key in COPIED { copy(req, key, key, mut out) }
+    if gateway.value.get(req, "text") is .Some(text) && truthy_at(text, "format") is .Some(format) { out.push(gateway.value.named("response_format", response_format(format))) }
+    if truthy_at(req, "stream") is .Some(_) { out.push(gateway.value.named("stream_options", .Object([gateway.value.named("include_usage", .Bool(true))]))) }
+    .Object(move out)
+}
+
+priv fn at(value: gateway.value.Value, key: str) -> gateway.value.Value { gateway.value.or_undefined(gateway.value.get(value, key)) }
+
+priv fn copy(from: gateway.value.Value, key: str, name: str, mut out: Vec<gateway.value.Field>) { if gateway.value.get(from, key) is .Some(found) { out.push(gateway.value.named(name, found.to_owned())) } }
+
+/// `getClientSafetyIdentifierParams`.
+priv fn caller_id(req: gateway.value.Value) -> Option<str> {
+    let key: str = "user"
+    if gateway.value.get(req, "safety_identifier") is .Some(found) && !gateway.value.is_nullish(found) { key = "safety_identifier" }
+    let .Some(id) = gateway.value.text_at(req, key) else { return .None }
+    if id.is_empty() || id.char_count() > 128 { .None } else { .Some(id.to_owned()) }
+}
+
+/// Functions and web search. The other tools are OpenAI's own and no provider behind the gateway has them.
+priv fn push_tools(tools: Vec<gateway.value.Value>, mut out: Vec<gateway.value.Field>) {
+    let list: Vec<gateway.value.Value> = []
+    let size: Option<str> = .None
+    let has_painter = false
+    for tool in tools {
+        let kind: str = if gateway.value.text_at(tool, "type") is .Some(name) { name.to_owned() } else { "" }
+        if kind == "function" {
+            let function: Vec<gateway.value.Field> = []
+            for key in ["name", "description", "parameters"] { function.push(gateway.value.named(key, at(tool, key))) }
+            let strict = at(tool, "strict")
+            if strict is .Bool(_) { function.push(gateway.value.named("strict", move strict)) }
+            list.push(.Object([gateway.value.named("type", .Text("function")), gateway.value.named("function", .Object(move function))]))
+        } else if is_web_search(kind) {
+            list.push(web_search(tool))
+        } else if kind == "image_generation" && !has_painter {
+            has_painter = true
+            if gateway.value.text_at(tool, "size") is .Some(text) { size = .Some(text.to_owned()) }
+        }
+    }
+    if !list.is_empty() { out.push(gateway.value.named("tools", .List(move list))) }
+    if size is .Some(text) { out.push(gateway.value.named("image_config", .Object([gateway.value.named("image_size", .Text(text.clone()))]))) }
+}
+
+priv fn web_search(tool: gateway.value.Value) -> gateway.value.Value {
+    let fields: Vec<gateway.value.Field> = []
+    if tool is .Object(given) { fields = given.clone() }
+    gateway.value.drop_key(mut fields, "filters")
+    gateway.value.set(mut fields, "type", .Text("web_search"))
+    if gateway.value.get(tool, "filters") is .Some(filters) && truthy_at(filters, "allowed_domains") is .Some(domains) && truthy_at(tool, "allowed_domains") is .None {
+        gateway.value.set(mut fields, "allowed_domains", domains.to_owned())
+    }
+    .Object(move fields)
+}
+
+/// `/^web_search(_preview)?(_\d{4}_\d{2}_\d{2})?$/`
+priv fn is_web_search(kind: str) -> bool {
+    if !kind.starts_with("web_search") { return false }
+    let name: [u8] = kind
+    let rest = name[10..]
+    if std.bytes.starts_with(rest, b"_preview") { rest = rest[8..] }
+    if rest.len() == 0 { return true }
+    if rest.len() != 11 { return false }
+    for at in 0u64..11 {
+        let is_line = at == 0 || at == 5 || at == 8
+        if is_line != (rest[at] == '_') || (!is_line && (rest[at] < '0' || rest[at] > '9')) { return false }
+    }
+    true
+}
+
+priv fn response_format(format: gateway.value.Value) -> gateway.value.Value {
+    if !gateway.value.says(format, "type", "json_schema") { return format.clone() }
+    let schema: Vec<gateway.value.Field> = []
+    for key in ["name", "schema", "strict"] { schema.push(gateway.value.named(key, at(format, key))) }
+    .Object([gateway.value.named("type", .Text("json_schema")), gateway.value.named("json_schema", .Object(move schema))])
+}

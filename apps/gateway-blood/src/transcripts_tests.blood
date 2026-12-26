@@ -1,0 +1,162 @@
+/// Checks gateway.transcripts and gateway.transcript_answer against testdata/audio-transcripts.json, which the
+/// compiled TypeScript produced.
+namespace gateway.transcripts_tests
+
+priv fn golden(part: str) -> gateway.value.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all = gateway.value.parse(std.sys.Fs.read_text("testdata/audio-transcripts.json")?)?
+    if gateway.value.get(all, part) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+priv fn cells(value: gateway.value.Value) -> Vec<gateway.value.Value> { if value is .List(items) { items.clone() } else { [] } }
+
+priv fn text(value: gateway.value.Value) -> str { if value is .Text(found) { found.clone() } else { "" } }
+
+priv fn maybe(value: gateway.value.Value) -> Option<str> { if value is .Text(found) { .Some(found.clone()) } else { .None } }
+
+priv fn field(value: gateway.value.Value, key: str) -> Option<str> { if gateway.value.get(value, key) is .Some(found) { maybe(found) } else { .None } }
+
+priv fn json(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+priv fn options_of(value: gateway.value.Value) -> gateway.transcripts.Options {
+    let keyterms: Vec<str> = []
+    if gateway.value.get(value, "keyterms") is .Some(terms) { for term in cells(terms) { keyterms.push(text(term)) } }
+    let file: Option<gateway.transcripts.File> = .None
+    if field(value, "name") is .Some(name) { file = .Some(gateway.transcripts.File { name: name.clone(), mime: field(value, "type") ?? "" }) }
+    gateway.transcripts.Options {
+        language: field(value, "language"),
+        diarize: if gateway.value.get(value, "diarize") is .Some(on) { gateway.value.is_truthy(on) } else { false },
+        filler_words: if gateway.value.get(value, "fillerWords") is .Some(on) { gateway.value.is_truthy(on) } else { false },
+        keyterms,
+        url: field(value, "url"),
+        file,
+    }
+}
+
+test "each provider is sent what TypeScript sends it" {
+    provide { std.sys.Host } {
+        let options = cells(golden("options")?)
+        let requests = cells(golden("requests")?)
+        assert requests.len() == 88
+        for request in requests {
+            let case = cells(request)
+            let provider = text(case[0])
+            let at: u64 = if case[1] is .Number(x) { x.to_u64() } else { 0 }
+            let o = options_of(options[at])
+            std.test.assert_eq("$provider $at refuses", gateway.transcripts.unsupported(provider, o) ?? "null", maybe(case[2]) ?? "null")
+            if gateway.transcripts.takes_json(provider) {
+                let out = std.bytes.Bytes.new()
+                gateway.transcripts.push_json(mut out, provider, "m/1", o, b"RIFFdata")
+                std.test.assert_eq("$provider $at", out.to_str()?, text(case[3]))
+                continue
+            }
+            let wanted: Vec<str> = []
+            let has_file = false
+            for entry in cells(case[3]) {
+                let pair = cells(entry)
+                if text(pair[0]) == "file" { has_file = true } else { wanted.push("${text(pair[0])}=${text(pair[1])}") }
+            }
+            let sent: Vec<str> = []
+            for entry in gateway.transcripts.form_fields(provider, "m/1", o) { sent.push("${entry.0}=${entry.1}") }
+            assert sent == wanted
+            assert has_file == (o.url.is_none() && o.file.is_some())
+        }
+    }
+}
+
+/// Text in which every character stands for a byte.
+priv fn bytes(value: gateway.value.Value) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let given = std.bytes.of_str(text(value))
+    let at: u64 = 0
+    while at < given.len() {
+        let is_pair = given[at] >= 0x80 && at + 1 < given.len()
+        out.push(if is_pair { ((given[at] & 3) << 6) | (given[at + 1] & 0x3f) } else { given[at] })
+        at += if is_pair { 2 } else { 1 }
+    }
+    out
+}
+
+/// What the endpoint makes of a form for a model of xAI, as the golden data has it.
+priv fn outcome(catalogue: gateway.catalogue.Catalogue, body: [u8], content_type: str) -> str fails { gateway.zod.Broken } {
+    if !gateway.transcript_form.is_admitted(content_type) { return json(.Text("Unsupported Media Type")) }
+    let parts = gateway.multipart.read(body, content_type) catch { gateway.multipart.Unreadable { message } => return json(.Text("Malformed FormData request. $message")) }
+    match gateway.transcript_form.read(parts)? {
+        .Issues(issues) => json(.Text(gateway.zod.answer(issues).into_str_lossy())),
+        .Nul => json(.Text(gateway.refuse.nul_character().message.clone())),
+        .Wrong(wrong) => json(.Text(wrong.json().into_str_lossy())),
+        .Right(ask) => {
+            let .Some(found) = gateway.audio.find_transcription(catalogue, ask.model, 0) else { return json(.Text(gateway.transcript_form.no_such_model(ask.model).json().into_str_lossy())) }
+            let mapping: view gateway.types.Mapping = catalogue.models[found.model].providers[found.mapping]
+            json(.List([gateway.transcript_form.raw_request(mapping.provider_id, mapping.external_id, ask), .Text(gateway.transcript_form.preview(ask))]))
+        },
+    }
+}
+
+test "forms are refused or taken as TypeScript does" {
+    provide { std.sys.Host } {
+        let forms = cells(gateway.value.or_null(gateway.value.get(gateway.value.parse(std.sys.Fs.read_text("testdata/audio-transcriptions.json")?)?, "forms")))
+        assert forms.len() == 52
+        let catalogue = gateway.catalogue.parse(std.bytes.of_str(std.sys.Fs.read_text("catalogue.json")?))?
+        for at in 0..forms.len() {
+            let case = cells(forms[at])
+            std.test.assert_eq("$at ${text(case[0])}", outcome(catalogue, bytes(case[1]), text(case[0]))?, json(case[3]))
+        }
+    }
+}
+
+test "transcriptions cost what they cost in TypeScript" {
+    provide { std.sys.Host } {
+        let catalogue = gateway.catalogue.parse(std.bytes.of_str(std.sys.Fs.read_text("catalogue.json")?))?
+        let bills = cells(gateway.value.or_null(gateway.value.get(gateway.value.parse(std.sys.Fs.read_text("testdata/audio-transcriptions.json")?)?, "bills")))
+        assert bills.len() > 150
+        for bill in bills {
+            let case = cells(bill)
+            let found = gateway.audio.find_transcription(catalogue, text(case[0]), 0) ?? gateway.audio.Found { model: 0, mapping: 0, names_provider: false }
+            let mapping: view gateway.types.Mapping = catalogue.models[found.model].providers[found.mapping]
+            let model = gateway.log_row.used_model(mapping.provider_id, catalogue.models[found.model].id, .None)
+            let b = gateway.transcript_form.billed(mapping.provider_id, mapping.audio.clone() ?? gateway.audio.Facts {}, gateway.value.parse(text(case[1]))?, model)
+            let title = "${text(case[0])} ${text(case[1])}"
+            std.test.assert_eq(title, b.body.into_str_lossy(), text(case[3]))
+            std.test.assert_eq("$title: content", json(b.content), json(case[4]))
+            let counts: Vec<gateway.value.Value> = []
+            for count in [b.input_tokens, b.output_tokens, gateway.speech_answer.total(b.input_tokens, b.output_tokens)] { counts.push(if count is .Some(x) { .Text(gateway.limits.number_text(x)) } else { .Null }) }
+            std.test.assert_eq("$title: tokens", json(.List(counts)), json(case[5]))
+            std.test.assert_eq("$title: costs", json(.List([.Number(b.input_cost), .Number(b.output_cost), .Number(b.request_cost), .Number(b.cost), .Bool(b.is_estimate)])), json(case[6]))
+        }
+    }
+}
+
+test "paths, headers and types are TypeScript's" {
+    provide { std.sys.Host } {
+        for entry in cells(golden("paths")?) {
+            let case = cells(entry)
+            let path = if gateway.transcripts.path_of(text(case[0])) is .Some(found) { found.to_owned() } else { "" }
+            std.test.assert_eq(text(case[0]), path, text(case[1]))
+            let headers: Vec<gateway.value.Field> = []
+            for line in gateway.transcripts.headers_of(text(case[0]), "KEY") { headers.push(gateway.value.Field { key: line.0.clone(), value: .Text(line.1.clone()) }) }
+            std.test.assert_eq("${text(case[0])} headers", json(.Object(headers)), json(case[2]))
+        }
+        for entry in cells(golden("mimes")?) {
+            let case = cells(entry)
+            std.test.assert_eq("${json(entry)}", gateway.transcripts.mime_of(maybe(case[0]), maybe(case[1])) ?? "null", maybe(case[2]) ?? "null")
+        }
+    }
+}
+
+test "answers are read like in TypeScript" {
+    provide { std.sys.Host } {
+        let answers = cells(golden("answers")?)
+        assert answers.len() == 570
+        for answer in answers {
+            let case = cells(answer)
+            let provider = text(case[0])
+            let body = gateway.value.parse(text(case[1]))?
+            let title = "$provider ${text(case[1])}"
+            std.test.assert_eq("$title: valid", gateway.transcript_answer.is_answer(provider, body), gateway.value.is_truthy(case[2]))
+            std.test.assert_eq(title, json(gateway.transcript_answer.normalized(provider, body)), text(case[3]))
+            let tokens = "null"
+            if gateway.transcript_answer.tokens_of(provider, body) is .Some(t) { tokens = json(.List([.Number(t.audio), .Number(t.text), .Number(t.output)])) }
+            std.test.assert_eq("$title: tokens", tokens, json(case[4]))
+        }
+    }
+}

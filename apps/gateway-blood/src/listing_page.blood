@@ -1,0 +1,713 @@
+/// `GET /v1/models` and the AI SDK's `GET /config` as JSON: the second half of `models.ts`, and `build-config-models.ts`.
+namespace gateway.listing
+
+/// Everything a list is made of. The rows are JSON, those of `queries.airside_pairs`, `listed_discounts` and
+/// `listed_carrier_discounts`.
+pub struct Sources {
+    pub catalogue: view gateway.catalogue.Catalogue,
+    /// Who asks, if the list is made for somebody.
+    pub caller: Option<view Caller>,
+    pub organization_id: str = "",
+    pub claims: view gateway.compliance.Claims,
+    pub carriers: str,
+    pub discounts: str,
+    pub carrier_discounts: str,
+    pub is_eu: bool = false,
+    pub now_ms: i64,
+}
+
+/// The answer to `GET /v1/models`. None where TypeScript fails over a rule.
+pub fn models(from: Sources, wish: Wish) -> Option<std.bytes.Bytes> {
+    let now = gateway.queries.iso_time(from.now_ms, "Z")
+    let rules = Rules { catalogue: from.catalogue, claims: from.claims, is_eu: from.is_eu, now: now.clone() }
+    let book = Book.new(from.catalogue.listing)
+    let carriers = parsed(from.carriers)
+    add_carriers(mut book, carriers.root(), from.catalogue, now)
+    sift(mut book, rules, wish)
+    if from.caller is .Some(caller) && !wish.restricted { narrow(mut book, rules, caller, wish) }
+    if book.is_broken { return .None }
+    let discounts = parsed(from.discounts)
+    let carrier_discounts = parsed(from.carrier_discounts)
+    let deals = Deals { rows: discounts.root(), carrier_rows: carrier_discounts.root(), organization_id: from.organization_id.clone(), now_ms: from.now_ms }
+    let page = Page { book, rules, deals }
+    let j = Json { out: std.bytes.Bytes.with_capacity(2_097_152) }
+    j.open("{")
+    j.key("data")
+    j.open("[")
+    for item in page.book.items {
+        if wish.mapped {
+            for spot in item.spots {
+                if !wish.deactivated && page.book.is_over(spot, "deactivatedAt", now) { continue }
+                if wish.current && page.book.is_over(spot, "deprecatedAt", now) { continue }
+                push_mapped(mut j, page, item, spot)
+            }
+        } else {
+            push_model(mut j, page, item)
+        }
+    }
+    j.close("]}")
+    let out = j.out
+    gateway.value.settle(mut out, 0)
+    .Some(out)
+}
+
+/// The answer to the AI SDK's `GET /config`: one entry for each deployment this caller can use. None as with [[models]].
+pub fn config(catalogue: gateway.catalogue.Catalogue, caller: Caller, is_eu: bool, now_ms: i64) -> Option<std.bytes.Bytes> {
+    let now = gateway.queries.iso_time(now_ms, "Z")
+    let book = Book.new(catalogue.listing)
+    narrow(mut book, Rules { catalogue, claims: caller.claims, is_eu, now: now.clone() }, caller, Wish {})
+    if book.is_broken { return .None }
+    let j = Json { out: std.bytes.Bytes.with_capacity(262_144) }
+    j.open("{")
+    j.key("models")
+    j.open("[")
+    for item in book.items {
+        let model = book.model(item.model)
+        let .Some(kind) = kind_of(outputs_of(model)) else { continue }
+        let id = id_of(book, item)
+        for spot in item.spots {
+            if book.is_over(spot, "deactivatedAt", now) { continue }
+            let provider = book.provider(spot)
+            j.next()
+            j.open("{")
+            j.text("id", if provider == "custom" { id.clone() } else { "$provider/$id" })
+            j.text("name", text_of(field(model, "name")) ?? id)
+            j.text("description", "$id served by $provider")
+            let input = book.get(spot, "inputPrice")
+            let output = book.get(spot, "outputPrice")
+            if input.is_some() || output.is_some() {
+                j.key("pricing")
+                j.open("{")
+                j.price("input", input, "0")
+                j.price("output", output, "0")
+                j.maybe("input_cache_read", book.get(spot, "cachedInputPrice"))
+                j.maybe("input_cache_write", book.get(spot, "cacheWriteInputPrice"))
+                j.close("}")
+            }
+            j.key("specification")
+            j.open("{")
+            j.text("specificationVersion", "v4")
+            j.text("provider", provider)
+            j.text("modelId", id)
+            j.close("}")
+            j.text("modelType", kind)
+            j.close("}")
+        }
+    }
+    j.close("]}")
+    let out = j.out
+    gateway.value.settle(mut out, 0)
+    .Some(out)
+}
+
+/// What the AI SDK calls a model, or none for one it does not know.
+priv fn kind_of(outputs: Vec<str>) -> Option<str> {
+    for pair in [("embedding", "embedding"), ("image", "image"), ("video", "video"), ("rerank", "reranking"), ("decision", ""), ("search", ""), ("transcription", "transcription"), ("audio", "speech")] {
+        if outputs.contains(pair.0) { return if pair.1.is_empty() { .None } else { .Some(pair.1.clone()) } }
+    }
+    .Some("language")
+}
+
+/// `model.output ?? ["text"]`.
+priv fn outputs_of(model: gateway.value.Value) -> Vec<str> { if field(model, "output") is .Some(.List(_)) { texts(field(model, "output")) } else { ["text"] } }
+
+priv fn id_of(book: Book, item: Item) -> str {
+    if item.name is .Some(name) { return name.clone() }
+    text_of(field(book.model(item.model), "id")) ?? ""
+}
+
+// Writing
+
+/// JSON as it grows. Knows whether a comma is due.
+priv struct Json {
+    out: std.bytes.Bytes,
+    is_first: bool = true,
+}
+
+priv fn Json.open(mut j: Json, bracket: str) {
+    j.out.push_str(bracket)
+    j.is_first = true
+}
+
+priv fn Json.close(mut j: Json, bracket: str) {
+    j.out.push_str(bracket)
+    j.is_first = false
+}
+
+/// Goes on to the next item of a list.
+priv fn Json.next(mut j: Json) {
+    if !j.is_first { j.out.push_byte(',') }
+    j.is_first = false
+}
+
+priv fn Json.key(mut j: Json, name: str) {
+    if !j.is_first { j.out.push_byte(',') }
+    j.is_first = false
+    j.out.push_byte('"')
+    j.out.push_str(name)
+    j.out.push_str("\":")
+}
+
+priv fn Json.text(mut j: Json, name: str, value: str) {
+    j.key(name)
+    gateway.js.push_str(mut j.out, value)
+}
+
+priv fn Json.flag(mut j: Json, name: str, value: bool) {
+    j.key(name)
+    j.out.push_str(if value { "true" } else { "false" })
+}
+
+/// Writes a property if it has a value.
+priv fn Json.maybe(mut j: Json, name: str, value: Option<view gateway.value.Value>) {
+    let .Some(found) = value else { return }
+    j.key(name)
+    gateway.value.push(mut j.out, found)
+}
+
+priv fn Json.number(mut j: Json, name: str, value: Option<f64>) {
+    let .Some(x) = value else { return }
+    j.key(name)
+    gateway.js.push_number(mut j.out, x)
+}
+
+/// `price?.toString() ?? usual`; without a `usual` one it is left out.
+priv fn Json.price(mut j: Json, name: str, price: Option<view gateway.value.Value>, usual: str = "") {
+    if price is .Some(.Text(text)) {
+        j.text(name, text)
+    } else if number_in(price) is .Some(x) {
+        j.text(name, gateway.limits.number_text(x))
+    } else if price is .Some(.Object(_)) {
+        // What JavaScript makes of prices by resolution here.
+        j.text(name, "[object Object]")
+    } else if !usual.is_empty() {
+        j.text(name, usual)
+    }
+}
+
+priv fn Json.list(mut j: Json, name: str, items: Vec<str>) {
+    j.key(name)
+    j.open("[")
+    for item in items {
+        j.next()
+        gateway.js.push_str(mut j.out, item)
+    }
+    j.close("]")
+}
+
+// Discounts
+
+/// What `loadDiscountResolver` has read.
+priv struct Deals {
+    rows: std.json.DocNode,
+    carrier_rows: std.json.DocNode,
+    organization_id: str,
+    now_ms: i64,
+}
+
+/// `discountOf(model)(provider)`. A deployment out of service has none.
+priv fn Page.discount(page: Page, id: str, spot: Spot) -> Option<str> {
+    if page.book.is_over(spot, "deactivatedAt", page.rules.now) { return .None }
+    let deals = page.deals
+    if deals.rows.len() == 0 && deals.carrier_rows.len() == 0 { return .None }
+    let found = gateway.discounts.resolve(deals.rows, deals.carrier_rows, deals.organization_id, page.book.provider(spot), id, deals.now_ms)
+    if gateway.js.number_of(found.percent) > 0.0 { .Some(found.percent.clone()) } else { .None }
+}
+
+// Entries
+
+priv struct Page {
+    book: Book,
+    rules: Rules,
+    deals: Deals,
+}
+
+/// What an entry has beside its deployments, for the entries of its aliases as well.
+priv struct Entry {
+    model: u64,
+    id: str,
+    name: str,
+    aliases: Option<Vec<str>>,
+    description: str,
+    spots: Vec<Spot>,
+    /// Whose prices stand for it.
+    priced: Option<Spot>,
+    has_json: bool,
+    has_schemas: bool,
+    deprecated_at: Option<str>,
+    deactivated_at: Option<str>,
+    stability: Option<str>,
+    /// What stands before and behind the name of an alias.
+    prefix: str = "",
+    suffix: str = "",
+}
+
+priv fn push_mapped(mut j: Json, page: Page, item: Item, spot: Spot) {
+    let book = page.book
+    let model = book.model(item.model)
+    let id = id_of(book, item)
+    let provider = book.provider(spot)
+    let shown = if page.rules.catalogue.provider(provider) is .Some(known) { known.name.clone() } else { provider.clone() }
+    let aliases: Option<Vec<str>> = .None
+    if field(model, "aliases") is .Some(.List(_)) {
+        let names: Vec<str> = []
+        for alias in texts(field(model, "aliases")) { names.push("$provider/$alias") }
+        aliases = .Some(names)
+    }
+    push_entries(mut j, page, id, Entry {
+        model: item.model,
+        id: if provider == "custom" { id.clone() } else { "$provider/$id" },
+        name: "${text_of(field(model, "name")) ?? id} ($shown)",
+        aliases,
+        description: text_of(field(model, "description")) ?? "$id served by $provider",
+        spots: [spot],
+        priced: if has_pricing(book, spot) { .Some(spot) } else { .None },
+        has_json: is_true(book.get(spot, "jsonOutput")),
+        has_schemas: is_true(book.get(spot, "jsonOutputSchema")),
+        deprecated_at: text_of(book.get(spot, "deprecatedAt")),
+        deactivated_at: text_of(book.get(spot, "deactivatedAt")),
+        stability: either(text_of(book.get(spot, "stability")), text_of(field(model, "stability"))),
+        prefix: "$provider/",
+        suffix: " ($shown)",
+    })
+}
+
+priv fn push_model(mut j: Json, page: Page, item: Item) {
+    let book = page.book
+    let model = book.model(item.model)
+    let id = id_of(book, item)
+    let providers: Vec<str> = []
+    for spot in item.spots { providers.push(book.provider(spot)) }
+    let served = item.spots.filter { spot => !book.is_over(spot, "deactivatedAt", page.rules.now) }
+    push_entries(mut j, page, id, Entry {
+        model: item.model,
+        id: id.clone(),
+        name: text_of(field(model, "name")) ?? id.clone(),
+        aliases: if field(model, "aliases") is .Some(.List(_)) { .Some(texts(field(model, "aliases"))) } else { .None },
+        description: text_of(field(model, "description")) ?? "$id provided by ${std.text.join(providers, ", ")}",
+        spots: item.spots.clone(),
+        priced: cheapest(page, id, item.spots),
+        has_json: served.any({ spot => is_true(book.get(spot, "jsonOutput")) }),
+        has_schemas: served.any({ spot => is_true(book.get(spot, "jsonOutputSchema")) }),
+        deprecated_at: last_date(book, item.spots, "deprecatedAt"),
+        deactivated_at: last_date(book, item.spots, "deactivatedAt"),
+        stability: text_of(field(model, "stability")),
+    })
+}
+
+/// `getModelLevelDate`: when the last deployment goes, if all of them do.
+priv fn last_date(book: Book, spots: Vec<Spot>, key: str) -> Option<str> {
+    let last: str = ""
+    for spot in spots {
+        let .Some(date) = text_of(book.get(spot, key)) else { return .None }
+        if date > last { last = date }
+    }
+    if last.is_empty() { .None } else { .Some(last) }
+}
+
+/// `withVirtualAliasEntries`: the entry, then a copy for each alias that is as good as a model.
+priv fn push_entries(mut j: Json, page: Page, id: str, entry: Entry) {
+    push_entry(mut j, page, id, entry, .None)
+    let .Some(place) = page.book.shelf.first.get_cloned(id) else { return }
+    let known = page.book.shelf.models[place]
+    if !is_text(field(known, "id"), id) { return }
+    let .Some(.List(virtuals)) = field(known, "virtuals") else { return }
+    for one in virtuals {
+        let pair = texts(.Some(one))
+        if pair.len() != 2 { continue }
+        let copy = entry.clone()
+        copy.id = "${entry.prefix}${pair[0]}"
+        copy.name = "${pair[1]}${entry.suffix}"
+        copy.aliases = .None
+        push_entry(mut j, page, id, copy, .Some(entry.id))
+    }
+}
+
+/// `target` is the entry an alias stands for.
+priv fn push_entry(mut j: Json, page: Page, id: str, entry: Entry, target: Option<view str>) {
+    let book = page.book
+    let model = book.model(entry.model)
+    j.next()
+    j.open("{")
+    j.text("id", entry.id)
+    j.text("name", entry.name)
+    j.text("display_name", entry.name)
+    if entry.aliases is .Some(names) { j.list("aliases", names) }
+    j.maybe("created", field(model, "created"))
+    j.text("description", entry.description)
+    j.maybe("family", field(model, "family"))
+    j.key("architecture")
+    j.open("{")
+    let inputs: Vec<str> = ["text"]
+    for pair in [("vision", "image"), ("audio", "audio"), ("videoInput", "video")] {
+        if entry.spots.any({ spot => is_true(book.get(spot, pair.0)) }) { inputs.push(pair.1.clone()) }
+    }
+    j.list("input_modalities", inputs)
+    j.list("output_modalities", outputs_of(model))
+    j.text("tokenizer", "GPT")
+    j.close("}")
+    j.key("top_provider")
+    j.open("{")
+    j.flag("is_moderated", true)
+    j.close("}")
+    j.key("providers")
+    j.open("[")
+    for spot in entry.spots {
+        j.next()
+        push_provider(mut j, page, model, spot, page.discount(id, spot))
+    }
+    j.close("]")
+    j.key("pricing")
+    push_pricing(mut j, book.shelf, if entry.priced is .Some(spot) { root_of(book, spot) } else { .None }, if entry.priced is .Some(spot) { page.discount(id, spot) } else { .None }, true)
+    let limits = limits_of(book, entry.spots, page.rules.now)
+    j.number("context_length", limits.0)
+    j.number("max_output", limits.1)
+    if number_in(field(model, "maxVideoDurationSeconds")) is .Some(most) {
+        j.key("per_request_limits")
+        j.open("{")
+        j.text("max_video_duration_seconds", gateway.limits.number_text(most))
+        j.close("}")
+    }
+    j.list("supported_parameters", parameters_of(book, model, entry.spots))
+    j.flag("json_output", entry.has_json)
+    j.flag("structured_outputs", entry.has_schemas)
+    j.flag("free", is_true(field(model, "free")))
+    j.maybe("image_input_required", field(model, "imageInputRequired"))
+    if entry.deprecated_at is .Some(date) { j.text("deprecated_at", date) }
+    if entry.deactivated_at is .Some(date) { j.text("deactivated_at", date) }
+    if entry.stability is .Some(word) { j.text("stability", word) }
+    if target is .Some(name) { j.text("virtual_model_target", name) }
+    j.close("}")
+}
+
+/// `getModelLevelLimits`: the largest window and the largest answer.
+priv fn limits_of(book: Book, spots: Vec<Spot>, now: str) -> (Option<f64>, Option<f64>) {
+    let active: Option<f64> = .None
+    let any: Option<f64> = .None
+    let has_active = false
+    for spot in spots {
+        for one in deployments(book, spot) {
+            let is_active = !(one.get("deactivatedAt") is .Some(.Text(date)) && date <= now)
+            has_active = has_active || is_active
+            let .Some(size) = number_in(one.get("contextSize")) else { continue }
+            if !(size > 0.0) { continue }
+            any = larger(any, size)
+            if is_active { active = larger(active, size) }
+        }
+    }
+    (if has_active { active } else { any }, largest_output(book, spots, now))
+}
+
+priv fn larger(most: Option<f64>, x: f64) -> Option<f64> { if most is .Some(y) && y >= x { most } else { .Some(x) } }
+
+/// `largestMaxOutput` of all regions.
+priv fn largest_output(book: Book, spots: Vec<Spot>, now: str) -> Option<f64> {
+    let largest: Option<f64> = .None
+    for spot in spots {
+        for one in deployments(book, spot) {
+            if one.get("deactivatedAt") is .Some(.Text(date)) && date <= now { continue }
+            let .Some(most) = number_in(one.get("maxOutput")) else { continue }
+            if number_in(one.get("contextSize")) is .Some(window) { most = std.num.min(most, window) }
+            if most > (largest ?? 0.0) { largest = .Some(most) }
+        }
+    }
+    largest
+}
+
+/// `getSupportedParametersFromModel`.
+priv fn parameters_of(book: Book, model: gateway.value.Value, spots: Vec<Spot>) -> Vec<str> {
+    let reasons = spots.any { spot => is_true(book.get(spot, "reasoning")) }
+    for spot in spots {
+        let names = texts(book.get(spot, "supportedParameters"))
+        if names.is_empty() { continue }
+        if reasons && !names.contains("reasoning") { names.push("reasoning") }
+        return names
+    }
+    let is_anthropic = is_text(field(model, "family"), "anthropic")
+    let takes_responses = spots.any { spot => is_true(book.get(spot, "supportsResponsesApi")) }
+    let names: Vec<str> = []
+    for name in ["temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty", "stop", "seed", "response_format", "tools", "tool_choice"] {
+        if is_anthropic && (name == "frequency_penalty" || name == "presence_penalty" || name == "seed") { continue }
+        if takes_responses && (name == "stop" || name == "seed") { continue }
+        names.push(name.clone())
+    }
+    if reasons { names.push("reasoning") }
+    names
+}
+
+/// The properties of a mapping that go out as they are, up to its prices.
+priv const BEFORE_PRICES: [(str, str); 17] = [
+    ("supportedVideoSizes", "supportedVideoSizes"), ("supportsVideoAudio", "supportsVideoAudio"),
+    ("supportsVideoWithoutAudio", "supportsVideoWithoutAudio"), ("supported_video_durations_seconds", "supportedVideoDurationsSeconds"),
+    ("supported_video_durations_seconds_image_to_video", "supportedVideoDurationsSecondsImageToVideo"),
+    ("supports_video_start_frame", "supportsVideoStartFrame"), ("supports_video_end_frame", "supportsVideoEndFrame"),
+    ("supports_video_draft", "supportsVideoDraft"), ("supported_image_sizes", "supportedImageSizes"),
+    ("supports_custom_image_size", "supportsCustomImageSize"), ("supported_aspect_ratios", "supportedAspectRatios"),
+    ("supported_image_resolutions", "supportedImageResolutions"), ("supported_image_qualities", "supportedImageQualities"),
+    ("max_input_images", "maxInputImages"), ("max_images_per_request", "maxImagesPerRequest"),
+    ("supports_transparent_background", "supportsTransparentBackground"), ("supports_image_edit", "supportsImageEdit"),
+]
+
+/// Those behind its searches.
+priv const AFTER_SEARCHES: [(str, str); 11] = [
+    ("reasoning_efforts", "reasoningEfforts"), ("reasoning_modes", "reasoningModes"), ("reasoning_max_tokens", "reasoningMaxTokens"),
+    ("min_cacheable_tokens", "minCacheableTokens"), ("max_output", "maxOutput"), ("max_temperature", "maxTemperature"),
+    ("supports_n", "supportsN"), ("max_n", "maxN"), ("quantization", "quantization"), ("supported_voices", "supportedVoices"),
+    ("supported_parameters", "supportedParameters"),
+]
+
+/// `serializeProviderMapping`.
+priv fn push_provider(mut j: Json, page: Page, model: gateway.value.Value, spot: Spot, discount: Option<str>) {
+    let book = page.book
+    let shelf = book.shelf
+    let provider = book.provider(spot)
+    let all = deployments(book, spot)
+    let .Some(root) = root_of(book, spot) else { return }
+    let carrier = shelf.carriers.get_view(provider)
+    j.open("{")
+    j.text("providerId", provider)
+    j.maybe("externalId", root.get("externalId"))
+    for pair in BEFORE_PRICES { j.maybe(pair.0, root.get(pair.1)) }
+    if is_priced(root) {
+        j.key("pricing")
+        push_pricing(mut j, shelf, .Some(root), discount, false)
+    }
+    push_regions(mut j, page, all, discount)
+    let places: Vec<str> = []
+    for one in all {
+        if !is_resident(page.rules, provider, one.zone()) { continue }
+        let place = shelf.location(provider, one.zone())
+        if !places.contains(place) { places.push(place) }
+    }
+    j.list("inference_locations", places)
+    let has_tiers = push_tiers(mut j, carrier, root)
+    if has_tiers && root.get("serviceTierRegions") is .Some(.List(regions)) && regions.len() > 0 { j.maybe("service_tier_regions", root.get("serviceTierRegions")) }
+    j.maybe("context_length", root.get("contextSize"))
+    j.maybe("streaming", root.get("streaming"))
+    j.flag("vision", is_true(root.get("vision")))
+    j.maybe("audio", root.get("audio"))
+    j.maybe("document", root.get("document"))
+    if is_true(root.get("realtime")) { j.flag("realtime", true) }
+    j.maybe("realtime_protocol", root.get("realtimeProtocol"))
+    j.flag("cancellation", if carrier is .Some(known) { known.cancels } else { false })
+    j.flag("tools", is_true(root.get("tools")))
+    j.flag("parallelToolCalls", is_true(root.get("parallelToolCalls")))
+    if root.get("supportedToolChoices") is .Some(.List(choices)) && choices.len() > 0 { j.maybe("supported_tool_choices", root.get("supportedToolChoices")) }
+    j.maybe("json_output", root.get("jsonOutput"))
+    j.maybe("structured_outputs", root.get("jsonOutputSchema"))
+    let searches = is_true(root.get("webSearch"))
+    j.flag("web_search", searches || is_chat(root))
+    j.flag("web_search_native", searches)
+    j.flag("web_search_forced_only", searches && is_true(root.get("webSearchForcedOnly")))
+    j.maybe("verbosity", root.get("verbosity"))
+    j.flag("reasoning", is_true(root.get("reasoning")))
+    for pair in AFTER_SEARCHES { j.maybe(pair.0, root.get(pair.1)) }
+    if is_set(root.get("stability")) { j.maybe("stability", root.get("stability")) } else { j.maybe("stability", field(model, "stability")) }
+    j.maybe("deprecated_at", root.get("deprecatedAt"))
+    j.maybe("deactivated_at", root.get("deactivatedAt"))
+    j.close("}")
+}
+
+priv fn push_regions(mut j: Json, page: Page, all: Vec<Deployment>, discount: Option<str>) {
+    let is_begun = false
+    for at in 1..all.len() {
+        let one = all[at]
+        let name = one.zone() ?? ""
+        let provider = text_of(one.get("providerId")) ?? ""
+        if !is_resident(page.rules, provider, one.zone()) { continue }
+        if !is_begun {
+            j.key("regions")
+            j.open("[")
+            is_begun = true
+        }
+        j.next()
+        j.open("{")
+        j.text("id", name)
+        if is_priced(one) {
+            j.key("pricing")
+            push_pricing(mut j, page.book.shelf, .Some(one), discount, false)
+        }
+        j.maybe("context_length", one.get("contextSize"))
+        j.maybe("max_output", one.get("maxOutput"))
+        j.maybe("streaming", one.get("streaming"))
+        j.text("inference_location", page.book.shelf.location(provider, one.zone()))
+        j.close("}")
+    }
+    if is_begun { j.close("]") }
+}
+
+/// The service tiers of the provider this deployment has. Answers whether there are any.
+priv fn push_tiers(mut j: Json, carrier: Option<view Carrier>, root: Deployment) -> bool {
+    let .Some(known) = carrier else { return false }
+    let own = texts(root.get("serviceTiers"))
+    let is_begun = false
+    for tier in known.tiers {
+        let id = text_of(field(tier, "id")) ?? ""
+        if !own.contains(id) { continue }
+        if !is_begun {
+            j.key("service_tiers")
+            j.open("[")
+            is_begun = true
+        }
+        j.next()
+        j.open("{")
+        j.text("id", id)
+        j.maybe("name", field(tier, "name"))
+        let multiplier: Option<view gateway.value.Value> = if root.get("serviceTierMultipliers") is .Some(table) { field(table, id) } else { .None }
+        j.maybe("multiplier", if is_set(multiplier) { multiplier } else { field(tier, "multiplier") })
+        j.maybe("description", field(tier, "description"))
+        j.close("}")
+    }
+    if is_begun { j.close("]") }
+    is_begun
+}
+
+// Prices
+
+/// `isChatMapping`: a chat whose provider has no search gets the gateway's.
+priv fn is_chat(d: Deployment) -> bool {
+    for flag in ["imageGenerations", "videoGenerations", "musicGenerations", "embeddings", "speechGenerations", "transcriptions", "realtime", "realtimeTranscription", "ocr", "rerank", "decisions", "search"] {
+        if is_true(d.get(flag)) { return false }
+    }
+    true
+}
+
+/// `hasPricing`.
+priv fn is_priced(d: Deployment) -> bool {
+    for name in ["inputPrice", "outputPrice", "imageInputPrice", "imageOutputPrice", "inputCharacterPrice", "videoOutputPrice", "perSecondPrice", "perImagePrice", "requestPrice", "ocrPagePrice", "inputAudioHourPrice", "pricingTiers", "peakPricing"] {
+        if d.get(name).is_some() { return true }
+    }
+    false
+}
+
+priv fn has_pricing(book: Book, spot: Spot) -> bool { if root_of(book, spot) is .Some(root) { is_priced(root) } else { false } }
+
+/// The deployment without a region.
+priv fn root_of(book: Book, spot: Spot) -> Option<Deployment> from { book } {
+    let .Some(mapping) = book.mapping(spot) else { return .None }
+    .Some(Deployment { mapping })
+}
+
+/// `buildPricingFields`, or `modelLevelPricing` for a whole model. Nothing is known without a deployment.
+priv fn push_pricing(mut j: Json, shelf: Shelf, priced: Option<Deployment>, discount: Option<str>, is_model: bool) {
+    let nothing: gateway.value.Value = .Null
+    let d = priced ?? Deployment { mapping: nothing }
+    j.open("{")
+    j.price("prompt", d.get("inputPrice"), "0")
+    j.price("completion", d.get("outputPrice"), "0")
+    j.price("image", d.get("imageInputPrice"), "0")
+    j.price("image_output", d.get("imageOutputPrice"))
+    j.price("image_input_cache_read", d.get("cachedImageInputPrice"))
+    j.maybe("image_input_tokens_by_resolution", d.get("imageInputTokensByResolution"))
+    j.maybe("image_output_tokens_by_resolution", d.get("imageOutputTokensByResolution"))
+    j.price("input_audio", d.get("inputAudioPrice"))
+    j.price("input_audio_cache_read", d.get("cachedInputAudioPrice"))
+    j.price("output_audio", d.get("outputAudioPrice"))
+    j.price("input_character", d.get("inputCharacterPrice"))
+    j.price("input_text_item", d.get("inputTextItemPrice"))
+    j.price("video_output", d.get("videoOutputPrice"))
+    j.maybe("per_second", d.get("perSecondPrice"))
+    j.maybe("per_image", d.get("perImagePrice"))
+    j.price("per_input_image", d.get("perInputImagePrice"))
+    j.maybe("free_input_images", d.get("freeInputImages"))
+    j.price("request", d.get("requestPrice"), "0")
+    j.maybe("request_unit", d.get("requestPriceUnit"))
+    j.price("input_cache_read", d.get("cachedInputPrice"), "0")
+    j.price("input_cache_read_explicit", d.get("cacheReadInputPrice"))
+    j.price("input_cache_write", d.get("cacheWriteInputPrice"), "0")
+    j.price("input_cache_write_1h", d.get("cacheWriteInputPrice1h"), "0")
+    if is_true(d.get("webSearch")) {
+        j.price("web_search", d.get("webSearchPrice"))
+    } else if priced.is_some() && is_chat(d) && shelf.search_price is .Some(price) {
+        j.text("web_search", price)
+    }
+    j.price("content_filter", d.get("contentFilterPrice"))
+    j.price("ocr_page", d.get("ocrPagePrice"))
+    j.price("input_audio_hour", d.get("inputAudioHourPrice"))
+    if list_of(d.get("pricingTiers")) is .Some(tiers) {
+        j.key("tiers")
+        j.open("[")
+        for tier in tiers { push_tier(mut j, tier) }
+        j.close("]")
+    }
+    if d.get("peakPricing") is .Some(peak) {
+        j.key("peak")
+        push_rates(mut j, peak)
+        j.maybe("hours_utc", field(peak, "hoursUtc"))
+        j.maybe("off_peak_days_utc", field(peak, "offPeakDaysUtc"))
+        j.close("}")
+    }
+    if discount is .Some(percent) { j.text("discount", percent) }
+    if is_model { j.text("internal_reasoning", "0") }
+    j.close("}")
+}
+
+/// `serializePricingTier`.
+priv fn push_tier(mut j: Json, tier: gateway.value.Value) {
+    j.next()
+    j.open("{")
+    j.maybe("name", field(tier, "name"))
+    j.maybe("up_to_tokens", field(tier, "upToTokens"))
+    j.price("prompt", field(tier, "inputPrice"))
+    j.price("completion", field(tier, "outputPrice"))
+    j.price("input_cache_read", field(tier, "cachedInputPrice"))
+    j.price("input_cache_read_explicit", field(tier, "cacheReadInputPrice"))
+    j.price("input_cache_write", field(tier, "cacheWriteInputPrice"))
+    j.price("input_cache_write_1h", field(tier, "cacheWriteInputPrice1h"))
+    if field(tier, "peakPricing") is .Some(peak) {
+        j.key("peak")
+        push_rates(mut j, peak)
+        j.close("}")
+    }
+    j.close("}")
+}
+
+/// The rates at and outside of the busy hours. The object stays open.
+priv fn push_rates(mut j: Json, peak: gateway.value.Value) {
+    j.open("{")
+    for pair in [("peak", "peak"), ("off_peak", "offPeak")] {
+        j.key(pair.0)
+        j.open("{")
+        if field(peak, pair.1) is .Some(rates) {
+            j.price("prompt", field(rates, "inputPrice"))
+            j.price("completion", field(rates, "outputPrice"))
+            j.price("input_cache_read", field(rates, "cachedInputPrice"))
+        }
+        j.close("}")
+    }
+}
+
+/// `pickPricingProvider`: the cheapest deployment in service, or of all when none is.
+priv fn cheapest(page: Page, id: str, spots: Vec<Spot>) -> Option<Spot> {
+    let book = page.book
+    let priced = spots.filter { spot => has_pricing(book, spot) }
+    let active = priced.filter { spot => !book.is_over(spot, "deactivatedAt", page.rules.now) && !book.is_over(spot, "deprecatedAt", page.rules.now) }
+    let best: Option<Spot> = .None
+    let least: f64 = 0.0
+    for spot in if active.is_empty() { priced } else { active } {
+        let share = if page.discount(id, spot) is .Some(percent) { gateway.js.number_of(percent) } else { 0.0 }
+        let score = price_score(book, spot) * (1.0 - share)
+        if best is .None || score < least {
+            best = .Some(spot)
+            least = score
+        }
+    }
+    best
+}
+
+/// `pricingScore`.
+priv fn price_score(book: Book, spot: Spot) -> f64 {
+    let input = price_in(book.get(spot, "inputPrice"))
+    let output = price_in(book.get(spot, "outputPrice"))
+    let tokens = (input ?? 0.0) + (output ?? 0.0)
+    if tokens > 0.0 { return tokens }
+    for name in ["ocrPagePrice", "inputAudioHourPrice", "inputCharacterPrice"] { if price_in(book.get(spot, name)) is .Some(price) { return price } }
+    for name in ["perSecondPrice", "perImagePrice"] {
+        let .Some(.Object(fields)) = book.get(spot, name) else { continue }
+        let least = std.f64.INFINITY
+        for one in fields { least = std.num.min(least, price_in(.Some(one.value)) ?? std.f64.INFINITY) }
+        return least
+    }
+    for name in ["requestPrice", "imageInputPrice"] { if price_in(book.get(spot, name)) is .Some(price) { return price } }
+    if input.is_some() || output.is_some() { tokens } else { std.f64.INFINITY }
+}

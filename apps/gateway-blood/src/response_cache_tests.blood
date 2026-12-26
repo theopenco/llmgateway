@@ -1,0 +1,39 @@
+/// What parity cannot bring about: entries nobody would write, and events that are kept and read again.
+namespace gateway.response_cache_tests
+
+test "odd entries are no answer or an empty one" {
+    for json in ["", "null", "[]", "3", "\"x\"", "{", "{}{}"] {
+        assert gateway.response_cache.read(std.bytes.of_str(json), false) is .None
+        assert gateway.response_cache.read(std.bytes.of_str(json), true) is .None
+    }
+    let whole = "{\"choices\":[1,null,{\"message\":3},{\"message\":{\"content\":[],\"refusal\":5}}],\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":1e300,\"prompt_tokens_details\":7}}"
+    let .Some(found) = gateway.response_cache.read(std.bytes.of_str(whole), false) else { fail std.NotFound {} }
+    assert found.content is .None && found.usage.prompt_tokens is .None && found.usage.completion_tokens is .None
+    assert found.size == 500
+    let events = "{\"chunks\":[null,1,{\"data\":4},{\"data\":\"{\"},{\"data\":\"[1]\",\"timestamp\":-5}],\"metadata\":{\"completed\":true}}"
+    let .Some(stream) = gateway.response_cache.read(std.bytes.of_str(events), true) else { fail std.NotFound {} }
+    assert stream.content is .None && stream.finish_reason is .None
+    assert gateway.response_cache.read(b"{\"chunks\":[],\"metadata\":{\"completed\":false}}", true) is .None
+}
+
+test "events are read as they were sent" {
+    let sent = "data: {\"choices\":[{\"delta\":{\"content\":\"a \\\"b\\\"\"}}]}\nid: 0\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"cost\":2}}\nid: 1\n\nevent: done\ndata: [DONE]\nid: 2\n\n"
+    let first = std.bytes.find(std.bytes.of_str(sent), 0, sent.len(), b"\n\n") + 2
+    let marks: Vec<gateway.response_cache.Mark> = [gateway.response_cache.Mark { end: first, ms: 4 }, gateway.response_cache.Mark { end: sent.len(), ms: 9 }]
+    let json = std.bytes.Bytes.new()
+    gateway.response_cache.push_events(mut json, std.bytes.of_str(sent), marks, "m", "p", "stop", 12)
+    let .Some(found) = gateway.response_cache.read(json, true) else { fail std.NotFound {} }
+    assert found.content == .Some("a \"b\"")
+    assert found.usage.prompt_tokens == .Some(3)
+    assert found.finish_reason == .Some("stop")
+    let .Events { pieces, has_details } = found.form else { fail std.NotFound {} }
+    assert has_details && pieces.len() == 3
+    assert pieces[0].ms == 4.0 && pieces[1].ms == 9.0 && pieces[2].ms == 9.0
+    let out = std.bytes.Bytes.new()
+    let now = gateway.response_cache.Now { request_id: "r", log_id: "l", organization_id: "o", project_id: "p", discount: .None }
+    for piece in pieces { gateway.response_cache.push_piece(mut out, piece, has_details, now) }
+    let said = out.into_str_lossy()
+    assert said.starts_with(sent[..first])
+    assert said.contains("\"cost\":0},\"metadata\":{\"log_id\":\"l\",\"organization_id\":\"o\",\"project_id\":\"p\",\"discount\":null,\"cached\":true}}\nid: 1\n\n")
+    assert said.ends_with("event: done\ndata: [DONE]\nid: 2\n\n")
+}

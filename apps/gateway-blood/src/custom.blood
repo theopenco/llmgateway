@@ -1,0 +1,412 @@
+/// Providers an organization adds itself, called as `<its name>/<model>`: any host that takes chat completions,
+/// with the organization's own key. What it writes down about a model there (prices, limits, abilities) is the
+/// only thing anybody knows (`custom-model.ts` and the parts of chat.ts about custom providers).
+namespace gateway.custom
+
+/// What all of them have in common, from `scripts/export/custom.mjs`.
+pub struct Kind {
+    /// A model nobody said anything about, without a name.
+    pub mapping: gateway.types.Mapping,
+    /// How requests are shaped, for names without anything special first.
+    shapes: Vec<gateway.chat_request.Traits>,
+    prefixes: Vec<(str, u64)>,
+    names: Map<str, u64>,
+    /// The least reasoning effort `auto` asks for, by how the name begins. The last one is for all others.
+    efforts: Vec<(str, str)>,
+}
+
+pub fn parse_kind(node: std.json.DocNode) -> Kind fails { gateway.catalogue.Invalid } {
+    let .Some(model) = node.get("model") else { fail gateway.catalogue.Invalid { field: "custom.model" } }
+    let parsed = gateway.catalogue.parse_model(model)?
+    let .Some(mapping) = parsed.providers.get_cloned(0) else { fail gateway.catalogue.Invalid { field: "custom.model" } }
+    let shapes: Vec<gateway.chat_request.Traits> = []
+    let list = gateway.catalogue.array(node, "shapes")?
+    let items = list.elems()
+    while items.next(list) is .Some(item) { shapes.push(gateway.chat_request.parse_traits(item)?) }
+    if shapes.is_empty() { fail gateway.catalogue.Invalid { field: "custom.shapes" } }
+    let prefixes: Vec<(str, u64)> = []
+    let pairs = gateway.catalogue.array(node, "prefixes")?
+    let each = pairs.elems()
+    while each.next(pairs) is .Some(pair) {
+        if pair.at(0) is .Some(prefix) && pair.at(1) is .Some(shape) { prefixes.push((prefix.as_str() ?? "", shape.as_u64() ?? 0)) }
+    }
+    let names: Map<str, u64> = Map.new()
+    if node.get("names") is .Some(found) {
+        let fields = found.fields()
+        while fields.next(found) is .Some(field) { names.insert(field.key_str(), field.value.as_u64() ?? 0) }
+    }
+    let efforts: Vec<(str, str)> = []
+    let asked = gateway.catalogue.array(node, "efforts")?
+    let one = asked.elems()
+    while one.next(asked) is .Some(pair) {
+        if pair.at(0) is .Some(prefix) && pair.at(1) is .Some(effort) { efforts.push((prefix.as_str() ?? "", effort.as_str() ?? "")) }
+    }
+    Kind { mapping, shapes, prefixes, names, efforts }
+}
+
+/// The effort `auto` asks for when nothing calls for a higher one: nobody knows which ones a custom provider takes.
+pub fn Kind.least_effort(kind: Kind, model: str) -> str {
+    for pair in kind.efforts { if model.starts_with(pair.0) { return pair.1.clone() } }
+    "low"
+}
+
+/// What chat.ts leaves out of a request when a list of the supported parameters lacks it.
+pub const SAMPLING: [str; 5] = ["temperature", "top_p", "frequency_penalty", "presence_penalty", "max_tokens"]
+
+/// How a request for `model` is shaped.
+priv fn shape_of(kind: Kind, model: str) -> gateway.chat_request.Traits {
+    let at = kind.names.lookup_str(model) ?? {
+        let found: u64 = 0
+        for pair in kind.prefixes { if found == 0 && model.starts_with(pair.0) { found = pair.1 } }
+        found
+    }
+    kind.shapes.get_cloned(at) ?? kind.shapes[0].clone()
+}
+
+/// What an organization says about a model, a row of `queries.custom_model` or `custom_models`.
+pub struct Entry {
+    pub key_id: str = "",
+    pub model: str = "",
+    prices: Prices = Prices {},
+    pub context_size: Option<u64> = .None,
+    pub max_output: Option<u64> = .None,
+    pub streaming: Streaming = .Both,
+    /// `None` is unknown, which stops nothing.
+    pub vision: Option<bool> = .None,
+    pub tools: Option<bool> = .None,
+    pub reasoning: Option<bool> = .None,
+    pub json_output: Option<bool> = .None,
+    pub audio: Option<bool> = .None,
+    parameters: Vec<str> = [],
+}
+
+@derive(Copy, Eq)
+pub enum Streaming { Both, Never, Only }
+
+/// Decimal text, as the row has it.
+priv struct Prices {
+    input: Option<str> = .None,
+    output: Option<str> = .None,
+    cached_input: Option<str> = .None,
+    cache_read: Option<str> = .None,
+    cache_write: Option<str> = .None,
+    cache_write_1h: Option<str> = .None,
+    request: Option<str> = .None,
+    web_search: Option<str> = .None,
+    image_input: Option<str> = .None,
+    audio_input: Option<str> = .None,
+}
+
+pub fn entry_of(row: std.json.DocNode) -> Entry {
+    let entry = Entry {}
+    let cells = row.elems()
+    let at: u64 = 0
+    while cells.next(row) is .Some(cell) {
+        if at < gateway.queries.CUSTOM_MODEL_COLUMNS.len() && !cell.is_null() { take_cell(mut entry, gateway.queries.CUSTOM_MODEL_COLUMNS[at], cell) }
+        at += 1
+    }
+    entry
+}
+
+priv fn take_cell(mut entry: Entry, column: str, cell: std.json.DocNode) {
+    match column {
+        "provider_key_id" => entry.key_id = cell.as_str() ?? "",
+        "model_name" => entry.model = cell.as_str() ?? "",
+        "context_size" => entry.context_size = cell.as_u64(),
+        "max_output" => entry.max_output = cell.as_u64(),
+        "input_price" => entry.prices.input = cell.as_str(),
+        "output_price" => entry.prices.output = cell.as_str(),
+        "cached_input_price" => entry.prices.cached_input = cell.as_str(),
+        "cache_read_input_price" => entry.prices.cache_read = cell.as_str(),
+        "cache_write_input_price" => entry.prices.cache_write = cell.as_str(),
+        "cache_write_input_price1h" => entry.prices.cache_write_1h = cell.as_str(),
+        "request_price" => entry.prices.request = cell.as_str(),
+        "web_search_price" => entry.prices.web_search = cell.as_str(),
+        "image_input_price" => entry.prices.image_input = cell.as_str(),
+        "audio_input_price" => entry.prices.audio_input = cell.as_str(),
+        "streaming" => entry.streaming = if (cell.as_str() ?? "") == "only" { .Only } else if (cell.as_str() ?? "") == "false" { .Never } else { .Both },
+        "vision" => entry.vision = cell.as_bool(),
+        "tools" => entry.tools = cell.as_bool(),
+        "reasoning" => entry.reasoning = cell.as_bool(),
+        "json_output" => entry.json_output = cell.as_bool(),
+        "audio" => entry.audio = cell.as_bool(),
+        "supported_parameters" => {
+            let items = cell.elems()
+            while items.next(cell) is .Some(item) { if item.as_str() is .Some(name) { entry.parameters.push(name) } }
+        },
+        _ => {},
+    }
+}
+
+/// Whether anything about it has a price (`isZeroCostModel`).
+pub fn Entry.charges(e: Entry) -> bool {
+    let p = e.prices
+    for price in [p.input, p.output, p.cached_input, p.cache_read, p.cache_write, p.cache_write_1h, p.request, p.web_search, p.image_input, p.audio_input] {
+        if price is .Some(text) && (std.num.parse_f64(text) ?? 0.0) > 0.0 { return true }
+    }
+    false
+}
+
+/// Whether none of the prices a ranking goes by is anything but zero, as `free_models_only` asks for.
+pub fn Entry.is_free(e: Entry) -> bool {
+    let p = e.prices.clone()
+    for price in [p.input, p.output, p.request] { if price is .Some(text) && gateway.js.number_of(text) != 0.0 { return false } }
+    true
+}
+
+/// Whether it has a price a ranking can go by (`customModelHasRoutingPrice`).
+pub fn Entry.is_priced(e: Entry) -> bool { (e.prices.input is .Some(_) && e.prices.output is .Some(_)) || e.prices.request is .Some(_) }
+
+/// Whether `tool_choice` is sent on: a list of the supported parameters has to have it.
+pub fn Entry.may_choose_tools(e: Entry) -> bool { e.parameters.is_empty() || e.parameters.contains("tool_choice") }
+
+/// The deployment of `model` at a custom provider. Without an `entry` nothing is known, and nothing billed.
+pub fn mapping_of(kind: Kind, model: str, entry: Option<Entry>) -> gateway.types.Mapping {
+    let mapping = kind.mapping.clone()
+    mapping.external_id = model.clone()
+    mapping.openai = .Some(shape_of(kind, model))
+    // Nothing is held back: the provider refuses what it does not know.
+    mapping.tools = true
+    mapping.json_output = true
+    mapping.json_output_schema = true
+    mapping.offer.ceilings = []
+    let .Some(e) = entry else { return mapping }
+    let p = e.prices.clone()
+    mapping.charges = e.charges()
+    mapping.context_size = e.context_size
+    mapping.max_output = e.max_output
+    mapping.streaming = !(e.streaming is .Never)
+    mapping.reasoning = e.reasoning ?? false
+    if mapping.answers is .Some(traits) { mapping.answers = .Some(gateway.types.Traits { reasoning: mapping.reasoning, ..traits }) }
+    mapping.extras.effort = e.parameters.contains("effort")
+    if !e.parameters.is_empty() {
+        for name in SAMPLING { if !e.parameters.contains(name) { mapping.dropped_parameters.push(name.clone()) } }
+    }
+    mapping.input_price = p.input.clone()
+    mapping.output_price = p.output.clone()
+    mapping.cached_input_price = p.cached_input.clone()
+    mapping.request_price = p.request.clone()
+    let others: [Option<str>; 6] = [p.cached_input.clone(), p.cache_read.clone(), p.cache_write.clone(), p.cache_write_1h.clone(), p.audio_input.clone(), p.image_input.clone()]
+    mapping.offer.ceilings = gateway.options.ceilings_of(p.input, others, p.output)
+    if mapping.routing is .Some(facts) {
+        let priced = facts.priced(p.input, p.output, p.cached_input, p.request)
+        priced.cache_write_price = p.cache_write.clone()
+        mapping.routing = .Some(priced)
+    }
+    mapping.caching = gateway.prompt_usage.Caching { is_write_priced: p.cache_write is .Some(_), is_read_priced: p.cached_input is .Some(_), prices_pictures: p.image_input is .Some(_) }
+    mapping.prices = gateway.costs.Prices.flat(gateway.costs.Flat {
+        input: p.input,
+        output: p.output,
+        cached: p.cached_input,
+        cache_read: p.cache_read,
+        cache_write: p.cache_write,
+        cache_write_1h: p.cache_write_1h,
+        request: p.request,
+        web_search: p.web_search,
+        image_input: p.image_input,
+        audio_input: p.audio_input,
+        max_output: e.max_output ?? 0,
+        context_size: e.context_size ?? 0,
+    })
+    mapping
+}
+
+/// What the organization says the model cannot do, held against a request. `per_picture` is what a picture counts for
+/// with the model of the catalogue that has the same name, if there is one.
+pub fn refusal(entry: Entry, req: gateway.types.ChatRequest, model: str, per_picture: u64) -> Option<gateway.auth.Refusal> {
+    if entry.vision is .Some(false) && req.has_images {
+        return bad("Model '$model' is not configured to accept image input. Remove the image content or enable vision for this custom model.")
+    }
+    if entry.audio is .Some(false) && !req.audio_formats.is_empty() {
+        return bad("Model '$model' is not configured to accept audio input. Remove the audio content or enable audio for this custom model.")
+    }
+    if entry.tools is .Some(false) && gateway.search.names_functions(req) {
+        return bad("Model '$model' is not configured to support tool calls. Remove the tools/tool_choice parameter or enable tools for this custom model.")
+    }
+    if entry.json_output is .Some(false) && (req.response_format_type == "json_object" || req.response_format_type == "json_schema") {
+        return bad("Model '$model' is not configured to support JSON output mode.")
+    }
+    if entry.reasoning is .Some(false) && (req.reasoning_effort.is_some() || req.reasoning_max_tokens.is_some()) {
+        return bad("Model '$model' is not configured to support reasoning. Remove the reasoning parameters or enable reasoning for this custom model.")
+    }
+    if req.reasoning_mode.is_some() {
+        return bad("Model '$model' does not support reasoning.mode. Remove the reasoning.mode parameter; it is only available on OpenAI GPT-5.6 models.")
+    }
+    if entry.streaming is .Never && req.stream { return bad("Model '$model' is configured as non-streaming. Set stream: false.") }
+    if entry.streaming is .Only && !req.stream { return bad("Model '$model' is configured as streaming-only. Set stream: true.") }
+    if entry.max_output is .Some(most) && req.max_tokens is .Some(asked) && asked > most.to_f64() {
+        return bad("max_tokens (${gateway.limits.number_text(asked)}) exceeds the configured maxOutput ($most) for model '$model'.")
+    }
+    if entry.context_size is .Some(size) {
+        let answer: f64 = req.max_tokens ?? std.num.min(entry.max_output ?? 4096, 4096).to_f64()
+        let needed = gateway.chat_request.context_tokens_estimate(req, per_picture).to_f64() + answer
+        if needed > size.to_f64() {
+            return bad("Request requires ~${gateway.limits.number_text(needed)} tokens which exceeds the configured context size ($size) for model '$model'.")
+        }
+    }
+    .None
+}
+
+priv fn bad(move message: str) -> Option<gateway.auth.Refusal> { .Some(gateway.auth.Refusal { status: 400, message }) }
+
+// One request
+
+pub struct State {
+    /// The name the organization gave the provider that serves the request, and what it calls the model.
+    pub provider: Option<str> = .None,
+    pub model: str = "",
+    /// The keys of that provider, and the one whose word about the model counts.
+    keys: Vec<gateway.credentials.KeyRow> = [],
+    key_id: str = "",
+    entry: Option<Entry> = .None,
+    /// Whether the provider that was named is a carrier the catalogue does not know, whose listings count.
+    pub is_carrier: bool = false,
+}
+
+/// The two halves of `<provider>/<model>` when no provider of the catalogue has that name.
+priv fn split(catalogue: gateway.catalogue.Catalogue, input: str) -> Option<(str, str)> {
+    if !names_provider(catalogue, input) { return .None }
+    let slash = input.find("/") catch { NotFound { .. } => return .None }
+    .Some((input[..slash].clone(), input[(slash + 1)..].clone()))
+}
+
+/// Whether `input` begins with the name of a provider the catalogue does not have.
+pub fn names_provider(catalogue: gateway.catalogue.Catalogue, input: str) -> bool {
+    let slash = input.find("/") catch { NotFound { .. } => return false }
+    let prefix: view str = input[..slash]
+    !prefix.is_empty() && prefix != "custom" && prefix != "dynamic" && catalogue.provider(prefix).is_none()
+}
+
+/// Whether the gateway chooses the model although the caller named a provider: `auto` and `smart` keep their meaning
+/// behind any name, once the provider is found. A dynamic route that ends there finds no model of that name.
+pub fn leaves_choice(c: gateway.chat.Chat) -> bool { c.custom.model == "auto" || c.custom.model == "smart" }
+
+/// Whether the caller put an own provider before a name of the gateway's, which the log goes by.
+pub fn hides_gateway(c: gateway.chat.Chat) -> bool { leaves_choice(c) || c.custom.model == gateway.names.PLACEHOLDER }
+
+/// Asks whether the name belongs to a carrier, which would win over a custom provider. False when it cannot be one.
+pub fn ask_carrier(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    c.custom.is_carrier = false
+    let .Some((prefix, rest)) = split(r.catalogue, c.request.model) else { return false }
+    let colon = rest.find(":") ?? rest.len()
+    let place = if colon < rest.len() { rest[(colon + 1)..] } else { "-" }
+    if prefix == "auto" || colon == 0 || rest.is_empty() || place.is_empty() || place.contains(":") { return false }
+    gateway.chat.to(r, mut c, .Carrier)
+    gateway.chat.read(mut r, f, gateway.queries.carrier_claim(prefix), gateway.chat.CARRIER_CLAIM)
+    true
+}
+
+/// Takes the name for the one of a custom provider, whatever it is. Nobody knows yet whether there is one.
+pub fn enter(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+    let .Some((provider, model)) = split(r.catalogue, c.request.model) else { return }
+    turn_to(mut r, mut c, f, provider, model)
+}
+
+/// Makes it a request for `model` of the organization's own `provider`.
+pub fn turn_to(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, provider: str, model: str) {
+    c.custom.provider = .Some(provider.clone())
+    c.custom.model = model.clone()
+    c.choice.model = gateway.guests.admit(mut r, f, model_of(r, c))
+    c.choice.pool.provider = .Some("custom")
+    settle(mut r, c)
+}
+
+priv fn model_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.types.Model {
+    let model: str = c.custom.model.clone()
+    let mapping: Vec<gateway.types.Mapping> = if r.catalogue.custom is .Some(kind) { [mapping_of(kind, model, .None)] } else { [] }
+    // Which pictures are billed goes by the name alone.
+    let bills_all_pictures = if r.catalogue.model(model) is .Some(known) { known.bills_all_pictures } else { false }
+    gateway.types.Model { id: model.clone(), name: model, family: "custom", native: true, bills_all_pictures, providers: mapping }
+}
+
+/// The deployment is shown under the organization's own name for it, and costs nothing unless a price is known.
+priv fn settle(mut r: gateway.server.Reactor, c: gateway.chat.Chat) {
+    let route = r.offsets[c.choice.model]
+    r.routes[route].label = "${c.custom.provider ?? ""}/${c.custom.model}"
+    r.unbilled[route] = c.custom.entry is .None
+}
+
+/// Asks for the provider's keys once the rules let the request pass. In the EU there are none.
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if r.cfg.is_eu {
+        gateway.chat.go(mut r, mut c, f, .CustomKeys)
+        return
+    }
+    gateway.chat.to(r, mut c, .CustomKeys)
+    gateway.chat.read(mut r, f, gateway.queries.custom_provider_keys(c.organization_id, c.custom.provider.clone() ?? ""), gateway.chat.CUSTOM_KEYS)
+}
+
+pub fn take_rows(mut c: gateway.chat.Chat, kind: u16, rows: std.json.DocNode) {
+    if kind == gateway.chat.CARRIER_CLAIM {
+        c.custom.is_carrier = gateway.carriers.door_in(rows) is .Some(_)
+    } else if kind == gateway.chat.CUSTOM_ENTRY {
+        c.custom.entry = if rows.at(0) is .Some(row) { .Some(entry_of(row)) } else { .None }
+    } else {
+        c.custom.keys = gateway.credentials.parse_rows(rows) ?? []
+    }
+}
+
+/// The steps between the rules and the choice. Answers false when the provider and the model are known.
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let provider: str = c.custom.provider.clone() ?? ""
+    if c.step is .CustomEntry {
+        let model: str = c.custom.model.clone()
+        if c.custom.entry.clone() is .Some(entry) {
+            let per_picture = if r.catalogue.model(model) is .Some(known) { known.picture_tokens } else { gateway.chat_request.TOKENS_PER_PART }
+            if refusal(entry, c.request, model, per_picture) is .Some(why) {
+                gateway.chat.refuse(mut c, why)
+                return false
+            }
+            if r.catalogue.custom is .Some(kind) {
+                let mapping = mapping_of(kind, model, .Some(entry.clone()))
+                gateway.guests.refit(mut r, c.choice.model, mapping)
+            }
+            gateway.choice.leave_first(mut c.choice)
+            settle(mut r, c)
+        } else if c.custom.keys.any({ key => key.id == c.custom.key_id && key.custom_models_only }) {
+            gateway.chat.refuse(mut c, gateway.auth.Refusal { status: 400, message: "Model '$model' is not defined in the custom catalog for provider '$provider'." })
+        }
+        return false
+    }
+    if gateway.purse.ask_windows(mut r, mut c, f, c.custom.keys.clone(), c.custom.model, .Wide, false) { return true }
+    let full = gateway.purse.limited(c)
+    let free = c.custom.keys.filter { key => !full.contains(key.id) }
+    let .Some(key) = free.get_view(0) else {
+        gateway.chat.refuse(mut c, gateway.auth.Refusal { status: 400, message: "Provider '$provider' not found." })
+        return false
+    }
+    c.custom.key_id = key.id.clone()
+    gateway.policy_gate.attest(mut c, key.attestation)
+    if !gateway.policy_gate.ask(mut r, mut c, f) { gateway.choice.admit_custom(mut r, mut c, f) }
+    true
+}
+
+/// Asks what the organization says about the model.
+pub fn ask_entry(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+    gateway.chat.to(r, mut c, .CustomEntry)
+    gateway.chat.read(mut r, f, gateway.queries.custom_model(c.custom.key_id, c.custom.model), gateway.chat.CUSTOM_ENTRY)
+}
+
+/// Whether the request goes to the organization's own provider.
+pub fn serves(c: gateway.chat.Chat) -> bool { c.custom.provider.is_some() }
+
+/// Whether it does because the caller named that provider.
+pub fn is_named(c: gateway.chat.Chat) -> bool { serves(c) && c.choice.pool.provider.is_some() }
+
+/// The organization's provider called `name` was chosen among others (`applySelectedCustomProvider`).
+pub fn take_over(mut c: gateway.chat.Chat, name: str, entry: Entry) {
+    c.custom.provider = .Some(name.clone())
+    c.custom.model = entry.model.clone()
+    c.custom.key_id = entry.key_id.clone()
+    c.custom.entry = .Some(entry.clone())
+}
+
+/// Asks for the keys of the provider in use, by the name the organization gave a provider of its own.
+pub fn keys_query(c: gateway.chat.Chat, provider: str) -> gateway.queries.Query {
+    if provider == "custom" && c.custom.provider is .Some(name) { return gateway.queries.custom_provider_keys(c.organization_id, name) }
+    gateway.queries.provider_keys(c.organization_id, provider)
+}
+
+pub fn not_with_credits() -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status: 400, message: "Custom providers are not supported in credits mode. Please change your project settings to API keys or hybrid mode." }
+}

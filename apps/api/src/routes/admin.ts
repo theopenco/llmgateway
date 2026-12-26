@@ -700,6 +700,7 @@ const organizationSchema = z.object({
 	referralBonusPercent: z.number().optional(),
 	referralUnlocked: z.boolean().optional(),
 	dataStreamsEnabled: z.boolean().optional(),
+	bloodGatewayEnabled: z.boolean().optional(),
 	requestLogExportEnabled: z.boolean().optional(),
 	ownerUserId: z.string().nullable().optional(),
 	ownerName: z.string().nullable().optional(),
@@ -3817,6 +3818,7 @@ admin.openapi(getOrganizationTransactions, async (c) => {
 			referralBonusPercent: parseReferralBonusPercent(org.referralBonusPercent),
 			referralUnlocked: org.referralUnlocked,
 			dataStreamsEnabled: org.dataStreamsEnabled,
+			bloodGatewayEnabled: org.bloodGatewayEnabled,
 			requestLogExportEnabled: org.requestLogExportEnabled,
 		},
 		transactions: transactions.map((t) => ({

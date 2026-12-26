@@ -1,0 +1,88 @@
+/// The protocol of `@ai-sdk/gateway`: `POST /v4/ai/language-model` and `GET /v4/ai/config`, under the prefix of each version,
+/// and `GET /v1/credits`. Mirrors the handlers of `aisdk.ts` and `credits.ts`.
+namespace gateway.aisdk_route
+
+/// Makes a chat of the call and leaves it to a reactor, where [[gateway.aisdk_surface]] words the answer.
+pub fn language_model(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Left }
+{
+    gateway.desk.admit(mut d, mut c)?
+    let version = gateway.aisdk.spec_version(header(c, "ai-language-model-specification-version") ?? "")
+    let model = std.text.from_utf8_lossy(gateway.retry.trimmed(header(c, "ai-language-model-id") ?? ""))
+    let streamed = header(c, "ai-language-model-streaming") == .Some("true")
+    if model.is_empty() {
+        complain(mut d, mut c, "Missing ai-language-model-id header: the model to call is carried in the header, not the body.")
+        return
+    }
+    let body = gateway.desk.body(mut d, mut c)?
+    let given: Option<gateway.value.Value> = (try gateway.value.parse(body)).ok()
+    let .Some(json) = given else {
+        complain(mut d, mut c, "Request body is not valid JSON")
+        return
+    }
+    let schema = gateway.zod.Schema.load(gateway.aisdk_schema.CALL) catch { gateway.zod.Broken {} => fail gateway.refuse.unexpected() }
+    let options = match gateway.aisdk.read_call(schema, json) {
+        .Fine(found) => found.clone(),
+        .Refused(why) => {
+            complain(mut d, mut c, why)
+            return
+        },
+    }
+    let built = gateway.aisdk.build(options, model, streamed, version) catch { gateway.aisdk.Thrown {} => fail gateway.refuse.unexpected() }
+    let headers = inner_headers(mut d, mut c)
+    let repeats_raw = if gateway.value.get(options, "includeRawChunks") is .Some(wish) { gateway.value.is_truthy(wish) } else { false }
+    let ask = std.mem.replace(mut built.body, std.bytes.Bytes.new())
+    let surface = gateway.aisdk_surface.State.new(streamed, model, version, move built, repeats_raw)
+    gateway.desk.ride(mut d, mut c, move headers, move ask, gateway.desk.Inner { origin: "ai-sdk", outlives_client: true }, .AiSdk(surface))
+}
+
+priv fn complain(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, why: str) needs { gateway.desk.Host } { gateway.desk.send_json(mut d, mut c, 400, gateway.aisdk.error_body(400, why, .None)) }
+
+priv fn header(c: gateway.desk.Call, name: str) -> Option<str> { gateway.svc_account.header(c, name) }
+
+/// `forwardedHeaders`.
+priv fn inner_headers(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> Vec<gateway.desk.Header> needs { gateway.desk.Host } {
+    let request_id = gateway.svc_log.request_id_of(mut d, mut c)
+    let out: Vec<gateway.desk.Header> = [gateway.desk.Header { name: "content-type", value: "application/json" }, gateway.desk.Header { name: "x-request-id", value: request_id }]
+    for name in ["authorization", "user-agent", "http-referer"] { out.push(gateway.desk.Header { name: name.clone(), value: header(c, name) ?? "" }) }
+    out.append_move(gateway.svc_account.internal_principal_headers(d, c))
+    let seen: Vec<str> = []
+    for one in c.headers {
+        let name = std.text.ascii_lower_str(one.name)
+        if !name.starts_with("x-llmgateway-") || name == gateway.messages_route.THINKING || seen.contains(name) { continue }
+        seen.push(name.clone())
+        out.push(gateway.desk.Header { name: name.clone(), value: header(c, name) ?? "" })
+    }
+    for name in ["x-source", "x-debug", "x-session-id", "x-no-fallback", "x-no-cache"] {
+        if header(c, name) is .Some(value) && (!value.is_empty() || name.starts_with("x-no-")) { out.push(gateway.desk.Header { name: name.clone(), value: value.clone() }) }
+    }
+    out
+}
+
+/// `GET /config`: the models a caller can use, as the AI SDK lists them.
+pub fn config(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let found = gateway.svc_account.get_models_access(mut d, mut c)?
+    let .Some(reader) = found else {
+        gateway.desk.send_json(mut d, mut c, 401, gateway.aisdk.error_body(401, "No API key provided", .None))
+        return
+    }
+    let now = gateway.desk.now_ms(d)
+    let caller = gateway.listing_route.caller_of(mut d, reader)?
+    let .Some(body) = gateway.listing.config(d.catalogue, caller, d.cfg.is_eu, now) else { fail gateway.refuse.unexpected() }
+    gateway.desk.send_json(mut d, mut c, 200, body)
+}
+
+/// `GET /v1/credits`: what is left and what was spent. The second is up to a minute old.
+pub fn credits(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let reader = gateway.svc_account.get_authenticated_read_access(mut d, mut c)?
+    let rows = gateway.desk.rows(mut d, gateway.queries.credits_used(reader.organization.id))?
+    let used: Option<str> = if rows.root().at(0) is .Some(row) && row.at(0) is .Some(cell) { cell.as_str() } else { .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"balance\":")
+    gateway.js.push_str(mut out, reader.organization.credits)
+    out.push_str(",\"total_used\":")
+    gateway.js.push_str(mut out, used ?? "0")
+    out.push_byte('}')
+    gateway.desk.send_json(mut d, mut c, 200, out)
+}

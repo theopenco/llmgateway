@@ -1,0 +1,160 @@
+/// What `robust_tests.blood` does, with pictures, colour profiles, patterns, addresses and dates, and with conversations over TLS.
+namespace gateway.robust
+
+/// The pictures of the recordings, small ones of every kind.
+priv fn pictures() -> Vec<Vec<u8>> needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all: Vec<Vec<u8>> = []
+    for name in ["pictures", "jpegs", "pngs-wide"] {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/$name.json")?)?
+        let cases = doc.root().elems()
+        while cases.next(doc.root()) is .Some(case) {
+            if case.get("bytes") is .Some(node) && node.as_str() is .Some(text) && text.len() < 12_000 { all.push(gateway.picture.decode_base64(text)) }
+        }
+    }
+    assert all.len() > 100
+    all
+}
+
+test "pictures of any shape are hashed or left alone" {
+    provide { std.sys.Host } {
+        let m = maker(400)
+        let all = pictures()?
+        while m.goes_on() {
+            // Sizes stay small, or most of the time would go into pictures of nothing.
+            let bytes = m.torn(all[m.below(all.len())])
+            if gateway.image_info.read(bytes) is .Some(info) && info.width.saturating_mul(info.height) > 200_000 { continue }
+            let _ = try gateway.pixels.hash(bytes)
+            let _ = gateway.picture.format_of_bytes(bytes)
+        }
+    }
+}
+
+/// The profile in a PNG, as far as it can be read.
+priv fn profile() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // A profile with a matrix, one curve of three points and one that is a formula.
+    for _ in 0..128 { out.push_byte(0) }
+    out.push_u32_be(7)
+    let names: [str; 7] = ["rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC", "wtpt"]
+    let places: [u64; 7] = [216, 236, 256, 276, 276, 296, 216]
+    for i in 0u64..7 {
+        out.push_str(names[i])
+        out.push_u32_be(places[i].to_u32())
+        out.push_u32_be(if i == 5 { 32 } else { 20 })
+    }
+    for _ in 0..3 {
+        out.push_str("XYZ \0\0\0\0")
+        for part in [0x7000u32, 0x5000, 0x3000] { out.push_u32_be(part) }
+    }
+    out.push_str("curv\0\0\0\0")
+    out.push_u32_be(3)
+    for point in [0u16, 0x5000, 0xffff, 0] { out.push_u16_be(point) }
+    out.push_str("para\0\0\0\0\0\x03\0\0")
+    for part in [0x2_6666u32, 0xf000, 0x1000, 0x1400, 0x0a00] { out.push_u32_be(part) }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let size = bytes.len().to_u32()
+    for i in 0u64..4 { bytes[i] = (size >> (24 - 8 * i).to_u32()).to_u8() }
+    for (at, text) in [(12u64, "mntrRGB XYZ "), (36, "acsp")] { for i in 0..text.len() { bytes[at + i] = text.byte(i) } }
+    bytes[8] = 2
+    bytes
+}
+
+test "colour profiles of any shape are used or passed over" {
+    provide { std.sys.Host } {
+        let m = maker(1_500)
+        let whole = profile()
+        assert gateway.icc.fits(whole, .Rgb)
+        while m.goes_on() {
+            let bytes = whole.clone()
+            // Mostly numbers inside of it: whatever changes its length ends at the first look.
+            if m.below(5) == 0 {
+                bytes = std.bytes.Bytes.into_vec(m.torn(whole))
+            } else {
+                for _ in 0..(1 + m.below(6)) {
+                    let at = 128 + m.below(bytes.len() - 128)
+                    bytes[at] = m.pick(["\0", "\x01", "\x7f", "A"]).byte(0)
+                    if m.flips() { bytes[at] = 0xff }
+                }
+            }
+            let space: gateway.icc.Space = if m.below(4) == 0 { .Grey } else { .Rgb }
+            let pixels: Vec<u8> = [0, 0, 0, 255, 255, 255, 255, 255, 1, 128, 254, 255]
+            gateway.icc.apply(gateway.icc.way(bytes, space), mut pixels, 4)
+            let samples: Vec<u16> = [0, 65_535, 32_768, 1, 2, 3]
+            gateway.icc.apply_wide(gateway.icc.wide_way(bytes), mut samples)
+        }
+    }
+}
+
+test "patterns of any shape are compiled or refused" {
+    provide { std.sys.Host } {
+        let m = maker(3_000)
+        let parts: [str; 48] = [
+            "a", "b", "(", ")", "(?:", "(?=", "(?!", "(?<=", "(?<!", "(?<n>", "\\k<n>", "\\1", "\\9", "[", "]", "[^", "-", "|", "*", "+", "?", "{2}", "{1,}", "{0,3}", "{99999999999}", "{3,1}", "\\d", "\\W", "\\s", "\\b", "\\B", "^", "$$",
+            ".", "\\u00e9", "\\u{1F600}", "\\x41", "\\cA", "\\0", "\\", "\u{E9}", "\u{1F600}", "[a-z]", "[\\d-x]", "(a|b)*", "(a*)*", "k", "\u{212A}",
+        ]
+        let folds = gateway.regexp.Folds.new()
+        let compiled: u64 = 0
+        while m.goes_on() {
+            let pattern = gateway.regexp.units(m.sentence(12, parts).into_str_lossy())
+            let flags = gateway.regexp.Flags { ignores_case: m.flips(), by_line: m.flips(), dot_is_all: m.flips() }
+            let text = gateway.regexp.units(m.sentence(20, ["a", "b", "ab", "K", "\n", " ", "7", "\u{E9}", "\u{1F600}", "aaaaaaaa"]).into_str_lossy())
+            let Option.Some(re) = gateway.regexp.compile_of_customer(pattern, flags, folds) else { continue }
+            compiled += 1
+            let machine = gateway.regexp.Machine.new()
+            let _ = try re.find_all(text, mut machine)
+        }
+        assert compiled > m.rounds / 20
+    }
+}
+
+test "addresses, dates and numbers of any shape are read or refused" {
+    provide { std.sys.Host } {
+        let m = maker(10_000)
+        let parts: [str; 40] = [
+            "http://", "https://", "HTTPS:", "data:", "image/png;base64,", "//", "/", "\\", ":", "@", "?", "#", ".", "..", "%2e", "%", "%zz", "[", "]", "[::1]", "[::ffff:1.2.3.4]", "0x7f.1", "4294967296", "256.1.1.1", "a.example", "xn--", "xn--a-ecp.ru",
+            "\u{E9}", "\u{FF0E}", ":65536", ":0", ":443", "&a=b", "+", "\t", "\n", " ", "\0", "=", "aGVsbG8=",
+        ]
+        let days: [str; 26] = [
+            "2026-12-26", "T", " ", "12:56:08", ".123456", "+00:00", "Z", "-", "+275760", "0000", "Dec", "Fri", ",", "(", ")", "24:00", "infinity", "-infinity", "99999-01-01 00:00:00", "4713-01-01 00:00:00 BC", ":", "1e3", "GMT", "+0530", "31", "1970",
+        ]
+        while m.goes_on() {
+            let text = m.sentence(9, parts).into_str_lossy()
+            if gateway.url.parse(text) is .Some(url) {
+                let _ = url.href()
+                let _ = url.origin()
+                url.set_search_param("a", text)
+            }
+            let _ = gateway.refused_url.of_request(text)
+            let _ = gateway.refused_url.has_other_scheme(text)
+            let _ = gateway.url.form_text(gateway.url.form_pairs(text))
+            let _ = gateway.query.pairs(text)
+            let _ = gateway.picture.parse_data_url(text)
+            let _ = gateway.contents.data_url(text)
+            let _ = gateway.svg.pictures_in(text)
+            let day = m.sentence(6, days)
+            let _ = gateway.rows.timestamp_ms(day)
+            let number = m.damaged(m.number(), ["e", ".", "-", "0x", "9999999999999999999999"]).into_str_lossy()
+            let written = std.bytes.Bytes.new()
+            gateway.js.push_number(mut written, gateway.js.number_of(number))
+            let _ = gateway.scores.Num.parse(number)
+            let any = m.bytes(40)
+            let _ = gateway.js.from_base64(any)
+            let _ = gateway.picture.decode_base64(any)
+            let _ = gateway.halves.units(std.text.from_utf8_lossy(any))
+            let _ = gateway.trace.parent(.Some(any), .Some(day))
+        }
+    }
+}
+
+test "pictures in drawn text are found in text of any shape" {
+    provide { std.sys.Host } {
+        let m = maker(4_000)
+        let parts: [str; 18] = ["<svg", " width=\"5\"", ">", "/>", "</svg>", "<svg/>", "<", "```svg\n", "```", "<!--", "-->", "\"", "'", "<path d=\"", "\u{E9}", "<SVG ", "</svg", "<svg>"]
+        while m.goes_on() {
+            let _ = gateway.svg.pictures_in(m.sentence(30, parts).into_str_lossy())
+            let size = m.damaged(b"1024x1024", ["auto", "x", "1:1"]).into_str_lossy()
+            let ratio = m.damaged(b"16:9", ["x", ":"]).into_str_lossy()
+            let _ = gateway.svg.canvas(.Some(size), .Some(ratio))
+        }
+    }
+}

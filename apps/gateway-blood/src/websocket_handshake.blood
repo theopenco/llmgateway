@@ -1,0 +1,241 @@
+/// How a WebSocket begins, on both sides, as `ws` does it (`websocket-server.js`, `websocket.js`, `subprotocol.js`,
+/// `extension.js`): what a client has to send, what it is answered, what a provider is asked and what it may answer.
+namespace gateway.websocket_handshake
+
+/// The value of a header as Node.js gives it: that of headers with one name is joined.
+priv fn value_of(headers: [gateway.desk.Header], name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for header in headers {
+        if header.name.len() != name.len() || !std.bytes.eq_ignore_ascii_case(header.name, 0, name.len(), name) { continue }
+        found = if found is .Some(before) { .Some("$before, ${header.value}") } else { .Some(header.value.clone()) }
+    }
+    found
+}
+
+/// The characters of a token (`tokenChars`).
+priv fn is_token(byte: u8) -> bool {
+    match byte {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => is_alphanumeric(byte),
+    }
+}
+
+priv fn is_alphanumeric(byte: u8) -> bool { (byte >= '0' && byte <= '9') || (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') }
+
+priv fn is_blank(byte: u8) -> bool { byte == ' ' || byte == '\t' }
+
+// The side of the server
+
+/// The answer to an upgrade request that breaks the rules, whole.
+pub struct Declined {
+    pub status: u16,
+    pub answer: str,
+}
+
+priv fn declined(status: u16, message: str, line: str = "") -> Declined {
+    let title = if status == 405 { "Method Not Allowed" } else { "Bad Request" }
+    Declined { status, answer: "HTTP/1.1 $status $title\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: ${message.len()}\r\n$line\r\n$message" }
+}
+
+/// `handleUpgrade`: the head of the answer that opens the connection. Of the subprotocols only `realtime` is ever
+/// chosen, since the others may carry a secret.
+pub fn accept(method: str, headers: [gateway.desk.Header]) -> str fails { Declined } {
+    if method != "GET" { fail declined(405, "Invalid HTTP method") }
+    if std.text.ascii_lower_str(value_of(headers, "upgrade") ?? "") != "websocket" { fail declined(400, "Invalid Upgrade header") }
+    let key = value_of(headers, "sec-websocket-key") ?? ""
+    if !is_key(key) { fail declined(400, "Missing or invalid Sec-WebSocket-Key header") }
+    let version = if value_of(headers, "sec-websocket-version") is .Some(text) { gateway.js.number_of(text) } else { 0.0 }
+    if version != 13.0 && version != 8.0 { fail declined(400, "Missing or invalid Sec-WebSocket-Version header", "Sec-WebSocket-Version: 13, 8\r\n") }
+    let chosen = ""
+    if value_of(headers, "sec-websocket-protocol") is .Some(offered) {
+        let .Some(names) = subprotocols(offered) else { fail declined(400, "Invalid Sec-WebSocket-Protocol header") }
+        if names.any({ name => name == "realtime" }) { chosen = "Sec-WebSocket-Protocol: realtime\r\n" }
+    }
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${proof(key)}\r\n$chosen\r\n"
+}
+
+/// The answer to a key. `http.websocket_accept_key` has none for keys whose last digit no encoder writes, `ws` has.
+priv fn proof(key: str) -> str { std.enc.base64_str(std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")), .Standard) }
+
+/// 16 bytes in base64.
+priv fn is_key(key: str) -> bool {
+    if key.len() != 24 || !key.ends_with("==") { return false }
+    let digits: view str = key[..22]
+    for byte in std.bytes.of_str(digits) { if !(byte == '+' || byte == '/' || is_alphanumeric(byte)) { return false } }
+    true
+}
+
+/// The names in a `Sec-WebSocket-Protocol` header. None if it is malformed or names one twice.
+priv fn subprotocols(header: str) -> Option<Vec<str>> {
+    let names: Vec<str> = []
+    let bytes = std.bytes.of_str(header)
+    let from: u64 = 0
+    loop {
+        let to = std.bytes.find_byte(bytes, from, bytes.len(), ',')
+        let start = from
+        // White space at the very start is refused, before the names behind it is not.
+        while start < to && start > 0 && is_blank(bytes[start]) { start += 1 }
+        let end = start
+        while end < to && is_token(bytes[end]) { end += 1 }
+        let rest = end
+        while rest < to && is_blank(bytes[rest]) { rest += 1 }
+        let is_last = to >= bytes.len()
+        if end == start || rest < to || (is_last && rest > end) { return .None }
+        let name: view str = header[start..end]
+        if names.any({ known => known == name }) { return .None }
+        names.push(name.to_owned())
+        if is_last { return .Some(names) }
+        from = to + 1
+    }
+}
+
+// The side of the client
+
+/// The request with which `ws` opens a connection to `authority`. `target` is the path, or the whole URL for a proxy, and
+/// `credentials` what Node.js makes of a name and a password in the URL. It offers compression, as `ws` does unless told
+/// otherwise.
+pub fn push_request(mut out: std.bytes.Bytes, target: str, authority: str, headers: [gateway.desk.Header], key: str, credentials: Option<str> = .None) fails { Unopened } {
+    out.push_str("GET $target HTTP/1.1\r\n")
+    for header in headers {
+        out.push_str("${header.name}: ")
+        if !push_latin1(mut out, header.value) { fail Unopened { message: "Invalid character in header content [\"${header.name}\"]" } }
+        out.push_str("\r\n")
+    }
+    out.push_str("Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n")
+    out.push_str("Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\nHost: $authority\r\n")
+    if credentials is .Some(value) { out.push_str("Authorization: $value\r\n") }
+    out.push_str("\r\n")
+}
+
+/// Writes the value of a header as Node.js does. `false` if it refuses one of its characters.
+priv fn push_latin1(mut out: std.bytes.Bytes, value: str) -> bool {
+    let bytes = std.bytes.of_str(value)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let byte = bytes[at]
+        if byte < 128 {
+            if (byte < ' ' && byte != '\t') || byte == 127 { return false }
+            out.push_byte(byte)
+            at += 1
+            continue
+        }
+        // Characters up to U+00FF have two bytes, the first of which is one of these.
+        if (byte != 0xc2 && byte != 0xc3) || at + 1 >= bytes.len() { return false }
+        out.push_byte(((byte & 3) << 6) | (bytes[at + 1] & 63))
+        at += 2
+    }
+    true
+}
+
+/// Whether the head of a 101 makes Node.js give the connection away: it names the new protocol and says so in `Connection`.
+pub fn is_switch(headers: [gateway.desk.Header]) -> bool {
+    if value_of(headers, "upgrade") is .None { return false }
+    std.text.ascii_lower_str(value_of(headers, "connection") ?? "").split(",").any({ word => word.trim() == "upgrade" })
+}
+
+/// Why the answer to [[push_request]] is no good, in the words of `ws`.
+pub struct Unopened {
+    pub message: str,
+}
+
+/// Checks the head of a 101 for the request with `key`. Answers whether the provider compresses, and if so whether each message
+/// stands for itself.
+pub fn check(headers: [gateway.desk.Header], key: str) -> Option<bool> fails { Unopened } {
+    if std.text.ascii_lower_str(value_of(headers, "upgrade") ?? "") != "websocket" { fail Unopened { message: "Invalid Upgrade header" } }
+    if (value_of(headers, "sec-websocket-accept") ?? "") != proof(key) { fail Unopened { message: "Invalid Sec-WebSocket-Accept header" } }
+    if value_of(headers, "sec-websocket-protocol") is .Some(_) { fail Unopened { message: "Server sent a subprotocol but none was requested" } }
+    let .Some(chosen) = value_of(headers, "sec-websocket-extensions") else { return .None }
+    let .Some(offers) = extensions(chosen) else { fail Unopened { message: "Invalid Sec-WebSocket-Extensions header" } }
+    if offers.any({ offer => offer.name != "permessage-deflate" }) { fail Unopened { message: "Server indicated an extension that was not requested" } }
+    for offer in offers { if !is_sound(offer) { fail Unopened { message: "Invalid Sec-WebSocket-Extensions header" } } }
+    .Some(offers[0].parameters.any({ parameter => parameter.0 == "server_no_context_takeover" }))
+}
+
+priv struct Offer {
+    name: str,
+    parameters: Vec<(str, Option<str>)> = [],
+}
+
+/// Whether `permessage-deflate` may be answered with these parameters (`normalizeParams`).
+priv fn is_sound(offer: Offer) -> bool {
+    for i in 0..offer.parameters.len() {
+        let name = offer.parameters[i].0
+        for j in 0..i { if offer.parameters[j].0 == name { return false } }
+        let is_fine = match name {
+            "client_no_context_takeover" | "server_no_context_takeover" => offer.parameters[i].1 is .None,
+            "client_max_window_bits" | "server_max_window_bits" => offer.parameters[i].1 is .Some(value) && is_window(gateway.js.number_of(value)),
+            _ => false,
+        }
+        if !is_fine { return false }
+    }
+    true
+}
+
+priv fn is_window(bits: f64) -> bool { bits >= 8.0 && bits <= 15.0 && bits == bits.to_u64().to_f64() }
+
+/// The extensions a `Sec-WebSocket-Extensions` header names, or none if it is malformed.
+priv fn extensions(header: str) -> Option<Vec<Offer>> {
+    let bytes = std.bytes.of_str(header)
+    let offers: Vec<Offer> = []
+    let at: u64 = 0
+    loop {
+        let offer = Offer { name: token(bytes, mut at, at > 0)? }
+        while at < bytes.len() && bytes[at] == ';' {
+            at += 1
+            let name = token(bytes, mut at, true)?
+            if at < bytes.len() && bytes[at] == '=' {
+                at += 1
+                let value = parameter_value(bytes, mut at)?
+                offer.parameters.push((name, .Some(value)))
+            } else {
+                offer.parameters.push((name, .None))
+            }
+        }
+        offers.push(offer)
+        if at >= bytes.len() { return .Some(offers) }
+        if bytes[at] != ',' { return .None }
+        at += 1
+    }
+}
+
+/// A token and the white space around it. The header must not end with white space, nor start with it. A `=` has to follow a
+/// token at once.
+priv fn token(bytes: [u8], mut at: u64, may_be_blank: bool) -> Option<str> {
+    while may_be_blank && at < bytes.len() && is_blank(bytes[at]) { at += 1 }
+    let from = at
+    while at < bytes.len() && is_token(bytes[at]) { at += 1 }
+    if at == from { return .None }
+    let name = std.text.from_utf8_lossy(bytes[from..at])
+    if !end_token(bytes, mut at) { return .None }
+    .Some(name)
+}
+
+/// Skips the white space behind a token. `false` if something else than a separator follows, or nothing.
+priv fn end_token(bytes: [u8], mut at: u64) -> bool {
+    let end = at
+    while at < bytes.len() && is_blank(bytes[at]) { at += 1 }
+    if at == bytes.len() { return at == end }
+    bytes[at] == ';' || bytes[at] == ',' || (bytes[at] == '=' && at == end)
+}
+
+/// A token, or one in quotes.
+priv fn parameter_value(bytes: [u8], mut at: u64) -> Option<str> {
+    if at >= bytes.len() || bytes[at] != '"' {
+        let value = token(bytes, mut at, false)?
+        if at < bytes.len() && bytes[at] == '=' { return .None }
+        return .Some(value)
+    }
+    at += 1
+    let value: str = ""
+    loop {
+        if at >= bytes.len() { return .None }
+        if bytes[at] == '"' && !value.is_empty() { break }
+        if bytes[at] == '\\' { at += 1 }
+        if at >= bytes.len() || !is_token(bytes[at]) { return .None }
+        value.push_byte(bytes[at] & 127)
+        at += 1
+    }
+    at += 1
+    if !end_token(bytes, mut at) || (at < bytes.len() && bytes[at] == '=') { return .None }
+    .Some(value)
+}

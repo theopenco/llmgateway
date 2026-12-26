@@ -1,0 +1,377 @@
+/// Replays what golden/respond/state.mjs recorded: a Redis that gives the recorded replies looks whether it is asked the same.
+namespace gateway.respond_state_tests
+
+const GOLDEN: str = "testdata/respond-state.json"
+
+const PROJECT: str = "proj_1"
+
+@derive(Copy)
+priv struct Broken {}
+
+/// A command and its reply, as in the record.
+priv struct Exchange {
+    label: str,
+    command: str,
+    reply: str,
+}
+
+/// The numbers of ids, in the order they appear.
+priv struct Names {
+    known: Map<str, u64> = Map.new<str, u64>(),
+}
+
+/// What the server saw.
+priv struct Seen {
+    names: Names,
+    wrong: Vec<str>,
+    count: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Ids and times
+// ---------------------------------------------------------------------------
+
+/// Puts real times where the record says how far they are from now.
+priv fn expand(text: str, now_ms: i64) -> str {
+    let out: str = ""
+    let rest = text.clone()
+    loop {
+        let from = std.bytes.find(rest, 0, rest.len(), "<")
+        if from >= rest.len() { break }
+        out.push(rest[..from])
+        let to = std.bytes.find(rest, from, rest.len(), ">")
+        let inner = if to < rest.len() { rest[from + 1..to] } else { "" }
+        let seconds = if inner.starts_with("ms") { 0u64 } else { 1u64 }
+        let number = (try std.num.parse_i64(inner[std.num.min(2 - seconds, inner.len())..])).ok()
+        if inner.starts_with("s") || inner.starts_with("ms") {
+            if number is .Some(away) {
+                if seconds == 1 { out.push("${now_ms / 1_000 + away}") } else { out.push("${now_ms + away * 1_000}") }
+                let tail: str = rest[to + 1..].clone()
+                rest = tail
+                continue
+            }
+        }
+        out.push("<")
+        let tail: str = rest[from + 1..].clone()
+        rest = tail
+    }
+    out.push(rest)
+    out
+}
+
+priv fn is_word(b: u8) -> bool { b == '_' || is_letter(b) }
+
+priv fn is_letter(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Numbers ids and counts times from now, as the record does.
+priv fn plain(text: str, mut names: Names, now_ms: i64) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < bytes.len() {
+        if !is_word(bytes[at]) {
+            out.push_byte(bytes[at])
+            at += 1
+            continue
+        }
+        let end = at
+        while end < bytes.len() && is_word(bytes[end]) { end += 1 }
+        let word: str = text[at..end].clone()
+        let kind = kind_of(word)
+        let counts = end + 1 < bytes.len() && bytes[end] == ':' && is_digit(bytes[end + 1])
+        if word.len() == kind.len() + 24 && std.bytes.of_str(word[kind.len()..]).all({ b => is_letter(b) }) && (kind.len() > 0 || counts) {
+            if !names.known.contains(word) { names.known.insert(word.clone(), names.known.len() + 1) }
+            out.push_str("$kind#${names.known.lookup(word) ?? 0}")
+        } else {
+            let is_part = (at > 0 && bytes[at - 1] == '.') || (end < bytes.len() && bytes[end] == '.')
+            out.push_str(near(word, now_ms, is_part))
+        }
+        at = end
+    }
+    out.into_str_lossy()
+}
+
+priv fn kind_of(word: str) -> str {
+    for kind in ["conv_", "msg_", "item_"] { if word.starts_with(kind) { return kind.clone() } }
+    ""
+}
+
+priv fn near(word: str, now_ms: i64, is_part: bool) -> str {
+    if is_part || (word.len() != 10 && word.len() != 13) || !std.bytes.of_str(word).all({ b => is_digit(b) }) { return word.clone() }
+    let number = std.num.parse_i64(word) ?? 0
+    let is_seconds = word.len() == 10
+    let away = (if is_seconds { number * 1_000 } else { number }) - now_ms
+    if away > 5_184_000_000 || away < -5_184_000_000 { return word.clone() }
+    let rounded = ((away.to_f64() / 20_000.0).round() * 20.0).to_i64()
+    "<${if is_seconds { "s" } else { "ms" }}$rounded>"
+}
+
+// ---------------------------------------------------------------------------
+// The other end
+// ---------------------------------------------------------------------------
+
+priv fn push_reply(mut tx: std.bytes.Bytes, value: gateway.value.Value) {
+    match value {
+        .Number(n) => tx.push_str(":${n.to_i64()}\r\n"),
+        .Text(text) => tx.push_str("$$${text.len()}\r\n$text\r\n"),
+        .List(items) => {
+            tx.push_str("*${items.len()}\r\n")
+            for item in items { push_reply(mut tx, item) }
+        },
+        .Object(fields) => if gateway.value.text_in(fields, "ok") is .Some(text) { tx.push_str("+${text.to_owned()}\r\n") } else { tx.push_str("-ERR\r\n") },
+        _ => tx.push_str("$$-1\r\n"),
+    }
+}
+
+/// Answers one connection until it says `quit`. Without a script everything is nil.
+priv fn answer(listener: std.os.Fd, script: [Exchange], has_script: bool) -> Seen needs { std.sys.Net, std.sys.Clock } {
+    let seen = Seen { names: Names {}, wrong: [], count: 0 }
+    let taken = try std.sys.Net.accept(listener)
+    let .Ok(fd) = taken else { return seen }
+    let rx = std.bytes.Bytes.new()
+    let decoder = redis.Decoder.new()
+    let tape = redis.RespTape.new()
+    loop {
+        let at: u64 = 0
+        let tx = std.bytes.Bytes.new()
+        let is_over = false
+        loop {
+            let step = try decoder.decode_tape(rx, mut at, mut tape)
+            let .Ok(.Complete(root)) = step else { break }
+            let args: Vec<gateway.value.Value> = []
+            let child = root + 1
+            for _i in 0..tape.node(root).a() {
+                args.push(.Text(std.text.from_utf8_lossy(tape.bytes_of(child))))
+                child = tape.next_sibling(child)
+            }
+            tape.clear()
+            if gateway.value.to_json(.List(args.clone())).into_str_lossy() == "[\"quit\"]" {
+                is_over = true
+                tx.push_str("+OK\r\n")
+                break
+            }
+            let now = std.sys.Clock.wall().ns / 1_000_000
+            let reply: gateway.value.Value = .Null
+            if has_script {
+                let got = plain(gateway.value.to_json(.List(move args)).into_str_lossy(), mut seen.names, now)
+                if seen.count < script.len() {
+                    let due = script[seen.count].clone()
+                    if got != due.command { seen.wrong.push("${due.label}\n got: $got\nwant: ${due.command}") }
+                    reply = gateway.value.parse(expand(due.reply, now)) catch { std.json.Bad { .. } => .Null }
+                } else {
+                    seen.wrong.push("one too many: $got")
+                }
+                seen.count += 1
+            }
+            push_reply(mut tx, reply)
+        }
+        rx.consume(at)
+        if tx.len() > 0 { std.sys.Net.send(fd, tx) ?? () }
+        if is_over { break }
+        if (std.sys.Net.recv(fd, mut rx) ?? 0) == 0 { break }
+    }
+    std.sys.Net.close_quiet(move fd)
+    seen
+}
+
+// ---------------------------------------------------------------------------
+// Steps
+// ---------------------------------------------------------------------------
+
+priv fn text(args: gateway.value.Value, key: str) -> str { if gateway.value.text_at(args, key) is .Some(found) { found.to_owned() } else { "" } }
+
+priv fn number(args: gateway.value.Value, key: str) -> i64 { if gateway.value.get(args, key) is .Some(.Number(n)) { n.to_i64() } else { 0 } }
+
+priv fn field(args: gateway.value.Value, key: str) -> gateway.value.Value { gateway.value.or_undefined(gateway.value.get(args, key)) }
+
+priv fn stored_of(data: gateway.value.Value) -> gateway.respond_state.Stored {
+    gateway.respond_state.Stored {
+        id: text(data, "id"),
+        input: gateway.respond_state.list_at(data, "input"),
+        output: gateway.respond_state.list_at(data, "output"),
+        instructions: field(data, "instructions"),
+        model: text(data, "model"),
+        status: text(data, "status"),
+        error: field(data, "error"),
+        incomplete_details: field(data, "incomplete_details"),
+        reasoning: field(data, "reasoning"),
+        usage: field(data, "usage"),
+        created_at: field(data, "created_at"),
+        response: field(data, "response"),
+    }
+}
+
+priv fn shown(found: Option<gateway.respond_state.Stored>) -> gateway.value.Value {
+    let .Some(s) = found else { return .Null }
+    let ids: Vec<gateway.value.Value> = []
+    for id in s.item_ids { ids.push(.Text(id.clone())) }
+    .Object([
+        gateway.value.named("id", .Text(s.id.clone())), gateway.value.named("input", .List(s.input.clone())), gateway.value.named("output", .List(s.output.clone())),
+        gateway.value.named("instructions", s.instructions.clone()), gateway.value.named("model", .Text(s.model.clone())),
+        gateway.value.named("status", .Text(s.status.clone())), gateway.value.named("error", s.error.clone()),
+        gateway.value.named("incomplete_details", s.incomplete_details.clone()), gateway.value.named("reasoning", s.reasoning.clone()),
+        gateway.value.named("usage", s.usage.clone()), gateway.value.named("created_at", s.created_at.clone()), gateway.value.named("response", s.response.clone()),
+        gateway.value.named("inputItemIds", .List(move ids)),
+    ])
+}
+
+priv fn shown_talk(found: Option<gateway.respond_talk.Talk>) -> gateway.value.Value {
+    let .Some(talk) = found else { return .Null }
+    .Object([gateway.value.named("id", .Text(talk.id.clone())), gateway.value.named("created_at", talk.created_at.clone()), gateway.value.named("metadata", talk.metadata.clone())])
+}
+
+priv fn came(word: gateway.respond_storage.Came, done: str) -> gateway.value.Value {
+    let said: str = match word {
+        .Done => done.clone(),
+        .Missing => "missing",
+        .Full => "full",
+    }
+    .Text(said)
+}
+
+priv fn is_summary(item: gateway.value.Value) -> bool { gateway.value.says(item, "type", "compaction") }
+
+priv fn play(mut d: gateway.desk.Desk, op: str, args: gateway.value.Value) -> gateway.value.Value needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let id = text(args, "id")
+    match op {
+        "store" => .Bool(gateway.respond_state.store(mut d, PROJECT, stored_of(field(args, "data")), if gateway.value.get(args, "compaction") is .Some(_) { is_summary } else { gateway.respond_state.all_made })),
+        "get" => shown(gateway.respond_state.get(mut d, PROJECT, id)),
+        "delete" => .Bool(gateway.respond_state.delete(mut d, PROJECT, id)?),
+        "resolve" => .List(gateway.respond_state.resolve(mut d, PROJECT, gateway.respond_state.list_at(args, "items"), false)),
+        "cancel" => .Bool(gateway.respond_state.claim_cancelled(mut d, PROJECT, id)?),
+        "claim" => .Bool(gateway.respond_state.claim_run(mut d, PROJECT, id, "finished:${text(args, "run")}")?),
+        "beat" => {
+            gateway.respond_state.beat(mut d, PROJECT, id)?
+            .Null
+        },
+        "bury" => {
+            gateway.respond_state.delete_again(mut d, PROJECT, id)?
+            .Null
+        },
+        "bill" => {
+            gateway.respond_state.store_usage(mut d, PROJECT, id, field(args, "usage"))?
+            .Null
+        },
+        "create" => shown_talk(.Some(gateway.respond_talk.create(mut d, PROJECT, field(args, "metadata"), gateway.respond_state.list_at(args, "items"))?)),
+        "talk" => shown_talk(gateway.respond_talk.get(mut d, PROJECT, id)?),
+        "update" => shown_talk(gateway.respond_talk.update(mut d, PROJECT, id, field(args, "metadata"))?),
+        "forget" => .Bool(gateway.respond_talk.delete(mut d, PROJECT, id)?),
+        "items" => {
+            let .Some(items) = gateway.respond_talk.items(mut d, PROJECT, id)? else { return .Null }
+            let out: Vec<gateway.value.Value> = []
+            for item in items { out.push(.Object([gateway.value.named("id", .Text(item.id.clone())), gateway.value.named("item", item.item.clone())])) }
+            .List(move out)
+        },
+        "append" => {
+            let news = gateway.respond_talk.sent(gateway.respond_state.list_at(args, "sent"))
+            news.append_move(gateway.respond_talk.made(gateway.respond_state.list_at(args, "made")))
+            let (word, ids) = gateway.respond_talk.append(mut d, PROJECT, id, move news, text(args, "reservation"))?
+            let out: Vec<gateway.value.Value> = []
+            for one in ids { out.push(.Text(one.clone())) }
+            .Object([gateway.value.named("result", came(word, "appended")), gateway.value.named("ids", .List(move out))])
+        },
+        "reserve" => {
+            let (word, member) = gateway.respond_talk.reserve(mut d, PROJECT, id, number(args, "count").to_u64(), number(args, "ttl"))?
+            let fields: Vec<gateway.value.Field> = [gateway.value.named("result", came(word, "reserved"))]
+            if word == .Done { fields.push(gateway.value.named("reservation", .Text(member))) }
+            .Object(move fields)
+        },
+        "release" => {
+            gateway.respond_talk.release(mut d, PROJECT, id, text(args, "reservation"))?
+            .Null
+        },
+        "drop" => .Bool(gateway.respond_talk.delete_item(mut d, PROJECT, id, text(args, "item"))?),
+        _ => .Text("an unknown step: $op"),
+    }
+}
+
+/// Takes the steps on a desk and tells both servers when it is done.
+priv fn drive(w: gateway.desk.World, steps: std.json.DocNode) -> Vec<str> needs { gateway.desk.Host } {
+    let results: Vec<str> = []
+    let .Some(d) = gateway.desk.Desk.open(w, 0) else { return results }
+    let next = steps.elems()
+    while next.next(steps) is .Some(step) {
+        let given: gateway.value.Value = gateway.value.parse(expand(gateway.completion_tests.text(step, "args"), gateway.desk.now_ms(d))) catch { std.json.Bad { .. } => .Null }
+        let result: gateway.value.Value = play(mut d, gateway.completion_tests.text(step, "op"), given) catch {
+            gateway.respond_storage.Lost { .. } => .Object([gateway.value.named("thrown", .Bool(true))]),
+        }
+        results.push(gateway.value.to_json(result).into_str_lossy())
+    }
+    let _ = try gateway.desk.storage(mut d, ["quit"])
+    let _ = try gateway.desk.redis(mut d, ["quit"])
+    results
+}
+
+/// What came of each step, and what the storage Redis saw.
+priv fn run_scenario(steps: std.json.DocNode) -> (Vec<str>, Seen) needs { gateway.desk.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let script: Vec<Exchange> = []
+    let each = steps.elems()
+    while each.next(steps) is .Some(step) {
+        let label = "${gateway.completion_tests.text(step, "op")} ${gateway.completion_tests.text(step, "args")}"
+        let .Some(commands) = step.get("commands") else { continue }
+        let every = commands.elems()
+        while every.next(commands) is .Some(pair) {
+            let command: str = if pair.at(0) is .Some(node) { node.as_str() ?? "" } else { "" }
+            let reply: str = if pair.at(1) is .Some(node) { node.as_str() ?? "" } else { "" }
+            script.push(Exchange { label: label.clone(), command, reply })
+        }
+    }
+    let storage = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+    let .Ok(cache) = opened else {
+        std.sys.Net.close_quiet(move storage)
+        return ([], Seen { names: Names {}, wrong: ["cannot listen"], count: 0 })
+    }
+    let cfg = gateway.config.Config {
+        log_queue: "log_queue_test",
+        catalogue_path: "",
+        plain_timeout_ms: 5_000,
+        streaming_timeout_ms: 5_000,
+        redis: gateway.config.RedisConfig { host: "127.0.0.1", port: std.sys.Net.local_port(cache) ?? 0 },
+        storage_redis: gateway.config.RedisConfig { host: "127.0.0.1", port: std.sys.Net.local_port(storage) ?? 0 },
+        // Nobody answers for Postgres.
+        database: gateway.config.Database { connect_timeout_ms: 1 },
+        limits: gateway.limits.settings { _ => .None },
+        environment: gateway.credentials.Environment.new(),
+        same_key_retries: 1,
+    }
+    let w = gateway.desk.World.new(cfg, gateway.video_source.settings { _ => .None }, gateway.catalogue.Catalogue.of([], [], []), gateway.route.Table {}, gateway.desk.Threads { requests: 1, errands: 1, later: 1 }, -1)
+    let (results, seen) = scope {
+        let storing = fork { answer(storage, script, true) }
+        let caching = fork { answer(cache, [], false) }
+        let results = drive(w, steps)
+        let _ = caching.join_ok()
+        (results, storing.join_ok())
+    }
+    std.sys.Net.close_quiet(move storage)
+    std.sys.Net.close_quiet(move cache)
+    w.close()
+    (results, seen)
+}
+
+test "responses and conversations ask Redis what TypeScript asks and make the same of it" {
+    provide { gateway.desk.Host, std.tasks.PoolTasks } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let .Some(scenarios) = doc.root().get("scenarios") else { fail Broken {} }
+        let each = scenarios.elems()
+        let count: u64 = 0
+        while each.next(scenarios) is .Some(scenario) {
+            let .Some(steps) = scenario.get("steps") else { fail Broken {} }
+            let (results, seen) = run_scenario(steps)?
+            let wrong: Vec<str> = seen.wrong.clone()
+            let names = seen.names.clone()
+            let now = std.sys.Clock.wall().ns / 1_000_000
+            for at in 0..results.len() {
+                let .Some(step) = steps.at(at) else { break }
+                let want = gateway.completion_tests.text(step, "result")
+                let got = plain(results[at], mut names, now)
+                if got != want { wrong.push("${gateway.completion_tests.text(step, "op")} ${gateway.completion_tests.text(step, "args")}\n got: $got\nwant: $want") }
+                count += 1
+            }
+            for one in wrong { std.test.fail_msg("${gateway.completion_tests.text(scenario, "name")}: $one") }
+        }
+        assert count == 87
+    }
+}

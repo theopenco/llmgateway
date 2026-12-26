@@ -1,0 +1,142 @@
+/// Checks gateway.image_body and gateway.picture against testdata/image-bodies.json, which
+/// `golden/image/bodies.mjs` records from the compiled TypeScript.
+namespace gateway.image_body_tests
+
+priv struct Broken { what: str }
+
+priv fn golden() -> std.json.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text("testdata/image-bodies.json")?
+    // As the gateway reads a request: halves of characters as stand-ins.
+    let marked = gateway.halves.mark(text)
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into_with(marked, std.json.ParseOptions { surrogates: .Replace })?
+    doc
+}
+
+priv fn part(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(name) else { fail Broken { what: name.clone() } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, name: str) -> str { if node.get(name) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn text_at(node: std.json.DocNode, at: u64) -> str { if node.at(at) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+/// What the port makes of a case: the body, or `!` and the refusal.
+priv fn answer(traits: gateway.image_body.Traits, ask: gateway.image_body.Ask, terms: gateway.image_body.Terms) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if gateway.image_body.refusal(traits, ask, terms) is .Some(why) {
+        out.push_str("!")
+        out.push_str(why)
+        return out
+    }
+    if !gateway.image_body.is_multipart(traits, ask) {
+        gateway.image_body.push_json(mut out, traits, ask, terms)
+        return out
+    }
+    let files: Vec<gateway.image_body.File> = []
+    for piece in ask.parts {
+        if piece is .Picture(url) {
+            let file = gateway.image_body.file_of(url) catch { gateway.image_body.BadEscape { .. } => {
+                out.push_str("!URI malformed")
+                return out
+            } }
+            if move file is .Some(found) { files.push(found) }
+        }
+    }
+    let markup: Option<gateway.image_body.File> = .None
+    if ask.config.markup is .Some(url) { markup = gateway.image_body.file_of(url) ?? .None }
+    gateway.image_body.push_form(mut out, ask, terms, files, markup, gateway.image_body.boundary(42))
+    out
+}
+
+test "bodies match TypeScript byte for byte" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let cases = part(doc.root(), "cases")?
+        let bodies = part(doc.root(), "bodies")?
+        assert bodies.len() >= 12
+        assert cases.len() >= 150
+        let compared: u64 = 0
+        let kinds = bodies.elems()
+        while kinds.next(bodies) is .Some(kind) {
+            let traits = gateway.image_body.parse_traits(part(kind, "traits")?)?
+            let results = part(kind, "results")?
+            for at in 0..cases.len() {
+                let .Some(case) = cases.at(at) else { continue }
+                let .Some(want) = results.at(at) else { continue }
+                if want.kind() is .Null { continue }
+                let ask = gateway.image_body.Ask { parts: gateway.image_body.parts_of(part(case, "messages")?) }
+                if case.get("config") is .Some(config) { ask.config = gateway.image_body.parse_config(config) }
+                let terms = gateway.image_body.Terms { model: text(kind, "external"), model_id: text(kind, "model") }
+                if case.get("safety") is .Some(id) { terms.safety_identifier = id.as_str() }
+                let got = answer(traits, ask, terms)
+                let name = "${text(kind, "model")}: ${text(case, "name")}"
+                compared += 1
+                if want.get("form") is .Some(form) {
+                    let bytes = gateway.picture.decode_base64(form.as_str() ?? "")
+                    std.test.assert_eq("$name: form", std.text.from_utf8_lossy(got.view_of()), std.text.from_utf8_lossy(bytes.view_of()))
+                } else {
+                    let wanted = std.bytes.Bytes.new()
+                    if want.get("refused") is .Some(why) {
+                        wanted.push_str("!")
+                        wanted.push_str(why.as_str() ?? "")
+                    } else {
+                        wanted.push_str(text(want, "json"))
+                        gateway.value.settle(mut wanted, 0)
+                    }
+                    std.test.assert_eq(name, std.text.from_utf8_lossy(got.view_of()), std.text.from_utf8_lossy(wanted.view_of()))
+                }
+            }
+        }
+        assert compared >= 2_000
+    }
+}
+
+test "pictures are recognised as TypeScript recognises them" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let formats = part(doc.root(), "formats")?
+        for at in 0..formats.len() {
+            let .Some(case) = formats.at(at) else { continue }
+            let data = text_at(case, 0)
+            let named: str = if gateway.picture.format_of_base64(data) is .Some(format) { gateway.picture.mime_of(format) } else { "" }
+            std.test.assert_eq("$data: from base64", named, text_at(case, 1))
+            let bytes = gateway.picture.decode_base64(data)
+            let sniffed: str = if gateway.picture.format_of_bytes(bytes.view_of()) is .Some(format) { gateway.picture.mime_of(format) } else { "" }
+            std.test.assert_eq("$data: from bytes", sniffed, text_at(case, 2))
+        }
+        let list = part(doc.root(), "base64")?
+        assert list.len() >= 200
+        for at in 0..list.len() {
+            let .Some(case) = list.at(at) else { continue }
+            let data = text_at(case, 0)
+            std.test.assert_eq("base64 $data", std.enc.hex_str(gateway.picture.decode_base64(data).view_of()), text_at(case, 1))
+        }
+        let urls = part(doc.root(), "urls")?
+        for at in 0..urls.len() {
+            let .Some(case) = urls.at(at) else { continue }
+            let .Some(want) = case.at(1) else { continue }
+            let url = text_at(case, 0)
+            let .Some(got) = gateway.picture.parse_data_url(url) else {
+                assert want.kind() is .Null
+                continue
+            }
+            std.test.assert_eq("$url: type", got.mime.to_owned(), text(want, "mediaType"))
+            std.test.assert_eq("$url: data", got.data.to_owned(), text(want, "data"))
+            std.test.assert_eq("$url: base64", got.is_base64, part(want, "isBase64")?.as_bool() ?? false)
+        }
+    }
+}
+
+test "a request for one picture is streamed" {
+    let traits = gateway.image_body.Traits { api: .OpenAi, streams: true }
+    let ask = gateway.image_body.Ask { parts: [.Text("a")] }
+    let terms = gateway.image_body.Terms { model: "m", streams: gateway.image_body.forces_stream(traits, ask.config) }
+    let out = std.bytes.Bytes.new()
+    gateway.image_body.push_json(mut out, traits, ask, terms)
+    std.test.assert_eq("json", out.to_str()?, "{\"model\":\"m\",\"prompt\":\"a\",\"stream\":true,\"partial_images\":1}")
+    assert !gateway.image_body.forces_stream(traits, gateway.image_body.Config { count: .Some(2.0) })
+    assert !gateway.image_body.forces_stream(traits, gateway.image_body.Config { format: .Some("svg") })
+    std.test.assert_eq("url", gateway.image_body.edit_url("https://a/v1/images/generations?api-version=1"), "https://a/v1/images/edits?api-version=1")
+}

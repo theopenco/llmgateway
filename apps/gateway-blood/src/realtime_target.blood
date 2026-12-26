@@ -1,0 +1,123 @@
+/// Where the provider's socket of a session goes and what it is opened with: the pure part of
+/// `realtime/connect-upstream.ts` and `realtime/upstream-model.ts`.
+namespace gateway.realtime_target
+
+/// With what a session is let in at its provider. It holds a secret: never log it.
+pub struct Access {
+    pub credential: gateway.credentials.Credential,
+    /// What the provider learns about the organization, `None` when the credential keeps it back.
+    pub safety_identifier: Option<str> = .None,
+}
+
+/// One connection to open.
+pub struct Target {
+    /// `ws:` or `wss:`.
+    pub url: str,
+    /// In the order they are sent, before those of the handshake.
+    pub headers: Vec<(str, str)> = [],
+    /// Whether the address is an organization's own choice, so that every address of the host has to be public.
+    pub is_guarded: bool = false,
+}
+
+priv const GEMINI_PATH: str = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+/// `getRealtimeUpstreamModel`.
+pub fn provider_model(own: gateway.realtime_catalog.Entry, credential: gateway.credentials.Credential) -> str {
+    if own.provider_id == "azure" { gateway.calls.azure_model(credential, own.external_id) } else { own.external_id.clone() }
+}
+
+priv fn missing_config() -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status: 500, code: .Some("upstream_config_missing"), message: "Azure requires a resource or a base URL for realtime sessions." }
+}
+
+/// An address without the slashes at its end. Unlike [[gateway.calls.trimmed]] it may come out empty, as in TypeScript.
+priv fn without_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[..end].clone()
+}
+
+priv fn encoded(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 8)
+    gateway.endpoint.push_encoded(mut out, value)
+    out.into_str_lossy()
+}
+
+/// `replace(/^http/, "ws")`.
+priv fn as_socket(url: str) -> str { if url.starts_with("http") { "ws${url[4..]}" } else { url.clone() } }
+
+/// `resolveUpstreamTarget`. `query` holds the parameters of a provider that is set up by its URL.
+pub fn resolve(
+    about: gateway.realtime.About, access: Access, provider: Option<view gateway.types.Provider>, e: gateway.credentials.Environment, query: str,
+) -> Target fails { gateway.auth.Refusal, gateway.calls.Misconfigured } {
+    let key = access.credential.sent().to_owned()
+    let external: str = about.own.external_id.clone()
+    let stored: Option<str> = if about.own.provider_id == "azure" { .None } else { gateway.calls.setting(provider, "baseUrl", access.credential, e) }
+    let base: Option<str> = if stored is .Some(url) { .Some(without_slashes(url)) } else { .None }
+    let is_guarded = access.credential.kind is .Own
+    match about.own.provider_id {
+        "google-ai-studio" => return Target {
+            url: "${as_socket(base ?? "https://generativelanguage.googleapis.com")}$GEMINI_PATH",
+            headers: [("x-goog-api-key", key)],
+            is_guarded,
+        },
+        "elevenlabs" => {
+            let pairs = gateway.url.form_pairs(query)
+            set(mut pairs, "model_id", external)
+            return Target {
+                url: "${as_socket(base ?? "https://api.elevenlabs.io")}/v1/speech-to-text/realtime?${gateway.url.form_text(pairs)}",
+                headers: [("xi-api-key", key)],
+                is_guarded,
+            }
+        },
+        "xai" => return Target {
+            url: "${as_socket(base ?? "https://api.x.ai")}/v1/realtime?model=${encoded(external)}",
+            headers: [("Authorization", "Bearer $key")],
+            is_guarded,
+        },
+        _ => {},
+    }
+    let question = if about.kind is .Transcription { "intent=transcription" } else { "model=${encoded(about.provider_model)}" }
+    if about.own.provider_id == "azure" {
+        let .Some(place) = gateway.calls.azure_base_url(provider, access.credential, e)? else { fail missing_config() }
+        let headers: Vec<(str, str)> = [("api-key", key)]
+        push_request_id(mut headers, about)
+        return Target { url: "${as_socket(place)}/openai/v1/realtime?$question", headers, is_guarded }
+    }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer $key")]
+    push_request_id(mut headers, about)
+    if about.uses_credits && access.safety_identifier is .Some(id) { headers.push(("OpenAI-Safety-Identifier", id.clone())) }
+    let place = as_socket(base ?? "https://api.openai.com")
+    Target { url: if about.kind is .Live { "$place/v1/live/sessions" } else { "$place/v1/realtime?$question" }, headers, is_guarded }
+}
+
+priv fn push_request_id(mut headers: Vec<(str, str)>, about: gateway.realtime.About) {
+    if about.own.request_id_header is .Some(name) && about.provider_request_id is .Some(id) && !id.is_empty() { headers.push((name.clone(), id.clone())) }
+}
+
+/// `URLSearchParams.set`.
+priv fn set(mut pairs: Vec<(str, str)>, name: str, value: str) {
+    let is_set = false
+    let kept: Vec<(str, str)> = []
+    for (known, old) in pairs {
+        if known != name {
+            kept.push((known.clone(), old.clone()))
+            continue
+        }
+        if !is_set { kept.push((known.clone(), value.clone())) }
+        is_set = true
+    }
+    if !is_set { kept.push((name.clone(), value.clone())) }
+    pairs = kept
+}
+
+/// What a client is told when nobody may go to the address an organization brought.
+pub fn unsafe_url() -> gateway.auth.Refusal { gateway.auth.Refusal { status: 400, code: .Some("invalid_base_url"), message: gateway.refused_url.MESSAGE.clone() } }
+
+/// Why an organization's own address is not called at all, before its host is looked up.
+pub fn why_unsafe(target: Target) -> Option<gateway.refused_url.Why> {
+    let .Some(url) = gateway.url.parse(target.url) else { return .Some(gateway.refused_url.Why { reason: .Invalid }) }
+    if gateway.refused_url.of_login(url) is .Some(why) { return .Some(why) }
+    if url.scheme == "wss" { url.scheme = "https" }
+    gateway.refused_url.of_url(url)
+}

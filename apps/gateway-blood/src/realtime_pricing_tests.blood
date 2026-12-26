@@ -1,0 +1,143 @@
+namespace gateway.realtime_pricing_tests
+
+priv struct Broken { what: str }
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: key.clone() } }
+    found
+}
+
+priv const GOLDEN: str = "testdata/realtime-pricing.json"
+
+priv fn text(node: std.json.DocNode, key: str) -> Option<str> { if node.get(key) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn prices(node: std.json.DocNode) -> gateway.realtime_catalog.Prices {
+    gateway.realtime_catalog.Prices {
+        input: text(node, "inputPrice"),
+        cached_input: text(node, "cachedInputPrice"),
+        input_audio: text(node, "inputAudioPrice"),
+        cached_input_audio: text(node, "cachedInputAudioPrice"),
+        image_input: text(node, "imageInputPrice"),
+        cached_image_input: text(node, "cachedImageInputPrice"),
+        output: text(node, "outputPrice"),
+        output_audio: text(node, "outputAudioPrice"),
+        request: text(node, "requestPrice"),
+        input_audio_hour: text(node, "inputAudioHourPrice"),
+        input_text_item: text(node, "inputTextItemPrice"),
+    }
+}
+
+/// The counts as JSON, in the order TypeScript stores them.
+priv fn counts_json(c: gateway.realtime_pricing.Counts) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    out.push_byte('{')
+    for entry in c.named() {
+        gateway.value.push_key(mut out, entry.0, mut first)
+        gateway.js.push_number(mut out, entry.1)
+    }
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+
+priv fn json(node: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_node(mut out, node)
+    out.to_str() ?? ""
+}
+
+priv fn costs_text(c: gateway.realtime.Costs) -> str {
+    "${c.input.to_text()} ${c.cached_input.to_text()} ${c.audio_input.to_text()} ${c.image_input.to_text()} ${c.output.to_text()} ${c.audio_output.to_text()} ${c.total.to_text()}"
+}
+
+priv fn wanted_costs(node: std.json.DocNode) -> str {
+    let out: str = ""
+    for key in ["inputCost", "cachedInputCost", "audioInputCost", "imageInputCost", "outputCost", "audioOutputCost", "totalCost"] {
+        if out.len() > 0 { out.push(" ") }
+        out.push(text(node, key) ?? "?")
+    }
+    out
+}
+
+/// What a result says: its value, or `!` and the reason.
+priv fn wanted(node: std.json.DocNode, is_costs: bool) -> str {
+    if text(node, "reason") is .Some(why) { return "!$why" }
+    let .Some(value) = node.get("value") else { return "?" }
+    if is_costs { wanted_costs(value) } else { json(value) }
+}
+
+test "usage is read and priced like TypeScript does it" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let cases = field(doc.root(), "usages")?
+        let seen: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            seen += 1
+            let usage = case.get("usage")
+            let counts: Option<gateway.realtime_pricing.Counts> = .None
+            let plain: str = try { let c = gateway.realtime_pricing.normalize(usage)?; counts = .Some(c); counts_json(c) } catch { gateway.realtime_pricing.Unpriceable { reason } => "!$reason" }
+            assert plain == wanted(field(case, "plain")?, false)
+            let seconds: f64 = 0.0
+            let timed: str = try {
+                let t = gateway.realtime_pricing.normalize_timed(usage)?
+                if counts is .None { counts = .Some(t.counts) }
+                seconds = t.seconds
+                counts_json(t.counts)
+            } catch { gateway.realtime_pricing.Unpriceable { reason } => "!$reason" }
+            let by_time = field(case, "timed")?
+            assert timed == wanted(by_time, false)
+            if by_time.get("seconds") is .Some(total) { assert total.as_f64() == .Some(seconds) }
+            let s = gateway.realtime_pricing.snapshot(prices(field(case, "prices")?))
+            let named: str = ""
+            for entry in s.named() { named.push("${entry.0}=${entry.1};") }
+            let expected: str = ""
+            let snapshot = field(case, "snapshot")?
+            let pairs = snapshot.fields()
+            while pairs.next(snapshot) is .Some(pair) { expected.push("${pair.key_str()}=${pair.value.as_str() ?? ""};") }
+            assert named == expected
+            let .Some(c) = counts else { continue }
+            let share = gateway.scores.Num.parse(text(case, "discount") ?? "0") ?? gateway.scores.ZERO
+            let priced: str = try { costs_text(gateway.realtime_pricing.discounted(gateway.realtime_pricing.price(c, s)?, share)) } catch { gateway.realtime_pricing.Unpriceable { reason } => "!$reason" }
+            assert priced == wanted(field(case, "priced")?, true)
+            let length = field(case, "seconds")?.as_f64() ?? 0.0
+            let texts = field(case, "items")?.as_f64() ?? 0.0
+            let hourly: str = try { costs_text(gateway.realtime_pricing.discounted(gateway.realtime_pricing.price_timed(c, length, texts, s)?, share)) } catch { gateway.realtime_pricing.Unpriceable { reason } => "!$reason" }
+            assert hourly == wanted(field(case, "pricedByTime")?, true)
+        }
+        assert seen == 260
+    }
+}
+
+test "session time is metered like TypeScript does it" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let runs = field(doc.root(), "meters")?
+        let list = runs.elems()
+        while list.next(runs) is .Some(run) {
+            let m = gateway.realtime_meter.Meter.new()
+            let steps = run.elems()
+            while steps.next(run) is .Some(step) {
+                let now = field(step, "now")?.as_i64() ?? 0
+                match text(step, "kind") ?? "" {
+                    "start" => m.start(now),
+                    "format" => {
+                        if step.get("format") is .Some(node) {
+                            let value = gateway.value.from_node(node)
+                            m.set_input_format(.Some(value))
+                        }
+                    },
+                    "audio" => m.add_input_audio(text(step, "audio") ?? "", now),
+                    kind => {
+                        let total = field(step, "total")?.as_f64() ?? 0.0
+                        assert m.increase(total) == (field(step, "increase")?.as_f64() ?? -1.0)
+                        if kind == "commit" { m.commit(total, now) }
+                    },
+                }
+                assert m.unreported(now + 1_500) == (field(step, "unreported")?.as_f64() ?? -1.0)
+            }
+        }
+    }
+}

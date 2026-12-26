@@ -1,0 +1,218 @@
+/// Checks gateway.svc_errors against testdata/services-errors.json, what the compiled TypeScript made of every error of
+/// golden/failure/bodies.mjs (`golden/services/errors.mjs`).
+namespace gateway.svc_errors_tests
+
+priv struct Broken {}
+
+priv fn field(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(name) else { fail Broken {} }
+    found
+}
+
+priv fn item(node: std.json.DocNode, at: u64) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.at(at) else { fail Broken {} }
+    found
+}
+
+priv fn text(node: std.json.DocNode, at: u64) -> str { if node.at(at) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn number(node: std.json.DocNode, at: u64) -> u64 { if node.at(at) is .Some(found) { found.as_u64() ?? 0 } else { 0 } }
+
+priv fn json(node: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_node(mut out, node)
+    out.into_str_lossy()
+}
+
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_str(mut out, text)
+    let whole = out.into_str_lossy()
+    whole[1..whole.len() - 1].clone()
+}
+
+/// Header fields from pairs of names and values.
+priv fn headers(pairs: std.json.DocNode) -> Vec<gateway.desk.Header> {
+    let found: Vec<gateway.desk.Header> = []
+    for i in 0..pairs.len() {
+        // `Headers` takes the space around a value away.
+        if pairs.at(i) is .Some(pair) { found.push(gateway.desk.Header { name: text(pair, 0), value: text(pair, 1).trim() }) }
+    }
+    found
+}
+
+priv fn shown(answer: Option<gateway.svc_errors.Answer>) -> str {
+    let .Some(found) = answer else { return "null" }
+    let out = "${found.status} ${found.body}"
+    for (name, value) in found.headers { out.push(" ${std.text.ascii_lower_str(name)}: $value") }
+    out
+}
+
+/// A recorded answer in the same words. The text of the error stands in it as `{text}`.
+priv fn recorded(answer: std.json.DocNode, said: str) -> str fails { Broken } {
+    if answer.is_null() { return "null" }
+    let out = "${number(answer, 0)} ${text(answer, 1).replace("{text}", quoted(said))}"
+    let lines = item(answer, 2)?
+    for i in 0..lines.len() { if lines.at(i) is .Some(pair) { out.push(" ${std.text.ascii_lower_str(text(pair, 0))}: ${text(pair, 1)}") } }
+    out
+}
+
+test "a provider that refuses for good is answered like TypeScript answers" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/services-errors.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let (providers, texts, answers, waits) = (field(root, "providers")?, field(root, "texts")?, field(root, "answers")?, field(root, "waits")?)
+        let cases = field(root, "cases")?
+        assert cases.len() >= 6000 && answers.len() >= 100
+        let all = cases.elems()
+        while all.next(cases) is .Some(case) {
+            let who = item(providers, number(case, 0))?
+            let said = text(texts, number(case, 1))
+            let status = number(case, 2)
+            let words = gateway.failure.status_text(status).to_owned()
+            let given = headers(item(waits, number(case, 5))?)
+            let got = gateway.svc_errors.provider_account_error_response(
+                gateway.svc_errors.Refused {
+                    provider: text(who, 0),
+                    stealth: item(who, 1)?.as_bool() ?? false,
+                    status,
+                    status_text: if words.is_empty() { "Overloaded" } else { words },
+                    text: said.clone(),
+                    reason: gateway.retry.reason_of(status, said),
+                    is_platform: number(case, 3) == 1,
+                    denies_resource: number(case, 4) == 1,
+                },
+                given,
+                0,
+            )
+            std.test.assert_eq("${json(case)} $said", shown(got), recorded(item(answers, number(case, 6))?, said)?)
+        }
+        let words = field(root, "words")?
+        let names = words.elems()
+        while names.next(words) is .Some(case) {
+            let is_stealth = false
+            for i in 0..providers.len() { if text(item(providers, i)?, 0) == text(case, 0) { is_stealth = item(item(providers, i)?, 1)?.as_bool() ?? false } }
+            let (message, response) = gateway.svc_errors.client_payload(text(case, 0), is_stealth, number(case, 1), "Their words", "why it failed")
+            assert message == text(case, 2)
+            assert response == text(case, 3)
+        }
+    }
+}
+
+test "how long a provider says to wait is read like TypeScript reads it" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/services-errors.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let now = field(doc.root(), "now")?.as_i64() ?? 0
+        let waited = field(doc.root(), "waited")?
+        assert waited.len() >= 90
+        for i in 0..waited.len() {
+            let case = item(waited, i)?
+            let got = gateway.svc_errors.retry_after_ms(headers(item(case, 0)?), now)
+            let printed = std.bytes.Bytes.new()
+            if got is .Some(ms) { gateway.js.push_number(mut printed, ms) } else { printed.push_str("null") }
+            std.test.assert_eq(json(case), printed.into_str_lossy(), json(item(case, 1)?))
+        }
+    }
+}
+
+priv fn holds_data(payload: gateway.value.Value) -> bool { if gateway.value.get(payload, "data") is .Some(found) { found is .List(_) } else { false } }
+
+priv fn printed(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+test "an answer in one piece is worth what TypeScript takes it for" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/services-errors.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let texts = field(doc.root(), "texts")?
+        let judged = field(doc.root(), "judged")?
+        assert judged.len() >= 2000
+        let all = judged.elems()
+        while all.next(judged) is .Some(case) {
+            let given = item(case, 0)?
+            let said = given.as_str() ?? text(texts, given.as_u64() ?? 0)
+            let got = gateway.buffered.judge(said, number(case, 1), "No data came", { payload => holds_data(payload) })
+            let want = match text(case, 4) {
+                "=" => printed(gateway.value.parse(said)?),
+                "text" => printed(.Text(said.clone())),
+                other => other.clone(),
+            }
+            std.test.assert_eq("${json(case)} $said", "${got.status} ${got.status_text ?? "As sent"} ${printed(got.json)}", "${number(case, 2)} ${text(case, 3)} $want")
+        }
+    }
+}
+
+// Whole exchanges
+
+/// Plays the provider for one call.
+priv fn play(listener: std.os.Fd, answer: str, stays: bool) needs { std.sys.Net } {
+    let taken = try std.sys.Net.accept(listener)
+    let .Ok(fd) = taken else { return }
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv(fd, mut rx) ?? 0
+        if got == 0 || std.bytes.find(rx, 0, rx.len(), "\r\n\r\n{}") < rx.len() { break }
+    }
+    std.sys.Net.send(fd, std.bytes.of_str(answer)) ?? ()
+    // The desk hangs up when it has waited long enough.
+    if stays { while (std.sys.Net.recv(fd, mut rx) ?? 0) > 0 { rx.clear() } }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn world() -> gateway.desk.World {
+    let config = gateway.config.Config {
+        log_queue: "log_queue_test",
+        catalogue_path: "",
+        plain_timeout_ms: 400,
+        streaming_timeout_ms: 5_000,
+        limits: gateway.limits.settings { _ => .None },
+        environment: gateway.credentials.Environment.new(),
+        same_key_retries: 1,
+    }
+    gateway.desk.World.new(config, gateway.video_source.settings { _ => .None }, gateway.catalogue.Catalogue.of([], [], []), gateway.route.Table {}, gateway.desk.Threads { requests: 1, errands: 1, later: 1 }, -1)
+}
+
+priv fn call(w: gateway.desk.World, port: u16) -> str needs { gateway.desk.Host } {
+    let .Some(d) = gateway.desk.Desk.open(w, 0) else { return "no desk" }
+    let body = std.bytes.Bytes.new()
+    body.push_str("{}")
+    let asked = gateway.desk.Request { method: "POST", url: "http://127.0.0.1:$port/v1/things", body: .Bytes(body) }
+    let came = gateway.svc_errors.fetch_buffered_provider(mut d, move asked, { payload => holds_data(payload) }, "No data came")
+    if came.canceled { return "left" }
+    if came.failed is .Some(failed) { return "failed ${if failed.is_late() { "TimeoutError" } else { "TypeError" }}" }
+    "came ${came.answer.status} ${came.answer.status_text ?? "?"} ${printed(came.answer.json)} ${came.text}"
+}
+
+test "a call whose answer comes in one piece ends like in TypeScript" {
+    provide { gateway.desk.Host, std.tasks.PoolTasks } {
+        let golden = std.sys.Fs.read_text("testdata/services-errors.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let exchanges = field(doc.root(), "exchanges")?
+        assert exchanges.len() >= 16
+        for i in 0..exchanges.len() {
+            let case = item(exchanges, i)?
+            let (answer, then) = (text(case, 1), text(case, 2))
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let w = world()
+            let port = std.sys.Net.local_port(listener) ?? 0
+            let got: str = ""
+            if then == "none" {
+                std.sys.Net.close_quiet(move listener)
+                got = call(w, port)
+            } else {
+                got = scope {
+                    let played = fork { play(listener, answer, then == "wait") }
+                    let said = call(w, port)
+                    played.join_ok()
+                    said
+                }
+                std.sys.Net.close_quiet(move listener)
+            }
+            w.close()
+            let end = item(case, 3)?
+            let want = if text(end, 0) == "failed" { "failed ${text(end, 1)}" } else { "came ${number(end, 1)} ${text(end, 2)} ${text(end, 3)} ${text(end, 4)}" }
+            std.test.assert_eq(text(case, 0), got, want)
+        }
+    }
+}

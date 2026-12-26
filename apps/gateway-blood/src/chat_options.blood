@@ -1,0 +1,295 @@
+/// The rarer settings of a chat request, each printed as `JSON.stringify` prints what the zod schema
+/// makes of it: the keys it knows, in its order. `None` is a value the schema refuses, or one with keys
+/// JavaScript would put in another order.
+namespace gateway.chat_options
+
+/// `prompt`: the managed prompt to take the messages from.
+pub fn prompt(node: std.json.DocNode) -> Option<str> {
+    let p = Printer.open(node)?
+    let known = has_text(node.get("id")) && p.text(node, "id") && p.whole(node, "version", 1.0, MAX_SAFE_INTEGER) && p.text(node, "label")
+    if !known { return .None }
+    if node.get("variables") is .Some(variables) {
+        if !is_object(variables) { return .None }
+        let fields = variables.fields()
+        while fields.next(variables) is .Some(field) {
+            if !field.key_eq(PROTOTYPE) && !field.value.is_str() && !field.value.is_bool() && !is_finite(field.value) { return .None }
+        }
+        p.key("variables")
+        push_record(mut p.out, variables)
+    }
+    .Some(p.close())
+}
+
+/// `prompt_cache_options`.
+pub fn cache_options(node: std.json.DocNode) -> Option<str> {
+    let p = Printer.open(node)?
+    if !p.choice(node, "mode", ["implicit", "explicit"]) || !p.choice(node, "ttl", ["30m"]) { return .None }
+    .Some(p.close())
+}
+
+/// `anthropic_safeguards`.
+pub fn safeguards(node: std.json.DocNode) -> Option<str> {
+    let p = Printer.open(node)?
+    let list = node.get("safeguards")?
+    let betas = node.get("betas")?
+    if list.len() == 0 || !betas.is_array() || betas.len() == 0 || !are_texts(betas) { return .None }
+    p.key("safeguards")
+    if !push_typed(mut p.out, list) { return .None }
+    p.key("betas")
+    gateway.completion.push_value(mut p.out, betas)
+    .Some(p.close())
+}
+
+/// `sensitive_word_check`.
+pub fn word_check(node: std.json.DocNode) -> Option<str> {
+    let p = Printer.open(node)?
+    if node.get("status") is .None || !p.choice(node, "status", ["DISABLE", "ENABLE"]) { return .None }
+    .Some(p.close())
+}
+
+/// `web_search_options`.
+pub fn search_options(node: std.json.DocNode) -> Option<str> {
+    let p = Printer.open(node)?
+    if !p.choice(node, "search_context_size", SEARCH_SIZES) { return .None }
+    if node.get("user_location") is .Some(location) {
+        p.key("user_location")
+        if location.is_null() {
+            p.out.push_str("null")
+        } else {
+            let inner = Printer.open(location)?
+            if !inner.choice(location, "type", ["approximate"]) { return .None }
+            if location.get("approximate") is .Some(place) {
+                inner.key("approximate")
+                inner.out.push_str(location_of(place)?)
+            }
+            p.out.push_str(inner.close())
+        }
+    }
+    .Some(p.close())
+}
+
+/// `image_config`.
+pub fn image_config(node: std.json.DocNode) -> Option<str> {
+    let p = Printer.open(node)?
+    let known = p.text(node, "aspect_ratio") && p.text(node, "image_size")
+        && p.choice(node, "image_quality", ["low", "medium", "high", "xhigh", "max", "auto"]) && p.choice(node, "moderation", ["auto", "low"])
+        && p.choice(node, "complexity", ["low", "medium", "high"]) && p.text(node, "background") && p.text(node, "output_format")
+        && p.whole(node, "frame_count", 2.0, 16.0) && p.whole(node, "frame_duration_ms", 20.0, 2000.0)
+    if !known { return .None }
+    let is_animated = if node.get("output_format") is .Some(format) { (format.as_str() ?? "") == "gif" } else { false }
+    let is_timed = node.get("frame_count") is .Some(_) || node.get("frame_duration_ms") is .Some(_)
+    if (is_timed && !is_animated) || (is_animated && node.get("output_compression") is .Some(_)) { return .None }
+    if node.get("markup") is .Some(markup) {
+        let inner = Printer.open(markup)?
+        if !has_text(markup.get("image_url")) || markup.get("image_url")?.len() == 0 || !inner.text(markup, "image_url") { return .None }
+        p.key("markup")
+        p.out.push_str(inner.close())
+    }
+    if node.get("svg") is .Some(svg) {
+        p.key("svg")
+        if svg.is_null() { p.out.push_str("null") } else { p.out.push_str(svg_of(svg)?) }
+    }
+    if !p.number(node, "output_compression") || !p.number(node, "n") || !p.number(node, "seed") { return .None }
+    .Some(p.close())
+}
+
+priv fn svg_of(node: std.json.DocNode) -> Option<str> {
+    let p = Printer.open(node)?
+    if !has_text(node.get("model")) || node.get("model")?.len() == 0 || !p.text(node, "model") { return .None }
+    if node.get("reasoning") is .Some(reasoning) {
+        p.key("reasoning")
+        if reasoning.is_null() {
+            p.out.push_str("null")
+        } else {
+            let inner = Printer.open(reasoning)?
+            if reasoning.get("effort") is .Some(effort) && effort.is_null() {
+                inner.key("effort")
+                inner.out.push_str("null")
+            } else if !inner.choice(reasoning, "effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+                return .None
+            }
+            p.out.push_str(inner.close())
+        }
+    }
+    .Some(p.close())
+}
+
+/// Appends a tool the provider runs itself, or refuses it. The caller has read its type.
+pub fn push_server_tool(mut out: std.bytes.Bytes, node: std.json.DocNode, kind: str) -> bool {
+    let .Some(json) = server_tool(node, kind) else { return false }
+    out.push_str(json)
+    true
+}
+
+priv fn server_tool(node: std.json.DocNode, kind: str) -> Option<str> {
+    let p = Printer.open(node)?
+    let _ = p.text(node, "type")
+    let is_known = false
+    if kind == "tool_search" {
+        is_known = starts_with(node.get("tool_search_type"), "tool_search_tool") && p.text(node, "tool_search_type") && p.text(node, "name")
+    } else if kind == "web_search" {
+        if node.get("user_location") is .Some(place) {
+            p.key("user_location")
+            p.out.push_str(location_of(place)?)
+        }
+        is_known = p.choice(node, "search_context_size", SEARCH_SIZES) && p.number(node, "max_uses") && p.texts(node, "allowed_domains")
+            && p.texts(node, "blocked_domains") && p.flag(node, "external_web_access")
+    } else if kind == "web_fetch" {
+        is_known = starts_with(node.get("web_fetch_type"), "web_fetch_") && p.text(node, "web_fetch_type") && p.text(node, "name")
+            && p.whole(node, "max_uses", 1.0, MAX_SAFE_INTEGER) && p.texts(node, "allowed_domains") && p.texts(node, "blocked_domains")
+        if node.get("citations") is .Some(citations) {
+            let inner = Printer.open(citations)?
+            if citations.get("enabled") is .None || !inner.flag(citations, "enabled") { return .None }
+            p.key("citations")
+            p.out.push_str(inner.close())
+        }
+        is_known = is_known && p.whole(node, "max_content_tokens", 1.0, MAX_SAFE_INTEGER)
+    }
+    if is_known { .Some(p.close()) } else { .None }
+}
+
+/// Appends an object with any keys (`z.record`). zod leaves out one that is called like the prototype.
+pub fn push_record(mut out: std.bytes.Bytes, node: std.json.DocNode) {
+    if node.get(PROTOTYPE).is_none() {
+        gateway.completion.push_value(mut out, node)
+        return
+    }
+    out.push_byte('{')
+    let first = true
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        if field.key_eq(PROTOTYPE) { continue }
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        gateway.completion.push_value(mut out, field.value)
+    }
+    out.push_byte('}')
+}
+
+pub const PROTOTYPE: str = "__proto__"
+
+/// Appends a list of objects that have a `type` and whatever else they like, the type first.
+pub fn push_typed(mut out: std.bytes.Bytes, list: std.json.DocNode) -> bool {
+    if !list.is_array() { return false }
+    out.push_byte('[')
+    let items = list.elems()
+    let index: u64 = 0
+    while items.next(list) is .Some(item) {
+        if !is_object(item) || !has_text(item.get("type")) { return false }
+        if index > 0 { out.push_byte(',') }
+        index += 1
+        let .Some(p) = Printer.open(item) else { return false }
+        push_others(mut p.out, item, true, mut p.first, [])
+        let _ = p.text(item, "type")
+        push_others(mut p.out, item, false, mut p.first, ["type"])
+        out.push_str(p.close())
+    }
+    out.push_byte(']')
+    true
+}
+
+/// Appends the fields of an object the schema passes through without knowing them: the array indexes among them, or
+/// the rest but for `known`.
+pub fn push_others(mut out: std.bytes.Bytes, node: std.json.DocNode, indexes: bool, mut first: bool, known: [str]) {
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        if gateway.value.array_index(field.key()).is_some() != indexes || field.key_eq(PROTOTYPE) || known.any({ key => field.key_eq(key) }) { continue }
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        gateway.completion.push_value(mut out, field.value)
+    }
+}
+
+priv const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+priv const SEARCH_SIZES: [str; 3] = ["low", "medium", "high"]
+
+priv fn location_of(node: std.json.DocNode) -> Option<str> {
+    let p = Printer.open(node)?
+    if !p.text(node, "city") || !p.text(node, "region") || !p.text(node, "country") || !p.text(node, "timezone") { return .None }
+    .Some(p.close())
+}
+
+priv fn is_object(node: std.json.DocNode) -> bool { node.is_object() && gateway.completion.is_ordered(node) }
+
+priv fn has_text(node: Option<std.json.DocNode>) -> bool { if node is .Some(found) { found.is_str() } else { false } }
+
+priv fn starts_with(node: Option<std.json.DocNode>, prefix: str) -> bool {
+    if node is .Some(found) && found.as_str_bytes() is .Some(text) { std.bytes.starts_with(text, prefix) } else { false }
+}
+
+priv fn are_texts(list: std.json.DocNode) -> bool {
+    let items = list.elems()
+    while items.next(list) is .Some(item) { if !item.is_str() { return false } }
+    true
+}
+
+/// Numbers past the largest double are infinite, which zod refuses.
+priv fn is_finite(node: std.json.DocNode) -> bool {
+    let .Some(x) = node.as_f64() else { return false }
+    node.is_number() && x != std.f64.INFINITY && x != std.f64.NEG_INFINITY
+}
+
+/// An object as it is written. Its steps append a key if the source has it, and answer whether its value is one
+/// the schema takes.
+priv struct Printer {
+    out: std.bytes.Bytes,
+    first: bool,
+}
+
+priv fn Printer.open(node: std.json.DocNode) -> Option<Printer> {
+    if !is_object(node) { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    .Some(Printer { out: move out, first: true })
+}
+
+priv fn Printer.close(move p: Printer) -> str {
+    p.out.push_byte('}')
+    p.out.into_str_lossy()
+}
+
+priv fn Printer.key(mut p: Printer, key: str) { gateway.completion.push_key(mut p.out, key, mut p.first) }
+
+priv fn Printer.text(mut p: Printer, node: std.json.DocNode, key: str) -> bool {
+    let .Some(value) = node.get(key) else { return true }
+    let .Some(text) = value.as_str_bytes() else { return false }
+    p.key(key)
+    gateway.js.push_bytes(mut p.out, text)
+    true
+}
+
+priv fn Printer.choice(mut p: Printer, node: std.json.DocNode, key: str, names: [str]) -> bool {
+    let .Some(value) = node.get(key) else { return true }
+    let .Some(text) = value.as_str() else { return false }
+    for name in names { if name == text { return p.text(node, key) } }
+    false
+}
+
+priv fn Printer.number(mut p: Printer, node: std.json.DocNode, key: str) -> bool {
+    let .Some(value) = node.get(key) else { return true }
+    if !is_finite(value) { return false }
+    p.key(key)
+    gateway.js.push_number(mut p.out, value.as_f64() ?? 0.0)
+    true
+}
+
+priv fn Printer.whole(mut p: Printer, node: std.json.DocNode, key: str, least: f64, most: f64) -> bool {
+    let .Some(value) = node.get(key) else { return true }
+    let x = value.as_f64() ?? -1.0
+    if x != x.trunc() || x < least || x > most { return false }
+    p.number(node, key)
+}
+
+priv fn Printer.flag(mut p: Printer, node: std.json.DocNode, key: str) -> bool {
+    let .Some(value) = node.get(key) else { return true }
+    let .Some(set) = value.as_bool() else { return false }
+    p.key(key)
+    p.out.push_str(if set { "true" } else { "false" })
+    true
+}
+
+priv fn Printer.texts(mut p: Printer, node: std.json.DocNode, key: str) -> bool {
+    let .Some(value) = node.get(key) else { return true }
+    if !value.is_array() || !are_texts(value) { return false }
+    p.key(key)
+    gateway.completion.push_value(mut p.out, value)
+    true
+}

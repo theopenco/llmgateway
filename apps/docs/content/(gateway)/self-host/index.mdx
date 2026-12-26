@@ -241,6 +241,24 @@ the gateway's standard log instead: method, path, status, duration, `apiKeyId`,
 repeated attempts with one key can be correlated. Set
 `GATEWAY_API_ACCESS_LOG=false` to turn the line off.
 
+## Blood gateway (experimental)
+
+`apps/gateway-blood` is a port of the gateway to another language. To try it
+with some organizations, run it next to the gateway and set
+`BLOOD_GATEWAY_URL` on the gateway to its origin, such as
+`http://gateway-blood:4001`. Then pick the organizations in **Admin → Blood
+gateway**. The gateway forwards their requests, WebSockets included, and marks
+the answers with `x-llmgateway-gateway: blood`; everybody else is served as
+before. A change applies within about 20 seconds.
+
+The master switch on the same page stops all forwarding. When the Blood gateway
+cannot be reached within 2 seconds, the gateway serves the request itself.
+`gateway_blood_forwards_total` counts what happened. Without
+`BLOOD_GATEWAY_URL`, nothing is forwarded.
+
+`BLOOD_GATEWAY_URL` has to point at a trusted network: requests carry their API
+keys and the client address in `CLIENT_IP_HEADER`.
+
 ## Support chat diagnostics
 
 Support chat errors can arrive inside an HTTP `200` event stream. In the API

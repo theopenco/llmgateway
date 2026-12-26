@@ -1,0 +1,272 @@
+/// What becomes of a provider's answer to typed questions: the client's body, the tokens, and what they cost.
+namespace gateway.decisions_answer
+
+/// `NormalizedDecisionResponse`.
+pub struct Answer {
+    /// Before the cost is added.
+    pub body: Vec<gateway.value.Field>,
+    pub input_tokens: Option<f64> = .None,
+    /// With what was thought.
+    pub output_tokens: Option<f64> = .None,
+    pub reasoning_tokens: Option<f64> = .None,
+    pub cached_tokens: Option<f64> = .None,
+    pub cache_write_tokens: Option<f64> = .None,
+    /// The answers, for the log.
+    pub content: gateway.value.Value = .Undefined,
+}
+
+/// `{ ...value }`: a list has its places for keys.
+pub fn fields_of(value: gateway.value.Value) -> Vec<gateway.value.Field> {
+    match value {
+        .Object(fields) => fields.clone(),
+        .List(items) => {
+            let found: Vec<gateway.value.Field> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { found.push(gateway.value.named("$i", items[i].clone())) }
+            found
+        },
+        _ => [],
+    }
+}
+
+/// `normalizeResponse` of `/v1/decisions`. `model` is the name the client reads, `said` what the provider said.
+pub fn answer(ask: gateway.decisions_request.Ask, provider: str, wire: gateway.decisions_facts.Wire, said: gateway.value.Value, model: str) -> Answer {
+    let nothing: gateway.value.Value = .Undefined
+    // Cloudflare puts the answer of System One in an envelope.
+    let own: view gateway.value.Value = if provider == "cloudflare" && wire is .SystemOne { gateway.value.get(said, "result") ?? nothing } else { said }
+    let usage: view gateway.value.Value = gateway.value.get(own, "usage") ?? nothing
+    match wire {
+        .OpenAi => {
+            let body = fields_of(own)
+            gateway.value.set(mut body, "model", .Text(model.clone()))
+            let content = gateway.value.or_undefined(gateway.value.get_in(body, "answers"))
+            counted(body, content, usage)
+        },
+        .SystemOne => {
+            let keys: Vec<str> = gateway.decision_questions.keys(ask.questions) ?? []
+            let answers = gateway.decision_questions.from_keyed(gateway.value.get(own, "answers"), ask.questions, keys, .SystemOne)
+            let input = number_at(usage, "input_tokens") ?? 0.0
+            let output = number_at(usage, "output_tokens") ?? 0.0
+            let body: Vec<gateway.value.Field> = [
+                gateway.value.named("model", .Text(model.clone())),
+                gateway.value.named("answers", answers.clone()),
+                gateway.value.named("usage", .Object([
+                    gateway.value.named("input_tokens", .Number(input)),
+                    gateway.value.named("input_tokens_details", .Object([gateway.value.named("cached_tokens", .Number(0.0)), gateway.value.named("cache_write_tokens", .Number(0.0))])),
+                    gateway.value.named("output_tokens", .Number(output)),
+                    gateway.value.named("output_tokens_details", .Object([gateway.value.named("reasoning_tokens", .Number(0.0))])),
+                    gateway.value.named("total_tokens", .Number(input + output)),
+                ])),
+            ]
+            counted(body, answers, usage)
+        },
+        .Gemini => {
+            let answers = gateway.decision_questions.from_gemini(gateway.value.get(own, "answers"), ask.questions)
+            let written = gateway.decision_questions.token_count(gateway.value.get(usage, "total_output_tokens"))
+            let thought = gateway.decision_questions.token_count(gateway.value.get(usage, "total_thought_tokens"))
+            Answer {
+                body: [gateway.value.named("model", .Text(model.clone())), gateway.value.named("answers", answers.clone())],
+                input_tokens: gateway.decision_questions.gemini_input_tokens(usage),
+                output_tokens: if written.is_none() && thought.is_none() { .None } else { .Some((written ?? 0.0) + (thought ?? 0.0)) },
+                reasoning_tokens: thought,
+                content: answers,
+            }
+        },
+    }
+}
+
+/// `readUsage` for all but Gemini.
+priv fn counted(move body: Vec<gateway.value.Field>, move content: gateway.value.Value, usage: gateway.value.Value) -> Answer {
+    let nothing: gateway.value.Value = .Undefined
+    let details: view gateway.value.Value = gateway.value.get(usage, "input_tokens_details") ?? nothing
+    Answer {
+        body,
+        input_tokens: gateway.decision_questions.token_count(gateway.value.get(usage, "input_tokens")),
+        output_tokens: gateway.decision_questions.token_count(gateway.value.get(usage, "output_tokens")),
+        cached_tokens: gateway.decision_questions.token_count(gateway.value.get(details, "cached_tokens")),
+        cache_write_tokens: gateway.decision_questions.token_count(gateway.value.get(details, "cache_write_tokens")),
+        content,
+    }
+}
+
+pub fn number_at(value: gateway.value.Value, key: str) -> Option<f64> { if gateway.value.get(value, key) is .Some(.Number(x)) { .Some(x) } else { .None } }
+
+/// Whether Cloudflare said anything at all: a 200 without answers is a failed call.
+pub fn is_empty_envelope(said: gateway.value.Value) -> bool {
+    let .Some(result) = gateway.value.get(said, "result") else { return true }
+    if gateway.value.get(result, "answers") is .Some(.Object(fields)) { fields.is_empty() } else { true }
+}
+
+/// What the client reads of a refusal by the provider: its own JSON, or its words in our envelope.
+pub fn refusal(provider: str, said: gateway.value.Value, status_text: str) -> std.bytes.Bytes {
+    // The envelope of Cloudflare says nothing to a caller.
+    let is_envelope = provider == "cloudflare" && !(said is .Text(_))
+    if !is_envelope && said is .Object(_) | .List(_) { return gateway.value.to_json(said) }
+    let message: str = if is_envelope { cloudflare_complaint(said) } else if said is .Text(text) { text.clone() } else { status_text.clone() }
+    if is_envelope && message.is_empty() { message = if status_text.is_empty() { "Upstream error" } else { status_text.clone() } }
+    gateway.door.error_body(message, "upstream_error", "upstream_error")
+}
+
+/// `cloudflareErrorMessage`: the first complaint in its envelope.
+priv fn cloudflare_complaint(said: gateway.value.Value) -> str {
+    let .Some(.List(errors)) = gateway.value.get(said, "errors") else { return "" }
+    let .Some(first) = errors.get_view(0) else { return "" }
+    if gateway.value.text_at(first, "message") is .Some(message) { message.to_owned() } else { "" }
+}
+
+/// What the answer and its bill put into the log row.
+pub fn logged_as(a: Answer, bill: Bill, discount: gateway.decimal.Decimal) -> gateway.log_row.Outcome {
+    gateway.log_row.Outcome {
+        id: "",
+        duration_ms: 0.0,
+        content: logged(a.content),
+        finish_reason: .Text("stop"),
+        prompt_tokens: .Some(bill.input_tokens),
+        completion_tokens: a.output_tokens,
+        total_tokens: .Some(bill.input_tokens + (a.output_tokens ?? 0.0)),
+        reasoning_tokens: a.reasoning_tokens,
+        cached_tokens: if bill.cached_tokens > 0.0 { .Some(bill.cached_tokens) } else { .None },
+        input_cost: bill.input_cost,
+        cached_input_cost: bill.cached_input_cost,
+        request_cost: bill.request_cost,
+        cost: bill.cost,
+        estimated_cost: bill.is_estimate,
+        discount: if discount.is_zero() { .None } else { .Some(discount.to_f64()) },
+        pricing_tier: bill.tier.clone(),
+    }
+}
+
+/// The client's body with what the request has cost.
+pub fn client_body(a: Answer, bill: Bill, wire: gateway.decisions_facts.Wire) -> Vec<gateway.value.Field> {
+    let body = a.body.clone()
+    // The other formats say themselves what was billed.
+    let quantities: Vec<gateway.value.Field> = if wire is .Gemini {
+        [
+            gateway.value.named("input_tokens", .Number(bill.input_tokens)),
+            gateway.value.named("output_tokens", .Number(a.output_tokens ?? 0.0)),
+            gateway.value.named("total_tokens", .Number(bill.input_tokens + (a.output_tokens ?? 0.0))),
+        ]
+    } else {
+        []
+    }
+    gateway.usage_cost.with_usage_cost(mut body, bill.cost, [("input_cost", bill.input_cost), ("cached_input_cost", bill.cached_input_cost), ("request_cost", bill.request_cost)], quantities)
+    body
+}
+
+/// What the log keeps of the answers.
+priv fn logged(content: gateway.value.Value) -> gateway.value.Value {
+    let text = gateway.value.to_json(if content is .Undefined { .Null } else { content }).into_str_lossy()
+    .Text(gateway.halves.first_units(text, 1_000))
+}
+
+// Tokens nobody has counted
+
+/// A picture counts as one tile of 512 pixels in high detail.
+priv const PICTURE_TOKENS: f64 = 765.0
+
+/// `estimateInputTokens`: a token for four characters of the body, and a number for each picture whatever its size.
+pub fn estimate(body: Vec<gateway.value.Field>) -> f64 {
+    let pictures: u64 = 0
+    let kept: Vec<gateway.value.Field> = Vec.with_capacity(body.len())
+    for field in body {
+        // Only in Clef's own list are the texts under `base64` pictures.
+        let is_album = field.key == "images"
+        if is_album && field.value is .List(items) {
+            let bare: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+            for item in items { bare.push(if item is .Object(fields) { without_pictures(fields, true, mut pictures) } else { bared(item, mut pictures) }) }
+            kept.push(gateway.value.named(field.key, .List(move bare)))
+        } else if is_picture(body, field, false) {
+            pictures += 1
+            kept.push(gateway.value.named(field.key, .Text("")))
+        } else {
+            kept.push(gateway.value.named(field.key, bared(field.value, mut pictures)))
+        }
+    }
+    let length = gateway.js.utf16_len(gateway.value.to_json(.Object(move kept))).to_f64()
+    std.f64.ceil(length / 4.0) + pictures.to_f64() * PICTURE_TOKENS
+}
+
+priv fn bared(value: gateway.value.Value, mut pictures: u64) -> gateway.value.Value {
+    match value {
+        .List(items) => {
+            let bare: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+            for item in items { bare.push(bared(item, mut pictures)) }
+            .List(move bare)
+        },
+        .Object(fields) => without_pictures(fields, false, mut pictures),
+        other => other.clone(),
+    }
+}
+
+priv fn without_pictures(fields: Vec<gateway.value.Field>, in_album: bool, mut pictures: u64) -> gateway.value.Value {
+    let kept: Vec<gateway.value.Field> = Vec.with_capacity(fields.len())
+    for field in fields {
+        if is_picture(fields, field, in_album) {
+            pictures += 1
+            kept.push(gateway.value.named(field.key, .Text("")))
+        } else {
+            kept.push(gateway.value.named(field.key, bared(field.value, mut pictures)))
+        }
+    }
+    .Object(move kept)
+}
+
+priv fn is_picture(fields: Vec<gateway.value.Field>, field: gateway.value.Field, in_album: bool) -> bool {
+    if !(field.value is .Text(_)) { return false }
+    match field.key {
+        "image_url" | "data_base64" => true,
+        "data" => gateway.value.text_in(fields, "mime_type").is_some(),
+        "base64" => in_album,
+        _ => false,
+    }
+}
+
+// Costs
+
+/// What a request is billed, in USD.
+pub struct Bill {
+    pub input_tokens: f64,
+    pub cached_tokens: f64 = 0.0,
+    /// The provider did not count the tokens.
+    pub is_estimate: bool,
+    pub tier: Option<str> = .None,
+    pub input_cost: f64,
+    pub cached_input_cost: f64,
+    pub request_cost: f64,
+    pub cost: f64,
+}
+
+/// Only input is billed. What was read from a cache or written to one is part of it, and costs the same where there is no
+/// price of its own. `discount` is a fraction.
+pub fn bill(facts: gateway.decisions_facts.Facts, a: Answer, sent: Vec<gateway.value.Field>, discount: gateway.decimal.Decimal) -> Bill {
+    let is_estimate = a.input_tokens.is_none()
+    let tokens = a.input_tokens ?? estimate(sent)
+    let tier: Option<u64> = .None
+    for i in 0..facts.tiers.len() { if tier.is_none() && tokens <= facts.tiers[i].up_to { tier = .Some(i) } }
+    let input_price = facts.input_price.clone()
+    let cached_price = facts.cached_input_price.clone()
+    let write_price = facts.cache_write_input_price.clone()
+    if tier is .Some(at) {
+        let own: view gateway.decisions_facts.Tier = facts.tiers[at]
+        if own.input_price.is_some() { input_price = own.input_price.clone() }
+        if own.cached_input_price.is_some() { cached_price = own.cached_input_price.clone() }
+        if own.cache_write_input_price.is_some() { write_price = own.cache_write_input_price.clone() }
+    }
+    let cached = if cached_price.is_some() && !is_estimate { std.num.min(a.cached_tokens ?? 0.0, tokens) } else { 0.0 }
+    let written = if write_price.is_some() && !is_estimate { std.num.min(a.cache_write_tokens ?? 0.0, tokens - cached) } else { 0.0 }
+    let factor = gateway.decimal.of(1.0).minus(discount)
+    let cached_cost = price(cached_price).times(gateway.decimal.of(cached)).times(factor).to_f64()
+    let input_cost = price(input_price).times(gateway.decimal.of(tokens - cached - written)).plus(price(write_price).times(gateway.decimal.of(written))).times(factor).to_f64()
+    let request_cost = price(facts.request_price).times(factor).to_f64()
+    Bill {
+        input_tokens: tokens,
+        cached_tokens: cached,
+        is_estimate,
+        tier: if tier is .Some(at) { .Some(facts.tiers[at].name.clone()) } else { .None },
+        input_cost,
+        cached_input_cost: cached_cost,
+        request_cost,
+        cost: gateway.decimal.of(input_cost).plus(gateway.decimal.of(cached_cost)).plus(gateway.decimal.of(request_cost)).to_f64(),
+    }
+}
+
+priv fn price(text: Option<str>) -> gateway.decimal.Decimal { gateway.decimal.parse(text ?? "0") ?? gateway.decimal.zero() }

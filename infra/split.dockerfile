@@ -150,6 +150,35 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store pnpm --filter=airsid
 COPY . .
 RUN --mount=type=cache,target=/app/.turbo --mount=type=secret,id=TURBO_TOKEN,env=TURBO_TOKEN --mount=type=secret,id=TURBO_TEAM,env=TURBO_TEAM pnpm run build --filter=airside
 
+# Compiler for the Blood gateway. A new version also needs `blood pkg update` in apps/gateway-blood.
+FROM base-builder AS blood-toolchain
+ENV BLOOD_VERSION=0.0.23
+RUN case "$(uname -m)" in \
+        aarch64) ARCH=arm64; SHA256=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e ;; \
+        x86_64) ARCH=x86_64; SHA256=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a ;; \
+        *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;; \
+    esac && \
+    curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-${ARCH}.tar.gz" -o /tmp/blood.tar.gz && \
+    echo "${SHA256}  /tmp/blood.tar.gz" | sha256sum -c - && \
+    mkdir -p /opt/blood && \
+    tar -xzf /tmp/blood.tar.gz -C /opt/blood && \
+    rm /tmp/blood.tar.gz
+
+# Builder for the Blood gateway
+FROM gateway-builder AS gateway-blood-builder
+RUN apt-get update && apt-get install -y --no-install-recommends clang-16 lld-16 && rm -rf /var/lib/apt/lists/*
+COPY --from=blood-toolchain /opt/blood /opt/blood
+ENV PATH="/opt/blood:$PATH"
+WORKDIR /app/apps/gateway-blood
+# Models and prices come from the compiled TypeScript.
+RUN node scripts/export-catalogue.mjs
+RUN blood pkg fetch && BLOOD_CC=clang-16 ./build.sh
+
+# Its tests, which no image needs. The compiler moves folders of its cache, which overlayfs refuses for those of an
+# earlier layer.
+FROM gateway-blood-builder AS gateway-blood-test
+RUN rm -rf /root/.cache/blood/v1/ws && blood test --timeout=900
+
 FROM debian:12-slim AS runtime
 
 # Install base runtime dependencies
@@ -205,6 +234,19 @@ EXPOSE 80
 ENV PORT=80
 ENV NODE_ENV=production
 CMD ["node", "--enable-source-maps", "dist/serve.js"]
+
+# Blood gateway runtime stage. The binary needs nothing but glibc and the certificate authorities.
+FROM debian:12-slim AS gateway-blood
+WORKDIR /app
+COPY --from=base-builder /usr/bin/tini /tini
+COPY --from=base-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=gateway-blood-builder /app/apps/gateway-blood/bin/gateway /app/apps/gateway-blood/catalogue.json ./
+EXPOSE 80
+ENV PORT=80
+ENV NODE_ENV=production
+ENV GATEWAY_CATALOGUE=/app/catalogue.json
+ENTRYPOINT ["/tini", "--"]
+CMD ["/app/gateway"]
 
 # UI runtime stage
 FROM runtime AS ui

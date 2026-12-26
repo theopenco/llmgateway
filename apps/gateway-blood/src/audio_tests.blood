@@ -1,0 +1,134 @@
+/// Checks gateway.buffered and gateway.speech_payload against testdata/audio-parts.json, which the compiled
+/// TypeScript produced.
+namespace gateway.audio_tests
+
+priv fn golden(part: str) -> gateway.value.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all = gateway.value.parse(std.sys.Fs.read_text("testdata/audio-parts.json")?)?
+    if gateway.value.get(all, part) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+priv fn cases(list: gateway.value.Value) -> Vec<Vec<gateway.value.Value>> {
+    let found: Vec<Vec<gateway.value.Value>> = []
+    if list is .List(items) { for item in items { if item is .List(cells) { found.push(cells.clone()) } } }
+    found
+}
+
+priv fn text(value: gateway.value.Value) -> str { if value is .Text(found) { found.clone() } else { "" } }
+
+priv fn maybe(value: gateway.value.Value) -> Option<str> { if value is .Text(found) { .Some(found.clone()) } else { .None } }
+
+priv fn under(value: gateway.value.Value, key: str) -> str { if gateway.value.get(value, key) is .Some(found) { text(found) } else { "null" } }
+
+priv fn number(value: gateway.value.Value) -> f64 { if value is .Number(x) { x } else { -1.0 } }
+
+priv fn packed(value: gateway.value.Value) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(text(value), .Standard)? }
+
+/// Base64 of the bytes, `null` for none.
+priv fn shown(bytes: Option<[u8]>) -> str { if bytes is .Some(found) { std.enc.base64_str(found, .Standard) } else { "null" } }
+
+priv fn json(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+priv fn name_of(kind: gateway.speech_payload.Kind) -> str {
+    match kind {
+        .Audio => "audio",
+        .Invalid => "invalid",
+        .Pending => "pending",
+    }
+}
+
+test "audio is told from pages and JSON by its first bytes" {
+    provide { std.sys.Host } {
+        let list = cases(golden("prefixes")?)
+        assert list.len() > 1500
+        for case in list {
+            let bytes = packed(case[0])?
+            std.test.assert_eq("${text(case[0])} begins", name_of(gateway.speech_payload.kind_of(bytes, false)), text(case[1]))
+            std.test.assert_eq("${text(case[0])} is all", name_of(gateway.speech_payload.kind_of(bytes, true)), text(case[2]))
+        }
+    }
+}
+
+test "samples go into WAV files and come out of them" {
+    provide { std.sys.Host } {
+        for case in cases(golden("containers")?) {
+            let file = packed(case[0])?
+            std.test.assert_eq(text(case[0]), shown(gateway.speech_payload.wav_samples(file)), maybe(case[1]) ?? "null")
+        }
+        for case in cases(golden("headers")?) {
+            let pcm = Vec.filled(number(case[0]).to_u64(), 7u8)
+            std.test.assert_eq("header", shown(.Some(gateway.speech_payload.wav_of(pcm, number(case[1])).view_of())), text(case[2]))
+        }
+        for case in cases(golden("rates")?) { std.test.assert_eq(text(case[0]), gateway.speech_payload.sample_rate(maybe(case[0])), number(case[1])) }
+        let floats = golden("floats")?
+        if floats is .List(pair) {
+            std.test.assert_eq("floats", shown(.Some(gateway.speech_payload.int16_of(packed(pair[0])?).view_of())), text(pair[1]))
+        }
+    }
+}
+
+test "base64 is taken only as an encoder writes it" {
+    provide { std.sys.Host } {
+        for case in cases(golden("encoded")?) {
+            let found = gateway.buffered.decode_base64(text(case[0]))
+            let bytes = if found is .Some(all) { std.enc.base64_str(all, .Standard) } else { "null" }
+            std.test.assert_eq(text(case[0]), bytes, maybe(case[1]) ?? "null")
+        }
+    }
+}
+
+test "an error in an answer is found" {
+    provide { std.sys.Host } {
+        let list = cases(golden("answers")?)
+        assert list.len() > 800
+        for case in list {
+            let title = "${text(case[0])} with ${number(case[1])}"
+            let given = number(case[1]).to_u64()
+            let judged = gateway.buffered.judge(text(case[0]), given, "Expected something else", { body => gateway.value.get(body, "audio").is_some() })
+            std.test.assert_eq("$title: status", judged.status.to_f64(), number(case[2]))
+            std.test.assert_eq("$title: words", judged.status_text ?? "Given", text(case[3]))
+            std.test.assert_eq("$title: JSON", json(judged.json), text(case[4]))
+            if case.len() < 7 { continue }
+            std.test.assert_eq("$title: message", gateway.speech_payload.error_message(judged.json) ?? "fallback", text(case[5]))
+            std.test.assert_eq("$title: voice", gateway.speech_payload.denies_voice(judged.json), gateway.value.is_truthy(case[6]))
+        }
+    }
+}
+
+test "songs, their URLs and their types are read" {
+    provide { std.sys.Host } {
+        for case in cases(golden("urls")?) {
+            let found = gateway.speech_payload.https_result(text(case[0]))
+            std.test.assert_eq(text(case[0]), found.starts_with("https:"), text(case[1]).starts_with("https:"))
+        }
+        assert gateway.speech_payload.https_result("http://X.aliyuncs.com:80/a?b") == "https://x.aliyuncs.com/a?b"
+        for case in cases(golden("songs")?) {
+            let song = gateway.speech_payload.song_in(gateway.value.parse(text(case[0]))?)
+            std.test.assert_eq("${text(case[0])}: data", song.data ?? "null", under(case[1], "data"))
+            std.test.assert_eq("${text(case[0])}: type", song.mime ?? "null", under(case[1], "mimeType"))
+            let tokens: f64 = if gateway.value.get(case[1], "outputTokens") is .Some(found) { number(found) } else { -1.0 }
+            std.test.assert_eq("${text(case[0])}: tokens", song.output_tokens ?? -1.0, tokens)
+        }
+        for case in cases(golden("types")?) {
+            std.test.assert_eq("type ${text(case[0])}", gateway.speech_payload.is_text_type(maybe(case[0])), gateway.value.is_truthy(case[1]))
+        }
+    }
+}
+
+test "audio made in one piece becomes events" {
+    provide { std.sys.Host } {
+        let audio: Vec<u8> = []
+        for i in 0u64..70_000 { audio.push((i % 251).to_u8()) }
+        for case in cases(golden("events")?) {
+            let out = std.bytes.Bytes.new()
+            gateway.speech_payload.push_events(mut out, audio.view_of()[..number(case[0]).to_u64()], b"{\"a\":1}")
+            std.test.assert_eq("length", out.len().to_f64(), number(case[1]))
+            if maybe(case[2]) is .Some(whole) { std.test.assert_eq("events", out.to_str()?, whole) }
+        }
+    }
+}
+
+test "costs are reported like in TypeScript" {
+    let out = std.bytes.Bytes.new()
+    gateway.buffered.push_cost(mut out, 0.5, [("input_cost", 0.25), ("request_cost", 0.25)])
+    assert out.to_str()? == "\"cost\":0.5,\"cost_details\":{\"input_cost\":0.25,\"request_cost\":0.25,\"total_cost\":0.5}"
+}

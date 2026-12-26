@@ -1,0 +1,107 @@
+/// When the client of `POST /v1/messages` is told what. The words themselves are tested against TypeScript in
+/// `messages_tests`.
+namespace gateway.messages_surface
+
+priv const TEXT: str = "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hel\"}}]}\n\n: ping\n\ndata: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+priv const REFUSED: str = "event: error\ndata: {\"error\":{\"message\":\"too long\",\"type\":\"invalid_request_error\"},\"llmgateway_http_status\":413}\n\ndata: [DONE]\n\n"
+
+/// What a client sees of a surface that hears `news`, one after the other.
+priv struct Seen {
+    status: u16 = 0,
+    lines: str = "",
+    is_stream: bool = false,
+    text: str = "",
+    is_over: bool = false,
+    wake_ms: u64 = 0,
+}
+
+priv fn tell(mut s: State, news: gateway.surface.News, mut seen: Seen) needs { std.sys.Random } {
+    if seen.is_over { return }
+    let out = gateway.surface.Out {}
+    let entropy = gateway.ids.Entropy.new()
+    s.hear(news, mut entropy, mut out)
+    if out.head is .Some(head) {
+        assert seen.status == 0
+        seen.status = head.status
+        seen.lines = head.lines.clone()
+        seen.is_stream = head.is_stream
+    }
+    if out.wake_ms is .Some(ms) { seen.wake_ms = ms }
+    seen.text.push(out.body.into_str_lossy())
+    seen.is_over = out.is_over
+}
+
+priv fn ok(status: u16 = 200) -> gateway.surface.News {
+    .Head { status, headers: [gateway.desk.Header { name: "ratelimit-limit", value: "9" }, gateway.desk.Header { name: "x-llmgateway-cache", value: "HIT" }, gateway.desk.Header { name: "x-other", value: "1" }] }
+}
+
+/// The chat streams `text` in pieces of `size` bytes and ends.
+priv fn streamed(text: str, size: u64) -> Seen needs { std.sys.Random } {
+    let s = State.new(true, "asked")
+    let seen = Seen {}
+    tell(mut s, ok(), mut seen)
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + size, bytes.len())
+        tell(mut s, .Piece(bytes[at..end]), mut seen)
+        at = end
+    }
+    tell(mut s, .Whole, mut seen)
+    seen
+}
+
+test "a stream reads the same whatever pieces it comes in" {
+    provide { std.sys.Random.Fixed } {
+        let whole = streamed(TEXT, 10_000)
+        assert whole.status == 200 && whole.is_stream && whole.is_over && whole.wake_ms == 15_000
+        assert whole.lines == "ratelimit-limit: 9\r\nx-llmgateway-cache: HIT\r\n$EVENTS"
+        assert whole.text.starts_with("event: message_start\n") && whole.text.ends_with("data: {\"type\":\"message_stop\"}\n\n")
+        assert whole.text.contains("\"text\":\"hel\"") && whole.text.contains("\"text\":\"lo\"")
+        for size in [1u64, 7, 64] { std.test.assert_eq("pieces of $size", streamed(TEXT, size).text, whole.text) }
+    }
+}
+
+test "a refusal that comes as the first event keeps its status" {
+    provide { std.sys.Random.Fixed } {
+        for size in [1u64, 10_000] {
+            let seen = streamed(REFUSED, size)
+            assert seen.status == 413 && !seen.is_stream && seen.is_over
+            assert seen.text.contains("\"message\":\"too long\"") && !seen.text.contains("event:")
+        }
+    }
+}
+
+test "a chat that says nothing for a while does not hold up the stream" {
+    provide { std.sys.Random.Fixed } {
+        let s = State.new(true, "asked")
+        let seen = Seen {}
+        tell(mut s, ok(), mut seen)
+        assert seen.status == 0 && seen.wake_ms == 10_000
+        tell(mut s, .Tick, mut seen)
+        assert seen.status == 200 && seen.text == "" && seen.wake_ms == 15_000
+        tell(mut s, .Tick, mut seen)
+        assert seen.text == ": ping\n"
+        tell(mut s, .Broken("terminated"), mut seen)
+        assert seen.is_over && seen.text.contains("Streaming error: terminated")
+    }
+}
+
+test "what went wrong before a stream began is told as Anthropic tells it" {
+    provide { std.sys.Random.Fixed } {
+        for (status, wants_stream) in [(429u16, true), (500, true), (500, false)] {
+            let s = State.new(wants_stream, "asked")
+            let seen = Seen {}
+            tell(mut s, ok(status), mut seen)
+            tell(mut s, .Piece(std.bytes.of_str("{\"error\":{\"message\":\"no\"}}")), mut seen)
+            tell(mut s, .Whole, mut seen)
+            let is_event = wants_stream && status >= 500
+            assert seen.is_over && seen.is_stream == is_event && seen.status == (if is_event { 200 } else { status })
+            assert seen.lines.starts_with(if is_event { "ratelimit-limit: 9\r\ncontent-type: text/event-stream" } else { "content-type: application/json\r\nratelimit-limit: 9\r\n" })
+        }
+        let s = State.new(false, "asked")
+        let seen = Seen {}
+        tell(mut s, .Broken("terminated"), mut seen)
+        assert seen.is_over && seen.status == 500 && seen.text == "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Internal Server Error\"}}"
+    }
+}

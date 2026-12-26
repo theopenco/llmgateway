@@ -1,0 +1,841 @@
+/// What a failed attempt means and what to do next: the classification in
+/// get-finish-reason-from-error.ts, provider-*-errors.ts, safety-identifier-errors.ts and
+/// extract-aws-bedrock-error.ts, and the retry rules of retry-with-fallback.ts and the attempt loops
+/// in chat.ts. The words for the client and the log are in [[gateway.failure]].
+namespace gateway.retry
+
+// ---------------------------------------------------------------------------
+// Reading an error text
+// ---------------------------------------------------------------------------
+
+/// An error text and the same in lower case. JavaScript's regular expressions ignore the case of ASCII
+/// letters alone, and that is all these patterns are made of.
+pub struct Text {
+    priv raw: view [u8],
+    priv low: std.bytes.Bytes,
+}
+
+pub fn Text.of(raw: [u8]) -> Text from { raw } {
+    let low = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw { low.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    Text { raw, low }
+}
+
+/// `needle` in lower case, wherever it stands and however it is written.
+pub fn Text.contains(t: Text, needle: str) -> bool { find(t.low, needle, 0) is .Some(_) }
+
+priv fn Text.contains_any(t: Text, needles: [str]) -> bool { needles.any({ needle => t.contains(needle) }) }
+
+/// Whether `key`, in lower case and with its quotes, stands before a colon.
+pub fn Text.names_key(t: Text, key: str) -> bool {
+    let low = t.low.view_of()
+    follows(low, key, { end => past(low, past_space(low, end), ":") is .Some(_) })
+}
+
+priv fn Text.contains_exact(t: Text, needle: str) -> bool { find(t.raw, needle, 0) is .Some(_) }
+
+priv fn find(text: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if from > text.len() || needle.len() > text.len() - from { return .None }
+    let at = std.bytes.find(text, from, text.len(), needle)
+    if at < text.len() { .Some(at) } else { .None }
+}
+
+/// `\w`.
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// `\b` between the bytes before and after `at`. Bytes of other scripts are no word characters.
+priv fn is_edge(text: [u8], at: u64) -> bool {
+    let before = at > 0 && at <= text.len() && is_word(text[at - 1])
+    let after = at < text.len() && is_word(text[at])
+    before != after
+}
+
+/// Where `word` ends if it stands at `at`.
+priv fn past(text: [u8], at: u64, word: [u8]) -> Option<u64> {
+    if at <= text.len() && word.len() <= text.len() - at && std.bytes.eq(text[at..at + word.len()], word) { .Some(at + word.len()) } else { .None }
+}
+
+/// Bytes of the white space that begins `s`, by JavaScript's `\s` and `trim`, or 0.
+priv fn space_at(s: [u8]) -> u64 {
+    if s.len() == 0 { return 0 }
+    let c = s[0]
+    if c == ' ' || (c >= 9 && c <= 13) { return 1 }
+    if c < 128 { return 0 }
+    let wide = [
+        "\u{A0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}",
+        "\u{2009}", "\u{200A}", "\u{2028}", "\u{2029}", "\u{202F}", "\u{205F}", "\u{3000}", "\u{FEFF}",
+    ]
+    for space in wide {
+        if past(s, 0, space) is .Some(end) { return end }
+    }
+    0
+}
+
+/// JavaScript's `trim`.
+pub fn trimmed(text: [u8]) -> [u8] from { text } {
+    let from = past_space(text, 0)
+    let to = from
+    let at = from
+    while at < text.len() {
+        let width = space_at(text[at..])
+        at += if width == 0 { 1 } else { width }
+        if width == 0 { to = at }
+    }
+    text[from..to]
+}
+
+/// Where the white space at `at` ends: `\s*`.
+pub fn past_space(text: [u8], at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let width = space_at(text[i..])
+        if width == 0 { break }
+        i += width
+    }
+    i
+}
+
+/// `\s+`.
+priv fn past_gap(text: [u8], at: u64) -> Option<u64> {
+    let end = past_space(text, at)
+    if end > at { .Some(end) } else { .None }
+}
+
+/// Whether `check` holds right after any place where `needle` stands.
+priv fn follows(text: [u8], needle: str, check: u64 -> bool) -> bool {
+    let from: u64 = 0
+    while find(text, needle, from) is .Some(at) {
+        if check(at + needle.len()) { return true }
+        from = at + 1
+    }
+    false
+}
+
+/// `INVALID_PROVIDER_CREDENTIAL_PATTERNS`.
+pub fn is_credential_invalid(t: Text) -> bool {
+    if t.contains_any([
+        "incorrect api key provided",
+        "api key not valid",
+        "api key not found",
+        "please pass a valid api key",
+        "api key expired. please renew the api key",
+        "this organization has been disabled",
+    ]) { return true }
+    let low = t.low.view_of()
+    if follows(low, "invalid_api_key", { end => is_edge(low, end) && is_edge(low, end - 15) }) { return true }
+    let raw = t.raw
+    if follows(raw, "\"reason\":", { end => past(raw, past_space(raw, end), "\"API_KEY_INVALID\"") is .Some(_) }) { return true }
+    follows(low, "your ", { start =>
+        let at = past(low, start, "openai ") ?? start
+        if past(low, at, "api key has been ") is .Some(end) {
+            ["invalidated", "revoked", "disabled", "deactivated"].any({ word => past(low, end, word) is .Some(_) })
+        } else {
+            false
+        }
+    })
+}
+
+/// `EXHAUSTED_PROVIDER_ACCOUNT_PATTERNS`: the account behind the key has run out of money or quota.
+pub fn is_account_exhausted(t: Text) -> bool {
+    if t.contains_any([
+        "credit balance is too low",
+        "insufficient balance",
+        "reaching the monthly spending limit",
+        "free trial quota for the service has been exhausted",
+        "insufficient quota available for instant inference",
+        "billing hard limit has been reached",
+        "exceeded your current quota",
+        "account is not active, please check your billing",
+        "make sure your account is in good standing",
+        "enable billing on project",
+        "enable billing on your project",
+        "requires billing to be enabled",
+    ]) { return true }
+    if ["\"billing_hard_limit_reached\"", "\"insufficient_quota\"", "\"Arrearage\""].any({ code => t.contains_exact(code) }) { return true }
+    let low = t.low.view_of()
+    follows(low, "reached your specified ", { start =>
+        let word = start
+        while word < low.len() && is_word(low[word]) { word += 1 }
+        let named: Option<u64> = if word > start { past(low, word, " ") } else { .None }
+        past(low, start, "api usage limits") is .Some(_) || past(low, named ?? start, "api usage limits") is .Some(_)
+    })
+}
+
+/// `MODEL_DOES_NOT_EXIST_PATTERNS`: the provider does not have the model.
+priv fn is_model_missing(t: Text) -> bool {
+    if t.contains_exact("\"model_not_found\"") { return true }
+    let low = t.low.view_of()
+    if follows(low, "invalid value for 'model'. please select a valid text model", { end => is_edge(low, end) }) { return true }
+    if follows(low, "unable to access non-serverless model", { end => is_edge(low, end) }) { return true }
+    // The sentence stands at the start of the text or of a quoted one.
+    begins_missing(low, 0) || follows(low, "\"", { start => begins_missing(low, start) })
+}
+
+priv fn begins_missing(low: [u8], start: u64) -> bool {
+    let at = past_space(low, start)
+    if past(low, at, "no such model") is .Some(end) { return is_edge(low, end) }
+    for word in ["the", "requested"] {
+        if past(low, at, word) is .Some(end) && past_gap(low, end) is .Some(next) { at = next }
+    }
+    let .Some(end) = past(low, at, "model") else { return false }
+    let .Some(next) = past_gap(low, end) else { return false }
+    if says_missing(low, next) { return true }
+    // Or with the model's name, quoted or not, in between.
+    let named = past_quotes(low, next)
+    let after = named
+    while after < low.len() && (is_word(low[after]) || low[after] == '.' || low[after] == ':' || low[after] == '@' || low[after] == '/' || low[after] == '-') { after += 1 }
+    if after == named { return false }
+    if past_gap(low, past_quotes(low, after)) is .Some(rest) { says_missing(low, rest) } else { false }
+}
+
+priv fn past_quotes(text: [u8], at: u64) -> u64 {
+    let i = at
+    while i < text.len() && (text[i] == '`' || text[i] == '\'' || text[i] == '"' || text[i] == '\\') { i += 1 }
+    i
+}
+
+priv fn says_missing(low: [u8], at: u64) -> bool {
+    for words in ["does not exist", "doesn't exist", "is not found", "was not found", "not found"] {
+        if past(low, at, words) is .Some(end) && is_edge(low, end) { return true }
+    }
+    false
+}
+
+priv const MAX_IDENTIFIER_MESSAGE: u64 = 200
+
+/// `hasBlockedSafetyIdentifierError`: the provider refuses everything this organization sends.
+pub fn is_identifier_blocked(t: Text) -> bool {
+    // Every form names the thing; most errors do not and need no parsing.
+    if !t.contains("identifier") && !t.contains("\\u") { return false }
+    let doc = std.json.Doc.parse_bytes(t.raw) catch { std.json.Bad { .. } => return names_blocked_identifier(trimmed(t.raw)) }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    if is_blocked_error(root) { return true }
+    if root.get("error") is .Some(error) && is_blocked_error(error) { return true }
+    if root.get("response") is .Some(response) && response.is_object() && response.get("error") is .Some(error) && is_blocked_error(error) { return true }
+    false
+}
+
+priv fn is_blocked_error(error: std.json.DocNode) -> bool {
+    if !error.is_object() { return false }
+    for key in ["code", "type"] {
+        let name = lower(text_of(error, key) ?? "")
+        if name == "identifier_blocked" || name == "safety_identifier_blocked" { return true }
+    }
+    if text_of(error, "code") is .Some(code) && code == "invalid_value" { return false }
+    if text_of(error, "message") is .Some(message) { names_blocked_identifier(message) } else { false }
+}
+
+/// `BLOCKED_MESSAGE_PATTERNS`.
+priv fn names_blocked_identifier(message: [u8]) -> bool {
+    if gateway.js.utf16_len(message) > MAX_IDENTIFIER_MESSAGE { return false }
+    let t = Text.of(message)
+    let low = t.low.view_of()
+    if follows(low, "identifier", { end =>
+        let begins = end == 10 || !is_letter(low[end - 11])
+        let gap = past_joint(low, end)
+        let word: Option<u64> = if gap > end { past(low, gap, "blocked") } else { .None }
+        if word is .Some(last) { begins && (last == low.len() || !is_letter(low[last])) } else { false }
+    }) { return true }
+    follows(low, "safety", { end =>
+        let gap = past_joint(low, end)
+        let word: Option<u64> = if gap > end { past(low, gap, "identifier") } else { .None }
+        if word is .Some(last) { is_edge(low, end - 6) && is_edge(low, last) && is_then_blocked(low, last) } else { false }
+    })
+}
+
+priv fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+/// `[\s_]+`.
+priv fn past_joint(text: [u8], at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let next = if text[i] == '_' { i + 1 } else { past_space(text, i) }
+        if next == i { break }
+        i = next
+    }
+    i
+}
+
+/// `[^.\n]{0,80}?\b(?:is|was|has been)\s+blocked\b`.
+priv fn is_then_blocked(low: [u8], from: u64) -> bool {
+    let at = from
+    while at < low.len() {
+        if gateway.js.utf16_len(low[from..at]) > 80 { return false }
+        if is_edge(low, at) {
+            for verb in ["is", "was", "has been"] {
+                if past(low, at, verb) is .Some(end) && past_gap(low, end) is .Some(next)
+                    && past(low, next, "blocked") is .Some(last) && is_edge(low, last) { return true }
+            }
+        }
+        if low[at] == '.' || low[at] == '\n' { return false }
+        at += 1
+        while at < low.len() && low[at] >= 128 && low[at] < 192 { at += 1 }
+    }
+    false
+}
+
+priv const CONTENT_FILTER_SIGNALS: [str; 16] = [
+    "prompt contains sensitive words that violate",
+    "responsibleaipolicyviolation",
+    "sensitivecontentdetected",
+    "data_inspection_failed",
+    "input data may contain inappropriate content",
+    "green net check failed",
+    "content management policy",
+    "contentfiltered",
+    "your request was rejected by the safety system",
+    "imagine:content-moderated",
+    "system detected potentially unsafe or sensitive content in input or generation",
+    "cyber_policy",
+    "flagged for possible cybersecurity risk",
+    "failed safety check",
+    "failed content safety check",
+    "content_policy_violation",
+]
+
+/// `isContentFilterErrorText`.
+pub fn is_content_filtered(t: Text) -> bool {
+    if t.contains_any(CONTENT_FILTER_SIGNALS) { return true }
+    if !t.contains("guardrail_violation") { return false }
+    let doc = std.json.Doc.parse_bytes(t.raw) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    let error = root.get("error") ?? root
+    text_of(error, "type") is .Some(kind) && kind == "guardrail_violation"
+}
+
+/// `isInvalidEncryptedContentError`: reasoning another account encrypted came back in the messages.
+pub fn is_encrypted_reasoning_refused(text: str) -> bool { text.contains("invalid_encrypted_content") || text.contains("invalid_reasoning_replay") }
+
+/// `isInvalidThinkingSignatureError`: ``Invalid `\w+` in `(redacted_)?thinking` block``.
+pub fn is_thinking_refused(text: str) -> bool {
+    follows(text, "Invalid `", { start =>
+        let end = start
+        while end < text.len() && is_word(text.byte(end)) { end += 1 }
+        let block: Option<u64> = if end > start { past(text, end, "` in `") } else { .None }
+        if block is .Some(at) { past(text, past(text, at, "redacted_") ?? at, "thinking` block") is .Some(_) } else { false }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// What an error is
+// ---------------------------------------------------------------------------
+
+/// Whose fault a failure is: the `finishReason` of its log row.
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    UpstreamError,
+    GatewayError,
+    ClientError,
+    ContentFilter,
+}
+
+pub fn Reason.name(r: Reason) -> view str {
+    match r {
+        .UpstreamError => "upstream_error",
+        .GatewayError => "gateway_error",
+        .ClientError => "client_error",
+        .ContentFilter => "content_filter",
+    }
+}
+
+/// `isRetryableErrorType`.
+pub fn Reason.may_retry(r: Reason) -> bool { r is .UpstreamError | .GatewayError }
+
+/// `getFinishReasonFromError`.
+pub fn reason_of(status: u64, text: [u8]) -> Reason {
+    let t = Text.of(text)
+    if is_identifier_blocked(t) { return .ClientError }
+    if status >= 500 { return .UpstreamError }
+    match status {
+        404 | 408 | 409 | 424 | 429 => return .UpstreamError,
+        _ => {},
+    }
+    if t.contains("access to anthropic models is not allowed for this account") { return .UpstreamError }
+    if status == 402 || status == 405 { return .GatewayError }
+    if is_content_filtered(t) { return .ContentFilter }
+    if status == 403 && t.contains_exact("Content violates usage guidelines") { return .ContentFilter }
+    if status == 401 || status == 403 || is_credential_invalid(t) || is_account_exhausted(t) { return .GatewayError }
+    if t.contains("unknown model") { return .GatewayError }
+    if t.contains("temporary routing error") || is_model_missing(t) { return .UpstreamError }
+    if std.bytes.eq(trimmed(text), "Not Found") { return .GatewayError }
+    if t.contains("could not find an existing deployment to match the model") { return .GatewayError }
+    if status >= 400 { .ClientError } else { .GatewayError }
+}
+
+/// `getErrorType`: how the attempt is called in the routing metadata.
+pub fn error_type(status: u64) -> view str {
+    match status {
+        0 => "network_error",
+        429 => "rate_limited",
+        401 | 403 => "gateway_error",
+        _ => "upstream_error",
+    }
+}
+
+/// `node[key]` if it is text.
+priv fn text_of(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(value) = node.get(key) else { return .None }
+    value.as_str()
+}
+
+/// `text` in lower case.
+priv fn lower(text: [u8]) -> str {
+    let t = Text.of(text)
+    std.text.from_utf8_lossy(t.low)
+}
+
+/// A status a provider wrote into an error. A number no status can be is taken for a plain 500.
+priv fn status_in(error: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(node) = error.get(key) else { return .None }
+    if !node.is_number() { return .None }
+    let x = node.as_f64() ?? 500.0
+    if x >= 0.0 && x < 1.0e9 && x.to_u64().to_f64() == x { .Some(x.to_u64()) } else { .Some(500) }
+}
+
+/// `inferStreamingErrorStatusCode`: the status an error inside a successful answer stands for.
+/// `text` is the JSON it came in.
+pub fn infer_status(error: std.json.DocNode, text: [u8]) -> u64 {
+    if status_in(error, "status_code") is .Some(status) { return status }
+    if status_in(error, "status") is .Some(status) { return status }
+    if status_in(error, "code") is .Some(status) && status >= 400 && status <= 599 { return status }
+    let kind = lower(text_of(error, "type") ?? "")
+    let code = lower(text_of(error, "code") ?? "")
+    let message = lower(text_of(error, "message") ?? "")
+    let all = lower(text)
+    if code == "server_error" || kind == "server_error" { return 500 }
+    if kind == "authentication_error" || code == "invalid_api_key" || message.contains("invalid api key") || message.contains("incorrect api key") { return 401 }
+    if kind == "permission_error" || code == "forbidden" { return 403 }
+    if kind == "rate_limit_error" || code == "rate_limit_exceeded" || message.contains("rate limit") || all.contains("rate limit") { return 429 }
+    if code == "model_not_found" || message.contains("does not exist") || message.contains("not found") || all.contains("model_not_found") { return 404 }
+    if kind == "content_filter" || code == "content_filter" || is_content_filtered(Text.of(all)) || all.contains("content violates usage guidelines") { return 400 }
+    match kind {
+        "invalid_request_error" | "invalid_request" | "invalid_argument" => 400,
+        _ => 500,
+    }
+}
+
+priv fn is_object(node: std.json.DocNode) -> bool { node.is_object() || node.is_array() }
+
+// ---------------------------------------------------------------------------
+// A failed attempt
+// ---------------------------------------------------------------------------
+
+/// How far an attempt came.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// No response arrived.
+    Connect,
+    /// The provider answered with an error status.
+    Status,
+    /// It answered 200, and its stream began with an error or broke before it began.
+    Opening,
+    /// It answered 200, and its body was cut off, no JSON or an error. This is never tried again.
+    Body,
+}
+
+/// A failed attempt as TypeScript sees it.
+pub struct Failed {
+    pub stage: Stage,
+    /// The gateway lost its patience.
+    pub timed_out: bool = false,
+    /// As logged: 0 without a response.
+    pub status: u64,
+    pub status_text: str,
+    /// The provider's answer, else the name of the network error.
+    pub text: str,
+    /// What the log row says instead of `text`.
+    pub logged: Option<str> = .None,
+    pub reason: Reason,
+    /// Node's words for what is behind a network error.
+    pub why: Option<str> = .None,
+    /// What the client is told about an error inside a 200.
+    pub message: str = "",
+    pub code: str = "",
+    /// `param` of an error inside a stream as JSON, or empty.
+    pub param_json: str = "",
+}
+
+/// `error_type` of the attempt in the routing metadata.
+pub fn Failed.error_type(f: Failed) -> view str {
+    if f.stage is .Body { return if f.timed_out { "upstream_timeout" } else { f.reason.name() } }
+    if f.stage is .Status && (f.reason is .ClientError | .ContentFilter) { return f.reason.name() }
+    error_type(f.status)
+}
+
+/// Whether the provider has blocked the organization's safety identifier.
+pub fn Failed.blocks_identifier(f: Failed) -> bool { f.reason is .ClientError && is_identifier_blocked(Text.of(f.text)) }
+
+/// What [[Failed.text]] is when the body of an error answer could not be read (`readErrorBody`).
+pub fn unread_body(timed_out: bool) -> view str {
+    if timed_out { "Timed out reading the error response body" } else { "Failed to read the error response body" }
+}
+
+/// The provider answered with an error status. `body` as received; `converse` says that the provider
+/// speaks Amazon's Converse API and `headers` are its header lines.
+pub fn answered(status: u64, status_text: str, body: [u8], converse: bool, headers: [u8]) -> Failed {
+    let bare = if past(body, 0, "\u{FEFF}") is .Some(start) { body[start..] } else { body }
+    let text = if converse { bedrock_text(bare, headers) } else { std.text.from_utf8_lossy(bare) }
+    let reason = reason_of(status, text)
+    Failed { stage: .Status, status, status_text: status_text.clone(), text, reason }
+}
+
+/// The provider answered with a redirect, which `fetchProvider` turns into a refusal of its own.
+pub fn redirected() -> Failed {
+    let text = "{\"error\":{\"message\":\"URL redirects are not allowed for security reasons. Use the final URL directly.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"unexpected_redirect\"}}"
+    Failed { stage: .Status, status: 400, status_text: "Bad Request", text, reason: .ClientError }
+}
+
+/// Whether `fetch` follows this status, that is: refuses it here.
+pub fn is_redirect(status: u64) -> bool {
+    match status {
+        301 | 302 | 303 | 307 | 308 => true,
+        _ => false,
+    }
+}
+
+/// `extractAwsBedrockHttpError`: Amazon may put the message into a header.
+priv fn bedrock_text(body: [u8], headers: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(trimmed(body))
+    if has_bedrock_message(text) { return move text }
+    let message = header(headers, "x-amzn-errormessage")
+    let kind = header(headers, "x-amzn-errortype")
+    if message is .None && kind is .None { return move text }
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"message\":")
+    gateway.js.push_str(mut out, message ?? "AWS Bedrock ${kind ?? "error"}")
+    out.push_str(",\"type\":")
+    if kind is .Some(name) { gateway.js.push_str(mut out, name) } else { out.push_str("null") }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// A header's value as `fetch` hands it out: one character per byte.
+priv fn header(lines: [u8], name: str) -> Option<str> {
+    let .Some(value) = gateway.upstream.header(lines, name) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for c in value { let _ = out.push_scalar(c.to_u32()) }
+    .Some(out.into_str_lossy())
+}
+
+/// Whether the body has a message that is not null and not empty.
+priv fn has_bedrock_message(text: str) -> bool {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    for key in ["message", "Message", "originalMessage"] {
+        if gateway.completion.present(root, key) is .Some(message) { return gateway.completion.is_truthy(.Some(message)) }
+    }
+    if gateway.completion.present(root, "error") is .Some(error) { gateway.completion.is_truthy(error.get("message")) } else { false }
+}
+
+/// The failure an event of a stream reports, if it does: `getStreamError`, and what both
+/// `inspectImmediateStreamingProviderError` and the read loop make of it.
+pub fn reported(event: std.json.DocNode) -> Option<Failed> {
+    if event.get("error") is .Some(error) && is_object(error) { return .Some(report(event, error)) }
+    let kind = text_of(event, "type") ?? ""
+    if kind == "response.failed" && event.get("response") is .Some(response) && response.get("error") is .Some(error) && is_object(error) {
+        return .Some(report(event, error))
+    }
+    if kind == "response.failed" || kind == "error" { .Some(report(event, event)) } else { .None }
+}
+
+priv fn report(event: std.json.DocNode, error: std.json.DocNode) -> Failed {
+    let json = std.bytes.Bytes.with_capacity(256)
+    gateway.completion.push_value(mut json, event)
+    let text = json.into_str_lossy()
+    let status = infer_status(error, text)
+    let reason = reason_of(status, text)
+    let kind = text_of(error, "type")
+    let param = std.bytes.Bytes.new()
+    if gateway.completion.present(error, "param") is .Some(value) { gateway.completion.push_value(mut param, value) }
+    if is_identifier_blocked(Text.of(text)) {
+        return Failed {
+            stage: .Opening, status, status_text: kind ?? "stream_error", text, reason, message: BLOCKED_MESSAGE, code: BLOCKED_CODE, param_json: param.into_str_lossy(),
+        }
+    }
+    Failed {
+        stage: .Opening,
+        status,
+        status_text: kind.clone() ?? "stream_error",
+        text,
+        reason,
+        message: text_of(error, "message") ?? "Upstream provider returned a streaming error",
+        code: text_of(error, "code") ?? kind ?? reason.name().to_owned(),
+        param_json: param.into_str_lossy(),
+    }
+}
+
+pub const BLOCKED_CODE: str = "safety_identifier_blocked"
+pub const BLOCKED_MESSAGE: str = "The upstream provider has blocked this organization's safety identifier after a usage policy violation. LLM Gateway does not retry these requests with other keys or providers. Email contact@llmgateway.io if you believe this is a mistake."
+
+/// `extractAwsBedrockStreamError`: an exception frame of Amazon's event stream. `event` is the frame's
+/// payload, `kind` its type.
+pub fn bedrock_exception(kind: str, event: std.json.DocNode) -> Option<Failed> {
+    if !kind.ends_with("Exception") { return .None }
+    let message = "AWS Bedrock $kind"
+    for key in ["originalMessage", "message", "Message"] {
+        if gateway.completion.present(event, key) is .Some(value) && value.as_str() is .Some(text) {
+            message = text
+            break
+        }
+    }
+    let given: Option<u64> = if event.get("originalStatusCode") is .Some(_) { status_in(event, "originalStatusCode") } else { .None }
+    let status = given ?? match kind {
+        "accessDeniedException" => 403,
+        "modelNotReadyException" | "serviceUnavailableException" => 503,
+        "modelStreamErrorException" => 502,
+        "modelTimeoutException" => 504,
+        "resourceNotFoundException" => 404,
+        "serviceQuotaExceededException" | "throttlingException" => 429,
+        "validationException" => 400,
+        _ => 500,
+    }
+    let json = std.bytes.Bytes.with_capacity(128)
+    json.push_str("{\"message\":")
+    gateway.js.push_str(mut json, message)
+    json.push_str(",\"type\":")
+    gateway.js.push_str(mut json, kind)
+    if given is .Some(code) {
+        json.push_str(",\"originalStatusCode\":")
+        json.push_u64(code)
+    }
+    json.push_byte('}')
+    let text = json.into_str_lossy()
+    let reason = reason_of(status, text)
+    .Some(Failed { stage: .Opening, status, status_text: kind.clone(), text, reason, message, code: kind.clone() })
+}
+
+/// A 200 whose stream broke before its first event could be judged. TypeScript names no cause.
+pub fn broken_opening(message: str) -> Failed {
+    Failed { stage: .Opening, status: 502, status_text: "stream_read_error", text: "", reason: .UpstreamError, message: message.clone(), code: "stream_read_error" }
+}
+
+/// A 200 or 204 to a stream that has no body at all.
+pub fn missing_body() -> Failed {
+    Failed {
+        stage: .Opening, status: 502, status_text: "missing_response_body", text: "", reason: .UpstreamError,
+        message: "No response body from provider", code: "missing_response_body",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What to do next
+// ---------------------------------------------------------------------------
+
+/// `getSameKeyMaxRetries`: `parseInt(SAME_KEY_MAX_RETRIES)`, 2 unless that is a count.
+pub fn same_key_limit(variable: Option<str>) -> u64 {
+    let raw = variable.clone() ?? ""
+    let text = trimmed(raw)
+    let is_negative = text.len() > 0 && text[0] == '-'
+    let at: u64 = if is_negative || (text.len() > 0 && text[0] == '+') { 1 } else { 0 }
+    let start = at
+    let n: u64 = 0
+    while at < text.len() && text[at] >= '0' && text[at] <= '9' {
+        n = std.num.min(n * 10 + (text[at] - '0').to_u64(), 1_000_000)
+        at += 1
+    }
+    if at > start && (n == 0 || !is_negative) { n } else { 2 }
+}
+
+/// A credential that failed on a route, by the route it failed on.
+priv struct FailedKey { route: str, index: Option<u64>, id: Option<str> }
+
+/// What a request remembers from one attempt to the next.
+pub struct Run {
+    priv max_retries: u64,
+    priv same_key_max_retries: u64,
+    /// How often the provider was changed.
+    pub fallbacks: u64 = 0,
+    pub same_key_retries: u64 = 0,
+    priv failed_routes: Vec<str> = [],
+    priv failed_keys: Vec<FailedKey> = [],
+    /// Set as soon as it was tried, whether or not that led to a call. From then on every body is built
+    /// from messages without what was refused.
+    pub drops_thinking: bool = false,
+    priv dropped_encrypted: bool = false,
+}
+
+/// Takes `retry.maxRetries` of the routing settings and [[same_key_limit]].
+pub fn Run.new(max_retries: u64, same_key_max_retries: u64) -> Run { Run { max_retries, same_key_max_retries } }
+
+/// The attempt that failed and the rules its request is under.
+pub struct Situation {
+    pub provider: str,
+    pub location: Option<str> = .None,
+    /// The caller named the provider, and it was not already replaced because its rate limit was used up.
+    pub names_provider: bool,
+    /// `x-no-fallback: true`.
+    pub no_fallback: bool = false,
+    /// The messages carry reasoning only this provider can read (`isProviderPinned`).
+    pub pinned: bool = false,
+    /// The request belongs to a session that stays with its provider (`sessionStickyEnabled`).
+    pub sticky: bool = false,
+    /// Providers in the routing metadata, without a named one that was replaced.
+    pub candidates: u64,
+    /// Whether one of all of them is another provider than this.
+    pub has_other_provider: bool,
+    /// The environment variable the key came from, its place there and how many there are.
+    pub variable: Option<str> = .None,
+    pub key_index: u64 = 0,
+    pub key_count: u64 = 0,
+    /// The database key: the organization's own or a managed one.
+    pub key_id: Option<str> = .None,
+    /// It is one model of a chain: another one takes the place of the pause and the same call again.
+    pub is_chained: bool = false,
+    /// No attempt is left for another provider.
+    pub is_last: bool = false,
+    /// Whether the messages hold encrypted reasoning of OpenAI's, or signed thinking of Anthropic's.
+    pub has_encrypted_reasoning: bool = false,
+    pub has_thinking: bool = false,
+}
+
+/// What to do after a failed attempt.
+@derive(Copy, Eq, Show)
+pub enum Next {
+    /// The same provider with a credential that has not failed: resolve one without
+    /// [[Run.failed_indexes]] and [[Run.failed_ids]].
+    OtherKey,
+    /// The same provider and credential, the messages without OpenAI's encrypted reasoning.
+    DropEncrypted,
+    /// The same, without Anthropic's signed thinking.
+    DropThinking,
+    /// The same provider at the usual tier, because the plan's default one is out of capacity. Tried before all others.
+    DropTier,
+    /// [[select_next]] says which.
+    OtherProvider,
+    /// The very same call again after a pause.
+    SameKey { after_ms: u64 },
+    /// The next model of a chain. Only [[gateway.chain.advances]] knows, not [[next]].
+    NextModel,
+    GiveUp,
+}
+
+priv fn Next.rank(n: Next) -> u64 {
+    match n {
+        .DropTier => 0,
+        .OtherKey => 1,
+        .DropEncrypted => 2,
+        .DropThinking => 3,
+        .OtherProvider => 4,
+        .SameKey { .. } => 5,
+        .NextModel | .GiveUp => 6,
+    }
+}
+
+/// `providerRetryKey`.
+pub fn route_key(provider: str, location: Option<str>) -> str {
+    if location is .Some(place) && !place.is_empty() { "$provider:$place" } else { provider.clone() }
+}
+
+/// Decides what follows a failed attempt. `OtherKey`, `DropEncrypted`, `DropThinking` and `SameKey` are
+/// only proposals: when there is no such credential, or the provider's rate limit is used up, ask
+/// again with that proposal as `ruled_out`. Carry out the answer that stands with [[Run.commit]].
+pub fn next(mut run: Run, failed: Failed, at: Situation, ruled_out: Option<Next>) -> Next {
+    let tried = if ruled_out is .Some(n) { n.rank() } else { 0 }
+    if failed.stage is .Body { return .GiveUp }
+    let retryable = failed.reason.may_retry()
+    if tried < 1 && retryable {
+        run.remember_key(at)
+        return .OtherKey
+    }
+    if tried < 2 && !(failed.stage is .Connect) && !run.dropped_encrypted && at.has_encrypted_reasoning && is_encrypted_reasoning_refused(failed.text) {
+        run.dropped_encrypted = true
+        return .DropEncrypted
+    }
+    if tried < 3 && !(failed.stage is .Connect) && !run.drops_thinking && at.has_thinking && is_thinking_refused(failed.text) {
+        run.drops_thinking = true
+        return .DropThinking
+    }
+    if tried < 4 && retryable && !at.names_provider && !at.no_fallback && !at.pinned && at.provider != "llmgateway"
+        && !at.is_last && run.fallbacks < run.max_retries && at.candidates > run.failed_routes.len() + 1 { return .OtherProvider }
+    if tried < 5 && !at.is_chained && may_repeat(run, failed, at) { return .SameKey { after_ms: 1000 << run.same_key_retries } }
+    .GiveUp
+}
+
+/// `shouldRetrySameKey`: only for a hiccup of a provider that has a single key in the environment and
+/// nobody to step in.
+priv fn may_repeat(run: Run, failed: Failed, at: Situation) -> bool {
+    if run.same_key_retries >= std.num.min(run.same_key_max_retries, 32) { return false }
+    if at.has_other_provider && !at.pinned && !at.sticky { return false }
+    if at.provider == "custom" || at.provider == "llmgateway" { return false }
+    if at.variable is .None || at.key_count != 1 { return false }
+    failed.reason is .UpstreamError && !(failed.status >= 400 && failed.status < 500)
+}
+
+/// Notes that `chosen` is carried out.
+pub fn Run.commit(mut run: Run, chosen: Next, at: Situation) {
+    match chosen {
+        .OtherProvider => {
+            run.exclude(at.provider, at.location)
+            run.fallbacks += 1
+        },
+        .SameKey { .. } => run.same_key_retries += 1,
+        _ => {},
+    }
+}
+
+/// Takes a route out of the choice: it failed, its rate limit is used up or it has no credential.
+pub fn Run.exclude(mut run: Run, provider: str, location: Option<str>) {
+    let key = route_key(provider, location)
+    if !run.failed_routes.any({ route => route == key }) { run.failed_routes.push(key) }
+}
+
+/// Notes that the key in `at` was tried, or cannot be.
+pub fn Run.remember_key(mut run: Run, at: Situation) {
+    let route = route_key(at.provider, at.location)
+    if at.variable is .Some(_) { run.failed_keys.push(FailedKey { route: route.clone(), index: .Some(at.key_index), id: .None }) }
+    if at.key_id is .Some(id) { run.failed_keys.push(FailedKey { route, index: .None, id: .Some(id.clone()) }) }
+}
+
+/// Places in the environment variable whose keys have failed on this route.
+pub fn Run.failed_indexes(run: Run, provider: str, location: Option<str>) -> Vec<u64> {
+    let route = route_key(provider, location)
+    let out: Vec<u64> = []
+    for key in run.failed_keys {
+        if key.route == route && key.index is .Some(index) { out.push(index) }
+    }
+    out
+}
+
+/// Database keys that have failed on this route.
+pub fn Run.failed_ids(run: Run, provider: str, location: Option<str>) -> Vec<str> {
+    let route = route_key(provider, location)
+    let out: Vec<str> = []
+    for key in run.failed_keys {
+        if key.route == route && key.id is .Some(id) { out.push(id.clone()) }
+    }
+    out
+}
+
+/// A row of the routing metadata, as far as the choice of the next provider goes.
+pub struct Candidate {
+    pub provider: str,
+    pub location: Option<str> = .None,
+    pub score: f64,
+    pub meets_targets: bool = false,
+    /// See [[gateway.scores.place_in]].
+    pub place: u64 = 0,
+}
+
+/// `selectNextProvider`: the place of the best candidate that has not failed. `None` ends the request
+/// with [[gateway.failure.push_exhausted]].
+pub fn select_next(run: Run, candidates: [Candidate]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..candidates.len() {
+        let key = route_key(candidates[i].provider, candidates[i].location)
+        if run.failed_routes.any({ route => route == key }) { continue }
+        if best is .Some(b) {
+            let same = candidates[i].meets_targets == candidates[b].meets_targets
+            let better = if candidates[i].place != candidates[b].place {
+                candidates[i].place < candidates[b].place
+            } else if same {
+                candidates[i].score < candidates[b].score
+            } else {
+                candidates[i].meets_targets
+            }
+            if !better { continue }
+        }
+        best = .Some(i)
+    }
+    best
+}

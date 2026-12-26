@@ -1,0 +1,153 @@
+/// A draft that is to be rendered in full: `requireVideoDraft` of `videos.ts`, with the settings it was billed with, because the
+/// provider uses them again. And what a draft notes of the content policy it was checked under.
+namespace gateway.videos_draft
+
+/// The preview model keeps its drafts for two weeks.
+priv const KEPT_MS: i64 = 1_209_600_000
+
+pub struct Draft {
+    pub job: gateway.videos_job.Job,
+    pub binding: Option<gateway.videos_pin.Binding> = .None,
+    pub has_images: bool,
+    /// The fingerprint of the content policy its inputs passed.
+    pub verified: Option<str> = .None,
+    /// The ratio of the preview model's draft.
+    pub ratio: Option<str> = .None,
+    pub seconds: i64,
+    pub audio: bool,
+    pub has_video: bool,
+    /// Reference videos, which the full video is billed for again.
+    pub videos: u64 = 0,
+}
+
+/// What the row of a job says of it as a draft.
+priv struct Notes {
+    is_draft: bool = false,
+    needs_managed: bool = false,
+    resolution: str = "",
+    size: str = "",
+    seconds: Option<i64> = .None,
+    audio: Option<bool> = .None,
+    has_video: Option<bool> = .None,
+    videos: u64 = 0,
+    has_images: bool = true,
+    verified: Option<str> = .None,
+    binding: Option<gateway.videos_pin.Binding> = .None,
+}
+
+priv fn refuse(status: u16, message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status, message: message.clone() } }
+
+/// `requireVideoDraft`. `previews` is from [[gateway.videos_request.preview_names]].
+pub fn require(mut d: gateway.desk.Desk, id: str, key: gateway.account.Key, payer: gateway.svc_account.Payer, previews: Vec<str>) -> Draft
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    let (job, notes) = job_of(mut d, id, key, payer)?
+    if !notes.is_draft { fail refuse(400, "Video $id is not a draft; create one with draft: true") }
+    if job.status != "completed" { fail refuse(400, "Draft $id is ${job.status}; only a completed draft can be rendered again") }
+    let is_elsewhere = payer.project.mode != "hybrid" && payer.project.mode != job.used_mode
+    if is_elsewhere || notes.needs_managed && (job.managed_provider_key_id.clone() ?? "").is_empty() { fail refuse(400, gateway.videos_keys.GONE) }
+    let is_preview = previews.any({ name => name == job.model }) && job.used_provider == "atlascloud"
+    if is_preview && gateway.desk.now_ms(d) - job.created_ms >= KEPT_MS { fail refuse(400, "Kling 4.5 Preview drafts expire after 14 days") }
+    // The preview model bills sound always and takes no videos, so its rows do not say so.
+    let audio: Option<bool> = if is_preview { .Some(true) } else { notes.audio }
+    let has_video: Option<bool> = if is_preview { .Some(false) } else { notes.has_video }
+    let is_known = !is_preview || notes.resolution == "480p"
+    let ratio: Option<str> = .None
+    if is_preview && gateway.videos_rules.find_size(d.catalogue.video_sizes, notes.size) is .Some(size) { ratio = .Some(gateway.videos_bodies.ratio_of(size)) }
+    if is_known && notes.seconds is .Some(seconds) && audio is .Some(sounded) && has_video is .Some(used) {
+        return Draft {
+            job, binding: notes.binding.clone(), has_images: notes.has_images, verified: notes.verified.clone(), ratio, seconds, audio: sounded, has_video: used,
+            videos: notes.videos,
+        }
+    }
+    fail refuse(500, "Draft $id is missing its render settings")
+}
+
+/// The job if the caller may see it, and what its row says of it as a draft.
+priv fn job_of(mut d: gateway.desk.Desk, id: str, key: gateway.account.Key, payer: gateway.svc_account.Payer) -> (gateway.videos_job.Job, Notes)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    let query = gateway.queries.video_job(payer.project.id, id, d.cfg.videos.source.cache_seconds)
+    let text = gateway.videos_read.rows_of(mut d, query)?
+    let rows = std.json.Doc.new()
+    rows.parse_into(text) catch { std.json.Bad { .. } => fail gateway.desk.Unavailable {} }
+    let job = gateway.videos_read.job_for(mut d, rows, key, payer)?
+    let notes: Notes = if rows.root().at(0) is .Some(row) { notes_of(row, job) } else { Notes {} }
+    (job, notes)
+}
+
+priv fn notes_of(row: std.json.DocNode, job: gateway.videos_job.Job) -> Notes {
+    let created = gateway.videos_job.created(row)
+    let notes = Notes { binding: gateway.videos_pin.binding_of(created, job.used_provider, job.model) }
+    let .Some(all) = created else { return notes }
+    notes.is_draft = flag(all.get("llmgateway_video_draft")) == .Some(true)
+    notes.needs_managed = flag(all.get("llmgateway_draft_managed_key")) == .Some(true)
+    notes.resolution = text(all.get("llmgateway_requested_resolution")) ?? ""
+    notes.size = text(all.get("llmgateway_requested_size")) ?? ""
+    if number(all.get("llmgateway_requested_duration_seconds")) is .Some(seconds) { notes.seconds = .Some(seconds.to_i64()) }
+    if number(all.get("llmgateway_reference_video_count")) is .Some(n) && n > 0.0 { notes.videos = n.to_u64() }
+    if number(all.get("llmgateway_input_image_count")) is .Some(n) && n == 0.0 { notes.has_images = false }
+    notes.verified = text(all.get("llmgateway_verified_draft_policy"))
+    if all.get("llmgateway_video_token_pricing") is .Some(pricing) {
+        notes.audio = flag(pricing.get("includeAudio"))
+        notes.has_video = flag(pricing.get("hasVideoInput"))
+    }
+    notes
+}
+
+priv fn flag(node: Option<std.json.DocNode>) -> Option<bool> { if node is .Some(found) { found.as_bool() } else { .None } }
+
+priv fn text(node: Option<std.json.DocNode>) -> Option<str> { if node is .Some(found) { found.as_str() } else { .None } }
+
+priv fn number(node: Option<std.json.DocNode>) -> Option<f64> {
+    let .Some(found) = node else { return .None }
+    let x = found.as_f64()?
+    if x.abs() < 1.0e15 { .Some(x) } else { .None }
+}
+
+/// `videoDraftPolicyFingerprint`: what decides about a request under this plan, `None` when nothing can block it.
+/// `takes_images` is whether the classifier for pictures may be asked.
+pub fn fingerprint(plan: Option<view gateway.safety_plan.Plan>, takes_images: bool) -> Option<str> {
+    let .Some(p) = plan else { return .None }
+    if !p.holds() { return .None }
+    let blocking: gateway.value.Value = .Null
+    if p.enforces() {
+        let fields: Vec<gateway.value.Field> = [
+            gateway.value.named("level", .Text(p.level().to_owned())),
+            gateway.value.named("scoreThreshold", .Number(p.threshold)),
+            gateway.value.named("csamScoreThreshold", .Number(p.csam_threshold)),
+        ]
+        if p.csam_block_threshold != p.csam_threshold { fields.push(gateway.value.named("csamBlockScoreThreshold", .Number(p.csam_block_threshold))) }
+        fields.push(gateway.value.named("groups", if p.block_groups is .Some(groups) { sorted(groups) } else { .Null }))
+        if !p.more_block_groups.is_empty() { fields.push(gateway.value.named("additionalGroups", sorted(p.more_block_groups))) }
+        blocking = .Object(move fields)
+    }
+    let gate: gateway.value.Value = .Undefined
+    if p.gate is .Some(g) {
+        gate = .Object([
+            gateway.value.named("sexualThreshold", .Number(g.sexual)),
+            gateway.value.named("minorsThreshold", .Number(g.minors)),
+            gateway.value.named("checkPrompt", .Bool(g.checks_prompt)),
+        ])
+    }
+    let policy: gateway.value.Value = .Object([
+        gateway.value.named("provider", .Text(p.provider.clone())),
+        gateway.value.named("classifier", .Text(p.classifier.name().to_owned())),
+        gateway.value.named("internalScope", .Text(p.internal_scope.name().to_owned())),
+        gateway.value.named("openaiScope", .Text(p.openai_scope.name().to_owned())),
+        gateway.value.named("moderateImages", .Bool(p.moderate_images && takes_images)),
+        gateway.value.named("lowTrustImageGate", move gate),
+        gateway.value.named("blocking", move blocking),
+    ])
+    .Some(std.enc.hex_32(std.crypto.sha256(gateway.value.to_json(policy))))
+}
+
+priv fn sorted(names: Vec<str>) -> gateway.value.Value {
+    let all = names.clone()
+    all.sort()
+    let list: Vec<gateway.value.Value> = []
+    for name in all { list.push(.Text(name.clone())) }
+    .List(move list)
+}

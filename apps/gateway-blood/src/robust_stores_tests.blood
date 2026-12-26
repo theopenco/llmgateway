@@ -1,0 +1,203 @@
+/// What Redis and Postgres hold is written by this gateway and others, by older ones and now and then by hand. In this
+/// namespace for what is private to a chat.
+namespace gateway.chat
+
+priv const NOW: i64 = 1_798_000_000_123
+
+priv fn bulk(text: str) -> str { "$$${text.len()}\r\n$text\r\n" }
+
+/// A number, a time, a pin, an entry, or nothing that anybody would keep.
+priv fn kept(mut m: gateway.robust.Maker) -> str {
+    match m.below(8) {
+        0 | 1 | 2 => m.number(),
+        3 => "${NOW - 100_000 + m.below(200_000).to_i64()}",
+        4 => m.pick(["inf", "-inf", "nan", "", " 7", "1798000000123:x", "allow", "OK", "default"]),
+        5 => "{\"token\":\"t\",\"expiresAt\":${m.number()}}",
+        6 => "{\"data\":[[1]],\"timestamp\":${m.number()},\"tables\":[]}",
+        _ => m.bytes(12, "azAZ019.:-_{}[]\",e+").into_str_lossy(),
+    }
+}
+
+priv fn reply(mut m: gateway.robust.Maker, depth: u64) -> str {
+    match m.below(if depth < 3 { 9 } else { 6 }) {
+        0 => ":${m.pick(["0", "1", "-1", "9223372036854775807", "-9223372036854775808", "42"])}\r\n",
+        1 | 2 | 3 => bulk(kept(mut m)),
+        4 => m.pick(["$-1\r\n", "*-1\r\n", "_\r\n", "#t\r\n", ",inf\r\n", ",-1.5\r\n", "(12345678901234567890123\r\n", "*0\r\n"]),
+        5 => m.pick(["-ERR no\r\n", "-NOSCRIPT gone\r\n", "+OK\r\n", "+\r\n"]),
+        _ => {
+            let n = m.below(7)
+            let out = "${m.pick(["*", "*", "*", "~", ">"])}$n\r\n"
+            for _ in 0..n { out.push(reply(mut m, depth + 1)) }
+            out
+        },
+    }
+}
+
+/// Everything a chat makes of a reply.
+priv fn read_reply(tape: redis.RespTape, root: u64, mut m: gateway.robust.Maker) {
+    let _ = gateway.redis_notes.objection(tape, root)
+    let _ = integer(tape, root)
+    let settings = gateway.limits.Settings {}
+    if admission_of(tape, root) is .Some(admitted) { let _ = gateway.limits.rpm_headers(settings, 60.0, admitted, NOW) }
+    let _ = gateway.limits.rpm_refusal(settings, 60.0, third(tape, root), NOW)
+    let found = texts(tape, root)
+    let _ = gateway.responses.conversation_pin(found)
+    let pairs: Vec<(str, str)> = []
+    for i in 0..found.len() { if i % 2 == 1 { pairs.push((found[i - 1].clone() ?? "", found[i].clone() ?? "")) } }
+    let _ = gateway.spend.holdings(pairs, m.flips(), NOW)
+    let window = gateway.credentials.Window { key: "k", limit: m.below(3), seconds: if m.flips() { 60 } else { 86_400 }, tokens: true }
+    let _ = gateway.credentials.tokens_wait(window, pairs, NOW)
+    let peek = gateway.caps.Peek.of("p", gateway.caps.Caps.none())
+    let _ = peek.read_tokens(if m.flips() { .Tpm } else { .Tpd }, pairs, NOW)
+    for number in integers(tape, root) {
+        let count = std.num.max(number, 0).to_u64()
+        for text in found {
+            let _ = gateway.credentials.requests_wait(window, count, (try std.num.parse_f64(text ?? "")).ok(), NOW)
+            peek.read_requests(if m.flips() { .Rpm } else { .Rpd }, count, text, NOW)
+        }
+    }
+    let doc = std.json.Doc.new()
+    for text in found {
+        let .Some(value) = text else { continue }
+        let bytes = std.bytes.of_str(value)
+        let _ = gateway.queries.read_entry(mut doc, bytes, gateway.queries.write_time(bytes))
+        let _ = gateway.scores.Pin.parse(bytes)
+        if gateway.gcp.parse_entry(value) is .Some(token) { let _ = token.is_fresh(NOW) }
+    }
+}
+
+test "times and counts at the end of their range end no process" {
+    let window = gateway.credentials.Window { key: "k", limit: 1, seconds: 60, tokens: true }
+    let last = "9223372036854775807"
+    assert gateway.credentials.requests_wait(window, 5, .Some(1.0e300), NOW) is .Some(late) && late > 1_000_000
+    assert gateway.credentials.requests_wait(window, 5, .Some(-1.0e300), NOW) == .Some(1)
+    assert gateway.credentials.tokens_wait(window, [(last.clone(), "5")], NOW).wait is .Some(late) && late > 1_000_000
+    let peek = gateway.caps.Peek.of("p", gateway.caps.Caps.none())
+    for text in ["1e300", "-1e300", "inf"] { peek.read_requests(.Rpm, 5, .Some(text.clone()), NOW) }
+    let most = "18446744073709551615"
+    assert peek.read_tokens(.Tpm, [(last.clone(), most.clone()), (last.clone(), most.clone()), ("$NOW", most.clone())], NOW).is_empty()
+    assert peek.is_limited()
+}
+
+test "replies of Redis of any shape are read" {
+    provide { std.sys.Host } {
+        let m = gateway.robust.maker(4_000)
+        let read: u64 = 0
+        while m.goes_on() {
+            let text: str = ""
+            for _ in 0..(1 + m.below(3)) { text.push(reply(mut m, 0)) }
+            let bytes: Vec<u8> = std.bytes.of_str(text)
+            if m.below(4) == 0 { bytes = m.torn(bytes).view_of().to_vec() }
+            let decoder = redis.Decoder.new()
+            let tape = redis.RespTape.new()
+            let at: u64 = 0
+            let have: u64 = 0
+            let steps: u64 = 0
+            while have < bytes.len() {
+                have = m.piece(bytes, have)
+                loop {
+                    steps += 1
+                    assert steps < 10_000
+                    let got = decoder.decode_tape(bytes.view_of()[..have], mut at, mut tape) catch { _ => {
+                        have = bytes.len()
+                        break
+                    } }
+                    let .Complete(root) = got else { break }
+                    read_reply(tape, root, mut m)
+                    tape.clear()
+                    read += 1
+                }
+            }
+        }
+        assert read > m.rounds
+    }
+}
+
+priv fn cell(mut m: gateway.robust.Maker) -> str {
+    match m.below(9) {
+        0 => "null",
+        1 => m.pick(["true", "false"]),
+        2 => m.number(),
+        3 | 4 => "\"${m.pick(["active", "inactive", "default", "enterprise", "pro", "none", "month", "hour", "week", "day", "sk-x", "o", "p", "m", "", "allow_models", "allow_ip_cidrs", "strict", "credits", "hybrid"])}\"",
+        5 => "\"${m.pick(["2026-12-26 14:00:00", "2026-12-26 14:00:00.123456", "infinity", "-infinity", "0001-01-01 00:00:00 BC", "294276-12-31 23:59:59.999999", "99999-99-99 99:99:99", "2026-02-30 00:00:00", "12026-01-01 00:00:00.1"])}\"",
+        6 => "\"${if m.flips() { m.number() } else { m.pick(["NaN", "Infinity", "12.50", "0.000000001", "99999999999999999999999999999999.99"]) }}\"",
+        7 => m.pick(["{}", "[]", "[\"a\",null,5]", "{\"models\":[\"m\"],\"ipCidrs\":[\"10.0.0.0/8\",\"::/0\",\"x/99\"]}", "[{\"model\":\"m\",\"limitRpm\":-1}]", "{\"region\":5}"]),
+        _ => "\"${m.bytes(10, "az09-_.:/ ").into_str_lossy()}\"",
+    }
+}
+
+test "rows of any shape are read or do without" {
+    provide { std.sys.Host } {
+        let m = gateway.robust.maker(4_000)
+        while m.goes_on() {
+            let text = "["
+            for r in 0..m.below(4) {
+                text.push(if r > 0 { ",[" } else { "[" })
+                for c in 0..m.below(60) {
+                    if c > 0 { text.push(",") }
+                    text.push(cell(mut m))
+                }
+                text.push("]")
+            }
+            text.push("]")
+            let doc = std.json.Doc.parse(text)?
+            let rows = doc.root()
+            let _ = gateway.rows.api_key(rows)
+            let _ = gateway.rows.guest(rows)
+            let _ = gateway.rows.project(rows)
+            let _ = gateway.rows.organization(rows)
+            let _ = gateway.rows.logged_key(rows)
+            let _ = gateway.rows.logged_guest(rows)
+            let _ = gateway.rows.logged_project(rows)
+            let _ = gateway.rows.logged_organization(rows)
+            let _ = gateway.rows.active_project(rows)
+            let _ = gateway.rows.scoped_member(rows)
+            let _ = gateway.rows.member_access(rows)
+            let _ = gateway.rows.member_policies(rows, gateway.budget.Budget {})
+            let _ = gateway.account.key(rows)
+            let _ = gateway.account.session_key(rows)
+            let _ = gateway.account.project(rows)
+            let _ = gateway.account.organization(rows)
+            let _ = gateway.account.wallet(rows)
+            let _ = gateway.budget.spent(rows)
+            let _ = gateway.budget.keys(rows)
+            let _ = gateway.compliance.parse_claims(rows)
+            let _ = gateway.discounts.snapshot(rows, "m")
+            let _ = gateway.iam.admits_address(rows, .Some("10.1.2.3"))
+            let _ = gateway.limits.first_amount(rows)
+            let _ = gateway.carriers.door_in(rows)
+            let _ = gateway.scores.routing_adjustment(rows, rows, "p", "m", NOW)
+            let _ = gateway.caps.Peek.of("p", gateway.caps.effective(rows, .None, "o", "p", "m"))
+            for parsed in [gateway.credentials.parse_rows(rows), gateway.credentials.parse_scopes(rows), gateway.credentials.parse_caps(rows)] {
+                let .Some(keys) = parsed else { continue }
+                for one in keys {
+                    let _ = gateway.credentials.usage_commands(one, "m", 5.0, NOW, "x")
+                    let _ = gateway.credentials.label(one)
+                }
+                let _ = gateway.credentials.scoped(keys, "o")
+                let _ = gateway.credentials.eligible(keys, "m", true)
+            }
+            if rows.at(0) is .Some(row) { let _ = gateway.custom.entry_of(row) }
+        }
+    }
+}
+
+test "columns of any type and content become JSON or are turned down" {
+    provide { std.sys.Host } {
+        let m = gateway.robust.maker(6_000)
+        let types: [u32; 18] = [pg.BOOL, pg.INT2, pg.INT4, pg.OID, pg.FLOAT4, pg.FLOAT8, pg.INT8, pg.NUMERIC, pg.TEXT, pg.VARCHAR, pg.UUID, pg.TIMESTAMP, pg.TIMESTAMPTZ, pg.DATE, pg.JSON, pg.JSONB, pg.TEXT_ARRAY, 0]
+        while m.goes_on() {
+            let kinds: Vec<u32> = []
+            let row: Vec<Option<Vec<u8>>> = []
+            for _ in 0..m.below(4) {
+                let kind = types[m.below(types.len())]
+                kinds.push(kind)
+                let text = if kind == pg.INT2 || kind == pg.INT4 || kind == pg.OID { "${m.below(9_999)}" } else if m.flips() { m.sentence(6, ["{", "}", "a", "\"", "\\", ",", "NULL", "\u{E9}", "[", "]", ":", "1", "\\ud83d"]).into_str_lossy() } else { cell(mut m) }
+                row.push(if m.below(6) == 0 { .None } else { .Some(std.bytes.of_str(text)) })
+            }
+            if m.below(20) == 0 { row.push(.None) }
+            let made = try gateway.queries.rows_json(kinds, [row])
+            if made is .Ok(json) { let _ = std.json.Doc.parse(json)? }
+        }
+    }
+}

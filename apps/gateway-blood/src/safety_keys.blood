@@ -1,0 +1,299 @@
+/// The keys calls run on that the gateway makes for itself, `content-filter-credential.ts`. Stored keys that serve no
+/// customer go first, then the shared ones; the environment only counts while no key is stored. Keys that failed the call
+/// at hand or answered 429 a moment ago are passed over for as long as there is another.
+namespace gateway.safety_keys
+
+/// A key and where it leads.
+pub struct Key {
+    /// The id of a stored key, or `env:` and its place in the variable.
+    pub id: str,
+    pub credential: gateway.credentials.Credential,
+    pub url: str,
+    /// It serves no customer.
+    pub is_ours: bool = false,
+}
+
+/// There is no key for the call.
+pub struct Missing { pub message: str }
+
+/// What calls remember for each other.
+pub struct Memory {
+    /// Keys that answered 429, and until when they rest.
+    priv resting: Map<str, i64> = Map.new<str, i64>(),
+    /// Whose turn it is among the keys of the environment.
+    priv turn: u64 = 0,
+    /// When a check without a key was last noted, by its kind.
+    priv noted: Map<str, i64> = Map.new<str, i64>(),
+}
+
+pub fn Memory.new() -> Memory { Memory {} }
+
+priv const SHORTEST_REST_MS: i64 = 2_000
+priv const LONGEST_REST_MS: i64 = 10_000
+
+/// `markContentFilterCredentialRateLimited`. A later 429 can make the rest longer, never shorter.
+pub fn Memory.rest(mut m: Memory, id: str, wait_ms: Option<i64>, now_ms: i64) {
+    let until = now_ms + std.num.min(std.num.max(wait_ms ?? 0, SHORTEST_REST_MS), LONGEST_REST_MS)
+    if m.resting.lookup_str(id) is .Some(known) && known >= until { return }
+    m.resting.insert(id.clone(), until)
+}
+
+/// The keys that rest.
+pub fn Memory.at_rest(mut m: Memory, now_ms: i64) -> Vec<str> {
+    let found: Vec<str> = []
+    let over: Vec<str> = []
+    m.resting.for_each { id, until => if until > now_ms { found.push(id.clone()) } else { over.push(id.clone()) } }
+    for id in over { let _ = m.resting.remove(id) }
+    found
+}
+
+pub fn Memory.next_turn(mut m: Memory) -> u64 {
+    m.turn = m.turn.wrapping_add(1)
+    m.turn.wrapping_sub(1)
+}
+
+priv const NOTED_EVERY_MS: i64 = 60_000
+
+/// Whether a check of this kind is to be noted now.
+pub fn Memory.is_news(mut m: Memory, kind: str, now_ms: i64) -> bool {
+    if m.noted.lookup_str(kind) is .Some(at) && now_ms - at < NOTED_EVERY_MS { return false }
+    m.noted.insert(kind.clone(), now_ms)
+    true
+}
+
+/// What a key is wanted for.
+pub struct Wanted {
+    pub provider: str,
+    /// Behind the base URL.
+    pub path: str,
+    /// The model asked, by which health is kept.
+    pub model: str,
+    pub organization_id: str,
+    /// Ids that failed this call.
+    pub avoid: Vec<str> = [],
+    /// With the setting that spreads calls evenly: the keys at a limit of their own.
+    pub spread_past: Option<Vec<str>> = .None,
+}
+
+@derive(Copy, Eq)
+priv enum Whose { Anybodys, Ours, Shared }
+
+/// What was found out about the stored keys.
+priv struct Known {
+    kind: Option<gateway.credentials.Variant>,
+    knows_kind: bool,
+    /// Those that are well.
+    well: Vec<str>,
+}
+
+/// The stored keys a call of ours may run on.
+priv fn ours(rows: Vec<gateway.credentials.KeyRow>) -> Vec<gateway.credentials.KeyRow> { rows.filter { row => !row.customer_only && row.dedicated_to.is_empty() } }
+
+/// Whether a stored key takes the place of the environment, `hasManagedProviderCredential`.
+priv fn replaces_environment(rows: Vec<gateway.credentials.KeyRow>) -> bool { gateway.credentials.scoped(rows, "").any { i => gateway.credentials.supersedes(rows[i]) } }
+
+/// `managedKeyExcludesKind`: whether the kinds a key names leave one out.
+priv fn excludes_kind(row: gateway.credentials.KeyRow) -> bool { !row.audience.is_empty() && ["default", "enterprise", "plans"].any { kind => !row.audience.contains(kind) } }
+
+/// The kind of organization the call is made for. It is only looked up when a key leaves one out.
+priv fn kind_of(mut d: gateway.desk.Desk, rows: Vec<gateway.credentials.KeyRow>, organization_id: str) -> Option<gateway.credentials.Variant> needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    if !rows.any({ row => excludes_kind(row) }) { return .None }
+    let .Some(o) = gateway.svc_account.find_organization_cached_by_id(mut d, organization_id)? else { return .None }
+    .Some(gateway.svc_account.get_licensed_organization_env_variant(d, o))
+}
+
+/// `hasContentFilterCredential`: whether a call could be made at all.
+pub fn has_key(mut d: gateway.desk.Desk, provider: str, organization_id: str) -> bool needs { gateway.desk.Host } {
+    looks_for(mut d, provider, organization_id) ?? false
+}
+
+priv fn looks_for(mut d: gateway.desk.Desk, provider: str, organization_id: str) -> bool needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let all = gateway.svc_keys.managed_rows(mut d, provider)?
+    let has_shared = replaces_environment(all)
+    let rows = ours(all)
+    let has_stored = has_shared || (rows.any { row => row.internal })
+    if has_stored && !rows.any({ row => excludes_kind(row) }) { return true }
+    let .Some(access) = gateway.svc_keys.access_of(d, provider) else { return false }
+    if !has_stored { return d.cfg.environment.key_count(d.cfg.environment.key_variable(access)) > 0 }
+    let kind = kind_of(mut d, rows, organization_id)?
+    gateway.credentials.managed_candidates(rows, access, gateway.credentials.Wanted { provider: provider.clone(), organization: "", model: "", any_model: true, own_call: true, on_behalf_of: kind }).len() > 0
+}
+
+/// `resolveContentFilterCredential`.
+pub fn resolve(mut d: gateway.desk.Desk, wanted: Wanted) -> Key needs { gateway.desk.Host } fails { Missing } {
+    find(mut d, wanted) catch {
+        Missing { message } => fail Missing { message },
+        gateway.auth.Refusal { message, .. } => fail Missing { message },
+        gateway.desk.Unavailable {} => fail Missing { message: "The keys of ${wanted.provider} cannot be read" },
+    }
+}
+
+priv fn find(mut d: gateway.desk.Desk, wanted: Wanted) -> Key needs { gateway.desk.Host } fails { Missing, gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let provider = wanted.provider
+    let all = gateway.svc_keys.managed_rows(mut d, provider)?
+    let has_shared = replaces_environment(all)
+    let rows = ours(all)
+    let known = Known { kind: kind_of(mut d, rows, wanted.organization_id)?, knows_kind: rows.any({ row => excludes_kind(row) }), well: [] }
+    // Health of a key that serves nobody else is not kept by model.
+    for row in rows { if gateway.svc_keys.is_healthy(d, row.id, if row.internal { "" } else { wanted.model }) { known.well.push(row.id.clone()) } }
+    let now = gateway.desk.now_ms(d)
+    let resting = d.world.state.filter_keys.with { mut m => m.at_rest(now) }
+    let preferences: Vec<Vec<str>> = [with(wanted.avoid, resting)]
+    if !resting.is_empty() { preferences.push(wanted.avoid.clone()) }
+    if !wanted.avoid.is_empty() { preferences.push([]) }
+    let variable: str = if has_shared { "" } else if gateway.svc_keys.access_of(d, provider) is .Some(access) { d.cfg.environment.key_variable(access) } else { "" }
+    let count = if has_shared { 0 } else { d.cfg.environment.key_count(variable) }
+    let start = if has_shared { 0 } else { d.world.state.filter_keys.with { mut m => m.next_turn() } }
+
+    if wanted.spread_past is .Some(limited) && !limited.is_empty() {
+        let passed = with(preferences[0], limited)
+        for whose in [Whose.Ours, Whose.Shared] { if stored(mut d, wanted, known, passed, whose, true)? is .Some(key) { return key } }
+        let free: Vec<u64> = []
+        for index in 0..count { if !passed.contains("env:$index") && is_env_well(d, variable, index, wanted.model) { free.push(index) } }
+        if !free.is_empty() { return from_environment(d, wanted, free[start % free.len()])? }
+    }
+    if rows.any({ row => row.internal }) {
+        for healthy_only in [true, false] {
+            for passed in preferences {
+                for whose in [Whose.Ours, Whose.Shared] { if stored(mut d, wanted, known, passed, whose, healthy_only)? is .Some(key) { return key } }
+                if first_env(passed, start, count) is .Some(index) { return from_environment(d, wanted, index)? }
+            }
+        }
+    } else {
+        for passed in preferences {
+            if has_shared {
+                if stored(mut d, wanted, known, passed, .Anybodys, false)? is .Some(key) { return key }
+            } else if first_env(passed, start, count) is .Some(index) {
+                return from_environment(d, wanted, index)?
+            }
+        }
+        if !has_shared {
+            let credential = gateway.svc_keys.get_provider_env(d, provider, .Default, "")?
+            return Key { id: "env:${credential.index}", url: url_of(d, wanted, credential), credential }
+        }
+    }
+    fail Missing { message: "No managed credential available for provider: $provider (content filter)" }
+}
+
+priv fn with(ids: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let all = ids.clone()
+    for id in more { if !all.contains(id) { all.push(id.clone()) } }
+    all
+}
+
+priv fn is_env_well(d: gateway.desk.Desk, variable: str, index: u64, scope: str) -> bool needs { gateway.desk.Host } {
+    let now = gateway.desk.now_ms(d)
+    d.world.state.health.with { mut h => h.is_healthy(gateway.health.env_key(variable, index), scope, now) }
+}
+
+/// The first key from `start` on that is not passed over.
+priv fn first_env(passed: Vec<str>, start: u64, count: u64) -> Option<u64> {
+    for offset in 0..count {
+        let index = (start % count + offset) % count
+        if !passed.contains("env:$index") { return .Some(index) }
+    }
+    .None
+}
+
+priv fn from_environment(d: gateway.desk.Desk, wanted: Wanted, index: u64) -> Key fails { gateway.auth.Refusal } {
+    let credential = gateway.svc_keys.get_provider_env_at(d, wanted.provider, .Default, index)?
+    Key { id: "env:$index", url: url_of(d, wanted, credential), credential }
+}
+
+priv fn stored(mut d: gateway.desk.Desk, wanted: Wanted, known: Known, passed: Vec<str>, whose: Whose, healthy_only: bool) -> Option<Key>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let options = gateway.svc_keys.Options {
+        scope: wanted.model.clone(),
+        excluded_ids: passed.clone(),
+        rotation: if wanted.spread_past is .Some(_) { .Evenly } else { .EveryCall },
+        own_call: true,
+        on_behalf_of: known.kind,
+    }
+    // A key that leaves a kind out since they were looked up cannot be judged, so it waits for the next call.
+    let found = gateway.svc_keys.find_managed_provider_key(mut d, wanted.provider, options, { row =>
+        (known.knows_kind || !excludes_kind(row)) && (whose is .Anybodys || (whose is .Ours) == row.internal) && (!healthy_only || known.well.contains(row.id))
+    })?
+    let .Some(row) = found else { return .None }
+    let credential = gateway.svc_keys.read_provider_key(d, row)?
+    .Some(Key { id: row.id.clone(), url: url_of(d, wanted, credential), credential, is_ours: row.internal })
+}
+
+priv fn url_of(d: gateway.desk.Desk, wanted: Wanted, credential: gateway.credentials.Credential) -> str {
+    let base = gateway.calls.base_url(d.catalogue.provider(wanted.provider), credential, d.cfg.environment) ?? ""
+    "$base${wanted.path}"
+}
+
+// What became of a call
+
+priv const CALLS_KEY: str = "internal_credential_calls"
+
+/// `countInternalCall`: one call on a stored key, for the dashboard of keys. `status` is 0 when nobody answered.
+pub fn count_call(d: gateway.desk.Desk, id: str, model: str, status: u64, text: str) needs { gateway.desk.Host } {
+    if id.starts_with("env:") { return }
+    let outcome: str = if status >= 200 && status < 300 {
+        "ok"
+    } else if status == 0 {
+        "upstream_error"
+    } else {
+        match gateway.retry.reason_of(status, text) {
+            .ClientError => "client_error",
+            .UpstreamError => "upstream_error",
+            // The provider refused the content, which is an answer.
+            .ContentFilter => "ok",
+            _ => "gateway_error",
+        }
+    }
+    let hour = gateway.desk.now_ms(d) / 3_600_000
+    gateway.desk.later(d, .Redis([["hincrby", CALLS_KEY.clone(), "$hour|$id|$outcome|$model", "1"], ["expire", CALLS_KEY.clone(), "604800"]]))
+}
+
+/// `reportContentFilterCredentialResult`. Customers say how the shared keys fare; a key of ours has nobody else to do so.
+pub fn report(d: gateway.desk.Desk, key: Key, model: str, status: u64, text: str) needs { gateway.desk.Host } {
+    count_call(d, key.id, model, status, text)
+    if !key.is_ours { return }
+    if status >= 200 && status < 300 {
+        gateway.svc_keys.report_key_success(d, key.credential, "")
+    } else if status == 429 {
+        rest(d, key.id, .None)
+    } else {
+        let was_well = gateway.svc_keys.is_key_healthy(d, key.credential, "")
+        gateway.svc_keys.report_key_error(d, key.credential, status, text, "")
+        if was_well && !gateway.svc_keys.is_key_healthy(d, key.credential, "") {
+            gateway.desk.tell(d, gateway.journal.error("Internal-only credential unhealthy, using the shared ones").text("providerKeyId", key.id).count("status", status))
+        }
+    }
+}
+
+/// Keeps a key that answered 429 out of the next calls for a few seconds.
+pub fn rest(d: gateway.desk.Desk, id: str, wait_ms: Option<i64>) needs { gateway.desk.Host } {
+    let now = gateway.desk.now_ms(d)
+    d.world.state.filter_keys.with { mut m => m.rest(id, wait_ms, now) }
+}
+
+/// `reportSkippedContentCheck`: notes that nobody looks at a request because there is no key for its classifier. `check` is
+/// `deciding`, or `images` for those it leaves to OpenAI.
+pub fn note_skipped(mut d: gateway.desk.Desk, classifier: gateway.safety_plan.Classifier, check: str, organization_id: str) needs { gateway.desk.Host } {
+    // The others are off in the EU on purpose.
+    if d.cfg.is_eu && !(classifier is .Internal) { return }
+    let kind: str = "unknown"
+    let found = try gateway.svc_account.find_organization_cached_by_id(mut d, organization_id)
+    if found is .Ok(organization) {
+        kind = if organization is .Some(o) {
+            match gateway.svc_account.get_licensed_organization_env_variant(d, o) {
+                .Default => "default",
+                .Enterprise => "enterprise",
+                .Plans => "plans",
+            }
+        } else { "default" }
+    }
+    let now = gateway.desk.now_ms(d)
+    let name: str = classifier.name().to_owned()
+    gateway.desk.count(d, .More { name: .SkippedChecks, values: gateway.metrics.all_of([name, check, kind]), by: 1.0 })
+    let is_news = d.world.state.filter_keys.with { mut m => m.is_news("$name,$check,$kind", now) }
+    if is_news {
+        let line = gateway.journal.warn("Content check skipped: no credential").text("classifier", name).text("check", check).text("organizationKind", kind)
+        gateway.desk.tell(d, line.text("organizationId", organization_id))
+    }
+}

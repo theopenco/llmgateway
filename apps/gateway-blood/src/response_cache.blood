@@ -1,0 +1,670 @@
+/// Answers a project has kept for a while, so that the same request is not asked twice (`packages/cache/src/cache.ts` and
+/// chat.ts from `cachingEnabled` on). They lie in the Redis for bulk data, where both gateways find what the other one
+/// wrote: names, keys and shape are those of TypeScript.
+///
+/// The reactor writes down what the request comes to, a thread looks for it, and the same goes for what is kept.
+namespace gateway.response_cache
+
+/// What one request has to do with the cache.
+pub struct State {
+    /// How long its project keeps answers. None when they are not for this request.
+    pub seconds: Option<u64> = .None,
+    /// The name its answer is kept by, once somebody has looked.
+    pub key: str = "",
+    /// The answer that was there.
+    pub found: Option<Found> = .None,
+    /// The events the client of a stream was sent, and when.
+    priv sent: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv marks: Vec<Mark> = [],
+    priv began_ms: i64 = 0,
+    /// The next piece of a stream that is sent again, whether its time has come, and when the one before was sent.
+    priv next: u64 = 0,
+    priv is_due: bool = false,
+    priv last_ms: f64 = 0.0,
+}
+
+pub fn State.new() -> State { State {} }
+
+/// Up to where the events were sent at a moment of the stream.
+@derive(Copy)
+pub struct Mark {
+    pub end: u64,
+    pub ms: i64,
+}
+
+/// A kept answer, with what its log row says.
+pub struct Found {
+    pub usage: gateway.types.Usage = gateway.types.Usage {},
+    pub content: Option<str> = .None,
+    pub reasoning: Option<str> = .None,
+    pub finish_reason: Option<str> = .None,
+    pub calls_json: Option<str> = .None,
+    pub size: u64 = 0,
+    pub form: Form,
+}
+
+pub enum Form {
+    Whole(Vec<gateway.value.Field>),
+    Events { pieces: Vec<Piece>, has_details: bool },
+}
+
+/// One event of a stream.
+pub struct Piece {
+    pub data: str,
+    pub event: str = "",
+    pub id: str,
+    pub ms: f64,
+    /// Whether it carries the usage or the metadata, which belong to the request that was answered first.
+    pub has_details: bool = false,
+}
+
+// The work of a thread
+
+pub enum Job {
+    /// Looks for the answer to what `asked` describes.
+    Look { project_id: str, asked: std.bytes.Bytes, streamed: bool },
+    Keep { key: str, seconds: u64, answer: Answer },
+}
+
+pub enum Answer {
+    Whole(std.bytes.Bytes),
+    Events { sent: std.bytes.Bytes, marks: Vec<Mark>, model: str, provider: str, finish_reason: str, duration_ms: i64 },
+}
+
+pub enum Outcome {
+    Looked { key: str, found: Option<Found> },
+    Kept,
+}
+
+pub fn run(mut d: gateway.desk.Desk, move job: Job) -> Outcome needs { gateway.desk.Host } {
+    match move job {
+        .Look { project_id, asked, streamed } => {
+            let key = key_of(project_id, asked, streamed)
+            let reply: Option<gateway.desk.Reply> = try gateway.desk.storage(mut d, ["get", key.clone()])
+            if reply is .None { gateway.desk.note(d, "the response cache does not answer") }
+            let found: Option<Found> = if reply is .Some(.Text(json)) { read(json, streamed) } else { .None }
+            .Looked { key, found }
+        },
+        .Keep { key, seconds, answer } => {
+            let json = match move answer {
+                .Whole(whole) => whole.into_str_lossy(),
+                .Events { sent, marks, model, provider, finish_reason, duration_ms } => {
+                    let out = std.bytes.Bytes.with_capacity(sent.len() + sent.len() / 2 + 256)
+                    push_events(mut out, sent, marks, model, provider, finish_reason, duration_ms)
+                    out.into_str_lossy()
+                },
+            }
+            let done: Option<gateway.desk.Reply> = try gateway.desk.storage(mut d, ["set", key, json, "EX", "$seconds"])
+            if done is .None { gateway.desk.note(d, "the response cache takes no answer") }
+            .Kept
+        },
+    }
+}
+
+/// `generateCacheKey`, `generateStreamingCacheKey`.
+pub fn key_of(project_id: str, asked: [u8], streamed: bool) -> str {
+    let out: str = if streamed { "stream:$project_id:" } else { "$project_id:" }
+    let digest = std.crypto.sha256(asked)
+    std.enc.push_hex(mut out, digest, digest.len())
+    out
+}
+
+/// The entry for a stream. `sent` are events as they went to the client.
+pub fn push_events(mut out: std.bytes.Bytes, sent: [u8], marks: Vec<Mark>, model: str, provider: str, finish_reason: str, duration_ms: i64) {
+    out.push_str("{\"chunks\":[")
+    let count: u64 = 0
+    let at: u64 = 0
+    let mark: u64 = 0
+    while at < sent.len() {
+        let end = std.bytes.find(sent, at, sent.len(), b"\n\n")
+        while mark + 1 < marks.len() && marks[mark].end <= at { mark += 1 }
+        if count > 0 { out.push_byte(',') }
+        push_event(mut out, sent[at..end], if mark < marks.len() { marks[mark].ms } else { duration_ms })
+        count += 1
+        at = std.num.min(end + 2, sent.len())
+    }
+    out.push_str("],\"metadata\":{\"model\":")
+    gateway.js.push_str(mut out, model)
+    out.push_str(",\"provider\":")
+    gateway.js.push_str(mut out, provider)
+    out.push_str(",\"finishReason\":")
+    gateway.js.push_str(mut out, finish_reason)
+    out.push_str(",\"totalChunks\":")
+    out.push_u64(count)
+    out.push_str(",\"duration\":")
+    out.push_i64(duration_ms)
+    out.push_str(",\"completed\":true}}")
+}
+
+priv fn push_event(mut out: std.bytes.Bytes, lines: [u8], ms: i64) {
+    out.push_str("{\"data\":")
+    gateway.js.push_bytes(mut out, line_of(lines, "data: ") ?? b"")
+    out.push_str(",\"eventId\":")
+    let id = line_of(lines, "id: ") ?? b""
+    if id.is_empty() { out.push_str("null") } else { out.push_bytes(id) }
+    if line_of(lines, "event: ") is .Some(name) {
+        out.push_str(",\"event\":")
+        gateway.js.push_bytes(mut out, name)
+    }
+    out.push_str(",\"timestamp\":")
+    out.push_i64(ms)
+    out.push_byte('}')
+}
+
+/// What stands behind `name` in an event. Its data are JSON or `[DONE]`, so each is one line.
+priv fn line_of(lines: [u8], name: str) -> Option<[u8]> from { lines } {
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = std.bytes.find_byte(lines, at, lines.len(), '\n')
+        if std.bytes.starts_with(lines[at..end], name) { return .Some(lines[(at + name.len())..end]) }
+        at = end + 1
+    }
+    .None
+}
+
+// Reading what was kept
+
+/// None for what TypeScript would not take for an answer either.
+pub fn read(json: [u8], streamed: bool) -> Option<Found> {
+    let kept = gateway.value.parse(json) catch { std.json.Bad { .. } => return .None }
+    if streamed { read_events(kept) } else { read_whole(move kept) }
+}
+
+priv fn read_whole(move kept: gateway.value.Value) -> Option<Found> {
+    let found = Found { form: .Whole([]) }
+    if gateway.value.get(kept, "usage") is .Some(usage) {
+        found.usage = gateway.types.Usage {
+            prompt_tokens: count_at(usage, "prompt_tokens"),
+            completion_tokens: count_at(usage, "completion_tokens"),
+            total_tokens: count_at(usage, "total_tokens"),
+            reasoning_tokens: count_at(usage, "reasoning_tokens"),
+        }
+        read_details(mut found.usage, usage)
+    }
+    let content: Option<str> = .None
+    let refusal: str = ""
+    if gateway.value.get(kept, "choices") is .Some(.List(choices)) {
+        for choice in choices {
+            let .Some(message) = gateway.value.get(choice, "message") else { continue }
+            add(mut content, message, "content")
+            refusal.push(gateway.value.text_at(message, "refusal") ?? "")
+            add(mut found.reasoning, message, "reasoning")
+        }
+        if choices.get_view(0) is .Some(first) {
+            found.finish_reason = if gateway.value.text_at(first, "finish_reason") is .Some(reason) { .Some(reason.to_owned()) } else { .None }
+            if gateway.value.get(first, "message") is .Some(message) && gateway.value.get(message, "tool_calls") is .Some(calls) && !gateway.value.is_nullish(calls) {
+                found.calls_json = .Some(gateway.value.to_json(calls).into_str_lossy())
+            }
+        }
+    }
+    found.size = gateway.halves.len(content ?? "") + gateway.halves.len(refusal) + gateway.halves.len(found.reasoning ?? "") + 500
+    found.content = with_refusal(content, refusal)
+    match move kept {
+        .Object(fields) => {
+            found.form = .Whole(fields)
+            .Some(found)
+        },
+        _ => .None,
+    }
+}
+
+priv fn read_events(kept: gateway.value.Value) -> Option<Found> {
+    let metadata = gateway.value.get(kept, "metadata")?
+    if !gateway.value.is_truthy(gateway.value.or_undefined(gateway.value.get(metadata, "completed"))) { return .None }
+    let .Some(.List(chunks)) = gateway.value.get(kept, "chunks") else { return .None }
+    let found = Found { form: .Whole([]) }
+    let content: str = ""
+    let refusal: str = ""
+    let reasoning: str = ""
+    let pieces: Vec<Piece> = []
+    let has_details = false
+    for chunk in chunks {
+        let piece = Piece {
+            data: (gateway.value.text_at(chunk, "data") ?? "").to_owned(),
+            event: (gateway.value.text_at(chunk, "event") ?? "").to_owned(),
+            id: "${count_at(chunk, "eventId") ?? 0}",
+            ms: if gateway.value.get(chunk, "timestamp") is .Some(.Number(ms)) { ms } else { 0.0 },
+        }
+        found.size += gateway.halves.len(piece.data) + 50
+        if piece.data != "[DONE]" {
+            let said = gateway.value.parse_again(piece.data) ?? .Null
+            if gateway.value.get(said, "choices") is .Some(.List(choices)) {
+                for choice in choices {
+                    let .Some(delta) = gateway.value.get(choice, "delta") else { continue }
+                    content.push(gateway.value.text_at(delta, "content") ?? "")
+                    refusal.push(gateway.value.text_at(delta, "refusal") ?? "")
+                    reasoning.push(gateway.value.text_at(delta, "reasoning") ?? "")
+                }
+            }
+            if gateway.value.get(said, "usage") is .Some(usage) { take_usage(mut found.usage, usage) }
+            piece.has_details = gateway.value.get(said, "usage").is_some() || gateway.value.get(said, "metadata").is_some()
+            has_details = has_details || piece.has_details
+        }
+        pieces.push(piece)
+    }
+    let whole = with_refusal(.Some(content), refusal)
+    found.content = if whole is .Some(text) && !text.is_empty() { .Some(text.clone()) } else { .None }
+    found.reasoning = if reasoning.is_empty() { .None } else { .Some(reasoning) }
+    found.finish_reason = if gateway.value.text_at(metadata, "finishReason") is .Some(reason) { .Some(reason.to_owned()) } else { .None }
+    if gateway.value.get(metadata, "toolResults") is .Some(calls) && !gateway.value.is_nullish(calls) { found.calls_json = .Some(gateway.value.to_json(calls).into_str_lossy()) }
+    found.form = .Events { pieces, has_details }
+    .Some(found)
+}
+
+/// The counts of one event: the last that says something counts, and zero says nothing.
+priv fn take_usage(mut known: gateway.types.Usage, usage: gateway.value.Value) {
+    if told(usage, "prompt_tokens") is .Some(n) { known.prompt_tokens = .Some(n) }
+    if told(usage, "completion_tokens") is .Some(n) { known.completion_tokens = .Some(n) }
+    if told(usage, "total_tokens") is .Some(n) { known.total_tokens = .Some(n) }
+    if told(usage, "reasoning_tokens") is .Some(n) { known.reasoning_tokens = .Some(n) }
+    let cached = known.cached_tokens
+    read_details(mut known, usage)
+    if (known.cached_tokens ?? 0) == 0 { known.cached_tokens = cached }
+}
+
+/// `prompt_tokens_details`. What it does not have stays as it was.
+priv fn read_details(mut known: gateway.types.Usage, usage: gateway.value.Value) {
+    let .Some(details) = gateway.value.get(usage, "prompt_tokens_details") else { return }
+    if count_at(details, "cached_tokens") is .Some(n) { known.cached_tokens = .Some(n) }
+    let written = count_at(details, "cache_write_tokens")
+    if written is .None { written = count_at(details, "cache_creation_tokens") }
+    if written is .Some(_) { known.cache_write_tokens = written }
+    if gateway.value.get(details, "cache_creation") is .Some(ages) {
+        if count_at(ages, "ephemeral_5m_input_tokens") is .Some(n) { known.cache_write_5m_tokens = .Some(n) }
+        if count_at(ages, "ephemeral_1h_input_tokens") is .Some(n) { known.cache_write_1h_tokens = .Some(n) }
+    }
+    if count_at(details, "audio_tokens") is .Some(n) { known.audio_tokens = .Some(n) }
+}
+
+priv fn told(value: gateway.value.Value, key: str) -> Option<u64> { if count_at(value, key) is .Some(n) && n > 0 { .Some(n) } else { .None } }
+
+priv fn count_at(value: gateway.value.Value, key: str) -> Option<u64> {
+    let .Some(.Number(x)) = gateway.value.get(value, key) else { return .None }
+    if x >= 0.0 && x <= 9_007_199_254_740_991.0 { .Some(x.to_u64()) } else { .None }
+}
+
+priv fn add(mut into: Option<str>, message: gateway.value.Value, key: str) {
+    let .Some(more) = gateway.value.text_at(message, key) else { return }
+    let text = std.mem.take(mut into) ?? ""
+    text.push(more)
+    into = .Some(text)
+}
+
+/// `withRefusal`.
+priv fn with_refusal(move content: Option<str>, refusal: str) -> Option<str> {
+    if refusal.is_empty() { return content }
+    let text = content ?? ""
+    if !text.is_empty() { text.push("\n\n") }
+    text.push(refusal)
+    .Some(text)
+}
+
+// What the client gets
+
+/// What a repeated answer says about the request it goes to.
+pub struct Now {
+    pub request_id: str,
+    pub log_id: str,
+    pub organization_id: str,
+    pub project_id: str,
+    pub discount: Option<f64>,
+    pub requested_tier: Option<str> = .None,
+    /// Whether another endpoint of the gateway asked, which wants to know where a refusal stood.
+    pub shows_order: bool = false,
+}
+
+/// What the log row of a request that is looked into says it got, as JSON.
+pub fn as_logged(found: Found, now: Now) -> str {
+    let out = std.bytes.Bytes.with_capacity(1_024)
+    match found.form {
+        .Whole(kept) => {
+            let own = now.clone()
+            own.shows_order = true
+            push_whole(mut out, kept, own)
+            out.into_str_lossy()
+        },
+        .Events { pieces, .. } => {
+            let units: u64 = 0
+            for piece in pieces {
+                if units >= gateway.raw_log.MOST_UNITS { break }
+                let from = out.len()
+                if !piece.event.is_empty() { out.push_str("event: ${piece.event}\n") }
+                out.push_str("data: ")
+                out.push_str(piece.data)
+                if piece.id != "0" { out.push_str("\nid: ${piece.id}") }
+                out.push_str("\n\n")
+                units += gateway.js.utf16_len(out.view_of()[from..])
+            }
+            gateway.raw_log.text_of(out)
+        },
+    }
+}
+
+/// The kept answer with the names of this request, and free of charge.
+pub fn push_whole(mut out: std.bytes.Bytes, kept: Vec<gateway.value.Field>, now: Now) {
+    let fields = kept.clone()
+    gateway.value.set(mut fields, "usage", free_usage(gateway.value.or_undefined(gateway.value.get_in(kept, "usage"))))
+    if gateway.value.get_in(kept, "metadata") is .Some(.Object(known)) {
+        let metadata = known.clone()
+        for name in ["request_id", "log_id", "organization_id", "project_id", "discount"] { gateway.value.drop_key(mut metadata, name) }
+        gateway.value.set(mut metadata, "request_id", .Text(now.request_id.clone()))
+        push_names(mut metadata, now)
+        gateway.value.set(mut metadata, "cached", .Bool(true))
+        gateway.value.set(mut fields, "metadata", .Object(metadata))
+    }
+    if !now.shows_order { hide_order(mut fields) }
+    gateway.value.append_json(mut out, .Object(fields))
+}
+
+/// `stripRefusalOrderFlag`.
+priv fn hide_order(mut fields: Vec<gateway.value.Field>) {
+    let .Some(.List(choices)) = gateway.value.get_in(fields, "choices") else { return }
+    let shown: Vec<gateway.value.Value> = []
+    for choice in choices {
+        if choice is .Object(parts) && gateway.value.get_in(parts, "message") is .Some(.Object(said)) {
+            let message = said.clone()
+            gateway.value.drop_key(mut message, "refusal_before_content")
+            let rest = parts.clone()
+            gateway.value.set(mut rest, "message", .Object(message))
+            shown.push(.Object(rest))
+        } else {
+            shown.push(choice.clone())
+        }
+    }
+    gateway.value.set(mut fields, "choices", .List(shown))
+}
+
+priv fn push_names(mut metadata: Vec<gateway.value.Field>, now: Now) {
+    if !now.log_id.is_empty() { gateway.value.set(mut metadata, "log_id", .Text(now.log_id.clone())) }
+    if !now.organization_id.is_empty() { gateway.value.set(mut metadata, "organization_id", .Text(now.organization_id.clone())) }
+    if !now.project_id.is_empty() { gateway.value.set(mut metadata, "project_id", .Text(now.project_id.clone())) }
+    gateway.value.set(mut metadata, "discount", if now.discount is .Some(x) { .Number(x) } else { .Null })
+}
+
+/// `zeroCostsOnCachedResponseUsage`.
+priv fn free_usage(move usage: gateway.value.Value) -> gateway.value.Value {
+    match move usage {
+        .Object(known) => {
+            let fields = known
+            if gateway.value.get_in(fields, "cost") is .Some(.Number(_)) { gateway.value.set(mut fields, "cost", .Number(0.0)) }
+            if gateway.value.get_in(fields, "cost_details") is .Some(.Object(parts)) {
+                let free: Vec<gateway.value.Field> = []
+                for part in parts { free.push(gateway.value.named(part.key, if part.value is .Number(_) { .Number(0.0) } else { part.value.clone() })) }
+                gateway.value.set(mut fields, "cost_details", .Object(free))
+            }
+            .Object(fields)
+        },
+        other => other,
+    }
+}
+
+/// One event of a kept stream. Without any that has details, the client hears of them before the end.
+pub fn push_piece(mut out: std.bytes.Bytes, piece: Piece, has_details: bool, now: Now) {
+    if !has_details && piece.data == "[DONE]" {
+        out.push_str("data: {\"metadata\":")
+        gateway.value.append_json(mut out, .Object(details_of([], now)))
+        out.push_str("}\nid: ${piece.id}-metadata\n\n")
+    }
+    if !piece.event.is_empty() { out.push_str("event: ${piece.event}\n") }
+    out.push_str("data: ")
+    let said: gateway.value.Value = if piece.has_details { gateway.value.parse_again(piece.data) ?? .Null } else { .Null }
+    if said is .Object(fields) { push_details(mut out, fields, now) } else { out.push_str(piece.data) }
+    out.push_str("\nid: ${piece.id}\n\n")
+}
+
+priv fn push_details(mut out: std.bytes.Bytes, said: Vec<gateway.value.Field>, now: Now) {
+    let fields = said.clone()
+    if gateway.value.get_in(said, "usage") is .Some(usage) { gateway.value.set(mut fields, "usage", free_usage(usage.to_owned())) }
+    let known: Vec<gateway.value.Field> = if gateway.value.get_in(said, "metadata") is .Some(.Object(metadata)) { metadata.clone() } else { [] }
+    gateway.value.set(mut fields, "metadata", .Object(details_of(move known, now)))
+    gateway.value.append_json(mut out, .Object(fields))
+}
+
+priv fn details_of(move known: Vec<gateway.value.Field>, now: Now) -> Vec<gateway.value.Field> {
+    let metadata = known
+    push_names(mut metadata, now)
+    if now.requested_tier is .Some(tier) {
+        gateway.value.set(mut metadata, "requested_service_tier", .Text(tier.clone()))
+        gateway.value.set(mut metadata, "used_service_tier", .Null)
+    }
+    gateway.value.set(mut metadata, "cached", .Bool(true))
+    metadata
+}
+
+// What was asked
+
+/// Everything about a request that its answer depends on, as TypeScript prints it.
+pub fn push_asked(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, provider: str, model: str) {
+    let from = out.len()
+    out.push_str("{\"provider\":")
+    gateway.js.push_str(mut out, provider)
+    text(mut out, "model", .Some(model))
+    json(mut out, "messages", .Some(req.messages_json))
+    number(mut out, "temperature", req.temperature)
+    number(mut out, "max_tokens", req.max_tokens)
+    number(mut out, "top_p", req.top_p)
+    number(mut out, "frequency_penalty", req.frequency_penalty)
+    number(mut out, "presence_penalty", req.presence_penalty)
+    json(mut out, "response_format", opt(req.response_format_json))
+    if !req.empty_tools { json(mut out, "tools", gateway.chat_request.tools_json(req)) }
+    json(mut out, "tool_choice", gateway.chat_request.tool_choice_json(req))
+    if req.parallel_tool_calls is .Some(on) { json(mut out, "parallel_tool_calls", .Some(if on { "true" } else { "false" })) }
+    if req.search is .Some(search) { push_search(mut out, search) }
+    text(mut out, "reasoning_effort", opt(req.reasoning_effort))
+    number(mut out, "reasoning_max_tokens", req.reasoning_max_tokens)
+    if req.reasoning_context is .Some(context) && context != "auto" { text(mut out, "reasoning_context", .Some(context)) }
+    text(mut out, "reasoning_mode", opt(req.reasoning_mode))
+    text(mut out, "prompt_cache_key", opt(req.prompt_cache_key))
+    text(mut out, "prompt_cache_retention", opt(req.prompt_cache_retention))
+    json(mut out, "prompt_cache_options", opt(req.prompt_cache_options_json))
+    number(mut out, "n", req.n)
+    text(mut out, "service_tier", opt(req.service_tier))
+    if gateway.safeguards.wanted(req) is .Some(wanted) {
+        out.push_str(",\"anthropic_safeguards\":{\"safeguards\":${wanted.json},\"betas\":")
+        texts(mut out, wanted.betas)
+        out.push_byte('}')
+    }
+    if req.caller.origin() == "messages" { json(mut out, "messages_endpoint", .Some("true")) }
+    text(mut out, "verbosity", opt(req.verbosity))
+    text(mut out, "effort", opt(req.effort))
+    json(mut out, "image_config", opt(req.image_config_json))
+    json(mut out, "sensitive_word_check", opt(req.sensitive_word_check_json))
+    if !req.plugins.is_empty() {
+        out.push_str(",\"plugins\":[")
+        for i in 0..req.plugins.len() {
+            out.push_str(if i == 0 { "{\"id\":" } else { ",{\"id\":" })
+            gateway.js.push_str(mut out, req.plugins[i])
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    json(mut out, "stop", opt(req.stop_json))
+    number(mut out, "seed", req.seed)
+    out.push_byte('}')
+    if req.has_halves { gateway.halves.unmark(mut out, from) }
+}
+
+priv fn push_search(mut out: std.bytes.Bytes, search: gateway.search.Tool) {
+    out.push_str(",\"webSearchTool\":{\"type\":\"web_search\"")
+    json(mut out, "user_location", opt(search.location_json))
+    if !search.context_size.is_empty() { text(mut out, "search_context_size", .Some(search.context_size)) }
+    number(mut out, "max_uses", search.max_uses)
+    if search.names_allowed {
+        out.push_str(",\"allowed_domains\":")
+        texts(mut out, search.allowed_domains)
+    }
+    if search.names_blocked {
+        out.push_str(",\"blocked_domains\":")
+        texts(mut out, search.blocked_domains)
+    }
+    out.push_str(if search.forced { ",\"forced\":true" } else { ",\"forced\":false" })
+    if search.cached_only { out.push_str(",\"external_web_access\":false") }
+    out.push_byte('}')
+}
+
+priv fn opt(value: Option<str>) -> Option<view str> from { value } { if value is .Some(found) { .Some(found) } else { .None } }
+
+priv fn json(mut out: std.bytes.Bytes, name: str, value: Option<view str>) {
+    let .Some(known) = value else { return }
+    out.push_str(",\"$name\":")
+    out.push_str(known)
+}
+
+priv fn text(mut out: std.bytes.Bytes, name: str, value: Option<view str>) {
+    let .Some(known) = value else { return }
+    out.push_str(",\"$name\":")
+    gateway.js.push_str(mut out, known)
+}
+
+priv fn number(mut out: std.bytes.Bytes, name: str, value: Option<f64>) {
+    let .Some(known) = value else { return }
+    out.push_str(",\"$name\":")
+    gateway.js.push_number(mut out, known)
+}
+
+priv fn texts(mut out: std.bytes.Bytes, list: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..list.len() {
+        if i > 0 { out.push_byte(',') }
+        gateway.js.push_str(mut out, list[i])
+    }
+    out.push_byte(']')
+}
+
+// Steps of a chat
+
+/// Whether answers are kept for this request. `row` are the settings of its project.
+pub fn take_settings(r: gateway.server.Reactor, mut c: gateway.chat.Chat, row: std.json.DocNode) {
+    let is_on = if row.at(0) is .Some(cell) { cell.as_bool() ?? false } else { false }
+    if !is_on || c.no_cache || r.cfg.is_eu || !c.request.models.is_empty() || c.request.max_input_price is .Some(_) || c.request.max_output_price is .Some(_) { return }
+    if c.organization is .Some(o) && (o.plans.dev != "none" || o.plans.was_coding) { return }
+    // What draws on the sessions of one member is for nobody else, and a kept picture would never be screened.
+    if gateway.session_share.settings_of(r, c) is .Some(_) || c.media.screens_drawn { return }
+    let seconds = if row.at(1) is .Some(cell) { cell.as_f64() ?? 0.0 } else { 0.0 }
+    c.cache.seconds = .Some(if seconds >= 1.0 && seconds <= 2_147_483_647.0 { seconds.to_u64() } else { DEFAULT_SECONDS })
+}
+
+priv const DEFAULT_SECONDS: u64 = 60
+
+/// Has a thread look for an answer. False when none is kept for this request.
+pub fn ask(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    if c.cache.seconds is .None { return false }
+    let asked = std.bytes.Bytes.with_capacity(c.request.messages_json.len() + 1_024)
+    push_asked(mut asked, c.request, gateway.attempt.provider_of(r, c), gateway.attempt.model_of(r, c))
+    gateway.chat.to(r, mut c, .CacheLook)
+    gateway.errands.send(mut r, f, .Cached(.Look { project_id: c.project_id.clone(), asked, streamed: gateway.drawing.wants_stream(c) }))
+    true
+}
+
+/// Notes what `r.scratch` holds for the client, for an answer that may be kept.
+pub fn note(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    if c.cache.key.is_empty() || r.scratch.len() == 0 { return }
+    c.cache.sent.push_bytes(r.scratch)
+    c.cache.marks.push(Mark { end: c.cache.sent.len(), ms: r.now_ms - c.cache.began_ms })
+}
+
+pub fn begin_stream(r: gateway.server.Reactor, mut c: gateway.chat.Chat) { c.cache.began_ms = r.now_ms }
+
+/// Has a thread keep the answer. False when it is not one to give again.
+pub fn keep(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, meta: gateway.completion.Meta) -> bool {
+    let .Some(seconds) = c.cache.seconds else { return false }
+    if c.cache.key.is_empty() || r.cfg.node_env == "test" || c.attempt.canceled || c.attempt.broken is .Some(_) { return false }
+    let .Some(verdict) = c.attempt.verdict else { return false }
+    let reason = verdict.finish_reason.clone() ?? ""
+    // The caller has to try again after that one.
+    if reason == "schema_enforcement_failed" { return false }
+    let answer: Answer = .Whole(std.bytes.Bytes.new())
+    if c.request.stream {
+        if reason.is_empty() { return false }
+        answer = .Events {
+            sent: std.mem.replace(mut c.cache.sent, std.bytes.Bytes.new()),
+            marks: std.mem.take(mut c.cache.marks),
+            model: gateway.attempt.model_of(r, c),
+            provider: gateway.attempt.provider_of(r, c),
+            finish_reason: reason,
+            duration_ms: c.attempt.finished_ms - c.attempt.called_ms,
+        }
+    } else {
+        if verdict.failed || c.drawing.pretends { return false }
+        let out = std.bytes.Bytes.with_capacity(1_024)
+        let bare = meta.clone()
+        bare.is_bare = true
+        bare.routing = attempts_of(c)
+        if c.attempt.reply is .Some(reply) && c.bill.settled is .Some(settled) { gateway.completion.push(mut out, reply.ordered(), bare, settled.told()) }
+        answer = .Whole(out)
+    }
+    gateway.chat.to(r, mut c, .CacheKept)
+    gateway.errands.send(mut r, f, .Cached(.Keep { key: c.cache.key.clone(), seconds, answer }))
+    true
+}
+
+/// The attempts without the key and the log row of each (`sanitizeRoutingAttempts`).
+priv fn attempts_of(c: gateway.chat.Chat) -> str {
+    let attempts = c.attempt.list.clone()
+    for attempt in mut attempts {
+        attempt.key_hash = ""
+        attempt.log_id = ""
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    gateway.choose.push_attempts(mut out, attempts)
+    out.into_str_lossy()
+}
+
+/// The counts and costs of an answer nobody was asked for: it is free, but its row still says how it is priced.
+pub fn price(r: gateway.server.Reactor, c: gateway.chat.Chat, found: Found, discount: gateway.costs.Multiplier) -> gateway.costs.Settled {
+    let terms = gateway.costs.Terms { now_ms: r.now_ms, explicit_cache: c.request.has_cache_markers }
+    let costs = gateway.costs.calculate(r.prices[c.attempt.route], found.usage, "", "", discount, terms, false)
+    if r.unbilled[c.attempt.route] { costs = gateway.types.Costs {} }
+    // Its row still says who has searched for it.
+    if c.search.bill is .Some(bill) { gateway.costs.add_searches(mut costs, bill) }
+    gateway.costs.waive(mut costs)
+    gateway.costs.Settled { costs, usage: found.usage.clone() }
+}
+
+/// What the finish reason of a kept answer means. A whole one is in OpenAI's words, whoever gave it.
+pub fn meaning(found: Found, provider: str) -> str {
+    let from = if found.form is .Whole(_) { "" } else { provider }
+    gateway.log_entry.unified_finish_reason(found.finish_reason ?? "", from).to_owned()
+}
+
+pub fn now_of(c: gateway.chat.Chat) -> Now {
+    Now {
+        request_id: c.request_id.clone(),
+        log_id: c.log_id.clone(),
+        organization_id: c.organization_id.clone(),
+        project_id: c.project_id.clone(),
+        discount: if c.bill.settled is .Some(settled) { settled.costs.discount } else { .None },
+        requested_tier: c.options.requested.clone(),
+        shows_order: c.request.caller != .Client,
+    }
+}
+
+/// TypeScript waits no longer than that between two events, however long it once took.
+priv const LONGEST_MS: f64 = 1_000.0
+
+/// Sends the events whose time has come. True once all are sent.
+pub fn send_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(found) = c.cache.found else { return true }
+    let .Events { pieces, has_details } = found.form else { return true }
+    let now = now_of(c)
+    r.scratch.clear()
+    let wait: u64 = 0
+    while c.cache.next < pieces.len() {
+        let piece = pieces[c.cache.next]
+        let gap = std.num.min(piece.ms - c.cache.last_ms, LONGEST_MS)
+        if gap >= 1.0 && !c.cache.is_due {
+            wait = gap.to_u64()
+            break
+        }
+        c.cache.is_due = false
+        c.cache.last_ms = piece.ms
+        c.cache.next += 1
+        push_piece(mut r.scratch, piece, has_details, now)
+    }
+    gateway.ending.send_events(mut r, f)
+    if wait == 0 { return true }
+    c.cache.is_due = true
+    gateway.chat.to(r, mut c, .Replaying)
+    gateway.server.wake_after(mut r, f, wait)
+    false
+}

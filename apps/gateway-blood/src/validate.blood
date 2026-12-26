@@ -1,0 +1,415 @@
+/// What makes TypeScript refuse a request body before it looks at the caller: characters it cannot store,
+/// deep nesting, broken JSON and values its zod schema does not take. And what a model does not support.
+///
+/// Meant for the bodies that `gateway.chat_request` cannot read, so it may take its time.
+namespace gateway.validate
+
+const MAX_DEPTH: u64 = 256
+
+const NUL_ESCAPE: str = "\\u0000"
+
+const PROMPT_PREFIX: str = "@prompt/"
+
+pub enum Verdict {
+    /// The schema takes the body.
+    Accepted,
+    /// `issues` is what TypeScript writes to its own log about a body of the wrong shape, else empty.
+    Refused { refusal: gateway.auth.Refusal, issues: str },
+}
+
+/// The schema as data says something this module does not know. The tests hold it against everything in it.
+@derive(Copy)
+priv struct Foreign {}
+
+/// One complaint of zod's.
+priv struct Issue {
+    code: str,
+    path: str,
+    /// Set for a wrong type.
+    expected: str = "",
+    /// Whether further checks of the same value still run.
+    goes_on: bool = false,
+}
+
+/// What is refused before anyone asks what kind of body it is (`storableTextMiddleware`).
+pub fn unstorable(bytes: [u8]) -> Option<gateway.auth.Refusal> {
+    if holds_nul(bytes) { return .Some(gateway.refuse.nul_character()) }
+    if is_too_deep(bytes) { .Some(gateway.refuse.nested_too_deeply()) } else { .None }
+}
+
+/// Judges the body of a request whose content type is JSON.
+pub fn body(bytes: [u8]) -> Verdict {
+    if unstorable(bytes) is .Some(refusal) { return refused(refusal.clone()) }
+    let text = gateway.bodies.tidy(bytes, MAX_DEPTH) catch { std.json.Bad { .. } => return refused(gateway.refuse.malformed_json()) }
+    shape(text)
+}
+
+/// Judges the shape of a body that [[gateway.bodies.tidy]] has written.
+pub fn shape(text: [u8]) -> Verdict {
+    let options = std.json.ParseOptions { max_depth: MAX_DEPTH }
+    let doc = std.json.Doc.parse_bytes_with(text, options) catch { std.json.Bad { .. } => return refused(gateway.refuse.malformed_json()) }
+    let schema = std.json.Doc.parse(gateway.request_schema.BODY) catch { std.json.Bad { .. } => return refused(gateway.refuse.invalid_parameters()) }
+    let issues: Vec<Issue> = []
+    root(schema.root(), doc.root(), mut issues) catch { Foreign { .. } => return refused(gateway.refuse.invalid_parameters()) }
+    if issues.is_empty() { return .Accepted }
+    .Refused { refusal: gateway.refuse.invalid_parameters(), issues: issues_json(issues) }
+}
+
+priv fn refused(move refusal: gateway.auth.Refusal) -> Verdict { .Refused { refusal, issues: "" } }
+
+/// Whether the text has an escaped NUL: `\u0000` after an even number of backslashes.
+pub fn holds_nul(text: [u8]) -> bool {
+    let at = std.bytes.find(text, 0, text.len(), NUL_ESCAPE)
+    while at < text.len() {
+        let start = at
+        while start > 0 && text[start - 1] == '\\' { start -= 1 }
+        if (at - start) % 2 == 0 { return true }
+        at = std.bytes.find(text, at + 1, text.len(), NUL_ESCAPE)
+    }
+    false
+}
+
+/// Whether arrays and objects nest deeper than TypeScript allows, counted on broken JSON too.
+pub fn is_too_deep(text: [u8]) -> bool {
+    let depth: i64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text[at]
+        if c == '"' {
+            at += 1
+            while at < text.len() && text[at] != '"' { at += if text[at] == '\\' { 2 } else { 1 } }
+        } else if c == '{' || c == '[' {
+            depth += 1
+            if depth > MAX_DEPTH.to_i64() { return true }
+        } else if c == '}' || c == ']' {
+            depth -= 1
+        }
+        at += 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Schema
+// ---------------------------------------------------------------------------
+
+/// The body itself (`completionsRouteBodySchema`). TypeScript asks for a model and messages, and looks at
+/// `models`, only once everything else is right.
+priv fn root(rule: std.json.DocNode, value: std.json.DocNode, mut issues: Vec<Issue>) fails { Foreign } {
+    if !value.is_object() {
+        issues.push(Issue { code: "invalid_type", path: "", expected: "object" })
+        return
+    }
+    let .Some(shape) = rule.get("fields") else { fail Foreign {} }
+    let fields = shape.fields()
+    while fields.next(shape) is .Some(field) {
+        let name = field.key_str()
+        if value.get(name) is .Some(found) { run(field.value, found, name, mut issues)? }
+    }
+    if !issues.all({ issue => issue.goes_on }) { return }
+    let model = value.get("model")
+    let is_whole = model.is_some() && value.get("messages").is_some()
+    let brings_more = value.get("models").is_some() || value.get("prompt").is_some()
+    if !is_whole && !brings_more && !names_prompt(model) { issues.push(Issue { code: "custom", path: "" }) }
+    if value.get("models") is .Some(_) && !is_chain(value) { issues.push(Issue { code: "custom", path: "" }) }
+}
+
+priv fn names_prompt(model: Option<std.json.DocNode>) -> bool {
+    if model is .Some(node) && node.as_str() is .Some(text) { is_prompt(text) } else { false }
+}
+
+/// Whether a model is a reference to a managed prompt (`parsePromptModelReference`).
+pub fn is_prompt(text: str) -> bool {
+    if !text.starts_with(PROMPT_PREFIX) { return false }
+    let bytes: [u8] = text
+    let at = std.bytes.find_byte(bytes, PROMPT_PREFIX.len(), bytes.len(), '@')
+    if at == PROMPT_PREFIX.len() { return false }
+    if at == bytes.len() { return true }
+    let selector = bytes[(at + 1)..]
+    if selector.len() == 0 { return false }
+    if selector[0] >= '1' && selector[0] <= '9' { return selector.all({ c => is_digit(c) }) }
+    is_label(selector)
+}
+
+/// `PROMPT_LABEL_PATTERN`.
+pub fn is_label(text: [u8]) -> bool {
+    text.len() > 0 && text.len() <= 50 && is_letter(text[0]) && text.all({ c => is_letter(c) || is_digit(c) || c == '_' || c == '.' || c == '-' })
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Whether the `models` of a body can stand beside the rest of it: up to three names of models, all different,
+/// `model` among them, and neither a managed prompt nor a web search.
+pub fn is_chain(value: std.json.DocNode) -> bool {
+    let .Some(models) = value.get("models") else { return false }
+    let searches = if value.get("web_search") is .Some(node) { node.as_bool() ?? false } else { false }
+    if value.get("messages").is_none() || value.get("prompt").is_some() || searches || value.get("web_search_options").is_some() { return false }
+    if value.get("tools") is .Some(tools) {
+        let items = tools.elems()
+        while items.next(tools) is .Some(tool) { if tool.get("type") is .Some(kind) && (kind.as_str() ?? "") == "web_search" { return false } }
+    }
+    let ids: Vec<str> = []
+    if value.get("model") is .Some(node) { ids.push(gateway.bodies.trimmed(node.as_str() ?? "")) }
+    let items = models.elems()
+    while items.next(models) is .Some(item) { ids.push(gateway.bodies.trimmed(item.as_str() ?? "")) }
+    if ids.len() > 3 { return false }
+    for i in 0..ids.len() {
+        if ids[i].is_empty() || ids[i].char_count() > 256 || is_prompt(ids[i]) { return false }
+        for j in 0..i { if ids[j] == ids[i] { return false } }
+    }
+    true
+}
+
+priv fn flag(rule: std.json.DocNode, name: str) -> bool {
+    if rule.get(name) is .Some(node) { node.as_bool() ?? false } else { false }
+}
+
+priv fn join(path: str, key: str) -> str { if path.is_empty() { key.clone() } else { "$path.$key" } }
+
+/// Holds `value` against `rule`, the way zod's `safeParse` does.
+priv fn run(rule: std.json.DocNode, value: std.json.DocNode, path: str, mut issues: Vec<Issue>) fails { Foreign } {
+    if value.is_null() && flag(rule, "nullable") { return }
+    let .Some(kind) = rule.get("is") else { fail Foreign {} }
+    let first = issues.len()
+    let wrong = false
+    let expected = kind.as_str() ?? ""
+    match expected {
+        "any" => return,
+        "string" => wrong = !value.is_str(),
+        "boolean" => wrong = !value.is_bool(),
+        "number" => wrong = !is_finite(value),
+        "one of" => {
+            if !is_listed(rule, value) { issues.push(Issue { code: "invalid_value", path: path.clone() }) }
+            return
+        },
+        "array" => {
+            wrong = !value.is_array()
+            let .Some(item_rule) = rule.get("item") else { fail Foreign {} }
+            if !wrong {
+                let items = value.elems()
+                let index: u64 = 0
+                while items.next(value) is .Some(item) {
+                    run(item_rule, item, join(path, "$index"), mut issues)?
+                    index += 1
+                }
+            }
+        },
+        "record" => {
+            wrong = !value.is_object()
+            let .Some(item_rule) = rule.get("item") else { fail Foreign {} }
+            if !wrong {
+                let fields = value.fields()
+                while fields.next(value) is .Some(field) {
+                    if !field.key_eq(gateway.chat_options.PROTOTYPE) { run(item_rule, field.value, join(path, field.key_str()), mut issues)? }
+                }
+            }
+        },
+        "object" => {
+            wrong = !value.is_object()
+            if !wrong { run_object(rule, value, path, mut issues)? }
+        },
+        "union" => {
+            run_union(rule, value, path, mut issues)?
+            return
+        },
+        _ => fail Foreign {},
+    }
+    if wrong { issues.push(Issue { code: "invalid_type", path: path.clone(), expected }) }
+    if rule.get("checks") is .Some(checks) { run_checks(checks, value, path, first, mut issues)? }
+}
+
+priv fn is_finite(value: std.json.DocNode) -> bool {
+    let .Some(x) = value.as_f64() else { return false }
+    value.is_number() && x != std.f64.INFINITY && x != std.f64.NEG_INFINITY
+}
+
+/// Whether `value` is one of the texts of a literal or an enum.
+priv fn is_listed(rule: std.json.DocNode, value: std.json.DocNode) -> bool {
+    let .Some(text) = value.as_str_bytes() else { return false }
+    let .Some(values) = rule.get("values") else { return false }
+    let each = values.elems()
+    while each.next(values) is .Some(known) {
+        if known.as_str_bytes() is .Some(name) && name.eq(text) { return true }
+    }
+    false
+}
+
+priv fn run_object(rule: std.json.DocNode, value: std.json.DocNode, path: str, mut issues: Vec<Issue>) fails { Foreign } {
+    let .Some(shape) = rule.get("fields") else { fail Foreign {} }
+    let fields = shape.fields()
+    while fields.next(shape) is .Some(field) {
+        let name = field.key_str()
+        if value.get(name) is .Some(found) {
+            run(field.value, found, join(path, name), mut issues)?
+        } else if !flag(field.value, "optional") {
+            missing(field.value, join(path, name), mut issues)?
+        }
+    }
+    if !flag(rule, "strict") { return }
+    let given = value.fields()
+    while given.next(value) is .Some(field) {
+        if shape.get(field.key_str()).is_none() {
+            issues.push(Issue { code: "unrecognized_keys", path: path.clone(), goes_on: true })
+            return
+        }
+    }
+}
+
+/// What zod says about a key that is not there.
+priv fn missing(rule: std.json.DocNode, path: str, mut issues: Vec<Issue>) fails { Foreign } {
+    let .Some(kind) = rule.get("is") else { fail Foreign {} }
+    let expected = kind.as_str() ?? ""
+    match expected {
+        "one of" => issues.push(Issue { code: "invalid_value", path: path.clone() }),
+        "union" => issues.push(Issue { code: "invalid_union", path: path.clone() }),
+        "string" | "number" | "boolean" | "array" | "object" | "record" => issues.push(Issue { code: "invalid_type", path: path.clone(), expected }),
+        _ => fail Foreign {},
+    }
+}
+
+/// The first option without a complaint wins. Else the complaints of the only option that got past the
+/// type of the value stand for all of them.
+priv fn run_union(rule: std.json.DocNode, value: std.json.DocNode, path: str, mut issues: Vec<Issue>) fails { Foreign } {
+    let .Some(options) = rule.get("options") else { fail Foreign {} }
+    let close: Vec<Issue> = []
+    let count: u64 = 0
+    let each = options.elems()
+    while each.next(options) is .Some(option) {
+        let found: Vec<Issue> = []
+        run(option, value, path, mut found)?
+        if found.is_empty() { return }
+        if found.all({ issue => issue.goes_on }) {
+            count += 1
+            close = move found
+        }
+    }
+    if count == 1 {
+        issues.append_move(move close)
+    } else {
+        issues.push(Issue { code: "invalid_union", path: path.clone() })
+    }
+}
+
+/// Checks on a value whose complaints so far start at `first`. After a wrong type only those on a
+/// length still run, if the value has one.
+priv fn run_checks(checks: std.json.DocNode, value: std.json.DocNode, path: str, first: u64, mut issues: Vec<Issue>) fails { Foreign } {
+    let each = checks.elems()
+    let trims = false
+    while each.next(checks) is .Some(check) {
+        let stopped = false
+        for i in first..issues.len() { stopped = stopped || !issues[i].goes_on }
+        let least = check.get("min")
+        let most = check.get("max")
+        if least.is_some() || most.is_some() {
+            let .Some(length) = length_of(value, trims) else { continue }
+            // A list of the wrong length does not make its option of a union the closest one: zod answers
+            // `invalid_union` for a `stop` of five texts.
+            let goes_on = !value.is_array()
+            if least is .Some(n) && !(length >= (n.as_f64() ?? 0.0)) { issues.push(Issue { code: "too_small", path: path.clone(), goes_on }) }
+            if most is .Some(n) && !(length <= (n.as_f64() ?? 0.0)) { issues.push(Issue { code: "too_big", path: path.clone(), goes_on }) }
+            continue
+        }
+        if stopped { continue }
+        if flag(check, "trim") {
+            trims = true
+            continue
+        }
+        if check.get("custom") is .Some(name) {
+            for key in complaints(name.as_str() ?? "", value) { complain("custom", if key.is_empty() { path.clone() } else { join(path, key) }, mut issues) }
+            continue
+        }
+        if flag(check, "int") {
+            let x = value.as_f64() ?? 0.0
+            if x.floor() != x {
+                issues.push(Issue { code: "invalid_type", path: path.clone(), expected: "int" })
+            } else if x > 9_007_199_254_740_991.0 {
+                complain("too_big", path, mut issues)
+            } else if x < -9_007_199_254_740_991.0 {
+                complain("too_small", path, mut issues)
+            }
+            continue
+        }
+        let inclusive = flag(check, "inclusive")
+        if check.get("above") is .Some(limit) {
+            let x = value.as_f64() ?? 0.0
+            let bound = limit.as_f64() ?? 0.0
+            if x < bound || (x == bound && !inclusive) { complain("too_small", path, mut issues) }
+        } else if check.get("below") is .Some(limit) {
+            let x = value.as_f64() ?? 0.0
+            let bound = limit.as_f64() ?? 0.0
+            if x > bound || (x == bound && !inclusive) { complain("too_big", path, mut issues) }
+        } else if check.get("prefix") is .Some(prefix) {
+            if !(value.as_str() ?? "").starts_with(prefix.as_str() ?? "") { complain("invalid_format", path, mut issues) }
+        } else {
+            fail Foreign {}
+        }
+    }
+}
+
+priv fn complain(code: str, path: str, mut issues: Vec<Issue>) {
+    issues.push(Issue { code: code.clone(), path: path.clone(), goes_on: true })
+}
+
+/// JavaScript's `value.length`, in code points for a text. zod reads it from any object that has one.
+priv fn length_of(value: std.json.DocNode, trims: bool) -> Option<f64> {
+    if value.is_array() { return .Some(value.len().to_f64()) }
+    if value.as_str() is .Some(text) { return .Some((if trims { gateway.bodies.trimmed(text).char_count() } else { text.char_count() }).to_f64()) }
+    if !value.is_object() { return .None }
+    let .Some(length) = value.get("length") else { return .None }
+    .Some(number_of(length))
+}
+
+/// `Number(value)`.
+priv fn number_of(value: std.json.DocNode) -> f64 {
+    match value.kind() {
+        .Null => 0.0,
+        .Bool => if value.as_bool() ?? false { 1.0 } else { 0.0 },
+        .Number => value.as_f64() ?? std.f64.INFINITY,
+        .Str => {
+            let text = gateway.bodies.trimmed(value.as_str() ?? "")
+            if text.is_empty() { 0.0 } else { std.num.parse_f64(text) ?? std.f64.NAN }
+        },
+        .Array => if value.len() == 0 { 0.0 } else { std.f64.NAN },
+        .Object => std.f64.NAN,
+    }
+}
+
+/// What the refinements of the schema, which are code there, say about a value: the keys complained of, empty for
+/// the value itself.
+priv fn complaints(name: str, value: std.json.DocNode) -> Vec<str> {
+    if name == "file" { return if has_text(value, "file_data") || has_text(value, "file_id") { [] } else { [""] } }
+    if name == "price" { return if value.get("input").is_some() || value.get("output").is_some() { [] } else { [""] } }
+    let is_animated = if value.get("output_format") is .Some(format) { (format.as_str() ?? "") == "gif" } else { false }
+    let keys: Vec<str> = []
+    if !is_animated {
+        for key in ["frame_count", "frame_duration_ms"] { if value.get(key).is_some() { keys.push(key.clone()) } }
+    } else if value.get("output_compression").is_some() {
+        keys.push("output_compression")
+    }
+    keys
+}
+
+priv fn has_text(value: std.json.DocNode, key: str) -> bool {
+    if value.get(key) is .Some(node) { node.is_str() && node.len() > 0 } else { false }
+}
+
+/// `JSON.stringify(summarizeZodIssues(issues))`.
+priv fn issues_json(issues: Vec<Issue>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..issues.len() {
+        out.push_str(if i == 0 { "{\"code\":" } else { ",{\"code\":" })
+        gateway.js.push_str(mut out, issues[i].code)
+        out.push_str(",\"path\":")
+        gateway.js.push_str(mut out, issues[i].path)
+        if issues[i].code == "invalid_type" {
+            out.push_str(",\"expected\":")
+            gateway.js.push_str(mut out, issues[i].expected)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}

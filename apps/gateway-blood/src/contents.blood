@@ -1,0 +1,953 @@
+/// Pictures, recordings and documents in messages: what each API gets of them, what has to be fetched
+/// first, and what TypeScript refuses (`processImageUrl`, `toAnthropicDocument` and their callers).
+///
+/// A body with pictures can be a hundred megabytes. Everything here looks at them where they stand and
+/// copies them once, into the body.
+namespace gateway.contents
+
+/// What the caller has to mend: a 400 with this message. `cause` is the name of TypeScript's error, for the log.
+pub struct Refused {
+    pub message: str,
+    pub cause: str = "RequestError",
+    /// What was wrong with its URL, for the process log.
+    pub why: Option<gateway.refused_url.Why> = .None,
+}
+
+/// The same for a URL nobody may go to (`refuseImageUrl`).
+pub fn refused_url(why: gateway.refused_url.Why) -> Refused { Refused { message: gateway.refused_url.MESSAGE, why: .Some(why.clone()) } }
+
+/// Something TypeScript trips over: a 500 the client learns nothing from.
+pub fn unexpected() -> Refused { Refused { message: "", cause: "TypeError" } }
+
+/// Whether nobody expected it, in TypeScript.
+pub fn Refused.is_unexpected(why: Refused) -> bool { why.cause == "TypeError" || why.cause == gateway.drawing.BAD_ESCAPE }
+
+priv const TOO_LARGE: str = "ImageSizeLimitError"
+priv const BAD_DOCUMENT: str = "InvalidFileContentError"
+priv const OTHER_DOCUMENT: str = "UnsupportedDocumentFormatError"
+priv const OTHER_AUDIO: str = "UnsupportedAudioFormatError"
+
+/// How large a picture may be, and what the refusal says about it.
+pub struct Limits {
+    pub max_mb: f64 = 20.0,
+    /// `free`, `pro` or `enterprise`. Empty for the fixed limits of the image and video endpoints.
+    pub plan: str = "free",
+    /// Whether plans are for sale here (`HOSTED` and `PAID_MODE`).
+    pub sells_plans: bool = false,
+    /// Whether this is production, where only https will do.
+    pub is_production: bool = true,
+}
+
+// ---------------------------------------------------------------------------
+// Data URLs
+// ---------------------------------------------------------------------------
+
+/// Where the parts of a data URL stand in it.
+@derive(Copy)
+pub struct DataUrl {
+    mime_end: u64,
+    is_base64: bool,
+    data: u64,
+}
+
+priv const SCHEME: u64 = 5
+
+pub fn is_data_url(url: [u8]) -> bool { url.len() >= SCHEME && gateway.picture.same_letters(url[..SCHEME], b"data:") }
+
+/// `parseDataUrl`. `None` for what is no data URL or has no comma.
+pub fn data_url(url: [u8]) -> Option<DataUrl> {
+    if !is_data_url(url) { return .None }
+    let comma = std.bytes.find_byte(url, SCHEME, url.len(), ',')
+    if comma == url.len() { return .None }
+    let suffix = b";base64"
+    let is_base64 = comma >= SCHEME + suffix.len() && gateway.picture.same_letters(url[(comma - suffix.len())..comma], suffix)
+    let end = if is_base64 { comma - suffix.len() } else { comma }
+    .Some(DataUrl { mime_end: std.bytes.find_byte(url, SCHEME, end, ';'), is_base64, data: comma + 1 })
+}
+
+/// A picture inside a data URL.
+pub struct Image {
+    pub mime: str,
+    /// Where its base64 stands in the URL, unless `encoded` has it.
+    pub from: u64 = 0,
+    pub to: u64 = 0,
+    pub encoded: Option<str> = .None,
+}
+
+/// Reads a picture out of a data URL as `processImageUrl` does.
+pub fn read_image(url: [u8], limits: Limits) -> Image fails { Refused } {
+    let .Some(parts) = data_url(url) else { fail Refused { message: "Invalid image data URL format" } }
+    let mime = lowered(url[SCHEME..parts.mime_end])
+    let is_generic = is_generic_type(mime)
+    if !is_generic && !mime.starts_with("image/") { fail Refused { message: "Data URL must contain an image" } }
+    let image = Image { mime: move mime, from: parts.data, to: url.len() }
+    if !parts.is_base64 {
+        let .Some(bytes) = unescaped(url[parts.data..]) else { fail Refused { message: "Invalid image data URL format" } }
+        image.encoded = .Some(std.enc.base64_str(bytes, .Standard))
+    }
+    let head: str = ""
+    if image.encoded is .Some(text) {
+        check_size(text, limits)?
+        if is_generic { head = sniffed(text) }
+    } else {
+        check_size(url[parts.data..], limits)?
+        if is_generic { head = sniffed(url[parts.data..]) }
+    }
+    if is_generic {
+        if head.is_empty() { fail Refused { message: "Data URL must contain an image" } }
+        image.mime = move head
+    }
+    image
+}
+
+/// Types file hosts send for any download; the bytes tell whether it is a picture.
+pub fn is_generic_type(mime: [u8]) -> bool {
+    std.bytes.eq(mime, b"application/octet-stream") || std.bytes.eq(mime, b"binary/octet-stream")
+}
+
+pub fn lowered(text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in text { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out.into_str_lossy()
+}
+
+/// The type of the picture whose base64 this is, by its first bytes. Empty for anything else.
+priv fn sniffed(data: [u8]) -> str {
+    let head = gateway.picture.decode_base64(data[..std.num.min(data.len(), 16)])
+    if gateway.picture.format_of_bytes(head.view_of()) is .Some(format) { gateway.picture.mime_of(format) } else { "" }
+}
+
+/// Refuses base64 that holds more than the limit.
+priv fn check_size(data: [u8], limits: Limits) fails { Refused } {
+    let padding: f64 = if std.bytes.ends_with(data, b"==") { 2.0 } else if std.bytes.ends_with(data, b"=") { 1.0 } else { 0.0 }
+    let most = limits.max_mb * 1_048_576.0
+    if data.len().to_f64() * 3.0 / 4.0 - padding <= most { return }
+    // JavaScript counts characters, which are fewer in a text that is no base64 at all.
+    let size = gateway.js.utf16_len(data).to_f64() * 3.0 / 4.0 - padding
+    if size > most { fail over_size(size, limits) }
+}
+
+/// The refusal of a picture of `size` bytes.
+pub fn over_size(size: f64, limits: Limits) -> Refused { Refused { message: too_large(size, limits), cause: TOO_LARGE.clone() } }
+
+/// `getImageSizeErrorMessage` for a picture of `size` bytes.
+pub fn too_large(size: f64, limits: Limits) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Image size (")
+    // Rounded up, so that a picture just above the limit does not seem to be on it.
+    let tenths = (size / 1_048_576.0 * 10.0).ceil().to_u64()
+    out.push_u64(tenths / 10)
+    out.push_byte('.')
+    out.push_u64(tenths % 10)
+    if limits.plan.is_empty() {
+        out.push_str("MB) exceeds the ")
+        gateway.js.push_number(mut out, (limits.max_mb * 10.0).floor() / 10.0)
+        out.push_str("MB limit for image inputs.")
+        return out.into_str_lossy()
+    }
+    out.push_str("MB) exceeds your current limit of ")
+    gateway.js.push_number(mut out, limits.max_mb)
+    out.push_str("MB.")
+    if limits.sells_plans {
+        out.push_str(if limits.plan == "enterprise" { " Contact us to increase your Enterprise plan limits." } else { " Contact us for Enterprise plans with higher limits." })
+    }
+    out.into_str_lossy()
+}
+
+/// `decodeURIComponent` as UTF-8, or `None` where it throws: an escape has to be whole, and the bytes of a
+/// character have to be escaped together.
+priv fn unescaped(text: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] != '%' {
+            out.push(text[at])
+            at += 1
+            continue
+        }
+        let from = out.len()
+        let .Some(lead) = escaped_at(text, at) else { return .None }
+        out.push(lead)
+        at += 3
+        let more: u64 = if lead < 0x80 { 0 } else if lead >= 0xc2 && lead < 0xe0 { 1 } else if lead >= 0xe0 && lead < 0xf0 { 2 } else if lead >= 0xf0 && lead < 0xf5 { 3 } else { return .None }
+        for _i in 0..more {
+            let .Some(byte) = escaped_at(text, at) else { return .None }
+            out.push(byte)
+            at += 3
+        }
+        if !std.bytes.is_valid_utf8(out.view_of()[from..]) { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn escaped_at(text: [u8], at: u64) -> Option<u8> {
+    if at + 3 > text.len() || text[at] != '%' { return .None }
+    let .Some(high) = std.enc.hex_nibble(text[at + 1]) else { return .None }
+    let .Some(low) = std.enc.hex_nibble(text[at + 2]) else { return .None }
+    .Some(high * 16 + low)
+}
+
+// ---------------------------------------------------------------------------
+// Content parts
+// ---------------------------------------------------------------------------
+
+pub fn is_kind(part: std.json.DocNode, kind: str) -> bool {
+    if part.get("type") is .Some(node) && node.as_str_bytes() is .Some(text) { std.bytes.eq(text, kind) } else { false }
+}
+
+pub fn is_image(part: std.json.DocNode) -> bool { is_kind(part, "image_url") }
+
+/// Whether a list of parts has a picture.
+pub fn has_image(content: std.json.DocNode) -> bool {
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) { if is_image(part) { return true } }
+    false
+}
+
+/// The picture of a part that [[survey]] let through, or that was fetched. `None` for one that TypeScript
+/// replaces by a text, because its host could not be asked.
+pub fn image_of(part: std.json.DocNode) -> Option<Image> {
+    let .Some(holder) = part.get("image_url") else { return .None }
+    let given = holder.get("url")
+    let url: [u8] = if given is .Some(found) { found.as_str_bytes() ?? b"" } else { b"" }
+    if holder.get("fetched") is .Some(node) {
+        let mime = node.as_str() ?? ""
+        let from = "data:".len() + mime.len() + ";base64,".len()
+        if url.len() < from { return .None }
+        return .Some(Image { mime: move mime, from, to: url.len() })
+    }
+    let image = read_image(url, Limits { max_mb: std.f64.INFINITY }) catch { Refused { .. } => return .None }
+    .Some(move image)
+}
+
+/// What stands in for a picture that could not be loaded.
+pub const NOT_LOADED: str = "[Image failed to load]"
+
+/// Appends the base64 of a picture as a JSON string.
+pub fn push_data(mut out: std.bytes.Bytes, part: std.json.DocNode, image: Image) {
+    if image.encoded is .Some(text) { return gateway.js.push_str(mut out, text) }
+    if part.get("image_url") is .Some(holder) && holder.get("url") is .Some(node) {
+        push_piece(mut out, node, image.from)
+    } else {
+        out.push_str("\"\"")
+    }
+}
+
+/// Appends the text of `node` from the byte `from` on as a JSON string.
+priv fn push_piece(mut out: std.bytes.Bytes, node: std.json.DocNode, from: u64) {
+    let text = node.as_str_bytes() ?? b""
+    let raw = node.raw_bytes()
+    if raw.len() != text.len() + 2 { return gateway.js.push_bytes(mut out, text[std.num.min(from, text.len())..]) }
+    // Nothing in it is escaped, so it does not have to be searched for what is.
+    out.push_byte('"')
+    out.push_bytes(raw[std.num.min(from + 1, raw.len())..])
+}
+
+/// Appends the picture in Anthropic's form without the closing brace, or the text that stands in for it.
+pub fn push_anthropic_image(mut out: std.bytes.Bytes, part: std.json.DocNode) {
+    let .Some(image) = image_of(part) else {
+        out.push_str("{\"type\":\"text\",\"text\":\"")
+        out.push_str(NOT_LOADED)
+        out.push_byte('"')
+        return
+    }
+    out.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+    gateway.js.push_str(mut out, image.mime)
+    out.push_str(",\"data\":")
+    push_data(mut out, part, image)
+    out.push_byte('}')
+}
+
+/// Appends the tool's answer in Anthropic's form when there is a picture in it
+/// (`toolResultBlocksWithImages`).
+pub fn push_anthropic_result(mut out: std.bytes.Bytes, content: std.json.DocNode) {
+    out.push_byte('[')
+    let first = true
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) {
+        let text = if part.get("text") is .Some(node) { node.as_str_bytes() ?? b"" } else { b"" }
+        let says = is_kind(part, "text")
+        if says && gateway.completion.is_blank(text) { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        if is_image(part) {
+            push_anthropic_image(mut out, part)
+        } else {
+            out.push_str("{\"type\":\"text\",\"text\":")
+            gateway.js.push_bytes(mut out, if says { text } else { part.raw_bytes() })
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+// ---------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------
+
+priv const BAD_FILE: str = "Invalid file_data: expected a base64-encoded data URL (e.g. 'data:application/pdf;base64,...')."
+
+/// Where the parts of a document's data URL stand (`parseFileDataUrl`), or `None` when it is none.
+priv fn file_url(url: [u8]) -> Option<DataUrl> {
+    let .Some(parts) = data_url(url) else { return .None }
+    if !parts.is_base64 || parts.mime_end == SCHEME { return .None }
+    .Some(parts)
+}
+
+/// A file in base64: its type as it is written, and where its data begin in the URL.
+pub struct File {
+    pub mime: str,
+    pub data: u64,
+}
+
+/// `parseFileDataUrl`.
+pub fn base64_file(url: [u8]) -> Option<File> {
+    let .Some(parts) = file_url(url) else { return .None }
+    .Some(File { mime: std.text.from_utf8_lossy(url[SCHEME..parts.mime_end]), data: parts.data })
+}
+
+/// `file` is what a part of that type holds.
+priv fn check_document(file: std.json.DocNode, for_google: bool) fails { Refused } {
+    let given = file.get("file_data")
+    let url: [u8] = if given is .Some(found) { found.as_str_bytes() ?? b"" } else { b"" }
+    if url.len() == 0 {
+        fail bad_document("${if for_google { "Google" } else { "Anthropic" }} providers require base64 file_data on `file` content blocks; file_id references are not supported.")
+    }
+    let .Some(parts) = file_url(url) else { fail bad_document(BAD_FILE) }
+    if for_google { return }
+    if parts.data == url.len() { fail bad_document(BAD_FILE) }
+    let mime = lowered(url[SCHEME..parts.mime_end])
+    if mime == "application/pdf" { return }
+    if !mime.starts_with("text/") {
+        let named = std.bytes.to_str(url[SCHEME..parts.mime_end]) ?? ""
+        fail Refused { message: "Document MIME type \"$named\" is not supported by Anthropic.", cause: OTHER_DOCUMENT.clone() }
+    }
+    if gateway.completion.is_blank(plain_text(url[parts.data..])) { fail bad_document("Invalid file_data: the text document is empty.") }
+}
+
+priv fn bad_document(message: str) -> Refused { Refused { message: message.clone(), cause: BAD_DOCUMENT.clone() } }
+
+/// The text behind base64, as `Buffer.toString("utf8")` reads it.
+priv fn plain_text(data: [u8]) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(gateway.picture.decode_base64(data).view_of())
+    bytes.into_str_lossy()
+}
+
+/// Appends a document in Anthropic's form without the closing brace.
+pub fn push_anthropic_document(mut out: std.bytes.Bytes, part: std.json.DocNode) {
+    let nothing = "{\"type\":\"text\",\"text\":\"\""
+    let .Some(file) = part.get("file") else { return out.push_str(nothing) }
+    let .Some(node) = file.get("file_data") else { return out.push_str(nothing) }
+    let url = node.as_str_bytes() ?? b""
+    let .Some(parts) = file_url(url) else { return out.push_str(nothing) }
+    if gateway.picture.same_letters(url[SCHEME..parts.mime_end], b"application/pdf") {
+        out.push_str("{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":")
+        push_piece(mut out, node, parts.data)
+    } else {
+        out.push_str("{\"type\":\"document\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":")
+        gateway.js.push_str(mut out, plain_text(url[parts.data..]))
+    }
+    out.push_byte('}')
+    let named = file.get("filename")
+    let name: [u8] = if named is .Some(found) { found.as_str_bytes() ?? b"" } else { b"" }
+    let title = gateway.completion.trimmed(name)
+    if title.len() > 0 {
+        out.push_str(",\"title\":")
+        gateway.js.push_bytes(mut out, title)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Google
+// ---------------------------------------------------------------------------
+
+/// What Google calls a recording, or `None` for a format the provider does not take.
+pub fn google_audio_type(provider: str, format: str) -> Option<str> {
+    let is_vertex = provider == "google-vertex" || provider == "quartz"
+    match format {
+        "wav" | "mp3" | "ogg" | "flac" => .Some("audio/$format"),
+        "aac" => .Some(if is_vertex { "audio/x-aac" } else { "audio/aac" }),
+        "aiff" => if is_vertex { .None } else { .Some("audio/aiff") },
+        "m4a" | "mpeg" | "mpga" | "mp4" | "pcm" | "webm" => if is_vertex { .Some("audio/$format") } else { .None },
+        _ => .None,
+    }
+}
+
+/// `googleProviderSupportsAudioFormat`: other providers are not asked.
+pub fn takes_audio(provider: str, format: str) -> bool {
+    if provider != "google-vertex" && provider != "quartz" && provider != "google-ai-studio" { return true }
+    google_audio_type(provider, format) is .Some(_)
+}
+
+priv fn format_of(part: std.json.DocNode) -> str {
+    let .Some(recording) = part.get("input_audio") else { return "" }
+    if recording.get("format") is .Some(node) { node.as_str() ?? "" } else { "" }
+}
+
+/// Appends a part that is no text as Google's `inline_data`.
+pub fn push_google_part(mut out: std.bytes.Bytes, part: std.json.DocNode, provider: str) {
+    out.push_str("{\"inline_data\":{\"mime_type\":")
+    if is_image(part) {
+        let image = image_of(part) ?? Image { mime: "" }
+        gateway.js.push_str(mut out, image.mime)
+        out.push_str(",\"data\":")
+        push_data(mut out, part, image)
+    } else if part.get("file") is .Some(file) && file.get("file_data") is .Some(node) {
+        let url = node.as_str_bytes() ?? b""
+        // [[survey]] let it through, so it is one.
+        if file_url(url) is .Some(parts) {
+            gateway.js.push_bytes(mut out, url[SCHEME..parts.mime_end])
+            out.push_str(",\"data\":")
+            push_piece(mut out, node, parts.data)
+        } else {
+            out.push_str("\"\",\"data\":\"\"")
+        }
+    } else {
+        gateway.js.push_str(mut out, google_audio_type(provider, format_of(part)) ?? "")
+        out.push_str(",\"data\":")
+        if part.get("input_audio") is .Some(recording) && recording.get("data") is .Some(node) { push_piece(mut out, node, 0) }
+    }
+    out.push_str("}}")
+}
+
+// ---------------------------------------------------------------------------
+// Bedrock
+// ---------------------------------------------------------------------------
+
+/// What Bedrock calls a picture's type (`bedrockImageFormat`). TypeScript leaves out the others.
+pub fn bedrock_format(mime: str) -> Option<str> {
+    let bytes: [u8] = mime
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), ';')
+    match lowered(gateway.completion.trimmed(bytes[..end])) {
+        "image/png" => .Some("png"),
+        "image/jpeg" | "image/jpg" => .Some("jpeg"),
+        "image/gif" => .Some("gif"),
+        "image/webp" => .Some("webp"),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Before the body
+// ---------------------------------------------------------------------------
+
+/// A picture to fetch before the body can be written.
+pub struct Remote {
+    pub url: str,
+    /// Pictures of one step are fetched side by side, the steps one after the other.
+    pub step: u64,
+    /// The place of its part among all parts of the conversation.
+    pub part: u64,
+}
+
+/// What the pictures and documents of a request need before its body can be written.
+pub struct Survey {
+    pub remotes: Vec<Remote> = [],
+    /// What TypeScript refuses, and in which step: a picture of an earlier one that cannot be fetched is
+    /// refused first.
+    pub refusal: Option<Refused> = .None,
+    pub refused_in: u64 = 0,
+}
+
+/// How the parts are looked through.
+@derive(Copy)
+priv struct Walk { step: u64 = 0, part: u64 = 0 }
+
+/// Goes through the messages the way the writer for `route` will.
+pub fn survey(messages_json: str, route: gateway.types.Route, limits: Limits) -> Survey {
+    let found = Survey {}
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return found }
+    let root = doc.root()
+    let walk = Walk {}
+    let opens = true
+    let messages = root.elems()
+    while messages.next(root) is .Some(message) {
+        let is_system = holds(message, "role", "system")
+        opens = opens && is_system
+        if message.get("content") is .Some(content) && content.is_array() {
+            let before = walk
+            look(message, content, route, limits, opens, mut walk, mut found) catch { refused => {
+                found.refusal = .Some(refused)
+                found.refused_in = walk.step
+                return found
+            } }
+            walk.part = before.part + content.len()
+            // Of one step for those that send all messages at once.
+            if !route.mapping.inlines_images { walk.step += 1 }
+        }
+        // Anthropic and Bedrock get their arguments in turn with the pictures.
+        if gateway.tool_ids.refused_in(message, route.mapping.wire, opens) is .Some(text) {
+            found.refusal = .Some(Refused { message: text })
+            found.refused_in = walk.step
+            return found
+        }
+    }
+    found
+}
+
+priv fn holds(node: std.json.DocNode, key: str, want: str) -> bool {
+    if node.get(key) is .Some(value) && value.as_str_bytes() is .Some(text) { std.bytes.eq(text, want) } else { false }
+}
+
+/// Goes through the parts of one message. `opens` holds for the system messages before the conversation.
+priv fn look(
+    message: std.json.DocNode, content: std.json.DocNode, route: gateway.types.Route, limits: Limits, opens: bool, mut walk: Walk, mut found: Survey,
+) fails { Refused } {
+    let wire = route.mapping.wire
+    let is_result = holds(message, "role", "tool")
+    let calls = if message.get("tool_calls") is .Some(list) { list.len() > 0 } else { false }
+    let inlines = route.mapping.inlines_images
+    let ignores = match wire {
+        .OpenAi | .Agent => !inlines,
+        .Responses => !inlines && route.provider_id != "aws-mantle",
+        .Anthropic => opens || (is_result && !has_image(content)),
+        .Google => calls,
+        .Converse => opens || is_result || calls,
+        // See [[gateway.drawing.survey]].
+        .Image => true,
+    }
+    if ignores { return }
+    let from = walk.part
+    let parts = content.elems()
+    let index: u64 = 0
+    while parts.next(content) is .Some(part) {
+        walk.part = from + index
+        index += 1
+        if is_image(part) {
+            let .Some(holder) = part.get("image_url") else { continue }
+            let given = holder.get("url")
+            let url: [u8] = if given is .Some(node) { node.as_str_bytes() ?? b"" } else { b"" }
+            if inlines {
+                if url.len() == 0 || std.bytes.starts_with(url, b"data:") { continue }
+                look_at(url, wire, limits, walk, mut found)?
+                // Written in other letters it is still read, and sent as it is read.
+                if is_data_url(url) { found.remotes.push(Remote { url: std.bytes.to_str(url) ?? "", step: walk.step, part: walk.part }) }
+                continue
+            }
+            let passes = wire is .Responses && !std.bytes.starts_with(url, b"http://") && !std.bytes.starts_with(url, b"https://")
+            if !passes { look_at(url, wire, limits, walk, mut found)? }
+        } else if is_kind(part, "file") && !is_result && (wire is .Anthropic || wire is .Google) {
+            if part.get("file") is .Some(file) { check_document(file, wire is .Google)? }
+        } else if is_kind(part, "input_audio") && !is_result && wire is .Google {
+            let format = format_of(part)
+            if google_audio_type(route.provider_id, format) is .None {
+                let target = if route.provider_id == "google-vertex" || route.provider_id == "quartz" { "Vertex AI" } else { "Google AI Studio" }
+                fail Refused { message: "Audio format \"$format\" is not supported by $target.", cause: OTHER_AUDIO.clone() }
+            }
+        }
+        if wire is .Converse || wire is .Responses { walk.step += 1 }
+    }
+}
+
+priv fn look_at(url: [u8], wire: gateway.types.Wire, limits: Limits, walk: Walk, mut found: Survey) fails { Refused } {
+    let read = try check_url(url, limits)
+    match read {
+        .Ok(false) => {},
+        .Ok(true) => found.remotes.push(Remote { url: std.bytes.to_str(url) ?? "", step: walk.step, part: walk.part }),
+        .Err(refused) => fail shown(wire, refused),
+    }
+}
+
+/// How the refusal of a picture reads for the API it was meant for.
+pub fn shown(wire: gateway.types.Wire, refused: Refused) -> Refused {
+    if wire is .Google { return Refused { message: "Failed to process image: ${refused.message}", why: refused.why.clone() } }
+    Refused { message: refused.message.clone(), cause: refused.cause.clone(), why: refused.why.clone() }
+}
+
+/// Whether the picture has to be fetched.
+priv fn check_url(url: [u8], limits: Limits) -> bool fails { Refused } {
+    if is_data_url(url) {
+        let _ = read_image(url, limits)?
+        return false
+    }
+    check_address(url, limits.is_production)?
+    true
+}
+
+/// What is wrong with a picture's address before anybody looks it up.
+pub fn check_address(url: [u8], is_production: bool) fails { Refused } {
+    let is_odd = is_production && !std.bytes.starts_with(url, b"https://")
+    if !is_odd && !url.any({ b => b == '@' }) { return }
+    let address = gateway.url.parse(std.bytes.to_str(url) ?? "")
+    if is_odd { fail refused_url(gateway.refused_url.at(.NotHttps, if address is .Some(known) { known.host_and_port() } else { "invalid" })) }
+    if address is .Some(known) && gateway.refused_url.of_login(known, true) is .Some(why) { fail refused_url(why) }
+}
+
+/// Whether the writer for this API reads `messages_json` itself: the turns nobody gets can still carry a
+/// cache marker that counts.
+priv fn reads_all_turns(wire: gateway.types.Wire) -> bool { wire is .Anthropic || wire is .Converse }
+
+/// The messages the writer for this API reads, which is what [[survey]] and [[with_fetched]] are given.
+pub fn read_by(req: gateway.types.ChatRequest, wire: gateway.types.Wire) -> view str from { req } {
+    if !reads_all_turns(wire) && req.history_json is .Some(json) { json } else { req.messages_json }
+}
+
+/// Puts what was fetched into the messages for this API, and answers what [[put]] takes back.
+pub fn fill(mut req: gateway.types.ChatRequest, wire: gateway.types.Wire, fetched: Vec<Fetched>) -> Option<str> {
+    let json = if !reads_all_turns(wire) && req.history_json is .Some(history) { with_fetched(history, wire, fetched) } else { with_fetched(req.messages_json, wire, fetched) }
+    put(mut req, wire, .Some(move json))
+}
+
+/// Puts `sent` in the place of [[read_by]] and answers what stood there, to be put back once the body is
+/// written: the log row and the next attempt go by the URLs.
+pub fn put(mut req: gateway.types.ChatRequest, wire: gateway.types.Wire, move sent: Option<str>) -> Option<str> {
+    if !reads_all_turns(wire) { return std.mem.replace(mut req.history_json, move sent) }
+    let .Some(json) = move sent else { return .None }
+    .Some(std.mem.replace(mut req.messages_json, move json))
+}
+
+/// Takes `prompt_cache_breakpoint`, which most providers refuse, out of the messages for this API, and answers what
+/// [[put]] takes back.
+pub fn unmark(mut req: gateway.types.ChatRequest, wire: gateway.types.Wire) -> Option<str> {
+    let json = if !reads_all_turns(wire) && req.history_json is .Some(history) { unmarked(history) } else { unmarked(req.messages_json) }
+    put(mut req, wire, .Some(move json))
+}
+
+/// Has developers speak as the system and the system as the user in the messages for this API, as far as the deployment wants
+/// that, and answers what [[put]] takes back.
+pub fn demote(mut req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> Option<str> {
+    let json = if !reads_all_turns(mapping.wire) && req.history_json is .Some(history) { demoted(history, mapping) } else { demoted(req.messages_json, mapping) }
+    put(mut req, mapping.wire, .Some(move json))
+}
+
+priv fn demoted(messages_json: str, mapping: gateway.types.Mapping) -> str {
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return messages_json.clone() }
+    let root = doc.root()
+    let out = std.bytes.Bytes.with_capacity(messages_json.len())
+    let first = true
+    out.push_byte('[')
+    let messages = root.elems()
+    while messages.next(root) is .Some(message) {
+        if !first { out.push_byte(',') }
+        first = false
+        let was: str = if message.get("role") is .Some(role) { role.as_str() ?? "" } else { "" }
+        let role: str = was.clone()
+        if role == "developer" && mapping.renames_developer { role = "system" }
+        if role == "system" && mapping.renames_system { role = "user" }
+        if role == was {
+            out.push_bytes(message.raw_bytes())
+            continue
+        }
+        out.push_byte('{')
+        let first_field = true
+        let fields = message.fields()
+        while fields.next(message) is .Some(field) {
+            gateway.completion.push_key(mut out, field.key(), mut first_field)
+            if field.key_eq("role") { gateway.js.push_str(mut out, role) } else { out.push_bytes(field.value.raw_bytes()) }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn unmarked(messages_json: str) -> str {
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return messages_json.clone() }
+    let root = doc.root()
+    let out = std.bytes.Bytes.with_capacity(messages_json.len())
+    let first = true
+    out.push_byte('[')
+    let messages = root.elems()
+    while messages.next(root) is .Some(message) {
+        if !first { out.push_byte(',') }
+        first = false
+        let content = message.get("content")
+        if content is .None {
+            out.push_bytes(message.raw_bytes())
+            continue
+        }
+        out.push_byte('{')
+        let first_field = true
+        let fields = message.fields()
+        while fields.next(message) is .Some(field) {
+            gateway.completion.push_key(mut out, field.key(), mut first_field)
+            if field.key_eq("content") && field.value.is_array() { push_unmarked(mut out, field.value) } else { out.push_bytes(field.value.raw_bytes()) }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn push_unmarked(mut out: std.bytes.Bytes, content: std.json.DocNode) {
+    out.push_byte('[')
+    let first = true
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) {
+        if !first { out.push_byte(',') }
+        first = false
+        if part.get("prompt_cache_breakpoint") is .None {
+            out.push_bytes(part.raw_bytes())
+            continue
+        }
+        out.push_byte('{')
+        let first_field = true
+        let fields = part.fields()
+        while fields.next(part) is .Some(field) {
+            if field.key_eq("prompt_cache_breakpoint") { continue }
+            gateway.completion.push_key(mut out, field.key(), mut first_field)
+            out.push_bytes(field.value.raw_bytes())
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// The picture of a [[Remote]] that needs no fetching after all.
+pub fn read_here(remote: Remote) -> Option<Fetched> {
+    let url: [u8] = remote.url
+    if !is_data_url(url) { return .None }
+    let image = read_image(url, Limits { max_mb: std.f64.INFINITY }) catch { Refused { .. } => return .None }
+    let base64 = if image.encoded is .Some(text) { text.clone() } else { std.bytes.to_str(url[image.from..image.to]) ?? "" }
+    .Some(Fetched { part: remote.part, mime: .Some(image.mime.clone()), base64 })
+}
+
+/// What came of a [[Remote]].
+pub struct Fetched {
+    pub part: u64,
+    /// Lower case, without parameters. `None` when the host could not be asked at all, for which some APIs
+    /// get a text instead.
+    pub mime: Option<str>,
+    pub base64: str,
+}
+
+/// The messages with what was fetched in place of the URLs. `fetched` is in the order of the parts.
+pub fn with_fetched(messages_json: str, wire: gateway.types.Wire, fetched: Vec<Fetched>) -> str {
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return messages_json.clone() }
+    let root = doc.root()
+    let size = messages_json.len()
+    for one in fetched { size += one.base64.len() + 128 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    let next: u64 = 0
+    let place: u64 = 0
+    let first = true
+    out.push_byte('[')
+    let messages = root.elems()
+    while messages.next(root) is .Some(message) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_byte('{')
+        let first_field = true
+        let fields = message.fields()
+        while fields.next(message) is .Some(field) {
+            gateway.completion.push_key(mut out, field.key(), mut first_field)
+            if !field.key_eq("content") || !field.value.is_array() {
+                out.push_bytes(field.value.raw_bytes())
+                continue
+            }
+            out.push_byte('[')
+            let from = place
+            let parts = field.value.elems()
+            while parts.next(field.value) is .Some(part) {
+                if place > from { out.push_byte(',') }
+                if next < fetched.len() && fetched[next].part == place {
+                    push_with(mut out, part, fetched[next], wire)
+                    next += 1
+                } else {
+                    out.push_bytes(part.raw_bytes())
+                }
+                place += 1
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+/// Appends a part with the picture instead of its URL.
+priv fn push_with(mut out: std.bytes.Bytes, part: std.json.DocNode, one: Fetched, wire: gateway.types.Wire) {
+    let first = true
+    let fields = part.fields()
+    out.push_byte('{')
+    while fields.next(part) is .Some(field) {
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if !field.key_eq("image_url") {
+            out.push_bytes(field.value.raw_bytes())
+            continue
+        }
+        let first_inner = true
+        let inner = field.value.fields()
+        out.push_byte('{')
+        while inner.next(field.value) is .Some(found) {
+            gateway.completion.push_key(mut out, found.key(), mut first_inner)
+            if found.key_eq("url") { push_fetched(mut out, one, wire) } else { out.push_bytes(found.value.raw_bytes()) }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+}
+
+/// Appends the data URL, and what a writer needs to take it apart again: the type a host declares may
+/// have a comma in it.
+priv fn push_fetched(mut out: std.bytes.Bytes, one: Fetched, wire: gateway.types.Wire) {
+    let takes_apart = wire is .Anthropic || wire is .Google || wire is .Converse
+    let .Some(mime) = one.mime else { return out.push_str("\"\"") }
+    let start = std.bytes.Bytes.new()
+    start.push_str("data:")
+    start.push_str(mime)
+    start.push_str(";base64,")
+    gateway.js.push_bytes(mut out, start)
+    out.truncate(out.len() - 1)
+    out.push_str(one.base64)
+    out.push_byte('"')
+    if takes_apart {
+        // Stands behind `url`, still inside `image_url`.
+        out.push_str(",\"fetched\":")
+        gateway.js.push_str(mut out, mime)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+/// What the environment says about pictures.
+@derive(Copy)
+pub struct Settings {
+    /// The largest picture each plan may send, in megabytes.
+    pub free_mb: f64 = 50.0,
+    pub pro_mb: f64 = 100.0,
+    pub enterprise_mb: f64 = 100.0,
+    pub sells_plans: bool = false,
+    pub is_production: bool = true,
+    pub fetch_timeout_ms: u64 = 15_000,
+    /// Whether the addresses of hosts are checked (`isProviderUrlGuardEnabled`).
+    pub guards: bool = true,
+}
+
+/// The longest delay a timer of Node.js takes.
+priv const MOST_TIMEOUT_MS: f64 = 2_147_483_647.0
+
+pub fn settings(get: str -> Option<str>) -> Settings {
+    let pro_mb = megabytes(get("IMAGE_SIZE_LIMIT_PRO_MB"), 100.0)
+    let asked = gateway.js.number_of(get("IMAGE_FETCH_TIMEOUT_MS") ?? "")
+    Settings {
+        free_mb: megabytes(get("IMAGE_SIZE_LIMIT_FREE_MB"), 50.0),
+        pro_mb,
+        enterprise_mb: megabytes(get("IMAGE_SIZE_LIMIT_ENTERPRISE_MB"), pro_mb),
+        sells_plans: (get("HOSTED") ?? "") == "true" && (get("PAID_MODE") ?? "") == "true",
+        is_production: (get("NODE_ENV") ?? "") == "production",
+        fetch_timeout_ms: if asked >= 1.0 && asked <= MOST_TIMEOUT_MS && asked == asked.trunc() { asked.to_u64() } else { 15_000 },
+        guards: (get("ALLOW_INSECURE_PROVIDER_URLS") ?? "") != "true",
+    }
+}
+
+/// `imageSizeLimitMB`.
+priv fn megabytes(text: Option<str>, fallback: f64) -> f64 {
+    let .Some(given) = text else { return fallback }
+    let size = gateway.js.number_of(given)
+    if size > 0.0 && size < std.f64.INFINITY { size } else { fallback }
+}
+
+/// What a picture of an organization with this plan may be like.
+pub fn Settings.limits(s: Settings, plan: str) -> Limits {
+    let max_mb = if plan == "enterprise" { s.enterprise_mb } else if plan == "pro" { s.pro_mb } else { s.free_mb }
+    Limits { max_mb, plan: plan.clone(), sells_plans: s.sells_plans, is_production: s.is_production }
+}
+
+// ---------------------------------------------------------------------------
+// The log
+// ---------------------------------------------------------------------------
+
+/// `redactImages`: the messages with a remark in place of every picture and video.
+pub fn redacted(messages_json: str) -> str {
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return "[]" }
+    let root = doc.root()
+    let out = std.bytes.Bytes.with_capacity(std.num.min(messages_json.len(), 65_536u64))
+    let first = true
+    out.push_byte('[')
+    let messages = root.elems()
+    while messages.next(root) is .Some(message) {
+        if !first { out.push_byte(',') }
+        first = false
+        let first_field = true
+        let fields = message.fields()
+        out.push_byte('{')
+        while fields.next(message) is .Some(field) {
+            gateway.completion.push_key(mut out, field.key(), mut first_field)
+            if field.key_eq("anthropic_native_blocks") && field.value.is_array() {
+                gateway.value.push(mut out, gateway.media_safety.without_native(gateway.value.from_node(field.value)))
+                continue
+            }
+            if !field.key_eq("content") || !field.value.is_array() {
+                out.push_bytes(field.value.raw_bytes())
+                continue
+            }
+            let is_first = true
+            let parts = field.value.elems()
+            out.push_byte('[')
+            while parts.next(field.value) is .Some(part) {
+                if !is_first { out.push_byte(',') }
+                is_first = false
+                if is_image(part) {
+                    out.push_str("{\"type\":\"text\",\"text\":\"[image removed]\"}")
+                } else if is_video(part) {
+                    out.push_str("{\"type\":\"text\",\"text\":\"[video removed]\"}")
+                } else {
+                    out.push_bytes(part.raw_bytes())
+                }
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+/// Whether a part is a video sent as a file.
+priv fn is_video(part: std.json.DocNode) -> bool {
+    if !is_kind(part, "file") { return false }
+    let .Some(file) = part.get("file") else { return false }
+    if file.get("file_data") is .Some(data) { is_video_url(data.as_str_bytes() ?? b"") } else { false }
+}
+
+priv fn is_video_url(url: [u8]) -> bool {
+    let start = b"data:video/"
+    url.len() >= start.len() && gateway.picture.same_letters(url[..start.len()], start)
+}
+
+/// Whether a file is a video as those see it who screen them (`parseVideoDataUrl`).
+pub fn is_inline_video(url: [u8]) -> bool {
+    if !is_video_url(url) { return false }
+    let .Some(parts) = data_url(url) else { return false }
+    let from = "data:video/".len()
+    if !parts.is_base64 || parts.mime_end == from { return false }
+    for c in url[from..parts.mime_end] {
+        let is_word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !is_word && c != '.' && c != '+' && c != '-' { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Google's word about documents
+// ---------------------------------------------------------------------------
+
+/// A type of document Google's model turned away (`parseGoogleUpstreamDocumentError`).
+pub struct Turned {
+    pub mime: str,
+    pub target: str,
+}
+
+/// What the caller hears of it.
+pub fn Turned.message(t: Turned) -> str { "Document MIME type \"${t.mime}\" is not supported by ${t.target}." }
+
+/// Reads the body of an answer with an error status of `provider`. `None` when it is about anything else.
+pub fn turned_away(body: [u8], provider: str) -> Option<Turned> {
+    let doc = std.json.Doc.parse_bytes_with(body, std.json.ParseOptions { max_depth: 256, surrogates: .Replace }) catch { std.json.Bad { .. } => return .None }
+    let message = ((doc.root().get("error")?).get("message")?).as_str()?
+    let prefix = b"unsupported mime type:"
+    let bytes: [u8] = message
+    if bytes.len() < prefix.len() || !gateway.picture.same_letters(bytes[..prefix.len()], prefix) { return .None }
+    let mime = gateway.completion.trimmed(bytes[prefix.len()..])
+    if mime.len() > 0 && mime[mime.len() - 1] == '.' { mime = gateway.completion.trimmed_end(mime[..(mime.len() - 1)]) }
+    if mime.len() == 0 || std.bytes.find_byte(mime, 0, mime.len(), '\n') < mime.len() || std.bytes.find_byte(mime, 0, mime.len(), '\r') < mime.len() { return .None }
+    .Some(Turned { mime: std.text.from_utf8_lossy(mime), target: google_name(provider).clone() })
+}
+
+/// What Google's two platforms are called in errors.
+priv fn google_name(provider: str) -> str { if provider == "google-vertex" || provider == "quartz" { "Vertex AI" } else { "Google AI Studio" } }

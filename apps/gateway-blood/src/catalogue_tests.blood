@@ -1,0 +1,92 @@
+namespace gateway.catalogue_tests
+
+const SAMPLE: str = r#"{"schemaCacheVersion":"v1",
+"providers":[
+{"id":"acme","name":"Acme","forwardsSafetyIdentifier":true},
+{"id":"bare","name":"Bare","forwardsSafetyIdentifier":false}],
+"aliases":[{"name":"one-latest","virtual":true},{"name":"uno","virtual":false}],
+"models":[
+{"id":"one","name":"One","family":"f","free":false,"native":true,"providers":[
+{"providerId":"acme","externalId":"x/one","wire":"openai","framed":false,"droppedParameters":["seed"],"takesPrefill":true,"inputPrice":"0.15e-6","outputPrice":"0.6e-6","contextSize":128000,"maxOutput":16384,"streaming":true,"tools":false,"jsonOutput":true,"jsonOutputSchema":false,"reasoning":true,"maxTemperature":1.5,"deactivatedAtMs":1799884800000,"inferenceLocation":"global","native":true},
+{"providerId":"bare","externalId":"one","region":"eu","wire":"converse","framed":true,"droppedParameters":[],"takesPrefill":false,"streaming":false,"tools":false,"jsonOutput":false,"jsonOutputSchema":false,"reasoning":false,"native":false}]},
+{"id":"two","name":"Two","family":"f","free":true,"native":false,"providers":[]}]}"#
+
+priv fn invalid_field(json: str) -> str {
+    try {
+        let _ = gateway.catalogue.parse(json)?
+        "parsed"
+    } catch {
+        gateway.catalogue.Invalid { field } => field,
+        std.json.Bad { .. } => "bad json",
+    }
+}
+
+test "parse reads every field" {
+    let c = gateway.catalogue.parse(SAMPLE)?
+    assert c.schema_cache_version == "v1"
+    assert c.models.len() == 2
+    assert c.providers.len() == 2
+    let .Some(one) = c.model("one") else { fail std.NotFound {} }
+    assert one.name == "One"
+    assert one.family == "f"
+    assert one.native && !one.free
+    let first = one.providers[0]
+    assert first.provider_id == "acme"
+    assert first.external_id == "x/one"
+    assert first.location.is_none()
+    assert (first.input_price ?? "") == "0.15e-6"
+    assert (first.output_price ?? "") == "0.6e-6"
+    assert first.cached_input_price.is_none()
+    assert first.request_price.is_none()
+    assert (first.context_size ?? 0) == 128000
+    assert (first.max_output ?? 0) == 16384
+    assert first.streaming && first.json_output && first.native
+    assert !first.tools && !first.json_output_schema
+    assert first.reasoning && (first.max_temperature ?? 0.0) == 1.5
+    assert !one.providers[1].reasoning && one.providers[1].max_temperature.is_none()
+    assert (first.deactivated_at_ms ?? 0) == 1799884800000
+    assert (first.inference_location ?? "") == "global"
+    assert (one.providers[1].location ?? "") == "eu"
+    assert !one.providers[1].streaming
+    assert first.wire is .OpenAi && !first.framed && first.takes_prefill && first.dropped_parameters == ["seed"]
+    assert one.providers[1].wire is .Converse && one.providers[1].framed && !one.providers[1].takes_prefill
+}
+
+test "lookups match exact ids only" {
+    let c = gateway.catalogue.parse(SAMPLE)?
+    assert c.model("two").is_some()
+    assert c.model("one-latest").is_none()
+    assert c.model("").is_none()
+    let .Some(acme) = c.provider("acme") else { fail std.NotFound {} }
+    assert acme.forwards_safety_identifier
+    let .Some(bare) = c.provider("bare") else { fail std.NotFound {} }
+    assert bare.name == "Bare" && !bare.forwards_safety_identifier && bare.credentials.is_none()
+    assert c.provider("Acme").is_none()
+}
+
+test "a broken export names the field" {
+    assert invalid_field("{") == "bad json"
+    assert invalid_field("{}") == "models"
+    assert invalid_field(SAMPLE.replace("\"free\":true,", "")) == "free"
+    assert invalid_field(SAMPLE.replace("\"contextSize\":128000", "\"contextSize\":\"x\"")) == "contextSize"
+    assert invalid_field(SAMPLE.replace("\"schemaCacheVersion\":\"v1\"", "\"schemaCacheVersion\":2")) == "schemaCacheVersion"
+}
+
+test "a catalogue can be shared between threads" {
+    let shared = std.sync.Shared.new(gateway.catalogue.parse(SAMPLE)?)
+    let other = shared.share()
+    assert other.with { c => c.models.len() } == 2
+    std.sync.Shared.release(move other)
+    std.sync.Shared.release(move shared)
+}
+
+test "a real export loads" {
+    provide { std.sys.Host } {
+        let json = std.sys.Fs.read("testdata/transform-providers-catalogue.json")?
+        let c = gateway.catalogue.parse(json)?
+        assert c.schema_cache_version.len() == 16
+        let .Some(mini) = c.model("gpt-4o-mini") else { fail std.NotFound {} }
+        assert mini.native
+        assert mini.providers[0].native && mini.providers[0].routing.is_some()
+    }
+}

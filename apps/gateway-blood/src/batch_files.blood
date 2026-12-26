@@ -1,0 +1,363 @@
+/// `/v1/files` on the desk: the files of requests clients upload for batches, and those with what came of them, which are put
+/// together from the rows of the requests. Mirrors `batches/batches.ts`.
+namespace gateway.batch_files
+
+/// `BATCH_MAX_FILE_BYTES`, and what a form may add to that.
+priv const MOST_BYTES: u64 = 52_428_800
+priv const MOST_AROUND: u64 = 65_536
+/// `BATCH_MAX_PROJECT_STORAGE_BYTES`
+priv const MOST_STORED: f64 = 10_737_418_240.0
+/// `BATCH_FILE_TTL_MS`
+priv const KEPT_MS: i64 = 2_592_000_000
+priv const ROWS_AT_ONCE: u64 = 1000
+priv const DELETED_AT_ONCE: u64 = 5000
+
+/// Whether a request is one for this module. `path` is `Call.path`.
+pub fn asked(method: str, path: str) -> bool {
+    let parts = gateway.respond_route.parts_of(path, "/v1/files")
+    let reads = method == "GET" || method == "HEAD"
+    match parts.len() {
+        0 => path == "/v1/files" && (reads || method == "POST"),
+        1 => reads || method == "DELETE",
+        2 => reads && parts[1] == "content",
+        _ => false,
+    }
+}
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected, gateway.desk.Left }
+{
+    let parts = gateway.respond_route.parts_of(c.path, "/v1/files")
+    if parts.is_empty() {
+        if c.method == "POST" { upload(mut d, mut c)? } else { list(mut d, mut c)? }
+        return
+    }
+    let id = gateway.hono.param(parts[0])
+    let reader = gateway.batches.reader_of(mut d, mut c)?
+    let file = find(mut d, reader.project.id, id)?
+    if parts.len() == 2 { content(mut d, mut c, file)? } else if c.method == "DELETE" { delete(mut d, mut c, file)? } else { gateway.desk.send_json(mut d, mut c, 200, file.json) }
+}
+
+/// A file as its row has it, without its contents.
+pub struct File {
+    pub id: str,
+    pub purpose: str,
+    pub batch_id: Option<str>,
+    /// `toFileObject`
+    pub json: std.bytes.Bytes,
+}
+
+/// The columns [[read]] wants.
+priv fn columns() -> str { "\"id\", \"bytes\", ${gateway.batches.seconds("created_at")}, ${gateway.batches.seconds("expires_at")}, \"filename\", \"purpose\", \"batch_id\"" }
+
+priv fn read(row: std.json.DocNode) -> File {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"id\":")
+    gateway.batches.push_cell(mut out, row, 0)
+    out.push_str(",\"object\":\"file\"")
+    let at: u64 = 1
+    for name in ["bytes", "created_at", "expires_at", "filename", "purpose"] {
+        out.push_str(",\"$name\":")
+        gateway.batches.push_cell(mut out, row, at)
+        at += 1
+    }
+    out.push_str(",\"status\":\"processed\",\"status_details\":null}")
+    File { id: gateway.batches.text_at(.Some(row), 0) ?? "", purpose: gateway.batches.text_at(.Some(row), 5) ?? "", batch_id: gateway.batches.text_at(.Some(row), 6), json: out }
+}
+
+/// `findFile`. One that is too old is gone, even if nobody has deleted it yet.
+pub fn find(mut d: gateway.desk.Desk, project_id: str, id: str) -> File needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let now = gateway.queries.iso_time(gateway.desk.now_ms(d), "Z")
+    let rows = gateway.desk.sql(mut d, "select ${columns()} from \"batch_file\" where \"id\" = $$1 and \"project_id\" = $$2 and \"expires_at\" > $$3", [.Text(id.clone()), .Text(project_id.clone()), .Text(now)])?
+    let .Some(row) = rows.root().at(0) else { fail gateway.auth.Refusal { status: 404, message: "No file with id $id" } }
+    read(row)
+}
+
+priv fn list(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let asked = gateway.batches.judged(gateway.batch_rules.FILES, gateway.batches.asked_for(c.query, ["purpose", "limit", "after"]))?
+    if !asked.issues.is_empty() {
+        gateway.door.refuse_body(mut d, mut c, asked.issues)
+        return
+    }
+    let reader = gateway.batches.reader_of(mut d, mut c)?
+    let limit = gateway.batches.limit_of(gateway.hono.query(c.query, "limit"), 100.0, 1000.0)?
+    let after = gateway.hono.query(c.query, "after") ?? ""
+    let from: Option<str> = if after.is_empty() { .None } else { .Some(gateway.batches.cursor(mut d, "batch_file", reader.project.id, after)?) }
+    let params: Vec<gateway.queries.Param> = [.Text(reader.project.id.clone()), .Text(gateway.queries.iso_time(gateway.desk.now_ms(d), "Z")), .Int(limit.to_i64() + 1)]
+    let more = ""
+    if gateway.hono.query(c.query, "purpose") is .Some(purpose) {
+        params.push(.Text(purpose.clone()))
+        more.push(" and \"purpose\" = $$${params.len()}")
+    }
+    if from is .Some(time) {
+        params.push(.Text(time.clone()))
+        params.push(.Text(after))
+        more.push(" and (\"created_at\", \"id\") < ($$${params.len() - 1}::timestamp, $$${params.len()})")
+    }
+    let rows = gateway.desk.sql(mut d, "select ${columns()} from \"batch_file\" where \"project_id\" = $$1 and \"expires_at\" > $$2$more order by \"batch_file\".\"created_at\" desc, \"id\" desc limit $$3", params)?
+    let shown: Vec<gateway.batches.Shown> = []
+    let found = rows.root()
+    for at in 0..found.len() {
+        let .Some(row) = found.at(at) else { continue }
+        let file = read(row)
+        shown.push(gateway.batches.Shown { id: file.id.clone(), json: file.json.clone() })
+    }
+    gateway.batches.send_list(mut d, mut c, shown, limit)
+}
+
+// Uploading
+
+priv fn upload(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected, gateway.desk.Left } {
+    let reader = gateway.batches.reader_of(mut d, mut c)?
+    let all = gateway.desk.body(mut d, mut c, MOST_BYTES + MOST_AROUND) catch {
+        gateway.auth.Refusal { .. } => fail too_long(),
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+    }
+    if all.len() > MOST_BYTES + MOST_AROUND { fail too_long() }
+    let content_type = gateway.svc_account.header(c, "content-type") ?? ""
+    let kind = kind_of(content_type)
+    if kind is .Other && (!content_type.is_empty() || !all.is_empty()) { fail gateway.auth.Refusal { status: 415, message: "Unsupported Media Type", early: true } }
+    let parts: Vec<gateway.desk.Part> = match kind {
+        .Parts => gateway.desk.multipart(mut d, mut c)?,
+        .Pairs => pairs_of(all),
+        .Other => [],
+    }
+    all = std.bytes.Bytes.new()
+    if !(kind is .Other) {
+        let issues = complaints(parts)?
+        if !issues.is_empty() {
+            gateway.door.refuse_body(mut d, mut c, issues)
+            return
+        }
+    }
+    gateway.batches.assert_can_queue(reader)?
+    let is_batch = last(parts, "purpose") is .Some(at) && parts[at].value.view_of().eq(b"batch")
+    if !is_batch { fail gateway.batches.invalid("Only purpose=batch is supported") }
+    let .Some(place) = last(parts, "file") else { fail gateway.batches.invalid("Missing file") }
+    let .Some(name) = parts[place].filename else { fail gateway.batches.invalid("Missing file") }
+    let filename = name.replace("\0", "")
+    if filename.is_empty() { filename = "batch.jsonl" }
+    let bytes = parts[place].value.view_of()
+    if bytes.len() > MOST_BYTES { fail too_long() }
+    let text = text_of(bytes)?
+    parts.clear()
+    let shown = store(mut d, reader, filename, move text)?
+    gateway.desk.send_json(mut d, mut c, 200, shown.json)
+}
+
+priv fn too_long() -> gateway.auth.Refusal { gateway.auth.Refusal { status: 413, message: "Files are limited to 50 MB" } }
+
+@derive(Copy, Eq)
+priv enum Kind { Parts, Pairs, Other }
+
+/// Which of the two forms `@hono/zod-openapi` lets through a content type names.
+priv fn kind_of(content_type: str) -> Kind {
+    if gateway.transcript_form.is_admitted(content_type) { return .Parts }
+    if is_pairs(content_type) { return .Pairs }
+    .Other
+}
+
+/// `/^application\/x-www-form-urlencoded(;\s*[a-zA-Z0-9\-]+\=([^;]+))*$/i`
+priv fn is_pairs(content_type: str) -> bool {
+    let pieces = content_type.split(";")
+    if std.text.ascii_lower_str(pieces[0]) != "application/x-www-form-urlencoded" { return false }
+    for at in 1..pieces.len() {
+        let bytes: [u8] = pieces[at]
+        let equals = std.bytes.find_byte(bytes, 0, bytes.len(), '=')
+        if equals + 1 >= bytes.len() { return false }
+        let name = pieces[at][..equals].trim()
+        let named: [u8] = name
+        if named.len() == 0 || bytes[equals - 1] == ' ' || !named.all({ b => std.text.is_ascii_alnum(b) || b == '-' }) { return false }
+    }
+    true
+}
+
+priv fn pairs_of(body: [u8]) -> Vec<gateway.desk.Part> {
+    let parts: Vec<gateway.desk.Part> = []
+    let start: u64 = if std.bytes.starts_with(body, b"\xef\xbb\xbf") { 3 } else { 0 }
+    for (name, value) in gateway.url.form_pairs(std.text.from_utf8_lossy(body[start..])) { parts.push(gateway.desk.Part { name: name.clone(), value: std.bytes.Bytes.from_vec(std.bytes.of_str(value)), filename: .None, content_type: .None }) }
+    parts
+}
+
+/// What zod says about the form. Any file will do for it, only the purpose has to be one text.
+priv fn complaints(parts: Vec<gateway.desk.Part>) -> Vec<gateway.zod.Issue> fails { gateway.auth.Refusal } {
+    let given: Vec<gateway.value.Value> = []
+    let is_file = false
+    for part in parts {
+        if part.name != "purpose" { continue }
+        is_file = part.filename.is_some()
+        given.push(if is_file { .List([]) } else { .Text(std.text.from_utf8_lossy(part.value)) })
+    }
+    let count = given.len()
+    let fields: Vec<gateway.value.Field> = []
+    if last(parts, "file").is_some() { fields.push(gateway.value.named("file", .List([]))) }
+    if count == 1 { fields.push(gateway.value.named("purpose", given[0].clone())) } else if count > 1 { fields.push(gateway.value.named("purpose", .List(move given))) }
+    let issues = gateway.batches.judged(gateway.batch_rules.UPLOAD, .Object(move fields))?.issues.clone()
+    if count == 1 && is_file { for issue in mut issues { issue.message = issue.message.replace("received array", "received File") } }
+    issues
+}
+
+/// The last part of that name, which is the one `parseBody` keeps.
+priv fn last(parts: Vec<gateway.desk.Part>, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for at in 0..parts.len() { if parts[at].name == name { found = .Some(at) } }
+    found
+}
+
+/// The text of a file, without the mark some editors begin it with.
+priv fn text_of(bytes: [u8]) -> str fails { gateway.auth.Refusal } {
+    let from: u64 = if std.bytes.starts_with(bytes, b"\xef\xbb\xbf") { 3 } else { 0 }
+    let text = std.text.from_utf8_slice(bytes[from..]) catch { std.Malformed { .. } => fail gateway.batches.invalid("The file is not valid UTF-8. Batch files must be UTF-8 JSONL text.") }
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() { fail gateway.batches.invalid("The file contains NUL bytes. Batch files must be UTF-8 JSONL text.") }
+    text
+}
+
+/// `insertFileWithinQuota`: the file is written first and taken back when it is too much for the project, so that the lock on
+/// the project is short and two uploads at once cannot both be the last one that fits.
+priv fn store(mut d: gateway.desk.Desk, reader: gateway.svc_account.Reader, filename: str, move text: str) -> File needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let now = gateway.desk.now_ms(d)
+    let id = "file-${gateway.desk.short_id(mut d, 24)}"
+    let project_id = reader.project.id.clone()
+    let rows = gateway.desk.sql(mut d, "$INSERT returning ${columns()}", [
+        .Text(id.clone()), .Text(gateway.queries.iso_time(now, "Z")), .Text(reader.project.organization_id.clone()), .Text(project_id.clone()), .Text(reader.key.id.clone()),
+        .Text("batch"), .Text(filename.clone()), .Int(text.len().to_i64()), .Text(text), .Text(gateway.queries.iso_time(now + KEPT_MS, "Z")),
+    ])?
+    let .Some(row) = rows.root().at(0) else { fail gateway.refuse.unexpected() }
+    let file = read(row)
+    gateway.desk.begin(mut d)?
+    let fits = {
+        errdefer gateway.desk.roll_back(mut d)
+        let _ = gateway.desk.sql(mut d, "select \"id\" from \"project\" where \"id\" = $$1 for no key update", [.Text(project_id.clone())])?
+        let time = gateway.queries.iso_time(gateway.desk.now_ms(d), "Z")
+        let sum = gateway.desk.sql(mut d, "select coalesce(sum(\"bytes\"), 0)::float8 from \"batch_file\" where \"project_id\" = $$1 and \"expires_at\" > $$2", [.Text(project_id), .Text(time)])?
+        let stored = if sum.root().at(0) is .Some(cells) && cells.at(0) is .Some(cell) { cell.as_f64() ?? 0.0 } else { 0.0 }
+        if stored > MOST_STORED { let _ = gateway.desk.execute(mut d, "delete from \"batch_file\" where \"id\" = $$1", [.Text(id)])? }
+        stored <= MOST_STORED
+    }
+    gateway.desk.commit(mut d)?
+    if !fits { fail gateway.auth.Refusal { status: 413, message: "This project's batch files exceed 10 GB. Delete files you no longer need." } }
+    file
+}
+
+priv const INSERT: str = "insert into \"batch_file\" (\"id\", \"created_at\", \"organization_id\", \"project_id\", \"api_key_id\", \"purpose\", \"filename\", \"bytes\", \"content\", \"expires_at\") values ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8, $$9, $$10)"
+
+// Deleting
+
+/// The statuses of the requests a file tells of.
+priv fn statuses(purpose: str) -> str { if purpose == "batch_output" { "('completed')" } else { "('failed', 'cancelled', 'expired')" } }
+
+/// Nothing is deleted while the organization has to keep everything. The statement asks for that itself, so that it counts
+/// from the moment it is written down. With a file of results go the rows it is made of.
+priv fn delete(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, file: File) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let now = gateway.queries.iso_time(gateway.desk.now_ms(d), "Z")
+    let deleted = gateway.desk.execute(
+        mut d,
+        "delete from \"batch_file\" where \"id\" = $$1 and not exists (select 1 from \"organization\" where \"organization\".\"id\" = \"batch_file\".\"organization_id\" and \"organization\".\"legal_hold_until\" > $$2)",
+        [.Text(file.id.clone()), .Text(now)],
+    )?
+    if deleted == 0 { fail gateway.auth.Refusal { status: 409, message: "This file cannot be deleted at this time. Contact support." } }
+    if file.batch_id is .Some(batch) && !batch.is_empty() && file.purpose != "batch" {
+        let statement = "delete from \"batch_request\" where \"id\" in (select \"id\" from \"batch_request\" where \"batch_id\" = $$1 and \"status\" in ${statuses(file.purpose)} limit $DELETED_AT_ONCE)"
+        loop { if gateway.desk.execute(mut d, statement, [.Text(batch.clone())])? < DELETED_AT_ONCE { break } }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    gateway.js.push_str(mut out, file.id)
+    out.push_str(",\"object\":\"file\",\"deleted\":true}")
+    gateway.desk.send_json(mut d, mut c, 200, out)
+}
+
+// Contents
+
+priv fn content(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, file: File) needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let lines = "x-content-type-options: nosniff\r\ncontent-disposition: attachment; filename=\"${file.id}.jsonl\"\r\n"
+    if file.purpose == "batch" {
+        let rows = gateway.desk.sql(mut d, "select \"content\" from \"batch_file\" where \"id\" = $$1", [.Text(file.id.clone())])?
+        gateway.desk.send(mut d, mut c, 200, KIND, gateway.batches.text_at(rows.root().at(0), 0) ?? "", lines)
+        return
+    }
+    let batch = file.batch_id.clone() ?? ""
+    if batch.is_empty() {
+        gateway.desk.send(mut d, mut c, 200, KIND, b"", lines)
+        return
+    }
+    gateway.desk.start(mut d, mut c, 200, "content-type: $KIND\r\n$lines")
+    if c.method == "HEAD" { return }
+    write_lines(mut d, mut c, batch, file.purpose) catch {
+        gateway.desk.Unavailable {} => {
+            break_off(mut d, mut c, batch, "no connection")
+            return
+        },
+        gateway.desk.Rejected { message, .. } => {
+            break_off(mut d, mut c, batch, message)
+            return
+        },
+    }
+    gateway.desk.finish(mut d, mut c)
+}
+
+/// A client must be able to tell half a file from a whole one.
+priv fn break_off(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, batch: str, why: str) needs { gateway.desk.Host } {
+    gateway.desk.tell(d, gateway.journal.error("Batch results broke off").text("batchId", batch).cause(why))
+    gateway.desk.cut(mut d, mut c)
+}
+
+priv const KIND: str = "application/jsonl"
+
+/// `outputLines`
+priv fn write_lines(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, batch_id: str, purpose: str) needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let statement = "select \"id\", \"custom_id\", \"response_status\", \"response_body\", \"request_id\", \"error\", \"line_number\" from \"batch_request\" where \"batch_id\" = $$1 and \"status\" in ${statuses(purpose)} and \"line_number\" > $$2 order by \"line_number\" limit $ROWS_AT_ONCE"
+    // The first page asks for every number, also for those that begin no file.
+    let from: i64 = -2_147_483_648
+    loop {
+        if gateway.desk.has_left(mut d) { return }
+        let out = std.bytes.Bytes.new()
+        let next = push_page(mut out, gateway.desk.sql(mut d, statement, [.Text(batch_id.clone()), .Int(from)])?)
+        gateway.desk.write(mut d, mut c, out)
+        let .Some(last) = next else { return }
+        from = last
+    }
+}
+
+/// The lines of a page, and the number of its last one when there may be more.
+priv fn push_page(mut out: std.bytes.Bytes, rows: std.json.Doc) -> Option<i64> {
+    let list = rows.root()
+    for at in 0..list.len() { if list.at(at) is .Some(row) { push_line(mut out, row) } }
+    if list.len() < ROWS_AT_ONCE { return .None }
+    let .Some(row) = list.at(list.len() - 1) else { return .None }
+    let .Some(cell) = row.at(6) else { return .None }
+    cell.as_i64()
+}
+
+/// `buildBatchOutputLine`. `row` holds the id, the client's id, the status and the body of the answer, the id of the request
+/// and the error. The body is JSON already.
+pub fn push_line(mut out: std.bytes.Bytes, row: std.json.DocNode) {
+    out.push_str("{\"id\":")
+    gateway.batches.push_cell(mut out, row, 0)
+    out.push_str(",\"custom_id\":")
+    gateway.batches.push_cell(mut out, row, 1)
+    out.push_str(",\"response\":")
+    if row.at(2) is .Some(status) && status.as_f64() is .Some(_) {
+        out.push_str("{\"status_code\":")
+        gateway.js.push_node(mut out, status)
+        out.push_str(",\"request_id\":")
+        gateway.batches.push_cell(mut out, row, 4)
+        out.push_str(",\"body\":")
+        out.push_str(gateway.batches.text_at(.Some(row), 3) ?? "null")
+        out.push_byte('}')
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"error\":")
+    if row.at(5) is .Some(error) && error.get("code") is .Some(code) && error.get("message") is .Some(message) {
+        out.push_str("{\"code\":")
+        gateway.js.push_node(mut out, code)
+        out.push_str(",\"message\":")
+        gateway.js.push_node(mut out, message)
+        out.push_byte('}')
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("}\n")
+}

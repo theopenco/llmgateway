@@ -1,0 +1,188 @@
+/// What carriers list themselves (`listAirsidePairs`, `airsideListingToModelDefinition`) between the models of the catalogue.
+namespace gateway.listing
+
+/// The property of a mapping, its column in a listing, and whether the catalogue's value counts where the listing has none.
+priv const LISTED: [(str, str, bool); 33] = [
+    ("externalId", "external_id", false), ("inputPrice", "input_price", false), ("outputPrice", "output_price", false),
+    ("cachedInputPrice", "cached_input_price", false), ("requestPrice", "request_price", false), ("contextSize", "context_size", false),
+    ("streaming", "streaming", false), ("vision", "vision", false), ("audio", "audio", false), ("tools", "tools", false),
+    ("supportedToolChoices", "supported_tool_choices", false), ("jsonOutput", "json_output", false),
+    ("jsonOutputSchema", "json_output_schema", false), ("reasoning", "reasoning", false),
+    ("reasoningMaxTokens", "reasoning_max_tokens", false), ("reasoningEfforts", "reasoning_efforts", false),
+    ("webSearch", "web_search", false), ("quantization", "quantization", false), ("stability", "stability", false),
+    ("maxTemperature", "max_temperature", true), ("minCacheableTokens", "min_cacheable_tokens", true),
+    ("supportedParameters", "supported_parameters", true), ("webSearchPrice", "web_search_price", true),
+    ("cacheWriteInputPrice", "cache_write_input_price", true), ("cacheWriteInputPrice1h", "cache_write_input_price1h", true),
+    ("cacheReadInputPrice", "cache_read_input_price", true), ("webSearchForcedOnly", "web_search_forced_only", true),
+    ("providerId", "provider_id", false), ("webSearchFormat", "web_search_format", false),
+    ("supportsDeveloperRole", "supports_developer_role", true), ("maxChatInputImages", "max_chat_input_images", true),
+    ("reasoningOutput", "reasoning_output", true), ("supportsAssistantPrefill", "supports_assistant_prefill", true),
+]
+
+/// What a listing of a region has a price of its own for.
+priv const REGIONAL: [(str, str); 4] = [
+    ("inputPrice", "input_price"), ("outputPrice", "output_price"), ("cachedInputPrice", "cached_input_price"), ("requestPrice", "request_price"),
+]
+
+/// `TOKEN_PRICE_FIELDS`.
+priv const TOKEN_PRICES: [str; 6] = ["inputPrice", "outputPrice", "cachedInputPrice", "cacheReadInputPrice", "cacheWriteInputPrice", "cacheWriteInputPrice1h"]
+
+/// Puts the listings of carriers into the book, in place of the catalogue's deployments of the same providers.
+priv fn add_carriers(mut book: Book, rows: std.json.DocNode, catalogue: gateway.catalogue.Catalogue, now: str) {
+    if rows.len() == 0 { return }
+    let owned = gateway.carriers.owned(catalogue, rows, { _ => true })
+    // Taken out of service, and the catalogue's own deployment with it.
+    for pair in owned.unlisted {
+        let (model, provider) = pair
+        for item in mut book.items {
+            if !is_text(field(book.shelf.models[item.model], "id"), model) { continue }
+            let left: Vec<Spot> = []
+            for spot in item.spots { if provider_at(book.shelf, spot) != provider { left.push(spot) } }
+            item.spots = left
+        }
+    }
+    let places: Map<str, u64> = Map.new()
+    for at in owned.listings {
+        let model = definition(book.shelf, owned.rows, at, now)
+        let id = text_of(field(model, "id")) ?? ""
+        let own = book.add(model)
+        let spot = Spot { model: own, at: 0 }
+        let provider = book.provider(spot)
+        let place = if places.contains(id) { places.get_cloned(id) } else { book.shelf.last.get_cloned(id) }
+        if place is .Some(there) {
+            let left: Vec<Spot> = []
+            for one in book.items[there].spots { if book.provider(one) != provider { left.push(one) } }
+            left.push(spot)
+            book.items[there].spots = left
+        } else {
+            places.insert(id, book.items.len())
+            book.items.push(Item { model: own, spots: [spot] })
+        }
+    }
+}
+
+priv fn provider_at(shelf: Shelf, spot: Spot) -> str {
+    if mapping_in(shelf.models[spot.model], spot.at) is .Some(mapping) { text_of(field(mapping, "providerId")) ?? "" } else { "" }
+}
+
+/// The model with this id or alias, as the catalogue lists it.
+pub fn model_named(shelf: Shelf, id: str) -> Option<view gateway.value.Value> from { shelf } {
+    if shelf.first.get_cloned(id) is .Some(place) { .Some(shelf.models[place]) } else { .None }
+}
+
+/// `airsideListingToModelDefinition(listing).modelInfo`.
+pub fn definition(shelf: Shelf, rows: Vec<gateway.carriers.Row>, at: u64, now: str) -> gateway.value.Value {
+    let row = rows[at]
+    let id = text_of(field(row.model, "id")) ?? ""
+    let provider = row.text("provider_id")
+    let known_model: Option<view gateway.value.Value> = if shelf.first.get_cloned(id) is .Some(place) { .Some(shelf.models[place]) } else { .None }
+    let mapping: Vec<gateway.value.Field> = []
+    if known_model is .Some(found) && list_of(field(found, "providers")) is .Some(mappings) {
+        for one in mappings {
+            if !is_text(field(one, "providerId"), provider) { continue }
+            if one is .Object(fields) { mapping = fields.clone() }
+            break
+        }
+    }
+    for name in ["pricingTiers", "peakPricing", "regions"] { gateway.value.set(mut mapping, name.clone(), .Undefined) }
+    for entry in LISTED {
+        let own = known(row.mapping, entry.1)
+        if entry.2 && own is .Undefined { continue }
+        gateway.value.set(mut mapping, entry.0.clone(), own)
+    }
+    // With a format of its own the model chooses when it searches.
+    if is_set(field(row.mapping, "web_search_format")) { gateway.value.set(mut mapping, "webSearchForcedOnly", .Undefined) }
+    let format = text_of(field(row.mapping, "api_format")) ?? ""
+    gateway.value.set(mut mapping, "apiFormat", if format.is_empty() || format == "provider-native" { .Undefined } else { .Text(format) })
+    // Catalogue entries that inline pictures go on doing so for listings made of them.
+    if !is_true(gateway.value.get_in(mapping, "requiresBase64Images")) { gateway.value.set(mut mapping, "requiresBase64Images", known(row.mapping, "requires_base64_images")) }
+    gateway.value.set(mut mapping, "decisions", if is_true(field(row.mapping, "decisions")) { .Bool(true) } else { .Undefined })
+    gateway.value.set(mut mapping, "maxOutput", most_output(shelf, id, row, now))
+    gateway.value.set(mut mapping, "deprecatedAt", date_of(row.mapping, "deprecated_at"))
+    gateway.value.set(mut mapping, "deactivatedAt", date_of(row.mapping, "deactivated_at"))
+    let regions = regions_of(shelf, rows, row, mapping, now)
+    if !regions.is_empty() { gateway.value.set(mut mapping, "regions", .List(regions)) }
+
+    let model: Vec<gateway.value.Field> = []
+    // Only this one is not in the listing.
+    if known_model is .Some(found) && field(found, "maxVideoDurationSeconds") is .Some(most) { model.push(gateway.value.named("maxVideoDurationSeconds", most.to_owned())) }
+    for entry in [("id", "id"), ("name", "name"), ("aliases", "aliases"), ("description", "description"), ("family", "family"), ("free", "free"), ("output", "output"), ("imageInputRequired", "image_input_required"), ("stability", "stability")] {
+        model.push(gateway.value.named(entry.0, known(row.model, entry.1)))
+    }
+    if field(row.model, "released_at") is .Some(.Text(text)) && gateway.rows.timestamp_ms(text) is .Some(ms) {
+        model.push(gateway.value.named("created", .Number(std.f64.floor(ms.to_f64() / 1000.0))))
+    }
+    model.push(gateway.value.named("providers", .List([.Object(mapping)])))
+    .Object(model)
+}
+
+/// The date of a column as `toISOString` writes it.
+priv fn date_of(cells: gateway.value.Value, column: str) -> gateway.value.Value {
+    if field(cells, column) is .Some(.Text(text)) && gateway.rows.timestamp_ms(text) is .Some(ms) { .Text(gateway.queries.iso_time(ms, "Z")) } else { .Undefined }
+}
+
+/// The regions the listing has prices for, as far as they are in service.
+priv fn regions_of(shelf: Shelf, rows: Vec<gateway.carriers.Row>, listing: gateway.carriers.Row, mapping: Vec<gateway.value.Field>, now: str) -> Vec<gateway.value.Value> {
+    let found: Vec<Vec<gateway.value.Field>> = []
+    let has_global = false
+    for row in rows {
+        if !row.is_regional() || row.text("status") != "active" { continue }
+        if row.text("model_id") != listing.text("model_id") || row.text("provider_id") != listing.text("provider_id") { continue }
+        if date_of(row.mapping, "deactivated_at") is .Text(date) && date <= now { continue }
+        let name = row.text("region")
+        if name.is_empty() { continue }
+        if name == "global" { has_global = true }
+        let own: Vec<gateway.value.Field> = [gateway.value.named("region", .Text(name))]
+        for entry in REGIONAL { own.push(gateway.value.named(entry.0, known(row.mapping, entry.1))) }
+        found.push(own)
+    }
+    let rate: Option<f64> = if has_global && shelf.carriers.get_view(listing.text("provider_id")) is .Some(carrier) { carrier.rate } else { .None }
+    let done: Vec<gateway.value.Value> = []
+    for own in move found {
+        let place = own
+        if rate is .Some(factor) && !is_text(gateway.value.get_in(place, "region"), "global") {
+            for name in TOKEN_PRICES {
+                let has_own = gateway.value.find(place, name) is .Some(_)
+                let .Some(price) = text_of(if has_own { gateway.value.get_in(place, name) } else { gateway.value.get_in(mapping, name) }) else { continue }
+                gateway.value.set(mut place, name.clone(), .Text(multiplied(price, factor)))
+            }
+        }
+        done.push(.Object(place))
+    }
+    done
+}
+
+/// `multiplyPrice`.
+priv fn multiplied(price: str, factor: f64) -> str {
+    let lower = std.text.ascii_lower_str(price)
+    let at = lower.find("e") ?? lower.len()
+    let mantissa = gateway.js.number_of(lower[..at])
+    if !mantissa.is_finite() { return price.clone() }
+    if at == lower.len() { return short_price(gateway.js.number_of(price) * factor) }
+    let rest: view str = lower[(at + 1)..]
+    let end = rest.find("e") ?? rest.len()
+    "${short_price(mantissa * factor)}e${rest[..end]}"
+}
+
+/// `formatPrice`: twelve places, without the noughts at the end.
+priv fn short_price(value: f64) -> str {
+    let text = std.text.fmt_f64_fixed(value, 12)
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '0' { end -= 1 }
+    if end > 0 && text.byte(end - 1) == '.' { end -= 1 }
+    text[..end].clone()
+}
+
+/// `boundListedMaxOutput`: no more than the listing's own window, nor than the model writes anywhere in the catalogue.
+priv fn most_output(shelf: Shelf, id: str, row: gateway.carriers.Row, now: str) -> gateway.value.Value {
+    let reference: Option<f64> = .None
+    if shelf.first.get_cloned(id) is .Some(at) {
+        let book = Book { shelf }
+        reference = largest_output(book, spots_of(shelf.models[at], at), now)
+    }
+    let own = number_in(field(row.mapping, "max_output"))
+    let .Some(declared) = if own.is_some() { own } else { reference } else { return .Undefined }
+    let most = if reference is .Some(limit) { std.num.min(declared, limit) } else { declared }
+    if number_in(field(row.mapping, "context_size")) is .Some(window) { most = std.num.min(most, window) }
+    .Number(most)
+}

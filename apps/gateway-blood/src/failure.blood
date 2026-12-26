@@ -1,0 +1,935 @@
+/// The words TypeScript has for a request that failed: what the client gets, streamed and not, and the
+/// `errorDetails` of the log rows. What a failure is and whether it is tried again says
+/// [[gateway.retry]].
+namespace gateway.failure
+
+@derive(Copy, Eq)
+pub enum Cause {
+    /// The provider closed the connection too early.
+    Closed,
+    /// The provider's side reset the connection.
+    Reset,
+    /// What arrived is not HTTP.
+    Garbled,
+    /// The provider said `100 Continue`, which nobody had asked for.
+    Unasked,
+    /// The head of the answer is larger than undici takes.
+    Overlong,
+    /// The provider took longer than allowed.
+    TimedOut,
+    /// The connection was fine and its content was not; the stream knows why.
+    Content,
+    /// Nobody listens at the address.
+    Refused,
+    /// The host name has no address.
+    Unresolved,
+    /// The connection did not open in time.
+    Unanswered,
+    /// The provider's certificate is not to be trusted.
+    Untrusted,
+    /// The connection ended while it was being secured.
+    Unsecured,
+    /// The provider answered 407, which `fetch` takes for a proxy's.
+    Proxied,
+    /// The URL is somebody else's choice and not one to call, see [[gateway.refused_url]].
+    Blocked,
+    /// An answer from such a host is larger than what is held of one, in megabytes.
+    TooLarge(f64),
+    /// Something else, which [[Peer.words]] says.
+    Said,
+}
+
+/// Where a connection was to go, for the errors that say so.
+pub struct Peer {
+    pub host: str = "",
+    pub address: str = "",
+    pub port: u64 = 0,
+    /// `UPSTREAM_CONNECT_TIMEOUT_MS`.
+    pub connect_timeout_ms: u64 = 10_000,
+    /// What Node.js would log of a handshake that failed, or of [[Cause.Said]].
+    pub words: str = "",
+}
+
+/// Whose request failed and where, as errors tell the client.
+pub struct Who {
+    pub provider: str,
+    /// `model` as the caller sent it, and the provider in it.
+    pub requested_model: str,
+    pub requested_provider: Option<str> = .None,
+    /// Catalogue id, without the provider.
+    pub model: str,
+    /// Nobody may learn who this provider really is (`isStealthProvider`: its base URL is a required
+    /// variable), so its own words stay with us.
+    pub stealth: bool = false,
+    /// One of the platform's keys was used, see [[gateway.account_errors]], and which words about an account the
+    /// request brought along itself.
+    pub platform: bool = false,
+    pub excused: Vec<str> = [],
+    /// The provider the caller named was replaced because its rate limit was used up.
+    pub moved: bool = false,
+    /// `x-no-fallback: true`.
+    pub no_fallback: bool = false,
+    /// The error of a stream says which 4xx status it stands for: `/v1/messages` answers with that.
+    pub tells_status: bool = false,
+    /// Events the client of a stream has had before.
+    pub events: u64 = 0,
+}
+
+/// The `errorDetails` of the row of a broken stream.
+pub struct Details {
+    pub status: u64,
+    pub status_text: str,
+    pub response_text: str,
+}
+
+priv const TIMEOUT: str = "The operation was aborted due to timeout"
+
+/// `ResponseTooLargeError`.
+priv fn too_large(mb: f64) -> str { "Response body is larger than ${gateway.limits.number_text(mb)} MB" }
+
+/// How Node.js names a broken connection: the error code, if it has one, and the cause.
+priv fn node_error(cause: Cause, before_head: bool, peer: Peer) -> (str, str) {
+    if cause is .Said | .Untrusted | .Unsecured && !peer.words.is_empty() { return ("", peer.words.clone()) }
+    match cause {
+        .Unasked => ("UND_ERR_SOCKET", "SocketError: bad response (code: UND_ERR_SOCKET)"),
+        .Overlong => ("UND_ERR_HEADERS_OVERFLOW", "HeadersOverflowError: Headers Overflow Error (code: UND_ERR_HEADERS_OVERFLOW)"),
+        .Reset => ("ECONNRESET", "Error: read ECONNRESET (code: ECONNRESET)"),
+        .Garbled => {
+            let what = if before_head { "Expected HTTP/, RTSP/ or ICE/" } else { "Invalid character in chunk size" }
+            ("", "HTTPParserError: Response does not match the HTTP/1.1 protocol ($what)")
+        },
+        .Refused => ("ECONNREFUSED", "Error: connect ECONNREFUSED ${peer.address}:${peer.port} (code: ECONNREFUSED)"),
+        .Unresolved => ("ENOTFOUND", "Error: getaddrinfo ENOTFOUND ${peer.host} (code: ENOTFOUND)"),
+        .Unanswered => (
+            "UND_ERR_CONNECT_TIMEOUT",
+            "ConnectTimeoutError: Connect Timeout Error (attempted address: ${peer.address}:${peer.port}, timeout: ${peer.connect_timeout_ms}ms) (code: UND_ERR_CONNECT_TIMEOUT)",
+        ),
+        .Untrusted => (
+            "DEPTH_ZERO_SELF_SIGNED_CERT",
+            "Error: self-signed certificate; if the root CA is installed locally, try running Node.js with --use-system-ca (code: DEPTH_ZERO_SELF_SIGNED_CERT)",
+        ),
+        .Unsecured => ("ECONNRESET", "Error: Client network socket disconnected before secure TLS connection was established (code: ECONNRESET)"),
+        .Proxied => ("", "Error: "),
+        .Blocked => ("", ""),
+        _ => ("UND_ERR_SOCKET", "SocketError: other side closed (code: UND_ERR_SOCKET)"),
+    }
+}
+
+/// `code` of the error behind a failed call, or nothing.
+pub fn code_of(cause: Cause, before_head: bool) -> str { node_error(cause, before_head, Peer {}).0 }
+
+// ---------------------------------------------------------------------------
+// Failures of a connection
+// ---------------------------------------------------------------------------
+
+/// Ports of other protocols, which no `fetch` calls (https://fetch.spec.whatwg.org/#port-blocking).
+priv const BAD_PORTS: [u16; 82] = [
+    1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119,
+    123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990,
+    993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]
+
+pub fn is_bad_port(port: u16) -> bool {
+    for bad in BAD_PORTS { if bad == port { return true } }
+    false
+}
+
+/// The attempt got no response head.
+pub fn unconnected(cause: Cause, peer: Peer) -> gateway.retry.Failed {
+    if cause is .TimedOut {
+        return gateway.retry.Failed { stage: .Connect, timed_out: true, status: 0, status_text: "TimeoutError", text: TIMEOUT, reason: .UpstreamError }
+    }
+    if cause is .Blocked { return unsent(gateway.refused_url.MESSAGE, .None, gateway.refused_url.NAME) }
+    let (_, why) = node_error(cause, true, peer)
+    gateway.retry.Failed { stage: .Connect, status: 0, status_text: "TypeError", text: "fetch failed", reason: .UpstreamError, why: .Some(why) }
+}
+
+/// `isUpstreamTermination`: somebody cut the connection, which `app.onError` does not take for a mistake of ours.
+pub fn is_termination(failed: gateway.retry.Failed) -> bool {
+    let cause = std.text.ascii_lower_str(failed.why ?? "")
+    failed.text == "terminated" || ["onhttpsocketclose", "socket", "other side closed", "und_err", "econnreset"].any { word => cause.contains(word) }
+}
+
+/// `fetch` threw before it connected to anybody, or something else did right before it.
+pub fn unsent(text: str, why: Option<str>, name: str = "TypeError") -> gateway.retry.Failed {
+    gateway.retry.Failed { stage: .Connect, status: 0, status_text: name.clone(), text: text.clone(), reason: .UpstreamError, why: why.clone() }
+}
+
+/// The stream of a 200 broke before the client could read any of it.
+pub fn unopened(cause: Cause) -> gateway.retry.Failed {
+    if cause is .TooLarge(mb) {
+        let failed = gateway.retry.broken_opening(too_large(mb))
+        failed.logged = .Some(too_large(mb))
+        return failed
+    }
+    if !(cause is .TimedOut) { return gateway.retry.broken_opening("terminated") }
+    let failed = gateway.retry.broken_opening(TIMEOUT)
+    failed.timed_out = true
+    failed.code = "timeout"
+    failed
+}
+
+/// The body of a 200 that is no stream broke off. `status` is the provider's.
+pub fn unfinished(cause: Cause, status: u64) -> gateway.retry.Failed {
+    if cause is .TimedOut {
+        return gateway.retry.Failed { stage: .Body, timed_out: true, status, status_text: "TimeoutError", text: TIMEOUT, reason: .UpstreamError, message: TIMEOUT }
+    }
+    if cause is .TooLarge(mb) {
+        return gateway.retry.Failed { stage: .Body, status, status_text: "ResponseTooLargeError", text: too_large(mb), reason: .UpstreamError, message: too_large(mb) }
+    }
+    let (_, why) = node_error(cause, false, Peer {})
+    gateway.retry.Failed { stage: .Body, status, status_text: "TypeError", text: "terminated", reason: .UpstreamError, message: "terminated", why: .Some(why) }
+}
+
+// ---------------------------------------------------------------------------
+// The answer to the client
+// ---------------------------------------------------------------------------
+
+/// The reason phrase of a status in Node.js (`canonicalStatusText`), or nothing.
+pub fn status_text(status: u64) -> view str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        102 => "Processing",
+        103 => "Early Hints",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        203 => "Non-Authoritative Information",
+        204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        207 => "Multi-Status",
+        208 => "Already Reported",
+        226 => "IM Used",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        305 => "Use Proxy",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        418 => "I'm a Teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Entity",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        509 => "Bandwidth Limit Exceeded",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
+        _ => "",
+    }
+}
+
+/// `redactedProviderErrorText`.
+pub fn redacted(status: u64) -> str {
+    let name = status_text(status)
+    if name.is_empty() { "Upstream provider error ($status)" } else { "Upstream provider error ($status $name)" }
+}
+
+/// One error object, field by field.
+priv struct Fields { json: std.bytes.Bytes, first: bool = true }
+
+priv fn Fields.key(mut f: Fields, name: str) {
+    f.json.push_byte(if f.first { '{' } else { ',' })
+    f.first = false
+    f.json.push_byte('"')
+    f.json.push_str(name)
+    f.json.push_str("\":")
+}
+
+priv fn Fields.text(mut f: Fields, name: str, value: str) {
+    f.key(name)
+    gateway.js.push_str(mut f.json, value)
+}
+
+/// `value` is JSON.
+priv fn Fields.raw(mut f: Fields, name: str, value: [u8]) {
+    f.key(name)
+    f.json.push_bytes(value)
+}
+
+/// What every error about a provider begins with. For a provider that replaced the named one the words
+/// are about the named one, and the provider's own are kept back.
+priv fn Fields.begin(mut f: Fields, who: Who, tells: bool, message: str, kind: str, code: str, with_param: bool) {
+    let moved = who.moved && tells && who.requested_provider.is_some()
+    f.text("message", if moved { unavailable(who) } else { message.clone() })
+    f.text("type", if moved { "upstream_error" } else { kind })
+    if with_param { f.raw("param", "null") }
+    f.text("code", if moved { "pinned_provider_unavailable" } else { code })
+}
+
+/// `pinnedProviderUnavailableMessage`.
+priv fn unavailable(who: Who) -> str {
+    let why = if who.no_fallback { "X-No-Fallback is set, so no other provider was tried." } else { "No other provider could serve this request." }
+    "Provider ${who.requested_provider ?? ""} is currently unavailable for ${who.model}. $why Please try again later or choose another provider."
+}
+
+priv fn Fields.names(mut f: Fields, who: Who) {
+    if who.requested_provider is .Some(provider) { f.text("requestedProvider", provider) }
+    f.text("usedProvider", who.provider)
+    f.text("requestedModel", who.requested_model)
+    f.text("usedInternalModel", who.model)
+}
+
+/// The `error` object for a failed attempt that is not tried again.
+priv fn error_json(failed: gateway.retry.Failed, who: Who, streamed: bool) -> std.bytes.Bytes {
+    let f = Fields { json: std.bytes.Bytes.with_capacity(256 + failed.text.len() * 2) }
+    let is_callers = failed.reason is .ClientError
+    match failed.stage {
+        .Connect | .Body => {
+            let what = if failed.timed_out {
+                "Upstream provider timeout"
+            } else if failed.stage is .Body {
+                "Failed to read response from provider"
+            } else {
+                "Failed to connect to provider"
+            }
+            let why = if failed.stage is .Body { failed.message.clone() } else { failed.text.clone() }
+            let kind = if failed.timed_out { "upstream_timeout" } else { failed.reason.name().to_owned() }
+            let code = if failed.timed_out { "timeout" } else { "fetch_failed" }
+            f.begin(who, !is_callers, gateway.account_errors.failure_message(what, why, who.platform, who.stealth), kind, code, !streamed)
+            if !streamed { f.names(who) }
+        },
+        .Status => {
+            if is_callers { return refusal_json(failed, who) }
+            let from = "Error from provider ${who.provider}: ${failed.status}"
+            let message = if who.platform {
+                gateway.account_errors.NEUTRAL
+            } else if who.stealth {
+                "$from ${status_text(failed.status)}"
+            } else {
+                "$from ${failed.status_text} ${failed.text}"
+            }
+            f.begin(who, true, message, failed.reason.name(), failed.reason.name(), true)
+            if !streamed { f.names(who) }
+            if !who.moved { f.text("responseText", if who.platform { message.clone() } else if who.stealth { redacted(failed.status) } else { failed.text.clone() }) }
+        },
+        .Opening => {
+            if failed.code == gateway.retry.BLOCKED_CODE && failed.blocks_identifier() { return blocked_json(who) }
+            let details = if details_in(failed.text) is .Some(found) { found.into_str_lossy() } else { "" }
+            push_reported_fields(mut f, failed, who, !is_callers, "", details)
+        },
+    }
+    f.json.push_byte('}')
+    f.json
+}
+
+/// The error a stream reports itself. `param` and `details` are JSON or empty.
+priv fn push_reported_fields(mut f: Fields, failed: gateway.retry.Failed, who: Who, tells: bool, param: str, details: str) {
+    let broken = gateway.account_errors.Broken {
+        reason: failed.reason, timed_out: failed.timed_out, status: failed.status, message: failed.message.clone(), code: failed.code.clone(),
+        provider_type: failed.status_text.clone(), param: param.clone(), text: failed.text.clone(), details: details.clone(),
+    }
+    let told = gateway.account_errors.stream_body(broken, who.platform, who.stealth, who.excused)
+    f.begin(who, tells, told.message, broken.kind(), told.code, false)
+    f.raw("param", told.param)
+    if who.moved && tells { return }
+    f.text("responseText", told.text)
+    if !told.details.is_empty() { f.raw("details", told.details) }
+}
+
+/// Whether the provider's words about a refused request have to be kept back.
+priv fn hidden_in(failed: gateway.retry.Failed, who: Who) -> gateway.account_errors.Hidden {
+    gateway.account_errors.platform_message(failed.reason, failed.text, who.platform, [], who.excused)
+}
+
+priv fn hidden_json(failed: gateway.retry.Failed, who: Who, hidden: gateway.account_errors.Hidden, words: str) -> std.bytes.Bytes {
+    let kept = gateway.account_errors.Kept {}
+    if gateway.account_errors.error_in(failed.text) is .Some(error) && (try std.json.Doc.parse(error)) is .Ok(doc) {
+        kept = gateway.account_errors.fields_of(hidden, doc.root(), .None, who.stealth, who.excused)
+    }
+    let f = Fields { json: std.bytes.Bytes.with_capacity(512) }
+    f.text("message", words)
+    f.text("type", "client_error")
+    if kept.param is .Some(param) { f.text("param", param) } else { f.raw("param", "null") }
+    f.text("code", kept.code ?? "client_error")
+    if kept.detail is .Some(detail) { f.raw("details", "{\"error_code\":${gateway.account_errors.quoted(detail)}}") }
+    f.names(who)
+    f.text("responseText", words)
+    f.json.push_byte('}')
+    f.json
+}
+
+/// `blockedSafetyIdentifierErrorBody`.
+priv fn blocked_json(who: Who) -> std.bytes.Bytes {
+    let f = Fields { json: std.bytes.Bytes.with_capacity(640) }
+    f.text("message", gateway.retry.BLOCKED_MESSAGE)
+    f.text("type", "invalid_request_error")
+    f.raw("param", "null")
+    f.text("code", gateway.retry.BLOCKED_CODE)
+    f.names(who)
+    f.json.push_byte('}')
+    f.json
+}
+
+/// `extractAnthropicErrorDetailsFromJson`: `error.details` if that is an object.
+priv fn details_in(text: str) -> Option<std.bytes.Bytes> {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    if doc.root().get("error") is .Some(error) && error.get("details") is .Some(details) && details.is_object() {
+        let out = std.bytes.Bytes.with_capacity(64)
+        gateway.completion.push_value(mut out, details)
+        return .Some(out)
+    }
+    .None
+}
+
+/// `normalizeClientErrorBody` for text the client may see that is no error object of its own.
+priv fn refusal_json(failed: gateway.retry.Failed, who: Who) -> std.bytes.Bytes {
+    if failed.blocks_identifier() { return blocked_json(who) }
+    let hidden = hidden_in(failed, who)
+    if hidden.message() is .Some(words) { return hidden_json(failed, who, hidden, words) }
+    let from = "Error from provider ${who.provider}: ${failed.status}"
+    let message = "$from ${failed.status_text}"
+    let kind = "client_error"
+    if who.stealth {
+        message = "$from ${status_text(failed.status)}"
+    } else if (try std.json.Doc.parse(failed.text)) is .Ok(doc) {
+        let root = doc.root()
+        let said = says(root) ?? failed.text.clone()
+        if !said.is_empty() { message = said }
+        if text_at(root, "type") is .Some(own) && !own.is_empty() { kind = own }
+    } else if !failed.text.is_empty() {
+        message = failed.text.clone()
+    }
+    let f = Fields { json: std.bytes.Bytes.with_capacity(256 + failed.text.len() * 2) }
+    f.text("message", message)
+    f.text("type", kind)
+    f.raw("param", "null")
+    f.text("code", "client_error")
+    f.names(who)
+    f.text("responseText", if who.stealth { redacted(failed.status) } else { failed.text.clone() })
+    f.json.push_byte('}')
+    f.json
+}
+
+priv fn text_at(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(value) = node.get(key) else { return .None }
+    value.as_str()
+}
+
+/// `message ?? Message ?? error` of a body, as text or as JSON.
+priv fn says(root: std.json.DocNode) -> Option<str> {
+    for key in ["message", "Message", "error"] {
+        if gateway.completion.present(root, key) is .Some(value) {
+            if value.as_str() is .Some(text) { return .Some(text) }
+            let out = std.bytes.Bytes.with_capacity(64)
+            gateway.completion.push_value(mut out, value)
+            return .Some(out.into_str_lossy())
+        }
+    }
+    .None
+}
+
+/// Appends the body for a request that failed for good and returns its status. A provider's error
+/// object about the caller's mistake is passed on as it is. A content filter has [[push_filtered]].
+pub fn push_answer(mut out: std.bytes.Bytes, failed: gateway.retry.Failed, who: Who) -> u16 {
+    if !push_own_words(mut out, failed, who) {
+        out.push_str("{\"error\":")
+        out.push_bytes(error_json(failed, who, false))
+        out.push_byte('}')
+    }
+    let is_callers = failed.reason is .ClientError
+    match failed.stage {
+        .Connect | .Body => if failed.timed_out { 504 } else if failed.stage is .Body && is_callers { 400 } else { 502 },
+        _ => if is_callers { failed.status.to_u16() } else { 500 },
+    }
+}
+
+/// The provider's own error object, unless something about it must be hidden.
+priv fn push_own_words(mut out: std.bytes.Bytes, failed: gateway.retry.Failed, who: Who) -> bool {
+    if !(failed.stage is .Status) || !(failed.reason is .ClientError) || who.stealth || failed.blocks_identifier() || !(hidden_in(failed, who) is .Nothing) { return false }
+    let doc = std.json.Doc.parse(failed.text) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    if root.get("error") is .Some(error) && (error.is_object() || error.is_array()) {
+        gateway.completion.push_value(mut out, root)
+        return true
+    }
+    false
+}
+
+/// The same for a request that asked for a stream and has got nothing yet: a whole stream under a plain
+/// 200, of the error event and the final `[DONE]`.
+pub fn push_streamed(mut out: std.bytes.Bytes, failed: gateway.retry.Failed, who: Who) {
+    out.push_str("event: error\ndata: ")
+    if !push_own_words(mut out, failed, who) {
+        out.push_str("{\"error\":")
+        out.push_bytes(error_json(failed, who, true))
+        out.push_byte('}')
+    }
+    if who.tells_status && failed.stage is .Status | .Opening && failed.reason is .ClientError && failed.status >= 400 && failed.status < 500 {
+        out.truncate(out.len() - 1)
+        out.push_str(",\"llmgateway_http_status\":${failed.status}}")
+    }
+    push_last(mut out, who.events)
+}
+
+/// The same for a document Google's model does not take.
+pub fn push_turned_away(mut out: std.bytes.Bytes, turned: gateway.contents.Turned, events: u64) {
+    out.push_str("event: error\ndata: {\"error\":{\"message\":")
+    gateway.js.push_str(mut out, turned.message())
+    out.push_str(",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"unsupported_document_format\",\"mimeType\":")
+    gateway.js.push_str(mut out, turned.mime)
+    out.push_str(",\"providerTarget\":")
+    gateway.js.push_str(mut out, turned.target)
+    out.push_str("}}")
+    push_last(mut out, events)
+}
+
+/// Ends the event with this id and says that nothing follows.
+priv fn push_last(mut out: std.bytes.Bytes, id: u64) {
+    out.push_str("\nid: $id\n\nevent: done\ndata: [DONE]\nid: ${id + 1}\n\n")
+}
+
+/// An error event in the middle of a stream, from [[gateway.retry.reported]] or
+/// [[gateway.retry.bedrock_exception]]: the error event and the final `[DONE]`.
+pub fn push_reported(mut s: gateway.stream.Stream, mut out: std.bytes.Bytes, failed: gateway.retry.Failed, who: Who) {
+    let json = std.bytes.Bytes.with_capacity(256 + failed.text.len() * 2)
+    json.push_str("{\"error\":")
+    if failed.code == gateway.retry.BLOCKED_CODE && failed.blocks_identifier() {
+        json.push_bytes(blocked_json(who))
+    } else {
+        let f = Fields { json: std.bytes.Bytes.with_capacity(256 + failed.text.len() * 2) }
+        push_reported_fields(mut f, failed, who, false, failed.param_json, "")
+        json.push_bytes(f.json)
+        json.push_byte('}')
+    }
+    json.push_byte('}')
+    gateway.stream.push_error(mut s, json, mut out)
+}
+
+/// Appends the body for a request whose next provider could not be asked, and returns its status:
+/// none was left when [[gateway.retry.select_next]] was asked.
+pub fn push_exhausted(mut out: std.bytes.Bytes, who: Who) -> u16 {
+    out.push_str("{\"error\":")
+    out.push_bytes(exhausted_json(who, false))
+    out.push_byte('}')
+    502
+}
+
+/// The same for a stream.
+pub fn push_exhausted_streamed(mut out: std.bytes.Bytes, who: Who) {
+    out.push_str("event: error\ndata: {\"error\":")
+    out.push_bytes(exhausted_json(who, true))
+    out.push_byte('}')
+    push_last(mut out, who.events)
+}
+
+priv fn exhausted_json(who: Who, streamed: bool) -> std.bytes.Bytes {
+    let f = Fields { json: std.bytes.Bytes.with_capacity(256) }
+    f.begin(who, true, "All provider attempts failed", "upstream_error", "all_providers_failed", !streamed)
+    f.json.push_byte('}')
+    f.json
+}
+
+// ---------------------------------------------------------------------------
+// A request the provider's content filter refused
+// ---------------------------------------------------------------------------
+
+/// What such a request is billed and answered with.
+pub struct Filtered {
+    /// The estimate for the prompt, at least 1.
+    pub prompt_tokens: u64,
+    /// `calculateCosts` for a rejection without usage. The streamed answer names the storage cost, the
+    /// other one and the row do not.
+    pub costs: gateway.types.Costs,
+    pub request_id: str,
+    /// The `model` of the answer.
+    pub label: str,
+    pub location: Option<str> = .None,
+}
+
+/// Appends the 200 with an empty answer that ends in `content_filter`.
+pub fn push_filtered(mut out: std.bytes.Bytes, filtered: Filtered, who: Who, now_ms: i64) {
+    push_head(mut out, "chat.completion", filtered.label, now_ms)
+    out.push_str("\"message\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":\"content_filter\"}],\"usage\":")
+    push_usage(mut out, filtered, false)
+    out.push_str(",\"metadata\":{\"request_id\":")
+    gateway.js.push_str(mut out, filtered.request_id)
+    out.push_byte(',')
+    push_names(mut out, filtered, who)
+    out.push_str("}}")
+}
+
+/// Appends the same answer as a whole stream of two chunks and the `[DONE]`.
+pub fn push_filtered_streamed(mut out: std.bytes.Bytes, filtered: Filtered, who: Who, now_ms: i64) {
+    out.push_str("data: ")
+    push_head(mut out, "chat.completion.chunk", filtered.label, now_ms)
+    out.push_str("\"delta\":{},\"finish_reason\":\"content_filter\"}],\"metadata\":{")
+    push_names(mut out, filtered, who)
+    out.push_str("}}\nid: ${who.events}\n\ndata: ")
+    push_head(mut out, "chat.completion.chunk", filtered.label, now_ms)
+    out.push_str("\"delta\":{},\"finish_reason\":null}],\"usage\":")
+    push_usage(mut out, filtered, true)
+    out.push_byte('}')
+    push_last(mut out, who.events + 1)
+}
+
+priv fn push_head(mut out: std.bytes.Bytes, object: str, label: str, now_ms: i64) {
+    out.push_str("{\"id\":\"chatcmpl-$now_ms\",\"object\":\"$object\",\"created\":${now_ms / 1000},\"model\":")
+    gateway.js.push_str(mut out, label)
+    out.push_str(",\"choices\":[{\"index\":0,")
+}
+
+priv fn push_names(mut out: std.bytes.Bytes, filtered: Filtered, who: Who) {
+    out.push_str("\"requested_model\":")
+    gateway.js.push_str(mut out, who.requested_model)
+    if who.requested_provider is .Some(provider) {
+        out.push_str(",\"requested_provider\":")
+        gateway.js.push_str(mut out, provider)
+    }
+    out.push_str(",\"used_model\":")
+    gateway.js.push_str(mut out, who.model)
+    out.push_str(",\"used_provider\":")
+    gateway.js.push_str(mut out, who.provider)
+    if filtered.location is .Some(place) {
+        out.push_str(",\"used_region\":")
+        gateway.js.push_str(mut out, place)
+    }
+    out.push_str(",\"underlying_used_model\":")
+    gateway.js.push_str(mut out, who.model)
+}
+
+priv fn push_usage(mut out: std.bytes.Bytes, filtered: Filtered, streamed: bool) {
+    let n = filtered.prompt_tokens
+    let costs = filtered.costs
+    out.push_str("{\"prompt_tokens\":$n,\"completion_tokens\":0,\"total_tokens\":$n")
+    if costs.total is .Some(total) {
+        out.push_str(",\"cost\":")
+        gateway.js.push_number(mut out, total)
+    }
+    if gateway.completion.has_cost_details(costs) {
+        let prompt = (costs.input ?? 0.0) + (costs.cached_input ?? 0.0) + if streamed { costs.cache_write_input ?? 0.0 } else { 0.0 }
+        out.push_str(",\"cost_details\":{\"upstream_inference_cost\":")
+        gateway.js.push_number(mut out, prompt + (costs.output ?? 0.0))
+        push_cost(mut out, "upstream_inference_prompt_cost", .Some(prompt))
+        push_cost(mut out, "upstream_inference_completions_cost", .Some(costs.output ?? 0.0))
+        push_cost(mut out, "total_cost", costs.total)
+        push_cost(mut out, "input_cost", costs.input)
+        push_cost(mut out, "output_cost", costs.output)
+        push_cost(mut out, "cached_input_cost", costs.cached_input)
+        if streamed { push_cost(mut out, "cache_write_input_cost", costs.cache_write_input) }
+        push_cost(mut out, "request_cost", costs.request)
+        push_cost(mut out, "web_search_cost", costs.web_search)
+        // A rejection is priced with zeros where an answer has no price at all.
+        push_cost(mut out, "image_input_cost", .Some(0.0))
+        push_cost(mut out, "image_output_cost", .Some(0.0))
+        push_cost(mut out, "audio_input_cost", if streamed { .Some(0.0) } else { .None })
+        if (costs.content_filter ?? 0.0) > 0.0 { push_cost(mut out, "content_filter_cost", costs.content_filter) }
+        if streamed && costs.data_storage != "0" { push_cost(mut out, "data_storage_cost", .Some(std.num.parse_f64(costs.data_storage) ?? 0.0)) }
+        out.push_byte('}')
+    }
+    out.push_str(",\"prompt_tokens_details\":")
+    gateway.completion.push_prompt_details(mut out, .None, .None)
+    out.push_str(",\"completion_tokens_details\":")
+    gateway.completion.push_completion_details(mut out, .None, .None)
+    out.push_byte('}')
+}
+
+priv fn push_cost(mut out: std.bytes.Bytes, name: str, cost: Option<f64>) {
+    out.push_str(",\"$name\":")
+    if cost is .Some(x) { gateway.js.push_number(mut out, x) } else { out.push_str("null") }
+}
+
+// ---------------------------------------------------------------------------
+// The log row of an attempt
+// ---------------------------------------------------------------------------
+
+/// A row keeps this much of each error text when the finish reason is `client_error` or `gateway_error`.
+priv const MAX_ERROR_TEXT: u64 = 10_000
+
+/// `responseSize` of the row.
+pub fn response_size(failed: gateway.retry.Failed) -> u64 {
+    if failed.stage is .Connect || failed.stage is .Body { 0 } else { gateway.js.utf16_len(failed.text) }
+}
+
+/// Appends `errorDetails` as JSON: `null` for a content filter's refusal. With `stealth` the words are
+/// ours; the same row then has the provider's own under `internalErrorDetails`, which is what this
+/// writes without `stealth`.
+pub fn push_error_details(mut out: std.bytes.Bytes, failed: gateway.retry.Failed, streamed: bool, stealth: bool) {
+    if failed.reason is .ContentFilter && !(failed.stage is .Body) {
+        out.push_str("null")
+        return
+    }
+    let is_short = failed.reason is .ClientError | .GatewayError
+    out.push_str("{\"statusCode\":")
+    out.push_u64(failed.status)
+    out.push_str(",\"statusText\":")
+    if stealth {
+        gateway.js.push_str(mut out, status_text(failed.status))
+        out.push_str(",\"responseText\":")
+        gateway.js.push_str(mut out, redacted(failed.status))
+        out.push_byte('}')
+        return
+    }
+    push_shortened(mut out, failed.status_text, is_short)
+    out.push_str(",\"responseText\":")
+    // A stream whose connection broke before its first event has no body, so its error stands in.
+    let said = if failed.stage is .Opening && failed.text.is_empty() { failed.message.clone() } else { failed.text.clone() }
+    push_shortened(mut out, failed.logged ?? said, is_short)
+    if failed.why is .Some(why) {
+        out.push_str(",\"cause\":")
+        push_shortened(mut out, why, is_short)
+    }
+    if !streamed && failed.stage is .Status && failed.reason is .ClientError { push_original_message(mut out, failed.text) }
+    out.push_byte('}')
+}
+
+priv fn push_shortened(mut out: std.bytes.Bytes, text: str, is_short: bool) {
+    if is_short { gateway.js.push_bytes(mut out, first_units(text, MAX_ERROR_TEXT)) } else { gateway.js.push_str(mut out, text) }
+}
+
+/// The first `units` UTF-16 units of a text.
+priv fn first_units(text: [u8], units: u64) -> [u8] from { text } {
+    let used: u64 = 0
+    for i in 0..text.len() {
+        let c = text[i]
+        if c >= 128 && c < 192 { continue }
+        used += if c >= 240 { 2 } else { 1 }
+        if used > units { return text[..i] }
+    }
+    text
+}
+
+/// `message` of a refusal that is JSON: that of its error object, else all of it.
+priv fn push_original_message(mut out: std.bytes.Bytes, text: str) {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    if root.is_null() { return }
+    out.push_str(",\"message\":")
+    if root.get("error") is .Some(error) && gateway.completion.present(error, "message") is .Some(message) {
+        if message.as_str() is .Some(own) {
+            push_shortened(mut out, own, true)
+            return
+        }
+        let json = std.bytes.Bytes.with_capacity(64)
+        gateway.completion.push_value(mut json, message)
+        if gateway.js.utf16_len(json) > MAX_ERROR_TEXT { gateway.js.push_bytes(mut out, first_units(json, MAX_ERROR_TEXT)) } else { out.push_bytes(json) }
+        return
+    }
+    push_shortened(mut out, text, true)
+}
+
+// ---------------------------------------------------------------------------
+// Streams that break after their first event
+// ---------------------------------------------------------------------------
+
+/// The error object some providers write behind a stream they give up (`parseTrailingUpstreamError`).
+pub struct Trailing {
+    pub message: str,
+    /// Its `code`, if that is a number.
+    pub number: Option<u64> = .None,
+    /// Its `code`, else its `status`, if they are text.
+    pub code: Option<str> = .None,
+    /// The status it stands for.
+    pub status: u64,
+    /// All of it as JSON.
+    pub json: str,
+}
+
+/// Reads it from what is left of a stream after its last whole event.
+pub fn trailing(left: str) -> Option<Trailing> {
+    let from: u64 = 0
+    let at: u64 = 0
+    // Behind the last empty line, whose ends may be `\n` or `\r\n`.
+    while at < left.len() {
+        let next = line_end(left, at)
+        let after = line_end(left, next)
+        if next > at && after > next {
+            from = after
+            at = after
+        } else {
+            at += 1
+        }
+    }
+    let text = gateway.retry.trimmed(left[from..])
+    if !std.bytes.starts_with(text, "{") { return .None }
+    let doc = std.json.Doc.parse_bytes(text) catch { std.json.Bad { .. } => return .None }
+    let .Some(error) = doc.root().get("error") else { return .None }
+    let message = text_at(error, "message") ?? ""
+    if message.is_empty() { return .None }
+    .Some(Trailing {
+        message,
+        number: if error.get("code") is .Some(code) { code.as_u64() } else { .None },
+        code: if text_at(error, "code") is .Some(code) { .Some(code) } else { text_at(error, "status") },
+        status: gateway.retry.infer_status(error, left),
+        json: gateway.completion.printed(error),
+    })
+}
+
+/// Where the line end at `at` ends, or `at` if there is none.
+priv fn line_end(text: [u8], at: u64) -> u64 {
+    if at < text.len() && text[at] == '\n' { return at + 1 }
+    if at + 1 < text.len() && text[at] == '\r' && text[at + 1] == '\n' { at + 2 } else { at }
+}
+
+/// The status and message for a stream whose connection broke.
+priv fn end_of(s: gateway.stream.Stream) -> (u64, str) {
+    if trailing(gateway.stream.leftover(s)) is .Some(error) {
+        let status = error.number ?? 502
+        return (if status >= 400 && status <= 599 { status } else { 502 }, error.message.clone())
+    }
+    (502, "Upstream stream terminated unexpectedly before completion")
+}
+
+/// Appends the event for a stream that broke after its first event, and the final `[DONE]`.
+pub fn push_event(cause: Cause, mut s: gateway.stream.Stream, mut out: std.bytes.Bytes, who: Who) {
+    if cause is .Content {
+        gateway.stream.push_failure(mut s, mut out, who.stealth, who.platform, who.excused)
+        return
+    }
+    let json = std.bytes.Bytes.with_capacity(320)
+    if cause is .TimedOut {
+        let message = gateway.account_errors.failure_message("Upstream provider timeout", TIMEOUT, who.platform, who.stealth)
+        json.push_str("{\"error\":{\"message\":\"$message\",\"type\":\"upstream_timeout\",\"param\":null,\"code\":\"timeout\"}}")
+    } else {
+        json.push_str("{\"error\":")
+        json.push_bytes(if who.stealth || who.platform { covered_json(cause, s, who) } else { broken_json(cause, s) })
+        json.push_byte('}')
+    }
+    gateway.stream.push_error(mut s, json, mut out)
+}
+
+/// The error for the owner of the key, with all the gateway knows (`normalizeStreamingError`).
+priv fn broken_json(cause: Cause, s: gateway.stream.Stream) -> std.bytes.Bytes {
+    let (code, why) = node_error(cause, false, Peer { words: s.undecodable.clone() })
+    let (status, message) = end_of(s)
+    if cause is .TooLarge(mb) && trailing(gateway.stream.leftover(s)) is .None { message = too_large(mb) }
+    let f = Fields { json: std.bytes.Bytes.with_capacity(320) }
+    f.text("message", message)
+    f.text("type", "gateway_error")
+    f.raw("param", "null")
+    f.text("code", "streaming_error")
+    let left = gateway.stream.leftover(s)
+    if !left.is_empty() { f.text("responseText", left) }
+    let named = if code.is_empty() { "" } else { ",\"errorCode\":\"$code\"" }
+    let thrown = if cause is .TooLarge(_) { "\"ResponseTooLargeError\"" } else { "\"TypeError\"$named,\"cause\":\"$why\"" }
+    f.raw("details", "{\"statusCode\":$status,\"statusText\":\"Upstream Stream Terminated\",\"errorName\":$thrown}")
+    f.json.push_byte('}')
+    f.json
+}
+
+/// The same without the network's error and the unread rest of the stream. An error the provider wrote behind
+/// the stream about the request itself may stay.
+priv fn covered_json(cause: Cause, s: gateway.stream.Stream, who: Who) -> std.bytes.Bytes {
+    let left = std.text.from_utf8_lossy(s.pending)
+    let found = trailing(if who.platform { left } else { gateway.stream.leftover(s) })
+    let status: u64 = 502
+    let message = if cause is .TooLarge(mb) { too_large(mb) } else { "Upstream stream terminated unexpectedly before completion" }
+    let hidden: gateway.account_errors.Hidden = .Nothing
+    let kept = gateway.account_errors.Kept {}
+    if found is .Some(error) {
+        let number = error.number ?? 502
+        if number >= 400 && number <= 599 { status = number }
+        message = error.message.clone()
+        if who.platform && (try std.json.Doc.parse(error.json)) is .Ok(doc) {
+            hidden = gateway.account_errors.embedded_message(doc.root(), left, true, who.stealth, who.excused)
+            kept = gateway.account_errors.fields_of(hidden, doc.root(), .None, who.stealth, who.excused)
+        }
+    }
+    let is_refusal = who.platform && found is .Some(_) && !(hidden is .Failure)
+    let words = redacted(status)
+    if who.platform && !(who.stealth && is_refusal) { words = if hidden.message() is .Some(told) { told } else { message } }
+    let f = Fields { json: std.bytes.Bytes.with_capacity(320) }
+    f.text("message", words)
+    f.text("type", "gateway_error")
+    if kept.param is .Some(param) { f.text("param", param) } else { f.raw("param", "null") }
+    f.text("code", kept.code ?? "streaming_error")
+    f.text("responseText", if is_refusal && !who.stealth && hidden is .Nothing { gateway.stream.leftover(s) } else { words })
+    let shown: u64 = if who.platform && status < 500 && !is_refusal { 502 } else { status }
+    let detail = if kept.detail is .Some(code) { ",\"error_code\":${gateway.account_errors.quoted(code)}" } else { "" }
+    f.raw("details", "{\"statusCode\":$shown,\"statusText\":\"Upstream Stream Terminated\"$detail}")
+    f.json.push_byte('}')
+    f.json
+}
+
+/// What the log row says about it.
+pub fn details(cause: Cause, s: gateway.stream.Stream, provider: str, model: str, now_ms: i64) -> Details {
+    if cause is .TimedOut {
+        return Details {
+            status: 500,
+            status_text: "Streaming Error",
+            response_text: "{\"message\":\"$TIMEOUT\",\"type\":\"upstream_timeout\",\"code\":\"timeout\",\"details\":{\"name\":\"TimeoutError\",\"timestamp\":\"${gateway.queries.iso_time(now_ms, "Z")}\",\"provider\":\"$provider\",\"model\":\"$model\"}}",
+        }
+    }
+    if cause is .Content {
+        let message = gateway.stream.failure_message(s)
+        if s.fault is .Some(.Truncated) {
+            return Details { status: 502, status_text: "Upstream Stream Terminated", response_text: gateway.stream.truncated_text(s) }
+        }
+        return Details { status: 500, status_text: "Streaming Error", response_text: message }
+    }
+    let (_, why) = node_error(cause, false, Peer { words: s.undecodable.clone() })
+    let (status, _) = end_of(s)
+    if cause is .TooLarge(mb) { return Details { status, status_text: "Upstream Stream Terminated", response_text: too_large(mb) } }
+    Details { status, status_text: "Upstream Stream Terminated", response_text: "terminated | cause: $why" }
+}
+
+/// The error TypeScript keeps of a stream that broke, as JSON (`normalizeStreamingError`), but for the stack of Node.js. None
+/// when it keeps none. `status` is the response's.
+pub fn thrown_json(cause: Cause, s: gateway.stream.Stream, status: u64, provider: str, model: str, now_ms: i64) -> Option<str> {
+    if cause is .Content { return gateway.stream.thrown_json(s, status, provider, model, now_ms) }
+    let known = details(cause, s, provider, model, now_ms)
+    if cause is .TimedOut { return .Some(known.response_text) }
+    let (code, why) = node_error(cause, false, Peer {})
+    let f = Fields { json: std.bytes.Bytes.with_capacity(512) }
+    f.raw("statusCode", "${known.status}")
+    f.text("statusText", known.status_text)
+    f.text("responseText", known.response_text)
+    let message: str = "terminated"
+    if cause is .TooLarge(mb) {
+        message = too_large(mb)
+        f.text("name", "ResponseTooLargeError")
+    } else {
+        f.text("cause", why)
+        f.text("name", "TypeError")
+        if !code.is_empty() { f.text("errorCode", code) }
+    }
+    f.text("timestamp", gateway.queries.iso_time(now_ms, "Z"))
+    f.text("provider", provider)
+    f.text("model", model)
+    f.text("phase", "upstream_read")
+    let left = gateway.stream.leftover(s)
+    if !left.is_empty() { f.text("bufferSnapshot", left) }
+    f.json.push_byte('}')
+    .Some("{\"message\":\"$message\",\"type\":\"streaming_error\",\"code\":\"streaming_error\",\"details\":${f.json.into_str_lossy()}}")
+}
+
+/// [[Details]] for the row of a provider whose name for things is kept to ourselves.
+pub fn Details.redacted(d: Details) -> Details {
+    Details { status: d.status, status_text: status_text(d.status).to_owned(), response_text: redacted(d.status) }
+}

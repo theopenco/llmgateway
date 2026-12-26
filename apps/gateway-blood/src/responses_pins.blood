@@ -1,0 +1,350 @@
+/// Encrypted reasoning only works with the credential it came from. Redis remembers which one that was
+/// for everything of the kind the gateway hands out; this is what is written there, looked up, and left
+/// out of a request (`reasoning-credential-pin.ts`).
+///
+/// An id names what is pinned: `data:` and an encrypted payload, `sig:` and one of Google's signatures,
+/// or `call:` and the id of a signed tool call.
+namespace gateway.responses
+
+/// Of each kind, looked up for one request at most.
+priv const MAX_IDS: u64 = 64
+
+/// Stored for a payload the provider has refused, or that a fallback went without.
+pub const REJECTED_PIN: str = "{\"rejected\":true}"
+
+/// What a pin says about the credential of an attempt.
+pub struct Credential {
+    pub provider: str,
+    /// Keyed fingerprint of the key.
+    pub api_key_hash: str,
+    /// `byok`, `managed` or `env`.
+    pub source: str,
+    /// The row of a key kept in the database.
+    pub provider_key_id: Option<str> = .None,
+    /// The variable a key from the environment stands in.
+    pub env_var_name: Option<str> = .None,
+}
+
+/// The Redis key for one id.
+pub fn pin_key(organization_id: str, id: str) -> str { "reasoning_credential:$organization_id:${short_hex(std.crypto.sha256(id))}" }
+
+priv fn payload_id(payload: str) -> str { "data:$payload" }
+
+/// The value stored for what `credential` produced.
+pub fn pin_value(credential: Credential) -> str {
+    let out = std.bytes.Bytes.with_capacity(200)
+    out.push_str("{\"provider\":")
+    gateway.js.push_str(mut out, credential.provider)
+    push_text(mut out, "apiKeyHash", credential.api_key_hash)
+    push_text(mut out, "source", credential.source)
+    if credential.provider_key_id is .Some(id) { push_text(mut out, "providerKeyId", id) }
+    if credential.env_var_name is .Some(name) { push_text(mut out, "envVarName", name) }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// The ids whose pins say which credential a conversation belongs to, asked before routing: the first
+/// pin found that is not [[REJECTED_PIN]] decides (`replayedReasoningIds`). Payloads and signatures come
+/// before calls, whose signatures may only be known to the gateway, and newer turns before older ones.
+pub fn conversation_ids(messages_json: str) -> Vec<str> {
+    let bound: Vec<str> = []
+    let calls: Vec<str> = []
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return bound }
+    let messages = elements(doc.root())
+    let at = messages.len()
+    while at > 0 && (bound.len() < MAX_IDS || calls.len() < MAX_IDS) {
+        at -= 1
+        let message = messages[at]
+        if text_at(message, "role") != "assistant" { continue }
+        let own = bound_in(message)
+        own.reverse()
+        for id in own { if bound.len() < MAX_IDS { bound.push(id.clone()) } }
+        if message.get("tool_calls") is .Some(list) {
+            let items = list.elems()
+            while items.next(list) is .Some(call) {
+                let id = text_at(call, "id")
+                if id != "" && calls.len() < MAX_IDS { calls.push("call:$id") }
+            }
+        }
+    }
+    let ids: Vec<str> = []
+    for id in bound { if !ids.contains(id) { ids.push(id.clone()) } }
+    for id in calls { if !ids.contains(id) { ids.push(id.clone()) } }
+    ids
+}
+
+/// The payloads and signatures of an earlier answer, in their order (`providerBoundReasoningIds`).
+priv fn bound_in(message: std.json.DocNode) -> Vec<str> {
+    let ids: Vec<str> = []
+    if details_of(message) is .Some(details) {
+        let list = details.elems()
+        while list.next(details) is .Some(detail) {
+            let kind = text_at(detail, "type")
+            if kind == "reasoning.encrypted" {
+                let payload = text_at(detail, "data")
+                if payload != "" { ids.push(payload_id(payload)) }
+            } else if kind == "reasoning.text" && text_at(detail, "format") == "google-gemini-v1" {
+                push_signature(mut ids, text_at(detail, "signature"))
+            }
+        }
+    }
+    for key in ["tool_calls", "content"] {
+        let .Some(list) = message.get(key) else { continue }
+        if !list.is_array() { continue }
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            if item.get("extra_content") is .Some(extra) && extra.get("google") is .Some(google) {
+                push_signature(mut ids, text_at(google, "thought_signature"))
+            }
+        }
+    }
+    ids
+}
+
+priv fn push_signature(mut ids: Vec<str>, signature: str) {
+    if signature != "" { ids.push("sig:$signature") }
+}
+
+/// Whether the messages carry reasoning that only the provider it came from can read and that cannot be
+/// left out, such as Google's signatures (`hasProviderBoundReasoning` without the payloads of this API).
+pub fn is_bound(messages_json: str) -> bool { binds(messages_json, false) }
+
+/// The same with those payloads (`hasProviderBoundReasoning`).
+pub fn holds_bound(messages_json: str) -> bool { binds(messages_json, true) }
+
+priv fn binds(messages_json: str, counts_sealed: bool) -> bool {
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+    let messages = doc.root()
+    let items = messages.elems()
+    while items.next(messages) is .Some(message) {
+        if text_at(message, "role") != "assistant" { continue }
+        for id in bound_in(message) { if id.starts_with("sig:") { return true } }
+        let .Some(details) = details_of(message) else { continue }
+        let list = details.elems()
+        while list.next(details) is .Some(detail) {
+            if text_at(detail, "type") == "reasoning.encrypted" && text_at(detail, "data") != "" && (counts_sealed || !is_sealed(detail)) { return true }
+        }
+    }
+    false
+}
+
+/// The credential the pins of [[conversation_ids]] name, in the same order. Those of payloads that were refused name
+/// none.
+pub fn conversation_pin(pins: Vec<Option<str>>) -> Option<Credential> {
+    for value in pins {
+        let .Some(json) = value else { continue }
+        let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => continue }
+        let root = doc.root()
+        if !root.is_object() { return .None }
+        if root.get("rejected") is .Some(rejected) && (rejected.as_bool() ?? false) { continue }
+        let id = text_at(root, "providerKeyId")
+        let variable = text_at(root, "envVarName")
+        return .Some(Credential {
+            provider: text_at(root, "provider"),
+            api_key_hash: text_at(root, "apiKeyHash"),
+            source: text_at(root, "source"),
+            provider_key_id: if id == "" { .None } else { .Some(id) },
+            env_var_name: if variable == "" { .None } else { .Some(variable) },
+        })
+    }
+    .None
+}
+
+/// The ids of the payloads of this API a request sends back, newest first and each once: the ones to
+/// look up before it is sent (`accountBoundIds`).
+pub fn replayed_ids(messages_json: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return found }
+    let messages = elements(doc.root())
+    let at = messages.len()
+    while at > 0 && found.len() < MAX_IDS {
+        at -= 1
+        let .Some(list) = details_of(messages[at]) else { continue }
+        let details = elements(list)
+        let index = details.len()
+        while index > 0 && found.len() < MAX_IDS {
+            index -= 1
+            let detail = details[index]
+            if !is_sealed(detail) { continue }
+            let id = payload_id(text_at(detail, "data"))
+            if !found.contains(id) { found.push(move id) }
+        }
+    }
+    found
+}
+
+/// The elements of a list. Finding one by its index counts from the first.
+priv fn elements(list: std.json.DocNode) -> Vec<std.json.DocNode> from { list } {
+    let all: Vec<std.json.DocNode> = Vec.with_capacity(list.len())
+    let items = list.elems()
+    while items.next(list) is .Some(item) { all.push(item) }
+    all
+}
+
+/// The reasoning details of an earlier answer.
+priv fn details_of(message: std.json.DocNode) -> Option<std.json.DocNode> from { message } {
+    if text_at(message, "role") != "assistant" { return .None }
+    let .Some(details) = message.get("reasoning_details") else { return .None }
+    if details.is_array() { .Some(details) } else { .None }
+}
+
+/// What the pins of a request's payloads mean for the credential it is about to use.
+pub struct Replay {
+    /// Ids of payloads this credential cannot read. Leave them out with [[without_payloads]].
+    pub dropped: Vec<str> = [],
+    /// Ids whose pins start their life anew.
+    pub refreshed: Vec<str> = [],
+}
+
+/// Judges [[replayed_ids]] by `pins`, the values Redis holds for them in the same order. A payload
+/// without a pin is sent and hoped for (`stripForeignReasoning`).
+pub fn check_replay(ids: Vec<str>, pins: Vec<Option<str>>, credential: Credential) -> Replay {
+    let replay = Replay {}
+    for i in 0..ids.len() {
+        let .Some(.Some(pin)) = pins.get_view(i) else { continue }
+        match judge_pin(pin, credential) {
+            .Unknown => {},
+            .Own => replay.refreshed.push(ids[i].clone()),
+            .Foreign => replay.dropped.push(ids[i].clone()),
+            .Rejected => {
+                replay.dropped.push(ids[i].clone())
+                replay.refreshed.push(ids[i].clone())
+            },
+        }
+    }
+    replay
+}
+
+/// Those of [[replayed_ids]] to mark with [[REJECTED_PIN]] after the provider refused a request because
+/// of them (`rememberRejectedReasoning`): the one it names and all it did not produce itself, else all.
+pub fn rejected_ids(messages_json: str, ids: Vec<str>, pins: Vec<Option<str>>, credential: Credential, error_text: str) -> Vec<str> {
+    let named = named_ids(messages_json, error_text)
+    let rejected: Vec<str> = []
+    for i in 0..ids.len() {
+        let is_own = if pins.get_view(i) is .Some(.Some(pin)) { judge_pin(pin, credential) is .Own } else { false }
+        if !is_own || named.contains(ids[i]) { rejected.push(ids[i].clone()) }
+    }
+    if rejected.len() > 0 { return rejected }
+    ids.clone()
+}
+
+@derive(Copy)
+priv enum PinState { Unknown, Own, Foreign, Rejected }
+
+priv fn judge_pin(pin: str, credential: Credential) -> PinState {
+    let doc = std.json.Doc.parse(pin) catch { std.json.Bad { .. } => return .Unknown }
+    let root = doc.root()
+    if !root.is_object() { return .Unknown }
+    if root.get("rejected") is .Some(rejected) && (rejected.as_bool() ?? false) { return .Rejected }
+    if text_at(root, "provider") != credential.provider { return .Foreign }
+    // A key of the database keeps its reasoning when its token is changed.
+    let id = text_at(root, "providerKeyId")
+    let is_same = if id != "" && credential.provider_key_id is .Some(own) { id == own } else { text_at(root, "apiKeyHash") == credential.api_key_hash }
+    if is_same { .Own } else { .Foreign }
+}
+
+/// The ids of the payloads that belong to the reasoning item an error text names, such as `rs_0a1b`.
+priv fn named_ids(messages_json: str, error_text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let item = named_item(error_text)
+    if item == "" { return found }
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return found }
+    let messages = doc.root()
+    let items = messages.elems()
+    while items.next(messages) is .Some(message) {
+        let .Some(details) = details_of(message) else { continue }
+        let list = details.elems()
+        while list.next(details) is .Some(detail) {
+            if is_sealed(detail) && text_at(detail, "id") == item { found.push(payload_id(text_at(detail, "data"))) }
+        }
+    }
+    found
+}
+
+/// The first match of `/\brs_[0-9a-f]+/`.
+priv fn named_item(error_text: str) -> str {
+    let text: [u8] = error_text
+    let from: u64 = 0
+    while from < text.len() {
+        let at = std.bytes.find(text, from, text.len(), b"rs_")
+        if at == text.len() { return "" }
+        let end = at + 3
+        while end < text.len() && is_hex(text[end]) { end += 1 }
+        if end > at + 3 && (at == 0 || !is_word(text[at - 1])) { return std.text.from_utf8_lossy(text[at..end]) }
+        from = at + 1
+    }
+    ""
+}
+
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }
+
+priv fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+/// `messages_json` without the payloads whose ids are `dropped`, or without any of this API when
+/// `dropped` is `None`: every retry on another credential goes without. `None` when that changes nothing.
+/// A turn that held nothing else goes as well.
+pub fn without_payloads(messages_json: str, dropped: Option<Vec<str>>) -> Option<str> {
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return .None }
+    let messages = doc.root()
+    let out = std.bytes.Bytes.with_capacity(messages_json.len())
+    out.push_byte('[')
+    let first = true
+    let changed = false
+    let items = messages.elems()
+    while items.next(messages) is .Some(message) {
+        let kept: u64 = 0
+        let total: u64 = 0
+        if details_of(message) is .Some(details) {
+            total = details.len()
+            let list = details.elems()
+            while list.next(details) is .Some(detail) { if !is_dropped(detail, dropped) { kept += 1 } }
+        }
+        if kept == total {
+            push_comma(mut out, mut first)
+            gateway.completion.push_value(mut out, message)
+            continue
+        }
+        changed = true
+        if kept == 0 && !holds_more(message) { continue }
+        push_comma(mut out, mut first)
+        push_without(mut out, message, dropped, kept > 0)
+    }
+    out.push_byte(']')
+    if changed { .Some(out.into_str_lossy()) } else { .None }
+}
+
+priv fn is_dropped(detail: std.json.DocNode, dropped: Option<Vec<str>>) -> bool {
+    if !is_sealed(detail) { return false }
+    let .Some(ids) = dropped else { return true }
+    ids.contains(payload_id(text_at(detail, "data")))
+}
+
+/// Whether a turn has content or calls. Here even a blank text counts.
+priv fn holds_more(message: std.json.DocNode) -> bool {
+    if gateway.completion.present(message, "tool_calls") is .Some(calls) && calls.len() > 0 { return true }
+    if gateway.completion.present(message, "content") is .Some(content) { content.len() > 0 } else { false }
+}
+
+priv fn push_without(mut out: std.bytes.Bytes, message: std.json.DocNode, dropped: Option<Vec<str>>, keeps_some: bool) {
+    out.push_byte('{')
+    let first = true
+    let fields = message.fields()
+    while fields.next(message) is .Some(field) {
+        if !field.key_eq("reasoning_details") {
+            gateway.completion.push_key(mut out, field.key(), mut first)
+            gateway.completion.push_value(mut out, field.value)
+        } else if keeps_some {
+            gateway.completion.push_key(mut out, field.key(), mut first)
+            out.push_byte('[')
+            let first_kept = true
+            let list = field.value.elems()
+            while list.next(field.value) is .Some(detail) {
+                if is_dropped(detail, dropped) { continue }
+                push_comma(mut out, mut first_kept)
+                gateway.completion.push_value(mut out, detail)
+            }
+            out.push_byte(']')
+        }
+    }
+    out.push_byte('}')
+}

@@ -1,0 +1,408 @@
+/// Golden cases recorded from the TypeScript gateway by `golden/google/generate.mjs`.
+namespace gateway.google
+
+const BODIES: str = "testdata/google-bodies.json"
+const SCHEMAS: str = "testdata/google-schemas.json"
+const ANSWERS: str = "testdata/google-answers.json"
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { std.NotFound } {
+    let .Some(value) = node.get(key) else { fail std.NotFound {} }
+    value
+}
+
+/// Fails with the place where two long texts part.
+priv fn check_same(name: str, got: [u8], want: [u8]) needs { std.test.Asserts } {
+    if std.bytes.eq(got, want) { return }
+    let at: u64 = 0
+    while at < got.len() && at < want.len() && got[at] == want[at] { at += 1 }
+    let from = if at > 60 { at - 60 } else { 0 }
+    let got_near = std.text.from_utf8_lossy(got[from..std.num.min(got.len(), at + 120)])
+    let want_near = std.text.from_utf8_lossy(want[from..std.num.min(want.len(), at + 120)])
+    std.test.assert_eq("$name at $at", got_near, want_near)
+}
+
+priv fn route_for(node: std.json.DocNode) -> gateway.types.Route fails { gateway.catalogue.Invalid, std.NotFound } {
+    let label = gateway.catalogue.text(node, "label")?
+    let provider = gateway.catalogue.text(node, "provider")?
+    gateway.types.Route {
+        model: gateway.types.Model { id: "m", name: "M", family: "google" }
+        mapping: gateway.types.Mapping {
+            provider_id: provider.clone()
+            external_id: gateway.catalogue.text(node, "externalId")?
+            wire: .Google
+            reasoning: true
+            tools: gateway.catalogue.flag(node, "tools")?
+            json_output: gateway.catalogue.flag(node, "jsonOutput")?
+            json_output_schema: gateway.catalogue.flag(node, "jsonOutputSchema")?
+            dropped_parameters: gateway.catalogue.texts(node, "droppedParameters")?
+            google: .Some(parse_traits(field(node, "traits")?)?)
+        }
+        provider_id: move provider
+        label: move label
+    }
+}
+
+priv fn request_in(node: std.json.DocNode) -> Option<gateway.types.ChatRequest> {
+    if gateway.chat_request.parse(text_under(node, "body")) is .Native(req) { .Some(req.clone()) } else { .None }
+}
+
+test "bodies are the ones TypeScript sends" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(BODIES)?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let routes = field(root, "routes")?
+        let requests = field(root, "requests")?
+        assert requests.len() == 36
+        let items = requests.elems()
+        while items.next(requests) is .Some(item) {
+            let name = text_under(item, "name")
+            let .Some(req) = request_in(item) else {
+                std.test.assert_eq("$name is parsed", false, true)
+                continue
+            }
+            let with = gateway.types.Outgoing {}
+            let kept = field(item, "signatures")?
+            let pairs = kept.fields()
+            while pairs.next(kept) is .Some(pair) {
+                with.signatures.push(Signature { call_id: pair.key_str(), value: pair.value.as_str() ?? "" })
+            }
+            check_same("$name: logged messages", logged_messages(req, with.signatures), text_under(item, "logged"))
+            let indexes = field(item, "indexes")?
+            let sent = field(item, "sent")?
+            for at in 0..routes.len() {
+                let .Some(node) = routes.at(at) else { continue }
+                let route = route_for(node)?
+                let .Some(index) = indexes.at(at) else { continue }
+                let .Some(which) = index.as_u64() else { continue }
+                std.test.assert_eq("$name: ${route.label} trips", trips(req, route), false)
+                let out = std.bytes.Bytes.new()
+                push_body(mut out, req, route, with)
+                let .Some(want) = sent.at(which) else { continue }
+                check_same("$name: ${route.label}", out, want.as_str() ?? "")
+            }
+        }
+    }
+}
+
+/// `{"type":"object","properties":{"x":schema},"$$defs":definitions}`, as the generator wraps them.
+priv fn wrapped(schema: std.json.DocNode, definitions: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"object\",\"properties\":{\"x\":")
+    gateway.completion.push_value(mut out, schema)
+    out.push_str("},\"$$defs\":")
+    gateway.completion.push_value(mut out, definitions)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn written(value: Option<gateway.schema.Value>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if value is .Some(found) { gateway.schema.push(mut out, found) } else { out.push_str("an error") }
+    out
+}
+
+test "schemas are rewritten the way TypeScript does it" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(SCHEMAS)?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let definitions = field(root, "definitions")?
+        let schemas = field(root, "schemas")?
+        assert schemas.len() >= 200
+        let items = schemas.elems()
+        while items.next(schemas) is .Some(item) {
+            let whole = wrapped(field(item, "schema")?, definitions)
+            let schema = std.json.Doc.parse(whole)?
+            check_same("tool: $whole", written(gateway.schema.tool_parameters(schema.root())), text_under(item, "tool"))
+            check_same("answer: $whole", written(gateway.schema.answer_schema(schema.root())), text_under(item, "answer"))
+            check_same("standard: $whole", written(gateway.schema.standard_schema(schema.root())), text_under(item, "standard"))
+        }
+    }
+}
+
+test "a schema that explodes when written out is an error" {
+    let defs: str = ""
+    for i in 0u64..40 { defs.push("\"d$i\":{\"properties\":{\"a\":{\"$$ref\":\"#/$$defs/d${i + 1}\"},\"b\":{\"$$ref\":\"#/$$defs/d${i + 1}\"}}},") }
+    let doc = std.json.Doc.parse("{\"$$ref\":\"#/$$defs/d0\",\"$$defs\":{$defs\"d40\":{\"type\":\"string\"}}}")?
+    assert gateway.schema.tool_parameters(doc.root()) is .None
+    assert gateway.schema.answer_schema(doc.root()) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------
+
+/// The random part of the ids of tool calls, blanked out.
+priv fn without_ids(json: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    let key: [u8; 6] = b"\"id\":\""
+    let from: u64 = 0
+    while from < json.len() {
+        let at = std.bytes.find(json, from, json.len(), key)
+        if at == json.len() { break }
+        let stop = std.bytes.find_byte(json, at + 6, json.len(), '"')
+        let is_random = stop >= at + 31 && json[stop - 25] == '_'
+        out.push_bytes(json[from..(if is_random { stop - 24 } else { stop })])
+        if is_random { out.push_str("########################") }
+        from = stop
+    }
+    out.push_bytes(json[from..])
+    out
+}
+
+/// The clock TypeScript used: the digits after `chatcmpl-` in the last id it made up.
+priv fn clock_of(client: str) -> i64 {
+    let bytes: [u8] = client
+    let .Some(at) = std.bytes.rfind(bytes, b"\"chatcmpl-1798") else {
+        // A stream that failed may have no id but Google's.
+        let .Some(second) = std.bytes.rfind(bytes, b"\"created\":1798") else { return 0 }
+        return (std.num.parse_i64(client[(second + 10)..(second + 20)]) ?? 0) * 1000
+    }
+    std.num.parse_i64(client[(at + 10)..(at + 23)]) ?? 0
+}
+
+/// Writes `now_ms` into every made-up id and `created`: TypeScript reads the clock anew for every event.
+priv fn with_one_clock(client: str, now_ms: i64) -> str {
+    let parts = client.split("\"chatcmpl-1798")
+    let out: str = parts[0].clone()
+    for i in 1..parts.len() {
+        let tail: view str = parts[i][9..]
+        out.push("\"chatcmpl-$now_ms$tail")
+    }
+    let timed = out.split("\"created\":1798")
+    let whole: str = timed[0].clone()
+    for i in 1..timed.len() {
+        let tail: view str = timed[i][6..]
+        whole.push("\"created\":${now_ms / 1000}$tail")
+    }
+    whole
+}
+
+/// A count of the log row, which TypeScript writes as text or as a number.
+priv fn logged_count(log: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(value) = log.get(key) else { return .None }
+    if value.as_str() is .Some(text) { .Some(std.num.parse_u64(text) ?? 0) } else { value.as_u64() }
+}
+
+priv fn logged_text(log: std.json.DocNode, key: str) -> str { if log.get(key) is .Some(value) { value.as_str() ?? "null" } else { "null" } }
+
+priv fn json_under(node: std.json.DocNode, key: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if node.get(key) is .Some(value) { gateway.completion.push_value(mut out, value) } else { out.push_str("null") }
+    out
+}
+
+/// The signatures kept, with the random part of the ids blanked out.
+priv fn check_kept(name: str, kept: Vec<Signature>, item: std.json.DocNode) needs { std.test.Asserts } fails { std.NotFound } {
+    let want = field(item, "signatures")?
+    std.test.assert_eq("$name: signatures", kept.len(), want.len())
+    for at in 0..std.num.min(kept.len(), want.len()) {
+        let .Some(pair) = want.at(at) else { continue }
+        let .Some(id) = pair.at(0) else { continue }
+        let .Some(value) = pair.at(1) else { continue }
+        let got = "\"id\":\"${kept[at].call_id}\""
+        let expected = "\"id\":\"${id.as_str() ?? ""}\""
+        check_same("$name: call id", without_ids(got), without_ids(expected))
+        std.test.assert_eq("$name: signature", kept[at].value, value.as_str() ?? "")
+    }
+}
+
+/// What is pinned to the credential: the same signatures, and as many tool calls.
+priv fn check_bound(name: str, bound: Vec<str>, item: std.json.DocNode) needs { std.test.Asserts } fails { std.NotFound } {
+    let want = field(item, "bound")?
+    std.test.assert_eq("$name: pins", bound.len(), want.len())
+    let items = want.elems()
+    while items.next(want) is .Some(node) {
+        let id = node.as_str() ?? ""
+        if id.starts_with("sig:") { std.test.assert_eq("$name: pin $id", bound.contains(id), true) }
+    }
+}
+
+priv fn answer_route(item: std.json.DocNode) -> gateway.types.Route {
+    let label = text_under(item, "label")
+    let slash = label.find("/") catch { std.NotFound { .. } => label.len() }
+    let provider: str = std.text.from_utf8_lossy(label[..slash])
+    gateway.types.Route {
+        model: gateway.types.Model { id: "m", name: "M", family: "google", emits_images: true }
+        mapping: gateway.types.Mapping { provider_id: provider.clone(), external_id: "m", wire: .Google, reasoning: true }
+        provider_id: move provider
+        label: move label
+    }
+}
+
+test "answers are read and rewritten like TypeScript does it" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(ANSWERS)?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let prompt = gateway.completion.count(root, "promptTokensEstimate")? ?? 0
+        let answers = field(root, "answers")?
+        assert answers.len() >= 40
+        let items = answers.elems()
+        while items.next(answers) is .Some(item) {
+            let route = answer_route(item)
+            let name = "${text_under(item, "name")} (${route.provider_id})"
+            let client = text_under(item, "client")
+            let now_ms = clock_of(client)
+            let log = field(item, "log")?
+            let reply = read(text_under(item, "upstream"), route, now_ms, 7)?
+            if reply.usage.prompt_tokens is .None { reply.usage.prompt_tokens = .Some(prompt) }
+            let meta = gateway.completion_tests.meta_of(log, text_under(item, "requestId"))
+            meta.label = route.label.clone()
+            let out = std.bytes.Bytes.new()
+            gateway.completion.push(mut out, reply, meta, gateway.completion_tests.costs_of(log))
+            // The caller waives the costs of an empty answer, which TypeScript logs as a failure.
+            let failed = logged_text(log, "finishReason") == "upstream_error"
+            let end = if failed { ",\"cost\":" } else { ",\"metadata\":" }
+            check_same("$name: client", up_to(without_ids(out), end), up_to(without_ids(client), end))
+            std.test.assert_eq("$name: prompt", reply.usage.prompt_tokens, logged_count(log, "promptTokens"))
+            std.test.assert_eq("$name: completion", reply.usage.completion_tokens, logged_count(log, "completionTokens"))
+            std.test.assert_eq("$name: reasoning", reply.reasoning_tokens, logged_count(log, "reasoningTokens"))
+            std.test.assert_eq("$name: cached", reply.usage.cached_tokens, logged_count(log, "cachedTokens"))
+            let total = reply.usage.total_tokens ?? (reply.usage.prompt_tokens ?? 0) + (reply.usage.completion_tokens ?? 0)
+            std.test.assert_eq("$name: total", Option.Some(total), logged_count(log, "totalTokens"))
+            if !failed { std.test.assert_eq("$name: finish", reply.finish_reason ?? "null", logged_text(log, "finishReason")) }
+            check_same("$name: content", reply.logged_images ?? reply.content ?? "null", logged_text(log, "content"))
+            check_images(name, reply.images, reply.usage, log)
+            std.test.assert_eq("$name: reasoning", reply.reasoning ?? "null", logged_text(log, "reasoningContent"))
+            check_same("$name: tool calls", without_ids(reply.tool_calls ?? "null"), without_ids(json_under(log, "toolResults")))
+            check_kept(name, reply.signatures, item)?
+            if route.provider_id != "quartz" { check_bound(name, reply.bound_reasoning, item)? }
+        }
+    }
+}
+
+/// The images found and their tokens, by what the row says they cost.
+priv fn check_images(name: str, images: u64, usage: gateway.types.Usage, log: std.json.DocNode) needs { std.test.Asserts } {
+    let billed = logged_count(log, "imageOutputTokens")
+    std.test.assert_eq("$name: has images", images > 0, billed is .Some(_))
+    if images > 0 && usage.image_output_tokens is .Some(_) { std.test.assert_eq("$name: image tokens", usage.image_output_tokens, billed) }
+    if logged_count(log, "imageInputTokens") is .Some(read) { std.test.assert_eq("$name: image tokens read", usage.image_input_tokens, .Some(read)) }
+}
+
+priv fn up_to(json: [u8], end: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(json[..std.bytes.find(json, 0, json.len(), end)])
+    out
+}
+
+test "ids of tool calls differ" {
+    let seed: u64 = 1
+    let first = call_id("f", mut seed)
+    let second = call_id("f", mut seed)
+    assert first.len() == 26 && second.len() == 26
+    assert first != second
+    let other: u64 = 2
+    assert call_id("f", mut other) != first
+}
+
+// ---------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------
+
+priv fn check_stream(item: std.json.DocNode, cuts: [u64], prompt: u64) needs { std.test.Asserts } fails { std.NotFound } {
+    let route = answer_route(item)
+    let name = "${text_under(item, "name")} (${route.provider_id})"
+    let client = text_under(item, "client")
+    let now_ms = clock_of(client)
+    let log = field(item, "log")?
+    let upstream = text_under(item, "upstream")
+    let bytes: [u8] = upstream
+    let s = gateway.stream.Stream.new(route.label.clone(), prompt)
+    s.now_ms = now_ms
+    s.wire = .Google
+    s.google.seed = 7
+    s.traits.reasoning = true
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for cut in cuts {
+        let _ = gateway.stream.feed(mut s, bytes[from..cut], mut out)
+        from = cut
+    }
+    let _ = gateway.stream.feed(mut s, bytes[from..], mut out)
+    let _ = gateway.stream.end(mut s, mut out)
+    let failed = logged_text(log, "finishReason") == "upstream_error"
+    std.test.assert_eq("$name: failed", s.fault is .Some(_), failed)
+    if failed {
+        gateway.stream.push_failure(mut s, mut out, false, true)
+    } else {
+        let meta = gateway.completion_tests.meta_of(log, text_under(item, "requestId"))
+        meta.label = route.label.clone()
+        gateway.stream.finish(mut s, meta, gateway.completion_tests.costs_of(log), now_ms, mut out)
+    }
+    check_same("$name: events", events_of(without_ids(out)), events_of(without_ids(with_one_clock(client, now_ms))))
+    // `gateway.stream.judge` counts for a stream that failed.
+    if !failed {
+        std.test.assert_eq("$name: prompt", s.usage.prompt_tokens, logged_count(log, "promptTokens"))
+        std.test.assert_eq("$name: completion", s.usage.completion_tokens, logged_count(log, "completionTokens"))
+        std.test.assert_eq("$name: total", s.usage.total_tokens, logged_count(log, "totalTokens"))
+        std.test.assert_eq("$name: cached", s.usage.cached_tokens, logged_count(log, "cachedTokens"))
+        std.test.assert_eq("$name: reasoning", gateway.stream.reasoning_tokens(s), logged_count(log, "reasoningTokens"))
+        std.test.assert_eq("$name: finish", s.finish_reason ?? "null", logged_text(log, "finishReason"))
+        check_images(name, s.google.images, s.usage, log)
+    }
+    check_same("$name: content", gateway.stream.logged_content(s), logged_text(log, "content"))
+    let thoughts = std.text.from_utf8_lossy(s.reasoning)
+    std.test.assert_eq("$name: thoughts", if thoughts == "" { "null" } else { thoughts }, logged_text(log, "reasoningContent"))
+    check_same("$name: tool calls", without_clock(gateway.stream.tool_calls(s) ?? "null"), without_clock(json_under(log, "toolResults")))
+    check_kept(name, s.google.signatures, item)?
+    if route.provider_id != "quartz" { check_bound(name, s.bound_reasoning, item)? }
+}
+
+/// The events without the routing, which the caller fills in.
+priv fn events_of(client: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while from < client.len() {
+        let at = std.bytes.find(client, from, client.len(), b",\"metadata\":")
+        out.push_bytes(client[from..at])
+        from = std.bytes.find(client, at, client.len(), b"\nid: ")
+    }
+    out
+}
+
+/// Logged calls are named by the time: `clock_1798000000000_0`.
+priv fn without_clock(json: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while from < json.len() {
+        let at = std.bytes.find(json, from, json.len(), b"_1798")
+        out.push_bytes(json[from..at])
+        from = std.num.min(json.len(), at + 14)
+    }
+    out
+}
+
+test "streams are rewritten like TypeScript does it" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(ANSWERS)?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let prompt = gateway.completion.count(root, "promptTokensEstimate")? ?? 0
+        let streams = field(root, "streams")?
+        assert streams.len() >= 40
+        let items = streams.elems()
+        while items.next(streams) is .Some(item) { check_stream(item, [], prompt)? }
+    }
+}
+
+test "the split points of a stream do not change it" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(ANSWERS)?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let prompt = gateway.completion.count(root, "promptTokensEstimate")? ?? 0
+        let streams = field(root, "streams")?
+        for index in 0..streams.len() {
+            let .Some(item) = streams.at(index) else { continue }
+            let size = text_under(item, "upstream").len()
+            let cut: u64 = 1
+            while cut < size {
+                check_stream(item, [cut], prompt)?
+                // Every place in the first ones, a few in the rest.
+                cut += if index < 4 { 7 } else { 61 }
+            }
+        }
+    }
+}

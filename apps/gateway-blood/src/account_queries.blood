@@ -1,0 +1,88 @@
+/// The reads behind sessions of end users, their wallets and compliance policies, for [[gateway.account]].
+namespace gateway.queries
+
+pub const WALLET_COLUMNS: [str; 13] = [
+    "id", "created_at", "updated_at", "end_customer_id", "project_id", "organization_id", "mode", "balance", "currency",
+    "markup_percent_override", "bonus_percent_override", "spend_cap_per_session", "status",
+]
+
+const SESSION_COLUMNS: [str; 19] = [
+    "id", "created_at", "updated_at", "token_hash", "status", "expires_at", "organization_id", "project_id", "end_customer_id",
+    "wallet_id", "created_by", "scope", "usage_limit", "usage", "period_usage_limit", "period_usage_duration_value",
+    "period_usage_duration_unit", "current_period_usage", "current_period_started_at",
+]
+
+const END_CUSTOMER_COLUMNS: [str; 12] = [
+    "id", "created_at", "updated_at", "organization_id", "project_id", "external_id", "email", "name", "mode",
+    "stripe_customer_id", "metadata", "status",
+]
+
+/// The tables [[end_user_session]] joins, in the order of its columns: name in the statement, name in
+/// [[END_USER_SESSION_COLUMNS]].
+const SESSION_TABLES: [(str, str); 5] = [
+    ("end_user_session", "session"), ("api_key", "api_key"), ("wallet", "wallet"), ("end_customer", "end_customer"), ("project", "project"),
+]
+
+priv fn columns_of(table: str) -> Vec<str> {
+    let found: [str] = match table {
+        "end_user_session" => SESSION_COLUMNS,
+        "api_key" => API_KEY_COLUMNS,
+        "wallet" => WALLET_COLUMNS,
+        "end_customer" => END_CUSTOMER_COLUMNS,
+        _ => PROJECT_COLUMNS,
+    }
+    found.to_vec()
+}
+
+/// `session.id`, …, `project.period_usage_duration_unit`: the columns of [[end_user_session]].
+pub const END_USER_SESSION_COLUMNS: Vec<str> = session_columns()
+
+priv fn session_columns() -> Vec<str> {
+    let found: Vec<str> = []
+    for table in SESSION_TABLES { for column in columns_of(table.0) { found.push("${table.1}.$column") } }
+    found
+}
+
+priv fn session_sql(hashes: u64) -> str {
+    let out = "select "
+    let is_first = true
+    for table in SESSION_TABLES {
+        if !is_first { out.push(", ") }
+        is_first = false
+        push_columns(mut out, table.0, columns_of(table.0))
+    }
+    out.push(r#" from "end_user_session" inner join "wallet" on "wallet"."id" = "end_user_session"."wallet_id" inner join "end_customer" on "end_customer"."id" = "end_user_session"."end_customer_id" inner join "project" on "project"."id" = "end_user_session"."project_id" inner join "api_key" on (("api_key"."project_id" = "end_user_session"."project_id") and ("api_key"."key_type" = $1) and ("api_key"."end_customer_wallet_id" = "end_user_session"."wallet_id") and ("api_key"."status" = $2)) where "end_user_session"."token_hash" in ("#)
+    for i in 0..hashes { out.push(if i == 0 { "$$3" } else { ", $$${i + 3}" }) }
+    out.push(") limit $$${hashes + 3}")
+    out
+}
+
+const SESSION_SQL: Statement = prepared(session_sql(1))
+const WALLET_SQL: Statement = prepared(select(WALLET_COLUMNS, r#"from "wallet" where "wallet"."id" = $1 limit $2"#))
+const PROVIDER_CLAIMS_SQL: Statement = prepared(r#"select "provider_id", "kind", "custom_name", "custom_base_url", "custom_description", "website", "terms_url", "privacy_policy_url", "status_page_url", "legal_entity", "headquarters", "api_training", "prompt_logging", "retention_period", "gdpr", "soc2", "iso27001", "hipaa" from "provider_claim" where "provider_claim"."status" = $1"#)
+
+/// The session a token belongs to, with its wallet, end user, project and the project's key for end users. `hashes` are
+/// the token's fingerprints, of which there is at least one.
+pub fn end_user_session(hashes: [str]) -> Query {
+    let params: Vec<Param> = [t("end_user_customer"), t("active")]
+    for hash in hashes { params.push(t(hash)) }
+    params.push(.Int(1))
+    let first = if hashes.len() > 0 { hashes[0].clone() } else { "" }
+    let tables: Vec<str> = ["end_user_session", "wallet", "end_customer", "project", "api_key"]
+    let coalesce = "endUserSession:token:$first"
+    let q = if hashes.len() == 1 { hashed(SESSION_SQL, params, tables, coalesce) } else { hashed(prepared(session_sql(hashes.len())), params, tables, coalesce) }
+    q.copy_tables = ["end_user_session", "api_key", "wallet", "end_customer", "project"]
+    q
+}
+
+pub fn wallet(id: str) -> Query { hashed(WALLET_SQL, [t(id), .Int(1)], ["wallet"], "wallet:$id") }
+
+/// The wallet as it is now, read when the cached row says that nothing is left in it.
+pub fn wallet_fresh(id: str) -> Query {
+    let q = tagged(WALLET_SQL.sql, [t(id), .Int(1)], "wallet-fresh:$id", FRESH_TTL_SECONDS, "wallet:fresh:$id")
+    q.copy_tables = ["wallet"]
+    q
+}
+
+/// What providers state about themselves, see [[gateway.compliance.parse_claims]].
+pub fn provider_claims() -> Query { hashed(PROVIDER_CLAIMS_SQL, [t("active")], ["provider_claim"], "providerClaims:active") }

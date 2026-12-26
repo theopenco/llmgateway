@@ -1,0 +1,244 @@
+/// What an endpoint makes of an answer that is none: which failures are the customer's, which are hidden, and what is
+/// reported. `getFinishReasonFromError` is [[gateway.retry.reason_of]], `clientFacingUpstreamFailureMessage` is
+/// [[gateway.account_errors.failure_message]], `platformEmbeddedErrorMessage` is [[gateway.account_errors.embedded_message]],
+/// `redactedProviderErrorText` is [[gateway.failure.redacted]] and `parseBufferedResponse` is [[gateway.buffered.judge]].
+namespace gateway.svc_errors
+
+/// The headers of that name, joined as `Headers.get` does. `name` is in lower case.
+pub fn header(headers: [gateway.desk.Header], name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for one in headers {
+        if one.name != name { continue }
+        found = if found is .Some(before) { .Some("$before, ${one.value}") } else { .Some(one.value.clone()) }
+    }
+    found
+}
+
+/// `hasBlockedSafetyIdentifierError`.
+pub fn has_blocked_safety_identifier_error(text: str) -> bool { gateway.retry.is_identifier_blocked(gateway.retry.Text.of(text)) }
+
+// How long to wait
+
+/// `parseRetryAfterMs`, from the headers `retry-after-ms` and `retry-after`.
+pub fn retry_after_ms(headers: [gateway.desk.Header], now_ms: i64) -> Option<f64> {
+    if header(headers, "retry-after-ms") is .Some(text) && !text.trim().is_empty() {
+        let ms = gateway.js.number_of(text)
+        if ms >= 0.0 && ms < std.f64.INFINITY { return .Some(ms) }
+    }
+    let .Some(text) = header(headers, "retry-after") else { return .None }
+    if text.trim().is_empty() { return .None }
+    let seconds = gateway.js.number_of(text)
+    if seconds >= 0.0 && seconds < std.f64.INFINITY { return .Some(seconds * 1000.0) }
+    let .Some(at) = gateway.js_date.parse(text) else { return .None }
+    .Some(std.num.max(at - now_ms, 0).to_f64())
+}
+
+// The provider refused for reasons that are not the customer's
+
+/// An attempt that failed for good.
+pub struct Refused {
+    pub provider: str,
+    /// Whether its answers would tell who it is.
+    pub stealth: bool,
+    pub status: u64,
+    pub status_text: str,
+    pub text: str,
+    pub reason: gateway.retry.Reason,
+    /// Whether the platform's key paid, not one of the organization's.
+    pub is_platform: bool,
+    /// The provider denied something the customer named, a voice for example.
+    pub denies_resource: bool = false,
+}
+
+/// What the client gets.
+pub struct Answer {
+    pub status: u16,
+    pub body: str,
+    /// Set besides the content type.
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// Key health rests that long, after which a failing key is tried again.
+priv const RETRY_AFTER_SECONDS: f64 = 30.0
+/// SDKs take 60 seconds or more for no wait at all.
+priv const LONGEST_RETRY_SECONDS: f64 = 55.0
+
+priv fn retry_headers(r: Refused, headers: [gateway.desk.Header], now_ms: i64) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    if r.status == 429 || r.status == 402 || gateway.retry.is_account_exhausted(gateway.retry.Text.of(r.text)) {
+        let wait = retry_after_ms(headers, now_ms) ?? 0.0
+        let seconds = if wait > 0.0 { (wait / 1000.0).ceil() } else { RETRY_AFTER_SECONDS }
+        found.push(("Retry-After", "${std.num.min(seconds, LONGEST_RETRY_SECONDS).to_u64()}"))
+    }
+    // The same keys would refuse again at once.
+    if r.status != 429 && (r.reason is .GatewayError || r.status == 404) { found.push(("x-should-retry", "false")) }
+    found
+}
+
+priv fn error_body(message: str, kind: str, code: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":{\"message\":")
+    gateway.js.push_str(mut out, message)
+    out.push_str(",\"type\":\"$kind\",\"param\":null,\"code\":")
+    if code is .Some(name) { gateway.js.push_str(mut out, name) } else { out.push_str("null") }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// `providerAccountErrorResponse`: the answer when all keys failed and it is not about the request. `None` keeps the
+/// endpoint's own answer. `headers` are the provider's.
+pub fn provider_account_error_response(r: Refused, headers: [gateway.desk.Header], now_ms: i64) -> Option<Answer> {
+    if r.reason is .ContentFilter || r.denies_resource || has_blocked_safety_identifier_error(r.text) { return .None }
+    let is_failure = r.reason is .GatewayError | .UpstreamError
+    if r.is_platform {
+        let .Some(message) = gateway.account_errors.platform_message(r.reason, r.text, true, [], []).message() else { return .None }
+        if !is_failure { return .Some(Answer { status: r.status.to_u16(), body: error_body(message, "invalid_request_error", .None) }) }
+        return .Some(Answer {
+            status: if r.status >= 500 { r.status.to_u16() } else { 502 },
+            body: error_body(message, "upstream_error", .Some("upstream_error")),
+            headers: retry_headers(r, headers, now_ms),
+        })
+    }
+    // A 404 or 405 tells the customer which model their own account lacks.
+    if !is_failure || r.status >= 500 || r.status == 404 || r.status == 405 { return .None }
+    let said = client_payload(r.provider, r.stealth, r.status, r.status_text, r.text)
+    .Some(Answer {
+        status: 502,
+        body: error_body("The request failed on your own ${r.provider} provider key. ${said.0}", "upstream_error", .Some("provider_key_error")),
+        headers: retry_headers(r, headers, now_ms),
+    })
+}
+
+/// `buildUpstreamErrorClientPayload`: the message, and the text of the provider or what stands for it.
+pub fn client_payload(provider: str, stealth: bool, status: u64, status_text: str, text: str) -> (str, str) {
+    if stealth { return ("Error from provider $provider: $status ${gateway.failure.status_text(status)}", gateway.failure.redacted(status)) }
+    ("Error from provider $provider: $status $status_text $text", text.clone())
+}
+
+// An answer that comes in one piece
+
+/// What came of [[fetch_buffered_provider]].
+pub struct Buffered {
+    /// Why there is no answer. Unset when there is one and when the client left.
+    pub failed: Option<gateway.desk.Failed> = .None,
+    /// The client left before the answer was there.
+    pub canceled: bool = false,
+    pub duration_ms: i64,
+    /// What the answer is worth now that its body was read. Its status text is always set when there is one.
+    pub answer: gateway.buffered.Verdict,
+    /// The provider's own words.
+    pub text: str = "",
+    pub headers: Vec<gateway.desk.Header> = [],
+}
+
+/// Whether there is an answer, good or bad.
+pub fn Buffered.came(b: Buffered) -> bool { b.failed is .None && !b.canceled }
+
+priv fn no_answer(d: gateway.desk.Desk, started: i64, move failed: Option<gateway.desk.Failed>) -> Buffered needs { gateway.desk.Host } {
+    Buffered { canceled: failed is .None, failed: move failed, duration_ms: gateway.desk.now_ms(d) - started, answer: gateway.buffered.Verdict { status: 0 } }
+}
+
+/// `fetchBufferedProvider`: a request to a provider whose answer is one JSON object. The time of a plain request and, for
+/// a place an organization named, the most an answer may weigh are set here. `is_valid` says whether a payload is what
+/// the endpoint asked for; `invalid` are the words for one that is not.
+pub fn fetch_buffered_provider(
+    mut d: gateway.desk.Desk, move request: gateway.desk.Request, is_valid: gateway.value.Value -> bool, invalid: str = "Invalid response from upstream provider",
+) -> Buffered needs { gateway.desk.Host } {
+    let started = gateway.desk.now_ms(d)
+    let asked = request
+    if asked.total_ms is .None { asked.total_ms = .Some(d.cfg.plain_timeout_ms) }
+    if asked.guard is .Tenant && asked.most_bytes is .None { asked.most_bytes = .Some(d.cfg.stream_buffer()) }
+    asked.cuts_errors = asked.most_bytes.is_some()
+    let sent = try_fetch(mut d, move asked)
+    let res = match move sent {
+        .Came(found) => found,
+        .Broke(failed) => return no_answer(d, started, .Some(failed)),
+        .Left => return no_answer(d, started, .None),
+    }
+    let text = gateway.desk.text(mut d, mut res) catch {
+        gateway.desk.Left {} => return no_answer(d, started, .None),
+        failed => {
+            if res.ok() { return no_answer(d, started, .Some(failed)) }
+            // `readErrorBody`: the status is known, so the attempt keeps it.
+            gateway.retry.unread_body(failed.is_late()).to_owned()
+        },
+    }
+    let answer = gateway.buffered.judge(text, res.status.to_u64(), invalid, is_valid)
+    if answer.status_text is .None { answer.status_text = .Some(res.reason.clone()) }
+    Buffered { duration_ms: gateway.desk.now_ms(d) - started, answer, text, headers: res.headers.clone() }
+}
+
+priv enum Sent { Came(gateway.desk.Response), Broke(gateway.desk.Failed), Left }
+
+priv fn try_fetch(mut d: gateway.desk.Desk, move request: gateway.desk.Request) -> Sent needs { gateway.desk.Host } {
+    try { Sent.Came(gateway.desk.fetch(mut d, move request)?) } catch {
+        gateway.desk.Left {} => .Left,
+        failed => .Broke(failed),
+    }
+}
+
+// A safety identifier the provider has blocked
+
+/// `BlockedSafetyIdentifierContext`.
+pub struct Block {
+    pub organization_id: str,
+    pub project_id: str,
+    pub api_key_id: str,
+    pub request_id: str,
+    pub provider: str,
+    pub model: str,
+    /// Whether the attempt carried the organization's identifier. The organization's own keys send none, so a block there
+    /// says nothing about it.
+    pub was_sent: bool,
+}
+
+/// `reportBlockedSafetyIdentifier`: puts the block before a person, after the answer and once an hour for an organization.
+pub fn report_blocked_safety_identifier(mut d: gateway.desk.Desk, block: Block) needs { gateway.desk.Host } {
+    let line = gateway.journal.warn("Upstream provider blocked the organization safety identifier").text("organizationId", block.organization_id).text("projectId", block.project_id)
+    line = line.text("apiKeyId", block.api_key_id).text("requestId", block.request_id).text("usedProvider", block.provider).text("usedModel", block.model)
+    gateway.desk.tell(d, line.flag("sentSafetyIdentifier", block.was_sent))
+    if d.cfg.is_eu || !block.was_sent { return }
+    let forwards = if d.catalogue.provider(block.provider) is .Some(known) { known.forwards_safety_identifier } else { false }
+    if !forwards { return }
+    let now = gateway.desk.now_ms(d)
+    if d.world.state.claims_block(block.organization_id, now) { gateway.desk.later(d, .Block { block: block.clone(), claimed_ms: now }) }
+}
+
+/// How long the claim holds until its row is written, and then.
+priv const CLAIM_SECONDS: str = "60"
+priv const REPORTED_SECONDS: str = "3600"
+
+priv const RELEASE: str = "if redis.call(\"get\", KEYS[1]) == ARGV[1] then return redis.call(\"del\", KEYS[1]) end return 0"
+priv const EXTEND: str = "if redis.call(\"get\", KEYS[1]) == ARGV[1] then return redis.call(\"expire\", KEYS[1], ARGV[2]) end return 0"
+
+/// `recordReviewHit`, on a thread for work after an answer.
+pub fn record_block(mut d: gateway.desk.Desk, block: Block, claimed_ms: i64) needs { gateway.desk.Host } {
+    let window = "child_safety_review:safety_identifier_blocked:${block.organization_id}"
+    let token = gateway.ids.uuid(mut d.entropy)
+    match try gateway.desk.redis(mut d, ["set", window.clone(), token.clone(), "EX", CLAIM_SECONDS, "NX"]) {
+        // Another gateway has reported it.
+        .Ok(.Nil) => return,
+        .Ok(.Text(_)) => {},
+        // Without Redis the pause of this process is the limit.
+        _ => gateway.desk.tell(d, window_line("Blocked safety identifier review window unavailable", block.organization_id)),
+    }
+    let written: Option<gateway.review_case.Opened> = try gateway.review_case.open(mut d, gateway.review_case.Evidence {
+        organization_id: block.organization_id.clone(),
+        source: "provider_safety_identifier",
+        trigger: gateway.retry.BLOCKED_CODE,
+        request_id: block.request_id.clone(),
+        project_id: .Some(block.project_id.clone()),
+        api_key_id: .Some(block.api_key_id.clone()),
+        provider: .Some(block.provider.clone()),
+        model: .Some(block.model.clone()),
+    })
+    if written is .None {
+        d.world.state.forgets_block(block.organization_id, claimed_ms)
+        let line = gateway.journal.error("Failed to open a blocked safety identifier review case").text("organizationId", block.organization_id).text("requestId", block.request_id)
+        gateway.desk.tell(d, line.fault("error", "the database does not answer"))
+    }
+    let command: Vec<str> = if written is .None { ["eval", RELEASE, "1", window, token] } else { ["eval", EXTEND, "1", window, token, REPORTED_SECONDS] }
+    if (try gateway.desk.redis(mut d, command)).is_err() { gateway.desk.tell(d, window_line("Failed to update blocked safety identifier review window", block.organization_id)) }
+}
+
+priv fn window_line(words: str, organization_id: str) -> gateway.journal.Line { gateway.journal.warn(words).text("organizationId", organization_id).fault("error", gateway.desk.REDIS_AWAY) }

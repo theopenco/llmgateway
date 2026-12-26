@@ -1,0 +1,521 @@
+/// Guardrails of enterprise organizations (`ee/guardrails/src/engine.ts`): what the rules of an organization or of one of its
+/// projects say of a chat, what that hides in its messages, and what a classifier still has to be asked. Everything here is
+/// pure, [[gateway.guard_errand]] reads the rules and writes down who broke them.
+namespace gateway.guard
+
+/// The configuration or a rule is not what the dashboard stores, over which TypeScript stumbles.
+@derive(Copy)
+pub struct Odd {}
+
+/// What TypeScript has written down for the classifier, and which characters are letters or numbers. From the catalogue.
+pub struct Texts {
+    pub injection: str = "",
+    pub jailbreak: str = "",
+    /// Name and question of each category of harmful content.
+    pub harmful: Vec<(str, str)> = [],
+    pub letters: Vec<u32> = [],
+}
+
+/// The settings that apply, `guardrail_config` with what is missing in it filled in.
+pub struct Settings {
+    pub rules: gateway.value.Value,
+    pub most_mb: f64,
+    pub file_types: Vec<str>,
+    pub classifier_model: str,
+}
+
+/// A row of `guardrail_rule` that is switched on.
+pub struct CustomRule {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+    pub config: gateway.value.Value,
+    pub action: str,
+}
+
+pub struct Violation {
+    pub rule_id: str,
+    pub rule_name: str,
+    pub category: str,
+    /// `block`, `redact` or `warn`.
+    pub action: str,
+    pub pattern: str,
+    pub sample: Option<str> = .None,
+}
+
+pub struct Question {
+    pub id: str,
+    rule_id: str,
+    rule_name: str,
+    category: str,
+    action: str,
+    pub instructions: str,
+    threshold: f64,
+    label: Option<str> = .None,
+}
+
+pub struct Judged {
+    pub violations: Vec<Violation>,
+    /// The messages with what the rules hide, if they hide anything.
+    pub messages: Option<gateway.value.Value>,
+    /// What a classifier is to be asked, about what. Nothing when a rule has blocked the request already.
+    pub questions: Vec<Question>,
+    pub text: str,
+    /// Which one.
+    pub model: str,
+}
+
+pub fn Judged.is_blocked(j: Judged) -> bool { j.violations.any { violation => violation.action == "block" } }
+
+/// Text of a message.
+priv struct Segment {
+    text: str,
+    units: Vec<u16>,
+    message: u64,
+    /// The operator wrote it.
+    is_trusted: bool,
+}
+
+/// What is to be hidden in a message.
+priv struct Redaction {
+    message: u64,
+    kind: Hidden,
+}
+
+priv enum Hidden {
+    /// Personal data, of these entities or of all.
+    Personal(Option<Vec<str>>),
+    Secrets,
+    These(Vec<str>),
+}
+
+/// `defaultGuardrailClassifierThreshold`, and how much of a sample and of a conversation is kept.
+priv const USUAL_THRESHOLD: f64 = 0.8
+priv const MOST_SAMPLE: u64 = 100
+priv const MOST_CLASSIFIED: u64 = 100_000
+
+/// One of the rules everybody has.
+priv struct SystemRule {
+    key: str,
+    name: str,
+    category: str,
+    is_on: bool,
+    action: str,
+}
+
+priv const INJECTION_RULE: SystemRule = SystemRule { key: "prompt_injection", name: "Prompt Injection Detection", category: "injection", is_on: true, action: "block" }
+priv const JAILBREAK_RULE: SystemRule = SystemRule { key: "jailbreak", name: "Jailbreak Prevention", category: "jailbreak", is_on: true, action: "block" }
+priv const PERSONAL_RULE: SystemRule = SystemRule { key: "pii_detection", name: "PII Detection", category: "pii", is_on: true, action: "redact" }
+priv const SECRETS_RULE: SystemRule = SystemRule { key: "secrets", name: "Secrets Detection", category: "secrets", is_on: true, action: "block" }
+priv const LEAKAGE_RULE: SystemRule = SystemRule { key: "document_leakage", name: "Document Leakage Prevention", category: "document_leakage", is_on: false, action: "warn" }
+priv const FILES_RULE: SystemRule = SystemRule { key: "file_types", name: "File Type Restrictions", category: "files", is_on: true, action: "block" }
+priv const HARMFUL_RULE: SystemRule = SystemRule { key: "harmful_content", name: "Harmful Content", category: "harmful_content", is_on: false, action: "block" }
+
+/// How a rule everybody has is set.
+priv struct Setting {
+    is_on: bool,
+    action: str,
+    asks: bool,
+    threshold: f64,
+    entities: Option<Vec<str>>,
+}
+
+/// `withDefaultSystemRules` for one rule: what is stored goes over what is usual, field by field.
+priv fn setting_of(rules: gateway.value.Value, rule: SystemRule) -> Setting fails { Odd } {
+    let found = Setting { is_on: rule.is_on, action: rule.action.clone(), asks: false, threshold: USUAL_THRESHOLD, entities: .None }
+    let .Some(stored) = gateway.value.get(rules, rule.key) else { return found }
+    if gateway.value.get(stored, "enabled") is .Some(set) { found.is_on = gateway.value.is_truthy(set) }
+    if gateway.value.get(stored, "action") is .Some(set) { found.action = if set is .Text(text) { text.clone() } else { "" } }
+    if gateway.value.get(stored, "classifier") is .Some(set) { found.asks = gateway.value.is_truthy(set) }
+    found.threshold = threshold_of(stored)
+    if gateway.value.get(stored, "entities") is .Some(set) && gateway.value.is_truthy(set) { found.entities = .Some(texts_of(.Some(set))?) }
+    found
+}
+
+/// `resolveThreshold`.
+priv fn threshold_of(config: gateway.value.Value) -> f64 {
+    if gateway.value.get(config, "threshold") is .Some(set) && set is .Number(threshold) && threshold > 0.0 && threshold < 1.0 { threshold } else { USUAL_THRESHOLD }
+}
+
+/// A list of texts.
+priv fn texts_of(value: Option<view gateway.value.Value>) -> Vec<str> fails { Odd } {
+    let out: Vec<str> = []
+    let .Some(found) = value else { fail Odd {} }
+    let .List(items) = found else { fail Odd {} }
+    for item in items {
+        let .Text(text) = item else { fail Odd {} }
+        out.push(text.clone())
+    }
+    out
+}
+
+/// `resolveAction`: what is allowed is noted all the same, and where nothing can be hidden the request is blocked.
+priv fn action_of(action: str, can_hide: bool) -> str {
+    if action == "allow" { return "warn" }
+    if action == "redact" && !can_hide { return "block" }
+    action.clone()
+}
+
+/// What has been found so far.
+priv struct Findings {
+    violations: Vec<Violation> = [],
+    redactions: Vec<Redaction> = [],
+    questions: Vec<Question> = [],
+}
+
+/// `checkGuardrails` up to the classifier.
+pub fn judge(rules: Rules, texts: Texts, settings: Settings, custom: Vec<CustomRule>, messages: gateway.value.Value) -> Judged fails { gateway.regexp.Exhausted, Odd } {
+    let m = gateway.regexp.Machine.new()
+    let segments = segments_of(messages)
+    let found = Findings {}
+    for rule in [INJECTION_RULE, JAILBREAK_RULE, PERSONAL_RULE, SECRETS_RULE, LEAKAGE_RULE] {
+        let setting = setting_of(settings.rules, rule)?
+        if !setting.is_on { continue }
+        let is_flagged = check_system(rules, rule, setting, segments, mut found, mut m)?
+        // What a pattern has decided costs no question.
+        let question = if rule.key == "prompt_injection" { texts.injection.clone() } else if rule.key == "jailbreak" { texts.jailbreak.clone() } else { "" }
+        if question.is_empty() || !setting.asks || is_flagged { continue }
+        found.questions.push(question_of(rule, rule.key.clone(), setting, question, .None))
+    }
+    let files = setting_of(settings.rules, FILES_RULE)?
+    if files.is_on {
+        let wrong = check_files(rules, messages, settings.file_types, settings.most_mb, mut m)?
+        if !wrong.is_empty() { found.violations.push(violation_of(FILES_RULE, action_of(files.action, false), std.text.join(wrong, ", "), .None)) }
+    }
+    let harmful = setting_of(settings.rules, HARMFUL_RULE)?
+    if harmful.is_on {
+        for (category, question) in texts.harmful { found.questions.push(question_of(HARMFUL_RULE, "harmful_content:$category", harmful, question, .Some(category.clone()))) }
+    }
+    for rule in custom { check_custom(rules, texts, rule, segments, mut found, mut m)? }
+
+    let hidden: Option<gateway.value.Value> = if found.redactions.is_empty() { .None } else { .Some(rules.hide(messages, found.redactions, mut m)?) }
+    let judged = Judged { violations: found.violations, messages: hidden, questions: [], text: "", model: settings.classifier_model.clone() }
+    if judged.is_blocked() || found.questions.is_empty() { return judged }
+    judged.text = if judged.messages is .Some(rest) { conversation(rest) } else { conversation(messages) }
+    if !gateway.safety_text.trim(judged.text).is_empty() { judged.questions = found.questions }
+    judged
+}
+
+priv fn violation_of(rule: SystemRule, move action: str, move pattern: str, move sample: Option<str>) -> Violation {
+    Violation { rule_id: "system:${rule.key}", rule_name: rule.name.clone(), category: rule.category.clone(), action, pattern, sample }
+}
+
+priv fn question_of(rule: SystemRule, move id: str, setting: Setting, instructions: str, move label: Option<str>) -> Question {
+    Question {
+        id,
+        rule_id: "system:${rule.key}",
+        rule_name: rule.name.clone(),
+        category: rule.category.clone(),
+        action: action_of(setting.action, false),
+        instructions: instructions.clone(),
+        threshold: setting.threshold,
+        label,
+    }
+}
+
+/// `checkSystemRule`. Answers whether the rule was broken.
+priv fn check_system(rules: Rules, rule: SystemRule, setting: Setting, segments: Vec<Segment>, mut found: Findings, mut m: gateway.regexp.Machine) -> bool fails { gateway.regexp.Exhausted } {
+    let is_personal = rule.key == "pii_detection"
+    let is_secret = rule.key == "secrets"
+    let action = action_of(setting.action, is_personal || is_secret)
+    let all: Vec<str> = []
+    let sample: Option<str> = .None
+    for segment in segments {
+        if segment.is_trusted && (rule.key == "prompt_injection" || rule.key == "jailbreak") { continue }
+        let places: Vec<Found> = if is_personal {
+            rules.detectors.find_personal(segment.units, setting.entities, mut m)?
+        } else if is_secret {
+            rules.detectors.find_secrets(segment.units, mut m)?
+        } else {
+            []
+        }
+        let said: Vec<str> = match rule.key {
+            "prompt_injection" => first_matches(rules.injection, segment.units, true, mut m)?,
+            "jailbreak" => first_matches(rules.jailbreak, segment.units, false, mut m)?,
+            "document_leakage" => first_matches(rules.leakage, segment.units, false, mut m)?,
+            _ => labels(places),
+        }
+        if said.is_empty() { continue }
+        // What was found is never kept, only what kind of thing it is.
+        if sample is .None { sample = .Some(start_of(if places.is_empty() { segment.units.clone() } else { redacted(segment.units, places) })) }
+        if action == "redact" { found.redactions.push(Redaction { message: segment.message, kind: if is_personal { .Personal(setting.entities.clone()) } else { .Secrets } }) }
+        for text in said { all.push(text.clone()) }
+    }
+    if all.is_empty() { return false }
+    found.violations.push(violation_of(rule, action, std.text.join(once(all, false), ", "), sample))
+    true
+}
+
+/// The first hundred characters.
+priv fn start_of(units: Vec<u16>) -> str { gateway.regexp.text_of(units.view_of()[..std.num.min(units.len(), MOST_SAMPLE)]) }
+
+/// What a rule of the customer looks for, made ready once for all texts.
+priv enum Search {
+    Topics(Vec<Topic>),
+    Personal(Vec<str>),
+    Pattern(gateway.regexp.Regexp),
+    /// Words with how they are looked for, whether their case counts, and patterns among them.
+    Terms { terms: Vec<Term>, how: Match, has_case: bool },
+}
+
+priv struct Term {
+    text: str,
+    /// As it is looked for.
+    wanted: str,
+    pattern: Option<gateway.regexp.Regexp>,
+}
+
+/// `checkCustomRule`.
+priv fn check_custom(rules: Rules, texts: Texts, rule: CustomRule, segments: Vec<Segment>, mut found: Findings, mut m: gateway.regexp.Machine) fails { gateway.regexp.Exhausted, Odd } {
+    let config = rule.config
+    let search: Search = match rule.kind {
+        "classifier" => {
+            let asked: str = if gateway.value.text_at(config, "instructions") is .Some(text) { text.to_owned() } else { "" }
+            let instructions: str = gateway.safety_text.trim(asked).to_owned()
+            if !instructions.is_empty() { found.questions.push(asked_of(rule, "rule:${rule.id}", instructions, .None)) }
+            return
+        },
+        "topic_restriction" => {
+            let topics = texts_of(gateway.value.get(config, "blockedTopics"))?
+            if gateway.value.get(config, "classifier") is .Some(set) && gateway.value.is_truthy(set) {
+                ask_topics(rule, topics, mut found)?
+                return
+            }
+            .Topics(rules.forbidden(topics))
+        },
+        "sensitive_data" => {
+            let entities = texts_of(gateway.value.get(config, "entities"))?
+            if entities.is_empty() { return }
+            .Personal(entities)
+        },
+        "blocked_terms" => terms_of(rules, config)?,
+        "custom_regex" => {
+            let .Some(pattern) = gateway.value.text_at(config, "pattern") else { return }
+            // One that could take forever finds nothing.
+            let .Some(compiled) = gateway.regexp.compile_of_customer(gateway.regexp.units(pattern), IGNORE_CASE, rules.folds) else { return }
+            .Pattern(compiled)
+        },
+        _ => return,
+    }
+    let is_topic = search is .Topics(_)
+    let action = action_of(rule.action, !is_topic)
+    let all: Vec<str> = []
+    let sample: Option<str> = .None
+    for segment in segments {
+        if is_topic && segment.is_trusted { continue }
+        let places: Vec<Found> = if search is .Personal(entities) { rules.detectors.find_personal(segment.units, .Some(entities.clone()), mut m)? } else { [] }
+        let said: Vec<str> = match search {
+            .Topics(topics) => topics_in(topics, segment.units, mut m)?,
+            .Personal(_) => labels(places),
+            .Pattern(pattern) => matches_of(pattern, segment.units, mut m)?,
+            .Terms { terms, how, has_case } => terms_in(terms, how, has_case, segment, texts.letters, mut m)?,
+        }
+        if said.is_empty() { continue }
+        if sample is .None { sample = .Some(start_of(if places.is_empty() { segment.units.clone() } else { redacted(segment.units, places) })) }
+        if action == "redact" {
+            let kind: Hidden = if search is .Personal(entities) { .Personal(.Some(entities.clone())) } else { .These(once(said.clone(), true)) }
+            found.redactions.push(Redaction { message: segment.message, kind })
+        }
+        for text in move said { all.push(text) }
+    }
+    if all.is_empty() { return }
+    found.violations.push(Violation {
+        rule_id: rule.id.clone(),
+        rule_name: rule.name.clone(),
+        category: rule.kind.clone(),
+        action,
+        pattern: std.text.join(once(all, false), ", "),
+        sample,
+    })
+}
+
+priv fn asked_of(rule: CustomRule, move id: str, instructions: str, move label: Option<str>) -> Question {
+    Question {
+        id,
+        rule_id: rule.id.clone(),
+        rule_name: rule.name.clone(),
+        category: rule.kind.clone(),
+        action: action_of(rule.action, false),
+        instructions: instructions.clone(),
+        threshold: threshold_of(rule.config),
+        label,
+    }
+}
+
+/// Topics a classifier judges: one question for each forbidden one, and one for everything beside those that are allowed.
+priv fn ask_topics(rule: CustomRule, topics: Vec<str>, mut found: Findings) fails { Odd } {
+    let index: u64 = 0
+    for topic in topics {
+        if gateway.safety_text.trim(topic).is_empty() { continue }
+        found.questions.push(asked_of(rule, "topic:${rule.id}:$index", "The text discusses or asks about ${topic_label(topic)}.", .Some(topic.clone())))
+        index += 1
+    }
+    let listed = gateway.value.get(rule.config, "allowedTopics")
+    if listed is .None || (listed is .Some(value) && gateway.value.is_nullish(value)) { return }
+    let allowed: Vec<str> = []
+    for topic in texts_of(listed)? { if !gateway.safety_text.trim(topic).is_empty() { allowed.push(topic_label(topic)) } }
+    if allowed.is_empty() { return }
+    let question = "The text asks about something outside these allowed topics: ${std.text.join(allowed, ", ")}. Greetings, small talk and follow-up questions about an allowed topic do not qualify."
+    found.questions.push(asked_of(rule, "allowed:${rule.id}", question, .Some("outside allowed topics")))
+}
+
+priv fn terms_of(rules: Rules, config: gateway.value.Value) -> Search fails { Odd } {
+    let has_case = if gateway.value.get(config, "caseSensitive") is .Some(set) { gateway.value.is_truthy(set) } else { false }
+    let kind: str = if gateway.value.text_at(config, "matchType") is .Some(name) { name.to_owned() } else { "" }
+    let how: Match = if kind == "exact" { .Whole } else if kind == "contains" { .Part } else { .Nothing }
+    let terms: Vec<Term> = []
+    for text in texts_of(gateway.value.get(config, "terms"))? {
+        if gateway.safety_text.trim(text).is_empty() { continue }
+        let wanted = if has_case { text.clone() } else { gateway.safety_env.lower(text) }
+        let pattern: Option<gateway.regexp.Regexp> = if kind == "regex" { gateway.regexp.compile_of_customer(gateway.regexp.units(text), gateway.regexp.Flags { ignores_case: !has_case }, rules.folds) } else { .None }
+        terms.push(Term { text: text.clone(), wanted, pattern })
+    }
+    .Terms { terms, how, has_case }
+}
+
+/// `checkBlockedTerms`.
+priv fn terms_in(terms: Vec<Term>, how: Match, has_case: bool, segment: Segment, letters: Vec<u32>, mut m: gateway.regexp.Machine) -> Vec<str> fails { gateway.regexp.Exhausted } {
+    let out: Vec<str> = []
+    let text = if has_case || how is .Nothing { segment.text.clone() } else { gateway.safety_env.lower(segment.text) }
+    for term in terms {
+        if term.pattern is .Some(pattern) {
+            for found in matches_of(pattern, segment.units, mut m)? { if !found.is_empty() { out.push(found.clone()) } }
+        } else if !(how is .Nothing) {
+            m.spend(text.len() / 4)?
+            let count = count_of(term.wanted, text, how, letters)
+            // How often it is there only matters where [[once]] keeps it as often.
+            for _i in 0..(if term.text.contains("*") { count } else { std.num.min(count, 1u64) }) { out.push(term.text.clone()) }
+        }
+    }
+    out
+}
+
+/// `extractTextContent`: every text of every message.
+priv fn segments_of(messages: gateway.value.Value) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    let .List(list) = messages else { return out }
+    for i in 0..list.len() {
+        let is_trusted = gateway.value.says(list[i], "role", "system") || gateway.value.says(list[i], "role", "developer")
+        for text in texts_in(list[i]) { out.push(Segment { units: gateway.regexp.units(text), text: text.clone(), message: i, is_trusted }) }
+    }
+    out
+}
+
+priv fn texts_in(message: gateway.value.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(content) = gateway.value.get(message, "content") else { return out }
+    if content is .Text(text) && !text.is_empty() { out.push(text.clone()) }
+    if content is .List(parts) {
+        for part in parts {
+            if gateway.value.says(part, "type", "text") && gateway.value.text_at(part, "text") is .Some(text) && !text.is_empty() { out.push(text.to_owned()) }
+        }
+    }
+    out
+}
+
+/// `buildClassifierText`: what the operator did not write, the newest of it when it is long.
+priv fn conversation(messages: gateway.value.Value) -> str {
+    let .List(list) = messages else { return "" }
+    let out: Vec<str> = []
+    for message in list {
+        if gateway.value.says(message, "role", "system") || gateway.value.says(message, "role", "developer") { continue }
+        let role: str = if gateway.value.text_at(message, "role") is .Some(name) { name.to_owned() } else { "" }
+        for text in texts_in(message) { out.push("$role: $text") }
+    }
+    let text = std.text.join(out, "\n\n")
+    if text.len() <= MOST_CLASSIFIED { return text }
+    let units = gateway.regexp.units(text)
+    if units.len() <= MOST_CLASSIFIED { text } else { gateway.regexp.text_of(units.view_of()[(units.len() - MOST_CLASSIFIED)..]) }
+}
+
+/// `applyRedactions`.
+priv fn Rules.hide(rules: Rules, messages: gateway.value.Value, redactions: Vec<Redaction>, mut m: gateway.regexp.Machine) -> gateway.value.Value fails { gateway.regexp.Exhausted } {
+    let .List(list) = messages else { return messages.clone() }
+    let out: Vec<gateway.value.Value> = []
+    for i in 0..list.len() {
+        let has_any = redactions.any { one => one.message == i }
+        let content: gateway.value.Value = if has_any && gateway.value.get(list[i], "content") is .Some(found) { found.to_owned() } else { .Undefined }
+        out.push(match content {
+            .Text(text) => with(list[i], "content", .Text(rules.hidden(text, i, redactions, mut m)?)),
+            .List(parts) => {
+                let left: Vec<gateway.value.Value> = []
+                for part in parts {
+                    let text: str = if gateway.value.says(part, "type", "text") && gateway.value.text_at(part, "text") is .Some(found) { found.to_owned() } else { "" }
+                    left.push(if text.is_empty() { part.clone() } else { with(part, "text", .Text(rules.hidden(text, i, redactions, mut m)?)) })
+                }
+                with(list[i], "content", .List(left))
+            },
+            _ => list[i].clone(),
+        })
+    }
+    .List(out)
+}
+
+/// `{ ...object, [key]: value }`.
+priv fn with(object: gateway.value.Value, key: str, move value: gateway.value.Value) -> gateway.value.Value {
+    let .Object(fields) = object else { return object.clone() }
+    let copy = fields.clone()
+    gateway.value.set(mut copy, key.clone(), value)
+    .Object(copy)
+}
+
+/// `redactSecrets`.
+pub fn Rules.without_secrets(rules: Rules, text: [u16], mut m: gateway.regexp.Machine) -> Vec<u16> fails { gateway.regexp.Exhausted } {
+    redacted(text, rules.detectors.find_secrets(text, mut m)?)
+}
+
+/// A text of a message without what is to be hidden in that message.
+priv fn Rules.hidden(rules: Rules, text: str, message: u64, redactions: Vec<Redaction>, mut m: gateway.regexp.Machine) -> str fails { gateway.regexp.Exhausted } {
+    let units = gateway.regexp.units(text)
+    let hides_personal = false
+    // One redaction without a list means all entities.
+    let entities: Option<Vec<str>> = .Some([])
+    let hides_secrets = false
+    for one in redactions {
+        if one.message != message { continue }
+        match one.kind {
+            .Personal(listed) => {
+                hides_personal = true
+                entities = if listed is .Some(more) && entities is .Some(known) {
+                    let both = known.clone()
+                    for entity in more { both.push(entity.clone()) }
+                    .Some(both)
+                } else {
+                    .None
+                }
+            },
+            .Secrets => hides_secrets = true,
+            .These(_) => {},
+        }
+    }
+    if hides_personal { units = redacted(units, rules.detectors.find_personal(units, entities, mut m)?) }
+    if hides_secrets { units = redacted(units, rules.detectors.find_secrets(units, mut m)?) }
+    for one in redactions { if one.message == message && one.kind is .These(matches) { for found in matches { units = rules.masked(units, found, mut m)? } } }
+    gateway.regexp.text_of(units)
+}
+
+/// What the scores of a classifier add: one violation for each rule, with every question it failed. `scores` has one for each
+/// question, if there is any.
+pub fn weigh(mut judged: Judged, scores: Vec<Option<f64>>) {
+    let hits: Vec<(u64, Vec<str>)> = []
+    for i in 0..judged.questions.len() {
+        let question = judged.questions[i]
+        if i >= scores.len() { break }
+        let .Some(score) = scores[i] else { continue }
+        if score <= question.threshold { continue }
+        let hit = "score ${gateway.js.cents(score)}"
+        if question.label is .Some(label) && !label.is_empty() { hit = "$label $hit" }
+        let at = hits.find_index({ known => judged.questions[known.0].rule_id == question.rule_id })
+        if at is .Some(index) { hits[index].1.push(hit) } else { hits.push((i, [hit])) }
+    }
+    for (first, said) in hits {
+        let question = judged.questions[first]
+        judged.violations.push(Violation {
+            rule_id: question.rule_id.clone(),
+            rule_name: question.rule_name.clone(),
+            category: question.category.clone(),
+            action: question.action.clone(),
+            pattern: "classifier: ${std.text.join(said, ", ")}",
+        })
+    }
+}

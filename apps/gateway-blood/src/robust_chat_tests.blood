@@ -1,0 +1,11 @@
+/// Lets `robust_growth_tests.blood` at what is private to a chat.
+namespace gateway.chat
+
+/// The caller's own headers in these lines, as they are logged.
+fn customs_in(lines: [u8]) -> Option<str> { told_of(lines, read_heads(lines, 0, lines.len(), "x-forwarded-for")).custom }
+
+test "the caller's own headers are logged in the order JavaScript lists them, each once" {
+    let lines = b"x-llmgateway-b: 1\r\nX-LLMGateway-10: 2\r\nx-llmgateway-a: \"3\"\r\nx-llmgateway-9: 4\r\nx-llmgateway-__proto__: 5\r\n"
+    assert customs_in(lines) == .Some("{\"9\":\"4\",\"10\":\"2\",\"a\":\"\\\"3\\\"\",\"b\":\"1\"}")
+    assert customs_in(b"host: a\r\n") is .None
+}

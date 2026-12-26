@@ -1,0 +1,122 @@
+/// The tools a realtime session may be given: the port of apps/gateway/src/realtime/mcp.ts. The provider itself calls an
+/// MCP server, so its address has to be a public one.
+namespace gateway.realtime_tools
+
+/// An error for the client.
+pub struct Refused {
+    pub code: str,
+    pub message: str,
+    /// What was wrong with the server's URL, for the process log.
+    pub why: Option<gateway.refused_url.Why> = .None,
+}
+
+priv fn refused(code: str, message: str) -> Refused { Refused { code: code.clone(), message: message.clone() } }
+
+/// What is left to find out once the tools themselves were looked at.
+pub struct Survey {
+    /// The hosts whose addresses have to be public, in order.
+    pub hosts: Vec<str> = [],
+    /// What is wrong with the tools behind them. A host that is refused comes first.
+    pub refusal: Option<Refused> = .None,
+}
+
+/// How long all hosts together may take.
+priv const PATIENCE_MS: u64 = 5_000
+
+/// Looks at tools without asking anybody.
+pub fn survey(tools: gateway.value.Value, provider_id: str) -> Survey {
+    let s = Survey {}
+    if gateway.value.is_nullish(tools) { return s }
+    let .List(list) = tools else {
+        s.refusal = .Some(refused("invalid_tools", "Session tools must be an array."))
+        return s
+    }
+    for tool in list {
+        let host = check(tool, provider_id) catch {
+            refused => {
+                s.refusal = .Some(refused)
+                return s
+            },
+        }
+        if host is .Some(name) { s.hosts.push(name.clone()) }
+    }
+    s
+}
+
+/// The host of a tool that is an MCP server.
+priv fn check(tool: gateway.value.Value, provider_id: str) -> Option<str> fails { Refused } {
+    let .Object(fields) = tool else { fail refused("invalid_tools", "Each tool must be an object.") }
+    if gateway.value.says(tool, "type", "function") { return .None }
+    if !gateway.value.says(tool, "type", "mcp") || (provider_id != "azure" && provider_id != "openai") {
+        fail refused("tools_not_supported", "This realtime provider supports function tools only.")
+    }
+    for field in fields {
+        if !is_known(field.key) {
+            fail refused(
+                "invalid_mcp_tool",
+                "MCP tools require an explicit server URL and supported configuration fields; opaque connectors are not supported.",
+            )
+        }
+    }
+    let has_label = if gateway.value.text_in(fields, "server_label") is .Some(text) { gateway.completion.trimmed(text).len() > 0 } else { false }
+    let address: Option<str> = if gateway.value.text_in(fields, "server_url") is .Some(text) { .Some(gateway.halves.joined(text)) } else { .None }
+    if !has_label || address.is_none() { fail refused("invalid_mcp_tool", "MCP tools require a server label and a public HTTPS server URL.") }
+    if gateway.value.get_in(fields, "headers") is .Some(headers) && !are_headers(headers) {
+        fail refused("invalid_mcp_tool", "MCP headers must be string values without transport-header overrides.")
+    }
+    let place = address ?? ""
+    if gateway.refused_url.of_request(place) is .Some(why) { fail not_public(why) }
+    if gateway.url.parse(place) is .Some(url) { .Some(url.hostname()) } else { .None }
+}
+
+priv fn is_known(field: str) -> bool {
+    match field {
+        "type"
+        | "server_label"
+        | "server_url"
+        | "server_description"
+        | "authorization"
+        | "headers"
+        | "allowed_tools"
+        | "require_approval"
+        | "defer_loading" => true,
+        _ => false,
+    }
+}
+
+priv fn are_headers(headers: gateway.value.Value) -> bool {
+    let .Object(fields) = headers else { return false }
+    for field in fields {
+        let .Text(value) = field.value else { return false }
+        if value.contains("\r") || value.contains("\n") || field.key.contains(":") || has_space(field.key) { return false }
+        for own in ["host", "connection", "transfer-encoding", "content-length"] {
+            if field.key.len() == own.len() && std.bytes.eq_ignore_ascii_case(field.key, 0, own.len(), own) { return false }
+        }
+    }
+    true
+}
+
+/// Whether there is anything in a name that JavaScript's `\s` takes for white space.
+priv fn has_space(name: [u8]) -> bool {
+    for at in 0..name.len() {
+        if name[at] >= 128 && name[at] < 192 { continue }
+        if gateway.completion.trimmed_start(name[at..]).len() < name.len() - at { return true }
+    }
+    false
+}
+
+/// `refuseServerUrl`.
+pub fn not_public(why: gateway.refused_url.Why) -> Refused { Refused { code: "invalid_mcp_url", message: gateway.refused_url.MESSAGE, why: .Some(why.clone()) } }
+
+/// Looks at the tools and at the addresses their hosts have. [[gateway.realtime.Job.Tools]].
+pub fn run(mut d: gateway.desk.Desk, tools: gateway.value.Value, provider_id: str) -> gateway.realtime.Answer needs { gateway.desk.Host } {
+    let s = survey(tools, provider_id)
+    let until = gateway.desk.now_ns(d) + PATIENCE_MS * 1_000_000
+    for host in s.hosts { gateway.desk.assert_resolved_host_safe(mut d, host, until) catch { why => return told(d, not_public(why)) } }
+    if s.refusal is .Some(wrong) { told(d, wrong) } else { .Checked }
+}
+
+priv fn told(d: gateway.desk.Desk, wrong: Refused) -> gateway.realtime.Answer needs { gateway.desk.Host } {
+    if wrong.why is .Some(why) { gateway.desk.tell_refusal(d, why) }
+    .Refused { code: wrong.code.clone(), message: wrong.message.clone() }
+}

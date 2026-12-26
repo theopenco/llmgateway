@@ -1,0 +1,286 @@
+/// JSON output that matches `JSON.stringify` byte for byte, so responses and log rows written here
+/// are indistinguishable from the ones the TypeScript gateway writes.
+namespace gateway.js
+
+/// `Number.MAX_SAFE_INTEGER + 1`.
+priv const WHOLE: f64 = 9007199254740992.0
+
+/// Appends `x` as `String(x)` prints it: shortest round-trip digits, fixed notation from `1e-6` up to
+/// `1e21`, exponent notation outside it. `NaN` and infinities print `null`, as in `JSON.stringify`.
+pub fn push_number(mut out: std.bytes.Bytes, x: f64) {
+    if x.is_nan() || x == std.f64.INFINITY || x == std.f64.NEG_INFINITY {
+        out.push_str("null")
+        return
+    }
+    if x == 0.0 {
+        out.push_byte('0')
+        return
+    }
+    let size = x.abs()
+    if size < WHOLE {
+        let whole = x.to_i64()
+        if whole.to_f64() == x {
+            out.push_i64(whole)
+            return
+        }
+    }
+    let text: str = ""
+    text.push_f64_shortest_compact(x)
+    // There both languages write all digits.
+    if size >= 0.0001 && size < WHOLE {
+        out.push_str(text)
+        return
+    }
+    let src: [u8] = text
+    let digits: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    let at: u64 = 0
+    if src[0] == '-' {
+        out.push_byte('-')
+        at = 1
+    }
+    while at < src.len() {
+        let c = src[at]
+        if c == '.' {
+            seen_point = true
+        } else if c == 'e' || c == 'E' {
+            exponent = std.num.parse_i64(std.bytes.to_str(src[(at + 1)..]) ?? "0") ?? 0
+            break
+        } else {
+            digits.push_byte(c)
+            if !seen_point { point += 1 }
+        }
+        at += 1
+    }
+    let start: u64 = 0
+    while start + 1 < digits.len() && digits.view_of()[start] == '0' {
+        start += 1
+        point -= 1
+    }
+    let end = digits.len()
+    while end > start + 1 && digits.view_of()[end - 1] == '0' { end -= 1 }
+    push_digits(mut out, digits.view_of()[start..end], point + exponent)
+}
+
+/// Writes `0.d1d2… × 10^n` the way ECMAScript lays out a number, and decimal.js too.
+pub fn push_digits(mut out: std.bytes.Bytes, d: [u8], n: i64) {
+    let k = d.len().to_i64()
+    if k <= n && n <= 21 {
+        out.push_bytes(d)
+        for _i in 0..(n - k).to_u64() { out.push_byte('0') }
+    } else if 0 < n && n <= 21 {
+        out.push_bytes(d[..n.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(d[n.to_u64()..])
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.")
+        for _i in 0..(-n).to_u64() { out.push_byte('0') }
+        out.push_bytes(d)
+    } else {
+        out.push_byte(d[0])
+        if d.len() > 1 {
+            out.push_byte('.')
+            out.push_bytes(d[1..])
+        }
+        let e = n - 1
+        out.push_byte('e')
+        out.push_byte(if e < 0 { '-' } else { '+' })
+        out.push_u64((if e < 0 { -e } else { e }).to_u64())
+    }
+}
+
+/// `x.toFixed(2)` for a number below `1e21`. Halves go away from zero, as they do in JavaScript.
+pub fn cents(x: f64) -> str {
+    if x <= 0.0 { return if x < 0.0 { "-${cents(-x)}" } else { "0.00" } }
+    // Only an odd number of eighths lies exactly between two hundredths.
+    let eighths = x * 8.0
+    let is_half = eighths == eighths.floor() && eighths / 2.0 != (eighths / 2.0).floor()
+    std.text.fmt_f64_fixed(if is_half { x + 0.001 } else { x }, 2)
+}
+
+/// Appends `s` quoted and escaped like `JSON.stringify`.
+pub fn push_str(mut out: std.bytes.Bytes, s: str) {
+    push_bytes(mut out, s)
+}
+
+/// [[push_str]] for UTF-8 bytes.
+pub fn push_bytes(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    push_escaped(mut out, s)
+    out.push_byte('"')
+}
+
+/// What [[push_bytes]] writes between its quotes, for a text that is put together from several.
+pub fn push_escaped(mut out: std.bytes.Bytes, s: [u8]) {
+    let from: u64 = 0
+    let at: u64 = std.json.find_escape(s, 0)
+    while at < s.len() {
+        out.push_bytes(s[from..at])
+        let c = s[at]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == 8 {
+            out.push_str("\\b")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 12 {
+            out.push_str("\\f")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c < 32 {
+            out.push_str("\\u")
+            out.push_hex(c.to_u64(), 4, .Lower)
+        } else {
+            out.push_byte(c)
+        }
+        from = at + 1
+        at = std.json.find_escape(s, from)
+    }
+    out.push_bytes(s[from..])
+}
+
+/// Appends `node` as `JSON.stringify(JSON.parse(text))` would print it.
+pub fn push_node(mut out: std.bytes.Bytes, node: std.json.DocNode) {
+    match node.kind() {
+        .Null => out.push_str("null"),
+        .Bool => out.push_str(if node.as_bool() ?? false { "true" } else { "false" }),
+        // Numbers past the largest double are Infinity, which prints as null.
+        .Number => push_number(mut out, node.as_f64() ?? std.f64.INFINITY),
+        .Str => {
+            if node.as_str_bytes() is .Some(text) { push_bytes(mut out, text) } else { out.push_str("\"\"") }
+        },
+        .Array => {
+            out.push_byte('[')
+            let items = node.elems()
+            let first = true
+            while items.next(node) is .Some(item) {
+                if !first { out.push_byte(',') }
+                first = false
+                push_node(mut out, item)
+            }
+            out.push_byte(']')
+        },
+        .Object => {
+            out.push_byte('{')
+            let fields = node.fields()
+            let first = true
+            while fields.next(node) is .Some(field) {
+                if !first { out.push_byte(',') }
+                first = false
+                push_str(mut out, field.key_str())
+                out.push_byte(':')
+                push_node(mut out, field.value)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// `Buffer.from(text, "base64")`: what is in neither alphabet is skipped, and `=` ends it.
+pub fn from_base64(text: [u8]) -> Vec<u8> {
+    if (try std.enc.base64_decode_vec(text, .Standard)).ok() is .Some(bytes) { return bytes }
+    let out: Vec<u8> = Vec.with_capacity(text.len() / 4 * 3 + 3)
+    let held: u32 = 0
+    let bits: u32 = 0
+    for c in text {
+        if c == '=' { break }
+        let digit: u8 = if c >= 'A' && c <= 'Z' {
+            c - 'A'
+        } else if c >= 'a' && c <= 'z' {
+            c - 'a' + 26
+        } else if c >= '0' && c <= '9' {
+            c - '0' + 52
+        } else if c == '+' || c == '-' {
+            62
+        } else if c == '/' || c == '_' {
+            63
+        } else {
+            continue
+        }
+        held = ((held << 6) | digit.to_u32()) & 0xffff
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push((held >> bits).to_u8())
+        }
+    }
+    out
+}
+
+/// `Number(text)`.
+pub fn number_of(text: str) -> f64 {
+    let s = gateway.completion.trimmed(text)
+    if s.len() == 0 { return 0.0 }
+    if s.len() > 2 && s[0] == '0' {
+        let base: u64 = match s[1] {
+            'x' | 'X' => 16,
+            'o' | 'O' => 8,
+            'b' | 'B' => 2,
+            _ => 0,
+        }
+        if base > 0 {
+            let x = 0.0
+            for c in s[2..] {
+                let .Some(digit) = std.enc.hex_nibble(c) else { return std.f64.NAN }
+                if digit >= base { return std.f64.NAN }
+                x = x * base.to_f64() + digit.to_f64()
+            }
+            return x
+        }
+    }
+    let from: u64 = if s[0] == '-' || s[0] == '+' { 1 } else { 0 }
+    let minus = s[0] == '-'
+    if s[from..].eq(b"Infinity") { return if minus { std.f64.NEG_INFINITY } else { std.f64.INFINITY } }
+    // The parser of the library knows more spellings, `nan` for one.
+    let digits: u64 = 0
+    let at = from
+    while at < s.len() && s[at] >= '0' && s[at] <= '9' {
+        at += 1
+        digits += 1
+    }
+    if at < s.len() && s[at] == '.' {
+        at += 1
+        while at < s.len() && s[at] >= '0' && s[at] <= '9' {
+            at += 1
+            digits += 1
+        }
+    }
+    if digits == 0 { return std.f64.NAN }
+    let plain: str = ""
+    if minus { plain.push("-") }
+    if s[from] == '.' { plain.push("0") }
+    for c in s[from..at] { if c != '.' || at > from + 1 { plain.push_byte(c & 127) } }
+    if plain.ends_with(".") { plain.push("0") }
+    if at < s.len() {
+        if s[at] != 'e' && s[at] != 'E' { return std.f64.NAN }
+        plain.push("e")
+        at += 1
+        if at < s.len() && (s[at] == '-' || s[at] == '+') {
+            if s[at] == '-' { plain.push("-") }
+            at += 1
+        }
+        if at == s.len() { return std.f64.NAN }
+        for c in s[at..] {
+            if c < '0' || c > '9' { return std.f64.NAN }
+            plain.push_byte(c & 127)
+        }
+    }
+    std.num.parse_f64(plain) catch { std.Malformed { .. } => std.f64.NAN }
+}
+
+pub fn utf16_len(s: [u8]) -> u64 {
+    // Megabytes of base64 are looked at sixteen at a time.
+    if std.bytes.is_ascii(s) { return s.len() }
+    let n: u64 = 0
+    for b in s {
+        if b < 128 || b >= 192 { n += 1 }
+        if b >= 240 { n += 1 }
+    }
+    n
+}

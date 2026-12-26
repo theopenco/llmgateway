@@ -1,0 +1,94 @@
+/// Checks the prices of image APIs against testdata/image-costs.json, which `golden/image/costs.mjs` records from
+/// the compiled TypeScript.
+namespace gateway.image_costs_tests
+
+priv struct Broken { what: str }
+
+priv fn part(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(name) else { fail Broken { what: name.clone() } }
+    found
+}
+
+priv fn count(node: std.json.DocNode, name: str) -> Option<u64> {
+    let .Some(found) = node.get(name) else { return .None }
+    found.as_u64()
+}
+
+priv fn text(node: std.json.DocNode, name: str) -> Option<str> {
+    let .Some(found) = node.get(name) else { return .None }
+    found.as_str()
+}
+
+priv fn push_money(mut out: std.bytes.Bytes, x: Option<f64>) {
+    if out.len() > 1 { out.push_byte(',') }
+    if x is .Some(value) { gateway.js.push_number(mut out, value) } else { out.push_str("null") }
+}
+
+priv fn push_tokens(mut out: std.bytes.Bytes, n: Option<u64>) { push_money(mut out, if n is .Some(value) { .Some(value.to_f64()) } else { .None }) }
+
+priv fn printed(costs: gateway.types.Costs) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    push_money(mut out, costs.input)
+    push_money(mut out, costs.output)
+    push_money(mut out, costs.cached_input)
+    push_money(mut out, costs.request)
+    push_money(mut out, costs.content_filter)
+    push_money(mut out, costs.image_input)
+    push_money(mut out, costs.image_output)
+    push_tokens(mut out, costs.image_input_tokens)
+    push_tokens(mut out, costs.image_output_tokens)
+    push_money(mut out, costs.total)
+    push_tokens(mut out, costs.prompt_tokens)
+    push_tokens(mut out, costs.completion_tokens)
+    out.push_str(if costs.estimated { ",true]" } else { ",false]" })
+    out.into_str_lossy()
+}
+
+test "pictures cost what TypeScript bills for them" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.new()
+        doc.parse_into(std.sys.Fs.read_text("testdata/image-costs.json")?)?
+        let quotes = doc.root()
+        assert quotes.len() >= 15
+        let each = quotes.elems()
+        while each.next(quotes) is .Some(quote) {
+            let prices = gateway.costs.parse_image_prices(part(quote, "prices")?)?
+            let cases = part(quote, "cases")?
+            let items = cases.elems()
+            while items.next(cases) is .Some(case) {
+                let size: str = text(case, "size") ?? ""
+                let quality: str = text(case, "quality") ?? ""
+                let said = text(case, "said") ?? ""
+                let usage = gateway.types.Usage {
+                    prompt_tokens: count(case, "prompt")
+                    completion_tokens: count(case, "completion")
+                    cached_tokens: count(case, "cached")
+                    image_input_tokens: count(case, "imageIn")
+                    image_output_tokens: count(case, "imageOut")
+                }
+                let drawn = gateway.costs.Drawn {
+                    pictures: count(case, "pictures") ?? 0
+                    sent_in: count(case, "sentIn") ?? 0
+                    size: if case.get("size").is_some() { .Some(size) } else { .None }
+                    quality: if case.get("quality").is_some() { .Some(quality) } else { .None }
+                    content_filtered: part(case, "blocked")?.as_bool() ?? false
+                }
+                let .Some(left) = gateway.costs.Multiplier.from_discount(gateway.types.Discount { percent: text(case, "discount") ?? "0" }) else { fail Broken { what: "discount" } }
+                let prompt: str = if said.len() > 0 { "a prompt" } else { "" }
+                let costs = gateway.costs.calculate_drawn(prices, usage, prompt, said, left, drawn, .None, true)
+                let name = "${text(quote, "name") ?? ""} ${std.bytes.to_str(case.raw_bytes()) ?? ""}"
+                std.test.assert_eq(name, printed(costs), std.bytes.to_str(part(case, "costs")?.raw_bytes()) ?? "")
+            }
+        }
+    }
+}
+
+test "the author of a drawing is paid at its own prices" {
+    let doc = std.json.Doc.parse("{\"input\":\"5e-6\",\"output\":\"0\",\"cached\":\"5e-6\",\"request\":\"0\",\"contentFilter\":\"0\",\"dearest\":\"0\",\"sizes\":\"asSent\",\"holds\":\"always\"}")?
+    let prices = gateway.costs.parse_image_prices(doc.root())?
+    let author = gateway.costs.Author { input_tokens: 100.0, output_tokens: 10.0, input_price: "1e-6", output_price: "4e-6", left: gateway.costs.Multiplier.full() }
+    let usage = gateway.types.Usage { prompt_tokens: .Some(10), completion_tokens: .Some(1) }
+    let costs = gateway.costs.calculate_drawn(prices, usage, "", "", gateway.costs.Multiplier.full(), gateway.costs.Drawn { pictures: 1 }, .Some(author), true)
+    std.test.assert_eq("costs", printed(costs), "[0.00015,0.00004,0,0,0,null,null,null,null,0.00019,10,1,false]")
+}

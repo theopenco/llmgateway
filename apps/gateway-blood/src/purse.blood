@@ -1,0 +1,1350 @@
+/// What pays for a request and what goes with it: the organization's credits and caps, the key that is sent
+/// to the provider, the provider's rate limit, and the hold on the credits the request may cost at most.
+/// This is `chat.ts` from the choice of the provider to the call, and `resolveProviderContext` for a retry.
+namespace gateway.purse
+
+/// A key and, for one of the organization's own, how its owner knows it. Such a key pays for itself.
+pub struct Key {
+    pub credential: gateway.credentials.Credential,
+    pub own: Option<gateway.choose.OwnKey> = .None,
+}
+
+pub struct Purse {
+    /// The key of the attempt that runs.
+    pub key: Option<Key> = .None,
+    /// The organization's keys for the provider that is used, and the platform's.
+    priv keys: Vec<gateway.credentials.KeyRow> = [],
+    priv managed: Vec<gateway.credentials.KeyRow> = [],
+    /// The order keys that take turns are used in, for the whole request.
+    priv turns: Vec<gateway.credentials.Turn> = [],
+    priv rotation: Option<gateway.credentials.Rotation> = .None,
+    priv cursor: Option<i64> = .None,
+    /// When the time of the step is up, if it has one.
+    priv until_ns: u64 = 0,
+    priv turns_left: u64 = 0,
+    /// How often the platform's keys were read to choose this one, and those whose caps were looked at.
+    priv looks: u64 = 0,
+    priv weighed: Vec<str> = [],
+    /// The caps being looked at, in the order they were asked for, and how many answers are in.
+    priv windows: Vec<(str, gateway.credentials.Window)> = [],
+    priv answered: u64 = 0,
+    /// Keys at one of their caps, and the seconds until each has room again.
+    priv waits: Vec<(str, u64)> = [],
+    /// The step that goes on once they are known, and that they are.
+    priv back: gateway.chat.Step = .GateKey,
+    priv known: bool = false,
+    /// The provider of the first attempt. Only there a session or the caller's word lifts a cap.
+    priv first: str = "",
+    /// Why the platform has no key.
+    priv problem: Option<gateway.auth.Refusal> = .None,
+    /// `provider_cache_control_mode` and `provider_cache_auto_ttl` of the project.
+    pub cache_mode: str = "auto",
+    pub cache_ttl: str = "5m",
+    /// Signatures Redis had for Google's tool calls that came back without one.
+    pub signatures: Vec<gateway.google.Signature> = [],
+    /// Thinking of Anthropic's that was refused before.
+    pub rejected_thinking: Vec<str> = [],
+    /// Ids of the encrypted reasoning in the messages, in the order their pins were asked for.
+    pub replayed: Vec<str> = [],
+    /// What the request may cost at most, as held, and the command that holds it.
+    priv estimate: f64 = 0.0,
+    priv reservation: Vec<str> = [],
+}
+
+pub fn Purse.new() -> Purse { Purse {} }
+
+/// How often a request asks for the turn of keys that take turns.
+priv const MOST_TURNS: u64 = 4
+/// TypeScript reads the platform's keys once to find a healthy one, again when there is none, and once more to say why
+/// it has to refuse.
+priv const LAST_LOOK: u64 = 3
+/// How many pins are looked up with one command.
+priv const PINS_PER_READ: u64 = 64
+
+pub fn is_own(p: Purse) -> bool { if p.key is .Some(key) { key.credential.kind is .Own } else { false } }
+
+// Taking answers
+
+pub fn take_rows(r: gateway.server.Reactor, mut c: gateway.chat.Chat, kind: u16, rows: std.json.DocNode) {
+    match kind {
+        gateway.chat.KEY_ROWS => {
+            let .Some(parsed) = gateway.credentials.parse_rows(rows) else {
+                gateway.chat.refuse(mut c, gateway.refuse.unexpected())
+                return
+            }
+            let found = gateway.choice.near(r, parsed)
+            // The key of an organization's own provider serves whatever that provider is asked for.
+            if gateway.custom.serves(c) && gateway.attempt.provider_of(r, c) == "custom" {
+                for key in mut found {
+                    key.allowed_models = []
+                    key.model_caps = []
+                }
+            }
+            if c.step is .PlatformKeys | .PlatformKeysAgain | .RetryPlatform | .RetryPlatformAgain {
+                c.purse.managed = found
+                return
+            }
+            if c.options.tier is .Some(_) {
+                let access = access_of(r, c)
+                found = found.filter { key => gateway.credentials.carries_tier(key, access) }
+            }
+            c.purse.keys = found
+        },
+        gateway.chat.FILTER => {
+            gateway.safety_chat.take_settings(mut c, rows)
+        },
+        gateway.chat.CACHING => {
+            // Who wants nothing kept has no provider keep the prompt either.
+            let keeps = !gateway.policy_gate.keeps_nothing(c)
+            if !keeps { c.purse.cache_mode = "off" }
+            let .Some(row) = rows.at(0) else { return }
+            if keeps { gateway.response_cache.take_settings(r, mut c, row) }
+            if keeps && row.at(2) is .Some(cell) && cell.as_str() is .Some(mode) { c.purse.cache_mode = mode }
+            // Markers of the client's own, which another format may have lost on the way, last five minutes.
+            let has_markers = if c.inner is .Some(inner) { inner.has_cache_markers } else { false }
+            if !has_markers && row.at(3) is .Some(cell) && cell.as_str() is .Some(ttl) { c.purse.cache_ttl = ttl }
+        },
+        _ => {},
+    }
+}
+
+pub fn take_reply(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, part: u16, tape: redis.RespTape, root: u64) {
+    match part & 0xff {
+        gateway.chat.CAPS_REPLY => {
+            if !(tape.node(root).kind() is .Array) || tape.node(root).a() < 2 { return }
+            let .Some(tier) = c.tier else { return }
+            let daily = gateway.reads.reply_bytes(tape, root + 1)
+            let monthly = gateway.reads.reply_bytes(tape, tape.next_sibling(root + 1))
+            if gateway.spend.reached_cap(tier, daily, monthly) is .Some(period) {
+                if c.guest.wallet is .Some(_) {
+                    c.guest.is_capped = true
+                } else {
+                    gateway.chat_journal.tell(mut r, c, gateway.spend.cap_line(period, tier, c.organization_id, if period is .Daily { daily } else { monthly }))
+                    gateway.chat.refuse(mut c, gateway.spend.cap_refusal(period, tier, c.organization_id, r.now_ms))
+                }
+            }
+        },
+        gateway.chat.HOLD_REPLY => {
+            let .Some(hold) = gateway.spend.hold(gateway.chat.integers(tape, root)) else {
+                count_hold(mut r, "fail_open", 0)
+                return
+            }
+            if hold.pruned > 0 { r.counted.push(.More { name: .HoldsExpired, values: "", by: hold.pruned.to_f64() }) }
+            // TypeScript gives back a hold that was admitted without being written as well.
+            if hold.written {
+                c.held_ms = r.now_ms
+                c.renewed_ms = r.now_ms
+                // A hold that several chats share is counted once, and one a client that left has given back already not at all.
+                if c.held && !c.hold_counted && !c.search.shared.is_written {
+                    r.counted.push(.More { name: .HoldsActive, values: "", by: 1.0 })
+                    c.hold_counted = true
+                }
+                gateway.search_chat.share_hold(mut r, c, f, true)
+            }
+            let credits = if c.organization is .Some(o) { gateway.spend.available_credits(o) } else { 0.0 }
+            if hold.allowed { count_hold(mut r, if hold.short_of == 0 { "admitted" } else { "shadow_rejected" }, hold.short_of) }
+            if hold.allowed && hold.short_of != 0 { gateway.chat_journal.tell(mut r, c, gateway.spend.hold_line(hold, c.organization_id, c.purse.estimate, credits)) }
+            if !hold.allowed && gateway.chat.ran_twice(r, c) {
+                gateway.chat.send(mut r, gateway.spend.release_hold_command(c.organization_id, c.hold_field))
+                let args = c.purse.reservation.clone()
+                gateway.chat.reserve(mut r, mut c, f, args, gateway.chat.HOLD_REPLY)
+            } else if !hold.allowed {
+                count_hold(mut r, "rejected", hold.short_of)
+                gateway.chat_journal.tell(mut r, c, gateway.spend.hold_line(hold, c.organization_id, c.purse.estimate, credits))
+                let refusal = gateway.spend.hold_refusal(hold, c.organization_id, c.purse.estimate, credits)
+                refusal.hit = .Some(gateway.spend.hold_hit(hold))
+                gateway.chat.refuse(mut c, refusal)
+            }
+        },
+        gateway.chat.TURN_REPLY => c.purse.cursor = gateway.chat.integer(tape, root),
+        gateway.chat.KEY_WINDOW_REPLY => take_window(mut r, mut c, tape, root),
+        gateway.chat.SIGNATURES_REPLY => {
+            let calls = gateway.google.unsigned_calls(c.request)
+            let found = gateway.chat.texts(tape, root)
+            for i in 0..calls.len() {
+                if found.get_view(i) is .Some(.Some(value)) { c.purse.signatures.push(gateway.google.Signature { call_id: calls[i].clone(), value: value.clone() }) }
+            }
+        },
+        gateway.chat.THINKING_REPLY => take_thinking(mut r, mut c, (part >> 8).to_u64() * PINS_PER_READ, gateway.chat.texts(tape, root)),
+        gateway.chat.REPLAY_REPLY => {
+            let .Some(credential) = pinned_as(r, c) else { return }
+            let replay = gateway.responses.check_replay(c.purse.replayed, gateway.chat.texts(tape, root), credential)
+            for id in replay.refreshed { gateway.chat.send(mut r, ["expire", gateway.responses.pin_key(c.organization_id, id), PIN_TTL]) }
+            if replay.dropped.is_empty() { return }
+            let sent: str = if c.request.history_json is .Some(json) { json.clone() } else { c.request.messages_json.clone() }
+            if gateway.responses.without_payloads(sent, .Some(replay.dropped)) is .Some(json) {
+                c.request.history_json = .Some(json)
+                gateway.choice.drop_reasoning(mut c)
+            }
+        },
+        _ => {
+            let .Some(credential) = pinned_as(r, c) else { return }
+            let error_text: str = if c.attempt.failed is .Some(failed) { failed.text.clone() } else { "" }
+            let sent: str = if c.request.history_json is .Some(json) { json.clone() } else { c.request.messages_json.clone() }
+            for id in gateway.responses.rejected_ids(sent, c.purse.replayed, gateway.chat.texts(tape, root), credential, error_text) {
+                reject(mut r, gateway.responses.pin_key(c.organization_id, id))
+            }
+        },
+    }
+}
+
+/// Leaves out thinking an upstream refused before, and keeps it out for another day.
+priv fn take_thinking(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, from: u64, found: Vec<Option<str>>) {
+    let pins = gateway.anthropic.thinking_pins(c.request)
+    for i in 0..found.len() {
+        let .Some(pin) = pins.get_view(from + i) else { return }
+        if found[i] is .Some(value) && value.contains("\"rejected\":true") {
+            c.purse.rejected_thinking.push(pin.signature.clone())
+            gateway.chat.send(mut r, ["expire", "reasoning_credential:${c.organization_id}:${pin.digest}", PIN_TTL])
+        }
+    }
+}
+
+// Caps of keys
+
+/// Which caps count: a key's own, those it has for the model, or all of them.
+@derive(Copy, Eq)
+pub enum Scope { Wide, Model, All }
+
+/// Asks Redis how far the caps of `rows` are used up before the step that needs to know goes on. False when none
+/// has any, or when that is known already: then [[limited]] tells. With `lifts` a session that stays with its
+/// provider, or a caller who named it, passes a cap that is not strict.
+pub fn ask_windows(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, rows: Vec<gateway.credentials.KeyRow>, model: str, scope: Scope, lifts: bool) -> bool {
+    if c.purse.known {
+        c.purse.known = false
+        return false
+    }
+    c.purse.waits = []
+    c.purse.windows = []
+    c.purse.answered = 0
+    for row in rows {
+        if lifts {
+            let (in_session, named) = lifted(c, row.provider)
+            if gateway.credentials.is_exempt(row, in_session, named) { continue }
+        }
+        let wide = gateway.credentials.windows(row, .None).len()
+        let all = gateway.credentials.windows(row, .Some(model.clone()))
+        for i in 0..all.len() {
+            if (scope is .Wide && i >= wide) || (scope is .Model && i < wide) { continue }
+            c.purse.windows.push((row.id.clone(), all[i].clone()))
+        }
+    }
+    if c.purse.windows.is_empty() { return false }
+    c.purse.back = c.step
+    gateway.chat.to(r, mut c, .KeyWindows)
+    for held in c.purse.windows.clone() { gateway.chat.command(mut r, f, gateway.credentials.read_command(held.1, r.now_ms), gateway.chat.KEY_WINDOW_REPLY) }
+    true
+}
+
+/// Asks for the caps of the platform's keys, without those in `failed`. The look between the first and the last only
+/// does so for a key that was not there before.
+priv fn weigh(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, failed: Vec<str>) -> bool {
+    let rows = managed_of(r, c, failed)
+    if !c.purse.known {
+        let is_new = rows.any { row => !c.purse.weighed.contains(row.id) }
+        if c.purse.looks > 1 && c.purse.looks < LAST_LOOK && !is_new { return false }
+        c.purse.weighed = []
+        for row in rows { c.purse.weighed.push(row.id.clone()) }
+    }
+    ask_windows(mut r, mut c, f, rows, gateway.attempt.model_of(r, c), .All, true)
+}
+
+/// Redis answers in the order it was asked.
+priv fn take_window(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, tape: redis.RespTape, root: u64) {
+    let .Some(held) = c.purse.windows.get_cloned(c.purse.answered) else { return }
+    c.purse.answered += 1
+    let (id, window) = held
+    let wait: Option<u64> = .None
+    if window.tokens {
+        let fields = gateway.chat.texts(tape, root)
+        let buckets: Vec<(str, str)> = []
+        let i: u64 = 0
+        while i + 1 < fields.len() {
+            buckets.push((fields[i].clone() ?? "", fields[i + 1].clone() ?? ""))
+            i += 2
+        }
+        let found = gateway.credentials.tokens_wait(window, buckets, r.now_ms)
+        if !found.stale.is_empty() {
+            let args: Vec<str> = ["hdel", window.key.clone()]
+            for bucket in found.stale { args.push(bucket.clone()) }
+            gateway.chat.send(mut r, args)
+        }
+        wait = found.wait
+    } else {
+        let numbers = gateway.chat.integers(tape, root)
+        if numbers.is_empty() { return }
+        let expires: Option<f64> = .None
+        for text in gateway.chat.texts(tape, root) { if text is .Some(score) { expires = (try std.num.parse_f64(score)).ok() } }
+        wait = gateway.credentials.requests_wait(window, std.num.max(numbers[0], 0).to_u64(), expires, r.now_ms)
+    }
+    let .Some(seconds) = wait else { return }
+    for i in 0..c.purse.waits.len() {
+        if c.purse.waits[i].0 == id {
+            c.purse.waits[i] = (id, std.num.max(c.purse.waits[i].1, seconds))
+            return
+        }
+    }
+    c.purse.waits.push((id, seconds))
+}
+
+/// The keys found at one of their caps by the last [[ask_windows]].
+pub fn limited(c: gateway.chat.Chat) -> Vec<str> {
+    let ids: Vec<str> = []
+    for held in c.purse.waits { ids.push(held.0.clone()) }
+    ids
+}
+
+/// The refusal when caps alone leave no key, with the time until the first has room again.
+priv fn wait_for(mut refusal: gateway.auth.Refusal, c: gateway.chat.Chat) {
+    let least: Option<u64> = .None
+    for held in c.purse.waits { least = .Some(if least is .Some(known) { std.num.min(known, held.1) } else { held.1 }) }
+    if least is .Some(seconds) && seconds > 0 {
+        refusal.limited = .Some(gateway.limits.Limited { remaining: .Some(0.0), reset: .Some(seconds.to_f64()), retry_after: .Some(seconds.to_f64()) })
+    }
+}
+
+/// Whether the request's session is with the provider, and whether the caller named it. Neither counts once
+/// the request was moved to another one.
+priv fn lifted(c: gateway.chat.Chat, provider: str) -> (bool, bool) {
+    if c.choice.rerouted || c.chain.is_fallback() || (!c.purse.first.is_empty() && c.purse.first != provider) { return (false, false) }
+    let in_session = if c.choice.session is .Some(pin) { pin.provider == provider } else { false }
+    let named = if c.choice.pool.provider is .Some(wanted) { wanted == provider && !gateway.search_chat.is_round(c) } else { false }
+    (in_session, named)
+}
+
+/// The keys of the organization that may serve the model, without those in `failed`.
+priv fn candidates_of(r: gateway.server.Reactor, c: gateway.chat.Chat, failed: Vec<str>) -> Vec<gateway.credentials.KeyRow> {
+    let list: Vec<gateway.credentials.KeyRow> = []
+    if gateway.policy_gate.bars_own_keys(r, c, gateway.attempt.provider_of(r, c)) { return list }
+    for i in gateway.credentials.eligible(c.purse.keys, gateway.attempt.model_of(r, c), r.cfg.base_urls) {
+        if !failed.contains(c.purse.keys[i].id) { list.push(c.purse.keys[i].clone()) }
+    }
+    list
+}
+
+priv fn managed_of(r: gateway.server.Reactor, c: gateway.chat.Chat, failed: Vec<str>) -> Vec<gateway.credentials.KeyRow> {
+    let list: Vec<gateway.credentials.KeyRow> = []
+    let provider = gateway.attempt.provider_of(r, c)
+    let .Some(access) = r.catalogue.access(provider) else { return list }
+    for i in gateway.credentials.managed_candidates(c.purse.managed, access, wanted_of(r, c)) {
+        if !failed.contains(c.purse.managed[i].id) { list.push(c.purse.managed[i].clone()) }
+    }
+    list
+}
+
+// Pins
+
+priv const PIN_TTL: str = "86400"
+
+/// Marks reasoning no provider took back, so that later turns leave it out.
+pub fn reject(mut r: gateway.server.Reactor, key: str) { gateway.chat.send(mut r, ["set", key.clone(), gateway.responses.REJECTED_PIN, "EX", PIN_TTL]) }
+
+/// Notes which key produced encrypted reasoning: no other can read it.
+pub fn pin(mut r: gateway.server.Reactor, c: gateway.chat.Chat, ids: Vec<str>) {
+    if ids.is_empty() || !gateway.attempt.binds_reasoning(r, c) { return }
+    let .Some(credential) = pinned_as(r, c) else { return }
+    let value = gateway.responses.pin_value(credential)
+    let seen: Vec<str> = []
+    for id in ids {
+        if seen.contains(id) { continue }
+        gateway.chat.send(mut r, ["set", gateway.responses.pin_key(c.organization_id, id), value.clone(), "EX", PIN_TTL])
+        seen.push(id.clone())
+    }
+}
+
+pub fn keep_signatures(mut r: gateway.server.Reactor, c: gateway.chat.Chat, signatures: Vec<gateway.google.Signature>) {
+    if gateway.policy_gate.keeps_nothing(c) { return }
+    for signature in signatures { gateway.chat.send(mut r, ["setex", "thought_signature:${signature.call_id}", PIN_TTL, signature.value.clone()]) }
+}
+
+/// The key in use the way pins of encrypted reasoning name it.
+priv fn pinned_as(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<gateway.responses.Credential> {
+    let .Some(key) = c.purse.key else { return .None }
+    .Some(gateway.responses.Credential {
+        provider: gateway.attempt.provider_of(r, c),
+        api_key_hash: key.credential.hash.clone(),
+        source: match key.credential.kind {
+            .Own => "byok",
+            .Managed => "managed",
+            .Environment => "env",
+        },
+        provider_key_id: key.credential.row_id.clone(),
+        env_var_name: if key.credential.kind is .Environment { .Some(key.credential.variable.clone()) } else { .None },
+    })
+}
+
+// Steps
+
+/// The provider is chosen; finds out what pays for it.
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.dynamic_chat.mark(mut c)
+    gateway.attempt.choose_route(r, mut c)
+    if gateway.chat.has_late_budgets(mut r, mut c, f) { return }
+    c.smart.is_told = c.smart.decision_json is .Some(_)
+    if c.mode is .Credits && (gateway.custom.serves(c) || gateway.choice.is_placeholder(r, c)) { gateway.chat.refuse(mut c, gateway.custom.not_with_credits()) }
+    if c.refusal is .Some(_) {
+        gateway.chat.advance(mut r, mut c, f)
+    } else if !gateway.carriers.ask_door(mut r, mut c, f, .Door) {
+        find_bond(mut r, mut c, f)
+    }
+}
+
+priv fn find_bond(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !gateway.bond.resolve(mut r, mut c, f) { find_payer(mut r, mut c, f) }
+}
+
+/// The key a conversation is bound to takes the place of any other. The platform's still has to be paid for.
+priv fn find_payer(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.bond.key is .Some(_) { c.purse.first = gateway.attempt.provider_of(r, c) }
+    if c.mode is .Credits {
+        if !gateway.plan_gate.ask(mut r, mut c, f, .PlanReady) { check_credits(mut r, mut c, f) }
+    } else if c.bond.key.clone() is .Some(key) {
+        if key.own is .Some(_) { serve_with_own(mut r, mut c, f, key, gateway.bond.row_of(c)) } else { ask_caps(mut r, mut c, f) }
+    } else {
+        ask_own_keys(mut r, mut c, f, .OwnKeys)
+    }
+}
+
+priv fn ask_own_keys(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, step: gateway.chat.Step) {
+    gateway.chat.to(r, mut c, step)
+    gateway.chat.read(mut r, f, gateway.custom.keys_query(c, gateway.attempt.provider_of(r, c)), gateway.chat.KEY_ROWS)
+}
+
+/// The organization can pay for a key of the platform's.
+priv fn pay_platform(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.bond.key.clone() is .Some(key) { serve_with_platform(mut r, mut c, f, key) } else { ask_platform_keys(mut r, mut c, f, .PlatformKeys) }
+}
+
+priv fn ask_platform_keys(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, step: gateway.chat.Step) {
+    c.purse.looks = 0
+    c.purse.weighed = []
+    look_again(mut r, mut c, f, step)
+}
+
+priv fn look_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, step: gateway.chat.Step) {
+    c.purse.looks += 1
+    gateway.chat.to(r, mut c, step)
+    gateway.chat.read(mut r, f, gateway.queries.managed_provider_keys(gateway.attempt.provider_of(r, c)), gateway.chat.KEY_ROWS)
+}
+
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match c.step {
+        .KeyWindows => {
+            c.purse.known = true
+            let step = c.purse.back
+            gateway.chat.go(mut r, mut c, f, step)
+        },
+        .BondKey | .BondKeys => if gateway.bond.advance(mut r, mut c, f) { find_payer(mut r, mut c, f) },
+        .Door => find_bond(mut r, mut c, f),
+        .RetryDoor => ready_again(mut r, mut c, f),
+        .OwnKeys => {
+            c.purse.first = gateway.attempt.provider_of(r, c)
+            if ask_windows(mut r, mut c, f, candidates_of(r, c, []), gateway.attempt.model_of(r, c), .All, true) { return }
+            take_own_key(mut r, mut c, f)
+        },
+        .NoOwnKeys => {
+            let provider = gateway.attempt.provider_of(r, c)
+            if gateway.policy_gate.bars_own_keys(r, c, provider) && !gateway.credentials.eligible(c.purse.keys, gateway.attempt.model_of(r, c), r.cfg.base_urls).is_empty() {
+                let message = gateway.policy_gate.late_refusal(r, c, provider)
+                gateway.policy_gate.block(mut r, mut c, f, message)
+                return
+            }
+            let listed = candidates_of(r, c, [])
+            if ask_windows(mut r, mut c, f, listed, gateway.attempt.model_of(r, c), .All, true) { return }
+            if !listed.is_empty() && c.purse.waits.len() == listed.len() {
+                let refusal = gateway.credentials.own_keys_limited(c.custom.provider.clone() ?? provider)
+                wait_for(mut refusal, c)
+                gateway.chat.refuse(mut c, refusal)
+            } else if c.mode is .Hybrid {
+                ask_caps(mut r, mut c, f)
+                return
+            } else {
+                gateway.chat.refuse(mut c, gateway.refuse.no_provider_key(c.custom.provider.clone() ?? provider))
+            }
+            gateway.chat.advance(mut r, mut c, f)
+        },
+        .CapSpend => {
+            gateway.chat.settle_tier(r, mut c)
+            if gateway.spend.caps_command(r.cfg.limits, c.organization_id, false, r.now_ms) is .Some(args) {
+                gateway.chat.to(r, mut c, .SpendCaps)
+                gateway.chat.command(mut r, f, args, gateway.chat.CAPS_REPLY)
+                return
+            }
+            after_caps(mut r, mut c, f)
+        },
+        .SpendCaps => if !gateway.sessions.looks_again(mut r, mut c, f) { after_caps(mut r, mut c, f) },
+        .WalletCaps => if gateway.sessions.has_left(mut c) { after_caps(mut r, mut c, f) } else { gateway.chat.advance(mut r, mut c, f) },
+        .PlanReady => check_credits(mut r, mut c, f),
+        .RetryPlan => pay_again(mut r, mut c, f),
+        .PlatformKeys => {
+            if c.purse.first.is_empty() { c.purse.first = gateway.attempt.provider_of(r, c) }
+            if weigh(mut r, mut c, f, []) { return }
+            c.purse.turns_left = MOST_TURNS
+            take_platform_key(mut r, mut c, f)
+        },
+        .PlatformKeysAgain => {
+            if weigh(mut r, mut c, f, []) { return }
+            take_platform_key(mut r, mut c, f)
+        },
+        .Turn => {
+            take_turn(mut r, mut c)
+            take_platform_key(mut r, mut c, f)
+        },
+        .FreeUser | .FreeCredits | .FreeCreditsAgain | .FreeWindow => if !gateway.free_models.advance(mut r, mut c, f) { ask_count(mut r, mut c, f) },
+        .Count => count(mut r, mut c, f),
+        .SessionKept => check_retention(mut r, mut c, f),
+        .TokenReady => ask_settings(mut r, mut c, f),
+        .Filter => {
+            note_key(r, mut c)
+            if gives_images(r, c) { gateway.media.settle_drawn(r, mut c) }
+            judge(mut r, mut c, f)
+        },
+        .FilterSpend => judge(mut r, mut c, f),
+        .FilterVerdict => after_filter(mut r, mut c, f),
+        .Caching => {
+            // With pictures in the request they were read before.
+            if !gives_images(r, c) || gateway.media.sends_pictures(c) {
+                look_in_cache(mut r, mut c, f)
+                return
+            }
+            // TypeScript reads the settings again to see whether it has to screen the images.
+            gateway.chat.to(r, mut c, .FilterAgain)
+            gateway.chat.read(mut r, f, gateway.queries.content_filter_setting(r.cfg.is_eu), gateway.chat.FILTER)
+        },
+        .FilterAgain => look_in_cache(mut r, mut c, f),
+        .CacheLook => if c.cache.found is .Some(_) { gateway.ending.begin_replay(mut r, mut c, f) } else { check_request(mut r, mut c, f) },
+        .Signatures => ask_thinking(mut r, mut c, f),
+        .Thinking => ask_replays(mut r, mut c, f),
+        .Replays => prepare(mut r, mut c, f),
+        .HoldSpend => {
+            if c.chain.is_on() { gateway.chat.keep_tier(r, mut c) } else { gateway.chat.settle_hold_tier(r, mut c) }
+            if gateway.search_chat.is_round(c) { gateway.search_chat.share_tier(mut r, c, f) }
+            let takes = if c.tier is .Some(tier) { gateway.spend.takes_hold(r.cfg.limits, tier) } else { false }
+            if takes && has_price(r, c) {
+                hurry(mut r, mut c, f)
+                gateway.ending.ask_discounts(mut r, mut c, f, .HoldDiscounts)
+            } else {
+                gateway.attempt.begin(mut r, mut c, f)
+            }
+        },
+        .HoldDiscounts => gateway.ending.ask_carrier(mut r, mut c, f, .HoldCarrier),
+        .HoldCarrier => {
+            gateway.ending.settle_discount(r, mut c)
+            take_hold(mut r, mut c, f)
+        },
+        .RetryOwn => {
+            // The first look is for the keys the log names, which leaves out those of the organization's own providers.
+            if gateway.attempt.provider_of(r, c) == "custom" {
+                gateway.chat.go(mut r, mut c, f, .RetryOwnAgain)
+                return
+            }
+            ask_own_keys(mut r, mut c, f, .RetryOwnAgain)
+        },
+        .RetryOwnAgain => {
+            if ask_windows(mut r, mut c, f, candidates_of(r, c, failed_ids(r, c)), gateway.attempt.model_of(r, c), .All, true) { return }
+            c.attempt.spare = own_key(mut r, mut c, failed_ids(r, c))
+            let is_custom = gateway.attempt.provider_of(r, c) == "custom"
+            // The platform has no key for an organization's own provider, which TypeScript calls the caller's fault.
+            if c.attempt.spare is .None && is_custom && c.mode is .Hybrid { c.chain.is_denied = true }
+            if c.attempt.spare is .Some(_) {
+                found_again(mut r, mut c, f)
+            } else if is_custom && !gateway.custom.serves(c) {
+                // Without its name TypeScript finds no other keys, and the platform has none for it.
+                found_again(mut r, mut c, f)
+            } else if c.mode is .ApiKeys || is_custom {
+                // Again TypeScript looks for keys that are only at their limit.
+                ask_own_keys(mut r, mut c, f, .RetryNoOwn)
+            } else if !gateway.plan_gate.ask(mut r, mut c, f, .RetryPlan) {
+                pay_again(mut r, mut c, f)
+            }
+        },
+        .RetryNoOwn => {
+            let listed = candidates_of(r, c, failed_ids(r, c))
+            if ask_windows(mut r, mut c, f, listed, gateway.attempt.model_of(r, c), .All, true) { return }
+            if !listed.is_empty() && c.purse.waits.len() == listed.len() { c.chain.is_denied = true }
+            found_again(mut r, mut c, f)
+        },
+        .RetryPlatform => {
+            if weigh(mut r, mut c, f, failed_ids(r, c)) { return }
+            c.purse.turns_left = MOST_TURNS
+            take_platform_key_again(mut r, mut c, f)
+        },
+        .RetryPlatformAgain => {
+            if weigh(mut r, mut c, f, failed_ids(r, c)) { return }
+            take_platform_key_again(mut r, mut c, f)
+        },
+        .RetryTurn => {
+            take_turn(mut r, mut c)
+            take_platform_key_again(mut r, mut c, f)
+        },
+        _ => gateway.attempt.begin(mut r, mut c, f),
+    }
+}
+
+// Money
+
+/// Goes on with a key of the platform's for a retry, if the organization can still pay for one.
+priv fn pay_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let pays = if c.organization is .Some(o) { gateway.spend.credits_refusal(o, .Credits, false, c.is_sponsored) is .None } else { false }
+    let is_free = r.catalogue.models[c.choice.model].free
+    if is_free || (pays && gateway.plan_gate.refusal(r, c) is .None) {
+        ask_platform_keys(mut r, mut c, f, .RetryPlatform)
+    } else {
+        c.chain.is_denied = true
+        found_again(mut r, mut c, f)
+    }
+}
+
+/// Whether the organization can pay. A project in credits mode is asked before its spend caps, a hybrid one after.
+priv fn check_credits(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if gateway.plan_gate.refusal(r, c) is .Some(why) {
+        if why.status == 402 { gateway.plan_gate.track(mut r, c) }
+        gateway.chat.refuse(mut c, why)
+    }
+    if c.refusal is .Some(_) || lacks_credits(r, mut c) {
+        gateway.chat.advance(mut r, mut c, f)
+    } else if gateway.custom.serves(c) || gateway.choice.is_placeholder(r, c) {
+        let what = if gateway.custom.serves(c) { "providers" } else { "models" }
+        gateway.chat.refuse(mut c, gateway.auth.Refusal { status: 400, message: "Custom $what require a provider key configured in your organization settings." })
+        gateway.chat.advance(mut r, mut c, f)
+    } else if c.mode is .Credits {
+        ask_caps(mut r, mut c, f)
+    } else {
+        pay_platform(mut r, mut c, f)
+    }
+}
+
+priv fn lacks_credits(r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> bool {
+    let mode: gateway.rows.Mode = match c.mode {
+        .Credits => .Credits,
+        .Hybrid => .Hybrid,
+        .ApiKeys => .ApiKeys,
+    }
+    let refusal: Option<gateway.auth.Refusal> = if c.organization is .Some(o) { gateway.spend.credits_refusal(o, mode, gateway.free_models.needs_no_credits(r, c), c.is_sponsored) } else { .None }
+    if refusal is .Some(why) {
+        gateway.chat.refuse(mut c, if c.guest.wallet is .Some(_) { gateway.spend.empty_wallet() } else { why })
+        return true
+    }
+    false
+}
+
+/// Holds the organization's spend against the caps of its tier. Enterprise ones have none.
+priv fn ask_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let capped = if c.organization is .Some(o) { gateway.spend.is_capped(o) } else { false }
+    if !capped || !r.cfg.limits.spend_caps || gateway.free_models.needs_no_credits(r, c) {
+        after_caps(mut r, mut c, f)
+        return
+    }
+    let ttl = r.cfg.limits.spend_cache_seconds
+    gateway.chat.to(r, mut c, .CapSpend)
+    gateway.chat.read(mut r, f, gateway.queries.credits_spent(c.organization_id, ttl), gateway.chat.SPENT)
+    gateway.chat.read(mut r, f, gateway.queries.credits_refunded(c.organization_id, ttl), gateway.chat.REFUNDED)
+}
+
+/// A hybrid project only gets here without a key of its own. For it the caps come before the credits.
+priv fn after_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !(c.mode is .Hybrid) {
+        pay_platform(mut r, mut c, f)
+    } else if !gateway.plan_gate.ask(mut r, mut c, f, .PlanReady) {
+        check_credits(mut r, mut c, f)
+    }
+}
+
+// Keys
+
+/// How the keys in `rows` are doing. `full` are at one of their caps, `failed` did not serve this request. A key that
+/// has rested is well again once somebody asks. Like TypeScript this asks only about keys that can be chosen, and
+/// about the organization's own only if there are two.
+priv fn standings(mut r: gateway.server.Reactor, rows: Vec<gateway.credentials.KeyRow>, among: Vec<u64>, model: str, full: Vec<str>, failed: Vec<str>) -> Vec<gateway.credentials.Standing> {
+    let list: Vec<gateway.credentials.Standing> = []
+    for row in rows { list.push(gateway.credentials.Standing { excluded: failed.contains(row.id), limited: full.contains(row.id) }) }
+    let open = among.filter { i => !list[i].excluded && !list[i].limited }
+    if open.len() < 2 && !(open.any { i => rows[i].managed }) { return list }
+    let now = r.now_ms
+    for i in open {
+        let key = gateway.health.stored_key(rows[i].id)
+        let (uptime, healthy) = r.state.health.with { mut h => (h.metrics(key, model, now).uptime, h.is_healthy(key, model, now)) }
+        list[i].penalty = gateway.health.uptime_penalty(uptime)
+        list[i].healthy = healthy
+    }
+    list
+}
+
+/// The key among `rows` that would serve `model` first. Its region counts before a deployment is chosen.
+pub fn first_own_key(mut r: gateway.server.Reactor, rows: Vec<gateway.credentials.KeyRow>, model: str, full: Vec<str>) -> Option<u64> {
+    let among = gateway.credentials.eligible(rows, model, r.cfg.base_urls)
+    let states = standings(mut r, rows, among, model, full, [])
+    gateway.credentials.choose(among, states)
+}
+
+/// The keys of the current provider that failed this request before.
+priv fn failed_ids(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Vec<str> {
+    let route = r.routes[c.attempt.route]
+    c.attempt.run.failed_ids(route.provider_id, gateway.attempt.zone_of(r, c))
+}
+
+/// One of the organization's own keys for the provider, without those in `failed`.
+priv fn own_key(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, failed: Vec<str>) -> Option<Key> {
+    if gateway.policy_gate.bars_own_keys(r, c, gateway.attempt.provider_of(r, c)) { return .None }
+    let model = gateway.attempt.model_of(r, c)
+    let rows = c.purse.keys.clone()
+    let among = gateway.credentials.eligible(rows, model, r.cfg.base_urls)
+    let states = standings(mut r, rows, among, model, limited(c), failed)
+    let .Some(i) = gateway.credentials.choose(among, states) else { return .None }
+    open_own(r, mut c, rows[i])
+}
+
+/// The organization's own key in `row`. One that cannot be read ends the request.
+pub fn open_own(r: gateway.server.Reactor, mut c: gateway.chat.Chat, row: gateway.credentials.KeyRow) -> Option<Key> {
+    let opened = try gateway.credentials.from_row(row, r.cfg.hash_secrets, gateway.choice.variant_of(r, c))
+    match move opened {
+        .Ok(credential) => .Some(Key { credential, own: .Some(gateway.choose.OwnKey { id: row.id.clone(), label: gateway.credentials.label(row) }) }),
+        .Err(_) => {
+            gateway.chat.refuse(mut c, gateway.refuse.unexpected())
+            .None
+        },
+    }
+}
+
+priv fn take_own_key(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let found = own_key(mut r, mut c, [])
+    if found is .Some(key) {
+        serve_with_own(mut r, mut c, f, key, c.purse.keys.clone())
+        return
+    }
+    if c.refusal is .Some(_) {
+        gateway.chat.advance(mut r, mut c, f)
+    } else if c.mode is .ApiKeys || gateway.custom.serves(c) {
+        // TypeScript looks once more to see whether there are keys that are only at their limit.
+        ask_own_keys(mut r, mut c, f, .NoOwnKeys)
+    } else {
+        ask_caps(mut r, mut c, f)
+    }
+}
+
+/// The line about a provider for which the platform has no key that fits. The client only hears that it is not available.
+priv fn tell_unserved(mut r: gateway.server.Reactor, c: gateway.chat.Chat) {
+    let wanted = wanted_of(r, c)
+    if c.purse.problem is .Some(refusal) && refusal.status < 500 {
+        let words = "No platform credential is configured for provider: ${wanted.provider}. Add a managed credential in the admin dashboard."
+        gateway.chat_journal.tell(mut r, c, gateway.journal.warn(words).text("organizationId", c.organization_id))
+        return
+    }
+    let variant = match wanted.variant {
+        .Default => "default",
+        .Enterprise => "enterprise",
+        .Plans => "plans",
+    }
+    let scope = "region: ${wanted.zone ?? "default"}, variant: $variant, model: ${gateway.attempt.model_of(r, c)}"
+    gateway.chat_journal.tell(mut r, c, gateway.journal.warn("No managed credential available for provider: ${wanted.provider} ($scope)").text("organizationId", c.organization_id))
+}
+
+/// The line about a key that is set up for another region than the request goes to. It is used all the same, and the provider
+/// may refuse it.
+priv fn elsewhere(r: gateway.server.Reactor, c: gateway.chat.Chat, row: gateway.credentials.KeyRow) -> Option<gateway.journal.Line> {
+    let route = r.routes[c.attempt.route]
+    let .Some(wanted) = route.mapping.location else { return .None }
+    let .Some(provider) = r.catalogue.provider(route.provider_id) else { return .None }
+    let .Some(access) = provider.credentials else { return .None }
+    let .Some(own) = gateway.credentials.zone_of(row, access) else { return .None }
+    if own == wanted { return .None }
+    let line = gateway.journal.warn("BYOK provider key region differs from request region").text("organizationId", c.organization_id).text("provider", route.provider_id)
+    .Some(line.text("providerKeyId", row.id).text("keyRegion", own).text("requestedRegion", wanted))
+}
+
+/// Goes on with a key of the organization's own, one of `rows`.
+priv fn serve_with_own(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, key: Key, rows: Vec<gateway.credentials.KeyRow>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+{
+    for row in rows {
+        if !(key.credential.row_id is .Some(id) && id == row.id) { continue }
+        gateway.attempt.settle_zone(r, mut c, row)
+        if elsewhere(r, c, row) is .Some(line) { gateway.chat_journal.tell(mut r, c, line) }
+    }
+    c.purse.key = .Some(key.clone())
+    ask_count(mut r, mut c, f)
+}
+
+priv fn serve_with_platform(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, key: Key) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.purse.key = .Some(key.clone())
+    if !gateway.free_models.begin(mut r, mut c, f) { ask_count(mut r, mut c, f) }
+}
+
+/// What came of the search for a key of the platform.
+priv enum Found { Key(Key), Turn, Again, Nothing }
+
+priv fn access_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<gateway.endpoint.Access> {
+    r.catalogue.access(gateway.attempt.provider_of(r, c))
+}
+
+priv fn wanted_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.credentials.Wanted {
+    let barred: Vec<str> = []
+    if c.options.tier is .Some(_) {
+        let access = access_of(r, c)
+        for key in c.purse.managed { if !gateway.credentials.carries_tier(key, access) { barred.push(key.id.clone()) } }
+    }
+    gateway.credentials.Wanted {
+        barred,
+        provider: gateway.attempt.provider_of(r, c),
+        organization: c.organization_id.clone(),
+        model: gateway.attempt.model_of(r, c),
+        zone: gateway.attempt.zone_of(r, c),
+        variant: gateway.choice.variant_of(r, c),
+    }
+}
+
+/// One of the platform's keys, from the database or the environment, without those that failed.
+priv fn platform_key(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> Found {
+    let wanted = wanted_of(r, c)
+    let rows = std.mem.take(mut c.purse.managed)
+    let found = platform_key_among(mut r, mut c, rows, wanted)
+    c.purse.managed = rows
+    found
+}
+
+priv fn platform_key_among(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, rows: Vec<gateway.credentials.KeyRow>, wanted: gateway.credentials.Wanted) -> Found {
+    let provider: str = wanted.provider.clone()
+    let zone = wanted.zone.clone()
+    let .Some(found) = access_of(r, c) else {
+        c.purse.problem = .Some(gateway.auth.Refusal { status: 500, message: "No environment variable set for provider: $provider" })
+        return .Nothing
+    }
+    let failed = c.attempt.run.failed_ids(provider, zone)
+    let indexes = c.attempt.run.failed_indexes(provider, zone)
+    let states = standings(mut r, rows, gateway.credentials.managed_candidates(rows, found, wanted), wanted.model, limited(c), failed)
+    let way = gateway.credentials.platform(rows, found, states, c.purse.turns, wanted, r.cfg.hash_secrets[0])
+    let looks: u64 = match way {
+        .Row(i) => if states[i].healthy { 1 } else { 2 },
+        .Rotate(_) => 1,
+        .Environment | .EnvironmentOr(_) => 2,
+        .Limited(_) | .Refuse(_) => LAST_LOOK,
+    }
+    if c.purse.looks < looks { return .Again }
+    match move way {
+        .Row(i) => stored_key(r, mut c, rows[i]),
+        .Rotate(rotation) => {
+            c.purse.rotation = .Some(rotation.clone())
+            .Turn
+        },
+        .Environment => environment_key(mut r, mut c, found, wanted, indexes),
+        .EnvironmentOr(i) => {
+            let own = environment_key(mut r, mut c, found, wanted, indexes)
+            if own is .Nothing { stored_key(r, mut c, rows[i]) } else { own }
+        },
+        .Limited(refusal) => {
+            let full = refusal.clone()
+            wait_for(mut full, c)
+            c.purse.problem = .Some(full)
+            .Nothing
+        },
+        .Refuse(refusal) => {
+            c.purse.problem = .Some(refusal.clone())
+            .Nothing
+        },
+    }
+}
+
+priv fn stored_key(r: gateway.server.Reactor, mut c: gateway.chat.Chat, row: gateway.credentials.KeyRow) -> Found {
+    if open_managed(r, mut c, row) is .Some(key) { .Key(key) } else { .Nothing }
+}
+
+/// The platform's key in `row`.
+pub fn open_managed(r: gateway.server.Reactor, mut c: gateway.chat.Chat, row: gateway.credentials.KeyRow) -> Option<Key> {
+    let opened = try gateway.credentials.from_row(row, r.cfg.hash_secrets, gateway.choice.variant_of(r, c))
+    match move opened {
+        .Ok(credential) => .Some(Key { credential }),
+        .Err(_) => {
+            gateway.chat.refuse(mut c, gateway.refuse.unexpected())
+            .None
+        },
+    }
+}
+
+priv fn environment_key(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, access: gateway.endpoint.Access, wanted: gateway.credentials.Wanted, failed: Vec<u64>) -> Found {
+    // The environment has nothing for a carrier that only the database knows, and nobody is told more than that.
+    if r.catalogue.provider(wanted.provider) is .None {
+        c.purse.problem = .Some(gateway.auth.Refusal { status: 400, message: gateway.svc_keys.PROVIDER_UNAVAILABLE.clone() })
+        return .Nothing
+    }
+    let secret: str = r.cfg.hash_secrets[0].clone()
+    let now = r.now_ms
+    let unfit = failed.clone()
+    if c.options.tier is .Some(_) { unfit.append_copy(r.cfg.environment.tierless(access, wanted.variant)) }
+    let picked = try gateway.credentials.from_environment(r.cfg.environment, access, wanted.provider, wanted.zone, wanted.variant, secret, { variable, count =>
+        r.state.health.with { mut h => h.pick(variable, count, wanted.model, unfit, now) }
+    })
+    match move picked {
+        .Ok(credential) => .Key(Key { credential }),
+        .Err(refusal) => {
+            c.purse.problem = .Some(refusal)
+            .Nothing
+        },
+    }
+}
+
+/// Asks Redis whose turn it is among the keys of a pool.
+priv fn ask_turn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, step: gateway.chat.Step) -> bool {
+    if c.purse.turns_left == 0 { return false }
+    let .Some(rotation) = c.purse.rotation else { return false }
+    c.purse.turns_left -= 1
+    let args = gateway.credentials.turn_command(rotation)
+    c.purse.until_ns = gateway.server.hurry_turn(mut r, f)
+    gateway.chat.to(r, mut c, step)
+    gateway.chat.command(mut r, f, args, gateway.chat.TURN_REPLY)
+    true
+}
+
+priv fn take_turn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    if std.mem.take(mut c.purse.rotation) is .Some(rotation) {
+        if !(c.purse.cursor is .Some(at) && at >= 0) {
+            r.counted.push(.More { name: .DegradedSelections, values: "", by: 1.0 })
+            gateway.chat_journal.tell(mut r, c, gateway.credentials.no_turn_line(gateway.attempt.provider_of(r, c)))
+        }
+        c.purse.turns.push(gateway.credentials.turn(rotation, c.purse.cursor))
+    }
+    c.purse.cursor = .None
+}
+
+/// Counts the choice of a key from the database, `recordManagedKeySelection`.
+priv fn count_key(mut r: gateway.server.Reactor, c: gateway.chat.Chat, credential: gateway.credentials.Credential, attempt: str) {
+    let .Some(id) = credential.row_id else { return }
+    let takes_turns = c.purse.managed.any { row => row.id == id && row.round_robin }
+    r.counted.push(.More { name: .KeySelections, values: gateway.metrics.all_of([if takes_turns { "round_robin" } else { "ordered" }, attempt]), by: 1.0 })
+}
+
+priv fn take_platform_key(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match platform_key(mut r, mut c) {
+        .Key(key) => {
+            count_key(mut r, c, key.credential, "initial")
+            serve_with_platform(mut r, mut c, f, key)
+            return
+        },
+        .Turn => if ask_turn(mut r, mut c, f, .Turn) { return },
+        .Again => {
+            look_again(mut r, mut c, f, .PlatformKeysAgain)
+            return
+        },
+        .Nothing => if c.refusal is .None && c.purse.problem.clone() is .Some(refusal) {
+            if refusal.message == gateway.svc_keys.PROVIDER_UNAVAILABLE { tell_unserved(mut r, c) }
+            gateway.chat.refuse(mut c, refusal)
+        },
+    }
+    if c.refusal is .None { gateway.chat.refuse(mut c, gateway.refuse.unexpected()) }
+    gateway.chat.advance(mut r, mut c, f)
+}
+
+// Keys for a retry
+
+/// Looks for a key for the deployment in use that this request has not tried. What was found, or not, goes
+/// to [[gateway.attempt.resolved]].
+pub fn find_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, purpose: gateway.attempt.Purpose) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.attempt.purpose = purpose
+    c.attempt.spare = .None
+    if !(c.mode is .Credits) {
+        ask_own_keys(mut r, mut c, f, .RetryOwn)
+    } else if !gateway.plan_gate.ask(mut r, mut c, f, .RetryPlan) {
+        pay_again(mut r, mut c, f)
+    }
+}
+
+priv fn take_platform_key_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match platform_key(mut r, mut c) {
+        .Key(key) => {
+            c.attempt.spare = .Some(key.clone())
+            count_key(mut r, c, key.credential, "retry")
+        },
+        .Turn => if ask_turn(mut r, mut c, f, .RetryTurn) { return },
+        .Again => {
+            look_again(mut r, mut c, f, .RetryPlatformAgain)
+            return
+        },
+        // A limit that turns a key away must not be got around with another model. A key that is missing may.
+        .Nothing => if c.purse.problem is .Some(refusal) && refusal.status < 500 { c.chain.is_denied = true },
+    }
+    found_again(mut r, mut c, f)
+}
+
+priv fn found_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.refusal is .Some(_) { c.attempt.spare = .None }
+    if c.attempt.spare is .None || !gateway.carriers.ask_door(mut r, mut c, f, .RetryDoor) { ready_again(mut r, mut c, f) }
+}
+
+priv fn ready_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.attempt.spare is .Some(_) && gateway.attempt.buys_token(r, c) {
+        gateway.attempt.ask_token(mut r, mut c, f, .RetryTokenReady)
+    } else {
+        gateway.attempt.resolved(mut r, mut c, f)
+    }
+}
+
+// The provider's own limit
+
+priv fn ask_count(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.choice.read_caps(mut r, mut c, f, [gateway.attempt.provider_of(r, c)], .Count)
+}
+
+priv fn is_exempt(c: gateway.chat.Chat, peek: gateway.caps.Peek, provider: str) -> bool {
+    let (in_session, named) = lifted(c, provider)
+    peek.is_exempt(in_session, named)
+}
+
+/// Counts a retry against the caps that were just read for `provider`. False when they are used up.
+pub fn count_request(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, provider: str) -> bool needs { std.sys.Random } {
+    let at = gateway.choice.about_of(mut c.choice, provider)
+    let .Some(peek) = c.choice.about[at].peek.clone() else { return true }
+    if peek.is_limited() && !is_exempt(c, peek, provider) {
+        gateway.chat_journal.tell(mut r, c, peek.full_line(c.organization_id, gateway.attempt.model_of(r, c)))
+        return false
+    }
+    admit(mut r, mut c, at)
+    true
+}
+
+priv fn admit(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, at: u64) needs { std.sys.Random } {
+    let .Some(peek) = c.choice.about[at].peek.clone() else { return }
+    let .Some(caps) = c.choice.about[at].caps.clone() else { return }
+    let id = gateway.ids.uuid(mut r.entropy)
+    for args in peek.admit_commands(caps, c.organization_id, gateway.attempt.model_of(r, c), r.now_ms, id) {
+        gateway.chat.send(mut r, args)
+    }
+}
+
+priv fn count(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let provider = gateway.attempt.provider_of(r, c)
+    let at = gateway.choice.about_of(mut c.choice, provider)
+    let counts = true
+    if c.choice.about[at].peek.clone() is .Some(peek) && peek.is_limited() {
+        let model = gateway.attempt.model_of(r, c)
+        let is_let_through = is_exempt(c, peek, provider)
+        if !is_let_through { gateway.chat_journal.tell(mut r, c, peek.full_line(c.organization_id, model)) }
+        if is_let_through {
+            let (in_session, _) = lifted(c, provider)
+            gateway.chat_journal.tell(mut r, c, peek.passed_line(c.organization_id, model, if in_session { "session_pin" } else { "explicit_provider" }))
+            gateway.attempt.flag(mut c, provider)
+        } else if (c.no_fallback && c.choice.pool.provider.is_some()) || c.chain.is_on() || peek.is_enforced() {
+            gateway.choice.reject(r, mut c, peek.rejection(c.choice.pool.provider, gateway.attempt.model_of(r, c), c.no_fallback))
+            gateway.chat.advance(mut r, mut c, f)
+            return
+        } else {
+            gateway.chat_journal.tell(mut r, c, peek.passed_line(c.organization_id, model, ""))
+            counts = false
+        }
+    }
+    if counts { admit(mut r, mut c, at) }
+    // A provider the caller named is pinned as well, unless it is used although it is at its cap.
+    let stays = c.choice.pins || (counts && c.choice.pool.provider == .Some(provider.clone()))
+    if stays && !gateway.custom.is_named(c) && gateway.routing.session_of(c) is .Some(session) {
+        let args = gateway.choice.keep_session(r, mut c, session)
+        gateway.chat.to(r, mut c, .SessionKept)
+        gateway.chat.command(mut r, f, args, gateway.chat.QUIET)
+        gateway.chat.goes_on(mut r, mut c, f)
+        return
+    }
+    check_retention(mut r, mut c, f)
+}
+
+priv fn check_retention(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    // Whoever a scan blocks is told that instead.
+    let refusal: Option<gateway.auth.Refusal> = if gateway.ending.retains(c) && !c.media.is_blocked && c.organization is .Some(o) { gateway.spend.retention_refusal(o) } else { .None }
+    if refusal is .Some(why) {
+        gateway.chat.refuse(mut c, why)
+        gateway.chat.advance(mut r, mut c, f)
+    } else if gateway.attempt.buys_token(r, c) {
+        gateway.attempt.ask_token(mut r, mut c, f, .TokenReady)
+    } else {
+        ask_settings(mut r, mut c, f)
+    }
+}
+
+/// Has the content filter look at the request. Only a verdict that can block it is waited for.
+priv fn judge(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if gateway.safety_chat.begin(mut r, mut c, f) { return }
+    after_filter(mut r, mut c, f)
+}
+
+priv fn after_filter(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.safety.message is .Some(_) {
+        gateway.ending.begin_block(mut r, mut c, f)
+        return
+    }
+    if !gateway.attempt.aim_first(mut r, mut c, f, .FilterVerdict) { return }
+    if c.attempt.endpoint is .None { gateway.attempt.refuse_astray(r, mut c) }
+    if c.refusal is .Some(_) { gateway.chat.advance(mut r, mut c, f) } else { ask_caching(mut r, mut c, f) }
+}
+
+priv fn ask_caching(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+    gateway.chat.to(r, mut c, .Caching)
+    gateway.chat.read(mut r, f, gateway.queries.caching_settings(c.project_id), gateway.chat.CACHING)
+}
+
+/// Whether the model that was chosen answers with images.
+priv fn gives_images(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool { r.catalogue.models[c.choice.model].emits_images }
+
+priv fn ask_settings(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if gateway.options.is_too_dear(r, c) {
+        gateway.chat.refuse(mut c, gateway.options.too_dear())
+        gateway.chat.advance(mut r, mut c, f)
+        return
+    }
+    gateway.chat.to(r, mut c, .Filter)
+    gateway.chat.read(mut r, f, gateway.queries.content_filter_setting(r.cfg.is_eu), gateway.chat.FILTER)
+    let provider = gateway.attempt.provider_of(r, c)
+    if !(c.mode is .Credits) && provider != "custom" && !gateway.choice.is_placeholder(r, c) {
+        gateway.chat.read(mut r, f, gateway.queries.provider_keys(c.organization_id, provider), gateway.chat.KEY_ROWS)
+    }
+}
+
+/// The organization's keys that could have served the request, for the log. None in credits mode, nor for a provider
+/// of its own.
+pub fn eligible_keys(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Vec<gateway.choose.OwnKey> {
+    let list: Vec<gateway.choose.OwnKey> = []
+    if c.mode is .Credits || gateway.attempt.provider_of(r, c) == "custom" || gateway.policy_gate.bars_own_keys(r, c, gateway.attempt.provider_of(r, c)) { return list }
+    for i in gateway.credentials.eligible(c.purse.keys, gateway.attempt.model_of(r, c), r.cfg.base_urls) {
+        list.push(gateway.choose.OwnKey { id: c.purse.keys[i].id.clone(), label: gateway.credentials.label(c.purse.keys[i]) })
+    }
+    list
+}
+
+/// Notes in the log which key is used, and which others could have been.
+priv fn note_key(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    let keys = eligible_keys(r, c)
+    let stripped = gateway.attempt.stripped(r, c)
+    let .Some(trace) = std.mem.take(mut c.choice.trace) else { return }
+    let t = trace
+    t.no_fallback = c.no_fallback
+    t.no_fallback_header = c.no_fallback_header
+    t.tier_source = c.options.source().to_owned()
+    if c.purse.key is .Some(key) {
+        t.key_hash = key.credential.hash.clone()
+        t.own_key = key.own.clone()
+    }
+    t.eligible_keys = keys
+    t.stripped_parameters = stripped
+    c.choice.trace = .Some(t)
+}
+
+priv fn look_in_cache(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } { if !gateway.response_cache.ask(mut r, mut c, f) { check_request(mut r, mut c, f) } }
+
+// The request against the deployment
+
+/// What TypeScript checks last, and what it looks up before it writes the body: signatures of Google's tool
+/// calls, thinking and encrypted reasoning that would be refused.
+priv fn check_request(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.request.has_unnamed_calls && !c.request.is_named { gateway.chat_request.name_calls(mut c.request) }
+    let refusal = gateway.attempt.refusal_of(r, c)
+    if refusal is .Some(why) {
+        gateway.chat.refuse(mut c, why)
+        gateway.chat.advance(mut r, mut c, f)
+        return
+    }
+    if gateway.search.is_ours(c.request, r.routes[c.attempt.route].mapping) {
+        gateway.search_chat.begin(mut r, mut c, f)
+        return
+    }
+    after_search(mut r, mut c, f)
+}
+
+/// The same once the gateway has searched the web, if it had to.
+pub fn after_search(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !gateway.session_share.begin(mut r, mut c, f) { after_sharing(mut r, mut c, f) }
+}
+
+/// The same once a coding session knows what it starts with.
+pub fn after_sharing(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.request.has_tool_results || !c.request.call_ends.is_empty() {
+        let calls: Vec<str> = if r.routes[c.attempt.route].mapping.wire is .Google && !gateway.policy_gate.keeps_nothing(c) { gateway.google.unsigned_calls(c.request) } else { [] }
+        if !calls.is_empty() {
+            let args: Vec<str> = ["mget"]
+            for id in calls { args.push("thought_signature:$id") }
+            gateway.chat.to(r, mut c, .Signatures)
+            gateway.chat.command(mut r, f, args, gateway.chat.SIGNATURES_REPLY)
+            return
+        }
+    }
+    ask_thinking(mut r, mut c, f)
+}
+
+priv fn ask_thinking(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let pins = gateway.anthropic.thinking_pins(c.request)
+    if pins.is_empty() {
+        ask_replays(mut r, mut c, f)
+        return
+    }
+    gateway.chat.to(r, mut c, .Thinking)
+    let args: Vec<str> = ["mget"]
+    let batch: u64 = 0
+    for i in 0..pins.len() {
+        args.push("reasoning_credential:${c.organization_id}:${pins[i].digest}")
+        if args.len() > PINS_PER_READ || i + 1 == pins.len() {
+            gateway.chat.command(mut r, f, args, gateway.chat.about(gateway.chat.THINKING_REPLY, batch))
+            args = ["mget"]
+            batch += 1
+        }
+    }
+}
+
+priv fn ask_replays(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.request.has_reasoning_details && gateway.attempt.binds_reasoning(r, c) {
+        let ids = gateway.responses.replayed_ids(c.request.messages_json)
+        if !ids.is_empty() {
+            let args: Vec<str> = ["mget"]
+            for id in ids { args.push(gateway.responses.pin_key(c.organization_id, id)) }
+            c.purse.replayed = ids
+            gateway.chat.to(r, mut c, .Replays)
+            gateway.chat.command(mut r, f, args, gateway.chat.REPLAY_REPLY)
+            return
+        }
+    }
+    prepare(mut r, mut c, f)
+}
+
+/// Gets what the body needs of pictures, recordings and documents. The hold comes after the body.
+priv fn prepare(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } { gateway.media.prepare(mut r, mut c, f, .First, c.attempt.route) }
+
+// The hold
+
+/// Leaves it to the request the chat is made for to give the hold back. One that an earlier chat took is with it already,
+/// unless that chat was made for this one, which has its own order of giving back.
+pub fn lend_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let release = gateway.sessions.release_command(c)
+    c.hold_is_lent = if c.search.shared.field.is_empty() { gateway.ride.lend(mut r, c, f, release) } else { !gateway.ride.reclaim(mut r, f, release) }
+    gateway.search_chat.share_hold(mut r, c, f)
+}
+
+pub fn ask_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.guest.wallet is .Some(_) {
+        ask_wallet_hold(mut r, mut c, f)
+        return
+    }
+    // Nothing is reserved for a client that is gone.
+    if !r.cfg.limits.enabled || r.cfg.limits.hold_mode is .Off || gateway.chat.is_flat(c) || is_own(c.purse) || r.flights[f].conn == gateway.server.NONE || gateway.free_models.needs_no_hold(r, c) {
+        gateway.attempt.begin(mut r, mut c, f)
+        return
+    }
+    if c.tier_kept {
+        gateway.chat.go(mut r, mut c, f, .HoldSpend)
+        return
+    }
+    let ttl = r.cfg.limits.spend_cache_seconds
+    hurry(mut r, mut c, f)
+    gateway.chat.to(r, mut c, .HoldSpend)
+    gateway.chat.read(mut r, f, gateway.queries.credits_spent(c.organization_id, ttl), gateway.chat.SPENT)
+    gateway.chat.read(mut r, f, gateway.queries.credits_refunded(c.organization_id, ttl), gateway.chat.REFUNDED)
+}
+
+/// The same for an end user's wallet, whose requests only the caps of the organization limit.
+priv fn ask_wallet_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let capped = if c.organization is .Some(o) { gateway.spend.is_capped(o) } else { false }
+    if r.cfg.limits.hold_mode is .Off || !r.cfg.limits.spend_caps || !capped || gateway.free_models.needs_no_hold(r, c) {
+        gateway.attempt.begin(mut r, mut c, f)
+        return
+    }
+    let in_scope = r.cfg.limits.enabled && !gateway.chat.is_flat(c) && r.flights[f].conn != gateway.server.NONE
+    let (prompt_tokens, output_tokens) = most_tokens(r, c)
+    let estimate = gateway.wallet_hold.Estimate {
+        prices: r.prices[c.attempt.route].clone(),
+        order: gateway.drawing.Order.of(r, c),
+        provider: gateway.attempt.provider_of(r, c),
+        model: gateway.attempt.model_of(r, c),
+        prompt_tokens,
+        output_tokens,
+        is_priced: has_price(r, c),
+        sent_images: gateway.ending.sent_images(r, c),
+        image_size: gateway.drawing.setting(c.request, "image_size"),
+        service_tier: gateway.options.forwarded(r, c),
+    }
+    gateway.sessions.ask_hold(mut r, mut c, f, in_scope, estimate)
+}
+
+/// Bounds the step of the hold that begins now: the tier, the estimate or the reservation itself.
+priv fn hurry(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) { c.purse.until_ns = gateway.server.hurry_hold(mut r, f) }
+
+/// The time is up for a step, unless this is about one before. Without word of a hold TypeScript lets the request
+/// go, and a reservation that is made late is given back with the slot. Without a turn it takes the keys in order.
+pub fn on_late(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if r.now_ns < c.purse.until_ns { return }
+    if c.step is .HoldSpend | .HoldDiscounts | .HoldCarrier | .Hold {
+        gateway.flight.forget_answers(mut r, f)
+        count_hold(mut r, "fail_open", 0)
+        let step = if c.step is .Hold { "reservation" } else if c.step is .HoldSpend { "tier lookup" } else { "estimate" }
+        gateway.chat_journal.tell(mut r, c, gateway.spend.late_line(c.organization_id, step))
+        if c.step is .Hold {
+            c.held_ms = r.now_ms
+            c.renewed_ms = r.now_ms
+        }
+        gateway.attempt.begin(mut r, mut c, f)
+    } else if c.step is .Turn | .RetryTurn {
+        gateway.flight.forget_answers(mut r, f)
+        gateway.chat.advance(mut r, mut c, f)
+    }
+}
+
+/// An empty prompt costs nothing unless every request does.
+priv fn has_price(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    if r.unbilled[c.attempt.route] { return false }
+    if r.routes[c.attempt.route].mapping.image_prices is .Some(prices) && prices.pays_by_picture() { return true }
+    let per_request = r.routes[c.attempt.route].mapping.request_price ?? "0"
+    prompt_room(r, c) > 0 || (std.num.parse_f64(per_request) ?? 0.0) > 0.0
+}
+
+/// The prompt with what is in it besides texts.
+priv fn prompt_room(r: gateway.server.Reactor, c: gateway.chat.Chat) -> u64 {
+    gateway.chat_request.context_tokens_estimate(c.request, r.catalogue.models[c.choice.model].picture_tokens)
+}
+
+/// The tokens of the prompt and the most the answers can have.
+priv fn most_tokens(r: gateway.server.Reactor, c: gateway.chat.Chat) -> (u64, f64) {
+    let route = c.attempt.route
+    let prompt = prompt_room(r, c)
+    let asked = gateway.costs.requested_max_tokens(gateway.wire.sampling(c.request, r.routes[route]).max_tokens, gateway.wire.sent_max_tokens(c.request, r.routes[route]))
+    (prompt, gateway.costs.max_output_tokens(r.prices[route], asked, prompt) * (gateway.options.choices_of(c.request) ?? 1.0))
+}
+
+/// `short_of` is that of [[gateway.spend.Hold]].
+pub fn count_hold(mut r: gateway.server.Reactor, result: str, short_of: i64) {
+    let reason: view str = match short_of {
+        1 => "balance",
+        2 => "daily",
+        3 => "monthly",
+        _ => "",
+    }
+    r.counted.push(.More { name: .Holds, values: gateway.metrics.all_of([result, reason]), by: 1.0 })
+}
+
+/// The name of the request's hold. All models of a chain have one, and so have all chats of a search.
+pub fn hold_name(mut r: gateway.server.Reactor, c: gateway.chat.Chat) -> str needs { std.sys.Random } {
+    let shared = c.search.shared.field.clone()
+    if !shared.is_empty() { shared } else if c.hold_field.is_empty() { gateway.ids.uuid(mut r.entropy) } else { c.hold_field.clone() }
+}
+
+/// Reserves the most this request can cost, so requests running at once cannot overspend together.
+priv fn take_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let route = c.attempt.route
+    let discount = gateway.costs.Multiplier.from_discount(c.bill.discount) ?? gateway.costs.Multiplier.full()
+    let (prompt, most) = most_tokens(r, c)
+    let credits = if c.organization is .Some(o) { gateway.spend.available_credits(o) } else { 0.0 }
+    let tier = gateway.options.forwarded(r, c)
+    let size: str = gateway.drawing.setting(c.request, "image_size") ?? ""
+    let terms = gateway.costs.Terms { now_ms: r.now_ms, service_tier: gateway.options.lent(tier), image_size: if size.is_empty() { .None } else { .Some(size) }, sent_images: gateway.ending.sent_images(r, c) }
+    let is_here = r.flights[f].conn != gateway.server.NONE && !gateway.ride.has_lost_client(r, f)
+    let dearest: Option<f64> = if gateway.drawing.draws(r.routes[route].mapping) {
+        if gateway.drawing.Order.of(r, c) is .Some(order) { order.most(prompt, most, discount) } else { .None }
+    } else {
+        gateway.costs.estimate_max_cost(r.prices[route], prompt, most, discount, terms)
+    }
+    if is_here && c.tier is .Some(tier) && dearest is .Some(cost) {
+        let field = hold_name(mut r, c)
+        let args = gateway.spend.reserve_command(r.cfg.limits, tier, c.organization_id, field, cost, credits, r.now_ms, c.search.shared.is_written || c.renewed_ms > 0)
+        c.purse.estimate = cost
+        c.purse.reservation = args.clone()
+        c.hold_field = field
+        c.held = true
+        lend_hold(mut r, mut c, f)
+        hurry(mut r, mut c, f)
+        gateway.chat.to(r, mut c, .Hold)
+        gateway.chat.reserve(mut r, mut c, f, args, gateway.chat.HOLD_REPLY)
+        return
+    }
+    if is_here && c.tier is .Some(_) { count_hold(mut r, "skipped", 0) }
+    gateway.attempt.begin(mut r, mut c, f)
+}

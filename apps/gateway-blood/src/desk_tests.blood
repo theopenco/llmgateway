@@ -1,0 +1,254 @@
+/// The desk with real sockets, but without Redis, Postgres and the reactors: a test stands in for whoever is at the other
+/// end.
+namespace gateway.desk
+
+priv fn settings() -> gateway.config.Config {
+    gateway.config.Config {
+        log_queue: "log_queue_test",
+        catalogue_path: "",
+        plain_timeout_ms: 5_000,
+        streaming_timeout_ms: 5_000,
+        limits: gateway.limits.settings { _ => .None },
+        environment: gateway.credentials.Environment.new(),
+        same_key_retries: 1,
+    }
+}
+
+priv fn world(threads: Threads) -> World { World.new(settings(), gateway.video_source.settings { _ => .None }, gateway.catalogue.Catalogue.of([], [], []), gateway.route.Table {}, threads, -1) }
+
+priv const ONE_EACH: Threads = Threads { requests: 1, errands: 1, later: 1 }
+
+/// Answers one request that arrives on `listener` with `answer`, and gives back what was asked.
+priv fn answer_once(listener: std.os.Fd, answer: str) -> str needs { std.sys.Net } {
+    let taken = try std.sys.Net.accept(listener)
+    let .Ok(fd) = taken else { return "" }
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv(fd, mut rx) ?? 0
+        if got == 0 || std.bytes.find(rx, 0, rx.len(), "\r\n\r\n") < rx.len() { break }
+    }
+    std.sys.Net.send(fd, std.bytes.of_str(answer)) ?? ()
+    std.sys.Net.close_quiet(move fd)
+    rx.into_str_lossy()
+}
+
+priv fn read_with(w: World, url: str, read: (mut Desk, str) -> str from { read }) -> str needs { Host } {
+    let .Some(d) = Desk.open(w, 0) else { return "no desk" }
+    read(mut d, url)
+}
+
+/// Calls a provider that gives `answer`: what it was asked, and what `read` makes of the response.
+pub fn exchange_with(answer: str, read: (mut Desk, str) -> str from { read }) -> (str, str) needs { Host, std.tasks.Tasks } {
+    let w = world(ONE_EACH)
+    let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+    let .Ok(listener) = opened else {
+        w.close()
+        return ("", "cannot listen")
+    }
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let result = scope {
+        let asked = fork { answer_once(listener, answer) }
+        let said: str = read_with(w, "http://127.0.0.1:$port/v1/things?a=1", read)
+        (asked.join_ok(), said)
+    }
+    std.sys.Net.close_quiet(move listener)
+    w.close()
+    result
+}
+
+test "what another thread noted a moment later is no reason to stop" {
+    let c = Common {}
+    assert c.mirrored.is_due("rows", 1_000) && !c.mirrored.is_due("rows", 999) && !c.mirrored.is_due("rows", 1_001)
+    assert c.mirrored.is_due("rows", 1_000 + gateway.reads.MIRROR_SKIP_NS)
+    note_address(mut c, "a.example:443", Known { addrs: [], since_ns: 1_000 })
+    assert known_address(c, "a.example:443", 999, 10) is .Some(_)
+    assert known_address(c, "a.example:443", 1_009, 10) is .Some(_) && known_address(c, "a.example:443", 1_010, 10) is .None
+    for i in 0u64..20_000 { note_address(mut c, "$i.example:443", Known { addrs: [], since_ns: i }) }
+    assert c.addresses.len() <= 10_000 && known_address(c, "19999.example:443", 20_000, 10) is .Some(_)
+}
+
+test "a call sends what fetch sends and reads the answer whole" {
+    provide { Host, std.tasks.PoolTasks } {
+        let (asked, said) = exchange_with("HTTP/1.1 201 Created\r\nX-Kind: good\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n3\r\nefg\r\n0\r\n\r\n") { mut d, url =>
+            try {
+                let res = fetch(mut d, Request { method: "POST", url: url.clone(), headers: [Header { name: "authorization", value: "Bearer k\r\nx: y" }], body: .Bytes(std.bytes.Bytes.from_vec(std.bytes.of_str("{}"))) })?
+                let body = text(mut d, mut res)?
+                "${res.status} ${res.reason} ${res.header("x-kind") ?? ""} $body"
+            } catch {
+                Left {} => "left",
+                Failed { .. } => "failed",
+            }
+        }
+        assert said == "201 Created good abcdefg"
+        assert asked.starts_with("POST /v1/things?a=1 HTTP/1.1\r\nhost: 127.0.0.1:")
+        assert asked.contains("\r\nauthorization: Bearer kx: y\r\naccept: */*\r\naccept-language: *\r\nsec-fetch-mode: cors\r\nuser-agent: node\r\naccept-encoding: gzip, deflate\r\nx-cloud-trace-context: ")
+        assert asked.contains("-00\r\ncontent-length: 2\r\n")
+    }
+}
+
+test "an answer that says it is too long is not waited for, and an error keeps its beginning" {
+    provide { Host, std.tasks.PoolTasks } {
+        let long = "x".repeat(4000)
+        for (answer, wanted) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 4000\r\n\r\nab", "too large"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", "3"),
+            ("HTTP/1.1 500 No\r\nContent-Length: 4000\r\n\r\n$long", "100"),
+            ("HTTP/1.1 500 No\r\nContent-Length: 3\r\n\r\nabc", "3"),
+        ] {
+            let (_, said) = exchange_with(answer) { mut d, url =>
+                try {
+                    let res = fetch(mut d, Request { url: url.clone(), most_bytes: .Some(100), cuts_errors: true, total_ms: .Some(5000) })?
+                    let body = text(mut d, mut res)?
+                    "${body.len()}"
+                } catch {
+                    Left {} => "left",
+                    failed => if failed.is_too_large { "too large" } else { "failed" },
+                }
+            }
+            assert said == wanted
+        }
+    }
+}
+
+/// Why `guard` turns `url` away. Nobody answers lookups here, so one that is asked for ends as late.
+priv fn turned_away(w: World, url: str, guard: Guard) -> str needs { Host } {
+    let .Some(d) = Desk.open(w, 0) else { return "no desk" }
+    let res = fetch(mut d, Request { url: url.clone(), guard, total_ms: .Some(500) }) catch {
+        Left {} => return "left",
+        failed => return if failed.refused is .Some(why) { why.line(gateway.refused_url.Whose {}).message } else { "looked up" },
+    }
+    "${res.status}"
+}
+
+test "a name of the inside is refused before anybody looks it up" {
+    provide { Host } {
+        let w = world(ONE_EACH)
+        let wrong: Vec<str> = []
+        for url in ["http://a.example/a.png", "https://printer.local/a.png", "https://db.internal/a.png", "https://metadata/a.png", "https://LOCALHOST/a.png", "https://0x7f.1/a.png", "https://[::ffff:10.0.0.1]/a.png"] {
+            for guard in [Guard.Content, Guard.Tenant] { if turned_away(w, url, guard) != "Refused a URL" { wrong.push(url.clone()) } }
+        }
+        let other = turned_away(w, "https://a.example/a.png", .Content)
+        w.close()
+        assert wrong.is_empty()
+        assert other == "looked up"
+    }
+}
+
+priv fn through_proxy(w: World) -> str needs { Host } {
+    let .Some(d) = Desk.open(w, 0) else { return "no desk" }
+    try {
+        let res = fetch(mut d, Request { url: "https://provider.example/v1/things?a=1" })?
+        let body = text(mut d, mut res)?
+        // Nothing listens there, and the proxy would have answered.
+        let checked: Option<Response> = try fetch(mut d, Request { url: "http://127.0.0.1:1/", guard: .Tenant })
+        "$body ${checked is .None}"
+    } catch { _ => "failed" }
+}
+
+test "a proxy is asked for the whole address, and not where an address has to be checked" {
+    provide { Host, std.tasks.PoolTasks } {
+        let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+        let .Ok(listener) = opened else { fail Failed { cause: .Refused } }
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let cfg = settings()
+        cfg.provider_proxy = (try http.parse_url("http://127.0.0.1:$port")).ok()
+        let w = World.new(cfg, gateway.video_source.settings { _ => .None }, gateway.catalogue.Catalogue.of([], [], []), gateway.route.Table {}, ONE_EACH, -1)
+        let (asked, said) = scope {
+            let asked = fork { answer_once(listener, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") }
+            let said = through_proxy(w)
+            (asked.join_ok(), said)
+        }
+        std.sys.Net.close_quiet(move listener)
+        w.close()
+        assert said == "ok true"
+        assert asked.starts_with("GET https://provider.example/v1/things?a=1 HTTP/1.1\r\nhost: provider.example\r\n")
+    }
+}
+
+test "events are split whatever pieces they arrive in, and a body that breaks off fails" {
+    provide { Host, std.tasks.PoolTasks } {
+        let (_, said) = exchange_with("HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n: hello\n\nevent: one\ndata: 1\ndata: 2\n\ndata:3\r\n\r\n") { mut d, url =>
+            let seen: str = ""
+            try {
+                let res = fetch(mut d, Request { url: url.clone() })?
+                let event = Event {}
+                while next_event(mut d, mut res, mut event)? is .More { seen.push("${event.name}(${event.data})") }
+                seen.push("end")
+            } catch {
+                Left {} => seen.push("left"),
+                Failed { cause, in_body, .. } => seen.push(if in_body && cause is .Closed { "cut off" } else { "failed" }),
+            }
+            seen
+        }
+        assert said == "one(1\n2)(3)cut off"
+    }
+}
+
+/// Reads an answer whose body comes late.
+priv fn late_piece(w: World) -> str needs { Host } fails { Failed, Left } {
+    let .Some(d) = Desk.open(w, 0) else { return "no desk" }
+    let .Some(ends) = socket_pair() else { return "no sockets" }
+    let link = gateway.upstream.Link { fd: ends.mine }
+    own(d, link)
+    let send = std.bytes.Bytes.new()
+    send.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let _ = gateway.net.write(ends.theirs, send, 0)
+    defer gateway.net.close(ends.theirs)
+    let seen: str = ""
+    let res = ask_over(mut d, link, Request { url: "http://localhost/" }, "", std.u64.MAX)?
+    let into = std.bytes.Bytes.new()
+    if read_some(mut d, mut res, mut into, .Some(20))? is .Late { seen.push("late ") }
+    send.clear()
+    send.push_str("2\r\nhi\r\n0\r\n\r\n")
+    let _ = gateway.net.write(ends.theirs, send, 0)
+    seen.push(text(mut d, mut res)?)
+    seen
+}
+
+test "a piece that is late is waited for again" {
+    provide { Host, std.tasks.PoolTasks } {
+        let w = world(ONE_EACH)
+        let said = late_piece(w) ?? "failed"
+        w.close()
+        assert said == "late hi"
+    }
+}
+
+test "an errand comes back to its flight, and one that is recalled ends early" {
+    provide { Host, std.os.Libc, std.tasks.PoolTasks, Shelter.Direct } {
+        let shared: std.sync.Shared<World> = std.sync.Shared.new<World>(world(ONE_EACH))
+        let (first, second, took_ms) = std.sync.Shared.with(shared) { w =>
+            scope {
+                let sitting = fork { occupy(shared, .Seat(1)) }
+                let slip = gateway.errands.Slip { reactor: 0, flight: 7, gen: 3, part: 2 }
+                w.give(gateway.errands.Errand { slip, job: .Wait { ms: 5 } })
+                let first = (try w.boxes[0].done.recv()).ok()
+                let began = std.sys.Clock.now()
+                w.give(gateway.errands.Errand { slip, job: .Wait { ms: 20_000 } })
+                std.sys.Clock.sleep(std.time.millis(50))
+                w.recall(slip, 1)
+                let second = (try w.boxes[0].done.recv()).ok()
+                let took_ms = (std.sys.Clock.now() - began) / 1_000_000
+                w.finish()
+                sitting.join_ok()
+                (first, second, took_ms)
+            }
+        }
+        std.sync.Shared.release_with(move shared) { move w => w.close() }
+        assert first is .Some(.Errand { slip, outcome }) && slip.part == 2 && outcome is .Waited
+        assert second is .Some(.Errand { outcome, .. }) && outcome is .Unwanted
+        assert took_ms < 10_000
+    }
+}
+
+test "multipart bodies come apart as they were put together" {
+    let out = std.bytes.Bytes.new()
+    push_parts(mut out, [Part { name: "model", value: std.bytes.Bytes.from_vec(std.bytes.of_str("m")) }, Part { name: "file", value: std.bytes.Bytes.from_vec(b"\r\n\x00--"), filename: .Some("a \"b\".wav"), content_type: .Some("audio/wav") }, Part { name: "empty", value: std.bytes.Bytes.new() }], "B")
+    let kind = "multipart/form-data; boundary=B"
+    let parts = gateway.multipart.read(out, kind)?
+    assert parts.len() == 3
+    assert parts[0].name == "model" && parts[0].value.to_str()? == "m" && parts[0].filename is .None
+    assert std.bytes.eq(parts[1].value, b"\r\n\x00--") && parts[1].filename == .Some("a \"b\".wav") && parts[1].content_type == .Some("audio/wav")
+    assert parts[2].value.len() == 0
+    assert (try gateway.multipart.read(out.view_of()[..out.len() - 10], kind)).is_err()
+}

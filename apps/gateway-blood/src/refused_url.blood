@@ -1,0 +1,136 @@
+/// URLs somebody else has chosen: which of them nobody calls or hands on, and the one text that is said of all of them, to
+/// clients and in log rows (`url-safety.ts`, `url-safety-node.ts`). What was wrong with one is told only to the process log
+/// ([[Why.line]], `refused-url-log.ts`). The addresses of its host are looked up by [[gateway.desk]] and the reactor.
+namespace gateway.refused_url
+
+pub const MESSAGE: str = "URL is invalid or points to a disallowed host. Use a public https URL without a redirect. If it is correct, try again shortly."
+
+/// How TypeScript names the error in a log row.
+pub const NAME: str = "RefusedUrlError"
+
+/// How long DNS may take: less than a connection, so that a slow lookup is refused like any other.
+pub const LOOKUP_MS: u64 = 8_000
+
+@derive(Copy, Eq)
+pub enum Reason {
+    Invalid,
+    NotHttps,
+    Login,
+    InternalName,
+    BadAddress,
+    NoRecord,
+    LookupFailed,
+    Redirect,
+}
+
+pub struct Why {
+    pub reason: Reason,
+    pub host: Option<str> = .None,
+    /// The address DNS has named.
+    pub address: Option<str> = .None,
+    /// The code DNS failed with.
+    pub code: Option<str> = .None,
+}
+
+/// Whose URL it was and where it was used.
+pub struct Whose {
+    pub route: str = "",
+    /// Empty as long as nobody knows.
+    pub organization_id: str = "",
+}
+
+/// What an organization asks of an endpoint, under the name safety scans have for that.
+pub fn whose_at(endpoint: str, organization_id: str) -> Whose {
+    let place: str = if endpoint == "chat" { "chat/completions" } else if endpoint == "speech" { "audio/speech" } else { endpoint.clone() }
+    Whose { route: "/v1/$place", organization_id: organization_id.clone() }
+}
+
+/// `assertSafeUserUrl`: why nobody may go to this URL, before its host is looked up.
+pub fn of_text(text: str) -> Option<Why> { if gateway.url.parse(text) is .Some(url) { of_url(url) } else { .Some(Why { reason: .Invalid }) } }
+
+/// The same for a URL that is one.
+pub fn of_url(url: gateway.url.Url) -> Option<Why> {
+    let host = url.hostname()
+    if url.scheme != "https" { return .Some(at(.NotHttps, host)) }
+    // "name." is the absolute form of "name".
+    let name: view str = if host.ends_with(".") { host[..(host.len() - 1)] } else { host[..] }
+    let is_internal = name == "localhost" || name == "metadata" || name.ends_with(".local") || name.ends_with(".internal") || name.ends_with(".localhost")
+    if is_internal { return .Some(at(.InternalName, host)) }
+    let bare: view str = if host.starts_with("[") && host.ends_with("]") { host[1..(host.len() - 1)] } else { host[..] }
+    if (try std.sys.IpAddr.parse(bare)) is .Ok(ip) && gateway.video_source.is_private(ip) { return .Some(at(.BadAddress, host)) }
+    .None
+}
+
+/// `requestCustomerUrl`, before it asks: `fetch` takes no login in a URL. The host with its port if `names_port`, as pictures
+/// have it in their line.
+pub fn of_login(url: gateway.url.Url, names_port: bool = false) -> Option<Why> {
+    if url.username.is_empty() && url.password.is_empty() { return .None }
+    .Some(at(.Login, if names_port { url.host_and_port() } else { url.hostname() }))
+}
+
+/// Everything about a URL that is to be requested that can be told without DNS.
+pub fn of_request(text: str) -> Option<Why> {
+    let .Some(url) = gateway.url.parse(text) else { return .Some(Why { reason: .Invalid }) }
+    if of_url(url) is .Some(why) { .Some(why) } else { of_login(url) }
+}
+
+/// `resolvePublicAddresses`: what is wrong with the addresses `host` has, or with there being none.
+pub fn of_lookup(host: str, addrs: [std.sys.SocketAddr], fault: Option<str>) -> Option<Why> {
+    if fault is .Some(code) {
+        let why = at(if code == "ENOTFOUND" || code == "ENODATA" { .NoRecord } else { .LookupFailed }, host)
+        why.code = .Some(code.clone())
+        return .Some(why)
+    }
+    for addr in addrs {
+        if !gateway.video_source.is_private(addr.ip()) { continue }
+        let why = at(.BadAddress, host)
+        why.address = .Some(addr.ip().text())
+        return .Some(why)
+    }
+    if addrs.is_empty() { .Some(at(.NoRecord, host)) } else { .None }
+}
+
+/// DNS had no answer in time.
+pub fn late(host: str) -> Why { at(.LookupFailed, host) }
+
+/// The host of `text` sent the request elsewhere.
+pub fn redirected(text: str) -> Why {
+    let host: Option<str> = if gateway.url.parse(text) is .Some(url) { .Some(url.hostname()) } else { .None }
+    Why { reason: .Redirect, host }
+}
+
+pub fn at(reason: Reason, host: str) -> Why { Why { reason, host: .Some(host.clone()) } }
+
+/// `hasOtherUrlScheme`: whether a text names a URL of another scheme than https, such as `http://`.
+pub fn has_other_scheme(text: str) -> bool {
+    let bytes: [u8] = text
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), ':')
+    if end == 0 || !std.bytes.starts_with(bytes[end..], b"://") || !is_letter(bytes[0]) { return false }
+    if !bytes[..end].all({ b => is_letter(b) || (b >= '0' && b <= '9') || b == '+' || b == '.' || b == '-' }) { return false }
+    !(end == 5 && std.bytes.eq_ignore_ascii_case(bytes, 0, 5, "https"))
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// The absolute form of a name (`toLookupName`), so that DNS is not asked for it with the search domains of this machine.
+pub fn absolute(host: str) -> str { if host.ends_with(".") || host.starts_with("[") { host.clone() } else { "$host." } }
+
+priv fn Reason.text(r: Reason) -> view str {
+    match r {
+        .Invalid => "invalid URL",
+        .NotHttps => "not https",
+        .Login => "login in URL",
+        .InternalName => "internal host name",
+        .BadAddress => "disallowed address",
+        .NoRecord => "no DNS record",
+        .LookupFailed => "DNS lookup failed",
+        .Redirect => "redirect",
+    }
+}
+
+/// `logRefusedUrl`: the line for the process log.
+pub fn Why.line(why: Why, whose: Whose) -> gateway.journal.Line {
+    let line = gateway.journal.warn("Refused a URL").text("reason", why.reason.text()).maybe("host", why.host).maybe("address", why.address).maybe("code", why.code)
+    if !whose.route.is_empty() { line = line.text("route", whose.route) }
+    if whose.organization_id.is_empty() { line } else { line.text("organizationId", whose.organization_id) }
+}

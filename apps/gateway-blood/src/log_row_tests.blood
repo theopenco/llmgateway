@@ -1,0 +1,245 @@
+namespace gateway.log_row_tests
+
+/// Written by golden/services/log-rows.mjs from the compiled TypeScript.
+const GOLDEN: str = "testdata/services-log-rows.json"
+
+priv struct Broken { what: str }
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: "missing $key" } }
+    found
+}
+
+priv fn at(node: std.json.DocNode, index: u64) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.at(index) else { fail Broken { what: "missing element $index" } }
+    found
+}
+
+priv fn text(node: std.json.DocNode) -> str { node.as_str() ?? "" }
+
+/// Writes out the runs the generator wrote as `<x*600>`.
+pub fn unpacked(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    let from: u64 = 0
+    while from < bytes.len() {
+        let open = std.bytes.find_byte(bytes, from, bytes.len(), '<')
+        out.push_bytes(bytes[from..open])
+        if open == bytes.len() { break }
+        from = open + 1
+        let star = std.bytes.find_byte(bytes, open + 2, std.num.min(open + 16, bytes.len()), '*')
+        let close = std.bytes.find_byte(bytes, star, std.num.min(star + 8, bytes.len()), '>')
+        if star >= bytes.len() || bytes[star] != '*' || close >= bytes.len() || bytes[close] != '>' {
+            out.push_byte('<')
+            continue
+        }
+        let count = std.num.parse_u64(text[(star + 1)..close]) ?? 0
+        if count == 0 {
+            out.push_byte('<')
+            continue
+        }
+        for _i in 0..count { out.push_bytes(bytes[(open + 1)..star]) }
+        from = close + 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn value_at(o: gateway.value.Value, key: str) -> gateway.value.Value { gateway.value.or_undefined(gateway.value.get(o, key)) }
+
+priv fn text_at(o: gateway.value.Value, key: str) -> Option<str> { if gateway.value.text_at(o, key) is .Some(found) { .Some(found.to_owned()) } else { .None } }
+
+priv fn options(o: gateway.value.Value) -> gateway.log_row.Options {
+    let project = value_at(o, "project")
+    let key = value_at(o, "apiKey")
+    let plugins: Vec<str> = []
+    if gateway.value.get(o, "plugins") is .Some(.List(items)) { for item in items { if item is .Text(name) { plugins.push(name.clone()) } } }
+    let headers: Vec<gateway.value.Field> = if gateway.value.get(o, "customHeaders") is .Some(.Object(fields)) { fields.clone() } else { [] }
+    gateway.log_row.Options {
+        request_id: text_at(o, "requestId") ?? "",
+        organization_id: text_at(project, "organizationId") ?? "",
+        project_id: text_at(key, "projectId") ?? "",
+        mode: text_at(project, "mode") ?? "",
+        api_key_id: text_at(key, "id") ?? "",
+        end_user_session_id: text_at(value_at(key, "endUserSession"), "id"),
+        end_customer_wallet_id: text_at(key, "endCustomerWalletId"),
+        organization_provider_key_id: text_at(o, "organizationProviderKeyId"),
+        used_provider_key_id: text_at(o, "usedProviderKeyId"),
+        used_model: text_at(o, "usedModel") ?? "",
+        used_model_mapping: text_at(o, "usedModelMapping"),
+        used_provider: text_at(o, "usedProvider") ?? "",
+        requested_model: text_at(o, "requestedModel") ?? "",
+        requested_provider: text_at(o, "requestedProvider"),
+        messages: value_at(o, "messages"),
+        temperature: value_at(o, "temperature"),
+        max_tokens: value_at(o, "max_tokens"),
+        top_p: value_at(o, "top_p"),
+        frequency_penalty: value_at(o, "frequency_penalty"),
+        presence_penalty: value_at(o, "presence_penalty"),
+        reasoning_effort: value_at(o, "reasoningEffort"),
+        reasoning_max_tokens: value_at(o, "reasoningMaxTokens"),
+        effort: value_at(o, "effort"),
+        response_format: value_at(o, "responseFormat"),
+        tools: value_at(o, "tools"),
+        tool_choice: value_at(o, "toolChoice"),
+        source: text_at(o, "source"),
+        api_origin: text_at(o, "apiOrigin"),
+        custom_headers: headers,
+        debug_mode: gateway.value.is_truthy(value_at(o, "debugMode")),
+        user_agent: text_at(o, "userAgent"),
+        image_config: value_at(o, "imageConfig"),
+        routing_metadata: value_at(o, "routingMetadata"),
+        raw_request: value_at(o, "rawRequest"),
+        raw_response: value_at(o, "rawResponse"),
+        upstream_request: value_at(o, "upstreamRequest"),
+        upstream_response: value_at(o, "upstreamResponse"),
+        plugins,
+        plugin_results: value_at(o, "pluginResults"),
+        gateway_content_filter_response: value_at(o, "gatewayContentFilterResponse"),
+        upstream_client_request_id: text_at(o, "upstreamClientRequestId"),
+    }
+}
+
+/// What is different, with a little of what stands before it.
+pub fn difference(got: str, want: str) -> str {
+    let a: [u8] = got
+    let b: [u8] = want
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    "${near(got, same)}\n    instead of ${near(want, same)}\n"
+}
+
+priv fn near(text: str, place: u64) -> str {
+    text[text.floor_char_boundary(place.saturating_sub(50))..text.floor_char_boundary(std.num.min(text.len(), place + 90))].clone()
+}
+
+test "rows are those of createLogEntry and insertLog" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let agents = gateway.source.parse(field(doc.root(), "agents")?)?
+        let providers = gateway.log_row.parse_providers(field(doc.root(), "logging")?)?
+        let rows = field(doc.root(), "rows")?
+        let wrong: str = ""
+        let number: u64 = 0
+        let items = rows.elems()
+        while items.next(rows) is .Some(golden) {
+            let given = gateway.value.parse(unpacked(text(field(golden, "given")?)))?
+            let row = gateway.log_row.create(providers, agents, options(value_at(given, "options")))
+            if gateway.value.get(given, "added") is .Some(.List(pairs)) {
+                for pair in pairs {
+                    let .List(parts) = pair else { continue }
+                    let .Text(key) = parts[0] else { continue }
+                    gateway.value.set(mut row, key.clone(), if parts.len() > 1 { parts[1].clone() } else { .Undefined })
+                }
+            }
+            gateway.value.set(mut row, "providerMarginPercent", .Null)
+            gateway.value.set(mut row, "providerDiscountPercent", .Null)
+            if gateway.completion.is_truthy(golden.get("storable")) { gateway.log_row.make_storable(mut row) }
+            let rules = gateway.log_row.Rules { retains: gateway.completion.is_truthy(golden.get("retains")), is_eu: gateway.completion.is_truthy(golden.get("eu")) }
+            let _ = gateway.log_row.settle(mut row, providers, rules)
+            let cost = gateway.log_row.organization_cost(row)
+            let got = gateway.log_row.message(mut row, "log", 1798065577276).to_str() ?? "no text"
+            let want = unpacked(text(field(golden, "row")?))
+            if got != want { wrong.push("row $number: ${difference(got, want)}") }
+            let due = field(golden, "cost")?.as_f64() ?? -1.0
+            if cost != due { wrong.push("row $number costs $cost instead of $due\n") }
+            number += 1
+        }
+        std.test.assert_eq("rows", wrong, "")
+        assert number > 100
+    }
+}
+
+test "endpoints write the fields they share in their order" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let cases = field(doc.root(), "uniform")?
+        let items = cases.elems()
+        while items.next(cases) is .Some(golden) {
+            let failed = gateway.completion.is_truthy(golden.get("failed"))
+            let row: Vec<gateway.value.Field> = [gateway.value.named("usedProvider", .Text("openai")), gateway.value.named("routingMetadata", .Null)]
+            let outcome = gateway.log_row.Outcome {
+                id: "log",
+                routing_metadata: gateway.value.parse(b"{\"a\":1}")?,
+                duration_ms: 12.0,
+                response_size: 34.0,
+                finish_reason: .Text(if failed { "upstream_error" } else { "stop" }),
+                has_error: failed,
+                retried_by: if golden.get("retried") is .Some(on) { .Some(if on.as_bool() ?? false { .Some("next") } else { .None }) } else { .None },
+            }
+            if failed {
+                outcome.error_details = gateway.log_row.error_details(0.0, "TypeError", "fetch failed")
+            } else {
+                outcome.upstream_request_id = .Some(.Some("up"))
+                outcome.content = .Text("answer")
+                outcome.prompt_tokens = .Some(7.0)
+                outcome.total_tokens = .Some(7.0)
+                outcome.input_cost = 0.00000014
+                outcome.cost = 0.00000014
+                outcome.data_storage_cost = "0.00000007"
+            }
+            gateway.log_row.finish(mut row, outcome)
+            std.test.assert_eq("row", gateway.value.to_json(.Object(move row)).to_str()?, text(field(golden, "row")?))
+        }
+    }
+}
+
+test "storage, reasons, models and headers are TypeScript's" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let storage = field(doc.root(), "storage")?
+        let items = storage.elems()
+        while items.next(storage) is .Some(golden) {
+            let cost = gateway.log_row.storage_cost(at(golden, 0)?.as_f64(), at(golden, 1)?.as_f64(), at(golden, 2)?.as_str())
+            std.test.assert_eq("storage", cost, text(at(golden, 3)?))
+        }
+        let models = field(doc.root(), "models")?
+        items = models.elems()
+        while items.next(models) is .Some(golden) {
+            std.test.assert_eq("model", gateway.log_row.root_model(text(at(golden, 0)?)), text(at(golden, 1)?))
+        }
+        let headers = field(doc.root(), "headers")?
+        items = headers.elems()
+        while items.next(headers) is .Some(golden) {
+            let sent: Vec<(str, str)> = []
+            let list = at(golden, 0)?
+            let pairs = list.elems()
+            while pairs.next(list) is .Some(pair) { sent.push((text(at(pair, 0)?), text(at(pair, 1)?))) }
+            let found = gateway.log_row.custom_headers(sent)
+            std.test.assert_eq("headers", gateway.value.to_json(.Object(move found)).to_str()?, text(at(golden, 1)?))
+        }
+    }
+}
+
+test "decimals are those of decimal.js" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let cases = field(doc.root(), "decimals")?
+        let wrong: str = ""
+        let items = cases.elems()
+        while items.next(cases) is .Some(golden) {
+            let a = text(at(golden, 0)?)
+            let b = text(at(golden, 1)?)
+            let (.Some(x), .Some(y)) = (gateway.decimal.parse(a), gateway.decimal.parse(b)) else { fail Broken { what: "$a or $b" } }
+            let quotient: str = if x.over(y) is .Some(q) { q.to_text() } else { "" }
+            let order: i64 = match x.compare(y) {
+                .Less => -1,
+                .Equal => 0,
+                .Greater => 1,
+            }
+            for (what, got, want) in [
+                ("+", x.plus(y).to_text(), text(at(golden, 2)?)),
+                ("-", x.minus(y).to_text(), text(at(golden, 3)?)),
+                ("*", x.times(y).to_text(), text(at(golden, 4)?)),
+                ("/", quotient, text(at(golden, 5)?)),
+                ("number", gateway.limits.number_text(x.to_f64()), gateway.limits.number_text(at(golden, 6)?.as_f64() ?? 0.0)),
+                ("compared", "$order", gateway.limits.number_text(at(golden, 7)?.as_f64() ?? 9.0)),
+                ("fixed", x.to_fixed(2), text(at(golden, 8)?)),
+                ("places", x.to_places(6).to_text(), text(at(golden, 9)?)),
+            ] {
+                if got != want { wrong.push("$a $what $b: $got instead of $want\n") }
+            }
+        }
+        std.test.assert_eq("decimals", wrong, "")
+        assert gateway.decimal.parse("").is_none() && gateway.decimal.parse("1x").is_none() && gateway.decimal.parse(".").is_none()
+    }
+}

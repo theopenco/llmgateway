@@ -1,0 +1,137 @@
+/// Where the bytes of a finished video are, and which of them a client gets (`videos/video-content.ts` and the readers of
+/// a job's answers in `videos.ts`). Nothing here waits for anything.
+namespace gateway.videos_content
+
+/// A video that came in the provider's answer itself.
+pub struct Inline {
+    /// Base64.
+    pub data: str,
+    pub content_type: str,
+}
+
+priv fn cell(row: std.json.DocNode, column: str) -> Option<std.json.DocNode> from { row } {
+    for i in 0..gateway.queries.VIDEO_JOB_COLUMNS.len() { if gateway.queries.VIDEO_JOB_COLUMNS[i] == column { return row.at(i) } }
+    .None
+}
+
+/// The answers of the provider a video may be in, that about its state first.
+priv const ANSWERS: [str; 2] = ["upstream_status_response", "upstream_create_response"]
+
+pub fn has_inline(row: std.json.DocNode) -> bool {
+    for column in ANSWERS { if cell(row, column) is .Some(answer) && holds_video(answer) { return true } }
+    false
+}
+
+/// `getInlineGoogleVertexVideoFromBodies`.
+pub fn inline_of(row: std.json.DocNode) -> Option<Inline> {
+    for column in ANSWERS {
+        let .Some(answer) = cell(row, column) else { continue }
+        if !holds_video(answer) { continue }
+        let first = answer.get("response")?.get("videos")?.at(0)?
+        let content_type = if first.get("mimeType") is .Some(kind) { kind.as_str() ?? "" } else { "" }
+        return .Some(Inline { data: first.get("bytesBase64Encoded")?.as_str()?, content_type: if content_type.is_empty() { "video/mp4" } else { content_type } })
+    }
+    .None
+}
+
+priv fn holds_video(answer: std.json.DocNode) -> bool {
+    let .Some(response) = answer.get("response") else { return false }
+    let .Some(videos) = response.get("videos") else { return false }
+    if !videos.is_array() { return false }
+    let .Some(first) = videos.at(0) else { return false }
+    let .Some(data) = first.get("bytesBase64Encoded") else { return false }
+    data.is_str() && if data.as_str_bytes() is .Some(raw) { raw.len() > 0 } else { true }
+}
+
+/// `getGoogleAiStudioVideoFileNameFromJob`.
+pub fn file_name(row: std.json.DocNode, provider: str) -> Option<str> {
+    if provider != "google-ai-studio" { return .None }
+    let name = cell(row, "upstream_status_response")?.get("google_ai_studio_file_name")?.as_str()?
+    if name.len() < 7 || !name.starts_with("files/") { return .None }
+    let id: view str = name[6..]
+    if std.bytes.of_str(id).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-' }) { .Some(name) } else { .None }
+}
+
+/// `shouldProxyDirectUpstreamVideoContent`: whether the provider hands the video out itself, to who has the key.
+pub fn is_with_provider(row: std.json.DocNode, provider: str) -> bool {
+    provider is "openai" | "minimax" | "xai" | "meta" || file_name(row, provider) is .Some(_)
+}
+
+/// The file of a MiniMax video, as its answer names it.
+pub fn minimax_file(row: std.json.DocNode) -> Option<str> {
+    let id = cell(row, "upstream_status_response")?.get("file_id")?
+    if id.is_str() { return id.as_str() }
+    if !id.is_number() { return .None }
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_number(mut out, id.as_f64()?)
+    .Some(out.into_str_lossy())
+}
+
+/// `getDirectVideoContentUrlFromJob`.
+pub fn answered_url(row: std.json.DocNode) -> Option<str> {
+    let body = cell(row, "upstream_status_response")?
+    for key in ["url", "video_url", "output_url", "video", "content", "output"] {
+        let .Some(candidate) = body.get(key) else { continue }
+        if candidate.is_str() {
+            if candidate.as_str() is .Some(url) && url.starts_with("http") { return .Some(url) }
+        } else if candidate.is_array() {
+            let items = candidate.elems()
+            while items.next(candidate) is .Some(item) { if item.get("url") is .Some(url) && url.is_str() { return url.as_str() } }
+        } else if candidate.get("url") is .Some(url) && url.is_str() {
+            return url.as_str()
+        }
+    }
+    .None
+}
+
+// Ranges
+
+/// Which bytes of a video the gateway holds itself a client gets.
+@derive(Copy, Eq, Show)
+pub struct Part {
+    pub status: u16,
+    pub from: u64 = 0,
+    pub to: u64 = 0,
+}
+
+/// `inlineVideoResponse`. Such a video has nothing `If-Range` could be compared with, so with it the client gets all.
+pub fn part_of(len: u64, range: Option<str>, has_condition: bool) -> Part {
+    let whole = Part { status: 200, to: len }
+    let refused = Part { status: 416 }
+    if has_condition { return whole }
+    let wanted = range ?? ""
+    if wanted.is_empty() { return whole }
+    if !wanted.starts_with("bytes=") { return refused }
+    let dash = std.bytes.find_byte(wanted, 6, wanted.len(), '-')
+    if dash >= wanted.len() { return refused }
+    let first: view str = wanted[6..dash]
+    let last: view str = wanted[(dash + 1)..]
+    if first.is_empty() && last.is_empty() { return refused }
+    if !is_digits(first) || !is_digits(last) || len == 0 { return refused }
+    let from = if first.is_empty() { len.saturating_sub(whole_number(last)) } else { whole_number(first) }
+    let end = if first.is_empty() || last.is_empty() { len - 1 } else { std.num.min(whole_number(last), len - 1) }
+    if from > end || from >= len { refused } else { Part { status: 206, from, to: end + 1 } }
+}
+
+priv fn is_digits(text: [u8]) -> bool { text.all({ b => b >= '0' && b <= '9' }) }
+
+/// A number no video is as long as stands for all greater ones.
+priv fn whole_number(text: str) -> u64 { std.num.parse_u64(text) ?? std.u64.MAX }
+
+/// The content type of a video as a header, if it can be one. It is a word of the provider's out of a JSON text: with a line
+/// break in it, what follows would be headers, or a whole answer, of the provider's making. TypeScript answers 500 then.
+pub fn header_type(content_type: str) -> Option<str> {
+    let kept: str = content_type.trim()
+    for c in kept.chars() { if c > 255 || (c < ' ' && c != '\t') || c == 127 { return .None } }
+    .Some(kept)
+}
+
+/// The header lines that go with a part, its content type among them.
+pub fn lines_of(part: Part, len: u64, content_type: str) -> str {
+    let range = match part.status {
+        206 => "content-range: bytes ${part.from}-${part.to - 1}/$len\r\n",
+        416 => "content-range: bytes */$len\r\n",
+        _ => "",
+    }
+    "accept-ranges: bytes\r\n${range}content-type: $content_type\r\n"
+}

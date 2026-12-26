@@ -1,0 +1,108 @@
+/// How a turn of Gemini Live is counted: the port of apps/gateway/src/realtime/gemini-pricing.ts.
+namespace gateway.realtime_gemini_pricing
+
+/// Tokens a short prompt may have beyond those the provider attributes to text or sound.
+priv const STRUCTURAL_TOKENS: f64 = 64.0
+
+@derive(Copy)
+priv struct Counts {
+    text: f64 = 0.0,
+    audio: f64 = 0.0,
+    unattributed: f64 = 0.0,
+}
+
+priv fn refused(reason: str) -> gateway.realtime_pricing.Unpriceable {
+    gateway.realtime_pricing.Unpriceable { reason: reason.clone() }
+}
+
+/// Absent is zero; `None` for anything but a whole number from zero on.
+priv fn count(value: gateway.value.Value, key: str) -> Option<f64> {
+    let .Some(found) = gateway.value.get(value, key) else { return .Some(0.0) }
+    match found {
+        .Null => .Some(0.0),
+        .Number(n) => if n < 0.0 || n.floor() != n || n == std.f64.INFINITY { .None } else { .Some(n) },
+        _ => .None,
+    }
+}
+
+/// `readModalityDetails`. `lenient` lets tokens be left that belong to neither text nor sound; they are billed as text.
+priv fn details(
+    usage: gateway.value.Value,
+    key: str,
+    expected: f64,
+    label: str,
+    lenient: bool,
+) -> Counts fails { gateway.realtime_pricing.Unpriceable } {
+    let found = gateway.value.get(usage, key)
+    let absent = if found is .Some(value) { value is .Null } else { true }
+    if absent {
+        if expected != 0.0 { fail refused("missing $label modality details") }
+        return Counts {}
+    }
+    let counts = Counts {}
+    let is_list = if found is .Some(value) { value is .List(_) } else { false }
+    if !is_list { fail refused("malformed $label modality details") }
+    if found is .Some(value) && value is .List(entries) {
+        for entry in entries {
+            if !(entry is .Object(_)) { fail refused("malformed $label modality details") }
+            let .Some(tokens) = count(entry, "tokenCount") else { fail refused("malformed $label modality token count") }
+            if tokens == 0.0 { continue }
+            if gateway.value.says(entry, "modality", "TEXT") {
+                counts.text += tokens
+            } else if gateway.value.says(entry, "modality", "AUDIO") {
+                counts.audio += tokens
+            } else {
+                let name: str = if gateway.value.text_at(entry, "modality") is .Some(text) { text.to_owned() } else { "" }
+                if name.is_empty() { name = "unspecified" }
+                fail refused("unpriceable $label modality: $name")
+            }
+        }
+    }
+    let known = counts.text + counts.audio
+    if known == expected { return counts }
+    if !lenient || known > expected { fail refused("$label modality counts do not sum to $label tokens") }
+    let rest = expected - known
+    if rest > known && rest > STRUCTURAL_TOKENS { fail refused("most $label tokens are unattributed to a modality") }
+    counts.unattributed = rest
+    counts
+}
+
+/// `normalizeGeminiRealtimeUsage`; `None` when nothing was used.
+pub fn normalize(usage: gateway.value.Value) -> Option<gateway.realtime_pricing.Counts> fails { gateway.realtime_pricing.Unpriceable } {
+    if gateway.value.is_nullish(usage) { fail refused("missing usage object") }
+    if !(usage is .Object(_)) { fail refused("usage is not an object") }
+    let .Some(prompt_tokens) = count(usage, "promptTokenCount") else { fail refused("malformed token totals") }
+    let .Some(cached_tokens) = count(usage, "cachedContentTokenCount") else { fail refused("malformed token totals") }
+    let .Some(response_tokens) = count(usage, "responseTokenCount") else { fail refused("malformed token totals") }
+    let .Some(thoughts) = count(usage, "thoughtsTokenCount") else { fail refused("malformed token totals") }
+    let .Some(tool_tokens) = count(usage, "toolUsePromptTokenCount") else { fail refused("malformed token totals") }
+
+    let prompt = details(usage, "promptTokensDetails", prompt_tokens, "prompt", true)?
+    let cached = details(usage, "cacheTokensDetails", cached_tokens, "cache", false)?
+    let response = details(usage, "responseTokensDetails", response_tokens, "response", false)?
+    let tool = details(usage, "toolUsePromptTokensDetails", tool_tokens, "tool use prompt", true)?
+
+    let input_text = prompt.text + tool.text + prompt.unattributed + tool.unattributed
+    let input_audio = prompt.audio + tool.audio
+    let input = prompt_tokens + tool_tokens
+    let output = response_tokens + thoughts
+    let total = input + output
+    if cached.text > input_text || cached.audio > input_audio { fail refused("cached modality counts exceed input modality counts") }
+    // The provider leaves thinking out of its own total, so only a larger one shows that something was missed.
+    let .Some(reported) = count(usage, "totalTokenCount") else { fail refused("malformed token totals") }
+    if reported > total { fail refused("totalTokenCount exceeds the component totals") }
+    if total == 0.0 { return .None }
+    .Some(gateway.realtime_pricing.Counts {
+        total,
+        input,
+        output,
+        input_text,
+        input_audio,
+        cached: cached_tokens,
+        cached_text: cached.text,
+        cached_audio: cached.audio,
+        // Thinking costs what text does.
+        output_text: response.text + thoughts,
+        output_audio: response.audio,
+    })
+}

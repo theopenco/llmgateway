@@ -1,0 +1,473 @@
+[
+	{
+		"case": ".*",
+		"area": "mirror",
+		"path": "mirror (commands|command order|entries)",
+		"answered": false,
+		"b": ".*blood1:.*|\\(absent\\)",
+		"reason": "Blood's stale copies, as below, for a client that has gone before it hears anything."
+	},
+	{
+		"case": ".*",
+		"area": "redis",
+		"path": "main place of the slot",
+		"answered": false,
+		"reason": "The client leaves while the request goes on, in both gateways: whether the slot of its organization is given back before or after the next command depends on which is faster."
+	},
+	{
+		"case": "disconnect/after-last-event",
+		"area": "redis",
+		"path": "main place of the slot",
+		"reason": "The client closes as soon as it has the last event, while the row is written, in both gateways: the slot goes back when that is heard."
+	},
+	{
+		"case": "respond/.*(stream|leaves).*|(mix|strays|outside|shared)/(.*/)?responses.*-stream|defer/v1-responses-stream",
+		"area": "redis",
+		"path": "main place of the slot",
+		"reason": "The stream of a response ends with the last event of the chat made for it, and that chat writes its log row at the same time, in both gateways. TypeScript gives the slot back anywhere from before the spending is counted to after the row, Blood does as well."
+	},
+	{
+		"case": ".*",
+		"area": "redis",
+		"path": "main commands",
+		"answered": true,
+		"bodyOver": 65536,
+		"a": "\\(absent\\)",
+		"b": "(mget drizzle:cache:\\S+ drizzle:tables:(api_key|project)\\n?)+",
+		"reason": "When a chat of more than 64 KB has not come whole by the time its head is read, Blood looks whether the caller's key works before it takes in the rest. TypeScript looks at the same cached rows once. How much has come by then is chance."
+	},
+	{
+		"case": "upstream/usage-strings",
+		"area": "response",
+		"path": "header\\.Content-Length|body\\.usage\\.(prompt|completion|total)_tokens",
+		"reason": "A provider that writes its counts as texts: TypeScript hands them on and joins them where it adds, so that 10 and 5 make 105. Blood makes numbers of them. What is charged is the same."
+	},
+	{
+		"case": "upstream/usage-strings",
+		"area": "log",
+		"path": "row\\.totalTokens",
+		"a": "\"15\"",
+		"b": "15",
+		"reason": "The same. Postgres stores the same number."
+	},
+	{
+		"case": "shape/google/.*/candidates\\.1/null",
+		"area": "redis",
+		"path": "main commands",
+		"a": "(mget drizzle:cache:\\S+ drizzle:tables:(discount|provider_routing_settings)\\n?){2}",
+		"b": "\\(absent\\)",
+		"reason": "TypeScript has priced the answer when it trips over a second candidate that is null. Blood finds it while reading the answer. Both say 500 and log nothing."
+	},
+	{
+		"case": "prompt/refused/large-version|respond/prompt-object-huge-version.*",
+		"area": "redis",
+		"path": "main commands",
+		"reason": "Postgres has no room for a version above 2147483647, so TypeScript fails with 500 when it asks for one. Blood knows that and answers the same without the lookup."
+	},
+	{
+		"case": "bodies/json-half-user",
+		"area": "log",
+		"path": "row\\.sessionId",
+		"reason": "TypeScript queues half a character as an escape, and Postgres stores U+FFFD for it. Blood queues what is stored."
+	},
+	{
+		"case": ".*",
+		"area": "upstream",
+		"path": "(#\\d+ |token )?header\\.accept-encoding",
+		"a": "(br, )?gzip, deflate(, zstd)?",
+		"b": "identity",
+		"reason": "Blood cannot decompress a response, so it asks the provider for an uncompressed one."
+	},
+	{
+		"case": ".*",
+		"area": "mirror",
+		"path": "mirror (commands|command order|entries)",
+		"answered": true,
+		"reason": "Blood keeps its own stale copies under swr:v2:*:blood1:* because it stores rows, not decoded objects. That every marker has a 4 hour copy and that the same tables are indexed is still compared (shape)."
+	},
+
+	{
+		"case": "canceled/.*",
+		"area": "redis",
+		"path": "main (command order|place of the slot)",
+		"reason": "Two requests follow each other, and nobody waits for the last commands of the first: its counts are kept and its slot is given back while the second one is read. The commands are the same; one more or less would still fail as main commands."
+	},
+	{
+		"case": "(embeddings|moderations)/left/(waiting|early)",
+		"area": "redis",
+		"path": "main command order",
+		"reason": "The lookups of access rules start together and fill their caches as Postgres answers, in both gateways. The commands are the same; one more or less would still fail as main commands."
+	},
+	{
+		"case": "holds/ends/left/images(-two)?",
+		"area": "redis",
+		"path": "main commands",
+		"reason": "The client leaves while its words are judged, before anything is held. The picture is made and charged in both gateways, but TypeScript holds nothing for a request whose client is gone. Blood holds the estimate until the picture is paid for, as it does for everybody else."
+	},
+	{
+		"case": "holds/(no-room|no-room-today|guest-at-a-cap)/(search-loop|background)",
+		"area": "redis",
+		"path": "main (command order|place of the slot)",
+		"reason": "A refused chat of a search, or of a run in the background: TypeScript gives back its slot, then what it held, and writes the row of a run after that. Blood gives both back in one go once the row is out. The commands are the same."
+	},
+	{
+		"case": "auto/many-tokens-wanted|plans/chat_starter/auto",
+		"area": "redis",
+		"path": "main commands",
+		"answered": true,
+		"reason": "TypeScript prices the model it settled on for the log and for the ranking at the same time. When Postgres is slower than Redis, as on a cold cache, it asks for the discount twice; Blood asks once."
+	},
+	{
+		"case": "(limits/tokens/filtered|filtered/.*)-stream",
+		"area": "redis",
+		"path": "main commands",
+		"answered": true,
+		"a": "(mget drizzle:cache:\\S+ drizzle:tables:(discount|provider_routing_settings)\\n?){2}",
+		"b": "\\(absent\\)",
+		"reason": "TypeScript prices a prompt that a filter refused once more for the client of a stream, and asks for the discount again. Blood uses the price it has."
+	},
+	{
+		"case": "refusal/half-a-character",
+		"area": "log",
+		"path": "row\\.(usedModel|requestedModel)",
+		"answered": true,
+		"a": ".*\\\\ud83d.*",
+		"b": ".*\ufffd.*",
+		"reason": "Half a character cannot be stored. TypeScript leaves it to the worker to write U+FFFD for it, Blood does so itself."
+	},
+	{
+		"case": "refusal/half-a-character",
+		"area": "redis",
+		"path": ".*",
+		"answered": true,
+		"reason": "The settings of a model nobody has are cached under a hash of its name, in which half a character is written differently."
+	},
+	{
+		"case": "refusal/half-a-character",
+		"area": "state",
+		"path": "drizzle:.*",
+		"answered": true,
+		"reason": "The settings of a model nobody has are cached under a hash of its name, in which half a character is written differently."
+	},
+	{
+		"case": "format/.*/half-characters.*|kept/half-answer|found/half-a-finish-reason",
+		"area": "log",
+		"path": "row\\.(content|finishReason)",
+		"answered": true,
+		"a": ".*\\\\u(d83d|dc00).*",
+		"b": ".*\ufffd.*",
+		"reason": "Half a character cannot be stored. TypeScript leaves it to the worker to write U+FFFD for it, Blood does so itself."
+	},
+	{
+		"case": "http/body-shorter-than-length",
+		"area": "redis",
+		"path": ".*",
+		"b": "\\(absent\\)",
+		"reason": "TypeScript counts a request against the rate limit as soon as its head is there. Blood begins once the body is complete, so a request that never arrives costs nothing. The client gets the same 400."
+	},
+	{
+		"case": "http/body-shorter-than-length",
+		"area": "state",
+		"path": ".*",
+		"b": "\\(absent\\)",
+		"reason": "TypeScript counts a request against the rate limit as soon as its head is there. Blood begins once the body is complete, so a request that never arrives costs nothing. The client gets the same 400."
+	},
+	{
+		"case": "http/body-shorter-than-length",
+		"area": "mirror",
+		"path": ".*",
+		"b": "\\(absent\\)",
+		"reason": "TypeScript counts a request against the rate limit as soon as its head is there. Blood begins once the body is complete, so a request that never arrives costs nothing. The client gets the same 400."
+	},
+	{
+		"case": "http/body-shorter-than-length",
+		"area": "log",
+		"path": "rows",
+		"a": "1",
+		"b": "0",
+		"reason": "TypeScript logs a request whose client leaves during the upload. Blood begins once the body is complete, so there is no request to log."
+	},
+	{
+		"case": "messages/leaves-stream-before-first",
+		"area": "log",
+		"path": "rows",
+		"a": "0",
+		"b": "1",
+		"reason": "When the client of a streamed message leaves before the answer begins, nobody reads the stream TypeScript makes, so its chat waits for ever: the provider has worked, but no row is written and nothing is charged. Blood ends the chat as it does for clients that leave later."
+	},
+	{
+		"case": "messages/leaves-stream-before-first",
+		"area": "upstream",
+		"path": "header\\.(x-request-id|x-cloud-trace-context|traceparent)",
+		"reason": "The same: these ids are those of the row, and TypeScript has none."
+	},
+	{
+		"case": "messages/leaves-stream-before-first",
+		"area": "redis",
+		"path": "main commands",
+		"reason": "The same: what is asked and counted for the row."
+	},
+	{
+		"case": "messages/leaves-stream-before-first",
+		"area": "state",
+		"path": "(org_activity|spend_cap|drizzle|token_throughput|provider_).*",
+		"reason": "The same: what is asked and counted for the row."
+	},
+	{
+		"case": "guests/guest_frozen/.*",
+		"area": "redis",
+		"path": "main commands",
+		"b": "(mget drizzle:cache:\\S+ drizzle:tables:project\\n?)+",
+		"reason": "TypeScript reads the project next to the wallet, and logs the refusal while that read may still run: then both share it. Blood waits for it, so the log looks at the filled cache."
+	},
+	{
+		"case": "video/(state|read)/machine.*",
+		"area": "upstream",
+		"path": ".*",
+		"reason": "Google's library asks the metadata server for more than it needs, keeps the access token between requests and calls with headers of its own. The signed links, the answers and the statuses are compared and equal."
+	},
+	{
+		"case": "video/provider/gzip",
+		"area": "response",
+		"path": "timed out|extra bytes|framing|complete|header\\.(content-length|Transfer-Encoding)",
+		"reason": "TypeScript announces the length of the packed video and sends the unpacked one, which no client can read. Blood sends it in chunks."
+	},
+	{
+		"case": "video/(client/(reads-slowly|leaves-while-waiting)|provider/(gzip|large))",
+		"area": "state",
+		"path": "drizzle:cache:.*:video-job:.*",
+		"reason": "What is known of a video is kept for two seconds, about as long as this client takes to read it."
+	},
+	{
+		"case": "video/(client/(reads-slowly|leaves-while-waiting)|provider/(gzip|large))",
+		"area": "redis",
+		"path": "main commands",
+		"a": "\\(absent\\)|setex drizzle:cache:\\S*:video-job:.*",
+		"b": "\\(absent\\)|setex drizzle:cache:\\S*:video-job:.*",
+		"reason": "The same: whoever took longer than that the first time asks Postgres again the second time."
+	},
+	{
+		"case": "videos-create/screened/((one-watched|both)/match|no-address)",
+		"area": "database",
+		"path": "changed rows\\.audited\\[0\\]\\.metadata\\.trigger",
+		"a": "\"(image|video)_csam_match\"",
+		"b": "\"(image|video)_csam_match\"",
+		"reason": "The picture and the film are looked at side by side, in both gateways, and whichever finding comes first is the one that blocks the organization."
+	},
+	{
+		"case": "search/routing/some.*",
+		"area": "log",
+		"path": "row\\.retriedByLogId",
+		"reason": "The same: the retry finds nobody left who searches."
+	},
+	{
+		"case": "policies/policy_gdpr/fails-500.*",
+		"area": "log",
+		"path": "row\\.retriedByLogId",
+		"reason": "The same: the policy leaves one provider, so the retry finds nobody."
+	},
+	{
+		"case": "contents/retry/fleeting-.*",
+		"area": "log",
+		"path": "row\\.retriedByLogId",
+		"reason": "The row names the final one, which is never written once no other provider can have the picture. The id is random and stands nowhere else."
+	},
+	{
+		"case": "contents/host/large.*",
+		"area": "upstream",
+		"path": ".*gateway hung up",
+		"reason": "Both stop reading a picture that is too large. Whether its host has sent all of it by then is a race."
+	},
+	{
+		"case": "contents/[a-z-]+/mixed(-stream)?|drawings/hosted/.*|image-endpoints/edit/fetched-two",
+		"area": "upstream",
+		"path": "#\\d+ header\\.(x-cloud-trace-context|traceparent)",
+		"reason": "Pictures of one step are fetched side by side, so which one gets which span is a race."
+	},
+	{
+		"case": "respond/(run|background).*",
+		"area": "redis",
+		"path": "main (command order|place of the slot)",
+		"reason": "A background response starts its chat while the request that asked for it is ending, in both gateways: whether the request gives its slot back before the chat reads this or that depends on which is faster. None is missing and none is more."
+	},
+	{
+		"case": "airside/answer/nothing-(204|304)",
+		"area": "response",
+		"path": "header\\.(C|c)ontent-(L|l)ength",
+		"a": "0|\\(absent\\)",
+		"b": "0|\\(absent\\)",
+		"reason": "Node.js names a length of 0 with a status that has no body. Blood does so in small letters."
+	},
+
+	{
+		"case": "speech/stream/(ended-early|error-later|cut|too-long)(-events)?",
+		"area": "redis",
+		"path": "main (command order|place of the slot)",
+		"reason": "When an answer breaks off, TypeScript ends it and begins its log row at once, so a lookup for the row can leave a moment before the slot is given back. What is written keeps its order."
+	},
+	{
+		"case": "videos-create/leaves/picture",
+		"area": "redis",
+		"path": "main commands",
+		"reason": "The client is gone before the filter begins. TypeScript looks for a key of OpenAI first and asks nobody then; Blood does not look for it."
+	},
+	{
+		"case": "videos-create/leaves/picture",
+		"area": "state",
+		"path": "drizzle:(cache|table_keys):.*",
+		"reason": "The same: what TypeScript has read of that key is in its cache."
+	},
+	{
+		"case": "safety/(logs|rules|jev|openai|fallback|after|through|judged)/.*|speech/filter/.*|videos-create/(filter|leaves|screened)/.*|scans/.*",
+		"area": "redis",
+		"path": "main (command order|place of the slot)",
+		"reason": "What only the log row waits for is judged beside the request, in both gateways: when its commands reach Redis among those of the chat depends on which is faster. None is missing and none is more."
+	},
+	{
+		"case": "scans/.*",
+		"area": "redis",
+		"path": "main commands",
+		"answered": true,
+		"a": "\\(absent\\)",
+		"b": "(get drizzle:cache:\\S+:org-spend(-refunds)?:\\S+\\n?)+",
+		"reason": "A scan asks what the organization has spent, and so does the chat beside it. TypeScript makes one read of those that fall into the same moment; in Blood the scan runs on a thread, and a read that starts after another has ended is made again. Only this one can be more."
+	},
+	{
+		"case": "image-endpoints/(edit|form)/.*",
+		"area": "redis",
+		"path": "main commands",
+		"answered": true,
+		"a": "\\(absent\\)",
+		"b": "((mget drizzle:cache:\\S+ drizzle:tables:provider_key|get drizzle:cache:\\S+:system-setting:content_filter)\\n?)+",
+		"reason": "The same as below, for the pictures of an edit."
+	},
+	{
+		"case": "safety/openai/.*|messages/request-.*picture.*|aisdk/picture.*|smart/brings/.*picture.*|graph/wants/a-look|custom/ask/picture/.*",
+		"area": "redis",
+		"path": "main commands",
+		"answered": true,
+		"a": "\\(absent\\)|lpush log_queue\\S* <log-row>",
+		"b": "(lpush log_queue\\S* <log-row>\\n)?((mget drizzle:cache:\\S+ drizzle:tables:provider_key|get drizzle:cache:\\S+:system-setting:content_filter)\\n?)+",
+		"reason": "The text and every picture go to OpenAI at once, and each call reads the keys and the settings. TypeScript starts them in one turn, so equal reads become one; in Blood they run on threads, and a read that starts after another has ended is made again. Only these two reads can be more."
+	},
+	{
+		"case": "video/scan/(watches.*|closed-and-only-watched|two-at-once/watched|stored/.*)",
+		"area": "redis",
+		"path": "main commands",
+		"answered": true,
+		"a": "\\(absent\\)",
+		"b": "(mget drizzle:cache:\\S+:org:\\S+ drizzle:tables:organization\\n?)+",
+		"reason": "The same for a video that is hashed or screened while it is served: the download, the scan and the hashing each read the organization. TypeScript begins them in one turn, Blood on threads. Only this read can be more."
+	},
+	{
+		"case": "video/(scan/(watches.*|closed-and-only-watched|kept/failed-open-and-only-watched|two-at-once/watched|stored/.*)|(state|read|log|asset)/screened.blocked-and-only-watched)",
+		"area": "redis",
+		"path": "main command(s| order)",
+		"answered": true,
+		"a": "(get video-safety:output:\\S+|set video-hash:output:\\S+ 1 EX 2592000 NX)",
+		"b": "(mget drizzle:cache:\\S+:org:\\S+ drizzle:tables:organization\\n)*(get video-safety:output:\\S+|set video-hash:output:\\S+ 1 EX 2592000 NX)(\\nmget drizzle:cache:\\S+:org:\\S+ drizzle:tables:organization)*",
+		"reason": "The one command that begins such work comes from a thread beside the download, so it can be a place earlier or later. It is there once on both sides."
+	},
+	{
+		"case": "rival-auto/who/smart/key_baseless",
+		"area": "redis",
+		"path": "main commands",
+		"answered": true,
+		"a": "(mget drizzle:cache:\\S+ drizzle:tables:(discount|provider_routing_settings)\\n?)+",
+		"b": "\\(absent\\)",
+		"reason": "TypeScript looks the discount up for the log's comparison and once more for the ranking. Which of these equal reads become one is chance, as with every request for `smart`; this one leaves no row by which the comparison would know it."
+	},
+	{
+		"case": "looked-into/.*",
+		"area": "log",
+		"path": "row\\.(rawResponse|upstreamResponse)\\.details\\.stack",
+		"b": "\\(absent\\)",
+		"reason": "The lines of Node.js where the error came from."
+	},
+	{
+		"case": "looked-into/long-stream",
+		"area": "log",
+		"path": "row\\.upstreamResponse",
+		"reason": "Both stop to keep the stream after the read that brings it over a megabyte. How much one read brings is chance."
+	},
+	{
+		"case": "mix/.*redis-cut.*",
+		"area": "redis",
+		"path": "main command(s| order)",
+		"reason": "What each has on its way when its connections are cut is chance, and entries of the cache are not written while there is none. Answer, provider requests and log row are compared as ever."
+	},
+	{
+		"case": "messages/kept-connection",
+		"area": "redis",
+		"path": "main command order",
+		"reason": "The next request on the connection begins while the row of the one before is written, in both gateways."
+	},
+	{
+		"case": "strays/stand-in/(auto|smart|custom)/(listed|named)",
+		"area": "redis",
+		"path": "main command(s| order)",
+		"reason": "A carrier lists a model called auto, smart or custom, and the caller names a provider and a region. TypeScript also reads what it needs to choose a provider, and does not use it, because there is one deployment."
+	},
+	{
+		"case": "strays/stand-in/(auto|smart|custom)/(listed|named)",
+		"area": "state",
+		"path": "drizzle:.*",
+		"reason": "The entries of those reads."
+	},
+	{
+		"case": "found/no-messages-no-counts(-stream)?",
+		"area": "redis",
+		"path": "main commands",
+		"a": "\\(absent\\)",
+		"b": "mget drizzle:cache:.*",
+		"reason": "A chat without messages, whose provider counts nothing. TypeScript finds nothing to price and does not look up the discounts. Blood asks for them before it knows that; the price is the same."
+	},
+	{
+		"case": "mix/smart\\+session/messages-stream",
+		"area": "redis",
+		"path": "main place of the slot",
+		"reason": "Nobody waits for what is noted of a session once its chat has ended, in both gateways: whether the slot goes back before or after that depends on which is faster."
+	},
+	{
+		"case": "(shared|mix)/.*(coding|responses).*-stream",
+		"area": "redis",
+		"path": "storage command order",
+		"reason": "The response is kept, and the session of the coding tool is noted, once the last event of the chat is out, in both gateways and side by side. The commands are the same."
+	},
+	{
+		"case": ".*",
+		"area": "redis",
+		"path": "main commands",
+		"a": "\\(absent\\)|lpush log_queue_\\w+ <log-row>",
+		"b": "(lpush log_queue_\\w+ <log-row>\\n)?(get drizzle:cache:\\S+:org-spend(-refunds)?:\\S+\\n?)+",
+		"reason": "What an organization has spent is asked for by a chat and by a thread beside it. When both ask at the same moment TypeScript looks once; here each looks for itself."
+	},
+	{
+		"case": "mix/.*redis-full",
+		"area": "mirror",
+		"path": "shape: marker without a copy on (A|B)",
+		"reason": "A full Redis refuses whatever comes next, in both gateways. Which entry that hits first is chance."
+	},
+	{
+		"case": "strays/poor/anthropic",
+		"area": "redis",
+		"path": "main command(s| order)",
+		"a": "\\(absent\\)|mget drizzle:cache:.*|get drizzle:cache:.*",
+		"b": "\\(absent\\)|mget drizzle:cache:.*|get drizzle:cache:.*",
+		"reason": "Two regions are weighed one after the other. A lookup that is still under way is not begun again, in both gateways: whether the second finds the first still at it depends on how fast Postgres is."
+	},
+	{
+		"case": "canceled/guest/.*",
+		"area": "state",
+		"path": "drizzle:cache:.*:wallet-fresh:.*",
+		"reason": "The balance of an empty wallet is kept for two seconds, about as long as these two requests take."
+	},
+	{
+		"case": "video/limit/reached",
+		"area": "response",
+		"path": "header\\.x-ratelimit-reset",
+		"a": "\\d{10}|<now-seconds\\+60s>",
+		"b": "\\d{10}|<now-seconds\\+60s>",
+		"reason": "Once warm, the window is the one the cold run began, at its own second in each gateway."
+	}
+]

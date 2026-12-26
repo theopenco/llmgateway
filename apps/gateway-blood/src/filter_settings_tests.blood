@@ -1,0 +1,36 @@
+/// Checks gateway.filter_settings against testdata/data-settings.json, where TypeScript's schema judged every value
+/// for every setting.
+namespace gateway.filter_settings
+
+priv fn check(values: std.json.DocNode, judged: std.json.DocNode, before: str, after: str) -> u64 needs { std.test.Asserts } fails { std.json.Bad } {
+    let count: u64 = 0
+    let fields = judged.fields()
+    while fields.next(judged) is .Some(field) {
+        let digits = field.value.as_str_bytes() ?? b""
+        std.test.assert_eq(field.key_str(), digits.len(), values.len())
+        for i in 0..digits.len() {
+            let .Some(value) = values.at(i) else { continue }
+            let json = "$before{\"${field.key_str()}\":${std.bytes.to_str(value.raw_bytes()) ?? ""}}$after"
+            let doc = std.json.Doc.parse(json)?
+            std.test.assert_eq(json, is_valid(doc.root()), digits[i] == '1')
+            count += 1
+        }
+    }
+    count
+}
+
+test "settings are taken or dropped like TypeScript does it" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/data-settings.json")?)?
+        let root = doc.root()
+        let .Some(values) = root.get("values") else { return }
+        let .Some(alone) = root.get("alone") else { return }
+        let .Some(inside) = root.get("inside") else { return }
+        let count = check(values, alone, "", "")?
+        let groups = inside.fields()
+        while groups.next(inside) is .Some(group) { count += check(values, group.value, "{\"${group.key_str()}\":", "}")? }
+        assert count > 2_000
+        let list = std.json.Doc.parse("[]")?
+        assert !is_valid(list.root())
+    }
+}

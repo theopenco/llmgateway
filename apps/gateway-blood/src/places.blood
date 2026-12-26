@@ -1,0 +1,58 @@
+/// Finds what a client or a provider has named or numbered: the calls of a stream, the keys of an object. There are a few;
+/// a hundred thousand, which nobody has to mean well by, would keep everybody waiting if each looked through all before it.
+/// `std.Map` is no help there, since its hash is known and names can be picked that fall into one place.
+namespace gateway.places
+
+/// So many are looked through, which is quicker than to keep them in order.
+priv const FEW: u64 = 32
+
+pub struct Places {
+    few: Vec<(str, u64)> = [],
+    many: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+}
+
+/// The name of a number, which is the same for numbers that are the same to JavaScript.
+pub fn of_number(x: f64) -> str { "${if x == 0.0 { 0 } else { x.to_bits() }}" }
+
+pub fn Places.find(p: Places, name: str) -> Option<u64> {
+    for (known, at) in p.few { if known == name { return .Some(at) } }
+    if p.many.is_empty() { .None } else { p.many.get_cloned(name) }
+}
+
+/// From now on `name` is at `at`.
+pub fn Places.put(mut p: Places, move name: str, at: u64) {
+    if p.many.is_empty() {
+        for i in 0..p.few.len() {
+            if p.few[i].0 == name {
+                p.few[i].1 = at
+                return
+            }
+        }
+        if p.few.len() < FEW {
+            p.few.push((name, at))
+            return
+        }
+        for (known, place) in std.mem.take(mut p.few) { p.many.insert(known.clone(), place) }
+    }
+    p.many.insert(move name, at)
+}
+
+/// Whether `name` is new, which is noted at once.
+pub fn Places.adds(mut p: Places, move name: str) -> bool {
+    if p.find(name) is .Some(_) { return false }
+    p.put(move name, 0)
+    true
+}
+
+test "a name is where it was put last, however many there are" {
+    let p = Places {}
+    for i in 0u64..200 {
+        assert p.find("$i") is .None
+        p.put("$i", i)
+        p.put("again", 1_000 + i)
+        assert p.find("$i") == .Some(i) && p.find("again") == .Some(1_000 + i)
+        assert !p.adds("$i") && p.adds("x$i") && !p.adds("x$i")
+    }
+    assert p.find("0") == .Some(0) && p.find("199") == .Some(199) && p.find("200") is .None
+    assert of_number(0.0) == of_number(0.0 * -1.0) && of_number(1.0) != of_number(1.5)
+}

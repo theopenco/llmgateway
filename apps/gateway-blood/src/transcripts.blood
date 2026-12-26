@@ -1,0 +1,228 @@
+/// Speech written down: what each provider is sent and what is made of its answer
+/// (`apps/gateway/src/transcriptions/providers.ts`).
+namespace gateway.transcripts
+
+/// The audio file of a request.
+pub struct File {
+    pub name: str,
+    pub mime: str,
+}
+
+/// `TranscriptionOptions`.
+pub struct Options {
+    pub language: Option<str> = .None,
+    pub diarize: bool = false,
+    pub filler_words: bool = false,
+    pub keyterms: Vec<str> = [],
+    pub url: Option<str> = .None,
+    pub file: Option<File> = .None,
+}
+
+/// Providers with Whisper behind the API of OpenAI.
+priv fn is_whisper(provider: str) -> bool { provider == "groq" || provider == "deepinfra" || provider == "prime-intellect" }
+
+/// `getTranscriptionUpstreamPath`.
+pub fn path_of(provider: str) -> Option<view str> {
+    match provider {
+        "xai" => .Some("/v1/stt"),
+        "elevenlabs" => .Some("/v1/speech-to-text"),
+        "google-ai-studio" => .Some("/v1beta/interactions"),
+        "deepinfra" => .Some("/audio/transcriptions"),
+        "alibaba" => .Some("/api/v1/services/aigc/multimodal-generation/generation"),
+        "groq" | "prime-intellect" | "mistral" => .Some("/v1/audio/transcriptions"),
+        _ => .None,
+    }
+}
+
+/// `getTranscriptionHeaders`: the headers besides those every request to the provider has.
+pub fn headers_of(provider: str, key: str) -> Vec<(str, str)> {
+    match provider {
+        "google-ai-studio" => [("x-goog-api-key", key.clone()), ("Content-Type", "application/json")],
+        "alibaba" => [("Content-Type", "application/json"), ("X-DashScope-SSE", "disable")],
+        _ => [],
+    }
+}
+
+/// `getUnsupportedTranscriptionParam`: a field of the request that the provider cannot serve, or not at its price.
+pub fn unsupported(provider: str, o: Options) -> Option<str> {
+    let has_terms = !o.keyterms.is_empty()
+    if provider == "elevenlabs" && has_terms { return .Some("keyterm") }
+    if (provider == "alibaba" || provider == "mistral") && o.filler_words { return .Some("filler_words") }
+    if !is_whisper(provider) { return .None }
+    if o.diarize { return .Some("diarize") }
+    if o.filler_words { return .Some("filler_words") }
+    if has_terms { return .Some("keyterm") }
+    // Only one of them fetches the audio itself.
+    if o.url is .Some(url) && !url.is_empty() && provider != "groq" { return .Some("url") }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// The request
+// ---------------------------------------------------------------------------
+
+/// `getGeminiAudioMimeType`: the type of audio by what it is said to be, else by its name.
+pub fn mime_of(declared: Option<str>, name: Option<str>) -> Option<str> {
+    if declared is .Some(given) {
+        let bytes: [u8] = given
+        let end = std.text.find(given, ";") ?? given.len()
+        let named = std.bytes.to_str(gateway.completion.trimmed(bytes[..end])) ?? ""
+        let known = known_mime(std.text.ascii_lower_str(named))
+        if known.is_some() { return known }
+    }
+    let .Some(path) = name else { return .None }
+    let end: u64 = 0
+    while end < path.len() && path.byte(end) != '?' && path.byte(end) != '#' { end += 1 }
+    let dot = end
+    while dot > 0 && path.byte(dot - 1) != '.' { dot -= 1 }
+    if dot == 0 { return .None }
+    let ending: str = path[dot..end].clone()
+    let found = match std.text.ascii_lower_str(ending) {
+        "wav" => "audio/wav",
+        "mp3" => "audio/mp3",
+        "aif" | "aiff" => "audio/aiff",
+        "aac" => "audio/aac",
+        "ogg" | "oga" => "audio/ogg",
+        "flac" => "audio/flac",
+        "mpeg" | "mpga" => "audio/mpeg",
+        "m4a" | "mp4" => "audio/m4a",
+        "opus" => "audio/opus",
+        "webm" => "audio/webm",
+        _ => return .None,
+    }
+    .Some(found)
+}
+
+priv fn known_mime(name: str) -> Option<str> {
+    match name {
+        "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => .Some("audio/wav"),
+        "audio/x-aiff" => .Some("audio/aiff"),
+        "audio/x-flac" => .Some("audio/flac"),
+        "audio/x-m4a" | "audio/mp4" => .Some("audio/m4a"),
+        "video/webm" => .Some("audio/webm"),
+        "video/ogg" => .Some("audio/ogg"),
+        "audio/wav" | "audio/mp3" | "audio/aiff" | "audio/aac" | "audio/ogg" | "audio/flac" | "audio/mpeg" | "audio/m4a" | "audio/opus" | "audio/webm" => .Some(name.clone()),
+        _ => .None,
+    }
+}
+
+/// Whether the provider takes JSON and not a form.
+pub fn takes_json(provider: str) -> bool { provider == "google-ai-studio" || provider == "alibaba" }
+
+priv fn push_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    gateway.js.push_str(mut out, value)
+}
+
+priv fn push_audio(mut out: std.bytes.Bytes, audio: [u8]) {
+    let from = out.len()
+    let size = std.enc.base64_encoded_len(audio.len(), .Standard)
+    out.resize(from + size, 0)
+    let _ = std.enc.base64_encode_into(audio, .Standard, mut out.slice_mut(from, from + size))
+}
+
+priv fn chosen_mime(o: Options) -> Option<str> { if o.file is .Some(file) { mime_of(.Some(file.mime), .Some(file.name)) } else { mime_of(.None, o.url) } }
+
+priv fn language_of(o: Options) -> str { o.language.clone() ?? "" }
+
+/// The JSON for a provider that [[takes_json]]. `audio` are the bytes of the file, if there is one.
+pub fn push_json(mut out: std.bytes.Bytes, provider: str, model: str, o: Options, audio: [u8]) {
+    push_field(mut out, "{\"model\":", model)
+    if provider == "alibaba" { push_dashscope(mut out, o, audio) } else { push_gemini(mut out, o, audio) }
+}
+
+priv fn push_gemini(mut out: std.bytes.Bytes, o: Options, audio: [u8]) {
+    out.push_str(",\"input\":[{\"type\":\"audio\"")
+    let given = true
+    if o.file.is_some() {
+        out.push_str(",\"data\":\"")
+        push_audio(mut out, audio)
+        out.push_byte('"')
+    } else if o.url is .Some(url) && !url.is_empty() {
+        push_field(mut out, ",\"uri\":", url)
+    } else {
+        given = false
+    }
+    if given && chosen_mime(o) is .Some(mime) { push_field(mut out, ",\"mime_type\":", mime) }
+    out.push_str("}],\"generation_config\":{\"transcription_config\":{\"mode\":{\"type\":\"verbatim\",\"timestamp_granularities\":[\"word\"]")
+    if o.diarize { out.push_str(",\"diarization_mode\":\"speaker\"") }
+    out.push_byte('}')
+    if !language_of(o).is_empty() {
+        push_field(mut out, ",\"language_codes\":[", language_of(o))
+        out.push_byte(']')
+    }
+    if !o.keyterms.is_empty() {
+        out.push_str(",\"custom_vocabulary\":[")
+        for at in 0..o.keyterms.len() { push_field(mut out, if at > 0 { "," } else { "" }, o.keyterms[at]) }
+        out.push_byte(']')
+    }
+    out.push_str("}},\"store\":false}")
+}
+
+priv fn push_dashscope(mut out: std.bytes.Bytes, o: Options, audio: [u8]) {
+    let mime = chosen_mime(o)
+    out.push_str(",\"input\":{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"input_audio\":{\"data\":")
+    if o.file.is_some() {
+        let named = mime.clone() ?? "audio/wav"
+        out.push_str("\"data:")
+        out.push_str(if named == "audio/mp3" { "audio/mpeg" } else { named })
+        out.push_str(";base64,")
+        push_audio(mut out, audio)
+        out.push_byte('"')
+    } else {
+        gateway.js.push_str(mut out, o.url ?? "")
+    }
+    out.push_str("}}]}]},\"parameters\":{")
+    // `wav` when nobody knows; the provider looks into the file anyway.
+    let format = if mime is .Some(found) { found[6..].clone() } else { "wav" }
+    push_field(mut out, "\"format\":", if format == "mpeg" { "mp3" } else { format })
+    if !language_of(o).is_empty() {
+        push_field(mut out, ",\"language_hints\":[", language_of(o))
+        out.push_byte(']')
+    }
+    if o.diarize { out.push_str(",\"speaker_diarization_enabled\":true") }
+    if !o.keyterms.is_empty() {
+        let terms: Vec<gateway.value.Field> = []
+        for term in o.keyterms { gateway.value.set(mut terms, term.clone(), .Number(5.0)) }
+        out.push_str(",\"vocabulary\":")
+        gateway.value.push(mut out, .Object(move terms))
+    }
+    out.push_str("}}")
+}
+
+/// `buildTranscriptionForm`: the text fields of the form in their order, before the file. The file itself goes last under
+/// the name `file`, if there is no URL.
+pub fn form_fields(provider: str, model: str, o: Options) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = [(if provider == "elevenlabs" { "model_id" } else { "model" }, model.clone())]
+    let language = language_of(o)
+    let url_name = "url"
+    if provider == "elevenlabs" {
+        if !language.is_empty() { fields.push(("language_code", language)) }
+        if o.diarize { fields.push(("diarize", "true")) }
+        if !o.filler_words { fields.push(("no_verbatim", "true")) }
+        url_name = "source_url"
+    } else if provider == "mistral" {
+        if !language.is_empty() { fields.push(("language", language)) }
+        if o.diarize {
+            fields.push(("diarize", "true"))
+            fields.push(("timestamp_granularities", "segment"))
+        }
+        for term in o.keyterms { fields.push(("context_bias", term.clone())) }
+        url_name = "file_url"
+    } else if is_whisper(provider) {
+        fields.push(("response_format", "verbose_json"))
+        fields.push(("timestamp_granularities[]", "word"))
+        if !language.is_empty() { fields.push(("language", language)) }
+    } else {
+        // This provider ignores what comes after the file.
+        if !language.is_empty() {
+            fields.push(("format", "true"))
+            fields.push(("language", language))
+        }
+        if o.diarize { fields.push(("diarize", "true")) }
+        if o.filler_words { fields.push(("filler_words", "true")) }
+        for term in o.keyterms { fields.push(("keyterm", term.clone())) }
+    }
+    if o.url is .Some(url) && !url.is_empty() { fields.push((url_name, url.clone())) }
+    fields
+}

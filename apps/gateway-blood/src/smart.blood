@@ -1,0 +1,700 @@
+/// Which of an organization's models serves a request for `smart`, and at which effort: the port of
+/// `packages/shared/src/smart-routing.ts`, `smart-routing-policy.ts` and `smart-routing-selection.ts`. Nothing here waits:
+/// [[Selection]] says what it has to know next, and [[gateway.smart_run]] asks Redis and the classifier for it.
+namespace gateway.smart
+
+/// Difficulties, price bands and efforts, from the lowest up. A place in this list is a level.
+pub const LEVELS: [str; 3] = ["low", "medium", "high"]
+
+/// The classifier and its questions, as `scripts/export/smart.mjs` found them.
+pub struct Kind {
+    pub provider: str,
+    pub model: str,
+    pub path: str,
+    pub timeout_ms: u64,
+    pub rubric: f64,
+    pub input_price: str,
+    pub request_price: str,
+    /// The least `max_tokens` that leave room for an answer beside the thinking.
+    pub medium_effort_least: f64,
+    pub high_effort_least: f64,
+    /// How many nodes of a dynamic route a request may pass.
+    pub most_hops: u64,
+    /// Names no provider of an organization has.
+    pub reserved_names: Vec<str>,
+    pub questions: gateway.smart_ask.Questions,
+}
+
+pub fn parse_kind(node: std.json.DocNode) -> Kind fails { gateway.catalogue.Invalid } {
+    let .Some(questions) = node.get("questions") else { fail gateway.catalogue.Invalid { field: "questions" } }
+    Kind {
+        provider: gateway.catalogue.text(node, "provider")?,
+        model: gateway.catalogue.text(node, "model")?,
+        path: gateway.catalogue.text(node, "path")?,
+        timeout_ms: gateway.catalogue.optional_count(node, "timeoutMs")? ?? 0,
+        rubric: gateway.catalogue.optional_number(node, "rubricVersion")? ?? 0.0,
+        input_price: gateway.catalogue.text(node, "inputPrice")?,
+        request_price: gateway.catalogue.text(node, "requestPrice")?,
+        medium_effort_least: gateway.catalogue.optional_number(node, "mediumEffortMinMaxTokens")? ?? 0.0,
+        high_effort_least: gateway.catalogue.optional_number(node, "highEffortMinMaxTokens")? ?? 0.0,
+        most_hops: gateway.catalogue.optional_count(node, "mostHops")? ?? 0,
+        reserved_names: gateway.catalogue.texts(node, "reservedNames")?,
+        questions: gateway.smart_ask.parse_questions(questions)?,
+    }
+}
+
+/// How a provider keeps prompts it has read.
+@derive(Copy)
+pub struct Cache {
+    pub idle_seconds: Option<f64> = .None,
+    pub extended_idle_seconds: Option<f64> = .None,
+    pub survives_effort: bool = false,
+}
+
+/// `smartRoutingConfig` of a project or an organization.
+pub struct Config {
+    pub classifier: str,
+    pub models: Vec<str>,
+    pub fallback: Option<str> = .None,
+}
+
+/// Reads the column. None when it is empty.
+pub fn Config.parse(json: str) -> Option<Config> {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let models: Vec<str> = []
+    if root.get("models") is .Some(list) {
+        let items = list.elems()
+        while items.next(list) is .Some(item) { if item.as_str() is .Some(id) { models.push(id) } }
+    }
+    .Some(Config {
+        classifier: if root.get("classifier") is .Some(found) { found.as_str() ?? "" } else { "" },
+        models,
+        fallback: if root.get("fallbackModel") is .Some(found) { found.as_str() } else { .None },
+    })
+}
+
+pub fn Config.classifies(c: Config) -> bool { c.classifier == "jev" }
+
+// ---------------------------------------------------------------------------
+// Candidates and their bands
+// ---------------------------------------------------------------------------
+
+/// A deployment of a candidate with the prices of the catalogue.
+pub struct Priced {
+    pub provider: str,
+    pub input: Option<str> = .None,
+    pub output: Option<str> = .None,
+    pub cached: Option<str> = .None,
+    pub cache_write: Option<str> = .None,
+}
+
+/// A model that can serve the request.
+pub struct Candidate {
+    pub id: str,
+    pub name: str,
+    pub description: Option<str> = .None,
+    /// What it is ranked by.
+    pub price: f64,
+    pub deployments: Vec<Priced> = [],
+}
+
+/// The candidates as the classifier hears of them.
+pub fn choosable(sorted: [Candidate]) -> Vec<gateway.smart_ask.Choosable> {
+    let list: Vec<gateway.smart_ask.Choosable> = []
+    for i in 0..sorted.len() {
+        list.push(gateway.smart_ask.Choosable {
+            id: sorted[i].id.clone(),
+            name: sorted[i].name.clone(),
+            description: sorted[i].description.clone(),
+            band: LEVELS[band_of(i, sorted.len())].clone(),
+        })
+    }
+    list
+}
+
+/// Places of `prices` from the cheapest on. Equals keep their order.
+pub fn by_price(prices: Vec<f64>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..prices.len() {
+        let at = order.len()
+        while at > 0 && prices[order[at - 1]] > prices[i] { at -= 1 }
+        order.insert(at, i) ?? ()
+    }
+    order
+}
+
+/// `assignSmartRoutingBands`: the band of the candidate at `at` of `count` sorted by price. Short lists have no upper bands.
+pub fn band_of(at: u64, count: u64) -> u64 { if count == 0 { 0 } else { std.num.min(2, at * 3 / count) } }
+
+pub fn level_of(name: Option<view str>) -> Option<u64> {
+    let .Some(text) = name else { return .None }
+    for i in 0..LEVELS.len() { if LEVELS[i] == text { return .Some(i) } }
+    .None
+}
+
+/// Below this confidence nobody listens to the classifier's favourite.
+priv const LEAST_CONFIDENCE: f64 = 0.5
+
+/// `selectSmartRoutingCandidate` among candidates sorted by price: the cheapest of the band the verdict names, or the
+/// favourite of a confident classifier if it is in that band. A band nobody is in gives way to the next lower one.
+pub fn pick(sorted: [Candidate], verdict: Option<view Vec<gateway.value.Field>>) -> (u64, Option<u64>) {
+    let .Some(said) = verdict else { return (0, .None) }
+    let target = level_of(gateway.value.text_in(said, "difficulty"))
+    let favourite: Option<view str> = if number_or(said, "bestModelConfidence", 0.0) >= LEAST_CONFIDENCE { gateway.value.text_in(said, "bestModel") } else { .None }
+    let band = if target is .Some(level) { level + 1 } else { 0 }
+    while band > 0 {
+        band -= 1
+        let first: Option<u64> = .None
+        for i in 0..sorted.len() {
+            if band_of(i, sorted.len()) != band { continue }
+            if first is .None { first = .Some(i) }
+            if favourite is .Some(id) && !id.is_empty() && sorted[i].id == id { return (i, .Some(band)) }
+        }
+        if first is .Some(i) { return (i, .Some(band)) }
+    }
+    (0, .None)
+}
+
+/// `Number(fields[key] ?? otherwise)`.
+priv fn number_or(fields: Vec<gateway.value.Field>, key: str, otherwise: f64) -> f64 {
+    let .Some(found) = gateway.value.get_in(fields, key) else { return otherwise }
+    match found {
+        .Undefined | .Null => otherwise,
+        .Number(x) => x,
+        .Bool(on) => if on { 1.0 } else { 0.0 },
+        .Text(text) => gateway.js.number_of(text),
+        .List(_) | .Object(_) => std.f64.NAN,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Policy: when a session looks again, and when it moves
+// ---------------------------------------------------------------------------
+
+/// `SMART_ROUTING_POLICY`.
+priv const SCAN_EVERY_TURNS: f64 = 4.0
+priv const LEAST_CHANGE_CONFIDENCE: f64 = 0.6
+priv const COOLDOWN_TURNS: f64 = 3.0
+priv const SAVINGS_MARGIN: f64 = 0.25
+priv const LEAST_SAVINGS_USD: f64 = 0.005
+priv const MOST_REMAINING_TURNS: f64 = 10.0
+
+/// `SMART_ROUTING_EFFORT_OUTPUT_WEIGHT`: how much is written at a level of effort.
+priv const EFFORT_WEIGHTS: [f64; 3] = [0.5, 1.0, 2.0]
+
+/// `SmartRoutingSessionActivity`: what the requests of a session looked like so far.
+pub struct Activity {
+    pub last_at_ms: f64 = 0.0,
+    pub last_finish_reason: str = "",
+    pub last_provider: str = "",
+    pub last_prompt_tokens: f64 = 0.0,
+    pub used_extended_cache: bool = false,
+    pub requests: f64 = 0.0,
+    pub prompt_tokens: f64 = 0.0,
+    pub cached_tokens: f64 = 0.0,
+    pub output_tokens: f64 = 0.0,
+}
+
+/// `decideSmartRoutingRecheck` for the beginning of a turn.
+priv fn recheck_of(turns_since_check: f64, idle_seconds: Option<f64>, kept_seconds: Option<f64>) -> Option<view str> {
+    if idle_seconds is .Some(idle) && kept_seconds is .Some(kept) && idle > kept { return .Some("cache-expired") }
+    if turns_since_check >= SCAN_EVERY_TURNS { .Some("scan") } else { .None }
+}
+
+priv struct Workload {
+    prompt_per_turn: f64,
+    output_per_turn: f64,
+    hit_rate: f64,
+    context: f64,
+}
+
+priv fn money(text: Option<str>) -> Option<gateway.decimal.Decimal> { if text is .Some(price) { gateway.decimal.parse(price) } else { .None } }
+
+/// The price of a prompt token when `rate` of them come from the cache.
+priv fn blended(p: Priced, rate: f64) -> gateway.decimal.Decimal {
+    let input = money(p.input) ?? gateway.decimal.zero()
+    let cached = money(p.cached) ?? input.clone()
+    cached.times(gateway.decimal.of(rate)).plus(input.times(gateway.decimal.of(1.0 - rate)))
+}
+
+/// What the first request after losing the cache pays on top.
+priv fn rebuilding(p: Priced, w: Workload) -> gateway.decimal.Decimal {
+    let write = money(p.cache_write) ?? money(p.input) ?? gateway.decimal.zero()
+    let more = write.minus(blended(p, w.hit_rate))
+    if !more.is_positive() { return gateway.decimal.zero() }
+    more.times(gateway.decimal.of(w.context))
+}
+
+priv fn turn_cost(p: Priced, w: Workload, output: f64) -> gateway.decimal.Decimal {
+    let written = (money(p.output) ?? gateway.decimal.zero()).times(gateway.decimal.of(output))
+    blended(p, w.hit_rate).times(gateway.decimal.of(w.prompt_per_turn)).plus(written)
+}
+
+/// What the rest of the work costs for a session that stays, and for one that moves.
+@derive(Copy)
+priv struct Economics { stay: f64, moving: f64 }
+
+/// The deployment a candidate is priced at: that of the session's provider, else the cheapest.
+priv fn representative(c: Candidate, provider: Option<view str>) -> Option<u64> {
+    let cheapest: Option<u64> = .None
+    let least: f64 = 0.0
+    if provider is .Some(name) { for i in 0..c.deployments.len() { if c.deployments[i].provider == name { return .Some(i) } } }
+    for i in 0..c.deployments.len() {
+        let .Some(input) = c.deployments[i].input else { continue }
+        let .Some(output) = c.deployments[i].output else { continue }
+        let price = gateway.js.number_of(input) + gateway.js.number_of(output)
+        if cheapest is .None || price < least {
+            cheapest = .Some(i)
+            least = price
+        }
+    }
+    cheapest
+}
+
+/// Where a session is, or could go.
+@derive(Copy)
+priv struct Place { at: u64, band: u64, effort: Option<u64> }
+
+// ---------------------------------------------------------------------------
+// The selection
+// ---------------------------------------------------------------------------
+
+/// Everything known before anybody is asked.
+pub struct Ask {
+    /// Sorted by price, see [[by_price]].
+    pub candidates: Vec<Candidate>,
+    pub config: Config,
+    /// None for a request without a session, or without a classifier.
+    pub in_session: bool = false,
+    /// Whether the organization's compliance policy lets the classifier read prompts, and whether there is credit to pay it.
+    pub is_allowed: bool = true,
+    pub is_billable: bool = true,
+    /// The caller named an effort, which is never changed.
+    pub caller_effort: bool = false,
+    pub now_ms: i64,
+    pub rubric: f64,
+    /// Whether the last message is something the user says.
+    pub ends_with_user: bool = false,
+    /// By provider.
+    pub caches: Vec<(str, Cache)> = [],
+}
+
+/// What has to be found out next.
+pub enum Next {
+    /// The classifier is to rate the request, for the second time if there is a [[gateway.smart_ask.Recheck]].
+    Classify(Option<gateway.smart_ask.Recheck>)
+    /// `SET … NX` of this entry; then [[Selection.claimed]].
+    Claim(str)
+    /// The entry replaces the one of this version; then [[Selection.replaced]].
+    Replace { version: f64, entry: str }
+    /// The session only has to be kept alive.
+    Touch
+    Done
+}
+
+/// How a call of the classifier ended.
+pub struct Rating {
+    /// Whether there was a call at all.
+    pub attempted: bool = false,
+    /// Why there was none.
+    pub skipped: Option<str> = .None,
+    pub verdict: Option<Vec<gateway.value.Field>> = .None,
+    /// The call was billed and has a row in the log.
+    pub is_logged: bool = false,
+}
+
+pub struct Selection {
+    priv ask: Ask,
+    priv saved: Option<Vec<gateway.value.Field>> = .None,
+    priv activity: Option<Activity> = .None,
+    priv at: u64 = 0,
+    priv band: Option<u64> = .None,
+    priv verdict: Option<Vec<gateway.value.Field>> = .None,
+    priv effort: Option<str> = .None,
+    priv is_reused: bool = false,
+    priv trigger: Option<str> = .None,
+    priv work_change: gateway.value.Value = .Undefined,
+    priv kept_reason: Option<str> = .None,
+    priv change: Option<Vec<gateway.value.Field>> = .None,
+    priv used_fallback: bool = false,
+    priv rating: Rating = Rating {},
+    priv next: Vec<gateway.value.Field> = [],
+}
+
+/// What a request does with it.
+pub struct Outcome {
+    /// Place among the candidates.
+    pub at: u64,
+    /// The level of effort for a caller who named none.
+    pub effort: Option<u64>,
+    /// Whether the classifier found it hard.
+    pub is_hard: bool,
+    /// `routingMetadata.smartRouting`.
+    pub decision_json: str,
+    /// Why the session moved, in words for its user.
+    pub change: Option<str>,
+    /// See [[Rating.is_logged]].
+    pub is_logged: bool = false,
+}
+
+pub fn Selection.new(move ask: Ask) -> Selection { Selection { ask: move ask } }
+
+priv fn effort_in(fields: Vec<gateway.value.Field>) -> Option<str> { if gateway.value.text_in(fields, "effort") is .Some(found) { .Some(found.to_owned()) } else { .None } }
+
+priv fn Selection.effort_of(s: Selection, verdict: Option<Vec<gateway.value.Field>>) -> Option<str> {
+    if s.ask.caller_effort { return .None }
+    if verdict is .Some(said) { effort_in(said) } else { .None }
+}
+
+priv fn Selection.band_at(s: Selection, at: u64) -> u64 { band_of(at, s.ask.candidates.len()) }
+
+priv fn Selection.place_of(s: Selection, id: Option<view str>) -> Option<u64> {
+    let .Some(name) = id else { return .None }
+    for i in 0..s.ask.candidates.len() { if s.ask.candidates[i].id == name { return .Some(i) } }
+    .None
+}
+
+/// The first turn, or none of a session at all, when `saved` is none.
+pub fn Selection.begin(mut s: Selection, move saved: Option<Vec<gateway.value.Field>>, move activity: Option<Activity>) -> Next {
+    s.activity = move activity
+    if saved is .None {
+        if !s.ask.config.classifies() { return s.open(Rating {}) }
+        return if s.needless() is .Some(why) { s.open(Rating { skipped: .Some(why) }) } else { .Classify(.None) }
+    }
+    let entry = saved.clone() ?? []
+    s.saved = move saved
+    s.is_reused = true
+    s.verdict = verdict_in(entry)
+    s.effort = if s.ask.caller_effort { .None } else { effort_in(entry) }
+    if s.place_of(gateway.value.text_in(entry, "selectedModel")) is .Some(at) {
+        s.at = at
+        s.band = .Some(s.band_at(at))
+    } else {
+        // The model of the session cannot serve this request: the same verdict among those that can.
+        let (at, band) = pick(s.ask.candidates, if s.verdict is .Some(said) { .Some(said) } else { .None })
+        s.at = at
+        s.band = band
+        s.change = .Some([
+            gateway.value.named("fromModel", gateway.value.or_undefined(gateway.value.get_in(entry, "selectedModel"))),
+            gateway.value.named("toModel", .Text(s.ask.candidates[at].id.clone())),
+            gateway.value.named("fromEffort", gateway.value.or_undefined(gateway.value.get_in(entry, "effort"))),
+            gateway.value.named("toEffort", if s.effort is .Some(effort) { .Text(effort.clone()) } else { .Undefined }),
+            gateway.value.named("reason", .Text("model-unavailable")),
+        ])
+    }
+    if !s.begins_turn() {
+        s.trigger = .Some("mid-turn")
+        return .Touch
+    }
+    let turns_since_check = number_or(entry, "turnsSinceCheck", 0.0) + 1.0
+    let idle: Option<f64> = .None
+    let kept: Option<f64> = .None
+    if s.activity is .Some(past) {
+        idle = .Some((s.ask.now_ms.to_f64() - past.last_at_ms) / 1000.0)
+        let cache = s.cache_of(past.last_provider)
+        kept = if past.used_extended_cache { cache.extended_idle_seconds } else { cache.idle_seconds }
+    }
+    let recheck = recheck_of(turns_since_check, idle, kept)
+    s.trigger = .Some(if recheck is .Some(why) { why.to_owned() } else { "reused" })
+    s.next = entry.clone()
+    gateway.value.set(mut s.next, "selectedModel", .Text(s.ask.candidates[s.at].id.clone()))
+    gateway.value.set(mut s.next, "turnCount", .Number(number_or(entry, "turnCount", 1.0) + 1.0))
+    gateway.value.set(mut s.next, "turnsSinceCheck", .Number(turns_since_check))
+    gateway.value.set(mut s.next, "turnsSinceSwitch", .Number(number_or(entry, "turnsSinceSwitch", 0.0) + 1.0))
+    if recheck is .None { return s.replace() }
+    if s.needless() is .Some(why) { return s.look_again(Rating { skipped: .Some(why) }) }
+    .Classify(.Some(gateway.smart_ask.Recheck {
+        previous: s.verdict.clone() ?? [],
+        model: s.ask.candidates[s.at].id.clone(),
+        effort: s.effort.clone(),
+    }))
+}
+
+/// Why the classifier is not asked. That it has no credential is found out later.
+priv fn Selection.needless(s: Selection) -> Option<str> {
+    if s.ask.candidates.len() < 2 { return .Some("single-candidate") }
+    if !s.ask.is_allowed { return .Some("compliance") }
+    if !s.ask.is_billable { return .Some("no-credits") }
+    .None
+}
+
+priv fn verdict_in(entry: Vec<gateway.value.Field>) -> Option<Vec<gateway.value.Field>> {
+    if gateway.value.get_in(entry, "classification") is .Some(.Object(fields)) { .Some(fields.clone()) } else { .None }
+}
+
+/// `isSmartRoutingTurnBoundary`: a user message after a tool call is said while the agent still works.
+priv fn Selection.begins_turn(s: Selection) -> bool {
+    if !s.ask.ends_with_user { return false }
+    if s.activity is .Some(past) { past.last_finish_reason is "completed" | "length_limit" | "content_filter" } else { true }
+}
+
+priv fn Selection.cache_of(s: Selection, provider: str) -> Cache {
+    for (name, cache) in s.ask.caches { if name == provider { return cache } }
+    Cache {}
+}
+
+/// Takes what the classifier said, or that it said nothing.
+pub fn Selection.rated(mut s: Selection, move rating: Rating) -> Next { if s.saved is .None { s.open(move rating) } else { s.look_again(move rating) } }
+
+priv fn Selection.open(mut s: Selection, move rating: Rating) -> Next {
+    s.verdict = rating.verdict.clone()
+    s.rating = move rating
+    let fallback: Option<u64> = .None
+    if s.verdict is .None && s.ask.config.classifies() && s.ask.config.fallback is .Some(id) && !id.is_empty() { fallback = s.place_of(.Some(id)) }
+    if fallback is .Some(at) {
+        s.at = at
+        s.band = .Some(s.band_at(at))
+        s.used_fallback = true
+    } else {
+        let (at, band) = pick(s.ask.candidates, if s.verdict is .Some(said) { .Some(said) } else { .None })
+        s.at = at
+        s.band = band
+    }
+    s.effort = s.effort_of(s.verdict)
+    if !s.ask.in_session { return .Done }
+    s.trigger = .Some("initial")
+    let .Some(said) = s.verdict.clone() else { return .Done }
+    let entry: Vec<gateway.value.Field> = [
+        gateway.value.named("version", .Number(1.0)),
+        gateway.value.named("classification", .Object(without_cost(said))),
+        gateway.value.named("selectedModel", .Text(s.ask.candidates[s.at].id.clone())),
+        gateway.value.named("effort", if s.effort is .Some(effort) { .Text(effort.clone()) } else { .Undefined }),
+        gateway.value.named("turnCount", .Number(1.0)),
+        gateway.value.named("turnsSinceCheck", .Number(0.0)),
+        gateway.value.named("turnsSinceSwitch", .Number(0.0)),
+        gateway.value.named("lastCheckAt", .Number(s.ask.now_ms.to_f64())),
+    ]
+    .Claim(json_of(entry))
+}
+
+/// The charge belongs to the request that made the call.
+pub fn without_cost(verdict: Vec<gateway.value.Field>) -> Vec<gateway.value.Field> {
+    let kept = verdict.clone()
+    gateway.value.set(mut kept, "cost", .Undefined)
+    kept
+}
+
+pub fn json_of(fields: Vec<gateway.value.Field>) -> str { gateway.value.to_json(.Object(fields.clone())).into_str_lossy() }
+
+priv fn Selection.look_again(mut s: Selection, move rating: Rating) -> Next {
+    // A check without an answer is not repeated before its time.
+    gateway.value.set(mut s.next, "turnsSinceCheck", .Number(0.0))
+    gateway.value.set(mut s.next, "lastCheckAt", .Number(s.ask.now_ms.to_f64()))
+    let said = rating.verdict.clone()
+    s.rating = move rating
+    if said is .Some(verdict) { s.reconsider(verdict) }
+    s.replace()
+}
+
+priv fn Selection.reconsider(mut s: Selection, verdict: Vec<gateway.value.Field>) {
+    s.work_change = gateway.value.or_undefined(gateway.value.get_in(verdict, "workChange"))
+    let (at, band) = pick(s.ask.candidates, .Some(verdict))
+    let proposed_effort = s.effort_of(.Some(verdict.clone()))
+    let current = Place { at: s.at, band: s.band ?? s.band_at(s.at), effort: level_of(if s.effort is .Some(name) { .Some(name) } else { .None }) }
+    let proposed = Place { at, band: band ?? s.band_at(at), effort: level_of(if proposed_effort is .Some(name) { .Some(name) } else { .None }) }
+    let same_effort = (s.effort.clone() ?? "") == (proposed_effort.clone() ?? "")
+    let economics = s.economics(current, proposed, number_or(verdict, "cost", 0.0))
+    let direction = direction_of(current, proposed)
+    let (applies, reason) = s.decide(current, proposed, same_effort, verdict, economics)
+    if !applies {
+        s.kept_reason = .Some(reason)
+        return
+    }
+    let saved = s.saved.clone() ?? []
+    s.change = .Some([
+        gateway.value.named("fromModel", gateway.value.or_undefined(gateway.value.get_in(saved, "selectedModel"))),
+        gateway.value.named("toModel", .Text(s.ask.candidates[at].id.clone())),
+        gateway.value.named("fromEffort", gateway.value.or_undefined(gateway.value.get_in(saved, "effort"))),
+        gateway.value.named("toEffort", if proposed_effort is .Some(effort) { .Text(effort.clone()) } else { .Undefined }),
+        gateway.value.named("direction", .Text(direction)),
+        gateway.value.named("reason", .Text(reason)),
+        gateway.value.named("estimatedStayUsd", if economics is .Some(e) { .Number(e.stay) } else { .Undefined }),
+        gateway.value.named("estimatedSwitchUsd", if economics is .Some(e) { .Number(e.moving) } else { .Undefined }),
+    ])
+    s.at = at
+    s.band = .Some(proposed.band)
+    s.effort = proposed_effort.clone()
+    s.verdict = .Some(verdict.clone())
+    s.is_reused = false
+    gateway.value.set(mut s.next, "classification", .Object(without_cost(verdict)))
+    gateway.value.set(mut s.next, "selectedModel", .Text(s.ask.candidates[at].id.clone()))
+    gateway.value.set(mut s.next, "effort", if proposed_effort is .Some(effort) { .Text(effort.clone()) } else { .Undefined })
+    gateway.value.set(mut s.next, "turnsSinceSwitch", .Number(0.0))
+    gateway.value.set(mut s.next, "lastSwitchAt", .Number(s.ask.now_ms.to_f64()))
+}
+
+/// `estimateSwitchEconomics`. None when a price is not known, which is never read as free.
+priv fn Selection.economics(s: Selection, current: Place, proposed: Place, check_usd: f64) -> Option<Economics> {
+    let past = s.activity.clone()?
+    if past.requests == 0.0 { return .None }
+    let same_model = current.at == proposed.at
+    let here = representative(s.ask.candidates[current.at], .Some(past.last_provider))?
+    let there = representative(s.ask.candidates[proposed.at], if same_model { .Some(past.last_provider) } else { .None })?
+    let from = s.ask.candidates[current.at].deployments[here].clone()
+    let to = s.ask.candidates[proposed.at].deployments[there].clone()
+    if from.input is .None || from.output is .None || to.input is .None || to.output is .None { return .None }
+    let breaks_cache = !same_model || from.provider != to.provider || !s.cache_of(from.provider).survives_effort
+    let turns = std.f64.max(number_or(s.saved.clone() ?? [], "turnCount", 1.0), 1.0)
+    let load = Workload {
+        prompt_per_turn: past.prompt_tokens / turns,
+        output_per_turn: past.output_tokens / turns,
+        hit_rate: if past.prompt_tokens > 0.0 { std.f64.min(1.0, past.cached_tokens / past.prompt_tokens) } else { 0.0 },
+        context: past.last_prompt_tokens,
+    }
+    let left = gateway.decimal.of(std.f64.min(turns, MOST_REMAINING_TURNS))
+    let output = load.output_per_turn
+    if current.effort is .Some(old) && proposed.effort is .Some(new) { output = load.output_per_turn * EFFORT_WEIGHTS[new] / EFFORT_WEIGHTS[old] }
+    let is_warm = !(s.trigger == .Some("cache-expired"))
+    let stay = turn_cost(from, load, load.output_per_turn).times(left)
+    if !is_warm { stay = stay.plus(rebuilding(from, load)) }
+    let moving = turn_cost(to, load, output).times(left).plus(gateway.decimal.of(check_usd))
+    if breaks_cache || !is_warm { moving = moving.plus(rebuilding(to, load)) }
+    .Some(Economics { stay: stay.to_f64(), moving: moving.to_f64() })
+}
+
+/// `switchDirection`.
+priv fn direction_of(current: Place, proposed: Place) -> str {
+    let effort_up = false
+    let effort_down = false
+    if current.effort is .Some(old) && proposed.effort is .Some(new) {
+        effort_up = new > old
+        effort_down = new < old
+    }
+    if proposed.band > current.band || (proposed.band == current.band && effort_up) { return "upgrade" }
+    if proposed.band < current.band || effort_down { "downgrade" } else { "lateral" }
+}
+
+/// `decideSmartRoutingSwitch`: harder work moves up whatever it costs; every other move has to pay.
+priv fn Selection.decide(s: Selection, current: Place, proposed: Place, same_effort: bool, verdict: Vec<gateway.value.Field>, economics: Option<Economics>) -> (bool, str) {
+    if current.at == proposed.at && same_effort { return (false, "unchanged") }
+    let goes_up = direction_of(current, proposed) == "upgrade"
+    let change: str = (gateway.value.text_in(verdict, "workChange") ?? "").to_owned()
+    if change.is_empty() || change == "unclear" { return (false, "work-unclear") }
+    if number_or(verdict, "workChangeConfidence", 0.0) < LEAST_CHANGE_CONFIDENCE { return (false, "low-confidence") }
+    if change == "same" { return (false, "work-unchanged") }
+    if !goes_up && level_of(gateway.value.text_in(verdict, "difficulty")) is .Some(needed) && proposed.band < needed { return (false, "below-required-band") }
+    if goes_up { return if change == "easier" { (false, "work-unclear") } else { (true, "harder-work") } }
+    if change == "harder" { return (false, "work-unclear") }
+    if number_or(s.saved.clone() ?? [], "turnsSinceSwitch", 0.0) + 1.0 < COOLDOWN_TURNS { return (false, "cooldown") }
+    let .Some(e) = economics else { return (false, "unknown-prices") }
+    let stay = gateway.decimal.of(e.stay)
+    let saving = stay.minus(gateway.decimal.of(e.moving))
+    let share = stay.times(gateway.decimal.of(SAVINGS_MARGIN))
+    let least = gateway.decimal.of(LEAST_SAVINGS_USD)
+    let needed = if share.compare(least) is .Less { least } else { share }
+    if saving.compare(needed) is .Greater { (true, "savings") } else { (false, "insufficient-savings") }
+}
+
+/// The version an entry replaces.
+priv fn Selection.version(s: Selection) -> f64 { number_or(s.saved.clone() ?? [], "version", 0.0) }
+
+priv fn Selection.replace(s: Selection) -> Next {
+    let version = s.version()
+    let entry = s.next.clone()
+    gateway.value.set(mut entry, "version", .Number(version + 1.0))
+    .Replace { version, entry: json_of(entry) }
+}
+
+/// Another first turn of the same session was faster: its choice counts for both.
+pub fn Selection.claimed(mut s: Selection, stored: Vec<gateway.value.Field>) { let _ = s.adopt(stored) }
+
+/// What is stored now that the entry should be. Another turn may have decided first.
+pub fn Selection.replaced(mut s: Selection, stored: Vec<gateway.value.Field>) {
+    let is_ours = number_or(stored, "version", std.f64.NAN) == s.version() + 1.0
+        && (gateway.value.text_in(stored, "selectedModel") ?? "") == (gateway.value.text_in(s.next, "selectedModel") ?? "")
+        && (gateway.value.text_in(stored, "effort") ?? "") == (gateway.value.text_in(s.next, "effort") ?? "")
+    if !is_ours && s.adopt(stored) { s.change = .None }
+}
+
+priv fn Selection.adopt(mut s: Selection, entry: Vec<gateway.value.Field>) -> bool {
+    let .Some(at) = s.place_of(gateway.value.text_in(entry, "selectedModel")) else { return false }
+    s.at = at
+    s.band = .Some(s.band_at(at))
+    s.verdict = verdict_in(entry)
+    s.effort = if s.ask.caller_effort { .None } else { effort_in(entry) }
+    s.is_reused = true
+    true
+}
+
+pub fn Selection.model_id(s: Selection, at: u64) -> str { s.ask.candidates[at].id.clone() }
+
+/// What came of it.
+pub fn Selection.outcome(s: Selection) -> Outcome {
+    let said = s.verdict.clone() ?? []
+    Outcome {
+        at: s.at,
+        effort: level_of(if s.effort is .Some(name) { .Some(name) } else { .None }),
+        is_hard: gateway.value.text_in(said, "difficulty") == .Some("high"),
+        decision_json: s.decision(said),
+        change: if s.change is .Some(change) { .Some(describe_change(change)) } else { .None },
+    }
+}
+
+priv fn texts(list: Vec<str>) -> gateway.value.Value {
+    let items: Vec<gateway.value.Value> = []
+    for text in list { items.push(.Text(text.clone())) }
+    .List(items)
+}
+
+priv fn flag(on: bool) -> gateway.value.Value { if on { .Bool(true) } else { .Undefined } }
+
+priv fn field(from: Vec<gateway.value.Field>, key: str) -> gateway.value.Value { gateway.value.or_undefined(gateway.value.get_in(from, key)) }
+
+priv fn Selection.decision(s: Selection, said: Vec<gateway.value.Field>) -> str {
+    let fresh = s.rating.verdict.clone() ?? []
+    let ids: Vec<str> = []
+    for c in s.ask.candidates { ids.push(c.id.clone()) }
+    let effort_source = if s.effort is .Some(_) { "classifier" } else { "caller" }
+    json_of([
+        gateway.value.named("classifier", .Text(s.ask.config.classifier.clone())),
+        gateway.value.named("rubricVersion", if s.ask.config.classifies() { .Number(s.ask.rubric) } else { .Undefined }),
+        gateway.value.named("eligibleModels", texts(s.ask.config.models)),
+        gateway.value.named("candidateModels", texts(ids)),
+        gateway.value.named("difficulty", field(said, "difficulty")),
+        gateway.value.named("difficultyScore", field(said, "difficultyScore")),
+        gateway.value.named("difficultyProbabilities", field(said, "difficultyProbabilities")),
+        gateway.value.named("task", field(said, "task")),
+        gateway.value.named("outputType", field(said, "outputType")),
+        gateway.value.named("bestModel", field(said, "bestModel")),
+        gateway.value.named("bestModelConfidence", field(said, "bestModelConfidence")),
+        gateway.value.named("bestModelProbabilities", field(said, "bestModelProbabilities")),
+        gateway.value.named("band", if s.band is .Some(band) { .Text(LEVELS[band].clone()) } else { .Undefined }),
+        gateway.value.named("selectedModel", .Text(s.ask.candidates[s.at].id.clone())),
+        gateway.value.named("classifierLatencyMs", field(fresh, "latencyMs")),
+        gateway.value.named("classifierCost", field(fresh, "cost")),
+        gateway.value.named("classifierFailed", .Bool(s.rating.attempted && s.rating.verdict is .None)),
+        gateway.value.named("classifierSkipped", if s.rating.skipped is .Some(why) { .Text(why.clone()) } else { .Undefined }),
+        gateway.value.named("usedFallback", flag(s.used_fallback)),
+        gateway.value.named("classifierReused", flag(s.is_reused)),
+        gateway.value.named("trigger", if s.trigger is .Some(trigger) { .Text(trigger.clone()) } else { .Undefined }),
+        gateway.value.named("effort", if s.effort is .Some(effort) { .Text(effort.clone()) } else { .Undefined }),
+        gateway.value.named("effortSource", if s.effort is .Some(_) || s.ask.caller_effort { .Text(effort_source) } else { .Undefined }),
+        gateway.value.named("workChange", s.work_change.clone()),
+        gateway.value.named("keptReason", if s.kept_reason is .Some(why) { .Text(why.clone()) } else { .Undefined }),
+        gateway.value.named("switch", if s.change is .Some(change) { .Object(change.clone()) } else { .Undefined }),
+    ])
+}
+
+/// `describeSmartRoutingSwitch`.
+priv fn describe_change(change: Vec<gateway.value.Field>) -> str {
+    let target: str = (gateway.value.text_in(change, "toModel") ?? "").to_owned()
+    if gateway.value.text_in(change, "toEffort") is .Some(effort) && !effort.is_empty() { target.push(" ($effort effort)") }
+    let from = gateway.value.text_in(change, "fromModel") ?? ""
+    match gateway.value.text_in(change, "reason") ?? "" {
+        "harder-work" => "Switched to $target: the work became harder.",
+        "savings" => "Switched to $target: the remaining work is cheaper there.",
+        "model-unavailable" => "Switched to $target: $from is unavailable for this request.",
+        _ => "Switched to $target.",
+    }
+}
+
+/// The effort to ask for: a high one only when the caller left room for an answer beside the thinking.
+pub fn effort_level(k: Kind, chosen: Option<u64>, is_hard: bool, max_tokens: Option<f64>) -> u64 {
+    let level = chosen ?? (if is_hard { 1 } else { 0 })
+    let .Some(most) = max_tokens else { return level }
+    if level == 2 && most < k.high_effort_least { level = 1 }
+    if level == 1 && most < k.medium_effort_least { level = 0 }
+    level
+}

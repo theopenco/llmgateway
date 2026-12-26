@@ -1,0 +1,72 @@
+/// What [[Registry.chat]] counts of a row of the log, for each way a row is written.
+namespace gateway.metrics
+
+priv const LONGEST_REASON: u64 = 512
+
+/// A request whose client nobody knows. Health probes do not count.
+pub fn no_client_ip() -> Event { .More { name: .NoClientIp, values: "llmgateway-gateway-lifecycle", by: 1.0 } }
+
+priv fn event(model: view str, provider: view str, reason: Option<view str>, unified: view str, streamed: bool, duration_ms: i64) -> Chat {
+    let stored: Option<str> = if reason is .Some(text) { .Some(if text.len() > LONGEST_REASON { text[..std.text.floor_char_boundary(text, LONGEST_REASON)].clone() } else { text.to_owned() }) } else { .None }
+    Chat { model: model.to_owned(), provider: provider.to_owned(), finish_reason: stored, unified: unified.to_owned(), streamed, duration_ms: duration_ms.to_f64() }
+}
+
+priv fn count_of(n: Option<u64>) -> f64 { (n ?? 0).to_f64() }
+
+/// The row [[gateway.log_entry.push]] writes, or [[gateway.log_entry.push_canceled]] with `is_early`.
+pub fn answered(e: gateway.log_entry.Entry, is_early: bool) -> Event {
+    let failed = !is_early && (e.failure.is_some() || e.error_details_json.is_some())
+    let is_canceled = is_early || (!failed && e.canceled)
+    let reason: Option<view str> = if failed { .Some(e.failed_as ?? "upstream_error") } else if is_canceled { .Some("canceled") } else { e.finish_reason }
+    let known: Option<view str> = if failed || is_canceled { .None } else { e.unified }
+    let c = event(e.used_model, e.used_provider, reason, known ?? gateway.log_entry.unified_finish_reason(reason ?? "", e.used_provider), e.streamed, e.duration_ms)
+    if is_early {
+        c.input = count_of(e.settled.costs.prompt_tokens)
+        return .Chat(c)
+    }
+    let first = if e.time_to_first_reasoning_token_ms is .Some(_) { e.time_to_first_reasoning_token_ms } else { e.time_to_first_token_ms }
+    if first is .Some(ms) { c.first_token_ms = .Some(ms.to_f64()) }
+    c.input = count_of(e.settled.usage.prompt_tokens)
+    c.output = count_of(e.settled.usage.completion_tokens)
+    c.reasoning = count_of(e.settled.usage.reasoning_tokens)
+    c.cached = count_of(e.settled.usage.cached_tokens)
+    .Chat(c)
+}
+
+/// The row of an attempt that failed.
+pub fn attempted(e: gateway.log_entry.Entry, a: gateway.log_entry.Attempt) -> Event {
+    let unified = gateway.log_entry.unified_finish_reason(a.finish_reason, e.used_provider)
+    let c = event(e.used_model, e.used_provider, .Some(a.finish_reason), unified, e.streamed, e.duration_ms)
+    if a.finish_reason == "content_filter" && a.stage == .Status { c.input = count_of(e.settled.usage.prompt_tokens) }
+    .Chat(c)
+}
+
+/// The row of a request no provider was asked for. `model` is the one the row shows as used.
+pub fn refused(model: str, reason: str, streamed: bool) -> Event { .Chat(event(model, "llmgateway", .Some(reason), reason, streamed, 0)) }
+
+/// A row an endpoint on the desk has put together.
+pub fn row(fields: Vec<gateway.value.Field>) -> Event {
+    let reason = gateway.value.text_in(fields, "finishReason")
+    let duration: f64 = number(fields, "duration") ?? 0.0
+    let c = event(gateway.log_row.text_of(fields, "usedModel"), gateway.log_row.text_of(fields, "usedProvider"), reason, gateway.log_row.text_of(fields, "unifiedFinishReason"), is_true(fields, "streamed"), 0)
+    c.duration_ms = duration
+    c.first_token_ms = number(fields, "timeToFirstReasoningToken")
+    if c.first_token_ms is .None { c.first_token_ms = number(fields, "timeToFirstToken") }
+    c.input = number(fields, "promptTokens") ?? 0.0
+    c.output = number(fields, "completionTokens") ?? 0.0
+    c.reasoning = number(fields, "reasoningTokens") ?? 0.0
+    c.cached = number(fields, "cachedTokens") ?? 0.0
+    .Chat(c)
+}
+
+priv fn is_true(fields: Vec<gateway.value.Field>, key: str) -> bool { if gateway.value.get_in(fields, key) is .Some(value) { gateway.value.is_truthy(value) } else { false } }
+
+/// Counts of tokens are texts in a row.
+priv fn number(fields: Vec<gateway.value.Field>, key: str) -> Option<f64> {
+    let .Some(value) = gateway.value.get_in(fields, key) else { return .None }
+    match value {
+        .Number(n) => .Some(n),
+        .Text(text) => .Some(gateway.js.number_of(text)),
+        _ => .None,
+    }
+}

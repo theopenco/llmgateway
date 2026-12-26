@@ -1,0 +1,310 @@
+/// Where a chat meets the compliance policies of its organization and its key: which deployments they admit, what is
+/// kept of the request, and the refusal when nobody is left. The rules themselves are in [[gateway.compliance]].
+namespace gateway.policy_gate
+
+pub struct State {
+    /// What providers state about themselves; read once somebody asks for something.
+    priv claims: gateway.compliance.Claims = gateway.compliance.Claims.none(),
+    /// What the organization states about its own provider that serves the request.
+    priv attestation: Option<(gateway.compliance.DataPolicy, Option<str>)> = .None,
+    /// Whether `auto` had anybody before the policies were asked, and after.
+    priv was_offered: bool = false,
+    priv is_admitted: bool = false,
+    priv own_reason: Option<str> = .None,
+    /// What the caller is told once the block is recorded.
+    priv message: str = "",
+}
+
+pub fn State.new() -> State { State {} }
+
+/// A block that is recorded for the organization to see. TypeScript waits for that before it answers.
+pub struct Job {
+    pub organization_id: str,
+    pub key_id: str,
+    pub model: str,
+}
+
+pub fn run(mut d: gateway.desk.Desk, job: Job) needs { gateway.desk.Host } {
+    gateway.svc_account.log_compliance_block(mut d, job.organization_id, .Some(job.key_id.clone()), .Some(job.model.clone()))
+}
+
+// What is asked for
+
+pub fn is_policed(c: gateway.chat.Chat) -> bool { organization_policy(c) is .Some(_) || key_policy(c) is .Some(_) }
+
+priv fn organization_policy(c: gateway.chat.Chat) -> Option<view gateway.compliance.Policy> from { c } {
+    if c.organization is .Some(o) && o.policy is .Some(policy) { .Some(policy) } else { .None }
+}
+
+priv fn key_policy(c: gateway.chat.Chat) -> Option<view gateway.compliance.Policy> from { c } {
+    if c.key is .Some(key) && key.policy is .Some(policy) { .Some(policy) } else { .None }
+}
+
+/// `getActiveCompliancePolicy`.
+pub fn active(c: gateway.chat.Chat) -> gateway.compliance.Active {
+    let ours: Option<gateway.compliance.Policy> = if c.organization is .Some(o) { o.policy.clone() } else { .None }
+    let theirs: Option<gateway.compliance.Policy> = if c.key is .Some(key) { key.policy.clone() } else { .None }
+    gateway.compliance.active(ours, theirs)
+}
+
+/// `isZeroDataRetentionEnabled`.
+pub fn keeps_nothing(c: gateway.chat.Chat) -> bool {
+    (if organization_policy(c) is .Some(policy) { policy.zero_retention } else { false }) || (if key_policy(c) is .Some(policy) { policy.zero_retention } else { false })
+}
+
+/// Whether the organization's own keys at `provider` are out of the question, because it may train on what they send
+/// (`blockApiTraining && ownKeyMayTrain`).
+pub fn bars_own_keys(r: gateway.server.Reactor, c: gateway.chat.Chat, provider: str) -> bool {
+    let blocks = (if organization_policy(c) is .Some(policy) { policy.blocks_training } else { false }) || (if key_policy(c) is .Some(policy) { policy.blocks_training } else { false })
+    if !blocks { return false }
+    let .Some(known) = r.catalogue.provider(provider) else { return false }
+    let .Some(facts) = known.compliance else { return false }
+    let .Some(own) = facts.own_key else { return false }
+    own.api_training == .Some(true)
+}
+
+/// Whether the policies let the gateway itself ask `provider` something about the request (`isProviderIdCompliant`).
+pub fn admits(r: gateway.server.Reactor, c: gateway.chat.Chat, provider: str) -> bool {
+    !is_policed(c) || gateway.compliance.admits_provider(active(c), gateway.compliance.Question { provider: provider.clone(), model: "", deny_refs: [], facts: gateway.compliance.facts_of(r.catalogue, c.policy_gate.claims, provider) })
+}
+
+/// Whether they let it look something up there (`isWebSearchEngineCompliant`).
+pub fn admits_engine(r: gateway.server.Reactor, c: gateway.chat.Chat, engine: gateway.web_search.Engine) -> bool {
+    if !is_policed(c) { return true }
+    let facts: Option<gateway.compliance.Facts> = if engine.provider is .Some(provider) { gateway.compliance.facts_of(r.catalogue, c.policy_gate.claims, provider) } else { engine.facts.clone() }
+    gateway.compliance.admits_provider(active(c), gateway.compliance.Question { provider: engine.provider.clone() ?? engine.id.clone(), model: "", deny_refs: [], facts, own_key: false })
+}
+
+// What has to be known
+
+/// Asks what providers state about themselves and which keys the organization has. False without a policy.
+pub fn ask(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    if !is_policed(c) { return false }
+    gateway.chat.to(r, mut c, .Claims)
+    gateway.chat.read(mut r, f, gateway.queries.provider_claims(), gateway.chat.CLAIMS)
+    if !(c.mode is .Credits) { gateway.chat.read(mut r, f, gateway.queries.active_provider_keys(c.organization_id), gateway.chat.ACTIVE_KEYS) }
+    true
+}
+
+pub fn take_rows(mut c: gateway.chat.Chat, rows: std.json.DocNode) { c.policy_gate.claims = gateway.compliance.parse_claims(rows) }
+
+/// Keeps what the organization says about its own provider.
+pub fn attest(mut c: gateway.chat.Chat, said: Option<(gateway.compliance.DataPolicy, Option<str>)>) { c.policy_gate.attestation = said.clone() }
+
+/// `getOwnKeyProviders`: where the organization has a key that may serve the model, whatever its caps say.
+priv fn owners(r: gateway.server.Reactor, c: gateway.chat.Chat, model: str) -> Vec<str> {
+    let list: Vec<str> = []
+    if c.mode is .Credits { return list }
+    let rows = gateway.chat.rows_of(c.active_keys)
+    if gateway.credentials.parse_rows(rows.root()) is .Some(keys) {
+        for key in gateway.choice.near(r, keys) { if gateway.credentials.is_usable(key, r.cfg.base_urls) && gateway.credentials.allows(key, model) { list.push(key.provider.clone()) } }
+    }
+    if gateway.bond.owner_for(r, c, model) is .Some(provider) { list.push(provider) }
+    list
+}
+
+/// The question about a deployment of `model`. TypeScript holds the lists of models against `judged`, which for `auto`
+/// is its own name as long as no model is chosen.
+priv fn question(r: gateway.server.Reactor, c: gateway.chat.Chat, model: view gateway.types.Model, at: u64, judged: str, own: [str]) -> gateway.compliance.Question {
+    let .Some(mapping) = model.providers.get_view(at) else { return question_about(r, c, "", .None, judged, own) }
+    let provider: str = mapping.provider_id.clone()
+    let asked = question_about(r, c, provider, mapping.data_policy.clone(), judged, own)
+    // An own provider among the catalogue's is asked about by what it says itself.
+    if c.rivals.of(at) is .Some(rival) && provider == "custom" {
+        asked.own_key = false
+        asked.custom_name = .Some(rival.name.clone())
+        if rival.attestation is .Some((data, headquarters)) {
+            asked.attestation = .Some(data.clone())
+            asked.attested_headquarters = headquarters.clone()
+        }
+    }
+    asked
+}
+
+/// The same about `provider`, whatever it says of the model in `mapping`.
+priv fn question_about(r: gateway.server.Reactor, c: gateway.chat.Chat, provider: str, mapping: Option<gateway.compliance.Override>, judged: str, own: [str]) -> gateway.compliance.Question {
+    let asked = gateway.compliance.Question {
+        provider: provider.clone(),
+        model: judged.clone(),
+        deny_refs: gateway.compliance.deny_refs(r.catalogue, judged),
+        facts: gateway.compliance.facts_of(r.catalogue, c.policy_gate.claims, provider),
+        mapping: mapping.clone(),
+        own_key: false,
+        custom_name: c.custom.provider.clone(),
+    }
+    for id in own { if id == provider { asked.own_key = true } }
+    if c.policy_gate.attestation is .Some((data, headquarters)) {
+        asked.attestation = .Some(data.clone())
+        asked.attested_headquarters = headquarters.clone()
+    }
+    asked
+}
+
+priv fn reasons_of(policy: gateway.compliance.Active, asked: gateway.compliance.Question) -> Vec<gateway.choose.Exclusion> {
+    let list: Vec<gateway.choose.Exclusion> = []
+    for name in gateway.compliance.failures(policy, asked) { if gateway.choose.Exclusion.of_policy(name) is .Some(why) { list.push(why) } }
+    list
+}
+
+// A model the caller named
+
+/// What the policies leave of a pool.
+priv struct Ruling {
+    allowed: Vec<u64> = [],
+    expanded: Vec<u64> = [],
+    /// Providers that dropped out, with the reasons.
+    dropped: Vec<(str, Vec<gateway.choose.Exclusion>)> = [],
+    message: Option<str> = .None,
+}
+
+/// `enforceCompliancePolicy`: takes out what the policies do not admit. What the caller is told when the request can go
+/// to nobody, or not to `used`.
+pub fn enforce(r: gateway.server.Reactor, c: gateway.chat.Chat, mut pool: gateway.choose.Pool, used: Option<str>) -> Option<str> {
+    let ruling = judge(r, c, pool, used)
+    pool.allowed = ruling.allowed.clone()
+    pool.allowed_expanded = ruling.expanded.clone()
+    for (provider, why) in ruling.dropped { for one in why { gateway.choose.record(mut pool.filtered, provider, one) } }
+    ruling.message
+}
+
+priv fn judge(r: gateway.server.Reactor, c: gateway.chat.Chat, pool: gateway.choose.Pool, used: Option<str>) -> Ruling {
+    let policy = active(c)
+    let model = pool.model
+    let own = owners(r, c, model.id)
+    let found = Ruling {}
+    let asked: Vec<gateway.compliance.Question> = []
+    for at in pool.allowed {
+        let one = question(r, c, model, at, model.id, own)
+        if gateway.compliance.admits_provider(policy, one) && gateway.compliance.admits_model(policy, one) { found.allowed.push(at) }
+        asked.push(one)
+    }
+    for at in pool.allowed_expanded {
+        let one = question(r, c, model, at, model.id, own)
+        if gateway.compliance.admits_provider(policy, one) && gateway.compliance.admits_model(policy, one) { found.expanded.push(at) }
+    }
+    let left = gateway.choose.providers_of(model, found.allowed)
+    for one in asked {
+        if left.contains(one.provider) { continue }
+        let why: Vec<gateway.choose.Exclusion> = [.Policy]
+        why.append_move(reasons_of(policy, one))
+        found.dropped.push((one.provider.clone(), why))
+    }
+    let blocked: Option<str> = if used is .Some(provider) && provider != "llmgateway" && provider != "custom" && !admits_first(r, c, policy, pool, provider, own) { .Some(provider.clone()) } else { .None }
+    if !found.allowed.is_empty() && blocked is .None { return found }
+    let about: Vec<gateway.compliance.Question> = []
+    for one in asked { if blocked is .None || blocked == .Some(one.provider.clone()) { about.push(one.clone()) } }
+    found.message = .Some(gateway.compliance.block_message(model.id, gateway.compliance.own_key_reason(policy, about)))
+    found
+}
+
+/// Whether the policies admit a provider as its first deployment of the model has it, which is what TypeScript asks about
+/// one that was named.
+priv fn admits_first(r: gateway.server.Reactor, c: gateway.chat.Chat, policy: gateway.compliance.Active, pool: gateway.choose.Pool, provider: str, own: [str]) -> bool {
+    if gateway.choose.first_of(pool, provider) is .Some(at) { return gateway.compliance.admits_provider(policy, question(r, c, pool.model, at, pool.model.id, own)) }
+    // It has none where the caller wants it.
+    gateway.compliance.admits_provider(policy, question_about(r, c, provider, .None, pool.model.id, own))
+}
+
+// auto
+
+/// Which deployments of a candidate the policies rule out, with the reasons. `None` without a policy.
+pub fn ruled_out(r: gateway.server.Reactor, c: gateway.chat.Chat, pool: gateway.choose.Pool) -> Option<Vec<gateway.choose.Barred>> {
+    let policy = active(c)
+    if policy.is_open() { return .None }
+    let model = pool.model
+    let own = owners(r, c, model.id)
+    let itself = question(r, c, model, 0, model.id, own)
+    let is_listed = gateway.compliance.admits_model(policy, itself)
+    let judged = gateway.smart_chat.asked_name(c)
+    let list: Vec<gateway.choose.Barred> = []
+    for at in pool.expanded {
+        // An own provider is asked about by the model's name from the start, with its own word on it.
+        let is_own = c.rivals.of(at) is .Some(_)
+        let one = question(r, c, model, at, if is_own { model.id } else { judged }, own)
+        if (is_listed || is_own) && gateway.compliance.admits_provider(policy, one) && gateway.compliance.admits_model(policy, one) { continue }
+        let why: Vec<gateway.choose.Exclusion> = [.PolicyOfOrganization]
+        why.append_move(reasons_of(policy, question(r, c, model, at, model.id, own)))
+        list.push(gateway.choose.Barred { at, why })
+    }
+    .Some(list)
+}
+
+/// Notes what the policies left of a candidate that had `offered` before.
+pub fn note_offer(r: gateway.server.Reactor, mut c: gateway.chat.Chat, pool: gateway.choose.Pool, offered: [u64], barred: [gateway.choose.Barred]) {
+    if offered.is_empty() { return }
+    c.policy_gate.was_offered = true
+    for at in offered {
+        if !barred.any({ out => out.at == at }) {
+            c.policy_gate.is_admitted = true
+            return
+        }
+    }
+    let policy = active(c)
+    let own = owners(r, c, pool.model.id)
+    if c.policy_gate.own_reason is .Some(_) || !gateway.compliance.admits_model(policy, question(r, c, pool.model, 0, pool.model.id, own)) { return }
+    let about: Vec<gateway.compliance.Question> = []
+    for at in offered { if c.rivals.of(at) is .None { about.push(question(r, c, pool.model, at, pool.model.id, own)) } }
+    c.policy_gate.own_reason = gateway.compliance.own_key_reason(policy, about)
+}
+
+/// What the caller of `auto` is told when the policies alone are why no model is left.
+pub fn left_nothing(c: gateway.chat.Chat) -> Option<str> {
+    if !c.policy_gate.was_offered || c.policy_gate.is_admitted { return .None }
+    .Some(gateway.compliance.block_message(gateway.smart_chat.asked_name(c), c.policy_gate.own_reason))
+}
+
+/// The same when they do not admit the model `auto` has chosen: until then they were only asked about its own name. `left`
+/// are the deployments of it the request may still go to.
+pub fn choice_refusal(r: gateway.server.Reactor, c: gateway.chat.Chat, left: [u64]) -> Option<str> {
+    let policy = active(c)
+    if policy.is_open() { return .None }
+    let model = r.catalogue.models[c.choice.model]
+    if gateway.rivals.is_chosen(c) {
+        // By now TypeScript has forgotten what the organization's own provider says about itself. It is used all the
+        // same as long as the policies admit anybody.
+        let own = owners(r, c, model.id)
+        for at in left {
+            let one = question(r, c, model, at, model.id, own)
+            if c.rivals.of(at) is .Some(_) {
+                one.attestation = .None
+                one.attested_headquarters = .None
+            }
+            if gateway.compliance.admits_provider(policy, one) && gateway.compliance.admits_model(policy, one) { return .None }
+        }
+        return .Some(gateway.compliance.block_message(model.id, .None))
+    }
+    if gateway.compliance.admits_model(policy, question(r, c, model, c.choice.used, model.id, [])) { return .None }
+    .Some(gateway.compliance.block_message(model.id, .None))
+}
+
+// An own key that came after the choice
+
+/// The refusal for a provider whose every own key the policies rule out, although the choice knew of none.
+pub fn late_refusal(r: gateway.server.Reactor, c: gateway.chat.Chat, provider: str) -> str {
+    let policy = active(c)
+    let model = gateway.attempt.model_of(r, c)
+    let asked = gateway.compliance.Question {
+        provider: provider.clone(),
+        model: model.clone(),
+        deny_refs: [],
+        facts: gateway.compliance.facts_of(r.catalogue, c.policy_gate.claims, provider),
+    }
+    gateway.compliance.block_message(model, gateway.compliance.own_key_reason(policy, [asked]))
+}
+
+// The refusal
+
+/// Records the block, then refuses the request with `message`.
+pub fn block(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, message: str) {
+    c.policy_gate.message = message.clone()
+    let model = gateway.safety_chat.requested_model(r, c)
+    gateway.chat.to(r, mut c, .PolicyBlock)
+    gateway.errands.send(mut r, f, .PolicyBlock(Job { organization_id: c.organization_id.clone(), key_id: c.key_id.clone(), model }))
+}
+
+/// It is recorded, or could not be.
+pub fn on_blocked(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !(c.step is .PolicyBlock) { return }
+    gateway.chat.refuse(mut c, gateway.auth.Refusal { status: 403, message: c.policy_gate.message.clone() })
+    gateway.chat.advance(mut r, mut c, f)
+}

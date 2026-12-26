@@ -1,0 +1,146 @@
+/// `POST /v1/messages` on the desk: makes a chat of the request and leaves it to a reactor, where
+/// [[gateway.messages_surface]] gives the client Anthropic's format. Mirrors the handler of `anthropic.ts`.
+namespace gateway.messages_route
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left }
+{
+    if !is_json(gateway.svc_account.header(c, "content-type") ?? "") { fail gateway.auth.Refusal { status: 415, message: "Unsupported Media Type", early: true } }
+    let body = gateway.desk.body(mut d, mut c)?
+    let chat = read(mut d, mut c, body)?
+    let headers = inner_headers(mut d, mut c, chat)
+    let inner = gateway.desk.Inner { origin: "messages", has_cache_markers: chat.has_markers }
+    let surface = gateway.messages_surface.State.new(chat.streamed, chat.model.clone())
+    gateway.desk.ride(mut d, mut c, move headers, move chat.body, move inner, .Messages(surface))
+}
+
+/// Zod's middleware reads a body only of a type it knows: `/^application\/([a-z-\.]+\+)?json(;\s*[a-zA-Z0-9\-]+\=([^;]+))*$/i`.
+pub fn is_json(content_type: str) -> bool {
+    let text = std.text.ascii_lower_str(content_type)
+    if !text.starts_with("application/") { return false }
+    let end = text.find(";") catch { std.NotFound { .. } => text.len() }
+    let kind: view str = text[12..end]
+    if kind != "json" {
+        if !kind.ends_with("+json") || kind.len() == 5 { return false }
+        for i in 0..(kind.len() - 5) {
+            let b = kind.byte(i)
+            if !((b >= 'a' && b <= 'z') || b == '-' || b == '.') { return false }
+        }
+    }
+    let at = end
+    while at < text.len() {
+        at += 1
+        let stop = text.find_from(";", at) catch { std.NotFound { .. } => text.len() }
+        let pair = gateway.completion.trimmed_start(std.bytes.of_str(text)[at..stop])
+        let equals = std.bytes.find_byte(pair, 0, pair.len(), '=')
+        if equals == 0 || equals + 1 >= pair.len() { return false }
+        for b in pair[..equals] { if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false } }
+        at = stop
+    }
+    true
+}
+
+/// The chat a body asks for.
+priv fn read(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, body: [u8]) -> gateway.messages_request.Lowered
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let mark: [u8; 3] = b"\xef\xbb\xbf"
+    let given: [u8] = if std.bytes.starts_with(body, mark) { body[3..] } else { body }
+    // JavaScript puts U+FFFD where a body is not UTF-8.
+    let mended: str = if std.bytes.is_valid_utf8(given) { "" } else { std.text.from_utf8_lossy(given) }
+    let json: [u8] = if mended.is_empty() { given } else { std.bytes.of_str(mended) }
+    let is_marked = gateway.value.may_hold_halves(json)
+    let copy = if is_marked { gateway.halves.mark(json) } else { std.bytes.Bytes.new() }
+    let text: [u8] = if is_marked { copy } else { json }
+    let doc = std.json.Doc.parse_bytes_with(text, gateway.messages.JSON) catch { std.json.Bad { .. } => fail gateway.refuse.malformed_json() }
+    if !gateway.messages_schema.accepts(doc.root()) {
+        let given = gateway.value.from_node(doc.root())
+        let why = gateway.messages_refusal.explain(given) catch { gateway.zod.Broken {} => fail gateway.refuse.unexpected() }
+        if why is .Some(refusal) {
+            gateway.desk.tell(d, gateway.journal.warn("Invalid Messages API request").json("issues", refusal.issues).text("path", c.path).text("method", c.method))
+            let error = gateway.svc_log.ClientError { api_origin: "messages", message: refusal.message.clone(), cause: refusal.cause.clone(), body: given }
+            gateway.svc_log.log_gateway_client_error(mut d, mut c, error)
+            fail gateway.auth.Refusal { status: 400, message: refusal.message.clone(), early: true, is_told: true }
+        }
+    }
+    look_up(mut d, c)?
+    gateway.messages_request.lower(doc.root(), std.bytes.of_str(all_of(c, "anthropic-beta") ?? ""), is_marked, mut d.entropy) catch { fault => fail gateway.messages_surface.refused(fault) }
+}
+
+/// TypeScript asks who is calling to know how much it may write to its own log (`shouldRetainPayloadLogs`). The rows
+/// are the ones the chat needs next, so asking here fills the cache for it, and a database that is away is told here.
+priv fn look_up(mut d: gateway.desk.Desk, c: gateway.desk.Call) needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let .Some(token) = gateway.svc_account.parse_api_token(c) else { return }
+    let .Some(key) = gateway.svc_account.find_api_key_by_token(mut d, token)? else { return }
+    let .Some(project) = gateway.svc_account.find_project_by_id(mut d, key.project_id)? else { return }
+    let _ = gateway.svc_account.find_organization_by_id(mut d, project.organization_id)?
+}
+
+// ---------------------------------------------------------------------------
+// Headers
+// ---------------------------------------------------------------------------
+
+/// A header as `Headers.get` has it: all lines of that name together. None when there is none.
+priv fn all_of(c: gateway.desk.Call, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for header in c.headers {
+        if !std.text.eq_ignore_ascii_case(header.name, name) { continue }
+        found = if found is .Some(before) { .Some("$before, ${header.value}") } else { .Some(header.value.clone()) }
+    }
+    found
+}
+
+/// What the inner chat has to know of the request. TypeScript sends some headers empty when the client sent none.
+priv fn inner_headers(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, chat: gateway.messages_request.Lowered) -> Vec<gateway.desk.Header> needs { gateway.desk.Host } {
+    let request_id = request_id_of(mut d, mut c)
+    let out: Vec<gateway.desk.Header> = [gateway.desk.Header { name: "content-type", value: "application/json" }, gateway.desk.Header { name: "x-request-id", value: request_id }]
+    for name in ["authorization", "x-api-key", "user-agent", "x-source", "x-debug", "http-referer"] {
+        out.push(gateway.desk.Header { name: name.clone(), value: all_of(c, name) ?? "" })
+    }
+    for name in [d.cfg.client_ip_header.clone(), "origin", "x-no-fallback", "x-no-cache"] {
+        if name.is_empty() { continue }
+        if all_of(c, name) is .Some(value) && (!value.is_empty() || name.starts_with("x-no-") || name == "origin") { out.push(gateway.desk.Header { name: name.clone(), value }) }
+    }
+    let seen: Vec<str> = []
+    for header in c.headers {
+        let name = std.text.ascii_lower_str(header.name)
+        // The gateway sets this one itself.
+        if !name.starts_with("x-llmgateway-") || name == THINKING || seen.contains(name) { continue }
+        seen.push(name.clone())
+        out.push(gateway.desk.Header { name: name.clone(), value: all_of(c, name) ?? "" })
+    }
+    if session_of(c, chat) is .Some(session) { out.push(gateway.desk.Header { name: "x-session-id", value: session }) }
+    if chat.thinks_by_budget { out.push(gateway.desk.Header { name: THINKING, value: "enabled" }) }
+    out
+}
+
+/// Tells the chat that the client asked for thinking by a budget, which some models only refuse in Anthropic's words.
+pub const THINKING: str = "x-llmgateway-thinking-type"
+
+/// The session the client names in a header, else in the body.
+priv fn session_of(c: gateway.desk.Call, chat: gateway.messages_request.Lowered) -> Option<str> {
+    for name in ["x-session-id", "x-session-affinity", "session_id", "session-id"] {
+        if all_of(c, name) is .Some(value) {
+            let session = value.trim()
+            if !session.is_empty() { return .Some(session) }
+        }
+    }
+    chat.session.clone()
+}
+
+/// `resolveRequestId`: the id the answer has already, else the client's, else a new one, which the answer then gets.
+priv fn request_id_of(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> str needs { gateway.desk.Host } {
+    c.was_read = true
+    let name: str = "x-request-id: "
+    let at = c.lines.find(name) catch { std.NotFound { .. } => c.lines.len() }
+    if at < c.lines.len() {
+        let end = c.lines.find_from("\r\n", at) catch { std.NotFound { .. } => c.lines.len() }
+        return c.lines[(at + name.len())..end].clone()
+    }
+    let id = (all_of(c, "x-request-id") ?? "").trim()
+    if id.is_empty() { id = gateway.ids.short_id(mut d.entropy, 40) }
+    c.lines.push("x-request-id: $id\r\n")
+    id
+}

@@ -1,0 +1,155 @@
+/// Checks whole requests to `/v1/embeddings` and `/v1/moderations` against testdata/embeddings-cases.json, which the compiled
+/// TypeScript produced: refusals, what the provider is sent, and what its answer becomes for the client and the log.
+namespace gateway.embeddings_tests
+
+priv fn cells(value: Option<view gateway.value.Value>) -> Vec<gateway.value.Value> { if value is .Some(.List(items)) { items.clone() } else { [] } }
+
+priv fn text(value: gateway.value.Value, key: str) -> str { if gateway.value.text_at(value, key) is .Some(found) { found.to_owned() } else { "" } }
+
+priv fn json(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+priv fn json_at(value: gateway.value.Value, key: str) -> str { json(gateway.value.or_null(gateway.value.get(value, key))) }
+
+priv fn number(value: Option<f64>) -> gateway.value.Value { if value is .Some(x) { .Text(gateway.limits.number_text(x)) } else { .Null } }
+
+priv fn refusal(status: u16, body: std.bytes.Bytes) -> str { "$status ${std.text.from_utf8_lossy(body)}" }
+
+/// What a request came to.
+priv struct Outcome {
+    /// The status and body of the client's answer, when it is made here.
+    answer: Option<str> = .None,
+    asked: str = "null",
+    /// The fields of the row that are made here, `None` when the row belongs to a failed call.
+    row: Option<Vec<gateway.value.Field>> = .None,
+}
+
+/// The status and text of the provider's answer.
+priv fn reply_of(case: gateway.value.Value) -> (u64, str) {
+    let parts = cells(gateway.value.get(case, "reply"))
+    let status: u64 = if parts.get_view(0) is .Some(.Number(x)) { x.to_u64() } else { 0 }
+    (status, if parts.get_view(1) is .Some(.Text(found)) { found.clone() } else { "" })
+}
+
+priv fn embed(catalogue: gateway.catalogue.Catalogue, case: gateway.value.Value) -> Outcome fails { gateway.auth.Refusal, gateway.zod.Broken, std.json.Bad } {
+    let ask = match gateway.embeddings_request.read(gateway.value.parse(std.bytes.of_str(text(case, "body")))?)? {
+        .Wrong(issues) => return Outcome { answer: .Some(refusal(400, gateway.zod.answer(issues))) },
+        .Right(found) => found.clone(),
+    }
+    let .Some(found) = gateway.embeddings_request.find(catalogue, ask.model) else { fail gateway.embeddings_request.no_such_model(ask.model) }
+    let model = catalogue.models[found.model].id.clone()
+    let mapping: view gateway.types.Mapping = catalogue.models[found.model].providers[found.mapping]
+    let provider = mapping.provider_id.clone()
+    let .Some(facts) = mapping.embeds else { return Outcome {} }
+    if gateway.embeddings_request.no_token_ids(ask, provider) is .Some(why) { fail why.clone() }
+    let api = gateway.embeddings_request.api_of(provider)
+    if gateway.embeddings_request.unfit(api, ask, facts, model) is .Some(why) { fail why.clone() }
+
+    let base: str = if provider == "azure" { "https://our-resource.openai.azure.com" } else { "" }
+    let path: str = "/v1"
+    if catalogue.provider(provider) is .Some(known) {
+        path = known.call.open_ai_path.clone()
+        if base.is_empty() && known.call.base_url is .Some(url) { base = url.clone() }
+        if mapping.location is .Some(place) && gateway.credentials.entry(known.call.region_base_urls, place) is .Some(url) { base = url }
+    }
+    let url = gateway.embeddings_request.url(api, ask, facts, base, path, "platform-key", gateway.embeddings_request.Vertex {})
+    let user: Option<str> = if provider == "openai" || provider == "azure" { .Some("org-identifier") } else { .None }
+    let asked = json(.List([.Text(url), gateway.embeddings_request.body(api, ask, facts, facts.model, user)]))
+
+    let (status, said) = reply_of(case)
+    let verdict = gateway.buffered.judge(said, status, "Invalid response from upstream provider", { body => gateway.embeddings_answer.is_valid(api, ask, body) })
+    let messages = gateway.value.named("messages", gateway.embeddings_request.messages(ask.previews()))
+    if !gateway.buffered.is_ok(verdict.status) {
+        return Outcome { asked, row: .Some([messages, gateway.value.named("content", gateway.embeddings_answer.summary(verdict.json))]) }
+    }
+    let a = gateway.embeddings_answer.answer(api, ask, facts, verdict.json, gateway.log_row.used_model(provider, model, mapping.location))
+    let row: Vec<gateway.value.Field> = [
+        messages,
+        gateway.value.named("content", gateway.embeddings_answer.summary(.Object(a.body.clone()))),
+        gateway.value.named("promptTokens", number(a.prompt_tokens)),
+        gateway.value.named("totalTokens", number(a.total_tokens)),
+        gateway.value.named("inputCost", .Number(a.input_cost)),
+        gateway.value.named("requestCost", .Number(a.request_cost)),
+        gateway.value.named("cost", .Number(a.cost)),
+        gateway.value.named("estimatedCost", .Bool(a.is_estimate)),
+    ]
+    let body = a.body.clone()
+    gateway.usage_cost.with_usage_cost(mut body, a.cost, [("input_cost", a.input_cost), ("request_cost", a.request_cost)])
+    Outcome { answer: .Some(refusal(200, gateway.value.to_json(.Object(move body)))), asked, row: .Some(row) }
+}
+
+priv fn moderate(catalogue: gateway.catalogue.Catalogue, case: gateway.value.Value) -> Outcome fails { gateway.zod.Broken, std.json.Bad } {
+    let facts = catalogue.moderations
+    let ask = match gateway.moderations_request.read(facts, gateway.value.parse(std.bytes.of_str(text(case, "body")))?)? {
+        .Wrong(issues) => return Outcome { answer: .Some(refusal(400, gateway.zod.answer(issues))) },
+        .Right(found) => found.clone(),
+    }
+    let asked = json(.List([.Text("https://api.openai.com/v1/moderations"), ask.body()]))
+    let (status, said) = reply_of(case)
+    let body = gateway.moderations_request.said(said)
+    let row: Vec<gateway.value.Field> = [gateway.value.named("messages", ask.messages()), gateway.value.named("content", gateway.moderations_request.content(body))]
+    // An error about our account hides what the provider said, which the service tests cover.
+    if status == 404 { return Outcome { asked, row: .Some(row) } }
+    let answer = if gateway.buffered.is_ok(status) { gateway.moderations_request.answer(facts, body) } else { gateway.moderations_request.error(status.to_u16(), body) }
+    Outcome { answer: .Some(refusal(status.to_u16(), answer)), asked, row: .Some(row) }
+}
+
+/// Compares and counts what differs, so that one run shows all of it.
+priv fn compare(what: str, mine: str, theirs: str, mut wrong: u64) needs { std.sys.Stdio } {
+    if mine == theirs { return }
+    wrong += 1
+    if wrong < 12 { std.sys.Stdio.eprintln("$what\n  blood $mine\n  node  $theirs") }
+}
+
+priv fn compare_all(case: gateway.value.Value, o: Outcome, mut wrong: u64) needs { std.sys.Stdio } {
+    let name = text(case, "body")
+    if o.answer is .Some(answer) {
+        let status: u64 = if gateway.value.get(case, "status") is .Some(.Number(x)) { x.to_u64() } else { 0 }
+        compare("answer to $name", answer, "$status ${text(case, "answer")}", mut wrong)
+    }
+    compare("asked for $name", o.asked, json_at(case, "asked"), mut wrong)
+    let .Some(fields) = o.row else { return }
+    let .Some(theirs) = gateway.value.get(case, "row") else {
+        compare("row of $name", "a row", "none", mut wrong)
+        return
+    }
+    for field in fields { compare("${field.key} of $name", json(field.value), json_at(theirs, field.key), mut wrong) }
+}
+
+test "embeddings are refused, asked for and answered as in TypeScript" {
+    provide { std.sys.Host } {
+        let catalogue = gateway.catalogue.parse(std.bytes.of_str(std.sys.Fs.read_text("catalogue.json")?))?
+        let golden = gateway.value.parse(std.bytes.of_str(std.sys.Fs.read_text("testdata/embeddings-cases.json")?))?
+        let cases = cells(gateway.value.get(golden, "embeddings"))
+        let wrong: u64 = 0
+        for case in cases {
+            let o = embed(catalogue, case) catch {
+                gateway.zod.Broken { .. } => Outcome { answer: .Some("broken schema") },
+                std.json.Bad { .. } => Outcome { answer: .Some("bad JSON") },
+                why => {
+                    let out = std.bytes.Bytes.new()
+                    gateway.refuse.push_body(mut out, why)
+                    gateway.halves.unmark(mut out, 0)
+                    Outcome { answer: .Some(refusal(why.status, out)) }
+                },
+            }
+            compare_all(case, o, mut wrong)
+        }
+        assert wrong == 0
+        assert cases.len() > 300
+    }
+}
+
+test "moderations are refused, asked for and answered as in TypeScript" {
+    provide { std.sys.Host } {
+        let catalogue = gateway.catalogue.parse(std.bytes.of_str(std.sys.Fs.read_text("catalogue.json")?))?
+        let golden = gateway.value.parse(std.bytes.of_str(std.sys.Fs.read_text("testdata/embeddings-cases.json")?))?
+        let cases = cells(gateway.value.get(golden, "moderations"))
+        let wrong: u64 = 0
+        for case in cases {
+            let o = moderate(catalogue, case) catch { _ => Outcome { answer: .Some("unreadable") } }
+            compare_all(case, o, mut wrong)
+        }
+        assert wrong == 0
+        assert cases.len() > 30
+    }
+}

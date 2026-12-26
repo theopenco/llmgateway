@@ -1,0 +1,647 @@
+/// What the prompt of a request costs whose client left before the provider had counted it. After every turn its counts
+/// are kept in Redis, two numbers under a key made of a digest of the prompt. A later turn that is canceled finds them: what
+/// that turn left in the provider's cache is read again, the rest is new. Mirrors `canceled-prompt-usage.ts`.
+namespace gateway.prompt_usage
+
+/// What the catalogue says about the cache a deployment keeps of prompts.
+@derive(Copy, Eq)
+pub struct Caching {
+    /// Whether there is a price for writing to it, and one for reading from it.
+    pub is_write_priced: bool = false,
+    pub is_read_priced: bool = false,
+    /// The tokens a prompt needs to be kept.
+    pub least: u64 = 1024,
+    /// Its API keeps only what a request marks (`MARKED_CACHE_PROVIDERS`), always or once a request marks anything.
+    pub keeps_marked: bool = false,
+    pub keeps_marked_if_any: bool = false,
+    /// Pictures have a price of their own.
+    pub prices_pictures: bool = false,
+}
+
+pub fn parse_caching(node: std.json.DocNode) -> Caching fails { gateway.catalogue.Invalid } {
+    Caching {
+        is_write_priced: gateway.completion.is_truthy(node.get("writePriced")),
+        is_read_priced: gateway.completion.is_truthy(node.get("readPriced")),
+        least: gateway.catalogue.optional_count(node, "least")? ?? 1024,
+        keeps_marked: gateway.completion.is_truthy(node.get("keepsMarked")),
+        keeps_marked_if_any: gateway.completion.is_truthy(node.get("keepsMarkedIfAny")),
+        prices_pictures: gateway.completion.is_truthy(node.get("pricesPictures")),
+    }
+}
+
+/// Whose cache a prompt is in. Nothing is shared between two of them.
+pub struct Scope {
+    pub secret: str,
+    pub organization_id: str,
+    /// The customer's own key.
+    pub provider_key_id: Option<str> = .None,
+    /// With stand-ins for halves, as all of the prompt.
+    pub session_id: Option<str> = .None,
+    pub provider: str,
+    /// Its region.
+    pub location: Option<str> = .None,
+    pub model: str,
+    pub caching: Caching,
+    /// The model takes marks but keeps the rest as well (`supportsOpenAIExplicitPromptCache`).
+    pub keeps_more: bool = false,
+    /// The request marks a part of a message with `cache_control`.
+    pub is_marked: bool = false,
+}
+
+/// What a provider reads. Everything is JSON, or empty when the request has none.
+pub struct Prompt {
+    pub messages: str,
+    pub tools: str = "",
+    pub format: str = "",
+    /// The web search, which is not among the tools.
+    pub search: str = "",
+}
+
+/// `prompt` is all of it, the others are parts of that.
+@derive(Copy, Eq)
+pub struct Usage {
+    pub prompt: u64,
+    pub cached: u64 = 0,
+    pub written: u64 = 0,
+    pub written_1h: u64 = 0,
+}
+
+priv const PREFIX: str = "prompt_usage:"
+priv const DOMAIN: str = "llmgw:prompt-usage:v1:"
+/// How long a canceled request waits for Redis.
+priv const RECALL_MS: u64 = 250
+/// So many messages can a turn add before the one before it is not found.
+priv const MOST_NEW: u64 = 64
+/// A shorter prompt says too little about the tokenizer.
+priv const LEAST_FOR_RATIO: u64 = 1000
+/// The step in which a model that keeps more than marks adds to its cache.
+priv const STEP: u64 = 1024
+priv const TTL: u64 = 1800
+priv const MARKED_TTL: u64 = 300
+priv const MARKED_1H_TTL: u64 = 3600
+
+priv fn Scope.keeps_only_marked(s: Scope) -> bool { (s.caching.keeps_marked && s.caching.is_write_priced) || (s.caching.keeps_marked_if_any && s.is_marked) }
+
+/// Whether the provider says what it adds to its cache.
+priv fn Scope.counts_writes(s: Scope) -> bool { s.keeps_more || s.keeps_only_marked() }
+
+/// What a provider that keeps everything by itself holds of a prompt it has read.
+priv fn Scope.kept(s: Scope, prompt: u64) -> u64 { if s.caching.is_read_priced && prompt >= s.caching.least { prompt } else { 0 } }
+
+priv fn tokens_of(chars: u64) -> u64 { (chars + 2) / 4 }
+
+// ---------------------------------------------------------------------------
+// The digest of a prompt
+// ---------------------------------------------------------------------------
+
+/// The prompt up to and with one message.
+priv struct Boundary {
+    digest: str,
+    /// UTF-16 units of text so far.
+    chars: u64,
+    /// Whether there was nothing but text.
+    is_text: bool,
+}
+
+/// Longer texts are hashed as they are, and only their length is in the JSON.
+priv const MOST_INLINE: u64 = 256
+/// How much of a picture or file is read, and how much of its end besides.
+priv const SAMPLE: u64 = 262_144
+priv const TAIL: u64 = 4096
+/// Units that are hashed at once.
+priv const SLICE: u64 = 65_536
+
+priv struct Long {
+    text: str,
+    is_data: bool,
+}
+
+/// Marks for a cache move on to later messages, so they do not count.
+priv fn is_marker(key: str) -> bool { key is "cache_control" | "tool_result_cache_control" | "prompt_cache_breakpoint" }
+
+/// A copy without marks. With `long` texts that are too long go there and leave their length.
+priv fn stripped(value: gateway.value.Value, mut long: Option<Vec<Long>>, in_part: bool) -> gateway.value.Value {
+    match value {
+        .Text(text) => {
+            if long is .None { return .Text(text.clone()) }
+            let length = gateway.halves.len(text)
+            if length <= MOST_INLINE { return .Text(text.clone()) }
+            let list = std.mem.replace(mut long, .None) ?? []
+            list.push(Long { text: text.clone(), is_data: in_part || is_data_url(text) })
+            long = .Some(move list)
+            .Object([gateway.value.named("length", .Number(length.to_f64()))])
+        },
+        .List(items) => {
+            let copy: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+            for item in items { copy.push(stripped(item, mut long, in_part)) }
+            .List(move copy)
+        },
+        .Object(fields) => {
+            let copy: Vec<gateway.value.Field> = Vec.with_capacity(fields.len())
+            // JavaScript visits keys that are indexes first and in their order, and that is the order of the long texts.
+            let indexes: Vec<(u64, u64)> = []
+            for at in 0..fields.len() { if gateway.value.array_index(fields[at].key) is .Some(index) { indexes.push((index, at)) } }
+            if indexes.len() > 1 { indexes.sort_by { a, b => a.0.cmp(b.0) } }
+            for entry in indexes { copy.push(gateway.value.Field { key: fields[entry.1].key.clone(), value: stripped(fields[entry.1].value, mut long, in_part) }) }
+            for field in fields {
+                if is_marker(field.key) || (indexes.len() > 0 && gateway.value.array_index(field.key) is .Some(_)) { continue }
+                copy.push(gateway.value.Field { key: field.key.clone(), value: stripped(field.value, mut long, in_part) })
+            }
+            .Object(move copy)
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+priv fn is_type_byte(b: u8) -> bool { is_word(b) || b == '.' || b == '+' || b == '-' }
+
+/// `/^data:[\w.+-]+\/[\w.+-]+(?:;[^;,]{1,100}){0,5};base64,/`
+pub fn is_data_url(text: str) -> bool {
+    let bytes: [u8] = text
+    if !text.starts_with("data:") { return false }
+    let at: u64 = 5
+    let endings: [u8; 2] = ['/', ';']
+    for ending in endings {
+        let from = at
+        while at < bytes.len() && is_type_byte(bytes[at]) { at += 1 }
+        if at == from || at >= bytes.len() || bytes[at] != ending { return false }
+        if ending == '/' { at += 1 }
+    }
+    for _ in 0..6 {
+        let from = at + 1
+        let end = from
+        while end < bytes.len() && bytes[end] != ';' && bytes[end] != ',' {
+            end += 1
+            if end - from > 400 { return false }
+        }
+        if end >= bytes.len() { return false }
+        let part = bytes[from..end]
+        if bytes[end] == ',' { return std.bytes.eq(part, "base64") }
+        let length = gateway.halves.len(part)
+        if length == 0 || length > 100 { return false }
+        at = end
+    }
+    false
+}
+
+/// `/^(?:data:[^,]{1,300},)?[\w+/=-]{200}/`
+priv fn is_base64(text: str) -> bool {
+    let bytes: [u8] = text
+    if holds_base64(bytes, 0) { return true }
+    if !text.starts_with("data:") { return false }
+    let comma = std.bytes.find_byte(bytes, 5, bytes.len(), ',')
+    if comma == bytes.len() || comma == 5 || comma > 1205 || gateway.halves.len(bytes[5..comma]) > 300 { return false }
+    holds_base64(bytes, comma + 1)
+}
+
+priv fn holds_base64(bytes: [u8], from: u64) -> bool {
+    if bytes.len() < from + 200 { return false }
+    for b in bytes[from..(from + 200)] { if !(is_word(b) || b == '+' || b == '/' || b == '=' || b == '-') { return false } }
+    true
+}
+
+/// The UTF-16 units of a text, a stand-in as the half it means.
+priv fn units_of(text: [u8]) -> Vec<u16> {
+    let units: Vec<u16> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text[at].to_u32()
+        let width: u64 = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+        if at + width > text.len() { break }
+        let code = if width == 1 { c } else if width == 2 { c & 31 } else if width == 3 { c & 15 } else { c & 7 }
+        for b in text[(at + 1)..(at + width)] { code = (code << 6) | (b & 63).to_u32() }
+        at += width
+        if code < 0x10000 {
+            units.push(code.to_u16())
+        } else if gateway.halves.meant_by(code) is .Some(half) {
+            units.push(half)
+        } else {
+            units.push((0xd800 + ((code - 0x10000) >> 10)).to_u16())
+            units.push((0xdc00 + ((code - 0x10000) & 0x3ff)).to_u16())
+        }
+    }
+    units
+}
+
+/// Hashes ASCII as UTF-16.
+priv fn hash_wide(mut hash: std.crypto.Sha256, text: [u8]) {
+    let wide = std.bytes.Bytes.with_capacity(std.num.min(text.len(), SLICE) * 2)
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + SLICE, text.len())
+        wide.clear()
+        for b in text[at..end] {
+            wide.push_byte(b)
+            wide.push_byte(0)
+        }
+        hash.update(wide)
+        at = end
+    }
+}
+
+priv fn hash_units(mut hash: std.crypto.Sha256, units: [u16]) {
+    let wide = std.bytes.Bytes.with_capacity(units.len() * 2)
+    for unit in units {
+        wide.push_byte((unit & 0xff).to_u8())
+        wide.push_byte((unit >> 8).to_u8())
+    }
+    hash.update(wide)
+}
+
+/// Where the unit at `index` of a sample is in a text of `length`.
+priv fn place(length: u64, index: u64) -> u64 { std.num.min((index.to_f64() * (length.to_f64() / SAMPLE.to_f64())).floor().to_u64(), length - 1) }
+
+/// Hashes a text whole, but of a large picture or file only what is spread evenly over it, and its end.
+priv fn hash_long(mut hash: std.crypto.Sha256, long: Long) {
+    let bytes: [u8] = long.text
+    if std.bytes.is_ascii(bytes) {
+        if !long.is_data || bytes.len() <= SAMPLE {
+            hash_wide(mut hash, bytes)
+            return
+        }
+        let sample = std.bytes.Bytes.with_capacity(SAMPLE)
+        for index in 0..SAMPLE { sample.push_byte(bytes[place(bytes.len(), index)]) }
+        hash.update(sample)
+        hash_wide(mut hash, bytes[(bytes.len() - TAIL)..])
+        return
+    }
+    let units = units_of(bytes)
+    if !long.is_data || units.len() <= SAMPLE {
+        hash_units(mut hash, units)
+        return
+    }
+    let sample = std.bytes.Bytes.with_capacity(SAMPLE)
+    for index in 0..SAMPLE { sample.push_byte((units[place(units.len(), index)] & 0xff).to_u8()) }
+    hash.update(sample)
+    hash_units(mut hash, units[(units.len() - TAIL)..])
+}
+
+/// Texts that follow each other count as one: they may have been sent apart only to mark the last.
+priv fn end_text(mut texts: Vec<str>, mut long: Vec<Long>, mut parts: Vec<gateway.value.Value>) {
+    let length: u64 = 0
+    for text in texts { length += gateway.halves.len(text) }
+    if texts.len() > 0 && is_data_url(texts[0]) {
+        let whole: str = ""
+        for text in texts { whole.push(text) }
+        long.push(Long { text: whole, is_data: true })
+    } else {
+        for text in texts { long.push(Long { text: text.clone(), is_data: false }) }
+    }
+    parts.push(.Number(length.to_f64()))
+    texts.clear()
+}
+
+/// The digest of a prompt that goes on with `message` after `previous`.
+priv fn digest_of(previous: str, message: gateway.value.Value) -> str {
+    let long: Vec<Long> = []
+    let parts: Vec<gateway.value.Value> = []
+    let texts: Vec<str> = []
+    match gateway.value.get(message, "content") {
+        .Some(.Text(text)) => texts.push(text.clone()),
+        .Some(.List(items)) => for item in items {
+            if item is .Text(text) {
+                texts.push(text.clone())
+            } else if gateway.value.says(item, "type", "text") {
+                texts.push((gateway.value.text_at(item, "text") ?? "").to_owned())
+            } else {
+                end_text(mut texts, mut long, mut parts)
+                let found: Option<Vec<Long>> = .Some([])
+                let json = gateway.value.to_json(stripped(item, mut found, true)).into_str_lossy()
+                parts.push(.Text(json))
+                for one in found ?? [] { long.push(Long { text: one.text.clone(), is_data: one.is_data }) }
+            }
+        },
+        _ => texts.push(""),
+    }
+    end_text(mut texts, mut long, mut parts)
+    let rest: Vec<gateway.value.Field> = []
+    if message is .Object(fields) { for field in fields { if field.key != "content" { rest.push(field.clone()) } } }
+    let found: Option<Vec<Long>> = .Some([])
+    let outline = gateway.value.to_json(stripped(.Object(move rest), mut found, false)).into_str_lossy()
+    for one in found ?? [] { long.push(Long { text: one.text.clone(), is_data: one.is_data }) }
+    let hash = std.crypto.Sha256.new()
+    hash.update(previous)
+    hash.update(gateway.value.to_json(.List([.List(move parts), .Text(outline)])))
+    for one in long { hash_long(mut hash, one) }
+    std.enc.hex_32(hash.finish())
+}
+
+/// The text a provider reads of a message, with the arguments of the tools it calls, and whether that is all of it.
+priv fn measure(message: gateway.value.Value) -> (u64, bool) {
+    let chars: u64 = 0
+    let is_text = true
+    match gateway.value.get(message, "content") {
+        .Some(.Text(text)) => chars = gateway.halves.len(text),
+        .Some(.List(items)) => for item in items {
+            if gateway.value.text_at(item, "text") is .Some(text) { chars += gateway.halves.len(text) } else { is_text = false }
+        },
+        _ => {},
+    }
+    if gateway.value.get(message, "tool_calls") is .Some(.List(calls)) {
+        for call in calls {
+            let .Some(function) = gateway.value.get(call, "function") else { continue }
+            for key in ["name", "arguments"] { if gateway.value.text_at(function, key) is .Some(text) { chars += gateway.halves.len(text) } }
+        }
+    }
+    (chars, is_text)
+}
+
+priv fn read(json: str) -> gateway.value.Value {
+    if json.is_empty() { return .Undefined }
+    gateway.value.parse_again(json) catch { std.json.Bad { .. } => .Undefined }
+}
+
+/// One boundary for every message.
+priv fn boundaries(prompt: Prompt) -> Vec<Boundary> {
+    let no_long: Option<Vec<Long>> = .None
+    let tools: str = ""
+    let offered = read(prompt.tools)
+    if offered is .List(items) && items.len() > 0 { tools = gateway.value.to_json(stripped(offered, mut no_long, false)).into_str_lossy() }
+    // Plain text is what a provider answers in anyway.
+    let format = read(prompt.format)
+    if gateway.value.says(format, "type", "text") { format = .Null }
+    let hash = std.crypto.Sha256.new()
+    hash.update(tools)
+    hash.update("\n")
+    hash.update(gateway.value.to_json(.List([format, read(prompt.search)])))
+    let digest = std.enc.hex_32(hash.finish())
+    let chars = gateway.halves.len(tools)
+    let is_text = true
+    let found: Vec<Boundary> = []
+    let messages = read(prompt.messages)
+    if messages is .List(items) {
+        for message in items {
+            digest = digest_of(digest, message)
+            let (own, is_own_text) = measure(message)
+            chars += own
+            is_text = is_text && is_own_text
+            found.push(Boundary { digest: digest.clone(), chars, is_text })
+        }
+    }
+    found
+}
+
+priv fn push_or_null(mut list: Vec<gateway.value.Value>, value: Option<str>) { list.push(if value is .Some(text) { .Text(text.clone()) } else { .Null }) }
+
+priv fn Scope.owner(s: Scope) -> str {
+    let owner: Vec<gateway.value.Value> = [.Text(s.organization_id.clone())]
+    push_or_null(mut owner, s.provider_key_id)
+    push_or_null(mut owner, s.session_id)
+    owner.push(.Text(s.provider.clone()))
+    push_or_null(mut owner, s.location)
+    owner.push(.Text(s.model.clone()))
+    let json = gateway.value.to_json(.List(move owner))
+    gateway.halves.unmark(mut json, 0)
+    json.into_str_lossy()
+}
+
+priv fn key_of(s: Scope, owner: str, at: Boundary) -> str { "$PREFIX${std.enc.hex_32(std.crypto.hmac_sha256(s.secret, "$DOMAIN$owner${at.digest}"))}" }
+
+/// The command that keeps a turn. An estimate does not replace what a provider has counted.
+priv fn keep(s: Scope, at: Boundary, prompt: u64, covered: u64, is_hour: bool, is_estimate: bool) -> Vec<str> {
+    let ttl = if !s.keeps_only_marked() { TTL } else if is_hour { MARKED_1H_TTL } else { MARKED_TTL }
+    let command: Vec<str> = ["set", key_of(s, s.owner(), at), "$prompt:$covered", "EX", "$ttl"]
+    if is_estimate { command.push("NX") }
+    command
+}
+
+/// The command that keeps what a provider has counted for a turn until its cache is gone. `searched`: a search has added
+/// text that the next turn does not send.
+pub fn remembered(s: Scope, prompt: Prompt, usage: Usage, searched: bool) -> Option<Vec<str>> {
+    if usage.prompt == 0 { return .None }
+    let turns = boundaries(prompt)
+    let .Some(end) = turns.get_view(turns.len().saturating_sub(1)) else { return .None }
+    let counted = if searched { std.num.min(usage.prompt, tokens_of(end.chars)) } else { usage.prompt }
+    let covered = if s.counts_writes() { usage.cached.saturating_add(usage.written) } else { s.kept(counted) }
+    let is_hour = usage.written_1h > 0 && usage.written_1h >= usage.written
+    .Some(keep(s, end, counted, std.num.min(counted, covered), is_hour, counted < usage.prompt))
+}
+
+// ---------------------------------------------------------------------------
+// What a request has the provider write to its cache
+// ---------------------------------------------------------------------------
+
+/// What follows the last mark, and whether all marks ask for an hour.
+priv struct Written {
+    chars_after: u64 = 0,
+    has_pictures_after: bool = false,
+    is_hour: bool = false,
+}
+
+/// Deeper than this nothing in a body has marks.
+priv const DEEPEST: u64 = 32
+
+/// The mark at the end of an item, with its `ttl`.
+priv fn mark_of(item: gateway.value.Value) -> Option<str> {
+    for (key, name, kind) in [("cache_control", "type", "ephemeral"), ("cachePoint", "type", "default"), ("prompt_cache_breakpoint", "mode", "explicit")] {
+        if gateway.value.get(item, key) is .Some(mark) && gateway.value.says(mark, name, kind) { return .Some((gateway.value.text_at(mark, "ttl") ?? "").to_owned()) }
+    }
+    .None
+}
+
+/// The marks of an item and of the blocks in it.
+priv fn marks_in(item: gateway.value.Value, mut marks: Vec<str>, depth: u64) {
+    if depth > DEEPEST { return }
+    if gateway.value.get(item, "content") is .Some(.List(blocks)) { for block in blocks { marks_in(block, mut marks, depth + 1) } }
+    if mark_of(item) is .Some(ttl) { marks.push(ttl) }
+}
+
+priv fn push_all(mut list: Vec<gateway.value.Value>, value: Option<view gateway.value.Value>) {
+    match value {
+        .Some(.List(items)) => for item in items { list.push(item.clone()) },
+        .Some(.Undefined) | .None => {},
+        .Some(one) => list.push(one.to_owned()),
+    }
+}
+
+/// What follows the last marked block, or everything when nothing is marked.
+priv fn after_last(items: Vec<gateway.value.Value>, depth: u64) -> Vec<gateway.value.Value> {
+    let last: Option<u64> = .None
+    for i in 0..items.len() {
+        let marks: Vec<str> = []
+        marks_in(items[i], mut marks, 0)
+        if !marks.is_empty() { last = .Some(i) }
+    }
+    let after: Vec<gateway.value.Value> = []
+    let from: u64 = 0
+    if last is .Some(at) {
+        from = at + 1
+        if mark_of(items[at]) is .None && depth < DEEPEST {
+            let blocks: Vec<gateway.value.Value> = []
+            push_all(mut blocks, gateway.value.get(items[at], "content"))
+            after = after_last(blocks, depth + 1)
+            push_all(mut after, gateway.value.get(items[at], "tool_calls"))
+        }
+    }
+    for item in items[from..] { after.push(item.clone()) }
+    after
+}
+
+/// A copy without the data of pictures and files.
+priv fn without_data(value: gateway.value.Value, key: str) -> gateway.value.Value {
+    match value {
+        .Text(text) => .Text(if key is "data" | "bytes" | "url" | "image_url" | "file_data" && is_base64(text) { "" } else { text.clone() }),
+        .List(items) => {
+            let copy: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+            for item in items { copy.push(without_data(item, "")) }
+            .List(move copy)
+        },
+        .Object(fields) => {
+            let copy: Vec<gateway.value.Field> = Vec.with_capacity(fields.len())
+            for field in fields { copy.push(gateway.value.Field { key: field.key.clone(), value: without_data(field.value, field.key) }) }
+            .Object(move copy)
+        },
+        _ => value.clone(),
+    }
+}
+
+/// `/"type":"(?:image|image_url|input_image)"|"image":\{/`
+priv fn names_picture(json: [u8]) -> bool {
+    for words in ["\"type\":\"image\"", "\"type\":\"image_url\"", "\"type\":\"input_image\"", "\"image\":{"] { if std.bytes.find(json, 0, json.len(), words) < json.len() { return true } }
+    false
+}
+
+/// None when the request writes nothing. `body` is what the provider was sent.
+priv fn written_by(s: Scope, body: [u8]) -> Option<Written> {
+    if !s.wants_body() { return .None }
+    let sent: gateway.value.Value = gateway.value.parse(body) catch { std.json.Bad { .. } => return .None }
+    if !(sent is .Object(_)) { return .None }
+    let is_explicit = if gateway.value.get(sent, "prompt_cache_options") is .Some(options) { gateway.value.says(options, "mode", "explicit") } else { false }
+    if s.keeps_more && !is_explicit { return .Some(Written {}) }
+    let items: Vec<gateway.value.Value> = []
+    // In the order the provider reads them.
+    for key in ["tools", "toolConfig", "system", "instructions"] { push_all(mut items, gateway.value.get(sent, key)) }
+    let has_messages = if gateway.value.get(sent, "messages") is .Some(found) { !gateway.value.is_nullish(found) } else { false }
+    push_all(mut items, gateway.value.get(sent, if has_messages { "messages" } else { "input" }))
+    let marks: Vec<str> = []
+    for item in items { marks_in(item, mut marks, 0) }
+    if marks.is_empty() { return .None }
+    let written = Written { is_hour: marks.all({ ttl => ttl == "1h" }) }
+    for item in after_last(items, 0) {
+        let json = gateway.value.to_json(without_data(item, ""))
+        written.chars_after += gateway.js.utf16_len(json)
+        written.has_pictures_after = written.has_pictures_after || names_picture(json)
+    }
+    .Some(written)
+}
+
+/// Whether the body matters at all.
+pub fn Scope.wants_body(s: Scope) -> bool { s.caching.is_write_priced && s.counts_writes() }
+
+// ---------------------------------------------------------------------------
+// The estimate
+// ---------------------------------------------------------------------------
+
+/// A canceled request whose prompt nobody counted.
+pub struct Ask {
+    pub scope: Scope,
+    pub prompt: Prompt,
+    /// What the provider was sent, if [[Scope.wants_body]].
+    pub body: std.bytes.Bytes,
+    /// A repeat pays for its search again, so it must not find this one.
+    pub searches: bool,
+    /// The tokens of the pictures and files in the prompt.
+    pub picture_tokens: u64,
+}
+
+pub struct Estimate {
+    pub usage: Usage,
+    /// An earlier turn of the conversation was found.
+    pub continues: bool = false,
+    /// Keeps this turn, since the provider has read it.
+    pub command: Option<Vec<str>> = .None,
+}
+
+/// What an earlier turn left: all of its prompt, and the part of it in the provider's cache.
+@derive(Copy)
+priv struct Turn {
+    prompt: u64,
+    covered: u64,
+}
+
+priv fn count_of(digits: str) -> Option<u64> {
+    if digits.is_empty() || !std.bytes.of_str(digits).all({ b => b >= '0' && b <= '9' }) { return .None }
+    (try std.num.parse_u64(digits)).ok()
+}
+
+/// `/^(\d+):(\d+)$/`
+priv fn turn_of(text: str) -> Option<Turn> {
+    let colon = text.find(":") catch { std.NotFound { .. } => return .None }
+    .Some(Turn { prompt: count_of(text[..colon])?, covered: count_of(text[(colon + 1)..])? })
+}
+
+/// Asks Redis for the longest earlier turn, but not for long.
+pub fn run(mut d: gateway.desk.Desk, ask: Ask) -> Estimate needs { gateway.desk.Host } {
+    let turns = boundaries(ask.prompt)
+    let keys = keys_of(ask.scope, turns)
+    if keys.len() < 2 { return estimate(ask, turns, .None) }
+    let replies: Option<Vec<gateway.desk.Reply>> = try gateway.desk.redis_batch_within(mut d, [keys], RECALL_MS)
+    let values: Vec<Option<str>> = []
+    if replies is .Some(all) && all.get_view(0) is .Some(.List(items)) { for item in items { values.push(item.text()) } }
+    estimate(ask, turns, found_in(values))
+}
+
+/// `mget` for the last turns, the longest first.
+priv fn keys_of(s: Scope, turns: Vec<Boundary>) -> Vec<str> {
+    let command: Vec<str> = ["mget"]
+    let owner = s.owner()
+    let first = turns.len().saturating_sub(MOST_NEW + 1)
+    for i in 0..(turns.len() - first) { command.push(key_of(s, owner, turns[turns.len() - 1 - i])) }
+    command
+}
+
+/// The first turn among the replies, and how many are before it.
+priv fn found_in(values: Vec<Option<str>>) -> Option<(Turn, u64)> {
+    for i in 0..values.len() { if values[i] is .Some(text) && turn_of(text) is .Some(turn) { return .Some((turn, i)) } }
+    .None
+}
+
+/// For tests: the estimate with these replies from Redis, and the command that asks for them.
+pub fn estimated(ask: Ask, replies: Vec<Option<str>>) -> (Vec<str>, Estimate) {
+    let turns = boundaries(ask.prompt)
+    (keys_of(ask.scope, turns), estimate(ask, turns, found_in(replies)))
+}
+
+/// As much of a stretch of text as the conversation's own ratio makes of it.
+priv fn scaled(chars: u64, ratio: f64) -> u64 { (chars.to_f64() / 4.0 * ratio + 0.5).floor().to_u64() }
+
+priv fn estimate(ask: Ask, turns: Vec<Boundary>, recalled: Option<(Turn, u64)>) -> Estimate {
+    let s: view Scope = ask.scope
+    let written = written_by(s, ask.body)
+    let is_hour = written is .Some(w) && w.is_hour
+    let .Some(end) = turns.get_view(turns.len().saturating_sub(1)) else { return Estimate { usage: Usage { prompt: 1 } } }
+    let .Some((turn, back)) = recalled else {
+        // Pictures are a part of the prompt unless the model prices them apart.
+        let pictures = if s.caching.prices_pictures { 0 } else { ask.picture_tokens }
+        let prompt = std.num.max(1u64, tokens_of(end.chars).saturating_add(pictures))
+        let kept: u64 = 0
+        if written is .Some(w) {
+            let writable = prompt.saturating_sub(tokens_of(w.chars_after)).saturating_sub(if w.has_pictures_after { pictures } else { 0 })
+            if writable >= s.caching.least { kept = writable }
+        }
+        let command: Option<Vec<str>> = .None
+        // A repeat finds the prompt in the cache and does not pay for all of it.
+        if !ask.searches { command = .Some(keep(s, end, prompt, if s.counts_writes() { kept } else { s.kept(prompt) }, is_hour, true)) }
+        return Estimate { usage: Usage { prompt, written: kept, written_1h: if is_hour { kept } else { 0 } }, command }
+    }
+    let .Some(at) = turns.get_view(turns.len().saturating_sub(back + 1)) else { return Estimate { usage: Usage { prompt: 1 } } }
+    let before = tokens_of(at.chars)
+    // How the text of this conversation becomes tokens, as far as that is known.
+    let ratio: f64 = 1.0
+    if at.is_text && before >= LEAST_FOR_RATIO {
+        ratio = turn.prompt.to_f64() / before.to_f64()
+        if ratio < 0.25 { ratio = 0.25 }
+        if ratio > 2.0 { ratio = 2.0 }
+    }
+    // Pictures that were added are left out: a canceled request must not cost more than one that was not.
+    let added = scaled(end.chars - at.chars, ratio)
+    let marked = if written is .Some(w) { added.saturating_sub(scaled(w.chars_after, ratio)) } else { 0 }
+    let writable = if turn.covered.saturating_add(marked) >= s.caching.least { marked } else { 0 }
+    let billed = if s.keeps_more && writable < STEP { 0 } else { writable }
+    let prompt = turn.prompt.saturating_add(added)
+    let command: Option<Vec<str>> = .None
+    if added > 0 { command = .Some(keep(s, end, prompt, if s.counts_writes() { turn.covered.saturating_add(writable) } else { s.kept(prompt) }, is_hour, true)) }
+    Estimate { usage: Usage { prompt, cached: turn.covered, written: billed, written_1h: if is_hour { billed } else { 0 } }, continues: true, command }
+}

@@ -1,0 +1,439 @@
+/// One request from its first byte to its last.
+namespace gateway.flight
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Native,
+    /// Its answer is made of that of a chat, see [[gateway.ride]].
+    Ride,
+}
+
+pub struct Flight {
+    pub live: bool = false,
+    pub gen: u32 = 0,
+    pub mode: Mode = .Native,
+    pub conn: u64 = gateway.server.NONE,
+    pub link: u64 = gateway.server.NONE,
+    /// Replies and rows still owed before the flight can move on.
+    pub pending: u64 = 0,
+    pub head_only: bool = false,
+    /// The head of the answer is out.
+    pub is_answered: bool = false,
+    /// The client went away while the request was being worked on.
+    pub left: bool = false,
+    /// It counts against `GATEWAY_MAX_INFLIGHT_REQUESTS`.
+    pub is_counted: bool = false,
+    /// The response is complete, but the client has not taken all of it yet.
+    pub is_over: bool = false,
+    /// What the client sent, once it is gone while its request goes on: a refusal still puts it into the log.
+    pub asked: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The state of a request served here: one, or none while it is being worked on.
+    pub chat: Vec<gateway.chat.Chat> = [],
+    /// The state of a ride, one or none like that of a chat.
+    pub rider: Vec<gateway.ride.Rider> = [],
+    /// Errands on their way, see [[gateway.errands]].
+    pub errands: u64 = 0,
+    /// The log id its caller waits for, the row it got, and whether Redis took that, see [[gateway.desk.Hop]].
+    pub hop: str = "",
+    pub hop_row: str = "",
+    pub is_hop_lost: bool = false,
+    /// The commands that give an organization back the slots a request had at the desk, see [[gateway.ride]].
+    pub slots: Vec<Vec<str>> = [],
+    /// What its answer says to browsers.
+    pub marks: gateway.gates.Marks = gateway.gates.Marks {},
+    /// What the content filter calls the request while it is at it, and whether the request waits for the verdict.
+    pub case: Option<gateway.safety_cases.Number> = .None,
+    /// Who judges under that number.
+    pub parts: gateway.safety_cases.Parts = gateway.safety_cases.Parts {},
+    pub awaits_verdict: bool = false,
+    /// Rooms of the models made for it, see [[gateway.guests]].
+    pub guests: Vec<u64> = [],
+    /// The trace all it causes belongs to, or one without an id.
+    pub trace: gateway.trace.Trace = gateway.trace.Trace { id: "", is_sampled: false },
+    /// What its own spans need until it is answered, and the call to a provider that is under way, when spans are wanted.
+    pub root: Option<gateway.spans.Root> = .None,
+    pub call: Option<gateway.spans.Open> = .None,
+}
+
+/// Notes what the spans of a request need, if anybody wants them: most requests pay for nothing but the question. `trace`
+/// has its own span, `inner` is the span an inner chat lies in.
+pub fn begin_root(mut r: gateway.server.Reactor, f: u64, head: gateway.heads.Head, trace: gateway.trace.Trace, forces: Option<str>, inner: Option<str> = .None) needs { std.sys.Random } {
+    r.flights[f].trace = trace.clone()
+    if !r.cfg.tracing.wants(trace.id, forces) { return }
+    let asked = asked_of(r, r.conns[r.flights[f].conn].rx, head)
+    if inner is .Some(span) {
+        asked.url = "http://localhost/v1/chat/completions"
+        asked.parent = span.clone()
+    }
+    let own = gateway.ids.hex_id(mut r.entropy, 8)
+    r.flights[f].root = .Some(gateway.spans.Root { asked, trace: trace.clone(), own, began_ms: r.now_ms })
+}
+
+/// The request is answered with `status`, which is the end of its spans.
+pub fn end_root(mut r: gateway.server.Reactor, f: u64, status: u16) {
+    let .Some(root) = std.mem.take(mut r.flights[f].root) else { return }
+    for span in move root.answered(wall_ns(r), status) { r.spans.push(move span) }
+}
+
+/// Writes a line about flight `f` to the process log.
+pub fn tell(mut r: gateway.server.Reactor, f: u64, line: gateway.journal.Line) {
+    let notes = std.mem.replace(mut r.notes, std.bytes.Bytes.new())
+    line.push(mut notes, r.cfg.journal, .Some(r.flights[f].trace), r.now_ms)
+    r.notes = notes
+}
+
+/// The time of day. A turn of the reactor is one moment to it.
+priv fn wall_ns(r: gateway.server.Reactor) -> i64 { r.now_ms * 1_000_000 }
+
+/// Begins the span `own` of a call to a provider.
+pub fn begin_call(mut r: gateway.server.Reactor, f: u64, method: str, url: str, own: str) {
+    let trace = r.flights[f].trace.clone()
+    if trace.id.is_empty() || !r.cfg.tracing.records(trace.id) { return }
+    r.flights[f].call = .Some(gateway.spans.Open { call: gateway.spans.Outward { method: method.clone(), url: url.clone() }, trace, own: own.clone(), began_ns: wall_ns(r) })
+}
+
+/// The provider has answered with `status`.
+pub fn mark_call(mut r: gateway.server.Reactor, f: u64, status: u16, peer: str, port: u16) {
+    if r.flights[f].call is .Some(open) {
+        let call = open.clone()
+        call.call.status = status
+        call.call.peer = peer.clone()
+        call.call.peer_port = port
+        r.flights[f].call = .Some(call)
+    }
+}
+
+/// The call is over: whole, given up, or with a flaw.
+pub fn end_call(mut r: gateway.server.Reactor, f: u64, flaw: Option<(str, str)> = .None) {
+    let .Some(open) = std.mem.take(mut r.flights[f].call) else { return }
+    let call = open
+    call.call.flaw = flaw.clone()
+    r.spans.push(call.closed(wall_ns(r)))
+}
+
+/// Starts serving the request at the front of connection `c`.
+pub fn begin(mut r: gateway.server.Reactor, c: u64, head: gateway.heads.Head, body_at: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+{
+    let f = take(mut r, c)
+    r.flights[f].head_only = head.has_method(r.conns[c].rx, "HEAD")
+    if !r.cfg.origins.is_empty() || r.cfg.is_eu {
+        r.flights[f].marks = gateway.gates.marks(r.cfg.origins, gateway.gates.header_in(head.lines(r.conns[c].rx), "origin"), r.cfg.is_eu)
+    }
+    let is_get = r.flights[f].head_only || head.has_method(r.conns[c].rx, "GET")
+    if is_get && gateway.paths.is_at(head, r.conns[c].rx, "/livez") {
+        let trace = trace_lines(mut r, f, head)
+        reply_json(mut r, f, 200, "{\"status\":\"ok\"}", trace)
+        return
+    }
+    // Everything but these and a chat went to the desk, see [[gateway.paths.of]].
+    if is_get {
+        front(mut r, f, head)
+        return
+    }
+    // A request the desk makes for one of its own holds the place that one has.
+    let rides = if r.conns[c].inner is .Some(inner) { !inner.is_detached } else { false }
+    if !rides {
+        if r.running + r.running_elsewhere >= r.cfg.max_inflight {
+            let has_address = names_client(head.lines(r.conns[c].rx), r.cfg.client_ip_header)
+            if !has_address { r.counted.push(gateway.metrics.no_client_ip()) }
+            shed(mut r, f, head)
+            return
+        }
+        r.flights[f].is_counted = true
+        r.running += 1
+    }
+    gateway.chat.begin(mut r, f, head, body_at)
+}
+
+/// Says whether the process is ready, to load balancers and whoever checks which address it takes the client's to be.
+priv fn front(mut r: gateway.server.Reactor, f: u64, head: gateway.heads.Head) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let trace = trace_lines(mut r, f, head)
+    if !r.is_ready {
+        reply_json(mut r, f, 503, gateway.health_routes.STARTING, trace)
+        return
+    }
+    let lines = head.lines(r.conns[r.flights[f].conn].rx)
+    let sent: Option<str> = if gateway.upstream.header(lines, r.cfg.client_ip_header) is .Some(value) { .Some(std.text.from_utf8_lossy(value)) } else { .None }
+    reply_json(mut r, f, 200, gateway.health_routes.front(r.cfg, gateway.chat.first_hop(sent)), trace)
+}
+
+/// Whether these header lines say which address the client has.
+pub fn names_client(lines: [u8], name: str) -> bool {
+    let sent: Option<str> = if gateway.upstream.header(lines, name) is .Some(value) { .Some(std.text.from_utf8_lossy(value)) } else { .None }
+    gateway.chat.first_hop(sent) is .Some(_)
+}
+
+/// Turns a request away while too many are running, so the load balancer hears it at once instead of
+/// watching a connection hang.
+priv fn shed(mut r: gateway.server.Reactor, f: u64, head: gateway.heads.Head) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let lines = "retry-after: 1\r\n${trace_lines(mut r, f, head)}"
+    r.counted.push(.More { name: .Shed, values: "pod", by: 1.0 })
+    reply_json(mut r, f, 529, "{\"error\":{\"message\":\"Gateway overloaded, please retry\",\"type\":\"overloaded\",\"param\":null,\"code\":\"overloaded\"}}", lines)
+}
+
+/// The headers that name the trace of a small request in its answer. Its spans begin here.
+priv fn trace_lines(mut r: gateway.server.Reactor, f: u64, head: gateway.heads.Head) -> str needs { std.sys.Random } {
+    let forces = forces_in(r.conns[r.flights[f].conn].rx, head)
+    let trace = trace_in(mut r, r.flights[f].conn, head, forces)
+    let line = "x-cloud-trace-context: ${trace.id}/${gateway.ids.hex_value(trace.span)};o=${if trace.is_sampled { "1" } else { "0" }}"
+    begin_root(mut r, f, head, trace, forces)
+    "${r.flights[f].marks.vary}$line\r\n${r.flights[f].marks.place}x-trace-id: ${trace.id}\r\n"
+}
+
+/// The trace a request belongs to, that of its caller or a new one, with a span of its own.
+pub fn trace_in(mut r: gateway.server.Reactor, c: u64, head: gateway.heads.Head, forces: Option<str>) -> gateway.trace.Trace needs { std.sys.Random } {
+    let id: str = gateway.trace.parent(header_of(r.conns[c].rx, head, "x-cloud-trace-context"), header_of(r.conns[c].rx, head, "traceparent"))
+    if id.is_empty() { id = gateway.ids.hex_id(mut r.entropy, 16) }
+    let is_sampled = gateway.spans.is_forcing(forces) || gateway.ids.is_sampled(r.cfg.sampled_below, id)
+    gateway.trace.Trace { id, span: gateway.ids.hex_id(mut r.entropy, 8), is_sampled }
+}
+
+priv fn header_of(rx: [u8], head: gateway.heads.Head, name: str) -> Option<[u8]> from { rx } { gateway.upstream.header(head.lines(rx), name) }
+
+/// The header `x-force-trace`, if it says something.
+pub fn forces_in(rx: [u8], head: gateway.heads.Head) -> Option<str> {
+    if header_of(rx, head, "x-force-trace") is .Some(value) && value.len() > 0 { .Some(std.text.from_utf8_lossy(value)) } else { .None }
+}
+
+/// A request as its spans show it.
+priv fn asked_of(r: gateway.server.Reactor, rx: [u8], head: gateway.heads.Head) -> gateway.spans.Asked {
+    let told: Vec<Option<str>> = []
+    for name in ["host", "user-agent", r.cfg.client_ip_header.clone()] {
+        told.push(if header_of(rx, head, name) is .Some(value) { .Some(std.text.from_utf8_lossy(value)) } else { .None })
+    }
+    let path: str = if gateway.paths.target(head, rx) is .Some(read) { read.path.clone() } else { std.text.from_utf8_lossy(head.path(rx)) }
+    let host: str = (told[0].clone() ?? "localhost").clone()
+    let target = head.address(rx)
+    gateway.spans.Asked {
+        method: std.text.from_utf8_lossy(gateway.heads.text_at(rx, head.method)),
+        path,
+        url: "http://$host$target",
+        user_agent: told[1].clone(),
+        client_ip: gateway.chat.first_hop(told[2]),
+        forces: forces_in(rx, head),
+        parent: gateway.trace.parent_span(header_of(rx, head, "x-cloud-trace-context"), header_of(rx, head, "traceparent")),
+    }
+}
+
+/// The name of the line that says how long an answer is. Once a middleware has touched the answer, Hono writes it.
+pub fn length_name(r: gateway.server.Reactor) -> str { if r.cfg.origins.is_empty() { "Content-Length: " } else { "content-length: " } }
+
+/// A new flight for connection `c`.
+pub fn take(mut r: gateway.server.Reactor, c: u64) -> u64 {
+    let f = if r.free_flights.is_empty() {
+        r.flights.push(Flight {})
+        r.flights.len() - 1
+    } else {
+        let last = r.free_flights.len() - 1
+        let slot = r.free_flights[last]
+        r.free_flights.truncate(last)
+        slot
+    }
+    let gen = r.flights[f].gen
+    r.flights[f] = Flight { live: true, gen, conn: c }
+    r.conns[c].flight = f
+    r.active += 1
+    f
+}
+
+/// Frees a flight whose response is complete and lets its connection continue. TypeScript waits for `close`, so a
+/// request counts, and keeps what was reserved for it, until the client has taken all of the response.
+pub fn end(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let c = r.flights[f].conn
+    if c != gateway.server.NONE && !r.flights[f].is_over {
+        gateway.server.flush_conn(mut r, c)
+        if r.flights[f].live && r.flights[f].conn == c && r.conns[c].sent < r.conns[c].tx.len() {
+            forget_answers(mut r, f)
+            r.flights[f].is_over = true
+            return
+        }
+    }
+    gateway.chat.give_back(mut r, f)
+    retire(mut r, f)
+    if c != gateway.server.NONE { gateway.server.finish_response(mut r, c) }
+}
+
+/// Ends what goes on beside a chat: its errands, the content filter and the models made for it.
+pub fn leave_behind(mut r: gateway.server.Reactor, f: u64) {
+    recall(mut r, f)
+    if !r.flights[f].hop.is_empty() {
+        let row = std.mem.take(mut r.flights[f].hop_row)
+        let hop: gateway.desk.Hop = if row.is_empty() { .Nothing } else if r.flights[f].is_hop_lost { .Unpublished } else { .Row(row) }
+        r.outbox.push(.Hop { log_id: std.mem.take(mut r.flights[f].hop), hop })
+    }
+    gateway.safety_chat.end(mut r, f)
+    if r.flights[f].guests.is_empty() { return }
+    let rooms = std.mem.take(mut r.flights[f].guests)
+    gateway.guests.release(mut r, rooms)
+}
+
+priv fn retire(mut r: gateway.server.Reactor, f: u64) {
+    if !r.flights[f].live { return }
+    leave_behind(mut r, f)
+    r.flights[f].live = false
+    for command in std.mem.take(mut r.flights[f].slots) { gateway.chat.send(mut r, command.clone()) }
+    r.flights[f].gen = gateway.net.next_gen(r.flights[f].gen)
+    r.flights[f].conn = gateway.server.NONE
+    r.free_flights.push(f)
+    r.active -= 1
+    uncount(mut r, f)
+}
+
+priv fn uncount(mut r: gateway.server.Reactor, f: u64) {
+    if r.flights[f].is_counted { r.running -= 1 }
+    r.flights[f].is_counted = false
+}
+
+/// Answers with a small JSON body and ends the flight. `headers` are whole lines to add.
+priv fn reply_json(mut r: gateway.server.Reactor, f: u64, status: u16, body: str, headers: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let c = r.flights[f].conn
+    end_root(mut r, f, status)
+    let date = r.date.at(r.now_ms)
+    r.conns[c].tx.push_str("HTTP/1.1 $status ${reason(status)}\r\n${r.flights[f].marks.first}content-type: application/json\r\n$headers")
+    if r.flights[f].head_only { r.conns[c].keep = r.conns[c].keep && !r.conns[c].is_old } else { r.conns[c].tx.push_str("${length_name(r)}${body.len()}\r\n") }
+    r.conns[c].tx.push_str("Date: $date\r\n")
+    push_connection(mut r, c)
+    if !r.flights[f].head_only { r.conns[c].tx.push_str(body) }
+    end(mut r, f)
+}
+
+/// Appends the connection headers Node.js sends, and the blank line.
+priv fn push_connection(mut r: gateway.server.Reactor, c: u64) {
+    r.conns[c].keep = gateway.server.stays(r, c)
+    if r.conns[c].keep {
+        r.conns[c].tx.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=${r.cfg.keep_alive_seconds}\r\n\r\n")
+    } else {
+        r.conns[c].tx.push_str("Connection: close\r\n\r\n")
+    }
+}
+
+/// What Node.js calls the statuses these answers have. It has no name for 529.
+priv fn reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        503 => "Service Unavailable",
+        _ => "unknown",
+    }
+}
+
+/// New bytes on the link of a flight.
+pub fn on_bytes(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let f = r.links[l].owner
+    if !r.links[l].answered {
+        match r.links[l].scan_head(false, true) {
+            .More => return,
+            .Bad => {
+                gateway.server.link_failed(mut r, l, r.links[l].flaw)
+                return
+            },
+            .Ready(head) => if !gateway.chat.on_head(mut r, l, f, head) { return },
+        }
+    }
+    gateway.chat.on_body(mut r, l, f)
+}
+
+/// The upstream closed its side.
+pub fn on_end(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let f = r.links[l].owner
+    let complete = r.links[l].answered && r.links[l].framing is .UntilClose
+    if complete { gateway.chat.on_close(mut r, l, f) } else { gateway.server.link_failed(mut r, l, .Closed) }
+}
+
+/// The link of a flight broke before the response was complete.
+pub fn upstream_failed(mut r: gateway.server.Reactor, f: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.chat.upstream_failed(mut r, f, cause)
+}
+
+/// The client hung up.
+pub fn client_gone(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.flights[f].conn = gateway.server.NONE
+    uncount(mut r, f)
+    if r.flights[f].is_over {
+        end(mut r, f)
+        return
+    }
+    if r.flights[f].mode is .Native && !r.flights[f].rider.is_empty() {
+        gateway.ride.rounds_abandoned(mut r, f)
+        return
+    }
+    // A request the provider already worked on still has to be logged, so it lives on without a client.
+    if r.flights[f].mode is .Native && gateway.chat.client_gone(mut r, f) { return }
+    if r.flights[f].mode is .Ride {
+        gateway.ride.client_gone(mut r, f)
+        return
+    }
+    abandon(mut r, f)
+}
+
+/// Ends a flight whose client is gone and that has nothing left to do.
+pub fn abandon(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll } {
+    let l = r.flights[f].link
+    if l != gateway.server.NONE { gateway.server.drop_link(mut r, l) }
+    retire(mut r, f)
+}
+
+/// The address a flight waited for is known, or will not be.
+pub fn on_address(mut r: gateway.server.Reactor, f: u64, known: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.chat.on_address(mut r, f, known)
+}
+
+/// The pause a flight asked for is over.
+pub fn on_timer(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } { gateway.chat.on_timer(mut r, f) }
+
+/// A step takes too long, if the flight is still at it.
+pub fn on_late(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } { gateway.chat.on_late(mut r, f) }
+
+/// One Redis reply for a flight that asked for it.
+pub fn on_reply(mut r: gateway.server.Reactor, f: u64, gen: u32, part: u16, tape: redis.RespTape, root: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !r.flights[f].live || r.flights[f].gen != gen { return }
+    gateway.chat.on_reply(mut r, f, part, tape, root)
+}
+
+pub fn on_rows(mut r: gateway.server.Reactor, f: u64, part: u16, rows: std.json.DocNode) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.chat.on_rows(mut r, f, part, rows)
+}
+
+/// Makes every answer still on its way to flight `f` count as too late, so it can go on without them.
+pub fn forget_answers(mut r: gateway.server.Reactor, f: u64) {
+    recall(mut r, f)
+    let gen = gateway.net.next_gen(r.flights[f].gen)
+    let l = r.flights[f].link
+    if l != gateway.server.NONE && r.links[l].owner == f && r.links[l].owner_gen == r.flights[f].gen { r.links[l].owner_gen = gen }
+    r.flights[f].gen = gen
+    r.flights[f].pending = 0
+}
+
+/// Stops the errands of flight `f`, whose outcomes it does not wait for any more.
+priv fn recall(mut r: gateway.server.Reactor, f: u64) {
+    if r.flights[f].errands == 0 { return }
+    r.outbox.push(.Recall { slip: gateway.errands.Slip { reactor: r.id, flight: f, gen: r.flights[f].gen }, count: r.flights[f].errands })
+    r.flights[f].errands = 0
+}
+
+/// An errand is back.
+pub fn on_errand(mut r: gateway.server.Reactor, slip: gateway.errands.Slip, move outcome: gateway.errands.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let f = slip.flight
+    if !r.flights[f].live || r.flights[f].gen != slip.gen { return }
+    // A verdict is no errand of the flight's: whoever judges goes on after it.
+    if !(outcome is .Verdict(_)) {
+        if r.flights[f].errands == 0 { return }
+        r.flights[f].errands -= 1
+    }
+    if r.flights[f].mode is .Native {
+        gateway.chat.on_errand(mut r, f, slip.part, move outcome)
+    } else if r.flights[f].mode is .Ride {
+        gateway.ride.on_errand(mut r, f, slip.part, move outcome)
+    }
+}
+
+/// Once a second for every request still running.
+pub fn sweep(mut r: gateway.server.Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for f in 0..r.flights.len() {
+        if !r.flights[f].live { continue }
+        match r.flights[f].mode {
+            .Native => gateway.chat.sweep(mut r, f),
+            .Ride => gateway.ride.sweep(mut r, f),
+        }
+    }
+}

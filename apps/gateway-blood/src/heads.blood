@@ -1,0 +1,623 @@
+/// Requests as the HTTP server of Node.js reads them: what it takes for one, where its body ends, and with which status it
+/// refuses the rest. golden/http/heads.mjs asks Node.js.
+namespace gateway.heads
+
+/// So many bytes of an address, names and values are too many. Blanks and line ends do not count for Node.js.
+pub const MOST: u64 = 16_384
+priv const MOST_LINES: u64 = 1_000
+/// How long a head may be with its blanks. Node.js would read them for ever.
+priv const MOST_RAW: u64 = 65_536
+/// So many bytes may come behind the size of a chunk.
+priv const MOST_EXTRAS: u64 = 16_384
+
+@derive(Copy, Eq, Show)
+pub enum Expects {
+    Nothing,
+    /// To hear that it may go on.
+    Continue,
+    /// Something Node.js does not know.
+    Other,
+}
+
+/// What Node.js does with a request before anybody else hears of it.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Fine,
+    /// It closes the connection without a word: nobody serves `CONNECT`.
+    HangUp,
+    /// 400, because it names no host.
+    Nameless,
+    /// 417.
+    Unexpected,
+}
+
+@derive(Copy)
+pub struct Head {
+    pub method: std.bytes.Span = NOWHERE,
+    pub target: std.bytes.Span = NOWHERE,
+    /// The target up to its question mark.
+    pub path_len: u32 = 0,
+    /// It speaks HTTP/1.0 or older, or says so, and is answered without chunks.
+    pub is_old: bool = false,
+    /// The header lines, each with its end.
+    pub headers: std.bytes.Span = NOWHERE,
+    pub content_length: u64 = 0,
+    pub chunked: bool = false,
+    /// It says it has a body and not where that ends.
+    pub is_endless: bool = false,
+    pub keep_alive: bool = true,
+    /// It wants to speak another protocol from here on.
+    pub upgrades: bool = false,
+    pub expects: Expects = .Nothing,
+    /// The value of the first `Host`, if there is one.
+    pub host: Option<std.bytes.Span> = .None,
+}
+
+priv const NOWHERE: std.bytes.Span = std.bytes.Span { off: 0, len: 0 }
+
+pub enum Step {
+    /// The body begins at `end`.
+    Whole { head: Head, end: u64 },
+    More,
+    Refused(u16),
+}
+
+pub fn text_at(rx: [u8], at: std.bytes.Span) -> [u8] from { rx } {
+    let from = at.off.to_u64()
+    rx[from..(from + at.len.to_u64())]
+}
+
+pub fn Head.has_method(head: Head, rx: [u8], name: str) -> bool { std.bytes.eq(text_at(rx, head.method), name) }
+
+/// Its header lines.
+pub fn Head.lines(head: Head, rx: [u8]) -> [u8] from { rx } { text_at(rx, head.headers) }
+
+/// The path as the client wrote it.
+pub fn Head.path(head: Head, rx: [u8]) -> [u8] from { rx } { text_at(rx, std.bytes.Span { off: head.target.off, len: head.path_len }) }
+
+pub fn Head.has_body(head: Head) -> bool { head.chunked || head.is_endless || head.content_length > 0 }
+
+pub fn Head.verdict(head: Head, rx: [u8]) -> Verdict {
+    if head.has_method(rx, "CONNECT") { return .HangUp }
+    if head.is_old { return .Fine }
+    if head.host is .None { return .Nameless }
+    if head.expects is .Other { .Unexpected } else { .Fine }
+}
+
+/// Whether the client waits to hear [[GO_ON]] before it sends the body.
+pub fn Head.is_to_go_on(head: Head) -> bool { head.expects is .Continue && !head.is_old }
+
+pub const GO_ON: str = "HTTP/1.1 100 Continue\r\n\r\n"
+
+/// All that Node.js says when it ends a connection because of what came on it.
+pub fn refusal(status: u16) -> str {
+    let line: str = match status {
+        408 => "408 Request Timeout",
+        413 => "413 Payload Too Large",
+        431 => "431 Request Header Fields Too Large",
+        _ => "400 Bad Request",
+    }
+    "HTTP/1.1 $line\r\nConnection: close\r\n\r\n"
+}
+
+/// What it asks for, as the client wrote it.
+pub fn Head.address(head: Head, rx: [u8]) -> str { gateway.auth.latin1(text_at(rx, head.target)) }
+
+/// The request at the front of `rx`, for who has all of its head.
+pub fn read(rx: [u8], most: u64 = MOST) -> Step {
+    let reader = Reader { most }
+    reader.next(rx)
+}
+
+/// The reader of a request that may have a longer head.
+pub fn reader(most: u64) -> Reader { Reader { most } }
+
+/// How much of `rx` is line ends, which mean nothing before a request.
+pub fn blank_until(rx: [u8]) -> u64 {
+    for i in 0..rx.len() { if rx[i] != '\r' && rx[i] != '\n' { return i } }
+    rx.len()
+}
+
+/// Node.js reads everything that has arrived before anybody answers the first request in it. The status with which it ends
+/// the connection if the body of that one or the request behind it makes no sense, and then nobody gets an answer.
+pub fn flaw(rx: [u8]) -> Option<u16> {
+    let at: u64 = 0
+    for _ in 0..2 {
+        at += blank_until(rx[at..])
+        if at == rx.len() { return .None }
+        match read(rx[at..]) {
+            .More => return .None,
+            .Refused(status) => return .Some(status),
+            .Whole { head, end } => {
+                if head.is_endless { return .Some(400) }
+                at += end
+                if head.chunked {
+                    let chunks = Chunks {}
+                    let used: u64 = 0
+                    let nobody = std.bytes.Bytes.new()
+                    match chunks.feed(rx[at..], mut nobody, mut used) {
+                        .More => return .None,
+                        .Broken(status) => return .Some(status),
+                        .Done => at += used,
+                    }
+                } else {
+                    if rx.len() - at < head.content_length { return .None }
+                    at += head.content_length
+                }
+                if head.upgrades { return .None }
+                if !head.keep_alive { return if at + blank_until(rx[at..]) == rx.len() { .None } else { .Some(400) } }
+            },
+        }
+    }
+    .None
+}
+
+// The first line
+
+/// How far the head of a request was read. Each call goes on with the line at which the one before ran out of bytes.
+pub struct Reader {
+    most: u64 = MOST,
+    from: Option<u64> = .None,
+    has_line: bool = false,
+    end: u64 = 0,
+    head: Head = Head {},
+    /// Of the first line, and whether it names HTTP/1.1.
+    lines: Lines = Lines {},
+}
+
+/// What Node.js makes of the first bytes of `rx`, which are those of the call before and what has come since.
+pub fn Reader.next(mut r: Reader, rx: [u8]) -> Step {
+    if r.end > 0 { return .Whole { head: r.head, end: r.end } }
+    if !r.has_line {
+        let from: u64 = 0
+        while from < rx.len() && (rx[from] == '\r' || rx[from] == '\n') { from += 1 }
+        r.from = .Some(from)
+        r.head = Head {}
+        match first_line(rx, from, r.most, mut r.head) {
+            .Taken(end) => {
+                r.has_line = true
+                r.lines = Lines { at: end, most: r.most, counted: r.head.target.len.to_u64() }
+                r.head.headers = std.bytes.Span { off: end.to_u32(), len: 0 }
+            },
+            .Cut => return if rx.len() - from > MOST_RAW { .Refused(431) } else { .More },
+            .Bad(status) => return .Refused(status),
+        }
+    }
+    loop {
+        let from = r.lines.at
+        match r.lines.next(rx) {
+            .Header => {},
+            .Blank => {
+                r.head.headers.len = from.to_u32() - r.head.headers.off
+                r.end = r.lines.at
+                r.settle()
+                return .Whole { head: r.head, end: r.end }
+            },
+            .Cut => return if rx.len() - (r.from ?? 0) > MOST_RAW { .Refused(431) } else { .More },
+            .Bad(status) => return .Refused(status),
+        }
+        if r.lines.at - (r.from ?? 0) > MOST_RAW { return .Refused(431) }
+    }
+}
+
+/// Puts into the head what its lines said.
+priv fn Reader.settle(mut r: Reader) {
+    let said = r.lines.said
+    r.head.content_length = said.length ?? 0
+    r.head.chunked = said.coding is .Chunked
+    r.head.is_endless = said.coding is .Other
+    r.head.keep_alive = if r.head.is_old { said.keeps } else { !said.closes }
+    r.head.upgrades = said.upgrades && said.names_protocol
+    r.head.expects = said.expects
+    r.head.host = said.host
+}
+
+priv enum First { Taken(u64), Cut, Bad(u16) }
+
+/// Those of HTTP. The first two are nearly all there are.
+priv const METHODS: [str; 35] = [
+    "POST", "GET", "HEAD", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE", "QUERY", "COPY", "LOCK", "MKCOL", "MOVE", "PROPFIND", "PROPPATCH", "SEARCH", "UNLOCK",
+    "BIND", "REBIND", "UNBIND", "ACL", "REPORT", "MKACTIVITY", "CHECKOUT", "MERGE", "M-SEARCH", "NOTIFY", "SUBSCRIBE", "UNSUBSCRIBE", "PURGE", "MKCALENDAR", "LINK", "UNLINK",
+    "SOURCE",
+]
+/// Those the parser of Node.js knows from RTSP besides, and the first line of HTTP/2, which it knows and refuses.
+priv const FOREIGN: [str; 12] = ["DESCRIBE", "ANNOUNCE", "SETUP", "PLAY", "PAUSE", "TEARDOWN", "GET_PARAMETER", "SET_PARAMETER", "REDIRECT", "RECORD", "FLUSH", "PRI"]
+
+/// Reads the method, the address and the version at `from`. What cannot become a request any more is refused at once.
+priv fn first_line(rx: [u8], from: u64, most: u64, mut head: Head) -> First {
+    let n = rx.len()
+    let at = std.bytes.find_byte(rx, from, std.num.min(n, from + 16), ' ')
+    let method = rx[from..at]
+    if at == n {
+        let may_be = METHODS.any({ name => std.bytes.starts_with(name, method) }) || FOREIGN.any({ name => std.bytes.starts_with(name, method) })
+        return if may_be { .Cut } else { .Bad(400) }
+    }
+    let is_ours = METHODS.any({ name => std.bytes.eq(name, method) })
+    if !is_ours && !FOREIGN.any({ name => std.bytes.eq(name, method) }) { return .Bad(400) }
+    head.method = span(from, at)
+    while at < n && rx[at] == ' ' { at += 1 }
+    if at == n { return .Cut }
+    let end = at
+    while end < n && rx[end] > ' ' && rx[end] < 127 { end += 1 }
+    let is_whole = end < n
+    if end == at || !is_address(rx[at..end], std.bytes.eq(method, "CONNECT"), is_whole) { return .Bad(400) }
+    if end - at >= most { return .Bad(431) }
+    if !is_whole { return .Cut }
+    head.target = span(at, end)
+    head.path_len = (std.bytes.find_byte(rx, at, end, '?') - at).to_u32()
+    // Without a version it is that of 1991.
+    if rx[end] == '\r' || rx[end] == '\n' {
+        head.is_old = true
+        return if is_ours { line_end(rx, end, true) } else { .Bad(400) }
+    }
+    if rx[end] != ' ' { return .Bad(400) }
+    at = end
+    while at < n && rx[at] == ' ' { at += 1 }
+    version(rx, at, method, is_ours, mut head)
+}
+
+priv fn version(rx: [u8], from: u64, method: [u8], is_ours: bool, mut head: Head) -> First {
+    if from == rx.len() { return .Cut }
+    let name: str = match rx[from] {
+        'H' => "HTTP/",
+        'R' => "RTSP/",
+        'I' => "ICE/",
+        _ => return .Bad(400),
+    }
+    let has = std.num.min(rx.len() - from, name.len())
+    if !std.bytes.starts_with(name, rx[from..(from + has)]) { return .Bad(400) }
+    if has < name.len() { return .Cut }
+    let is_spoken = match rx[from] {
+        'H' => is_ours,
+        'R' => (!is_ours && !std.bytes.eq(method, "PRI")) || std.bytes.eq(method, "GET") || std.bytes.eq(method, "POST") || std.bytes.eq(method, "OPTIONS"),
+        _ => std.bytes.eq(method, "SOURCE"),
+    }
+    let at = from + name.len()
+    let digits = rx[at..std.num.min(at + 3, rx.len())]
+    if !["0.9", "1.0", "1.1", "2.0"].any({ known => std.bytes.starts_with(known, digits) }) { return .Bad(400) }
+    if digits.len() < 3 { return .Cut }
+    if !is_spoken { return .Bad(400) }
+    head.is_old = !std.bytes.eq(digits, "1.1")
+    line_end(rx, at + 3, false)
+}
+
+priv fn line_end(rx: [u8], at: u64, may_be_bare: bool) -> First {
+    if at >= rx.len() { return .Cut }
+    if rx[at] == '\n' && may_be_bare { return .Taken(at + 1) }
+    if rx[at] != '\r' { return .Bad(400) }
+    if at + 1 >= rx.len() { return .Cut }
+    if rx[at + 1] == '\n' { .Taken(at + 2) } else { .Bad(400) }
+}
+
+/// Whether `text` is an address, or with `is_whole` unset the beginning of one: a path, a star, or something with a scheme.
+/// Nobody asks whether it makes sense.
+priv fn is_address(text: [u8], is_host: bool, is_whole: bool) -> bool {
+    if is_host { return is_authority(text) }
+    if text[0] == '/' || text[0] == '*' { return true }
+    let colon: u64 = 0
+    while colon < text.len() && is_letter(text[colon]) { colon += 1 }
+    if colon == 0 { return false }
+    let rest = text[colon..]
+    if rest.len() < 3 { return !is_whole && std.bytes.starts_with("://", rest) }
+    std.bytes.starts_with(rest, "://") && is_authority(rest[3..])
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// Whether `text` begins with a host and what may be around it. What follows its first slash or question mark is anything.
+priv fn is_authority(text: [u8]) -> bool {
+    for i in 0..text.len() {
+        match text[i] {
+            '/' | '?' => return true,
+            '@' => if i > 0 && text[i - 1] == '@' { return false },
+            '\"' | '#' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}' => return false,
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn span(from: u64, to: u64) -> std.bytes.Span { std.bytes.Span { off: from.to_u32(), len: (to - from).to_u32() } }
+
+// Header lines
+
+@derive(Copy)
+priv enum Coding { None, Chunked, Other }
+
+/// What the headers say about the connection and the body.
+@derive(Copy)
+priv struct Said {
+    length: Option<u64> = .None,
+    coding: Coding = .None,
+    closes: bool = false,
+    keeps: bool = false,
+    upgrades: bool = false,
+    names_protocol: bool = false,
+    expects: Expects = .Nothing,
+    host: Option<std.bytes.Span> = .None,
+}
+
+/// A row of header lines: those of a head, or those behind the last chunk of a body.
+priv struct Lines {
+    at: u64 = 0,
+    most: u64 = MOST,
+    counted: u64 = 0,
+    count: u64 = 0,
+    said: Said = Said {},
+    /// They come behind a body in chunks, so they cannot say anything about it.
+    are_last: bool = false,
+}
+
+priv enum Line { Header, Blank, Cut, Bad(u16) }
+
+priv fn Lines.next(mut l: Lines, rx: [u8]) -> Line {
+    let from = l.at
+    if from >= rx.len() { return .Cut }
+    if rx[from] == '\r' {
+        if from + 1 >= rx.len() { return .Cut }
+        if rx[from + 1] != '\n' { return .Bad(400) }
+        l.at = from + 2
+        return .Blank
+    }
+    let colon = http.token_end(rx, from, rx.len())
+    if l.counted + (colon - from) >= l.most { return .Bad(431) }
+    if colon == rx.len() { return .Cut }
+    if rx[colon] != ':' || colon == from { return .Bad(400) }
+    if l.count >= MOST_LINES { return .Bad(431) }
+    let start = colon + 1
+    while start < rx.len() && is_blank(rx[start]) { start += 1 }
+    let end = start
+    while end < rx.len() && ((rx[end] >= ' ' && rx[end] != 127) || rx[end] == '\t') { end += 1 }
+    let counted = l.counted + (colon - from) + (end - start)
+    if counted >= l.most { return .Bad(431) }
+    if end == rx.len() { return .Cut }
+    if rx[end] != '\r' { return .Bad(400) }
+    if end + 1 >= rx.len() { return .Cut }
+    if rx[end + 1] != '\n' || !l.take(rx, from, colon, start, end) { return .Bad(400) }
+    l.counted = counted
+    l.count += 1
+    l.at = end + 2
+    .Header
+}
+
+/// Notes what a header says that is Node.js's own business. `false`: it makes no sense.
+priv fn Lines.take(mut l: Lines, rx: [u8], from: u64, colon: u64, start: u64, end: u64) -> bool {
+    let name = rx[from..colon]
+    match name.len() {
+        4 => if is_word(name, "host") && l.said.host is .None { l.said.host = .Some(span(start, last_of(rx, start, end))) },
+        6 => if is_word(name, "expect") {
+            if says_continue(rx[start..end]) { l.said.expects = .Continue } else if l.said.expects is .Nothing { l.said.expects = .Other }
+        },
+        7 => if is_word(name, "upgrade") && end > start { l.said.names_protocol = true },
+        10 => if is_word(name, "connection") { l.said.hear_connection(rx[start..end]) },
+        16 => if is_word(name, "proxy-connection") { l.said.hear_connection(rx[start..end]) },
+        14 => if is_word(name, "content-length") {
+            if l.are_last || l.said.length is .Some(_) || !(l.said.coding is .None) { return false }
+            let .Some(length) = number(rx[start..last_of(rx, start, end)]) else { return false }
+            l.said.length = .Some(length)
+        },
+        17 => if is_word(name, "transfer-encoding") {
+            if l.are_last || l.said.length is .Some(_) || l.said.coding is .Chunked || start == end { return false }
+            let .Some(coding) = coding_of(rx[start..end]) else { return false }
+            l.said.coding = coding
+        },
+        _ => {},
+    }
+    true
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// Where a value ends without the blanks behind it.
+priv fn last_of(rx: [u8], from: u64, to: u64) -> u64 {
+    let end = to
+    while end > from && is_blank(rx[end - 1]) { end -= 1 }
+    end
+}
+
+priv fn number(digits: [u8]) -> Option<u64> {
+    if digits.len() == 0 { return .None }
+    let n: u64 = 0
+    for c in digits {
+        if c < '0' || c > '9' { return .None }
+        let digit = (c - '0').to_u64()
+        if n > (std.u64.MAX - digit) / 10 { return .None }
+        n = n * 10 + digit
+    }
+    .Some(n)
+}
+
+/// The members of a list, as Node.js looks for `close`: only a whole member counts, and what follows it is a comma or the end.
+priv fn Said.hear_connection(mut s: Said, value: [u8]) {
+    let at: u64 = 0
+    while at < value.len() {
+        let end = std.bytes.find_byte(value, at, value.len(), ',')
+        let member = std.bytes.trim_ascii(value[at..end])
+        if is_word(member, "close") { s.closes = true }
+        if is_word(member, "keep-alive") { s.keeps = true }
+        if is_word(member, "upgrade") { s.upgrades = true }
+        at = end + 1
+    }
+}
+
+priv fn is_word(text: [u8], word: str) -> bool { text.len() == word.len() && std.bytes.eq_ignore_ascii_case(text, 0, text.len(), word) }
+
+/// Whether the last coding of a body is `chunked`. None when anything comes behind that.
+priv fn coding_of(value: [u8]) -> Option<Coding> {
+    let at: u64 = 0
+    while at < value.len() {
+        while at < value.len() && is_blank(value[at]) { at += 1 }
+        if value.len() - at >= 7 && std.bytes.eq_ignore_ascii_case(value, at, at + 7, "chunked") {
+            at += 7
+            while at < value.len() && value[at] == ' ' { at += 1 }
+            if at == value.len() { return .Some(.Chunked) }
+            if value[at] == ',' { return .None }
+        }
+        at = std.bytes.find_byte(value, at, value.len(), ',') + 1
+    }
+    .Some(.Other)
+}
+
+/// `/(?:^|\W)100-continue(?:$|\W)/i`
+priv fn says_continue(value: [u8]) -> bool {
+    let word: str = "100-continue"
+    let at: u64 = 0
+    while at + word.len() <= value.len() {
+        let end = at + word.len()
+        let is_apart = (at == 0 || !is_word_letter(value[at - 1])) && (end == value.len() || !is_word_letter(value[end]))
+        if is_apart && std.bytes.eq_ignore_ascii_case(value, at, end, word) { return true }
+        at += 1
+    }
+    false
+}
+
+priv fn is_word_letter(c: u8) -> bool { is_letter(c) || (c >= '0' && c <= '9') || c == '_' }
+
+// Chunks
+
+/// Where in a body of chunks its reader is.
+@derive(Copy)
+priv enum Phase {
+    /// The first digit of a size.
+    Size,
+    Digits,
+    SizeEnd,
+    /// The name of an extra, and its first letter.
+    NameStart,
+    Name,
+    ValueStart,
+    Value,
+    Quoted,
+    Escaped,
+    Unquoted,
+    Data,
+    DataEnd,
+    DataEnded,
+    Last,
+    Done,
+}
+
+/// The reader of a body that comes in chunks.
+pub struct Chunks {
+    phase: Phase = .Size,
+    left: u64 = 0,
+    extras: u64 = 0,
+    last: Lines = Lines { are_last: true },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fed {
+    More,
+    Done,
+    /// Node.js refuses the rest of the connection with this status.
+    Broken(u16),
+}
+
+pub fn Chunks.is_done(c: Chunks) -> bool { c.phase is .Done }
+
+/// Reads on in `src`, puts what the chunks hold into `out` and says in `used` how much of `src` is done with. The rest has to
+/// come again with what follows it.
+pub fn Chunks.feed(mut c: Chunks, src: [u8], mut out: std.bytes.Bytes, mut used: u64) -> Fed {
+    let at: u64 = 0
+    while at < src.len() && !(c.phase is .Done | .Last) {
+        if c.phase is .Data {
+            let n = std.num.min(c.left, src.len() - at)
+            out.push_bytes(src[at..(at + n)])
+            at += n
+            c.left -= n
+            if c.left == 0 { c.phase = .DataEnd }
+            continue
+        }
+        if c.step(src[at]) is .Some(status) {
+            used = at
+            return .Broken(status)
+        }
+        at += 1
+    }
+    used = at
+    if c.phase is .Done { return .Done }
+    if !(c.phase is .Last) { return .More }
+    c.last.at = at
+    loop {
+        match c.last.next(src) {
+            .Header => {},
+            .Blank => {
+                used = c.last.at
+                c.phase = .Done
+                return .Done
+            },
+            .Cut => {
+                used = c.last.at
+                return if src.len() - used > MOST_RAW { .Broken(431) } else { .More }
+            },
+            .Bad(status) => return .Broken(status),
+        }
+    }
+}
+
+/// Takes one byte around the data. A status when it does not belong there.
+priv fn Chunks.step(mut c: Chunks, b: u8) -> Option<u16> {
+    let is_token = http.token_end([b], 0, 1) == 1
+    let next: Phase = match c.phase {
+        .Size | .Digits => {
+            let is_first = c.phase is .Size
+            if digit(b) is .Some(value) {
+                if is_first { c.left = 0 }
+                if c.left >= 0x1000_0000_0000_0000 { return .Some(400) }
+                c.left = c.left * 16 + value
+                .Digits
+            } else if is_first {
+                return .Some(400)
+            } else {
+                c.extras = 0
+                match b {
+                    '\r' => .SizeEnd,
+                    ';' => .NameStart,
+                    _ => return .Some(400),
+                }
+            }
+        },
+        .SizeEnd => if b != '\n' { return .Some(400) } else if c.left == 0 { .Last } else { .Data },
+        .NameStart | .Name => match b {
+            '=' => .ValueStart,
+            '\r' if c.phase is .Name => .SizeEnd,
+            ';' if c.phase is .Name => .NameStart,
+            _ => if is_token { .Name } else { return .Some(400) },
+        },
+        .ValueStart | .Value => match b {
+            '"' if c.phase is .ValueStart => .Quoted,
+            '\r' => .SizeEnd,
+            ';' => .NameStart,
+            _ => if is_token { .Value } else { return .Some(400) },
+        },
+        .Quoted => match b {
+            '"' => .Unquoted,
+            '\\' => .Escaped,
+            _ => if is_text(b) { .Quoted } else { return .Some(400) },
+        },
+        .Escaped => if is_text(b) { .Quoted } else { return .Some(400) },
+        .Unquoted => match b {
+            '\r' => .SizeEnd,
+            ';' => .NameStart,
+            _ => return .Some(400),
+        },
+        .DataEnd => if b == '\r' { .DataEnded } else { return .Some(400) },
+        .DataEnded => if b == '\n' { .Size } else { return .Some(400) },
+        same => same,
+    }
+    if next is .Name | .Value | .Quoted | .Escaped | .Unquoted {
+        c.extras += 1
+        if c.extras > MOST_EXTRAS { return .Some(413) }
+    }
+    c.phase = next
+    .None
+}
+
+priv fn is_text(b: u8) -> bool { b == '\t' || (b >= ' ' && b != 127) }
+
+priv fn digit(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a' + 10).to_u64()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A' + 10).to_u64()) }
+    .None
+}

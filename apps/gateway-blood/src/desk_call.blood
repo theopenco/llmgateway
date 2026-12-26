@@ -1,0 +1,733 @@
+/// One request of a client and its answer.
+namespace gateway.desk
+
+/// What the client has been sent.
+@derive(Copy, Eq)
+pub enum Told {
+    Nothing,
+    /// The head of an answer that comes in pieces.
+    Head,
+    Everything,
+}
+
+pub struct Call {
+    pub method: str,
+    /// `c.req.path`: without the query and decoded, but for the signs that would change its meaning.
+    pub path: str,
+    /// With its question mark, or empty.
+    pub query: str,
+    /// The host of the address, as the client wrote it.
+    pub host: str = "",
+    /// In the order they came, names as written.
+    pub headers: Vec<Header>,
+    pub client_ip: Option<str> = .None,
+    pub trace_id: str,
+    pub started_ms: i64,
+    /// Header lines every answer to this request gets, those of its trace first. Each ends with a line break.
+    pub lines: str,
+    pub told: Told = .Nothing,
+    /// The status it was answered with.
+    pub status: u16 = 0,
+    /// A row in the log says how it went, so a refusal writes none.
+    pub is_logged: bool = false,
+    /// The id its row would have and the model it asked for, once fallback models are tried.
+    pub chain: Option<(str, str)> = .None,
+    /// What log rows call its origin, set for inference only.
+    pub origin: Option<str> = .None,
+    /// Whose limits it counts against, set for inference only.
+    pub standing: Option<Standing> = .None,
+    head: gateway.heads.Head,
+    /// The body is still on its way, and how far it has come.
+    has_body: bool = true,
+    chunks: gateway.heads.Chunks = gateway.heads.Chunks {},
+    got: u64 = 0,
+    /// What has arrived of it, without its compression.
+    asked: Option<std.bytes.Bytes> = .None,
+    /// Who the end user is according to a form.
+    form: Option<Vec<gateway.value.Field>> = .None,
+    /// How long it may be, and whether that is for want of a key.
+    most: u64 = MOST_BODY,
+    lacks_key: bool = false,
+    /// The address has a NUL character.
+    has_nul: bool = false,
+    /// The middlewares have seen the answer.
+    is_settled: bool = false,
+    /// What its spans need, when they are wanted and it has no answer yet.
+    root: Option<gateway.spans.Root> = .None,
+    /// The handler has looked into the answer before there was one, as `resolveRequestId` does. Hono then makes a new one of
+    /// what it returns, and tells its length itself.
+    pub was_read: bool = false,
+    is_kept: bool = true,
+    /// Its answer goes out without chunks, see [[Ends]].
+    is_bare: bool = false,
+}
+
+/// The first header of that name, whatever its case.
+pub fn Call.header(c: Call, name: str) -> Option<view str> from { c } {
+    for header in c.headers { if header.name.len() == name.len() && std.bytes.eq_ignore_ascii_case(header.name, 0, name.len(), name) { return .Some(header.value) } }
+    .None
+}
+
+/// Answers the client of `visit` for as long as it asks for what the desk serves, and gives it back or hangs up then.
+priv fn serve(mut d: Desk, move visit: Visit) needs { Host } {
+    let Visit { reactor, fd, rx, since_ns, is_continued, is_left } = move visit
+    d.client = Client { fd, reactor, rx, since_ns, is_continued }
+    let is_cut = is_left
+    loop {
+        hold(d) { mut h =>
+            h.client = fd
+            h.reactor = reactor
+            h.is_answered = false
+        }
+        let is_kept = answer_next(mut d, is_cut)
+        is_cut = false
+        d.client.since_ns = 0
+        d.client.is_continued = false
+        if d.client.tx.len() > 0 && !d.client.is_gone { leave_rest(mut d, is_kept) }
+        give_back(mut d, !d.client.is_gone)
+        let held = d.world.seats[d.seat].held.with { mut h => std.mem.replace(mut h, Held {}) }
+        let_go(d.world, held)
+        d.client.organization = ""
+        d.client.waited_ns = 0
+        d.client.is_slow = false
+        if d.transaction is .Some(_) { roll_back(mut d) }
+        // Somebody else has the client now, see [[take]].
+        if d.client.fd < 0 { break }
+        if !is_kept || d.client.is_gone || (d.world.is_closing() && d.client.rx.len() == 0) {
+            gateway.net.close(fd)
+            break
+        }
+        if is_ours(d) { continue }
+        give_to_reactor(mut d)
+        return
+    }
+    d.client = Client {}
+    d.world.end()
+}
+
+/// Gives the client back. The reactor counts the visit out once it has it, so that the process never looks idle in between.
+priv fn give_to_reactor(mut d: Desk) needs { Host } {
+    hold(d) { mut h => h.client = -1 }
+    let Client { fd, reactor, rx, .. } = std.mem.replace(mut d.client, Client {})
+    if d.world.boxes[reactor].done.send(.Client { fd, rx }).is_err() {
+        gateway.net.close(fd)
+        d.world.end()
+        return
+    }
+    d.world.boxes[reactor].ring()
+}
+
+/// Leaves what the client has not taken of its answer to the ferry, so that one who does not read keeps no thread.
+priv fn leave_rest(mut d: Desk, is_kept: bool) needs { Host } {
+    let tx = std.mem.replace(mut d.client.tx, std.bytes.Bytes.new())
+    let Handed { fd, reactor, rx, is_counted, slots } = take(mut d)
+    let _ = d.world.passages.send(Passage { client: Client { fd, reactor, rx, tx }, is_counted, slots, is_kept, is_over: true, res: nowhere() })
+    ring_ferry(d)
+}
+
+/// Whether the next request is for the desk and there already. The reactor waits for the rest of others.
+priv fn is_ours(d: Desk) -> bool {
+    let .Whole { head, end } = gateway.heads.read(d.client.rx) else { return false }
+    head.verdict(d.client.rx) is .Fine && !head.chunked && d.client.rx.len() - end >= head.content_length && gateway.paths.of(head, d.client.rx, d.cfg.takes_sockets()) is .Some(_)
+}
+
+/// Answers the request at the front of what the client has sent. `false`: the connection takes no other.
+priv fn answer_next(mut d: Desk, is_left: bool) -> bool needs { Host } {
+    let .Whole { head, end } = gateway.heads.read(d.client.rx) else { return false }
+    let found: Option<gateway.paths.Path> = if is_left { .Some(.Left) } else { gateway.paths.of(head, d.client.rx, d.cfg.takes_sockets()) }
+    let .Some(to) = found else { return false }
+    let flaw: Option<u16> = if to is .Socket || (!head.has_body() && end == d.client.rx.len()) { .None } else { gateway.heads.flaw(d.client.rx) }
+    let c = call_of(mut d, head)
+    if to is .Nowhere | .Unexpected {
+        d.client.rx.consume(end)
+        refuse_early(mut d, mut c, if to is .Nowhere { "400 Bad Request" } else { "417 Expectation Failed" })
+        if c.has_body { drain(mut d, mut c) }
+        return c.is_kept && !c.has_body && !d.client.is_gone
+    }
+    // Like the middleware, which leaves out who only looks whether the process is well and never sees a WebSocket.
+    if c.client_ip is .None && !(to is .Socket) && c.path != "/" && c.path != "/livez" { count(d, gateway.metrics.no_client_ip()) }
+    d.turns = gateway.credentials.Turns {}
+    d.client.rx.consume(end)
+    if head.is_to_go_on() && !d.client.is_continued {
+        d.client.tx.push_str(gateway.heads.GO_ON)
+        push_now(mut d)
+    }
+    // What came with a request that wants another protocol was meant for that.
+    if head.upgrades && !(to is .Socket) && !c.has_body { d.client.rx.clear() }
+    if flaw is .Some(status) {
+        // The handler finds its body, and nobody who hears the answer.
+        let _: Option<()> = try take_body(mut d, mut c)
+        if !d.client.is_gone { hang_up(mut d, status) }
+    }
+    if c.method == "OPTIONS" && !d.cfg.origins.is_empty() {
+        // The other middlewares never hear of it.
+        c.is_settled = true
+        let asked = gateway.svc_account.header(c, "access-control-request-headers") ?? ""
+        send(mut d, mut c, 204, "", b"", gateway.gates.preflight(d.cfg.origins, gateway.svc_account.header(c, "origin") ?? "", asked))
+    } else {
+        let why = try pass(mut d, mut c, to)
+        if why is .Err(e) { explain(mut d, mut c, e) }
+    }
+    if c.told is .Head { finish(mut d, mut c) }
+    if c.told is .Nothing { explain(mut d, mut c, .Refused(gateway.refuse.unexpected())) }
+    // A body nobody has read is in the way of the next request.
+    if c.has_body { drain(mut d, mut c) }
+    c.is_kept && !c.has_body && !d.client.is_gone
+}
+
+/// The middlewares and then the handler. A request for a WebSocket never gets to the middlewares.
+priv fn pass(mut d: Desk, mut c: Call, to: gateway.paths.Path) needs { Host } fails { Ending } {
+    if !(to is .Socket) {
+        enter(mut d, mut c) catch {
+            Left {} => fail .Left,
+            Unavailable {} => fail .Unavailable,
+            refusal => fail .Refused(refusal),
+        }
+    }
+    gateway.paths.serve(mut d, mut c, to)?
+}
+
+/// Node.js answers an address that is none, and an `Expect` it does not know, before any middleware.
+priv fn refuse_early(mut d: Desk, mut c: Call, status: str) needs { Host } {
+    if c.head.is_old { c.is_kept = false }
+    let date = d.date.at(now_ms(d))
+    d.client.tx.push_str("HTTP/1.1 $status\r\nDate: $date\r\n")
+    d.client.tx.push_str(if c.is_kept { "Connection: keep-alive\r\nKeep-Alive: timeout=${d.cfg.keep_alive_seconds}\r\n" } else { "Connection: close\r\n" })
+    d.client.tx.push_str(if c.head.is_old || c.method == "HEAD" { "\r\n" } else { "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n" })
+    push_now(mut d)
+}
+
+priv fn call_of(mut d: Desk, head: gateway.heads.Head) -> Call needs { Host } {
+    let rx = d.client.rx
+    let headers = raw_headers(head.lines(rx))
+    let target = gateway.paths.target(head, rx) ?? gateway.target.Target { path: "/" }
+    let as_sent = head.address(rx)
+    let host = if target.host.is_empty() { host_in(headers) } else { target.host.clone() }
+    let c = Call {
+        host,
+        method: std.text.from_utf8_lossy(gateway.heads.text_at(rx, head.method)),
+        query: target.query.clone(),
+        path: target.path.clone(),
+        has_nul: target.has_nul,
+        headers,
+        lines: "",
+        trace_id: "",
+        started_ms: now_ms(d),
+        head,
+        has_body: head.has_body(),
+        is_kept: head.keep_alive,
+    }
+    let cloud = gateway.svc_account.header(c, "x-cloud-trace-context")
+    let parent = gateway.svc_account.header(c, "traceparent")
+    c.trace_id = gateway.trace.parent(bytes_in(cloud), bytes_in(parent))
+    if c.trace_id.is_empty() { c.trace_id = gateway.ids.hex_id(mut d.entropy, 16) }
+    let is_sampled = gateway.spans.is_forcing(gateway.svc_account.header(c, "x-force-trace")) || gateway.ids.is_sampled(d.cfg.sampled_below, c.trace_id)
+    d.trace = gateway.trace.Trace { id: c.trace_id.clone(), span: gateway.ids.hex_id(mut d.entropy, 8), is_sampled }
+    d.whose = gateway.refused_url.Whose { route: c.path.clone() }
+    c.lines = "x-cloud-trace-context: ${c.trace_id}/${gateway.ids.hex_value(d.trace.span)};o=${if is_sampled { "1" } else { "0" }}\r\nx-trace-id: ${c.trace_id}\r\n"
+    let marks = gateway.gates.marks(d.cfg.origins, gateway.svc_account.header(c, "origin") ?? "", d.cfg.is_eu)
+    c.lines.push("${marks.first}${marks.place}${if c.method == "OPTIONS" { "" } else { marks.vary }}")
+    c.client_ip = gateway.chat.first_hop(gateway.svc_account.header(c, d.cfg.client_ip_header))
+    shorten_id(mut c)
+    let forces = gateway.svc_account.header(c, "x-force-trace")
+    if d.cfg.tracing.wants(c.trace_id, forces) {
+        c.root = .Some(gateway.spans.Root {
+            asked: gateway.spans.Asked {
+                method: c.method.clone(),
+                path: c.path.clone(),
+                url: "http://${c.host}$as_sent",
+                user_agent: gateway.svc_account.header(c, "user-agent"),
+                client_ip: c.client_ip.clone(),
+                forces,
+                parent: gateway.trace.parent_span(bytes_in(cloud), bytes_in(parent)),
+            },
+            trace: d.trace.clone(),
+            own: gateway.ids.hex_id(mut d.entropy, 8),
+            began_ms: c.started_ms,
+        })
+    }
+    c
+}
+
+priv fn host_in(headers: Vec<Header>) -> str {
+    for header in headers { if std.text.eq_ignore_ascii_case(header.name, "host") { return header.value.clone() } }
+    ""
+}
+
+priv fn bytes_in(text: Option<str>) -> Option<[u8]> from { text } { if text is .Some(found) { .Some(found) } else { .None } }
+
+/// `requestIdMiddleware`: an id that is too long for the tables it is stored in is shortened before anybody reads it.
+priv fn shorten_id(mut c: Call) {
+    let .Some(given) = gateway.svc_account.header(c, "x-request-id") else { return }
+    let id = gateway.bodies.trimmed(given)
+    let stored = gateway.log_entry.indexed(id)
+    if id.is_empty() || stored == id { return }
+    c.headers.retain { header => !std.text.eq_ignore_ascii_case(header.name, "x-request-id") }
+    c.headers.push(Header { name: "x-request-id", value: stored })
+}
+
+/// The header lines of a request, whose bytes Node.js takes for one character each.
+priv fn raw_headers(lines: [u8]) -> Vec<Header> {
+    let headers: Vec<Header> = []
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = http.line_end_of(lines, at, lines.len())
+        let colon = std.bytes.find_byte(lines, at, end, ':')
+        if colon < end {
+            let value = std.bytes.trim_ascii(lines[(colon + 1)..end])
+            headers.push(Header { name: std.text.from_utf8_lossy(lines[at..colon]), value: gateway.auth.latin1(value) })
+        }
+        at = end + 2
+    }
+    headers
+}
+
+// The body
+
+/// The most bytes a request may have.
+pub const MOST_BODY: u64 = 104_857_600
+
+/// A copy of the body, without the compression the client sent it in.
+pub fn body(mut d: Desk, mut c: Call, most: u64 = MOST_BODY) -> std.bytes.Bytes needs { Host } fails { gateway.auth.Refusal, Left } {
+    c.most = std.num.min(c.most, most)
+    take_body(mut d, mut c)?
+    if c.asked is .Some(all) { all.clone() } else { std.bytes.Bytes.new() }
+}
+
+/// Reads the body into `c.asked`, unless it is there already.
+priv fn take_body(mut d: Desk, mut c: Call) needs { Host } fails { gateway.auth.Refusal, Left } {
+    if c.asked is .Some(_) { return }
+    let all = receive(mut d, mut c)?
+    c.asked = .Some(all)
+}
+
+/// The body as it was sent, up to `c.most`.
+priv fn receive(mut d: Desk, mut c: Call) -> std.bytes.Bytes needs { Host } fails { gateway.auth.Refusal, Left } {
+    let all = std.bytes.Bytes.new()
+    if !c.head.chunked && c.head.content_length > c.most { fail beyond_limit(c) }
+    let until = (if d.client.since_ns > 0 { d.client.since_ns } else { std.sys.Clock.now() }) + d.cfg.request_ns()
+    while c.has_body {
+        take_piece(mut d, mut c, mut all)?
+        if all.len() > c.most { fail beyond_limit(c) }
+        if !c.has_body { break }
+        if !hear_more(mut d, until) {
+            if !d.client.is_gone { hang_up(mut d, 408) }
+            fail Left {}
+        }
+    }
+    d.world.weigh(all.len(), std.sys.Clock.now())
+    all
+}
+
+/// Takes what has arrived of the body, and notes whether that was the rest of it.
+priv fn take_piece(mut d: Desk, mut c: Call, mut into: std.bytes.Bytes) needs { Host } fails { Left } {
+    if c.head.is_endless {
+        hang_up(mut d, 400)
+        fail Left {}
+    }
+    if c.head.chunked {
+        let used: u64 = 0
+        let fed = c.chunks.feed(d.client.rx, mut into, mut used)
+        d.client.rx.consume(used)
+        c.has_body = !c.chunks.is_done()
+        if fed is .Broken(status) {
+            hang_up(mut d, status)
+            fail Left {}
+        }
+    } else {
+        let n = std.num.min(c.head.content_length - c.got, d.client.rx.len())
+        into.push_bytes(d.client.rx.view_of()[..n])
+        d.client.rx.consume(n)
+        c.got += n
+        c.has_body = c.got < c.head.content_length
+    }
+    if !c.has_body && c.head.upgrades { d.client.rx.clear() }
+}
+
+/// Waits for more from the client. `false`: nothing came in time, or it is gone.
+priv fn hear_more(mut d: Desk, until_ns: u64) -> bool needs { Host } {
+    loop {
+        match gateway.net.read(d.client.fd, mut d.client.rx, gateway.net.READ_BYTES) {
+            .Moved(_) => return true,
+            .Blocked => if !wait_for_client(mut d, false, until_ns) { return false },
+            // Its request is cut off, which Node.js says to one that still listens.
+            .Ended => {
+                hang_up(mut d, 400)
+                return false
+            },
+            .Failed => {
+                lose_client(mut d, false)
+                return false
+            },
+        }
+    }
+}
+
+/// What Node.js says when a request breaks off the rules on its way: only that, and then it closes.
+priv fn hang_up(mut d: Desk, status: u16) needs { Host } {
+    // Nothing, when the client has not taken its answer yet.
+    if d.client.tx.len() == 0 { d.client.tx.push_str(gateway.heads.refusal(status)) }
+    push_now(mut d)
+    lose_client(mut d, false)
+}
+
+/// Takes the rest of a body nobody wanted, for as long as `drainIncoming` of `@hono/node-server` does. What is on its way
+/// after that ends the connection.
+priv fn drain(mut d: Desk, mut c: Call) needs { Host } {
+    let until = std.sys.Clock.now() + DRAIN_NS
+    let taken: u64 = 0
+    let into = std.bytes.Bytes.new()
+    while c.has_body && taken <= MOST_DRAINED && !d.client.is_gone {
+        if (try take_piece(mut d, mut c, mut into)).is_err() { return }
+        taken += into.len()
+        into.clear()
+        if c.has_body && !hear_more(mut d, until) { return }
+    }
+}
+
+priv const DRAIN_NS: u64 = 500_000_000
+priv const MOST_DRAINED: u64 = 67_108_864
+
+/// The body as JSON, read as JavaScript reads it and refused as `c.req.json()` refuses what is none. Halves of characters
+/// are in it as the stand-ins of [[gateway.halves]].
+pub fn json(mut d: Desk, mut c: Call) -> std.json.Doc from {} needs { Host } fails { gateway.auth.Refusal, Left } {
+    take_body(mut d, mut c)?
+    let doc = std.json.Doc.new()
+    let .Some(all) = c.asked else { fail gateway.refuse.malformed_json() }
+    let text = gateway.bodies.tidy(all, DEEPEST) catch { std.json.Bad { .. } => fail gateway.refuse.malformed_json() }
+    doc.parse_bytes_into_with(text, std.json.ParseOptions { max_depth: DEEPEST }) catch { std.json.Bad { .. } => fail gateway.refuse.malformed_json() }
+    doc
+}
+
+/// What the middlewares let through nests no deeper.
+priv const DEEPEST: u64 = 256
+
+/// The parts of a `multipart/form-data` body.
+pub fn multipart(mut d: Desk, mut c: Call) -> Vec<Part> needs { Host } fails { gateway.auth.Refusal, Left } {
+    take_body(mut d, mut c)?
+    let empty: [u8] = b""
+    let parts = gateway.multipart.read(if c.asked is .Some(all) { all.view_of() } else { empty }, gateway.svc_account.header(c, "content-type") ?? "") catch {
+        gateway.multipart.Unreadable { message } => fail gateway.auth.Refusal { status: 400, message: "Malformed FormData request. $message", early: true },
+    }
+    // `formSafetyIdentifierFields`
+    let fields: Vec<gateway.value.Field> = []
+    for name in ["safety_identifier", "user"] {
+        if parts.find_index({ part => part.name == name }) is .Some(at) && parts[at].filename is .None { fields.push(gateway.value.named(name, .Text(std.text.from_utf8_lossy(parts[at].value)))) }
+    }
+    c.form = .Some(fields)
+    parts
+}
+
+// The answer
+
+/// Sends a whole answer. `lines` are header lines of its own, each with its line break.
+pub fn send(mut d: Desk, mut c: Call, status: u16, content_type: str, bytes: [u8], lines: str = "") needs { Host } {
+    if !(c.told is .Nothing) { return }
+    let was_read = settle(mut d, mut c, status, bytes, lines) || c.was_read
+    let kind: str = if content_type.is_empty() { "" } else { "content-type: $content_type\r\n" }
+    push_head_of(mut d, mut c, status, "$kind$lines", if c.method == "HEAD" { .Nothing } else if was_read { .Told(bytes.len()) } else if is_text(content_type) { .Text(bytes.len()) } else { .Counted(bytes.len()) })
+    if c.method != "HEAD" { d.client.tx.push_bytes(bytes) }
+    c.told = .Everything
+    push_now(mut d)
+}
+
+/// Whether handlers give Hono a body of this type as a text and not as bytes.
+priv fn is_text(content_type: str) -> bool { content_type.starts_with("application/json") || content_type.starts_with("text/") }
+
+pub fn send_json(mut d: Desk, mut c: Call, status: u16, json: [u8], lines: str = "") needs { Host } { send(mut d, mut c, status, "application/json", json, lines) }
+
+/// Begins an answer that comes in pieces: `lines` with its content type, then [[write]] or [[event]], then [[finish]].
+pub fn start(mut d: Desk, mut c: Call, status: u16, lines: str) needs { Host } {
+    if !(c.told is .Nothing) { return }
+    let _ = settle(mut d, mut c, status, b"", lines)
+    push_head_of(mut d, mut c, status, lines, if c.method == "HEAD" { .Nothing } else { .Chunks })
+    c.told = .Head
+    if c.method == "HEAD" { c.told = .Everything }
+    push_out(mut d)
+}
+
+/// Sends a piece. To a client that has left it does nothing: ask [[has_left]].
+pub fn write(mut d: Desk, mut c: Call, bytes: [u8]) needs { Host } {
+    if !(c.told is .Head) || bytes.len() == 0 { return }
+    if c.is_bare { d.client.tx.push_bytes(bytes) } else { push_chunk(mut d.client.tx, bytes) }
+    push_out(mut d)
+}
+
+/// Appends a piece of an answer that has no length.
+pub fn push_chunk(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_hex(bytes.len(), 0, .Lower)
+    out.push_str("\r\n")
+    out.push_bytes(bytes)
+    out.push_str("\r\n")
+}
+
+/// Sends a server-sent event.
+pub fn event(mut d: Desk, mut c: Call, data: str, name: str = "") needs { Host } {
+    let block = std.bytes.Bytes.with_capacity(data.len() + 32)
+    if !name.is_empty() { block.push_str("event: $name\n") }
+    block.push_str("data: ")
+    block.push_str(data)
+    block.push_str("\n\n")
+    write(mut d, mut c, block)
+}
+
+pub fn finish(mut d: Desk, mut c: Call) needs { Host } {
+    if !(c.told is .Head) { return }
+    if !c.is_bare { d.client.tx.push_str("0\r\n\r\n") }
+    c.told = .Everything
+    push_now(mut d)
+}
+
+/// Refuses the request in the format its path has, as `renderGatewayError` does.
+pub fn refuse(mut d: Desk, mut c: Call, refusal: gateway.auth.Refusal) needs { Host } {
+    if !(c.told is .Nothing) { return }
+    let lines = std.bytes.Bytes.new()
+    if refusal.limited is .Some(limited) {
+        gateway.limits.push_limited_headers(mut lines, .None, limited)
+        gateway.limits.push_x_limited_headers(mut lines, .None, limited)
+    }
+    send_json(mut d, mut c, refusal.status, error_body(c.path, refusal), lines.into_str_lossy())
+}
+
+/// The body of a refusal in the format `path` has.
+pub fn error_body(path: str, refusal: gateway.auth.Refusal) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if path.starts_with("/v1/messages") {
+        out.push_str("{\"type\":\"error\",\"error\":{\"type\":\"${anthropic_kind(refusal.status)}\",\"message\":")
+        gateway.js.push_str(mut out, refusal.message)
+        // TypeScript names no code where the client is gone.
+        if refusal.code is .Some(code) && refusal.status != 499 {
+            out.push_str(",\"details\":{\"error_code\":")
+            gateway.js.push_str(mut out, code)
+            out.push_byte('}')
+        }
+        out.push_str("}}")
+    } else {
+        gateway.refuse.push_body(mut out, refusal)
+    }
+    // A refusal can quote half a character of the request.
+    gateway.halves.unmark(mut out, 0)
+    out
+}
+
+/// `getAnthropicErrorType`.
+pub fn anthropic_kind(status: u16) -> str {
+    match status {
+        401 => "authentication_error",
+        402 => "billing_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        408 | 504 => "timeout_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        529 => "overloaded_error",
+        _ => if status >= 500 { "api_error" } else { "invalid_request_error" },
+    }
+}
+
+/// What a handler can end with instead of an answer.
+pub enum Ending {
+    Refused(gateway.auth.Refusal),
+    Unavailable,
+    Left,
+    /// Something nobody expected, with words for the process log.
+    Broken(str),
+}
+
+/// The header line that says when Postgres is asked again.
+pub fn retry_line(d: Desk) -> str { "retry-after: ${rest_seconds(d)}\r\n" }
+
+priv fn rest_seconds(d: Desk) -> u64 { std.num.max((d.cfg.database.open_ms + 999) / 1_000, 1u64) }
+
+/// What whoever needed the thing that has just failed with [[Unavailable]] is told.
+pub fn unavailable(d: Desk) -> gateway.auth.Refusal {
+    match d.trouble {
+        .Resting => gateway.auth.Refusal {
+            status: 503,
+            message: "Service temporarily unavailable",
+            limited: .Some(gateway.limits.Limited { retry_after: .Some(rest_seconds(d).to_f64()) }),
+        },
+        .Reset => gateway.auth.Refusal { status: 502, message: "Upstream connection terminated" },
+        .Other => gateway.refuse.unexpected(),
+    }
+}
+
+/// `app.onError`.
+priv fn explain(mut d: Desk, mut c: Call, ending: Ending) needs { Host } {
+    match ending {
+        .Refused(refusal) => {
+            if !refusal.is_told { tell(d, gateway.refuse.line_of(refusal)) }
+            refuse(mut d, mut c, refusal)
+        },
+        .Unavailable => {
+            tell(d, match d.trouble {
+                .Resting => gateway.journal.warn("Database unavailable (circuit open)").text("path", c.path).text("method", c.method),
+                .Reset => gateway.journal.warn("Upstream connection terminated").text("message", "read ECONNRESET").text("path", c.path).text("method", c.method),
+                .Other => gateway.journal.error("Unhandled error").cause("Postgres or Redis does not answer"),
+            })
+            refuse(mut d, mut c, unavailable(d))
+        },
+        .Left => {
+            if c.told is .Nothing { tell(d, gateway.journal.info("Request aborted by client").text("message", "This operation was aborted").text("path", c.path).text("method", c.method)) }
+            c.is_kept = false
+            c.has_body = false
+            if !(c.told is .Nothing) { return }
+            c.told = .Everything
+            // Nobody hears this answer, but the log has it.
+            let out = std.bytes.Bytes.new()
+            gateway.refuse.push_body(mut out, gateway.auth.Refusal { status: 499, message: "Client Closed Request", code: .Some("request_cancelled") })
+            let _ = settle(mut d, mut c, 499, out, "")
+            end_root(mut d, mut c, 499, "")
+        },
+        .Broken(why) => {
+            tell(d, gateway.journal.error("Unhandled error").cause(why))
+            refuse(mut d, mut c, gateway.refuse.unexpected())
+        },
+    }
+}
+
+/// `lines` go behind those of `c`, and win.
+priv fn push_head_of(mut d: Desk, mut c: Call, status: u16, lines: str, framing: Framing) needs { Host } {
+    c.status = status
+    end_root(mut d, mut c, status, lines)
+    c.is_kept = c.is_kept && !(d.world.is_closing() && d.client.rx.len() == 0)
+    let date = d.date.at(now_ms(d))
+    let ends = push_head_of_answer(mut d.client.tx, status, "${c.lines}$lines", framing, date, if c.is_kept { .Some(d.cfg.keep_alive_seconds) } else { .None }, c.head.is_old)
+    c.is_kept = c.is_kept && ends.stays
+    c.is_bare = ends.is_bare
+}
+
+/// How a client can tell where the body of an answer ends.
+@derive(Copy, Eq, Show)
+pub enum Framing {
+    /// By its length, which Node.js counts.
+    Counted(u64),
+    /// The same of a text. Node.js writes the head in its encoding then, UTF-8, because both leave together.
+    Text(u64),
+    /// The same after a middleware has touched the answer: then Hono tells it, in small letters.
+    Told(u64),
+    Chunks,
+    /// It has none, like every answer to `HEAD`.
+    Nothing,
+}
+
+/// What comes of an answer's head for the connection.
+@derive(Copy)
+pub struct Ends {
+    /// Its body goes out as it is, and is over when the connection is.
+    pub is_bare: bool,
+    pub stays: bool,
+}
+
+/// Appends the head of an answer. `lines` are its header lines, content type among them. They go out as a `Headers` object
+/// of JavaScript has them: names in small letters and in order, each once with the value it was given last. `keeps` is how
+/// many seconds the connection stays open for another request. A client that `is_old` gets no chunks, unless a line asks for
+/// them, and an answer without a length is then the last on its connection.
+pub fn push_head_of_answer(mut out: std.bytes.Bytes, status: u16, lines: str, framing: Framing, date: str, keeps: Option<u64>, is_old: bool = false) -> Ends {
+    let list: Vec<(str, str)> = []
+    for line in lines.split("\r\n") {
+        let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+        if colon >= line.len() { continue }
+        let name: str = std.text.ascii_lower_str(line[..colon].clone())
+        let value: str = line[(colon + 1)..].trim().clone()
+        if list.find_index({ known => known.0 == name }) is .Some(at) {
+            // What `corsMiddleware` says comes behind what the handler said.
+            if name == "vary" { value.push(", ${list[at].1}") }
+            list[at].1 = value
+        } else {
+            list.push((name, value))
+        }
+    }
+    list.sort_by { a, b => a.0.cmp(b.0) }
+    let words = gateway.failure.status_text(status.to_u64())
+    out.push_str("HTTP/1.1 $status ")
+    if words.is_empty() { out.push_str("unknown") } else { out.push_str(words) }
+    out.push_str("\r\n")
+    let is_touched = false
+    let names_connection = false
+    let names_length = false
+    let names_coding = false
+    for (name, value) in list {
+        out.push_str("$name: ")
+        // Node.js writes the head of a stream as UTF-8, because it leaves before any of the body.
+        if framing is .Chunks | .Text(_) { out.push_str(value) } else { gateway.auth.push_latin1(mut out, value) }
+        out.push_str("\r\n")
+        match name {
+            "access-control-expose-headers" => is_touched = true,
+            "connection" => names_connection = true,
+            "content-length" => names_length = true,
+            "transfer-encoding" => names_coding = true,
+            _ => {},
+        }
+    }
+    if status != 204 && status != 304 && !names_length {
+        match framing {
+            .Counted(n) | .Text(n) => out.push_str(if is_touched { "content-length: $n\r\n" } else { "Content-Length: $n\r\n" }),
+            .Told(n) => out.push_str("content-length: $n\r\n"),
+            _ => {},
+        }
+        names_length = !(framing is .Chunks | .Nothing)
+    }
+    out.push_str("Date: $date\r\n")
+    let is_bare = is_old && framing is .Chunks && !names_coding && !names_length
+    let stays = !is_bare && keeps is .Some(_) && (!is_old || names_length || names_connection)
+    if !names_connection { if stays { out.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=${keeps ?? 0}\r\n") } else { out.push_str("Connection: close\r\n") } }
+    out.push_str(if framing is .Chunks && !names_coding && !is_bare { "Transfer-Encoding: chunked\r\n\r\n" } else { "\r\n" })
+    Ends { is_bare, stays }
+}
+
+/// A client that takes nothing for this long is gone. Otherwise a few of them could keep every thread.
+priv const TAKES_NS: u64 = 600_000_000_000
+
+/// Sends what is there, waiting for a client that is slow. One that takes nothing for `patience_ns` is gone.
+priv fn push_out(mut d: Desk, patience_ns: u64 = TAKES_NS) needs { Host } {
+    if d.client.is_inner { return }
+    hold(d) { mut h => h.is_answered = true }
+    let sent: u64 = 0
+    while !d.client.is_gone && sent < d.client.tx.len() {
+        match gateway.net.write(d.client.fd, d.client.tx, sent) {
+            .Moved(n) => sent += n,
+            .Blocked => if !wait_for_client(mut d, true, std.sys.Clock.now() + patience_ns) { d.client.is_gone = true },
+            _ => d.client.is_gone = true,
+        }
+    }
+    gateway.net.reuse(mut d.client.tx)
+}
+
+/// Sends what the client takes at once. The rest of a whole answer goes to the ferry when the handler is done, see
+/// [[leave_rest]].
+priv fn push_now(mut d: Desk) needs { Host } {
+    hold(d) { mut h => h.is_answered = true }
+    if d.client.is_gone || d.client.fd < 0 { return }
+    let sent: u64 = 0
+    match gateway.net.drain(d.client.fd, mut d.client.tx, mut sent) {
+        .Moved(_) => {},
+        .Blocked => d.client.tx.consume(sent),
+        _ => d.client.is_gone = true,
+    }
+}
+
+// Backpressure
+
+/// Counts the request among those that run at the same time, or refuses it when there are too many. Every inference
+/// request goes through here, see `backpressure.ts`.
+pub fn admit(mut d: Desk, mut c: Call) fails { gateway.auth.Refusal } {
+    if d.world.seats[d.seat].held.with({ mut h => h.is_counted }) { return }
+    if d.world.count_in() >= d.cfg.max_inflight {
+        d.world.count_out()
+        count(d, .More { name: .Shed, values: "pod", by: 1.0 })
+        c.lines.push("retry-after: 1\r\n")
+        fail gateway.auth.Refusal { status: 529, message: "Gateway overloaded, please retry" }
+    }
+    hold(d) { mut h => h.is_counted = true }
+}
+
+/// Turns away a client no thread will have time for.
+pub fn turn_away(visit: Visit) needs { std.sys.Net } {
+    let answer = std.bytes.Bytes.new()
+    answer.push_str("HTTP/1.1 529 unknown\r\nretry-after: 1\r\ncontent-type: application/json\r\nContent-Length: ${FULL.len()}\r\nConnection: close\r\n\r\n$FULL")
+    let _ = gateway.net.write(visit.fd, answer, 0)
+    gateway.net.close(visit.fd)
+}
+
+priv const FULL: str = "{\"error\":{\"message\":\"Gateway overloaded, please retry\",\"type\":\"overloaded\",\"param\":null,\"code\":\"overloaded\"}}"

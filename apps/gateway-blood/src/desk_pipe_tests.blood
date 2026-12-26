@@ -1,0 +1,90 @@
+/// An answer in pieces to a client that is slower than its provider, takes nothing at all, or leaves.
+namespace gateway.desk
+
+priv const MOST: u64 = 1_048_576
+priv const PIECES: u64 = 1_024
+priv const PIECE: u64 = 65_536
+
+/// Fills the line until nothing more goes in, for a client at the other end of the socket `body` gets. `body` says what
+/// becomes of it.
+priv fn with_full_pipe(body: (mut Desk, mut Call, mut Pipe, i32, u64) -> str from { body }) -> str needs { Host } {
+    let w = world(ONE_EACH)
+    let said = if socket_pair() is .Some(ends) { fill(w, ends.theirs, ends.mine, body) } else { "no client" }
+    w.close()
+    said
+}
+
+priv fn fill(w: World, fd: i32, client: i32, body: (mut Desk, mut Call, mut Pipe, i32, u64) -> str from { body }) -> str needs { Host } {
+    let .Some(d) = Desk.open(w, 0) else { return "no desk" }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET /a HTTP/1.1\r\nhost: a\r\n\r\n")
+    d.client = Client { fd, rx }
+    let .Whole { head, end } = gateway.heads.read(d.client.rx) else { return "no request" }
+    let c = call_of(mut d, head)
+    d.client.rx.consume(end)
+    start(mut d, mut c, 200, "content-type: a/b\r\n")
+    let p = Pipe {}
+    let given: u64 = 0
+    while p.has_room(PIECE, MOST, PIECES) && given < 1_000 * PIECE {
+        let piece = std.bytes.Bytes.new()
+        piece.resize(PIECE, 'x')
+        put(mut d, mut c, mut p, piece)
+        given += PIECE
+    }
+    let said = body(mut d, mut c, mut p, client, given)
+    clean_up(mut d)
+    said
+}
+
+priv fn name(taken: Taken) -> str {
+    match taken {
+        .Moved => "moved",
+        .Left => "left",
+        .Stalled => "stalled",
+        .Late => "late",
+    }
+}
+
+test "a client that takes nothing is given up after a while" {
+    provide { Host } {
+        let said = with_full_pipe { mut d, mut c, mut p, _, given =>
+            let began = now_ns(d)
+            let first = wait_taken(mut d, mut c, mut p, .Some(300), std.u64.MAX)
+            let took = now_ns(d) - began
+            let second = wait_taken(mut d, mut c, mut p, .None, now_ns(d) + 50_000_000)
+            "${name(first)} ${took >= 300_000_000 && took < 30_000_000_000} ${name(second)} ${p.delivered < given && !is_drained(d, p)}"
+        }
+        assert said == "stalled true late true"
+    }
+}
+
+test "a client that leaves a full line is noticed" {
+    // As in the gateway: writing to somebody who has hung up fails, and does not end the process.
+    provide { std.sys.Host } { std.sys.Process.ignore_sigpipe() }
+    provide { Host } {
+        let said = with_full_pipe { mut d, mut c, mut p, client, _ =>
+            gateway.net.close(client)
+            name(wait_taken(mut d, mut c, mut p, .Some(20_000), std.u64.MAX))
+        }
+        assert said == "left"
+    }
+}
+
+test "a slow client gets every byte in the end" {
+    provide { Host } {
+        let said = with_full_pipe { mut d, mut c, mut p, client, given =>
+            let got = std.bytes.Bytes.new()
+            let until_ns = now_ns(d) + 20_000_000_000
+            while !is_drained(d, p) && now_ns(d) < until_ns {
+                let _ = gateway.net.read(client, mut got, 300_000)
+                let _ = flush(mut d, mut c, mut p)
+            }
+            finish(mut d, mut c)
+            while gateway.net.read(client, mut got, 300_000) is .Moved(_) { continue }
+            let body: u64 = 0
+            for b in got.view_of()[std.bytes.find(got, 0, got.len(), "\r\n\r\n")..] { if b == 'x' { body += 1 } }
+            "${body == given && p.delivered == given} ${std.bytes.ends_with(got, "\r\n0\r\n\r\n")}"
+        }
+        assert said == "true true"
+    }
+}

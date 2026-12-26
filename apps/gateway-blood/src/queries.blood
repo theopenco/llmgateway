@@ -1,0 +1,819 @@
+/// The SQL the core request path runs and the Redis entries that cache it. Statements, cache keys and
+/// entries equal the ones drizzle writes in the TypeScript services, so both share one cache.
+namespace gateway.queries
+
+@derive(Eq, Show)
+pub enum Param {
+    Text(str),
+    Int(i64),
+    Bool(bool),
+    Null,
+}
+
+/// One statement plus how its result is cached.
+pub struct Query {
+    pub sql: str,
+    /// Its parameters, see [[Query.sent]].
+    pub params: Vec<Param>,
+    /// So often the statement takes the first two parameters, one pair after the other.
+    pub pairs: u64 = 1,
+    /// What follows `drizzle:cache:<schema version>:`: the tag, or a hash of statement and params.
+    pub key: str,
+    pub tables: Vec<str>,
+    /// Whether a write to one of `tables` after the entry was stored makes it stale.
+    pub checks_tables: bool,
+    pub tag: Option<str>,
+    pub ttl_seconds: u64,
+    /// A write to one of these drops the copy kept for outages.
+    pub copy_tables: Vec<str>,
+    /// Whether there is such a copy at all.
+    pub has_copy: bool = true,
+    /// Concurrent requests with an equal value share one lookup (the `swrWrap` key in TypeScript).
+    pub coalesce: str,
+}
+
+/// The parameters as Postgres gets them. Most lookups end in Redis and never need them.
+pub fn Query.sent(q: Query) -> Vec<Param> {
+    if q.pairs == 1 { return q.params.clone() }
+    let all: Vec<Param> = Vec.with_capacity(q.pairs * 2 + q.params.len())
+    for _i in 1..q.pairs { for at in 0..2 { all.push(q.params[at].clone()) } }
+    for param in q.params { all.push(param.clone()) }
+    all
+}
+
+const DEFAULT_TTL_SECONDS: u64 = 60
+const METRICS_TTL_SECONDS: u64 = 30
+
+pub const API_KEY_COLUMNS: [str; 22] = [
+    "id", "created_at", "updated_at", "token_hash", "token_masked", "description", "status",
+    "deactivated_by_role", "key_type", "kind", "end_customer_wallet_id", "expires_at",
+    "provider_compliance_policy", "usage_limit", "usage", "period_usage_limit", "period_usage_duration_value",
+    "period_usage_duration_unit", "current_period_usage", "current_period_started_at", "project_id",
+    "created_by",
+]
+
+pub const PROJECT_COLUMNS: [str; 26] = [
+    "id", "created_at", "updated_at", "name", "organization_id", "caching_enabled", "cache_duration_seconds",
+    "provider_cache_auto_ttl", "provider_cache_control_mode", "mode", "default_routing_strategy", "status",
+    "payments_sdk_enabled", "end_user_enabled", "end_user_markup_percent", "end_user_top_up_bonus_percent",
+    "allowed_origins", "end_user_brand_name", "end_user_support_email",
+    "end_user_statement_descriptor_suffix", "smart_routing_config", "shared_sessions", "usage_limit",
+    "period_usage_limit", "period_usage_duration_value", "period_usage_duration_unit",
+]
+
+pub const ORGANIZATION_COLUMNS: [str; 98] = [
+    "id", "created_at", "updated_at", "name", "logo", "safety_identifier", "billing_email", "billing_company",
+    "billing_address", "billing_tax_id", "billing_notes", "stripe_customer_id", "stripe_subscription_id",
+    "credits", "auto_top_up_enabled", "auto_top_up_threshold", "auto_top_up_amount", "plan",
+    "plan_expires_at", "plan_started_at", "seats", "api_key_limit", "project_limit", "enterprise_features",
+    "subscription_cancelled", "trial_start_date", "trial_end_date", "is_trial_active", "retention_level",
+    "provider_compliance_policy", "provider_access_restriction", "smart_routing_config",
+    "compliance_alert_settings", "sso_auto_join_domain", "sso_auto_join_verified_domain", "web_search_engine",
+    "status", "block_reason", "risk_flagged", "legal_hold_until", "referral_earnings",
+    "referral_bonus_enabled", "referral_bonus_percent", "referral_unlocked", "data_streams_enabled",
+    "request_log_export_enabled", "blood_gateway_enabled", "payment_failure_count", "last_payment_failure_at",
+    "payment_failure_started_at", "subscription_payment_status", "trust_tier_override",
+    "content_filter_tier_override", "content_filter_log_only", "content_filter_exempt", "kind", "dev_plan",
+    "dev_plan_credits_used", "dev_plan_credits_limit", "dev_plan_payg_enabled",
+    "dev_plan_premium_credits_used", "dev_plan_premium_week_start", "dev_plan_daily_credits_used",
+    "dev_plan_day_start", "dev_plan_reset_passes_lite", "dev_plan_reset_passes_pro",
+    "dev_plan_reset_passes_max", "dev_plan_included_reset_passes_used", "dev_plan_billing_cycle_start",
+    "dev_plan_tier_change_claimed_at", "dev_plan_stripe_subscription_id", "dev_plan_cancelled",
+    "dev_plan_expires_at", "dev_plan_pending_tier", "dev_plan_cycle", "dev_plan_service_tier",
+    "dev_plan_billing_override", "dev_plan_card_fingerprint", "chat_plan", "chat_plan_credits_used",
+    "chat_plan_credits_limit", "chat_plan_billing_cycle_start", "chat_plan_stripe_subscription_id",
+    "chat_plan_cancelled", "chat_plan_expires_at", "chat_plan_cycle", "chat_plan_card_fingerprint",
+    "last_top_up_amount", "credit_alert_recipients", "end_user_margin_balance", "stripe_connect_account_id",
+    "stripe_connect_onboarded", "default_developer_max_api_keys", "default_developer_usage_limit",
+    "default_developer_period_usage_limit", "default_developer_period_usage_duration_value",
+    "default_developer_period_usage_duration_unit", "max_api_key_lifetime_days",
+]
+
+pub const PROVIDER_KEY_COLUMNS: [str; 41] = [
+    "id", "created_at", "updated_at", "token_ciphertext", "token_masked", "token_hash", "provider", "name",
+    "description", "base_url", "options", "custom_models_only", "forward_cache_control",
+    "forward_safety_identifier", "compliance_attestation", "status", "deletion_requested_at", "managed",
+    "comment", "carrier_submitted", "config", "variant", "dedicated_organization_ids", "audience",
+    "dedicated_fallback", "traffic_scope", "region", "usage_limit", "usage", "allowed_models",
+    "model_sync_excluded", "model_sync_enabled", "max_rpm", "max_rpd", "max_tpm", "max_tpd", "rate_limit_mode",
+    "model_rate_limits", "sort_order", "selection_strategy", "organization_id",
+]
+
+pub const VIDEO_JOB_COLUMNS: [str; 51] = [
+    "id", "request_id", "log_id", "created_at", "updated_at", "organization_id", "project_id", "api_key_id",
+    "end_user_session_id", "end_customer_wallet_id", "mode", "used_mode", "model", "requested_provider",
+    "used_provider", "used_model", "provider_margin_percent", "provider_discount_percent",
+    "provider_config_index", "managed_provider_key_id", "provider_key_id", "upstream_id", "prompt", "status",
+    "progress", "error", "content_url", "storage_provider", "storage_bucket", "storage_object_path",
+    "storage_uri", "storage_expires_at", "content_type", "completed_at", "expires_at", "last_polled_at",
+    "next_poll_at", "poll_attempt_count", "callback_url", "callback_secret", "callback_status",
+    "callback_event_id", "callback_event_type", "callback_delivered_at", "result_logged_at", "cost",
+    "video_output_cost", "image_input_cost", "routing_metadata", "upstream_create_response",
+    "upstream_status_response",
+]
+
+pub const KEY_CAP_COLUMNS: [str; 8] = [
+    "id", "provider", "rate_limit_mode", "max_rpm", "max_rpd", "max_tpm", "max_tpd", "model_rate_limits",
+]
+
+pub const KEY_SCOPE_COLUMNS: [str; 16] = [
+    "id", "provider", "variant", "audience", "dedicated_organization_ids", "dedicated_fallback", "region",
+    "base_url", "config", "allowed_models", "max_rpm", "max_rpd", "max_tpm", "max_tpd", "rate_limit_mode",
+    "model_rate_limits",
+]
+
+const MODEL_COLUMNS: [str; 22] = [
+    "id", "created_at", "updated_at", "released_at", "name", "aliases", "description", "family", "free",
+    "output", "image_input_required", "stability", "status", "logs_count", "errors_count",
+    "client_errors_count", "gateway_errors_count", "upstream_errors_count", "cached_count",
+    "avg_time_to_first_token", "avg_time_to_first_reasoning_token", "stats_updated_at",
+]
+
+const MAPPING_COLUMNS: [str; 57] = [
+    "id", "created_at", "updated_at", "model_id", "provider_id", "external_id", "api_format", "region",
+    "decisions", "source", "input_price", "output_price", "cached_input_price", "cache_write_input_price",
+    "cache_write_input_price1h", "cache_read_input_price", "image_input_price", "request_price",
+    "quantization", "context_size", "max_output", "min_cacheable_tokens", "max_temperature",
+    "supports_developer_role", "supports_assistant_prefill", "max_chat_input_images", "streaming", "vision",
+    "audio", "reasoning", "reasoning_max_tokens", "reasoning_output", "reasoning_efforts", "tools",
+    "supported_tool_choices", "requires_base64_images", "json_output", "json_output_schema", "web_search",
+    "web_search_price", "web_search_forced_only", "web_search_format", "stability", "supported_parameters",
+    "test", "deprecated_at", "deactivated_at", "status", "logs_count", "errors_count", "client_errors_count",
+    "gateway_errors_count", "upstream_errors_count", "cached_count", "avg_time_to_first_token",
+    "avg_time_to_first_reasoning_token", "stats_updated_at",
+]
+
+const CLAIM_COLUMNS: [str; 3] = ["status", "kind", "custom_base_url"]
+
+const MEMBER_BUDGET_COLUMNS: [str; 7] = [
+    "role", "max_api_keys", "usage_limit", "period_usage_limit", "period_usage_duration_value",
+    "period_usage_duration_unit", "team_id",
+]
+
+const TEAM_BUDGET_COLUMNS: [str; 5] = [
+    "max_api_keys", "usage_limit", "period_usage_limit", "period_usage_duration_value",
+    "period_usage_duration_unit",
+]
+
+const KEY_ORDER: str = r#"order by "provider_key"."sort_order" asc, "provider_key"."created_at" asc, "provider_key"."id" asc"#
+
+/// A statement and the SHA-256 state after hashing it, worked out when the program is built: a cache key
+/// then only costs the params.
+priv struct Statement {
+    sql: str,
+    digest: std.crypto.Sha256,
+}
+
+priv fn prepared(move sql: str) -> Statement {
+    let digest = std.crypto.Sha256.new()
+    digest.update(sql)
+    Statement { sql, digest }
+}
+
+const API_KEY_SQL: Statement = prepared(api_key_sql(1))
+const PROJECT_SQL: Statement = prepared(select(PROJECT_COLUMNS, r#"from "project" where "project"."id" = $1 limit $2"#))
+const ORGANIZATION_SQL: str = select(ORGANIZATION_COLUMNS, r#"from "organization" where "organization"."id" = $1 limit $2"#)
+const CREDITS_SPENT_SQL: str = r#"select COALESCE(SUM(CAST("project_hourly_stats"."credits_cost" AS NUMERIC)), 0) from "project_hourly_stats" inner join "project" on "project_hourly_stats"."project_id" = "project"."id" where "project"."organization_id" = $1"#
+const CREDITS_REFUNDED_SQL: str = r#"select COALESCE(SUM(CAST("amount" AS NUMERIC)), 0) from "transaction" where (("transaction"."organization_id" = $1) and ("transaction"."type" in ($2, $3)) and ("transaction"."status" = $4))"#
+const AIRSIDE_LISTINGS_SQL: Statement = prepared(airside_listings_sql())
+const MEMBER_ACCESS_SQL: Statement = prepared(r#"select "id", "role", "team_id" from "user_organization" where (("user_organization"."user_id" = $1) and ("user_organization"."organization_id" = $2)) limit $3"#)
+const MEMBER_BUDGET_SQL: Statement = prepared(member_budget_sql())
+const MANAGED_KEY_SCOPES_SQL: Statement = prepared(select(KEY_SCOPE_COLUMNS, r#"from "provider_key" where (("provider_key"."status" = $1) and ("provider_key"."managed" = $2) and ("provider_key"."traffic_scope" <> $3))"#))
+const ACTIVE_PROVIDER_KEYS_SQL: Statement = prepared(provider_keys_sql(r#"("provider_key"."organization_id" = $2)"#))
+const PROVIDER_KEYS_SQL: Statement = prepared(provider_keys_sql(r#"("provider_key"."organization_id" = $2) and ("provider_key"."provider" = $3)"#))
+const MANAGED_PROVIDER_KEYS_SQL: Statement = prepared(provider_keys_sql(r#"("provider_key"."managed" = $2) and ("provider_key"."provider" = $3)"#))
+const PINNABLE_KEY_SQL: Statement = prepared(select(PROVIDER_KEY_COLUMNS, r#"from "provider_key" where (("provider_key"."id" = $1) and ("provider_key"."status" in ($2, $3))) limit $4"#))
+const MANAGED_KEY_SQL: Statement = prepared(select(PROVIDER_KEY_COLUMNS, r#"from "provider_key" where (("provider_key"."id" = $1) and ("provider_key"."managed" = $2)) limit $3"#))
+const VIDEO_JOB_SQL: str = select(VIDEO_JOB_COLUMNS, r#"from "video_job" where (("video_job"."id" = $1) and ("video_job"."project_id" = $2)) limit $3"#)
+const VIDEO_JOB_BY_LOG_SQL: str = select(VIDEO_JOB_COLUMNS, r#"from "video_job" where "video_job"."log_id" = $1 limit $2"#)
+/// Reads one job whoever it belongs to.
+pub const VIDEO_JOB_BY_ID_SQL: str = select(VIDEO_JOB_COLUMNS, r#"from "video_job" where "video_job"."id" = $1 limit $2"#)
+/// Counts a download in the log row of the video, with [[download_params]].
+pub const COUNT_DOWNLOAD_SQL: str = r#"update "log" set "updated_at" = $1, "video_download_count" = "log"."video_download_count" + 1, "last_video_downloaded_at" = $2 where "log"."id" = $3"#
+const PROVIDER_KEY_CAPS_SQL: Statement = prepared(select(KEY_CAP_COLUMNS, r#"from "provider_key" where "provider_key"."id" = $1 limit $2"#))
+const MEMBER_IAM_RULES_SQL: Statement = prepared(iam_rules_sql("user_iam_rule", "user_organization_id", r#"from "user_iam_rule" inner join "user_organization" on "user_organization"."id" = "user_iam_rule"."user_organization_id" where (("user_organization"."user_id" = $1) and ("user_organization"."organization_id" = $2) and ("user_iam_rule"."status" = $3))"#))
+const API_KEY_IAM_RULES_SQL: Statement = prepared(r#"select "id", "created_at", "updated_at", "api_key_id", "rule_type", "rule_value", "status" from "api_key_iam_rule" where (("api_key_iam_rule"."api_key_id" = $1) and ("api_key_iam_rule"."status" = $2))"#)
+const TEAM_IAM_RULES_SQL: Statement = prepared(iam_rules_sql("organization_team_iam_rule", "team_id", r#"from "user_organization" inner join "organization_team_iam_rule" on "organization_team_iam_rule"."team_id" = "user_organization"."team_id" where (("user_organization"."user_id" = $1) and ("user_organization"."organization_id" = $2) and ("user_organization"."role" = $3) and ("organization_team_iam_rule"."status" = $4))"#))
+const RATE_LIMITS_SQL: Statement = prepared(r#"select "id", "organization_id", "provider", "model", "max_rpm", "max_rpd", "max_tpm", "max_tpd", "enforcement", "mode" from "rate_limit" where ((((("rate_limit"."organization_id" is null)) or ("rate_limit"."organization_id" = $1))) and ((("rate_limit"."provider" = $2) or (("rate_limit"."provider" is null)))) and ((("rate_limit"."model" = $3) or (("rate_limit"."model" is null)))))"#)
+const PROVIDER_DRAFT_SQL: Statement = prepared(r#"select "max_rpm", "max_rpd", "rate_limit_scope", "rate_limit_mode" from "provider_draft_model" where (("provider_draft_model"."status" = $1) and ("provider_draft_model"."provider_id" = $2) and ("provider_draft_model"."model_name" = $3)) limit $4"#)
+const DISCOUNTS_SQL: Statement = prepared(r#"select "id", "organization_id", "provider", "model", "discount_percent", "excluded_cost_types", "expires_at" from "discount" where ((((("discount"."organization_id" is null)) or ("discount"."organization_id" = $1))) and ((("discount"."provider" = $2) or (("discount"."provider" is null)))) and ((("discount"."model" = $3) or (("discount"."model" is null))))) order by "discount"."created_at" desc"#)
+const PUBLIC_DISCOUNTS_SQL: Statement = prepared(r#"select "id", "organization_id", "provider", "model", "discount_percent", "excluded_cost_types", "expires_at" from "discount" where ((((("discount"."organization_id" is null)) or (("discount"."organization_id" is null)))) and ((("discount"."provider" = $1) or (("discount"."provider" is null)))) and ((("discount"."model" = $2) or (("discount"."model" is null))))) order by "discount"."created_at" desc"#)
+const CARRIER_DISCOUNTS_SQL: Statement = prepared(r#"select "id", "provider_id", "model_id", "discount_percent" from "provider_routing_settings" where (("provider_routing_settings"."provider_id" = $1) and ((("provider_routing_settings"."model_id" = $2) or (("provider_routing_settings"."model_id" is null)))))"#)
+const CARRIER_MARGINS_SQL: Statement = prepared(r#"select "model_id", "discount_percent", "margin_percent" from "provider_routing_settings" where (("provider_routing_settings"."provider_id" = $1) and ((("provider_routing_settings"."model_id" = $2) or (("provider_routing_settings"."model_id" is null)))))"#)
+const SCORE_MULTIPLIERS_SQL: Statement = prepared(r#"select "id", "provider", "model", "score_multiplier", "expires_at" from "routing_score_multiplier" where (((("routing_score_multiplier"."provider" = $1) or (("routing_score_multiplier"."provider" is null)))) and ((("routing_score_multiplier"."model" = $2) or (("routing_score_multiplier"."model" is null)))))"#)
+const CONTENT_FILTER_SETTING_SQL: str = r#"select "value" from "system_setting" where "system_setting"."id" = $1 limit $2"#
+const CACHING_SETTINGS_SQL: Statement = prepared(r#"select "caching_enabled", "cache_duration_seconds", "provider_cache_control_mode", "provider_cache_auto_ttl" from "project" where "project"."id" = $1 limit $2"#)
+const PROVIDER_METRICS_SQL: str = provider_metrics_sql("10", "3", "1")
+
+/// Service tier slices of the routing history, as SQL column prefix and alias.
+const METRIC_SLICES: [(str, str); 3] = [("", "total"), ("flex_", "flex"), ("priority_", "priority")]
+/// Routing history counters, as column and alias suffix.
+const METRIC_COUNTERS: [(str, str); 10] = [
+    ("logs_count", "LogsCount"),
+    ("client_errors_count", "ClientErrorsCount"),
+    ("gateway_errors_count", "GatewayErrorsCount"),
+    ("upstream_errors_count", "UpstreamErrorsCount"),
+    ("total_output_tokens", "TotalOutputTokens"),
+    ("total_duration", "TotalDuration"),
+    ("total_time_to_first_token", "TotalTimeToFirstToken"),
+    ("total_time_to_first_reasoning_token", "TotalTimeToFirstReasoningToken"),
+    ("time_to_first_token_count", "TimeToFirstTokenCount"),
+    ("time_to_first_reasoning_token_count", "TimeToFirstReasoningTokenCount"),
+]
+const METRICS_TAIL: str = r#" and ("model_provider_mapping_history"."used_mode" = $62) and ("model_provider_mapping_history"."model_id" in ($63)) and ((("model_provider_mapping_history"."minute_timestamp" >= coalesce((select "system_setting"."value"::timestamp from "system_setting" where "system_setting"."id" = $64), 'infinity'::timestamp)) or ("model_provider_mapping_history"."model_provider_mapping_id" not in (select "id" from "model_provider_mapping" where ("model_provider_mapping"."region" is not null)))))) group by "model_provider_mapping_history"."model_id", "model_provider_mapping_history"."provider_id""#
+
+priv fn push_columns(mut out: str, table: str, columns: [str]) {
+    let first = true
+    for column in columns {
+        if !first { out.push(", ") }
+        first = false
+        if table.is_empty() { out.push("\"$column\"") } else { out.push("\"$table\".\"$column\"") }
+    }
+}
+
+priv fn select(columns: [str], tail: str) -> str {
+    let out = "select "
+    push_columns(mut out, "", columns)
+    out.push(" ")
+    out.push(tail)
+    out
+}
+
+priv fn api_key_sql(hashes: u64) -> str {
+    let list = "$$1"
+    for i in 2..=hashes { list.push(", $$$i") }
+    let a = hashes + 1
+    select(
+        API_KEY_COLUMNS,
+        "from \"api_key\" where ((\"api_key\".\"token_hash\" in ($list)) and (\"api_key\".\"key_type\" <> $$$a) and (\"api_key\".\"key_type\" <> $$${a + 1}) and (\"api_key\".\"key_type\" <> $$${a + 2})) limit $$${a + 3}",
+    )
+}
+
+priv fn provider_keys_sql(filter: str) -> str {
+    select(
+        PROVIDER_KEY_COLUMNS,
+        "from \"provider_key\" where ((\"provider_key\".\"status\" = $$1) and $filter) $KEY_ORDER",
+    )
+}
+
+priv fn iam_rules_sql(table: str, owner: str, tail: str) -> str {
+    let out = "select "
+    push_columns(mut out, table, ["id", "created_at", "updated_at", owner.clone(), "rule_type", "rule_value", "status"])
+    out.push(" ")
+    out.push(tail)
+    out
+}
+
+priv fn airside_listings_sql() -> str {
+    let out = "select "
+    push_columns(mut out, "model", MODEL_COLUMNS)
+    out.push(", ")
+    push_columns(mut out, "model_provider_mapping", MAPPING_COLUMNS)
+    out.push(", ")
+    push_columns(mut out, "provider_claim", CLAIM_COLUMNS)
+    out.push(r#" from "model_provider_mapping" inner join "model" on "model"."id" = "model_provider_mapping"."model_id" left join "provider_claim" on (("provider_claim"."provider_id" = "model_provider_mapping"."provider_id") and ("provider_claim"."status" = $1)) where (("model_provider_mapping"."source" = $2) and ("model_provider_mapping"."model_id" = $3))"#)
+    out
+}
+
+priv fn member_budget_sql() -> str {
+    let out = "select "
+    push_columns(mut out, "user_organization", MEMBER_BUDGET_COLUMNS)
+    out.push(", ")
+    push_columns(mut out, "organization_team", TEAM_BUDGET_COLUMNS)
+    out.push(r#" from "user_organization" left join "organization_team" on "organization_team"."id" = "user_organization"."team_id" where (("user_organization"."user_id" = $1) and ("user_organization"."organization_id" = $2)) limit $3"#)
+    out
+}
+
+/// Request counters, weighted by how long ago they are: usually those of the last hour, 10 for the last minute, 3 for the
+/// last five and 1 before that.
+priv fn provider_metrics_sql(first: str, second: str, third: str) -> str {
+    let out = "select \"model_id\", \"provider_id\", null as \"region\""
+    let n: u64 = 1
+    for slice in METRIC_SLICES {
+        out.push(", coalesce(sum(\"${slice.0}logs_count\"), 0)::bigint as \"n_${slice.1}\"")
+        for counter in METRIC_COUNTERS {
+            out.push(", coalesce(sum(\"${slice.0}${counter.0}\" * case when \"model_provider_mapping_history\".\"minute_timestamp\" >= $$$n then $first when \"model_provider_mapping_history\".\"minute_timestamp\" >= $$${n + 1} then $second else $third end), 0)::bigint as \"w_${slice.1}_${counter.1}\"")
+            n += 2
+        }
+    }
+    out.push(" from \"model_provider_mapping_history\" where ((\"model_provider_mapping_history\".\"minute_timestamp\" >= $$$n)")
+    out.push(METRICS_TAIL)
+    out
+}
+
+/// drizzle's `hashQuery`: SHA-256 of the statement, a dash and the type-tagged params.
+priv fn hash_query(statement: Statement, params: [Param]) -> str {
+    let tail = std.bytes.Bytes.with_capacity(256)
+    tail.push_str("-a[")
+    let first = true
+    for param in params {
+        if !first { tail.push_byte(',') }
+        first = false
+        match param {
+            .Text(text) => {
+                tail.push_byte('s')
+                gateway.js.push_str(mut tail, text)
+            },
+            .Int(n) => {
+                tail.push_byte('d')
+                tail.push_i64(n)
+            },
+            .Bool(b) => tail.push_byte(if b { 't' } else { 'f' }),
+            .Null => tail.push_byte('n'),
+        }
+    }
+    tail.push_byte(']')
+    // The name of a model can hold half a character, which JavaScript escapes.
+    if gateway.halves.has_stand_ins(tail) { gateway.halves.unmark(mut tail, 0) }
+    let digest = statement.digest
+    digest.update(tail)
+    std.enc.hex_32(digest.finish())
+}
+
+/// A statement cached under its hash, dropped when one of its tables changes.
+priv fn hashed(statement: Statement, move params: Vec<Param>, move tables: Vec<str>, move coalesce: str) -> Query {
+    let key = hash_query(statement, params)
+    Query {
+        sql: statement.sql.clone(),
+        params,
+        key,
+        copy_tables: tables.clone(),
+        tables,
+        checks_tables: true,
+        tag: .None,
+        ttl_seconds: DEFAULT_TTL_SECONDS,
+        coalesce,
+    }
+}
+
+/// A statement cached under a fixed tag until its TTL runs out.
+priv fn tagged(sql: str, move params: Vec<Param>, tag: str, ttl_seconds: u64, move coalesce: str) -> Query {
+    Query {
+        sql: sql.clone(),
+        params,
+        key: tag.clone(),
+        copy_tables: [],
+        tables: [],
+        checks_tables: false,
+        tag: .Some(tag.clone()),
+        ttl_seconds,
+        coalesce,
+    }
+}
+
+priv fn t(s: str) -> Param { .Text(s.clone()) }
+
+/// The API key with one of the fingerprints `hashes`, one per secret in the keyring.
+pub fn api_key(hashes: [str]) -> Query {
+    let params: Vec<Param> = Vec.with_capacity(hashes.len() + 4)
+    let coalesce = "apiKey:token"
+    for hash in hashes {
+        params.push(t(hash))
+        coalesce.push(":")
+        coalesce.push(hash)
+    }
+    params.push(t("end_user_customer"))
+    params.push(t("platform_secret"))
+    params.push(t("platform_publishable"))
+    params.push(.Int(1))
+    if hashes.len() == 1 { return hashed(API_KEY_SQL, params, ["api_key"], coalesce) }
+    hashed(prepared(api_key_sql(hashes.len())), params, ["api_key"], coalesce)
+}
+
+pub fn project(id: str) -> Query { hashed(PROJECT_SQL, [t(id), .Int(1)], ["project"], "project:$id") }
+
+/// The organization row, evicted by tag whenever the worker debits its credits.
+pub fn organization(id: str) -> Query {
+    let q = tagged(ORGANIZATION_SQL, [t(id), .Int(1)], "org:$id", DEFAULT_TTL_SECONDS, "org:$id")
+    q.tables = ["organization"]
+    q.copy_tables = ["organization"]
+    q.checks_tables = true
+    q
+}
+
+/// Lifetime credits usage in USD, half of what decides the organization's spend tier.
+pub fn credits_spent(organization_id: str, ttl_seconds: u64) -> Query {
+    let q = tagged(CREDITS_SPENT_SQL, [t(organization_id)], "org-spend:$organization_id", ttl_seconds, "orgSpend:$organization_id")
+    q.copy_tables = ["project_hourly_stats"]
+    q
+}
+
+/// Completed refunds in USD, the other half.
+pub fn credits_refunded(organization_id: str, ttl_seconds: u64) -> Query {
+    let q = tagged(
+        CREDITS_REFUNDED_SQL,
+        [t(organization_id), t("credit_refund"), t("subscription_refund"), t("completed")],
+        "org-spend-refunds:$organization_id",
+        ttl_seconds,
+        "orgSpend:$organization_id",
+    )
+    q.copy_tables = ["transaction"]
+    q
+}
+
+/// Database-defined listings of `model`, which override the static catalogue.
+pub fn airside_listings(model: str) -> Query {
+    hashed(
+        AIRSIDE_LISTINGS_SQL,
+        [t("active"), t("airside"), t(model)],
+        ["model_provider_mapping", "model", "provider_claim"],
+        "airsidePairsByName:raw-v3:$model",
+    )
+}
+
+/// The membership of the key's creator. `project_id` only widens the coalescing key.
+pub fn member_access(user_id: str, organization_id: str, project_id: str) -> Query {
+    let q = hashed(
+        MEMBER_ACCESS_SQL,
+        [t(user_id), t(organization_id), .Int(1)],
+        ["user_organization"],
+        "memberProjectAccess:$organization_id:$user_id:$project_id",
+    )
+    q.copy_tables = ["user_organization", "user_project", "organization_team", "organization_team_project"]
+    q
+}
+
+pub fn member_budget(user_id: str, organization_id: str) -> Query {
+    hashed(
+        MEMBER_BUDGET_SQL,
+        [t(user_id), t(organization_id), .Int(1)],
+        ["user_organization", "organization_team"],
+        "uoBudget:$organization_id:$user_id",
+    )
+}
+
+/// Every platform-managed credential that may serve customers, whatever its provider.
+pub fn managed_key_scopes() -> Query {
+    hashed(
+        MANAGED_KEY_SCOPES_SQL,
+        [t("active"), .Bool(true), t("internal")],
+        ["provider_key"],
+        "providerKey:managedProviderScopes",
+    )
+}
+
+/// The organization's own provider keys. TypeScript reads them for `hybrid` projects only.
+pub fn active_provider_keys(organization_id: str) -> Query {
+    hashed(
+        ACTIVE_PROVIDER_KEYS_SQL,
+        [t("active"), t(organization_id)],
+        ["provider_key"],
+        "providerKey:active:$organization_id",
+    )
+}
+
+/// The organization's own keys for `provider`.
+pub fn provider_keys(organization_id: str, provider: str) -> Query {
+    hashed(
+        PROVIDER_KEYS_SQL,
+        [t("active"), t(organization_id), t(provider)],
+        ["provider_key"],
+        "providerKey:$organization_id:$provider",
+    )
+}
+
+/// The platform's managed credentials for `provider`.
+pub fn managed_provider_keys(provider: str) -> Query {
+    hashed(
+        MANAGED_PROVIDER_KEYS_SQL,
+        [t("active"), .Bool(true), t(provider)],
+        ["provider_key"],
+        "providerKey:managed:$provider",
+    )
+}
+
+/// The stored key a conversation is bound to, also when it is about to be deleted.
+pub fn pinnable_provider_key(id: str) -> Query {
+    hashed(PINNABLE_KEY_SQL, [t(id), t("active"), t("pending_deletion"), .Int(1)], ["provider_key"], "providerKey:pinnable:$id")
+}
+
+/// The platform's stored key that created a video, also when it was switched off since.
+pub fn managed_provider_key(id: str) -> Query {
+    hashed(MANAGED_KEY_SQL, [t(id), .Bool(true), .Int(1)], ["provider_key"], "providerKey:managedById:$id")
+}
+
+/// A video of the project. The worker changes the row without telling the cache, so it is kept for a moment only.
+pub fn video_job(project_id: str, id: str, ttl_seconds: u64) -> Query {
+    let q = tagged(VIDEO_JOB_SQL, [t(id), t(project_id), .Int(1)], "video-job:$project_id:$id", ttl_seconds, "videoJob:$project_id:$id")
+    q.copy_tables = ["video_job"]
+    q
+}
+
+pub fn video_job_by_log(log_id: str, ttl_seconds: u64) -> Query {
+    let q = tagged(VIDEO_JOB_BY_LOG_SQL, [t(log_id), .Int(1)], "video-job:by-log:$log_id", ttl_seconds, "videoJob:byLog:$log_id")
+    q.copy_tables = ["video_job"]
+    q
+}
+
+pub fn download_params(log_id: str, now_ms: i64) -> Vec<Param> {
+    let now = iso_time(now_ms, "Z")
+    [t(now), t(now), t(log_id)]
+}
+
+/// The caps of the stored key that served a request, read when the request is logged.
+pub fn provider_key_caps(id: str) -> Query {
+    hashed(PROVIDER_KEY_CAPS_SQL, [t(id), .Int(1)], ["provider_key"], "providerKey:rateLimits:$id")
+}
+
+pub fn member_iam_rules(user_id: str, organization_id: str) -> Query {
+    hashed(
+        MEMBER_IAM_RULES_SQL,
+        [t(user_id), t(organization_id), t("active")],
+        ["user_iam_rule", "user_organization"],
+        "userIamRules:$organization_id:$user_id",
+    )
+}
+
+pub fn api_key_iam_rules(api_key_id: str) -> Query {
+    hashed(API_KEY_IAM_RULES_SQL, [t(api_key_id), t("active")], ["api_key_iam_rule"], "iamRules:$api_key_id")
+}
+
+pub fn team_iam_rules(user_id: str, organization_id: str) -> Query {
+    hashed(
+        TEAM_IAM_RULES_SQL,
+        [t(user_id), t(organization_id), t("developer"), t("active")],
+        ["user_organization", "organization_team_iam_rule"],
+        "teamIamRules:$organization_id:$user_id",
+    )
+}
+
+pub fn rate_limits(organization_id: str, provider: str, model: str) -> Query {
+    hashed(
+        RATE_LIMITS_SQL,
+        [t(organization_id), t(provider), t(model)],
+        ["rate_limit"],
+        "rateLimit:$organization_id:$provider:$model:cc",
+    )
+}
+
+/// The carrier's own caps, read right after [[rate_limits]] when no rule there sets both windows.
+pub fn provider_draft(organization_id: str, provider: str, model: str) -> Query {
+    hashed(
+        PROVIDER_DRAFT_SQL,
+        [t("active"), t(provider), t(model), .Int(1)],
+        ["provider_draft_model"],
+        "rateLimit:$organization_id:$provider:$model:cc",
+    )
+}
+
+pub fn discounts(organization_id: str, provider: str, model: str) -> Query {
+    hashed(
+        DISCOUNTS_SQL,
+        [t(organization_id), t(provider), t(model)],
+        ["discount"],
+        "discount:$organization_id:$provider:$model",
+    )
+}
+
+/// Carrier discounts, read right after [[discounts]].
+pub fn carrier_discounts(organization_id: str, provider: str, model: str) -> Query {
+    hashed(
+        CARRIER_DISCOUNTS_SQL,
+        [t(provider), t(model)],
+        ["provider_routing_settings"],
+        "discount:$organization_id:$provider:$model",
+    )
+}
+
+/// [[discounts]] for everybody: those of the public catalogue.
+pub fn public_discounts(provider: str, model: str) -> Query {
+    hashed(PUBLIC_DISCOUNTS_SQL, [t(provider), t(model)], ["discount"], "discount:global:$provider:$model")
+}
+
+/// Carrier discounts, read right after [[public_discounts]].
+pub fn public_carrier_discounts(provider: str, model: str) -> Query { carrier_discounts("global", provider, model) }
+
+/// Carrier discount and margin, for the routing score and the log row.
+pub fn carrier_margins(provider: str, model: str) -> Query {
+    let coalesce = std.bytes.Bytes.with_capacity(64)
+    coalesce.push_str("airsideRouting:[")
+    gateway.js.push_str(mut coalesce, provider)
+    coalesce.push_byte(',')
+    gateway.js.push_str(mut coalesce, model)
+    coalesce.push_byte(']')
+    hashed(CARRIER_MARGINS_SQL, [t(provider), t(model)], ["provider_routing_settings"], coalesce.into_str_lossy())
+}
+
+pub fn score_multipliers(provider: str, model: str) -> Query {
+    hashed(
+        SCORE_MULTIPLIERS_SQL,
+        [t(provider), t(model)],
+        ["routing_score_multiplier"],
+        "routingScoreMultiplier:$provider:$model",
+    )
+}
+
+/// The gateway of the EU has a row of its own.
+pub fn content_filter_setting(is_eu: bool = false) -> Query {
+    let id: str = if is_eu { "content_filter_eu" } else { "content_filter" }
+    let q = tagged(
+        CONTENT_FILTER_SETTING_SQL,
+        [t(id), .Int(1)],
+        "system-setting:$id",
+        DEFAULT_TTL_SECONDS,
+        "systemSetting:$id",
+    )
+    q.copy_tables = ["system_setting"]
+    q
+}
+
+pub fn caching_settings(project_id: str) -> Query {
+    hashed(CACHING_SETTINGS_SQL, [t(project_id), .Int(1)], ["project"], "project:cachingEnabled:$project_id")
+}
+
+priv fn minutes(n: f64) -> i64 { if n < 1_000_000_000.0 { n.to_i64() * 60_000 } else { 60_000_000_000_000 } }
+
+priv fn digits(n: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_number(mut out, n)
+    out.into_str_lossy()
+}
+
+/// Routing metrics of `model` over the time before `now_ms` a project looks back.
+/// The key leaves the time out, so every request within the TTL shares one result.
+pub fn provider_metrics(model: str, now_ms: i64, history: gateway.routing.History = gateway.routing.History {}) -> Query {
+    let last_minute = iso_time(now_ms - minutes(history.first_minutes), "+00:00")
+    let last_five = iso_time(now_ms - minutes(history.second_minutes), "+00:00")
+    let params: Vec<Param> = [
+        .Text(last_minute),
+        .Text(last_five),
+        .Text(iso_time(now_ms - minutes(history.window_minutes), "Z")),
+        t("credits"),
+        t(model),
+        t("mapping-history-exact-layout-cutover"),
+    ]
+    let is_usual = history.first_weight == 10.0 && history.second_weight == 3.0 && history.third_weight == 1.0
+    let sql: str = if is_usual { PROVIDER_METRICS_SQL.clone() } else { provider_metrics_sql(digits(history.first_weight), digits(history.second_weight), digits(history.third_weight)) }
+    let tag = "providerMetrics:history:v6:${history.key()}:$model"
+    let q = tagged(sql, params, tag, METRICS_TTL_SECONDS, tag.clone())
+    q.pairs = METRIC_SLICES.len() * METRIC_COUNTERS.len()
+    q.copy_tables = ["model_provider_mapping_history"]
+    q
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.mmm` in UTC followed by `zone`.
+pub fn iso_time(ms: i64, zone: str) -> str {
+    let out = gateway.limits.utc_date(ms)
+    let clock = ms % 86_400_000
+    if clock < 0 { clock += 86_400_000 }
+    out.push("T")
+    push_padded(mut out, clock / 3_600_000, 2)
+    out.push(":")
+    push_padded(mut out, clock / 60_000 % 60, 2)
+    out.push(":")
+    push_padded(mut out, clock / 1000 % 60, 2)
+    out.push(".")
+    push_padded(mut out, clock % 1000, 3)
+    out.push(zone)
+    out
+}
+
+priv fn push_padded(mut out: str, n: i64, width: u64) {
+    let digits = "$n"
+    for _i in digits.len()..width { out.push("0") }
+    out.push(digits)
+}
+
+/// The Redis key of `q`'s cache entry. `version` is the schema fingerprint the catalogue carries.
+pub fn cache_key(q: Query, version: str) -> str { "drizzle:cache:$version:${q.key}" }
+
+/// The command that looks `q` up: its entry, then the last write time of each of its tables.
+pub fn read_command(q: Query, version: str) -> Vec<str> {
+    if !q.checks_tables { return ["get", cache_key(q, version)] }
+    let args: Vec<str> = Vec.with_capacity(2 + q.tables.len())
+    args.push("mget")
+    args.push(cache_key(q, version))
+    for table in q.tables { args.push("drizzle:tables:$table") }
+    args
+}
+
+/// What a cached reply is worth.
+@derive(Copy, Eq, Show)
+pub enum Lookup {
+    Hit,
+    Miss,
+    /// A table changed after the entry was stored. TypeScript deletes the entry before querying.
+    Stale,
+}
+
+/// The rows, an array of arrays in column order, of a parsed cache entry or parsed [[rows_json]].
+pub fn rows(root: std.json.DocNode) -> std.json.DocNode from { root } {
+    let .Some(data) = root.get("data") else { return root }
+    data
+}
+
+/// Parses a cache entry into `doc`, whose [[rows]] are the answer on a hit, and judges it against
+/// `newest_write`: the largest [[write_time]] of its tables, or 0 when the query does not check them.
+/// `doc` keeps its buffers between calls and does not borrow `entry`.
+pub fn read_entry(mut doc: std.json.Doc, entry: [u8], newest_write: i64) -> Lookup {
+    doc.parse_bytes_into(entry) catch { std.json.Bad { .. } => return .Miss }
+    let data = doc.root().get("data")
+    if data is .Some(rows) {
+        if !rows.is_array() { return .Miss }
+    } else {
+        return .Miss
+    }
+    if doc.root().get("timestamp") is .Some(stored) {
+        if (stored.as_i64() ?? 0) < newest_write { return .Stale }
+    }
+    .Hit
+}
+
+/// The last write time in a `drizzle:tables:*` reply, as `parseInt` reads it; 0 when there is none.
+pub fn write_time(value: [u8]) -> i64 {
+    let i: u64 = 0
+    while i < value.len() && value[i] == ' ' { i += 1 }
+    let n: i64 = 0
+    while i < value.len() && value[i] >= '0' && value[i] <= '9' && n < 100_000_000_000_000_000 {
+        n = n * 10 + (value[i] - '0').to_i64()
+        i += 1
+    }
+    n
+}
+
+/// The commands that store `rows_json` for `q`, in one pipeline: the entry, then the index sets that
+/// let a write to a table or a tag find it.
+pub fn write_commands(q: Query, version: str, rows_json: str, now_ms: i64) -> Vec<Vec<str>> {
+    let key = cache_key(q, version)
+    let entry = std.bytes.Bytes.with_capacity(rows_json.len() + 96)
+    entry.push_str("{\"data\":")
+    entry.push_str(rows_json)
+    entry.push_str(",\"timestamp\":")
+    entry.push_i64(now_ms)
+    entry.push_str(",\"tables\":[")
+    for i in 0..q.tables.len() {
+        if i > 0 { entry.push_byte(',') }
+        gateway.js.push_str(mut entry, q.tables[i])
+    }
+    entry.push_str("]}")
+    let index_ttl = "${q.ttl_seconds + 60}"
+    let commands: Vec<Vec<str>> = [["setex", key.clone(), "${q.ttl_seconds}", entry.into_str_lossy()]]
+    for table in q.tables {
+        commands.push(["sadd", "drizzle:table_keys:$table", key.clone()])
+        commands.push(["expire", "drizzle:table_keys:$table", index_ttl.clone()])
+    }
+    if q.tag is .Some(tag) {
+        commands.push(["sadd", "drizzle:tags:$tag", key])
+        commands.push(["expire", "drizzle:tags:$tag", index_ttl])
+    }
+    commands
+}
+
+/// A Postgres value this module cannot turn into what node-postgres would return.
+@derive(Copy)
+pub struct Unsupported {
+    pub type_oid: u32,
+}
+
+/// `JSON.stringify` of a text-format result as node-postgres returns it to drizzle in array mode.
+pub fn rows_json(type_oids: [u32], rows: [Vec<Option<Vec<u8>>>]) -> str fails { Unsupported } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    for r in 0..rows.len() {
+        if r > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        let row = rows[r].view_of()
+        for c in 0..row.len() {
+            if c > 0 { out.push_byte(',') }
+            if c >= type_oids.len() { fail Unsupported { type_oid: 0 } }
+            if row[c] is .Some(cell) { push_cell(mut out, type_oids[c], cell)? } else { out.push_str("null") }
+        }
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+    out.into_str() catch { std.Malformed { .. } => fail Unsupported { type_oid: 0 } }
+}
+
+/// Appends one non-null text-format value of type `type_oid`.
+pub fn push_cell(mut out: std.bytes.Bytes, type_oid: u32, cell: [u8]) fails { Unsupported } {
+    match type_oid {
+        pg.BOOL => out.push_str(if cell.eq(b"t") { "true" } else { "false" }),
+        pg.INT2 | pg.INT4 | pg.OID => out.push_bytes(cell),
+        pg.FLOAT4 | pg.FLOAT8 => {
+            // `NaN` and infinities are not numbers in JSON and print as null.
+            let number = std.num.parse_f64_bytes(cell) catch { std.Malformed { .. } => std.f64.NAN }
+            gateway.js.push_number(mut out, number)
+        },
+        // drizzle asks for the raw text of dates, and node-postgres keeps 64-bit and decimal numbers
+        // as text to avoid rounding them.
+        pg.INT8 | pg.NUMERIC | pg.TEXT | pg.VARCHAR | pg.UUID | pg.TIMESTAMP | pg.TIMESTAMPTZ | pg.DATE => {
+            gateway.js.push_bytes(mut out, cell)
+        },
+        pg.JSON | pg.JSONB => {
+            let strict = std.json.ParseOptions { surrogates: .Reject }
+            let doc = std.json.Doc.parse_bytes_with(cell, strict) catch { std.json.Bad { .. } => fail Unsupported { type_oid } }
+            gateway.js.push_node(mut out, doc.root())
+        },
+        pg.TEXT_ARRAY | pg.VARCHAR_ARRAY => {
+            let text = std.bytes.to_str(cell) catch { std.Malformed { .. } => fail Unsupported { type_oid } }
+            let items = pg.decode_text_array(text) catch { _ => fail Unsupported { type_oid } }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                if items[i] is .Some(item) { gateway.js.push_str(mut out, item) } else { out.push_str("null") }
+            }
+            out.push_byte(']')
+        },
+        _ => fail Unsupported { type_oid },
+    }
+}

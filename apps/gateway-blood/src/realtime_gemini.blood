@@ -1,0 +1,769 @@
+/// A session of Gemini Live: the port of apps/gateway/src/realtime/gemini-session.ts. Google's own protocol goes both
+/// ways as it is. The gateway checks what a client sends, bills every stage of the model's work from `usageMetadata` before the
+/// message that ends the stage is delivered, and looks at the account again after each charge.
+namespace gateway.realtime_gemini
+
+/// A client's message that passed the checks and waits for the account's.
+priv struct Work {
+    kind: Kind,
+    data: std.bytes.Bytes,
+}
+
+@derive(Copy)
+priv enum Kind {
+    Setup,
+    /// Text or the result of a tool.
+    Content,
+    Input {
+        has_audio: bool,
+        /// Whether it belongs to the audio that streams already and needs no check of its own.
+        goes_on: bool,
+        starts_stage: bool,
+        ends_stream: bool,
+        begins_stream: bool,
+    },
+}
+
+/// What follows once a stage is billed.
+priv enum Then {
+    /// Deliver the message that ends the stage.
+    Deliver(std.bytes.Bytes),
+    /// The provider has gone.
+    Gone { code: u16, reason: str },
+    Settle { code: u16, reason: str },
+}
+
+/// A charge on its way.
+priv struct Bill {
+    ask: u64,
+    then: Then,
+    is_cancelled: bool,
+    raw_len: u64,
+    counts: gateway.realtime_pricing.Counts,
+    costs: gateway.realtime.Costs,
+    /// Set once the row is being written.
+    total: Option<gateway.scores.Num> = .None,
+}
+
+@derive(Copy, Eq)
+priv enum Check { Account, Credits, Rate }
+
+/// The look at the account after a charge. Several can be on their way.
+@derive(Copy)
+priv struct Gate {
+    number: u64,
+    ask: u64,
+    check: Check,
+}
+
+pub struct Session {
+    priv base: gateway.realtime_voice.Base,
+    priv setup_sent: bool = false,
+    priv setup_complete: bool = false,
+    /// The latest count of the stage, billed when it ends.
+    priv pending_usage: gateway.value.Value = .Null,
+    priv interrupted: bool = false,
+    priv stage_started_at: Option<i64> = .None,
+    priv generating: bool = false,
+    /// Audio the provider may still answer after the client has gone.
+    priv uncommitted_audio: bool = false,
+    priv billed_stages: u64 = 0,
+    priv input_authorized: bool = false,
+    priv draining: bool = false,
+    priv drain_until: Option<i64> = .None,
+    priv client_queue: gateway.realtime_voice.Queue,
+    priv work: Option<Work> = .None,
+    /// The gate the client's message waits for, then the check of the account.
+    priv behind_gate: Option<u64> = .None,
+    priv client_ask: Option<u64> = .None,
+    priv provider_queue: gateway.realtime_voice.Queue,
+    priv bill: Option<Bill> = .None,
+    priv gates: Vec<Gate> = [],
+    priv last_gate: u64 = 0,
+}
+
+pub fn open(about: gateway.realtime.About, turn: gateway.realtime.Turn) -> Session {
+    Session {
+        base: gateway.realtime_voice.Base.start(about, turn.now_ms),
+        client_queue: gateway.realtime_voice.Queue.new(),
+        provider_queue: gateway.realtime_voice.Queue.new(),
+    }
+}
+
+impl gateway.realtime.Kind for Session {
+    fn on(mut s: Session, about: gateway.realtime.About, move event: gateway.realtime.Event, mut turn: gateway.realtime.Turn) {
+        take(mut s, about, event, mut turn)
+    }
+
+    fn wakes_at(s: Session) -> Option<i64> {
+        if s.base.finalized { return .None }
+        let first = s.base.wakes_at()
+        .Some(if s.drain_until is .Some(at) { std.num.min(first, at) } else { first })
+    }
+}
+
+priv fn take(mut s: Session, about: gateway.realtime.About, move event: gateway.realtime.Event, mut turn: gateway.realtime.Turn) {
+    match move event {
+        .Message { side: .Client, data, is_binary } => {
+            s.client_queue.push(.Frame { data, is_binary })
+            run_client(mut s, about, mut turn)
+        },
+        .Message { side: .Provider, data, is_binary } => {
+            s.provider_queue.push(.Frame { data, is_binary })
+            run_provider(mut s, about, mut turn)
+        },
+        .Leaving { .. } => (),
+        .Closed { side: .Client, .. } => client_left(mut s, about, mut turn),
+        .Closed { side: .Provider, code, reason, .. } => {
+            s.provider_queue.push(.Gone { code, reason })
+            run_provider(mut s, about, mut turn)
+        },
+        .Pong { side } => { if side == .Client { s.base.client_alive = true } else { s.base.provider_alive = true } },
+        .Wake => wake(mut s, about, mut turn),
+        .Answered { id, answer } => answered(mut s, about, id, answer, mut turn),
+        .HangUp { code, reason } => settle(mut s, about, mut turn, code, reason),
+        .Buffered { client, provider } => s.base.buffered(about, mut turn, client, provider, true),
+    }
+    if s.base.finalized { return }
+    let room = std.num.max(about.limits.max_buffered, gateway.realtime_voice.LEAST_ROOM)
+    s.base.bound(mut turn, .Client, s.client_queue.bytes, room)
+    s.base.bound(mut turn, .Provider, s.provider_queue.bytes, room)
+}
+
+priv fn wake(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    let now = turn.now_ms
+    if !s.base.finalized && s.base.ends_at <= now {
+        s.base.ends_at = std.i64.MAX
+        tell(mut s, mut turn, "session_duration_limit", gateway.realtime_voice.TOO_LONG)
+        settle(mut s, about, mut turn, 1000, "session_duration_limit")
+    }
+    if !s.base.finalized && s.base.ping_at <= now && !s.base.ping(about, mut turn, true) { settle(mut s, about, mut turn, 1011, "ping_timeout") }
+    if !s.base.finalized && s.base.renew_at <= now { s.base.renew(mut turn) }
+    if !s.base.finalized && s.base.look_at_jams(about, mut turn) { settle(mut s, about, mut turn, 1011, "backpressure_timeout") }
+    if !s.base.finalized && s.drain_until is .Some(until) && until <= now {
+        s.drain_until = .None
+        settle(mut s, about, mut turn, 1000, "client_disconnected_drain_timeout")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Tells the client of an error of the gateway's. Google's own come under `error`, so these have a key of their own.
+priv fn tell(mut s: Session, mut turn: gateway.realtime.Turn, code: str, message: str) {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 64)
+    out.push_str("{\"llmgatewayError\":{\"code\":")
+    gateway.js.push_str(mut out, code)
+    out.push_str(",\"message\":")
+    gateway.js.push_str(mut out, message)
+    out.push_str("}}")
+    gateway.value.settle(mut out, 0)
+    s.base.to_client(mut turn, out)
+}
+
+/// Refuses further work and logs it like a refused HTTP request.
+priv fn refuse(mut s: Session, mut turn: gateway.realtime.Turn, code: str, message: str) {
+    tell(mut s, mut turn, code, message)
+    turn.start(.Denied { code: code.clone(), message: message.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// From the client
+// ---------------------------------------------------------------------------
+
+priv fn run_client(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    while s.client_ask.is_none() {
+        if s.behind_gate is .Some(number) {
+            if s.gates.any({ gate => gate.number == number }) { return }
+            s.behind_gate = .None
+            authorize(mut s, about, mut turn)
+            continue
+        }
+        let .Some(item) = s.client_queue.take() else { return }
+        if move item is .Frame { data, is_binary, .. } { client_message(mut s, about, data, is_binary, mut turn) }
+    }
+}
+
+/// A complaint about a message of the client's.
+priv struct Wrong {
+    code: str,
+    message: str,
+}
+
+priv fn wrong(code: str, message: str) -> Wrong { Wrong { code: code.clone(), message: message.clone() } }
+
+priv fn client_message(mut s: Session, about: gateway.realtime.About, data: std.bytes.Bytes, is_binary: bool, mut turn: gateway.realtime.Turn) {
+    s.base.bytes_in += data.len()
+    if is_binary {
+        tell(mut s, mut turn, "invalid_frame", "Binary frames are not supported; send JSON messages.")
+        return
+    }
+    let message = match move gateway.realtime_voice.read(data) {
+        .Object(value) => value,
+        .Broken => {
+            tell(mut s, mut turn, "invalid_json", "Client message is not a JSON object.")
+            return
+        },
+        .TooDeep => {
+            shut(mut s, mut turn, 1011, "internal_error")
+            return
+        },
+    }
+    let work = check(s, about, message) catch {
+        Wrong { code, message } => {
+            tell(mut s, mut turn, code, message)
+            return
+        },
+    }
+    s.work = .Some(work)
+    s.behind_gate = .Some(s.last_gate)
+}
+
+/// What is to be sent on for a message, if it is allowed.
+priv fn check(s: Session, about: gateway.realtime.About, message: gateway.value.Value) -> Work fails { Wrong } {
+    let kinds: u64 = 0
+    let kind: str = ""
+    for name in ["setup", "clientContent", "realtimeInput", "toolResponse"] {
+        if gateway.realtime_voice.has(message, name) {
+            kinds += 1
+            kind = name.clone()
+        }
+    }
+    if kinds != 1 {
+        fail wrong("invalid_client_message", "Each client message must carry exactly one of setup, clientContent, realtimeInput, toolResponse.")
+    }
+    let body = gateway.realtime_voice.at(message, kind)
+    if kind == "setup" { return Work { kind: .Setup, data: setup(s, about, body)? } }
+    if !s.setup_complete { fail wrong("setup_required", "Send a setup message and wait for setupComplete before sending anything else.") }
+    let work = if kind == "clientContent" {
+        check_content(body)?
+        Kind.Content
+    } else if kind == "toolResponse" {
+        check_tool_response(body)?
+        Kind.Content
+    } else {
+        check_input(body)?
+    }
+    Work { kind: work, data: wrapped(kind, body) }
+}
+
+/// `JSON.stringify({ [name]: body })`.
+priv fn wrapped(name: str, body: gateway.value.Value) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"$name\":")
+    gateway.value.append_json(mut out, body)
+    out.push_byte('}')
+    out
+}
+
+priv fn is_there(value: gateway.value.Value, key: str) -> bool { gateway.value.get(value, key) is .Some(_) }
+
+priv const NESTING: str = "invalid_setup_nesting"
+
+/// The first message as Google gets it: with the model of the connection and what a client secret pinned.
+priv fn setup(s: Session, about: gateway.realtime.About, move raw: gateway.value.Value) -> std.bytes.Bytes fails { Wrong } {
+    if s.setup_sent { fail wrong("setup_already_sent", "The session is already configured; setup may only be sent once.") }
+    if !(raw is .Object(_)) { fail wrong("invalid_setup", "setup must be an object.") }
+    if is_there(raw, "responseModalities") { fail wrong(NESTING, "responseModalities belongs under setup.generationConfig.") }
+    if is_there(raw, "speechConfig") { fail wrong(NESTING, "speechConfig belongs under setup.generationConfig.") }
+    if is_there(raw, "cachedContent") {
+        fail wrong("cached_content_not_supported", "Stored context caches are not supported for realtime sessions on LLMGateway. Inline the context instead.")
+    }
+    let generation = gateway.realtime_voice.at(raw, "generationConfig")
+    if !(generation is .Undefined | .Object(_)) { fail wrong("invalid_setup", "setup.generationConfig must be an object.") }
+    if is_there(generation, "inputAudioTranscription") || is_there(generation, "outputAudioTranscription") {
+        fail wrong(NESTING, "inputAudioTranscription and outputAudioTranscription are top-level setup fields, not generationConfig fields.")
+    }
+    if !wants_only_audio(gateway.realtime_voice.at(generation, "responseModalities")) {
+        fail wrong("audio_modality_required", "Realtime sessions on LLMGateway are speech-to-speech: setup.generationConfig.responseModalities must be [\"AUDIO\"].")
+    }
+    if gateway.value.get(raw, "tools") is .Some(tools) && !are_functions(tools) {
+        fail wrong(
+            "tool_type_not_supported",
+            "Only inline function declarations are supported for realtime sessions on LLMGateway. Hosted tools (Google Search, code execution, URL context, etc.) are not yet available.",
+        )
+    }
+    if about.pinned_instructions.is_some() && is_there(raw, "systemInstruction") {
+        fail wrong(
+            "instructions_locked",
+            "The session instructions were pinned when this session's client secret was created and cannot be changed via setup.systemInstruction.",
+        )
+    }
+    let fields = fields_of(raw)
+    gateway.value.set(mut fields, "model", .Text("models/${about.own.external_id}"))
+    if about.pinned_instructions is .Some(text) {
+        let part = object("text", .Text(text.clone()))
+        gateway.value.set(mut fields, "systemInstruction", object("parts", .List([part])))
+    }
+    if about.pinned_voice is .Some(voice) { gateway.value.set(mut fields, "generationConfig", with_voice(generation, voice)) }
+    wrapped("setup", .Object(fields))
+}
+
+priv fn object(key: str, move value: gateway.value.Value) -> gateway.value.Value {
+    .Object([gateway.value.Field { key: key.clone(), value }])
+}
+
+/// `isPlainObject(value) ? { ...value } : {}`.
+priv fn fields_of(value: gateway.value.Value) -> Vec<gateway.value.Field> { if value is .Object(fields) { fields.clone() } else { [] } }
+
+priv fn wants_only_audio(modalities: gateway.value.Value) -> bool {
+    let .List(entries) = modalities else { return false }
+    if entries.is_empty() { return false }
+    for entry in entries {
+        let .Text(name) = entry else { return false }
+        if name != "AUDIO" { return false }
+    }
+    true
+}
+
+/// Google's own tools cost fees that no usage report shows, so functions of the client's are the only ones.
+priv fn are_functions(tools: gateway.value.Value) -> bool {
+    let .List(entries) = tools else { return false }
+    for entry in entries {
+        let .Object(fields) = entry else { return false }
+        if fields.len() != 1 || fields[0].key != "functionDeclarations" || !(fields[0].value is .List(_)) { return false }
+    }
+    true
+}
+
+/// The pinned voice is a default: one the client chose stays.
+priv fn with_voice(generation: gateway.value.Value, voice: str) -> gateway.value.Value {
+    let config = fields_of(generation)
+    let speech = fields_of(gateway.realtime_voice.at(generation, "speechConfig"))
+    let outer = fields_of(gateway.realtime_voice.at(.Object(speech.clone()), "voiceConfig"))
+    let prebuilt = fields_of(gateway.realtime_voice.at(.Object(outer.clone()), "prebuiltVoiceConfig"))
+    if gateway.value.text_in(prebuilt, "voiceName") is .Some(_) { return .Object(config) }
+    gateway.value.set(mut prebuilt, "voiceName", .Text(voice.clone()))
+    gateway.value.set(mut outer, "prebuiltVoiceConfig", .Object(prebuilt))
+    gateway.value.set(mut speech, "voiceConfig", .Object(outer))
+    gateway.value.set(mut config, "speechConfig", .Object(speech))
+    .Object(config)
+}
+
+priv fn check_content(content: gateway.value.Value) fails { Wrong } {
+    if !(content is .Object(_)) { fail wrong("invalid_client_content", "clientContent must be an object.") }
+    let .Some(turns) = gateway.value.get(content, "turns") else { return }
+    let .List(entries) = turns else { fail wrong("invalid_client_content", "clientContent.turns must be an array.") }
+    for entry in entries {
+        let parts = gateway.realtime_voice.at(entry, "parts")
+        let .List(list) = parts else { fail wrong("invalid_client_content", "Each clientContent turn must be an object with a parts array.") }
+        for part in list {
+            let is_text = if part is .Object(fields) { fields.len() == 1 && gateway.value.text_in(fields, "text") is .Some(_) } else { false }
+            if !is_text {
+                fail wrong(
+                    "content_type_not_supported",
+                    "Only text parts are supported in clientContent. Send audio through realtimeInput; image, video, and file parts are not yet supported.",
+                )
+            }
+        }
+    }
+}
+
+priv fn check_input(input: gateway.value.Value) -> Kind fails { Wrong } {
+    let .Object(fields) = input else { fail wrong("invalid_realtime_input", "realtimeInput must be an object.") }
+    if is_there(input, "video") { fail wrong("video_input_not_supported", "Video input is not supported for realtime sessions on LLMGateway.") }
+    if is_there(input, "mediaChunks") {
+        fail wrong("media_chunks_not_supported", "realtimeInput.mediaChunks is deprecated and not supported; send PCM audio through realtimeInput.audio.")
+    }
+    for field in fields {
+        let is_known = match field.key {
+            "audio" | "text" | "activityStart" | "activityEnd" | "audioStreamEnd" => true,
+            _ => false,
+        }
+        if !is_known { fail wrong("invalid_realtime_input", "Unsupported realtimeInput field: ${field.key}") }
+    }
+    let has_audio = is_there(input, "audio")
+    if has_audio && !is_pcm(gateway.realtime_voice.at(input, "audio")) {
+        fail wrong("invalid_audio_blob", "realtimeInput.audio must be a PCM blob with data and an audio/pcm mimeType.")
+    }
+    let has_text = is_there(input, "text")
+    let stream_ends = if gateway.value.get(input, "audioStreamEnd") is .Some(flag) && flag is .Bool(on) { on } else { false }
+    let ends_stream = stream_ends || is_there(input, "activityEnd")
+    let starts = is_there(input, "activityStart")
+    .Input {
+        has_audio,
+        goes_on: !has_text && !starts,
+        starts_stage: has_audio || has_text || ends_stream,
+        ends_stream,
+        begins_stream: has_audio || starts,
+    }
+}
+
+priv fn is_pcm(audio: gateway.value.Value) -> bool {
+    if gateway.value.text_at(audio, "data").is_none() { return false }
+    if gateway.value.text_at(audio, "mimeType") is .Some(kind) { kind.starts_with("audio/pcm") } else { false }
+}
+
+priv fn check_tool_response(response: gateway.value.Value) fails { Wrong } {
+    if !(response is .Object(_)) { fail wrong("invalid_tool_response", "toolResponse must be an object.") }
+    let list = gateway.realtime_voice.at(response, "functionResponses")
+    let .List(entries) = list else { fail wrong("invalid_tool_response", "toolResponse.functionResponses must be an array.") }
+    for entry in entries {
+        if !(entry is .Object(_)) { fail wrong("invalid_tool_response", "Each function response must be an object.") }
+        let has_media = if gateway.value.get(entry, "response") is .Some(answer) { holds_media(answer, 0) } else { false }
+        if is_there(entry, "parts") || has_media {
+            fail wrong("content_type_not_supported", "Function responses may not carry inline or referenced media; return text or JSON values instead.")
+        }
+    }
+}
+
+priv const DEEPEST: u64 = 8
+
+/// Whether media hide in the answer of a function. What lies too deep to look at counts as such.
+priv fn holds_media(value: gateway.value.Value, depth: u64) -> bool {
+    if depth > DEEPEST { return true }
+    if value is .List(items) {
+        for item in items { if holds_media(item, depth + 1) { return true } }
+    }
+    if value is .Object(fields) {
+        for field in fields {
+            match field.key {
+                "inlineData" | "inline_data" | "fileData" | "file_data" => return true,
+                _ => (),
+            }
+            if holds_media(field.value, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+/// Whether the client has gone: what is left to bill is waited for, or nothing is.
+priv fn is_over(s: Session) -> bool { s.draining || s.base.finalized }
+
+/// Asks for the account before a message goes on, unless it is more of the audio that was allowed already.
+priv fn authorize(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    if is_over(s) {
+        s.work = .None
+        return
+    }
+    let goes_on = if s.work is .Some(work) && work.kind is .Input { goes_on, .. } { goes_on } else { false }
+    if goes_on && s.input_authorized {
+        send_on(mut s, mut turn)
+        return
+    }
+    s.client_ask = .Some(s.base.ask(mut turn, .Authorize { model: .Own }))
+}
+
+priv fn send_on(mut s: Session, mut turn: gateway.realtime.Turn) {
+    let .Some(work) = std.mem.replace(mut s.work, .None) else { return }
+    let kind = work.kind
+    let starts = match kind {
+        .Setup => {
+            s.setup_sent = true
+            false
+        },
+        .Content => true,
+        .Input { has_audio, starts_stage, .. } => {
+            if has_audio { s.uncommitted_audio = true }
+            starts_stage
+        },
+    }
+    if starts && s.stage_started_at.is_none() { s.stage_started_at = .Some(turn.now_ms) }
+    forward(mut s, mut turn, work.data)
+    if kind is .Input { ends_stream, begins_stream, .. } {
+        if ends_stream { s.input_authorized = false } else if begins_stream { s.input_authorized = true }
+    }
+}
+
+priv fn forward(mut s: Session, mut turn: gateway.realtime.Turn, move data: std.bytes.Bytes) {
+    if !s.base.to_provider(mut turn, data) { tell(mut s, mut turn, "upstream_unavailable", "The upstream realtime connection is no longer available.") }
+}
+
+priv fn client_authorized(mut s: Session, about: gateway.realtime.About, move answer: gateway.realtime.Answer, mut turn: gateway.realtime.Turn) {
+    match move answer {
+        .Allowed { .. } => { if is_over(s) { s.work = .None } else { send_on(mut s, mut turn) } },
+        .Refused { code, message, severity, .. } => {
+            s.work = .None
+            if is_over(s) { return }
+            refuse(mut s, mut turn, code, message)
+            if severity != .Transient {
+                s.draining = true
+                settle(mut s, about, mut turn, 1008, code)
+            }
+        },
+        _ => {
+            s.work = .None
+            shut(mut s, mut turn, 1011, "internal_error")
+        },
+    }
+}
+
+/// The client's socket is gone. Work the provider bills anyway is waited for: the end of the audio makes it finish.
+priv fn client_left(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    if is_over(s) { return }
+    if (s.generating || s.uncommitted_audio) && turn.provider == .Open {
+        s.draining = true
+        forward(mut s, mut turn, std.bytes.Bytes.from_vec(std.bytes.of_str("{\"realtimeInput\":{\"audioStreamEnd\":true}}")))
+        s.uncommitted_audio = false
+        s.drain_until = .Some(turn.now_ms + about.limits.drain_ms)
+        return
+    }
+    shut(mut s, mut turn, 1000, "client_disconnected")
+}
+
+// ---------------------------------------------------------------------------
+// From the provider
+// ---------------------------------------------------------------------------
+
+priv fn run_provider(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    while s.bill.is_none() {
+        let .Some(item) = s.provider_queue.take() else { return }
+        match move item {
+            .Frame { data, .. } => provider_message(mut s, about, data, mut turn),
+            .Gone { code, reason, .. } => { if !s.base.finalized { charge(mut s, about, mut turn, true, false, .Gone { code, reason }) } },
+            .Settle { code, reason } => charge(mut s, about, mut turn, true, false, .Settle { code, reason }),
+        }
+    }
+}
+
+priv fn provider_message(mut s: Session, about: gateway.realtime.About, move data: std.bytes.Bytes, mut turn: gateway.realtime.Turn) {
+    s.base.bytes_out += gateway.js.utf16_len(data)
+    let ends_stage = false
+    let must_have_usage = false
+    {
+        let any_depth = std.json.ParseOptions { max_depth: data.len() }
+        let doc = std.json.Doc.parse_bytes_with(data, any_depth) catch { std.json.Bad { .. } => std.json.Doc.new() }
+        if doc.is_empty() || !doc.root().is_object() {
+            // Without JSON nothing the provider says about its bill can be trusted any more.
+            shut(mut s, mut turn, 1011, "upstream_protocol_error")
+            return
+        }
+        let message = doc.root()
+        let usage = message.get("usageMetadata")
+        if usage is .Some(node) { s.pending_usage = gateway.value.from_node(node) }
+        if message.get("setupComplete").is_some() {
+            s.setup_complete = true
+        } else {
+            let content = message.get("serverContent")
+            let calls = message.get("toolCall").is_some()
+            if content.is_some() || calls || usage.is_some() { s.generating = true }
+            if calls {
+                ends_stage = true
+                must_have_usage = true
+            } else if content is .Some(node) {
+                if is_true(node, "interrupted") { s.interrupted = true }
+                ends_stage = is_true(node, "turnComplete")
+            }
+        }
+    }
+    if !ends_stage {
+        s.base.to_client(mut turn, data)
+        return
+    }
+    charge(mut s, about, mut turn, !must_have_usage && s.interrupted, must_have_usage, .Deliver(data))
+}
+
+priv fn is_true(node: std.json.DocNode, key: str) -> bool {
+    let .Some(found) = node.get(key) else { return false }
+    found.as_bool() ?? false
+}
+
+/// `billStage`: charges the stage from its latest count. [[billed]] or [[not_billed]] goes on from there.
+priv fn charge(
+    mut s: Session,
+    about: gateway.realtime.About,
+    mut turn: gateway.realtime.Turn,
+    is_cancelled: bool,
+    must_have_usage: bool,
+    move then: Then,
+) {
+    let raw = std.mem.replace(mut s.pending_usage, .Null)
+    if gateway.value.is_nullish(raw) {
+        if must_have_usage {
+            shut(mut s, mut turn, 1011, "unbillable_generation")
+            not_billed(mut s, mut turn, then)
+        } else {
+            billed(mut s, about, mut turn, then)
+        }
+        return
+    }
+    let counted = gateway.realtime_gemini_pricing.normalize(raw) catch {
+        gateway.realtime_pricing.Unpriceable { reason } => {
+            shut(mut s, mut turn, 1011, "unpriceable_usage:$reason")
+            not_billed(mut s, mut turn, then)
+            return
+        },
+    }
+    let .Some(counts) = counted else {
+        billed(mut s, about, mut turn, then)
+        return
+    }
+    let costs = gateway.realtime_pricing.price(counts, gateway.realtime_pricing.snapshot(about.own.prices)) catch {
+        gateway.realtime_pricing.Unpriceable { reason } => {
+            shut(mut s, mut turn, 1011, "unpriceable_usage:$reason")
+            not_billed(mut s, mut turn, then)
+            return
+        },
+    }
+    let ask = s.base.ask(mut turn, .Discount { model: .Own })
+    let raw_len = gateway.halves.len(gateway.value.to_json(raw))
+    s.bill = .Some(Bill { ask, then, is_cancelled, raw_len, counts, costs })
+}
+
+priv fn bill_answered(mut s: Session, about: gateway.realtime.About, move answer: gateway.realtime.Answer, mut turn: gateway.realtime.Turn) {
+    let .Some(bill) = std.mem.replace(mut s.bill, .None) else { return }
+    if bill.total is .Some(total) {
+        let .Recorded { inserted } = answer else {
+            shut(mut s, mut turn, 1011, "billing_unavailable")
+            not_billed(mut s, mut turn, bill.then)
+            return
+        }
+        if inserted { s.base.spend = s.base.spend.plus(total) }
+        billed(mut s, about, mut turn, bill.then)
+        return
+    }
+    let .Discount(text) = answer else {
+        shut(mut s, mut turn, 1011, "billing_unavailable")
+        not_billed(mut s, mut turn, bill.then)
+        return
+    }
+    let discount = gateway.realtime_voice.share(text)
+    let costs = gateway.realtime_pricing.discounted(bill.costs, discount)
+    s.billed_stages += 1
+    let duration = if s.stage_started_at is .Some(at) { turn.now_ms - at } else { 0 }
+    let row = gateway.realtime_billing.answer(
+        about,
+        "gusage-${s.billed_stages}",
+        if bill.is_cancelled { "cancelled" } else { "completed" },
+        duration.to_f64(),
+        bill.raw_len,
+        bill.counts,
+        costs,
+        gateway.realtime_pricing.snapshot(about.own.prices),
+        discount,
+    )
+    let ask = s.base.ask(mut turn, .Record(row))
+    s.bill = .Some(Bill { ask, total: .Some(costs.total), ..bill })
+}
+
+priv fn billed(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, move then: Then) {
+    match move then {
+        .Deliver(data) => {
+            s.base.to_client(mut turn, data)
+            stage_over(mut s, about, mut turn)
+        },
+        .Gone { code, reason } => {
+            if code == 1000 {
+                shut(mut s, mut turn, 1000, "upstream_closed")
+            } else {
+                shut(mut s, mut turn, 1011, gateway.realtime_voice.closed_reason(code, reason))
+            }
+        },
+        .Settle { code, reason } => shut(mut s, mut turn, code, reason),
+    }
+}
+
+/// A stage that could not be billed has closed the session, and its last message is not delivered.
+priv fn not_billed(mut s: Session, mut turn: gateway.realtime.Turn, move then: Then) {
+    if move then is .Settle { code, reason } { shut(mut s, mut turn, code, reason) }
+}
+
+/// The stage is billed and its last message delivered: look at the account before the next one.
+priv fn stage_over(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    s.interrupted = false
+    s.stage_started_at = .None
+    s.input_authorized = false
+    s.generating = false
+    s.uncommitted_audio = false
+    if s.draining {
+        shut(mut s, mut turn, 1000, "client_disconnected")
+        return
+    }
+    s.last_gate += 1
+    if s.base.finalized { return }
+    let .Some(is_spent) = s.base.is_spent(about) else {
+        shut(mut s, mut turn, 1011, "internal_error")
+        return
+    }
+    if is_spent {
+        refuse(mut s, mut turn, "session_spend_limit", gateway.realtime_voice.spent_message(about))
+        shut(mut s, mut turn, 1008, "session_spend_limit")
+        return
+    }
+    let ask = s.base.ask(mut turn, .Authorize { model: .Own })
+    s.gates.push(Gate { number: s.last_gate, ask, check: .Account })
+}
+
+/// `enforceLimitsAfterGeneration` goes on, or ends the session.
+priv fn gate_answered(mut s: Session, about: gateway.realtime.About, at: u64, move answer: gateway.realtime.Answer, mut turn: gateway.realtime.Turn) {
+    let gate = s.gates[at]
+    let next = Option<Check>.None
+    match move answer {
+        .Allowed { credits } => {
+            if about.uses_credits {
+                let ask = s.base.ask(mut turn, .Credits { credits })
+                s.gates[at] = Gate { ask, check: .Credits, ..gate }
+                return
+            }
+            next = .Some(.Rate)
+        },
+        .Refused { code, message, severity, .. } => {
+            if severity != .Transient {
+                refuse(mut s, mut turn, code, message)
+                shut(mut s, mut turn, 1008, code)
+            }
+        },
+        .Left(credits) => {
+            if credits is .Some(left) && !left.is_positive() {
+                refuse(mut s, mut turn, "insufficient_credits", gateway.realtime_voice.NO_CREDITS)
+                shut(mut s, mut turn, 1008, "insufficient_credits")
+            } else {
+                next = .Some(.Rate)
+            }
+        },
+        .Rate { allowed, retry_after } => {
+            if !allowed {
+                refuse(mut s, mut turn, "rate_limit_exceeded", gateway.realtime_voice.rate_message(retry_after))
+                shut(mut s, mut turn, 1008, "rate_limit_exceeded")
+            }
+        },
+        _ => shut(mut s, mut turn, 1011, "internal_error"),
+    }
+    if next.is_some() {
+        let ask = s.base.ask(mut turn, .RateLimit { model: .Own })
+        s.gates[at] = Gate { ask, check: .Rate, ..gate }
+        return
+    }
+    let _ = s.gates.remove(at) catch { std.NotFound { .. } => return }
+    run_client(mut s, about, mut turn)
+}
+
+priv fn answered(mut s: Session, about: gateway.realtime.About, id: u64, move answer: gateway.realtime.Answer, mut turn: gateway.realtime.Turn) {
+    if s.client_ask is .Some(asked) && asked == id {
+        s.client_ask = .None
+        client_authorized(mut s, about, answer, mut turn)
+        run_client(mut s, about, mut turn)
+        return
+    }
+    if s.bill is .Some(bill) && bill.ask == id {
+        bill_answered(mut s, about, answer, mut turn)
+        run_provider(mut s, about, mut turn)
+        return
+    }
+    for at in 0..s.gates.len() {
+        if s.gates[at].ask == id {
+            gate_answered(mut s, about, at, answer, mut turn)
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The end
+// ---------------------------------------------------------------------------
+
+/// Closes the session, but first charges a stage whose count has come and whose end never will.
+priv fn settle(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, code: u16, reason: str) {
+    if s.base.finalized || s.pending_usage is .Null {
+        shut(mut s, mut turn, code, reason)
+        return
+    }
+    s.provider_queue.push(.Settle { code, reason: reason.clone() })
+    run_provider(mut s, about, mut turn)
+}
+
+priv fn shut(mut s: Session, mut turn: gateway.realtime.Turn, code: u16, reason: str) {
+    let failed = reason.starts_with("unpriceable_usage") || reason == "billing_unavailable" || reason == "upstream_protocol_error" || reason == "unbillable_generation"
+    s.base.shut(mut turn, code, reason, failed)
+}

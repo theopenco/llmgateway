@@ -1,0 +1,41 @@
+/// Checks gateway.videos_spend against testdata/videos-spend.json, which the compiled TypeScript produced, and what
+/// gateway.videos_keys decides without anybody's help.
+namespace gateway.videos_spend_tests
+
+priv struct Broken { what: str }
+
+priv fn number(node: std.json.DocNode, name: str) -> f64 { if node.get(name) is .Some(found) { found.as_f64() ?? -1.0 } else { -1.0 } }
+
+test "payers who cannot pay are told what TypeScript tells them" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.new()
+        doc.parse_into(std.sys.Fs.read_text("testdata/videos-spend.json")?)?
+        let .Some(amounts) = doc.root().get("amounts") else { fail Broken { what: "amounts" } }
+        let pairs = amounts.elems()
+        while pairs.next(amounts) is .Some(pair) {
+            let x = if pair.at(0) is .Some(cell) { cell.as_f64() ?? -1.0 } else { -1.0 }
+            std.test.assert_eq("$x", gateway.js.cents(x), if pair.at(1) is .Some(cell) { cell.as_str() ?? "" } else { "" })
+        }
+        let .Some(cases) = doc.root().get("cases") else { fail Broken { what: "cases" } }
+        assert cases.len() >= 160
+        let items = cases.elems()
+        while items.next(cases) is .Some(node) {
+            let what = "${number(node, "credits")} ${number(node, "estimate")} ${number(node, "pending")}"
+            let missing = gateway.videos_spend.shortfall(number(node, "credits"), number(node, "estimate"), number(node, "pending"))
+            let .Some(texts) = node.get("texts") else { fail Broken { what } }
+            std.test.assert_eq(what, missing is .Some(_), !texts.is_null())
+            let .Some(short) = missing else { continue }
+            for (at, is_wallet) in [(0u64, false), (1u64, true)] {
+                let want = if texts.at(at) is .Some(cell) { cell.as_str() ?? "" } else { "" }
+                std.test.assert_eq(what, short.refusal(is_wallet).message, want)
+            }
+        }
+    }
+}
+
+test "a refusal for keys at their caps says when the first has room" {
+    let refusal = gateway.videos_keys.all_limited([("a", 40), ("b", 7)])
+    assert refusal.status == 429
+    let .Some(limited) = refusal.limited else { fail Broken { what: "limits" } }
+    assert limited.retry_after is .Some(seconds) && seconds == 7.0
+}

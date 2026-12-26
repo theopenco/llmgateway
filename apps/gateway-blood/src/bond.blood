@@ -1,0 +1,138 @@
+/// Conversations that stay with one credential. Encrypted reasoning can only be read by the key it came from, so a
+/// request that sends some back goes to that key's provider and is served with that very key, whatever its
+/// caps say, unless the project may not use it any more (`resolveReasoningCredentialPin`).
+namespace gateway.bond
+
+pub struct State {
+    /// The credential the pins of the replayed turns name.
+    pub pin: Option<gateway.responses.Credential> = .None,
+    /// The row of a key of the organization's own, for the choice of a provider. It may be about to be deleted, and
+    /// then no list of keys has it.
+    priv own: Option<gateway.credentials.KeyRow> = .None,
+    /// The stored key the pin names, as it was when a provider had been chosen, and the platform's keys for it.
+    priv row: Option<gateway.credentials.KeyRow> = .None,
+    priv rows: Vec<gateway.credentials.KeyRow> = [],
+    /// What serves the request in place of any other key.
+    pub key: Option<gateway.purse.Key> = .None,
+}
+
+pub fn State.new() -> State { State {} }
+
+// The choice of a provider
+
+/// Reads the organization's own key a pin names. False when it names none.
+pub fn ask_own(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    let .Some(pin) = c.bond.pin.clone() else { return false }
+    if pin.source != "byok" { return false }
+    let .Some(id) = pin.provider_key_id else { return false }
+    gateway.chat.to(r, mut c, .BondOwn)
+    gateway.chat.read(mut r, f, gateway.queries.pinnable_provider_key(id), gateway.chat.BOND_ROWS)
+    true
+}
+
+pub fn take_rows(r: gateway.server.Reactor, mut c: gateway.chat.Chat, rows: std.json.DocNode) {
+    let found = gateway.choice.near(r, gateway.credentials.parse_rows(rows) ?? [])
+    match c.step {
+        .BondKeys => c.bond.rows = found,
+        _ => c.bond.row = found.get_cloned(0),
+    }
+}
+
+/// Keeps the key if it is what the pin says.
+pub fn keep_own(mut c: gateway.chat.Chat) {
+    let .Some(row) = std.mem.take(mut c.bond.row) else { return }
+    let .Some(pin) = c.bond.pin else { return }
+    if !row.managed && row.organization_id == .Some(c.organization_id.clone()) && row.provider == pin.provider { c.bond.own = .Some(row) }
+}
+
+/// Whether the provider's answers with `model` bind a conversation (`usesEncryptedReasoning`).
+priv fn binds(model: gateway.types.Model, provider: str) -> bool {
+    model.providers.any { mapping => mapping.provider_id == provider && (if mapping.routing is .Some(facts) { facts.encrypted_reasoning } else { false }) }
+}
+
+/// The provider a request for `model` has to stay with (`reasoningPinFor`). Models that do not reason, such as those
+/// that make images, are free to go elsewhere.
+pub fn provider_for(r: gateway.server.Reactor, c: gateway.chat.Chat, model: str) -> Option<str> {
+    let .Some(pin) = c.bond.pin else { return .None }
+    let .Some(found) = r.catalogue.model(model) else { return .None }
+    if binds(found, pin.provider) { .Some(pin.provider.clone()) } else { .None }
+}
+
+/// The provider the pinned key of the organization's own makes available for `model`, although the key may be at
+/// its caps.
+pub fn owner_for(r: gateway.server.Reactor, c: gateway.chat.Chat, model: str) -> Option<str> {
+    let .Some(row) = c.bond.own else { return .None }
+    if gateway.credentials.allows(row, model) { provider_for(r, c, model) } else { .None }
+}
+
+/// The platform's stored key that counts as free although it is at its caps.
+pub fn exempt_for(r: gateway.server.Reactor, c: gateway.chat.Chat, model: str) -> str {
+    let .Some(pin) = c.bond.pin else { return "" }
+    if pin.source != "managed" || provider_for(r, c, model) is .None { return "" }
+    if pin.provider_key_id is .Some(id) { id.clone() } else { "" }
+}
+
+// The key
+
+/// The row of the pinned key, if it is a stored one.
+pub fn row_of(c: gateway.chat.Chat) -> Vec<gateway.credentials.KeyRow> { if c.bond.row is .Some(row) { [row.clone()] } else { [] } }
+
+/// Looks for the pinned key once the provider is chosen. False when the request may be served with any.
+pub fn resolve(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    let .Some(pin) = c.bond.pin.clone() else { return false }
+    let provider = gateway.attempt.provider_of(r, c)
+    if pin.provider != provider || !binds(r.catalogue.models[c.choice.model], provider) { return false }
+    if pin.source == "env" {
+        if c.mode is .ApiKeys { return false }
+        ask_platform(mut r, mut c, f, provider)
+        return true
+    }
+    let .Some(id) = pin.provider_key_id else { return false }
+    gateway.chat.to(r, mut c, .BondKey)
+    gateway.chat.read(mut r, f, gateway.queries.pinnable_provider_key(id), gateway.chat.BOND_ROWS)
+    true
+}
+
+priv fn ask_platform(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, provider: str) {
+    gateway.chat.to(r, mut c, .BondKeys)
+    gateway.chat.read(mut r, f, gateway.queries.managed_provider_keys(provider), gateway.chat.BOND_ROWS)
+}
+
+/// Goes on with what was read. False when more has to be asked.
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    let .Some(pin) = c.bond.pin.clone() else { return true }
+    if c.step is .BondKeys {
+        settle_platform(r, mut c, pin)
+        return true
+    }
+    let .Some(row) = c.bond.row.clone() else { return true }
+    if row.provider != pin.provider || !gateway.credentials.allows(row, gateway.attempt.model_of(r, c)) { return true }
+    if pin.source != "managed" {
+        if !row.managed && row.organization_id == .Some(c.organization_id.clone()) && !(c.mode is .Credits) { c.bond.key = gateway.purse.open_own(r, mut c, row) }
+        return true
+    }
+    if !row.managed || c.mode is .ApiKeys { return true }
+    match gateway.credentials.serves_organization(row, c.organization_id, gateway.choice.variant_of(r, c)) {
+        .Yes => c.bond.key = gateway.purse.open_managed(r, mut c, row),
+        .No => {},
+        .UnlessTaken => {
+            ask_platform(mut r, mut c, f, pin.provider)
+            return false
+        },
+    }
+    true
+}
+
+/// With the platform's keys for the provider at hand: a shared one serves nobody who has keys of their own there, and
+/// the environment nobody for whom there are stored ones.
+priv fn settle_platform(r: gateway.server.Reactor, mut c: gateway.chat.Chat, pin: gateway.responses.Credential) {
+    let rows = c.bond.rows.clone()
+    let usable = gateway.credentials.scoped(rows, c.organization_id)
+    if c.bond.row.clone() is .Some(row) {
+        if !(usable.any { i => !rows[i].dedicated_to.is_empty() && !rows[i].dedicated_fallback }) { c.bond.key = gateway.purse.open_managed(r, mut c, row) }
+        return
+    }
+    if (usable.any { i => gateway.credentials.supersedes(rows[i]) }) { return }
+    let found = gateway.credentials.from_variable(r.cfg.environment, pin.env_var_name ?? "", pin.api_key_hash, gateway.choice.variant_of(r, c), r.cfg.hash_secrets[0])
+    if found is .Some(credential) { c.bond.key = .Some(gateway.purse.Key { credential }) }
+}

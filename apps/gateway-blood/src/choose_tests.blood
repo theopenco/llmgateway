@@ -1,0 +1,789 @@
+/// Replays random requests the TypeScript gateway routed (testdata/route-flows.json, written by
+/// golden/route/flows.mjs) through gateway.names, iam, caps, scores and choose. [[run]] is also the
+/// order in which a request goes through them.
+namespace gateway.choose_tests
+
+const ORGANIZATION: str = "parity-org-t01"
+
+@derive(Copy)
+priv struct Broken {}
+
+/// Everything that stays the same between the requests.
+pub struct World {
+    pub catalogue: gateway.catalogue.Catalogue,
+    /// Whom the platform has keys for, for which regions, and who has regions at all.
+    platform: Vec<str>,
+    regions: Vec<(str, str)>,
+    regional: Vec<str>,
+}
+
+pub fn text(node: std.json.DocNode, field: str) -> str { optional(node, field) ?? "" }
+
+pub fn optional(node: std.json.DocNode, field: str) -> Option<str> { if node.get(field) is .Some(value) { value.as_str() } else { .None } }
+
+priv fn flag(node: std.json.DocNode, field: str) -> bool { if node.get(field) is .Some(value) { value.as_bool() ?? false } else { false } }
+
+priv fn count(node: std.json.DocNode, field: str) -> Option<u64> { if node.get(field) is .Some(value) { value.as_u64() } else { .None } }
+
+priv fn number(node: std.json.DocNode, field: str) -> Option<f64> { if node.get(field) is .Some(value) { value.as_f64() } else { .None } }
+
+priv fn texts(node: std.json.DocNode, field: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(list) = node.get(field) else { return found }
+    let items = list.elems()
+    while items.next(list) is .Some(item) { found.push(item.as_str() ?? "") }
+    found
+}
+
+priv fn pairs(node: std.json.DocNode, field: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    let .Some(list) = node.get(field) else { return found }
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        if item.at(0) is .Some(a) && item.at(1) is .Some(b) { found.push((a.as_str() ?? "", b.as_str() ?? "")) }
+    }
+    found
+}
+
+priv fn mapping_of(node: std.json.DocNode) -> gateway.types.Mapping fails { gateway.catalogue.Invalid } {
+    gateway.types.Mapping {
+        provider_id: text(node, "providerId"),
+        external_id: "",
+        location: optional(node, "region"),
+        context_size: count(node, "contextSize"),
+        max_output: count(node, "maxOutput"),
+        reasoning: flag(node, "reasoning"),
+        tools: flag(node, "tools"),
+        json_output: flag(node, "jsonOutput"),
+        json_output_schema: flag(node, "jsonOutputSchema"),
+        input_price: optional(node, "inputPrice"),
+        output_price: optional(node, "outputPrice"),
+        deactivated_at_ms: if node.get("deactivatedAtMs") is .Some(at) { at.as_i64() } else { .None },
+        routing: if node.get("routing") is .Some(facts) { .Some(gateway.scores.parse_facts(facts)?) } else { .None },
+    }
+}
+
+pub fn load_world() -> World needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, gateway.catalogue.Invalid } {
+    let doc = std.json.Doc.parse_bytes(std.sys.Fs.read("testdata/route-models.json")?)?
+    let root = doc.root()
+    let models: Vec<gateway.types.Model> = []
+    let list = gateway.catalogue.array(root, "models")?
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        let mappings: Vec<gateway.types.Mapping> = []
+        let nodes = gateway.catalogue.array(item, "providers")?
+        let each = nodes.elems()
+        while each.next(nodes) is .Some(node) { mappings.push(mapping_of(node)?) }
+        models.push(gateway.types.Model { id: text(item, "id"), name: "", family: "", free: flag(item, "free"), providers: mappings })
+    }
+    let providers: Vec<gateway.types.Provider> = []
+    for id in texts(root, "providers") { providers.push(gateway.types.Provider { id: id.clone(), name: "" }) }
+    let aliases: Vec<gateway.catalogue.Alias> = []
+    let names = gateway.catalogue.array(root, "aliases")?
+    let rest = names.elems()
+    while rest.next(names) is .Some(item) {
+        aliases.push(gateway.catalogue.Alias { name: text(item, "name"), model: text(item, "model"), virtual: flag(item, "virtual") })
+    }
+    let .Some(platform) = root.get("platform") else { fail gateway.catalogue.Invalid { field: "platform" } }
+    World {
+        catalogue: gateway.catalogue.Catalogue.of(models, providers, aliases),
+        platform: texts(platform, "providers"),
+        regions: pairs(platform, "regions"),
+        regional: texts(platform, "regional"),
+    }
+}
+
+/// Whether a key of the platform reaches the deployment. A root counts for the default region.
+priv fn covers(world: World, mapping: gateway.types.Mapping) -> bool {
+    if !world.regional.contains(mapping.provider_id) { return true }
+    let .Some(location) = mapping.location else { return true }
+    for pair in world.regions { if pair.0 == mapping.provider_id && pair.1 == location { return true } }
+    false
+}
+
+/// A key of the project's own.
+priv struct Own {
+    provider: str,
+    location: Option<str>,
+    allows: bool,
+}
+
+/// What one request meets.
+priv struct Scene {
+    case: std.json.DocNode,
+    nothing: std.json.DocNode,
+    mode: gateway.choose.Mode,
+    now_ms: i64,
+    own: Vec<Own>,
+    needs: gateway.choose.Needs,
+    ask: gateway.scores.Ask,
+    client_ip: Option<str>,
+    no_fallback: bool,
+    sticky: bool,
+}
+
+priv fn scene_of(case: std.json.DocNode, nothing: std.json.DocNode) -> Scene fails { Broken } {
+    let own: Vec<Own> = []
+    if case.get("own") is .Some(list) {
+        let items = list.elems()
+        while items.next(list) is .Some(item) { own.push(Own { provider: text(item, "provider"), location: optional(item, "region"), allows: flag(item, "allows") }) }
+    }
+    let .Some(needs) = case.get("needs") else { fail Broken {} }
+    let choice = text(needs, "toolChoice")
+    let targets = case.get("targets") ?? nothing
+    let exploration: f64 = if flag(case, "explores") { 1.0 } else { 0.0 }
+    let .Some(config) = gateway.scores.Config.for_strategy(optional(case, "strategy") ?? "auto", exploration, true) else { fail Broken {} }
+    if text(case, "name").contains("/") { config = gateway.scores.Config { exploration } }
+    let now_ms = (count(case, "nowMs") ?? 0).to_i64()
+    Scene {
+        case,
+        nothing,
+        mode: match text(case, "mode") {
+            "hybrid" => .Hybrid,
+            "api-keys" => .ApiKeys,
+            _ => .Credits,
+        },
+        now_ms,
+        own,
+        needs: gateway.choose.Needs {
+            tools: flag(needs, "tools"),
+            tool_choice: if choice == "auto" { "" } else { choice },
+            reasoning_effort: optional(needs, "effort"),
+            response_format: text(needs, "format"),
+            max_tokens: number(needs, "maxTokens"),
+            assistant_prefill: flag(needs, "prefill"),
+        },
+        ask: gateway.scores.Ask {
+            config,
+            streaming: flag(case, "stream"),
+            now_ms,
+            prompt_tokens: count(case, "promptTokens") ?? 0,
+            max_latency: number(targets, "maxLatency"),
+            min_throughput: number(targets, "minThroughput"),
+            session: flag(case, "sticky"),
+        },
+        client_ip: optional(case, "ip"),
+        no_fallback: text(case, "noFallback") == "true",
+        sticky: flag(case, "sticky"),
+    }
+}
+
+priv fn Scene.rows(s: Scene, name: str) -> std.json.DocNode from { s } { s.case.get(name) ?? s.nothing }
+
+/// The providers of the project's keys; only of those that may be used for the model with `usable`.
+priv fn Scene.owners(s: Scene, usable: bool) -> Vec<str> {
+    let ids: Vec<str> = []
+    for key in s.own { if key.allows || !usable { ids.push(key.provider.clone()) } }
+    ids
+}
+
+priv fn Scene.locks(s: Scene) -> Vec<(str, str)> {
+    let locks: Vec<(str, str)> = []
+    for key in s.own { if key.location is .Some(location) { locks.push((key.provider.clone(), location.clone())) } }
+    locks
+}
+
+/// The region of the key a pinned request would use.
+priv fn Scene.lock(s: Scene, provider: str) -> Option<str> {
+    for key in s.own { if key.provider == provider && key.allows { return key.location.clone() } }
+    .None
+}
+
+priv fn Scene.available(s: Scene, world: World, ids: [str]) -> Vec<str> {
+    gateway.choose.available(s.mode, s.owners(true), ids, { id => world.platform.contains(id) })
+}
+
+priv fn Scene.metrics(s: Scene, model: gateway.types.Model, list: [u64]) -> Vec<gateway.scores.Metrics> fails { std.Malformed } {
+    let found = gateway.scores.metrics(s.rows("metrics"), model, list)?
+    if s.sticky || s.ask.config.caches(s.ask.prompt_tokens) {
+        gateway.scores.add_project_usage(mut found, s.rows("usage"), model, list, gateway.scores.CACHE_MIX)
+    }
+    found
+}
+
+priv fn Scene.terms(s: Scene, model: gateway.types.Model) -> Vec<gateway.scores.Terms> fails { std.json.Bad } {
+    let list: Vec<gateway.scores.Terms> = []
+    for mapping in model.providers {
+        let discount = gateway.types.Discount { percent: optional(s.rows("discounts"), mapping.provider_id) ?? "0" }
+        let margin = optional(s.rows("margins"), mapping.provider_id)
+        let shown: str = if margin is .Some(percent) { "[[null,\"0\",\"$percent\"]]" } else { "[]" }
+        let margins = std.json.Doc.parse(shown)?
+        let adjustment = gateway.scores.routing_adjustment(s.rows("multipliers"), margins.root(), mapping.provider_id, model.id, s.now_ms)
+        list.push(gateway.scores.Terms.of(mapping.provider_id, discount, adjustment))
+    }
+    list
+}
+
+/// Reads the caps of `providers` like Redis would answer.
+priv fn Scene.peek(s: Scene, model: str, providers: [str]) -> Vec<gateway.caps.Peek> {
+    let list: Vec<gateway.caps.Peek> = []
+    for provider in providers {
+        let rules = s.rows("rules")
+        let draft: Option<std.json.DocNode> = .None
+        let wrapped = std.json.Doc.new()
+        if gateway.caps.wants_carrier(rules, ORGANIZATION, provider, model) && s.rows("drafts").get(provider) is .Some(row) {
+            std.json.Doc.parse_into(mut wrapped, "[${row.encode()}]") ?? ()
+            draft = .Some(wrapped.root())
+        }
+        let caps = gateway.caps.effective(rules, draft, ORGANIZATION, provider, model)
+        let peek = gateway.caps.Peek.of(provider, caps)
+        for read in caps.read_commands(ORGANIZATION, provider, model, s.now_ms) { s.answer(mut peek, read) }
+        list.push(peek)
+    }
+    list
+}
+
+priv fn Scene.answer(s: Scene, mut peek: gateway.caps.Peek, read: gateway.caps.WindowRead) {
+    let daily = read.window is .Rpd | .Tpd
+    let length: i64 = if daily { 86_400_000 } else { 60_000 }
+    let key = if read.window.counts_tokens() { read.command[1].clone() } else { read.command[3].clone() }
+    let times: Vec<i64> = []
+    if s.rows("windows").get(key) is .Some(list) {
+        let items = list.elems()
+        while items.next(list) is .Some(item) { times.push(item.as_i64() ?? 0) }
+    }
+    if read.window.counts_tokens() {
+        let bucket = length / 60
+        let buckets: Vec<(str, str)> = []
+        for at in times { buckets.push(("${at / bucket * bucket}", "1")) }
+        let _stale = peek.read_tokens(read.window, buckets, s.now_ms)
+        return
+    }
+    let live: Vec<i64> = []
+    for at in times { if at > s.now_ms - length { live.push(at) } }
+    let limit = std.num.parse_u64(read.command[5]) ?? 0
+    let frees_at: Option<str> = .None
+    if limit > 0 && live.len() >= limit { frees_at = .Some("${live[live.len() - limit]}") }
+    peek.read_requests(read.window, live.len(), frees_at, s.now_ms)
+}
+
+priv fn Scene.pin(s: Scene, name: str, model: str) -> Option<gateway.scores.Pin> {
+    if text(s.rows("pins"), "model") != model { return .None }
+    let value = optional(s.rows("pins"), name)?
+    gateway.scores.Pin.parse(value)
+}
+
+priv fn Scene.store(s: Scene, model: str) -> gateway.scores.Store {
+    if !s.sticky { return .None }
+    if s.pin("session", model) is .Some(pin) { return .Saved(pin) }
+    .Empty
+}
+
+/// What the modules made of a request.
+pub enum Outcome {
+    Refused { status: u16, message: str, retry_after: Option<i64> }
+    /// Not theirs to say, and why.
+    Unsettled(str)
+    Routed(Routed)
+}
+
+pub struct Routed {
+    pub model: str,
+    pub trace: gateway.choose.Trace,
+    pub provider: str,
+    pub location: Option<str>,
+    pub effort: Option<str> = .None,
+    /// What is kept in Redis afterwards.
+    pub preferred: Option<str> = .None,
+    pub conversation: Option<str> = .None,
+}
+
+priv fn refused(refusal: gateway.auth.Refusal) -> Outcome {
+    .Refused { status: refusal.status, message: refusal.message.clone(), retry_after: .None }
+}
+
+priv fn rejected(r: gateway.caps.Rejection) -> Outcome {
+    .Refused { status: r.refusal.status, message: r.refusal.message.clone(), retry_after: r.retry_after }
+}
+
+/// Checks the restriction and the rules for one model.
+priv fn Scene.access(
+    s: Scene,
+    world: World,
+    model: gateway.types.Model,
+    mappings: Vec<u64>,
+    provider: Option<view str>,
+    alias: Option<view str>,
+) -> gateway.iam.Access {
+    let client_ip: Option<view str> = if s.client_ip is .Some(ip) { .Some(ip) } else { .None }
+    let subject = gateway.iam.Subject {
+        model,
+        mappings,
+        requested_provider: provider,
+        aliases: world.catalogue.aliases_of(model.id),
+        requested_alias: alias,
+        client_ip,
+    }
+    let rules = s.rows("iam")
+    gateway.iam.evaluate(subject, s.case.get("restriction"), rules.get("team") ?? s.nothing, rules.get("member") ?? s.nothing, rules.get("key") ?? s.nothing)
+}
+
+pub fn run(world: World, case: std.json.DocNode, nothing: std.json.DocNode) -> Outcome fails { Broken, std.Malformed, std.json.Bad } {
+    let s = scene_of(case, nothing)?
+    let name = text(case, "name")
+    match gateway.names.resolve(world.catalogue, name, s.now_ms) {
+        .Refuse(refusal) | .NoRegion { refusal, .. } => refused(refusal),
+        .Stranger => .Unsettled("own provider"),
+        // The catalogue of these tests does not say how it is asked.
+        .Astray(_) => .Unsettled("region of others"),
+        .Auto(model) | .Smart(model) | .Route { model, .. } => run_auto(world, s, model)?,
+        .Model(target) => {
+            let pool = gateway.choose.Pool.of(target, s.now_ms)
+            if s.mode != .ApiKeys { pool.keep_covered(s.owners(false), { mapping => covers(world, mapping) }) }
+            let provider = target.provider
+            match s.access(world, target.model, pool.mappings, provider, target.alias) {
+                .Denied(reason) => return refused(gateway.iam.refusal(reason)),
+                .Allowed(providers) => pool.allow(providers),
+            }
+            if case.get("restriction") is .Some(rule) { pool.restrict(rule) }
+            if provider.is_some() { run_pinned(world, s, target.model, mut pool)? } else { run_open(world, s, target.model, mut pool)? }
+        },
+    }
+}
+
+/// A request that named a provider.
+priv fn run_pinned(world: World, s: Scene, model: gateway.types.Model, mut pool: gateway.choose.Pool) -> Outcome fails { std.Malformed, std.json.Bad } {
+    let id: str = model.id.clone()
+    let .Some(named) = pool.provider else { return .Unsettled("no provider") }
+    let requested: str = named.clone()
+    let draws = gateway.scores.Draws { seed: count(s.case, "seed") ?? 0 }
+    let terms = s.terms(model)?
+    let session = s.pin("session", model.id)
+    let lock = s.lock(requested)
+    let candidates = gateway.choose.pinned_candidates(pool, s.needs, lock)
+    if candidates.is_empty() { return .Unsettled("no key for the region") }
+    let used = candidates[0]
+    if candidates.len() > 1 {
+        let known = s.metrics(model, candidates)?
+        if gateway.scores.select(model, pool.mappings, candidates, known, terms, s.ask, s.store(model.id), mut draws) is .Some(picked) { used = picked.at }
+    }
+    let trace: Option<gateway.choose.Trace> = .None
+    let at_cap = s.peek(model.id, [requested.clone()])
+    let in_session = if session is .Some(pin) { pin.provider == requested } else { false }
+    let rerouted = false
+    if at_cap[0].is_limited() && !at_cap[0].is_exempt(in_session, true) {
+        if s.no_fallback { return rejected(at_cap[0].rejection(.Some(requested.clone()), id, true)) }
+        let others = gateway.choose.other_providers(pool, used)
+        if !others.is_empty() {
+            let limits = gateway.choose.Limits { available: .Some(s.available(world, others)), locks: s.locks(), context_min: gateway.choose.context_min(pool) }
+            let fit = gateway.choose.cap_alternatives(pool, used, s.needs, limits)
+            let free = gateway.choose.unlimited(model, fit, s.peek(model.id, gateway.choose.distinct_providers(model, fit)))
+            let preferred = gateway.choose.prefer_own(s.mode, model, free.clone(), s.owners(true))
+            let known = s.metrics(model, preferred)?
+            if gateway.scores.select(model, pool.priced(), preferred, known, terms, s.ask, s.store(model.id), mut draws) is .Some(picked) {
+                gateway.choose.record(mut pool.filtered, requested, .RateLimited)
+                used = picked.at
+                let made = gateway.choose.Trace.of(pool, picked, used, .RateLimitFallback, [])
+                made.left = .Some(.RateLimited { provider: requested.clone() })
+                made.demote(model, without(free, preferred), terms, s.now_ms, true)
+                rerouted = made.selected != requested
+                trace = .Some(made)
+            }
+        }
+    }
+    let known = gateway.scores.metrics(s.rows("metrics"), model, [used])?
+    if gateway.choose.leaves_pinned(pool, used, known, s.no_fallback) {
+        let others = gateway.choose.other_providers(pool, used)
+        if !others.is_empty() {
+            let left = gateway.choose.Leftovers {}
+            let limits = gateway.choose.Limits { available: .Some(s.available(world, others)), locks: s.locks(), context_min: gateway.choose.context_min(pool) }
+            let fit = gateway.choose.uptime_alternatives(pool, used, s.needs, limits, mut left)
+            let free = gateway.choose.unlimited(model, fit, s.peek(model.id, gateway.choose.distinct_providers(model, fit)))
+            let all = s.metrics(model, free)?
+            let best = gateway.choose.best_locations(model, pool.priced(), free, all, terms, s.ask, mut draws)
+            let better = gateway.choose.healthier(model, best, all, known[0].uptime ?? 0.0)
+            let preferred = gateway.choose.prefer_own(s.mode, model, better.clone(), s.owners(true))
+            if !preferred.is_empty() {
+                if gateway.scores.select(model, pool.priced(), preferred, all, terms, s.ask, s.store(model.id), mut draws) is .Some(picked) {
+                    let before = used
+                    used = picked.at
+                    let made = gateway.choose.Trace.of(pool, picked, used, .LowUptimeFallback, left.filtered)
+                    made.leave(pool, before, known, terms)
+                    made.demote(model, without(better, preferred), terms, s.now_ms, true)
+                    rerouted = rerouted || made.selected != requested
+                    trace = .Some(made)
+                }
+            }
+        }
+    }
+    if trace.is_none() {
+        let shown = gateway.choose.listed(pool, used, s.needs, lock)
+        trace = .Some(gateway.choose.describe(pool, used, shown, s.metrics(model, shown)?, terms, s.ask, lock, mut draws))
+    }
+    let .Some(made) = trace else { return .Unsettled("no trace") }
+    finish(s, model, used, move made, .Some(requested), rerouted)
+}
+
+/// Checks the cap of the provider that is used and names what is logged and kept.
+priv fn finish(
+    s: Scene,
+    model: gateway.types.Model,
+    used: u64,
+    move trace: gateway.choose.Trace,
+    requested: Option<str>,
+    rerouted: bool,
+) -> Outcome {
+    let .Some(mapping) = model.providers.get_view(used) else { return .Unsettled("no deployment") }
+    let caps = s.peek(model.id, [mapping.provider_id.clone()])
+    let in_session = if s.pin("session", model.id) is .Some(pin) { pin.provider == mapping.provider_id } else { false }
+    if caps[0].is_limited() {
+        let named = if requested is .Some(provider) { provider == mapping.provider_id } else { false }
+        if caps[0].is_exempt(in_session && !rerouted, named && !rerouted) {
+            trace.flag_provider(mapping.provider_id)
+        } else if (s.no_fallback && requested.is_some()) || caps[0].is_enforced() {
+            return rejected(caps[0].rejection(requested, model.id, s.no_fallback))
+        }
+    }
+    trace.no_fallback = s.no_fallback
+    trace.no_fallback_header = s.case.get("noFallback").is_some()
+    .Routed(Routed { model: model.id.clone(), trace, provider: mapping.provider_id.clone(), location: mapping.location.clone() })
+}
+
+priv fn without(list: [u64], gone: [u64]) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for at in list {
+        let found = false
+        for other in gone { found = found || other == at }
+        if !found { kept.push(at) }
+    }
+    kept
+}
+
+/// A request that named only the model.
+priv fn run_open(world: World, s: Scene, model: gateway.types.Model, mut pool: gateway.choose.Pool) -> Outcome fails { std.Malformed, std.json.Bad } {
+    let id: str = model.id.clone()
+    let draws = gateway.scores.Draws { seed: count(s.case, "seed") ?? 0 }
+    let terms = s.terms(model)?
+    if pool.empty_refusal() is .Some(refusal) { return refused(refusal) }
+    if pool.sole() is .Some(used) {
+        let shown = gateway.choose.listed(pool, used, s.needs, .None)
+        let trace = gateway.choose.describe(pool, used, shown, s.metrics(model, shown)?, terms, s.ask, .None, mut draws)
+        return finish(s, model, used, trace, .None, false)
+    }
+    let owners = s.owners(true)
+    let locks = s.locks()
+    let left = gateway.choose.Leftovers {}
+    let prepared = gateway.choose.prepare(model, pool.allowed_expanded, locks, .None)
+    let ids = gateway.choose.providers_of(model, pool.allowed)
+    let limits = gateway.choose.Limits { available: .Some(s.available(world, ids)), locks, context_min: gateway.choose.context_min(pool) }
+    let fit = gateway.choose.eligible(model, pool.mappings, prepared, s.needs, limits, mut left)
+    if fit.is_empty() { return refused(gateway.choose.no_provider(pool, prepared, s.needs, limits, s.mode)) }
+    let caps = s.peek(model.id, gateway.choose.distinct_providers(model, fit))
+    let session = s.pin("session", model.id)
+    let session_provider: Option<str> = if session is .Some(pin) { .Some(pin.provider.clone()) } else { .None }
+    let candidates = gateway.choose.below_caps(s.mode, model, fit, caps, session_provider, owners)
+    if candidates.is_empty() {
+        for peek in caps { if peek.is_enforced() { return rejected(peek.rejection(.None, id, s.no_fallback)) } }
+    }
+    gateway.choose.record_limited(mut left.filtered, model, fit, candidates, caps)
+    let metrics = s.metrics(model, candidates)?
+    let best = gateway.choose.best_locations(model, pool.priced(), candidates, metrics, terms, s.ask, mut draws)
+    let .Some(picked) = gateway.scores.select(model, pool.priced(), best, metrics, terms, s.ask, s.store(model.id), mut draws) else {
+        let used = candidates[0]
+        let shown = gateway.choose.listed(pool, used, s.needs, .None)
+        let trace = gateway.choose.describe(pool, used, shown, s.metrics(model, shown)?, terms, s.ask, .None, mut draws)
+        return finish(s, model, used, trace, .None, false)
+    }
+    let used = picked.at
+    let reason = picked.reason
+    let preferred = optional(s.rows("pins"), "preferred")
+    let keeps = false
+    if gateway.choose.uses_preferred(picked, s.ask, false) {
+        let kept: Option<u64> = if s.pin("preferred", model.id) is .Some(pin) { gateway.choose.keep_preferred(model, best, picked.entries, pin) } else { .None }
+        if kept is .Some(at) {
+            used = at
+            reason = .StablePreferred
+        } else {
+            keeps = true
+        }
+    }
+    let trace = gateway.choose.Trace.of(pool, picked, used, reason, left.filtered)
+    trace.flag_limited(caps)
+    trace.demote(model, gateway.choose.passed_over(model, fit, candidates, caps), terms, s.now_ms, true)
+    trace.demote(model, left.demoted, terms, s.now_ms, false)
+    let done = finish(s, model, used, trace, .None, false)
+    let .Some(mapping) = model.providers.get_view(used) else { return done }
+    if done is .Routed(routed) {
+        let shown = gateway.scores.pin_value(mapping.provider_id, mapping.location)
+        return .Routed(Routed {
+            preferred: if keeps { .Some(shown.clone()) } else { preferred },
+            conversation: if gateway.choose.uses_conversation(s.ask, false) { .Some(shown) } else { .None },
+            ..routed.clone()
+        })
+    }
+    done
+}
+
+/// A model `auto` may choose.
+priv struct Option_ {
+    model: u64,
+    candidates: Vec<u64>,
+    left: gateway.choose.Leftovers,
+    price: f64,
+}
+
+priv fn run_auto(world: World, s: Scene, pseudo: gateway.types.Model) -> Outcome fails { std.Malformed, std.json.Bad } {
+    match s.access(world, pseudo, [0], .Some("llmgateway"), .None) {
+        .Denied(reason) => return refused(gateway.iam.refusal(reason)),
+        .Allowed(_) => {},
+    }
+    let draws = gateway.scores.Draws { seed: count(s.case, "seed") ?? 0 }
+    let context = gateway.choose.auto_context(s.ask.prompt_tokens, s.needs.max_tokens)
+    let best: Option<Option_> = .None
+    let blocked: Option<Outcome> = .None
+    for i in gateway.choose.auto_models(world.catalogue, s.ask.prompt_tokens) {
+        let model = world.catalogue.models[i]
+        let pool = gateway.choose.Pool.unnamed(model, s.now_ms)
+        let listed = pool.everything.clone()
+        if s.mode is .Credits { pool.keep_covered([], { mapping => covers(world, mapping) }) }
+        match s.access(world, model, listed, .None, .None) {
+            .Denied(_) => {},
+            .Allowed(providers) => pool.allow(providers),
+        }
+        let left = gateway.choose.Leftovers {}
+        let ids = gateway.choose.providers_of(model, pool.expanded)
+        let fit = gateway.choose.auto_candidates(pool, s.needs, s.available(world, ids), s.locks(), context, s.case.get("restriction"), .None, mut left)
+        let caps = s.peek(model.id, gateway.choose.distinct_providers(model, fit))
+        let session = s.pin("session", model.id)
+        let session_provider: Option<str> = if session is .Some(pin) { .Some(pin.provider.clone()) } else { .None }
+        let below = gateway.choose.auto_below_caps(model, fit, caps, session_provider, mut left)
+        if blocked.is_none() && below.len() < fit.len() {
+            for peek in caps {
+                if !peek.is_enforced() || below_has(model, below, peek.provider) { continue }
+                blocked = .Some(rejected(peek.rejection(.Some("llmgateway"), model_name(pseudo), s.no_fallback)))
+                break
+            }
+        }
+        let candidates = gateway.choose.prefer_own(s.mode, model, below, s.owners(true))
+        if candidates.is_empty() { continue }
+        let price = gateway.choose.auto_price(model, candidates, s.terms(model)?, s.now_ms)
+        if best is .Some(found) && found.price <= price { continue }
+        best = .Some(Option_ { model: i, candidates, left, price })
+    }
+    let .Some(chosen) = best else {
+        if blocked is .Some(outcome) { return outcome.clone() }
+        let .Some((i, used)) = gateway.choose.auto_fallback(world.catalogue) else { return .Unsettled("no fallback") }
+        let model = world.catalogue.models[i]
+        let pool = gateway.choose.Pool.unnamed(model, s.now_ms)
+        let allowed: Vec<str> = []
+        match s.access(world, model, pool.everything, .None, .None) {
+            .Denied(reason) => return refused(gateway.iam.refusal(reason)),
+            .Allowed(providers) => { allowed = providers.clone() },
+        }
+        if s.case.get("restriction") is .Some(rule) && !gateway.iam.restriction_allows(rule, model.providers[used].provider_id, model.id) {
+            return refused(gateway.iam.refusal(gateway.iam.restricted(model.providers[used].provider_id, model.id)))
+        }
+        let sampled = (s.sticky || s.ask.config.caches(s.ask.prompt_tokens)) && gateway.scores.has_usage(s.rows("usage"), model)
+        let trace = gateway.choose.describe_fallback(pool, "llmgateway", allowed, s.case.get("restriction"), used, sampled, s.ask, mut draws)
+        return with_effort(s, model, pool.mappings, used, finish(s, model, used, trace, .None, false))
+    }
+    let model = world.catalogue.models[chosen.model]
+    let pool = gateway.choose.Pool.unnamed(model, s.now_ms)
+    let terms = s.terms(model)?
+    let metrics = s.metrics(model, chosen.candidates)?
+    let locations = gateway.choose.best_locations(model, chosen.candidates, chosen.candidates, metrics, terms, s.ask, mut draws)
+    let .Some(picked) = gateway.scores.select(model, chosen.candidates, locations, metrics, terms, s.ask, s.store(model.id), mut draws) else { return .Unsettled("nothing scored") }
+    let used = picked.at
+    let reason = picked.reason
+    let trace = gateway.choose.Trace.of(pool, picked, used, reason, chosen.left.filtered)
+    trace.demote(model, chosen.left.demoted, terms, s.now_ms, false)
+    let reachable = locations.clone()
+    for at in chosen.left.demoted { reachable.push(at) }
+    with_effort(s, model, reachable, used, finish(s, model, used, trace, .None, false))
+}
+
+priv fn with_effort(s: Scene, model: gateway.types.Model, list: [u64], used: u64, move done: Outcome) -> Outcome {
+    let effort = if s.needs.reasoning_effort.is_some() { s.needs.reasoning_effort.clone() } else { gateway.choose.auto_effort(model, list, used) }
+    if done is .Routed(routed) { return .Routed(Routed { effort, ..routed.clone() }) }
+    done
+}
+
+priv fn model_name(model: gateway.types.Model) -> str { model.id.clone() }
+
+priv fn below_has(model: gateway.types.Model, list: [u64], provider: str) -> bool { gateway.choose.providers_of(model, list).contains(provider) }
+
+priv fn keys_of(node: std.json.DocNode, field: str) -> Vec<gateway.choose.OwnKey> {
+    let keys: Vec<gateway.choose.OwnKey> = []
+    let .Some(list) = node.get(field) else { return keys }
+    let items = list.elems()
+    while items.next(list) is .Some(item) { keys.push(gateway.choose.OwnKey { id: text(item, "id"), label: optional(item, "label") }) }
+    keys
+}
+
+priv fn key_of(node: std.json.DocNode, id: str, label: str) -> Option<gateway.choose.OwnKey> {
+    let found = optional(node, id)?
+    .Some(gateway.choose.OwnKey { id: found, label: optional(node, label) })
+}
+
+/// What the attempts were and with whose keys is not for routing to say, so it is taken from the answer.
+priv fn render(mut trace: gateway.choose.Trace, want: std.json.DocNode) -> str {
+    let attempts: Vec<gateway.choose.Attempt> = []
+    if want.get("routing") is .Some(list) {
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            attempts.push(gateway.choose.Attempt {
+                provider: text(item, "provider"),
+                model: text(item, "model"),
+                location: optional(item, "region"),
+                status: (count(item, "status_code") ?? 0).to_u16(),
+                error_type: text(item, "error_type"),
+                succeeded: flag(item, "succeeded"),
+                key_hash: text(item, "apiKeyHash"),
+                own_key: key_of(item, "providerKeyId", "providerKeyLabel"),
+                log_id: text(item, "logId"),
+            })
+        }
+    }
+    trace.key_hash = text(want, "usedApiKeyHash")
+    trace.own_key = key_of(want, "usedProviderKeyId", "usedProviderKeyLabel")
+    trace.eligible_keys = keys_of(want, "eligibleProviderKeys")
+    trace.stripped_parameters = texts(want, "strippedParameters")
+    let out = std.bytes.Bytes.new()
+    trace.push(mut out, attempts, want.get("routing").is_some())
+    out.into_str_lossy()
+}
+
+/// What differs from TypeScript, or nothing. `None` when the case says nothing about routing.
+priv fn compare(world: World, case: std.json.DocNode, nothing: std.json.DocNode) -> Option<str> fails { Broken, std.Malformed, std.json.Bad } {
+    if flag(case, "beyond") || flag(case, "stray") { return .None }
+    let outcome = run(world, case, nothing)?
+    let .Some(metadata) = optional(case, "metadata") else {
+        let .Some(message) = optional(case, "message") else { return .None }
+        return match outcome {
+            .Refused { status, message: ours, retry_after } => {
+                let wait = optional(case, "retryAfter")
+                let same = status.to_u64() == (count(case, "status") ?? 0) && ours == message && (if retry_after is .Some(n) { "$n" } else { "" }) == (wait ?? "")
+                if same { .Some("") } else { .Some("refused $status $ours") }
+            },
+            .Unsettled(why) => .Some("unsettled: $why"),
+            .Routed(routed) => .Some("routed to ${routed.provider}"),
+        }
+    }
+    match outcome {
+        .Refused { status, message, .. } => .Some("refused $status $message"),
+        // Without a key for the region TypeScript goes on with the model's id in place of its name upstream.
+        .Unsettled(why) => if why == "no key for the region" { .None } else { .Some("unsettled: $why") },
+        .Routed(routed) => {
+            let want = std.json.Doc.parse(metadata)?
+            let ours = render(mut routed.trace.clone(), want.root())
+            if ours != metadata { return .Some(ours) }
+            if want.root().get("routing") is .Some(attempts) && attempts.at(0) is .Some(first) {
+                if text(first, "provider") != routed.provider || (routed.location.is_some() && text(first, "region") != (routed.location ?? "")) { return .Some("went to ${routed.provider}:${routed.location ?? ""}") }
+            }
+            let is_auto = text(case, "name") == "auto"
+            if !is_auto && (optional(case, "preferred") ?? "") != (routed.preferred ?? optional(case.get("pins") ?? nothing, "preferred") ?? "") { return .Some("prefers ${routed.preferred ?? ""}") }
+            let went_on = if want.root().get("routing") is .Some(attempts) { attempts.len() > 1 } else { false }
+            // A fallback that serves the request takes the conversation over.
+            if !went_on && (optional(case, "conversation") ?? "") != (routed.conversation ?? "") { return .Some("conversation ${routed.conversation ?? ""}") }
+            if (optional(case, "effort") ?? "") != (routed.effort ?? "") { return .Some("effort ${routed.effort ?? ""}") }
+            .Some("")
+        },
+    }
+}
+
+priv fn number_text(n: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_number(mut out, n)
+    out.into_str_lossy()
+}
+
+test "names mean what they mean to TypeScript" {
+    provide { std.sys.Host } {
+        let world = load_world()?
+        let doc = std.json.Doc.parse_bytes(std.sys.Fs.read("testdata/route-names.json")?)?
+        let list = doc.root()
+        let items = list.elems()
+        let checked: u64 = 0
+        while items.next(list) is .Some(case) {
+            let input = text(case, "input")
+            checked += 1
+            // The catalogue of this test has a few models only.
+            match gateway.names.resolve(world.catalogue, input, (count(case, "nowMs") ?? 0).to_i64()) {
+                .Refuse(refusal) | .NoRegion { refusal, .. } => {
+                    assert refusal.message == text(case, "message")
+                    assert refusal.status.to_u64() == (count(case, "status") ?? 0)
+                },
+                .Stranger => assert flag(case, "defers"),
+                .Astray(_) => assert flag(case, "elsewhere"),
+                .Auto(_) => assert text(case, "model") == "auto",
+                .Route { name, .. } => assert input == "dynamic/$name",
+                .Smart(_) => assert text(case, "model") == "smart",
+                .Model(target) => {
+                    assert target.model.id == text(case, "model")
+                    let provider: view str = target.provider ?? ""
+                    let location: view str = target.location ?? ""
+                    let alias: view str = target.alias ?? ""
+                    assert provider == text(case, "provider")
+                    assert location == text(case, "region")
+                    assert alias == text(case, "alias")
+                },
+            }
+        }
+        assert checked > 500
+    }
+}
+
+test "conversations have the key TypeScript gives them" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse_bytes(std.sys.Fs.read("testdata/route-conversations.json")?)?
+        let list = doc.root()
+        let items = list.elems()
+        let seen: u64 = 0
+        while items.next(list) is .Some(case) {
+            let .Some(messages) = case.get("messages") else { fail Broken {} }
+            assert (gateway.choose.conversation_key(messages, text(case, "secret")) ?? "none") == (optional(case, "key") ?? "none")
+            seen += 1
+        }
+        assert seen == 18
+    }
+}
+
+test "numbers round like decimal.js" {
+    let third = gateway.scores.ONE.over(gateway.scores.Num.parse("3") ?? gateway.scores.ZERO)
+    assert number_text(third.to_f64()) == "0.3333333333333333"
+    assert number_text(third.times(gateway.scores.Num.parse("3") ?? gateway.scores.ZERO).to_f64()) == "1"
+    assert number_text((gateway.scores.Num.parse("2.0005") ?? gateway.scores.ZERO).to_thousandths()) == "2.001"
+    assert number_text((gateway.scores.Num.parse("-2.0005") ?? gateway.scores.ZERO).to_thousandths()) == "-2.001"
+    assert number_text((gateway.scores.Num.parse("1.5e-7") ?? gateway.scores.ZERO).to_f64()) == "1.5e-7"
+    assert gateway.scores.Num.parse("1e").is_none()
+    assert gateway.scores.Num.parse("").is_none()
+    assert gateway.scores.Num.parse("1.2.3").is_none()
+}
+
+test "addresses match ranges like ipaddr.js" {
+    assert gateway.iam.is_in_range("203.0.113.7", "203.0.113.0/24")
+    assert gateway.iam.is_in_range("::ffff:203.0.113.7", "203.0.113.7/32")
+    assert !gateway.iam.is_in_range("203.0.113.7", "203.0.112.0/24")
+    assert !gateway.iam.is_in_range("203.0.113.7", "::/0")
+    assert gateway.iam.is_in_range("2001:db8::1", "2001:db8::/32")
+    assert !gateway.iam.is_in_range("2001:db9::1", "2001:db8::/32")
+    assert !gateway.iam.is_in_range("203.0.113.7", "203.0.113.7")
+    assert !gateway.iam.is_in_range("nonsense!", "0.0.0.0/0")
+    assert gateway.iam.is_in_range("010.0.0.1", "8.0.0.0/8")
+}
+
+test "random requests are routed, refused and logged as TypeScript does" {
+    provide { std.sys.Host } {
+        let world = load_world()?
+        let doc = std.json.Doc.parse_bytes(std.sys.Fs.read("testdata/route-flows.json")?)?
+        let empty = std.json.Doc.parse("[]")?
+        let list = doc.root()
+        let items = list.elems()
+        let at: u64 = 0
+        let checked: u64 = 0
+        let wrong: u64 = 0
+        while items.next(list) is .Some(case) {
+            at += 1
+            let .Some(difference) = compare(world, case, empty.root())? else { continue }
+            checked += 1
+            if difference.is_empty() { continue }
+            wrong += 1
+            if wrong <= 12 {
+                std.sys.Stdio.write_out("case ${at - 1} ${text(case, "name")} (${text(case, "mode")})\n  want ${optional(case, "metadata") ?? text(case, "message")}\n  got  $difference\n")?
+            }
+        }
+        std.sys.Stdio.write_out("$checked checked, $wrong wrong\n")?
+        assert wrong == 0
+        assert checked > 150
+    }
+}

@@ -1,0 +1,103 @@
+/// The reads behind budgets and project access, for [[gateway.budget]] and [[gateway.rows]].
+namespace gateway.queries
+
+const FRESH_TTL_SECONDS: u64 = 2
+
+const CARRIER_MARGIN_SQL: Statement = prepared(r#"select "model_id", "discount_percent", "margin_percent" from "provider_routing_settings" where (("provider_routing_settings"."provider_id" = $1) and (("provider_routing_settings"."model_id" is null)))"#)
+const MEMBER_GRANT_SQL: Statement = prepared(r#"select "id" from "user_project" where (("user_project"."user_organization_id" = $1) and ("user_project"."project_id" = $2)) limit $3"#)
+const TEAM_GRANT_SQL: Statement = prepared(r#"select "id" from "organization_team_project" where (("organization_team_project"."team_id" = $1) and ("organization_team_project"."project_id" = $2)) limit $3"#)
+const PROJECT_SPEND_SQL: Statement = prepared(r#"select coalesce(sum("usage"), 0) from "api_key" where (("api_key"."project_id" = $1) and ("api_key"."key_type" <> $2))"#)
+const PROJECT_PERIOD_SQL: Statement = prepared(r#"select coalesce(sum(cast("api_key_hourly_stats"."cost" as double precision)), 0) from "api_key_hourly_stats" inner join "api_key" on "api_key"."id" = "api_key_hourly_stats"."api_key_id" where (("api_key_hourly_stats"."project_id" = $1) and ("api_key_hourly_stats"."hour_timestamp" >= $2) and ("api_key"."key_type" <> $3))"#)
+const MEMBER_KEYS_SQL: Statement = prepared(r#"select "api_key"."id", "api_key"."usage" from "api_key" inner join "project" on "project"."id" = "api_key"."project_id" where (("api_key"."created_by" = $1) and ("project"."organization_id" = $2))"#)
+
+/// Discount and margin of a carrier for every model it has no setting of its own for. TypeScript asks this
+/// instead of [[carrier_margins]] for a log row without a model.
+pub fn carrier_margin(provider: str) -> Query {
+    let coalesce = std.bytes.Bytes.with_capacity(64)
+    coalesce.push_str("airsideRouting:[")
+    gateway.js.push_str(mut coalesce, provider)
+    coalesce.push_str(",\"\"]")
+    hashed(CARRIER_MARGIN_SQL, [t(provider)], ["provider_routing_settings"], coalesce.into_str_lossy())
+}
+
+/// The organization as it is now, read when the cached row says it has no credits left.
+pub fn organization_fresh(id: str) -> Query {
+    let q = tagged(ORGANIZATION_SQL, [t(id), .Int(1)], "org-fresh:$id", FRESH_TTL_SECONDS, "org:fresh:$id")
+    q.copy_tables = ["organization"]
+    q
+}
+
+/// Whether a member was given the project. `member_id` is the id of the membership.
+pub fn member_grant(member_id: str, project_id: str) -> Query {
+    let q = hashed(MEMBER_GRANT_SQL, [t(member_id), t(project_id), .Int(1)], ["user_project"], "memberGrant:$member_id:$project_id")
+    q.copy_tables = ["user_organization", "user_project"]
+    q
+}
+
+/// Whether a team was given the project.
+pub fn team_grant(team_id: str, project_id: str) -> Query {
+    let q = hashed(TEAM_GRANT_SQL, [t(team_id), t(project_id), .Int(1)], ["organization_team_project"], "teamGrant:$team_id:$project_id")
+    q.copy_tables = ["organization_team", "organization_team_project"]
+    q
+}
+
+/// What the project's keys have used in all.
+pub fn project_spend(project_id: str) -> Query {
+    hashed(PROJECT_SPEND_SQL, [t(project_id), t("end_user_customer")], ["api_key"], "projectSpend:$project_id")
+}
+
+/// What they have used in the current period.
+pub fn project_period_spend(project_id: str, span: gateway.budget.Span, now_ms: i64) -> Query {
+    let start = gateway.budget.window_start(span, now_ms)
+    hashed(
+        PROJECT_PERIOD_SQL,
+        [t(project_id), .Text(iso_time(start, "Z")), t("end_user_customer")],
+        ["api_key_hourly_stats", "api_key"],
+        "projectPeriod:$project_id:${span.unit.name()}:${span.count}:$start",
+    )
+}
+
+/// The keys a member created in the organization, with what each has used.
+pub fn member_keys(user_id: str, organization_id: str) -> Query {
+    hashed(MEMBER_KEYS_SQL, [t(user_id), t(organization_id)], ["api_key", "project"], "memberKeys:$organization_id:$user_id")
+}
+
+/// What those keys, of which there is at least one, have used in the current period.
+pub fn member_period_spend(organization_id: str, user_id: str, key_ids: Vec<str>, span: gateway.budget.Span, now_ms: i64) -> Query {
+    let sql = r#"select coalesce(sum(cast("cost" as double precision)), 0) from "api_key_hourly_stats" where (("api_key_hourly_stats"."api_key_id" in ("#
+    let params: Vec<Param> = []
+    for id in key_ids {
+        params.push(t(id))
+        sql.push(if params.len() == 1 { "$$${params.len()}" } else { ", $$${params.len()}" })
+    }
+    params.push(.Text(iso_time(gateway.budget.window_start(span, now_ms), "Z")))
+    sql.push(r#")) and ("api_key_hourly_stats"."hour_timestamp" >= $"#)
+    sql.push("${params.len()}))")
+    let q = hashed(
+        prepared(sql),
+        params,
+        ["api_key_hourly_stats"],
+        "memberPeriod:$organization_id:$user_id:${span.unit.name()}:${span.count}:${gateway.budget.this_hour(now_ms)}:${ids_hash(key_ids)}",
+    )
+    q.copy_tables = ["api_key_hourly_stats", "api_key", "project"]
+    q
+}
+
+/// The hash TypeScript tells sets of keys apart by, over their sorted ids.
+@overflow(wrap)
+priv fn ids_hash(ids: Vec<str>) -> i32 {
+    let sorted = ids.clone()
+    sorted.sort()
+    let hash: i32 = 5381
+    for id in sorted {
+        for c in id.chars() {
+            let code: u32 = c
+            if code > 0xffff {
+                hash = hash * 33 + (0xd800u32 + ((code - 0x10000) >> 10)).to_i32()
+                code = 0xdc00u32 + ((code - 0x10000) & 0x3ff)
+            }
+            hash = hash * 33 + code.to_i32()
+        }
+    }
+    hash
+}

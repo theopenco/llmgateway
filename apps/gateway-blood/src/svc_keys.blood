@@ -1,0 +1,804 @@
+/// Which key pays for a request of an endpoint, what its provider may still be asked, and how the key fared: the helpers
+/// of TypeScript every endpoint calls, with the same questions to Redis and Postgres in the same order. What they decide
+/// stands in [[gateway.credentials]], [[gateway.caps]] and [[gateway.health]], how a provider is called in
+/// [[gateway.calls]].
+namespace gateway.svc_keys
+
+/// What lets a request use a key or provider whose cap is not strict: that its session is with the provider already, or
+/// that the caller named it.
+@derive(Copy)
+pub struct Exemption {
+    pub in_session: bool = false,
+    pub named: bool = false,
+}
+
+/// What a choice among the keys of an organization depends on.
+pub struct Search {
+    /// What health is kept by.
+    pub scope: str,
+    /// Keys that failed this request already.
+    pub excluded: Vec<str> = [],
+    /// Canonical id of the model whose own caps count too. Which keys may serve it is for the filter to say.
+    pub model: Option<str> = .None,
+    pub exemption: Exemption = Exemption {},
+}
+
+/// The words for a cached answer nobody can read.
+priv fn unreadable(d: gateway.desk.Desk, what: str) -> gateway.auth.Refusal needs { gateway.desk.Host } {
+    gateway.desk.unexpected(d, "cannot read the cached $what")
+}
+
+/// The provider's settings. One the catalogue does not have has stored keys only.
+pub fn access_of(d: gateway.desk.Desk, provider: str) -> Option<gateway.endpoint.Access> { if d.catalogue.provider(provider) is .Some(found) { found.credentials.clone() } else { .None } }
+
+priv fn no_access() -> gateway.endpoint.Access { gateway.endpoint.Access { api_key: "", required: [], variables: [], settings: [], service_account: false } }
+
+pub fn is_healthy(d: gateway.desk.Desk, id: str, scope: str) -> bool needs { gateway.desk.Host } {
+    let now = gateway.desk.now_ms(d)
+    d.world.state.health.with { mut h => h.is_healthy(gateway.health.stored_key(id), scope, now) }
+}
+
+// Caps of a key
+
+/// `getRateLimitedProviderKeys`: the keys that are at a cap, and the seconds until each has room again. Only keys with a
+/// cap are asked about. Without an answer from Redis no key is at one.
+pub fn get_rate_limited_provider_keys(mut d: gateway.desk.Desk, rows: Vec<gateway.credentials.KeyRow>, exemption: Exemption, model: Option<str>) -> Vec<(str, u64)>
+    needs { gateway.desk.Host }
+{
+    let all: Vec<u64> = []
+    for i in 0..rows.len() { all.push(i) }
+    let found: Vec<(str, u64)> = []
+    for (i, wait) in waits_among(mut d, rows, all, exemption, model) { found.push((rows[i].id.clone(), wait)) }
+    found
+}
+
+/// The same for the rows at `among`.
+priv fn waits_among(mut d: gateway.desk.Desk, rows: Vec<gateway.credentials.KeyRow>, among: Vec<u64>, exemption: Exemption, model: Option<str>) -> Vec<(u64, u64)>
+    needs { gateway.desk.Host }
+{
+    let now = gateway.desk.now_ms(d)
+    let asked: Vec<(u64, gateway.credentials.Window)> = []
+    let commands: Vec<Vec<str>> = []
+    for i in among {
+        if gateway.credentials.is_exempt(rows[i], exemption.in_session, exemption.named) { continue }
+        for window in gateway.credentials.windows(rows[i], model) {
+            commands.push(gateway.credentials.read_command(window, now))
+            asked.push((i, window.clone()))
+        }
+    }
+    if asked.is_empty() { return [] }
+    let replies: Vec<gateway.desk.Reply> = gateway.desk.redis_batch(mut d, commands) catch {
+        gateway.desk.Unavailable {} => {
+            gateway.desk.tell(d, gateway.journal.error("Error reading provider key rate limit:").cause(gateway.desk.REDIS_AWAY))
+            return []
+        },
+    }
+    let found: Vec<(u64, u64)> = []
+    let unread: Vec<u64> = []
+    let stale: Vec<Vec<str>> = []
+    let cleaned: Vec<u64> = []
+    for n in 0..asked.len() {
+        let (i, window) = asked[n].clone()
+        let wait: Option<u64> = .None
+        if window.tokens {
+            let read = gateway.credentials.tokens_wait(window, pairs(replies[n]), now)
+            if !read.stale.is_empty() {
+                let command: Vec<str> = ["hdel", window.key.clone()]
+                command.append_move(read.stale.clone())
+                stale.push(command)
+                cleaned.push(i)
+            }
+            wait = read.wait
+            if replies[n] is .Error(_) { unread.push(i) }
+        } else {
+            let items = replies[n].items()
+            let count: Option<i64> = if items.get_view(0) is .Some(.Int(count)) { .Some(count) } else { .None }
+            if count is .Some(held) && held >= 0 {
+                wait = gateway.credentials.requests_wait(window, held.to_u64(), score(items), now)
+            } else {
+                unread.push(i)
+            }
+        }
+        let .Some(seconds) = wait else { continue }
+        let at = found.find_index { known => known.0 == i }
+        if at is .Some(k) { found[k].1 = std.num.max(found[k].1, seconds) } else { found.push((i, seconds)) }
+    }
+    if !stale.is_empty() {
+        let done: Vec<gateway.desk.Reply> = gateway.desk.redis_batch(mut d, stale) catch { gateway.desk.Unavailable {} => [] }
+        for n in 0..cleaned.len() { if n >= done.len() || done[n] is .Error(_) { unread.push(cleaned[n]) } }
+    }
+    // One answer that makes no sense, and TypeScript takes the key for one without a cap.
+    found.retain { known => !unread.contains(known.0) }
+    found
+}
+
+/// The time that came with the count of a window.
+priv fn score(items: Vec<gateway.desk.Reply>) -> Option<f64> {
+    let .Some(item) = items.get_view(1) else { return .None }
+    let .Some(text) = item.text() else { return .None }
+    let at = gateway.js.number_of(text)
+    if at.is_nan() || at == std.f64.INFINITY || at == -std.f64.INFINITY { .None } else { .Some(at) }
+}
+
+/// The fields and values of a hash.
+priv fn pairs(reply: gateway.desk.Reply) -> Vec<(str, str)> {
+    let items = reply.items()
+    let found: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at + 1 < items.len() {
+        found.push((items[at].text() ?? "", items[at + 1].text() ?? ""))
+        at += 2
+    }
+    found
+}
+
+/// `ProviderKeyRateLimitError`: a 429 that says when the first of the keys has room again.
+pub fn at_cap(move refusal: gateway.auth.Refusal, waits: Vec<(u64, u64)>) -> gateway.auth.Refusal {
+    let least: Option<u64> = .None
+    for known in waits { least = .Some(std.num.min(least ?? known.1, known.1)) }
+    if least is .Some(seconds) && seconds > 0 {
+        refusal.limited = .Some(gateway.limits.Limited { remaining: .Some(0.0), reset: .Some(seconds.to_f64()), retry_after: .Some(seconds.to_f64()) })
+    }
+    refusal
+}
+
+/// `recordProviderKeyUsage`: counts a request that was served, once it is logged. `row` needs its caps only.
+pub fn record_provider_key_usage(mut d: gateway.desk.Desk, row: gateway.credentials.KeyRow, tokens: f64, model: str) needs { gateway.desk.Host } {
+    let now = gateway.desk.now_ms(d)
+    let member = "$now:${gateway.ids.uuid(mut d.entropy)}"
+    let commands = gateway.credentials.usage_commands(row, model, tokens, now, member)
+    if !commands.is_empty() && (try gateway.desk.redis_batch(mut d, commands)).is_err() { gateway.desk.tell(d, gateway.journal.error("Error recording provider key usage:").cause(gateway.desk.REDIS_AWAY)) }
+}
+
+/// A place in the request windows of a key, taken before the request is sent.
+pub struct Reservation {
+    priv keys: Vec<str>,
+    priv member: str,
+}
+
+/// `prepareProviderKeyReservation` and what it returns: takes a place in every request window of the key, or fails with a
+/// 429. `None` when the key has no such cap or Redis does not answer.
+pub fn reserve_provider_key(mut d: gateway.desk.Desk, row: gateway.credentials.KeyRow, model: str, exemption: Exemption) -> Option<Reservation>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal }
+{
+    let keys: Vec<str> = []
+    let limits: Vec<str> = []
+    for window in gateway.credentials.windows(row, .Some(model.clone())) {
+        if window.tokens { continue }
+        keys.push(window.key.clone())
+        limits.push("${window.seconds * 1000}")
+        limits.push("${window.limit}")
+    }
+    if keys.is_empty() { return .None }
+    let is_exempt = gateway.credentials.is_exempt(row, exemption.in_session, exemption.named)
+    let member = gateway.ids.uuid(mut d.entropy)
+    let args: Vec<str> = ["${gateway.desk.now_ms(d)}", member.clone(), if is_exempt { "1" } else { "0" }]
+    args.append_move(move limits)
+    let answered: Option<gateway.desk.Reply> = (try gateway.desk.eval(mut d, RESERVE_REQUEST, keys, args)).ok()
+    let .Some(reply) = answered else {
+        gateway.desk.tell(d, gateway.journal.error("Error reserving provider key capacity:").cause(gateway.desk.REDIS_AWAY))
+        return .None
+    }
+    match reply {
+        .Error(why) => {
+            gateway.desk.tell(d, gateway.journal.error("Error reserving provider key capacity:").cause(why))
+            return .None
+        },
+        .Int(wait) if wait > 0 => fail at_cap(gateway.auth.Refusal { status: 429, message: "The video credential is at its configured rate limit. Please try again later." }, [(0, wait.to_u64())]),
+        _ => {},
+    }
+    .Some(Reservation { keys, member })
+}
+
+priv const RESERVE_REQUEST: str = "\nlocal now = tonumber(ARGV[1])\nlocal retry = 0\nfor i, key in ipairs(KEYS) do\n  local duration = tonumber(ARGV[2*i+2])\n  local limit = tonumber(ARGV[2*i+3])\n  redis.call('ZREMRANGEBYSCORE', key, '-inf', now - duration)\n  if ARGV[3] == '0' then\n    local count = redis.call('ZCARD', key)\n    if count >= limit then\n      local rank = count - limit\n      local entry = redis.call('ZRANGE', key, rank, rank, 'WITHSCORES')\n      retry = math.max(retry, tonumber(entry[2]) + duration - now)\n    end\n  end\nend\nif retry > 0 then return math.ceil(retry / 1000) end\nfor i, key in ipairs(KEYS) do\n  redis.call('ZADD', key, now, ARGV[2])\n  redis.call('PEXPIRE', key, 2 * tonumber(ARGV[2*i+2]))\nend\nreturn 0\n"
+
+/// Gives the place back, when nothing was sent after all.
+pub fn release_provider_key(mut d: gateway.desk.Desk, held: Reservation) needs { gateway.desk.Host } {
+    let commands: Vec<Vec<str>> = [["multi"]]
+    for key in held.keys { commands.push(["zrem", key.clone(), held.member.clone()]) }
+    commands.push(["exec"])
+    if (try gateway.desk.redis_batch(mut d, commands)).is_err() { gateway.desk.tell(d, gateway.journal.error("Error releasing provider key capacity:").cause(gateway.desk.REDIS_AWAY)) }
+}
+
+// An organization's own keys
+
+/// `listEligibleProviderKeys`: the organization's keys for the provider that `keep` admits, in the order they are tried.
+/// `keep` is `{ row => gateway.credentials.allows(row, model) }` for `buildByokKeyFilter(model)`.
+pub fn list_eligible_provider_keys(mut d: gateway.desk.Desk, organization_id: str, provider: str, keep: gateway.credentials.KeyRow -> bool) -> Vec<gateway.credentials.KeyRow>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let rows = gateway.desk.rows(mut d, gateway.queries.provider_keys(organization_id, provider))?
+    usable(d, rows, keep)?
+}
+
+/// `listCustomProviderKeys`, for the provider the organization calls `name`.
+pub fn list_custom_provider_keys(mut d: gateway.desk.Desk, organization_id: str, name: str) -> Vec<gateway.credentials.KeyRow>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    if d.cfg.is_eu { return [] }
+    let rows = gateway.desk.rows(mut d, gateway.queries.custom_provider_keys(organization_id, name))?
+    usable(d, rows, { _ => true })?
+}
+
+/// `findActiveProviderKeys`: every key of the organization that may be used here, whatever its provider.
+pub fn find_active_provider_keys(mut d: gateway.desk.Desk, organization_id: str) -> Vec<gateway.credentials.KeyRow>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let rows = gateway.desk.rows(mut d, gateway.queries.active_provider_keys(organization_id))?
+    usable(d, rows, { _ => true })?
+}
+
+priv fn usable(d: gateway.desk.Desk, rows: std.json.Doc, keep: gateway.credentials.KeyRow -> bool) -> Vec<gateway.credentials.KeyRow> needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let parsed = gateway.credentials.parse_rows(rows.root())
+    let .Some(found) = parsed else { fail unreadable(d, "provider keys") }
+    let kept: Vec<gateway.credentials.KeyRow> = []
+    for row in found { if gateway.credentials.is_usable(row, d.cfg.base_urls) && is_resident(d, row) && keep(row) { kept.push(row.clone()) } }
+    kept
+}
+
+/// `isEuResidentProviderKey`: whether the key may serve the gateway of the EU. Every key may serve the other.
+priv fn is_resident(d: gateway.desk.Desk, row: gateway.credentials.KeyRow) -> bool { !d.cfg.is_eu || gateway.eu.admits_key(d.catalogue, row) }
+
+/// `findProviderKey`: the organization's key that serves the request, `None` when it has none that can.
+pub fn find_provider_key(mut d: gateway.desk.Desk, organization_id: str, provider: str, search: Search, keep: gateway.credentials.KeyRow -> bool) -> Option<gateway.credentials.KeyRow>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let rows = list_eligible_provider_keys(mut d, organization_id, provider, keep)?
+    first_available(mut d, rows, search)
+}
+
+/// `findCustomProviderKey`.
+pub fn find_custom_provider_key(mut d: gateway.desk.Desk, organization_id: str, name: str, search: Search) -> Option<gateway.credentials.KeyRow>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let rows = list_custom_provider_keys(mut d, organization_id, name)?
+    first_available(mut d, rows, search)
+}
+
+priv fn first_available(mut d: gateway.desk.Desk, rows: Vec<gateway.credentials.KeyRow>, search: Search) -> Option<gateway.credentials.KeyRow> needs { gateway.desk.Host } {
+    let among: Vec<u64> = []
+    for i in 0..rows.len() { among.push(i) }
+    let states = standings(mut d, rows, among, search)
+    let .Some(i) = gateway.credentials.choose(among, states) else { return .None }
+    .Some(rows[i].clone())
+}
+
+/// How the keys at `among` are doing. Like TypeScript this asks about the caps of those that did not fail yet, and about
+/// the health of those that are left. One that has rested is well again once somebody asks.
+priv fn standings(mut d: gateway.desk.Desk, rows: Vec<gateway.credentials.KeyRow>, among: Vec<u64>, search: Search) -> Vec<gateway.credentials.Standing> needs { gateway.desk.Host } {
+    let list: Vec<gateway.credentials.Standing> = []
+    for row in rows { list.push(gateway.credentials.Standing { excluded: search.excluded.contains(row.id) }) }
+    let open = among.filter { i => !list[i].excluded }
+    for (i, _) in waits_among(mut d, rows, open, search.exemption, search.model) { list[i].limited = true }
+    let now = gateway.desk.now_ms(d)
+    d.world.state.health.with { mut h =>
+        for i in open {
+            if list[i].limited { continue }
+            let key = gateway.health.stored_key(rows[i].id)
+            list[i].penalty = gateway.health.uptime_penalty(h.metrics(key, search.scope, now).uptime)
+            list[i].healthy = h.is_healthy(key, search.scope, now)
+        }
+    }
+    list
+}
+
+/// `assertProviderKeysNotRateLimited`: when no key was found, a 429 if that is only because all of them are at a cap.
+/// `custom` is the name of the organization's own provider, if it is one.
+pub fn assert_provider_keys_not_rate_limited(mut d: gateway.desk.Desk, organization_id: str, provider: str, search: Search, keep: gateway.credentials.KeyRow -> bool, custom: Option<str> = .None)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let listed: Vec<gateway.credentials.KeyRow> = []
+    if provider != "custom" {
+        listed = list_eligible_provider_keys(mut d, organization_id, provider, keep)?
+    } else if custom is .Some(name) && !name.is_empty() {
+        listed = list_custom_provider_keys(mut d, organization_id, name)?
+    }
+    let open: Vec<u64> = []
+    for i in 0..listed.len() { if !search.excluded.contains(listed[i].id) { open.push(i) } }
+    let waits = waits_among(mut d, listed, open, search.exemption, search.model)
+    if !open.is_empty() && waits.len() == open.len() { fail at_cap(gateway.credentials.own_keys_limited(custom ?? provider), waits) }
+}
+
+/// `readProviderKey`: the stored key, ready to be sent. The secret of one that cannot be opened is a plain 500.
+pub fn read_provider_key(d: gateway.desk.Desk, row: gateway.credentials.KeyRow, variant: gateway.credentials.Variant = .Default) -> gateway.credentials.Credential
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal }
+{
+    gateway.credentials.from_row(row, d.cfg.hash_secrets, variant) catch {
+        gateway.credentials.Sealed { message } => fail gateway.desk.unexpected(d, message),
+    }
+}
+
+// The platform's keys
+
+/// `ResolvePlatformCredentialOptions`.
+pub struct Options {
+    /// What health is kept by.
+    pub scope: str,
+    /// Canonical model id. Without one the caller passes by the models and the caps for a model a key is bound to.
+    pub model: Option<str> = .None,
+    pub variant: gateway.credentials.Variant = .Default,
+    /// Whose dedicated keys may be used. Without one only the shared keys are.
+    pub organization_id: Option<str> = .None,
+    pub zone: Option<str> = .None,
+    /// Credentials that failed this request already: places in the variable, and ids.
+    pub excluded_indexes: Vec<u64> = [],
+    pub excluded_ids: Vec<str> = [],
+    pub exemption: Exemption = Exemption {},
+    /// False to see whether there is a credential, without a request to follow.
+    pub advances: bool = true,
+    /// Past the cache, for work that is bound to one key which may be gone by now.
+    pub is_fresh: bool = false,
+    pub rotation: Rotating = .AsConfigured,
+    /// Whether the gateway asks for itself, and for which kind of organization, when that is not the variant.
+    pub own_call: bool = false,
+    pub on_behalf_of: Option<gateway.credentials.Variant> = .None,
+}
+
+/// Which of the platform's keys take turns: those that say so, once for a request; or all of them with every call, over
+/// the whole pool or evenly among those that can serve.
+@derive(Copy, Eq)
+pub enum Rotating { AsConfigured, EveryCall, Evenly }
+
+/// `PlatformCredential`.
+pub struct Platform {
+    /// Unset for a key from the environment.
+    pub row: Option<gateway.credentials.KeyRow> = .None,
+    pub credential: gateway.credentials.Credential,
+}
+
+/// What a customer reads when no key of the platform can serve the request.
+pub const PROVIDER_UNAVAILABLE: str = "This provider is currently not available. Please try another provider or contact support."
+
+/// The reason names how our credentials are set up, so only the process log hears it.
+priv fn no_credential(d: gateway.desk.Desk, status: u16, reason: str, organization_id: Option<str>) -> gateway.auth.Refusal needs { gateway.desk.Host } {
+    gateway.desk.tell(d, gateway.journal.warn(reason).maybe("organizationId", organization_id))
+    gateway.auth.Refusal { status, message: PROVIDER_UNAVAILABLE }
+}
+
+pub fn managed_rows(mut d: gateway.desk.Desk, provider: str) -> Vec<gateway.credentials.KeyRow> needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let parsed = gateway.credentials.parse_rows(gateway.desk.rows(mut d, gateway.queries.managed_provider_keys(provider))?.root())
+    let .Some(rows) = parsed else { fail unreadable(d, "managed keys") }
+    rows
+}
+
+priv fn fresh_managed_rows(mut d: gateway.desk.Desk, provider: str) -> Vec<gateway.credentials.KeyRow> needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let query = gateway.queries.managed_provider_keys(provider)
+    let found = gateway.desk.sql(mut d, query.sql, query.sent()) catch {
+        gateway.desk.Unavailable {} => fail gateway.desk.Unavailable {},
+        gateway.desk.Rejected { message, .. } => {
+            fail gateway.desk.unexpected(d, message)
+        },
+    }
+    let .Some(rows) = gateway.credentials.parse_rows(found.root()) else { fail unreadable(d, "managed keys") }
+    rows
+}
+
+priv fn wanted(options: Options, provider: str, rows: Vec<gateway.credentials.KeyRow>, keep: gateway.credentials.KeyRow -> bool) -> gateway.credentials.Wanted {
+    let barred: Vec<str> = []
+    for row in rows { if !keep(row) { barred.push(row.id.clone()) } }
+    gateway.credentials.Wanted {
+        provider: provider.clone(),
+        organization: options.organization_id.clone() ?? "",
+        model: options.model.clone() ?? "",
+        zone: options.zone.clone(),
+        variant: options.variant,
+        scope: .Some(options.scope.clone()),
+        any_model: options.model is .None,
+        barred,
+        own_call: options.own_call,
+        on_behalf_of: options.on_behalf_of,
+    }
+}
+
+/// `hasManagedProviderCredential`: whether the provider's variables are out of play.
+pub fn has_managed_provider_credential(mut d: gateway.desk.Desk, provider: str, organization_id: Option<str>) -> bool needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let rows = managed_rows(mut d, provider)?
+    gateway.credentials.scoped(rows, organization_id ?? "").any { i => gateway.credentials.supersedes(rows[i]) }
+}
+
+/// `listManagedProviderKeyCandidates`: the platform's keys that may serve the request, in the order they are tried.
+pub fn list_managed_provider_key_candidates(mut d: gateway.desk.Desk, provider: str, options: Options, keep: gateway.credentials.KeyRow -> bool) -> Vec<gateway.credentials.KeyRow>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let rows = if options.is_fresh { fresh_managed_rows(mut d, provider)? } else { managed_rows(mut d, provider)? }
+    let found: Vec<gateway.credentials.KeyRow> = []
+    let asked = wanted(options, provider, rows, { row => keep(row) && is_resident(d, row) })
+    for i in gateway.credentials.managed_candidates(rows, access_of(d, provider) ?? no_access(), asked) { found.push(rows[i].clone()) }
+    found
+}
+
+/// `findManagedProviderKey`: a healthy dedicated key first, then the shared ones, and a dedicated one that is not well
+/// last.
+pub fn find_managed_provider_key(mut d: gateway.desk.Desk, provider: str, options: Options, keep: gateway.credentials.KeyRow -> bool) -> Option<gateway.credentials.KeyRow>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let rows = list_managed_provider_key_candidates(mut d, provider, options, keep)?
+    let all: Vec<u64> = []
+    for i in 0..rows.len() { all.push(i) }
+    let own = all.filter { i => !rows[i].dedicated_to.is_empty() }
+    let common = all.filter { i => rows[i].dedicated_to.is_empty() }
+    let chosen: Option<u64> = .None
+    if own.is_empty() || common.is_empty() {
+        chosen = choose_among(mut d, provider, rows, all, options, [])
+    } else {
+        let unwell: Vec<str> = []
+        for i in own { if !is_healthy(d, rows[i].id, options.scope) { unwell.push(rows[i].id.clone()) } }
+        chosen = choose_among(mut d, provider, rows, own, options, unwell)
+        if chosen is .None { chosen = choose_among(mut d, provider, rows, common, options, []) }
+        if chosen is .None { chosen = choose_among(mut d, provider, rows, own, options, []) }
+    }
+    if chosen is .Some(i) { .Some(rows[i].clone()) } else { .None }
+}
+
+/// `selectManagedCandidate` for one tier. `unwell` are excluded besides those that failed.
+priv fn choose_among(mut d: gateway.desk.Desk, provider: str, rows: Vec<gateway.credentials.KeyRow>, items: Vec<u64>, options: Options, unwell: Vec<str>) -> Option<u64> needs { gateway.desk.Host } {
+    let search = Search { scope: options.scope.clone(), excluded: options.excluded_ids.clone(), model: options.model.clone(), exemption: options.exemption }
+    for id in unwell { search.excluded.push(id.clone()) }
+    let states = standings(mut d, rows, items, search)
+    let asked = wanted(options, provider, [], { _ => true })
+    let secret: str = d.cfg.hash_secrets.get_cloned(0) ?? ""
+    let is_shared = !(options.rotation is .AsConfigured)
+    // The turn of this call, or those of the request.
+    let turns: Vec<gateway.credentials.Turn> = if is_shared || !options.advances || d.turns.is_degraded { [] } else { d.turns.known.clone() }
+    loop {
+        let way = if is_shared {
+            gateway.credentials.choose_rotated(rows, items, states, turns, asked, secret, options.rotation is .Evenly)
+        } else {
+            gateway.credentials.choose_tier(rows, items, states, turns, asked, secret)
+        }
+        match way {
+            .Nothing => return .None,
+            .Row(i) => return .Some(i),
+            .Rotate(rotation) => {
+                if !options.advances {
+                    // The first that can serve, and nobody's turn is used up.
+                    for i in items { if rotation.ids.contains(rows[i].id) && !states[i].excluded && !states[i].limited && states[i].healthy { return .Some(i) } }
+                    return .None
+                }
+                let turn = if !is_shared && d.turns.is_degraded { gateway.credentials.turn(rotation, .None) } else { take_turn(mut d, rotation, provider) }
+                if is_shared {
+                    if turn.ids.is_empty() && options.rotation is .Evenly && !options.own_call { d.turns.is_degraded = true }
+                } else {
+                    d.turns.known.push(turn.clone())
+                }
+                turns.push(turn)
+            },
+        }
+    }
+}
+
+/// How long a request waits to hear whose turn it is.
+priv const TURN_MS: u64 = 100
+
+priv fn take_turn(mut d: gateway.desk.Desk, rotation: gateway.credentials.Rotation, provider: str) -> gateway.credentials.Turn needs { gateway.desk.Host } {
+    let answered: Option<gateway.desk.Reply> = (try gateway.desk.redis_within(mut d, gateway.credentials.turn_command(rotation), TURN_MS)).ok()
+    let cursor: Option<i64> = .None
+    if answered is .Some(.Int(at)) && at >= 0 { cursor = .Some(at) }
+    if cursor is .None {
+        gateway.desk.count(d, .More { name: .DegradedSelections, values: "", by: 1.0 })
+        gateway.desk.tell(d, gateway.credentials.no_turn_line(provider))
+    }
+    gateway.credentials.turn(rotation, cursor)
+}
+
+/// `resolvePlatformCredential`: the credential the platform pays for. The keys in the database replace the variables of
+/// their provider as soon as there is one.
+pub fn resolve_platform_credential(mut d: gateway.desk.Desk, provider: str, options: Options) -> Platform needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    resolve_platform_credential_among(mut d, provider, options, { _ => true })?
+}
+
+/// The same for the keys that `keep` admits, for an endpoint that needs more of them than that they exist.
+pub fn resolve_platform_credential_among(mut d: gateway.desk.Desk, provider: str, options: Options, keep: gateway.credentials.KeyRow -> bool) -> Platform
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    if provider == "custom" { fail gateway.auth.Refusal { status: 400, message: "Custom providers require a provider key configured in your organization settings." } }
+    if find_managed_provider_key(mut d, provider, options, keep)? is .Some(row) {
+        // A dedicated key that is not well is the last resort when the shared ones are in the environment.
+        if !is_healthy(d, row.id, options.scope) && !has_managed_provider_credential(mut d, provider, options.organization_id)? {
+            let other: Option<gateway.credentials.Credential> = (try from_environment(d, provider, options)).ok()
+            if other is .Some(credential) { return Platform { credential: credential.clone() } }
+        }
+        return Platform { credential: read_provider_key(d, row, options.variant)?, row: .Some(row.clone()) }
+    }
+    if has_managed_provider_credential(mut d, provider, options.organization_id)? {
+        let candidates = list_managed_provider_key_candidates(mut d, provider, options, keep)?
+        let open: Vec<u64> = []
+        for i in 0..candidates.len() { if !options.excluded_ids.contains(candidates[i].id) { open.push(i) } }
+        let waits = waits_among(mut d, candidates, open, options.exemption, options.model)
+        if !open.is_empty() && waits.len() == open.len() {
+            fail at_cap(gateway.auth.Refusal { status: 429, message: "Provider $provider is at its configured rate limit. Please try again later." }, waits)
+        }
+        let variant: str = match options.variant {
+            .Default => "default",
+            .Enterprise => "enterprise",
+            .Plans => "plans",
+        }
+        let scope = "region: ${options.zone ?? "default"}, variant: $variant"
+        if options.model is .Some(model) { scope.push(", model: $model") }
+        if !options.excluded_ids.is_empty() { scope.push(", excluded: ${options.excluded_ids.len()}") }
+        fail no_credential(d, 500, "No managed credential available for provider: $provider ($scope)", options.organization_id)
+    }
+    if d.catalogue.provider(provider) is .None {
+        fail no_credential(d, 400, "No platform credential is configured for provider: $provider. Add a managed credential in the admin dashboard.", options.organization_id)
+    }
+    Platform { credential: from_environment(d, provider, options)? }
+}
+
+priv fn from_environment(d: gateway.desk.Desk, provider: str, options: Options) -> gateway.credentials.Credential needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    get_provider_env(d, provider, options.variant, options.scope, options.excluded_indexes)?
+}
+
+/// `getProviderEnv`: a key from the provider's variable, the first one unless another has done clearly better.
+pub fn get_provider_env(d: gateway.desk.Desk, provider: str, variant: gateway.credentials.Variant, scope: str, excluded: Vec<u64> = []) -> gateway.credentials.Credential
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal }
+{
+    let now = gateway.desk.now_ms(d)
+    env_credential(d, provider, variant, { variable, count => d.world.state.health.with { mut h => h.pick(variable, count, scope, excluded, now) } })?
+}
+
+/// `getProviderEnv` for the key at `index`.
+pub fn get_provider_env_at(d: gateway.desk.Desk, provider: str, variant: gateway.credentials.Variant, index: u64) -> gateway.credentials.Credential fails { gateway.auth.Refusal } {
+    let is_there = true
+    env_credential(d, provider, variant, { _, count =>
+        is_there = index < count
+        if is_there { .Some(index) } else { .None }
+    }) catch {
+        refusal => {
+            if !is_there { fail gateway.auth.Refusal { status: 500, message: "No API key at index $index for provider: $provider" } }
+            fail refusal
+        },
+    }
+}
+
+priv fn env_credential(d: gateway.desk.Desk, provider: str, variant: gateway.credentials.Variant, pick: (str, u64) -> Option<u64>) -> gateway.credentials.Credential fails { gateway.auth.Refusal } {
+    let .Some(access) = access_of(d, provider) else { fail gateway.auth.Refusal { status: 500, message: "No environment variable set for provider: $provider" } }
+    gateway.credentials.from_environment(d.cfg.environment, access, provider, .None, variant, d.cfg.hash_secrets.get_cloned(0) ?? "", pick)?
+}
+
+// How a key fared
+
+priv fn health_key(key: gateway.credentials.Credential) -> str { if key.row_id is .Some(id) { gateway.health.stored_key(id) } else { gateway.health.env_key(key.variable, key.index) } }
+
+/// `reportKeyError` and `reportTrackedKeyError`. `status` is 0 when the provider was not reached; `text` is what it
+/// answered. An empty `scope` is the key as a whole.
+pub fn report_key_error(d: gateway.desk.Desk, key: gateway.credentials.Credential, status: u64, text: str, scope: str) needs { gateway.desk.Host } {
+    let now = gateway.desk.now_ms(d)
+    d.world.state.health.with { mut h => h.report_error(health_key(key), scope, .Some(status), text, now) }
+}
+
+/// `reportKeySuccess` and `reportTrackedKeySuccess`.
+pub fn report_key_success(d: gateway.desk.Desk, key: gateway.credentials.Credential, scope: str) needs { gateway.desk.Host } {
+    let now = gateway.desk.now_ms(d)
+    d.world.state.health.with { mut h => h.report_success(health_key(key), scope, now) }
+}
+
+/// `isTrackedKeyHealthy` and `isKeyHealthy`.
+pub fn is_key_healthy(d: gateway.desk.Desk, key: gateway.credentials.Credential, scope: str) -> bool needs { gateway.desk.Host } {
+    let now = gateway.desk.now_ms(d)
+    d.world.state.health.with { mut h => h.is_healthy(health_key(key), scope, now) }
+}
+
+// Caps on what an organization, or everyone, sends to a provider for a model
+
+/// `ProviderRateLimitResult`.
+pub struct ProviderLimit {
+    pub allowed: bool,
+    /// What [[gateway.caps.Peek.rejection]] words the refusal from.
+    pub peek: gateway.caps.Peek,
+}
+
+/// Whether the request may be sent: there is room, or the caller named the provider and no full cap is strict about
+/// that (`getProviderRateLimitBypassReason`).
+pub fn ProviderLimit.has_room(l: ProviderLimit, is_named: bool) -> bool { l.allowed || l.peek.is_exempt(false, is_named) }
+
+/// `describeProviderRateLimitRejection` with the headers it sets: a 429 that says which caps are full. When the caller
+/// named the provider (`named`) and it is switched off by a cap of zero, a 503 without them.
+pub fn ProviderLimit.refusal(l: ProviderLimit, named: Option<str>, model: str, now_ms: i64) -> gateway.auth.Refusal {
+    let rejected = l.peek.rejection(named, model, false)
+    let refusal = rejected.refusal.clone()
+    if refusal.status == 429 {
+        let wait: Option<f64> = if rejected.retry_after is .Some(seconds) && seconds > 0 { .Some(seconds.to_f64()) } else { .None }
+        let ends: Option<f64> = if wait is .Some(seconds) { .Some((now_ms / 1000).to_f64() + seconds) } else { .None }
+        refusal.limited = .Some(gateway.limits.Limited { remaining: .Some(0.0), reset: wait, retry_after: wait, x_reset_at: ends })
+    }
+    refusal
+}
+
+pub fn read_caps(mut d: gateway.desk.Desk, organization_id: str, provider: str, model: str) -> gateway.caps.Caps needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let rules = gateway.desk.rows(mut d, gateway.queries.rate_limits(organization_id, provider, model))?
+    if !gateway.caps.wants_carrier(rules.root(), organization_id, provider, model) { return gateway.caps.effective(rules.root(), .None, organization_id, provider, model) }
+    // The compiler does not see that the rows hold nothing of the desk, so they are kept as text while it is asked again.
+    let kept = rules.root().raw_bytes().to_vec()
+    let draft = gateway.desk.rows(mut d, gateway.queries.provider_draft(organization_id, provider, model))?
+    let again = std.json.Doc.new()
+    again.parse_bytes_into(kept) catch { std.json.Bad { .. } => fail gateway.desk.Unavailable {} }
+    gateway.caps.effective(again.root(), .Some(draft.root()), organization_id, provider, model)
+}
+
+priv fn read_peek(mut d: gateway.desk.Desk, caps: gateway.caps.Caps, organization_id: str, provider: str, model: str) -> gateway.caps.Peek needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let now = gateway.desk.now_ms(d)
+    let peek = gateway.caps.Peek.of(provider, caps)
+    let reads = caps.read_commands(organization_id, provider, model, now)
+    let commands: Vec<Vec<str>> = []
+    for read in reads { commands.push(read.command.clone()) }
+    let replies = gateway.desk.redis_batch(mut d, commands)?
+    let stale: Vec<Vec<str>> = []
+    // TypeScript gives up all windows when one cannot be read, and lets the request through.
+    let is_broken = replies.any { reply => reply is .Error(_) }
+    for n in 0..reads.len() {
+        if reads[n].window.counts_tokens() {
+            let old = peek.read_tokens(reads[n].window, pairs(replies[n]), now)
+            if !old.is_empty() {
+                let command: Vec<str> = ["hdel", reads[n].command[1].clone()]
+                command.append_move(move old)
+                stale.push(command)
+            }
+        } else {
+            let items = replies[n].items()
+            let count: Option<i64> = if items.get_view(0) is .Some(.Int(count)) { .Some(count) } else { .None }
+            let .Some(held) = count else {
+                is_broken = true
+                continue
+            }
+            peek.read_requests(reads[n].window, std.num.max(held, 0).to_u64(), if items.get_view(1) is .Some(at) { at.text() } else { .None }, now)
+        }
+    }
+    if !stale.is_empty() && gateway.desk.redis_batch(mut d, stale)?.any({ reply => reply is .Error(_) }) { is_broken = true }
+    if is_broken { fail gateway.desk.Unavailable {} }
+    peek
+}
+
+priv fn unlimited(provider: str) -> ProviderLimit { ProviderLimit { allowed: true, peek: gateway.caps.Peek.of(provider, gateway.caps.Caps.none()) } }
+
+/// `peekProviderRateLimit`: whether there is room, without taking a place. Without Redis or Postgres there is.
+pub fn peek_provider_rate_limit(mut d: gateway.desk.Desk, organization_id: str, provider: str, model: str) -> ProviderLimit needs { gateway.desk.Host } {
+    try {
+        let caps = read_caps(mut d, organization_id, provider, model)?
+        let peek = read_peek(mut d, caps, organization_id, provider, model)?
+        ProviderLimit { allowed: !peek.is_limited(), peek }
+    } catch {
+        gateway.desk.Unavailable {} => {
+            gateway.desk.tell(d, gateway.journal.error("Error peeking provider rate limit:").cause(gateway.desk.REDIS_AWAY))
+            unlimited(provider)
+        },
+    }
+}
+
+/// `checkProviderRateLimit`: takes a place in every request window, unless a cap is full that `exemption` does not lift.
+pub fn check_provider_rate_limit(mut d: gateway.desk.Desk, organization_id: str, provider: str, model: str, exemption: Exemption = Exemption {}) -> ProviderLimit needs { gateway.desk.Host } {
+    try {
+        let caps = read_caps(mut d, organization_id, provider, model)?
+        let peek = read_peek(mut d, caps, organization_id, provider, model)?
+        if peek.is_limited() && !peek.is_exempt(exemption.in_session, exemption.named) {
+            gateway.desk.tell(d, peek.full_line(organization_id, model))
+            return ProviderLimit { allowed: false, peek }
+        }
+        let id = gateway.ids.uuid(mut d.entropy)
+        let now = gateway.desk.now_ms(d)
+        let _ = gateway.desk.redis_batch(mut d, peek.admit_commands(caps, organization_id, model, now, id))?
+        ProviderLimit { allowed: true, peek }
+    } catch {
+        gateway.desk.Unavailable {} => {
+            gateway.desk.tell(d, gateway.journal.error("Error checking provider rate limit:").cause(gateway.desk.REDIS_AWAY))
+            unlimited(provider)
+        },
+    }
+}
+
+/// `recordProviderTokenUsage`: counts the tokens of a request that was logged.
+pub fn record_provider_token_usage(mut d: gateway.desk.Desk, organization_id: str, provider: str, model: str, tokens: f64) needs { gateway.desk.Host } {
+    if !(tokens > 0.0) { return }
+    try {
+        let caps = read_caps(mut d, organization_id, provider, model)?
+        let now = gateway.desk.now_ms(d)
+        let _ = gateway.desk.redis_batch(mut d, gateway.caps.usage_commands(caps, organization_id, provider, model, tokens, now))?
+    } catch {
+        gateway.desk.Unavailable {} => gateway.desk.tell(d, gateway.journal.error("Error recording provider token usage:").cause(gateway.desk.REDIS_AWAY)),
+    }
+}
+
+// Keys of the platform for `/v1/moderations`
+
+priv const MODERATOR: str = "openai"
+
+/// `isModerationKeySpreadEnabled`: the setting that makes moderations take turns among all keys. One that cannot be read
+/// is off.
+pub fn is_moderation_key_spread_enabled(mut d: gateway.desk.Desk) -> bool needs { gateway.desk.Host } {
+    let read: Option<std.json.Doc> = (try gateway.desk.rows(mut d, gateway.queries.content_filter_setting(d.cfg.is_eu))).ok()
+    let .Some(rows) = read else {
+        gateway.desk.tell(d, gateway.journal.warn("Moderation key spread setting unavailable; treated as off").fault("error", "the database does not answer"))
+        return false
+    }
+    spreads(rows.root())
+}
+
+/// Rows of `queries.content_filter_setting`.
+priv fn spreads(rows: std.json.DocNode) -> bool {
+    let stored: Option<str> = if rows.at(0) is .Some(row) && row.at(0) is .Some(cell) { cell.as_str() } else { .None }
+    gateway.safety_plan.settings(stored, false).spread_keys
+}
+
+/// `moderationEnvKeyId`.
+pub fn moderation_env_key_id(d: gateway.desk.Desk, variable: str, index: u64) -> str {
+    let base: str = if access_of(d, MODERATOR) is .Some(access) { d.cfg.environment.key_variable(access) } else { "" }
+    if variable == base { "env:$index" } else { "$variable:$index" }
+}
+
+/// `markModerationKeyRateLimited`, for the key that got a 429. `wait_ms` is what its `retry-after` says.
+pub fn mark_moderation_key_rate_limited(d: gateway.desk.Desk, key: gateway.credentials.Credential, wait_ms: Option<i64>) needs { gateway.desk.Host } {
+    let id = if key.row_id is .Some(row) { row.clone() } else { moderation_env_key_id(d, key.variable, key.index) }
+    let now = gateway.desk.now_ms(d)
+    d.world.state.spread.with { mut s => s.rest(id, wait_ms, now) }
+}
+
+/// The keys at a limit of their own.
+pub fn resting(d: gateway.desk.Desk) -> Vec<str> needs { gateway.desk.Host } {
+    let now = gateway.desk.now_ms(d)
+    d.world.state.spread.with { mut s => s.limited(now) }
+}
+
+/// `freeEnvIndices`: keys of the variable that are well and not at a limit.
+priv fn free_indexes(d: gateway.desk.Desk, variable: str, scope: str, tried: Vec<u64>) -> Vec<u64> needs { gateway.desk.Host } {
+    let limited = resting(d)
+    let now = gateway.desk.now_ms(d)
+    let found: Vec<u64> = []
+    for index in 0..d.cfg.environment.key_count(variable) {
+        if tried.contains(index) || limited.contains(moderation_env_key_id(d, variable, index)) { continue }
+        let is_well = d.world.state.health.with { mut h => h.is_healthy(gateway.health.env_key(variable, index), scope, now) }
+        if is_well { found.push(index) }
+    }
+    found
+}
+
+/// `resolveModerationCredential`. With `spreads` the first attempt takes the next turn, and every attempt passes over
+/// keys that are at a limit while a healthy one is free.
+pub fn resolve_moderation_credential(mut d: gateway.desk.Desk, spreads: bool, options: Options) -> Platform needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    if !spreads { return resolve_platform_credential(mut d, MODERATOR, options)? }
+    let is_first = options.excluded_ids.is_empty()
+    let limited = resting(d)
+    let spread = options.clone()
+    if is_first { spread.rotation = .Evenly }
+    for id in limited { spread.excluded_ids.push(id.clone()) }
+    let found: Option<Platform> = .None
+    // With keys left out because of a limit there may be none, and then they count again.
+    if limited.is_empty() { found = .Some(resolve_platform_credential(mut d, MODERATOR, spread)?) } else { found = try resolve_platform_credential(mut d, MODERATOR, spread) }
+    let .Some(first) = found else { return resolve_platform_credential(mut d, MODERATOR, options)? }
+    let free: Vec<u64> = if first.row is .None { free_indexes(d, first.credential.variable, options.scope, []) } else { [] }
+    let is_free = if first.row is .Some(row) { is_healthy(d, row.id, options.scope) } else { !free.is_empty() }
+    if !limited.is_empty() && !is_free { return resolve_platform_credential(mut d, MODERATOR, options)? }
+    if free.is_empty() || (!is_first && free.contains(first.credential.index)) { return first.clone() }
+    let turn = if is_first { d.world.state.spread.with { mut s => s.take_turn(first.credential.variable) } } else { 0 }
+    Platform { credential: get_provider_env_at(d, MODERATOR, options.variant, free[turn % free.len()])? }
+}
+
+/// `resolvePassedOverModerationKey`: a stored key that was passed over because it was at a limit, once every key in the
+/// environment has failed.
+pub fn resolve_passed_over_moderation_key(mut d: gateway.desk.Desk, spreads: bool, options: Options) -> Option<Platform> needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    if !spreads { return .None }
+    let found = resolve_platform_credential(mut d, MODERATOR, options)?
+    if found.row is .Some(_) { .Some(found) } else { .None }
+}
+
+/// `getExcludedModerationEnvIndices`: the keys a retry leaves out: those it tried and, with `spreads`, those at a limit
+/// while another is free.
+pub fn get_excluded_moderation_env_indices(d: gateway.desk.Desk, spreads: bool, variable: str, scope: str, tried: Vec<u64>) -> Vec<u64> needs { gateway.desk.Host } {
+    if !spreads { return tried.clone() }
+    let free = free_indexes(d, variable, scope, tried)
+    if free.is_empty() { return tried.clone() }
+    let excluded = tried.clone()
+    for index in 0..d.cfg.environment.key_count(variable) { if !free.contains(index) && !excluded.contains(index) { excluded.push(index) } }
+    excluded
+}
+

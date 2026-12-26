@@ -1,0 +1,234 @@
+/// Chats of end users. They come with the token of a session, which stands for a key of the developer's project, and pay
+/// from a wallet of their own: with the platform's keys only, and for nothing but models on the session's list. The words
+/// and rules are in [[gateway.account]], what running requests hold of a wallet in [[gateway.wallet_hold]].
+namespace gateway.sessions
+
+pub struct State {
+    /// The `Origin` header. Only read for the token of a session.
+    pub origin: Option<str> = .None,
+    /// The wallet that pays, as it was when the request came.
+    pub wallet: Option<gateway.account.Wallet> = .None,
+    /// Why the project cannot be used. That counts only once the wallet can.
+    priv project_refusal: Option<gateway.auth.Refusal> = .None,
+    /// The developer's organization has reached a cap, so the wallet is read again and has to have something left.
+    pub is_capped: bool = false,
+    priv left: f64 = 0.0,
+    /// Redis answered to the hold of this request, so its cost is held as well until the worker has billed it.
+    priv is_judged: bool = false,
+}
+
+pub fn State.new() -> State { State {} }
+
+priv const TOKEN_PREFIX: str = "es_"
+
+pub fn is_token(token: str) -> bool { token.starts_with(TOKEN_PREFIX) }
+
+/// Whether an end user asks.
+pub fn is_guest(c: gateway.chat.Chat) -> bool { if c.key is .Some(key) { key.session is .Some(_) } else { false } }
+
+/// Whether the token's session can no longer be served. Such a one counts against no limit.
+pub fn is_over(key: gateway.rows.ApiKey, now_ms: i64) -> bool {
+    let .Some(s) = key.session else { return false }
+    let is_late = if s.expires_at_ms is .Some(at) { at < now_ms } else { false }
+    is_late || s.wallet_status != "active" || s.end_customer_status != "active" || s.project_status != "active"
+}
+
+// The wallet
+
+/// Asks for the wallet. The project is read at the same time.
+pub fn ask_wallet(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+    let session: Option<gateway.account.Session> = if c.key is .Some(key) { key.session.clone() } else { .None }
+    let .Some(s) = session else { return }
+    if gateway.account.session_refusal(s, r.now_ms) is .Some(why) {
+        gateway.chat.refuse(mut c, why)
+        return
+    }
+    gateway.chat.read(mut r, f, gateway.queries.wallet(s.wallet_id), gateway.chat.WALLET)
+}
+
+pub fn take_rows(mut c: gateway.chat.Chat, kind: u16, rows: std.json.DocNode) {
+    let found = gateway.account.wallet(rows)
+    if kind == gateway.chat.WALLET {
+        c.guest.wallet = found
+    } else {
+        c.guest.left = if found is .Some(w) { gateway.js.number_of(w.balance) } else { 0.0 }
+    }
+}
+
+/// Keeps back what is wrong with the project while the wallet is not known.
+pub fn put_off(mut c: gateway.chat.Chat, refusal: gateway.auth.Refusal) -> bool {
+    if !is_guest(c) || !(c.step is .Project) { return false }
+    c.guest.project_refusal = .Some(refusal.clone())
+    true
+}
+
+/// Whether the wallet, if one pays, can be used. If not, the request has gone on already.
+pub fn admits(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !is_guest(c) { return true }
+    if c.step is .Project && c.guest.wallet.clone() is .Some(w) && gateway.account.amount(w.balance) <= 0.0 {
+        gateway.chat.to(r, mut c, .Wallet)
+        gateway.chat.read(mut r, f, gateway.queries.wallet_fresh(w.id), gateway.chat.WALLET)
+        return false
+    }
+    let is_active = if c.guest.wallet is .Some(w) { w.status == "active" } else { false }
+    if !is_active {
+        gateway.chat.refuse(mut c, gateway.account.no_wallet())
+    } else if std.mem.take(mut c.guest.project_refusal) is .Some(why) {
+        gateway.chat.refuse(mut c, why)
+    } else {
+        return true
+    }
+    gateway.chat.advance(mut r, mut c, f)
+    false
+}
+
+/// `assertOriginAllowed` and `withCreditsMode`: whether the request may go on, from now on with the platform's keys.
+pub fn enter(mut c: gateway.chat.Chat) -> bool {
+    if !is_guest(c) { return true }
+    let allowed: Vec<str> = if c.project is .Some(project) { project.allowed_origins.clone() } else { [] }
+    if gateway.account.wrong_origin(c.guest.origin, gateway.account.Project { allowed_origins: allowed }) is .Some(why) {
+        gateway.chat.refuse(mut c, why)
+        return false
+    }
+    c.mode = .Credits
+    true
+}
+
+/// `withWalletCredits`: from here on the wallet stands where the organization's money was.
+pub fn pay_from_wallet(mut c: gateway.chat.Chat) {
+    let .Some(w) = c.guest.wallet else { return }
+    let .Some(o) = c.organization.clone() else { return }
+    let seen = o
+    seen.credits = gateway.account.amount(w.balance)
+    seen.plans = seen.plans.without_credits()
+    c.organization = .Some(seen)
+}
+
+/// `assertTestWalletModelAllowed`.
+pub fn check_model(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    if c.guest.wallet is .None { return }
+    let is_free = !gateway.custom.serves(c) && r.catalogue.models[c.choice.model].free_of_charge
+    if gateway.account.test_wallet_refusal(c.guest.wallet, is_free) is .Some(why) { gateway.chat.refuse(mut c, why) }
+}
+
+/// Whether the money in the wallet does not exist, so that `auto` may only choose free models.
+pub fn is_test(c: gateway.chat.Chat) -> bool { if c.guest.wallet is .Some(w) { w.mode == "test" } else { false } }
+
+/// Why the list of the session keeps the caller from a model that `providers` may serve, if it does. `is_smart` when
+/// the gateway chose the model or the provider itself, which a list with `auto` in it allows.
+pub fn denial(r: gateway.server.Reactor, c: gateway.chat.Chat, model: str, providers: Vec<str>, named: Option<str>, alias: Option<str>, is_smart: bool) -> Option<str> {
+    let .Some(key) = c.key else { return .None }
+    let .Some(session) = key.session else { return .None }
+    let .Some(models) = session.models else { return .None }
+    let by_alias = if alias is .Some(name) { models.contains(name) && r.catalogue.is_alias_of(name, model) } else { false }
+    let is_chosen = is_smart && models.contains("auto")
+    if !models.contains(model) && !by_alias && !is_chosen { return .Some("Model $model is not in the allowed models list") }
+    if named is .Some(provider) && !providers.contains(provider) { return .Some("Provider $provider is not allowed for this end-user session") }
+    .None
+}
+
+// Caps
+
+/// Reads the wallet again when a cap of the organization is reached: it has to have something left now. False when
+/// there is no need to.
+pub fn looks_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    if !c.guest.is_capped { return false }
+    c.guest.is_capped = false
+    let .Some(w) = c.guest.wallet.clone() else { return false }
+    gateway.chat.to(r, mut c, .WalletCaps)
+    gateway.chat.read(mut r, f, gateway.queries.wallet_fresh(w.id), gateway.chat.WALLET_NOW)
+    true
+}
+
+pub fn has_left(mut c: gateway.chat.Chat) -> bool {
+    if c.guest.left > 0.0 { return true }
+    gateway.chat.refuse(mut c, gateway.spend.empty_wallet())
+    false
+}
+
+// The hold
+
+/// The wallet that pays, if one does.
+priv fn owner(c: gateway.chat.Chat) -> Option<gateway.spend.Owner> {
+    let .Some(w) = c.guest.wallet else { return .None }
+    .Some(gateway.spend.Owner { wallet_id: w.id.clone(), organization_id: c.organization_id.clone() })
+}
+
+/// Has the most the request can cost held against the wallet, and against the caps of the organization what the wallet
+/// does not cover. `in_scope` tells whether requests of the organization are counted and take holds at all.
+pub fn ask_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, in_scope: bool, estimate: gateway.wallet_hold.Estimate) needs { std.sys.Random } {
+    let .Some(w) = c.guest.wallet.clone() else { return }
+    let .Some(o) = c.organization.clone() else { return }
+    c.hold_field = gateway.purse.hold_name(mut r, c)
+    let job = gateway.wallet_hold.Job {
+        organization: gateway.account.Organization { id: o.id.clone(), kind: "default", created_at_ms: o.created_at_ms, trust_tier_override: o.trust_tier_override },
+        wallet: w,
+        in_scope,
+        tier: gateway.chat.kept_tier(c),
+        field: c.hold_field.clone(),
+        is_written: c.search.shared.is_written || c.hold_counted,
+        estimate: estimate.clone(),
+    }
+    gateway.chat.to(r, mut c, .WalletHold)
+    gateway.errands.send(mut r, f, .WalletHold(job), 0)
+}
+
+/// The hold is there, or was refused, or nobody could say in time, which lets the request go.
+pub fn on_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, outcome: gateway.wallet_hold.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !(c.step is .WalletHold) { return }
+    c.guest.is_judged = outcome.is_judged || c.search.shared.is_judged
+    // The next model of a chain goes by the same tier.
+    if outcome.tier is .Some(tier) { gateway.chat.know_tier(mut c, tier) }
+    for (result, short_of) in outcome.counts { gateway.purse.count_hold(mut r, result, short_of) }
+    if outcome.pruned > 0 { r.counted.push(.More { name: .HoldsExpired, values: "", by: outcome.pruned.to_f64() }) }
+    if outcome.is_written && !c.hold_counted && !c.search.shared.is_written {
+        c.hold_counted = true
+        r.counted.push(.More { name: .HoldsActive, values: "", by: 1.0 })
+    }
+    if outcome.is_held {
+        c.held = true
+        gateway.purse.lend_hold(mut r, mut c, f)
+        c.held_ms = r.now_ms
+        c.renewed_ms = r.now_ms
+        gateway.search_chat.share_hold(mut r, c, f, outcome.is_written)
+    }
+    if gateway.search_chat.is_round(c) {
+        c.tier = outcome.tier
+        gateway.search_chat.share_tier(mut r, c, f)
+    }
+    if outcome.refusal.clone() is .Some(why) {
+        gateway.chat.refuse(mut c, why)
+        gateway.chat.advance(mut r, mut c, f)
+    } else {
+        gateway.attempt.begin(mut r, mut c, f)
+    }
+}
+
+/// Whether an earlier chat for the same request had the wallet judged.
+pub fn note_judged(mut c: gateway.chat.Chat, is_judged: bool) { c.guest.is_judged = is_judged }
+
+/// Gives back what was held for the request.
+pub fn release_command(c: gateway.chat.Chat) -> Vec<str> {
+    if owner(c) is .Some(o) { gateway.spend.release_wallet_command(o, c.hold_field) } else { gateway.spend.release_hold_command(c.organization_id, c.hold_field) }
+}
+
+pub fn renew_command(s: gateway.limits.Settings, c: gateway.chat.Chat) -> Vec<str> {
+    if owner(c) is .Some(o) { gateway.spend.renew_wallet_command(s, o, c.hold_field) } else { gateway.spend.renew_hold_command(s, c.organization_id, c.hold_field) }
+}
+
+/// `holdWalletCost`: keeps the cost of a logged request until the worker takes it from the wallet.
+pub fn unbilled_command(c: gateway.chat.Chat, log_id: str, cost_usd: f64) -> Option<Vec<str>> {
+    if !c.guest.is_judged || !(cost_usd > 0.0) { return .None }
+    let .Some(o) = owner(c) else { return .None }
+    .Some(gateway.spend.unbilled_command(o, log_id, cost_usd, .Some(c.hold_field.clone())))
+}
+
+/// What the log row says of the end user.
+pub fn extras(c: view gateway.chat.Chat) -> gateway.log_entry.Extras from { c } {
+    let found = gateway.log_entry.Extras {}
+    if c.key is .Some(key) {
+        if key.wallet_id is .Some(id) { found.end_customer_wallet_id = .Some(id) }
+        if key.session is .Some(session) { found.end_user_session_id = .Some(session.id) }
+    }
+    found
+}

@@ -1,0 +1,259 @@
+/// Where stored responses and conversations are: the storage Redis. Mirrors `responses/tools/response-storage.ts`, command by
+/// command. Every value is JSON text, and everything has a time after which it is gone.
+namespace gateway.respond_storage
+
+/// Redis is away or refused a command.
+pub struct Lost {
+    pub what: str,
+}
+
+pub struct Entry {
+    pub key: str,
+    pub value: str,
+}
+
+/// An entry for a list of objects with unique ids. The fallback, whose id is fresh, goes in when the id is taken.
+pub struct Listed {
+    pub id: str,
+    pub value: str,
+    pub fallback_id: str,
+    pub fallback_value: str,
+}
+
+/// What a list is guarded by.
+pub struct Guard {
+    /// The list grows only while this key exists.
+    pub key: str,
+    /// A sorted set of `<token>:<count>`, each with the time it lapses.
+    pub reservations: str,
+    pub most: u64,
+    pub ttl_seconds: u64,
+    pub now_ms: i64,
+}
+
+/// Drops reservations that lapsed and counts the places the others hold.
+priv const RESERVED_SLOTS: str = "
+local function reserved_slots(now, own)
+	redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
+	local total = 0
+	for _, member in ipairs(redis.call('ZRANGE', KEYS[3], 0, -1)) do
+		if member ~= own then
+			total = total + tonumber(string.match(member, ':(%d+)$'))
+		end
+	end
+	return total
+end
+"
+
+/// Appends when there is room, or when the turn reserved it. An id that is taken gives way to the fallback, so
+/// that appends at the same time never make an id twice.
+priv const APPEND: str = "
+local own = ARGV[4]
+if redis.call('EXISTS', KEYS[2]) == 0 then
+	if own ~= '' then redis.call('ZREM', KEYS[3], own) end
+	return {'missing'}
+end
+local count = (#ARGV - 4) / 4
+local others = reserved_slots(ARGV[3], own)
+local reserved = own ~= '' and redis.call('ZSCORE', KEYS[3], own)
+if not reserved and redis.call('LLEN', KEYS[1]) + others + count > tonumber(ARGV[1]) then
+	return {'full'}
+end
+if reserved then redis.call('ZREM', KEYS[3], own) end
+local taken = {}
+for _, raw in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
+	local ok, entry = pcall(cjson.decode, raw)
+	if ok and type(entry) == 'table' and entry.id then taken[entry.id] = true end
+end
+local ids = {'appended'}
+for i = 5, #ARGV, 4 do
+	local id, value = ARGV[i], ARGV[i + 1]
+	if taken[id] then id, value = ARGV[i + 2], ARGV[i + 3] end
+	taken[id] = true
+	redis.call('RPUSH', KEYS[1], value)
+	ids[#ids + 1] = id
+end
+redis.call('EXPIRE', KEYS[1], ARGV[2])
+redis.call('EXPIRE', KEYS[2], ARGV[2])
+return ids
+"
+
+priv const RESERVE: str = "
+if redis.call('EXISTS', KEYS[2]) == 0 then return 'missing' end
+local others = reserved_slots(ARGV[3], ARGV[4])
+if redis.call('LLEN', KEYS[1]) + others + tonumber(ARGV[5]) > tonumber(ARGV[1]) then
+	return 'full'
+end
+redis.call('ZADD', KEYS[3], ARGV[6], ARGV[4])
+redis.call('EXPIRE', KEYS[3], ARGV[2])
+return 'reserved'
+"
+
+/// 1 when the key holds the value now.
+priv const SET_UNLESS_DIFFERENT: str = "
+local current = redis.call('GET', KEYS[1])
+if not current then
+	redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+	return 1
+end
+if current == ARGV[1] then
+	redis.call('EXPIRE', KEYS[1], ARGV[2])
+	return 1
+end
+return 0
+"
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+priv fn ask(mut d: gateway.desk.Desk, args: [str]) -> gateway.desk.Reply needs { gateway.desk.Host } fails { Lost } {
+    let reply = gateway.desk.storage(mut d, args) catch { gateway.desk.Unavailable {} => fail away() }
+    if reply is .Error(text) { fail Lost { what: text.clone() } }
+    reply
+}
+
+/// One pipeline. An error in it is a reply as well.
+priv fn ask_all(mut d: gateway.desk.Desk, commands: [Vec<str>]) -> Vec<gateway.desk.Reply> needs { gateway.desk.Host } fails { Lost } {
+    gateway.desk.storage_batch(mut d, commands) catch { gateway.desk.Unavailable {} => fail away() }
+}
+
+priv fn away() -> Lost { Lost { what: "the storage Redis is away" } }
+
+priv fn is_ok(reply: gateway.desk.Reply) -> bool { if reply.text() is .Some(text) { text == "OK" } else { false } }
+
+pub fn put(mut d: gateway.desk.Desk, key: str, value: str, ttl_seconds: u64) needs { gateway.desk.Host } fails { Lost } {
+    let _ = ask(mut d, ["set", key.clone(), value.clone(), "EX", "$ttl_seconds"])?
+}
+
+/// Writes only what is not there yet, and says whether it did.
+pub fn put_if_absent(mut d: gateway.desk.Desk, key: str, value: str, ttl_seconds: u64) -> bool needs { gateway.desk.Host } fails { Lost } {
+    is_ok(ask(mut d, ["set", key.clone(), value.clone(), "EX", "$ttl_seconds", "NX"])?)
+}
+
+/// Writes only over what is there, and says whether it did.
+pub fn put_if_present(mut d: gateway.desk.Desk, key: str, value: str, ttl_seconds: u64) -> bool needs { gateway.desk.Host } fails { Lost } {
+    is_ok(ask(mut d, ["set", key.clone(), value.clone(), "EX", "$ttl_seconds", "XX"])?)
+}
+
+pub fn put_many(mut d: gateway.desk.Desk, move entries: Vec<Entry>, ttl_seconds: u64) needs { gateway.desk.Host } fails { Lost } {
+    if entries.is_empty() { return }
+    let commands: Vec<Vec<str>> = []
+    for entry in move entries {
+        let Entry { key, value } = move entry
+        commands.push(["set", key, value, "EX", "$ttl_seconds"])
+    }
+    let _ = ask_all(mut d, commands)?
+}
+
+/// Writes each entry unless its key holds another value, which is never replaced. True for each that holds its value now.
+pub fn put_unless_different(mut d: gateway.desk.Desk, move entries: Vec<Entry>, ttl_seconds: u64) -> Vec<bool> needs { gateway.desk.Host } fails { Lost } {
+    if entries.is_empty() { return [] }
+    let commands: Vec<Vec<str>> = []
+    for entry in move entries {
+        let Entry { key, value } = move entry
+        commands.push(["eval", SET_UNLESS_DIFFERENT.clone(), "1", key, value, "$ttl_seconds"])
+    }
+    let held: Vec<bool> = []
+    for reply in ask_all(mut d, commands)? {
+        if reply is .Error(text) { fail Lost { what: text.clone() } }
+        held.push(reply is .Int(1))
+    }
+    held
+}
+
+pub fn read(mut d: gateway.desk.Desk, key: str) -> Option<str> needs { gateway.desk.Host } fails { Lost } { ask(mut d, ["get", key.clone()])?.text() }
+
+/// One answer per key.
+pub fn read_many(mut d: gateway.desk.Desk, keys: [str]) -> Vec<Option<str>> needs { gateway.desk.Host } fails { Lost } {
+    if keys.is_empty() { return [] }
+    let command: Vec<str> = ["mget"]
+    for key in keys { command.push(key.clone()) }
+    let found: Vec<Option<str>> = []
+    if ask(mut d, command)? is .List(replies) { for reply in replies { found.push(reply.text()) } }
+    while found.len() < keys.len() { found.push(.None) }
+    found
+}
+
+pub fn drop_keys(mut d: gateway.desk.Desk, keys: [str]) needs { gateway.desk.Host } fails { Lost } {
+    let command: Vec<str> = ["del"]
+    for key in keys { command.push(key.clone()) }
+    let _ = ask(mut d, command)?
+}
+
+/// Keeps what exists for longer.
+pub fn renew(mut d: gateway.desk.Desk, keys: [str], ttl_seconds: u64) needs { gateway.desk.Host } fails { Lost } {
+    let commands: Vec<Vec<str>> = []
+    for key in keys { commands.push(["expire", key.clone(), "$ttl_seconds"]) }
+    let _ = ask_all(mut d, commands)?
+}
+
+// ---------------------------------------------------------------------------
+// Lists
+// ---------------------------------------------------------------------------
+
+/// What became of an append or a reservation.
+@derive(Copy, Eq)
+pub enum Came {
+    Done,
+    /// The guard is not there.
+    Missing,
+    Full,
+}
+
+priv fn came_of(word: str) -> Came {
+    match word {
+        "missing" => .Missing,
+        "full" => .Full,
+        _ => .Done,
+    }
+}
+
+priv fn guarded(script: str, list: str, guard: Guard) -> Vec<str> {
+    [
+        "eval", "$RESERVED_SLOTS$script", "3", list.clone(), guard.key.clone(), guard.reservations.clone(), "${guard.most}", "${guard.ttl_seconds}",
+        "${guard.now_ms}",
+    ]
+}
+
+/// Appends in one step and answers the ids the entries got. `reservation` is used up, or empty.
+pub fn append(mut d: gateway.desk.Desk, list: str, move entries: Vec<Listed>, guard: Guard, reservation: str) -> (Came, Vec<str>) needs { gateway.desk.Host } fails { Lost } {
+    let command = guarded(APPEND, list, guard)
+    command.push(reservation.clone())
+    for entry in move entries {
+        let Listed { id, value, fallback_id, fallback_value } = move entry
+        command.push(id)
+        command.push(value)
+        command.push(fallback_id)
+        command.push(fallback_value)
+    }
+    let replies = ask(mut d, command)?.items()
+    let ids: Vec<str> = []
+    for at in 1..std.num.max(replies.len(), 1u64) { ids.push(replies[at].text() ?? "") }
+    let word: Option<str> = if replies.get_view(0) is .Some(first) { first.text() } else { .None }
+    (came_of(word ?? ""), ids)
+}
+
+/// Keeps `count` places of a list for `member` until `until_ms`.
+pub fn reserve(mut d: gateway.desk.Desk, list: str, member: str, count: u64, until_ms: i64, guard: Guard) -> Came needs { gateway.desk.Host } fails { Lost } {
+    let command = guarded(RESERVE, list, guard)
+    command.push(member.clone())
+    command.push("$count")
+    command.push("$until_ms")
+    came_of(ask(mut d, command)?.text() ?? "")
+}
+
+pub fn release(mut d: gateway.desk.Desk, reservations: str, member: str) needs { gateway.desk.Host } fails { Lost } {
+    let _ = ask(mut d, ["zrem", reservations.clone(), member.clone()])?
+}
+
+pub fn read_list(mut d: gateway.desk.Desk, key: str) -> Vec<str> needs { gateway.desk.Host } fails { Lost } {
+    let found: Vec<str> = []
+    if ask(mut d, ["lrange", key.clone(), "0", "-1"])? is .List(replies) { for reply in replies { found.push(reply.text() ?? "") } }
+    found
+}
+
+/// Takes one entry out and says whether it was there.
+pub fn take_out(mut d: gateway.desk.Desk, key: str, value: str) -> bool needs { gateway.desk.Host } fails { Lost } {
+    (ask(mut d, ["lrem", key.clone(), "1", value.clone()])?.int() ?? 0) > 0
+}

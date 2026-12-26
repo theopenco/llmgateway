@@ -1,0 +1,240 @@
+/// Checks gateway.calls against testdata/services-calls.json: every provider with every kind of credential, and every
+/// model whose mappings have regions, as the compiled TypeScript answers.
+namespace gateway.calls_tests
+
+/// Counts the cases and names the first that differs.
+priv struct Tally {
+    seen: u64 = 0
+    wrong: u64 = 0
+    first: str = ""
+}
+
+priv fn Tally.check(mut t: Tally, got: str, want: str, what: str) {
+    t.seen += 1
+    if got == want { return }
+    if t.wrong == 0 { t.first = "$what\n got: $got\nwant: $want" }
+    t.wrong += 1
+}
+
+priv fn golden() -> std.json.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into(std.sys.Fs.read("testdata/services-calls.json")?)?
+    doc
+}
+
+priv fn maybe(node: std.json.DocNode, field: str) -> Option<str> { if node.get(field) is .Some(value) { value.as_str() } else { .None } }
+
+/// A text that tells a missing value from every other.
+priv fn shown(value: Option<str>) -> str { if value is .Some(text) { "'$text'" } else { "none" } }
+
+priv fn list(node: std.json.DocNode, field: str) -> std.json.DocNode from { node } fails { gateway.catalogue.Invalid } { gateway.catalogue.array(node, field)? }
+
+priv fn environment(node: std.json.DocNode) -> gateway.credentials.Environment {
+    let found = gateway.credentials.Environment.new()
+    if node.get("env") is .Some(env) { for (name, value) in gateway.credentials.entries(env) { found.add(name, value) } }
+    found
+}
+
+priv fn credential(node: std.json.DocNode) -> gateway.credentials.Credential {
+    let variant = maybe(node, "variant") ?? ""
+    let kind = maybe(node, "kind") ?? ""
+    gateway.credentials.Credential {
+        key: "key",
+        kind: if kind == "own" { .Own } else if kind == "managed" { .Managed } else { .Environment },
+        index: if node.get("index") is .Some(index) { index.as_u64() ?? 0 } else { 0 },
+        variant: if variant == "enterprise" { .Enterprise } else if variant == "plans" { .Plans } else { .Default },
+        base_url: maybe(node, "baseUrl"),
+        options: if node.get("options") is .Some(options) { gateway.credentials.entries(options) } else { [] },
+        config: if node.get("config") is .Some(config) { gateway.credentials.entries(config) } else { [] },
+    }
+}
+
+priv fn provider(node: std.json.DocNode) -> Option<gateway.types.Provider> fails { gateway.catalogue.Invalid } {
+    let .Some(call) = node.get("call") else { return .None }
+    Option.Some(gateway.types.Provider {
+        id: gateway.catalogue.text(node, "id")?,
+        name: "",
+        credentials: if node.get("access") is .Some(access) { .Some(gateway.endpoint.parse_access(access)?) } else { .None },
+        call: gateway.calls.parse(call)?,
+    })
+}
+
+test "calls every provider as TypeScript does, with every kind of credential" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let root = doc.root()
+        let t = Tally {}
+        let abouts = list(root, "abouts")?
+        let ids = list(root, "requestIds")?
+        let all = list(root, "providers")?
+        let nodes = all.elems()
+        while nodes.next(all) is .Some(node) {
+            let id = gateway.catalogue.text(node, "id")?
+            let found = provider(node)?
+            let call = if found is .Some(known) { known.call.clone() } else { gateway.calls.Call {} }
+            t.check("${call.stealth}", "${gateway.catalogue.flag(node, "stealth")?}", "$id stealth")
+            t.check(call.open_ai_path, maybe(node, "openAiPath") ?? "", "$id path")
+            let own_ids = list(node, "requestIds")?
+            for i in 0..ids.len() {
+                let raw: Option<str> = if ids.at(i) is .Some(value) { value.as_str() } else { .None }
+                let want: Option<str> = if own_ids.at(i) is .Some(value) { value.as_str() } else { .None }
+                t.check(shown(call.upstream_request_id(raw)), shown(want), "$id request id $i")
+            }
+            let headers = list(node, "headers")?
+            for i in 0..abouts.len() {
+                let .Some(about) = abouts.at(i) else { continue }
+                let made = call.headers_for("$& token", gateway.calls.About {
+                    request_id: maybe(about, "requestId") ?? "",
+                    client_request_id: maybe(about, "clientRequestId"),
+                    token_type: if maybe(about, "tokenType") == .Some("oauth") { .OAuth } else { .ApiKey },
+                    is_gemini_decision: about.get("decisionWireFormat").is_some(),
+                })
+                let out = std.bytes.Bytes.new()
+                out.push_byte('[')
+                for j in 0..made.len() {
+                    out.push_str(if j > 0 { ",[" } else { "[" })
+                    gateway.js.push_str(mut out, made[j].0)
+                    out.push_byte(',')
+                    gateway.js.push_str(mut out, made[j].1)
+                    out.push_byte(']')
+                }
+                out.push_byte(']')
+                let want = std.bytes.Bytes.new()
+                if headers.at(i) is .Some(lines) { gateway.js.push_node(mut want, lines) }
+                t.check(out.to_str()?, want.to_str()?, "$id headers $i")
+            }
+            check_credentials(mut t, id, found, node)?
+        }
+        assert t.first == ""
+        assert t.seen > 5000
+    }
+}
+
+priv fn check_credentials(mut t: Tally, id: str, found: Option<gateway.types.Provider>, node: std.json.DocNode) fails { gateway.catalogue.Invalid } {
+    let known: Option<view gateway.types.Provider> = if found is .Some(entry) { .Some(entry) } else { .None }
+    let all = list(node, "credentials")?
+    for i in 0..all.len() {
+        let .Some(item) = all.at(i) else { continue }
+        let .Some(want) = item.get("want") else { fail gateway.catalogue.Invalid { field: "want" } }
+        let e = environment(item)
+        let key = credential(item)
+        let what = "$id credential $i"
+        if want.get("settings") is .Some(settings) {
+            for name in ["baseUrl", "project", "region", "tokenType", "resource", "accountId", "workspaceId", "unknown"] {
+                t.check(shown(gateway.calls.setting(known, name, key, e)), shown(maybe(settings, name)), "$what $name")
+            }
+        }
+        t.check(shown(gateway.calls.base_url(known, key, e)), shown(maybe(want, "base")), "$what base")
+        t.check(shown(gateway.calls.base_url(known, key, e, .Some("https://region.example/"))), shown(maybe(want, "regional")), "$what regional base")
+        if want.get("azureModel").is_some() {
+            let base = gateway.calls.azure_base_url(known, key, e) catch { gateway.calls.Misconfigured { message } => .Some("! $message") }
+            t.check(shown(base), shown(maybe(want, "azureBase")), "$what Azure base")
+            t.check(gateway.calls.azure_model(key, "external"), maybe(want, "azureModel") ?? "", "$what Azure model")
+        }
+        if want.get("tokenType") is .Some(kind) {
+            let made = if gateway.calls.vertex_token_type(known, key, e) is .OAuth { "oauth" } else { "api-key" }
+            t.check(made, kind.as_str() ?? "", "$what token type")
+            t.check(shown(gateway.calls.vertex_project(known, key, e)), shown(maybe(want, "project")), "$what project")
+        }
+    }
+}
+
+priv fn models(root: std.json.DocNode) -> Vec<gateway.types.Model> fails { gateway.catalogue.Invalid } {
+    let found: Vec<gateway.types.Model> = []
+    let all = list(root, "models")?
+    let nodes = all.elems()
+    while nodes.next(all) is .Some(node) {
+        let id = gateway.catalogue.text(node, "id")?
+        let providers: Vec<gateway.types.Mapping> = []
+        let mappings = list(node, "mappings")?
+        for i in 0..mappings.len() {
+            let .Some(mapping) = mappings.at(i) else { continue }
+            let regions: Vec<gateway.types.Mapping> = []
+            if mapping.get("regions") is .Some(places) {
+                for j in 0..places.len() {
+                    let .Some(place) = places.at(j) else { continue }
+                    let .Some(zone) = place.at(0) else { continue }
+                    let .Some(external) = place.at(1) else { continue }
+                    regions.push(gateway.types.Mapping { provider_id: "", external_id: external.as_str() ?? "", location: zone.as_str() })
+                }
+            }
+            providers.push(gateway.types.Mapping {
+                provider_id: "",
+                external_id: gateway.catalogue.text(mapping, "name")?,
+                regions: regions.len(),
+                is_aggregate: gateway.catalogue.flag(mapping, "aggregate")?,
+            })
+            providers.append_move(move regions)
+        }
+        let outputs: Vec<str> = if node.get("outputs").is_some() { gateway.catalogue.texts(node, "outputs")? } else { ["text"] }
+        found.push(gateway.types.Model { id: id.clone(), name: "", family: "", providers, outputs })
+    }
+    found
+}
+
+test "finds the deployment a name means, and says which endpoint a model belongs to" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let root = doc.root()
+        let t = Tally {}
+        let known = models(root)?
+        let places = list(root, "places")?
+        let nodes = places.elems()
+        while nodes.next(places) is .Some(node) {
+            let id = if node.at(0) is .Some(value) { value.as_str() ?? "" } else { "" }
+            let at = if node.at(1) is .Some(value) { value.as_u64() ?? 0 } else { 0 }
+            let name = if node.at(2) is .Some(value) { value.as_str() ?? "" } else { "" }
+            let want: Option<str> = if node.at(3) is .Some(value) { value.as_str() } else { .None }
+            for model in known {
+                if model.id != id { continue }
+                let root_at = gateway.calls.roots(model)[at]
+                let made: Option<str> = .None
+                if gateway.calls.deployment(model, root_at, name) is .Some(found) {
+                    let own: view str = model.providers[root_at].external_id
+                    let slash = std.text.find_byte_in(own, 0, own.len(), '/')
+                    let mapping = model.providers[found].clone()
+                    made = if found == root_at { .Some("$own/") } else { .Some("${own[..slash]}/${mapping.external_id}/${mapping.location ?? ""}") }
+                }
+                t.check(shown(made), shown(want), "$name at $at")
+            }
+        }
+        let outputs = list(root, "outputs")?
+        nodes = outputs.elems()
+        while nodes.next(outputs) is .Some(node) {
+            let id = if node.at(0) is .Some(value) { value.as_str() ?? "" } else { "" }
+            let accepted: Vec<str> = []
+            if node.at(1) is .Some(kinds) { for i in 0..kinds.len() { if kinds.at(i) is .Some(kind) { accepted.push(kind.as_str() ?? "") } } }
+            let want: Option<str> = if node.at(2) is .Some(value) { value.as_str() } else { .None }
+            let requested = if node.at(3) is .Some(value) { value.as_str() ?? "" } else { "p/$id" }
+            for model in known {
+                if model.id != id { continue }
+                let made: Option<str> = .None
+                if gateway.calls.wrong_output(model, requested, accepted) is .Some(refusal) { made = .Some("! ${refusal.message}") }
+                t.check(shown(made), shown(want), "$id for ${accepted[0]}")
+            }
+        }
+        assert t.first == ""
+        assert t.seen > 1000
+    }
+}
+
+test "spreads headers as JavaScript spreads objects" {
+    let headers: Vec<(str, str)> = [("Content-Type", "a"), ("X", "b")]
+    gateway.calls.spread_headers(mut headers, [("Authorization", "c"), ("Content-Type", "d")])
+    let out = ""
+    for (name, value) in headers { out.push("$name=$value;") }
+    assert out == "Content-Type=d;X=b;Authorization=c;"
+}
+
+test "remembers the keys that failed on a route" {
+    let failed = gateway.calls.FailedKeys.new()
+    let from_list = gateway.credentials.Credential { key: "a", variable: "LLM_A", index: 2 }
+    let stored = gateway.credentials.Credential { key: "b", kind: .Managed, row_id: .Some("row") }
+    failed.remember("p", .None, from_list)
+    failed.remember("p", .Some("eu"), stored)
+    assert failed.indexes_for("p", .None) == [2]
+    assert failed.ids_for("p", .None).is_empty()
+    assert failed.ids_for("p", .Some("eu")) == ["row"]
+    assert !gateway.calls.is_same_key(from_list, stored)
+    assert gateway.calls.is_same_key(stored, gateway.credentials.Credential { key: "b", kind: .Managed, row_id: .Some("other") })
+}

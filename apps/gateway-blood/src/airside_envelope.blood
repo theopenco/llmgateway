@@ -1,0 +1,74 @@
+/// The envelope of an internal call to a carrier's endpoint: only somebody who knows the gateway's secret can make one, it is good for a
+/// few minutes, and its answer is signed. Mirrors `airside-gateway-inference.ts` of `packages/actions`.
+namespace gateway.airside_envelope
+
+priv const PURPOSE: str = "airside-gateway-inference:v1"
+priv const LONGEST_MS: f64 = 330_000.0
+priv const MOST_SAFE: f64 = 9_007_199_254_740_991.0
+
+/// Hours a proof of a deployment is spread over, and how many probes one takes.
+priv const SLOT_MS: i64 = 5_400_000
+
+/// `airsideProofWindow`
+@derive(Copy)
+pub struct Window {
+    pub size: u64,
+    pub starts_ms: i64,
+    pub ends_ms: i64,
+}
+
+pub fn window(at_ms: i64) -> Window {
+    let number = at_ms / SLOT_MS
+    let starts_ms = number * SLOT_MS
+    Window { size: if number % 16 % 4 == 0 { 32 } else { 31 }, starts_ms, ends_ms: starts_ms + SLOT_MS }
+}
+
+pub struct Opened {
+    pub key_hash: str,
+    pub nonce: str,
+    pub run_id: str,
+    pub expires_ms: i64,
+    pub payload: gateway.value.Value,
+    signature: str,
+    /// The one of the gateway's secrets it was made with.
+    secret: str,
+}
+
+/// `signAirsideInferenceResponse`: the caller takes no answer whose status is not signed.
+pub fn Opened.sign(o: Opened, status: u16) -> str { std.enc.hex_str(std.crypto.hmac_sha256(o.secret, "$PURPOSE:response:${o.signature}:$status")) }
+
+/// Whoever made it does not know the secret, or it is too old, or for another key. Nobody is told which.
+pub struct Invalid {}
+
+/// `openAirsideInference`
+pub fn open(value: gateway.value.Value, token: str, secrets: Vec<str>, now_ms: i64) -> Opened fails { Invalid } {
+    let run_id = (gateway.value.text_at(value, "runId") ?? fail Invalid {}).to_owned()
+    let nonce = (gateway.value.text_at(value, "nonce") ?? fail Invalid {}).to_owned()
+    let key_hash = (gateway.value.text_at(value, "keyHash") ?? fail Invalid {}).to_owned()
+    let ciphertext = (gateway.value.text_at(value, "ciphertext") ?? fail Invalid {}).to_owned()
+    let signature = (gateway.value.text_at(value, "signature") ?? fail Invalid {}).to_owned()
+    let expires = number(gateway.value.get(value, "expiresAt")) ?? fail Invalid {}
+    let now = now_ms.to_f64()
+    if run_id.is_empty() || gateway.halves.len(run_id) > 200 || !is_hex(nonce, 36, true) || !is_hex(signature, 64, false) { fail Invalid {} }
+    if expires.floor() != expires || expires > MOST_SAFE || expires <= now || expires > now + LONGEST_MS { fail Invalid {} }
+    if !secrets.any({ secret => gateway.auth.fingerprint(token, secret) == key_hash }) { fail Invalid {} }
+    let expires_ms = expires.to_i64()
+    let signed = gateway.value.to_json(.List([.Text(PURPOSE), .Text(run_id.clone()), .Text(nonce.clone()), .Number(expires), .Text(key_hash.clone()), .Text(ciphertext.clone())]))
+    let .Some(at) = secrets.find_index({ secret => std.crypto.ct_eq(signature, std.enc.hex_str(std.crypto.hmac_sha256(secret, signed))) }) else { fail Invalid {} }
+    let secret = secrets[at].clone()
+    let row = gateway.credentials.KeyRow { id: "$PURPOSE:$run_id:$nonce", organization_id: .Some(key_hash.clone()), ciphertext }
+    let text = gateway.credentials.open(row, secrets) catch { _ => fail Invalid {} }
+    let payload = gateway.value.parse(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if !gateway.value.says(payload, "runId", run_id) { fail Invalid {} }
+    Opened { key_hash, nonce, run_id, expires_ms, payload, signature, secret }
+}
+
+priv fn number(value: Option<view gateway.value.Value>) -> Option<f64> {
+    let .Some(found) = value else { return .None }
+    if found is .Number(n) { .Some(n) } else { .None }
+}
+
+priv fn is_hex(text: str, length: u64, has_dashes: bool) -> bool {
+    let bytes: [u8] = text
+    bytes.len() == length && bytes.all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (has_dashes && b == '-') })
+}

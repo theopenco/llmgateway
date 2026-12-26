@@ -1,0 +1,2137 @@
+/// A chat completion served here, from the caller's key to the log row.
+///
+/// TypeScript runs this as one async function. Blood has no `await`, so each point where that function
+/// waits is a [[Step]]: what was asked comes back through [[on_rows]] and [[on_reply]], and [[advance]]
+/// goes on from there. The questions, their order and which of them go out together are TypeScript's,
+/// so both gateways put the same work on Redis.
+///
+/// A step lives in the file of what it is about: who is calling is here, which provider serves it in
+/// [[gateway.choice]], what pays for it in [[gateway.purse]], the provider's work in [[gateway.attempt]], and the
+/// bill, the log row and refusals in [[gateway.ending]].
+namespace gateway.chat
+
+/// What a request is waiting for.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    // The organization's request rate and concurrency.
+    GateKey, GateProject, GateOrganization, GateSpend, GateRate, GateSlot, GateTier,
+    // Whether the account behind the key is held back.
+    Vouched,
+    // Whether the key is good enough for a large or compressed body.
+    BodyKey, BodyProject,
+    // The rest of it is on its way, or a thread unpacks one that is longer than it looks.
+    Body, Unpacking,
+    // What the body stands for: a managed prompt or the first of several models.
+    Indirect, PromptKey, Prompt,
+    // Who is calling and what they may do.
+    Key, Carrier, Listings, Project, Member, MemberGrant, TeamGrant, Policies, PolicyKeys, PolicySpend, ProjectSpend, ProjectPeriod,
+    Organization, FreshCredits, Again, Scopes, FreshAgain, Pins, BondOwn, ImageSlot, ImageTier, RouteGraph, RouteVerdict, Rules,
+    // Which provider serves it.
+    CustomKeys, CustomEntry,
+    TierKeys, TierManaged,
+    Session, CapRules, CapDrafts, CapWindows, Traffic, Usage, Discounts, Carriers, Adjustments, NamedCap, NamedKeys, NamedRank,
+    CapFallbackKeys, CapFallbackScopes, CapFallbackCaps, CapFallbackRank, CapFallbackLeft, NamedHealth, UptimeKeys, UptimeScopes, UptimeCaps,
+    UptimeTraffic, UptimeRank, UptimeLeft, ListedKeys, ListedTraffic, Listed, Regions, OpenKeys, OpenScopes, OpenOwn, OpenCaps, OpenTraffic, OpenRank, Conversation,
+    Preferred, Demoted, AutoKeys, AutoCapped, AutoPairs, AutoScopes, AutoScopesAgain, AutoFind, AutoSession, AutoCaps, AutoDiscount, AutoCarrier, SmartPick, AutoTraffic, AutoRank, AutoFallback, AutoFallbackTerms,
+    Pair,
+    // Pictures, recordings and documents, see [[gateway.media]].
+    MediaRules, MediaScans, Media,
+    // The gateway searches the web, see [[gateway.search_chat]]: chats with searches in between, or one search before.
+    Rounds, SearchAhead,
+    // A coding session starts with what earlier ones were about, see [[gateway.session_share]].
+    Sharing,
+    // The operator's content filter looks at the request, see [[gateway.safety_env]].
+    EnvFilter,
+    // Whether the organization's plan pays for the model.
+    PlanDiscounts, PlanCarriers, PlanReady, RetryPlan,
+    // The key a conversation is bound to.
+    BondKey, BondKeys,
+    // Where a carrier the catalogue does not know is reached.
+    Door, RetryDoor,
+    // What pays for it, and what the provider gets besides the request.
+    FreeUser, FreeCredits, FreeCreditsAgain, FreeWindow,
+    CapSpend, SpendCaps, OwnKeys, NoOwnKeys, PlatformKeys, PlatformKeysAgain, Turn, Count, SessionKept, TokenReady, Filter, FilterSpend, FilterVerdict, Caching, FilterAgain, Signatures,
+    Thinking, Replays, HoldSpend, HoldDiscounts, HoldCarrier, Hold,
+    // How far the caps of the keys that were read are used up.
+    KeyWindows,
+    // The wallet of an end user: read again when it is empty or a cap is reached, and what it holds for the request.
+    Wallet, WalletCaps, WalletHold,
+    // Settings that come with features of the enterprise plan.
+    RoutingConfig, ProjectGuardrails, OrganizationGuardrails, Guarded, OwnModels,
+    // What providers state about themselves, for a compliance policy, and the record of a request it stopped.
+    Claims, PolicyBlock,
+    // The access token of a service account: Redis is asked, then Google.
+    Token, Buying,
+    // Which project of Google's its API key belongs to.
+    VertexProject,
+    // The provider is working, or about to.
+    Address, Upstream, Pause,
+    // The pictures it has drawn are on their way, and then they are screened, see [[gateway.media]].
+    Drawing, DrawnRules, DrawnScan,
+    // The response cache looks for an answer, gives it again or takes one, see [[gateway.response_cache]].
+    CacheLook, Replaying, CacheKept,
+    // An attempt failed: another key of the same provider, the log row, another provider.
+    RefusedPins, RetryOwn, RetryOwnAgain, RetryNoOwn, RetryPlatform, RetryPlatformAgain, RetryTurn, RetryTokenReady, RetryCap, RetryPair, FailedDiscounts, FailedFee,
+    FailedCarrier, FailedLog, NextCap,
+    // What it cost, and the log row.
+    LeftPrompt, BillDiscounts, BillCarrier, AuthorDiscounts, AuthorCarrier, LogDiscounts, LogCarrier, Margins, Record, LogRules, LogDraft, LogKeyCaps, Log,
+    // The request is refused.
+    Refused,
+}
+
+// Which answer a reply or a set of rows is. The high byte of a part says about which provider.
+priv const KEY: u16 = 0
+priv const PROJECT: u16 = 1
+priv const ORGANIZATION: u16 = 2
+pub const SPENT: u16 = 3
+pub const REFUNDED: u16 = 4
+pub const LISTINGS: u16 = 5
+priv const MEMBER: u16 = 6
+priv const GRANT: u16 = 7
+priv const POLICIES: u16 = 8
+priv const POLICY_KEYS: u16 = 9
+priv const POLICY_SPEND: u16 = 10
+priv const PROJECT_SPEND: u16 = 11
+priv const PROJECT_PERIOD: u16 = 12
+pub const SCOPES: u16 = 13
+pub const ACTIVE_KEYS: u16 = 14
+priv const KEY_RULES: u16 = 15
+priv const MEMBER_RULES: u16 = 16
+priv const TEAM_RULES: u16 = 17
+pub const RATE_RULES: u16 = 18
+pub const DRAFT: u16 = 19
+pub const METRICS: u16 = 20
+pub const USAGE: u16 = 21
+pub const DISCOUNTS: u16 = 22
+pub const CARRIER: u16 = 23
+pub const MULTIPLIERS: u16 = 24
+pub const MARGINS: u16 = 25
+pub const KEY_ROWS: u16 = 26
+pub const FILTER: u16 = 27
+pub const CACHING: u16 = 28
+pub const PAIRS: u16 = 29
+pub const KEY_CAPS: u16 = 30
+pub const REFUSAL_ROWS: u16 = 31
+pub const CHOICE_KEYS: u16 = 32
+pub const BILL_ROWS: u16 = 33
+pub const BILL_CARRIER: u16 = 34
+pub const BILL_MARGINS: u16 = 35
+/// For rows nobody reads.
+pub const QUIET_ROWS: u16 = 36
+pub const PAIR: u16 = 37
+pub const FREE_USER: u16 = 70
+pub const FREE_CREDITS: u16 = 71
+pub const FREE_REPLY: u16 = 72
+pub const CARRIER_CLAIM: u16 = 73
+pub const CUSTOM_KEYS: u16 = 74
+pub const CUSTOM_ENTRY: u16 = 75
+pub const MEDIA_ROWS: u16 = 76
+pub const RATE_REPLY: u16 = 40
+pub const SLOT_REPLY: u16 = 41
+pub const CAPS_REPLY: u16 = 42
+pub const HOLD_REPLY: u16 = 43
+/// For replies nobody reads.
+pub const QUIET: u16 = 44
+pub const PINS_REPLY: u16 = 45
+pub const WINDOW_REPLY: u16 = 46
+pub const SESSION_REPLY: u16 = 47
+pub const PREFERRED_REPLY: u16 = 48
+pub const TURN_REPLY: u16 = 49
+pub const TOKEN_REPLY: u16 = 50
+pub const REPLAY_REPLY: u16 = 51
+pub const COUNT_REPLY: u16 = 52
+pub const SIGNATURES_REPLY: u16 = 53
+pub const THINKING_REPLY: u16 = 54
+pub const REFUSED_PINS_REPLY: u16 = 55
+pub const KEY_WINDOW_REPLY: u16 = 56
+/// Whether Redis took the log row.
+pub const ROW_REPLY: u16 = 57
+pub const IMAGE_SLOT_REPLY: u16 = 58
+pub const PLAN_DISCOUNTS: u16 = 59
+pub const PLAN_CARRIERS: u16 = 60
+pub const TIER_KEYS: u16 = 61
+priv const GUEST: u16 = 80
+pub const WALLET: u16 = 81
+pub const WALLET_NOW: u16 = 82
+pub const ROUTING_CONFIG: u16 = 83
+pub const PROJECT_GUARDRAILS: u16 = 84
+pub const ORGANIZATION_GUARDRAILS: u16 = 85
+pub const OWN_MODELS: u16 = 86
+pub const OWN_KEYS: u16 = 94
+pub const CARRIER_DOOR: u16 = 95
+pub const CLAIMS: u16 = 87
+pub const BOND_ROWS: u16 = 90
+pub const ROUTE_GRAPH: u16 = 91
+pub const ROUTE_DISCOUNTS: u16 = 92
+pub const ROUTE_CARRIER: u16 = 93
+pub const PROMPT_ROWS: u16 = 110
+pub const PROMPT_GUEST: u16 = 111
+
+/// How long a request waits for Redis or Postgres before it goes on without the answer.
+priv const PATIENCE_MS: i64 = 10_000
+/// The same for word of its log row from a Redis that is there.
+priv const ROW_PATIENCE_MS: i64 = 60_000
+
+@derive(Copy)
+priv enum Budgets { Early, Due, Late, Done }
+
+/// The caller's request and what was found out about them.
+pub struct Chat {
+    pub step: Step = .GateKey,
+    pub stepped_ms: i64 = 0,
+    /// Where to go on after reads that several steps share, see [[gateway.choice.read_caps]].
+    pub then: Step = .GateKey,
+    pub after: Step = .GateKey,
+    /// Set as soon as the request is refused.
+    pub refusal: Option<gateway.auth.Refusal> = .None,
+    pub leaving: Option<gateway.refuse.Leaving> = .None,
+    /// Why Redis did not take the log row.
+    pub unlogged: Option<str> = .None,
+    /// Whether the refusal is about bytes nobody has read yet, so that its log row has no body.
+    pub unread: bool = false,
+    /// The first call of a new account, which costs nothing and of which nothing is kept (`isSponsoredOnboardingRequest`).
+    pub is_sponsored: bool = false,
+    /// This is the gateway of the EU.
+    pub is_eu: bool = false,
+    /// Set when the gateway itself asks, for a request to another endpoint.
+    pub inner: Option<gateway.desk.Inner> = .None,
+    // The request.
+    pub request: gateway.types.ChatRequest = gateway.types.ChatRequest { model: "", messages_json: "", prompt_text: "" },
+    /// Where its body lies among the bytes of its connection, unless that came in chunks.
+    pub body_at: u64 = 0,
+    pub body_len: u64 = 0,
+    pub chunked: bool = false,
+    /// How the body was compressed, and what it is without that.
+    priv codings: Vec<str> = [],
+    priv unpacked: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv is_unpacked: bool = false,
+    /// The body in place of the caller's: with a managed prompt filled in, or for one model of a chain.
+    priv rewritten: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// What is wrong with the request besides its body, while that only stands for another.
+    priv later: Option<gateway.auth.Refusal> = .None,
+    pub prompt: gateway.prompts.State = gateway.prompts.State.new(),
+    pub chain: gateway.chain.State = gateway.chain.State.new(),
+    /// Larger than the bodies of callers without a key may be, compressed, or nobody said how large it is.
+    priv is_bulky: bool = false,
+    /// Nobody has read the body yet, because it is compressed or not all there.
+    priv is_unseen: bool = false,
+    /// Whether Hono takes the content type for JSON.
+    priv is_json: bool = true,
+    pub token: str = "",
+    pub token_hashes: Vec<str> = [],
+    /// The account behind the key was asked for.
+    priv is_vouched: bool = false,
+    pub user_agent: Option<str> = .None,
+    /// What the log calls the tool that sent it, and the same going by `x-source` alone, which is all a
+    /// refusal chat.ts never heard of goes by.
+    pub source: Option<str> = .None,
+    pub claimed_source: Option<str> = .None,
+    pub is_agent: bool = false,
+    /// The `x-llmgateway-*` headers as a JSON object.
+    pub custom_headers: Option<str> = .None,
+    /// `x-no-cache`: neither take the answer from the response cache nor put it there.
+    pub no_cache: bool = false,
+    pub client_ip: Option<str> = .None,
+    pub request_id: str = "",
+    pub trace_id: str = "",
+    pub span_id: str = "",
+    pub sampled: bool = false,
+    /// Id of the last log row, which is the one the caller hears of.
+    pub log_id: str = "",
+    /// `x-no-fallback`: whether it is `true`, and whether it is there.
+    pub no_fallback: bool = false,
+    pub no_fallback_header: bool = false,
+    /// The session the caller names.
+    pub session_id: Option<str> = .None,
+    // The caller.
+    pub key: Option<gateway.rows.ApiKey> = .None,
+    pub project: Option<gateway.rows.Project> = .None,
+    pub organization: Option<gateway.rows.Organization> = .None,
+    pub key_id: str = "",
+    pub creator_id: str = "",
+    pub project_id: str = "",
+    pub organization_id: str = "",
+    pub mode: gateway.choose.Mode = .Credits,
+    /// The membership of the key's creator, when it is limited to some projects.
+    priv creator_membership: Option<str> = .None,
+    priv team_id: Option<str> = .None,
+    /// The creator's membership with its budgets, as JSON. Empty when there is none.
+    priv membership: str = "",
+    priv policies: Vec<gateway.budget.Policy> = [],
+    priv policy: u64 = 0,
+    priv policy_keys: gateway.budget.Keys = gateway.budget.Keys {},
+    // Limits.
+    pub spent: str = "[]",
+    pub refunded: str = "[]",
+    pub tier: Option<gateway.limits.Tier> = .None,
+    pub headers: Option<gateway.limits.RateHeaders> = .None,
+    priv rate_limit: f64 = 0.0,
+    pub rate: Option<gateway.limits.Admission> = .None,
+    pub slot: Option<gateway.limits.Admission> = .None,
+    /// The slot has been asked for and not refused, so it has to be given back. Likewise [[held]].
+    pub slot_held: bool = false,
+    /// The tier has been looked up for the slot, and counts for the hold as well.
+    pub tier_kept: bool = false,
+    /// What the gates knew of the organization, and the tier if they had to find it out. The spend hold goes by that,
+    /// also when the organization was read again because its credits had run out.
+    priv gate: Option<gateway.rows.Organization> = .None,
+    priv gate_tier: Option<gateway.limits.Tier> = .None,
+    priv slot_full: bool = false,
+    /// The requests in flight when there was no slot, for the process log.
+    priv slot_count: i64 = 0,
+    priv slot_raised: bool = false,
+    pub image_slot: gateway.image_slot.Slot = gateway.image_slot.Slot {},
+    pub free: gateway.free_models.State = gateway.free_models.State {},
+    pub custom: gateway.custom.State = gateway.custom.State {},
+    pub rivals: gateway.rivals.State = gateway.rivals.State {},
+    pub carriers: gateway.carriers.State = gateway.carriers.State {},
+    pub media: gateway.media.State = gateway.media.State {},
+    /// Budgets are only looked at once the route is known, because the request may cost nothing.
+    priv budgets: Budgets = .Early,
+    /// The Redis connection the last command that reserves something went out on.
+    pub line: u32 = 0,
+    pub hold_field: str = "",
+    pub held: bool = false,
+    /// The request it is made for gives the hold back, see [[gateway.ride.lend]].
+    pub hold_is_lent: bool = false,
+    /// Redis has written the hold, and the metrics have counted it.
+    pub hold_counted: bool = false,
+    pub began_ms: i64 = 0,
+    /// `x-force-trace` wants its own span kept, though not those of what it causes.
+    pub is_forced: bool = false,
+    /// What is wrong with the shape of its body as JSON, for the process log.
+    pub issues: str = "",
+    pub held_ms: i64 = 0,
+    pub renewed_ms: i64 = 0,
+    // Rows of the caller, kept as JSON for the steps that weigh them.
+    pub key_rules: str = "[]",
+    pub member_rules: str = "[]",
+    pub team_rules: str = "[]",
+    pub scopes: str = "[]",
+    pub active_keys: str = "[]",
+    // The other files' parts.
+    pub choice: gateway.choice.Choice = gateway.choice.Choice.new(),
+    pub plan: gateway.plan_gate.State = gateway.plan_gate.State.new(),
+    pub options: gateway.options.State = gateway.options.State.new(),
+    pub guest: gateway.sessions.State = gateway.sessions.State.new(),
+    /// The project has guardrails of its own.
+    pub own_guardrails: bool = false,
+    /// The settings of the guardrails that apply, as they were read.
+    pub guardrails: Option<str> = .None,
+    /// How the project wants to be routed.
+    pub routing: gateway.routing.Routing = gateway.routing.Routing {},
+    pub policy_gate: gateway.policy_gate.State = gateway.policy_gate.State.new(),
+    pub bond: gateway.bond.State = gateway.bond.State.new(),
+    pub purse: gateway.purse.Purse = gateway.purse.Purse.new(),
+    pub attempt: gateway.attempt.Attempt = gateway.attempt.Attempt.new(),
+    pub bill: gateway.ending.Bill = gateway.ending.Bill.new(),
+    pub safety: gateway.safety_chat.State = gateway.safety_chat.State.new(),
+    pub search: gateway.search_chat.State = gateway.search_chat.State.new(),
+    pub sharing: gateway.session_share.State = gateway.session_share.State.new(),
+    pub smart: gateway.smart_chat.State = gateway.smart_chat.State.new(),
+    pub dynamic: gateway.dynamic_chat.State = gateway.dynamic_chat.State.new(),
+    pub drawing: gateway.drawing.State = gateway.drawing.State {},
+    pub cache: gateway.response_cache.State = gateway.response_cache.State.new(),
+    pub raw: gateway.raw_log.State = gateway.raw_log.State.new(),
+    pub canceled: gateway.canceled.State = gateway.canceled.State {},
+}
+
+// Starting
+
+/// The headers of a request this path cares about, gathered in one walk.
+priv struct Heads {
+    /// A header comes twice or is not ASCII, see [[gateway.bodies.folded]].
+    is_odd: bool = false,
+    encoding: Option<std.bytes.Span> = .None,
+    sponsor: Option<std.bytes.Span> = .None,
+    content_type: Option<std.bytes.Span> = .None,
+    content_length: Option<std.bytes.Span> = .None,
+    authorization: Option<std.bytes.Span> = .None,
+    api_key: Option<std.bytes.Span> = .None,
+    user_agent: Option<std.bytes.Span> = .None,
+    request_id: Option<std.bytes.Span> = .None,
+    cloud_trace: Option<std.bytes.Span> = .None,
+    trace_parent: Option<std.bytes.Span> = .None,
+    client_ip: Option<std.bytes.Span> = .None,
+    no_fallback: Option<std.bytes.Span> = .None,
+    no_cache: Option<std.bytes.Span> = .None,
+    debug: Option<std.bytes.Span> = .None,
+    source: Option<std.bytes.Span> = .None,
+    referer: Option<std.bytes.Span> = .None,
+    title: Option<std.bytes.Span> = .None,
+    other_title: Option<std.bytes.Span> = .None,
+    /// The names, without their prefix, and the values of `x-llmgateway-*`.
+    custom: Vec<(std.bytes.Span, std.bytes.Span)> = [],
+    /// `x-session-id`, `x-session-affinity`, `session_id` and `session-id`, the first with a text counts.
+    sessions: [Option<std.bytes.Span>; 4] = [.None, .None, .None, .None],
+}
+
+priv const SESSION_HEADERS: [str; 4] = ["x-session-id", "x-session-affinity", "session_id", "session-id"]
+priv const CUSTOM_PREFIX: str = "x-llmgateway-"
+
+priv fn is(name: [u8], want: str) -> bool {
+    name.len() == want.len() && std.bytes.eq_ignore_ascii_case(name, 0, name.len(), want)
+}
+
+/// Reads the header lines between `from` and `end`.
+/// Those `is_folded` were trimmed before, and one that was empty the second time ends with a blank.
+priv fn read_heads(rx: [u8], from: u64, end: u64, client_ip_header: str, is_folded: bool = false) -> Heads {
+    let h = Heads {}
+    let at = from
+    while at < end {
+        let stop = http.line_end_of(rx, at, end)
+        let colon = std.bytes.find_byte(rx, at, stop, ':')
+        if colon < stop {
+            let name = rx[at..colon]
+            let from = colon + 1
+            while from < stop && (rx[from] == ' ' || rx[from] == '\t') { from += 1 }
+            let to = stop
+            while !is_folded && to > from && (rx[to - 1] == ' ' || rx[to - 1] == '\t') { to -= 1 }
+            let span = std.bytes.Span { off: from.to_u32(), len: (to - from).to_u32() }
+            if is(name, "content-type") {
+                once(mut h.content_type, span, mut h.is_odd)
+            } else if is(name, "content-length") {
+                once(mut h.content_length, span, mut h.is_odd)
+            } else if is(name, "authorization") {
+                once(mut h.authorization, span, mut h.is_odd)
+            } else if is(name, "x-api-key") {
+                once(mut h.api_key, span, mut h.is_odd)
+            } else if is(name, "user-agent") {
+                once(mut h.user_agent, span, mut h.is_odd)
+            } else if is(name, "x-request-id") {
+                once(mut h.request_id, span, mut h.is_odd)
+            } else if is(name, "x-cloud-trace-context") {
+                once(mut h.cloud_trace, span, mut h.is_odd)
+            } else if is(name, "traceparent") {
+                once(mut h.trace_parent, span, mut h.is_odd)
+            } else if is(name, client_ip_header) {
+                once(mut h.client_ip, span, mut h.is_odd)
+            } else if is(name, "x-no-fallback") {
+                once(mut h.no_fallback, span, mut h.is_odd)
+            } else if session_header(name) is .Some(i) {
+                once(mut h.sessions[i], span, mut h.is_odd)
+            } else if is(name, "x-no-cache") {
+                once(mut h.no_cache, span, mut h.is_odd)
+            } else if is(name, "x-source") {
+                once(mut h.source, span, mut h.is_odd)
+            } else if is(name, "http-referer") {
+                once(mut h.referer, span, mut h.is_odd)
+            } else if is(name, "x-title") {
+                once(mut h.title, span, mut h.is_odd)
+            } else if is(name, "x-openrouter-title") {
+                once(mut h.other_title, span, mut h.is_odd)
+            } else if is(name, "content-encoding") {
+                once(mut h.encoding, span, mut h.is_odd)
+            } else if is(name, "x-onboarding-sponsor") {
+                once(mut h.sponsor, span, mut h.is_odd)
+            } else if is(name, "x-debug") {
+                once(mut h.debug, span, mut h.is_odd)
+            } else if name.len() >= CUSTOM_PREFIX.len() && is(name[..CUSTOM_PREFIX.len()], CUSTOM_PREFIX) {
+                let start = at + CUSTOM_PREFIX.len()
+                h.custom.push((std.bytes.Span { off: start.to_u32(), len: (colon - start).to_u32() }, span))
+            }
+        }
+        at = stop + 2
+    }
+    if !h.is_odd && comes_twice(rx, h.custom) { h.is_odd = true }
+    h
+}
+
+/// Whether two of these names are the same.
+priv fn comes_twice(rx: [u8], custom: Vec<(std.bytes.Span, std.bytes.Span)>) -> bool {
+    if custom.len() < 2 { return false }
+    let names: Vec<str> = Vec.with_capacity(custom.len())
+    for (name, _) in custom { names.push(std.text.ascii_lower_str(text_of(rx, .Some(name)) ?? "")) }
+    names.sort()
+    for at in 1..names.len() { if names[at] == names[at - 1] { return true } }
+    false
+}
+
+priv fn session_header(name: [u8]) -> Option<u64> {
+    for i in 0..SESSION_HEADERS.len() { if is(name, SESSION_HEADERS[i]) { return .Some(i) } }
+    .None
+}
+
+/// The `Origin` header, which only counts for end users.
+priv fn origin_of(lines: [u8]) -> Option<str> {
+    let found: Option<str> = .None
+    let at: u64 = 0
+    while at < lines.len() {
+        let stop = http.line_end_of(lines, at, lines.len())
+        let colon = std.bytes.find_byte(lines, at, stop, ':')
+        if colon < stop && is(lines[at..colon], "origin") {
+            let value = std.text.from_utf8_lossy(lines[(colon + 1)..stop]).trim()
+            found = .Some(if found is .Some(before) { "$before, $value" } else { "$value" })
+        }
+        at = stop + 2
+    }
+    found
+}
+
+/// Records a header, unless it is there already.
+priv fn once(mut slot: Option<std.bytes.Span>, span: std.bytes.Span, mut is_odd: bool) {
+    if slot is .Some(_) { is_odd = true }
+    slot = .Some(span)
+}
+
+/// What the headers say, as texts of their own.
+priv struct Told {
+    content_type: str = "",
+    codings: Vec<str> = [],
+    token: Option<str> = .None,
+    user_agent: Option<str> = .None,
+    source: Option<str> = .None,
+    referer: Option<str> = .None,
+    title: Option<str> = .None,
+    client_ip: Option<str> = .None,
+    no_fallback: Option<str> = .None,
+    no_cache: bool = false,
+    debugs: bool = false,
+    /// What the platform's own API shows for the first call of a new account.
+    sponsor: Option<str> = .None,
+    session_id: Option<str> = .None,
+    request_id: str = "",
+    trace_id: str = "",
+    custom: Option<str> = .None,
+}
+
+priv fn told_of(rx: [u8], heads: Heads) -> Told {
+    let told = Told {
+        content_type: text_of(rx, heads.content_type) ?? ""
+        token: gateway.auth.token_from(slice(rx, heads.authorization), slice(rx, heads.api_key))
+        user_agent: text_of(rx, heads.user_agent)
+        source: text_of(rx, heads.source)
+        referer: text_of(rx, heads.referer)
+        title: text_of(rx, if heads.title is .Some(_) { heads.title } else { heads.other_title })
+        client_ip: first_hop(text_of(rx, heads.client_ip))
+        no_fallback: text_of(rx, heads.no_fallback)
+        no_cache: (text_of(rx, heads.no_cache) ?? "") == "true"
+        debugs: (text_of(rx, heads.debug) ?? "") == "true"
+        sponsor: text_of(rx, heads.sponsor)
+        request_id: (text_of(rx, heads.request_id) ?? "").trim()
+        trace_id: gateway.trace.parent(slice(rx, heads.cloud_trace), slice(rx, heads.trace_parent))
+        custom: custom_json(rx, heads.custom)
+    }
+    if text_of(rx, heads.encoding) is .Some(names) { told.codings = gateway.bodies.codings(names) }
+    for span in heads.sessions {
+        if told.session_id is .None && text_of(rx, span) is .Some(id) && !id.trim().is_empty() { told.session_id = .Some(id.trim()) }
+    }
+    told
+}
+
+/// Whether some header has a byte that is not a printable character of ASCII.
+priv fn is_foreign(lines: [u8]) -> bool {
+    for b in lines { if b > 126 || (b < 32 && b != '\r' && b != '\n') { return true } }
+    false
+}
+
+priv fn slice(rx: [u8], span: Option<std.bytes.Span>) -> Option<[u8]> from { rx } {
+    if span is .Some(s) { .Some(rx[s.off.to_u64()..(s.off.to_u64() + s.len.to_u64())]) } else { .None }
+}
+
+/// A header's text, if it is there.
+priv fn text_of(rx: [u8], span: Option<std.bytes.Span>) -> Option<str> {
+    if slice(rx, span) is .Some(value) { .Some(std.text.from_utf8_lossy(value)) } else { .None }
+}
+
+/// The client in a chain of addresses, which proxies separate with commas.
+pub fn first_hop(chain: Option<str>) -> Option<str> {
+    let text = chain?
+    let bytes: [u8] = text
+    let first = text[..std.bytes.find_byte(bytes, 0, bytes.len(), ',')].trim()
+    if first.is_empty() { .None } else { .Some(first.clone()) }
+}
+
+/// Which of two keys JavaScript lists first: array indexes, by their size, and then the rest as `Headers` sorts them.
+priv fn order_of(a: str, b: str) -> Ordering {
+    let first = gateway.value.array_index(a)
+    let second = gateway.value.array_index(b)
+    if first is .Some(x) && second is .Some(y) { return x.cmp(y) }
+    if first.is_some() { .Less } else if second.is_some() { .Greater } else { a.cmp(b) }
+}
+
+/// The caller's own headers as JSON, each of them once.
+priv fn custom_json(rx: [u8], custom: Vec<(std.bytes.Span, std.bytes.Span)>) -> Option<str> {
+    if custom.is_empty() { return .None }
+    let list: Vec<(str, str)> = []
+    for (name, value) in custom {
+        let key = std.text.ascii_lower_str(text_of(rx, .Some(name)) ?? "")
+        if key == gateway.chat_options.PROTOTYPE { continue }
+        list.push((key, text_of(rx, .Some(value)) ?? ""))
+    }
+    list.sort_by { a, b => order_of(a.0, b.0) }
+    let out = std.bytes.Bytes.with_capacity(128)
+    for i in 0..list.len() {
+        out.push_byte(if i == 0 { '{' } else { ',' })
+        gateway.js.push_str(mut out, list[i].0)
+        out.push_byte(':')
+        gateway.js.push_str(mut out, list[i].1)
+    }
+    out.push_byte('}')
+    .Some(out.into_str_lossy())
+}
+
+/// The body of the request. The caller's own stays with its connection until it is answered.
+pub fn body_of(conn: view gateway.server.Conn, c: view Chat) -> [u8] from { conn, c } {
+    if c.rewritten.len() > 0 { c.rewritten } else { first_body(conn, c) }
+}
+
+/// The body as the caller wrote it.
+pub fn first_body(conn: view gateway.server.Conn, c: view Chat) -> [u8] from { conn, c } {
+    if c.is_unpacked { c.unpacked } else { sent_body(conn, c.chunked, c.body_at, c.body_len) }
+}
+
+/// The body as the client sent it.
+priv fn sent_body(conn: view gateway.server.Conn, chunked: bool, at: u64, len: u64) -> [u8] from { conn } {
+    if chunked { conn.decoded } else { cut(conn.rx, at, len) }
+}
+
+/// Nothing, if not all of it is here.
+priv fn cut(bytes: [u8], at: u64, len: u64) -> [u8] from { bytes } {
+    let end = at.saturating_add(len)
+    if end <= bytes.len() { bytes[at..end] } else { bytes[..0] }
+}
+
+/// [[body_of]] for the bytes that outlived their connection, see [[gateway.flight.Flight.asked]].
+pub fn body_in(bytes: [u8], c: view Chat) -> [u8] from { bytes, c } {
+    if c.rewritten.len() > 0 { c.rewritten } else { first_body_in(bytes, c) }
+}
+
+/// The same for [[first_body]].
+pub fn first_body_in(bytes: [u8], c: view Chat) -> [u8] from { bytes, c } {
+    if c.is_unpacked { return c.unpacked }
+    if c.chunked { bytes } else { cut(bytes, c.body_at, c.body_len) }
+}
+
+/// Reads the body. One that `is_final` stands for nothing else any more, whatever it calls its model.
+priv fn take_body(mut c: Chat, body: [u8], is_final: bool = false) {
+    if !c.is_json {
+        c.refusal = .Some(gateway.validate.unstorable(body) ?? gateway.refuse.unsupported_type())
+        return
+    }
+    match move gateway.chat_request.parse(body) {
+        .Native(request) => {
+            c.request = request
+            if is_final { c.request.is_indirect = false }
+            c.options = gateway.options.State.of(c.request)
+            if c.inner is .Some(inner) { c.request.caller = gateway.types.Caller.named(inner.origin) }
+            if !c.request.models.is_empty() { c.no_cache = true }
+            // One that stands for others is asked these things once it is known what for.
+            if c.request.is_indirect {
+            } else if c.request.names_effort_twice {
+                c.refusal = .Some(gateway.chat_request.effort_twice())
+            } else if gateway.options.refuses_streamed_calls(c.request) {
+                c.refusal = .Some(gateway.options.no_streamed_calls())
+            }
+        },
+        .Refused { refusal, issues } => {
+            c.refusal = .Some(refusal)
+            c.issues = issues
+        },
+    }
+    if gateway.search.is_asked_for(c.request) && !gateway.search.fold(mut c.request) {
+        refuse(mut c, gateway.search.conflict())
+        return
+    }
+    // Redis and hashes take U+FFFD for half a character, and Postgres does for the row.
+    if c.session_id is .None && c.request.session_id is .Some(id) { c.session_id = .Some(if c.request.has_halves { gateway.halves.joined(id) } else { id.clone() }) }
+}
+
+/// Goes on with the request `body` instead of the one the caller wrote, which only stood for it.
+pub fn go_on_with(mut r: gateway.server.Reactor, mut c: Chat, f: u64, move body: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let by_budget = c.request.thinks_by_budget
+    take_body(mut c, body, true)
+    c.request.thinks_by_budget = by_budget
+    c.rewritten = body
+    if c.refusal is .None { c.refusal = std.mem.take(mut c.later) }
+    to(r, mut c, .Key)
+    if c.refusal is .Some(_) { advance(mut r, mut c, f) } else { read(mut r, f, gateway.queries.api_key(c.token_hashes), KEY) }
+}
+
+/// The state in which the next model of a chain starts: the caller and what the gates found out, and nothing of the
+/// model before but the list of attempts.
+pub fn anew(mut c: Chat, now_ms: i64, seed: u64, ip_header: str) -> Chat {
+    let dynamic = c.dynamic.again(c.request_id, ip_header)
+    let next = Chat {
+        dynamic,
+        step: .Key,
+        stepped_ms: now_ms,
+        inner: std.mem.take(mut c.inner),
+        is_eu: c.is_eu,
+        body_at: c.body_at,
+        body_len: c.body_len,
+        chunked: c.chunked,
+        unpacked: std.mem.replace(mut c.unpacked, std.bytes.Bytes.new()),
+        is_unpacked: c.is_unpacked,
+        later: c.later.clone(),
+        chain: std.mem.replace(mut c.chain, gateway.chain.State.new()),
+        token: std.mem.take(mut c.token),
+        token_hashes: std.mem.take(mut c.token_hashes),
+        user_agent: std.mem.take(mut c.user_agent),
+        source: std.mem.take(mut c.source),
+        claimed_source: std.mem.take(mut c.claimed_source),
+        is_agent: c.is_agent,
+        custom_headers: std.mem.take(mut c.custom_headers),
+        no_cache: true,
+        client_ip: std.mem.take(mut c.client_ip),
+        request_id: std.mem.take(mut c.request_id),
+        trace_id: std.mem.take(mut c.trace_id),
+        span_id: std.mem.take(mut c.span_id),
+        sampled: c.sampled,
+        is_forced: c.is_forced,
+        log_id: std.mem.take(mut c.log_id),
+        no_fallback: c.no_fallback,
+        no_fallback_header: c.no_fallback_header,
+        session_id: std.mem.take(mut c.session_id),
+        headers: std.mem.take(mut c.headers),
+        rate: std.mem.take(mut c.rate),
+        rate_limit: c.rate_limit,
+        slot: std.mem.take(mut c.slot),
+        slot_held: c.slot_held,
+        tier_kept: c.tier_kept,
+        gate: std.mem.take(mut c.gate),
+        gate_tier: c.gate_tier,
+        // Whose hold it is.
+        organization_id: std.mem.take(mut c.organization_id),
+        guest: std.mem.replace(mut c.guest, gateway.sessions.State.new()),
+        image_slot: std.mem.replace(mut c.image_slot, gateway.image_slot.Slot {}),
+        hold_field: std.mem.take(mut c.hold_field),
+        held: c.held,
+        held_ms: c.held_ms,
+        renewed_ms: c.renewed_ms,
+        hold_counted: c.hold_counted,
+        line: c.line,
+        began_ms: now_ms,
+    }
+    next.choice.draws = gateway.scores.Draws { seed }
+    next.attempt.list = std.mem.take(mut c.attempt.list)
+    next.attempt.others = next.attempt.list.len()
+    next.sharing.agent = std.mem.take(mut c.sharing.agent)
+    next.raw.is_wanted = c.raw.is_wanted
+    next
+}
+
+/// Whether TypeScript has yet to ask for the caller's key because of the body.
+priv fn asks_for_key(c: Chat) -> bool { !c.unread && c.is_bulky }
+
+/// What TypeScript asks of a large, compressed or chunked body once it knows whether the caller has a key:
+/// without one it is not worth much memory.
+priv fn judge_body(r: gateway.server.Reactor, mut c: Chat, f: u64, is_known: bool) {
+    if !asks_for_key(c) { return }
+    c.is_bulky = false
+    let conn = r.flights[f].conn
+    if conn == gateway.server.NONE { return }
+    let length = if c.chunked { r.conns[conn].decoded.len() } else { c.body_len }
+    if !is_known && (length > gateway.refuse.MOST_WITHOUT_KEY || !c.codings.is_empty()) {
+        refuse_unread(mut c, gateway.refuse.body_needs_key())
+    } else if length > gateway.refuse.MOST_BODY {
+        refuse_unread(mut c, gateway.refuse.body_too_large())
+    }
+}
+
+priv fn refuse_unread(mut c: Chat, move refusal: gateway.auth.Refusal) {
+    c.refusal = .Some(refusal)
+    c.unread = true
+}
+
+/// Reads the body if nobody has yet, and goes on to the caller.
+priv fn open_body(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !c.is_unseen || c.unread {
+        identify(mut r, mut c, f)
+        return
+    }
+    let conn = r.flights[f].conn
+    if conn == gateway.server.NONE {
+        // Nobody will ever know what it asked for.
+        c.unread = true
+        dismiss(mut r, mut c, f)
+        return
+    }
+    if r.conns[conn].is_due {
+        to(r, mut c, .Body)
+        gateway.server.hear(mut r, conn)
+        take_upload(mut r, mut c, f)
+        return
+    }
+    if c.codings.is_empty() {
+        see_body(r, mut c, sent_body(r.conns[conn], c.chunked, c.body_at, c.body_len))
+        identify(mut r, mut c, f)
+        return
+    }
+    let sent = sent_body(r.conns[conn], c.chunked, c.body_at, c.body_len)
+    // A few bytes can stand for many. Those take a thread a while, and everybody here would wait.
+    let opened: Option<gateway.bodies.Opened> = if sent.len() > MOST_AT_ONCE { .None } else { gateway.bodies.opened(sent, c.codings, MOST_AT_ONCE) }
+    if move opened is .Some(outcome) {
+        take_unpacked(mut r, mut c, f, outcome)
+        return
+    }
+    let packed = std.bytes.Bytes.with_capacity(sent.len())
+    packed.push_bytes(sent)
+    to(r, mut c, .Unpacking)
+    gateway.errands.send(mut r, f, .Unpack { packed, codings: c.codings.clone() })
+}
+
+/// Goes on with a large body once all of it is there.
+priv fn take_upload(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let conn = r.flights[f].conn
+    let came = gateway.server.arrival(mut r, conn)
+    if came is .Whole(end) { gateway.server.claim(mut r, conn, end) }
+    match came {
+        .Padded => gateway.server.refuse(mut r, conn, 413),
+        .Broken(status) => gateway.server.refuse(mut r, conn, status),
+        // Nobody has said how long this one gets.
+        _ if c.chunked && r.conns[conn].decoded.len() > gateway.refuse.MOST_BODY => {
+            refuse_unread(mut c, gateway.refuse.body_too_large())
+            identify(mut r, mut c, f)
+        },
+        .Whole(_) => open_body(mut r, mut c, f),
+        .More => {},
+    }
+}
+
+/// More of the body of flight `f` has come. False: nobody wants it yet.
+pub fn on_upload(mut r: gateway.server.Reactor, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() { return false }
+    let is_wanted = held[0].step is .Body
+    if is_wanted { take_upload(mut r, mut held[0], f) }
+    leave(mut r, f, held)
+    is_wanted
+}
+
+/// The most bytes that are unpacked right here.
+priv const MOST_AT_ONCE: u64 = 1_048_576
+
+priv fn take_unpacked(mut r: gateway.server.Reactor, mut c: Chat, f: u64, move outcome: gateway.bodies.Opened) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match move outcome {
+        .Text(text) => {
+            see_body(r, mut c, text)
+            c.unpacked = text
+            c.is_unpacked = true
+        },
+        .Refused(why) => refuse_unread(mut c, why),
+    }
+    identify(mut r, mut c, f)
+}
+
+/// Reads a body that was not there or compressed when the chat began.
+priv fn see_body(r: gateway.server.Reactor, mut c: Chat, body: [u8]) {
+    c.is_unseen = false
+    let is_strange = c.refusal is .Some(_)
+    c.refusal = .None
+    take_body(mut c, body)
+    if c.refusal is .None && is_strange {
+        if c.request.is_indirect { c.later = .Some(gateway.refuse.bad_source()) } else { c.refusal = .Some(gateway.refuse.bad_source()) }
+    }
+}
+
+/// Starts serving flight `f`.
+pub fn begin(mut r: gateway.server.Reactor, f: u64, head: gateway.heads.Head, body_at: u64) needs { std.sys.Random } {
+    let conn = r.flights[f].conn
+    let from = head.headers.off.to_u64()
+    let to = from + head.headers.len.to_u64()
+    let heads = read_heads(r.conns[conn].rx, from, to, r.cfg.client_ip_header)
+    let told = if heads.is_odd || is_foreign(r.conns[conn].rx.view_of()[from..to]) {
+        let lines = gateway.bodies.folded(r.conns[conn].rx.view_of()[from..to])
+        told_of(lines, read_heads(lines, 0, lines.len(), r.cfg.client_ip_header, true))
+    } else {
+        told_of(r.conns[conn].rx, heads)
+    }
+    let c = Chat { body_at, body_len: head.content_length, chunked: head.chunked, began_ms: r.now_ms, stepped_ms: r.now_ms, is_eu: r.cfg.is_eu }
+    c.session_id = std.mem.take(mut told.session_id)
+    c.codings = std.mem.take(mut told.codings)
+    c.is_json = gateway.bodies.is_json_type(told.content_type)
+    c.inner = r.conns[conn].inner.clone()
+    // What the gateway sends itself it has read before, whoever asked for it.
+    c.is_bulky = c.inner is .None && (head.chunked || !c.codings.is_empty() || c.body_len > gateway.refuse.MOST_WITHOUT_KEY)
+    c.is_unseen = !c.codings.is_empty() || r.conns[conn].is_due
+    let refusal: Option<gateway.auth.Refusal> = if told.content_type.contains("application/json") { gateway.bodies.unknown_codings(c.codings) } else { .Some(gateway.refuse.wrong_content_type()) }
+    let address = r.conns[conn].rx.view_of()[head.target.off.to_u64()..(head.target.off.to_u64() + head.target.len.to_u64())]
+    if refusal is .None && std.bytes.find(address, 0, address.len(), "%00") < address.len() { refusal = .Some(gateway.refuse.nul_character()) }
+    if refusal is .Some(_) {
+        c.refusal = refusal
+        c.unread = true
+    } else if !c.is_unseen {
+        take_body(mut c, sent_body(r.conns[conn], c.chunked, c.body_at, c.body_len))
+    }
+    if c.is_unseen || c.request.is_indirect || gateway.dynamic_chat.may_walk(c.request) { gateway.dynamic_chat.keep_head(mut c.dynamic, r.conns[conn].rx.view_of()[from..to]) }
+    c.custom_headers = std.mem.take(mut told.custom)
+    // Only the gateway's own word counts. The quotes cannot come from a value, where they would be escaped.
+    if c.inner is .Some(_) && c.custom_headers is .Some(custom) { c.request.thinks_by_budget = custom.contains("\"thinking-type\":\"enabled\"") }
+    if told.source is .Some(name) { c.claimed_source = gateway.source.logged_as(r.catalogue.agents, name) }
+    let tool = gateway.source.find(r.catalogue.agents, gateway.source.Headers {
+        source: told.source.clone(),
+        referer: told.referer.clone(),
+        title: told.title.clone(),
+        user_agent: told.user_agent.clone(),
+    })
+    if tool is .Some(found) {
+        c.source = found.logged.clone()
+        c.is_agent = found.is_agent
+        if found.is_agent { c.sharing.agent = found.name.clone() }
+    } else if c.refusal is .None {
+        if c.request.is_indirect { c.later = .Some(gateway.refuse.bad_source()) } else { c.refusal = .Some(gateway.refuse.bad_source()) }
+    }
+    if told.token is .Some(token) {
+        for secret in r.cfg.hash_secrets { c.token_hashes.push(gateway.auth.fingerprint(token, secret)) }
+        c.token = token.clone()
+        if gateway.sessions.is_token(token) { c.guest.origin = origin_of(r.conns[conn].rx.view_of()[from..to]) }
+    }
+    c.user_agent = std.mem.take(mut told.user_agent)
+    c.client_ip = std.mem.take(mut told.client_ip)
+    if c.client_ip is .None { r.counted.push(gateway.metrics.no_client_ip()) }
+    if told.no_fallback is .Some(value) {
+        c.no_fallback_header = true
+        c.no_fallback = value == "true"
+    }
+    c.no_cache = c.no_cache || told.no_cache
+    c.raw.is_wanted = told.debugs || r.cfg.keeps_bodies
+    if told.sponsor is .Some(shown) { c.is_sponsored = !r.cfg.sponsor_secret.is_empty() && std.crypto.ct_eq(shown, r.cfg.sponsor_secret) }
+    c.request_id = gateway.log_entry.indexed(told.request_id)
+    if c.request_id.is_empty() { c.request_id = gateway.ids.short_id(mut r.entropy, 40) }
+    if c.inner is .Some(inner) && inner.trace_id is .Some(id) { told.trace_id = id.clone() }
+    c.trace_id = if told.trace_id.is_empty() { gateway.ids.hex_id(mut r.entropy, 16) } else { std.mem.take(mut told.trace_id) }
+    c.span_id = gateway.ids.hex_id(mut r.entropy, 8)
+    c.sampled = gateway.ids.is_sampled(r.cfg.sampled_below, c.trace_id)
+    let forces = gateway.flight.forces_in(r.conns[conn].rx, head)
+    c.is_forced = gateway.spans.is_forcing(forces)
+    let around: Option<str> = if c.inner is .Some(inner) { .Some(inner.span.clone()) } else { .None }
+    gateway.flight.begin_root(mut r, f, head, gateway.chat_journal.trace_of(c), forces, around)
+    c.log_id = gateway.ids.short_id(mut r.entropy, 20)
+    if c.inner is .Some(inner) && inner.round is .Some(round) { gateway.search_chat.take_round(mut c, round) }
+    // A body that is still to be read may ask for a search as well.
+    if gateway.search.live(c.request) is .Some(_) || c.is_unseen { gateway.search_chat.keep_headers(mut c, r.conns[conn].rx.view_of()[from..to], r.cfg.client_ip_header) }
+    if c.inner is .Some(inner) && inner.log_id is .Some(id) {
+        c.log_id = id.clone()
+        // Only for runs in the background does somebody wait for the row.
+        if inner.is_detached { r.flights[f].hop = id.clone() }
+    }
+    c.choice.draws = gateway.scores.Draws { seed: gateway.ids.word(mut r.entropy) }
+    let rides = is_riding(c)
+    if c.token_hashes.is_empty() || (rides && c.refusal is .Some(_)) {
+        // The limits belong to an organization, and there is none, or they have counted this request.
+        judge_body(r, mut c, f, false)
+        if c.refusal is .None { c.refusal = .Some(if c.request.is_indirect && c.request.models.is_empty() { gateway.prompts.without_key(body_of(r.conns[conn], c)) } else { gateway.refuse.no_key() }) }
+        settle_in(mut r, f, c)
+        gateway.server.wake_after(mut r, f, 0)
+        return
+    }
+    if rides { c.step = .Key }
+    if rides && c.request.is_indirect {
+        c.step = .Indirect
+        settle_in(mut r, f, c)
+        gateway.server.wake_after(mut r, f, 0)
+        return
+    }
+    let query = gateway.queries.api_key(c.token_hashes)
+    settle_in(mut r, f, c)
+    read(mut r, f, query, KEY)
+}
+
+/// So many chats that are over leave their memory to later ones.
+priv const MOST_HOMES: u64 = 64
+
+/// Gives flight `f` its chat, in the memory of one that is over if there is any: 25 KB are much to ask the system for
+/// with every request.
+priv fn settle_in(mut r: gateway.server.Reactor, f: u64, move c: Chat) {
+    let home: Vec<Chat> = r.homes.pop() catch { NotFound { .. } => Vec.with_capacity(1) }
+    home.push(c)
+    r.flights[f].chat = home
+}
+
+/// Whether it is part of a request the limits have counted already. One that outlives its caller only skips the count of
+/// requests per minute.
+priv fn is_riding(c: Chat) -> bool { if c.inner is .Some(inner) { !inner.is_detached } else { false } }
+
+// Asking
+
+pub fn read(mut r: gateway.server.Reactor, f: u64, move query: gateway.queries.Query, part: u16) {
+    gateway.reads.read(mut r, move query, f, part)
+}
+
+/// Sends a command whose reply arrives as `part` before the request goes on. A `QUIET` one is only
+/// waited for while Redis is there; see [[goes_on]].
+pub fn command(mut r: gateway.server.Reactor, f: u64, args: Vec<str>, part: u16) {
+    let waiter = waiter_of(mut r, f, part)
+    r.redis.push(args, waiter)
+}
+
+/// Sends a command that reserves something, see [[ran_twice]].
+pub fn reserve(mut r: gateway.server.Reactor, mut c: Chat, f: u64, args: Vec<str>, part: u16) {
+    c.line = r.redis.gen
+    command(mut r, f, args, part)
+}
+
+/// Whether the connection was lost since [[reserve]]. The command was then sent again, and may have been
+/// refused only because of what it had reserved itself the first time.
+pub fn ran_twice(r: gateway.server.Reactor, c: Chat) -> bool { c.line != r.redis.gen }
+
+/// Whom the reply to a command of flight `f` goes to.
+pub fn waiter_of(mut r: gateway.server.Reactor, f: u64, part: u16) -> gateway.redis_mux.Waiter {
+    let lasts = part == QUIET || part == ROW_REPLY
+    if lasts && !r.redis.is_up() { return gateway.redis_mux.Waiter { kind: gateway.reads.IGNORE, lasts } }
+    r.flights[f].pending += 1
+    gateway.redis_mux.Waiter { owner: f, gen: r.flights[f].gen, kind: gateway.reads.FLIGHT, part, lasts }
+}
+
+/// After `QUIET` commands: goes on at once if none of them is waited for.
+pub fn goes_on(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if r.flights[f].pending == 0 { advance(mut r, mut c, f) }
+}
+
+/// Sends a command the request does not wait for.
+pub fn send(mut r: gateway.server.Reactor, args: Vec<str>) { r.redis.push(args, gateway.redis_mux.Waiter { kind: gateway.reads.IGNORE, lasts: true }) }
+
+pub fn refuse(mut c: Chat, move refusal: gateway.auth.Refusal) { if c.refusal is .None { c.refusal = .Some(refusal) } }
+
+pub fn to(r: gateway.server.Reactor, mut c: Chat, step: Step) {
+    c.step = step
+    c.stepped_ms = r.now_ms
+}
+
+/// The part that says `kind` about the provider at `at`, see [[gateway.choice.About]].
+pub fn about(kind: u16, at: u64) -> u16 { kind + ((at & 0xff) << 8).to_u16() }
+
+pub fn text_of_rows(rows: std.json.DocNode) -> str { std.bytes.to_str(rows.raw_bytes()) ?? "[]" }
+
+/// Rows kept as JSON by [[text_of_rows]].
+pub fn rows_of(json: str) -> std.json.Doc { std.json.Doc.parse_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => std.json.Doc.new() } }
+
+// Answers
+
+/// Takes the state of flight `f` out of the reactor, so that both can be worked on. It goes back with
+/// [[leave]]. In between it is empty, which tells a call that comes in from below that it is too early.
+priv fn enter(mut r: gateway.server.Reactor, f: u64) -> Vec<Chat> { std.mem.take(mut r.flights[f].chat) }
+
+priv fn leave(mut r: gateway.server.Reactor, f: u64, move held: Vec<Chat>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !r.flights[f].live || !(r.flights[f].mode is .Native) {
+        // A flight that ended while its chat was worked on could not give back what the chat holds.
+        gateway.ending.release(mut r, mut held[0])
+        held.clear()
+        if r.homes.len() < MOST_HOMES { r.homes.push(held) }
+        return
+    }
+    let c = held
+    let has_left = r.flights[f].left
+    if has_left {
+        // The client went away while the request was being worked on.
+        r.flights[f].left = false
+        if !lose_client(mut r, mut c[0], f) {
+            if r.flights[f].conn == gateway.server.NONE {
+                gateway.flight.abandon(mut r, f)
+                return
+            }
+            dismiss(mut r, mut c[0], f)
+        }
+        if !r.flights[f].live { return }
+    }
+    r.flights[f].chat = c
+    if has_left && r.flights[f].conn != gateway.server.NONE { gateway.ride.tell_round(mut r, f) }
+}
+
+/// Takes the rows of one read, and moves on once nothing else is owed.
+pub fn on_rows(mut r: gateway.server.Reactor, f: u64, part: u16, rows: std.json.DocNode) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.flights[f].pending -= 1
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    let asks_whose = part == KEY || (part == PROMPT_ROWS && held[0].step is .PromptKey)
+    if asks_whose && rows.len() == 0 && gateway.sessions.is_token(held[0].token) {
+        read(mut r, f, gateway.queries.end_user_session(held[0].token_hashes), if part == KEY { GUEST } else { PROMPT_GUEST })
+        leave(mut r, f, held)
+        return
+    }
+    if part == REFUSAL_ROWS { gateway.ending.take_refusal_rows(r, mut held[0], f, rows) } else { take_rows(r, mut held[0], part, rows) }
+    if r.flights[f].pending == 0 { advance(mut r, mut held[0], f) }
+    leave(mut r, f, held)
+}
+
+/// Takes one Redis reply to a command of this request.
+pub fn on_reply(mut r: gateway.server.Reactor, f: u64, part: u16, tape: redis.RespTape, root: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.flights[f].pending -= 1
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    take_reply(mut r, mut held[0], f, part, tape, root)
+    if r.flights[f].pending == 0 { advance(mut r, mut held[0], f) }
+    leave(mut r, f, held)
+}
+
+pub fn gate(mut c: Chat, verdict: gateway.rows.Gate) {
+    match verdict {
+        .Pass => {},
+        .Refused(refusal) => refuse(mut c, refusal.clone()),
+    }
+}
+
+priv fn take_rows(r: gateway.server.Reactor, mut c: Chat, part: u16, rows: std.json.DocNode) {
+    let kind = part & 0xff
+    let at = (part >> 8).to_u64()
+    match kind {
+        KEY | GUEST => match if kind == GUEST { gateway.rows.guest(rows) } else { gateway.rows.api_key(rows) } {
+            .Plain(key) => {
+                // One that has expired does not count against the limits. The handler finds out again and says so.
+                if is_gate(c.step) && (gateway.rows.expired(key, r.now_ms) is .Some(_) || gateway.sessions.is_over(key, r.now_ms)) {
+                    c.key = .None
+                    return
+                }
+                c.key_id = key.id.clone()
+                c.creator_id = key.created_by.clone()
+                c.project_id = key.project_id.clone()
+                c.key = .Some(key)
+            },
+            .Refused(refusal) => {
+                // The limits do not count for it; the handler says why when it asks again.
+                c.key = .None
+                if !is_gate(c.step) { refuse(mut c, refusal) }
+            },
+        },
+        PROJECT => match gateway.rows.project(rows) {
+            .Plain(project) => {
+                c.organization_id = project.organization_id.clone()
+                c.mode = match project.mode {
+                    .Credits => .Credits,
+                    .Hybrid => .Hybrid,
+                    .ApiKeys => .ApiKeys,
+                }
+                c.project = .Some(project)
+            },
+            .Refused(refusal) => {
+                c.project = .None
+                if !is_gate(c.step) && !gateway.sessions.put_off(mut c, refusal) { refuse(mut c, refusal) }
+            },
+        },
+        ORGANIZATION => match gateway.rows.organization(rows) {
+            .Plain(organization) => {
+                let o = organization
+                // The gateway of the EU keeps nothing, whatever the organization wants.
+                if r.cfg.is_eu { o.retention_level = "none" }
+                c.organization = .Some(o)
+                // The slot its caller holds is the one its limits go by.
+                if is_riding(c) && r.cfg.limits.enabled { c.gate = c.organization.clone() }
+            },
+            .Refused(refusal) => {
+                c.organization = .None
+                if !is_gate(c.step) { refuse(mut c, refusal) }
+            },
+        },
+        SPENT => c.spent = text_of_rows(rows),
+        REFUNDED => c.refunded = text_of_rows(rows),
+        LISTINGS => gateway.choice.take_listings(r, mut c, rows),
+        MEMBER => take_member(mut c, rows),
+        GRANT => gate(mut c, gateway.rows.grant(rows)),
+        POLICIES => c.membership = if rows.len() > 0 { text_of_rows(rows) } else { "" },
+        POLICY_KEYS => c.policy_keys = gateway.budget.keys(rows),
+        POLICY_SPEND => {
+            if c.policies.get_view(c.policy) is .Some(policy) && gateway.budget.member_period_refusal(policy, gateway.budget.spent(rows)) is .Some(refusal) {
+                refuse(mut c, refusal)
+            }
+        },
+        PROJECT_SPEND => {
+            if c.project is .Some(project) && gateway.budget.project_total_refusal(project.budget, gateway.budget.spent(rows)) is .Some(refusal) {
+                refuse(mut c, refusal)
+            }
+        },
+        PROJECT_PERIOD => {
+            if c.project is .Some(project) && gateway.budget.project_period_refusal(project.budget, gateway.budget.spent(rows)) is .Some(refusal) {
+                refuse(mut c, refusal)
+            }
+        },
+        SCOPES => c.scopes = text_of_rows(rows),
+        ACTIVE_KEYS => c.active_keys = text_of_rows(rows),
+        KEY_RULES => c.key_rules = text_of_rows(rows),
+        MEMBER_RULES => c.member_rules = text_of_rows(rows),
+        TEAM_RULES => c.team_rules = text_of_rows(rows),
+        PAIRS => gateway.choice.take_pairs(r, mut c, rows),
+        MEDIA_ROWS => gateway.media.take_rows(r, mut c, rows),
+        PAIR => {},
+        CHOICE_KEYS => gateway.choice.take_keys(r, mut c, rows),
+        KEY_ROWS | FILTER | CACHING => gateway.purse.take_rows(r, mut c, kind, rows),
+        BILL_ROWS | BILL_CARRIER | BILL_MARGINS | KEY_CAPS => gateway.ending.take_rows(r, mut c, kind, rows),
+        PLAN_DISCOUNTS | PLAN_CARRIERS => gateway.plan_gate.take_rows(mut c, kind, at, rows),
+        BOND_ROWS => gateway.bond.take_rows(r, mut c, rows),
+        PROMPT_ROWS | PROMPT_GUEST => gateway.prompts.take_rows(mut c, kind, rows),
+        QUIET_ROWS => {},
+        TIER_KEYS => gateway.options.take_rows(mut c, rows),
+        WALLET | WALLET_NOW => gateway.sessions.take_rows(mut c, kind, rows),
+        ROUTING_CONFIG | PROJECT_GUARDRAILS | ORGANIZATION_GUARDRAILS => gateway.features.take_rows(mut c, kind, rows),
+        OWN_KEYS | OWN_MODELS => gateway.rivals.take_rows(r, mut c, kind, rows),
+        ROUTE_GRAPH | ROUTE_DISCOUNTS | ROUTE_CARRIER => gateway.dynamic_chat.take_rows(mut c, kind, at, rows),
+        CLAIMS => gateway.policy_gate.take_rows(mut c, rows),
+        FREE_USER | FREE_CREDITS => gateway.free_models.take_rows(mut c, kind, rows),
+        CARRIER_CLAIM | CUSTOM_KEYS | CUSTOM_ENTRY => gateway.custom.take_rows(mut c, kind, rows),
+        CARRIER_DOOR => gateway.carriers.take_door(r, mut c, rows),
+        _ => gateway.choice.take_rows(mut c, kind, at, rows),
+    }
+}
+
+priv fn take_member(mut c: Chat, rows: std.json.DocNode) {
+    c.team_id = .None
+    if gateway.rows.scoped_member(rows) is .Some(member) {
+        c.creator_membership = .Some(member.id.clone())
+        c.team_id = member.team_id.clone()
+    } else {
+        c.creator_membership = .None
+        gate(mut c, gateway.rows.member_access(rows))
+    }
+}
+
+priv fn take_reply(mut r: gateway.server.Reactor, mut c: Chat, f: u64, part: u16, tape: redis.RespTape, root: u64) {
+    if gateway.redis_notes.objection(tape, root) is .Some(why) { gateway.redis_notes.of_chat(mut r, c, part & 0xff, why) }
+    match part & 0xff {
+        RATE_REPLY => {
+            if admission_of(tape, root) is .Some(reply) {
+                if reply.allowed {
+                    c.headers = gateway.limits.rpm_headers(r.cfg.limits, c.rate_limit, reply, r.now_ms)
+                } else if ran_twice(r, c) && c.rate.clone() is .Some(ask) {
+                    send(mut r, gateway.limits.release_command(ask))
+                    reserve(mut r, mut c, f, gateway.limits.admit_command(ask), RATE_REPLY)
+                } else {
+                    c.rate = .None
+                    let refusal = gateway.limits.rpm_refusal(r.cfg.limits, c.rate_limit, third(tape, root), r.now_ms)
+                    let class = class_of(c)
+                    let multiplier: f64 = if class is .Regular && c.tier is .Some(tier) { tier.rpm_multiplier } else { 1.0 }
+                    gateway.chat_journal.tell(mut r, c, gateway.org_limits.window_line(c.organization_id, PATH_KEY, class, reply.count, c.rate_limit, multiplier, refusal))
+                    turn_away(mut c, refusal)
+                }
+            }
+        },
+        SLOT_REPLY => take_slot(mut r, mut c, f, tape, root),
+        FREE_REPLY => if admission_of(tape, root) is .Some(reply) { gateway.free_models.take_reply(mut r, mut c, f, reply, third(tape, root)) },
+        IMAGE_SLOT_REPLY => if admission_of(tape, root) is .Some(reply) { gateway.image_slot.take_reply(mut r, mut c, f, reply) },
+        CAPS_REPLY | HOLD_REPLY | TURN_REPLY | REPLAY_REPLY | SIGNATURES_REPLY | THINKING_REPLY | REFUSED_PINS_REPLY | KEY_WINDOW_REPLY => {
+            gateway.purse.take_reply(mut r, mut c, f, part, tape, root)
+        },
+        TOKEN_REPLY => gateway.attempt.take_token(mut r, mut c, tape, root),
+        COUNT_REPLY => gateway.ending.take_count(mut c, integer(tape, root)),
+        QUIET => {},
+        ROW_REPLY => if tape.node(root).kind() is .SimpleError | .BulkError {
+            c.unlogged = .Some(std.text.from_utf8_lossy(tape.bytes_of(root)))
+            r.flights[f].is_hop_lost = true
+        },
+        _ => gateway.choice.take_reply(mut r, mut c, part, tape, root),
+    }
+}
+
+/// The children of an array reply that are integers, in order.
+pub fn integers(tape: redis.RespTape, root: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if !(tape.node(root).kind() is .Array) { return out }
+    let child = root + 1
+    for _i in 0..tape.node(root).a() {
+        if tape.node(child).kind() is .Int { out.push(tape.int_of(child)) }
+        child = tape.next_sibling(child)
+    }
+    out
+}
+
+pub fn integer(tape: redis.RespTape, root: u64) -> Option<i64> {
+    if tape.node(root).kind() is .Int { .Some(tape.int_of(root)) } else { .None }
+}
+
+/// The elements of an array reply that are text, `None` standing for nil.
+pub fn texts(tape: redis.RespTape, root: u64) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    if !(tape.node(root).kind() is .Array) { return out }
+    let child = root + 1
+    for _i in 0..tape.node(root).a() {
+        out.push(if gateway.reads.reply_bytes(tape, child) is .Some(value) { .Some(std.text.from_utf8_lossy(value)) } else { .None })
+        child = tape.next_sibling(child)
+    }
+    out
+}
+
+/// The third element of an array reply, when it is text.
+priv fn third(tape: redis.RespTape, root: u64) -> Option<[u8]> from { tape } {
+    if !(tape.node(root).kind() is .Array) || tape.node(root).a() < 3 { return .None }
+    gateway.reads.reply_bytes(tape, tape.next_sibling(tape.next_sibling(root + 1)))
+}
+
+priv fn admission_of(tape: redis.RespTape, root: u64) -> Option<gateway.limits.Admitted> {
+    let numbers = integers(tape, root)
+    if numbers.len() < 2 { return .None }
+    gateway.limits.admitted(numbers[0], numbers[1])
+}
+
+/// Notes whether there was a slot.
+priv fn take_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64, tape: redis.RespTape, root: u64) {
+    let .Some(reply) = admission_of(tape, root) else { return }
+    if reply.allowed { return }
+    if ran_twice(r, c) && c.slot.clone() is .Some(ask) {
+        send(mut r, gateway.limits.release_command(ask))
+        reserve(mut r, mut c, f, gateway.limits.admit_command(ask), SLOT_REPLY)
+        return
+    }
+    c.slot_held = false
+    c.slot_full = true
+    c.slot_count = reply.count
+}
+
+/// Past the base limit the tier decides, and may allow more.
+priv fn raise_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(slot) = c.slot.clone() else { return }
+    let .Some(tier) = c.tier else { return }
+    match gateway.limits.inflight_ceiling(r.cfg.limits, tier) {
+        .Unlimited => {
+            c.slot = .None
+            identify(mut r, mut c, f)
+        },
+        .Full => {
+            too_many(mut r, mut c, slot.limit)
+            advance(mut r, mut c, f)
+        },
+        .Raise(limit) => {
+            c.slot_raised = true
+            let again = gateway.limits.Admission {
+                key: slot.key.clone(),
+                trim_before: slot.trim_before,
+                limit,
+                now_ms: slot.now_ms,
+                member: slot.member.clone(),
+                ttl_seconds: slot.ttl_seconds,
+            }
+            to(r, mut c, .GateSlot)
+            reserve(mut r, mut c, f, gateway.limits.admit_command(again), SLOT_REPLY)
+            c.slot = .Some(again)
+            c.slot_held = true
+        },
+    }
+}
+
+priv fn too_many(mut r: gateway.server.Reactor, mut c: Chat, limit: f64) {
+    r.counted.push(.More { name: .Shed, values: "org", by: 1.0 })
+    c.slot = .None
+    gateway.chat_journal.tell(mut r, c, gateway.org_limits.slot_line(c.organization_id, PATH_KEY, .None, c.slot_count, 0.0, limit))
+    turn_away(mut c, gateway.limits.inflight_refusal(limit, r.now_ms))
+}
+
+/// `config.key` of the path of chats, by which their limits are known.
+pub const PATH_KEY: str = "chat_completions"
+
+priv fn class_of(c: Chat) -> gateway.org_limits.Class { if c.gate is .Some(o) { gateway.org_limits.class_for(o.plans.class()) } else { .Regular } }
+
+/// Refuses because of a limit. Limits come before a look at the request, so whatever is wrong with that no
+/// longer matters.
+priv fn turn_away(mut c: Chat, move refusal: gateway.auth.Refusal) {
+    c.refusal = .Some(refusal)
+    c.unread = true
+}
+
+// Moving on
+
+priv fn is_gate(step: Step) -> bool {
+    match step {
+        .GateKey | .GateProject | .GateOrganization | .GateSpend | .GateRate | .GateSlot | .GateTier | .Vouched | .BodyKey | .BodyProject | .Body | .Unpacking => true,
+        _ => false,
+    }
+}
+
+/// Goes to `step` as if what it waits for had just arrived.
+pub fn go(mut r: gateway.server.Reactor, mut c: Chat, f: u64, step: Step) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    to(r, mut c, step)
+    advance(mut r, mut c, f)
+}
+
+/// Acts on the answers to the current step and asks for the next one. A step that has nothing to ask
+/// goes straight on.
+pub fn advance(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.step is .Refused {
+        gateway.ending.leave(mut r, mut c, f)
+        return
+    }
+    // What the limits let through is refused by the handler, once they have counted it.
+    if c.refusal is .Some(_) && !c.attempt.called && (!is_gate(c.step) || c.unread && limits_said_no(c)) {
+        gateway.ending.begin_refusal(mut r, mut c, f)
+        return
+    }
+    match c.step {
+        .Indirect => resolve(mut r, mut c, f),
+        .PromptKey | .Prompt => gateway.prompts.advance(mut r, mut c, f),
+        .PlanDiscounts | .PlanCarriers => gateway.plan_gate.advance(mut r, mut c, f),
+        .TierKeys | .TierManaged => gateway.options.advance(mut r, mut c, f),
+        .GateKey | .GateProject | .GateOrganization | .GateSpend | .GateRate | .GateSlot | .GateTier | .Vouched | .BodyKey | .BodyProject | .Body | .Unpacking => gates(mut r, mut c, f),
+        .Key | .Carrier | .Listings | .Project | .Member | .MemberGrant | .TeamGrant | .Policies | .PolicyKeys | .PolicySpend | .ProjectSpend
+            | .ProjectPeriod | .Organization | .FreshCredits | .Again | .Scopes | .FreshAgain | .Pins | .BondOwn | .ImageSlot | .ImageTier | .RouteGraph | .RouteVerdict | .Rules | .Wallet
+            | .RoutingConfig | .ProjectGuardrails | .OrganizationGuardrails | .Guarded | .OwnModels => identity(mut r, mut c, f),
+        .FreeUser | .FreeCredits | .FreeCreditsAgain | .FreeWindow | .CapSpend | .SpendCaps | .OwnKeys | .NoOwnKeys | .PlatformKeys | .PlatformKeysAgain | .Turn | .Count | .SessionKept | .TokenReady | .Filter
+            | .FilterSpend | .FilterVerdict | .Caching | .FilterAgain | .CacheLook | .Signatures | .Thinking | .Replays | .HoldSpend | .HoldDiscounts | .HoldCarrier | .Hold | .RetryOwn | .RetryOwnAgain | .RetryNoOwn
+            | .RetryPlatform | .RetryPlatformAgain | .RetryTurn | .KeyWindows | .PlanReady | .RetryPlan | .BondKey | .BondKeys | .Door | .RetryDoor
+            | .WalletCaps | .WalletHold => gateway.purse.advance(mut r, mut c, f),
+        .Token | .Buying | .VertexProject | .Address | .Upstream | .Pause | .Drawing | .DrawnRules | .DrawnScan | .RefusedPins | .RetryTokenReady | .RetryCap | .RetryPair | .FailedDiscounts | .FailedFee | .FailedCarrier
+            | .FailedLog | .NextCap => gateway.attempt.advance(mut r, mut c, f),
+        .LeftPrompt | .BillDiscounts | .BillCarrier | .AuthorDiscounts | .AuthorCarrier | .LogDiscounts | .LogCarrier | .Margins | .Record | .LogRules | .LogDraft | .LogKeyCaps
+            | .Log | .CacheKept | .Replaying => gateway.ending.advance(mut r, mut c, f),
+        _ => gateway.choice.advance(mut r, mut c, f),
+    }
+}
+
+/// Whether the refusal came from the request window or the slots, not from the content type.
+priv fn limits_said_no(c: Chat) -> bool { if c.refusal is .Some(refusal) { refusal.hit is .Some(_) } else { false } }
+
+priv fn gates(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let ttl = r.cfg.limits.spend_cache_seconds
+    match c.step {
+        .GateKey => {
+            if c.key is .None {
+                identify(mut r, mut c, f)
+                return
+            }
+            to(r, mut c, .GateProject)
+            read(mut r, f, gateway.queries.project(c.project_id), PROJECT)
+        },
+        .GateProject => {
+            if c.project is .None {
+                identify(mut r, mut c, f)
+                return
+            }
+            to(r, mut c, .GateOrganization)
+            read(mut r, f, gateway.queries.organization(c.organization_id), ORGANIZATION)
+        },
+        .GateOrganization => {
+            if r.cfg.limits.enabled { c.gate = c.organization.clone() }
+            if !r.cfg.limits.enabled || c.organization is .None {
+                identify(mut r, mut c, f)
+                return
+            }
+            if c.inner is .Some(_) {
+                ask_slot(mut r, mut c, f)
+                return
+            }
+            if c.organization is .Some(o) && gateway.limits.is_flat(o) {
+                let limit: Option<f64> = if o.enterprise { .None } else { gateway.limits.flat_rpm_limit(r.cfg.limits, o.plans.class()) }
+                ask_rate(mut r, mut c, f, limit)
+                return
+            }
+            to(r, mut c, .GateSpend)
+            read(mut r, f, gateway.queries.credits_spent(c.organization_id, ttl), SPENT)
+            read(mut r, f, gateway.queries.credits_refunded(c.organization_id, ttl), REFUNDED)
+        },
+        .GateSpend => {
+            settle_tier(r, mut c)
+            let limit: Option<f64> = if c.tier is .Some(tier) { gateway.limits.rpm_limit(r.cfg.limits, tier) } else { .None }
+            ask_rate(mut r, mut c, f, limit)
+        },
+        .GateRate => ask_slot(mut r, mut c, f),
+        .GateSlot => {
+            if !c.slot_full {
+                identify(mut r, mut c, f)
+                return
+            }
+            c.slot_full = false
+            if c.slot_raised || is_flat(c) {
+                let limit: f64 = if c.slot is .Some(slot) { slot.limit } else { 0.0 }
+                too_many(mut r, mut c, limit)
+                advance(mut r, mut c, f)
+                return
+            }
+            to(r, mut c, .GateTier)
+            read(mut r, f, gateway.queries.credits_spent(c.organization_id, ttl), SPENT)
+            read(mut r, f, gateway.queries.credits_refunded(c.organization_id, ttl), REFUNDED)
+        },
+        .GateTier => {
+            keep_tier(r, mut c)
+            raise_slot(mut r, mut c, f)
+        },
+        .BodyKey => {
+            if c.key is .Some(_) {
+                to(r, mut c, .BodyProject)
+                read(mut r, f, gateway.queries.project(c.project_id), PROJECT)
+                return
+            }
+            judge_body(r, mut c, f, false)
+            open_body(mut r, mut c, f)
+        },
+        .BodyProject => {
+            judge_body(r, mut c, f, c.project is .Some(_))
+            open_body(mut r, mut c, f)
+        },
+        // The client or the thread says when it goes on.
+        .Body | .Unpacking => {},
+        _ => identify(mut r, mut c, f),
+    }
+}
+
+/// Counts the request against `limit` requests a minute, if there is one, and goes on to its slot.
+priv fn ask_rate(mut r: gateway.server.Reactor, mut c: Chat, f: u64, limit: Option<f64>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(most) = limit else {
+        ask_slot(mut r, mut c, f)
+        return
+    }
+    let id = gateway.ids.uuid(mut r.entropy)
+    let ask = gateway.limits.rpm_admission(r.cfg.limits, c.organization_id, most, r.now_ms, id)
+    to(r, mut c, .GateRate)
+    c.rate_limit = most
+    reserve(mut r, mut c, f, gateway.limits.admit_command(ask), RATE_REPLY)
+    c.rate = .Some(ask)
+}
+
+priv fn ask_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let limit = most_inflight(r, c, .Requests)
+    let .Some(most) = limit else {
+        identify(mut r, mut c, f)
+        return
+    }
+    let id = gateway.ids.uuid(mut r.entropy)
+    let ask = gateway.limits.inflight_admission(r.cfg.limits, c.organization_id, most, r.now_ms, id)
+    to(r, mut c, .GateSlot)
+    reserve(mut r, mut c, f, gateway.limits.admit_command(ask), SLOT_REPLY)
+    c.slot = .Some(ask)
+    c.slot_held = true
+}
+
+/// Reads the caller's key again: the route handler starts from scratch after the middlewares. A request
+/// that is refused for its body never gets that far.
+priv fn identify(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if r.holds_back && !c.is_vouched && c.inner is .None && !c.token.is_empty() {
+        c.is_vouched = true
+        to(r, mut c, .Vouched)
+        gateway.errands.send(mut r, f, .Vouch(gateway.unverified.Job { token: c.token.clone(), path: "/v1/chat/completions" }))
+        return
+    }
+    if asks_for_key(c) {
+        to(r, mut c, .BodyKey)
+        read(mut r, f, gateway.queries.api_key(c.token_hashes), KEY)
+        return
+    }
+    to(r, mut c, .Key)
+    if c.refusal is .Some(_) {
+        gateway.ending.begin_refusal(mut r, mut c, f)
+        return
+    }
+    if c.request.is_indirect {
+        resolve(mut r, mut c, f)
+        return
+    }
+    read(mut r, f, gateway.queries.api_key(c.token_hashes), KEY)
+}
+
+/// Finds out what a body stands for that names several models or a managed prompt.
+priv fn resolve(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.request.models.is_empty() {
+        gateway.prompts.begin(mut r, mut c, f)
+    } else if c.is_sponsored || c.inner is .Some(_) {
+        c.refusal = .Some(gateway.chain.only_for_callers())
+        gateway.ending.begin_refusal(mut r, mut c, f)
+    } else {
+        gateway.chain.begin(mut r, mut c, f)
+    }
+}
+
+pub fn settle_tier(r: gateway.server.Reactor, mut c: Chat) { c.tier = tier_of(r, c, c.organization) }
+
+/// Finds out the tier for a slot that is not given at the base limit. The request then has it for good.
+pub fn keep_tier(r: gateway.server.Reactor, mut c: Chat) {
+    settle_hold_tier(r, mut c)
+    c.gate_tier = c.tier
+    c.tier_kept = true
+}
+
+pub fn kept_tier(c: Chat) -> Option<gateway.limits.Tier> { c.gate_tier }
+
+/// The same for a tier that was found out elsewhere, for a wallet or by another chat for the same request.
+pub fn know_tier(mut c: Chat, tier: gateway.limits.Tier) {
+    c.gate_tier = .Some(tier)
+    c.tier_kept = true
+}
+
+/// How many requests the organization may have in flight before its tier is looked at. `None` when nobody counts.
+pub fn most_inflight(r: gateway.server.Reactor, c: Chat, budget: gateway.limits.Budget) -> Option<f64> {
+    if c.gate is .Some(o) { gateway.limits.inflight_base(r.cfg.limits, o, budget) } else { .None }
+}
+
+/// Whether its plan gives the organization limits no tier raises.
+pub fn is_flat(c: Chat) -> bool { if c.gate is .Some(o) { gateway.limits.is_flat(o) } else { false } }
+
+/// The tier a spend hold goes by.
+pub fn settle_hold_tier(r: gateway.server.Reactor, mut c: Chat) { c.tier = if c.tier_kept { c.gate_tier } else { tier_of(r, c, c.gate) } }
+
+priv fn tier_of(r: gateway.server.Reactor, c: Chat, organization: Option<gateway.rows.Organization>) -> Option<gateway.limits.Tier> {
+    let .Some(o) = organization else { return .None }
+    .Some(gateway.limits.tier(r.cfg.limits, o.created_at_ms, o.trust_tier_override, lifetime_spend(c), r.now_ms))
+}
+
+/// What the organization has spent so far, less what it got back, in dollars.
+pub fn lifetime_spend(c: Chat) -> f64 {
+    let spent = rows_of(c.spent)
+    let refunded = rows_of(c.refunded)
+    gateway.limits.lifetime_spend(spent.root(), refunded.root())
+}
+
+priv fn identity(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match c.step {
+        .Key | .Carrier => {
+            if c.step is .Key && gateway.custom.ask_carrier(mut r, mut c, f) { return }
+            to(r, mut c, .Listings)
+            if !gateway.choice.ask_listings(mut r, mut c, f) { advance(mut r, mut c, f) }
+        },
+        .Listings => {
+            if gateway.choice.ask_listings(mut r, mut c, f) { return }
+            // Only now is it certain which carriers list the model.
+            if !gateway.choice.name(mut r, mut c, f) {
+                advance(mut r, mut c, f)
+                return
+            }
+            to(r, mut c, .Project)
+            if gateway.sessions.is_guest(c) { gateway.sessions.ask_wallet(mut r, mut c, f) }
+            read(mut r, f, gateway.queries.project(c.project_id), PROJECT)
+        },
+        .Project | .Wallet => {
+            if !gateway.sessions.admits(mut r, mut c, f) { return }
+            if c.key is .Some(key) && !key.is_members {
+                ask_budgets(mut r, mut c, f)
+                return
+            }
+            to(r, mut c, .Member)
+            read(mut r, f, gateway.queries.member_access(c.creator_id, c.organization_id, c.project_id), MEMBER)
+        },
+        .Member => {
+            if c.creator_membership.clone() is .Some(id) {
+                to(r, mut c, .MemberGrant)
+                read(mut r, f, gateway.queries.member_grant(id, c.project_id), GRANT)
+                return
+            }
+            ask_budgets(mut r, mut c, f)
+        },
+        .MemberGrant => {
+            if c.team_id.clone() is .Some(id) {
+                to(r, mut c, .TeamGrant)
+                read(mut r, f, gateway.queries.team_grant(id, c.project_id), GRANT)
+                return
+            }
+            ask_budgets(mut r, mut c, f)
+        },
+        .TeamGrant => ask_budgets(mut r, mut c, f),
+        .Policies => {
+            if c.membership.is_empty() {
+                check_key(mut r, mut c, f)
+                return
+            }
+            to(r, mut c, .Organization)
+            read(mut r, f, gateway.queries.organization(c.organization_id), ORGANIZATION)
+        },
+        .Organization => {
+            if out_of_credits(c) {
+                to(r, mut c, .FreshCredits)
+                read(mut r, f, gateway.queries.organization_fresh(c.organization_id), ORGANIZATION)
+                return
+            }
+            find_policies(mut r, mut c, f)
+        },
+        .FreshCredits => find_policies(mut r, mut c, f),
+        .PolicyKeys => ask_policy(mut r, mut c, f),
+        .PolicySpend => {
+            c.policy += 1
+            ask_policy(mut r, mut c, f)
+        },
+        .ProjectSpend => ask_project_period(mut r, mut c, f),
+        .ProjectPeriod => after_budgets(mut r, mut c, f),
+        .Again => {
+            to(r, mut c, .Scopes)
+            if c.mode is .ApiKeys { advance(mut r, mut c, f) } else { read(mut r, f, gateway.queries.managed_key_scopes(), SCOPES) }
+        },
+        .Scopes => {
+            if gateway.choice.ask_covered(mut r, mut c, f) { return }
+            if out_of_credits(c) {
+                to(r, mut c, .FreshAgain)
+                read(mut r, f, gateway.queries.organization_fresh(c.organization_id), ORGANIZATION)
+                return
+            }
+            check_organization(mut r, mut c, f)
+        },
+        .FreshAgain => check_organization(mut r, mut c, f),
+        .RoutingConfig => ask_pins(mut r, mut c, f),
+        .ProjectGuardrails | .OrganizationGuardrails => if !gateway.features.advance(mut r, mut c, f) { ask_image_slot(mut r, mut c, f) },
+        .RouteGraph => gateway.dynamic_chat.advance(mut r, mut c, f),
+        // Something nobody waited for is back. The errand still has to be.
+        .RouteVerdict | .Guarded => {},
+        .Rules => if !gateway.rivals.ask(mut r, mut c, f) { gateway.choice.begin(mut r, mut c, f) },
+        .Pins => if !gateway.bond.ask_own(mut r, mut c, f) { ask_guardrails(mut r, mut c, f) },
+        .BondOwn => {
+            gateway.bond.keep_own(mut c)
+            ask_guardrails(mut r, mut c, f)
+        },
+        .ImageSlot | .ImageTier => if !gateway.image_slot.advance(mut r, mut c, f) { after_image_slot(mut r, mut c, f) },
+        _ => gateway.choice.begin(mut r, mut c, f),
+    }
+}
+
+priv fn out_of_credits(c: Chat) -> bool { if c.organization is .Some(o) { gateway.spend.needs_fresh_credits(o) } else { false } }
+
+/// Before the route is chosen, budgets stop only what surely costs something.
+priv fn ask_budgets(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !gateway.choice.may_cost_nothing(r, c) {
+        ask_policies(mut r, mut c, f)
+        return
+    }
+    c.budgets = .Due
+    if is_expired(r, mut c) { advance(mut r, mut c, f) } else { ask_credentials(mut r, mut c, f) }
+}
+
+/// Whether the budgets that were put off are being looked at now, or refused the request.
+pub fn has_late_budgets(mut r: gateway.server.Reactor, mut c: Chat, f: u64) -> bool {
+    if !(c.budgets is .Due) { return false }
+    c.budgets = .Done
+    // Budgets are only put off for the placeholder behind the name of an own provider, which costs nothing.
+    if gateway.choice.is_placeholder(r, c) || gateway.free_models.costs_nothing(r.catalogue.models[c.choice.model], c.choice.pool.location, .Some(c.choice.used), r.now_ms) {
+        let _ = is_expired(r, mut c)
+        return false
+    }
+    c.budgets = .Late
+    ask_policies(mut r, mut c, f)
+    true
+}
+
+priv fn is_expired(r: gateway.server.Reactor, mut c: Chat) -> bool {
+    let refusal: Option<gateway.auth.Refusal> = if c.key is .Some(key) { gateway.rows.expired(key, r.now_ms) } else { .None }
+    let .Some(why) = refusal else { return false }
+    refuse(mut c, why)
+    true
+}
+
+/// The budgets let the request pass.
+priv fn after_budgets(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.budgets is .Late {
+        c.budgets = .Done
+        gateway.purse.begin(mut r, mut c, f)
+    } else {
+        ask_credentials(mut r, mut c, f)
+    }
+}
+
+priv fn ask_policies(mut r: gateway.server.Reactor, mut c: Chat, f: u64) {
+    to(r, mut c, .Policies)
+    read(mut r, f, gateway.queries.member_budget(c.creator_id, c.organization_id), POLICIES)
+}
+
+/// The budgets that count for the key's creator, now that the organization's defaults are known.
+priv fn find_policies(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let defaults = if c.organization is .Some(o) { o.developer_budget } else { gateway.budget.Budget {} }
+    let rows = rows_of(c.membership)
+    match gateway.rows.member_policies(rows.root(), defaults) {
+        .Plain(policies) => c.policies = policies,
+        .Refused(refusal) => refuse(mut c, refusal),
+    }
+    if c.refusal is .Some(_) {
+        advance(mut r, mut c, f)
+        return
+    }
+    if c.policies.is_empty() {
+        check_key(mut r, mut c, f)
+        return
+    }
+    to(r, mut c, .PolicyKeys)
+    read(mut r, f, gateway.queries.member_keys(c.creator_id, c.organization_id), POLICY_KEYS)
+}
+
+/// Holds the member's and the team's budget against what their keys have used, one after the other.
+priv fn ask_policy(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    while c.policies.get_view(c.policy) is .Some(policy) {
+        if gateway.budget.member_total_refusal(policy, c.policy_keys.used) is .Some(refusal) {
+            refuse(mut c, refusal)
+            advance(mut r, mut c, f)
+            return
+        }
+        if gateway.budget.asks_period(policy.budget) is .Some(span) && !c.policy_keys.ids.is_empty() {
+            to(r, mut c, .PolicySpend)
+            read(mut r, f, gateway.queries.member_period_spend(c.organization_id, c.creator_id, c.policy_keys.ids, span, r.now_ms), POLICY_SPEND)
+            return
+        }
+        c.policy += 1
+    }
+    check_key(mut r, mut c, f)
+}
+
+priv fn check_key(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let refusal: Option<gateway.auth.Refusal> = .None
+    if c.key is .Some(key) {
+        refusal = gateway.rows.expired(key, r.now_ms)
+        if refusal is .None { refusal = gateway.budget.key_refusal(key.budget, key.used, r.now_ms) }
+    }
+    if refusal is .Some(why) {
+        refuse(mut c, why)
+        advance(mut r, mut c, f)
+        return
+    }
+    // What end users pay for is no money of the project's.
+    if gateway.sessions.is_guest(c) {
+        after_budgets(mut r, mut c, f)
+        return
+    }
+    let asks = if c.project is .Some(project) { gateway.budget.asks_total(project.budget) } else { false }
+    if asks {
+        to(r, mut c, .ProjectSpend)
+        read(mut r, f, gateway.queries.project_spend(c.project_id), PROJECT_SPEND)
+        return
+    }
+    ask_project_period(mut r, mut c, f)
+}
+
+priv fn ask_project_period(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let span: Option<gateway.budget.Span> = if c.project is .Some(project) { gateway.budget.asks_period(project.budget) } else { .None }
+    if span is .Some(period) {
+        to(r, mut c, .ProjectPeriod)
+        read(mut r, f, gateway.queries.project_period_spend(c.project_id, period, r.now_ms), PROJECT_PERIOD)
+        return
+    }
+    after_budgets(mut r, mut c, f)
+}
+
+priv fn check_organization(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let blocked: Option<gateway.auth.Refusal> = if c.organization is .Some(o) { o.blocked.clone() } else { .None }
+    if blocked is .Some(refusal) {
+        refuse(mut c, refusal)
+        advance(mut r, mut c, f)
+        return
+    }
+    if !gateway.options.ask_default(mut r, mut c, f) { check_wishes(mut r, mut c, f) }
+}
+
+/// What the request asks for against the plan of its organization and what the model can do.
+pub fn check_wishes(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.plan_gate.check_tier(mut c)
+    gateway.options.check_tier(r, mut c)
+    gateway.plan_gate.check_request(mut c)
+    if c.refusal is .Some(_) {
+        advance(mut r, mut c, f)
+        return
+    }
+    gateway.sessions.pay_from_wallet(mut c)
+    if gateway.features.begin(mut r, mut c, f) { return }
+    ask_pins(mut r, mut c, f)
+}
+
+/// The organization again and which credentials the project holds. Those of the platform are looked at once the kind
+/// of the organization is known.
+priv fn ask_credentials(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !gateway.sessions.enter(mut c) {
+        advance(mut r, mut c, f)
+        return
+    }
+    to(r, mut c, .Again)
+    read(mut r, f, gateway.queries.organization(c.organization_id), ORGANIZATION)
+    if c.mode is .Hybrid { read(mut r, f, gateway.queries.active_provider_keys(c.organization_id), ACTIVE_KEYS) }
+}
+
+/// Asks which credential produced the reasoning behind the replayed turns. Such a conversation goes on
+/// with that same credential.
+priv fn ask_pins(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let ids = gateway.responses.conversation_ids(c.request.messages_json)
+    if ids.is_empty() {
+        ask_guardrails(mut r, mut c, f)
+        return
+    }
+    let args: Vec<str> = ["mget"]
+    for id in ids { args.push(gateway.responses.pin_key(c.organization_id, id)) }
+    to(r, mut c, .Pins)
+    command(mut r, f, args, PINS_REPLY)
+}
+
+/// The guardrails may change the messages, but what they answer stays with its key.
+priv fn ask_guardrails(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !gateway.features.ask_guardrails(mut r, mut c, f) { ask_image_slot(mut r, mut c, f) }
+}
+
+priv fn ask_image_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.plan_gate.check_images(r, mut c)
+    if c.refusal is .Some(_) || !gateway.image_slot.begin(mut r, mut c, f) { after_image_slot(mut r, mut c, f) }
+}
+
+/// The slot comes before a look at what the model can do.
+priv fn after_image_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.image_slot.lend(mut r, mut c, f)
+    if c.refusal is .None { gateway.plan_gate.check_model(r, mut c) }
+    if c.refusal is .Some(_) || gateway.choice.refuses_abilities(r, mut c) {
+        advance(mut r, mut c, f)
+        return
+    }
+    if gateway.dynamic_chat.begin(mut r, mut c, f) { return }
+    ask_rules(mut r, mut c, f)
+}
+
+pub fn ask_rules(mut r: gateway.server.Reactor, mut c: Chat, f: u64) {
+    to(r, mut c, .Rules)
+    read(mut r, f, gateway.queries.api_key_iam_rules(c.key_id), KEY_RULES)
+    if c.key is .Some(key) && !key.is_members { return }
+    read(mut r, f, gateway.queries.member_iam_rules(c.creator_id, c.organization_id), MEMBER_RULES)
+    read(mut r, f, gateway.queries.team_iam_rules(c.creator_id, c.organization_id), TEAM_RULES)
+}
+
+// Events from outside
+
+/// A timer of this request is due: the pause before another attempt is over, or a request that asks
+/// nothing of Redis can go on.
+pub fn on_timer(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    if held[0].step is .GateKey {
+        gateway.ending.begin_refusal(mut r, mut held[0], f)
+    } else if held[0].step is .Pause | .Indirect | .Replaying {
+        advance(mut r, mut held[0], f)
+    }
+    leave(mut r, f, held)
+}
+
+/// The time is up for a step, which may be over long since.
+pub fn on_late(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    gateway.purse.on_late(mut r, mut held[0], f)
+    leave(mut r, f, held)
+}
+
+/// The client has all of its answer, or is gone.
+pub fn give_back(mut r: gateway.server.Reactor, f: u64) {
+    let held = enter(mut r, f)
+    if !held.is_empty() { gateway.ending.release(mut r, mut held[0]) }
+}
+
+/// The provider's address is known, or DNS has no answer.
+pub fn on_address(mut r: gateway.server.Reactor, f: u64, known: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    gateway.attempt.on_address(mut r, mut held[0], f, known)
+    leave(mut r, f, held)
+}
+
+/// The provider's response head. Answers whether the body is still wanted.
+pub fn on_head(mut r: gateway.server.Reactor, l: u64, f: u64, head: http.ReplyHeadSpan) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() { return false }
+    let exchange = r.links[l].exchange
+    gateway.attempt.on_head(mut r, mut held[0], l, f, head)
+    leave(mut r, f, held)
+    gateway.server.is_at(r, f, l, exchange)
+}
+
+/// The provider's body as it arrives.
+pub fn on_body(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    gateway.attempt.on_body(mut r, mut held[0], l, f)
+    leave(mut r, f, held)
+}
+
+/// The provider closed a response that has no length of its own: that is its end.
+pub fn on_close(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    gateway.attempt.on_close(mut r, mut held[0], l, f)
+    leave(mut r, f, held)
+}
+
+/// The link to the provider broke.
+pub fn upstream_failed(mut r: gateway.server.Reactor, f: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    gateway.attempt.on_broken(mut r, mut held[0], f, cause)
+    leave(mut r, f, held)
+}
+
+/// Whether TypeScript goes on without these rows as if there were none: discounts, limits of providers, and what an
+/// organization has spent.
+priv fn is_spared(part: u16) -> bool {
+    match part & 0xff {
+        SPENT | REFUNDED | RATE_RULES | DRAFT | DISCOUNTS | CARRIER | PLAN_DISCOUNTS | PLAN_CARRIERS | ROUTE_DISCOUNTS | ROUTE_CARRIER | BILL_ROWS | BILL_CARRIER | QUIET_ROWS | FREE_CREDITS => true,
+        _ => false,
+    }
+}
+
+/// Postgres did not answer, and Redis has no copy of the rows.
+pub fn rows_failed(mut r: gateway.server.Reactor, f: u64, part: u16, trouble: gateway.desk.Trouble) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if is_spared(part) {
+        let none = rows_of("[]")
+        on_rows(mut r, f, part, none.root())
+    } else if part == MEMBER || part == GRANT {
+        access_unknown(mut r, f)
+    } else {
+        read_failed(mut r, f, trouble)
+    }
+}
+
+/// Nothing, not even an old copy, says whether the key's creator may use the project. Unlike a budget that decides who may
+/// call, so nobody is let in until it is known.
+priv fn access_unknown(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.flights[f].pending -= 1
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    let line = gateway.journal.error("member project access check unavailable, refusing request").cause("the database does not answer")
+    gateway.chat_journal.tell(mut r, held[0], line.text("userId", held[0].creator_id).text("organizationId", held[0].organization_id).text("projectId", held[0].project_id))
+    refuse(mut held[0], gateway.auth.Refusal { status: 503, message: "Unable to verify this API key's project access. Please retry shortly." })
+    if r.flights[f].pending == 0 { advance(mut r, mut held[0], f) }
+    leave(mut r, f, held)
+}
+
+/// Before the provider was called that ends the request. After that the provider has been paid, so the request is
+/// finished with what was read before the call, and logged.
+priv fn read_failed(mut r: gateway.server.Reactor, f: u64, trouble: gateway.desk.Trouble) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.flight.forget_answers(mut r, f)
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    gateway.ending.read_failed(mut r, mut held[0], f, trouble)
+    leave(mut r, f, held)
+}
+
+/// The chats made for this one did not serve it: it goes on by itself, or is refused as they were. TypeScript answers with
+/// the refusal of the chat itself then, which has an id of its own and none of the headers noted for this request.
+pub fn take_back(mut r: gateway.server.Reactor, f: u64, move refusal: Option<gateway.auth.Refusal>, refused_as: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    if move refusal is .Some(why) {
+        refuse(mut held[0], why)
+        forget_headers(mut r, mut held[0], f)
+        if !refused_as.is_empty() { held[0].request_id = refused_as.clone() }
+        advance(mut r, mut held[0], f)
+    } else {
+        gateway.search_chat.declined(mut r, mut held[0], f)
+    }
+    leave(mut r, f, held)
+}
+
+/// Its limits, the prompt it used, its sessions and what `smart` chose.
+priv fn forget_headers(mut r: gateway.server.Reactor, mut c: Chat, f: u64) {
+    c.headers = .None
+    c.sharing.line = ""
+    c.smart.is_told = false
+    let .Some(applied) = c.prompt.applied else { return }
+    // The lines of the prompt are the last ones there.
+    let place = std.mem.take(mut r.flights[f].marks.place)
+    r.flights[f].marks.place = place[..place.len().saturating_sub(applied.lines().len())].clone()
+}
+
+/// The client hung up. Answers whether the flight goes on without it: once the provider was called the
+/// request is billed and logged.
+pub fn client_gone(mut r: gateway.server.Reactor, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() {
+        r.flights[f].left = true
+        return true
+    }
+    let goes_on = lose_client(mut r, mut held[0], f)
+    if goes_on { leave(mut r, f, held) }
+    goes_on
+}
+
+/// Tells the chat that its client is gone. The rest of its body will not come then.
+priv fn lose_client(mut r: gateway.server.Reactor, mut c: Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let goes_on = gateway.attempt.client_gone(mut r, mut c, f)
+    if goes_on && c.step is .Body { open_body(mut r, mut c, f) }
+    goes_on
+}
+
+/// The same for the client of a ride this chat was asked for, which still wants to hear how it ends.
+pub fn caller_gone(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() {
+        r.flights[f].left = true
+        return
+    }
+    if !gateway.attempt.client_gone(mut r, mut held[0], f) { dismiss(mut r, mut held[0], f) }
+    leave(mut r, f, held)
+    gateway.ride.tell_round(mut r, f)
+}
+
+/// Ends a chat nobody waits for any more before a provider was asked. Whoever asked for it logs that.
+priv fn dismiss(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.flight.forget_answers(mut r, f)
+    c.refusal = .Some(gateway.auth.Refusal { status: 499, message: "Client Closed Request", code: .Some("request_cancelled") })
+    gateway.ending.begin_refusal(mut r, mut c, f)
+}
+
+/// Once a second: gives up on answers that do not come, and keeps long streams and spend holds alive.
+pub fn sweep(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    // Without word of its log row a request does not end as long as Redis is there.
+    let late = r.flights[f].pending > 0 && if r.flights[f].chat.get_view(0) is .Some(c) { r.now_ms - c.stepped_ms > (if r.redis.is_up() && c.step is .Log | .FailedLog { ROW_PATIENCE_MS } else { PATIENCE_MS }) } else { false }
+    if late {
+        // Whoever waits for a Redis that is away hears of it from [[gateway.server.tend_redis]].
+        if !r.redis.is_up() && !r.redis.is_lost { return }
+        if r.redis.is_up() && gateway.reads.waits_for_redis(r, f) { gateway.server.leave_redis(mut r) } else { read_failed(mut r, f, .Other) }
+        return
+    }
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    gateway.attempt.sweep(mut r, mut held[0], f)
+    leave(mut r, f, held)
+}
+
+/// An errand of this chat is back, see [[gateway.errands]]. A step that sends one takes its outcome from here.
+pub fn on_errand(mut r: gateway.server.Reactor, f: u64, part: u16, move outcome: gateway.errands.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !r.flights[f].rider.is_empty() && !(outcome is .Verdict(_)) {
+        gateway.ride.on_errand(mut r, f, part, move outcome)
+        return
+    }
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    match move outcome {
+        .SearchedAhead(found) => gateway.search_chat.take(mut r, mut held[0], f, found),
+        // It is heard above.
+        .Searched { .. } => {},
+        .Failed(_) if held[0].step is .SearchAhead => gateway.search_chat.take(mut r, mut held[0], f, gateway.search_plan.Outcome { was_needed: true }),
+        .Picture(picture) => gateway.media.take(mut r, mut held[0], f, part, move picture),
+        .Scanned { is_video, outcome } => if held[0].step is .DrawnScan {
+            gateway.media.take_drawn(mut r, mut held[0], f, .Some(outcome))
+        } else if held[0].step is .MediaScans && gateway.media.take_scan(mut held[0], is_video, outcome) {
+            advance(mut r, mut held[0], f)
+        },
+        .Failed(_) => match held[0].step {
+            .MediaScans => if gateway.media.fail_scan(mut held[0], part) { advance(mut r, mut held[0], f) },
+            .DrawnScan => gateway.media.take_drawn(mut r, mut held[0], f, .None),
+            .Media => gateway.media.fail_errand(mut r, mut held[0], f),
+            .VertexProject => gateway.attempt.take_project(mut r, mut held[0], f, .None),
+            .PolicyBlock => gateway.policy_gate.on_blocked(mut r, mut held[0], f),
+            .CacheLook | .CacheKept => advance(mut r, mut held[0], f),
+            _ => gateway.ending.read_failed(mut r, mut held[0], f, .Other),
+        },
+        .PolicyBlocked => gateway.policy_gate.on_blocked(mut r, mut held[0], f),
+        .Project(project) => gateway.attempt.take_project(mut r, mut held[0], f, project),
+        .Verdict(verdict) => {
+            if held[0].step is .FilterVerdict {
+                gateway.safety_chat.take_verdict(mut r, mut held[0], f, verdict)
+                advance(mut r, mut held[0], f)
+            }
+        },
+        .Smart(chosen) => if held[0].step is .SmartPick { gateway.choice.take_pick(mut r, mut held[0], f, chosen) },
+        .Download(picture) => gateway.drawing.take(mut r, mut held[0], f, move picture),
+        .WalletHold(judged) => gateway.sessions.on_hold(mut r, mut held[0], f, judged),
+        .Screened(screened) => {
+            if held[0].step is .EnvFilter {
+                gateway.safety_chat.take_screened(mut held[0], move screened)
+                advance(mut r, mut held[0], f)
+            }
+        },
+        .FoundWords(are_there) => if held[0].step is .EnvFilter {
+            gateway.safety_chat.take_words(mut held[0], are_there)
+            advance(mut r, mut held[0], f)
+        },
+        .Guarded(outcome) => if held[0].step is .Guarded {
+            if gateway.features.take_guarded(mut held[0], move outcome) {
+                ask_image_slot(mut r, mut held[0], f)
+            } else {
+                advance(mut r, mut held[0], f)
+            }
+        },
+        .Shared(outcome) => if held[0].step is .Sharing {
+            gateway.session_share.take(mut held[0], move outcome)
+            gateway.purse.after_sharing(mut r, mut held[0], f)
+        },
+        .Rated(rating) => if held[0].step is .RouteVerdict { gateway.dynamic_chat.take_rating(mut r, mut held[0], f, move rating) },
+        .Cached(outcome) => {
+            if move outcome is .Looked { key, found } {
+                held[0].cache.key = key
+                held[0].cache.found = found
+            }
+            advance(mut r, mut held[0], f)
+        },
+        .Unpacked(opened) => if held[0].step is .Unpacking { take_unpacked(mut r, mut held[0], f, move opened) },
+        .LeftPrompt(estimate) => if held[0].step is .LeftPrompt { gateway.canceled.take(mut r, mut held[0], f, move estimate) },
+        .Vouched(refusal) => if held[0].step is .Vouched {
+            if refusal is .Some(why) {
+                // Its body is never read.
+                held[0].refusal = .Some(why)
+                held[0].unread = true
+                gateway.ending.begin_refusal(mut r, mut held[0], f)
+            } else {
+                advance(mut r, mut held[0], f)
+            }
+        },
+        .Waited | .Unwanted | .Settled(_) | .Response(_) => {},
+    }
+    leave(mut r, f, held)
+}

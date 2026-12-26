@@ -1,0 +1,114 @@
+/// When the client of `POST /v1/responses` is told what, and what goes to a thread first. The words themselves are tested
+/// against TypeScript in `respond_answer_tests`.
+namespace gateway.respond_surface
+
+priv const SAID: str = "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n"
+priv const DONE: str = "data: [DONE]\n\n"
+
+/// What has come of a surface so far.
+priv struct Seen {
+    status: u16 = 0,
+    lines: str = "",
+    text: str = "",
+    tasks: Vec<Task> = [],
+    is_over: bool = false,
+}
+
+priv fn tell(mut s: State, news: gateway.surface.News, mut seen: Seen) needs { std.sys.Random } {
+    let out = gateway.surface.Out {}
+    let entropy = gateway.ids.Entropy.new()
+    s.hear(news, mut entropy, mut out)
+    if out.head is .Some(head) {
+        seen.status = head.status
+        seen.lines = head.lines.clone()
+    }
+    seen.text.push(out.body.into_str_lossy())
+    seen.is_over = out.is_over
+    if std.mem.replace(mut out.errand, .None) is .Some(job) && job is .Respond(task) { seen.tasks.push(task.clone()) }
+}
+
+priv fn started(streams: bool, stores: bool, has_turn: bool, is_compaction: bool = false) -> State {
+    let req: gateway.value.Value = .Object([gateway.value.named("model", .Text("m"))])
+    let stream: Vec<gateway.respond_stream.Stream> = if streams { [gateway.respond_stream.Stream.new("resp_1", "m", req, gateway.respond_tools.Registry {}, 1)] } else { [] }
+    let turn: Option<gateway.respond_talk.Turn> = if has_turn { .Some(gateway.respond_talk.Turn { project_id: "p", talk_id: "conv_1", said: [], reservation: "r:1" }) } else { .None }
+    State.new(About { id: "resp_1", model: "m", project_id: "p", req, input: [], stores, turn, is_compaction }, move stream)
+}
+
+priv fn head(status: u16) -> gateway.surface.News {
+    let named: fn(str) -> gateway.desk.Header = { name => gateway.desk.Header { name: name.clone(), value: "1" } }
+    .Head { status, headers: [named("x-llmgateway-cache"), named("x-llmgateway-prompt-id"), named("ratelimit-limit"), named("x-other")] }
+}
+
+test "a finished stream is stored before its last event" {
+    provide { std.sys.Random.Fixed } {
+        let s = started(true, true, true)
+        let seen = Seen {}
+        tell(mut s, head(200), mut seen)
+        assert seen.status == 200 && seen.lines.starts_with("x-llmgateway-cache: 1\r\nx-llmgateway-prompt-id: 1\r\nratelimit-limit: 1\r\ncache-control: no-cache\r\n")
+        tell(mut s, .Piece(std.bytes.of_str("$SAID$DONE")), mut seen)
+        assert seen.text.contains("response.output_text.done") && !seen.text.contains("event: response.completed")
+        assert !seen.is_over && seen.tasks.len() == 1 && seen.tasks[0].what is .Stream(_) && seen.tasks[0].about.turn.is_some()
+        // What the chat still says, and a pause, change nothing.
+        tell(mut s, .Whole, mut seen)
+        assert !seen.is_over && seen.tasks.len() == 1
+        tell(mut s, .Errand(.Response(.Done)), mut seen)
+        assert seen.is_over && seen.text.contains("event: response.completed")
+    }
+}
+
+test "without storage the last event comes at once" {
+    provide { std.sys.Random.Fixed } {
+        let s = started(true, false, false)
+        let seen = Seen {}
+        tell(mut s, head(200), mut seen)
+        tell(mut s, .Tick, mut seen)
+        assert seen.text == ": ping\n"
+        tell(mut s, .Piece(std.bytes.of_str("$SAID$DONE")), mut seen)
+        assert seen.is_over && seen.tasks.is_empty() && seen.text.contains("event: response.completed")
+    }
+}
+
+test "a stream that fails gives the room in its conversation back" {
+    provide { std.sys.Random.Fixed } {
+        for has_turn in [true, false] {
+            let s = started(true, true, has_turn)
+            let seen = Seen {}
+            tell(mut s, head(200), mut seen)
+            tell(mut s, .Piece(std.bytes.of_str(SAID)), mut seen)
+            tell(mut s, .Broken("terminated"), mut seen)
+            assert seen.text.contains("event: response.failed") && seen.is_over == !has_turn
+            assert seen.tasks.len() == (if has_turn { 1u64 } else { 0u64 })
+            if !has_turn { continue }
+            assert seen.tasks[0].what is .Nothing
+            tell(mut s, .Errand(.Failed("trap")), mut seen)
+            assert seen.is_over
+        }
+    }
+}
+
+test "a whole answer is made by a thread, and one that breaks off is a 500" {
+    provide { std.sys.Random.Fixed } {
+        let s = started(false, true, false, true)
+        let seen = Seen {}
+        tell(mut s, head(400), mut seen)
+        tell(mut s, .Piece(b"{\"a\""), mut seen)
+        tell(mut s, .Piece(b":1}"), mut seen)
+        tell(mut s, .Whole, mut seen)
+        assert seen.status == 0 && seen.tasks.len() == 1
+        assert if seen.tasks[0].what is .Answer { status, body } { status == 400 && std.bytes.eq(body, "{\"a\":1}") } else { false }
+        tell(mut s, .Errand(.Response(.Said { status: 400, body: std.bytes.Bytes.from_vec(std.bytes.of_str("{}")) })), mut seen)
+        assert seen.is_over && seen.status == 400 && seen.text == "{}" && seen.lines == "content-type: application/json\r\nratelimit-limit: 1\r\n"
+
+        let broken = started(false, true, false)
+        let end = Seen {}
+        tell(mut broken, .Broken("terminated"), mut end)
+        assert end.is_over && end.status == 500 && end.tasks.is_empty()
+
+        let turned = started(false, true, true)
+        let last = Seen {}
+        tell(mut turned, .Broken("terminated"), mut last)
+        assert !last.is_over && last.tasks.len() == 1
+        tell(mut turned, .Errand(.Response(.Done)), mut last)
+        assert last.is_over && last.status == 500
+    }
+}

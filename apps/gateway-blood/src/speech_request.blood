@@ -1,0 +1,374 @@
+/// What a request for speech asks for, what of it the model cannot do, and how its provider is asked: the pure half of
+/// `apps/gateway/src/speech/speech.ts` before the call, with `music.ts`.
+namespace gateway.speech_request
+
+pub struct Ask {
+    pub model: str,
+    pub input: str,
+    /// `stream_format: "sse"`: the audio comes as events, the last of which says what it cost.
+    pub wants_events: bool = false,
+    pub voice: Option<str> = .None,
+    pub format: Option<str> = .None,
+    pub speed: Option<f64> = .None,
+    pub language: Option<str> = .None,
+    pub instructions: Option<str> = .None,
+}
+
+/// What zod found wrong with the body, or what it asks for.
+pub enum Reading {
+    Right(Ask),
+    Wrong(Vec<gateway.zod.Issue>),
+}
+
+/// Reads the body with `speechRequestSchema`.
+pub fn read(body: gateway.value.Value) -> Reading fails { gateway.zod.Broken } {
+    let schema = gateway.zod.Schema.load(gateway.speech_rules.BODY)?
+    let found = gateway.zod.parse(schema, body, gateway.zod.no_hooks())
+    if !found.issues.is_empty() { return .Wrong(found.issues.clone()) }
+    .Right(Ask {
+        model: said(found.value, "model") ?? "",
+        input: said(found.value, "input") ?? "",
+        wants_events: gateway.value.says(found.value, "stream_format", "sse"),
+        voice: said(found.value, "voice"),
+        format: said(found.value, "response_format"),
+        speed: if gateway.value.get(found.value, "speed") is .Some(.Number(x)) { .Some(x) } else { .None },
+        language: said(found.value, "language"),
+        instructions: said(found.value, "instructions"),
+    })
+}
+
+priv fn said(body: gateway.value.Value, key: str) -> Option<str> { if gateway.value.text_at(body, key) is .Some(value) { .Some(value.to_owned()) } else { .None } }
+
+/// How a provider is asked and how it answers.
+@derive(Copy, Eq, Show)
+pub enum Api {
+    /// OpenAI's speech API, which Azure, Groq, Together and DeepInfra serve too. The answer is the audio.
+    OpenAi,
+    /// Its answer is the audio as well.
+    ElevenLabs,
+    /// The audio is base64 in JSON.
+    Mistral,
+    /// DeepInfra's own API, for models that need to know the language. Base64 in JSON.
+    DeepInfra,
+    /// The JSON says where the audio is.
+    DashScope,
+    /// Gemini, with samples in base64 in JSON.
+    Google,
+    /// Lyria, with a song in base64 in JSON.
+    Music,
+}
+
+/// What follows from the request and the mapping that serves it.
+pub struct Plan {
+    pub api: Api,
+    pub provider: str,
+    /// The model's name at the provider.
+    pub upstream_model: str,
+    pub on_vertex: bool,
+    /// `wav`, `pcm`, `mp3`, `opus`, `aac` or `flac`.
+    pub format: str,
+    /// As the provider writes it.
+    pub voice: str,
+    /// The voice is an id the caller took from ElevenLabs, none of ours.
+    pub is_raw_voice: bool,
+    /// The provider is asked for events, which end with the tokens it counted. The others bill by characters.
+    pub upstream_events: bool,
+}
+
+/// The answer is the audio itself, in the format asked for.
+pub fn Plan.passes_through(p: Plan) -> bool { p.api is .OpenAi | .ElevenLabs }
+
+pub fn Plan.answers_base64(p: Plan) -> bool { p.api is .Mistral | .DeepInfra }
+
+priv fn bad(message: str, param: str, code: str) -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status: 400, message: message.clone(), kind: .Some("invalid_request_error"), param: .Some(param.clone()), code: .Some(code.clone()), is_told: true }
+}
+
+pub fn no_such_model(requested: str) -> gateway.auth.Refusal { bad("Speech generation model not found: $requested", "model", "model_not_found") }
+
+priv fn api_of(provider: str, facts: gateway.audio.Facts) -> Option<Api> {
+    match provider {
+        "openai" | "azure" | "groq" | "together-ai" => .Some(.OpenAi),
+        "deepinfra" => .Some(if facts.languages.is_some() { .DeepInfra } else { .OpenAi }),
+        "elevenlabs" => .Some(.ElevenLabs),
+        "alibaba" => .Some(.DashScope),
+        "mistral" => .Some(.Mistral),
+        "google-ai-studio" | "google-vertex" => .Some(if facts.music { .Music } else { .Google }),
+        _ => .None,
+    }
+}
+
+/// The formats a provider answers with, and what a caller reads who asked for another one.
+priv fn formats_of(provider: str, api: Api, song: str, model: str) -> (Vec<str>, str) {
+    if api is .Music { return ([song.clone()], " $model only supports '$song'.") }
+    match provider {
+        "groq" => (["wav"], " Groq speech models only support 'wav'."),
+        "together-ai" => (["mp3", "wav", "pcm"], " Together speech models support 'mp3', 'wav' and 'pcm'."),
+        "mistral" => (["mp3", "wav", "pcm", "flac", "opus"], " Mistral speech models support 'mp3', 'wav', 'pcm', 'flac' and 'opus'."),
+        "deepinfra" => (["mp3", "wav", "pcm", "flac", "opus"], " DeepInfra speech models support 'mp3', 'wav', 'pcm', 'flac' and 'opus'."),
+        "openai" | "azure" => (["mp3", "opus", "aac", "flac", "wav", "pcm"], ""),
+        "elevenlabs" => (["mp3", "wav", "pcm", "opus"], " ElevenLabs supports 'mp3', 'wav', 'pcm' and 'opus'."),
+        "alibaba" => (["wav"], " Qwen TTS models only support 'wav'."),
+        _ => (["wav", "pcm"], " Gemini speech models only support 'wav' and 'pcm'."),
+    }
+}
+
+/// `toLowerCase()` as far as it can make a name of ours out of another text: all of those are ASCII, and the Kelvin sign
+/// is the only character beyond it that lowers to a letter of it.
+priv fn lowered(text: str) -> str { std.text.ascii_lower_str(text).replace("\u{212A}", "k") }
+
+priv fn listed(names: Vec<str>) -> str {
+    let out: str = ""
+    for name in names {
+        if !out.is_empty() { out.push(", ") }
+        out.push(name)
+    }
+    out
+}
+
+/// Where the provider is when neither the credential nor [[gateway.calls]] says so, which knows DashScope only by region.
+pub fn usual_base(p: Plan) -> Option<str> { if p.api is .DashScope { .Some("https://dashscope-intl.aliyuncs.com") } else { .None } }
+
+priv fn is_voice_id(text: str) -> bool {
+    if text.len() != 20 { return false }
+    for b in std.bytes.of_str(text) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return false } }
+    true
+}
+
+/// Checks the request against what the mapping can do, in the order TypeScript does.
+pub fn plan(ask: Ask, model: str, mapping: gateway.types.Mapping, facts: gateway.audio.Facts) -> Plan fails { gateway.auth.Refusal } {
+    let provider = mapping.provider_id.clone()
+    let .Some(api) = api_of(provider, facts) else { fail bad("Speech generation is not supported for provider $provider.", "model", "unsupported_provider") }
+    let on_vertex = provider == "google-vertex"
+    let song = if on_vertex { "wav" } else { "mp3" }
+    let usual = match api {
+        .Music => song,
+        .OpenAi => if provider == "groq" { "wav" } else { "mp3" },
+        .ElevenLabs | .Mistral | .DeepInfra => "mp3",
+        .DashScope | .Google => "wav",
+    }
+    let format: str = if ask.format is .Some(wanted) { wanted.clone() } else { usual.clone() }
+    let (allowed, words) = formats_of(provider, api, song, model)
+    if !allowed.any({ known => known == format }) { fail bad("Unsupported response_format '$format'.$words", "response_format", "unsupported_response_format") }
+
+    // An empty voice counts as none here.
+    if facts.text_prompt && !(ask.voice ?? "").is_empty() { fail bad("Model $model has no preset voices. Describe the voice in 'instructions' instead.", "voice", "unsupported_voice") }
+    let preset: Option<str> = .None
+    let is_raw_voice = false
+    if ask.voice is .Some(wanted) {
+        // The same voice can be spelled differently per provider, so any case will do and the mapping's own is sent.
+        let name = lowered(wanted)
+        for voice in facts.voices { if preset.is_none() && std.text.ascii_lower_str(voice.name) == name { preset = .Some(voice.name.clone()) } }
+        is_raw_voice = api is .ElevenLabs && is_voice_id(wanted)
+        if !facts.voices.is_empty() && preset.is_none() && !is_raw_voice {
+            let names: Vec<str> = []
+            for voice in facts.voices { names.push(voice.name.clone()) }
+            fail bad("Unsupported voice '$wanted' for model $model. Supported voices: ${listed(names)}.", "voice", "unsupported_voice")
+        }
+    }
+    if ask.language is .Some(wanted) && facts.languages is .Some(known) && !known.any({ one => one == wanted }) {
+        fail bad("Unsupported language '$wanted' for model $model. Supported languages: ${listed(known)}.", "language", "unsupported_language")
+    }
+    let voice = preset.clone()
+    if voice.is_none() { voice = ask.voice.clone() }
+    if voice.is_none() && facts.voices.get_view(0) is .Some(first) { voice = .Some(first.name.clone()) }
+    Plan {
+        api,
+        provider,
+        upstream_model: mapping.external_id.clone(),
+        on_vertex,
+        format,
+        voice: voice ?? (if api is .OpenAi { "alloy" } else { "Kore" }),
+        is_raw_voice,
+        upstream_events: api is .OpenAi && facts.input_character_price.is_none(),
+    }
+}
+
+/// `$before$input` when there are instructions, and the input alone when there are none.
+priv fn prefixed(ask: Ask) -> str {
+    let how = ask.instructions ?? ""
+    if how.is_empty() { ask.input.clone() } else { "$how: ${ask.input}" }
+}
+
+priv fn text(key: str, value: str) -> gateway.value.Field { gateway.value.named(key, .Text(value.clone())) }
+
+/// The body of the request to the provider. `model` is [[Plan.upstream_model]], unless an Azure key has its own name for
+/// it.
+pub fn body(p: Plan, ask: Ask, facts: gateway.audio.Facts, model: str) -> gateway.value.Value {
+    let how = ask.instructions ?? ""
+    match p.api {
+        .OpenAi => {
+            let fields: Vec<gateway.value.Field> = [text("model", model), text("input", ask.input), text("voice", p.voice), text("response_format", p.format)]
+            // DeepInfra takes the speed and ignores it.
+            if ask.speed is .Some(speed) && p.provider != "groq" && p.provider != "deepinfra" { fields.push(gateway.value.named("speed", .Number(speed))) }
+            if p.upstream_events {
+                if !how.is_empty() { fields.push(text("instructions", how)) }
+                fields.push(text("stream_format", "sse"))
+            }
+            .Object(move fields)
+        },
+        .Mistral => .Object([text("model", model), text("input", ask.input), text("voice_id", p.voice), text("response_format", p.format)]),
+        .DeepInfra => {
+            let language = ask.language.clone()
+            if language.is_none() && facts.languages is .Some(known) { language = known.get_cloned(0) }
+            .Object([
+                text("text", ask.input),
+                gateway.value.named("language_id", if language is .Some(found) { .Text(found) } else { .Undefined }),
+                text("response_format", p.format),
+            ])
+        },
+        .ElevenLabs => {
+            let fields: Vec<gateway.value.Field> = [text("text", ask.input), text("model_id", model)]
+            if ask.speed is .Some(speed) { fields.push(gateway.value.named("voice_settings", .Object([gateway.value.named("speed", .Number(speed))]))) }
+            .Object(move fields)
+        },
+        .DashScope => {
+            let input: Vec<gateway.value.Field> = if facts.text_prompt {
+                [
+                    text("text_prompt", if how.is_empty() { ask.input.clone() } else { "Speaker: $how. Lines: \"${ask.input}\"" }),
+                    text("format", p.format),
+                    gateway.value.named("sample_rate", .Number(24_000.0)),
+                    gateway.value.named("channels", .Number(1.0)),
+                ]
+            } else {
+                [text("text", ask.input), text("voice", p.voice), text("format", p.format), gateway.value.named("sample_rate", .Number(24_000.0))]
+            }
+            .Object([text("model", model), gateway.value.named("input", .Object(move input))])
+        },
+        .Music => {
+            if p.on_vertex {
+                .Object([
+                    gateway.value.named("instances", .List([.Object([text("prompt", prefixed(ask))])])),
+                    gateway.value.named("parameters", .Object([gateway.value.named("sample_count", .Number(1.0))])),
+                ])
+            } else {
+                .Object([text("model", model), text("input", prefixed(ask))])
+            }
+        },
+        .Google => {
+            let part: Vec<gateway.value.Field> = [text("text", if facts.style_metadata { ask.input.clone() } else { prefixed(ask) })]
+            if facts.style_metadata && !how.is_empty() { part.push(gateway.value.named("speechMetadata", .Object([text("style", how)]))) }
+            let voice: gateway.value.Value = .Object([gateway.value.named("prebuiltVoiceConfig", .Object([text("voiceName", p.voice)]))])
+            .Object([
+                gateway.value.named("contents", .List([.Object([text("role", "user"), gateway.value.named("parts", .List([.Object(move part)]))])])),
+                gateway.value.named("generationConfig", .Object([
+                    gateway.value.named("responseModalities", .List([.Text("AUDIO")])),
+                    gateway.value.named("speechConfig", .Object([gateway.value.named("voiceConfig", move voice)])),
+                ])),
+            ])
+        },
+    }
+}
+
+/// Where Vertex runs the model, for the URL.
+pub struct Vertex {
+    pub project: Option<str> = .None,
+    pub place: str = "global",
+    pub is_oauth: bool = false,
+}
+
+/// The URL the provider is asked at. `base` has no slash at its end, `open_ai_path` is what stands between it and
+/// OpenAI's paths.
+pub fn url(p: Plan, facts: gateway.audio.Facts, base: str, open_ai_path: str, token: str, vertex: Vertex) -> str {
+    match p.api {
+        .DeepInfra => "${if base.ends_with("/v1/openai") { base[..(base.len() - 10)].clone() } else { base.clone() }}/v1/inference/${p.upstream_model}",
+        .OpenAi => if p.provider == "deepinfra" { "$base/audio/speech" } else { "$base$open_ai_path/audio/speech" },
+        .ElevenLabs => {
+            let id = p.voice.clone()
+            for voice in facts.voices { if voice.name == p.voice && voice.id is .Some(own) { id = own.clone() } }
+            let output = match p.format {
+                "wav" => "wav_32000",
+                "pcm" => "pcm_32000",
+                "opus" => "opus_48000_128",
+                _ => "mp3_44100_128",
+            }
+            "$base/v1/text-to-speech/${encoded(id)}?output_format=$output"
+        },
+        .DashScope => "$base/api/v1/services/audio/tts/SpeechSynthesizer",
+        .Mistral => "$base/v1/audio/speech",
+        .Google | .Music if p.on_vertex => {
+            let action = if p.api is .Music { "predict" } else { "generateContent" }
+            let access: str = if vertex.is_oauth { "" } else { "?key=${encoded(token)}" }
+            "$base${gateway.calls.vertex_model_path(p.upstream_model, vertex.project, vertex.place)}:$action$access"
+        },
+        .Music => "$base/v1beta/interactions?key=${encoded(token)}",
+        .Google => "$base/v1beta/models/${p.upstream_model}:generateContent?key=${encoded(token)}",
+    }
+}
+
+priv fn encoded(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.endpoint.push_encoded(mut out, value)
+    out.into_str_lossy()
+}
+
+/// The type of a file in this format.
+pub fn content_type(format: str) -> str {
+    match format {
+        "opus" => "audio/opus",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "pcm" => "audio/pcm",
+        _ => "audio/mpeg",
+    }
+}
+
+/// The type of an answer that passes through. `given` is what the provider said.
+pub fn answer_type(p: Plan, ask: Ask, given: Option<str>) -> str {
+    if ask.wants_events { return "text/event-stream" }
+    if !p.upstream_events && given is .Some(own) { return own.clone() }
+    content_type(p.format)
+}
+
+/// Whether what passes through are bare samples, as asked or as the provider says.
+pub fn is_pcm(p: Plan, given: Option<str>) -> bool {
+    if p.format == "pcm" { return true }
+    if given is .Some(own) { std.text.ascii_lower_str(own).starts_with("audio/pcm") } else { false }
+}
+
+/// What a request cost, in USD.
+@derive(Copy, Eq, Show)
+pub struct Charge {
+    pub input: f64 = 0.0,
+    pub output: f64 = 0.0,
+    pub request: f64 = 0.0,
+    pub cost: f64 = 0.0,
+}
+
+/// Units times price, added up exactly and rounded once at the end. A price the catalogue does not name is nothing.
+pub fn charge(input: f64, input_price: Option<str>, output: f64, output_price: Option<str>, request_price: Option<str>) -> Charge {
+    let of_input = gateway.scores.Num.from_f64(input).times(price(input_price))
+    let of_output = gateway.scores.Num.from_f64(output).times(price(output_price))
+    let of_request = price(request_price)
+    Charge { input: of_input.to_f64(), output: of_output.to_f64(), request: of_request.to_f64(), cost: of_input.plus(of_output).plus(of_request).to_f64() }
+}
+
+priv fn price(text: Option<str>) -> gateway.scores.Num { if text is .Some(found) { gateway.scores.Num.parse(found) ?? gateway.scores.ZERO } else { gateway.scores.ZERO } }
+
+/// `mapping.outputAudioPrice ?? mapping.outputPrice`.
+pub fn output_price(facts: gateway.audio.Facts) -> Option<str> { if facts.output_audio_price.is_some() { facts.output_audio_price.clone() } else { facts.output_price.clone() } }
+
+/// What audio that passes through costs, by the tokens of the last event or by the characters read.
+pub fn streamed_charge(p: Plan, ask: Ask, facts: gateway.audio.Facts, is_billable: bool, input_tokens: Option<f64>, output_tokens: Option<f64>) -> Charge {
+    let units = gateway.halves.len(ask.input)
+    let input: f64 = if !is_billable {
+        0.0
+    } else if p.upstream_events {
+        input_tokens ?? ((units + 3) / 4).to_f64()
+    } else {
+        units.to_f64()
+    }
+    let input_price = if p.upstream_events { facts.input_price.clone() } else { facts.input_character_price.clone() }
+    charge(input, input_price, output_tokens ?? 0.0, output_price(facts), if is_billable { facts.request_price.clone() } else { .None })
+}
+
+/// `Array.from(input).length`: characters, with half of one counted as one.
+pub fn characters(input: str) -> u64 {
+    let n: u64 = 0
+    for _ in gateway.halves.joined(input).chars() { n += 1 }
+    n
+}
+
+/// `[audio: 5 bytes, audio/wav]`, which stands for the audio in the log.
+pub fn logged(bytes: u64, content_type: str) -> gateway.value.Value { .Text("[audio: $bytes bytes, $content_type]") }

@@ -1,0 +1,179 @@
+/// Chats a thread asks this process for: [[chat]] when it needs the answer itself, [[ride]] when only the client does.
+namespace gateway.desk
+
+/// What the chat behind [[chat]] or [[ride]] has to know of the request it is made for, see `api-origin.ts`.
+pub struct Inner {
+    /// `messages`, `responses`, `images` or `ai-sdk`.
+    pub origin: str,
+    pub has_cache_markers: bool = false,
+    /// It goes on when its caller is gone and may outlive its request, so it takes a slot of its own.
+    pub is_detached: bool = false,
+    /// Its caller passes no signal: when the client leaves the chat runs to its end all the same.
+    pub outlives_client: bool = false,
+    /// Id of the log row, for a caller that names its answer by it (`responses-context.ts`).
+    pub log_id: Option<str> = .None,
+    /// The trace of the request it is made for, [[Call.trace_id]]. [[ride]] fills it in.
+    pub trace_id: Option<str> = .None,
+    /// The span it lies in, that of the same request.
+    pub span: str = "",
+    /// Set for a chat of a loop of searches.
+    pub round: Option<gateway.search_loop.Round> = .None,
+    /// What the chats before it have held for the same request, and the tier of the organization if one has found it out.
+    pub shared: Option<gateway.search_chat.Shared> = .None,
+    pub tier: Option<gateway.limits.Tier> = .None,
+    /// It answers a thread that waits for it in [[chat]], and leaves it what it still holds of the organization's money.
+    pub is_called: bool = false,
+}
+
+/// Puts it into the trace of the request it is made for, unless it is in one.
+priv fn Inner.belong(mut i: Inner, trace: gateway.trace.Trace) {
+    if trace.id.is_empty() { return }
+    if i.trace_id is .None { i.trace_id = .Some(trace.id.clone()) }
+    if i.trace_id is .Some(id) && id == trace.id { i.span = trace.span.clone() }
+}
+
+/// On the answer to an inner request once it left a row in the log, whatever became of it. Without this line a refusal is
+/// the caller's to log, as a request to its own endpoint (`request-log-context.ts`).
+pub const LOGGED: str = "x-internal-logged"
+
+/// What a chat tells [[chat]] ahead of its answer, followed by the command for Redis, as JSON, that gives back the money it
+/// holds. TypeScript runs it once the client has its answer or is gone, behind the slots of the organization
+/// (`inflight-scope.ts`).
+pub const LENT: str = "HTTP/1.1 103 Early Hints\r\nx-internal-lent: "
+
+priv fn asked(move headers: Vec<Header>, move body: std.bytes.Bytes, heeds_client: bool, path: str = "/v1/chat/completions") -> Request {
+    Request { method: "POST", url: "http://localhost$path", headers, body: .Bytes(body), heeds_client, is_inner: true }
+}
+
+/// The same as an HTTP request.
+priv fn written(move headers: Vec<Header>, move body: std.bytes.Bytes, path: str = "/v1/chat/completions") -> std.bytes.Bytes {
+    let ask = asked(move headers, move body, false, path)
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, ask, "", target_of(ask.url) ?? Target { is_secure: false, host: "", port: 80, authority: "localhost", path: "/" }, false)
+    if ask.body is .Bytes(all) { out.push_bytes(all) }
+    out
+}
+
+/// A connection of this thread's to a reactor, which serves the chat asked for on it. None without a free descriptor.
+priv fn line_to_chat(mut d: Desk, inner: Inner) -> Option<gateway.upstream.Link> needs { Host } {
+    let .Some(ends) = socket_pair() else { return .None }
+    let link = gateway.upstream.Link { fd: ends.mine }
+    own(d, link)
+    let reactor = d.seat % d.cfg.reactors
+    let _ = d.world.boxes[reactor].done.send(.Inner { fd: ends.theirs, inner: inner.clone() })
+    d.world.boxes[reactor].ring()
+    .Some(link)
+}
+
+/// Asks this process for a chat, as `app.request("/v1/chat/completions")` does: it goes to a reactor through a pair of
+/// sockets and never leaves the process. `headers` are those of the client that matter to it, its key among them.
+pub fn chat(mut d: Desk, move headers: Vec<Header>, move body: std.bytes.Bytes, inner: Inner, total_ms: Option<u64> = .None) -> Response needs { Host } fails { Failed, Left } {
+    let told = inner.clone()
+    told.is_called = !inner.is_detached
+    told.belong(d.trace)
+    let .Some(link) = line_to_chat(mut d, told) else { fail Failed { cause: .Reset } }
+    let request = asked(move headers, move body, !inner.is_detached && !inner.outlives_client)
+    d.hears_client = true
+    defer d.hears_client = false
+    ask_over(mut d, link, request, "", if total_ms is .Some(ms) { std.sys.Clock.now() + ms * 1_000_000 } else { std.u64.MAX })?
+}
+
+/// Takes every [[LENT]] off the front of what a chat has sent. `false`: one of them has not arrived whole.
+priv fn take_lent(d: Desk, mut rx: std.bytes.Bytes) -> bool {
+    let mark: [u8] = LENT
+    loop {
+        let n = std.num.min(rx.len(), 14)
+        if !std.bytes.eq(rx.view_of()[..n], mark[..n]) { return true }
+        let end = std.bytes.find(rx, 0, rx.len(), "\r\n\r\n")
+        if n < 14 || end == rx.len() || end < mark.len() { return n == 0 }
+        let read: Option<gateway.value.Value> = try gateway.value.parse(rx.view_of()[mark.len()..end])
+        rx.consume(end + 4)
+        let .Some(.List(words)) = read else { continue }
+        let args: Vec<str> = []
+        for word in words { if word is .Text(text) { args.push(text.clone()) } }
+        hold(d) { mut h => h.slots.push(args.clone()) }
+    }
+}
+
+/// Asks this process for a chat and leaves the client to a reactor, which sends it what `surface` makes of the answer, see
+/// [[gateway.ride]]. The thread is free then and hears of neither again: the handler returns and does nothing more.
+/// `c.lines` go into the answer.
+pub fn ride(mut d: Desk, mut c: Call, move headers: Vec<Header>, move body: std.bytes.Bytes, move inner: Inner, move surface: gateway.surface.Surface) needs { Host } {
+    if !(c.told is .Nothing) || d.client.fd < 0 { return }
+    let request = written(move headers, move body)
+    // Bytes nobody has read are in the way of the next request.
+    let is_kept = c.is_kept && !c.has_body
+    c.has_body = false
+    c.told = .Everything
+    let told = inner
+    told.belong(d.trace)
+    let is_gone = d.client.is_gone
+    let Handed { fd, reactor, rx, is_counted, slots } = take(mut d)
+    let ride = gateway.ride.Ride { fd, rx, is_kept, is_gone, is_counted, slots, lines: c.lines.clone(), request, inner: told, surface, trace: d.trace.clone(), root: std.mem.take(mut c.root), behind: left_behind(mut c) }
+    let _ = d.world.boxes[reactor].done.send(.Ride(ride))
+    d.world.boxes[reactor].ring()
+}
+
+/// What the middlewares still need of the [[Call]] whose answer a reactor gives, see [[settle_ride]]. It has no form,
+/// because Blood lets no test open a [[Desk]] by [[World]] once a value of any depth is in what reactors are sent.
+pub struct Behind {
+    method: str,
+    path: str,
+    query: str,
+    headers: Vec<Header>,
+    client_ip: Option<str>,
+    trace_id: str,
+    started_ms: i64,
+    lines: str,
+    is_logged: bool,
+    chain: Option<(str, str)>,
+    origin: Option<str>,
+    head: gateway.heads.Head,
+    asked: Option<std.bytes.Bytes>,
+    is_settled: bool,
+}
+
+priv fn left_behind(mut c: Call) -> Behind {
+    Behind {
+        method: c.method.clone(),
+        path: c.path.clone(),
+        query: c.query.clone(),
+        headers: std.mem.replace(mut c.headers, []),
+        client_ip: c.client_ip.clone(),
+        trace_id: c.trace_id.clone(),
+        started_ms: c.started_ms,
+        lines: c.lines.clone(),
+        is_logged: c.is_logged,
+        chain: c.chain.clone(),
+        origin: c.origin.clone(),
+        head: c.head,
+        asked: std.mem.replace(mut c.asked, .None),
+        is_settled: c.is_settled,
+    }
+}
+
+/// An answer that waits for what [[settle]] does with it.
+pub struct Settlement {
+    pub call: Behind,
+    pub status: u16,
+    /// Its header lines and, when it is no stream, its body.
+    pub lines: str,
+    pub body: std.bytes.Bytes,
+}
+
+/// Whether the middlewares have work with an answer of that status to a ride. A row says already how it went if the chat
+/// left one, see [[LOGGED]].
+pub fn needs_settling(call: Behind, status: u16, is_logged: bool, logs_access: bool) -> bool {
+    if call.is_settled { return false }
+    (logs_access && gateway.gates.writes_access(call.path, status)) || (call.origin.is_some() && !call.is_logged && !is_logged && status >= 400 && status < 500)
+}
+
+/// Settles the answer to a ride on a thread of the desk. The lines every answer of the request gets come back, with the id
+/// a row may have given it.
+pub fn settle_ride(mut d: Desk, move settlement: Settlement) -> str needs { Host } {
+    let Settlement { call, status, lines, body } = move settlement
+    let Behind { method, path, query, headers, client_ip, trace_id, started_ms, lines: every, is_logged, chain, origin, head, asked, is_settled } = move call
+    let c = Call { method, path, query, headers, client_ip, trace_id, started_ms, lines: every, told: .Everything, is_logged, chain, origin, head, has_body: false, asked, is_settled }
+    let _ = settle(mut d, mut c, status, body, lines)
+    c.lines
+}

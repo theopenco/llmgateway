@@ -1,0 +1,249 @@
+/// What `robust_tests.blood` does with bytes, with the bodies of chats, the answers of providers and their streams: recorded
+/// ones, damaged in their bytes and in their values, on the way to and from every API that is spoken.
+namespace gateway.robust
+
+/// Texts that stand for a value where another was expected.
+priv const VALUES: [str; 18] = [
+    "null", "true", "false", "\"\"", "\"a\"", "[]", "{}", "[null]", "[{}]", "{\"a\":1}", "\"\\ud83d\"", "\"\\u0000\"", "\"1\"", "\"<think>\"", "[[[[]]]]", "\"\u{1F600}\"", "{\"text\":5}", "[1,\"a\",{\"type\":\"text\"}]",
+]
+
+/// Pieces of JSON and of streams that mean something to somebody.
+priv const PIECES: [str; 40] = [
+    "data: ", "data:", "\n\n", "\r\n\r\n", "\n", "event: error\n", ": ping\n\n", "data: [DONE]\n\n", "{", "}", "[", "]", ",", ":", "\"", "\\", "\"index\":7,", "\"index\":18446744073709551615,", "\"index\":-1,", "\"finish_reason\":\"stop\",",
+    "\"finish_reason\":\"content_filter\",", "\"usage\":{\"prompt_tokens\":18446744073709551615,\"completion_tokens\":1e300,\"total_tokens\":-5},", "\"usage\":{\"prompt_tokens\":9007199254740991,\"completion_tokens\":9007199254740991,\"prompt_tokens_details\":{\"cached_tokens\":9007199254740991,\"cache_write_tokens\":9007199254740991}},",
+    "\"tool_calls\":[{\"index\":4000000000,\"id\":\"a\",\"function\":{\"name\":\"f\",\"arguments\":\"{\"}}],", "\"delta\":{\"content\":\"<think>\"},", "\"content\":\"</think>x\",", "\"reasoning_content\":\"a\",", "\"error\":{\"message\":\"no\",\"code\":429},", "\"choices\":[],", "\"candidates\":[{}],",
+    "\"output\":[{}],", "\"inputTokens\":1e19,", "\"candidatesTokenCount\":1e300,", "\"output_tokens\":1e308,", "\"cache_read_input_tokens\":9007199254740991,", "\u{2028}", "\\ud83d", "\\u0000", "\u{FEFF}", "```json\\n",
+]
+
+/// `json` with one of its values changed for another: what follows a colon up to the next comma or bracket, or a whole text.
+fn Maker.twisted(mut m: Maker, json: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let start = std.bytes.find_byte(json, m.below(json.len() + 1), json.len(), ':') + 1
+    if start >= json.len() {
+        out.push_bytes(json)
+        return out
+    }
+    let end = start
+    if json[start] == '"' {
+        end = std.num.min(std.bytes.find_byte(json, start + 1, json.len(), '"') + 1, json.len())
+    } else {
+        while end < json.len() && !(json[end] is ',' | '}' | ']' | '\n') { end += 1 }
+    }
+    out.push_bytes(json[..start])
+    out.push_str(if m.flips() { m.number() } else { m.pick(VALUES) })
+    out.push_bytes(json[end..])
+    out
+}
+
+/// Damage of every kind.
+fn Maker.changed(mut m: Maker, from: [u8]) -> std.bytes.Bytes {
+    if m.below(12) == 0 { return m.damaged(from, PIECES) }
+    let out = m.twisted(from)
+    for _ in 0..m.below(4) { out = m.twisted(out) }
+    if m.below(4) == 0 { m.damaged(out, PIECES) } else { out }
+}
+
+/// Adds every text in `node` that a provider or a client could have sent.
+priv fn collect(node: std.json.DocNode, mut into: Vec<str>, depth: u64) {
+    if depth > 12 || into.len() >= 4_000 { return }
+    if node.as_str() is .Some(text) {
+        if text.len() > 40 && text.len() < 6_000 && (text.starts_with("{") || text.contains("data:")) { into.push(text) }
+        return
+    }
+    let items = node.elems()
+    while items.next(node) is .Some(item) { collect(item, mut into, depth + 1) }
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) { collect(field.value, mut into, depth + 1) }
+}
+
+/// The texts of recordings.
+fn recorded_in(names: [str]) -> Vec<str> needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all: Vec<str> = []
+    for name in names {
+        let found: Vec<str> = []
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/$name.json")?)?
+        collect(doc.root(), mut found, 0)
+        all.append_move(move found)
+    }
+    assert all.len() > 50
+    all
+}
+
+/// One route for each way a provider is spoken to, with its prices.
+fn routes() -> Vec<(gateway.types.Route, gateway.costs.Prices)> needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad, gateway.catalogue.Invalid } {
+    let found: Vec<(gateway.types.Route, gateway.costs.Prices)> = []
+    let seen: Vec<str> = []
+    for name in ["odd", "anthropic", "transform-providers", "transform-tools", "search"] {
+        let catalogue = gateway.catalogue.parse(std.sys.Fs.read("testdata/$name-catalogue.json")?)?
+        let table = gateway.route.Table.take(mut catalogue)
+        for i in 0..table.routes.len() {
+            let route = table.routes[i]
+            let key = "${route.provider_id} ${gateway.completion.transport_of(route)} ${route.mapping.framed}"
+            if seen.contains(key) { continue }
+            seen.push(key)
+            found.push((route.clone(), table.prices[i].clone()))
+        }
+    }
+    found
+}
+
+priv const ASKED: [str; 6] = [
+    "{\"model\":\"a/b\",\"user\":\"u\",\"safety_identifier\":\"s\",\"prompt_cache_key\":\"k\",\"prompt_cache_retention\":\"24h\",\"temperature\":0.5,\"top_p\":0.9,\"top_k\":5,\"seed\":7,\"max_tokens\":50,\"max_completion_tokens\":60,\"frequency_penalty\":0.1,\"presence_penalty\":0.2,\"stop\":[\"a\"],\"stream\":false,\"n\":1,\"verbosity\":\"low\",\"service_tier\":\"flex\",\"logprobs\":true,\"top_logprobs\":3,\"logit_bias\":{\"5\":1},\"metadata\":{\"a\":\"b\"},\"modalities\":[\"text\"],\"reasoning\":{\"effort\":\"low\",\"max_tokens\":2000},\"parallel_tool_calls\":true,\"image_config\":{\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\"},\"messages\":[{\"role\":\"user\",\"name\":\"n\",\"content\":[{\"type\":\"text\",\"text\":\"a\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]},{\"role\":\"assistant\",\"content\":\"b\",\"reasoning\":\"r\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"r\",\"signature\":\"s\",\"index\":0}]},{\"role\":\"user\",\"content\":\"c\"}]}",
+    "{\"model\":\"a/b\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello.\"}]}",
+    "{\"model\":\"a/b\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"json\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}}]}],\"response_format\":{\"type\":\"json_object\"},\"stream_options\":{\"include_usage\":true}}",
+    "{\"model\":\"a/b\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c\",\"content\":\"5\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}}}],\"tool_choice\":\"auto\"}",
+    "{\"model\":\"a/b\",\"stream\":true,\"n\":3,\"max_tokens\":50,\"reasoning_effort\":\"high\",\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}",
+    "{\"model\":\"a/b\",\"web_search\":true,\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"object\",\"properties\":{\"a\":{\"$$ref\":\"#/$$defs/b\"}},\"$$defs\":{\"b\":{\"type\":\"object\",\"properties\":{\"a\":{\"$$ref\":\"#/$$defs/b\"}}}}}}}}",
+]
+
+priv fn asked() -> Vec<gateway.types.ChatRequest> {
+    let all: Vec<gateway.types.ChatRequest> = []
+    for body in ASKED { if move gateway.chat_request.parse(body) is .Native(found) { all.push(found) } }
+    all
+}
+
+priv fn who(route: gateway.types.Route, stealth: bool) -> gateway.failure.Who {
+    gateway.failure.Who { provider: route.provider_id.clone(), requested_model: "a/b", model: route.model.id.clone(), stealth, platform: true }
+}
+
+/// What an answer costs, and that this is an amount.
+priv fn bill(prices: gateway.costs.Prices, usage: gateway.types.Usage, content: str, tool_text: str, ending: gateway.costs.Ending, images: u64) {
+    let settled = gateway.costs.settle(prices, usage, gateway.costs.Multiplier.full(), gateway.costs.Exchange {
+        prompt_tokens_estimate: 7,
+        prompt_text: "Say hello.",
+        completion_text: content,
+        tool_text,
+        ending,
+        retain: true,
+        sums_total: true,
+        usage_after_finish: true,
+        terms: gateway.costs.Terms { now_ms: 1_798_000_000_123, images, sent_images: images, searches: 2 },
+    })
+    if settled.costs.total is .Some(total) { assert total >= 0.0 && total.is_finite() }
+}
+
+test "streams of any shape reach an end" {
+    provide { std.sys.Host } {
+        let m = maker(1_500)
+        let streams = recorded_in(["answer-streams", "transform-streams", "transform-completions", "anthropic-streams", "google-answers", "responses-streams", "image-responses", "converse-answers"])?
+        let ways = routes()?
+        let requests = asked()
+        assert ways.len() > 20 && requests.len() == ASKED.len()
+        let ended: u64 = 0
+        while m.goes_on() {
+            let (route, prices) = ways[m.below(ways.len())].clone()
+            let request = requests[m.below(requests.len())].clone()
+            let bytes = m.changed(m.pick(streams))
+            let s = gateway.stream.Stream.for_route(request, route, 5)
+            s.now_ms = 1_798_000_000_123
+            let out = std.bytes.Bytes.new()
+            let last = gateway.stream.Progress.More
+            let from: u64 = 0
+            while from < bytes.len() && last is .More | .FirstToken {
+                let to = m.piece(bytes, from)
+                last = gateway.stream.feed(mut s, bytes.view_of()[from..to], mut out)
+                from = to
+            }
+            if last is .More | .FirstToken { last = gateway.stream.end(mut s, mut out) }
+            let verdict = gateway.stream.judge(s, 200, route.provider_id, route.model.id, s.now_ms, true)
+            bill(prices, s.usage, gateway.stream.logged_content(s), gateway.stream.tool_text(s), gateway.stream.ending(s), m.below(3))
+            let _ = gateway.stream.tool_calls(s)
+            let _ = gateway.stream.response_size(s)
+            let _ = gateway.stream.reasoning_tokens(s)
+            if last is .Done { ended += 1 }
+            if last is .Failed { gateway.stream.push_failure(mut s, mut out, m.flips(), true) }
+            if last is .Done && !verdict.failed { gateway.stream.finish(mut s, meta_of(route), gateway.types.Costs {}, s.now_ms, mut out) }
+            gateway.failure.push_event(.Reset, mut s, mut out, who(route, m.flips()))
+        }
+        assert ended > m.rounds / 20
+    }
+}
+
+priv fn meta_of(route: gateway.types.Route) -> gateway.completion.Meta {
+    gateway.completion.Meta { request_id: "r", log_id: "l", organization_id: "o", project_id: "p", label: route.label.clone(), requested_model: "a/b", used_model: route.model.id.clone(), used_provider: route.provider_id.clone(), routing: "[]" }
+}
+
+test "answers of any shape are read or turned down" {
+    provide { std.sys.Host } {
+        let m = maker(1_500)
+        let bodies = recorded_in(["answer-whole", "answer-json", "transform-completions", "anthropic-answers", "google-answers", "converse-answers", "responses-answers", "image-answers", "image-responses", "canceled-prompt"])?
+        let ways = routes()?
+        let requests = asked()
+        let good: u64 = 0
+        while m.goes_on() {
+            let (route, prices) = ways[m.below(ways.len())].clone()
+            let request = requests[m.below(requests.len())].clone()
+            let body = m.changed(m.pick(bodies))
+            match move (try gateway.completion.read_answer(body, request, route, 1_798_000_000_123, 5)) {
+                .Ok(reply) => {
+                    good += 1
+                    let _ = gateway.completion.judge(reply, gateway.completion.transport_of(route), 200)
+                    bill(prices, reply.usage, reply.content.clone() ?? "", gateway.completion.tool_text(reply), .Whole, m.below(3))
+                },
+                .Err(_) => {
+                    let failed = gateway.completion.rejection(body, 200)
+                    let out = std.bytes.Bytes.new()
+                    let _ = gateway.failure.push_answer(mut out, failed, who(route, m.flips()))
+                },
+            }
+        }
+        assert good > m.rounds / 20
+    }
+}
+
+test "errors of any shape are worded" {
+    provide { std.sys.Host } {
+        let m = maker(1_500)
+        let bodies = recorded_in(["failure-errors", "failure-answers", "account-errors", "services-errors"])?
+        let ways = routes()?
+        while m.goes_on() {
+            let (route, _) = ways[m.below(ways.len())].clone()
+            let body = m.changed(m.pick(bodies))
+            let statuses: [u64; 9] = [200, 400, 401, 403, 404, 413, 429, 500, 529]
+            let failed = gateway.retry.answered(statuses[m.below(9)], "Bad", body, m.flips(), b"retry-after: 99999999999999999999\r\n")
+            let _ = failed.blocks_identifier()
+            let out = std.bytes.Bytes.new()
+            let stealth = m.flips()
+            let _ = gateway.failure.push_answer(mut out, failed, who(route, stealth))
+            gateway.failure.push_streamed(mut out, failed, who(route, stealth))
+            gateway.failure.push_error_details(mut out, failed, true, stealth)
+            let _ = gateway.failure.response_size(failed)
+            let excused = gateway.account_errors.excused(body)
+            let _ = gateway.account_errors.hide_fields(body, stealth, excused)
+            let _ = gateway.json_error.explain(body)
+        }
+    }
+}
+
+test "requests of any shape are taken or refused, and sent on as something" {
+    provide { std.sys.Host } {
+        let m = maker(1_500)
+        let bodies = recorded_in(["request-samples", "request-bodies", "request-readings", "transform-requests", "refuse-validation", "anthropic-bodies", "google-bodies", "converse-bodies", "responses-bodies", "contents-bodies"])?
+        let ways = routes()?
+        let taken: u64 = 0
+        while m.goes_on() {
+            let body = match m.below(4) {
+                0 => m.changed(m.pick(bodies)),
+                1 => m.changed(m.pick(ASKED)),
+                _ => m.twisted(m.pick(ASKED)),
+            }
+            let _ = gateway.refuse.raw(body)
+            let parsed = gateway.chat_request.parse(body)
+            let .Native(found) = parsed else { continue }
+            taken += 1
+            let request = found.clone()
+            let _ = gateway.chat_request.context_tokens_estimate(request)
+            for _ in 0..3 {
+                let (route, prices) = ways[m.below(ways.len())].clone()
+                let out = std.bytes.Bytes.new()
+                if gateway.wire.refusal(request, route) is .Some(_) { continue }
+                gateway.wire.push_body(mut out, request, route, gateway.types.Outgoing { cache_mode: m.pick(["auto", "passthrough", "off"]) })
+                gateway.wire.push_headers(mut out, request, route, gateway.types.Outgoing {})
+                let most = gateway.costs.requested_max_tokens(gateway.wire.sampling(request, route).max_tokens, gateway.wire.sent_max_tokens(request, route))
+                let output = gateway.costs.max_output_tokens(prices, most, request.prompt_tokens_estimate)
+                let _ = gateway.costs.estimate_max_cost(prices, request.prompt_tokens_estimate, output, gateway.costs.Multiplier.full())
+            }
+        }
+        assert taken > m.rounds / 20
+    }
+}

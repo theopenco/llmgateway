@@ -1,0 +1,1011 @@
+/// The conversation as Anthropic wants it (`transformAnthropicMessages` and what comes before it in
+/// `prepareRequestBody`). It is laid out in a [[Plan]] first, because a cache marker depends on what
+/// comes after it.
+namespace gateway.anthropic
+
+/// Cache markers Anthropic takes in one request.
+priv const MAX_MARKERS: u64 = 4
+
+/// A `cache_control` object by its `ttl`.
+@derive(Copy, Eq)
+priv enum Marker { None, Bare, Minutes, Hour }
+
+@derive(Copy, Eq)
+priv enum Role { User, Assistant, System }
+
+@derive(Copy, Eq)
+priv enum Kind { Text, Call, Result, Thinking, Media, Native }
+
+/// One message of the request.
+@derive(Copy)
+priv struct Message {
+    node: std.json.DocNode,
+    role: Role,
+    /// Whether it answers a tool call.
+    is_result: bool,
+    /// A system message sent as the user's, inside `<system-reminder>`.
+    reminds: bool = false,
+}
+
+/// One content block of the body.
+@derive(Copy)
+priv struct Block {
+    kind: Kind,
+    /// Where it stands in [[Plan.json]]: the inside of the string for a text, else the whole object
+    /// without its closing brace.
+    from: u64,
+    to: u64,
+    reminds: bool = false,
+    /// That of a native block stands inside its JSON already.
+    marker: Marker = .None,
+    /// Whether an automatic marker may go on it.
+    is_markable: bool = false,
+}
+
+/// A marker on something in the result of a tool, which the client sent as Anthropic's blocks.
+@derive(Copy)
+priv struct Within {
+    /// The block in the plan, and the place in its list.
+    block: u64,
+    item: u64,
+    marker: Marker,
+}
+
+@derive(Copy)
+priv struct Turn {
+    role: Role,
+    /// Its blocks.
+    from: u64,
+    to: u64,
+    /// Whether it was a system message until its place turned out wrong. TypeScript writes the keys of
+    /// those the other way round.
+    is_moved: bool = false,
+}
+
+/// Everything about the conversation that is decided before the first byte is written.
+priv struct Plan {
+    tools: Vec<Marker>,
+    json: std.bytes.Bytes,
+    system: Vec<Block> = [],
+    turns: Vec<Turn> = [],
+    blocks: Vec<Block> = [],
+    within: Vec<Within> = [],
+    replays_thinking: bool = false,
+    /// Markers used up so far.
+    markers: u64 = 0,
+}
+
+priv fn marker_on(node: std.json.DocNode, key: str = "cache_control") -> Marker {
+    let .Some(marker) = node.get(key) else { return .None }
+    if !marker.is_object() { return .None }
+    if is_text(marker.get("ttl"), "1h") { return .Hour }
+    if marker.get("ttl") is .Some(_) { .Minutes } else { .Bare }
+}
+
+priv fn is_text(node: Option<std.json.DocNode>, want: str) -> bool {
+    if node is .Some(value) && value.as_str_bytes() is .Some(text) { std.bytes.eq(text, want) } else { false }
+}
+
+priv fn role_of(node: std.json.DocNode) -> Role {
+    if is_text(node.get("role"), "assistant") { return .Assistant }
+    if is_text(node.get("role"), "system") { .System } else { .User }
+}
+
+priv fn calls_in(node: std.json.DocNode) -> u64 {
+    if node.get("tool_calls") is .Some(calls) { calls.len() } else { 0 }
+}
+
+priv fn is_blank_node(node: Option<std.json.DocNode>) -> bool {
+    if node is .Some(value) && value.as_str_bytes() is .Some(text) { gateway.completion.is_blank(text) } else { true }
+}
+
+/// Whether the content says nothing (`isBlankContent`).
+priv fn is_silent(node: std.json.DocNode) -> bool {
+    let .Some(content) = node.get("content") else { return true }
+    if content.is_str() { return is_blank_node(.Some(content)) }
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) { if part.get("text") is .None || !is_blank_node(part.get("text")) { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Planning
+// ---------------------------------------------------------------------------
+
+/// Lays out system prompt and messages. `tools` are the caller's markers on them.
+priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, traits: Traits, with: gateway.types.Outgoing) -> Plan {
+    let system: Vec<Message> = []
+    let rest: Vec<Message> = []
+    let has_late_system = false
+    let is_marked = plan_has_marker(tools)
+    let items = root.elems()
+    while items.next(root) is .Some(node) {
+        let role = role_of(node)
+        // An answer that says nothing goes, and so does one that brings only reasoning. Its marker counts if somebody could
+        // take that back.
+        if role == .Assistant && calls_in(node) == 0 && is_silent(node) {
+            let stays = has_native(node) || has_items(node) || replays_reasoning(node, with)
+            if stays && node.get("reasoning_details") is .Some(_) { is_marked = is_marked || is_marked_message(node) }
+            if !stays || node.get("reasoning_details") is .Some(_) { continue }
+        }
+        is_marked = is_marked || is_marked_message(node)
+        let is_result = role == .User && node.get("tool_call_id") is .Some(id) && id.len() > 0
+        let message = Message { node, role, is_result }
+        if role == .System && rest.len() == 0 {
+            system.push(message)
+        } else {
+            has_late_system = has_late_system || role == .System
+            rest.push(message)
+        }
+    }
+    let ordered = if has_late_system { order_reminders(rest) } else { rest }
+    let talk: Vec<Message> = []
+    for message in ordered {
+        if message.role == .System && !traits.takes_late_system {
+            talk.push(Message { node: message.node, role: .User, is_result: false, reminds: true })
+        } else {
+            talk.push(message.clone())
+        }
+    }
+    let marks = with.cache_mode != "off"
+    let own = if marks { own_markers_in(talk) } else { Own {} }
+    let plan = Plan { tools: move tools, json: std.bytes.Bytes.with_capacity(root.raw_bytes().len()) }
+    keep_tool_markers(mut plan, own.has_hour || (marks && strongest_marker(system) == .Hour))
+    let lasts = with.cache_mode == "auto" && with.cache_ttl == "1h" && traits.caches_for_an_hour && !is_marked
+    let pass = Pass {
+        pending: own.count
+        limit: if talk.len() >= 3 { MAX_MARKERS - 2 } else { MAX_MARKERS }
+        automatic: with.cache_mode == "auto" && !own.has_hour
+        marks
+        marker: if lasts { .Hour } else { .Bare }
+    }
+    plan_system(mut plan, system, traits, pass)
+    pass.reserved = plan.markers
+    plan_turns(mut plan, talk, traits, with, mut pass)
+    settle_late_system(mut plan)
+    if pass.automatic { mark_last_turns(mut plan, pass) }
+    drop_shorter_markers(mut plan)
+    plan
+}
+
+priv fn plan_has_marker(tools: Vec<Marker>) -> bool { tools.any({ marker => marker != .None }) }
+
+/// Whether the caller marked any part of the message, even one that is not sent.
+priv fn is_marked_message(node: std.json.DocNode) -> bool {
+    if node.get(RESULT_MARKER) is .Some(_) { return true }
+    if node.get(NATIVE) is .Some(blocks) {
+        let items = blocks.elems()
+        while items.next(blocks) is .Some(block) { if block.get("cache_control") is .Some(_) { return true } }
+    }
+    if node.get("content") is .Some(content) { last_marker(content) != .None } else { false }
+}
+
+/// Whether the turn brings reasoning some provider could take back (`isReplayableReasoning`).
+pub fn replays_reasoning(node: std.json.DocNode, with: gateway.types.Outgoing) -> bool {
+    let .Some(details) = node.get("reasoning_details") else { return false }
+    let items = details.elems()
+    while items.next(details) is .Some(detail) {
+        if is_rejected(detail, with) { continue }
+        if detail.get("signature") is .Some(signature) && signature.is_str() && signature.len() > 0 { return true }
+        if is_text(detail.get("type"), "reasoning.encrypted") && detail.get("data") is .Some(data) && data.is_str() && data.len() > 0 { return true }
+    }
+    false
+}
+
+/// What the walk over the conversation counts.
+@derive(Copy)
+priv struct Pass {
+    /// Markers used by tools and system prompt.
+    reserved: u64 = 0,
+    /// The caller's markers still to come, which automatic ones leave room for.
+    pending: u64,
+    /// Markers that long texts may use up: a conversation keeps two for its last turns.
+    limit: u64,
+    /// Whether markers are added to the caller's own.
+    automatic: bool,
+    /// Whether the caller's own are kept.
+    marks: bool,
+    /// The one that is added.
+    marker: Marker,
+}
+
+/// Whether the turn carries the Responses API's list of messages, which keeps a silent one.
+pub fn has_items(node: std.json.DocNode) -> bool {
+    if node.get("message_items") is .Some(items) { items.len() > 0 } else { false }
+}
+
+/// Moves system messages that interrupt the results of a turn's calls behind all of them
+/// (`orderToolResultReminders`). Only a turn whose results are all there is touched.
+priv fn order_reminders(messages: Vec<Message>) -> Vec<Message> from { messages } {
+    let ordered: Vec<Message> = []
+    let index: u64 = 0
+    while index < messages.len() {
+        let message = messages[index]
+        ordered.push(message)
+        index += 1
+        if messages[index - 1].role != .Assistant { continue }
+        let .Some(calls) = messages[index - 1].node.get("tool_calls") else { continue }
+        let waiting = gateway.tool_ids.Waiting.of(calls)
+        let end = index
+        while end < messages.len() && waiting.left > 0 {
+            if messages[end].role != .System && !(messages[end].is_result && waiting.take(text_at(messages[end].node, "tool_call_id"))) { break }
+            end += 1
+        }
+        if calls.len() == 0 || waiting.left > 0 { continue }
+        for at in index..end { if messages[at].role != .System { ordered.push(messages[at].clone()) } }
+        for at in index..end { if messages[at].role == .System { ordered.push(messages[at].clone()) } }
+        index = end
+    }
+    ordered
+}
+
+/// The caller's own markers on the conversation that will be sent (`getCallerCacheControls`).
+@derive(Copy)
+priv struct Own {
+    count: u64 = 0,
+    has_hour: bool = false,
+}
+
+priv fn own_markers_in(messages: Vec<Message>) -> Own {
+    let own = Own {}
+    for message in messages {
+        let .Some(content) = message.node.get("content") else { continue }
+        if message.is_result {
+            count_own(mut own, result_marker(message.node, content))
+            continue
+        }
+        let parts = content.elems()
+        while parts.next(content) is .Some(part) {
+            let marker = marker_on(part)
+            if marker != .None && !is_dropped(part.get("text"), message.reminds) { count_own(mut own, marker) }
+        }
+    }
+    own
+}
+
+priv fn count_own(mut own: Own, marker: Marker) {
+    if marker == .None { return }
+    own.count += 1
+    if marker == .Hour { own.has_hour = true }
+}
+
+/// The last marker in a tool's answer, which ends up on the whole block.
+priv fn last_marker(content: std.json.DocNode) -> Marker {
+    let found: Marker = .None
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) {
+        let marker = marker_on(part)
+        if marker != .None { found = marker }
+    }
+    found
+}
+
+/// The marker on the result of a tool: the client's own for it, else the last one inside (`getToolResultCacheControl`).
+priv fn result_marker(message: std.json.DocNode, content: std.json.DocNode) -> Marker {
+    let own = marker_on(message, RESULT_MARKER)
+    if own != .None { own } else { last_marker(content) }
+}
+
+/// Whether Anthropic would refuse the text as empty. Wrapped as a reminder even a blank one is not,
+/// but nothing at all is never wrapped.
+priv fn is_dropped(text: Option<std.json.DocNode>, reminds: bool) -> bool {
+    if reminds { !(text is .Some(node) && node.len() > 0) } else { is_blank_node(text) }
+}
+
+/// `Hour` if one of the messages has such a marker, else any other they have.
+priv fn strongest_marker(messages: Vec<Message>) -> Marker {
+    let found: Marker = .None
+    for message in messages {
+        let .Some(content) = message.node.get("content") else { continue }
+        let parts = content.elems()
+        while parts.next(content) is .Some(part) {
+            let marker = marker_on(part)
+            if marker == .Hour { return .Hour }
+            if marker != .None { found = marker }
+        }
+    }
+    found
+}
+
+/// Keeps the markers on tools that Anthropic's order allows: none may last longer than an earlier one.
+priv fn keep_tool_markers(mut plan: Plan, hour_follows: bool) {
+    let after_hours: u64 = 0
+    for at in 0..plan.tools.len() { if plan.tools[at] == .Hour { after_hours = at + 1 } }
+    for at in 0..plan.tools.len() {
+        let marker = plan.tools[at]
+        let in_order = marker == .Hour || (!hour_follows && at >= after_hours)
+        if marker != .None && in_order && plan.markers < MAX_MARKERS { plan.markers += 1 } else { plan.tools[at] = .None }
+    }
+}
+
+/// The messages that open the conversation. One block each, unless the caller marked parts of them.
+priv fn plan_system(mut plan: Plan, system: Vec<Message>, traits: Traits, pass: Pass) {
+    let is_split = pass.marks && strongest_marker(system) != .None
+    for message in system {
+        let .Some(content) = message.node.get("content") else { continue }
+        if is_split && content.is_array() {
+            let parts = content.elems()
+            while parts.next(content) is .Some(part) {
+                if is_blank_node(part.get("text")) { continue }
+                let marker = marker_on(part)
+                if plan.markers >= MAX_MARKERS { marker = .None }
+                if marker != .None { plan.markers += 1 }
+                let from = plan.json.len()
+                push_inner(mut plan.json, part.get("text"))
+                plan.system.push(Block { kind: .Text, from, to: plan.json.len(), marker })
+            }
+            continue
+        }
+        if is_silent(message.node) { continue }
+        let from = plan.json.len()
+        let length: u64 = 0
+        if content.is_str() {
+            length = length_of(.Some(content))
+            push_inner(mut plan.json, .Some(content))
+        } else {
+            let parts = content.elems()
+            while parts.next(content) is .Some(part) {
+                length += length_of(part.get("text"))
+                push_inner(mut plan.json, part.get("text"))
+            }
+        }
+        let is_marked = !is_split && pass.automatic && length >= traits.cacheable_length && plan.markers + pass.pending < MAX_MARKERS && plan.markers < pass.limit
+        if is_marked { plan.markers += 1 }
+        plan.system.push(Block { kind: .Text, from, to: plan.json.len(), marker: if is_marked { pass.marker } else { .None } })
+    }
+}
+
+/// UTF-16 length of a text.
+priv fn length_of(node: Option<std.json.DocNode>) -> u64 {
+    if node is .Some(value) && value.as_str_bytes() is .Some(text) { gateway.js.utf16_len(text) } else { 0 }
+}
+
+/// Appends the JSON of a string without its quotes. It is this gateway's own print, so JavaScript
+/// would print the same.
+priv fn push_inner(mut out: std.bytes.Bytes, node: Option<std.json.DocNode>) {
+    let .Some(value) = node else { return }
+    let raw = value.raw_bytes()
+    if raw.len() > 2 { out.push_bytes(raw[1..(raw.len() - 1)]) }
+}
+
+priv const REMINDER_OPENS: str = "<system-reminder>\\n"
+priv const REMINDER_CLOSES: str = "\\n</system-reminder>"
+/// Their length once unescaped.
+priv const REMINDER_LENGTH: u64 = 37
+
+priv fn plan_turns(mut plan: Plan, talk: Vec<Message>, traits: Traits, with: gateway.types.Outgoing, mut pass: Pass) {
+    let order = group_results(talk)
+    let names = gateway.tool_ids.Names.over(called_ids(talk))
+    let place: u64 = 0
+    for at in order {
+        let message = talk[at]
+        let from = plan.blocks.len()
+        if message.role == .Assistant {
+            plan_thinking(mut plan, message.node, traits, with)
+            // An answer to go on with is no turn of a loop.
+            if traits.fills_thinking && plan.blocks.len() == from && (calls_in(message.node) > 0 || place + 1 < order.len()) { plan_unsigned(mut plan, message.node) }
+        }
+        place += 1
+        let said_from = plan.blocks.len()
+        // What Anthropic found on the web comes before the answer built on it, its search for tools before their calls.
+        if message.role == .Assistant { plan_native(mut plan, message.node, traits, false) }
+        if message.node.get("content") is .Some(content) {
+            if message.is_result {
+                plan_result(mut plan, message.node, content, mut names, mut pass)
+            } else {
+                plan_content(mut plan, content, message.reminds, traits, mut pass)
+            }
+        }
+        if message.role == .Assistant { plan_native(mut plan, message.node, traits, true) }
+        // A result is nothing else, whatever it brings along.
+        let is_only_result = message.is_result && message.node.get("content") is .Some(_)
+        if message.node.get("tool_calls") is .Some(calls) {
+            names.begin_turn()
+            let items = calls.elems()
+            while items.next(calls) is .Some(call) {
+                let id = names.name(gateway.tool_ids.id_of(call))
+                if !is_only_result { plan_call(mut plan, call, id) }
+            }
+        }
+        if plan.blocks.len() == said_from {
+            // Thinking alone is no message.
+            plan.blocks.truncate(from)
+            continue
+        }
+        if said_from > from { plan.replays_thinking = true }
+        plan.turns.push(Turn { role: message.role, from, to: plan.blocks.len() })
+    }
+}
+
+/// The messages in the order they are sent: results of the same call stand side by side within a run
+/// of results.
+priv fn group_results(talk: Vec<Message>) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(talk.len())
+    let at: u64 = 0
+    while at < talk.len() {
+        let end = at
+        while end < talk.len() && talk[end].is_result { end += 1 }
+        if end == at {
+            order.push(at)
+            at += 1
+            continue
+        }
+        let ids: Vec<str> = Vec.with_capacity(end - at)
+        for i in at..end { ids.push(text_at(talk[i].node, "tool_call_id")) }
+        for place in gateway.tool_ids.grouped(ids) { order.push(at + place) }
+        at = end
+    }
+    order
+}
+
+priv fn text_at(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+/// The ids of all calls in the conversation.
+priv fn called_ids(talk: Vec<Message>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for message in talk {
+        let .Some(calls) = message.node.get("tool_calls") else { continue }
+        let items = calls.elems()
+        while items.next(calls) is .Some(call) { ids.push(gateway.tool_ids.id_of(call)) }
+    }
+    ids
+}
+
+// ---------------------------------------------------------------------------
+// Blocks
+// ---------------------------------------------------------------------------
+
+/// Appends JSON this gateway printed itself, so it is what JavaScript would print again.
+priv fn push_raw(mut out: std.bytes.Bytes, node: Option<std.json.DocNode>) {
+    if node is .Some(value) { out.push_bytes(value.raw_bytes()) } else { out.push_str("null") }
+}
+
+priv fn plan_content(mut plan: Plan, content: std.json.DocNode, reminds: bool, traits: Traits, mut pass: Pass) {
+    if content.is_str() {
+        if reminds || !is_blank_node(.Some(content)) { plan_text(mut plan, content, .None, reminds, traits, mut pass) }
+        return
+    }
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) {
+        let .Some(text) = part.get("text") else {
+            plan_media(mut plan, part)
+            continue
+        }
+        if is_dropped(.Some(text), reminds) { continue }
+        plan_text(mut plan, text, if pass.marks { marker_on(part) } else { .None }, reminds, traits, mut pass)
+    }
+}
+
+/// Adds a picture or a document. What Anthropic has no form for goes as it came.
+priv fn plan_media(mut plan: Plan, part: std.json.DocNode) {
+    let from = plan.json.len()
+    let kind: Kind = .Media
+    if gateway.contents.is_image(part) {
+        gateway.contents.push_anthropic_image(mut plan.json, part)
+    } else if gateway.contents.is_kind(part, "file") {
+        gateway.contents.push_anthropic_document(mut plan.json, part)
+    } else {
+        let raw = part.raw_bytes()
+        plan.json.push_bytes(raw[..(raw.len() - 1)])
+    }
+    plan.blocks.push(Block { kind, from, to: plan.json.len() })
+}
+
+/// Adds a text with the caller's marker, or with an automatic one if it is long.
+priv fn plan_text(mut plan: Plan, text: std.json.DocNode, own: Marker, reminds: bool, traits: Traits, mut pass: Pass) {
+    let marker = own
+    if own != .None {
+        if pass.pending > 0 { pass.pending -= 1 }
+        if plan.markers >= MAX_MARKERS { marker = .None }
+    } else if traits.marks_long_texts && pass.automatic && plan.markers + pass.pending < MAX_MARKERS && plan.markers < pass.limit
+        && length_of(.Some(text)) + (if reminds { REMINDER_LENGTH } else { 0 }) >= traits.cacheable_length {
+        marker = pass.marker
+    }
+    if marker != .None { plan.markers += 1 }
+    let from = plan.json.len()
+    if reminds { plan.json.push_str(REMINDER_OPENS) }
+    push_inner(mut plan.json, .Some(text))
+    if reminds { plan.json.push_str(REMINDER_CLOSES) }
+    plan.blocks.push(Block { kind: .Text, from, to: plan.json.len(), marker })
+}
+
+priv fn plan_call(mut plan: Plan, call: std.json.DocNode, id: str) {
+    let .Some(function) = call.get("function") else { return }
+    let from = plan.json.len()
+    plan.json.push_str("{\"type\":\"tool_use\",\"id\":")
+    gateway.js.push_str(mut plan.json, id)
+    plan.json.push_str(",\"name\":")
+    push_raw(mut plan.json, function.get("name"))
+    plan.json.push_str(",\"input\":")
+    if is_blank_node(function.get("arguments")) {
+        plan.json.push_str("{}")
+    } else if function.get("arguments") is .Some(arguments) {
+        // What is no object is refused before, see [[gateway.tool_ids.refusal]].
+        let _ = try gateway.again.push(mut plan.json, arguments.as_str_bytes() ?? b"")
+    }
+    plan.blocks.push(Block { kind: .Call, from, to: plan.json.len() })
+}
+
+/// Anthropic's own blocks on a message: on an answer calls of tools that ran at the provider with their results, on the
+/// result of a tool all it holds.
+priv const NATIVE: str = "anthropic_native_blocks"
+
+priv const RESULT_MARKER: str = "tool_result_cache_control"
+
+priv fn has_native(node: std.json.DocNode) -> bool { if node.get(NATIVE) is .Some(blocks) { blocks.len() > 0 } else { false } }
+
+/// Adds the blocks a client kept of an earlier answer: those of the tool search, or the others.
+priv fn plan_native(mut plan: Plan, message: std.json.DocNode, traits: Traits, finders: bool) {
+    let .Some(blocks) = message.get(NATIVE) else { return }
+    // Without the tool a fetch from an earlier turn cannot be told again (`withoutWebFetchBlocks`).
+    let fetches: Vec<str> = []
+    if traits.forgets_web_fetch {
+        let each = blocks.elems()
+        while each.next(blocks) is .Some(block) {
+            if text_at(block, "type") == "server_tool_use" && text_at(block, "name") == "web_fetch" { fetches.push(text_at(block, "id")) }
+        }
+    }
+    let items = blocks.elems()
+    while items.next(blocks) is .Some(block) {
+        let kind = text_at(block, "type")
+        if is_finder(block) != finders { continue }
+        if traits.forgets_web_fetch && (kind == "web_fetch_tool_result" || fetches.contains(text_at(block, if kind == "server_tool_use" { "id" } else { "tool_use_id" }))) { continue }
+        let from = plan.json.len()
+        let raw = block.raw_bytes()
+        plan.json.push_bytes(raw[..(raw.len() - 1)])
+        plan.blocks.push(Block { kind: .Native, from, to: plan.json.len(), marker: marker_on(block), is_markable: kind == "text" || kind == "tool_result" })
+    }
+}
+
+/// Appends what the result of a tool holds and closes nothing.
+priv fn push_answer(mut plan: Plan, message: std.json.DocNode, content: std.json.DocNode) {
+    if !has_native(message) {
+        push_result(mut plan.json, content)
+        return
+    }
+    let .Some(blocks) = message.get(NATIVE) else { return }
+    plan.json.push_str(",\"content\":")
+    plan.json.push_bytes(blocks.raw_bytes())
+    let items = blocks.elems()
+    let item: u64 = 0
+    while items.next(blocks) is .Some(block) {
+        let marker = marker_on(block)
+        if marker != .None { plan.within.push(Within { block: plan.blocks.len(), item, marker }) }
+        item += 1
+    }
+}
+
+/// Adds a tool's answer, once for every id its call was sent with.
+priv fn plan_result(mut plan: Plan, message: std.json.DocNode, content: std.json.DocNode, mut names: gateway.tool_ids.Names, mut pass: Pass) {
+    for sent in names.answer(text_at(message, "tool_call_id")) {
+        let from = plan.json.len()
+        plan.json.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+        gateway.js.push_str(mut plan.json, sent)
+        push_answer(mut plan, message, content)
+        plan.blocks.push(Block { kind: .Result, from, to: plan.json.len(), is_markable: true })
+    }
+    let marker: Marker = if pass.marks { result_marker(message, content) } else { .None }
+    if marker == .None { return }
+    if pass.pending > 0 { pass.pending -= 1 }
+    if plan.markers >= MAX_MARKERS { return }
+    let last = plan.blocks.len() - 1
+    plan.blocks[last].marker = marker
+    plan.markers += 1
+}
+
+/// Appends a tool's answer as one string (`getToolResultText` and what is made of it).
+priv fn push_result(mut out: std.bytes.Bytes, content: std.json.DocNode) {
+    out.push_str(",\"content\":")
+    if content.is_array() && gateway.contents.has_image(content) {
+        gateway.contents.push_anthropic_result(mut out, content)
+        return
+    }
+    if content.is_array() {
+        let json = std.bytes.Bytes.with_capacity(256)
+        json.push_byte('[')
+        let parts = content.elems()
+        let first = true
+        while parts.next(content) is .Some(part) {
+            if part.get("text") is .None {
+                if !first { json.push_byte(',') }
+                first = false
+                json.push_bytes(part.raw_bytes())
+                continue
+            }
+            json.push_str(if first { "{\"type\":\"text\",\"text\":" } else { ",{\"type\":\"text\",\"text\":" })
+            first = false
+            push_raw(mut json, part.get("text"))
+            json.push_byte('}')
+        }
+        json.push_byte(']')
+        gateway.js.push_bytes(mut out, json)
+        return
+    }
+    if is_blank_node(.Some(content)) {
+        out.push_str("\"No output\"")
+        return
+    }
+    let text = content.as_str_bytes() ?? b""
+    if !is_scalar(text) || !push_scalar(mut out, text) { push_raw(mut out, .Some(content)) }
+}
+
+/// Whether a text could be a JSON number, boolean or string.
+priv fn is_scalar(text: [u8]) -> bool {
+    let at: u64 = 0
+    while at < text.len() && (text[at] == ' ' || text[at] == '\n' || text[at] == '\t' || text[at] == '\r') { at += 1 }
+    if at == text.len() { return false }
+    let c = text[at]
+    c == '"' || c == '-' || c == 't' || c == 'f' || (c >= '0' && c <= '9')
+}
+
+/// Appends such a value the way TypeScript unpacks it: `String(JSON.parse(text))`. False when the
+/// text is no JSON after all.
+priv fn push_scalar(mut out: std.bytes.Bytes, text: [u8]) -> bool {
+    let doc = std.json.Doc.parse_bytes_with(text, std.json.ParseOptions { surrogates: .Replace }) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    if root.is_str() {
+        let from = out.len()
+        let _ = try gateway.again.push(mut out, text)
+        if gateway.completion.is_blank(root.as_str_bytes() ?? b"") {
+            out.truncate(from)
+            out.push_str("\"No output\"")
+        }
+        return true
+    }
+    if !root.is_number() && !root.is_bool() { return false }
+    out.push_byte('"')
+    if root.is_number() {
+        // Past the largest double there is only infinity.
+        if root.as_f64() is .Some(x) { gateway.js.push_number(mut out, x) } else { out.push_str(if root.raw_bytes()[0] == '-' { "-Infinity" } else { "Infinity" }) }
+    } else {
+        out.push_str(if root.as_bool() ?? false { "true" } else { "false" })
+    }
+    out.push_byte('"')
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Replayed thinking
+// ---------------------------------------------------------------------------
+
+/// Reasoning details in Anthropic's format, as `toAnthropicReasoningDetail` writes them.
+priv const THINKING_FORMAT: str = "anthropic-claude-v1"
+
+@derive(Copy, Eq)
+priv enum Thought { Signed, Redacted, Other }
+
+/// What a reasoning detail is to Anthropic.
+priv fn thought_in(detail: std.json.DocNode) -> Thought {
+    if !is_text(detail.get("format"), THINKING_FORMAT) { return .Other }
+    if is_text(detail.get("type"), "reasoning.text") && detail.get("signature") is .Some(signature) && signature.is_str() { return .Signed }
+    if is_text(detail.get("type"), "reasoning.encrypted") && detail.get("data") is .Some(data) && data.is_str() { return .Redacted }
+    .Other
+}
+
+/// The signature or payload only the provider understands, still with the prefix that names it.
+priv fn opaque_in(detail: std.json.DocNode) -> Option<str> {
+    let own = gateway.completion.present(detail, "signature")
+    if own is .None { own = gateway.completion.present(detail, "data") }
+    if own is .Some(node) && node.len() > 0 { node.as_str() } else { .None }
+}
+
+/// Whether a detail stays out because Anthropic refused it before.
+priv fn is_rejected(detail: std.json.DocNode, with: gateway.types.Outgoing) -> bool {
+    if !is_text(detail.get("format"), THINKING_FORMAT) { return false }
+    if with.without_thinking { return true }
+    if with.rejected_thinking.len() == 0 { return false }
+    if opaque_in(detail) is .Some(opaque) { with.rejected_thinking.contains(opaque) } else { false }
+}
+
+/// Adds the thinking an earlier answer opened with, as far as this provider signed it.
+priv fn plan_thinking(mut plan: Plan, message: std.json.DocNode, traits: Traits, with: gateway.types.Outgoing) {
+    if traits.drops_thinking { return }
+    let .Some(details) = message.get("reasoning_details") else { return }
+    let first = plan.blocks.len()
+    let position: u64 = 0
+    let items = details.elems()
+    while items.next(details) is .Some(detail) {
+        let thought = thought_in(detail)
+        if thought == .Other || is_rejected(detail, with) { continue }
+        let index = if detail.get("block_index") is .Some(node) { node.as_f64() ?? -1.0 } else { -1.0 }
+        // Anthropic refuses moved thinking, but not that all of it is missing.
+        if index != position.to_f64() {
+            plan.blocks.truncate(first)
+            return
+        }
+        position += 1
+        let opaque = text_at(detail, if thought == .Signed { "signature" } else { "data" })
+        let start = traits.signer.len() + 1
+        if opaque.len() <= start || !opaque.starts_with("${traits.signer}:") { continue }
+        let from = plan.json.len()
+        if thought == .Signed {
+            plan.json.push_str("{\"type\":\"thinking\",\"thinking\":")
+            if detail.get("text") is .Some(text) { push_raw(mut plan.json, .Some(text)) } else { plan.json.push_str("\"\"") }
+            plan.json.push_str(",\"signature\":")
+        } else {
+            plan.json.push_str("{\"type\":\"redacted_thinking\",\"data\":")
+        }
+        gateway.js.push_str(mut plan.json, opaque[start..])
+        plan.blocks.push(Block { kind: .Thinking, from, to: plan.json.len() })
+    }
+}
+
+/// Adds the reasoning of an earlier answer as thinking nobody signed.
+priv fn plan_unsigned(mut plan: Plan, message: std.json.DocNode) {
+    let own = gateway.completion.present(message, "reasoning_content")
+    if own is .None { own = gateway.completion.present(message, "reasoning") }
+    let from = plan.json.len()
+    plan.json.push_str("{\"type\":\"thinking\",\"thinking\":")
+    if own is .Some(node) { gateway.js.push_bytes(mut plan.json, gateway.completion.trimmed(node.as_str_bytes() ?? b"")) } else { plan.json.push_str("\"\"") }
+    plan.json.push_str(",\"signature\":\"\"")
+    plan.blocks.push(Block { kind: .Thinking, from, to: plan.json.len() })
+}
+
+/// The digests of `reasoning_credential:<organization>:<digest>` TypeScript looks up before it replays
+/// thinking, each with the signature it stands for (`stripRejectedAnthropicThinking`). A key whose
+/// value says `"rejected":true` puts the signature into [[gateway.types.Outgoing.rejected_thinking]].
+pub struct ThinkingPin {
+    pub signature: str,
+    pub digest: str,
+}
+
+pub fn thinking_pins(req: gateway.types.ChatRequest) -> Vec<ThinkingPin> {
+    let pins: Vec<ThinkingPin> = []
+    if !req.has_reasoning_details { return pins }
+    let doc = std.json.Doc.parse_with(req.messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return pins }
+    let root = doc.root()
+    let system = std.bytes.Bytes.new()
+    system.push_byte('[')
+    let items = root.elems()
+    while items.next(root) is .Some(message) {
+        if !is_text(message.get("role"), "system") && !is_text(message.get("role"), "developer") { continue }
+        if system.len() > 1 { system.push_byte(',') }
+        push_raw(mut system, message.get("content"))
+    }
+    system.push_byte(']')
+    let prompt = hex_digest(system, 16)
+    let again = root.elems()
+    while again.next(root) is .Some(message) {
+        if role_of(message) != .Assistant { continue }
+        let .Some(details) = message.get("reasoning_details") else { continue }
+        let each = details.elems()
+        while each.next(details) is .Some(detail) {
+            if !is_text(detail.get("format"), THINKING_FORMAT) { continue }
+            let .Some(signature) = opaque_in(detail) else { continue }
+            if pins.any({ pin => pin.signature == signature }) { continue }
+            let digest = hex_digest("athink:$prompt:$signature", 32)
+            pins.push(ThinkingPin { signature: move signature, digest })
+        }
+    }
+    pins
+}
+
+/// The first `length` hex digits of a SHA-256.
+priv fn hex_digest(text: [u8], length: u64) -> str {
+    let hex: str = ""
+    std.enc.push_hex(mut hex, std.crypto.sha256(text), length / 2)
+    hex
+}
+
+// ---------------------------------------------------------------------------
+// Markers at the end
+// ---------------------------------------------------------------------------
+
+/// A system message in the conversation has to follow the user and precede an answer or the end.
+/// Elsewhere it goes as a reminder.
+priv fn settle_late_system(mut plan: Plan) {
+    let at: u64 = 0
+    while at < plan.turns.len() {
+        let end = at
+        while end < plan.turns.len() && plan.turns[end].role == .System { end += 1 }
+        if end == at {
+            at += 1
+            continue
+        }
+        let follows_user = at > 0 && plan.turns[at - 1].role == .User
+        if !follows_user || (end < plan.turns.len() && plan.turns[end].role != .Assistant) {
+            for i in at..end {
+                plan.turns[i].role = .User
+                plan.turns[i].is_moved = true
+                for b in plan.turns[i].from..plan.turns[i].to { plan.blocks[b].reminds = true }
+            }
+        }
+        at = end
+    }
+}
+
+/// From the second round on, marks the end of the conversation and the turn before the last question,
+/// so that the next request finds both in the cache.
+priv fn mark_last_turns(mut plan: Plan, pass: Pass) {
+    let count = plan.turns.len()
+    if count < 3 { return }
+    let used = pass.reserved
+    for block in plan.blocks {
+        if block.marker != .None { used += 1 }
+        // With markers for an hour in the messages the caller decides alone.
+        if block.marker == .Hour && pass.marker != .Hour { return }
+    }
+    let question = count
+    while question > 0 && plan.turns[question - 1].role != .User { question -= 1 }
+    // `question` is one past the last user turn, so the turn before that one is two back.
+    if question >= 2 { mark_turn(mut plan, question - 2, pass.marker, mut used) }
+    mark_turn(mut plan, count - 1, pass.marker, mut used)
+}
+
+priv fn mark_turn(mut plan: Plan, turn: u64, marker: Marker, mut used: u64) {
+    if used >= MAX_MARKERS { return }
+    let at = plan.turns[turn].to
+    while at > plan.turns[turn].from {
+        at -= 1
+        if plan.blocks[at].kind != .Text && !plan.blocks[at].is_markable { continue }
+        if plan.blocks[at].marker == .None {
+            if plan.blocks[at].kind == .Native {
+                let own = std.bytes.Bytes.new()
+                own.push_bytes(plan.json.view_of()[plan.blocks[at].from..plan.blocks[at].to])
+                push_marker(mut own, marker)
+                replace_block(mut plan, at, own)
+            }
+            plan.blocks[at].marker = marker
+            used += 1
+        }
+        return
+    }
+}
+
+/// Anthropic refuses a marker for an hour behind a shorter one, so the shorter ones go
+/// (`dropCacheMarkersBeforeLongerTtl`).
+priv fn drop_shorter_markers(mut plan: Plan) {
+    let is_behind = false
+    let at = plan.blocks.len()
+    while at > 0 {
+        at -= 1
+        let dropped: Vec<u64> = []
+        for i in 0..plan.within.len() {
+            let inner = plan.within[plan.within.len() - 1 - i]
+            if inner.block != at { continue }
+            is_behind = is_behind || inner.marker == .Hour
+            if is_behind && inner.marker != .Hour { dropped.push(inner.item) }
+        }
+        if !dropped.is_empty() { unmark_within(mut plan, at, dropped) }
+        is_behind = is_behind || plan.blocks[at].marker == .Hour
+        if is_behind && plan.blocks[at].marker != .Hour {
+            if plan.blocks[at].kind == .Native && plan.blocks[at].marker != .None { unmark_native(mut plan, at) }
+            plan.blocks[at].marker = .None
+        }
+    }
+    at = plan.system.len()
+    while at > 0 {
+        at -= 1
+        is_behind = is_behind || plan.system[at].marker == .Hour
+        if is_behind && plan.system[at].marker != .Hour { plan.system[at].marker = .None }
+    }
+    at = plan.tools.len()
+    while at > 0 {
+        at -= 1
+        is_behind = is_behind || plan.tools[at] == .Hour
+        if is_behind && plan.tools[at] != .Hour { plan.tools[at] = .None }
+    }
+}
+
+/// Gives a block other JSON, still without its closing brace.
+priv fn replace_block(mut plan: Plan, at: u64, json: std.bytes.Bytes) {
+    plan.blocks[at].from = plan.json.len()
+    plan.json.push_bytes(json)
+    plan.blocks[at].to = plan.json.len()
+}
+
+/// The JSON of a block with its brace, to read it again.
+priv fn whole_block(plan: Plan, at: u64) -> std.bytes.Bytes {
+    let json = std.bytes.Bytes.new()
+    json.push_bytes(plan.json.view_of()[plan.blocks[at].from..plan.blocks[at].to])
+    json.push_byte('}')
+    json
+}
+
+/// Appends an object without its marker and without its closing brace.
+priv fn push_unmarked(mut out: std.bytes.Bytes, node: std.json.DocNode) {
+    out.push_byte('{')
+    let first = true
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        if field.key_eq("cache_control") { continue }
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        out.push_bytes(field.value.raw_bytes())
+    }
+}
+
+priv fn unmark_native(mut plan: Plan, at: u64) {
+    let json = whole_block(plan, at)
+    let doc = std.json.Doc.parse_bytes_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let out = std.bytes.Bytes.new()
+    push_unmarked(mut out, doc.root())
+    replace_block(mut plan, at, out)
+}
+
+/// Takes the markers off some of what the result of a tool holds.
+priv fn unmark_within(mut plan: Plan, at: u64, items: [u64]) {
+    let json = whole_block(plan, at)
+    let doc = std.json.Doc.parse_bytes_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    let fields = doc.root().fields()
+    while fields.next(doc.root()) is .Some(field) {
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if !field.key_eq("content") {
+            out.push_bytes(field.value.raw_bytes())
+            continue
+        }
+        out.push_byte('[')
+        for i in 0..field.value.len() {
+            if i > 0 { out.push_byte(',') }
+            let .Some(item) = field.value.at(i) else { continue }
+            if !items.any({ wanted => wanted == i }) {
+                out.push_bytes(item.raw_bytes())
+                continue
+            }
+            push_unmarked(mut out, item)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    replace_block(mut plan, at, out)
+}
+
+// ---------------------------------------------------------------------------
+// Writing the plan
+// ---------------------------------------------------------------------------
+
+priv fn push_marker(mut out: std.bytes.Bytes, marker: Marker) {
+    match marker {
+        .None => {},
+        .Bare => out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}"),
+        .Minutes => out.push_str(",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}"),
+        .Hour => out.push_str(",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}"),
+    }
+}
+
+priv fn push_block(mut out: std.bytes.Bytes, json: [u8], block: Block) {
+    if block.kind == .Text {
+        out.push_str("{\"type\":\"text\",\"text\":\"")
+        if block.reminds { out.push_str(REMINDER_OPENS) }
+        out.push_bytes(json[block.from..block.to])
+        if block.reminds { out.push_str(REMINDER_CLOSES) }
+        out.push_byte('"')
+    } else {
+        out.push_bytes(json[block.from..block.to])
+    }
+    if block.kind != .Native { push_marker(mut out, block.marker) }
+    out.push_byte('}')
+}
+
+priv fn push_system(mut out: std.bytes.Bytes, plan: Plan) {
+    if plan.system.len() == 0 { return }
+    out.push_str(",\"system\":[")
+    for at in 0..plan.system.len() {
+        if at > 0 { out.push_byte(',') }
+        push_block(mut out, plan.json, plan.system[at])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_turns(mut out: std.bytes.Bytes, plan: Plan) {
+    out.push_byte('[')
+    for at in 0..plan.turns.len() {
+        let turn = plan.turns[at]
+        if at > 0 { out.push_byte(',') }
+        out.push_str(if turn.is_moved { "{\"role\":\"user\",\"content\":[" } else { "{\"content\":[" })
+        for b in turn.from..turn.to {
+            if b > turn.from { out.push_byte(',') }
+            push_block(mut out, plan.json, plan.blocks[b])
+        }
+        out.push_str(match turn.role {
+            .User => if turn.is_moved { "]}" } else { "],\"role\":\"user\"}" },
+            .Assistant => "],\"role\":\"assistant\"}",
+            .System => "],\"role\":\"system\"}",
+        })
+    }
+    out.push_byte(']')
+}

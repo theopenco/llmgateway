@@ -1,0 +1,38 @@
+/// Replays what golden/respond/schema.mjs recorded.
+namespace gateway.respond_schema_tests
+
+const GOLDEN: str = "testdata/respond-schemas.json"
+
+@derive(Copy)
+priv struct Broken {}
+
+priv fn rules(name: str) -> str {
+    match name {
+        "RESPONSE" => gateway.respond_rules.RESPONSE,
+        "COMPACT" => gateway.respond_rules.COMPACT,
+        "CONVERSATION" => gateway.respond_rules.CONVERSATION,
+        "CONVERSATION_UPDATE" => gateway.respond_rules.CONVERSATION_UPDATE,
+        _ => gateway.respond_rules.CONVERSATION_ITEMS,
+    }
+}
+
+test "bodies are taken and refused as zod does it" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let .Some(cases) = doc.root().get("cases") else { fail Broken {} }
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let label = gateway.completion_tests.text(case, "body")
+            let body = gateway.value.parse(label)?
+            let made: Result<gateway.value.Value, str> = try { .Ok(gateway.respond_schema.read(rules(gateway.completion_tests.text(case, "schema")), body)?) } catch {
+                gateway.respond_schema.Wrong { message, .. } => .Err(message),
+                gateway.zod.Broken {} => .Err("broken rules"),
+            }
+            match made {
+                .Ok(value) => gateway.completion_tests.check_same(label, gateway.value.to_json(value), gateway.completion_tests.optional_text(case, "data") ?? "refused"),
+                .Err(message) => gateway.completion_tests.check_same(label, message, gateway.completion_tests.optional_text(case, "message") ?? "taken"),
+            }
+        }
+        assert cases.len() > 450
+    }
+}

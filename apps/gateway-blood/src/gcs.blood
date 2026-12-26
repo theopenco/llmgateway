@@ -1,0 +1,43 @@
+/// Addresses of files in Google Cloud Storage: the pure part of `packages/shared/src/gcs.ts`.
+namespace gateway.gcs
+
+pub struct Object {
+    pub bucket: str,
+    pub path: str,
+}
+
+/// `parseGcsUri`.
+pub fn parse_uri(uri: str) -> Option<Object> {
+    if !uri.starts_with("gs://") { return .None }
+    let slash = std.text.find_byte_in(uri, 5, uri.len(), '/')
+    if slash >= uri.len() { return .None }
+    let bucket = trimmed(uri[5..slash])
+    let path = normalized(uri[(slash + 1)..])
+    if bucket.is_empty() || path.is_empty() { .None } else { .Some(Object { bucket, path }) }
+}
+
+/// `buildGcsUri`.
+pub fn build_uri(bucket: str, path: str) -> str { "gs://$bucket/${normalized(path)}" }
+
+/// `buildVertexVideoOutputStorageUri`: the folder one job writes to.
+pub fn output_uri(bucket: str, prefix: Option<str>, organization_id: str, project_id: str, video_id: str) -> str {
+    build_uri(bucket, "${prefix ?? ""}/$organization_id/$project_id/$video_id")
+}
+
+/// `getNormalizedObjectPath`: no empty parts, and no spaces around any.
+priv fn normalized(path: [u8]) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    while from <= path.len() {
+        let end = std.bytes.find_byte(path, from, path.len(), '/')
+        let part = trimmed(path[from..end])
+        if !part.is_empty() {
+            if !out.is_empty() { out.push("/") }
+            out.push(part)
+        }
+        from = end + 1
+    }
+    out
+}
+
+priv fn trimmed(text: [u8]) -> str { std.text.from_utf8_lossy(gateway.completion.trimmed(text)) }

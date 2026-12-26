@@ -1,0 +1,52 @@
+/// The trace a caller's request belongs to, so that its spans and ours join up.
+namespace gateway.trace
+
+/// The caller's trace id, empty when there is none. Google's header wins over the W3C one, which is the order
+/// TypeScript's propagators run in reverse: the last one that matches decides.
+pub fn parent(cloud: Option<[u8]>, w3c: Option<[u8]>) -> str { origin(cloud, w3c).0 }
+
+/// The caller's span, or empty like its trace.
+pub fn parent_span(cloud: Option<[u8]>, w3c: Option<[u8]>) -> str { origin(cloud, w3c).1 }
+
+priv fn origin(cloud: Option<[u8]>, w3c: Option<[u8]>) -> (str, str) {
+    if w3c is .Some(value) && value.len() >= 55 && value[2] == '-' && value[35] == '-' && value[52] == '-' {
+        // `version-trace-span-flags`. Only a version still to come may say more.
+        let version = value[..2]
+        let is_whole = value.len() == 55 || (value[55] == '-' && !std.bytes.eq(version, b"00"))
+        if is_whole && is_hex(version) && !std.bytes.eq(version, b"ff") && is_id(value[3..35]) && is_id(value[36..52]) && is_hex(value[53..55]) {
+            return ((std.bytes.to_str(value[3..35]) ?? "").clone(), (std.bytes.to_str(value[36..52]) ?? "").clone())
+        }
+    }
+    if cloud is .Some(value) && value.len() > 33 && value[32] == '/' {
+        // `TRACE/span;o=1`, the span in decimal. Google also takes capital letters.
+        let id = std.text.from_utf8_lossy(value[..32])
+        let end: u64 = 33
+        while end < value.len() && value[end] >= '0' && value[end] <= '9' { end += 1 }
+        let span = std.num.parse_u64(std.bytes.to_str(value[33..end]) ?? "") ?? 0
+        if span > 0 && is_id(std.text.ascii_lower_str(id.clone())) {
+            let hex = std.bytes.Bytes.new()
+            hex.push_hex(span, 16, .Lower)
+            return (id, hex.into_str_lossy())
+        }
+    }
+    ("", "")
+}
+
+priv fn is_hex(text: [u8]) -> bool { text.all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }) }
+
+/// All zeros are no id.
+priv fn is_id(text: [u8]) -> bool { is_hex(text) && text.any({ b => b != '0' }) }
+
+/// The trace a request belongs to.
+pub struct Trace {
+    pub id: str,
+    pub is_sampled: bool,
+    /// The span of that request, in which everything it causes lies.
+    pub span: str = "",
+}
+
+/// The header lines that name it to somebody the gateway calls. Every call is a span of its own.
+pub fn Trace.lines(t: Trace, span: str) -> str {
+    let flag = if t.is_sampled { "1" } else { "0" }
+    "x-cloud-trace-context: ${t.id}/${gateway.ids.hex_value(span)};o=$flag\r\ntraceparent: 00-${t.id}-$span-0$flag\r\n"
+}

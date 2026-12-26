@@ -1,0 +1,335 @@
+/// Checks gateway.videos_bodies, gateway.videos_answers and gateway.image_info against testdata/videos-bodies.json, which the
+/// compiled TypeScript produced with a `fetch` that plays the provider.
+namespace gateway.videos_bodies_tests
+
+priv struct Broken { what: str }
+
+priv struct Known {
+    provider: str,
+    external_id: str,
+    video: gateway.videos_catalogue.Deployment,
+}
+
+/// The file as JavaScript reads it, halves of characters included, and its part about models.
+priv struct Golden {
+    all: gateway.value.Value,
+    sizes: Vec<gateway.videos_catalogue.Size>,
+    known: Vec<Known>,
+    pictures: Vec<gateway.videos_bodies.Picture>,
+}
+
+priv fn golden() -> Golden needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, gateway.catalogue.Invalid, Broken } {
+    let json = std.sys.Fs.read_text("testdata/videos-bodies.json")?
+    let doc = std.json.Doc.parse_bytes_with(json, std.json.ParseOptions { surrogates: .Replace })?
+    let known: Vec<Known> = []
+    let .Some(list) = doc.root().get("known") else { fail Broken { what: "known" } }
+    let items = list.elems()
+    while items.next(list) is .Some(node) {
+        let .Some(video) = node.get("video") else { fail Broken { what: "video" } }
+        known.push(Known {
+            provider: gateway.catalogue.text(node, "provider")?,
+            external_id: gateway.catalogue.text(node, "externalId")?,
+            video: gateway.videos_catalogue.parse_deployment(video)?,
+        })
+    }
+    let .Some(sizes) = doc.root().get("sizes") else { fail Broken { what: "sizes" } }
+    let all = gateway.value.parse(json)?
+    let pictures: Vec<gateway.videos_bodies.Picture> = []
+    for item in items_of(all, "pictures") { pictures.push(gateway.videos_bodies.Picture { mime: text(item, "mimeType"), data: text(item, "bytesBase64Encoded") }) }
+    Golden { sizes: gateway.videos_catalogue.parse_sizes(sizes)?, all, known, pictures }
+}
+
+priv fn items_of(value: gateway.value.Value, key: str) -> Vec<gateway.value.Value> {
+    if gateway.value.get(value, key) is .Some(found) && found is .List(items) { items.clone() } else { [] }
+}
+
+priv fn maybe(value: gateway.value.Value, key: str) -> Option<str> { if gateway.value.text_at(value, key) is .Some(found) { .Some(found.to_owned()) } else { .None } }
+
+priv fn text(value: gateway.value.Value, key: str) -> str { maybe(value, key) ?? "" }
+
+priv fn number(value: gateway.value.Value, key: str) -> Option<i64> {
+    if gateway.value.get(value, key) is .Some(found) && found is .Number(x) { .Some(x.to_i64()) } else { .None }
+}
+
+priv fn is_true(value: gateway.value.Value, key: str) -> bool { if gateway.value.get(value, key) is .Some(found) { gateway.value.is_truthy(found) } else { false } }
+
+priv fn texts(value: gateway.value.Value, key: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for item in items_of(value, key) { if item is .Text(line) { found.push(line.clone()) } }
+    found
+}
+
+priv fn pairs(value: gateway.value.Value, key: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for item in items_of(value, key) { if item is .List(pair) && pair.len() == 2 && pair[0] is .Text(name) && pair[1] is .Text(line) { found.push((name.clone(), line.clone())) } }
+    found
+}
+
+priv fn picture(g: Golden, item: gateway.value.Value, key: str) -> Option<gateway.videos_bodies.Picture> {
+    let at = number(item, key)?
+    g.pictures.get_cloned(at.to_u64())
+}
+
+priv fn order_of(g: Golden, item: gateway.value.Value, k: Known) -> gateway.videos_bodies.Order fails { Broken } {
+    let .Some(size) = gateway.videos_rules.find_size(g.sizes, text(item, "size")) else { fail Broken { what: "size" } }
+    let references: Vec<gateway.videos_bodies.Picture> = []
+    for at in items_of(item, "references") { if at is .Number(n) { references.push(g.pictures[n.to_u64()].clone()) } }
+    let draft: gateway.videos_bodies.Draft = .None
+    if gateway.value.get(item, "draft") is .Some(found) && found is .Object(_) {
+        draft = if text(found, "mode") == "draft" {
+            .Render
+        } else {
+            .Finalize {
+                upstream_id: text(found, "upstreamId"), seconds: number(found, "durationSeconds") ?? 0, audio: is_true(found, "includeAudio"),
+                has_video: is_true(found, "hasVideoInput"),
+            }
+        }
+    }
+    let source: Option<gateway.videos_bodies.Source> = .None
+    if gateway.value.get(item, "source") is .Some(found) && found is .Object(_) {
+        source = .Some(gateway.videos_bodies.Source { url: text(found, "url"), is_edit: text(found, "task") == "edit" })
+    }
+    gateway.videos_bodies.Order {
+        external_id: k.external_id.clone(),
+        size: size.to_owned(),
+        prompt: text(item, "prompt"),
+        seconds: number(item, "seconds") ?? 0,
+        audio: is_true(item, "audio"),
+        mode: match text(item, "mode") {
+            "frames" => .Frames,
+            "reference" => .Reference,
+            "source" => .Source,
+            "draft" => .Draft,
+            _ => .None,
+        },
+        first: picture(g, item, "first"),
+        last: picture(g, item, "last"),
+        references,
+        videos: texts(item, "videos"),
+        audios: texts(item, "audios"),
+        source,
+        identifier: "org-identifier",
+        effort: maybe(item, "effort"),
+        draft,
+        seed: number(item, "seed"),
+    }
+}
+
+priv fn access_of(item: gateway.value.Value, k: Known) -> gateway.videos_bodies.Access fails { Broken } {
+    let .Some(found) = gateway.value.get(item, "access") else { fail Broken { what: "access" } }
+    let output: Option<str> = .None
+    if maybe(found, "bucket") is .Some(bucket) { output = .Some(gateway.gcs.output_uri(bucket, .Some("videos/out"), "org-1", "project-1", "video-1")) }
+    let project = if output is .Some(_) { "store-project" } else { "own-project" }
+    gateway.videos_bodies.Access {
+        provider: k.provider.clone(),
+        base_url: text(found, "base"),
+        token: "tok en+&/=",
+        request_id: "req-1",
+        headers: pairs(found, "headers"),
+        vertex: if k.provider == "google-vertex" {
+            .Some(gateway.videos_bodies.Vertex { project, location: "us-central1", is_oauth: is_true(found, "oauth"), output_uri: output })
+        } else {
+            .None
+        },
+        forwards_identifier: is_true(found, "forwards"),
+    }
+}
+
+/// Compares what is sent with a request of the file.
+priv fn compare(what: str, sent: gateway.videos_bodies.Sent, want: gateway.value.Value) needs { std.test.Asserts } {
+    std.test.assert_eq("$what url", sent.url, text(want, "url"))
+    let lines: Vec<str> = []
+    for (name, value) in sent.headers { lines.push("$name: $value") }
+    let wanted: Vec<str> = []
+    for (name, value) in pairs(want, "headers") { wanted.push("$name: $value") }
+    std.test.assert_eq("$what headers", std.text.join(lines, "\n"), std.text.join(wanted, "\n"))
+    match sent.body {
+        .Json(bytes) => std.test.assert_eq("$what body", bytes.to_str() ?? "no text", text(want, "body")),
+        .Form(parts) => {
+            let given = items_of(want, "body")
+            std.test.assert_eq("$what parts", parts.len(), given.len())
+            for at in 0..parts.len() {
+                let head = "Content-Disposition: form-data; name=\"${parts[at].name}\""
+                if parts[at].filename is .Some(name) { head.push("; filename=\"$name\"\r\nContent-Type: ${parts[at].content_type ?? ""}") }
+                std.test.assert_eq("$what part $at", head, text(given[at], "head"))
+                std.test.assert_eq("$what part $at", std.enc.base64_str(parts[at].value, .Standard), text(given[at], "value"))
+            }
+        },
+    }
+}
+
+/// The links AtlasCloud gets: those of the customer, and for pictures in the request those of its own uploads.
+priv fn link(value: Option<view gateway.value.Value>, mut uploads: u64) -> Option<str> {
+    let .Some(input) = value else { return .None }
+    let url = if input is .Text(found) { found.clone() } else { text(input, "image_url") }
+    if gateway.videos_bodies.is_https(url) { return .Some(url) }
+    uploads += 1
+    .Some("https://up.example/$uploads")
+}
+
+test "every provider is asked in TypeScript's words" {
+    provide { std.sys.Host } {
+        let g = golden()?
+        let cases = items_of(g.all, "cases")
+        let taken_on: u64 = 0
+        for at in 0..cases.len() {
+            let item = cases[at]
+            let k = g.known[(number(item, "at") ?? 0).to_u64()]
+            let what = "$at ${k.external_id}"
+            let order = order_of(g, item, k)?
+            let access = access_of(item, k)?
+            let .Some(result) = gateway.value.get(item, "result") else { fail Broken { what: "result" } }
+            let links = gateway.videos_bodies.Links {}
+            if k.provider == "atlascloud" {
+                if gateway.videos_bodies.wants_links(order, k.video) && gateway.value.get(item, "inputs") is .Some(inputs) {
+                    let refusal = gateway.videos_bodies.refuse_unlinked(k.video, order.first is .Some(_), order.last is .Some(_), order.references.len(), order.audios)
+                    if refusal is .Some(refused) {
+                        std.test.assert_eq(what, refused.message, text(result, "message"))
+                        continue
+                    }
+                    let uploads: u64 = 0
+                    links.first = link(gateway.value.get(inputs, "first"), mut uploads)
+                    links.last = link(gateway.value.get(inputs, "last"), mut uploads)
+                    let references = items_of(inputs, "references")
+                    for input in references {
+                        if !(k.video.shape is .Fabric) || links.references.is_empty() { if link(.Some(input), mut uploads) is .Some(url) { links.references.push(url) } }
+                    }
+                    if k.video.shape is .Luma { links.references = [] }
+                } else if k.video.shape is .KlingPreview && !(order.draft is .Finalize { .. }) {
+                    let uploads: u64 = 0
+                    if order.first is .Some(_) {
+                        uploads += 1
+                        links.first = .Some("https://up.example/$uploads")
+                    }
+                    if order.last is .Some(_) { links.last = .Some("https://up.example/${uploads + 1}") }
+                }
+                for upload in items_of(item, "uploads") {
+                    let given = items_of(upload, "body")
+                    let found = g.pictures.any({ known =>
+                        let made: Option<gateway.videos_bodies.Sent> = (try gateway.videos_bodies.upload(access, known)).ok()
+                        if made is .Some(sent) && sent.body is .Form(parts) && given.len() == 1 {
+                            std.enc.base64_str(parts[0].value, .Standard) == text(given[0], "value") && sent.url == text(upload, "url")
+                                && text(given[0], "head") == "Content-Disposition: form-data; name=\"file\"; filename=\"${parts[0].filename ?? ""}\"\r\nContent-Type: ${parts[0].content_type ?? ""}"
+                        } else {
+                            false
+                        }
+                    })
+                    std.test.assert_eq("$what upload", found, true)
+                }
+            }
+            let sent = gateway.videos_bodies.build(order, k.video, g.sizes, access, links) catch {
+                gateway.auth.Refusal { message, .. } => fail Broken { what: message },
+                gateway.videos_bodies.BadUrl {} => fail Broken { what: "url" },
+            }
+            let .Some(request) = gateway.value.get(item, "request") else { fail Broken { what: "$what ${text(result, "message")}" } }
+            compare(what, sent, request)
+            if maybe(item, "recorded") is .Some(recorded) {
+                let kept: str = if sent.recorded is .Some(bytes) { bytes.to_str() ?? "no text" } else { "the body" }
+                std.test.assert_eq("$what recorded", kept, recorded)
+            }
+            let own_codes = !(k.video.shape is .MinimaxV2)
+            let raw = gateway.videos_answers.read(k.provider, false, 200, "", text(item, "answer"), own_codes) catch {
+                gateway.videos_answers.Fault { message, status, .. } => {
+                    std.test.assert_eq(what, "$status $message", "${number(result, "status") ?? 0} ${text(result, "message")}")
+                    continue
+                },
+            }
+            let taken = gateway.videos_answers.accept(order, access, sent, move raw) catch {
+                gateway.auth.Refusal { message, status, .. } => {
+                    std.test.assert_eq(what, "$status $message", "${number(result, "status") ?? 0} ${text(result, "message")}")
+                    continue
+                },
+            }
+            std.test.assert_eq("$what id", taken.upstream_id, text(result, "id"))
+            std.test.assert_eq("$what response", gateway.value.to_json(taken.response).to_str() ?? "no text", text(result, "response"))
+            std.test.assert_eq("$what size", if sent.output is .Some(size) { size.size } else { order.size.size }, text(result, "size"))
+            taken_on += 1
+        }
+        assert taken_on >= 100
+    }
+}
+
+test "failed answers are read and judged as TypeScript does" {
+    provide { std.sys.Host } {
+        let g = golden()?
+        let faults = items_of(g.all, "faults")
+        assert faults.len() >= 400
+        for item in faults {
+            let given = text(item, "text")
+            let sent = std.bytes.Bytes.new()
+            sent.push_str(given)
+            let what = "${text(item, "provider")} ${number(item, "status") ?? 0} $given"
+            let status = (number(item, "status") ?? 0).to_u64()
+            let body = gateway.videos_answers.read(text(item, "provider"), false, status, text(item, "statusText"), sent, is_true(item, "coded")) catch {
+                fault => {
+                    std.test.assert_eq(what, "${fault.status} ${fault.message}", "${number(item, "code") ?? 0} ${text(item, "message")}")
+                    let cause = match fault.tag {
+                        .None => "",
+                        .IdentifierBlocked => gateway.retry.BLOCKED_CODE,
+                        .ContentFilter => "provider_content_filter",
+                        .AboutRequest => "provider_request_error",
+                    }
+                    std.test.assert_eq(what, cause, text(item, "cause"))
+                    std.test.assert_eq(what, fault.status_text, text(item, "reason"))
+                    std.test.assert_eq(what, fault.text, maybe(item, "raw") ?? given)
+                    let ours = gateway.videos_answers.judge(fault, false)
+                    std.test.assert_eq(what, "${ours.retry.name()} ${ours.finish.name()}", text(item, "platform"))
+                    let own = gateway.videos_answers.judge(fault, true)
+                    std.test.assert_eq(what, "${own.retry.name()} ${own.finish.name()}", text(item, "own"))
+                    continue
+                },
+            }
+            std.test.assert_eq(what, gateway.value.to_json(body).to_str() ?? "no text", text(item, "body"))
+        }
+    }
+}
+
+test "the heads of pictures are read as TypeScript reads them" {
+    provide { std.sys.Host } {
+        let g = golden()?
+        let frames = items_of(g.all, "frames")
+        assert frames.len() >= 30
+        for item in frames {
+            let frame = gateway.videos_bodies.Picture { mime: "image/png", data: text(item, "data") }
+            let found = if gateway.videos_bodies.frame_info(frame) is .Some(info) { "${info.mime} ${info.width} ${info.height}" } else { "" }
+            std.test.assert_eq(frame.data, found, text(item, "info"))
+            let .Some(preview) = gateway.value.get(item, "preview") else { fail Broken { what: "preview" } }
+            let ratio = gateway.videos_bodies.preview_ratio(frame) catch { gateway.auth.Refusal { message, .. } => message }
+            std.test.assert_eq(frame.data, ratio, maybe(preview, "ok") ?? text(preview, "message"))
+        }
+    }
+}
+
+test "the size behind long notes in a JPEG is found" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(b"\xff\xd8")
+    for _ in 0..5u64 {
+        bytes.push_bytes(b"\xff\xe1\xff\xff")
+        for _ in 0..65_533u64 { bytes.push_byte(7) }
+    }
+    bytes.push_bytes(b"\xff\xc0\x00\x11\x08\x01\x40\x02\x80\x03\x01\x01\x01\x01\x01\x01\x01\x01\x01")
+    let frame = gateway.videos_bodies.Picture { mime: "image/jpeg", data: std.enc.base64_str(bytes, .Standard) }
+    let .Some(info) = gateway.videos_bodies.frame_info(frame) else { fail Broken { what: "size" } }
+    assert info.width == 640 && info.height == 320
+}
+
+test "links in answers to uploads and joined addresses are TypeScript's" {
+    provide { std.sys.Host } {
+        let g = golden()?
+        for item in items_of(g.all, "uploaded") {
+            let .List(pair) = item else { fail Broken { what: "uploaded" } }
+            let .Text(json) = pair[0] else { fail Broken { what: "uploaded" } }
+            let want: str = if pair[1] is .Text(url) { url.clone() } else { "none" }
+            std.test.assert_eq(json, gateway.videos_bodies.uploaded_link(gateway.value.parse(json)?) ?? "none", want)
+        }
+        for item in items_of(g.all, "joined") {
+            let .List(three) = item else { fail Broken { what: "joined" } }
+            let .Text(base) = three[0] else { fail Broken { what: "joined" } }
+            let .Text(path) = three[1] else { fail Broken { what: "joined" } }
+            let want: str = if three[2] is .Text(url) { url.clone() } else { "none" }
+            let rest: str = if path.starts_with("/") { path[1..].clone() } else { path.clone() }
+            let found = gateway.videos_bodies.joined(base, rest) catch { gateway.videos_bodies.BadUrl {} => "none" }
+            std.test.assert_eq("$base $path", found, want)
+        }
+    }
+}

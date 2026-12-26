@@ -1,0 +1,466 @@
+/// Settings read from the environment once, at start. Names and defaults are the TypeScript
+/// gateway's, so both run from the same environment.
+namespace gateway.config
+
+/// Why the process cannot start.
+pub struct Startup {
+    pub message: str,
+}
+
+pub struct RedisConfig {
+    pub host: str = "localhost",
+    pub port: u16 = 6379,
+    pub password: str = "",
+    pub db: u32 = 0,
+}
+
+/// How long to try to reach Postgres, how long a query may wait for a lock and run, and after how many
+/// failures in a row Postgres is left alone for how long. Zero is without a limit.
+@derive(Copy)
+pub struct Database {
+    pub connect_timeout_ms: u64 = 10_000,
+    pub lock_timeout_ms: u64 = 10_000,
+    pub statement_timeout_ms: u64 = 0,
+    /// How many connections there can be, how many of them stay when they are idle, and how long the others do.
+    pub most: u64 = 8,
+    pub least: u64 = 2,
+    pub idle_ms: u64 = 10_000,
+    pub failures: u64 = 5,
+    pub open_ms: u64 = 5_000,
+}
+
+/// What Postgres calls the sessions. Its names have at most 63 bytes.
+priv fn session_name() -> str needs { std.sys.Env } {
+    let name = std.sys.Env.var("DATABASE_APPLICATION_NAME") ?? ""
+    if name.is_empty() { name = "gateway-blood/${std.sys.Env.hostname() ?? ""}" }
+    std.text.from_utf8_lossy(std.bytes.of_str(name)[..std.num.min(name.len(), 63u64)])
+}
+
+pub struct Config {
+    pub port: u16 = 4001,
+    /// Where Prometheus reads, never seen by clients.
+    pub metrics_port: u16 = 9090,
+    pub node_env: str = "undefined",
+    pub reactors: u64 = 1,
+    pub backlog: i32 = 1024,
+    pub redis: RedisConfig = RedisConfig {},
+    /// The one for bulk data, see `storage-redis.ts`.
+    pub storage_redis: RedisConfig = RedisConfig {},
+    /// Threads for requests that are no plain chats, for errands of chats, and for work after an answer.
+    pub desk_threads: u64 = 1000,
+    pub errand_threads: u64 = 1000,
+    pub later_threads: u64 = 8,
+    pub deep_health_ms: u64 = 5_000,
+    pub app_version: str = "v0.0.0-unknown",
+    pub database_url: str = "",
+    /// The certificate authorities its `sslrootcert` names (PEM). Then no others count.
+    pub database_authorities: Option<Vec<u8>> = .None,
+    pub database_name: str = "gateway/blood",
+    pub database: Database = Database {},
+    /// Keyring for API key fingerprints, newest first.
+    pub hash_secrets: Vec<str> = [],
+    /// By which the platform's own API vouches for the first call of a new account. Empty when nobody can.
+    pub sponsor_secret: str = "",
+    pub client_ip_header: str = "x-forwarded-for",
+    /// How many batches an organization may have running. A JavaScript number, since a refusal quotes it.
+    pub most_batches: f64 = 100.0,
+    pub log_queue: str,
+    pub catalogue_path: str,
+    pub max_inflight: u64 = 1000,
+    /// What the plan "enterprise" is worth.
+    pub licence: gateway.licence.Licence = .Nothing,
+    /// This is the gateway of the EU, see [[gateway.eu]].
+    pub is_eu: bool = false,
+    pub hosted: bool = false,
+    /// Whether coding plans serve known coding agents alone.
+    pub wants_coding_agents: bool = false,
+    /// Credits a coding plan grants for each dollar of its price, where the organization has no limit stored.
+    pub plan_multiplier: f64 = 2.0,
+    /// A forward proxy every provider is called through, with the whole URL in the request line.
+    pub provider_proxy: Option<http.Url> = .None,
+    pub plain_timeout_ms: u64,
+    pub streaming_timeout_ms: u64,
+    /// Whether that is `AI_STREAMING_TIMEOUT_MS` and no share of the next one.
+    pub names_streaming_timeout: bool = false,
+    /// How long one request may take with everything it does (`GATEWAY_TIMEOUT_MS`).
+    pub whole_timeout_ms: u64 = MOST_GATEWAY_MS,
+    pub keep_alive_seconds: u64 = 620,
+    /// How long clients may take to read the rest of their response after a stop signal.
+    pub shutdown_grace_ms: u64 = 480_000,
+    /// The same for realtime sessions.
+    pub realtime_grace_ms: u64 = 480_000,
+    /// PEM text of the file `NODE_EXTRA_CA_CERTS` names, for providers behind a private authority, and why it
+    /// could not be read.
+    pub extra_authorities: Vec<u8> = [],
+    /// `UPSTREAM_TLS_POST_QUANTUM_ONLY`: a provider without a hybrid key exchange is not spoken to.
+    pub only_hybrids: bool = false,
+    pub warning: Option<str> = .None,
+    /// Whether refused keys are noted in the process log.
+    pub logs_access: bool = true,
+    /// Rows keep the bodies of every request, not only of one with `x-debug: true`.
+    pub keeps_bodies: bool = false,
+    pub limits: gateway.limits.Settings,
+    /// The classifiers of the content filter.
+    pub filter: gateway.safety_plan.Environment = gateway.safety_plan.Environment {},
+    /// Links to videos and the buckets they are in.
+    pub videos: gateway.videos_settings.Settings = gateway.videos_settings.unset(),
+    /// Whether a request whose client leaves is paid for (`shouldBillCancelledRequests`).
+    pub bills_canceled: bool = true,
+    /// Share of requests whose provider is picked at random, and whether that was set, in which case it
+    /// holds for every routing strategy.
+    pub exploration: f64 = 0.0,
+    pub forced_exploration: bool = false,
+    /// The variables providers are configured with.
+    pub environment: gateway.credentials.Environment,
+    /// Whether an organization's key may name its own base URL.
+    pub base_urls: bool = false,
+    /// How often a request changes its provider, and how often it repeats a call with the same key.
+    pub max_retries: u64 = 2,
+    pub same_key_retries: u64,
+    /// How long a connection to a provider may take to open, how long an unused one is kept unless the
+    /// provider says otherwise, and how long its address is used before it is looked up again.
+    pub connect_timeout_ms: u64 = 10_000,
+    pub link_idle_ms: u64 = 60_000,
+    pub address_ms: u64 = 300_000,
+    /// How long the copies are kept that bridge an outage of Postgres.
+    pub mirror_seconds: u64 = 14_400,
+    /// The largest unfinished event of a stream.
+    pub stream_buffer_mb: f64 = 50.0,
+    /// Traces are marked as sampled below this, see [[gateway.ids.is_sampled]].
+    pub sampled_below: u64 = 0,
+    /// How lines of the process log look.
+    pub journal: gateway.journal.Style = gateway.journal.Style {},
+    /// What becomes of spans, see [[gateway.spans]].
+    pub tracing: gateway.spans.Settings = gateway.spans.Settings {},
+    pub posthog: gateway.posthog.Settings = gateway.posthog.Settings {},
+    pub realtime: gateway.realtime_settings.Settings = gateway.realtime_settings.Settings {},
+    /// How large pictures in messages may be, and how they are fetched.
+    pub pictures: gateway.contents.Settings = gateway.contents.Settings {},
+    /// Sites whose pages may ask from a browser.
+    pub origins: Vec<str> = [],
+    pub key_checks: gateway.gates.KeyChecks = gateway.gates.KeyChecks {},
+    /// Limits of organizations that differ from what is usual, for every path.
+    pub org_limits: gateway.org_limits.Variables = gateway.org_limits.Variables.new(),
+    /// Keys of the engines the gateway searches with itself.
+    pub search_keys: gateway.web_search.Keys = gateway.web_search.Keys {},
+    pub mcp: gateway.mcp_settings.Settings = gateway.mcp_settings.Settings {},
+}
+
+priv fn limit_variables() -> gateway.org_limits.Variables needs { std.sys.Env } {
+    let found = gateway.org_limits.Variables.new()
+    for (name, value) in std.sys.Env.vars() { found.add(name, value) }
+    found
+}
+
+/// Whether this process runs realtime sessions. Without it a request to switch protocols is one like any other, as with Node.js.
+pub fn Config.takes_sockets(c: Config) -> bool { c.realtime.inline && !c.is_eu }
+
+/// How much longer than an unused connection serve.ts lets a head take to arrive, and how long a request may take by default.
+priv const ARRIVAL_MARGIN_NS: u64 = 5_000_000_000
+priv const ARRIVAL_NS: u64 = 300_000_000_000
+
+/// How long a head may take. serve.ts sets that limit and leaves the one for the whole request, and Node.js swaps them when the
+/// first is longer.
+pub fn Config.head_ns(c: Config) -> u64 { std.num.min(c.keep_alive_seconds * 1_000_000_000 + ARRIVAL_MARGIN_NS, ARRIVAL_NS) }
+
+/// How long a request may take, its body included.
+pub fn Config.request_ns(c: Config) -> u64 { std.num.max(c.keep_alive_seconds * 1_000_000_000 + ARRIVAL_MARGIN_NS, ARRIVAL_NS) }
+
+priv fn text(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").trim() }
+
+/// So much is without end, and no time overflows when it is counted in nanoseconds.
+priv const NO_END: u64 = 1_000_000_000_000
+
+/// `Number(process.env[name]) || fallback`, without a fraction.
+priv fn number(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let n = gateway.js.number_of(text(name))
+    if n > 0.0 { std.num.max(std.num.min(n, NO_END.to_f64()).to_u64(), 1) } else { fallback }
+}
+
+/// `envInt` of `upstream-dispatcher.ts`: a variable that is there but empty is a zero.
+priv fn count_or_zero(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return fallback }
+    let n = gateway.js.number_of(raw)
+    if n >= 0.0 && n < std.f64.INFINITY { std.num.min(n, NO_END.to_f64()).to_u64() } else { fallback }
+}
+
+priv fn megabytes(name: str, fallback: f64) -> f64 needs { std.sys.Env } {
+    let n = gateway.js.number_of(text(name))
+    if n > 0.0 { std.num.min(n, 1_000_000_000.0) } else { fallback }
+}
+
+/// `getMaxBufferedBytes`: the most that is held of one answer, or of one event of a stream.
+pub fn Config.stream_buffer(c: Config) -> u64 { (c.stream_buffer_mb * 1_048_576.0).to_u64() }
+
+/// More than any trace id folds to.
+priv const ALL_TRACES: u64 = 0x1_0000_0000
+
+/// The share of all traces the variable asks for, `fallback` when it is no rate.
+priv fn sampled_below(name: str, fallback: u64) -> u64 needs { std.sys.Env } { share_below(text(name), fallback) }
+
+/// The id of the machine, `hostDetector`. Containers seldom have one.
+priv fn host_id() -> str needs { std.sys.Fs } {
+    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        let id = (std.sys.Fs.read_text(path) ?? "").trim()
+        if !id.is_empty() { return id.clone() }
+    }
+    ""
+}
+
+/// The number below which traces are taken for a rate, or `fallback` when it is none.
+pub fn share_below(raw: str, fallback: u64) -> u64 {
+    // `parseFloat` reads as much of the text as is a number.
+    let end = raw.len()
+    while end > 0 {
+        if std.text.is_char_boundary(raw, end) && (try std.num.parse_f64(raw[..end])) is .Ok(rate) {
+            if !(rate >= 0.0 && rate <= 1.0) { return fallback }
+            return if rate == 1.0 { ALL_TRACES } else { (rate * 4_294_967_295.0).to_u64() }
+        }
+        end -= 1
+    }
+    fallback
+}
+
+priv fn port_number(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
+    let n = number(name, fallback.to_u64())
+    if n < 65_536 { n.to_u16() } else { fallback }
+}
+
+/// The address `host` stands for by itself, without asking DNS.
+pub fn literal(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    let name = if host == "localhost" { "127.0.0.1" } else { host }
+    (try std.sys.SocketAddr.parse_ip(name, port)).ok()
+}
+
+/// The addresses DNS has for `host`, in its order. When there are none, the code Node.js gives for the reason.
+pub fn resolve(host: str, port: u16) -> (Vec<std.sys.SocketAddr>, Option<str>) needs { std.sys.Dns } {
+    let names = std.sys.Dns.resolve(host) catch { why => return ([], .Some(dns_code(why))) }
+    let found = (try std.sys.SocketAddr.from_dns(names, port)).ok() ?? []
+    let code: Option<str> = if found.is_empty() { .Some("ENOTFOUND") } else { .None }
+    (found, code)
+}
+
+/// The same for a host somebody else has chosen: when DNS fails for a moment it is asked once more, unless nobody waits for the
+/// answer any longer (`resolvePublicAddresses`).
+pub fn resolve_strange(host: str, port: u16) -> (Vec<std.sys.SocketAddr>, Option<str>) needs { std.sys.Dns, std.sys.Clock } {
+    let began_ns = std.sys.Clock.now()
+    let (addrs, fault) = resolve(host, port)
+    let is_answer = if fault is .Some(code) { code == "ENOTFOUND" } else { true }
+    if is_answer || std.sys.Clock.now() - began_ns >= gateway.refused_url.LOOKUP_MS * 1_000_000 { return (addrs, fault) }
+    resolve(host, port)
+}
+
+priv fn dns_code(why: std.sys.DnsError) -> str {
+    match why {
+        .InvalidHost { .. } | .NotFound { .. } => "ENOTFOUND",
+        .TemporaryFailure { .. } => "EAI_AGAIN",
+        .OutOfMemory { .. } => "EAI_MEMORY",
+        .ServerFailure { .. } | .Platform { .. } => "EAI_FAIL",
+    }
+}
+
+/// The same addresses, those of IPv4 first.
+pub fn v4_first(found: Vec<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> {
+    let sorted: Vec<std.sys.SocketAddr> = []
+    for addr in found { if addr.is_v4() { sorted.push(addr) } }
+    for addr in found { if !addr.is_v4() { sorted.push(addr) } }
+    sorted
+}
+
+/// The authorities for Postgres. Fails for what the TLS of Blood cannot do: a certificate nobody checks, or not for
+/// the name of the host, and one of our own.
+priv fn database_authorities(url: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Startup } {
+    let at = std.text.find_byte_in(url, 0, url.len(), '?')
+    if at == url.len() { return .None }
+    let query = url[at..]
+    for name in ["sslcert", "sslkey"] {
+        if !(gateway.hono.query(query, name) ?? "").is_empty() { fail Startup { message: "$name in DATABASE_URL is not supported: this gateway cannot show Postgres a certificate" } }
+    }
+    let mode = gateway.hono.query(query, "sslmode") ?? ""
+    if mode == "no-verify" || (gateway.hono.query(query, "uselibpqcompat") == .Some("true") && (mode == "prefer" || mode == "require" || mode == "verify-ca")) {
+        fail Startup { message: "sslmode=$mode in DATABASE_URL is not supported: this gateway always checks the certificate of Postgres and the name in it. Name its authority with sslrootcert" }
+    }
+    let path = gateway.hono.query(query, "sslrootcert") ?? ""
+    if path.is_empty() { return .None }
+    .Some(std.sys.Fs.read(path) catch { e => fail Startup { message: "cannot read sslrootcert of DATABASE_URL at $path: $e" } })
+}
+
+test "a certificate of Postgres nobody checks is refused at the start, and none is needed without TLS" {
+    provide { std.sys.Host } {
+        for plain in ["postgres://u@h/d", "postgres://u@h/d?sslmode=require", "postgres://u@h/d?uselibpqcompat=true&sslmode=verify-full"] { assert database_authorities(plain)? is .None }
+        for odd in ["sslmode=no-verify", "uselibpqcompat=true&sslmode=require", "sslcert=/c.pem", "sslrootcert=%2Fnowhere%2Fca.pem"] {
+            assert (try database_authorities("postgres://u@h/d?$odd")).is_err()
+        }
+        assert database_url("postgres://u@h/d?sslrootcert=/ca.pem") == "postgres://u@h/d?sslmode=require"
+        assert database_url("postgres://u@h/d?sslrootcert=/ca.pem&sslmode=disable") == "postgres://u@h/d?sslmode=disable"
+    }
+}
+
+/// `DATABASE_URL` as TypeScript's `pg` reads it: TLS only if it asks for it, then with a certificate that is
+/// checked, and no objection to a parameter it does not know.
+priv fn database_url(raw: str) -> str {
+    let at = std.text.find_byte_in(raw, 0, raw.len(), '?')
+    let mode: str = "disable"
+    let rest: str = ""
+    if at < raw.len() {
+        let query: str = raw[(at + 1)..].clone()
+        for part in query.split("&") {
+            if part == "ssl=true" || part == "ssl=1" || (part.starts_with("sslmode=") && part != "sslmode=disable" && part != "sslmode=") || (part.starts_with("sslrootcert=") && part != "sslrootcert=" && !query.contains("sslmode=disable")) { mode = "require" }
+            if part.starts_with("options=") || part.starts_with("connect_timeout=") { rest.push("&$part") }
+        }
+    }
+    "${raw[..at]}?sslmode=$mode$rest"
+}
+
+/// The longest timer of Node.js.
+priv const LONGEST_TIMER_MS: f64 = 2_147_483_647.0
+
+/// Refuses to start with settings TypeScript answers every request with an error for, or does not start with itself.
+priv fn check_settings() needs { std.sys.Env } fails { Startup } {
+    for name in ["AI_TIMEOUT_MS", "AI_STREAMING_TIMEOUT_MS", "GATEWAY_TIMEOUT_MS"] {
+        let n = gateway.js.number_of(text(name))
+        if n > 0.0 && !(n <= LONGEST_TIMER_MS && n.to_u64().to_f64() == n) { fail Startup { message: "$name must be a whole number of milliseconds, at most 2147483647" } }
+    }
+    if count_or_zero("UPSTREAM_KEEPALIVE_TIMEOUT_MS", 1) == 0 { fail Startup { message: "UPSTREAM_KEEPALIVE_TIMEOUT_MS must not be zero" } }
+    if gateway.route.exploration_rate(std.sys.Env.var("EXPLORATION_RATE")) is .None { fail Startup { message: "EXPLORATION_RATE must be a number between 0 and 1" } }
+}
+
+/// `DEFAULT_ROUTING_TIMEOUTS.gatewayMs`.
+priv const MOST_GATEWAY_MS: u64 = 1_500_000
+
+priv fn provider_variables() -> gateway.credentials.Environment needs { std.sys.Env } {
+    let found = gateway.credentials.Environment.new()
+    for (name, value) in std.sys.Env.vars() { found.add(name, value) }
+    // TypeScript takes the project from the account at start.
+    if (std.sys.Env.var("LLM_VERTEX_ANTHROPIC_PROJECT") ?? "").is_empty() && gateway.gcp.project_of(std.sys.Env.var("LLM_VERTEX_ANTHROPIC_SERVICE_ACCOUNT_JSON") ?? "") is .Some(project) {
+        found.add("LLM_VERTEX_ANTHROPIC_PROJECT", project)
+    }
+    found
+}
+
+priv fn redis_config(prefix: str) -> RedisConfig needs { std.sys.Env } {
+    RedisConfig {
+        host: if text("${prefix}_HOST").is_empty() { "localhost" } else { text("${prefix}_HOST") },
+        port: port_number("${prefix}_PORT", 6379),
+        password: std.sys.Env.var("${prefix}_PASSWORD") ?? "",
+        db: number("${prefix}_DB", 0).to_u32(),
+    }
+}
+
+/// Reads the whole configuration, naming the first setting that makes serving impossible.
+pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Startup } {
+    let node_env = std.sys.Env.var("NODE_ENV") ?? "undefined"
+    let secrets = gateway.auth.hash_secrets(text("GATEWAY_API_KEY_HASH_SECRET"))
+    if secrets.is_empty() {
+        if node_env == "production" {
+            fail Startup { message: "GATEWAY_API_KEY_HASH_SECRET is required in production to hash API keys" }
+        }
+        secrets.push("llmgateway-dev-api-key-hash-secret")
+    }
+    let header = std.text.ascii_lower_str(text("CLIENT_IP_HEADER"))
+    if header.is_empty() && text("HOSTED") == "true" {
+        fail Startup { message: "CLIENT_IP_HEADER is not set. A hosted deployment must name the header the load balancer overwrites with the client address." }
+    }
+    let provider_proxy: Option<http.Url> = {
+        let raw = text("GATEWAY_PROVIDER_PROXY")
+        if raw.is_empty() {
+            .None
+        } else {
+            .Some(http.parse_url(raw) catch {
+                _ => fail Startup { message: "GATEWAY_PROVIDER_PROXY is not an http URL: $raw" },
+            })
+        }
+    }
+    let extra_path = text("NODE_EXTRA_CA_CERTS")
+    let warning: Option<str> = .None
+    let extra_authorities: Vec<u8> = if extra_path.is_empty() {
+        []
+    } else {
+        std.sys.Fs.read(extra_path) catch {
+            e => {
+                warning = .Some("cannot read NODE_EXTRA_CA_CERTS at $extra_path: $e")
+                []
+            },
+        }
+    }
+    check_settings()?
+    Config {
+        port: port_number("GATEWAY_PORT", port_number("PORT", 4001)),
+        metrics_port: port_number("METRICS_PORT", 9090),
+        node_env: if node_env == "undefined" { "development" } else { node_env.clone() },
+        reactors: number("GATEWAY_REACTORS", 1),
+        backlog: std.num.min(number("LISTEN_BACKLOG", 1024), 65_535u64).to_i32(),
+        redis: redis_config("REDIS"),
+        // Once one of these is set, nothing is taken over from the other Redis.
+        storage_redis: redis_config(if ["HOST", "PORT", "PASSWORD"].any({ part => std.sys.Env.var("STORAGE_REDIS_$part") is .Some(_) }) { "STORAGE_REDIS" } else { "REDIS" }),
+        // TypeScript has no limit but the one for all requests.
+        desk_threads: number("GATEWAY_DESK_THREADS", std.num.min(number("GATEWAY_MAX_INFLIGHT_REQUESTS", 1000), 1000)),
+        deep_health_ms: number("DEEP_HEALTH_CHECK_TIMEOUT_MS", 5_000),
+        app_version: std.sys.Env.var("APP_VERSION") ?? "v0.0.0-unknown",
+        errand_threads: number("GATEWAY_ERRAND_THREADS", std.num.min(number("GATEWAY_MAX_INFLIGHT_REQUESTS", 1000), 1000)),
+        database_url: database_url(text("DATABASE_URL")),
+        database_authorities: database_authorities(text("DATABASE_URL"))?,
+        database_name: session_name(),
+        database: Database {
+            connect_timeout_ms: number("DATABASE_CONNECTION_TIMEOUT_MS", 10_000),
+            lock_timeout_ms: if text("DATABASE_LOCK_TIMEOUT_MS") == "0" { 0 } else { number("DATABASE_LOCK_TIMEOUT_MS", 10_000) },
+            statement_timeout_ms: number("DATABASE_STATEMENT_TIMEOUT_MS", 0),
+            most: number("DATABASE_POOL_MAX", 8),
+            least: number("DATABASE_POOL_MIN", 2),
+            idle_ms: number("DATABASE_IDLE_TIMEOUT_MS", 10_000),
+            failures: number("DB_CIRCUIT_FAILURE_THRESHOLD", 5),
+            open_ms: number("DB_CIRCUIT_OPEN_MS", 5_000),
+        },
+        hash_secrets: secrets,
+        sponsor_secret: std.sys.Env.var("ONBOARDING_SPONSOR_SECRET") ?? "",
+        client_ip_header: if header.is_empty() { "x-forwarded-for" } else { header },
+        most_batches: gateway.batches.most(std.sys.Env.var("BATCH_MAX_ACTIVE_BATCHES_PER_ORG")),
+        log_queue: "log_queue_$node_env",
+        catalogue_path: if text("GATEWAY_CATALOGUE").is_empty() { "catalogue.json" } else { text("GATEWAY_CATALOGUE") },
+        max_inflight: number("GATEWAY_MAX_INFLIGHT_REQUESTS", 1000),
+        licence: gateway.licence.read(node_env, std.sys.Env.var("LLMGATEWAY_ENTERPRISE_LICENSE") ?? "", gateway.licence.public_keys()),
+        is_eu: text("GATEWAY_REGION") == "eu",
+        hosted: text("HOSTED") == "true",
+        wants_coding_agents: text("DEVPASS_ENFORCE_SOURCE_RESTRICTION") == "true",
+        plan_multiplier: std.num.parse_f64(std.sys.Env.var("DEV_PLAN_CREDITS_MULTIPLIER") ?? "2") ?? std.f64.NAN,
+        provider_proxy,
+        plain_timeout_ms: number("AI_TIMEOUT_MS", 600_000),
+        streaming_timeout_ms: number("AI_STREAMING_TIMEOUT_MS", gateway.routing.share_of_streams(number("GATEWAY_TIMEOUT_MS", MOST_GATEWAY_MS))),
+        names_streaming_timeout: number("AI_STREAMING_TIMEOUT_MS", 0) > 0,
+        whole_timeout_ms: number("GATEWAY_TIMEOUT_MS", MOST_GATEWAY_MS),
+        keep_alive_seconds: std.num.min(number("KEEP_ALIVE_TIMEOUT_S", 620), 1_000_000_000u64),
+        shutdown_grace_ms: number("SHUTDOWN_GRACE_PERIOD_MS", 480_000),
+        realtime_grace_ms: number("REALTIME_SHUTDOWN_GRACE_PERIOD_MS", number("SHUTDOWN_GRACE_PERIOD_MS", 480_000)),
+        extra_authorities,
+        only_hybrids: std.sys.Env.var("UPSTREAM_TLS_POST_QUANTUM_ONLY") == .Some("true"),
+        warning,
+        logs_access: text("GATEWAY_API_ACCESS_LOG") != "false",
+        keeps_bodies: node_env != "production" || text("FORCE_DEBUG_MODE") == "true",
+        limits: gateway.limits.settings { name => std.sys.Env.var(name) },
+        filter: gateway.safety_plan.environment { name => std.sys.Env.var(name) },
+        videos: gateway.videos_settings.settings { name => std.sys.Env.var(name) },
+        bills_canceled: std.sys.Env.var("BILL_CANCELLED_REQUESTS") != .Some("false"),
+        exploration: gateway.route.exploration_rate(std.sys.Env.var("EXPLORATION_RATE")) ?? 0.0,
+        forced_exploration: !text("EXPLORATION_RATE").is_empty(),
+        environment: provider_variables(),
+        base_urls: gateway.credentials.takes_base_urls(std.sys.Env.var("ALLOW_PROVIDER_BASE_URL_OVERRIDE"), std.sys.Env.var("HOSTED")),
+        same_key_retries: gateway.retry.same_key_limit(std.sys.Env.var("SAME_KEY_MAX_RETRIES")),
+        // Zero is no limit.
+        connect_timeout_ms: if count_or_zero("UPSTREAM_CONNECT_TIMEOUT_MS", 1) == 0 { NO_END } else { count_or_zero("UPSTREAM_CONNECT_TIMEOUT_MS", 10_000) },
+        link_idle_ms: count_or_zero("UPSTREAM_KEEPALIVE_TIMEOUT_MS", 60_000),
+        address_ms: std.num.max(count_or_zero("UPSTREAM_DNS_CACHE_TTL_MS", 300_000), 1_000),
+        mirror_seconds: number("SWR_STALE_TTL_SECONDS", 14_400),
+        stream_buffer_mb: megabytes("MAX_STREAMING_BUFFER_MB", 50.0),
+        sampled_below: std.num.max(sampled_below("OTEL_SAMPLE_RATE", ALL_TRACES), sampled_below("OTEL_ERROR_SAMPLE_RATE", 0)),
+        posthog: gateway.posthog.settings { name => std.sys.Env.var(name) },
+        journal: gateway.journal.style(node_env, std.sys.Env.var("GOOGLE_CLOUD_PROJECT") ?? ""),
+        tracing: gateway.spans.settings(sampled_below("OTEL_SAMPLE_RATE", ALL_TRACES), host_id(), std.sys.Env.hostname() ?? "") { name => std.sys.Env.var(name) },
+        realtime: gateway.realtime_settings.settings { name => std.sys.Env.var(name) },
+        pictures: gateway.contents.settings { name => std.sys.Env.var(name) },
+        origins: gateway.gates.allowed_origins(std.sys.Env.var("GATEWAY_CORS_ORIGINS") ?? ""),
+        key_checks: gateway.gates.key_checks { name => std.sys.Env.var(name) },
+        org_limits: limit_variables(),
+        search_keys: gateway.web_search.keys { name => std.sys.Env.var(name) },
+        mcp: gateway.mcp_settings.settings { name => std.sys.Env.var(name) },
+    }
+}

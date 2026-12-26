@@ -1,0 +1,50 @@
+/// Conversations only the schema allows, in the words of every provider. Recorded by `golden/bodies/turns.mjs`.
+namespace gateway.turns_tests
+
+/// Where a text begins to differ from another.
+priv fn apart(a: [u8], b: [u8]) -> str {
+    let at: u64 = 0
+    while at < a.len() && at < b.len() && a[at] == b[at] { at += 1 }
+    std.text.from_utf8_lossy(a[at.saturating_sub(50)..std.num.min(a.len(), at + 130)])
+}
+
+test "odd conversations go out as TypeScript sends them" {
+    provide { std.sys.Host } {
+        let catalogue = gateway.search_tests.load_catalogue()?
+        let doc = std.json.Doc.parse_bytes_with(std.sys.Fs.read(std.sys.Env.var("TURNS") ?? "testdata/bodies-turns.json")?, gateway.completion.STRICT)?
+        let .Some(requests) = doc.root().get("requests") else { fail std.NotFound {} }
+        let .Some(cases) = doc.root().get("cases") else { fail std.NotFound {} }
+        let wrong: str = ""
+        let count: u64 = 0
+        let checked: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let label = gateway.completion_tests.text(case, "label")
+            let route = gateway.search_tests.route_to(catalogue, label)?
+            let .Some(bodies) = case.get("bodies") else { fail std.NotFound {} }
+            let each = bodies.elems()
+            while each.next(bodies) is .Some(pair) {
+                let .Some(at) = pair.at(0) else { fail std.NotFound {} }
+                let .Some(sent) = pair.at(1) else { fail std.NotFound {} }
+                let .Some(asked) = requests.at(at.as_u64() ?? 0) else { fail std.NotFound {} }
+                let client = gateway.search_tests.client_body(asked)
+                let want = sent.as_str() ?? ""
+                let got: str = "not read"
+                if move gateway.chat_request.parse(client) is .Native(req) {
+                    let own = req.clone()
+                    gateway.chat_request.name_calls(mut own)
+                    let out = std.bytes.Bytes.new()
+                    gateway.wire.push_body(mut out, own, route, gateway.types.Outgoing {})
+                    got = out.into_str_lossy()
+                }
+                checked += 1
+                // Those are refused before a body is written, see [[gateway.attempt.refusal_of]].
+                if want.starts_with("!") || got == want { continue }
+                count += 1
+                if wrong.len() < 9000 { wrong.push("$label ${at.as_u64() ?? 0}\n got: ${apart(got, want)}\nwant: ${apart(want, got)}\n") }
+            }
+        }
+        if count > 0 { std.test.fail_msg("$count of $checked\n$wrong") }
+        assert checked > 300
+    }
+}
