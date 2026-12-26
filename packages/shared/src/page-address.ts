@@ -23,7 +23,7 @@ export function isAllowedAddressParameter(name: string): boolean {
 
 /** Cuts off parameters that a malformed link glued to an allowed value. */
 export function cleanParameterValue(value: string): string {
-	return value.split(/[?#&][^?#&=\s]*=/)[0];
+	return value.split(/[?#&;][^?#&;=\s]*=/)[0];
 }
 
 function allowedQuery(search: string): string {
@@ -56,30 +56,31 @@ export function cleanPageAddress(address: string): string {
 
 /** The same for an address that may be relative, such as a link's `href`. */
 export function cleanAddressReference(reference: string): string {
-	if (/^\s*[a-z][a-z\d+.-]*:\/\//i.test(reference)) {
+	if (/^\s*(?:https?:\/\/|[a-z][a-z\d+.-]*:\/\/[^/])/i.test(reference)) {
 		return cleanPageAddress(reference);
 	}
+	// Also an address without a host, such as `file:///a.js`.
 	const [, path, search] = /^([^?#]*)(\?[^#]*)?/.exec(reference) ?? [];
 	return `${path ?? ""}${allowedQuery(search ?? "")}`;
 }
 
-// An absolute address, or a path that starts a word. The scheme is bounded so
-// a long run of letters stays linear, and there is no lookbehind because older
-// Safari versions reject the whole script over one.
-const ADDRESS_IN_TEXT =
-	/[a-z][a-z\d+.-]{0,30}:\/\/[^\s"<>]*|(^|[\s"'`(=,;:|>])(\.{0,2}\/[^\s"<>]*)/gi;
+function cleanWord(word: string): string {
+	if (!/[?#@]/.test(word)) {
+		return word;
+	}
+	// The scheme is bounded so a long run of letters stays linear.
+	const start = word.search(/[a-z][a-z\d+.-]{0,30}:\/\//i);
+	const cut = word.search(/[?#]/);
+	if (start !== -1 && (cut === -1 || start < cut)) {
+		return word.slice(0, start) + cleanAddressReference(word.slice(start));
+	}
+	// A path from the root or a parent, or anything with a query.
+	return /(?:^|[^\w.])\.{0,2}\/|\?[^?=]+=/.test(word)
+		? cleanAddressReference(word)
+		: word;
+}
 
 /** Cleans every address inside a text and leaves the rest of it alone. */
 export function cleanAddressesInText(text: string): string {
-	return text.replace(
-		ADDRESS_IN_TEXT,
-		(match: string, before?: string, path?: string) => {
-			if (!/[?#@]/.test(match)) {
-				return match;
-			}
-			return path === undefined
-				? cleanPageAddress(match)
-				: `${before ?? ""}${cleanAddressReference(path)}`;
-		},
-	);
+	return text.replace(/[^\s"<>]+/g, cleanWord);
 }

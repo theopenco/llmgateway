@@ -30,28 +30,33 @@ const PARAMETER_PROPERTIES = new Set([
 
 // Names whose whole value is an address, spaces included. Any other text is
 // searched for addresses instead.
-const ADDRESS_NAME = /(?:ur[li]|href|action|referrer|src|location)$/i;
+const ADDRESS_NAME =
+	/(?:^|[^A-Za-z])(?:ur[li]|href|action|formaction|referrer|src)$|U(?:r[li]|R[LI])$/;
 
 // What posthog-js keeps between page loads. The first is also a cookie.
-const STORED_PROPERTIES = [
+const STORED_PROPERTIES = new Set([
 	"$initial_person_info",
 	"$client_session_props",
 	"$stored_person_properties",
 	"$initial_referrer_info",
 	"$initial_campaign_params",
 	"$referrer",
-];
+]);
 
 function parameterName(name: string): string {
 	return name.replace(/^\$(?:initial|session_entry)_/, "");
 }
 
-/** `$elements_chain` writes a clicked element's attributes as `name="value"`. */
+/**
+ * `$elements_chain` writes a clicked element's attributes as `name="value"`. It
+ * escapes quotes but not backslashes, so a `\"` that another attribute follows
+ * ends the value. A long chain is cut off, so the last quote can be missing.
+ */
 function cleanElementsChain(chain: string): string {
 	return chain.replace(
-		/(attr__[^\s="]+|attr_id|href|text)="([\s\S]*?)"(?=(?:attr__[^\s="]+|attr_id|href|nth-child|nth-of-type|text)="|;|$)/g,
-		(_match, name: string, value: string) =>
-			`${name}="${cleanString(name, value.replaceAll('\\"', '"')).replaceAll('"', '\\"')}"`,
+		/([\w-]{0,40})="((?:\\"(?!(?:attr__[\w:.@-]{1,100}|attr_id|href|nth-child|nth-of-type|text)=")|[^"])*)("|$)/g,
+		(_match, name: string, value: string, end: string) =>
+			`${name}="${cleanString(name, value.replaceAll('\\"', '"')).replaceAll('"', '\\"')}${end}`,
 	);
 }
 
@@ -124,15 +129,17 @@ function cleanInitialProperties(posthog: PostHog) {
 
 function cleanStoredProperties(posthog: PostHog) {
 	for (const store of [posthog.persistence, posthog.sessionPersistence]) {
-		store?.unregister("ph_keyword");
-		for (const name of STORED_PROPERTIES) {
-			const value: unknown = store?.props[name];
-			if (value === undefined) {
-				continue;
-			}
-			const cleaned = cleanValue(name, value);
-			if (JSON.stringify(cleaned) !== JSON.stringify(value)) {
-				store?.register({ [name]: cleaned });
+		for (const [name, value] of Object.entries<unknown>(store?.props ?? {})) {
+			if (PARAMETER_PROPERTIES.has(name)) {
+				store?.unregister(name);
+			} else if (
+				STORED_PROPERTIES.has(name) ||
+				isAllowedAddressParameter(name)
+			) {
+				const cleaned = cleanValue(name, value);
+				if (JSON.stringify(cleaned) !== JSON.stringify(value)) {
+					store?.register({ [name]: cleaned });
+				}
 			}
 		}
 	}

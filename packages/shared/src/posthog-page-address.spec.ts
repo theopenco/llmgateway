@@ -153,6 +153,8 @@ describe("PostHog page addresses", () => {
 		});
 		expect(properties).not.toHaveProperty("ph_keyword");
 		expect(properties).not.toHaveProperty("dclid");
+		expect(stored()).toContain(CLEAN);
+		expect(stored()).not.toContain("MARKER");
 	});
 
 	it("cleans an autocaptured click", () => {
@@ -176,6 +178,41 @@ describe("PostHog page addresses", () => {
 			$elements_chain:
 				'a.link:attr__class="link"attr__href="/b"attr__title="Open \\"it\\""href="/b"nth-child="1"nth-of-type="1"text="Open \\"it\\"";form:attr__action="/c?ref=friend"nth-child="2"nth-of-type="1"',
 		});
+	});
+
+	it.each([
+		["an escaped quote before ;", 'a:href="/b?x=\\";MARKER"', 'a:href="/b"'],
+		["a cut-off value", 'a:attr__href="/b?x=MARKER', 'a:attr__href="/b'],
+		[
+			"a value that ends in a backslash",
+			'a:attr__alt="c\\"attr__href="?x=MARKER"text="d"',
+			'a:attr__alt="c\\"attr__href=""text="d"',
+		],
+		[
+			"another attribute",
+			'a:attr__data-to="b?x=MARKER"',
+			'a:attr__data-to="b"',
+		],
+	])("cleans an element chain with %s", (_name, chain, expected) => {
+		expect(
+			capture("$autocapture", { $elements_chain: chain }).properties
+				.$elements_chain,
+		).toBe(expected);
+	});
+
+	it.each(["attr__", 'href="x', 'text="/?', '\\"'])(
+		"stays fast on an element chain of repeated %j",
+		(part) => {
+			const chain = part.repeat(65_535 / part.length);
+			const start = performance.now();
+			capture("$autocapture", { $elements_chain: chain });
+			expect(performance.now() - start).toBeLessThan(150);
+		},
+	);
+
+	it("leaves values alone whose name only ends like an address", () => {
+		const properties = { transaction: "tx#99", interaction: "a?b" };
+		expect(capture("custom", properties).properties).toMatchObject(properties);
 	});
 
 	it("cleans web vitals, exceptions, heatmaps and page leaves", () => {

@@ -27,6 +27,7 @@ describe("cleanPageAddress", () => {
 		["array syntax", "?ref[]=MARKER", ""],
 		["a value glued on by a second ?", "?ref=a?other=MARKER", "?ref=a"],
 		["a value glued on encoded", "?ref=a%26other%3DMARKER", "?ref=a"],
+		["a value glued on by a semicolon", "?ref=a;other=MARKER", "?ref=a"],
 		["a broken escape", "?other=%E0%A4%A&%=MARKER", ""],
 		["an empty query", "?", ""],
 	])("handles %s", (_name, query, expected) => {
@@ -72,6 +73,7 @@ describe("cleanAddressReference", () => {
 		["//app.example/a?x=MARKER", "//app.example/a"],
 		["https://app.example/a?x=one MARKER", "https://app.example/a"],
 		["mailto:team@app.example?subject=MARKER", "mailto:team@app.example"],
+		["file:///a/b.js?x=MARKER", "file:///a/b.js"],
 	])("cleans %s", (reference, expected) => {
 		expect(cleanAddressReference(reference)).toBe(expected);
 	});
@@ -86,17 +88,36 @@ describe("cleanAddressesInText", () => {
 		).toBe('Failed: "https://app.example/a" and /b then (../c');
 	});
 
-	it.each(["Is it 1/2? Yes #1", "team@app.example", "$direct", "a/b", ""])(
-		"leaves %j alone",
-		(text) => {
-			expect(cleanAddressesInText(text)).toBe(text);
+	it.each([
+		["[/b?x=MARKER", "[/b"],
+		["at page?x=MARKER", "at page"],
+		["localhost:3000/a?x=MARKER", "localhost:3000/a"],
+		["app.example/a?x=MARKER&ref=b", "app.example/a?ref=b"],
+		["/a?next=https://app.example/b?x=MARKER", "/a"],
+		["from=https://app.example/a#MARKER", "from=https://app.example/a"],
+		["(webpack-internal:///./x.tsx?12)", "(webpack-internal:///./x.tsx"],
+	])("cleans %s", (text, expected) => {
+		expect(cleanAddressesInText(text)).toBe(expected);
+	});
+
+	it.each([
+		"Is it 1/2? Yes #1",
+		"team@app.example",
+		"$direct",
+		"a/b",
+		"org/repo#12",
+		"",
+	])("leaves %j alone", (text) => {
+		expect(cleanAddressesInText(text)).toBe(text);
+	});
+
+	it.each(["a", "a:", "/?", "https://"])(
+		"stays fast on repeated %j",
+		(part) => {
+			const text = part.repeat(65_535 / part.length);
+			const start = performance.now();
+			cleanAddressesInText(text);
+			expect(performance.now() - start).toBeLessThan(1000);
 		},
 	);
-
-	it("stays fast on a long run of letters", () => {
-		const text = "a".repeat(65_535);
-		const start = performance.now();
-		expect(cleanAddressesInText(text)).toBe(text);
-		expect(performance.now() - start).toBeLessThan(1000);
-	});
 });

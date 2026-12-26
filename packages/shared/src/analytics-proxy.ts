@@ -1,6 +1,6 @@
 /**
- * Headers for a request our own origin passes on to PostHog (`/ingest`). The
- * browser adds the page's full address and our cookies; PostHog needs neither.
+ * Headers for a request our own origin passes on to PostHog (`/ingest`), which
+ * needs neither the page's address nor cookies.
  */
 export function analyticsProxyHeaders(headers: Headers): Headers {
 	const forwarded = new Headers(headers);
