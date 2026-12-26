@@ -1366,10 +1366,9 @@ const logTouch = createRoute({
 						// With "sent": the unconfirmed send that did go out (the 428's
 						// attemptId), so the touch belongs to the address it went to.
 						confirmsAttempt: z.string().min(1).optional(),
-						// With "sent" by hand: the step and address the admin saw, so a
-						// stale panel cannot log another step or credit someone else.
-						step: z.number().int().min(1).optional(),
-						contactEmail: z.string().nullable().optional(),
+						// With "confirmsAttempt": the 502's address, used only when it
+						// could not be saved at the time.
+						sentTo: z.string().min(1).max(320).optional(),
 					}),
 				},
 			},
@@ -1426,23 +1425,15 @@ adminGrowth.openapi(logTouch, async (c) => {
 				const note = await tx.query.growthTouch.findFirst({
 					where: { eventId: { eq: unconfirmedSendRef(open.id) } },
 				});
-				if (!note?.contactEmail) {
+				const sentTo = note?.contactEmail ?? body.sentTo;
+				if (!sentTo) {
 					throw new HTTPException(409, {
 						message:
 							'The address that send went to was not kept. Look it up where it was sent from; if it is the current contact, use "Mark as sent elsewhere".',
 					});
 				}
-				contactEmail = note.contactEmail;
+				contactEmail = sentTo;
 				confirmed = open.id;
-			} else if (
-				(body.step !== undefined && body.step !== step) ||
-				(body.contactEmail !== undefined &&
-					body.contactEmail !== current.contactEmail)
-			) {
-				throw new HTTPException(409, {
-					message:
-						"This target changed since you opened it. Reload and try again.",
-				});
 			}
 			set = sentUpdate(current, campaign?.sequence ?? [], now);
 		} else if (body.kind === "reply") {
@@ -1742,12 +1733,9 @@ interface DeliveryInput {
 	replacesAttempt: string | undefined;
 }
 
-// "It went out" is refused without the note: the address was not kept.
-// A mark by hand credits the current contact, so the message names the one
-// this send went to.
-function markSentByHand(to: string): string {
-	return `If it went out, use "Mark as sent elsewhere", but only while the contact is still ${to}.`;
-}
+// Without the note, only this answer still knows the address (`sentTo`).
+const CONFIRM_HERE =
+	'If it went out, press "It went out" on this message: later the address is no longer known.';
 
 function unconfirmedSendRef(sendId: string): string {
 	return `unconfirmed-send:${sendId}`;
@@ -1838,7 +1826,7 @@ async function deliverViaResend(
 			if (reservation && delivered === "unknown") {
 				throw new UnconfirmedAttemptError(
 					reservation.id,
-					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.${noted ? "" : `${notRecorded("the Resend logs")} ${markSentByHand(input.to)}`}`,
+					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.${noted ? "" : `${notRecorded("the Resend logs")} ${CONFIRM_HERE}`}`,
 					502,
 				);
 			}
@@ -1968,7 +1956,7 @@ async function deliverViaGmail(
 				reserved.id,
 				noted
 					? error.message
-					: `${error.message}${notRecorded(`the Sent folder of ${mailbox.accountEmail}`)} A second click at this step sends nothing. If it did not go out, use "Send anyway". ${markSentByHand(input.to)}`,
+					: `${error.message}${notRecorded(`the Sent folder of ${mailbox.accountEmail}`)} A second click at this step sends nothing. ${CONFIRM_HERE} If not, "Send anyway".`,
 				502,
 			);
 		}
@@ -2053,10 +2041,12 @@ const sendEmail = createRoute({
 		},
 		502: {
 			content: {
-				"application/json": { schema: unconfirmedAttemptSchema(502) },
+				"application/json": {
+					schema: unconfirmedAttemptSchema(502).extend({ sentTo: z.string() }),
+				},
 			},
 			description:
-				"This attempt may have gone out. Confirm it (`confirmsAttempt` on a touch), or send again.",
+				"This attempt may have gone out. Confirm it (`confirmsAttempt` and `sentTo` on a touch), or send again.",
 		},
 		428: {
 			content: {
@@ -2316,7 +2306,16 @@ adminGrowth.openapi(sendEmail, async (c) => {
 			});
 		}
 		return code === 502
-			? c.json({ error: true, status: code, message, attemptId }, code)
+			? c.json(
+					{
+						error: true,
+						status: code,
+						message,
+						attemptId,
+						sentTo: contactEmail,
+					},
+					code,
+				)
 			: c.json({ error: true, status: code, message, attemptId }, code);
 	}
 	const { sent, result, warning } = outcome;

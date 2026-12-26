@@ -2413,10 +2413,14 @@ describe("outreach send guard", () => {
 			return attemptId;
 		};
 
-		const confirmSent = async (id: string, attemptId: string) =>
+		const confirmSent = async (
+			id: string,
+			attemptId: string,
+			sentTo?: string,
+		) =>
 			await call(cookie, `/growth/prospects/${id}/touches`, {
 				method: "POST",
-				body: { kind: "sent", confirmsAttempt: attemptId },
+				body: { kind: "sent", confirmsAttempt: attemptId, sentTo },
 			});
 
 		it.each(unclear)(
@@ -2533,8 +2537,8 @@ describe("outreach send guard", () => {
 				);
 			const RESEND_STEP =
 				"Resend did not confirm the email, so it may have gone out: Outage. If it went out, confirm that. Send again to retry; this step still goes out only once.";
-			const byHand = (to: string) =>
-				` If it went out, use "Mark as sent elsewhere", but only while the contact is still ${to}.`;
+			const CONFIRM_HERE =
+				' If it went out, press "It went out" on this message: later the address is no longer known.';
 
 			it("over Gmail: today's text once noted, more when the note fails", async () => {
 				const target = await seedLead();
@@ -2550,23 +2554,16 @@ describe("outreach send guard", () => {
 					attemptId: string;
 				};
 				expect(told.message).toBe(
-					`${GMAIL_UNCLEAR}${GMAIL_NOT_RECORDED} A second click at this step sends nothing. If it did not go out, use "Send anyway".${byHand("vp@globex.dev")}`,
+					`${GMAIL_UNCLEAR}${GMAIL_NOT_RECORDED} A second click at this step sends nothing.${CONFIRM_HERE} If not, "Send anyway".`,
 				);
 				// The lock stays: a second click sends nothing and names the attempt.
 				expect(await openAttempt(target.id)).toBe(told.attemptId);
 				expect(mail.sendCalls).toHaveLength(1);
-				// Confirming needs the address the note would have kept; marking the
-				// step by hand does not, and moves on to the next one.
 				expect((await confirmSent(target.id, told.attemptId)).status).toBe(409);
-				const marked = await call(
-					cookie,
-					`/growth/prospects/${target.id}/touches`,
-					{
-						method: "POST",
-						body: { kind: "sent", step: 1, contactEmail: "vp@globex.dev" },
-					},
-				);
-				expect(marked.status).toBe(200);
+				expect(
+					(await confirmSent(target.id, told.attemptId, "vp@globex.dev"))
+						.status,
+				).toBe(200);
 
 				vi.stubEnv("OUTREACH_RECENT_CONTACT_DAYS", "0");
 				expect(await messageOf(await growthSend(target.id, { step: 2 }))).toBe(
@@ -2586,7 +2583,7 @@ describe("outreach send guard", () => {
 				);
 				expect(res.status).toBe(502);
 				expect(await messageOf(res)).toBe(
-					`${RESEND_STEP}${RESEND_NOT_RECORDED}${byHand("cto@initech.dev")}`,
+					`${RESEND_STEP}${RESEND_NOT_RECORDED}${CONFIRM_HERE}`,
 				);
 				const [held, ...more] = await ledger(target.id);
 				expect(more).toHaveLength(0);
@@ -2744,60 +2741,15 @@ describe("outreach send guard", () => {
 			});
 		});
 
-		describe("marked by hand from a panel that is out of date", () => {
-			const mark = async (id: string, body: Record<string, unknown>) =>
-				await call(cookie, `/growth/prospects/${id}/touches`, {
-					method: "POST",
-					body: { kind: "sent", ...body },
-				});
-			const shown = { step: 1, contactEmail: "vp@globex.dev" };
-			const sentTouches = async (id: string) =>
-				await db.query.growthTouch.findMany({
-					where: { prospectId: id, kind: "sent" },
-				});
-
-			it("does not log the next step once a colleague marked this one", async () => {
-				const target = await seedLead();
-				expect((await mark(target.id, shown)).status).toBe(200);
-				const late = await mark(target.id, shown);
-				expect(late.status).toBe(409);
-				expect(await messageOf(late)).toContain("changed since you opened it");
-				expect(await sentTouches(target.id)).toHaveLength(1);
-				expect(await ledger(target.id)).toHaveLength(1);
-				expect((await mark(target.id, { ...shown, step: 2 })).status).toBe(200);
-			});
-
-			it("does not credit an address the admin never saw", async () => {
-				const target = await seedLead();
-				await db
-					.update(tables.growthProspect)
-					.set({ contactEmail: "cfo@globex.dev" })
-					.where(eq(tables.growthProspect.id, target.id));
-				const stale = await mark(target.id, shown);
-				expect(stale.status).toBe(409);
-				expect(await messageOf(stale)).toContain("changed since you opened it");
-				expect(await sentTouches(target.id)).toHaveLength(0);
-				expect(await ledger(target.id)).toHaveLength(0);
-			});
-
-			it("logs outreach for a target without an address", async () => {
-				const target = await seedLead();
-				await db
-					.update(tables.growthProspect)
-					.set({ contactEmail: null })
-					.where(eq(tables.growthProspect.id, target.id));
-				expect((await mark(target.id, shown)).status).toBe(409);
-				const res = await mark(target.id, { step: 1, contactEmail: null });
-				expect(res.status).toBe(200);
-				expect(await sentTouches(target.id)).toHaveLength(1);
-			});
-		});
-
 		describe("marked as sent once the address was replaced", () => {
-			const markSent = async (id: string, confirmsAttempt?: string) => {
+			const markSent = async (
+				id: string,
+				confirmsAttempt?: string,
+				sentTo?: string,
+			) => {
 				const res = await call(cookie, `/growth/prospects/${id}/touches`, {
 					method: "POST",
-					body: { kind: "sent", confirmsAttempt },
+					body: { kind: "sent", confirmsAttempt, sentTo },
 				});
 				expect(res.status).toBe(200);
 				const touch = await db.query.growthTouch.findFirst({
@@ -2882,6 +2834,69 @@ describe("outreach send guard", () => {
 				expect(res.status).toBe(409);
 				expect(await messageOf(res)).toContain("was not kept");
 				expect(await markSent(target.id)).toBe("cfo@globex.dev");
+			});
+
+			it.each([
+				{ route: "Gmail", seed: async () => await seedLead() },
+				{
+					route: "Resend",
+					seed: async () => {
+						goLive();
+						await seedSharedInbox();
+						return await prospect("vp@globex.dev", "Globex");
+					},
+				},
+			])(
+				"credits the address a $route send names when its note was lost",
+				async ({ seed }) => {
+					const target = await seed();
+					fakeGmail([], {
+						answerSend: unclear[0]!.answer,
+						answerResend: unclear[1]!.answer,
+					});
+					const res = await whileInsertsFail(
+						"growth_touch",
+						async () => await growthSend(target.id),
+						"NEW.kind = 'note'",
+					);
+					expect(res.status).toBe(502);
+					const { attemptId, sentTo } = (await res.json()) as {
+						attemptId: string;
+						sentTo: string;
+					};
+					expect(sentTo).toBe("vp@globex.dev");
+					await replaceContact(target.id);
+					expect(await markSent(target.id, attemptId, sentTo)).toBe(
+						"vp@globex.dev",
+					);
+					// Settled, with no second row for the same email.
+					expect(await ledger(target.id)).toMatchObject([
+						{ id: attemptId, messageId: `confirmed:${attemptId}` },
+					]);
+				},
+			);
+
+			it("refuses that confirmation once the target moved campaign", async () => {
+				const target = await seedLead();
+				fakeGmail([], { answerSend: unclear[0]!.answer });
+				expect((await growthSend(target.id)).status).toBe(502);
+				const attemptId = await openAttempt(target.id);
+				await db
+					.update(tables.growthProspect)
+					.set({ campaignId: null })
+					.where(eq(tables.growthProspect.id, target.id));
+				const res = await confirmSent(target.id, attemptId, "vp@globex.dev");
+				expect(res.status).toBe(409);
+			});
+
+			it("trusts a saved note over the address in the request", async () => {
+				const target = await seedLead();
+				fakeGmail([], { answerSend: unclear[0]!.answer });
+				expect((await growthSend(target.id)).status).toBe(502);
+				const attemptId = await openAttempt(target.id);
+				expect(await markSent(target.id, attemptId, "cfo@globex.dev")).toBe(
+					"vp@globex.dev",
+				);
 			});
 
 			it("has nothing to confirm when no send was left open", async () => {
