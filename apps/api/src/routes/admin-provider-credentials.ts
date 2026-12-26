@@ -10,6 +10,11 @@ import {
 } from "@/lib/airside-provider-key.js";
 import { getContentFilterSettings } from "@/lib/content-filter-settings.js";
 import {
+	buildIncidentErrorScopeClause,
+	type ErrorScope,
+	errorScopeSchema,
+} from "@/lib/error-filters.js";
+import {
 	type CoverageKey,
 	findUncheckedRequestsRisk,
 	lockCheckCoverage,
@@ -27,7 +32,6 @@ import {
 import {
 	buildErrorTimeline,
 	errorTimelineSchema,
-	incidentErrorsClause,
 	incidentErrorTypesSchema,
 	notRetriedClause,
 	providerKeyErrorWindowSchema,
@@ -2107,6 +2111,8 @@ function toErrorSplit(row: z.infer<typeof errorSplitSchema>) {
 
 const providerKeyErrorTypesSchema = incidentErrorTypesSchema.extend({
 	timeline: errorTimelineSchema,
+	/** The error classes these errors cover. */
+	errorScope: errorScopeSchema,
 });
 
 const getProviderKeyErrorTypes = createRoute({
@@ -2119,6 +2125,8 @@ const getProviderKeyErrorTypes = createRoute({
 			includeRetried: z.enum(["true", "false"]).default("true").optional(),
 			/** Mask ids, hashes and long numbers so near-identical errors group (default). */
 			groupSimilar: z.enum(["true", "false"]).optional(),
+			/** Upstream + gateway errors (default), plus client errors, or client only. */
+			errorScope: errorScopeSchema.optional(),
 		}),
 	},
 	responses: {
@@ -2129,7 +2137,7 @@ const getProviderKeyErrorTypes = createRoute({
 				},
 			},
 			description:
-				"Top upstream and gateway error shapes served by one provider key, each with its per-model counts and timeline.",
+				"Top error shapes served by one provider key, each with its per-model counts and timeline.",
 		},
 		404: {
 			description: "Provider key not found.",
@@ -2139,7 +2147,7 @@ const getProviderKeyErrorTypes = createRoute({
 
 /**
  * Mappings to sample for one key's errors: those the key's own daily rollup
- * recorded upstream or gateway errors on, plus the provider's hourly failing
+ * recorded errors in `errorScope` on, plus the provider's hourly failing
  * mappings, which cover the hours the slower key rollup has not reached yet.
  * The provider-wide list alone would drop a key's failing mapping that is
  * quiet provider-wide or outside its top 200.
@@ -2148,11 +2156,19 @@ async function listKeyErrorMappings(
 	providerKeyId: string,
 	provider: string,
 	windowHours: number,
+	errorScope: ErrorScope,
 ) {
 	const windowMs = windowHours * HOUR_MS;
 	const since = new Date(Date.now() - windowMs);
 	since.setUTCHours(0, 0, 0, 0);
 	const stats = tables.globalProviderKeyModelStats;
+	const serverErrors = sql`SUM(${stats.gatewayErrorCount}) + SUM(${stats.upstreamErrorCount})`;
+	const clientErrors = sql`SUM(${stats.clientErrorCount})`;
+	const scopedErrors = {
+		non_client: serverErrors,
+		all: sql`${serverErrors} + ${clientErrors}`,
+		client: clientErrors,
+	}[errorScope];
 	const [keyRows, providerRows] = await Promise.all([
 		db
 			.select({ providerId: stats.usedProvider, usedModel: stats.usedModel })
@@ -2164,15 +2180,14 @@ async function listKeyErrorMappings(
 				),
 			)
 			.groupBy(stats.usedProvider, stats.usedModel)
-			.having(
-				sql`SUM(${stats.gatewayErrorCount}) + SUM(${stats.upstreamErrorCount}) > 0`,
-			),
+			.having(sql`${scopedErrors} > 0`),
 		queryIncidentMappings({
 			providerIds: [provider],
 			windowHours,
 			mapping: null,
 			// The key itself may be a customer's own.
 			includeByok: true,
+			errorScope,
 		}),
 	]);
 	const mappings = new Map<string, { providerId: string; usedModel: string }>();
@@ -2207,25 +2222,28 @@ adminProviderCredentials.openapi(getProviderKeyErrorTypes, async (c) => {
 		interval: windowInterval,
 		bucketSeconds,
 	} = resolveMappingErrorWindow(query.window, "24h");
+	const errorScope = query.errorScope ?? "non_client";
 
 	const errorTypes = await queryIncidentErrorTypes({
 		mappings: await listKeyErrorMappings(
 			providerKeyId,
 			key.provider,
 			windowHours,
+			errorScope,
 		),
 		windowInterval,
 		bucketSeconds,
 		groupSimilar: query.groupSimilar !== "false",
 		extraClauses: [
 			sql`AND ${tables.log.providerKeyId} = ${providerKeyId}`,
-			incidentErrorsClause,
+			buildIncidentErrorScopeClause(errorScope),
 			query.includeRetried === "false" ? notRetriedClause : sql``,
 		],
 	});
 
 	return c.json({
 		...errorTypes,
+		errorScope,
 		timeline: buildErrorTimeline(windowHours, bucketSeconds),
 	});
 });

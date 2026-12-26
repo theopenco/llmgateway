@@ -82,6 +82,7 @@ const report: ProviderKeyCsvReport = {
 		window: "24h",
 		includeRetried: true,
 		groupSimilar: true,
+		errorScope: "all",
 		sampledErrors: 5,
 		errors: [
 			{
@@ -135,6 +136,12 @@ describe("buildProviderKeyReportCsv", () => {
 		);
 		expect(section(csv, "Error details (last 24h")[1]).toBe(
 			'429,Too Many Requests,upstream_error,5,2,openai/gpt-4o: 3 | openai/gpt-4o-mini: 2,,"{""error"":""rate limited""}"',
+		);
+	});
+
+	test("states which error classes the error details cover", () => {
+		expect(buildProviderKeyReportCsv(report)).toContain(
+			"Error details (last 24h, upstream, gateway and client errors, including retried,",
 		);
 	});
 
