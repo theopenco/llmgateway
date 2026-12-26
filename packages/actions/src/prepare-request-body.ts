@@ -4539,11 +4539,16 @@ export async function prepareRequestBody(
 			// system and message passes spend slots the tools already took, and
 			// Anthropic rejects the fifth breakpoint outright.
 			let toolMarkersKeptSoFar = 0;
+			// A tool added in place is sent without its marker.
+			const toolsToLoad = new Set(
+				nonSystemMessages.flatMap((message) => message.loads_tools ?? []),
+			);
 			const toolCacheControlKept = anthropicFunctionTools.map((tool, index) => {
 				const marker = tool.cache_control;
 				if (
 					!allowProviderCacheWrites ||
 					!marker ||
+					toolsToLoad.has(tool.function.name) ||
 					toolMarkersKeptSoFar >= maxCacheControlBlocks
 				) {
 					return false;

@@ -198,15 +198,15 @@ describe("tools added mid-conversation", () => {
 	});
 
 	it("skips tools that were available already", () => {
-		// Opening the conversation, on `tools`, repeated, or called before.
+		// Opening the conversation, on `tools`, or repeated.
 		expect(
 			loads(
 				[
 					add("first"),
 					user("a"),
-					call("1", "called"),
+					call("1", "first"),
 					output("1"),
-					add("first", "declared", "called", "new"),
+					add("first", "declared", "new"),
 					user("b"),
 					add("new"),
 				],

@@ -208,9 +208,6 @@ export function convertResponsesInputToMessages(
 				if (!isToolCallItem(current)) {
 					break;
 				}
-				// A tool that was already called is not new, wherever the client
-				// repeats its declaration.
-				availableTools.add(flattenToolName(current.name, current.namespace));
 				toolCalls.push({
 					id: current.call_id,
 					...(current.extra_content

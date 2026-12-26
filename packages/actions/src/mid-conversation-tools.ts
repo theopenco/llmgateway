@@ -36,17 +36,22 @@ export function addsToolsInPlace(
 	);
 }
 
-/** Drops the `loads_tools` names `keep` rejects; those tools load eagerly. */
+/**
+ * Drops the `loads_tools` names `keep` rejects, and those of tools the
+ * conversation already called: they are not new. Such tools load eagerly.
+ */
 export function filterToolLoads(
 	messages: BaseMessage[],
 	keep: (name: string) => boolean,
 ): BaseMessage[] {
+	const called = new Set<string>();
 	return messages.map((message) => {
+		message.tool_calls?.forEach((call) => called.add(call.function.name));
 		if (message.loads_tools === undefined) {
 			return message;
 		}
 		const { loads_tools: names, ...rest } = message;
-		const kept = names.filter(keep);
+		const kept = names.filter((name) => !called.has(name) && keep(name));
 		return kept.length > 0 ? { ...rest, loads_tools: kept } : rest;
 	});
 }

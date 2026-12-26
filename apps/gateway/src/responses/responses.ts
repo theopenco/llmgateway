@@ -643,6 +643,11 @@ responses.post("/", async (c) => {
 				(tool) => !declaredToolNames.has(tool.name as string),
 			),
 		];
+		// The declared function wins, so its calls come back as plain calls.
+		declaredToolNames.forEach((name) => {
+			toolRegistry.customNames.delete(name);
+			toolRegistry.namespaces.delete(name);
+		});
 	}
 	if (req.conversation) {
 		// A conversation does not store these items, so clients resend them and
