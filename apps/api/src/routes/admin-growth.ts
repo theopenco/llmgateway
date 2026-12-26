@@ -33,7 +33,6 @@ import {
 	loadSignupMix,
 	measureBaseline,
 	parseGoal,
-	SETTLED_SEND_REF,
 	shiftDays,
 	startOfUtcDay,
 	startOfUtcWeek,
@@ -77,7 +76,6 @@ import {
 	isEmailSuppressed,
 	isNotNull,
 	isNull,
-	like,
 	lte,
 	or,
 	sql,
@@ -1371,9 +1369,15 @@ const logTouch = createRoute({
 						// With "confirmsAttempt": the 502's address, used only when it
 						// could not be saved at the time.
 						sentTo: z.string().trim().email().max(320).optional(),
-						// With "sent" alone: the contact the page showed. Refused when it
-						// is another one by now; a page from before this sends none.
-						seenContactEmail: z.string().nullable().optional(),
+						// With "sent" alone: what the page showed. Refused when that is
+						// not current any more; a page from before this sends none.
+						seen: z
+							.object({
+								contactEmail: z.string().nullable(),
+								step: z.number().int(),
+								campaignId: z.string().nullable(),
+							})
+							.optional(),
 					}),
 				},
 			},
@@ -1439,14 +1443,22 @@ adminGrowth.openapi(logTouch, async (c) => {
 				}
 				contactEmail = sentTo;
 				confirmed = open.id;
-			} else if (
-				body.seenContactEmail !== undefined &&
-				body.seenContactEmail !== current.contactEmail
-			) {
-				throw new HTTPException(409, {
-					message:
-						"The contact of this target changed after you opened it, so nothing was logged. Mark it again only if the email went to the address shown now.",
-				});
+			} else if (body.seen) {
+				if (
+					body.seen.step !== step ||
+					body.seen.campaignId !== current.campaignId
+				) {
+					throw new HTTPException(409, {
+						message:
+							"This target moved to another step or campaign after you opened it, so nothing was logged. Mark it again only if the email belongs to the step shown now.",
+					});
+				}
+				if (body.seen.contactEmail !== current.contactEmail) {
+					throw new HTTPException(409, {
+						message:
+							"The contact of this target changed after you opened it, so nothing was logged. Mark it again only if the email went to the address shown now.",
+					});
+				}
 			}
 			set = sentUpdate(current, campaign?.sequence ?? [], now);
 		} else if (body.kind === "reply") {
@@ -1474,17 +1486,20 @@ adminGrowth.openapi(logTouch, async (c) => {
 				.set({ messageId: `confirmed:${confirmed}` })
 				.where(eq(tables.growthSend.id, confirmed));
 		} else if (step !== null) {
-			// The step is done, so an attempt left open at it is closed. Its own
-			// note still says where it may have gone.
-			await tx
-				.update(tables.growthSend)
-				.set({ messageId: sql`${SETTLED_SEND_REF} || ${tables.growthSend.id}` })
-				.where(
-					and(
-						eq(tables.growthSend.idempotencyKey, sendKey(current, step)),
-						isNull(tables.growthSend.messageId),
-					),
-				);
+			// The step is done, so an attempt left open at it is closed: without
+			// its key nothing finds it again. Only for a page that says which step
+			// it showed. Its note still says where it may have gone.
+			if (body.seen) {
+				await tx
+					.update(tables.growthSend)
+					.set({ idempotencyKey: null })
+					.where(
+						and(
+							eq(tables.growthSend.idempotencyKey, sendKey(current, step)),
+							isNull(tables.growthSend.messageId),
+						),
+					);
+			}
 			await tx.insert(tables.growthSend).values({
 				prospectId: id,
 				campaignId: current.campaignId,
@@ -1751,6 +1766,8 @@ async function reserveLiveSend(
 
 interface Delivery {
 	mode: "live" | "dry_run" | "gmail";
+	// The ledger row that held the slot; null for a dry run.
+	sendId: string | null;
 	// Resend id, or `gmail:<id>` for a CRM mailbox send.
 	messageId: string | null;
 	gmailId: string | null;
@@ -1846,23 +1863,27 @@ async function deliverViaResend(
 			prospectId: input.prospect.id,
 			idempotencyKey: input.idempotencyKey,
 		});
-		return { ...sent, gmailId: null, mailbox: null, threadId: null };
+		return {
+			...sent,
+			sendId: reservation?.id ?? null,
+			gmailId: null,
+			mailbox: null,
+			threadId: null,
+		};
 	} catch (error) {
 		const delivered =
 			error instanceof OutreachSendError ? error.delivered : "unknown";
 		// A definite rejection frees the slot. When Resend may have taken the
 		// email, the slot stays taken and a retry reuses it with the same key.
 		if (reservation?.owner && delivered === "no") {
-			await db.delete(tables.growthSend).where(
-				and(
-					eq(tables.growthSend.id, reservation.id),
-					or(
+			await db
+				.delete(tables.growthSend)
+				.where(
+					and(
+						eq(tables.growthSend.id, reservation.id),
 						isNull(tables.growthSend.messageId),
-						// Marked by hand while Resend was still answering.
-						like(tables.growthSend.messageId, `${SETTLED_SEND_REF}%`),
 					),
-				),
-			);
+				);
 		}
 		const noted =
 			reservation && delivered === "unknown"
@@ -1909,6 +1930,7 @@ async function deliverViaGmail(
 	if (config.mode === "dry_run") {
 		return {
 			mode: "dry_run",
+			sendId: null,
 			messageId: null,
 			gmailId: null,
 			mailbox: null,
@@ -1993,6 +2015,7 @@ async function deliverViaGmail(
 		});
 		return {
 			mode: "gmail",
+			sendId: reserved.id,
 			messageId: `${GMAIL_SENT_REF}${sent.id}`,
 			gmailId: sent.id,
 			mailbox: mailbox.accountEmail,
@@ -2231,9 +2254,22 @@ adminGrowth.openapi(sendEmail, async (c) => {
 						.from(tables.growthProspect)
 						.where(eq(tables.growthProspect.id, id))
 						.for("update");
-					// Every accepted email stays on the ledger, whatever happened to the
-					// prospect meanwhile.
-					if (sent.mode !== "dry_run") {
+					const reserved = sent.sendId
+						? await tx.query.growthSend.findFirst({
+								where: { id: { eq: sent.sendId } },
+							})
+						: undefined;
+					// A mark by hand closed the attempt meanwhile and has its own row.
+					const markedByHand = reserved?.idempotencyKey === null;
+					if (markedByHand) {
+						logger.warn("Outreach email accepted after a mark by hand", {
+							prospectId: id,
+							messageId: sent.messageId,
+						});
+					}
+					// Every other accepted email stays on the ledger, whatever happened
+					// to the prospect meanwhile.
+					if (sent.mode !== "dry_run" && !markedByHand) {
 						await tx
 							.insert(tables.growthSend)
 							.values({

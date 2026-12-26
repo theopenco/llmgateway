@@ -193,7 +193,11 @@ function Composer({
 				body: body || null,
 				confirmsAttempt,
 				sentTo,
-				seenContactEmail: prospect.contactEmail,
+				seen: {
+					contactEmail: prospect.contactEmail,
+					step: prospect.sequenceStep + 1,
+					campaignId: prospect.campaignId,
+				},
 			},
 		});
 	const sendNow = (next: boolean) => {
