@@ -27,7 +27,7 @@ import {
 	type PlaygroundMessageMetadata,
 	parsePlaygroundMessageMetadata,
 } from "@/lib/message-metadata";
-import { resolvePlaygroundKey } from "@/lib/playground-key";
+import { missingKeyMessage, resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 import { createServerApiClient, fetchServerData } from "@/lib/server-api";
 
@@ -362,7 +362,7 @@ export async function POST(req: Request) {
 	const finalApiKey =
 		apiKey ?? headerApiKey ?? (await resolvePlaygroundKey(req));
 	if (!finalApiKey) {
-		return new Response(JSON.stringify({ error: "Missing API key" }), {
+		return new Response(JSON.stringify({ error: missingKeyMessage(req) }), {
 			status: 400,
 		});
 	}

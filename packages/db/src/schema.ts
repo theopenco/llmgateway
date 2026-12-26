@@ -17,6 +17,11 @@ import {
 } from "drizzle-orm/pg-core";
 import { customAlphabet } from "nanoid";
 
+import {
+	ORGANIZATION_BLOCK_CATEGORIES,
+	type OrganizationBlockCategory,
+} from "@llmgateway/shared/account-block";
+
 import { logErrorSql, rootModelIdSql } from "./log-filters.js";
 
 import type {
@@ -219,6 +224,118 @@ export const session = snakeCase.table(
 			.references(() => user.id, { onDelete: "cascade" }),
 	},
 	(table) => [index("session_user_id_idx").on(table.userId)],
+);
+
+/**
+ * Retained sign-in record: one row per user, address and user agent. Unlike
+ * `session`, it survives sign-out, session expiry and an account block, so
+ * admins keep the addresses of blocked accounts. Staff only.
+ */
+export const signInRecord = snakeCase.table(
+	"sign_in_record",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		userId: text()
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		ipAddress: text().notNull(),
+		userAgent: text().notNull().default(""),
+		firstSeenAt: timestamp().notNull().defaultNow(),
+		lastSeenAt: timestamp().notNull().defaultNow(),
+		// Blocked-address review flag: this address was also used by a
+		// deactivated account. Never blocks; see BLOCKED_ADDRESS_FLAG_SETTING_ID.
+		flaggedAt: timestamp(),
+		flagSource: text({ enum: ["signup", "signin"] }),
+		flagMatchedUserId: text(),
+		flagReviewedAt: timestamp(),
+		flagReviewedByUserId: text(),
+	},
+	(table) => [
+		uniqueIndex("sign_in_record_user_ip_ua_idx").on(
+			table.userId,
+			table.ipAddress,
+			table.userAgent,
+		),
+		index("sign_in_record_ip_address_idx").on(table.ipAddress),
+		index("sign_in_record_last_seen_at_idx").on(table.lastSeenAt),
+		index("sign_in_record_flagged_at_idx")
+			.on(table.flaggedAt)
+			.where(sql`flagged_at is not null`),
+	],
+);
+
+export { ORGANIZATION_BLOCK_CATEGORIES };
+export type { OrganizationBlockCategory };
+
+export const ORGANIZATION_BLOCK_SOURCES = [
+	"admin",
+	"admin_bulk",
+	"admin_disable",
+	// Another organization whose only members were blocked with the parent.
+	"member_cascade",
+] as const;
+
+export type OrganizationBlockSource =
+	(typeof ORGANIZATION_BLOCK_SOURCES)[number];
+
+/**
+ * One row per admin block of an organization, with the internal category and
+ * comment the admin must give. Staff only: no customer-facing route,
+ * audit log entry, invoice or email may read it (organization-block-privacy.spec.ts).
+ */
+export const organizationBlock = snakeCase.table(
+	"organization_block",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		category: text({ enum: ORGANIZATION_BLOCK_CATEGORIES }).notNull(),
+		internalComment: text().notNull(),
+		// The customer-visible reason this block set, if any.
+		customerReason: text(),
+		source: text({ enum: ORGANIZATION_BLOCK_SOURCES }).notNull(),
+		blockedByUserId: text(),
+		parentBlockId: text(),
+		// Members this block switched from active to deactivated. While it is open
+		// it also answers for those a lifted block left to it.
+		deactivatedUserIds: text()
+			.array()
+			.notNull()
+			.default(sql`'{}'::text[]`),
+		unblockedAt: timestamp(),
+		unblockedByUserId: text(),
+		unblockComment: text(),
+	},
+	(table) => [
+		index("organization_block_organization_id_idx").on(
+			table.organizationId,
+			table.createdAt,
+		),
+		index("organization_block_parent_block_id_idx").on(table.parentBlockId),
+	],
+);
+
+/** Staff-only notes on an organization. */
+export const organizationNote = snakeCase.table(
+	"organization_note",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		authorUserId: text(),
+		category: text({ enum: ORGANIZATION_BLOCK_CATEGORIES }),
+		body: text().notNull(),
+	},
+	(table) => [
+		index("organization_note_organization_id_idx").on(
+			table.organizationId,
+			table.createdAt,
+		),
+	],
 );
 
 export const account = snakeCase.table(
@@ -1393,7 +1510,9 @@ export const crmActivity = snakeCase.table(
 		dueAt: timestamp(),
 		completedAt: timestamp(),
 		// Idempotency key for activities created from another record:
-		// `gmail:<messageId>` for mail sent from the CRM, `gcal:<uid>` for
+		// `gmail:<messageId>` for mail sent from the CRM, `gmail-in:<messageId>`
+		// for a matched outreach reply, `resend:<id>` for admin transactional
+		// mail, `gcal:<uid>` for
 		// held meetings, `lead:<submissionId>` for an inquiry's follow-up, so
 		// repeated syncs never duplicate.
 		externalRef: text(),
@@ -1579,8 +1698,17 @@ export const growthTouch = snakeCase.table(
 		// events (bounces, complaints) map back to the prospect.
 		messageId: text(),
 		// Svix id of the Resend webhook delivery that recorded this touch, so a
-		// retried delivery is recorded once.
+		// retried delivery is recorded once, `gmail-reply:<id>` for a reply
+		// matched in a CRM mailbox, or `unconfirmed-send:<id>` for the note on a
+		// growth_send row that got no clear answer.
 		eventId: text(),
+		// CRM mailbox and Gmail thread of a send or reply, so later replies in
+		// that thread match the prospect.
+		mailbox: text(),
+		threadId: text(),
+		// The prospect's address when a send or reply happened; the prospect's
+		// own address may be edited later.
+		contactEmail: text(),
 	},
 	(table) => [
 		index("growth_touch_prospect_id_idx").on(table.prospectId, table.createdAt),
@@ -1594,14 +1722,21 @@ export const growthTouch = snakeCase.table(
 	],
 );
 
-export const GROWTH_SEND_MODES = ["live", "dry_run", "manual"] as const;
+export const GROWTH_SEND_MODES = [
+	"live",
+	"dry_run",
+	"manual",
+	"gmail",
+] as const;
 export type GrowthSendMode = (typeof GROWTH_SEND_MODES)[number];
 
 // Every outreach email: "live" through Resend, "dry_run" recorded without
-// mailing, "manual" sent by hand and logged. It outlives its prospect, so the
+// mailing, "manual" sent by hand and logged, "gmail" sent to an existing CRM
+// lead from a CRM mailbox. It outlives its prospect, so the
 // daily send cap and send totals stay right after a prospect is deleted. A
 // live row is written before Resend is called and holds a slot under the
-// daily cap; messageId is set once Resend accepts the email. createdAt is the
+// daily cap; messageId is set once the email is accepted, or an admin confirms
+// an unclear send. createdAt is the
 // first attempt; attemptedAt the latest, which the cap and totals count by.
 export const growthSend = snakeCase.table(
 	"growth_send",
@@ -1792,6 +1927,47 @@ export const organizationInvite = snakeCase.table(
 			table.organizationId,
 			table.status,
 		),
+	],
+);
+
+// What an organization knows about an account besides its membership: the
+// addresses it had and its last removal, which auto-join respects. There is no
+// reference to the user, so that the row outlives a deleted account. Rows go
+// when the organization is closed.
+export const organizationMemberHistory = snakeCase.table(
+	"organization_member_history",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		userId: text().notNull(),
+		// `getMailboxHashes` of the account's address, of its earlier ones and of
+		// the main addresses the directory (SCIM) sent for it.
+		mailboxHashes: text().array().notNull(),
+		// The main addresses the directory sent last.
+		pushedMailboxHashes: text().array(),
+		// `getExternalIdHashes` of the id the directory had for a removed member.
+		externalIdHash: text(),
+		// "directory" removals end when the directory activates the person.
+		source: text({ enum: ["team", "directory"] }),
+		removedAt: timestamp(),
+		// Set once an invitation or the directory brought the person back.
+		endedAt: timestamp(),
+		// When the audit log last said that the person was not added.
+		reportedAt: timestamp(),
+	},
+	(table) => [
+		unique("organization_member_history_organization_id_user_id_unique").on(
+			table.organizationId,
+			table.userId,
+		),
+		index("organization_member_history_user_id_idx").on(table.userId),
 	],
 );
 
@@ -2642,6 +2818,13 @@ export const providerKey = snakeCase.table(
 		// only those for its credits-mode traffic, and a dedicated credential
 		// never serves any other organization. NULL = shared fleet.
 		dedicatedOrganizationIds: text().array(),
+		// Managed only: the organization kinds this credential serves, exactly.
+		// It counts as each listed kind's own credential and never serves the
+		// others, not even as the `default` fallback; `variant` then only holds
+		// the first listed kind. NULL for a dedicated or internal-only credential
+		// and for one stored before lists that the `provider_key_kinds` migration
+		// could not convert: there `variant` and its fallback decide.
+		audience: text({ enum: ["default", "enterprise", "plans"] }).array(),
 		// Dedicated only: when true, its organizations still fall back to the
 		// shared fleet (shared managed credentials, else the `LLM_*` env vars)
 		// for requests no dedicated credential can serve — down, capped, or a
@@ -5540,6 +5723,7 @@ export const auditLogActions = [
 	"organization.update",
 	"organization.delete",
 	"organization.block",
+	"organization.unblock",
 	"organization.manage",
 	"organization.sso_auto_join.update",
 	"organization.provider_access_update",
@@ -5558,6 +5742,7 @@ export const auditLogActions = [
 	"team_member.invite_accept",
 	"team_member.invite_revoke",
 	"team_member.auto_join",
+	"team_member.auto_join_skipped",
 	"team_member.iam_rule.create",
 	"team_member.iam_rule.update",
 	"team_member.iam_rule.delete",
@@ -5844,6 +6029,8 @@ export const dataStream = snakeCase.table(
 export const platformAuditLogActions = [
 	// Daily worker run that enables newly working models on a managed credential.
 	"provider_key.models_synced",
+	// The kinds of organizations a managed credential serves, set by an admin.
+	"provider_key.audience_updated",
 	// Trust & safety access to preserved content filter payloads.
 	"content_filter_flagged_payload.list",
 	"content_filter_flagged_payload.view",
@@ -5864,6 +6051,11 @@ export const platformAuditLogActions = [
 	"abuse_report.update",
 	// Legal hold placed or extended on an organization by a platform admin.
 	"organization.legal_hold.extend",
+	// Save of the content filter settings, standard or EU.
+	"content_filter_settings.update",
+	// Block lifted, or its customer-visible reason changed, by a platform admin.
+	"organization.unblock",
+	"organization.block_reason.update",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -5878,6 +6070,14 @@ export interface ProviderKeyModelSyncMetadata {
 	/** Models that passed and were appended to `allowedModels`. */
 	added: string[];
 	failed: { model: string; statusCode?: number; error?: string }[];
+}
+
+/** Metadata of a `provider_key.audience_updated` entry; null when unset. */
+export interface ProviderKeyAudienceAuditMetadata {
+	actorEmail: string;
+	provider: string;
+	old: ProviderKeyVariant[] | null;
+	new: ProviderKeyVariant[] | null;
 }
 
 /** Metadata of a `content_filter_flagged_payload.*` entry. */
@@ -5899,6 +6099,23 @@ export interface LegalHoldAuditMetadata {
 	previousLegalHoldUntil: string | null;
 	legalHoldUntil: string;
 	reason: string;
+}
+
+/** Metadata of an `organization.unblock` or `organization.block_reason.update` entry. */
+export interface OrganizationBlockAuditMetadata {
+	actorEmail: string;
+	organizationId: string;
+	/** The block records it lifted or changed. */
+	blockIds: string[];
+	organizationIds: string[];
+	restoredUserIds?: string[];
+	/** Those the admin picked because no open block accounted for them. */
+	pickedUserIds?: string[];
+	/** Kept deactivated: another blocked organization holds them. */
+	heldUserIds?: string[];
+	comment?: string;
+	previousReason?: string | null;
+	reason?: string;
 }
 
 /** Metadata of a `child_safety_review.*` entry. */
@@ -5923,6 +6140,18 @@ export interface AbuseReportAuditMetadata {
 	notesChanged?: boolean;
 }
 
+/** Metadata of a `content_filter_settings.update` entry. */
+export interface ContentFilterSettingsAuditMetadata {
+	actorEmail: string;
+	/** Settings whose value changed, provider lists aside. */
+	changes: Record<string, { old: unknown; new: unknown }>;
+	/** Provider lists that changed: the whole list before and after, and the difference. */
+	providers: Record<
+		string,
+		{ old: string[]; new: string[]; added: string[]; removed: string[] }
+	>;
+}
+
 /**
  * Platform-wide counterpart of `audit_log` for resources no organization owns,
  * such as managed provider credentials.
@@ -5939,10 +6168,13 @@ export const platformAuditLog = snakeCase.table(
 		resourceId: text(),
 		metadata: jsonb().$type<
 			| ProviderKeyModelSyncMetadata
+			| ProviderKeyAudienceAuditMetadata
 			| FlaggedPayloadAuditMetadata
 			| LegalHoldAuditMetadata
+			| OrganizationBlockAuditMetadata
 			| ChildSafetyReviewAuditMetadata
 			| AbuseReportAuditMetadata
+			| ContentFilterSettingsAuditMetadata
 		>(),
 	},
 	(table) => [

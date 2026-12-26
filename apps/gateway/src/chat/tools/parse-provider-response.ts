@@ -17,7 +17,10 @@ import { logger } from "@llmgateway/logger";
 
 import { extractBedrockSafeguardResults } from "./anthropic-safeguards.js";
 import { estimateTokens } from "./estimate-tokens.js";
-import { isGoogleOutputImagePart } from "./extract-images.js";
+import {
+	isGoogleOutputImagePart,
+	readResponseImages,
+} from "./extract-images.js";
 import { extractSvgImages } from "./extract-svg-images.js";
 import {
 	adjustGoogleCandidateTokens,
@@ -1781,7 +1784,7 @@ export function parseProviderResponse(
 		anthropicNativeBlocks,
 		anthropicContent,
 		anthropicSafeguardResults,
-		images,
+		images: readResponseImages(images),
 		annotations: annotations.length > 0 ? annotations : null,
 		searchResults: searchResults.length > 0 ? searchResults : null,
 		webSearchCount: webSearchCount > 0 ? webSearchCount : null,

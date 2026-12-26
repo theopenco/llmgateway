@@ -1,26 +1,34 @@
 import { OpenAPIHono, z } from "@hono/zod-openapi";
 import { generateText, tool } from "ai";
+import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 
-import {
-	ExtractedTextTooLongError,
-	extractFileText,
-} from "@/lib/file-extract.js";
+import { FileExtractError } from "@/lib/file-extract-error.js";
+import { extractFileText } from "@/lib/file-extract.js";
 import { chunkText, cosineSimilarity, embedTexts } from "@/lib/rag.js";
+import { getActiveUserOrganizationIds } from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
 import { buildOrgHistoryFilter } from "@/utils/org-history-filter.js";
 import {
 	getGatewayUrl,
 	resolvePlaygroundToken,
 } from "@/utils/playground-key.js";
+import { consumeRateLimit } from "@/utils/public-rate-limit.js";
 
 import { createLLMGateway } from "@llmgateway/ai-sdk-provider";
 import { db, tables, eq, and, count, desc, asc, inArray } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { deferDownloadsToGateway } from "@llmgateway/shared/ai-sdk-download";
-import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
+import {
+	forwardedIpHeaders,
+	getClientIpFromContext,
+	getIpRateLimitBucket,
+} from "@llmgateway/shared/client-ip";
+import { knowledgeFileRefusal } from "@llmgateway/shared/knowledge-file";
 import { LOUNGE_SOURCE } from "@llmgateway/shared/lounge-source";
 
 import type { ServerTypes } from "@/vars.js";
+import type { MiddlewareHandler } from "hono";
 
 export const chatProjects = new OpenAPIHono<ServerTypes>();
 
@@ -28,6 +36,11 @@ const MAX_FILES_PER_PROJECT = 20;
 const MAX_FILE_CONTENT_CHARS = 500_000;
 // Base64 payload cap for binary uploads (~10 MB of file data).
 const MAX_UPLOAD_BASE64_CHARS = 14_000_000;
+// Room for that payload and its JSON.
+const MAX_UPLOAD_BODY_BYTES = 15 * 1024 * 1024;
+const UPLOADS_PER_USER = 20;
+const UPLOADS_PER_IP = 60;
+const UPLOAD_WINDOW_SECONDS = 10 * 60;
 const DEFAULT_TOP_K = 6;
 const MAX_TOP_K = 20;
 // Chunks scoring below this cosine similarity are never returned; unrelated
@@ -40,6 +53,8 @@ const MAX_MEMORY_CHARS = 1000;
 // tool calling.
 const MEMORY_EXTRACTION_MODEL = "openai/gpt-6.1-terra";
 const MEMORY_EXTRACTION_TIMEOUT_MS = 60_000;
+
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 const chatProjectSchema = z.object({
 	id: z.string(),
@@ -83,8 +98,7 @@ const uploadFileSchema = z
 		mimeType: z.string().trim().min(1).max(255),
 		// Plain text content, for text-based files read client-side.
 		content: z.string().min(1).max(MAX_FILE_CONTENT_CHARS).optional(),
-		// Raw file bytes for binary formats (PDF, Excel); text is extracted
-		// server-side.
+		// Raw file bytes for binary formats (PDF); text is extracted server-side.
 		contentBase64: z.string().min(1).max(MAX_UPLOAD_BASE64_CHARS).optional(),
 	})
 	.refine(
@@ -114,6 +128,16 @@ const retrieveSchema = z.object({
 	query: z.string().trim().min(1).max(10_000),
 	topK: z.number().int().min(1).max(MAX_TOP_K).optional(),
 });
+
+function assertSupportedFile(
+	file: { name: string; mimeType: string },
+	bytes?: Buffer,
+) {
+	const message = knowledgeFileRefusal(file.name, file.mimeType, bytes);
+	if (message) {
+		throw new HTTPException(400, { message });
+	}
+}
 
 function formatProject(
 	project: {
@@ -163,10 +187,10 @@ function formatFile(file: {
 	};
 }
 
-async function getOwnedProject(projectId: string, userId: string) {
-	const project = await db.query.chatProject.findFirst({
-		where: { id: { eq: projectId } },
-	});
+function assertProjectOwner<T extends { userId: string }>(
+	project: T | undefined,
+	userId: string,
+): T {
 	if (!project) {
 		throw new HTTPException(404, { message: "Project not found" });
 	}
@@ -174,6 +198,27 @@ async function getOwnedProject(projectId: string, userId: string) {
 		throw new HTTPException(403, { message: "Forbidden" });
 	}
 	return project;
+}
+
+async function getOwnedProject(projectId: string, userId: string) {
+	const project = await db.query.chatProject.findFirst({
+		where: { id: { eq: projectId } },
+	});
+	return assertProjectOwner(project, userId);
+}
+
+/** Locks the project, so a count after this still holds at the insert. */
+async function lockOwnedProject(
+	tx: DbTransaction,
+	projectId: string,
+	userId: string,
+) {
+	const [project] = await tx
+		.select({ userId: tables.chatProject.userId })
+		.from(tables.chatProject)
+		.where(eq(tables.chatProject.id, projectId))
+		.for("update");
+	assertProjectOwner(project, userId);
 }
 
 // List user's chat projects
@@ -294,6 +339,15 @@ chatProjects.openapi(createProject, async (c) => {
 	}
 
 	const body = c.req.valid("json");
+
+	if (
+		body.organizationId &&
+		!(await getActiveUserOrganizationIds(user.id)).includes(body.organizationId)
+	) {
+		throw new HTTPException(403, {
+			message: "You do not have access to this organization",
+		});
+	}
 
 	const [created] = await db
 		.insert(tables.chatProject)
@@ -480,10 +534,92 @@ chatProjects.openapi(deleteProject, async (c) => {
 	return c.json({ success: true });
 });
 
+async function assertRoomForFile(
+	database: Pick<typeof db, "select">,
+	projectId: string,
+) {
+	const [existingFiles] = await database
+		.select({ count: count() })
+		.from(tables.chatProjectFile)
+		.where(eq(tables.chatProjectFile.projectId, projectId));
+	if (existingFiles.count >= MAX_FILES_PER_PROJECT) {
+		throw new HTTPException(400, {
+			message: `Projects can hold at most ${MAX_FILES_PER_PROJECT} files`,
+		});
+	}
+}
+
+async function assertProjectTakesFile(projectId: string, userId: string) {
+	await getOwnedProject(projectId, userId);
+	await assertRoomForFile(db, projectId);
+}
+
+/** Uploads to one project take turns here, so they cannot pass its cap together. */
+async function insertProjectFile(
+	userId: string,
+	values: typeof tables.chatProjectFile.$inferInsert,
+) {
+	return await db.transaction(async (tx) => {
+		await lockOwnedProject(tx, values.projectId, userId);
+		await assertRoomForFile(tx, values.projectId);
+		const [file] = await tx
+			.insert(tables.chatProjectFile)
+			.values(values)
+			.returning();
+		return file;
+	});
+}
+
+/** The address counts only uploads that the user's own limit let through. */
+async function withinUploadLimits(userId: string, clientIp: string | null) {
+	const userAllowed = await consumeRateLimit(
+		`chat_project_upload:user:${userId}`,
+		UPLOADS_PER_USER,
+		UPLOAD_WINDOW_SECONDS,
+	);
+	if (!userAllowed || !clientIp) {
+		return userAllowed;
+	}
+	return await consumeRateLimit(
+		`chat_project_upload:ip:${getIpRateLimitBucket(clientIp)}`,
+		UPLOADS_PER_IP,
+		UPLOAD_WINDOW_SECONDS,
+	);
+}
+
+/** Refuses an upload that cannot be accepted before its body is read. */
+const checkUploadAllowed: MiddlewareHandler<ServerTypes, "/:id/files"> = async (
+	c,
+	next,
+) => {
+	const user = c.get("user");
+	if (!user) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+	if (!(await withinUploadLimits(user.id, getClientIpFromContext(c)))) {
+		throw new HTTPException(429, {
+			message: "Too many file uploads. Please try again in a few minutes.",
+		});
+	}
+	await assertProjectTakesFile(c.req.param("id"), user.id);
+	await next();
+};
+
 // Upload a knowledge base file: chunk, embed via the gateway, and store.
 const uploadFile = createRoute({
 	method: "post",
 	path: "/{id}/files",
+	middleware: [
+		checkUploadAllowed,
+		bodyLimit({
+			maxSize: MAX_UPLOAD_BODY_BYTES,
+			onError: () => {
+				throw new HTTPException(413, {
+					message: "The file is too large to upload",
+				});
+			},
+		}),
+	] as const,
 	request: {
 		params: z.object({ id: z.string() }),
 		body: {
@@ -514,23 +650,18 @@ chatProjects.openapi(uploadFile, async (c) => {
 
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
-	await getOwnedProject(id, user.id);
+	// Again: the project can change while the body is read.
+	await assertProjectTakesFile(id, user.id);
 
-	const [existingFiles] = await db
-		.select({ count: count() })
-		.from(tables.chatProjectFile)
-		.where(eq(tables.chatProjectFile.projectId, id));
-	if (existingFiles.count >= MAX_FILES_PER_PROJECT) {
-		throw new HTTPException(400, {
-			message: `Projects can hold at most ${MAX_FILES_PER_PROJECT} files`,
-		});
-	}
+	assertSupportedFile(body);
 
 	let textContent: string;
 	let fileSize: number;
 	if (body.contentBase64 !== undefined) {
 		const buffer = Buffer.from(body.contentBase64, "base64");
+		assertSupportedFile(body, buffer);
 		fileSize = buffer.length;
+		const startedAt = performance.now();
 		try {
 			const extracted = await extractFileText(
 				body.name,
@@ -541,11 +672,14 @@ chatProjects.openapi(uploadFile, async (c) => {
 			// PDF text can hold NUL characters, which text columns refuse.
 			textContent = extracted.replaceAll("\0", "");
 		} catch (error) {
+			const refusal = error instanceof FileExtractError ? error : undefined;
+			// The file name and parser messages are customer content.
+			logger.warn("Could not index an uploaded file", {
+				reason: refusal?.code ?? "unreadable",
+				durationMs: Math.round(performance.now() - startedAt),
+			});
 			throw new HTTPException(400, {
-				message:
-					error instanceof ExtractedTextTooLongError
-						? error.message
-						: `Could not extract text from ${body.name}`,
+				message: refusal?.message ?? `Could not extract text from ${body.name}`,
 			});
 		}
 		if (textContent.length > MAX_FILE_CONTENT_CHARS) {
@@ -555,7 +689,9 @@ chatProjects.openapi(uploadFile, async (c) => {
 		}
 	} else {
 		textContent = body.content!;
-		fileSize = Buffer.byteLength(textContent, "utf8");
+		const buffer = Buffer.from(textContent, "utf8");
+		assertSupportedFile(body, buffer);
+		fileSize = buffer.length;
 	}
 
 	const chunks = chunkText(textContent);
@@ -565,17 +701,14 @@ chatProjects.openapi(uploadFile, async (c) => {
 		});
 	}
 
-	const [file] = await db
-		.insert(tables.chatProjectFile)
-		.values({
-			projectId: id,
-			name: body.name,
-			mimeType: body.mimeType,
-			size: fileSize,
-			content: textContent,
-			status: "processing",
-		})
-		.returning();
+	const file = await insertProjectFile(user.id, {
+		projectId: id,
+		name: body.name,
+		mimeType: body.mimeType,
+		size: fileSize,
+		content: textContent,
+		status: "processing",
+	});
 
 	try {
 		const token =
@@ -889,24 +1022,28 @@ chatProjects.openapi(createMemory, async (c) => {
 	const body = c.req.valid("json");
 	await getOwnedProject(id, user.id);
 
-	const [existing] = await db
-		.select({ count: count() })
-		.from(tables.chatProjectMemory)
-		.where(eq(tables.chatProjectMemory.projectId, id));
-	if (existing.count >= MAX_MEMORIES_PER_PROJECT) {
-		throw new HTTPException(400, {
-			message: `Projects can hold at most ${MAX_MEMORIES_PER_PROJECT} memories`,
-		});
-	}
+	const created = await db.transaction(async (tx) => {
+		await lockOwnedProject(tx, id, user.id);
+		const [existing] = await tx
+			.select({ count: count() })
+			.from(tables.chatProjectMemory)
+			.where(eq(tables.chatProjectMemory.projectId, id));
+		if (existing.count >= MAX_MEMORIES_PER_PROJECT) {
+			throw new HTTPException(400, {
+				message: `Projects can hold at most ${MAX_MEMORIES_PER_PROJECT} memories`,
+			});
+		}
 
-	const [created] = await db
-		.insert(tables.chatProjectMemory)
-		.values({
-			projectId: id,
-			content: body.content,
-			source: "manual",
-		})
-		.returning();
+		const [memory] = await tx
+			.insert(tables.chatProjectMemory)
+			.values({
+				projectId: id,
+				content: body.content,
+				source: "manual",
+			})
+			.returning();
+		return memory;
+	});
 
 	return c.json({ memory: formatMemory(created) }, 201);
 });
@@ -1104,40 +1241,50 @@ chatProjects.openapi(extractMemories, async (c) => {
 	);
 	const parsed = extractedMemoriesSchema.safeParse(saveCall?.input);
 	if (!parsed.success || !parsed.data.memories.length) {
+		// Again: the project can change during the model call.
+		await getOwnedProject(id, user.id);
 		return c.json({ memories: [] });
 	}
 
-	const room = MAX_MEMORIES_PER_PROJECT - existing.length;
-	// Dedupe against saved memories AND within the extraction batch itself.
-	const seenContents = new Set(
-		existing.map((m) => m.content.trim().toLowerCase()),
-	);
-	const fresh: string[] = [];
-	for (const memory of parsed.data.memories) {
-		const normalized = memory.trim().toLowerCase();
-		if (seenContents.has(normalized)) {
-			continue;
+	const created = await db.transaction(async (tx) => {
+		await lockOwnedProject(tx, id, user.id);
+		// Again: the memories can change during the model call.
+		const current = await tx
+			.select({ content: tables.chatProjectMemory.content })
+			.from(tables.chatProjectMemory)
+			.where(eq(tables.chatProjectMemory.projectId, id));
+		const room = MAX_MEMORIES_PER_PROJECT - current.length;
+		// Dedupe against saved memories AND within the extraction batch itself.
+		const seenContents = new Set(
+			current.map((m) => m.content.trim().toLowerCase()),
+		);
+		const fresh: string[] = [];
+		for (const memory of parsed.data.memories) {
+			if (fresh.length >= room) {
+				break;
+			}
+			const normalized = memory.trim().toLowerCase();
+			if (seenContents.has(normalized)) {
+				continue;
+			}
+			seenContents.add(normalized);
+			fresh.push(memory);
 		}
-		seenContents.add(normalized);
-		fresh.push(memory);
-		if (fresh.length >= room) {
-			break;
+		if (!fresh.length) {
+			return [];
 		}
-	}
-	if (!fresh.length) {
-		return c.json({ memories: [] });
-	}
 
-	const created = await db
-		.insert(tables.chatProjectMemory)
-		.values(
-			fresh.map((content) => ({
-				projectId: id,
-				content,
-				source: "auto" as const,
-			})),
-		)
-		.returning();
+		return await tx
+			.insert(tables.chatProjectMemory)
+			.values(
+				fresh.map((content) => ({
+					projectId: id,
+					content,
+					source: "auto" as const,
+				})),
+			)
+			.returning();
+	});
 
 	return c.json({ memories: created.map(formatMemory) });
 });

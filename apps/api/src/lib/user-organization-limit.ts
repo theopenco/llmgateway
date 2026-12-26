@@ -15,9 +15,10 @@ type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export const DEFAULT_USER_ORGANIZATION_LIMIT = 3;
 
 export class UserOrganizationLimitError extends Error {
-	constructor(
-		readonly limit: number,
-		readonly organizationCount: number,
+	public constructor(
+		public readonly userId: string,
+		public readonly limit: number,
+		public readonly organizationCount: number,
 	) {
 		super("The user has reached their organization limit");
 		this.name = "UserOrganizationLimitError";
@@ -34,7 +35,8 @@ export function resolveUserOrganizationLimit(
 /**
  * Organizations counted toward each user's limit, in any role. DevPass and Chat
  * organizations are created automatically and have no other members, so they do
- * not count.
+ * not count. Neither does a blocked one while it is blocked. Unblocking it checks
+ * no limit: its members keep their membership, over the limit if need be.
  */
 export async function countUserOrganizations(
 	client: Pick<DbTransaction, "select">,
@@ -103,6 +105,6 @@ export async function assertUserOrganizationCapacity(
 	);
 	const organizationCount = counts.get(userId) ?? 0;
 	if (organizationCount >= limit) {
-		throw new UserOrganizationLimitError(limit, organizationCount);
+		throw new UserOrganizationLimitError(userId, limit, organizationCount);
 	}
 }

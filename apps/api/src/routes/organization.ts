@@ -18,6 +18,7 @@ import {
 	skipIfChildSafetyRestricted,
 } from "@/lib/child-safety-restriction.js";
 import { watchCreditChanges } from "@/lib/credit-changes.js";
+import { deleteMemberRemovals } from "@/lib/member-removals.js";
 import {
 	getOrganizationDeletionBlockers,
 	LEGAL_HOLD_ORGANIZATION_DELETE_MESSAGE,
@@ -1583,7 +1584,11 @@ organization.openapi(deleteOrganization, async (c) => {
 				),
 			)
 			.returning({ id: tables.organization.id });
-		return rows.length === 1;
+		if (rows.length !== 1) {
+			return false;
+		}
+		await deleteMemberRemovals(tx, id);
+		return true;
 	});
 
 	if (!deleted) {

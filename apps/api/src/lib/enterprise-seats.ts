@@ -113,6 +113,9 @@ async function withSeatLock<T>(
 /**
  * Every path that adds a user to an existing organization goes through here: it
  * enforces the user's organization limit and the Enterprise license seats.
+ * Callers check first whether the person may join at all: a confirmed address
+ * where the path needs one, and no open removal. `mutation` checks the removal
+ * again under the lock, so a join refused here never ends one.
  */
 export async function withEnterpriseSeatForOrganization<T>(
 	organizationId: string,

@@ -7,7 +7,10 @@ import {
 	toolHistoryMetadata,
 } from "@/lib/connectors/tool-approval.js";
 import { hasActiveApiKey } from "@/lib/hasActiveApiKey.js";
-import { userHasOrganizationAccess } from "@/utils/authorization.js";
+import {
+	getActiveUserOrganizationIds,
+	userHasOrganizationAccess,
+} from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
 import { awardLoungePoints } from "@/utils/lounge-points.js";
 import { buildOrgHistoryFilter } from "@/utils/org-history-filter.js";
@@ -638,6 +641,18 @@ chats.openapi(createChat, async (c) => {
 					message: "Comparison panel limit reached",
 				});
 			}
+		}
+
+		// A child chat is checked against its parent's organization, the one stored.
+		if (
+			organizationId &&
+			!(await getActiveUserOrganizationIds(user.id, tx)).includes(
+				organizationId,
+			)
+		) {
+			throw new HTTPException(403, {
+				message: "You do not have access to this organization",
+			});
 		}
 
 		// Check if user has reached the 3 chat limit (only for free users).
@@ -1592,7 +1607,7 @@ chats.openapi(forkSharedChat, async (c) => {
 					audios: message.audios ?? null,
 					documents: message.documents ?? null,
 					reasoning: message.reasoning,
-					tools: message.tools,
+					tools: copyToolHistory(message.tools),
 					sources: message.sources ?? null,
 					metadata: message.metadata ?? null,
 					sequence: message.sequence,
@@ -1663,6 +1678,17 @@ async function copyConversation(
 	userId: string,
 	throughSequence?: number,
 ) {
+	if (
+		chat.organizationId &&
+		!(await getActiveUserOrganizationIds(userId, tx)).includes(
+			chat.organizationId,
+		)
+	) {
+		throw new HTTPException(403, {
+			message: "You do not have access to this organization",
+		});
+	}
+
 	const messages = await tx
 		.select({
 			role: tables.message.role,

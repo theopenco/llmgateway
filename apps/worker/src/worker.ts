@@ -6,12 +6,19 @@ import { z } from "zod";
 
 import {
 	checkAndReserveTopUp,
+	completeMarginPayout,
 	flushInternalCredentialCalls,
 	flushLimitHits,
+	isPayableOrganization,
 	listActiveDataStreams,
 	loadActiveDataStream,
+	type MarginPayout,
 	releaseTopUpReservation,
+	reserveMarginPayout,
+	returnMarginPayout,
 	runDataStream,
+	sendMarginPayout,
+	settleWalletSpend,
 } from "@llmgateway/actions";
 import {
 	ackClaimed,
@@ -71,11 +78,13 @@ import {
 	calculateFees,
 	getRemainingDailyAllowance,
 	getRemainingPremiumWeeklyAllowance,
+	isCappedOrg,
 	isCreditTopUpAmountInRange,
 	isDailyWindowExpired,
 	isLoungeSource,
 	isPremiumWeekExpired,
 	usedModelBaseId,
+	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
 import {
 	getLogRetentionCutoff,
@@ -155,6 +164,10 @@ import { checkProviderCostAlerts } from "./services/provider-cost-alerts.js";
 import { syncProviderKeyModels } from "./services/provider-key-model-sync.js";
 import { tearDownPendingProviderKeys } from "./services/provider-key-teardown.js";
 import { runRoutingBaselineBackfillStep } from "./services/routing-baseline-backfill.js";
+import {
+	cleanupExpiredSignInRecords,
+	copyNewSessionsToSignInRecords,
+} from "./services/sign-in-record-retention.js";
 import {
 	backfillHistoryIfNeeded,
 	backfillHourlyHistoryIfNeeded,
@@ -1355,6 +1368,8 @@ export async function batchProcessLogs(): Promise<number> {
 		endCustomerId: string;
 		balance: string;
 	}> = [];
+	// Settled in Redis after the transaction commits.
+	const walletSettlements: Array<Parameters<typeof settleWalletSpend>> = [];
 
 	try {
 		// Only batches that actually commit count toward processedCount, so a
@@ -1439,10 +1454,31 @@ export async function batchProcessLogs(): Promise<number> {
 			const logIds: string[] = [];
 			// LLM SDK: end-user wallet costs are accumulated separately and
 			// debited from wallet.balance (not organization.credits). Keyed by
-			// walletId; we keep a representative logId per wallet to link the
-			// usage_debit ledger row back to a gateway log.
+			// walletId; the first logId per wallet links the usage_debit
+			// ledger row back to a gateway log.
 			const walletCosts = new Map<string, Decimal>();
-			const walletLogIds = new Map<string, string>();
+			const walletPremiumCosts = new Map<string, Decimal>();
+			const walletLogIds = new Map<string, string[]>();
+			const addOrgCost = (
+				orgId: string,
+				bucket: "chat" | "other",
+				amount: Decimal,
+				premium: boolean,
+			) => {
+				const existing = orgCosts.get(orgId) ?? {
+					chat: new Decimal(0),
+					other: new Decimal(0),
+					chatPremium: new Decimal(0),
+					otherPremium: new Decimal(0),
+				};
+				existing[bucket] = existing[bucket].plus(amount);
+				if (premium) {
+					const premiumBucket =
+						bucket === "chat" ? "chatPremium" : "otherPremium";
+					existing[premiumBucket] = existing[premiumBucket].plus(amount);
+				}
+				orgCosts.set(orgId, existing);
+			};
 			// Upstream provider spend attributed per provider_key row (BYOK and
 			// managed alike). Uses the raw `cost` column — what the credential
 			// spends at the provider — not billingCost, which carries plan/margin
@@ -1537,21 +1573,8 @@ export async function batchProcessLogs(): Promise<number> {
 
 				const sourceBucket = isChatSource(row.source) ? "chat" : "other";
 
-				const addToBucket = (amount: Decimal, premium: boolean) => {
-					const existing = orgCosts.get(row.organization_id) ?? {
-						chat: new Decimal(0),
-						other: new Decimal(0),
-						chatPremium: new Decimal(0),
-						otherPremium: new Decimal(0),
-					};
-					existing[sourceBucket] = existing[sourceBucket].plus(amount);
-					if (premium) {
-						const premiumBucket =
-							sourceBucket === "chat" ? "chatPremium" : "otherPremium";
-						existing[premiumBucket] = existing[premiumBucket].plus(amount);
-					}
-					orgCosts.set(row.organization_id, existing);
-				};
+				const addToBucket = (amount: Decimal, premium: boolean) =>
+					addOrgCost(row.organization_id, sourceBucket, amount, premium);
 
 				// Data retention storage is billed separately from inference (log.cost
 				// never includes it), so it is deducted from org credits for every
@@ -1591,6 +1614,10 @@ export async function batchProcessLogs(): Promise<number> {
 
 				if (effectiveCost && effectiveCost.greaterThan(0) && !row.cached) {
 					const apiKeyCost = effectiveCost;
+					const premium = Boolean(
+						row.used_model &&
+						premiumModelIds.has(usedModelBaseId(row.used_model)),
+					);
 					const usageEvent = {
 						cost: apiKeyCost,
 						createdAt: row.created_at,
@@ -1615,9 +1642,19 @@ export async function batchProcessLogs(): Promise<number> {
 							row.end_customer_wallet_id,
 							currentWalletCost.plus(apiKeyCost),
 						);
-						if (!walletLogIds.has(row.end_customer_wallet_id)) {
-							walletLogIds.set(row.end_customer_wallet_id, row.id);
+						if (premium) {
+							walletPremiumCosts.set(
+								row.end_customer_wallet_id,
+								(
+									walletPremiumCosts.get(row.end_customer_wallet_id) ??
+									new Decimal(0)
+								).plus(apiKeyCost),
+							);
 						}
+						walletLogIds.set(row.end_customer_wallet_id, [
+							...(walletLogIds.get(row.end_customer_wallet_id) ?? []),
+							row.id,
+						]);
 						logIds.push(row.id);
 						continue;
 					}
@@ -1626,17 +1663,154 @@ export async function batchProcessLogs(): Promise<number> {
 					// credits; api-keys mode pays the provider directly (BYOK), so
 					// only the storage cost above is billed.
 					if (row.used_mode === "credits") {
-						addToBucket(
-							apiKeyCost,
-							Boolean(
-								row.used_model &&
-								premiumModelIds.has(usedModelBaseId(row.used_model)),
-							),
-						);
+						addToBucket(apiKeyCost, premium);
 					}
 				}
 
 				logIds.push(row.id);
+			}
+
+			// LLM SDK: debit end-user wallets and append usage_debit ledger rows.
+			// A wallet never goes below zero: what it cannot cover joins its
+			// organization's costs, so this runs before those are deducted.
+			// Every path locks the organization before the wallet. NO KEY UPDATE
+			// lets other transactions insert rows that reference the organization.
+			const debitedWalletIds = Array.from(walletCosts.keys());
+			const cappedOrgIds = new Set<string>();
+			const walletVideoIds = new Map<string | null, string[]>();
+			if (debitedWalletIds.length > 0) {
+				const owners = await tx
+					.select({
+						id: organization.id,
+						kind: organization.kind,
+						plan: organization.plan,
+					})
+					.from(organization)
+					.where(
+						inArray(
+							organization.id,
+							tx
+								.select({ id: tables.wallet.organizationId })
+								.from(tables.wallet)
+								.where(inArray(tables.wallet.id, debitedWalletIds)),
+						),
+					)
+					.orderBy(organization.id)
+					.for("no key update");
+				for (const owner of owners.filter(isCappedOrg)) {
+					cappedOrgIds.add(owner.id);
+				}
+				// The debit below replaces what finished videos still held.
+				const videos = await tx
+					.update(tables.videoJob)
+					.set({
+						upstreamCreateResponse: sql`${tables.videoJob.upstreamCreateResponse} - ${VIDEO_WALLET_DEBIT_PENDING_KEY}::text`,
+					})
+					.where(
+						inArray(tables.videoJob.logId, [...walletLogIds.values()].flat()),
+					)
+					.returning({
+						id: tables.videoJob.id,
+						walletId: tables.videoJob.endCustomerWalletId,
+					});
+				for (const { id, walletId } of videos) {
+					walletVideoIds.set(walletId, [
+						...(walletVideoIds.get(walletId) ?? []),
+						id,
+					]);
+				}
+			}
+			for (const [walletId, totalCost] of walletCosts.entries()) {
+				if (!totalCost.greaterThan(0)) {
+					continue;
+				}
+				const [lockedWallet] = await tx
+					.select()
+					.from(tables.wallet)
+					.where(eq(tables.wallet.id, walletId))
+					.for("no key update");
+
+				if (!lockedWallet) {
+					logger.warn(
+						`Wallet ${walletId} not found while debiting end-user usage`,
+					);
+					continue;
+				}
+
+				const prevBalance = new Decimal(lockedWallet.balance);
+				const walletCost = Decimal.min(totalCost, Decimal.max(0, prevBalance));
+				const shortfall = totalCost.minus(walletCost);
+				if (shortfall.greaterThan(0)) {
+					// Like a plan pool, the wallet pays for premium usage first.
+					const premiumShortfall = Decimal.max(
+						0,
+						(walletPremiumCosts.get(walletId) ?? new Decimal(0)).minus(
+							walletCost,
+						),
+					);
+					const regularShortfall = shortfall.minus(premiumShortfall);
+					const orgId = lockedWallet.organizationId;
+					addOrgCost(orgId, "other", premiumShortfall, true);
+					addOrgCost(orgId, "other", regularShortfall, false);
+					logger.info("Charged a wallet shortfall to the organization", {
+						walletId,
+						organizationId: lockedWallet.organizationId,
+						shortfall: shortfall.toString(),
+					});
+				}
+				const settlement: Parameters<typeof settleWalletSpend> = [
+					{ walletId, organizationId: lockedWallet.organizationId },
+					{
+						logIds: walletLogIds.get(walletId) ?? [],
+						videoIds: walletVideoIds.get(walletId),
+					},
+					shortfall,
+					lockedWallet,
+				];
+				if (cappedOrgIds.has(lockedWallet.organizationId)) {
+					walletSettlements.push(settlement);
+				}
+				if (!walletCost.greaterThan(0)) {
+					continue;
+				}
+
+				const newBalance = prevBalance.minus(walletCost);
+				[settlement[3]] = await tx
+					.update(tables.wallet)
+					.set({ balance: newBalance.toString() })
+					.where(eq(tables.wallet.id, walletId))
+					.returning({
+						balance: tables.wallet.balance,
+						updatedAt: tables.wallet.updatedAt,
+					});
+
+				// Emit a single low-balance event on the downward crossing.
+				if (
+					prevBalance.greaterThanOrEqualTo(WALLET_LOW_BALANCE_THRESHOLD) &&
+					newBalance.lessThan(WALLET_LOW_BALANCE_THRESHOLD)
+				) {
+					walletLowBalanceEvents.push({
+						projectId: lockedWallet.projectId,
+						walletId,
+						endCustomerId: lockedWallet.endCustomerId,
+						balance: newBalance.toString(),
+					});
+				}
+
+				await tx.insert(tables.walletLedger).values({
+					walletId,
+					endCustomerId: lockedWallet.endCustomerId,
+					organizationId: lockedWallet.organizationId,
+					type: "usage_debit",
+					amount: walletCost.negated().toString(),
+					balanceAfter: newBalance.toString(),
+					gatewayLogId: walletLogIds.get(walletId)?.[0] ?? null,
+					description: "AI usage",
+				});
+
+				logger.debug(
+					`Debited ${walletCost.toString()} from end-user wallet ${walletId}`,
+				);
 			}
 
 			// Batch update organization credits within the same transaction.
@@ -1897,7 +2071,11 @@ export async function batchProcessLogs(): Promise<number> {
 								: new Decimal(0);
 						await deductFromPlanPool(orgId, pool, take, premiumTake);
 						remaining = remaining.minus(take);
-						remainingPremium = remainingPremium.minus(premiumTake);
+						// The chat pool pays for other usage first, then for premium.
+						remainingPremium = Decimal.min(
+							remainingPremium.minus(premiumTake),
+							remaining,
+						);
 					}
 					return {
 						remaining: remaining.plus(premiumOverflow).plus(dailyOverflow),
@@ -2053,62 +2231,6 @@ export async function batchProcessLogs(): Promise<number> {
 
 			// deductedOrgIds is populated inside the loop above — only orgs
 			// with actual regular-credit deductions are included.
-
-			// LLM SDK: debit end-user wallets and append usage_debit ledger
-			// rows. Kept fully separate from the org-credit path above so normal
-			// developer traffic is untouched.
-			for (const [walletId, totalCost] of walletCosts.entries()) {
-				if (!totalCost.greaterThan(0)) {
-					continue;
-				}
-				const costStr = totalCost.toString();
-				// Debit atomically and derive the resulting balance from the row we
-				// actually updated, so a concurrent top-up/reversal can't make
-				// balanceAfter or the low-balance crossing check stale.
-				const [updatedWallet] = await tx
-					.update(tables.wallet)
-					.set({
-						balance: sql`${tables.wallet.balance} - ${costStr}`,
-					})
-					.where(eq(tables.wallet.id, walletId))
-					.returning();
-
-				if (!updatedWallet) {
-					logger.warn(
-						`Wallet ${walletId} not found while debiting end-user usage`,
-					);
-					continue;
-				}
-
-				const newBalance = new Decimal(updatedWallet.balance);
-				const prevBalance = newBalance.plus(totalCost);
-
-				// Emit a single low-balance event on the downward crossing.
-				if (
-					prevBalance.greaterThanOrEqualTo(WALLET_LOW_BALANCE_THRESHOLD) &&
-					newBalance.lessThan(WALLET_LOW_BALANCE_THRESHOLD)
-				) {
-					walletLowBalanceEvents.push({
-						projectId: updatedWallet.projectId,
-						walletId,
-						endCustomerId: updatedWallet.endCustomerId,
-						balance: newBalance.toString(),
-					});
-				}
-
-				await tx.insert(tables.walletLedger).values({
-					walletId,
-					endCustomerId: updatedWallet.endCustomerId,
-					organizationId: updatedWallet.organizationId,
-					type: "usage_debit",
-					amount: totalCost.negated().toString(),
-					balanceAfter: newBalance.toString(),
-					gatewayLogId: walletLogIds.get(walletId) ?? null,
-					description: "AI usage",
-				});
-
-				logger.debug(`Debited ${costStr} from end-user wallet ${walletId}`);
-			}
 
 			// Apply referral earnings to referrer organizations
 			for (const [referrerOrgId, earnings] of referralEarnings.entries()) {
@@ -2297,6 +2419,9 @@ export async function batchProcessLogs(): Promise<number> {
 
 		const settledOrgIds = Array.from(changedOrgIds);
 		void publishCreditChanges(settledOrgIds);
+		await Promise.all(
+			walletSettlements.map(async (args) => await settleWalletSpend(...args)),
+		);
 		await invalidateOrganizationsCache(settledOrgIds);
 
 		// Auto-deactivate provider keys that hit their spend limit. Goes through
@@ -3584,6 +3709,22 @@ async function runDataRetentionLoop() {
 						error instanceof Error ? error : new Error(String(error)),
 					);
 				}
+				try {
+					await copyNewSessionsToSignInRecords(isStopRequested);
+				} catch (error) {
+					logger.error(
+						"Error copying sessions to sign-in records",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
+					await cleanupExpiredSignInRecords(new Date(), isStopRequested);
+				} catch (error) {
+					logger.error(
+						"Error deleting expired sign-in records",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
 				await enforceRetentionPlanGating();
 				await cleanupExpiredLogData();
 
@@ -4087,123 +4228,104 @@ async function runWebhookDeliveryLoop() {
 /** Minimum accrued margin (USD) before the auto-payout loop transfers it. */
 const AUTO_PAYOUT_MIN_AMOUNT = 25;
 
-/**
- * A pending payout is retried with the same idempotency key so Stripe replays
- * a transfer it already created. Stripe forgets keys after 24 hours, so older
- * pending payouts are left for manual reconciliation instead of re-sent.
- */
+/** Stripe forgets idempotency keys after 24 hours, so retries stop before that. */
 const MARGIN_PAYOUT_RETRY_WINDOW_MS = 23 * 60 * 60 * 1000;
 
 /**
- * Rate limit, authentication and permission errors are raised before Stripe
- * consults the idempotency key, so they say nothing about an earlier attempt.
+ * Age at which a pending payout is looked up at Stripe. An hour after the last
+ * possible retry, so none is still in progress.
  */
-const PRE_EXECUTION_STRIPE_STATUSES = new Set([401, 403, 409, 429]);
+const MARGIN_PAYOUT_LOOKUP_AFTER_MS = 24 * 60 * 60 * 1000;
 
-/**
- * Stripe answered with a 4xx that replays or reflects the keyed request itself,
- * so the transfer definitely was not created. Pre-execution and idempotency
- * errors, timeouts, connection errors and 5xx responses leave it unknown.
- */
-function isDefinitiveStripeFailure(error: unknown): boolean {
-	if (typeof error !== "object" || error === null) {
-		return false;
-	}
-	const statusCode = "statusCode" in error ? error.statusCode : undefined;
-	const type = "type" in error ? error.type : undefined;
-	return (
-		typeof statusCode === "number" &&
-		statusCode >= 400 &&
-		statusCode < 500 &&
-		!PRE_EXECUTION_STRIPE_STATUSES.has(statusCode) &&
-		type !== "StripeIdempotencyError"
-	);
+/** Transfers looked at: from an hour before the payout to 25 hours after it. */
+const MARGIN_PAYOUT_LOOKUP_MARGIN_S = 60 * 60;
+const MARGIN_PAYOUT_LOOKUP_RANGE_S = 25 * 60 * 60;
+
+interface PendingMarginPayout extends MarginPayout {
+	createdAt: Date;
 }
 
-async function transferMarginPayout(
-	organizationId: string,
+/** Retries a pending payout if it is still pending and payable right now. */
+async function retryMarginPayout(payout: PendingMarginPayout): Promise<void> {
+	const [current] = await db
+		.select({ destination: organization.stripeConnectAccountId })
+		.from(tables.transaction)
+		.innerJoin(
+			organization,
+			eq(organization.id, tables.transaction.organizationId),
+		)
+		.where(
+			and(
+				eq(tables.transaction.id, payout.id),
+				eq(tables.transaction.status, "pending"),
+				isPayableOrganization(),
+			),
+		);
+	const age = Date.now() - payout.createdAt.getTime();
+	if (!current?.destination || age >= MARGIN_PAYOUT_RETRY_WINDOW_MS) {
+		return;
+	}
+	await sendAndLogMarginPayout(payout, current.destination);
+}
+
+async function sendAndLogMarginPayout(
+	payout: MarginPayout,
 	destination: string,
-	payoutId: string,
-	amount: Decimal,
 ): Promise<void> {
-	let transfer: Stripe.Transfer;
+	const result = await sendMarginPayout(getStripe(), payout, destination);
+	if (result.status === "failed") {
+		logger.error(
+			`Failed to pay out margin for organization ${payout.organizationId}`,
+			result.error instanceof Error
+				? result.error
+				: new Error(String(result.error)),
+		);
+	} else if (result.status === "completed") {
+		logger.info(
+			`Paid out ${payout.amount.toFixed(2)} end-user margin for organization ${payout.organizationId}`,
+		);
+	}
+}
+
+/**
+ * Settles a payout that is too old to retry: completed when Stripe has its
+ * transfer, returned to the balance when it does not. Anything else changes
+ * nothing. The lookup is by payout, not by the organization's account, which
+ * can be another one by now.
+ */
+async function settleMarginPayout(payout: PendingMarginPayout): Promise<void> {
 	try {
-		transfer = await getStripe().transfers.create(
-			{
-				amount: amount.mul(100).toNumber(),
-				currency: "usd",
-				destination,
-				metadata: {
-					organizationId,
-					kind: "end_user_margin_payout",
-					payoutRef: payoutId,
-				},
+		let transfer: Stripe.Transfer | undefined;
+		const createdAt = Math.floor(payout.createdAt.getTime() / 1000);
+		for await (const candidate of getStripe().transfers.list({
+			created: {
+				gte: createdAt - MARGIN_PAYOUT_LOOKUP_MARGIN_S,
+				lte: createdAt + MARGIN_PAYOUT_LOOKUP_RANGE_S,
 			},
-			{ idempotencyKey: `margin_payout_${organizationId}_${payoutId}` },
-		);
-	} catch (err) {
-		if (!isDefinitiveStripeFailure(err)) {
-			logger.error(
-				`Margin payout ${payoutId} for organization ${organizationId} has an unknown outcome; retrying with the same idempotency key next tick`,
-				err instanceof Error ? err : new Error(String(err)),
-			);
-			return;
-		}
-		await db.transaction(async (tx) => {
-			const failed = await tx
-				.update(tables.transaction)
-				.set({
-					status: "failed",
-					description: `Automatic end-user margin payout failed: ${err instanceof Error ? err.message : String(err)}`,
-				})
-				.where(
-					and(
-						eq(tables.transaction.id, payoutId),
-						eq(tables.transaction.status, "pending"),
-					),
-				)
-				.returning({ id: tables.transaction.id });
-			if (failed.length === 0) {
-				return;
+			limit: 100,
+		})) {
+			if (candidate.metadata.payoutRef === payout.id) {
+				transfer = candidate;
+				break;
 			}
-			await tx
-				.update(organization)
-				.set({
-					endUserMarginBalance: sql`${organization.endUserMarginBalance} + ${amount.toFixed(2)}`,
-				})
-				.where(eq(organization.id, organizationId));
-		});
-		logger.error(
-			`Failed to auto-pay-out margin for organization ${organizationId}`,
-			err instanceof Error ? err : new Error(String(err)),
+		}
+		if (transfer && transfer.amount_reversed > 0) {
+			throw new Error(`Transfer ${transfer.id} was reversed`);
+		}
+		if (transfer) {
+			await completeMarginPayout(payout.id, transfer.id);
+		} else {
+			await returnMarginPayout(payout, "no transfer was made");
+		}
+		logger.warn(
+			`Settled margin payout ${payout.id} for organization ${payout.organizationId}: ${transfer ? `transfer ${transfer.id}` : "no transfer, returned to the balance"}`,
 		);
-		return;
-	}
-
-	try {
-		await db
-			.update(tables.transaction)
-			.set({
-				status: "completed",
-				description: `Automatic end-user margin payout (transfer ${transfer.id})`,
-			})
-			.where(
-				and(
-					eq(tables.transaction.id, payoutId),
-					eq(tables.transaction.status, "pending"),
-				),
-			);
-	} catch (err) {
+	} catch (error) {
 		logger.error(
-			`Failed to record margin payout ${payoutId} for organization ${organizationId} (amount ${amount.toFixed(2)}, transfer ${transfer.id}); retrying next tick`,
-			err instanceof Error ? err : new Error(String(err)),
+			`Could not settle margin payout ${payout.id} for organization ${payout.organizationId}; it stays pending and is checked again next run`,
+			error instanceof Error ? error : new Error(String(error)),
 		);
-		return;
 	}
-
-	logger.info(
-		`Auto-paid out ${amount.toFixed(2)} end-user margin for organization ${organizationId}`,
-	);
 }
 
 /**
@@ -4220,6 +4342,8 @@ export async function processMarginPayouts(): Promise<void> {
 		const orgs = await db.query.organization.findMany({
 			where: {
 				stripeConnectOnboarded: { eq: true },
+				OR: [{ status: { isNull: true } }, { status: { eq: "active" } }],
+				riskFlagged: { eq: false },
 			},
 		});
 
@@ -4229,9 +4353,19 @@ export async function processMarginPayouts(): Promise<void> {
 				status: { eq: "pending" },
 			},
 		});
-		const pendingByOrg = new Map(
-			pendingPayouts.map((payout) => [payout.organizationId, payout]),
-		);
+		const pendingByOrg = new Map<string, PendingMarginPayout[]>();
+		for (const row of pendingPayouts) {
+			const payout = { ...row, amount: new Decimal(row.amount ?? "0") };
+			const age = Date.now() - payout.createdAt.getTime();
+			// Settled for every organization, also those not paid out right now. One
+			// that stays unclear does not hold back later payouts.
+			if (age >= MARGIN_PAYOUT_LOOKUP_AFTER_MS) {
+				await settleMarginPayout(payout);
+				continue;
+			}
+			const pending = pendingByOrg.get(payout.organizationId) ?? [];
+			pendingByOrg.set(payout.organizationId, [...pending, payout]);
+		}
 
 		for (const org of orgs) {
 			if (!org.stripeConnectAccountId) {
@@ -4240,21 +4374,9 @@ export async function processMarginPayouts(): Promise<void> {
 
 			const pending = pendingByOrg.get(org.id);
 			if (pending) {
-				if (
-					Date.now() - pending.createdAt.getTime() >=
-					MARGIN_PAYOUT_RETRY_WINDOW_MS
-				) {
-					logger.error(
-						`Pending margin payout ${pending.id} for organization ${org.id} is past the Stripe idempotency window; reconcile it manually`,
-					);
-					continue;
+				for (const payout of pending) {
+					await retryMarginPayout(payout);
 				}
-				await transferMarginPayout(
-					org.id,
-					org.stripeConnectAccountId,
-					pending.id,
-					new Decimal(pending.amount ?? "0"),
-				);
 				continue;
 			}
 
@@ -4263,48 +4385,14 @@ export async function processMarginPayouts(): Promise<void> {
 				continue;
 			}
 
-			const amount = balance.mul(100).floor().div(100);
-
-			const payoutId = await db.transaction(async (tx) => {
-				const reserved = await tx
-					.update(organization)
-					.set({
-						endUserMarginBalance: sql`${organization.endUserMarginBalance} - ${amount.toFixed(2)}`,
-					})
-					.where(
-						and(
-							eq(organization.id, org.id),
-							sql`${organization.endUserMarginBalance} >= ${amount.toFixed(2)}`,
-						),
-					)
-					.returning({ id: organization.id });
-				if (reserved.length === 0) {
-					return undefined;
-				}
-				const [payout] = await tx
-					.insert(tables.transaction)
-					.values({
-						organizationId: org.id,
-						type: "end_user_margin_payout",
-						amount: amount.toFixed(2),
-						creditAmount: amount.toFixed(2),
-						status: "pending",
-						description: "Automatic end-user margin payout (pending transfer)",
-					})
-					.returning({ id: tables.transaction.id });
-				return payout.id;
-			});
-
-			if (!payoutId) {
-				continue;
-			}
-
-			await transferMarginPayout(
+			const payout = await reserveMarginPayout(
 				org.id,
-				org.stripeConnectAccountId,
-				payoutId,
-				amount,
+				balance.mul(100).floor().div(100),
+				"Automatic end-user margin payout",
 			);
+			if (payout) {
+				await sendAndLogMarginPayout(payout, org.stripeConnectAccountId);
+			}
 		}
 	} finally {
 		await releaseLock(MARGIN_PAYOUT_LOCK_KEY);

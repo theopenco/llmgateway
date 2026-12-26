@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import {
@@ -461,6 +461,81 @@ describe("activity endpoint", () => {
 		expect(emptyDay.cost).toBe(0);
 		expect(emptyDay.totalTokens).toBe(0);
 		expect(emptyDay.modelBreakdown).toEqual([]);
+	});
+
+	test("GET /activity covers the dashboard's all-time range day by day", async () => {
+		const res = await app.request(
+			"/activity?from=2020-01-01&to=2026-12-31&timezone=Europe/Berlin",
+			{ headers: { Cookie: token } },
+		);
+
+		expect(res.status).toBe(200);
+		const { activity } = (await res.json()) as {
+			activity: { date: string }[];
+		};
+		const dates = activity.map((day) => day.date);
+		expect(dates[0]).toBe("2020-01-01");
+		expect(dates.at(-1)).toBe("2026-12-31");
+		// Seven years with two leap days.
+		expect(new Set(dates).size).toBe(2557);
+		expect(dates).toHaveLength(2557);
+	});
+
+	test("GET /activity leaves out a day the time zone skipped", async () => {
+		const res = await app.request(
+			"/activity?from=2011-12-28&to=2012-01-01&timezone=Pacific/Apia",
+			{ headers: { Cookie: token } },
+		);
+
+		const { activity } = (await res.json()) as {
+			activity: { date: string }[];
+		};
+		expect(activity.map((day) => day.date)).toEqual([
+			"2011-12-28",
+			"2011-12-29",
+			"2011-12-31",
+			"2012-01-01",
+		]);
+	});
+
+	test("GET /activity keeps covering the all-time range after ten years", async () => {
+		vi.useFakeTimers({
+			toFake: ["Date"],
+			now: new Date("2031-06-30T12:00:00Z"),
+		});
+		try {
+			await deleteAll();
+			const cookie = await createTestUser();
+			const res = await app.request(
+				"/activity?from=2020-01-01&to=2031-07-01&timezone=Pacific/Kiritimati",
+				{ headers: { Cookie: cookie } },
+			);
+			expect(res.status).toBe(200);
+			const tooLong = await app.request(
+				"/activity?from=2019-12-31&to=2031-07-01",
+				{ headers: { Cookie: cookie } },
+			);
+			expect(tooLong.status).toBe(400);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test.each([
+		["a range over ten years", "from=2000-01-01&to=2020-01-01"],
+		["a day count over ten years", "days=3661"],
+		[
+			"a from date that is not a calendar date",
+			"from=2024-02-31&to=2024-03-01",
+		],
+		["dates before 1970", "from=0999-01-01&to=0999-01-02"],
+		["dates after 2999", "from=9999-12-30&to=9999-12-31"],
+		["a to date in another format", "from=2024-01-01&to=01/02/2024"],
+	])("GET /activity answers 400 for %s", async (_case, query) => {
+		const res = await app.request(`/activity?${query}`, {
+			headers: { Cookie: token },
+		});
+		expect(res.status).toBe(400);
 	});
 
 	test("GET /activity should filter by projectId", async () => {
@@ -2834,6 +2909,222 @@ describe("activity endpoint", () => {
 			);
 
 			expect(res.status).toBe(403);
+		});
+	});
+
+	describe("from and to on the project routes", () => {
+		const paths = ["sources", "routing-savings", "prompt-cache"] as const;
+		type Path = (typeof paths)[number];
+		const everyRoute = (cases: [string, string][]) =>
+			paths.flatMap((path) =>
+				cases.map(([name, query]) => [path, name, query] as const),
+			);
+
+		// Request counts are distinct powers of ten, so a sum names its rows.
+		const rows: [string, number][] = [
+			["2020-01-01T00:00:00Z", 100_000],
+			["2025-01-01T12:00:00Z", 10_000],
+			["2026-03-09T23:00:00Z", 1_000],
+			["2026-03-10T00:00:00Z", 100],
+			["2026-03-10T23:00:00Z", 10],
+			["2026-03-11T00:00:00Z", 1],
+		];
+
+		beforeEach(async () => {
+			// /activity/sources reads the days in the server's own time zone.
+			vi.stubEnv("TZ", "UTC");
+			await db
+				.update(tables.organization)
+				.set({ plan: "enterprise" })
+				.where(eq(tables.organization.id, "test-org-id"));
+			const base = rows.map(([hour, requestCount]) => ({
+				projectId: "test-project-id",
+				hourTimestamp: new Date(hour),
+				requestCount,
+			}));
+			await db
+				.insert(tables.projectHourlySourceStats)
+				.values(base.map((row) => ({ ...row, source: "opencode" })));
+			await db
+				.insert(tables.projectHourlyRoutingStats)
+				.values(base.map((row) => ({ ...row, routeKey: "auto" })));
+			await db.delete(tables.projectHourlyModelStats);
+			await db.insert(tables.projectHourlyModelStats).values(
+				base.map((row) => ({
+					...row,
+					usedModel: "openai/gpt-4o",
+					usedProvider: "openai",
+				})),
+			);
+		});
+
+		afterEach(() => {
+			vi.unstubAllEnvs();
+		});
+
+		const get = (path: Path, query: string) =>
+			app.request(`/activity/${path}?projectId=test-project-id&${query}`, {
+				headers: { Cookie: token },
+			});
+
+		async function at(now: string, run: () => Promise<void>) {
+			vi.useFakeTimers({ toFake: ["Date"], now: new Date(now) });
+			try {
+				await run();
+			} finally {
+				vi.useRealTimers();
+			}
+		}
+
+		async function requestCount(path: Path, query: string): Promise<number> {
+			const res = await get(path, query);
+			expect(res.status).toBe(200);
+			const body = await res.json();
+			if (path === "routing-savings") {
+				return body.totals.requestCount;
+			}
+			const counts: { requestCount: number }[] =
+				path === "sources"
+					? body.sources
+					: body.timeseries.points.map(
+							(point: { totals: { requestCount: number } }) => point.totals,
+						);
+			return counts.reduce((sum, row) => sum + row.requestCount, 0);
+		}
+
+		test.each(
+			everyRoute([
+				["a malformed from", "from=abc&to=2026-03-10"],
+				["a malformed to", "from=2026-03-10&to=abc"],
+				["an impossible day", "from=2026-02-31&to=2026-03-10"],
+				["an impossible month", "from=2026-13-01&to=2026-03-10"],
+				["empty values", "from=&to="],
+				["one empty value", "from=2026-03-10&to="],
+				[
+					"full timestamps",
+					"from=2026-03-10T00:00:00.000Z&to=2026-03-10T23:59:59.999Z",
+				],
+				["a month without a day", "from=2026-03&to=2026-03-10"],
+				["a year the database rejects", "from=0000-01-01&to=0000-01-02"],
+				["dates before 1970", "from=0001-01-01&to=0001-01-02"],
+				["a malformed from on its own", "from=abc"],
+				["a malformed to on its own", "to=abc"],
+			]),
+		)("GET /activity/%s answers 400 for %s", async (path, _case, query) => {
+			const res = await get(path, query);
+			expect(res.status).toBe(400);
+			expect(await res.json()).toMatchObject({
+				success: false,
+				error: { name: "ZodError" },
+			});
+		});
+
+		test.each(paths)(
+			"GET /activity/%s sums the whole days of a valid range",
+			async (path) => {
+				expect(await requestCount(path, "from=2026-03-10&to=2026-03-10")).toBe(
+					110,
+				);
+				expect(await requestCount(path, "from=2026-03-09&to=2026-03-11")).toBe(
+					1_111,
+				);
+			},
+		);
+
+		// The Analytics page and the cache-rate chart send day keys with the
+		// display time zone; the chart adds groupBy, modelView and bucket.
+		test.each([
+			["UTC", 110],
+			["America/Los_Angeles", 11],
+			["Asia/Tokyo", 1_100],
+		])("the dashboard's day keys follow the %s day", async (zone, expected) => {
+			const query = `from=2026-03-10&to=2026-03-10&timezone=${zone}`;
+			expect(await requestCount("routing-savings", query)).toBe(expected);
+			expect(
+				await requestCount(
+					"prompt-cache",
+					`${query}&groupBy=model&modelView=canonical&bucket=hour`,
+				),
+			).toBe(expected);
+		});
+
+		test("the dashboard's longest calendar-year preset still answers", async () => {
+			const query = "from=2025-01-01&to=2025-12-31&timezone=Europe/Berlin";
+			expect(await requestCount("routing-savings", query)).toBe(10_000);
+			expect(await requestCount("prompt-cache", `${query}&bucket=day`)).toBe(
+				10_000,
+			);
+		});
+
+		test.each([
+			["1h", "hour", 10],
+			["4h", "hour", 10],
+			["24h", "hour", 110],
+			["7d", "hour", 1_110],
+			["30d", "hour", 1_110],
+			["365d", "day", 1_110],
+		])(
+			"the dashboard's cache-rate timeRange=%s still answers",
+			async (timeRange, bucket, expected) => {
+				await at("2026-03-10T23:30:00Z", async () => {
+					expect(
+						await requestCount(
+							"prompt-cache",
+							`timeRange=${timeRange}&bucket=${bucket}&timezone=Asia/Tokyo`,
+						),
+					).toBe(expected);
+				});
+			},
+		);
+
+		test("sources covers the all-time range", async () => {
+			expect(
+				await requestCount("sources", "from=2020-01-01&to=2026-12-31"),
+			).toBe(111_111);
+			expect(
+				await requestCount("sources", "from=1970-01-01&to=2999-12-31"),
+			).toBe(111_111);
+		});
+
+		// Both answer day by day and stop at 366 days, "All time" included.
+		test.each(["routing-savings", "prompt-cache"] as const)(
+			"%s refuses more than 366 days with its own message",
+			async (path) => {
+				const res = await get(path, "from=2020-01-01&to=2026-12-31");
+				expect(res.status).toBe(400);
+				expect((await res.json()).message).toContain("max 366 days");
+			},
+		);
+
+		test("from after to is an empty range, refused by prompt-cache", async () => {
+			const query = "from=2026-03-11&to=2026-03-09";
+			expect(await requestCount("sources", query)).toBe(0);
+			expect(await requestCount("routing-savings", query)).toBe(0);
+			const res = await get("prompt-cache", query);
+			expect(res.status).toBe(400);
+			expect((await res.json()).message).toContain("Invalid time range");
+		});
+
+		test.each(
+			everyRoute([
+				["only from", "from=2026-03-10"],
+				["only to", "to=2026-03-10"],
+			]),
+		)(
+			"GET /activity/%s with %s falls back to the last 7 days",
+			async (path, _case, query) => {
+				await at("2026-03-12T12:00:00Z", async () => {
+					expect(await requestCount(path, query)).toBe(1_111);
+				});
+			},
+		);
+
+		test("sources with one bound uses timeRange", async () => {
+			await at("2026-03-11T12:00:00Z", async () => {
+				expect(
+					await requestCount("sources", "from=2020-01-01&timeRange=24h"),
+				).toBe(11);
+			});
 		});
 	});
 

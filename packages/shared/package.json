@@ -26,6 +26,16 @@
 			"import": "./dist/account-block.js",
 			"default": "./dist/account-block.js"
 		},
+		"./unverified-accounts": {
+			"types": "./dist/unverified-accounts.d.ts",
+			"import": "./dist/unverified-accounts.js",
+			"default": "./dist/unverified-accounts.js"
+		},
+		"./unverified-accounts-client": {
+			"types": "./dist/unverified-accounts-client.d.ts",
+			"import": "./dist/unverified-accounts-client.js",
+			"default": "./dist/unverified-accounts-client.js"
+		},
 		"./sign-in-challenge": {
 			"types": "./dist/sign-in-challenge.d.ts",
 			"import": "./dist/sign-in-challenge.js",
@@ -40,6 +50,11 @@
 			"types": "./dist/image-generation-config.d.ts",
 			"import": "./dist/image-generation-config.js",
 			"default": "./dist/image-generation-config.js"
+		},
+		"./knowledge-file": {
+			"types": "./dist/knowledge-file.d.ts",
+			"import": "./dist/knowledge-file.js",
+			"default": "./dist/knowledge-file.js"
 		},
 		"./image-dimensions": {
 			"types": "./dist/image-dimensions.d.ts",
@@ -64,6 +79,11 @@
 			"types": "./dist/gcs.d.ts",
 			"import": "./dist/gcs.js",
 			"default": "./dist/gcs.js"
+		},
+		"./video-job-errors": {
+			"types": "./dist/video-job-errors.d.ts",
+			"import": "./dist/video-job-errors.js",
+			"default": "./dist/video-job-errors.js"
 		},
 		"./video-access": {
 			"types": "./dist/video-access.d.ts",
@@ -150,6 +170,11 @@
 			"import": "./dist/api-key-hash.js",
 			"default": "./dist/api-key-hash.js"
 		},
+		"./email-comparison": {
+			"types": "./dist/email-comparison.d.ts",
+			"import": "./dist/email-comparison.js",
+			"default": "./dist/email-comparison.js"
+		},
 		"./parse-env-list": {
 			"types": "./dist/parse-env-list.d.ts",
 			"import": "./dist/parse-env-list.js",
@@ -159,6 +184,11 @@
 			"types": "./dist/provider-issue-alerts.d.ts",
 			"import": "./dist/provider-issue-alerts.js",
 			"default": "./dist/provider-issue-alerts.js"
+		},
+		"./email-address": {
+			"types": "./dist/email-address.d.ts",
+			"import": "./dist/email-address.js",
+			"default": "./dist/email-address.js"
 		},
 		"./email-unsubscribe": {
 			"types": "./dist/email-unsubscribe.d.ts",
@@ -259,6 +289,11 @@
 			"import": "./dist/dynamic-route.js",
 			"default": "./dist/dynamic-route.js"
 		},
+		"./customer-log": {
+			"types": "./dist/customer-log.d.ts",
+			"import": "./dist/customer-log.js",
+			"default": "./dist/customer-log.js"
+		},
 		"./log-retention": {
 			"types": "./dist/log-retention.d.ts",
 			"import": "./dist/log-retention.js",
@@ -278,6 +313,11 @@
 			"types": "./dist/url-safety-node.d.ts",
 			"import": "./dist/url-safety-node.js",
 			"default": "./dist/url-safety-node.js"
+		},
+		"./limit-response": {
+			"types": "./dist/limit-response.d.ts",
+			"import": "./dist/limit-response.js",
+			"default": "./dist/limit-response.js"
 		},
 		"./post-quantum-tls": {
 			"types": "./dist/post-quantum-tls.d.ts",

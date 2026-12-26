@@ -4,7 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { format, formatDistanceToNowStrict, isPast, parseISO } from "date-fns";
 import { AlarmClock, ExternalLink, Plus, Search, Upload } from "lucide-react";
 import { useSearchParams } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -370,6 +370,29 @@ export function GrowthOutreachView() {
 		},
 	);
 	const campaigns = $api.useQuery("get", "/admin/growth/campaigns");
+	// Replies land in the shared CRM inbox; match them to prospects on open so
+	// replied ones leave the follow-up queue.
+	const queryClient = useQueryClient();
+	const syncReplies = $api.useMutation("post", "/admin/growth/replies/sync", {
+		meta: { errorMessage: "Could not check the CRM inbox for replies" },
+		onSuccess: async (result) => {
+			if (result.matched > 0) {
+				toast.success(
+					`${result.matched} new ${result.matched === 1 ? "reply" : "replies"} found in the CRM inbox`,
+				);
+				await queryClient.invalidateQueries({
+					queryKey: ["get", "/admin/growth/prospects"],
+				});
+			}
+			for (const error of result.errors) {
+				toast.error(`${error.mailbox}: ${error.message}`);
+			}
+		},
+	});
+	const { mutate: runReplySync } = syncReplies;
+	useEffect(() => {
+		runReplySync({});
+	}, [runReplySync]);
 	const campaignList = campaigns.data?.campaigns ?? [];
 	const campaignName = new Map(campaignList.map((c) => [c.id, c.name]));
 	// Counts are the same on every page; the first one carries them.

@@ -2,12 +2,15 @@ import { Decimal } from "decimal.js";
 import Stripe from "stripe";
 
 import { lockOrganizationMembership } from "@/lib/enterprise-seats.js";
+import { deleteMemberRemovals } from "@/lib/member-removals.js";
 import { getStripe } from "@/routes/payments.js";
 
 import {
+	and,
 	db,
 	eq,
 	invalidateOrganizationsCache,
+	isNull,
 	sql,
 	tables,
 } from "@llmgateway/db";
@@ -182,6 +185,16 @@ export async function deleteUserUnlessLegalHold(
 		if (await hasLegalHoldMembership(userId, new Date(), tx, true)) {
 			return false;
 		}
+		// Only a removal outlives the account. Before the memberships, which a
+		// removal deletes after its history, too.
+		await tx
+			.delete(tables.organizationMemberHistory)
+			.where(
+				and(
+					eq(tables.organizationMemberHistory.userId, userId),
+					isNull(tables.organizationMemberHistory.removedAt),
+				),
+			);
 		await tx.delete(tables.user).where(eq(tables.user.id, userId));
 		return true;
 	});
@@ -343,6 +356,7 @@ export async function tearDownSoleMemberOrganizations(
 					...getCancelledOrganizationPlanState(now),
 				})
 				.where(eq(tables.organization.id, org.id));
+			await deleteMemberRemovals(tx, org.id);
 			return true;
 		});
 		if (!deleted) {

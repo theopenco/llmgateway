@@ -62,6 +62,7 @@ import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
 import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
+import { clientFacingUpstreamFailureMessage } from "@/lib/stealth-provider-errors.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
 import { usageWithCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 
@@ -773,6 +774,7 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 			});
 
 			let upstreamResponse: Response;
+			let upstreamText = "";
 			let fetchError: Error | null = null;
 			try {
 				const fetchSignal = createCombinedSignal(controller);
@@ -795,6 +797,7 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 					},
 					attempt.tenantBaseUrl,
 				);
+				upstreamText = await upstreamResponse.text();
 			} catch (error) {
 				const isCanceled =
 					error instanceof Error && error.name === "AbortError";
@@ -943,9 +946,14 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 				return c.json(
 					{
 						error: {
-							message: isTimeout
-								? `Upstream provider timeout: ${fetchError.message}`
-								: `Failed to connect to provider: ${fetchError.message}`,
+							message: clientFacingUpstreamFailureMessage(
+								providerId,
+								isTimeout
+									? "Upstream provider timeout"
+									: "Failed to connect to provider",
+								fetchError.message,
+								credentialSource,
+							),
 							type: isTimeout ? "upstream_timeout" : "upstream_error",
 							param: null,
 							code: isTimeout ? "timeout" : "fetch_failed",
@@ -955,7 +963,6 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 				);
 			}
 
-			const upstreamText = await upstreamResponse.text();
 			const duration = Date.now() - startedAt;
 			const responseSize = upstreamText.length;
 

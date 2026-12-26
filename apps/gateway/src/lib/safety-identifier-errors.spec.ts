@@ -121,6 +121,7 @@ describe("blocked safety identifier routing", () => {
 				statusText: "Forbidden",
 				requestedModel: "gpt-5",
 				usedInternalModel: "gpt-5",
+				credentialSource: "platform",
 			});
 			expect(body).toEqual({
 				error: {

@@ -73,6 +73,27 @@ export function isSsoAssertedEmailTrusted(
 	);
 }
 
+/**
+ * Whether the email is on one of the org's verified SSO connection domains. A
+ * SCIM token belongs to the org's IdP, which can assert any address; only
+ * on-domain addresses are the org's to vouch for. The Google auto-join domain
+ * doesn't count: it has no ownership proof of its own and is only safe because
+ * Google verifies the mailbox at sign-in.
+ */
+export async function isEmailOnOrganizationDomains(
+	email: string,
+	organizationId: string,
+): Promise<boolean> {
+	const providers = await db.query.ssoProvider.findMany({
+		where: {
+			organizationId: { eq: organizationId },
+			domainVerified: { eq: true },
+		},
+		columns: { domain: true },
+	});
+	return providers.some((p) => isEmailOnSsoDomains(email, p.domain));
+}
+
 // Better Auth's SSO plugin matches a connection's domains by suffix, so a claim
 // on acme.com also captures users at eu.acme.com and vice versa.
 /**

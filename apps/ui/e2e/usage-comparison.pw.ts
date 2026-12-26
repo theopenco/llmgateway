@@ -1,8 +1,19 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { endOfMonth, format, startOfMonth, subMonths } from "date-fns";
 
 const apiUrl =
 	process.env.PW_API_URL ?? process.env.API_URL ?? "http://localhost:4002";
+
+// The trigger is on screen before React handles its clicks, even with the
+// network idle: retry until the menu opens.
+async function openComparisonMenu(page: Page, trigger: string | RegExp) {
+	const option = page.getByRole("button", { name: /Month over month/ });
+	await expect(async () => {
+		await page.getByRole("button", { name: trigger, exact: true }).click();
+		await expect(option).toBeVisible({ timeout: 1_500 });
+	}).toPass();
+	return option;
+}
 
 for (const viewport of [
 	{ width: 1440, height: 900 },
@@ -38,10 +49,8 @@ for (const viewport of [
 		const compareTo = format(comparisonTo, "yyyy-MM-dd");
 		await page.goto(
 			`/dashboard/enterprise-org-id/enterprise-project-id?from=${format(from, "yyyy-MM-dd")}&to=${format(to, "yyyy-MM-dd")}`,
-			{ waitUntil: "networkidle" },
 		);
-		await page.getByRole("button", { name: "Compare", exact: true }).click();
-		await page.getByRole("button", { name: /Month over month/ }).click();
+		await (await openComparisonMenu(page, "Compare")).click();
 		await expect(
 			page.getByText("Choose a start date for the one-month comparison", {
 				exact: true,
@@ -72,7 +81,7 @@ for (const viewport of [
 			page.getByText(`Day ${comparisonTo.getDate()}`, { exact: true }),
 		).toBeVisible();
 		await page.reload();
-		await expect(page.getByRole("button", { name: /^Month ·/ })).toBeVisible();
+		await openComparisonMenu(page, /^Month ·/);
 		await expect(
 			page.getByText(`Day ${comparisonTo.getDate()}`, { exact: true }),
 		).toBeVisible();

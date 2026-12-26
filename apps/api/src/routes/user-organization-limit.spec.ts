@@ -224,7 +224,11 @@ describe("user organization limit", () => {
 				})
 				.where(eq(tables.organization.id, TEAM_ORG));
 			const join = () =>
-				autoJoinByEmailDomain({ userId: USER_ID, email: EMAIL });
+				autoJoinByEmailDomain({
+					userId: USER_ID,
+					email: EMAIL,
+					loginEmail: EMAIL,
+				});
 			expect(await join()).toBeNull();
 			expect(await membership(TEAM_ORG)).toBeUndefined();
 

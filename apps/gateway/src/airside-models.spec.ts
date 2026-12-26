@@ -36,6 +36,7 @@ import {
 	airsideListingToModelDefinition,
 	resolveAirsideModel,
 } from "./chat/tools/resolve-airside-model.js";
+import { PROVIDER_UNAVAILABLE_MESSAGE } from "./chat/tools/resolve-platform-credential.js";
 import {
 	findAirsideModel,
 	findAirsideRoutingAdjustment,
@@ -67,7 +68,7 @@ interface CapturedRequest {
  * provider key at it.
  */
 describe("airside-listed models", () => {
-	createGatewayApiTestHarness();
+	const harness = createGatewayApiTestHarness();
 
 	let upstream: Server;
 	let upstreamUrl = "";
@@ -488,6 +489,29 @@ describe("airside-listed models", () => {
 
 		await expect(resolveAirsideModel("quartz/nano banana pro")).rejects.toThrow(
 			"Provider quartz no longer serves model",
+		);
+	});
+
+	test("names the catalogue's replacement for a pin to a deactivated listing", async () => {
+		await materializeTestMapping({
+			providerId: "tencent",
+			modelId: "hy4-flash",
+			inputPrice: "1e-6",
+			outputPrice: "2e-6",
+		});
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ deactivatedAt: new Date(Date.now() - 60_000) })
+			.where(
+				and(
+					eq(tables.modelProviderMapping.modelId, "hy4-flash"),
+					eq(tables.modelProviderMapping.providerId, "tencent"),
+				),
+			);
+		await clearCache();
+
+		await expect(resolveAirsideModel("tencent/hy4-flash")).rejects.toThrow(
+			'Use "tencent/hy4.1-flash" instead.',
 		);
 	});
 
@@ -1622,6 +1646,61 @@ describe("airside-listed models", () => {
 		});
 	}
 
+	test.each([
+		{ list: "no list", settings: {}, checked: false },
+		{
+			list: "the provider list",
+			settings: { providerIds: ["openai", "acme-sky"] },
+			checked: true,
+		},
+		{
+			list: "the blocking list",
+			settings: { enforceProviderIds: ["acme-sky"] },
+			checked: true,
+		},
+	])(
+		"content filter checks a database-only carrier on $list: $checked",
+		async ({ list, settings, checked }) => {
+			const token = `airside-filter-${list.replaceAll(" ", "-")}`;
+			await setupCustomCarrier(token);
+			vi.stubEnv("LLM_OPENAI_API_KEY", "sk-openai-test");
+			const originalFetch = globalThis.fetch;
+			let moderationCalls = 0;
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					const url = input instanceof Request ? input.url : String(input);
+					if (url === "https://api.openai.com/v1/moderations") {
+						moderationCalls += 1;
+						return Response.json({
+							id: "modr-carrier",
+							model: "omni-moderation-latest",
+							results: [{ flagged: false, category_scores: {} }],
+						});
+					}
+					return await originalFetch(input, init);
+				});
+			onTestFinished(() => {
+				fetchSpy.mockRestore();
+				vi.unstubAllEnvs();
+			});
+			await harness.setContentFilterSettings(settings);
+
+			const res = await carrierRequest(token, "acme-sky/sky-large");
+			expect(res.status, await res.text()).toBe(200);
+			const log = await waitForLogByRequestId(`${token}-request`);
+			expect(log?.usedProvider).toBe("acme-sky");
+			expect(moderationCalls).toBe(checked ? 1 : 0);
+			if (checked) {
+				expect(log?.gatewayContentFilterEvaluation).toMatchObject({
+					provider: "acme-sky",
+				});
+			} else {
+				expect(log?.gatewayContentFilterEvaluation).toBeNull();
+			}
+		},
+	);
+
 	test.each(["bare", "auto", "smart", "dynamic"])(
 		"selects a database-only carrier through %s routing",
 		async (mode) => {
@@ -2645,7 +2724,7 @@ describe("airside-listed models", () => {
 		},
 	);
 
-	test("custom carrier without a managed credential fails with a clear error", async () => {
+	test("custom carrier without a managed credential fails with a neutral error", async () => {
 		await setupCustomCarrier("airside-nocred-token", {
 			managedCredential: false,
 		});
@@ -2663,7 +2742,7 @@ describe("airside-listed models", () => {
 		});
 		expect(res.status).toBe(400);
 		const json = (await res.json()) as { error: { message: string } };
-		expect(json.error.message).toContain("No platform credential");
+		expect(json.error.message).toBe(PROVIDER_UNAVAILABLE_MESSAGE);
 		expect(captured).toHaveLength(0);
 	});
 

@@ -1936,6 +1936,13 @@ describe("getDecisionsUpstreamPath", () => {
 		);
 		expect(getDecisionsUpstreamPath("typesafe")).toBe("/v1/systemone");
 		expect(getDecisionsUpstreamPath("perplexity")).toBe("/v1/decisions");
+		expect(
+			getDecisionsUpstreamPath(
+				"cloudflare",
+				undefined,
+				"@cf/cloudflare/clef-2",
+			),
+		).toBe("/run/@cf/cloudflare/clef-2");
 		expect(getDecisionsUpstreamPath("custom-carrier", "openai")).toBe(
 			"/v1/decisions",
 		);

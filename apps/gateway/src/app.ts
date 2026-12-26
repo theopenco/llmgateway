@@ -45,9 +45,11 @@ import { imagesRoute } from "./images/route.js";
 import { airsideInference } from "./internal/airside-inference.js";
 import { keyRoute } from "./key/route.js";
 import { backpressureMiddleware } from "./lib/backpressure.js";
+import { isRequestBodyAbort } from "./lib/client-abort.js";
 import {
 	CodedHTTPException,
 	renderGatewayError,
+	setRetryAfter,
 } from "./lib/error-response.js";
 import { ExpectedHTTPException } from "./lib/expected-http-exception.js";
 import { setInternalRequestHandler } from "./lib/internal-request.js";
@@ -55,6 +57,7 @@ import { withManagedKeySelection } from "./lib/managed-key-selection.js";
 import { ProviderKeyRateLimitError } from "./lib/provider-key-rate-limit.js";
 import { mcpHandler } from "./mcp/mcp.js";
 import { registerMcpOAuthRoutes } from "./mcp/oauth.js";
+import { abandonedResponseMiddleware } from "./middleware/abandoned-response.js";
 import { corsMiddleware } from "./middleware/cors.js";
 import { euRegionMiddleware } from "./middleware/eu-region.js";
 import {
@@ -63,10 +66,11 @@ import {
 } from "./middleware/key-checks.js";
 import { orgRateLimitMiddleware } from "./middleware/org-rate-limit.js";
 import { rejectionLogMiddleware } from "./middleware/rejection-log.js";
-import { requestDecompressionMiddleware } from "./middleware/request-decompression.js";
+import { requestBodyMiddleware } from "./middleware/request-body.js";
 import { requestIdMiddleware } from "./middleware/request-id.js";
 import { storableTextMiddleware } from "./middleware/storable-text.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
+import { unverifiedAccountMiddleware } from "./middleware/unverified-account.js";
 import { models } from "./models/route.js";
 import { moderationsRoute } from "./moderations/route.js";
 import { ocrRoute } from "./ocr/route.js";
@@ -129,6 +133,8 @@ export const app = new OpenAPIHono<ServerTypes>();
 
 setInternalRequestHandler(async (path, init) => await app.request(path, init));
 
+// Outermost, so it sees the response that would be sent.
+app.use("*", abandonedResponseMiddleware);
 app.use("*", async (_c, next) => await withManagedKeySelection(next));
 
 const honoRequestLogger = createHonoRequestLogger({ service: "gateway" });
@@ -166,9 +172,7 @@ app.use("*", keyStatusRateLimitMiddleware);
 // scale with the organization's lifetime spend tier. Only configured `/v1/*`
 // paths are throttled; everything else passes through.
 app.use("*", orgRateLimitMiddleware);
-
-// Decode gzip/deflate/br/zstd request bodies before any route reads them.
-app.use("*", requestDecompressionMiddleware);
+app.use("*", unverifiedAccountMiddleware);
 
 // Middleware to check for application/json content type on POST requests
 // Excludes /mcp endpoint which handles its own content type validation
@@ -199,7 +203,9 @@ app.use("*", async (c, next) => {
 	return await next();
 });
 
-// After the content-type check, which rejects without reading the body.
+// After the content-type check, which rejects without reading the body. Cap
+// request bodies and decode gzip/deflate/br/zstd before any route reads them.
+app.use("*", requestBodyMiddleware);
 app.use("*", storableTextMiddleware);
 
 app.onError((error, c) => {
@@ -255,6 +261,7 @@ app.onError((error, c) => {
 
 	if (error instanceof HTTPException) {
 		const status = error.status;
+		setRetryAfter(c, error.cause);
 
 		// 502/503/504 are upstream/gateway conditions (e.g. a provider
 		// terminating the connection), not application bugs. They are already
@@ -295,9 +302,12 @@ app.onError((error, c) => {
 		return renderGatewayError(c, 504, "Gateway Timeout");
 	}
 
-	// Handle client disconnection (AbortError) - the client closed the
-	// connection before the response was sent. Not an application error.
-	if (error instanceof Error && error.name === "AbortError") {
+	// Handle client disconnection - the client closed the connection before the
+	// response was sent, or before its body was read. Not an application error.
+	if (
+		(error instanceof Error && error.name === "AbortError") ||
+		isRequestBodyAbort(error, c.req.raw.signal)
+	) {
 		logger.info("Request aborted by client", {
 			message: error.message,
 			path: c.req.path,
@@ -327,7 +337,7 @@ app.onError((error, c) => {
 			path: c.req.path,
 			method: c.req.method,
 		});
-		c.header("Retry-After", error.retryAfterSeconds.toString());
+		setRetryAfter(c, error);
 		return renderGatewayError(c, 503, "Service temporarily unavailable");
 	}
 

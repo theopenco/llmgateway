@@ -8,7 +8,11 @@ import {
 	costComponentSchema,
 	mapCostComponents,
 } from "@/lib/cost-components.js";
-import { resolveDateRange } from "@/lib/date-range.js";
+import {
+	dayKeyField,
+	rangeDaysInclusive,
+	resolveDateRange,
+} from "@/lib/date-range.js";
 import {
 	mapModeSplit,
 	modeSplitFields,
@@ -33,7 +37,8 @@ import {
 import { createRoute } from "@/utils/create-route.js";
 import {
 	bucketDate,
-	generateTimeSlots,
+	generateDaySlots,
+	generateHourSlots,
 	isValidTimeZone,
 	timezoneQueryField,
 	zonedTimeToUtc,
@@ -191,7 +196,9 @@ function padActivity(
 	isHourly: boolean,
 	timeZone: string,
 ): ActivityRow[] {
-	const slots = generateTimeSlots(startDate, endDate, isHourly, timeZone);
+	const slots = isHourly
+		? generateHourSlots(startDate, endDate, timeZone)
+		: generateDaySlots(startDate, endDate, timeZone);
 	const byDate = new Map(rows.map((r) => [r.date, r]));
 	return slots.map((slot) => byDate.get(slot) ?? buildEmptyActivityRow(slot));
 }
@@ -356,6 +363,25 @@ async function loadApiKeyBreakdownByDate({
 	return apiKeyBreakdownByDate;
 }
 
+const MAX_ACTIVITY_RANGE_DAYS = 3660;
+
+/**
+ * Ten years, or more once the dashboard's "All time" preset needs it: it runs
+ * from 2020 to today, which can be tomorrow in UTC.
+ */
+function maxActivityRangeDays(): number {
+	const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+	return Math.max(
+		MAX_ACTIVITY_RANGE_DAYS,
+		rangeDaysInclusive("2020-01-01", tomorrow),
+	);
+}
+
+const activityDayField = dayKeyField.refine(
+	(day) => day >= "1970-01-01" && day <= "2999-12-31",
+	{ message: "Expected a date from 1970 to 2999" },
+);
+
 // Define the route for getting activity data
 const getActivity = createRoute({
 	method: "get",
@@ -365,10 +391,10 @@ const getActivity = createRoute({
 			days: z
 				.string()
 				.transform((val) => parseInt(val, 10))
-				.pipe(z.number().int().positive())
+				.pipe(z.number().int().positive().max(MAX_ACTIVITY_RANGE_DAYS))
 				.optional(),
-			from: z.string().optional(),
-			to: z.string().optional(),
+			from: activityDayField.optional(),
+			to: activityDayField.optional(),
 			projectId: z.string().optional(),
 			apiKeyId: z.string().optional(),
 			timeRange: z.enum(["1h", "4h", "24h", "7d", "30d", "365d"]).optional(),
@@ -446,6 +472,12 @@ activity.openapi(getActivity, async (c) => {
 		}
 		startDate.setUTCMinutes(0, 0, 0);
 	} else if (from && to) {
+		const maxDays = maxActivityRangeDays();
+		if (rangeDaysInclusive(from, to) > maxDays) {
+			throw new HTTPException(400, {
+				message: `Date range too large (max ${maxDays} days)`,
+			});
+		}
 		startDate = zonedTimeToUtc(from + "T00:00:00.000", timeZone);
 		endDate = zonedTimeToUtc(to + "T23:59:59.999", timeZone);
 	} else {
@@ -1116,8 +1148,8 @@ const getSourceActivity = createRoute({
 		query: z.object({
 			projectId: z.string(),
 			timeRange: z.enum(["1h", "4h", "24h", "7d", "30d"]).optional(),
-			from: z.string().optional(),
-			to: z.string().optional(),
+			from: activityDayField.optional(),
+			to: activityDayField.optional(),
 		}),
 	},
 	responses: {
@@ -1309,8 +1341,8 @@ const getRoutingSavingsActivity = createRoute({
 	request: {
 		query: z.object({
 			projectId: z.string(),
-			from: z.string().optional(),
-			to: z.string().optional(),
+			from: activityDayField.optional(),
+			to: activityDayField.optional(),
 			timezone: timezoneQueryField,
 		}),
 	},
@@ -1373,8 +1405,8 @@ const getPromptCacheActivity = createRoute({
 	request: {
 		query: z.object({
 			projectId: z.string(),
-			from: z.string().optional(),
-			to: z.string().optional(),
+			from: activityDayField.optional(),
+			to: activityDayField.optional(),
 			timeRange: z.enum(["1h", "4h", "24h", "7d", "30d", "365d"]).optional(),
 			groupBy: z.enum(["model", "apiKey", "user"]).optional(),
 			modelView: z.enum(["canonical", "mapping"]).optional(),

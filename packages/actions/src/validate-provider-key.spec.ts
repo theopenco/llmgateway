@@ -264,6 +264,23 @@ describe("validateProviderKey error reporting", () => {
 		expect(warnSpy).toHaveBeenCalled();
 	});
 
+	it("reads only the start of an error that never ends", async () => {
+		const cancel = vi.fn();
+		const body = new ReadableStream<Uint8Array>({
+			pull: (controller) => controller.enqueue(new Uint8Array(65_536)),
+			cancel,
+		});
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response(body, { status: 401, statusText: "Unauthorized" }),
+		);
+		const result = await validateProviderKey("openai", "sk-test");
+		expect(result).toMatchObject({
+			valid: false,
+			error: expect.stringContaining("401 Unauthorized"),
+		});
+		expect(cancel).toHaveBeenCalledOnce();
+	});
+
 	it("falls back to status text when the body carries no message", async () => {
 		vi.spyOn(globalThis, "fetch").mockResolvedValue(
 			new Response("not json", { status: 401, statusText: "Unauthorized" }),
@@ -442,6 +459,32 @@ describe("validateProviderKey model-specific probes", () => {
 		);
 		expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
 			model: "jev-1.16.0",
+			state: "Hello",
+			questions: {
+				greeting: { type: "noul", instructions: "Is this a greeting?" },
+			},
+		});
+	});
+
+	it("probes a key restricted to Clef on its Cloudflare account", async () => {
+		const fetchMock = mockSuccess();
+		const accountId = "0123456789abcdef".repeat(2);
+
+		const result = await validateProviderKey(
+			"cloudflare",
+			"cf-test",
+			undefined,
+			false,
+			{ cloudflare_account_id: accountId },
+			"clef-2",
+		);
+
+		expect(result).toEqual({ valid: true, model: "clef-2" });
+		expect(fetchMock.mock.calls[0][0]).toBe(
+			`https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/@cf/cloudflare/clef-2`,
+		);
+		expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+			model: "clef-2",
 			state: "Hello",
 			questions: {
 				greeting: { type: "noul", instructions: "Is this a greeting?" },

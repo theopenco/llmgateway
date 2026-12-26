@@ -292,14 +292,14 @@ describe.each(["llmgateway-cli", "llmgateway-lounge-ios"])(
 				.update(tables.user)
 				.set({
 					status: "deactivated",
-					blockReason: "Key sharing violates our terms.",
+					blockReason: "Sharing or reselling of account access",
 				})
 				.where(eq(tables.user.id, userId));
 			const response = await poll(code.device_code);
 			expect(response.status).toBe(403);
 			expect(await response.json()).toMatchObject({
 				message:
-					"Your account has been blocked. Reason: Key sharing violates our terms.",
+					"Your account has been blocked. Reason: Sharing or reselling of account access",
 			});
 			expect(
 				await db.query.session.findMany({ where: { userId: { eq: userId } } }),

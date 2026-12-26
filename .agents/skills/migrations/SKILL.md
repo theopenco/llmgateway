@@ -7,6 +7,27 @@ description: Generate, review, edit, apply, or resolve conflicts for Drizzle dat
 
 Use this workflow for database schema changes and migration conflicts.
 
+## What belongs in a migration
+
+Every install, self-hosted included, runs every migration, so only generic
+changes belong in one: schema, and data changes that apply to every install the
+same way, picking rows by a condition. A backfill still goes through
+application code or a script (see Locking). Never write one for:
+
+- A specific model or provider, picked by its id, model id or name: listings, claims, delisting, retirement dates, prices, provider ids in saved settings.
+- A one-off fix for one production database.
+
+Do those instead:
+
+- Catalogue models and mappings: edit `packages/models` (`add-model` skill); the worker syncs them to the database.
+- Airside listings and claims: a maintainer uses admin (delist under **Providers → the provider → Airside listings**).
+- Anything admin cannot do: hand the maintainer the exact statement to run by hand, outside this repository.
+
+If a merged migration breaks this rule, clear only the offending statement:
+replace it with `SELECT 1;` under a one-line `-- No-op:` comment saying what was
+removed and why. Keep the folder, file, snapshot and every generic statement
+unchanged.
+
 ## Default: use generated SQL
 
 Assume Drizzle applies migrations cleanly and tracks which have run.

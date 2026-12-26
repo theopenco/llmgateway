@@ -56,7 +56,17 @@ Pending invitations reserve a seat. The Members card shows the current seat coun
 
 ### Organizations per user
 
-A user can create or belong to up to **3 organizations**, in any role. DevPass and Chat organizations do not count. At the limit, creating another organization fails, and invites, SSO sign-ins, and directory sync (SCIM) do not add the user: an invite stays pending and is retried on their next sign-in until it expires. Owners and admins of the organization they could not join are [notified](/features/notifications). Existing memberships are never removed; [contact us](mailto:contact@llmgateway.io) to raise a user's limit. Self-hosted deployments without a white-label license apply the limit only when creating an organization.
+A user can create or belong to up to **3 organizations**, in any role. DevPass and Chat organizations do not count. At the limit, creating another organization fails, and invites, SSO sign-ins, and directory sync (SCIM) do not add the user: an invite stays pending and is retried on their next sign-in until it expires. Owners and admins of the organization they could not join are [notified](/features/notifications). A pending invite does not use up a slot; the limit is checked when the user joins, after their email address is confirmed. [Contact us](mailto:contact@llmgateway.io) to raise a user's limit.
+
+Existing memberships are never removed. When a suspended organization is restored, its members keep their membership even if that puts them over the limit; they can then not create or join another one until they are below it. Self-hosted deployments without a white-label license apply the limit only when creating an organization.
+
+### Remove a member
+
+Removing a member ends their access and deactivates their personal API keys. Pending invitations to their current and former main addresses are revoked, also when a colleague has a former one now. Signing in with SSO or Google does not add them again, and neither does a directory sync that still lists them; [Audit logs](/features/audit-logs) show when that happened, at most once a week per person. Members who remove themselves can join again.
+
+LLM Gateway recognizes a removed person by three things: their account, the ID your directory (SCIM) has for them if it was recorded, and their main address, which is that of the account or the `userName` or primary email the directory sent for it, now or earlier. Removing `jane@acme.com` also covers `jane+tag@acme.com`. Other addresses in a directory profile, such as a shared mailbox, do not count, and what happens to other people does not change someone's removal. A removed person whom the directory sends as a new person, with a new ID and a new main address, cannot be recognized, so also end their access in your identity provider.
+
+To bring someone back, send a new invitation with **Add Member**, to the address of their account or the one your identity provider has for them now. If an older invitation to that address is still listed under **Pending Invitations**, revoke it first. A directory sync then applies the invited role and projects as well, once the address is confirmed or on a verified SSO domain. A colleague who has the former main address of a removed person also needs a new invitation from after the removal. If your directory (SCIM) removed the person, assigning them there again is enough.
 
 ## Organization teams
 

@@ -3,14 +3,27 @@ import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
+import { memberHasEffectiveProjectAccess } from "@/lib/cached-queries.js";
 import { metricsApp } from "@/metrics-app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { inferencePaths } from "@/test-utils/gateway-security-paths.js";
 
+import { DbCircuitOpenError } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
+import type * as CachedQueries from "@/lib/cached-queries.js";
 import type { InferencePath } from "@/test-utils/gateway-security-paths.js";
+
+vi.mock("@/lib/cached-queries.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof CachedQueries>();
+	return {
+		...actual,
+		memberHasEffectiveProjectAccess: vi.fn(
+			actual.memberHasEffectiveProjectAccess,
+		),
+	};
+});
 
 const publicRoutes = [
 	"GET /",
@@ -372,6 +385,73 @@ describe("all inference path security boundaries", () => {
 			);
 		},
 	);
+
+	// The key's creator is a developer without a grant for the project, or
+	// nothing, not even the last known answer, says whether they have one.
+	describe.each([
+		{ state: "revoked", status: 403 },
+		{ state: "unreadable", status: 503 },
+	])("$state project access", ({ state, status }) => {
+		beforeEach(async () => {
+			if (state === "unreadable") {
+				vi.stubEnv("DB_CIRCUIT_OPEN_MS", "7000");
+				vi.mocked(memberHasEffectiveProjectAccess).mockRejectedValue(
+					new DbCircuitOpenError(),
+				);
+				return;
+			}
+			await db
+				.update(tables.userOrganization)
+				.set({ role: "developer" })
+				.where(eq(tables.userOrganization.id, "user-org-id"));
+		});
+		afterEach(() => {
+			vi.unstubAllEnvs();
+			vi.mocked(memberHasEffectiveProjectAccess).mockReset();
+		});
+
+		const expectRefusal = async (response: Response) => {
+			const body = await response.text();
+			expect(response.status, body).toBe(status);
+			expect(body).not.toContain("circuit");
+			expect(response.headers.get("Retry-After")).toBe(
+				state === "unreadable" ? "7" : null,
+			);
+			expect(upstreamCalls).toBe(0);
+		};
+
+		test.each(inferencePaths)("$path is refused", async (endpoint) => {
+			await expectRefusal(await request(endpoint));
+		});
+
+		test.each(keyScopedRoutes)("%s is refused", async (route) => {
+			await expectRefusal(await keyScopedRequest(route));
+		});
+
+		test.each([
+			"/v1/key",
+			"/v1/credits",
+			"/v1/models",
+			"/v1/videos/video_missing",
+			"/v1/videos/video_missing/content",
+		])("GET %s is refused", async (path) => {
+			await expectRefusal(await app.request(path, { headers }));
+		});
+
+		test("MCP is refused", async () => {
+			await expectRefusal(
+				await app.request("/mcp", {
+					method: "POST",
+					headers: {
+						...headers,
+						"Content-Type": "application/json",
+						Accept: "application/json, text/event-stream",
+					},
+					body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+				}),
+			);
+		});
+	});
 
 	test.each([
 		{

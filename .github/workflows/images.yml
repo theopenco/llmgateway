@@ -117,6 +117,9 @@ jobs:
       - name: Build and conditionally push by digest
         id: build
         continue-on-error: true
+        # A registry upload can hang without an error; the limit fails the step so
+        # the retry below runs. Builds without a stall took at most 12m06s.
+        timeout-minutes: 15
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -134,9 +137,36 @@ jobs:
           build-args: |
             APP_VERSION=${{ github.event_name == 'pull_request' && 'pr-test' || needs.setup.outputs.image_tag }}
 
+      - name: Stop the leftover build before the retry
+        if: steps.build.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          # A build step that hits its limit leaves its Buildx client running. That
+          # client keeps upload slots and RUN steps busy, and the retry waits on them.
+          client="^([^ ]*/)?docker(-buildx)? buildx build .*$RUNNER_TEMP/docker-actions-toolkit-"
+          pkill -TERM -f "$client" || true
+          for _ in {1..10}; do
+            pgrep -f "$client" > /dev/null || break
+            sleep 1
+          done
+          pkill -KILL -f "$client" || true
+
+          # A build record stays "Running" until BuildKit has ended its transfers.
+          end=$((SECONDS + 60))
+          while ((SECONDS < end)); do
+            if status=$(timeout 10 docker buildx history ls --format '{{.Status}}') && [[ "$status" != *Running* ]]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::warning::The builder has not let go of the first build; the retry may have to wait for it."
+
       - name: Retry build without layer cache
         id: retry
         if: steps.build.outcome == 'failure'
+        # Same limit as the first build. After it the job fails and can be re-run.
+        timeout-minutes: 15
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -286,6 +316,9 @@ jobs:
       - name: Build and conditionally push by digest
         id: build
         continue-on-error: true
+        # A registry upload can hang without an error; the limit fails the step so
+        # the retry below runs. Builds without a stall took at most 13m16s.
+        timeout-minutes: 15
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -302,9 +335,36 @@ jobs:
           build-args: |
             APP_VERSION=${{ github.event_name == 'pull_request' && 'pr-test' || needs.setup.outputs.image_tag }}
 
+      - name: Stop the leftover build before the retry
+        if: steps.build.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          # A build step that hits its limit leaves its Buildx client running. That
+          # client keeps upload slots and RUN steps busy, and the retry waits on them.
+          client="^([^ ]*/)?docker(-buildx)? buildx build .*$RUNNER_TEMP/docker-actions-toolkit-"
+          pkill -TERM -f "$client" || true
+          for _ in {1..10}; do
+            pgrep -f "$client" > /dev/null || break
+            sleep 1
+          done
+          pkill -KILL -f "$client" || true
+
+          # A build record stays "Running" until BuildKit has ended its transfers.
+          end=$((SECONDS + 60))
+          while ((SECONDS < end)); do
+            if status=$(timeout 10 docker buildx history ls --format '{{.Status}}') && [[ "$status" != *Running* ]]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::warning::The builder has not let go of the first build; the retry may have to wait for it."
+
       - name: Retry build without layer cache
         id: retry
         if: steps.build.outcome == 'failure'
+        # Same limit as the first build. After it the job fails and can be re-run.
+        timeout-minutes: 15
         uses: docker/build-push-action@v7.4.0
         with:
           context: .

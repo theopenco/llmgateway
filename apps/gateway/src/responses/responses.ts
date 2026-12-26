@@ -331,7 +331,7 @@ async function authenticateRequest(
 			await assertProjectWithinBudget(project, apiKey);
 		}
 	} catch (e) {
-		if (e instanceof HTTPException) {
+		if (e instanceof HTTPException && e.status < 500) {
 			// Keep spend-limit codes so clients and the batch worker can tell a
 			// reached limit from a bad key.
 			return {
@@ -905,7 +905,15 @@ responses.post("/", async (c) => {
 	// storeResponse(), not the log entry.
 	let response: Response;
 	try {
-		response = await requestChatCompletion(internalHeaders, chatRequest, logId);
+		// The client's disconnect cancels the upstream call in the chat handler.
+		response = await requestChatCompletion(
+			internalHeaders,
+			chatRequest,
+			logId,
+			{
+				signal: c.req.raw.signal,
+			},
+		);
 	} catch (error) {
 		await settleConversationTurn(null);
 		throw error;
@@ -1005,6 +1013,8 @@ responses.post("/", async (c) => {
 			// `{ error }` payload followed by [DONE]; track the event name so the
 			// failure ends this stream as response.failed, not response.completed.
 			let currentEventType: string | null = null;
+			// The client left and the chat handler stopped the provider.
+			let canceled = false;
 			let terminalSent = false;
 			const sendFailed = async (error?: ResponsesError) => {
 				terminalSent = true;
@@ -1029,10 +1039,18 @@ responses.post("/", async (c) => {
 				if (!line.startsWith("data: ")) {
 					return false;
 				}
+				if (currentEventType === "canceled") {
+					canceled = true;
+					return false;
+				}
 				const data = line.slice(6).trim();
 
 				if (data === "[DONE]") {
 					terminalSent = true;
+					// Partial output is neither stored nor appended.
+					if (canceled) {
+						return true;
+					}
 					await sendCreated();
 					// Send completion events
 					const completionEvents = createCompletionEvents(

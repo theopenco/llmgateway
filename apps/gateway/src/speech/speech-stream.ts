@@ -65,7 +65,15 @@ export function encodeSpeechEvents(
 	return Buffer.concat(frames);
 }
 
-export class SpeechStreamError extends Error {}
+export class SpeechStreamError extends Error {
+	public constructor(
+		message: string,
+		/** The provider's error, when it reported one. */
+		public readonly providerError?: Record<string, unknown>,
+	) {
+		super(message);
+	}
+}
 
 export function isNonAudioSpeechResponse(response: Response): boolean {
 	const type = response.headers
@@ -242,6 +250,7 @@ class SpeechEventParser {
 			if (event.type === "error") {
 				throw new SpeechStreamError(
 					event.error?.message ?? event.message ?? "Speech stream error",
+					{ ...(event.error ?? event) },
 				);
 			}
 			if (
