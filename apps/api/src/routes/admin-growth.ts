@@ -1366,6 +1366,10 @@ const logTouch = createRoute({
 						// With "sent": the unconfirmed send that did go out (the 428's
 						// attemptId), so the touch belongs to the address it went to.
 						confirmsAttempt: z.string().min(1).optional(),
+						// With "sent" by hand: the step and address the admin saw, so a
+						// stale panel cannot log another step or credit someone else.
+						step: z.number().int().min(1).optional(),
+						contactEmail: z.string().nullable().optional(),
 					}),
 				},
 			},
@@ -1430,6 +1434,15 @@ adminGrowth.openapi(logTouch, async (c) => {
 				}
 				contactEmail = note.contactEmail;
 				confirmed = open.id;
+			} else if (
+				(body.step !== undefined && body.step !== step) ||
+				(body.contactEmail !== undefined &&
+					body.contactEmail !== current.contactEmail)
+			) {
+				throw new HTTPException(409, {
+					message:
+						"This target changed since you opened it. Reload and try again.",
+				});
 			}
 			set = sentUpdate(current, campaign?.sequence ?? [], now);
 		} else if (body.kind === "reply") {
@@ -1730,7 +1743,11 @@ interface DeliveryInput {
 }
 
 // "It went out" is refused without the note: the address was not kept.
-const MARK_SENT_BY_HAND = 'If it went out, use "Mark as sent elsewhere"';
+// A mark by hand credits the current contact, so the message names the one
+// this send went to.
+function markSentByHand(to: string): string {
+	return `If it went out, use "Mark as sent elsewhere", but only while the contact is still ${to}.`;
+}
 
 function unconfirmedSendRef(sendId: string): string {
 	return `unconfirmed-send:${sendId}`;
@@ -1821,7 +1838,7 @@ async function deliverViaResend(
 			if (reservation && delivered === "unknown") {
 				throw new UnconfirmedAttemptError(
 					reservation.id,
-					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.${noted ? "" : `${notRecorded("the Resend logs")} ${MARK_SENT_BY_HAND}.`}`,
+					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.${noted ? "" : `${notRecorded("the Resend logs")} ${markSentByHand(input.to)}`}`,
 					502,
 				);
 			}
@@ -1951,7 +1968,7 @@ async function deliverViaGmail(
 				reserved.id,
 				noted
 					? error.message
-					: `${error.message}${notRecorded(`the Sent folder of ${mailbox.accountEmail}`)} A second click at this step sends nothing. ${MARK_SENT_BY_HAND}; if not, "Send anyway".`,
+					: `${error.message}${notRecorded(`the Sent folder of ${mailbox.accountEmail}`)} A second click at this step sends nothing. If it did not go out, use "Send anyway". ${markSentByHand(input.to)}`,
 				502,
 			);
 		}

@@ -191,7 +191,14 @@ function Composer({
 				kind: "sent",
 				subject: subject || null,
 				body: body || null,
-				confirmsAttempt,
+				// A confirmed attempt keeps the address it went to; a mark by hand
+				// credits the one shown here.
+				...(confirmsAttempt
+					? { confirmsAttempt }
+					: {
+							step: prospect.sequenceStep + 1,
+							contactEmail: prospect.contactEmail,
+						}),
 			},
 		});
 	const sendNow = (next: boolean) => {
