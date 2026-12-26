@@ -378,7 +378,8 @@ Realtime mappings with vision support accept `input_image` content in
 `conversation.item.create` and per-response `response.create.input` messages.
 Use an inline base64 PNG, JPEG, WebP or GIF data URL, or a public HTTPS image URL.
 Remote images are downloaded by the gateway with DNS and socket-level URL safety
-checks; redirects and private hosts are rejected. Image inputs share a 10 MB decoded
+checks; redirects and private hosts are rejected with one message, whatever the
+reason. Image inputs share a 10 MB decoded
 size limit per event, and downloads share the `IMAGE_FETCH_TIMEOUT_MS` deadline (15 seconds
 by default). The provider receives inline data, never the remote URL.
 
@@ -425,7 +426,8 @@ Compatible realtime providers also accept native `mcp` tools in session or
 per-response configuration. Set an explicit `server_label` and public HTTPS
 `server_url`; the gateway validates the URL and its DNS records before forwarding
 the configuration. Opaque connectors, private hosts, URL credentials and
-transport-header overrides are rejected. Use `authorization` or `headers` for
+transport-header overrides are rejected. A refused `server_url` gets the
+`invalid_mcp_url` error with one message, whatever the reason. Use `authorization` or `headers` for
 server authentication, and `require_approval` to control tool-call approval.
 
 ```json

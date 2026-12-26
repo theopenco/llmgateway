@@ -1,6 +1,7 @@
 import { isUserHighRisk } from "@/lib/account-risk.js";
 import { assertNotChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
 import { checkReferralAllowed } from "@/lib/referral-eligibility.js";
+import { lockUserOrganizations } from "@/lib/user-organization-limit.js";
 
 import { db, tables, sql } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -101,6 +102,8 @@ export async function getOrCreateDefaultOrganization(
 		await tx.execute(
 			sql`SELECT pg_advisory_xact_lock(hashtext(${`default-org:${user.id}`}))`,
 		);
+		// A concurrent join makes the default org unnecessary; wait for it.
+		await lockUserOrganizations(tx, user.id);
 
 		const currentUserOrganizations = await tx.query.userOrganization.findMany({
 			where: {

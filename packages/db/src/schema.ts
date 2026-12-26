@@ -142,6 +142,9 @@ export const user = snakeCase.table(
 		bio: text(),
 		githubUsername: text(),
 		xUsername: text(),
+		// Manual override, set by admins, of how many regular organizations the
+		// user can belong to. Null = the default (DEFAULT_USER_ORGANIZATION_LIMIT).
+		organizationLimit: integer(),
 	},
 	(table) => [
 		index("user_created_at_verified_idx").on(

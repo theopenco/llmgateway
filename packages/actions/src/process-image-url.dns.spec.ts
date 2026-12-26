@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 
+import { REFUSED_URL_MESSAGE, RefusedUrlError } from "@llmgateway/shared";
+
 import { processImageUrl } from "./process-image-url.js";
 
 import type * as UrlSafety from "@llmgateway/shared/url-safety-node";
@@ -25,7 +27,7 @@ it("bounds stalled hostname validation without starting a fetch", async () => {
 	).rejects.toMatchObject({
 		name: "RequestError",
 		statusCode: 400,
-		message: "Timed out fetching image from URL",
+		message: REFUSED_URL_MESSAGE,
 	});
 	expect(fetch).not.toHaveBeenCalled();
 }, 2000);
@@ -103,7 +105,7 @@ it("preserves caller abort during validation and clears its timer", async () => 
 });
 
 it("preserves URL-safety rejections without fetching", async () => {
-	const reason = new Error("unsafe resolved host");
+	const reason = new RefusedUrlError({ reason: "disallowed address" });
 	validate.mockRejectedValue(reason);
 	const fetch = vi.spyOn(globalThis, "fetch");
 	const timer = vi.spyOn(globalThis, "setTimeout");
@@ -113,7 +115,7 @@ it("preserves URL-safety rejections without fetching", async () => {
 	await expect(result).rejects.toMatchObject({
 		name: "RequestError",
 		statusCode: 400,
-		message: "Image URL is invalid or points to a disallowed host",
+		message: REFUSED_URL_MESSAGE,
 	});
 	expect(fetch).not.toHaveBeenCalled();
 	expect(clear).toHaveBeenCalledWith(ownTimer);

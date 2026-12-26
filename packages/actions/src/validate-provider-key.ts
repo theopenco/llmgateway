@@ -11,7 +11,12 @@ import {
 	expandProviderRegions,
 	getProviderDefinition,
 } from "@llmgateway/models";
-import { getModelImageConfig, getProviderModelKind } from "@llmgateway/shared";
+import {
+	getModelImageConfig,
+	getProviderModelKind,
+	isRefusedUrlError,
+	REFUSED_URL_MESSAGE,
+} from "@llmgateway/shared";
 
 import {
 	getGcpServiceAccountAccessToken,
@@ -40,6 +45,11 @@ import { hasFeatureAccessDeniedError } from "./provider-key/feature-access.js";
 import { describeNetworkFailure } from "./provider-key/network-error.js";
 import { redactToken } from "./provider-key/redact.js";
 import { readProbeText } from "./read-probe-text.js";
+import { logRefusedUrl } from "./refused-url-log.js";
+import {
+	getProviderFetch,
+	requestProviderUrl,
+} from "./request-provider-url.js";
 
 import type { ProviderKeyOptions } from "@llmgateway/db";
 import type { ProviderModelKind } from "@llmgateway/shared";
@@ -753,7 +763,8 @@ export async function validateProviderKey(
 			endpoint: redactToken(endpoint, token),
 		});
 
-		const response = await fetch(endpoint, {
+		const requestUrl = endpoint;
+		const init: RequestInit = {
 			method: "POST",
 			// SSRF: never follow redirects when validating a tenant-supplied baseUrl,
 			// which could 3xx to an internal host (and would leak the upstream token).
@@ -761,7 +772,10 @@ export async function validateProviderKey(
 			signal: abortSignal,
 			headers,
 			body: payload instanceof FormData ? payload : JSON.stringify(payload),
-		});
+		};
+		const response = await requestProviderUrl(requestUrl, baseUrl, (send) =>
+			send(requestUrl, init),
+		);
 
 		if (!response.ok) {
 			const errorText = await readProbeText(response);
@@ -828,6 +842,15 @@ export async function validateProviderKey(
 		});
 		return { valid: true, model: validationModel.modelId };
 	} catch (error) {
+		if (isRefusedUrlError(error)) {
+			logRefusedUrl(error);
+			return {
+				valid: false,
+				error: REFUSED_URL_MESSAGE,
+				model: validationModel?.modelId,
+				unreachable: true,
+			};
+		}
 		const rawMessage =
 			error instanceof Error ? error.message : "Unknown error occurred";
 		// `fetch` collapses every connectivity failure into "fetch failed", which
@@ -954,7 +977,7 @@ async function probeWebSearchAccess(
 
 	let response: Response;
 	try {
-		response = await fetch(endpoint, {
+		response = await getProviderFetch(baseUrl)(endpoint, {
 			method: "POST",
 			redirect: "error",
 			signal: abortSignal ? AbortSignal.any([abortSignal, timeout]) : timeout,
@@ -978,6 +1001,7 @@ async function probeWebSearchAccess(
 		if (abortSignal?.aborted) {
 			throw error;
 		}
+		logRefusedUrl(error);
 		logger.warn("Web search key probe did not complete", {
 			provider,
 			model: probe.modelId,

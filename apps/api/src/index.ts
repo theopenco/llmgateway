@@ -16,6 +16,7 @@ import {
 } from "@/lib/log-safe.js";
 import { createRoute } from "@/utils/create-route.js";
 
+import { withRefusedUrlContext } from "@llmgateway/actions";
 import { db, DrizzleQueryError } from "@llmgateway/db";
 import {
 	createHonoRequestLogger,
@@ -154,6 +155,7 @@ app.use(
 );
 
 app.use("*", requestBodyMiddleware);
+app.use("*", (c, next) => withRefusedUrlContext({ route: c.req.path }, next));
 
 app.onError((error, c) => {
 	if (error instanceof HTTPException) {

@@ -20,7 +20,11 @@ import {
 	type Account,
 	type Person,
 } from "@/lib/member-removals.js";
-import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
+import {
+	licenseSeatDetail,
+	notifyOrgLimit,
+	userOrganizationDetail,
+} from "@/lib/org-limit-alerts.js";
 import {
 	evictMemberAccess,
 	revokeMemberApiKeys,
@@ -33,6 +37,11 @@ import {
 	acceptOrganizationInvites,
 	acceptPendingInvitesForUser,
 } from "@/lib/team-invites.js";
+import {
+	CANNOT_BE_ADDED_MESSAGE,
+	CANNOT_BE_ADDED_REASON,
+	UserOrganizationLimitError,
+} from "@/lib/user-organization-limit.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import {
@@ -146,12 +155,17 @@ async function rejectProvisioning(
 	c: Context<ScimVars>,
 	user: { id?: string; email: string },
 	operation: "create" | "activate",
-	error: EnterpriseSeatLimitError | null,
+	error: EnterpriseSeatLimitError | UserOrganizationLimitError | null,
 	reason:
 		| "seat_limit"
+		| "organization_limit"
 		| "already_provisioned"
 		| "email_unverified"
-		| "removed_member" = error ? "seat_limit" : "already_provisioned",
+		| "removed_member" = error instanceof EnterpriseSeatLimitError
+		? "seat_limit"
+		: error
+			? "organization_limit"
+			: "already_provisioned",
 	audited = true,
 ): Promise<Response> {
 	logger.warn("SCIM: user provisioning rejected", {
@@ -159,9 +173,22 @@ async function rejectProvisioning(
 		userId: user.id,
 		operation,
 		reason,
-		...(error ? { maxSeats: error.maxSeats, seatsUsed: error.seatsUsed } : {}),
+		...(error instanceof EnterpriseSeatLimitError
+			? { maxSeats: error.maxSeats, seatsUsed: error.seatsUsed }
+			: {}),
+		...(error instanceof UserOrganizationLimitError
+			? { limit: error.limit, organizationCount: error.organizationCount }
+			: {}),
 	});
-	if (error) {
+	if (error instanceof UserOrganizationLimitError) {
+		await notifyOrgLimit(c.get("scimOrgId"), {
+			limit: "user_organizations",
+			source: "scim",
+			userId: error.userId,
+			email: user.email,
+			detail: userOrganizationDetail(error),
+		});
+	} else if (error) {
 		await notifyOrgLimit(c.get("scimOrgId"), {
 			limit: "seats",
 			source: "scim",
@@ -174,8 +201,17 @@ async function rejectProvisioning(
 			resourceType: "scim_user",
 			resourceId: user.id,
 			targetUser: user,
-			metadata: { resourceName: user.email, operation, reason },
+			metadata: {
+				resourceName: user.email,
+				operation,
+				reason:
+					reason === "organization_limit" ? CANNOT_BE_ADDED_REASON : reason,
+			},
 		});
+	}
+	if (error instanceof UserOrganizationLimitError) {
+		// No scimType: "tooMany" would name the reason.
+		return scimError(409, CANNOT_BE_ADDED_MESSAGE);
 	}
 	if (error) {
 		return scimError(409, error.message, "tooMany");
@@ -221,7 +257,10 @@ async function rejectFailedJoin(
 	operation: "create" | "activate",
 	error: unknown,
 ): Promise<Response> {
-	if (error instanceof EnterpriseSeatLimitError) {
+	if (
+		error instanceof EnterpriseSeatLimitError ||
+		error instanceof UserOrganizationLimitError
+	) {
 		return await rejectProvisioning(c, user, operation, error);
 	}
 	if (error instanceof MemberRemovedError) {
