@@ -5,6 +5,7 @@ import { mailConfigBlocker } from "./growth-send-blocker";
 const config = {
 	mode: "live" as const,
 	problem: null,
+	mailboxProblem: null,
 	sentToday: 0,
 	dailyLimit: 40,
 };
@@ -19,6 +20,20 @@ describe("mailConfigBlocker", () => {
 		expect(
 			mailConfigBlocker(broken, { viaCrm: true, holdsSlot: false }),
 		).toBeNull();
+	});
+
+	it("blocks both routes without a connected mailbox, retries too", () => {
+		const mailboxProblem = "Connect a mailbox first.";
+		for (const viaCrm of [true, false]) {
+			for (const holdsSlot of [true, false]) {
+				expect(
+					mailConfigBlocker(
+						{ ...config, mailboxProblem },
+						{ viaCrm, holdsSlot },
+					),
+				).toBe(mailboxProblem);
+			}
+		}
 	});
 
 	it("applies the daily limit to both, except when retrying an attempt", () => {

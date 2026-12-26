@@ -112,6 +112,7 @@ function fakeGmail(
 					q.includes(`${field}:@${address.split("@")[1]}`)),
 		);
 	const resendCalls: string[] = [];
+	const resendKeys: (string | null)[] = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
 		const url = new URL(
 			typeof input === "string"
@@ -122,6 +123,7 @@ function fakeGmail(
 		);
 		if (url.hostname === "api.resend.com") {
 			resendCalls.push(url.pathname);
+			resendKeys.push(new Headers(init?.headers).get("Idempotency-Key"));
 			if (options.answerResend) {
 				return options.answerResend();
 			}
@@ -212,7 +214,7 @@ function fakeGmail(
 		}
 		throw new Error(`Unexpected fetch ${url.toString()}`);
 	});
-	return { sent, sendCalls, resendCalls, options };
+	return { sent, sendCalls, resendCalls, resendKeys, options };
 }
 
 const US = "contact@llmgateway.io";
@@ -312,6 +314,40 @@ function goLive(limit?: string) {
 		vi.stubEnv("GROWTH_DAILY_SEND_LIMIT", limit);
 	}
 }
+
+/** Runs `run` while inserts into `table` (matching `when`) fail. */
+async function whileInsertsFail<T>(
+	table: string,
+	run: () => Promise<T>,
+	when = "true",
+): Promise<T> {
+	await db.execute(
+		sql.raw(`CREATE FUNCTION fail_insert() RETURNS trigger AS $$
+			BEGIN RAISE EXCEPTION 'refused %', NEW; END $$ LANGUAGE plpgsql`),
+	);
+	await db.execute(
+		sql.raw(`CREATE TRIGGER fail_insert BEFORE INSERT ON ${table}
+			FOR EACH ROW WHEN (${when}) EXECUTE FUNCTION fail_insert()`),
+	);
+	try {
+		return await run();
+	} finally {
+		await db.execute(sql`DROP FUNCTION fail_insert() CASCADE`);
+	}
+}
+
+// What an admin reads after an unclear send, word for word.
+const GMAIL_UNCLEAR =
+	"Gmail did not confirm this email, so it may have gone out. Check the Sent folder of contact@llmgateway.io before sending it again.";
+const RESEND_UNCLEAR =
+	"Resend did not confirm this email, so it may have gone out. Check the Resend logs before sending it again.";
+const NOT_RECORDED = "Nothing could be recorded";
+const notRecorded = (where: string) =>
+	` ${NOT_RECORDED} about it, so do not send it again before you have checked ${where}.`;
+const GMAIL_NOT_RECORDED = notRecorded(
+	"the Sent folder of contact@llmgateway.io",
+);
+const RESEND_NOT_RECORDED = notRecorded("the Resend logs");
 
 describe("outreach send guard", () => {
 	let cookie: string;
@@ -664,6 +700,7 @@ describe("outreach send guard", () => {
 
 	it("blocks a Growth send to an address variant of a recently emailed contact", async () => {
 		goLive();
+		await seedSharedInbox();
 		const messages: FakeMessage[] = [];
 		fakeGmail(messages);
 		const first = await prospect("jane.doe@gmail.com", "Jane");
@@ -1568,6 +1605,7 @@ describe("outreach send guard", () => {
 
 		it("logs the class of the error when an unclear send could not be noted", async () => {
 			goLive();
+			await seedSharedInbox();
 			fakeGmail([], {
 				answerResend: () => new Response("down", { status: 500 }),
 			});
@@ -1582,6 +1620,7 @@ describe("outreach send guard", () => {
 
 		it("keeps what Resend answered out of the logs but shows it to the admin", async () => {
 			goLive();
+			await seedSharedInbox();
 			fakeGmail([], {
 				answerResend: () =>
 					Response.json(
@@ -1602,6 +1641,7 @@ describe("outreach send guard", () => {
 
 		it("logs no email text when a send could not be recorded", async () => {
 			goLive();
+			await seedSharedInbox();
 			fakeGmail([]);
 			const target = await prospect("cto@initech.dev", "Initech");
 			await failWrites("growth_touch", "sent");
@@ -2103,6 +2143,7 @@ describe("outreach send guard", () => {
 
 	it("keeps a send's cooldown on the address it went to after the prospect is edited", async () => {
 		goLive();
+		await seedSharedInbox();
 		fakeGmail([]);
 		const first = await prospect("cto@initech.dev", "Initech");
 		expect((await growthSend(first.id)).status).toBe(200);
@@ -2486,6 +2527,95 @@ describe("outreach send guard", () => {
 			expect(mail.sendCalls).toHaveLength(1);
 		});
 
+		describe("what the Growth admin reads", () => {
+			const outage = () =>
+				Response.json(
+					{
+						name: "internal_server_error",
+						message: "Outage.",
+						statusCode: 500,
+					},
+					{ status: 500 },
+				);
+			const RESEND_STEP =
+				"Resend did not confirm the email, so it may have gone out: Outage. If it went out, confirm that. Send again to retry; this step still goes out only once.";
+			const STEP_HELD =
+				" A second click at this step sends nothing until you say whether it went out.";
+
+			it("over Gmail: today's text once noted, more when the note fails", async () => {
+				const target = await seedLead();
+				const mail = fakeGmail([], { answerSend: unclear[0]!.answer });
+				const res = await whileInsertsFail(
+					"growth_touch",
+					async () => await growthSend(target.id),
+					"NEW.kind = 'note'",
+				);
+				expect(res.status).toBe(502);
+				const told = (await res.json()) as {
+					message: string;
+					attemptId: string;
+				};
+				expect(told.message).toBe(
+					GMAIL_UNCLEAR + GMAIL_NOT_RECORDED + STEP_HELD,
+				);
+				// The lock stays: a second click sends nothing and names the attempt.
+				expect(await openAttempt(target.id)).toBe(told.attemptId);
+				expect(mail.sendCalls).toHaveLength(1);
+				// Confirming needs the address the note would have kept.
+				expect((await confirmSent(target.id, told.attemptId)).status).toBe(409);
+
+				vi.stubEnv("OUTREACH_RECENT_CONTACT_DAYS", "0");
+				await db.delete(tables.growthSend);
+				expect(await messageOf(await growthSend(target.id))).toBe(
+					GMAIL_UNCLEAR,
+				);
+			});
+
+			it("over Resend: today's text once noted, more when the note fails", async () => {
+				goLive();
+				await seedSharedInbox();
+				const target = await prospect("cto@initech.dev", "Initech");
+				const mail = fakeGmail([], { answerResend: outage });
+				const res = await whileInsertsFail(
+					"growth_touch",
+					async () => await growthSend(target.id),
+					"NEW.kind = 'note'",
+				);
+				expect(res.status).toBe(502);
+				expect(await messageOf(res)).toBe(RESEND_STEP + RESEND_NOT_RECORDED);
+				const [held, ...more] = await ledger(target.id);
+				expect(more).toHaveLength(0);
+
+				// A second click retries the same attempt, under the same Resend key.
+				const again = await growthSend(target.id);
+				expect(again.status).toBe(502);
+				expect(await messageOf(again)).toBe(RESEND_STEP);
+				expect(await ledger(target.id)).toMatchObject([{ id: held!.id }]);
+				expect(new Set(mail.resendKeys).size).toBe(1);
+			});
+
+			it("says nothing about records when the send was refused for certain", async () => {
+				const lead = await seedLead();
+				const cold = await prospect("cto@initech.dev", "Initech");
+				fakeGmail([], {
+					answerSend: () => Response.json({ error: {} }, { status: 400 }),
+					answerResend: () =>
+						Response.json(
+							{ name: "validation_error", message: "No.", statusCode: 422 },
+							{ status: 422 },
+						),
+				});
+				for (const { id } of [lead, cold]) {
+					const res = await growthSend(id);
+					expect(res.ok).toBe(false);
+					const message = await messageOf(res);
+					expect(message).not.toContain("may have gone out");
+					expect(message).not.toContain(NOT_RECORDED);
+					expect(await ledger(id)).toHaveLength(0);
+				}
+			});
+		});
+
 		it("never points at another mailbox than the one the attempt used", async () => {
 			const target = await seedLead();
 			const mail = fakeGmail([], { answerSend: unclear[0]!.answer });
@@ -2638,6 +2768,7 @@ describe("outreach send guard", () => {
 
 			it("credits a Resend send to the address it went to", async () => {
 				goLive();
+				await seedSharedInbox();
 				const target = await prospect("vp@globex.dev", "Globex");
 				fakeGmail([], { answerResend: unclear[1]!.answer });
 				const first = await growthSend(target.id);
@@ -2853,8 +2984,9 @@ describe("outreach send guard", () => {
 				const first = await send();
 				expect(first.status).toBe(route === "account" ? 200 : 502);
 				const told = (await first.json()) as Record<string, unknown>;
-				expect(told.message).toContain("may have gone out");
-				expect(told.message).not.toContain("Failed");
+				expect(told.message).toBe(
+					route === "account" ? RESEND_UNCLEAR : GMAIL_UNCLEAR,
+				);
 				expect(told.success).not.toBe(true);
 				const [note, ...more] = await emails();
 				expect(more).toHaveLength(0);
@@ -2879,8 +3011,9 @@ describe("outreach send guard", () => {
 			async (route) => {
 				const { send, calls } = await setup(route, "refused");
 				for (const attempt of [1, 2]) {
-					const res = await send();
-					expect(await messageOf(res)).not.toContain("may have gone out");
+					const message = await messageOf(await send());
+					expect(message).not.toContain("may have gone out");
+					expect(message).not.toContain(NOT_RECORDED);
 					expect(await emails()).toHaveLength(0);
 					expect(calls()).toBe(attempt);
 				}
@@ -2888,22 +3021,16 @@ describe("outreach send guard", () => {
 		);
 
 		it.each(ROUTES)(
-			"is still reported as unclear when the note fails over the %s route",
+			"says that nothing was recorded when the note fails over the %s route",
 			async (route) => {
 				const { send } = await setup(route, "unclear");
-				await db.execute(
-					sql.raw(`CREATE FUNCTION fail_logged_write() RETURNS trigger AS $$
-						BEGIN RAISE EXCEPTION 'refused %', NEW; END $$ LANGUAGE plpgsql`),
+				const res = await whileInsertsFail("crm_activity", send);
+				expect(res.status).toBe(route === "account" ? 200 : 502);
+				expect(await messageOf(res)).toBe(
+					route === "account"
+						? RESEND_UNCLEAR + RESEND_NOT_RECORDED
+						: GMAIL_UNCLEAR + GMAIL_NOT_RECORDED,
 				);
-				await db.execute(
-					sql.raw(`CREATE TRIGGER fail_logged_write BEFORE INSERT ON crm_activity
-						FOR EACH ROW EXECUTE FUNCTION fail_logged_write()`),
-				);
-				try {
-					expect(await messageOf(await send())).toContain("may have gone out");
-				} finally {
-					await db.execute(sql`DROP FUNCTION fail_logged_write() CASCADE`);
-				}
 				expect(logText()).not.toContain(SUBJECT);
 				expect(logged).toContainEqual([
 					"Unconfirmed email could not be noted",
@@ -2911,6 +3038,40 @@ describe("outreach send guard", () => {
 				]);
 			},
 		);
+
+		it("counts as not recorded when only one of two accounts got the note", async () => {
+			const { send } = await setup("account", "unclear");
+			await seedAccount({
+				id: "initech.dev",
+				name: "Initech",
+				stage: "customer",
+				contact: VP,
+			});
+			for (const failing of ["globex.dev", "initech.dev"]) {
+				const res = await whileInsertsFail(
+					"crm_activity",
+					send,
+					`NEW.account_id = '${failing}'`,
+				);
+				expect(await messageOf(res)).toBe(RESEND_UNCLEAR + RESEND_NOT_RECORDED);
+				await db.delete(tables.crmActivity);
+			}
+		});
+
+		it("counts as not recorded when the recipient is at no CRM account", async () => {
+			await setup("account", "unclear");
+			const res = await call(cookie, "/send-email", {
+				method: "POST",
+				body: {
+					to: "someone@initech.dev",
+					subject: SUBJECT,
+					body: "Here you go.",
+					category: "transactional",
+				},
+			});
+			expect(await messageOf(res)).toBe(RESEND_UNCLEAR + RESEND_NOT_RECORDED);
+			expect(await emails()).toHaveLength(0);
+		});
 
 		it("does not count as an answer to the customer", async () => {
 			vi.stubEnv("OUTREACH_RECENT_CONTACT_DAYS", "0");
@@ -2950,6 +3111,160 @@ describe("outreach send guard", () => {
 				message: expect.stringContaining("may have gone out"),
 			});
 			expect(await emails()).toHaveLength(1);
+		});
+	});
+
+	describe("Growth without a connected mailbox", () => {
+		const NO_MAILBOX =
+			"Growth emails need a connected Gmail mailbox: without one, recent mail with this contact cannot be checked. Connect a mailbox in the CRM settings first.";
+		// A cold prospect goes through Resend, a CRM lead through Gmail.
+		const TARGETS = [
+			{ route: "Resend", email: "cto@initech.dev" },
+			{ route: "Gmail", email: "vp@globex.dev" },
+		];
+		const override = { reason: "They asked for it on the phone." };
+
+		const targetOf = async (email: string, sequenceStep = 0) => {
+			await seedAccount({
+				id: "globex.dev",
+				name: "Globex",
+				stage: "lead",
+				contact: "vp@globex.dev",
+			});
+			const target = await prospect(email, "Target");
+			if (sequenceStep > 0) {
+				await db
+					.update(tables.growthProspect)
+					.set({ sequenceStep, status: "contacted" })
+					.where(eq(tables.growthProspect.id, target.id));
+			}
+			return target;
+		};
+		const leftBehind = async () => ({
+			sends: await db.query.growthSend.findMany(),
+			touches: await db.query.growthTouch.findMany(),
+			activities: await db.query.crmActivity.findMany(),
+		});
+		const NOTHING = { sends: [], touches: [], activities: [] };
+		const mailSetup = async () =>
+			(await (await call(cookie, "/growth/mail")).json()) as {
+				mailboxProblem: string | null;
+			};
+
+		it.each(
+			TARGETS.flatMap((target) => [
+				{ ...target, step: 1 },
+				{ ...target, step: 2 },
+			]),
+		)(
+			"refuses step $step over $route, override or not",
+			async ({ email, step }) => {
+				goLive();
+				const target = await targetOf(email, step - 1);
+				const mail = fakeGmail([]);
+				for (const extra of [{}, { override }]) {
+					const res = await growthSend(target.id, { step, ...extra });
+					expect(res.status).toBe(409);
+					// Not the guard's prefix, which offers an override.
+					expect(await messageOf(res)).toBe(NO_MAILBOX);
+				}
+				expect(await leftBehind()).toEqual(NOTHING);
+				expect(mail.sendCalls).toHaveLength(0);
+				expect(mail.resendCalls).toHaveLength(0);
+				expect((await mailSetup()).mailboxProblem).toBe(NO_MAILBOX);
+
+				// The step stayed free: it goes out once a mailbox is connected.
+				await seedSharedInbox();
+				expect((await mailSetup()).mailboxProblem).toBeNull();
+				expect((await growthSend(target.id, { step })).status).toBe(200);
+				expect(mail.sendCalls.length + mail.resendCalls.length).toBe(1);
+			},
+		);
+
+		it("accepts a colleague's private mailbox for a cold prospect", async () => {
+			goLive();
+			const target = await targetOf("cto@initech.dev");
+			await seedSharedInbox();
+			await db.update(tables.crmIntegration).set({ shared: false });
+			const mail = fakeGmail([]);
+			expect((await growthSend(target.id)).status).toBe(200);
+			expect(mail.resendCalls).toHaveLength(1);
+		});
+
+		it("refuses when the last mailbox is disconnected during the checks", async () => {
+			goLive();
+			const target = await targetOf("cto@initech.dev");
+			await seedSharedInbox();
+			const mail = fakeGmail([], {
+				onSearch: async () => {
+					await db.delete(tables.crmIntegration);
+				},
+			});
+			const res = await growthSend(target.id);
+			expect(res.status).toBe(409);
+			expect(await messageOf(res)).toBe(NO_MAILBOX);
+			expect(await leftBehind()).toEqual(NOTHING);
+			expect(mail.resendCalls).toHaveLength(0);
+		});
+
+		it.each(TARGETS)(
+			"sends nothing over $route when the mailboxes cannot be read",
+			async ({ email }) => {
+				goLive();
+				const target = await targetOf(email);
+				await seedSharedInbox();
+				const mail = fakeGmail([]);
+				await db.execute(
+					sql`ALTER TABLE crm_integration RENAME TO crm_integration_gone`,
+				);
+				try {
+					expect((await growthSend(target.id, { override })).status).toBe(500);
+				} finally {
+					await db.execute(
+						sql`ALTER TABLE crm_integration_gone RENAME TO crm_integration`,
+					);
+				}
+				expect(await leftBehind()).toEqual(NOTHING);
+				expect(mail.sendCalls).toHaveLength(0);
+				expect(mail.resendCalls).toHaveLength(0);
+			},
+		);
+
+		it.each(TARGETS)(
+			"still records a dry run to a $route target",
+			async ({ email }) => {
+				const target = await targetOf(email);
+				const mail = fakeGmail([]);
+				expect((await mailSetup()).mailboxProblem ?? null).toBeNull();
+				const res = await growthSend(target.id);
+				expect(res.status).toBe(200);
+				expect(await res.json()).toMatchObject({ mode: "dry_run" });
+				expect(mail.sendCalls).toHaveLength(0);
+				expect(mail.resendCalls).toHaveLength(0);
+			},
+		);
+
+		it("still sends account email to a customer", async () => {
+			goLive();
+			await seedAccount({
+				id: "globex.dev",
+				name: "Globex",
+				stage: "customer",
+				contact: "vp@globex.dev",
+			});
+			fakeGmail([]);
+			accountEmailSend.mockClear();
+			const res = await call(cookie, "/send-email", {
+				method: "POST",
+				body: {
+					to: "vp@globex.dev",
+					subject: "Your invoice",
+					body: "Attached.",
+					category: "transactional",
+				},
+			});
+			expect(await res.json()).toMatchObject({ success: true, warning: null });
+			expect(accountEmailSend).toHaveBeenCalledTimes(1);
 		});
 	});
 
