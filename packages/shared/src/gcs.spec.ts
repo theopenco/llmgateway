@@ -169,6 +169,18 @@ describe("object requests", () => {
 		);
 		await deleteGcsPrefix("bucket", "responses/one/", options);
 		expect(deleted).toEqual(["responses/one/1", "responses/one/2"]);
+		deleted.length = 0;
+		const shouldContinue = vi
+			.fn()
+			.mockResolvedValueOnce(true)
+			.mockResolvedValue(false);
+		expect(
+			await deleteGcsPrefix("bucket", "responses/one/", {
+				...options,
+				shouldContinue,
+			}),
+		).toBe(false);
+		expect(deleted).toEqual(["responses/one/1"]);
 		mockRequest.mockClear();
 		for (const prefix of ["", "/", "responses/one", "responses//"]) {
 			await expect(

@@ -1,6 +1,7 @@
 import { and, db, eq, gt, gte, isNull, lte, or, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { responsesArchivePrefix } from "@llmgateway/shared";
+import { isOnLegalHold } from "@llmgateway/shared/flagged-payload";
 import { deleteGcsPrefix } from "@llmgateway/shared/gcs";
 
 /** 32 days: by then the bucket's 30-day lifecycle rule has deleted everything. */
@@ -43,7 +44,7 @@ export async function purgeDeletedProjectResponses(
 	let after = "";
 	while (!isStopRequested()) {
 		const rows = await db
-			.select({ id: project.id })
+			.select({ id: project.id, organizationId: organization.id })
 			.from(project)
 			.innerJoin(organization, eq(project.organizationId, organization.id))
 			.where(
@@ -64,17 +65,32 @@ export async function purgeDeletedProjectResponses(
 			)
 			.orderBy(project.id)
 			.limit(PAGE_SIZE);
-		for (const { id } of rows) {
+		for (const { id, organizationId } of rows) {
 			if (isStopRequested()) {
 				return purged;
 			}
+			// Asked again before every batch, so a hold placed meanwhile stops it.
+			const shouldContinue = async () => {
+				if (isStopRequested()) {
+					return false;
+				}
+				const [row] = await db
+					.select({ legalHoldUntil: organization.legalHoldUntil })
+					.from(organization)
+					.where(eq(organization.id, organizationId));
+				return !isOnLegalHold(row?.legalHoldUntil);
+			};
 			try {
+				let done = true;
 				for (const bucket of buckets) {
-					await deleteGcsPrefix(bucket, responsesArchivePrefix(id), {
+					done &&= await deleteGcsPrefix(bucket, responsesArchivePrefix(id), {
 						timeoutMs: REQUEST_TIMEOUT_MS,
+						shouldContinue,
 					});
 				}
-				purged++;
+				if (done) {
+					purged++;
+				}
 			} catch (error) {
 				logger.error("Failed to purge a deleted project's stored responses", {
 					projectId: id,

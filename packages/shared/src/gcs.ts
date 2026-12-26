@@ -297,12 +297,16 @@ export async function deleteGcsObject(
 
 const DELETE_CONCURRENCY = 10;
 
-/** Delete every object under a prefix, which must name a folder. */
+/**
+ * Delete every object under a prefix, which must name a folder.
+ * `shouldContinue` is asked before every batch of deletes; returns false when
+ * it stopped the deletion.
+ */
 export async function deleteGcsPrefix(
 	bucket: string,
 	prefix: string,
-	options: GcsRequestOptions,
-): Promise<void> {
+	options: GcsRequestOptions & { shouldContinue?: () => Promise<boolean> },
+): Promise<boolean> {
 	// An empty or partial prefix would reach other owners' objects.
 	if (!/^[^/].*[^/]\/$/.test(prefix)) {
 		throw new Error("A Cloud Storage prefix must end with a single slash");
@@ -324,6 +328,9 @@ export async function deleteGcsPrefix(
 		);
 		const names = (page.items ?? []).map((item) => item.name);
 		for (let i = 0; i < names.length; i += DELETE_CONCURRENCY) {
+			if (options.shouldContinue && !(await options.shouldContinue())) {
+				return false;
+			}
 			await Promise.all(
 				names
 					.slice(i, i + DELETE_CONCURRENCY)
@@ -332,4 +339,5 @@ export async function deleteGcsPrefix(
 		}
 		pageToken = page.nextPageToken;
 	} while (pageToken);
+	return true;
 }

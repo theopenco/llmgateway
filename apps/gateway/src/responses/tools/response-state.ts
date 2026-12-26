@@ -787,8 +787,8 @@ const BUNDLE_READ_CONCURRENCY = 8;
 
 /**
  * Generated items found in bundled responses, by id. Throws
- * StoredResponsesUnavailableError when object storage cannot be read: dropping
- * the reference would silently send the model an incomplete conversation.
+ * StoredResponsesUnavailableError when that cannot be told: dropping the
+ * reference would silently send the model an incomplete conversation.
  */
 async function resolveBundledItems(
 	itemIds: string[],
@@ -811,7 +811,7 @@ async function resolveBundledItems(
 		});
 	} catch (error) {
 		logger.warn("Failed to look up bundled items", { projectId, error });
-		return found;
+		throw new StoredResponsesUnavailableError();
 	}
 	const queue = [...idsByResponse];
 	const readNext = async () => {
@@ -906,19 +906,25 @@ async function storeBundle(
 	const bundle: ResponseBundle = { stored_at: Date.now(), meta, ...content };
 	const data = await encodeBundle(bundle);
 
-	const generatedIds = new Set(
-		content.output.flatMap((item, index) => {
+	const generatedItems = new Map(
+		content.output.flatMap((item, index): [string, string][] => {
 			const id = content.generated[index] ? ownItemId(item) : null;
-			return id === null ? [] : [id];
+			return id === null ? [] : [[id, JSON.stringify(item)]];
 		}),
 	);
-	// First, so a readable response always has its items resolvable. An id
-	// another response already holds keeps pointing there.
+	const ids = [...generatedItems.keys()];
+	// First, so a readable response always has its items resolvable. An id that
+	// already names another item, in a bundle or on its own, keeps naming it.
+	const standalone = await storage.getMany(
+		ids.map((id) => itemStorageKey(projectId, generatedItemRef(id))),
+	);
 	await storage.setManyUnlessDifferent(
-		[...generatedIds].map((id) => ({
-			key: bundledItemKey(projectId, id),
-			value: responseId,
-		})),
+		ids.flatMap((id, index) => {
+			const existing = standalone[index] ?? null;
+			return existing === null || existing === generatedItems.get(id)
+				? [{ key: bundledItemKey(projectId, id), value: responseId }]
+				: [];
+		}),
 		RESPONSES_TTL_SECONDS,
 	);
 	await storage.setBuffer(key, data, RESPONSES_TTL_SECONDS);

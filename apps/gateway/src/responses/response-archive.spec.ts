@@ -276,6 +276,34 @@ describe("responses archive", () => {
 		).toEqual(output);
 	});
 
+	it.each([true, false])(
+		"keeps a repeated item id on the first response (archived first: %s)",
+		async (archivedFirst) => {
+			const other = { ...output[0]!, content: [] };
+			setting.mockResolvedValue(archivedFirst);
+			await storeAndArchive();
+			setting.mockResolvedValue(!archivedFirst);
+			await storeAndArchive(response({ id: "resp_2", output: [other] }));
+			expect(
+				await resolveItemReferences(
+					[{ type: "item_reference", id: "msg_1" }],
+					PROJECT,
+				),
+			).toEqual(output);
+			expect((await getStoredResponse("resp_2", PROJECT))?.output).toEqual([
+				other,
+			]);
+		},
+	);
+
+	it("fails a reference it cannot look up instead of dropping it", async () => {
+		await storeAndArchive();
+		vi.spyOn(memory, "getMany").mockRejectedValue(new Error("down"));
+		await expect(
+			resolveItemReferences([{ type: "item_reference", id: "msg_1" }], PROJECT),
+		).rejects.toBeInstanceOf(StoredResponsesUnavailableError);
+	});
+
 	describe("background responses", () => {
 		const background = { id: "resp_1", background: true };
 		const queued = () =>
