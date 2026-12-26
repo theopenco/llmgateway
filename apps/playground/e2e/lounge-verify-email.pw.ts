@@ -56,11 +56,14 @@ const stream = (route: Route, chunks: object[]) =>
 const refuseInStream = (route: Route, errorText: string) =>
 	stream(route, [{ type: "start" }, { type: "error", errorText }]);
 
-async function send(page: Page, text: string) {
-	// The composer ignores Enter until the account has loaded.
-	await expect(
+/** The composer sends nothing until the account has loaded. */
+const accountLoaded = (page: Page) =>
+	expect(
 		page.getByRole("button", { name: /admin@example\.com/ }),
 	).toBeVisible();
+
+async function send(page: Page, text: string) {
+	await accountLoaded(page);
 	const box = page.getByPlaceholder("Message").first();
 	await box.fill(text);
 	await box.press("Enter");
@@ -167,10 +170,13 @@ test("a verified account reads why its request was refused", async ({
 		refuseInStream(route, KEY_EMAIL_NOT_VERIFIED_MESSAGE),
 	);
 	await page.goto(`/?${context}`);
+	await accountLoaded(page);
+	const lookedUp = page.waitForResponse("**/user/me");
 	await send(page, "Plan the garden");
 	await expect(page.getByRole("log").getByRole("alert")).toContainText(
 		KEY_EMAIL_NOT_VERIFIED_MESSAGE,
 	);
+	await lookedUp;
 	await expectNoDialog(page);
 
 	await startCouncil(page);
@@ -261,6 +267,97 @@ for (const [when, refuse] of [
 	});
 }
 
+test("a refused document can be sent again", async ({ page }) => {
+	let refused = true;
+	const documents: string[] = [];
+	await page.route("**/api/ocr", (route) => {
+		documents.push(route.request().postDataJSON().document.document_name);
+		return refused
+			? route.fulfill({
+					status: 403,
+					json: { error: { message: KEY_EMAIL_NOT_VERIFIED_MESSAGE } },
+				})
+			: route.fulfill({ json: { pages: [{ markdown: "Sow in April." }] } });
+	});
+	await page.goto(`/?${context}&model=mistral-ocr-latest`);
+	await page
+		.locator('input[type="file"]')
+		.first()
+		.setInputFiles({
+			name: "plan.pdf",
+			mimeType: "application/pdf",
+			buffer: Buffer.from("%PDF-1.4"),
+		});
+	await expect(page.getByText("plan.pdf")).toBeVisible();
+	await accountLoaded(page);
+	await page.locator('form button[type="submit"]').click();
+	await expect(dialogOf(page)).toBeVisible();
+	await page.keyboard.press("Escape");
+
+	refused = false;
+	const log = page.getByRole("log");
+	await log.getByRole("button", { name: "Retry", exact: true }).click();
+	await expect(log.getByText("Sow in April.")).toBeVisible();
+	await expect(log.getByText("plan.pdf")).toHaveCount(1);
+	expect(documents).toEqual(["plan.pdf", "plan.pdf"]);
+});
+
+/** How the API passes on that the gateway refused the account's key. */
+const refuseFromApi = (route: Route) =>
+	route.request().method() === "POST"
+		? route.fulfill({
+				status: 403,
+				headers: {
+					"Access-Control-Allow-Origin": new URL(route.request().frame().url())
+						.origin,
+					"Access-Control-Allow-Credentials": "true",
+				},
+				json: {
+					error: true,
+					status: 403,
+					message: KEY_EMAIL_NOT_VERIFIED_MESSAGE,
+				},
+			})
+		: route.fallback();
+
+test("a refused skill generation keeps the description", async ({ page }) => {
+	await page.route("**/skills/generate", refuseFromApi);
+	await page.goto(`/skills?${context}`);
+	await page
+		.getByRole("button", { name: /New Skill/ })
+		.first()
+		.click();
+	await page.getByRole("menuitem", { name: "Generate with AI" }).click();
+	const description = page.getByRole("dialog").getByRole("textbox");
+	await description.fill("Plan a vegetable garden");
+	await page.getByRole("button", { name: "Generate & save" }).click();
+	await expect(dialogOf(page)).toBeVisible();
+	await page.keyboard.press("Escape");
+	await expect(dialogOf(page)).toHaveCount(0);
+	await expect(description).toHaveValue("Plan a vegetable garden");
+});
+
+test("a refused project file opens the dialog", async ({ page }) => {
+	await page.route("**/chat-projects/*/files", refuseFromApi);
+	await page.goto(`/projects?${context}`);
+	await page
+		.getByRole("button", { name: /new project|create your first project/i })
+		.first()
+		.click();
+	const create = page.getByRole("dialog");
+	await create.getByLabel("Name").fill(`Garden ${Date.now()}`);
+	await create.getByRole("button", { name: /create/i }).click();
+	await expect(
+		page.getByText("Upload PDF, CSV, text, or markdown files"),
+	).toBeVisible();
+	await page.locator('input[type="file"]').setInputFiles({
+		name: "beds.txt",
+		mimeType: "text/plain",
+		buffer: Buffer.from("Beans"),
+	});
+	await expect(dialogOf(page)).toBeVisible();
+});
+
 test("a refused image keeps the prompt and the attached picture", async ({
 	page,
 }) => {
@@ -336,12 +433,17 @@ test("a call refused while it runs opens the dialog", async ({ page }) => {
 test("preparing the next page does not open the dialog again", async ({
 	page,
 }) => {
-	await page.route("**/api/ensure-playground-key", (route) =>
-		route.fulfill({
+	let slow = false;
+	const release = Promise.withResolvers<null>();
+	await page.route("**/api/ensure-playground-key", async (route) => {
+		if (slow) {
+			await release.promise;
+		}
+		await route.fulfill({
 			status: 403,
 			json: { error: "Failed to ensure key", code: EMAIL_NOT_VERIFIED_CODE },
-		}),
-	);
+		});
+	});
 	await page.goto(`/?${context}`);
 	await expect(dialogOf(page)).toBeVisible();
 	await page.keyboard.press("Escape");
@@ -353,8 +455,13 @@ test("preparing the next page does not open the dialog again", async ({
 	await (await prepared).finished();
 	await expectNoDialog(page);
 
+	// The message joins the request that the page already sent on its own.
+	slow = true;
+	const preparing = page.waitForRequest("**/api/ensure-playground-key");
 	await page.goBack();
+	await preparing;
 	await send(page, "Plan the garden");
+	release.resolve(null);
 	await expect(dialogOf(page)).toBeVisible();
 	await page.keyboard.press("Escape");
 	await expect(page.getByPlaceholder("Message")).toHaveValue("Plan the garden");
