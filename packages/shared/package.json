@@ -314,6 +314,11 @@
 			"import": "./dist/url-safety-node.js",
 			"default": "./dist/url-safety-node.js"
 		},
+		"./fake-network": {
+			"types": "./dist/fake-network.d.ts",
+			"import": "./dist/fake-network.js",
+			"default": "./dist/fake-network.js"
+		},
 		"./limit-response": {
 			"types": "./dist/limit-response.d.ts",
 			"import": "./dist/limit-response.js",

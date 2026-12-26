@@ -28,6 +28,9 @@ a `redirect: "error"` fetch. Keep `validateSsrf` on; only trusted
 provider-response URLs pass `validateSsrf: false`. The guard enforces
 https-only in every environment, blocks internal hosts and private, reserved,
 link-local, metadata, and IPv4-mapped IPv6 addresses, and refuses redirects.
+Every refusal is a `RefusedUrlError` with one text, whatever the reason: answer
+with that text and one status, and write the details to our own log with
+`logRefusedUrl`. Add a new caller to a `refused-url-message.spec.ts`.
 When the guard rejects a URL, fail the request; forwarding it upstream lets the
 provider fetch what we refused. Download URLs in a provider response (video,
 audio) are tenant-controlled under BYOK: fetch them with

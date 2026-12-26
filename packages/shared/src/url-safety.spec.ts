@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
-	assertSafeContentUrl,
-	assertSafeProviderBaseUrl,
 	assertSafeUserUrl,
 	isPrivateOrReservedIp,
 	isProviderUrlGuardEnabled,
+	isRefusedUrlError,
+	REFUSED_URL_MESSAGE,
 } from "./url-safety.js";
 
 describe("isPrivateOrReservedIp", () => {
@@ -89,114 +89,42 @@ describe("isPrivateOrReservedIp", () => {
 	});
 });
 
-describe("assertSafeProviderBaseUrl", () => {
-	it("accepts public https endpoints", () => {
-		expect(() =>
-			assertSafeProviderBaseUrl("https://api.openai.com"),
-		).not.toThrow();
-		expect(() =>
-			assertSafeProviderBaseUrl("https://api.example.com:8080/v1"),
-		).not.toThrow();
-	});
-
-	it("rejects http endpoints (even public)", () => {
-		expect(() =>
-			assertSafeProviderBaseUrl("http://api.example.com:8080/v1"),
-		).toThrow();
-	});
-
-	it("rejects loopback and reserved IP literals", () => {
-		for (const url of [
-			"http://127.0.0.1:7777",
-			"http://169.254.169.254/latest/meta-data",
-			"http://10.0.0.5",
-			"http://192.168.1.1",
-			"https://[::1]:443",
-		]) {
-			expect(() => assertSafeProviderBaseUrl(url)).toThrow();
-		}
-	});
-
-	it("rejects internal hostnames", () => {
-		for (const url of [
-			"http://localhost:7777",
-			"http://metadata.google.internal",
-			"http://foo.internal",
-			"http://service.local",
-		]) {
-			expect(() => assertSafeProviderBaseUrl(url)).toThrow();
-		}
-	});
-
-	it("rejects non-https schemes and malformed URLs", () => {
-		expect(() => assertSafeProviderBaseUrl("file:///etc/passwd")).toThrow();
-		expect(() => assertSafeProviderBaseUrl("gopher://127.0.0.1")).toThrow();
-		expect(() => assertSafeProviderBaseUrl("not a url")).toThrow();
-	});
-});
-
-describe("assertSafeContentUrl", () => {
-	it("accepts public https media URLs", () => {
-		expect(() =>
-			assertSafeContentUrl("https://cdn.example.com/image.png"),
-		).not.toThrow();
-		expect(() =>
-			assertSafeContentUrl("https://example.com:8443/video.mp4"),
-		).not.toThrow();
-	});
-
-	it("rejects http URLs (even public)", () => {
-		expect(() =>
-			assertSafeContentUrl("http://cdn.example.com/image.png"),
-		).toThrow("Content URL must use https");
-	});
-
-	it("rejects loopback and reserved IP literals", () => {
-		for (const url of [
-			"http://127.0.0.1/x.png",
-			"https://169.254.169.254/latest/meta-data",
-			"http://10.0.0.5/a.jpg",
-			"http://192.168.1.1/a.jpg",
-			"https://[::1]/a.jpg",
-		]) {
-			expect(() => assertSafeContentUrl(url)).toThrow();
-		}
-	});
-
-	it("rejects internal hostnames", () => {
-		for (const url of [
-			"http://localhost/a.png",
-			"http://metadata.google.internal/x",
-			"https://foo.internal/x.png",
-			"https://service.local/x.png",
-		]) {
-			expect(() => assertSafeContentUrl(url)).toThrow();
-		}
-	});
-
-	it("rejects non-https schemes and malformed URLs", () => {
-		expect(() => assertSafeContentUrl("file:///etc/passwd")).toThrow();
-		expect(() => assertSafeContentUrl("gopher://127.0.0.1")).toThrow();
-		expect(() => assertSafeContentUrl("not a url")).toThrow(
-			"Invalid content URL",
-		);
-	});
-});
-
 describe("assertSafeUserUrl", () => {
-	it("accepts only public https targets", () => {
-		expect(() =>
-			assertSafeUserUrl("https://mcp.example.com/rpc"),
-		).not.toThrow();
-		expect(() => assertSafeUserUrl("http://mcp.example.com/rpc")).toThrow(
-			"must use https",
-		);
-		expect(() => assertSafeUserUrl("https://127.0.0.1/rpc")).toThrow(
-			"private or reserved",
-		);
-		expect(() => assertSafeUserUrl("https://service.internal/rpc")).toThrow(
-			"disallowed internal host",
-		);
+	it.each([
+		"https://api.openai.com",
+		"https://api.example.com:8080/v1",
+		"https://cdn.example.com/image.png",
+	])("accepts the public https target %s", (url) => {
+		expect(assertSafeUserUrl(url)).toEqual(new URL(url));
+	});
+
+	it.each([
+		["not a url", "invalid URL"],
+		["http://api.example.com:8080/v1", "not https"],
+		["http://127.0.0.1/x.png", "not https"],
+		["file:///etc/passwd", "not https"],
+		["gopher://127.0.0.1", "not https"],
+		["https://localhost:7777", "internal host name"],
+		["https://metadata.google.internal/x", "internal host name"],
+		["https://foo.internal/x.png", "internal host name"],
+		["https://service.local/x.png", "internal host name"],
+		["https://127.0.0.1:7777", "disallowed address"],
+		["https://169.254.169.254/latest/meta-data", "disallowed address"],
+		["https://10.0.0.5/a.jpg", "disallowed address"],
+		["https://192.168.1.1/a.jpg", "disallowed address"],
+		["https://[::1]:443", "disallowed address"],
+	])("refuses %s and keeps the reason: %s", (url, reason) => {
+		let error: unknown;
+		try {
+			assertSafeUserUrl(url);
+		} catch (thrown) {
+			error = thrown;
+		}
+		if (!isRefusedUrlError(error)) {
+			throw new Error("Expected a refusal");
+		}
+		expect(error.message).toBe(REFUSED_URL_MESSAGE);
+		expect(error.refusal).toMatchObject({ reason });
 	});
 });
 

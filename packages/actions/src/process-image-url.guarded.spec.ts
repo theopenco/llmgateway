@@ -3,6 +3,8 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+import { REFUSED_URL_MESSAGE } from "@llmgateway/shared";
+
 import { processImageUrl } from "./process-image-url.js";
 
 import type * as Dns from "node:dns";
@@ -70,7 +72,7 @@ it.each([
 		await expect(processImageUrl(URL)).rejects.toMatchObject({
 			name: "RequestError",
 			statusCode: 400,
-			message: "Image URL is invalid or points to a disallowed host",
+			message: REFUSED_URL_MESSAGE,
 		});
 		expect(preflightLookup).toHaveBeenCalled();
 		expect(socketLookup).toHaveBeenCalled();
@@ -79,29 +81,19 @@ it.each([
 	},
 );
 
-it.each(["EAI_AGAIN", "ESERVFAIL"])(
-	"preserves transient preflight DNS %s",
+it.each(["EAI_AGAIN", "ESERVFAIL", "ENOTFOUND"])(
+	"refuses a preflight lookup that ends in %s",
 	async (code) => {
 		preflightLookup.mockRejectedValue(Object.assign(new Error(code), { code }));
 		await expect(processImageUrl(URL)).rejects.toMatchObject({
-			name: "HostResolutionError",
-			transient: true,
+			name: "RequestError",
+			statusCode: 400,
+			message: REFUSED_URL_MESSAGE,
 		});
 		expect(socketLookup).not.toHaveBeenCalled();
 		expect(sent).not.toHaveBeenCalled();
 	},
 );
-
-it("keeps nonexistent DNS a client error", async () => {
-	preflightLookup.mockRejectedValue(
-		Object.assign(new Error("missing"), { code: "ENOTFOUND" }),
-	);
-	await expect(processImageUrl(URL)).rejects.toMatchObject({
-		name: "RequestError",
-		statusCode: 400,
-	});
-	expect(socketLookup).not.toHaveBeenCalled();
-});
 
 it("bounds native pending socket DNS and never sends HTTP after its late callback", async () => {
 	const entered = lookupEntered();
