@@ -279,9 +279,9 @@ describe("user organization limit", () => {
 				},
 			});
 			expect(failures.map((log) => log.metadata?.reason)).toEqual([
-				"organization_limit",
-				"organization_limit",
-				"organization_limit",
+				"cannot_be_added",
+				"cannot_be_added",
+				"cannot_be_added",
 			]);
 
 			// A sign-in alert on the same day must not hide the SCIM one: only

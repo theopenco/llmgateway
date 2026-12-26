@@ -56,7 +56,7 @@ const DESCRIPTIONS: Record<
 	org_limit: {
 		title: "Organization limits",
 		description:
-			"As an owner or admin, hear when a seat or API key limit blocks directory sync, SSO sign-in, an invite, or a new key, or when a person can't be added.",
+			"As an owner or admin, hear when a seat or API key limit blocks directory sync, SSO sign-in, an invite, or a new key, or when certain attempts to add a person are blocked.",
 	},
 	data_stream: {
 		title: "Data streams",

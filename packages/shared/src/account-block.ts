@@ -70,19 +70,11 @@ export function customerBlockReason(
 		: GENERAL_ACCOUNT_BLOCK_REASON;
 }
 
-/**
- * Audit log metadata a customer may read: its block reason is a fixed text, and
- * a directory push refused by the person's own organization limit says only that
- * they can't be added.
- */
+/** Audit log metadata a customer may read: its block reason is a fixed text. */
 export function customerAuditMetadata(metadata: unknown): unknown {
-	if (typeof metadata !== "object" || metadata === null) {
-		return metadata;
-	}
-	if ("reason" in metadata && metadata.reason === "organization_limit") {
-		return { ...metadata, reason: "cannot_be_added" };
-	}
 	if (
+		typeof metadata !== "object" ||
+		metadata === null ||
 		!("blockReason" in metadata) ||
 		typeof metadata.blockReason !== "string"
 	) {

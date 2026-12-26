@@ -39,6 +39,7 @@ import {
 } from "@/lib/team-invites.js";
 import {
 	CANNOT_BE_ADDED_MESSAGE,
+	CANNOT_BE_ADDED_REASON,
 	UserOrganizationLimitError,
 } from "@/lib/user-organization-limit.js";
 
@@ -200,7 +201,12 @@ async function rejectProvisioning(
 			resourceType: "scim_user",
 			resourceId: user.id,
 			targetUser: user,
-			metadata: { resourceName: user.email, operation, reason },
+			metadata: {
+				resourceName: user.email,
+				operation,
+				reason:
+					reason === "organization_limit" ? CANNOT_BE_ADDED_REASON : reason,
+			},
 		});
 	}
 	if (error instanceof UserOrganizationLimitError) {

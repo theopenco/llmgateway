@@ -8,7 +8,7 @@ import {
 	tables,
 } from "@llmgateway/db";
 
-import type { db } from "@llmgateway/db";
+import type { AuditLogMetadata, db } from "@llmgateway/db";
 
 type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -20,6 +20,18 @@ export const DEFAULT_USER_ORGANIZATION_LIMIT = 3;
  */
 export const CANNOT_BE_ADDED_MESSAGE =
 	"This person can't be added right now. Ask them to contact support.";
+
+/** The same in the audit log. Stored like this: customers read and export it. */
+export const CANNOT_BE_ADDED_REASON = "cannot_be_added";
+
+/** Audit log metadata for our admin area, which does see the reason. */
+export function adminAuditMetadata(
+	metadata: AuditLogMetadata | null,
+): AuditLogMetadata | null {
+	return metadata?.reason === CANNOT_BE_ADDED_REASON
+		? { ...metadata, reason: "organization_limit" }
+		: metadata;
+}
 
 export class UserOrganizationLimitError extends Error {
 	public constructor(

@@ -346,7 +346,7 @@ describe("an account held back until its email is verified", () => {
 			expect(await provisioningFailures()).toEqual([
 				"email_unverified",
 				"email_unverified",
-				"organization_limit",
+				"cannot_be_added",
 			]);
 
 			await setLimit(4);
@@ -671,6 +671,14 @@ describe("what a refused join tells the organization", () => {
 				(entry) => entry.action === "scim.user.provision_failed",
 			);
 		};
+		// Neutral as stored, so no other reader or version can show the reason.
+		const stored = await db.query.auditLog.findMany({
+			where: { action: { eq: "scim.user.provision_failed" } },
+		});
+		expect(stored).toHaveLength(1);
+		expect(stored[0].metadata?.reason).toBe("cannot_be_added");
+		expect(JSON.stringify(stored[0])).not.toMatch(REVEALING);
+
 		const [shown] = await refusals(`/audit-logs/${TEAM}`, ownerCookie);
 		expect(shown.metadata.reason).toBe("cannot_be_added");
 		expect(JSON.stringify(shown.metadata)).not.toMatch(REVEALING);
@@ -679,7 +687,10 @@ describe("what a refused join tells the organization", () => {
 			`/admin/organizations/${TEAM}/audit-logs`,
 			(await openSession("staff@staff.example")).cookie,
 		);
-		expect(internal.metadata.reason).toBe("organization_limit");
+		expect(internal.metadata).toEqual({
+			...shown.metadata,
+			reason: "organization_limit",
+		});
 	});
 
 	it("the invite list shows an ordinary waiting invite", async () => {
