@@ -34,7 +34,7 @@ export function bloodGatewayMiddleware(
 			!node?.incoming ||
 			!node.outgoing ||
 			!token ||
-			!(await gateway.wants(token, node.incoming.headers))
+			!(await gateway.wants(token))
 		) {
 			return await next();
 		}

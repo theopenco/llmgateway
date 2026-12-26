@@ -117,13 +117,12 @@ describe("the whole gateway with a Blood gateway", () => {
 		}
 	});
 
-	async function chat(token: string, headers: Record<string, string> = {}) {
+	async function chat(token: string) {
 		return await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
 			method: "POST",
 			headers: {
 				Authorization: `Bearer ${token}`,
 				"Content-Type": "application/json",
-				...headers,
 			},
 			body: JSON.stringify({ model: "no-such-model", messages: [] }),
 		});
@@ -138,21 +137,17 @@ describe("the whole gateway with a Blood gateway", () => {
 		expect(await countersInRedis()).toEqual(before);
 
 		// The same request does leave traces when it is served here.
-		for (const response of [
-			await chat(OTHER),
-			await chat(OPTED_IN, { "x-llmgateway-passed-on": "blood" }),
-		]) {
-			expect(response.status).toBe(400);
-			expect(response.headers.get("x-llmgateway-gateway")).toBeNull();
-		}
+		const response = await chat(OTHER);
+		expect(response.status).toBe(400);
+		expect(response.headers.get("x-llmgateway-gateway")).toBeNull();
 		const after = await countersInRedis();
 		expect(after.some((key) => key.includes("rate_limit"))).toBe(true);
-		expect(await redisClient.llen(LOG_QUEUE)).toBe(2);
+		expect(await redisClient.llen(LOG_QUEUE)).toBe(1);
 	});
 
 	function open(
 		path = "/v1/realtime?model=x",
-		options: { token?: string; protocols?: string[]; passedOn?: boolean } = {},
+		options: { token?: string; protocols?: string[] } = {},
 	) {
 		const ws = new WebSocket(
 			`ws://127.0.0.1:${port}${path}`,
@@ -160,7 +155,6 @@ describe("the whole gateway with a Blood gateway", () => {
 			{
 				headers: {
 					...(options.token && { Authorization: `Bearer ${options.token}` }),
-					...(options.passedOn && { "x-llmgateway-passed-on": "blood" }),
 				},
 			},
 		);
@@ -277,13 +271,8 @@ describe("the whole gateway with a Blood gateway", () => {
 		).toEqual({ status: 402, gateway: "blood", body: "money" });
 		expect(upgrades).toHaveLength(1);
 
-		for (const options of [
-			{ token: OTHER },
-			{ token: OPTED_IN, passedOn: true },
-		]) {
-			const answer = await refusal(open(undefined, options));
-			expect(answer.gateway).toBeUndefined();
-		}
+		const answer = await refusal(open(undefined, { token: OTHER }));
+		expect(answer.gateway).toBeUndefined();
 		expect(upgrades).toHaveLength(1);
 	});
 

@@ -245,9 +245,7 @@ async function connectToBlood(
 			return null;
 		}
 	}
-	return token && (await gateway.wants(token, req.headers))
-		? await gateway.connect()
-		: null;
+	return token && (await gateway.wants(token)) ? await gateway.connect() : null;
 }
 
 export interface RealtimeServer {

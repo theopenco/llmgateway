@@ -11,10 +11,10 @@ import { logger, toError } from "@llmgateway/logger";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
 import { getClientIpHeaderName } from "@llmgateway/shared/client-ip";
 
-import { forwardRequest, PASSED_ON_HEADER } from "./blood-forward.js";
+import { forwardRequest } from "./blood-forward.js";
 
 import type { ForwardResult } from "./blood-forward.js";
-import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
+import type { IncomingMessage } from "node:http";
 import type { ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 
@@ -113,11 +113,8 @@ export class BloodGateway {
 	}
 
 	/** Whether the request with this key belongs on the other gateway. */
-	public async wants(
-		token: string,
-		headers: IncomingHttpHeaders,
-	): Promise<boolean> {
-		if (!this.active || headers[PASSED_ON_HEADER] !== undefined) {
+	public async wants(token: string): Promise<boolean> {
+		if (!this.active) {
 			return false;
 		}
 		const fingerprint = getApiKeyFingerprint(token);

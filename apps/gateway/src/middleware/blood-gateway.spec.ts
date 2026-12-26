@@ -7,7 +7,6 @@ import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { customHeadersFrom } from "@/chat/tools/extract-custom-headers.js";
 import { BloodGateway, createBloodGateway } from "@/lib/blood-gateway.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 
@@ -276,7 +275,6 @@ describe("Blood gateway middleware", () => {
 			{ headers: { Authorization: `Bearer ${OTHER}` } },
 			{ headers: { Authorization: "Bearer unknown" } },
 			{ headers: { Authorization: "" } },
-			{ headers: { "x-llmgateway-passed-on": "blood" } },
 			{ path: "/v1/video-assets/jobs/x/content?token=y" },
 			{ path: "/openapi.json" },
 		]) {
@@ -290,15 +288,6 @@ describe("Blood gateway middleware", () => {
 			headers: { Authorization: "", "x-api-key": OPTED_IN },
 		});
 		expect(byApiKeyHeader.body.toString()).toBe("blood");
-	});
-
-	test("the marker between the gateways is not metadata of the caller", () => {
-		expect(
-			customHeadersFrom([
-				["X-LLMGateway-Passed-On", "blood"],
-				["x-llmgateway-team", "a"],
-			]),
-		).toEqual({ team: "a" });
 	});
 
 	test("the master switch stops all of it", async () => {

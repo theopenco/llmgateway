@@ -4,8 +4,6 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Pool } from "undici";
 import type { Dispatcher } from "undici";
 
-/** Set by the Blood gateway on requests it hands back to this one. */
-export const PASSED_ON_HEADER = "x-llmgateway-passed-on";
 /** Names the gateway that answered. */
 export const ANSWERED_BY_HEADER = "x-llmgateway-gateway";
 
