@@ -11,7 +11,7 @@ const PAGE = "https://app.example/path/page";
 describe("cleanPageAddress", () => {
 	it("keeps the origin, the path and the campaign parameters", () => {
 		const campaign =
-			"utm_source=a&utm_custom=b&gclid=1&gbraid=2&wbraid=3&gad_source=4&fbclid=5&msclkid=6&ttclid=7&twclid=8&li_fat_id=9&ref=friend";
+			"utm_source=a&utm_custom=b&gclid=1&gbraid=2&wbraid=3&gad_source=4&fbclid=5&msclkid=6&ttclid=7&twclid=8&li_fat_id=9&gclsrc=10&dclid=11&igshid=12&rdt_cid=13&epik=14&qclid=15&sccid=16&irclid=17&mc_cid=18&ref=friend";
 		expect(cleanPageAddress(`${PAGE}?${campaign}`)).toBe(`${PAGE}?${campaign}`);
 	});
 
@@ -28,6 +28,37 @@ describe("cleanPageAddress", () => {
 		["a value glued on by a second ?", "?ref=a?other=MARKER", "?ref=a"],
 		["a value glued on encoded", "?ref=a%26other%3DMARKER", "?ref=a"],
 		["a value glued on by a semicolon", "?ref=a;other=MARKER", "?ref=a"],
+		[
+			"an address in a value",
+			"?ref=https://b.example/c?MARKER",
+			"?ref=https%3A%2F%2Fb.example%2Fc",
+		],
+		[
+			"its fragment",
+			"?ref=https://b.example/c%23MARKER+MARKER",
+			"?ref=https%3A%2F%2Fb.example%2Fc",
+		],
+		[
+			"its credentials",
+			"?ref=https://MARKER:MARKER@b.example",
+			"?ref=https%3A%2F%2Fb.example",
+		],
+		[
+			"its campaign parameters",
+			"?ref=https://b.example/c?utm_source=a",
+			"?ref=https%3A%2F%2Fb.example%2Fc",
+		],
+		[
+			"an address in a value without a scheme",
+			"?ref=b.example%23MARKER",
+			"?ref=b.example",
+		],
+		["a path in a value", "?ref=/c%3FMARKER", "?ref=%2Fc"],
+		[
+			"a one-time value in it",
+			"?ref=https://b.example/invite/MARKER",
+			"?ref=https%3A%2F%2Fb.example%2Finvite%2F%5Bvalue%5D",
+		],
 		["a broken escape", "?other=%E0%A4%A&%=MARKER", ""],
 		["an empty query", "?", ""],
 	])("handles %s", (_name, query, expected) => {
@@ -37,6 +68,36 @@ describe("cleanPageAddress", () => {
 	it("keeps punctuation in a campaign value", () => {
 		const url = new URL(cleanPageAddress(`${PAGE}?utm_campaign=Q%26A+%231`));
 		expect(url.searchParams.get("utm_campaign")).toBe("Q&A #1");
+	});
+
+	it.each([
+		["/reset-password/MARKER", "/reset-password/[value]"],
+		["/verify-email/MARKER.MARKER/", "/verify-email/[value]/"],
+		["/a/Invite/MARKER/accept", "/a/Invite/[value]/accept"],
+		["/invitations/MARKER?x=MARKER", "/invitations/[value]"],
+	])("replaces the one-time value in %s", (path, expected) => {
+		expect(cleanPageAddress(`https://app.example${path}`)).toBe(
+			`https://app.example${expected}`,
+		);
+		expect(cleanAddressReference(path)).toBe(expected);
+		expect(cleanAddressesInText(`GET ${path}`)).toBe(`GET ${expected}`);
+	});
+
+	it.each([
+		"/reset-password",
+		"/reset-password/",
+		"/blog/invite-friends/a",
+		"/_next/static/chunks/app/invite/[token]/page-1a2b.js",
+		"/_next/static/chunks/app/invite/%5Btoken%5D/page-1a2b.js",
+		"/_next/static/chunks/app/reset-password/page-1a2b.js",
+	])("keeps %s", (path) => {
+		expect(cleanPageAddress(`https://app.example${path}`)).toBe(
+			`https://app.example${path}`,
+		);
+		const frame = `at f (https://app.example${path}:1:23)`;
+		if (path.endsWith(".js")) {
+			expect(cleanAddressesInText(frame)).toBe(frame);
+		}
 	});
 
 	it("drops credentials", () => {
@@ -141,6 +202,9 @@ describe("cleanAddressesInText", () => {
 		"/?",
 		"//",
 		",//a",
+		"/invite/a",
+		"/invite/",
+		"a.",
 		"https://",
 		'?="',
 		'?="\\',

@@ -1,8 +1,7 @@
 /**
- * The query parameters analytics may see, besides every `utm_*`: ad click ids,
- * and `ref`, our referral links. `classifyChannel` reads `utm_medium`, `gclid`,
- * `gbraid`, `wbraid`, `msclkid` and `ttclid`; PostHog's channel type also reads
- * `gad_source`.
+ * The query parameters analytics may see, besides every `utm_*`: the click and
+ * campaign ids that PostHog's channel type and `classifyChannel` read, and
+ * `ref`, our referral links.
  */
 const ALLOWED_PARAMETERS = new Set([
 	"gclid",
@@ -14,6 +13,15 @@ const ALLOWED_PARAMETERS = new Set([
 	"ttclid",
 	"twclid",
 	"li_fat_id",
+	"gclsrc",
+	"dclid",
+	"igshid",
+	"rdt_cid",
+	"epik",
+	"qclid",
+	"sccid",
+	"irclid",
+	"mc_cid",
 	"ref",
 ]);
 
@@ -21,9 +29,36 @@ export function isAllowedAddressParameter(name: string): boolean {
 	return name.startsWith("utm_") || ALLOWED_PARAMETERS.has(name);
 }
 
-/** Cuts off parameters that a malformed link glued to an allowed value. */
+// The segment after these is a one-time value, not a page. Script names stay.
+const ONE_TIME_VALUE =
+	/(\/(?:invit(?:e|ation)s?|reset-password|verify-email)\/)(?!\[|%5B|[\w.-]+\.(?:m?js|css)(?![\w.-]))[^/?#]+/gi;
+
+function cleanPath(path: string): string {
+	return path.replace(ONE_TIME_VALUE, "$1[value]");
+}
+
+// Credentials of an address that starts a word or follows a separator in it. In
+// a path, `//` can also follow other characters and names no host there.
+const CREDENTIALS =
+	/(^|[([{'`,;=|])((?:[a-z][a-z\d+.-]{0,30}:)?\/\/)[^/?#]*@/gi;
+
+/**
+ * Cuts off parameters that a malformed link glued to an allowed value, and all
+ * that follows the path of an address in it.
+ */
 export function cleanParameterValue(value: string): string {
-	return value.split(/[?#&;][^?#&;=\s]*=/)[0];
+	const words: string[] = [];
+	for (const word of value.split(/[?#&;][^?#&;=\s]*=/)[0].split(" ")) {
+		const start = word.split(/[?#]/)[0];
+		// A path or a host. Anything else is text, such as `Q&A #1`.
+		const isAddress = /\/|\.[a-z]{2,}$/i.test(start);
+		const kept = isAddress ? start : word;
+		words.push(cleanPath(kept.replace(CREDENTIALS, "$1$2")));
+		if (kept !== word) {
+			break;
+		}
+	}
+	return words.join(" ");
 }
 
 function allowedQuery(search: string): string {
@@ -51,7 +86,7 @@ export function cleanPageAddress(address: string): string {
 	if (!url.host) {
 		return "";
 	}
-	return `${url.protocol}//${url.host}${url.pathname}${allowedQuery(url.search)}`;
+	return `${url.protocol}//${url.host}${cleanPath(url.pathname)}${allowedQuery(url.search)}`;
 }
 
 /** The same for an address that may be relative, such as a link's `href`. */
@@ -63,19 +98,15 @@ export function cleanAddressReference(reference: string): string {
 	const [, path, search] = /^([^?#]*)(\?[^#]*)?/.exec(reference) ?? [];
 	// `//name:password@host` names credentials without a scheme.
 	const target = path?.replace(/^(\s*\/\/)[^/]*@/, "$1");
-	return `${target ?? ""}${allowedQuery(search ?? "")}`;
+	return `${cleanPath(target ?? "")}${allowedQuery(search ?? "")}`;
 }
 
-// Credentials of an address that starts a word or follows a separator in it. In
-// a path, `//` can also follow other characters and names no host there.
-const CREDENTIALS =
-	/(^|[([{'`,;=|])((?:[a-z][a-z\d+.-]{0,30}:)?\/\/)[^/?#]*@/gi;
-
 function cleanWord(text: string): string {
-	if (!/[?#@]/.test(text)) {
-		return text;
+	const path = cleanPath(text);
+	if (!/[?#@]/.test(path)) {
+		return path;
 	}
-	const word = text.replace(CREDENTIALS, "$1$2");
+	const word = path.replace(CREDENTIALS, "$1$2");
 	// The scheme is bounded so a long run of letters stays linear.
 	const start = word.search(/[a-z][a-z\d+.-]{0,30}:\/\//i);
 	const cut = word.search(/[?#]/);

@@ -12,21 +12,8 @@ import type {
 	PostHogConfig,
 } from "posthog-js";
 
-// Properties posthog-js fills from parameters that are not on the allowlist:
-// the search term of the referrer, and further ad click ids.
-const PARAMETER_PROPERTIES = new Set([
-	"ph_keyword",
-	"gclsrc",
-	"dclid",
-	"igshid",
-	"mc_cid",
-	"rdt_cid",
-	"epik",
-	"qclid",
-	"sccid",
-	"irclid",
-	"_kx",
-]);
+// Properties posthog-js fills from parameters that are not on the allowlist.
+const PARAMETER_PROPERTIES = new Set(["ph_keyword", "_kx"]);
 
 // Names whose whole value is an address, spaces included. Any other text is
 // searched for addresses instead.
@@ -169,9 +156,12 @@ export function withCleanAddresses(
 		before_send: [config.before_send ?? [], clean].flat(),
 		loaded: (posthog) => {
 			// The published callback type omits the stores.
-			client = posthog as PostHog;
-			cleanInitialProperties(client);
-			cleanStoredProperties(client);
+			const started = posthog as PostHog;
+			client = started;
+			cleanInitialProperties(started);
+			cleanStoredProperties(started);
+			// A new session stores the page's address, also without an event.
+			started.onSessionId(() => cleanStoredProperties(started));
 			config.loaded?.(posthog);
 		},
 	};

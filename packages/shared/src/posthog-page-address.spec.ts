@@ -6,8 +6,10 @@ import { withCleanAddresses } from "./posthog-page-address.js";
 import type { CaptureResult, PostHog } from "posthog-js";
 
 const PAGE = "https://app.example/a";
-const DIRTY = `${PAGE}?x=MARKER&utm_source=news&gclid=click&gclsrc=MARKER&dclid=MARKER&igshid=MARKER&mc_cid=MARKER&rdt_cid=MARKER&epik=MARKER&qclid=MARKER&sccid=MARKER&irclid=MARKER&_kx=MARKER#MARKER`;
-const CLEAN = `${PAGE}?utm_source=news&gclid=click`;
+const CLICK_IDS =
+	"gclid=click&gclsrc=c1&dclid=c2&igshid=c3&mc_cid=c4&rdt_cid=c5&epik=c6&qclid=c7&sccid=c8&irclid=c9";
+const DIRTY = `${PAGE}?x=MARKER&utm_source=news&${CLICK_IDS}&_kx=MARKER#MARKER`;
+const CLEAN = `${PAGE}?utm_source=news&${CLICK_IDS}`;
 const REFERRER = "https://www.google.com/search?q=MARKER";
 const STORE = "ph_phc_test_posthog";
 
@@ -150,9 +152,11 @@ describe("PostHog page addresses", () => {
 			$session_entry_gclid: "click",
 			utm_source: "news",
 			gclid: "click",
+			dclid: "c2",
+			$session_entry_dclid: "c2",
 		});
 		expect(properties).not.toHaveProperty("ph_keyword");
-		expect(properties).not.toHaveProperty("dclid");
+		expect(properties).not.toHaveProperty("_kx");
 		expect(stored()).toContain(CLEAN);
 		expect(stored()).not.toContain("MARKER");
 	});
@@ -282,7 +286,17 @@ describe("PostHog page addresses", () => {
 		expect(JSON.parse(sent ?? "{}").person_properties).toMatchObject({
 			$initial_current_url: CLEAN,
 			$initial_utm_source: "news",
+			$initial_irclid: "c9",
 		});
+	});
+
+	it("cleans what a new session stores before its first event", () => {
+		posthog.sessionManager?.resetSessionId();
+		posthog.sessionManager?.checkAndGetSessionAndWindowId(false);
+		expect(posthog.persistence?.props.$client_session_props).toMatchObject({
+			props: { u: CLEAN },
+		});
+		expect(stored()).not.toContain("MARKER");
 	});
 
 	it("stays clean after a reset stores the page again", () => {
