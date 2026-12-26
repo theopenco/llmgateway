@@ -1,5 +1,4 @@
-import { request as httpRequest } from "node:http";
-
+import { getRequestListener } from "@hono/node-server";
 import {
 	afterAll,
 	afterEach,
@@ -38,6 +37,7 @@ import { RealtimeConnectError } from "./realtime/errors.js";
 import { prepareRealtimeImageInput } from "./realtime/image-input.js";
 import { validateRealtimeTools } from "./realtime/mcp.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
+import { mockOpenAIServer } from "./test-utils/mock-openai-server.js";
 import { clearCache, waitForLogs } from "./test-utils/test-helpers.js";
 
 import type { RealtimePreflightResult } from "./realtime/preflight.js";
@@ -386,6 +386,10 @@ describe("one message for refused URLs", () => {
 	let network: FakeNetwork;
 	let requests = 0;
 
+	const mockProvider = getRequestListener(mockOpenAIServer.fetch, {
+		overrideGlobalObjects: false,
+	});
+
 	beforeAll(async () => {
 		// The public host serves an image, and the mock provider for the rest.
 		network = await startFakeNetwork((request, response) => {
@@ -401,19 +405,7 @@ describe("one message for refused URLs", () => {
 				response.end(JSON.stringify(IMAGE_ANSWER));
 				return;
 			}
-			const target = new URL(request.url ?? "/", harness.mockServerUrl);
-			const upstream = httpRequest(
-				target,
-				{
-					method: request.method,
-					headers: { ...request.headers, host: target.host },
-				},
-				(answer) => {
-					response.writeHead(answer.statusCode ?? 500, answer.headers);
-					answer.pipe(response);
-				},
-			);
-			request.pipe(upstream);
+			void mockProvider(request, response);
 		});
 	});
 
