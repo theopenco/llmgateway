@@ -3012,13 +3012,19 @@ describe("managed credential reorder cache invalidation", () => {
 			statusCode: 503,
 		},
 		{
+			query: "?errorScope=all",
+			rollupColumn: "clientErrorCount",
+			classification: "client_error",
+			statusCode: 400,
+		},
+		{
 			query: "?errorScope=client",
 			rollupColumn: "clientErrorCount",
 			classification: "client_error",
 			statusCode: 400,
 		},
 	] as const)(
-		"samples a key's $classification mapping the provider rollup misses",
+		"samples a key's $classification mapping the provider rollup misses ($query)",
 		async ({ query, rollupColumn, classification, statusCode }) => {
 			// The key's daily rollup saw errors on this mapping, but the provider-wide
 			// hourly rollup has no row for it, as when it lags or ranks it out.
