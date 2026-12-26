@@ -59,6 +59,14 @@ function refuseImageUrl(error: RefusedUrlError): RequestError {
 	return new RequestError(REFUSED_URL_MESSAGE);
 }
 
+function hasUrlCredentials(url: string): boolean {
+	if (!URL.canParse(url)) {
+		return false;
+	}
+	const { username, password } = new URL(url);
+	return username !== "" || password !== "";
+}
+
 /**
  * Generates a user-friendly error message for image size limits
  */
@@ -241,6 +249,13 @@ export async function processImageUrl(
 	if (!url.startsWith("https://") && isProd) {
 		throw refuseImageUrl(
 			new RefusedUrlError({ reason: "not https", host: urlHostForLog(url) }),
+		);
+	}
+
+	// `fetch` throws on a URL with credentials, which is the caller's input.
+	if (hasUrlCredentials(url)) {
+		throw refuseImageUrl(
+			new RefusedUrlError({ reason: "login in URL", host: urlHostForLog(url) }),
 		);
 	}
 

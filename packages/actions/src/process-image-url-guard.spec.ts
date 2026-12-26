@@ -43,6 +43,28 @@ describe("image URL guard errors", () => {
 		expect((error as Error).message).toBe(REFUSED_URL_MESSAGE);
 		expect(fetch).not.toHaveBeenCalled();
 	});
+
+	test.each([
+		["https://user@example.com/image.png", "false"],
+		["https://user:pass@example.com/image.png", "false"],
+		["https://:pass@example.com/image.png", "false"],
+		["https://user:pass@example.com/image.png", "true"],
+	])(
+		"rejects credentials in %s as a client error (insecure URLs allowed: %s)",
+		async (url, allowInsecure) => {
+			vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", allowInsecure);
+
+			const error: unknown = await processImageUrl(url).catch(
+				(error: unknown) => error,
+			);
+
+			expect(error).toBeInstanceOf(RequestError);
+			expect(error).toMatchObject({
+				statusCode: 400,
+				message: REFUSED_URL_MESSAGE,
+			});
+		},
+	);
 });
 
 test("uses the connect-time guard when content URL safety is enabled", async () => {

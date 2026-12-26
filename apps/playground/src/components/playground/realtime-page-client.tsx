@@ -725,7 +725,10 @@ export default function RealtimePageClient({
 				return;
 			}
 			try {
-				const response = await requestEnsuredKey(projectId, controller.signal);
+				const response = await requestEnsuredKey(projectId, {
+					signal: controller.signal,
+					background: true,
+				});
 				if (response.ok && !controller.signal.aborted) {
 					ensuredProjectRef.current = projectId;
 				}
