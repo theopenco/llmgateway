@@ -375,7 +375,9 @@ export default function DecisionsPageClient({
 				return;
 			}
 			try {
-				const response = await requestEnsuredKey(projectId);
+				const response = await requestEnsuredKey(projectId, {
+					background: true,
+				});
 				if (response.ok && !cancelled) {
 					ensuredProjectRef.current = projectId;
 				}

@@ -84,7 +84,10 @@ import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
 import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
-import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
+import {
+	reportEmailNotVerified,
+	reportRefusalMessage,
+} from "@llmgateway/shared/unverified-accounts-client";
 
 import type {
 	ApiModel,
@@ -609,6 +612,7 @@ function useLoungeChat({
 					);
 				}
 				if (error && !interrupted) {
+					reportRefusalMessage(getErrorMessage(error));
 					onError(error, shown);
 				}
 				try {
@@ -1675,42 +1679,45 @@ export default function ChatPageClient({
 	// the next session as ensured.
 	const ensureKeyGenerationRef = useRef(0);
 
-	const ensurePlaygroundKey = useCallback(async () => {
-		if (!isAuthenticated || !selectedProject) {
-			throw new Error("Chat credentials are not ready yet.");
-		}
-
-		const projectId = selectedProject.id;
-		if (ensuredProjectRef.current === projectId) {
-			return;
-		}
-		if (ensureKeyRequestRef.current?.projectId === projectId) {
-			await ensureKeyRequestRef.current.request;
-			return;
-		}
-
-		const generation = ensureKeyGenerationRef.current;
-		const request = (async () => {
-			const response = await requestEnsuredKey(projectId);
-			if (!response.ok) {
-				throw new Error(
-					`Failed to prepare chat credentials (${response.status}).`,
-				);
+	const ensurePlaygroundKey = useCallback(
+		async (background = false) => {
+			if (!isAuthenticated || !selectedProject) {
+				throw new Error("Chat credentials are not ready yet.");
 			}
-			if (ensureKeyGenerationRef.current === generation) {
-				ensuredProjectRef.current = projectId;
-			}
-		})();
-		ensureKeyRequestRef.current = { projectId, request };
 
-		try {
-			await request;
-		} finally {
-			if (ensureKeyRequestRef.current?.request === request) {
-				ensureKeyRequestRef.current = null;
+			const projectId = selectedProject.id;
+			if (ensuredProjectRef.current === projectId) {
+				return;
 			}
-		}
-	}, [isAuthenticated, selectedProject]);
+			if (ensureKeyRequestRef.current?.projectId === projectId) {
+				await ensureKeyRequestRef.current.request;
+				return;
+			}
+
+			const generation = ensureKeyGenerationRef.current;
+			const request = (async () => {
+				const response = await requestEnsuredKey(projectId, { background });
+				if (!response.ok) {
+					throw new Error(
+						`Failed to prepare chat credentials (${response.status}).`,
+					);
+				}
+				if (ensureKeyGenerationRef.current === generation) {
+					ensuredProjectRef.current = projectId;
+				}
+			})();
+			ensureKeyRequestRef.current = { projectId, request };
+
+			try {
+				await request;
+			} finally {
+				if (ensureKeyRequestRef.current?.request === request) {
+					ensureKeyRequestRef.current = null;
+				}
+			}
+		},
+		[isAuthenticated, selectedProject],
+	);
 
 	// After login, ensure a playground key cookie exists via backend
 	useEffect(() => {
@@ -1722,7 +1729,7 @@ export default function ChatPageClient({
 			return;
 		}
 
-		void ensurePlaygroundKey().catch((error: unknown) => {
+		void ensurePlaygroundKey(true).catch((error: unknown) => {
 			console.error("Failed to prepare chat credentials", error);
 		});
 	}, [

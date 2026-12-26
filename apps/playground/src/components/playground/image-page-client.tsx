@@ -383,7 +383,9 @@ export default function ImagePageClient({
 				return;
 			}
 			try {
-				const response = await requestEnsuredKey(projectId);
+				const response = await requestEnsuredKey(projectId, {
+					background: true,
+				});
 				if (response.ok && selectedProject.id === projectId) {
 					ensuredProjectRef.current = projectId;
 				}
@@ -625,6 +627,7 @@ export default function ImagePageClient({
 			};
 
 			const generationId = ++generationIdRef.current;
+			let refused = false;
 			const models = await Promise.all(
 				modelsToGenerate.map(async (modelId, slot) => {
 					const result = { ...placeholderItem.models[slot], isLoading: false };
@@ -678,7 +681,7 @@ export default function ImagePageClient({
 							generatedImages = await readImageGenerationResponse(response);
 						} catch (error) {
 							if (error instanceof ImageGenerationError) {
-								reportRefusalMessage(error.message);
+								refused = reportRefusalMessage(error.message) || refused;
 								throw new Error(
 									isChatPlanContext &&
 										isInsufficientCreditsError(error.status, error.message)
@@ -728,6 +731,11 @@ export default function ImagePageClient({
 				setIsGenerating(false);
 				if (!delivered) {
 					setPrompt((current) => current || currentPrompt);
+					if (refused) {
+						setInputImages((current) =>
+							current.length > 0 ? current : inputImages,
+						);
+					}
 				}
 			}
 			if (!delivered) {

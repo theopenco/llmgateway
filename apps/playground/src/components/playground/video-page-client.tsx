@@ -441,7 +441,10 @@ export default function VideoPageClient({
 				return;
 			}
 			try {
-				const response = await requestEnsuredKey(projectId, controller.signal);
+				const response = await requestEnsuredKey(projectId, {
+					signal: controller.signal,
+					background: true,
+				});
 				if (response.ok && !controller.signal.aborted) {
 					ensuredProjectRef.current = projectId;
 				}
@@ -1056,6 +1059,27 @@ export default function VideoPageClient({
 				return historyChain;
 			};
 
+			// Once every model was refused, everything can be sent again.
+			let refusals = 0;
+			const restoreInputs = () => {
+				if (draft || run.canceled || refusals < modelsToGenerate.length) {
+					return;
+				}
+				setPromptText((current) => current || currentPrompt);
+				setFrameInputs((current) =>
+					current.start || current.end ? current : frameInputs,
+				);
+				setReferenceImages((current) =>
+					current.length > 0 ? current : referenceImages,
+				);
+				setReferenceVideos((current) =>
+					current.length > 0 ? current : referenceVideos,
+				);
+				setReferenceAudios((current) =>
+					current.length > 0 ? current : referenceAudios,
+				);
+			};
+
 			const createJob = async (
 				slot: number,
 				modelId: string,
@@ -1085,7 +1109,10 @@ export default function VideoPageClient({
 						),
 						signal,
 					});
-					await reportEmailNotVerified(response);
+					if (await reportEmailNotVerified(response)) {
+						refusals++;
+						restoreInputs();
+					}
 
 					if (!response.ok) {
 						const errorData = await response.json().catch(() => null);
