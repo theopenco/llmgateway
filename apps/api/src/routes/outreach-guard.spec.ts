@@ -2889,6 +2889,54 @@ describe("outreach send guard", () => {
 				expect(res.status).toBe(409);
 			});
 
+			it("names no address when a retry cannot know where the first went", async () => {
+				goLive();
+				await seedSharedInbox();
+				const target = await prospect("vp@globex.dev", "Globex");
+				const mail = fakeGmail([], { answerResend: unclear[1]!.answer });
+				const noteLost = async () =>
+					await whileInsertsFail(
+						"growth_touch",
+						async () => await growthSend(target.id),
+						"NEW.kind = 'note'",
+					);
+				expect((await noteLost()).status).toBe(502);
+				await replaceContact(target.id);
+				// Same key, another recipient: Resend refuses to replay it.
+				mail.options.answerResend = () =>
+					Response.json(
+						{
+							name: "invalid_idempotent_request",
+							message: "Key reused.",
+							statusCode: 409,
+						},
+						{ status: 409 },
+					);
+				const retry = await noteLost();
+				expect(retry.status).toBe(502);
+				const told = (await retry.json()) as {
+					message: string;
+					attemptId: string;
+					sentTo?: string;
+				};
+				expect(told.sentTo).toBeUndefined();
+				expect(told.message).toContain("Nothing could be recorded about it");
+				expect(told.message).not.toContain("on this message");
+				const res = await confirmSent(target.id, told.attemptId);
+				expect(res.status).toBe(409);
+				expect(await messageOf(res)).toContain("was not kept");
+			});
+
+			it("refuses a confirmation whose address is not one", async () => {
+				const target = await seedLead();
+				fakeGmail([], { answerSend: unclear[0]!.answer });
+				expect((await growthSend(target.id)).status).toBe(502);
+				const attemptId = await openAttempt(target.id);
+				const res = await confirmSent(target.id, attemptId, "globex");
+				expect(res.status).toBe(400);
+				expect(await ledger(target.id)).toMatchObject([{ messageId: null }]);
+			});
+
 			it("trusts a saved note over the address in the request", async () => {
 				const target = await seedLead();
 				fakeGmail([], { answerSend: unclear[0]!.answer });

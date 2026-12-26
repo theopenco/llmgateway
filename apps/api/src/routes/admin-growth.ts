@@ -1368,7 +1368,7 @@ const logTouch = createRoute({
 						confirmsAttempt: z.string().min(1).optional(),
 						// With "confirmsAttempt": the 502's address, used only when it
 						// could not be saved at the time.
-						sentTo: z.string().min(1).max(320).optional(),
+						sentTo: z.string().trim().email().max(320).optional(),
 					}),
 				},
 			},
@@ -1584,6 +1584,8 @@ class UnconfirmedAttemptError extends HTTPException {
 		public readonly attemptId: string,
 		message: string,
 		public readonly code: 428 | 502 = 428,
+		// Where the attempt went, when this request made it.
+		public readonly sentTo?: string,
 	) {
 		super(code, { message });
 	}
@@ -1824,10 +1826,14 @@ async function deliverViaResend(
 				: true;
 		if (error instanceof OutreachSendError) {
 			if (reservation && delivered === "unknown") {
+				// A retry may follow a change of address, so it cannot vouch for
+				// where the first attempt went.
+				const sentTo = reservation.owner ? input.to : undefined;
 				throw new UnconfirmedAttemptError(
 					reservation.id,
-					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.${noted ? "" : `${notRecorded("the Resend logs")} ${CONFIRM_HERE}`}`,
+					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.${noted ? "" : `${notRecorded("the Resend logs")}${sentTo ? ` ${CONFIRM_HERE}` : ""}`}`,
 					502,
+					sentTo,
 				);
 			}
 			throw new AdminOnlyHTTPException(error.status, {
@@ -1958,6 +1964,7 @@ async function deliverViaGmail(
 					? error.message
 					: `${error.message}${notRecorded(`the Sent folder of ${mailbox.accountEmail}`)} A second click at this step sends nothing. ${CONFIRM_HERE} If not, "Send anyway".`,
 				502,
+				input.to,
 			);
 		}
 		await db
@@ -2042,7 +2049,9 @@ const sendEmail = createRoute({
 		502: {
 			content: {
 				"application/json": {
-					schema: unconfirmedAttemptSchema(502).extend({ sentTo: z.string() }),
+					schema: unconfirmedAttemptSchema(502).extend({
+						sentTo: z.string().optional(),
+					}),
 				},
 			},
 			description:
@@ -2298,7 +2307,7 @@ adminGrowth.openapi(sendEmail, async (c) => {
 		throw error;
 	});
 	if (outcome instanceof UnconfirmedAttemptError) {
-		const { code, message, attemptId } = outcome;
+		const { code, message, attemptId, sentTo } = outcome;
 		if (code === 502) {
 			logger.error("Outreach email not confirmed", {
 				prospectId: id,
@@ -2312,7 +2321,7 @@ adminGrowth.openapi(sendEmail, async (c) => {
 						status: code,
 						message,
 						attemptId,
-						sentTo: contactEmail,
+						sentTo,
 					},
 					code,
 				)
