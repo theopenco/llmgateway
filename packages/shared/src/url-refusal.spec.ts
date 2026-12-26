@@ -11,13 +11,19 @@ import * as nodeGuards from "./url-safety-node.js";
 import * as guards from "./url-safety.js";
 
 import type { FakeNetwork, RefusalStage } from "./fake-network.js";
+import type { IncomingHttpHeaders } from "node:http";
 
 let network: FakeNetwork;
-let requestedHost: string | undefined;
+let received: IncomingHttpHeaders;
 
 beforeAll(async () => {
 	network = await startFakeNetwork((request, response) => {
-		requestedHost = request.headers.host;
+		received = request.headers;
+		if (request.url === "/stream") {
+			// Never ends, so a caller only sees it when it is not held back.
+			response.write("first");
+			return;
+		}
 		response.end("ok");
 	});
 });
@@ -98,6 +104,7 @@ it("refuses a name that changes between the check and the connection", async () 
 const LOOKUPS: [string, (url: string) => Promise<unknown>][] = [
 	["the check of a URL", nodeGuards.assertSafeProviderUrl],
 	["a connection", nodeGuards.fetchSafeUserUrl],
+	["a connection to a provider", nodeGuards.fetchSafeProviderUrl],
 ];
 
 it.each(LOOKUPS)("looks up absolute names for %s", async (_name, run) => {
@@ -125,7 +132,7 @@ it("keeps the host of a request as it was sent", async () => {
 		network.reset();
 		await nodeGuards.fetchSafeUserUrl(`https://${host}/file`);
 		expect(network.connections).toEqual([host]);
-		expect(requestedHost).toBe(host);
+		expect(received.host).toBe(host);
 	}
 });
 
@@ -139,4 +146,36 @@ it("looks up names as they are with the guard off", async () => {
 	await nodeGuards.fetchSafeUserUrl(`https://${PUBLIC_HOST}/file`);
 	await nodeGuards.assertSafeResolvedUserUrl(`https://${PUBLIC_HOST}/file`);
 	expect(network.lookups).toEqual([PUBLIC_HOST, PUBLIC_HOST]);
+});
+
+it("sends a form to a provider, checked when connecting", async () => {
+	const body = new FormData();
+	body.set("model", "invented-model");
+	const response = await nodeGuards.fetchSafeProviderUrl(
+		`https://${PUBLIC_HOST}/v1`,
+		{ method: "POST", body },
+	);
+	expect(await response.text()).toBe("ok");
+	expect(received["content-type"]).toMatch(/^multipart\/form-data; boundary=/);
+});
+
+it("stops a provider request with its signal", async () => {
+	const reason = new Error("stopped");
+	await expect(
+		nodeGuards.fetchSafeProviderUrl(`https://${PUBLIC_HOST}/v1`, {
+			signal: AbortSignal.abort(reason),
+		}),
+	).rejects.toBe(reason);
+});
+
+it("passes a provider's stream on, and stops it with its signal", async () => {
+	const controller = new AbortController();
+	const response = await nodeGuards.fetchSafeProviderUrl(
+		`https://${PUBLIC_HOST}/stream`,
+		{ signal: controller.signal },
+	);
+	const reader = response.body!.getReader();
+	expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
+	controller.abort();
+	await expect(reader.read()).rejects.toMatchObject({ name: "AbortError" });
 });

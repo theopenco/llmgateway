@@ -20,7 +20,7 @@ import type { AddressInfo } from "node:net";
 export const PUBLIC_HOST = "public-host.example";
 /** Answers every path below it with a redirect to an internal name. */
 const REDIRECT_ORIGIN = `https://${PUBLIC_HOST}/redirect`;
-const INTERNAL_ADDRESS = "10.20.30.40";
+export const INTERNAL_ADDRESS = "10.20.30.40";
 const PUBLIC: LookupAddress = { address: "8.8.8.8", family: 4 };
 const INTERNAL: LookupAddress = { address: INTERNAL_ADDRESS, family: 4 };
 
@@ -188,7 +188,7 @@ export async function startFakeNetwork(
 			"-addext",
 			`subjectAltName=${Object.keys(NAMES)
 				.map((name) => `DNS:${name}`)
-				.join(",")},IP:${INTERNAL_ADDRESS}`,
+				.join(",")},IP:${INTERNAL_ADDRESS},IP:127.0.0.1`,
 		],
 		{ stdio: "ignore" },
 	);

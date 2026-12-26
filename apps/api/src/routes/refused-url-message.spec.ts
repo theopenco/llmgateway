@@ -9,10 +9,11 @@ import {
 } from "vitest";
 
 import { app } from "@/index.js";
+import { validateAirsideKey } from "@/lib/airside-provider-key.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { validateProviderKey } from "@llmgateway/actions";
-import { db, tables } from "@llmgateway/db";
+import { cdb, db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { ENTERPRISE_FEATURES } from "@llmgateway/shared/enterprise-features";
@@ -39,6 +40,7 @@ vi.mock("@llmgateway/actions", async (importOriginal) => {
 
 const ORG_ID = "refused-url-org";
 const PROJECT_ID = "refused-url-project";
+const CARRIER_ID = "refused-url-carrier";
 const SIGNING_SECRET = "0123456789abcdef";
 const PUBLIC_URL = `https://${PUBLIC_HOST}/file`;
 
@@ -85,6 +87,11 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 	await deleteAll();
+	await db
+		.delete(tables.modelProviderMapping)
+		.where(eq(tables.modelProviderMapping.providerId, CARRIER_ID));
+	await db.delete(tables.model).where(eq(tables.model.id, "refused-url-model"));
+	await db.delete(tables.provider).where(eq(tables.provider.id, CARRIER_ID));
 });
 
 async function post(
@@ -179,6 +186,66 @@ it.each([
 		);
 		expect(answers[0].answer).toMatchObject({ status: 400 });
 		expect(findDifferences(answers)).toEqual([]);
+	},
+);
+
+it.each([false, true])(
+	"answers the same when a carrier's key is tested, with a time limit: %s",
+	async (limited) => {
+		const providerId = CARRIER_ID;
+		await db
+			.insert(tables.provider)
+			.values({ id: providerId, name: "Carrier", description: "Test" });
+		await db
+			.insert(tables.model)
+			.values({ id: "refused-url-model", family: "test" });
+		await db.insert(tables.modelProviderMapping).values({
+			providerId,
+			modelId: "refused-url-model",
+			externalId: "upstream-model",
+			source: "airside",
+			apiFormat: "openai-chat-completions",
+			status: "active",
+		});
+		await db
+			.insert(tables.providerCompany)
+			.values({ id: "refused-url-company", name: "Test Carrier" });
+		const test = async (customBaseUrl: string) => {
+			await db.delete(tables.providerClaim);
+			await cdb.insert(tables.providerClaim).values({
+				providerCompanyId: "refused-url-company",
+				providerId,
+				kind: "custom",
+				matchedDomain: "example.com",
+				status: "active",
+				customBaseUrl,
+			});
+			return await validateAirsideKey(
+				providerId,
+				"test-token",
+				undefined,
+				null,
+				limited ? { abortSignal: AbortSignal.timeout(60_000) } : {},
+			);
+		};
+		const answers = await answerRefusedUrls(
+			network,
+			["text", "lookup", "request", "rebind"],
+			"/v1",
+			({ url }) => test(url),
+		);
+		expect(answers[0].answer).toMatchObject({ valid: false });
+		expect(findDifferences(answers)).toEqual([]);
+		expect(
+			answers.filter(
+				({ name, connections }) =>
+					connections.length > 0 && !name.includes("redirect"),
+			),
+		).toEqual([]);
+
+		network.reset();
+		await test(`https://${PUBLIC_HOST}/v1`);
+		expect(network.connections).toEqual([PUBLIC_HOST]);
 	},
 );
 

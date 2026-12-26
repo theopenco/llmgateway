@@ -26,9 +26,11 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import {
 	answerRefusedUrls,
 	findDifferences,
+	INTERNAL_ADDRESS,
 	PUBLIC_HOST,
 	startFakeNetwork,
 } from "@llmgateway/shared/fake-network";
+import { assertSafeProviderUrl } from "@llmgateway/shared/url-safety-node";
 
 import { app } from "./app.js";
 import { resetKeyHealth } from "./lib/api-key-health.js";
@@ -59,8 +61,6 @@ const PNG = Buffer.from(
 const PASSED_ON: RefusalStage[] = ["text", "lookup"];
 /** The gateway checks the URL and requests it. */
 const REQUESTED: RefusalStage[] = ["text", "lookup", "request", "rebind"];
-/** The gateway requests a stored base URL, whose text was checked when saved. */
-const STORED: RefusalStage[] = ["lookup", "request"];
 
 interface Payload {
 	path: string;
@@ -539,9 +539,13 @@ describe("one message for refused URLs", () => {
 	it.each(BASE_URL_ROUTES)(
 		"answers the same for a base URL in %s",
 		async (_name, { path, provider, body }) => {
-			await expectOneAnswer(STORED, "", async ({ url }) => {
+			await expectOneAnswer(REQUESTED, "", async ({ stage, url }) => {
 				await db.delete(tables.log);
 				await saveKey(provider, url);
+				if (stage === "rebind") {
+					// The name was fine when the key was saved.
+					await assertSafeProviderUrl(url);
+				}
 				const answer = await readAnswer(await send(path, body));
 				// A video request that could not be sent has no log row.
 				const logs = await readLogErrors(path === "/v1/videos" ? 0 : 1);
@@ -569,7 +573,7 @@ describe("one message for refused URLs", () => {
 		async (stream) => {
 			const answers = await answerRefusedUrls(
 				network,
-				STORED,
+				["text", "lookup", "request"],
 				"",
 				async ({ url }) => {
 					resetKeyHealth();
@@ -587,8 +591,13 @@ describe("one message for refused URLs", () => {
 
 	it("requests any base URL with the guard off", async () => {
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
-		await saveKey(CHAT.provider, "https://internal-service.example");
-		expect((await send(CHAT.path, CHAT.body)).status).toBe(200);
+		for (const url of [
+			"https://internal-service.example",
+			`https://${INTERNAL_ADDRESS}`,
+		]) {
+			await saveKey(CHAT.provider, url);
+			expect((await send(CHAT.path, CHAT.body)).status, url).toBe(200);
+		}
 		await saveKey(CHAT.provider, harness.mockServerUrl);
 		expect((await send(CHAT.path, CHAT.body)).status).toBe(200);
 	});
