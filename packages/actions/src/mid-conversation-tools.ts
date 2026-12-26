@@ -1,0 +1,107 @@
+import type {
+	AnthropicMessage,
+	BaseMessage,
+	ProviderId,
+	ProviderModelMapping,
+} from "@llmgateway/models";
+
+/** Lets a `tool_addition` block carry the whole tool definition. */
+export const INLINE_TOOLS_BETA = "inline-tools-2026-09-15";
+
+/**
+ * Whether the upstream can add a tool at a point in the conversation, so that
+ * neither the cached prefix nor the earlier turns change.
+ *
+ * - OpenAI's Responses API takes an `additional_tools` item on every model.
+ *   Other hosts of the API are unverified.
+ * - Claude takes a `tool_addition` block that carries the definition, on
+ *   mappings that declare `midConversationTools`. AWS Bedrock and Vertex accept
+ *   only references to a tool declared in `tools`, and declaring it there
+ *   changes the prefix.
+ */
+export function addsToolsInPlace(
+	usedProvider: ProviderId,
+	mapping: ProviderModelMapping | undefined,
+	usesResponsesApi: boolean,
+): boolean {
+	if (mapping?.providerId !== usedProvider) {
+		return false;
+	}
+	if (usedProvider === "openai") {
+		return usesResponsesApi;
+	}
+	return (
+		(usedProvider === "anthropic" || usedProvider === "azure-anthropic") &&
+		mapping.midConversationTools === true
+	);
+}
+
+/** Drops the `loads_tools` names `keep` rejects; those tools load eagerly. */
+export function filterToolLoads(
+	messages: BaseMessage[],
+	keep: (name: string) => boolean,
+): BaseMessage[] {
+	return messages.map((message) => {
+		if (message.loads_tools === undefined) {
+			return message;
+		}
+		const { loads_tools: names, ...rest } = message;
+		const kept = names.filter(keep);
+		return kept.length > 0 ? { ...rest, loads_tools: kept } : rest;
+	});
+}
+
+/**
+ * Turns `loads_tools` into `tool_addition` system messages. Anthropic accepts
+ * one only right after a user turn and before an assistant turn or the end, so
+ * an addition moves on to the next such place.
+ *
+ * @returns The messages, and the names placed: every other tool still has to go
+ *   in the top-level `tools`.
+ */
+export function placeAnthropicToolAdditions(
+	messages: Array<AnthropicMessage & { loads_tools?: string[] }>,
+	definitions: ReadonlyMap<string, Record<string, unknown>>,
+): { messages: AnthropicMessage[]; placed: Set<string> } {
+	const result: AnthropicMessage[] = [];
+	const placed = new Set<string>();
+	let pending: string[] = [];
+
+	const placePending = () => {
+		if (
+			pending.length === 0 ||
+			result.filter((message) => message.role !== "system").at(-1)?.role !==
+				"user"
+		) {
+			return;
+		}
+		result.push({
+			role: "system",
+			content: pending.map((name) => ({
+				type: "tool_addition",
+				tool: { type: "tool_definition", definition: definitions.get(name) },
+			})),
+		});
+		pending.forEach((name) => placed.add(name));
+		pending = [];
+	};
+
+	for (const { loads_tools: names, ...message } of messages) {
+		if (message.role === "assistant") {
+			placePending();
+		}
+		result.push(message);
+		for (const name of names ?? []) {
+			if (
+				definitions.has(name) &&
+				!placed.has(name) &&
+				!pending.includes(name)
+			) {
+				pending.push(name);
+			}
+		}
+	}
+	placePending();
+
+	return { messages: result, placed };
+}

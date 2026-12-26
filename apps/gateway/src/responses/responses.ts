@@ -623,18 +623,30 @@ responses.post("/", async (c) => {
 
 	// Clients using the Responses tool registry (Codex 0.144+) declare their
 	// tools as an `additional_tools` input item instead of the top-level `tools`
-	// array. Lift them out before the input becomes chat messages.
+	// array. Every tool goes on the chat request's `tools`; the message a later
+	// item follows names the ones it adds, so providers that can add tools
+	// mid-conversation do so in place. The items stay in the stored input.
 	const additionalTools = extractAdditionalTools(inputItems);
-	inputItems = additionalTools.items;
 	const toolRegistry = additionalTools.registry;
+	const declaredToolNames = new Set(
+		(req.tools ?? []).flatMap((tool: Record<string, unknown>) =>
+			typeof tool.name === "string" ? [tool.name] : [],
+		),
+	);
 	if (additionalTools.tools.length > 0) {
-		req.tools = [...(req.tools ?? []), ...additionalTools.tools];
+		req.tools = [
+			...(req.tools ?? []),
+			...additionalTools.tools.filter(
+				(tool) => !declaredToolNames.has(tool.name as string),
+			),
+		];
 	}
 
 	// Convert Responses API input to chat completions messages
 	const messages = convertResponsesInputToMessages(
 		inputItems as Parameters<typeof convertResponsesInputToMessages>[0],
 		req.instructions,
+		declaredToolNames,
 	);
 
 	// Convert tools format: Responses API has name/description/parameters at top level,

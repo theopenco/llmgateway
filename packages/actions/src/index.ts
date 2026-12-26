@@ -3,6 +3,7 @@ export * from "./airside-gateway-inference.js";
 export * from "./airside-proof-deployment.js";
 export * from "./anthropic-thinking.js";
 export * from "./anthropic-tool-search.js";
+export * from "./mid-conversation-tools.js";
 export * from "./transform-anthropic-messages.js";
 export * from "./parse-data-url.js";
 export * from "./parse-tool-call-arguments.js";

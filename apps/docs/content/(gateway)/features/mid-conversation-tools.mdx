@@ -1,0 +1,80 @@
+---
+title: Mid-Conversation Tools
+description: Add tools partway through a conversation, for example when an agent loads a skill, without declaring them all up front or losing the prompt cache.
+icon: Wrench
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+
+An agent with many skills cannot declare every tool on the first request. On `/v1/responses`, append an `additional_tools` item to `input` at the point where the tools become available, such as right after the result of your skill loader:
+
+```json
+{
+	"model": "anthropic/claude-opus-4-8",
+	"tools": [{ "type": "function", "name": "load_skill", "parameters": {} }],
+	"input": [
+		{ "role": "user", "content": "Look up customer Bob." },
+		{
+			"type": "function_call",
+			"call_id": "call_1",
+			"name": "load_skill",
+			"arguments": "{\"name\":\"crm\"}"
+		},
+		{
+			"type": "function_call_output",
+			"call_id": "call_1",
+			"output": "CRM skill loaded."
+		},
+		{
+			"type": "additional_tools",
+			"role": "developer",
+			"tools": [
+				{
+					"type": "function",
+					"name": "get_customer",
+					"description": "Look up a customer by name.",
+					"parameters": {
+						"type": "object",
+						"properties": { "name": { "type": "string" } },
+						"required": ["name"]
+					}
+				}
+			]
+		}
+	]
+}
+```
+
+The model can call `get_customer` from that point on. Keep the item at the same position on later requests, or use `previous_response_id`, which replays it for you. A stored `conversation` does not keep it: send the tools again on each request.
+
+## In place or up front
+
+| Upstream                                       | What it receives                                                        | Cached prefix |
+| ---------------------------------------------- | ----------------------------------------------------------------------- | ------------- |
+| OpenAI, on its Responses API                   | The `additional_tools` item at its position                             | Kept          |
+| Claude on Anthropic, where the model allows it | A `tool_addition` block after the user turn or tool result it follows   | Kept          |
+| Everything else                                | The tools in the top-level `tools`, as if declared on the first request | Rewritten     |
+
+In place, the earlier turns stay exactly as the model saw them. Claude accepts tool additions from Claude Opus 4.8 on, with [some exceptions](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#mid-conversation-tool-changes); some deployments on Microsoft Foundry take them too. AWS Bedrock and Google Cloud cannot take a new definition mid-conversation.
+
+<Callout type="info">
+	Pin the provider (`anthropic/claude-opus-4-8`) when the cache matters. A model
+	ID without a provider can route to an upstream that needs the tools up front.
+</Callout>
+
+A tool goes up front everywhere when `tool_choice` names it, when it is also in `tools`, or when the conversation calls it before the item that adds it.
+
+## Chat completions
+
+`/v1/chat/completions` has no such item. Declare every tool in `tools` and list the late ones in `loads_tools` on the message they follow:
+
+```json
+{
+	"role": "tool",
+	"tool_call_id": "call_1",
+	"content": "CRM skill loaded.",
+	"loads_tools": ["get_customer"]
+}
+```
+
+On `/v1/messages`, use [tool search](/features/anthropic-endpoint#tool-search) with `defer_loading`.

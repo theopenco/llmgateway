@@ -1,4 +1,4 @@
-import { THINKING_BINDING_BETA } from "@llmgateway/actions";
+import { INLINE_TOOLS_BETA, THINKING_BINDING_BETA } from "@llmgateway/actions";
 
 import type {
 	AnthropicRequestBody,
@@ -67,6 +67,15 @@ export function anthropicToolBetas(
 		)
 	) {
 		betas.push("web-fetch-2025-09-10");
+	}
+	if (
+		(requestBody as AnthropicRequestBody).messages.some(
+			(message) =>
+				message.role === "system" &&
+				message.content.some((block) => block.type === "tool_addition"),
+		)
+	) {
+		betas.push(INLINE_TOOLS_BETA);
 	}
 	return betas;
 }

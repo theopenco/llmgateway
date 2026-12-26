@@ -880,6 +880,12 @@ export interface ProviderModelMapping {
 	 */
 	midConversationSystem?: boolean;
 	/**
+	 * Whether this Claude mapping's upstream accepts a `tool_addition` block that
+	 * carries the tool definition. When unset, tools added mid-conversation are
+	 * declared up front instead, which changes the cached prefix.
+	 */
+	midConversationTools?: boolean;
+	/**
 	 * Test skip/only functionality
 	 */
 	test?: "skip" | "only";
