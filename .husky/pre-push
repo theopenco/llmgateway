@@ -11,4 +11,4 @@ $refs
 EOF
 
 # A pushed commit is public, also when a later one removes the key.
-printf '%s\n' "$refs" | node scripts/check-gateway-keys.mjs --push
+printf '%s\n' "$refs" | node scripts/check-gateway-keys.mjs --push "$1"

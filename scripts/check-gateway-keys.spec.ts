@@ -49,7 +49,12 @@ function commit(file: string, content: string): string {
 
 const checkFiles = () => run("node", [SCRIPT], repo);
 const checkPush = (head: string, ref = "refs/heads/topic") =>
-	run("node", [SCRIPT, "--push"], repo, `${ref} ${head} ${ref} ${NO_COMMIT}\n`);
+	run(
+		"node",
+		[SCRIPT, "--push", "origin"],
+		repo,
+		`${ref} ${head} ${ref} ${NO_COMMIT}\n`,
+	);
 
 beforeEach(() => {
 	repo = mkdtempSync(join(tmpdir(), "check-gateway-keys-"));
@@ -121,6 +126,35 @@ describe("check-gateway-keys", () => {
 		expect(checkPush(head)).toEqual({ status: 0, output: "" });
 	});
 
+	it("still checks commits that only another remote has", () => {
+		const head = commit("config.txt", createApiKey());
+		git("update-ref", "refs/remotes/private/topic", head);
+
+		expect(checkPush(head).status).toBe(1);
+	});
+
+	it("checks binary files, first commits and lines that look like a header", () => {
+		git("config", "log.showRoot", "false");
+		git("checkout", "--quiet", "--orphan", "first");
+		const first = commit("key.bin", `\0${createApiKey()}\n`);
+		expect(checkFiles().status).toBe(1);
+		expect(checkPush(first).status).toBe(1);
+
+		git("update-ref", "refs/remotes/origin/first", first);
+		const header = commit("list.txt", `++ ${createApiKey()}\n`);
+		expect(checkPush(header).status).toBe(1);
+	});
+
+	it("does not print a key in a file name", () => {
+		const key = createApiKey();
+		const head = commit(`${key}.txt`, `${key}\n`);
+
+		for (const { status, output } of [checkFiles(), checkPush(head)]) {
+			expect(status).toBe(1);
+			expect(output).not.toContain(key.slice(-40));
+		}
+	});
+
 	it("lets a push that deletes a branch through", () => {
 		expect(checkPush(NO_COMMIT)).toEqual({ status: 0, output: "" });
 	});
@@ -130,7 +164,7 @@ describe("pre-push hook", () => {
 	const hook = (head: string, remoteRef: string) =>
 		run(
 			"sh",
-			["-e", PRE_PUSH],
+			["-e", PRE_PUSH, "origin"],
 			repo,
 			`refs/heads/topic ${head} ${remoteRef} ${NO_COMMIT}\n`,
 		);

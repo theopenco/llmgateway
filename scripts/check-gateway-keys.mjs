@@ -3,9 +3,10 @@
  * Finds LLM Gateway API keys and master keys in the repository. General secret
  * scanners do not know their format.
  *
- *   node scripts/check-gateway-keys.mjs         every tracked file
- *   node scripts/check-gateway-keys.mjs --push  the commits about to be pushed;
- *                                               reads git's pre-push lines
+ *   node scripts/check-gateway-keys.mjs                  every tracked file
+ *   node scripts/check-gateway-keys.mjs --push <remote>  the commits that remote
+ *                       does not have yet; reads the lines git gives a pre-push
+ *                       hook
  *
  * The format is `shortid(40)` (packages/db/src/schema.ts) behind the production
  * prefixes in packages/shared/src/api-key-hash.ts. Change it here when the length
@@ -37,14 +38,14 @@ async function runGit(args, onLine, allowedCodes = [0]) {
 	}
 	const code = await closed;
 	if (!allowedCodes.includes(code)) {
-		throw new Error(`git ${args[0]} ended with code ${code}`);
+		throw new Error(`git ${args.join(" ")} ended with code ${code}`);
 	}
 }
 
 async function checkTrackedFiles() {
 	const found = [];
 	await runGit(
-		["grep", "-I", "-n", "-E", "(llmgtwy|llmgmk)_[0-9A-Za-z]{40}"],
+		["grep", "-a", "-n", "-E", "(llmgtwy|llmgmk)_[0-9A-Za-z]{40}"],
 		(line) => {
 			const [file, lineNumber] = line.split(":", 2);
 			for (const prefix of findKeyPrefixes(line)) {
@@ -57,7 +58,7 @@ async function checkTrackedFiles() {
 	return found;
 }
 
-async function checkPushedCommits() {
+async function checkPushedCommits(remote) {
 	const heads = [];
 	for await (const line of createInterface({ input: process.stdin })) {
 		const head = line.split(" ")[1];
@@ -73,26 +74,38 @@ async function checkPushedCommits() {
 	const found = [];
 	let commit = "";
 	let file = "";
+	// Inside a hunk each line has a sign or a space in front, so what the headers
+	// look like can be told from added text such as "++ b/file".
+	let inHunk = false;
 	await runGit(
 		[
+			"-c",
+			"log.showRoot=true",
 			"log",
 			"--patch",
 			"--cc",
 			"--unified=0",
+			"--text",
 			"--no-color",
 			"--no-ext-diff",
 			"--no-textconv",
 			"--format=commit %h",
 			...heads,
 			"--not",
-			"--remotes",
+			// Another remote may be private, so its commits still count as new.
+			`--remotes=${remote}`,
 		],
 		(line) => {
 			if (line.startsWith("commit ")) {
 				commit = line.slice("commit ".length);
-			} else if (line.startsWith("+++ ")) {
+				inHunk = false;
+			} else if (line.startsWith("diff --")) {
+				inHunk = false;
+			} else if (line.startsWith("@@")) {
+				inHunk = true;
+			} else if (!inHunk && line.startsWith("+++ ")) {
 				file = line.slice("+++ ".length).replace(/^b\//, "");
-			} else if (/^ ?\+/.test(line)) {
+			} else if (inHunk && /^ ?\+/.test(line)) {
 				for (const prefix of findKeyPrefixes(line)) {
 					found.push(`${file} in commit ${commit} (${prefix}…)`);
 				}
@@ -103,13 +116,14 @@ async function checkPushedCommits() {
 }
 
 const found = process.argv.includes("--push")
-	? await checkPushedCommits()
+	? await checkPushedCommits(process.argv.at(-1))
 	: await checkTrackedFiles();
 
 if (found.length > 0) {
 	console.error("Found what looks like a real LLM Gateway key:");
 	for (const place of new Set(found)) {
-		console.error(` - ${place}`);
+		// A file name can hold a key too.
+		console.error(` - ${place.replace(KEY, "$1…")}`);
 	}
 	console.error(
 		"Remove it, also from the commits that are not pushed yet, and roll the key if it was ever shared.",
