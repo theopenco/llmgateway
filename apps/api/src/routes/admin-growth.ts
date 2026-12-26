@@ -10,6 +10,7 @@ import {
 import {
 	canUseMailbox,
 	logCrmMail,
+	notRecorded,
 	salesAddress,
 	SENT_NOT_LOGGED,
 	sharedMailbox,
@@ -1493,6 +1494,8 @@ const mailConfig = createRoute({
 							dailyLimit: z.number(),
 							sentToday: z.number(),
 							problem: z.string().nullable(),
+							// Set when no live send may go out, on either route.
+							mailboxProblem: z.string().nullable(),
 						})
 						.openapi({}),
 				},
@@ -1501,6 +1504,31 @@ const mailConfig = createRoute({
 		},
 	},
 });
+
+/**
+ * Why no live Growth email may go out, on either route: with no Gmail mailbox
+ * connected, the send guard has no recent mail to check.
+ */
+async function mailboxProblem(): Promise<string | null> {
+	if (growthMailConfig().mode === "dry_run") {
+		return null;
+	}
+	const connected = await db.query.crmIntegration.findFirst({
+		columns: { id: true },
+		where: { provider: "gmail" },
+	});
+	return connected
+		? null
+		: "Growth emails need a connected Gmail mailbox: without one, recent mail with this contact cannot be checked. Connect a mailbox in the CRM settings first.";
+}
+
+/** A missing requirement, not a guard warning: no override lifts it. */
+async function refuseWithoutMailbox(): Promise<void> {
+	const problem = await mailboxProblem();
+	if (problem) {
+		throw new HTTPException(409, { message: problem });
+	}
+}
 
 // Every growth email that really goes out counts, Resend or Gmail.
 function liveSendsSince(now: Date) {
@@ -1708,11 +1736,12 @@ function unconfirmedSendRef(sendId: string): string {
 /**
  * Keeps the address of a send that got no clear answer, so confirming it
  * later credits the right person even when the target's address has changed.
+ * False when it could not be saved; the caller then says so.
  */
 async function noteUnconfirmedSend(
 	input: DeliveryInput,
 	sendId: string,
-): Promise<void> {
+): Promise<boolean> {
 	try {
 		await db
 			.insert(tables.growthTouch)
@@ -1727,12 +1756,13 @@ async function noteUnconfirmedSend(
 			})
 			// A retry reuses the attempt; the first address is the one to keep.
 			.onConflictDoNothing();
+		return true;
 	} catch (error) {
-		// The caller still has to report the unclear send itself.
 		logger.error("Unconfirmed outreach send could not be noted", {
 			prospectId: input.prospect.id,
 			error: errorClass(error),
 		});
+		return false;
 	}
 }
 
@@ -1780,14 +1810,15 @@ async function deliverViaResend(
 					),
 				);
 		}
-		if (reservation && delivered === "unknown") {
-			await noteUnconfirmedSend(input, reservation.id);
-		}
+		const noted =
+			reservation && delivered === "unknown"
+				? await noteUnconfirmedSend(input, reservation.id)
+				: true;
 		if (error instanceof OutreachSendError) {
 			if (reservation && delivered === "unknown") {
 				throw new UnconfirmedAttemptError(
 					reservation.id,
-					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.`,
+					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.${noted ? "" : notRecorded("the Resend logs")}`,
 					502,
 				);
 			}
@@ -1912,8 +1943,14 @@ async function deliverViaGmail(
 		// free again. Without a clear answer the lock stays: the email may have
 		// been sent.
 		if (error instanceof GmailSendUnconfirmedError) {
-			await noteUnconfirmedSend(input, reserved.id);
-			throw new UnconfirmedAttemptError(reserved.id, error.message, 502);
+			const noted = await noteUnconfirmedSend(input, reserved.id);
+			throw new UnconfirmedAttemptError(
+				reserved.id,
+				noted
+					? error.message
+					: `${error.message}${notRecorded(`the Sent folder of ${mailbox.accountEmail}`)} A second click at this step sends nothing until you say whether it went out.`,
+				502,
+			);
 		}
 		await db
 			.delete(tables.growthSend)
@@ -1926,6 +1963,7 @@ adminGrowth.openapi(mailConfig, async (c) => {
 	const config = growthMailConfig();
 	return c.json({
 		...config,
+		mailboxProblem: await mailboxProblem(),
 		replyTo: config.replyTo ?? c.get("user")?.email ?? null,
 		sentToday: await liveSendsToday(new Date()),
 	});
@@ -2053,6 +2091,7 @@ adminGrowth.openapi(sendEmail, async (c) => {
 			message: "This address unsubscribed; it was marked unsubscribed.",
 		});
 	}
+	await refuseWithoutMailbox();
 	// A reply that already reached the shared inbox stops the sequence first,
 	// and the guard below then refuses the send.
 	await syncGrowthReplies({ prospectIds: [id] });
@@ -2088,7 +2127,9 @@ adminGrowth.openapi(sendEmail, async (c) => {
 				noteOn: { prospectId: id },
 			});
 			await renewLock();
-			// The checks take a while; a colleague may have edited the target.
+			// The checks take a while; a colleague may have edited the target or
+			// disconnected the last mailbox.
+			await refuseWithoutMailbox();
 			await refuseIfChanged(prospect);
 			const step = prospect.sequenceStep + 1;
 			// Same key for the same step, so a double click or a retry mails once.

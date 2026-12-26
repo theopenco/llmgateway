@@ -5,9 +5,15 @@ type MailConfig =
 
 /** Why the Growth mail setup refuses a send now, or null. */
 export function mailConfigBlocker(
-	config: Pick<MailConfig, "mode" | "problem" | "sentToday" | "dailyLimit">,
+	config: Pick<
+		MailConfig,
+		"mode" | "problem" | "mailboxProblem" | "sentToday" | "dailyLimit"
+	>,
 	target: { viaCrm: boolean; holdsSlot: boolean },
 ): string | null {
+	if (config.mailboxProblem) {
+		return config.mailboxProblem;
+	}
 	// `problem` is about the Resend sender, which CRM mail does not use.
 	if (config.problem && !target.viaCrm) {
 		return config.problem;

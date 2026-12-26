@@ -935,9 +935,9 @@ export function buildRawMessage(mail: OutgoingMail): string {
 
 /** Gmail got the email but gave no clear answer, so it may have gone out. */
 export class GmailSendUnconfirmedError extends AdminOnlyHTTPException {
-	public constructor(mailbox: string) {
+	public constructor(mailbox: string, addition = "") {
 		super(502, {
-			message: `Gmail did not confirm this email, so it may have gone out. Check the Sent folder of ${mailbox} before sending it again.`,
+			message: `Gmail did not confirm this email, so it may have gone out. Check the Sent folder of ${mailbox} before sending it again.${addition}`,
 		});
 	}
 }

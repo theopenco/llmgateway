@@ -40,6 +40,8 @@ export function ReplyForm({
 	const [context, setContext] = useState("");
 	const [sending, setSending] = useState(false);
 	const [blocked, setBlocked] = useState<string | null>(null);
+	// Stays in place: a toast is gone before an unclear send is read.
+	const [sendError, setSendError] = useState<string | null>(null);
 	const [generating, setGenerating] = useState(false);
 	const fetchClient = useFetchClient();
 
@@ -86,6 +88,7 @@ export function ReplyForm({
 
 		setSending(true);
 		setBlocked(null);
+		setSendError(null);
 		try {
 			const { data, error } = await fetchClient.POST(
 				"/admin/contact-submissions/{id}/reply",
@@ -110,7 +113,7 @@ export function ReplyForm({
 					typeof error === "object" && "message" in error
 						? (error as { message: string }).message
 						: "Failed to send reply";
-				toast.error(msg);
+				setSendError(msg);
 				return;
 			}
 
@@ -123,10 +126,10 @@ export function ReplyForm({
 				setSubject("");
 				setBody("");
 			} else {
-				toast.error(data?.message ?? "Failed to send reply");
+				setSendError(data?.message ?? "Failed to send reply");
 			}
 		} catch (err) {
-			toast.error(err instanceof Error ? err.message : "Failed to send reply");
+			setSendError(err instanceof Error ? err.message : "Failed to send reply");
 		} finally {
 			setSending(false);
 		}
@@ -188,6 +191,12 @@ export function ReplyForm({
 						className="mt-1 max-h-[400px] overflow-y-auto"
 					/>
 				</div>
+
+				{sendError ? (
+					<p role="alert" className="text-sm text-destructive">
+						{sendError}
+					</p>
+				) : null}
 
 				{blocked ? (
 					<SendGuardOverride

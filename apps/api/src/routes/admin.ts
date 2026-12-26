@@ -50,6 +50,7 @@ import {
 	CONTACT_ADDRESS,
 	logCrmMail,
 	noteUnconfirmedMail,
+	notRecorded,
 	sendCrmMail,
 	SENT_NOT_LOGGED,
 	sharedMailbox,
@@ -15988,7 +15989,7 @@ async function sendAdminEmail(input: {
 				warning: null,
 			};
 		}
-		await noteUnconfirmedMail({
+		const noted = await noteUnconfirmedMail({
 			accountIds: input.accountIds,
 			from: fromEmail,
 			recipients: [to],
@@ -15998,8 +15999,7 @@ async function sendAdminEmail(input: {
 		});
 		return {
 			success: false,
-			message:
-				"Resend did not confirm this email, so it may have gone out. Check the Resend logs before sending it again.",
+			message: `Resend did not confirm this email, so it may have gone out. Check the Resend logs before sending it again.${noted ? "" : notRecorded("the Resend logs")}`,
 			warning: null,
 		};
 	}
