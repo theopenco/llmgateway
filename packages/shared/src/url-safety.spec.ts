@@ -108,6 +108,12 @@ describe("assertSafeUserUrl", () => {
 		["https://metadata.google.internal/x", "internal host name"],
 		["https://foo.internal/x.png", "internal host name"],
 		["https://service.local/x.png", "internal host name"],
+		["https://localhost.:7777", "internal host name"],
+		["https://metadata./x", "internal host name"],
+		["https://metadata.google.internal./x", "internal host name"],
+		["https://FOO.internal./x.png", "internal host name"],
+		["https://service.local./x.png", "internal host name"],
+		["https://service.localhost./x.png", "internal host name"],
 		["https://127.0.0.1:7777", "disallowed address"],
 		["https://169.254.169.254/latest/meta-data", "disallowed address"],
 		["https://10.0.0.5/a.jpg", "disallowed address"],
@@ -126,6 +132,11 @@ describe("assertSafeUserUrl", () => {
 		expect(error.message).toBe(REFUSED_URL_MESSAGE);
 		expect(error.refusal).toMatchObject({ reason });
 	});
+});
+
+it("keeps a dot at the end of a public host", () => {
+	const url = "https://api.example.com./v1";
+	expect(assertSafeUserUrl(url).href).toBe(url);
 });
 
 describe("isProviderUrlGuardEnabled", () => {

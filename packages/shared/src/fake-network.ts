@@ -5,6 +5,7 @@ import dnsPromises from "node:dns/promises";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:https";
 import { syncBuiltinESMExports } from "node:module";
+import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
@@ -20,7 +21,7 @@ import type { AddressInfo } from "node:net";
 export const PUBLIC_HOST = "public-host.example";
 /** Answers every path below it with a redirect to an internal name. */
 const REDIRECT_ORIGIN = `https://${PUBLIC_HOST}/redirect`;
-const INTERNAL_ADDRESS = "10.20.30.40";
+export const INTERNAL_ADDRESS = "10.20.30.40";
 const PUBLIC: LookupAddress = { address: "8.8.8.8", family: 4 };
 const INTERNAL: LookupAddress = { address: INTERNAL_ADDRESS, family: 4 };
 
@@ -88,6 +89,7 @@ export function refusedUrlCases(path = "/file"): RefusedUrlCase[] {
 		text("a plain IPv6 address", "https://[fd00::1234]"),
 		text("an IPv4 address inside IPv6", `https://[::ffff:${INTERNAL_ADDRESS}]`),
 		text("localhost", "https://localhost"),
+		text("localhost with a dot at the end", "https://localhost."),
 		text("http", `http://${PUBLIC_HOST}`),
 		text("another protocol", `ftp://${PUBLIC_HOST}`),
 		lookup("a lookup that fails", "https://failing-lookup.example"),
@@ -188,7 +190,7 @@ export async function startFakeNetwork(
 			"-addext",
 			`subjectAltName=${Object.keys(NAMES)
 				.map((name) => `DNS:${name}`)
-				.join(",")},IP:${INTERNAL_ADDRESS}`,
+				.join(",")},IP:${INTERNAL_ADDRESS},IP:127.0.0.1`,
 		],
 		{ stdio: "ignore" },
 	);
@@ -272,7 +274,8 @@ export async function startFakeNetwork(
 	Reflect.set(tls, "connect", (...args: unknown[]) => {
 		const options = args[0] as tls.ConnectionOptions;
 		const host = String(options.host);
-		const isLiteral = host.includes(INTERNAL_ADDRESS);
+		// Every plain address but the ones this machine really uses.
+		const isLiteral = isIP(host) !== 0 && !/^(127\.|::1$)/.test(host);
 		if (!isFake(host) && !isLiteral) {
 			return Reflect.apply(original.connect, tls, args);
 		}

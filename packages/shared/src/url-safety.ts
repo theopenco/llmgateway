@@ -248,9 +248,11 @@ export function assertSafeUserUrl(rawUrl: string): URL {
 	if (url.protocol !== "https:") {
 		throw new RefusedUrlError({ reason: "not https", host });
 	}
+	// "name." is the absolute form of "name".
+	const name = host.replace(/\.$/, "");
 	if (
-		BLOCKED_HOSTS.has(host) ||
-		BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))
+		BLOCKED_HOSTS.has(name) ||
+		BLOCKED_HOST_SUFFIXES.some((suffix) => name.endsWith(suffix))
 	) {
 		throw new RefusedUrlError({ reason: "internal host name", host });
 	}

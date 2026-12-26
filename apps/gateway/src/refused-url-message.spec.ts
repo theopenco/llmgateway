@@ -15,6 +15,7 @@ import {
 	encryptProviderKeyForStorage,
 	runProviderKeySmokeTest,
 	withRefusedUrlContext,
+	resetVertexApiKeyProjectCache,
 } from "@llmgateway/actions";
 import { db, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -26,9 +27,11 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import {
 	answerRefusedUrls,
 	findDifferences,
+	INTERNAL_ADDRESS,
 	PUBLIC_HOST,
 	startFakeNetwork,
 } from "@llmgateway/shared/fake-network";
+import { assertSafeProviderUrl } from "@llmgateway/shared/url-safety-node";
 
 import { app } from "./app.js";
 import { resetKeyHealth } from "./lib/api-key-health.js";
@@ -59,8 +62,6 @@ const PNG = Buffer.from(
 const PASSED_ON: RefusalStage[] = ["text", "lookup"];
 /** The gateway checks the URL and requests it. */
 const REQUESTED: RefusalStage[] = ["text", "lookup", "request", "rebind"];
-/** The gateway requests a stored base URL, whose text was checked when saved. */
-const STORED: RefusalStage[] = ["lookup", "request"];
 
 interface Payload {
 	path: string;
@@ -254,9 +255,19 @@ const CHAT = {
 	},
 };
 
+/** Tokens the mock provider accepts. */
+const PROVIDER_TOKENS = ["vertex-test-token", "google-test-key"];
+
+const VERTEX_CHAT = {
+	...CHAT,
+	provider: "google-vertex",
+	body: { ...CHAT.body, model: "google-vertex/gemini-3.5-flash" },
+};
+
 const BASE_URL_ROUTES: [string, Payload][] = [
 	["chat", CHAT],
 	["a chat stream", { ...CHAT, body: { ...CHAT.body, stream: true } }],
+	["chat on a key that names its project", VERTEX_CHAT],
 	[
 		"messages",
 		{ ...CHAT, path: "/v1/messages", body: { ...CHAT.body, max_tokens: 10 } },
@@ -436,16 +447,18 @@ describe("one message for refused URLs", () => {
 		vi.unstubAllEnvs();
 	});
 
-	async function saveKey(provider: string, baseUrl: string) {
-		const id = `refused-url-${provider}`;
+	async function saveKey(provider: string, baseUrl: string, count = 1) {
 		await db.delete(tables.providerKey);
-		await db.insert(tables.providerKey).values({
-			id,
-			provider,
-			organizationId: "org-id",
-			baseUrl,
-			...encryptProviderKeyForStorage("provider-token", id, "org-id"),
-		});
+		for (let index = 0; index < count; index++) {
+			const id = `refused-url-${provider}-${index}`;
+			await db.insert(tables.providerKey).values({
+				id,
+				provider,
+				organizationId: "org-id",
+				baseUrl,
+				...encryptProviderKeyForStorage(PROVIDER_TOKENS[index], id, "org-id"),
+			});
+		}
 		await clearCache();
 	}
 
@@ -462,6 +475,7 @@ describe("one message for refused URLs", () => {
 			path,
 			async (testCase) => {
 				resetKeyHealth();
+				resetVertexApiKeyProjectCache();
 				const warn = vi.spyOn(logger, "warn");
 				const answer = await request(testCase);
 				lines[testCase.name] = warn.mock.calls
@@ -539,9 +553,13 @@ describe("one message for refused URLs", () => {
 	it.each(BASE_URL_ROUTES)(
 		"answers the same for a base URL in %s",
 		async (_name, { path, provider, body }) => {
-			await expectOneAnswer(STORED, "", async ({ url }) => {
+			await expectOneAnswer(REQUESTED, "", async ({ stage, url }) => {
 				await db.delete(tables.log);
 				await saveKey(provider, url);
+				if (stage === "rebind") {
+					// The name was fine when the key was saved.
+					await assertSafeProviderUrl(url);
+				}
 				const answer = await readAnswer(await send(path, body));
 				// A video request that could not be sent has no log row.
 				const logs = await readLogErrors(path === "/v1/videos" ? 0 : 1);
@@ -569,7 +587,7 @@ describe("one message for refused URLs", () => {
 		async (stream) => {
 			const answers = await answerRefusedUrls(
 				network,
-				STORED,
+				["text", "lookup", "request"],
 				"",
 				async ({ url }) => {
 					resetKeyHealth();
@@ -585,10 +603,38 @@ describe("one message for refused URLs", () => {
 		},
 	);
 
+	it("connects to no refused base URL when it retries on another key", async () => {
+		const attempts: number[] = [];
+		const answers = await answerRefusedUrls(
+			network,
+			["text", "lookup"],
+			"",
+			async ({ url }) => {
+				resetKeyHealth();
+				resetVertexApiKeyProjectCache();
+				await db.delete(tables.log);
+				await saveKey(VERTEX_CHAT.provider, url, 2);
+				const response = await send(VERTEX_CHAT.path, VERTEX_CHAT.body, true);
+				attempts.push(
+					(await waitForLogs(1))[0].routingMetadata?.routing?.length ?? 0,
+				);
+				return await readAnswer(response);
+			},
+		);
+		expect(findDifferences(answers)).toEqual([]);
+		expect(Math.min(...attempts)).toBe(2);
+		expect(answers.flatMap(({ connections }) => connections)).toEqual([]);
+	});
+
 	it("requests any base URL with the guard off", async () => {
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
-		await saveKey(CHAT.provider, "https://internal-service.example");
-		expect((await send(CHAT.path, CHAT.body)).status).toBe(200);
+		for (const url of [
+			"https://internal-service.example",
+			`https://${INTERNAL_ADDRESS}`,
+		]) {
+			await saveKey(CHAT.provider, url);
+			expect((await send(CHAT.path, CHAT.body)).status, url).toBe(200);
+		}
 		await saveKey(CHAT.provider, harness.mockServerUrl);
 		expect((await send(CHAT.path, CHAT.body)).status).toBe(200);
 	});

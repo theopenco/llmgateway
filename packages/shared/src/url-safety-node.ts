@@ -9,7 +9,7 @@ import { lookup as lookupCallback } from "node:dns";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
-import { Agent, fetch as undiciFetch } from "undici";
+import { Agent, Dispatcher1Wrapper, fetch as undiciFetch } from "undici";
 
 import { postQuantumOnlyTls } from "./post-quantum-tls.js";
 import {
@@ -22,6 +22,7 @@ import {
 
 import type { LookupAddress, LookupAllOptions } from "node:dns";
 import type { LookupFunction } from "node:net";
+import type { Dispatcher } from "undici";
 
 /** getaddrinfo codes meaning the name has no usable record. */
 const NO_DNS_RECORD_CODES = new Set(["ENOTFOUND", "ENODATA"]);
@@ -205,6 +206,29 @@ function getSafeUserUrlAgent(): Agent {
 	return safeUserUrlAgent;
 }
 
+let safeProviderDispatcher: Dispatcher | undefined;
+
+/**
+ * `fetchSafeUserUrl` for a request to a customer's or a carrier's provider. It
+ * uses the built-in `fetch`, which also sends a `FormData` body.
+ */
+export async function fetchSafeProviderUrl(
+	input: string | URL | Request,
+	init?: RequestInit,
+): Promise<Response> {
+	const url = assertSafeUserUrl(
+		input instanceof Request ? input.url : input.toString(),
+	);
+	// The built-in fetch may bundle an undici without v8's handler API.
+	safeProviderDispatcher ??= new Dispatcher1Wrapper(getSafeUserUrlAgent());
+	const requestInit = {
+		...init,
+		redirect: "error",
+		dispatcher: safeProviderDispatcher,
+	} as RequestInit;
+	return await requestCustomerUrl(url, () => fetch(input, requestInit));
+}
+
 async function assertResolvedHostSafe({ hostname }: URL): Promise<void> {
 	await resolvePublicAddresses(hostname, (name) => lookup(name, { all: true }));
 }
@@ -217,9 +241,8 @@ async function assertResolvedHostSafe({ hostname }: URL): Promise<void> {
  * `isProviderUrlGuardEnabled`). Throws
  * `RefusedUrlError` on an unsafe target.
  *
- * Validation happens once, at provider-key registration. The gateway trusts the
- * stored value at request time, so providers must only ever be created through
- * this checked path.
+ * This is the check at provider-key registration. Requests to the stored value
+ * are checked again: its text before, its address while connecting.
  */
 export async function assertSafeProviderUrl(rawUrl: string): Promise<void> {
 	if (!isProviderUrlGuardEnabled()) {

@@ -48,6 +48,7 @@ export * from "./provider-api-format.js";
 export * from "./web-search-format.js";
 
 export * from "./refused-url-log.js";
+export { getProviderFetch } from "./request-provider-url.js";
 export { fetchNoRedirect, RedirectError } from "./fetch-no-redirect.js";
 
 export * from "./notification-access.js";

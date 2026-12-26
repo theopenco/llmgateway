@@ -11,9 +11,11 @@ import {
 import {
 	answerRefusedUrls,
 	findDifferences,
+	INTERNAL_ADDRESS,
 	PUBLIC_HOST,
 	startFakeNetwork,
 } from "@llmgateway/shared/fake-network";
+import { assertSafeProviderUrl } from "@llmgateway/shared/url-safety-node";
 
 import {
 	deliverDataStreamBatch,
@@ -30,6 +32,7 @@ import type { ProviderModelVerificationTarget } from "@llmgateway/db";
 import type {
 	FakeNetwork,
 	RefusalStage,
+	RefusedUrlAnswer,
 } from "@llmgateway/shared/fake-network";
 
 const ALL: RefusalStage[] = ["text", "lookup", "request", "rebind"];
@@ -73,6 +76,16 @@ async function settle(run: () => unknown) {
 	} catch (error) {
 		return describeError(error);
 	}
+}
+
+/** Only the redirect needs a request to be seen. */
+function expectNoConnection(answers: RefusedUrlAnswer[]) {
+	expect(
+		answers.filter(
+			({ name, connections }) =>
+				connections.length > 0 && !name.includes("redirect"),
+		),
+	).toEqual([]);
 }
 
 function target(decisions: boolean): ProviderModelVerificationTarget {
@@ -122,20 +135,37 @@ it.each(CALLERS)("refuses %s with the same error", async (_, stages, send) => {
 it.each([false, true])(
 	"names no reason in a key test, decisions: %s",
 	async (decisions) => {
-		const answers = await answerRefusedUrls(
-			network,
-			["text", "lookup", "request"],
-			"/v1",
-			({ url }) =>
-				runProviderKeySmokeTest({
-					target: target(decisions),
-					token: "token",
-					baseUrl: url,
-					skipEnvVars: true,
-				}),
+		const answers = await answerRefusedUrls(network, ALL, "/v1", ({ url }) =>
+			runProviderKeySmokeTest({
+				target: target(decisions),
+				token: "token",
+				baseUrl: url,
+				skipEnvVars: true,
+			}),
 		);
 		expect(answers[0].answer).toEqual(expect.any(String));
 		expect(findDifferences(answers)).toEqual([]);
+		expectNoConnection(answers);
+	},
+);
+
+it.each([false, true])(
+	"tests a key on any URL with the guard off, decisions: %s",
+	async (decisions) => {
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+		for (const url of [
+			"https://internal-service.example/v1",
+			`https://${INTERNAL_ADDRESS}/v1`,
+		]) {
+			network.reset();
+			await runProviderKeySmokeTest({
+				target: target(decisions),
+				token: "token",
+				baseUrl: url,
+				skipEnvVars: true,
+			});
+			expect(network.connections, url).toEqual([new URL(url).hostname]);
+		}
 	},
 );
 
@@ -161,16 +191,28 @@ it("names no reason in the checks of a verification", async () => {
 it("names no reason when a key is validated", async () => {
 	const answers = await answerRefusedUrls(
 		network,
-		["lookup", "request"],
+		ALL,
 		"",
-		({ url }) => validateProviderKey("openai", "token", url),
+		async ({ stage, url }) => {
+			if (stage === "rebind") {
+				// The name was fine when the base URL was checked.
+				await assertSafeProviderUrl(url);
+			}
+			return await validateProviderKey("openai", "token", url);
+		},
 	);
-	// Saving a key refuses a name with an internal address before this.
-	const refused = answers.filter(({ name }) =>
-		/without|fails|times out|login|redirect/.test(name),
-	);
-	expect(refused).toHaveLength(6);
-	expect(findDifferences(refused)).toEqual([]);
+	expect(findDifferences(answers)).toEqual([]);
+	expectNoConnection(answers);
+});
+
+it("checks the address again for the web search part of a key test", async () => {
+	const host = "changing-service.example";
+	expect(
+		await validateProviderKey("aws-mantle", "token", `https://${host}`),
+	).toMatchObject({ valid: true });
+	// The key test connected, the web search did not.
+	expect(network.lookups).toEqual([`${host}.`, `${host}.`]);
+	expect(network.connections).toEqual([host]);
 });
 
 it("names no reason when a data stream is saved", async () => {

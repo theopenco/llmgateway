@@ -26,6 +26,7 @@ import {
 	prepareRequestBody,
 	providerKeyLabel,
 	readProviderKey,
+	getProviderFetch,
 	routeProjectlessVertexEndpoint,
 	selectProviderMapping,
 } from "@llmgateway/actions";
@@ -1018,6 +1019,7 @@ export async function resolveProviderContext(
 			: undefined,
 		(project) =>
 			buildUrl({ ...credentialOptions, google_vertex_project_id: project }),
+		getProviderFetch(credentialBaseUrl),
 	);
 
 	if (!url) {

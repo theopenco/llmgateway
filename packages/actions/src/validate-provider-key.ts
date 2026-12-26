@@ -46,7 +46,10 @@ import { describeNetworkFailure } from "./provider-key/network-error.js";
 import { redactToken } from "./provider-key/redact.js";
 import { readProbeText } from "./read-probe-text.js";
 import { logRefusedUrl } from "./refused-url-log.js";
-import { requestProviderUrl } from "./request-provider-url.js";
+import {
+	getProviderFetch,
+	requestProviderUrl,
+} from "./request-provider-url.js";
 
 import type { ProviderKeyOptions } from "@llmgateway/db";
 import type { ProviderModelKind } from "@llmgateway/shared";
@@ -770,8 +773,8 @@ export async function validateProviderKey(
 			headers,
 			body: payload instanceof FormData ? payload : JSON.stringify(payload),
 		};
-		const response = await requestProviderUrl(requestUrl, baseUrl, () =>
-			fetch(requestUrl, init),
+		const response = await requestProviderUrl(requestUrl, baseUrl, (send) =>
+			send(requestUrl, init),
 		);
 
 		if (!response.ok) {
@@ -974,7 +977,7 @@ async function probeWebSearchAccess(
 
 	let response: Response;
 	try {
-		response = await fetch(endpoint, {
+		response = await getProviderFetch(baseUrl)(endpoint, {
 			method: "POST",
 			redirect: "error",
 			signal: abortSignal ? AbortSignal.any([abortSignal, timeout]) : timeout,
@@ -998,6 +1001,7 @@ async function probeWebSearchAccess(
 		if (abortSignal?.aborted) {
 			throw error;
 		}
+		logRefusedUrl(error);
 		logger.warn("Web search key probe did not complete", {
 			provider,
 			model: probe.modelId,

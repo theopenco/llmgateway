@@ -41,9 +41,11 @@ function limitTenantBody(response: Response, bodyKind: BodyKind): Response {
 			);
 }
 
-/** Request a tenant's URL, checked at connect time and without redirects. */
+/**
+ * Request a tenant's URL: its text is checked before each request, since Node
+ * looks up no plain address, its address while connecting. No redirects.
+ */
 async function fetchTenantUrl(
-	url: URL,
 	input: string | URL | Request,
 	init?: RequestInit,
 ): Promise<Response> {
@@ -53,6 +55,9 @@ async function fetchTenantUrl(
 		dispatcher: getTenantUpstreamDispatcher(),
 	} as RequestInit;
 	try {
+		const url = assertSafeUserUrl(
+			input instanceof Request ? input.url : input.toString(),
+		);
 		return await requestCustomerUrl(url, () => fetch(input, requestInit));
 	} catch (error) {
 		logRefusedUrl(error);
@@ -62,10 +67,10 @@ async function fetchTenantUrl(
 
 /**
  * Route redirect policy rejections through the normal 4xx logging flow. Pass
- * the tenant-supplied base URL the request was built from, if any, so its
- * connection is checked against private and reserved addresses and its answer
- * is bounded. A refused one throws `RefusedUrlError`, redirects included, which
- * callers handle like any failed connection.
+ * the tenant-supplied base URL the request was built from, if any, so the URL
+ * and its connection are checked against private and reserved addresses and the
+ * answer is bounded. A refused one throws `RefusedUrlError`, redirects included,
+ * which callers handle like any failed connection.
  */
 export async function fetchProvider(
 	input: string | URL | Request,
@@ -79,11 +84,7 @@ export async function fetchProvider(
 	try {
 		const response =
 			tenantBaseUrl && isProviderUrlGuardEnabled()
-				? await fetchTenantUrl(
-						new URL(input instanceof Request ? input.url : input),
-						input,
-						init,
-					)
+				? await fetchTenantUrl(input, init)
 				: await fetchNoRedirect(input, init);
 		return tenantBaseUrl ? limitTenantBody(response, bodyKind) : response;
 	} catch (error) {
@@ -162,14 +163,5 @@ export async function fetchProviderIssuedUrl(
 	if (!isProviderUrlGuardEnabled()) {
 		return limitTenantBody(await fetchNoRedirect(url, init), bodyKind);
 	}
-	try {
-		assertSafeUserUrl(url);
-	} catch (error) {
-		logRefusedUrl(error);
-		throw error;
-	}
-	return limitTenantBody(
-		await fetchTenantUrl(new URL(url), url, init),
-		bodyKind,
-	);
+	return limitTenantBody(await fetchTenantUrl(url, init), bodyKind);
 }
