@@ -311,6 +311,10 @@ describe("PostHog page addresses", () => {
 		expect(JSON.stringify(requests)).not.toContain("MARKER");
 	});
 
+	it("keeps session recording off, whatever the project settings say", () => {
+		expect(posthog.config.disable_session_recording).toBe(true);
+	});
+
 	it("keeps the app's own hooks", () => {
 		expect(ownLoaded).toHaveBeenCalledOnce();
 		expect(ownBeforeSend).toHaveBeenCalled();
