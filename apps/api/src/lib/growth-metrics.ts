@@ -14,6 +14,12 @@ export type GrowthMetric = (typeof GROWTH_METRICS)[number];
 
 export type DailySeries = Record<GrowthMetric, Map<string, number>>;
 
+/**
+ * Prefix of the messageId of an attempt closed by a mark by hand. Whether it
+ * went out is unknown, and the mark has its own row, so totals leave it out.
+ */
+export const SETTLED_SEND_REF = "settled:";
+
 export const DAY_MS = 86_400_000;
 export const WEEK_MS = 7 * DAY_MS;
 const BASELINE_DAYS = 28;
@@ -329,13 +335,13 @@ export async function loadDailySeries(
 		),
 		// Emails that went out, on the day of the attempt Resend accepted (or
 		// the day they were sent by hand). Dry runs and live sends Resend never
-		// accepted are left out.
+		// accepted are left out, and so are attempts a mark by hand closed.
 		daily(
 			executor,
 			sql`
 			SELECT ${dayExpr("attempted_at")} AS day, count(*) AS value
 			FROM growth_send
-			WHERE (mode = 'manual' OR (mode IN ('live', 'gmail') AND message_id IS NOT NULL))
+			WHERE (mode = 'manual' OR (mode IN ('live', 'gmail') AND message_id NOT LIKE ${`${SETTLED_SEND_REF}%`}))
 				AND attempted_at >= ${since}
 			GROUP BY 1`,
 		),

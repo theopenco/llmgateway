@@ -33,6 +33,7 @@ import {
 	loadSignupMix,
 	measureBaseline,
 	parseGoal,
+	SETTLED_SEND_REF,
 	shiftDays,
 	startOfUtcDay,
 	startOfUtcWeek,
@@ -76,6 +77,7 @@ import {
 	isEmailSuppressed,
 	isNotNull,
 	isNull,
+	like,
 	lte,
 	or,
 	sql,
@@ -1476,7 +1478,7 @@ adminGrowth.openapi(logTouch, async (c) => {
 			// note still says where it may have gone.
 			await tx
 				.update(tables.growthSend)
-				.set({ messageId: sql`'settled:' || ${tables.growthSend.id}` })
+				.set({ messageId: sql`${SETTLED_SEND_REF} || ${tables.growthSend.id}` })
 				.where(
 					and(
 						eq(tables.growthSend.idempotencyKey, sendKey(current, step)),
@@ -1851,14 +1853,16 @@ async function deliverViaResend(
 		// A definite rejection frees the slot. When Resend may have taken the
 		// email, the slot stays taken and a retry reuses it with the same key.
 		if (reservation?.owner && delivered === "no") {
-			await db
-				.delete(tables.growthSend)
-				.where(
-					and(
-						eq(tables.growthSend.id, reservation.id),
+			await db.delete(tables.growthSend).where(
+				and(
+					eq(tables.growthSend.id, reservation.id),
+					or(
 						isNull(tables.growthSend.messageId),
+						// Marked by hand while Resend was still answering.
+						like(tables.growthSend.messageId, `${SETTLED_SEND_REF}%`),
 					),
-				);
+				),
+			);
 		}
 		const noted =
 			reservation && delivered === "unknown"

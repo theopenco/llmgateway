@@ -1732,8 +1732,8 @@ export type GrowthSendMode = (typeof GROWTH_SEND_MODES)[number];
 // lead from a CRM mailbox. It outlives its prospect, so the
 // daily send cap and send totals stay right after a prospect is deleted. A
 // live row is written before Resend is called and holds a slot under the
-// daily cap; messageId is set once the email is accepted, or an admin confirms
-// an unclear send. createdAt is the
+// daily cap; messageId is set once the email is accepted, an admin confirms an
+// unclear send, or a mark by hand closes one ("settled:"). createdAt is the
 // first attempt; attemptedAt the latest, which the cap and totals count by.
 export const growthSend = snakeCase.table(
 	"growth_send",
