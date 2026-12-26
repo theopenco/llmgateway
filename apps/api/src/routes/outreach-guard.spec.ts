@@ -3129,11 +3129,13 @@ describe("outreach send guard", () => {
 					"counts the step once when %s accepts the email after the mark",
 					async (via) => {
 						goLive();
-						await seedSharedInbox();
-						const target =
-							via === "Gmail"
-								? await seedLead()
-								: await prospect("vp@globex.dev", "Globex");
+						let target: Awaited<ReturnType<typeof prospect>>;
+						if (via === "Gmail") {
+							target = await seedLead();
+						} else {
+							await seedSharedInbox();
+							target = await prospect("vp@globex.dev", "Globex");
+						}
 						let marked: Response | undefined;
 						const accept = async () => {
 							marked = await markByHand(target.id, await shown(target.id));
