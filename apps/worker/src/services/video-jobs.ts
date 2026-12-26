@@ -7,6 +7,7 @@ import { getStopSignal, isStopRequested } from "@/shutdown.js";
 import {
 	adjustOrgSpend,
 	finishWalletVideo,
+	logRefusedUrl,
 	managedCredentialOptions,
 	readProviderKey,
 	resolvePinnedVideoEnvCredential,
@@ -2926,6 +2927,10 @@ export async function processPendingVideoJobs(): Promise<void> {
 				}
 				continue;
 			}
+			logRefusedUrl(error, {
+				organizationId: job.organizationId,
+				route: "video job",
+			});
 			const message = error instanceof Error ? error.message : String(error);
 			const nextErrorCount = getVideoJobPollErrorCount(job) + 1;
 			if (isUpstreamPollFailure) {
@@ -3250,6 +3255,10 @@ async function deliverWebhook(
 			return;
 		}
 
+		logRefusedUrl(error, {
+			organizationId: job.organizationId,
+			route: "video callback",
+		});
 		const message =
 			error instanceof Error ? error.message : "Unknown webhook delivery error";
 

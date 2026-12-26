@@ -1,8 +1,47 @@
 /**
- * SSRF guards for developer-supplied webhook URLs. Pure (no node:dns / node:net)
- * so it stays browser-safe for the shared barrel; the worker layers DNS
- * resolution on top of `isPrivateOrReservedIp` to also defeat DNS rebinding.
+ * Checks for customer-supplied URLs. Pure (no node:dns / node:net) so it
+ * stays browser-safe for the shared barrel; `url-safety-node` adds DNS.
  */
+
+/** The one text for a refused URL. The reason goes to our own log only. */
+export const REFUSED_URL_MESSAGE =
+	"URL is invalid or points to a disallowed host. Use a public https URL without a redirect. If it is correct, try again shortly.";
+
+export interface UrlRefusal {
+	reason:
+		| "invalid URL"
+		| "not https"
+		| "login in URL"
+		| "internal host name"
+		| "disallowed address"
+		| "no DNS record"
+		| "DNS lookup failed"
+		| "redirect";
+	host?: string;
+	address?: string;
+	code?: string;
+}
+
+/**
+ * Thrown for every refused URL. It is the same whatever the reason, so callers
+ * can hand on its text; `refusal` has the details for our own log. A
+ * `TypeError`, because `fetch` reports a failed connection as one.
+ */
+export class RefusedUrlError extends TypeError {
+	/** Not enumerable: serializing the error must not show the details. */
+	declare public readonly refusal: UrlRefusal;
+
+	public constructor(refusal: UrlRefusal) {
+		super(REFUSED_URL_MESSAGE);
+		this.name = "RefusedUrlError";
+		Object.defineProperty(this, "refusal", { value: refusal });
+	}
+}
+
+/** Name-based check; `instanceof` is unreliable across package builds. */
+export function isRefusedUrlError(error: unknown): error is RefusedUrlError {
+	return error instanceof Error && error.name === "RefusedUrlError";
+}
 
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
@@ -192,38 +231,33 @@ const BLOCKED_HOSTS = new Set([
 ]);
 
 /**
- * Validate a webhook URL at registration / pre-send time: must be https and must
- * not point at a private/loopback/link-local/metadata IP literal or an obvious
- * internal hostname. Throws `Error` with a descriptive message; returns the
- * parsed URL on success. Does NOT resolve DNS (callers that can should also
- * check the resolved IPs — see the worker delivery path).
+ * Validate a customer's URL before we request it, or hand it to a provider: it
+ * must be https and must not name an internal host or a private, loopback,
+ * link-local or metadata address. Throws `RefusedUrlError`; returns the parsed
+ * URL. Does NOT resolve DNS: the guards in `url-safety-node` do.
  */
-export function assertSafeWebhookUrl(rawUrl: string): URL {
+export function assertSafeUserUrl(rawUrl: string): URL {
 	let url: URL;
 	try {
 		url = new URL(rawUrl);
 	} catch {
-		throw new Error("Invalid webhook URL");
-	}
-
-	if (url.protocol !== "https:") {
-		throw new Error("Webhook URL must use https");
+		throw new RefusedUrlError({ reason: "invalid URL" });
 	}
 
 	const host = url.hostname.toLowerCase();
-
+	if (url.protocol !== "https:") {
+		throw new RefusedUrlError({ reason: "not https", host });
+	}
 	if (
 		BLOCKED_HOSTS.has(host) ||
-		BLOCKED_HOST_SUFFIXES.some((s) => host.endsWith(s))
+		BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))
 	) {
-		throw new Error("Webhook URL points at a disallowed internal host");
+		throw new RefusedUrlError({ reason: "internal host name", host });
 	}
-
-	// IP literal? Validate its range directly.
 	const isIpLiteral =
 		IPV4_RE.test(host) || host.includes(":") || rawUrl.includes("[");
 	if (isIpLiteral && isPrivateOrReservedIp(host)) {
-		throw new Error("Webhook URL points at a private or reserved address");
+		throw new RefusedUrlError({ reason: "disallowed address", host });
 	}
 
 	return url;
@@ -238,94 +272,4 @@ export function assertSafeWebhookUrl(rawUrl: string): URL {
  */
 export function isProviderUrlGuardEnabled(): boolean {
 	return process.env.ALLOW_INSECURE_PROVIDER_URLS !== "true";
-}
-
-/**
- * Validate a tenant-supplied provider `baseUrl` (custom provider or BYOK base
- * URL override) at registration time. Must be https and must not point at a
- * private/loopback/link-local/metadata IP literal or an obvious internal
- * hostname. Throws `Error` with a descriptive message; returns the parsed URL on
- * success. Does NOT resolve DNS — `assertSafeProviderUrl` in `url-safety-node`
- * wraps this with a DNS lookup so a hostname resolving to an internal address is
- * also rejected at registration.
- */
-export function assertSafeProviderBaseUrl(rawUrl: string): URL {
-	let url: URL;
-	try {
-		url = new URL(rawUrl);
-	} catch {
-		throw new Error("Invalid provider base URL");
-	}
-
-	if (url.protocol !== "https:") {
-		throw new Error("Provider base URL must use https");
-	}
-
-	const host = url.hostname.toLowerCase();
-
-	if (
-		BLOCKED_HOSTS.has(host) ||
-		BLOCKED_HOST_SUFFIXES.some((s) => host.endsWith(s))
-	) {
-		throw new Error("Provider base URL points at a disallowed internal host");
-	}
-
-	const isIpLiteral =
-		IPV4_RE.test(host) || host.includes(":") || rawUrl.includes("[");
-	if (isIpLiteral && isPrivateOrReservedIp(host)) {
-		throw new Error(
-			"Provider base URL points at a private or reserved address",
-		);
-	}
-
-	return url;
-}
-
-function assertSafeHttpsUrl(rawUrl: string, label: string): URL {
-	let url: URL;
-	try {
-		url = new URL(rawUrl);
-	} catch {
-		throw new Error(`Invalid ${label[0].toLowerCase()}${label.slice(1)}`);
-	}
-
-	if (url.protocol !== "https:") {
-		throw new Error(`${label} must use https`);
-	}
-
-	const host = url.hostname.toLowerCase();
-
-	if (
-		BLOCKED_HOSTS.has(host) ||
-		BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))
-	) {
-		throw new Error(`${label} points at a disallowed internal host`);
-	}
-
-	const isIpLiteral =
-		IPV4_RE.test(host) || host.includes(":") || rawUrl.includes("[");
-	if (isIpLiteral && isPrivateOrReservedIp(host)) {
-		throw new Error(`${label} points at a private or reserved address`);
-	}
-
-	return url;
-}
-
-/** Validate any user-controlled server-side fetch target before DNS lookup. */
-export function assertSafeUserUrl(rawUrl: string): URL {
-	return assertSafeHttpsUrl(rawUrl, "User-provided URL");
-}
-
-/**
- * Validate a user-supplied content URL (an image/video/document URL embedded in
- * a chat-completion, image, or video request) that the gateway will fetch
- * server-side. Same SSRF rules as provider base URLs: must be https and must not
- * point at a private/loopback/link-local/metadata IP literal or an obvious
- * internal hostname. Throws `Error` with a descriptive message; returns the
- * parsed URL on success. Does NOT resolve DNS — `assertSafeUserContentUrl` in
- * url-safety-node wraps this with a DNS lookup so a hostname resolving to an
- * internal address is also rejected.
- */
-export function assertSafeContentUrl(rawUrl: string): URL {
-	return assertSafeHttpsUrl(rawUrl, "Content URL");
 }

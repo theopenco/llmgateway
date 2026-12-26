@@ -20,6 +20,7 @@ import {
 	providerKeyRateLimitsOutputShape,
 	providerKeyRateLimitUpdates,
 } from "@/lib/provider-key-rate-limits.js";
+import { toRefusedUrlResponse } from "@/lib/refused-url.js";
 import { createNullableLimitSchema } from "@/routes/keys-api.js";
 import {
 	getActiveUserOrganizationIds,
@@ -32,6 +33,7 @@ import {
 	readProviderKeyMask,
 	redactToken,
 	resolveVertexApiKeyProject,
+	setRefusedUrlOrganization,
 	validateProviderKey,
 } from "@llmgateway/actions";
 import { logAuditEvent } from "@llmgateway/audit";
@@ -61,6 +63,7 @@ import {
 	CUSTOM_PROVIDER_NAME_REGEX,
 	isProviderBaseUrlOverrideAllowed,
 	PROVIDER_BASE_URL_OVERRIDE_DISABLED_MESSAGE,
+	REFUSED_URL_MESSAGE,
 	RESERVED_CUSTOM_PROVIDER_NAME_MESSAGE,
 	RESERVED_CUSTOM_PROVIDER_NAMES,
 	PROVIDER_HOSTNAME_LABEL_REGEX,
@@ -73,10 +76,7 @@ import {
 	type EnterpriseFeatureOrganization,
 } from "@llmgateway/shared/enterprise-license";
 import { maskToken } from "@llmgateway/shared/mask-token";
-import {
-	assertSafeProviderUrl,
-	isTransientHostResolutionError,
-} from "@llmgateway/shared/url-safety-node";
+import { assertSafeProviderUrl } from "@llmgateway/shared/url-safety-node";
 
 import type { ServerTypes } from "@/vars.js";
 import type {
@@ -400,15 +400,7 @@ export async function assertProviderBaseUrlAllowed(baseUrl: string) {
 	try {
 		await assertSafeProviderUrl(baseUrl);
 	} catch (error) {
-		// A resolver outage is ours to retry, not the caller's input to fix:
-		// surface it as 503 so it is logged server-side and the client retries.
-		const status = isTransientHostResolutionError(error) ? 503 : 400;
-		throw new HTTPException(status, {
-			message:
-				error instanceof Error
-					? error.message
-					: "Provider base URL is not allowed",
-		});
+		throw toRefusedUrlResponse(error);
 	}
 }
 
@@ -693,6 +685,8 @@ keysProvider.openapi(create, async (c) => {
 		});
 	}
 
+	setRefusedUrlOrganization(organizationId);
+
 	// Provider (BYOK) keys are an org-level resource; project-scoped "developer"
 	// members cannot manage them.
 	const creatorRole = userOrgs[0]?.role;
@@ -842,6 +836,10 @@ keysProvider.openapi(create, async (c) => {
 		const modelPart = validationResult.model
 			? ` using model ${validationResult.model}`
 			: "";
+		// The same answer as when the base URL was refused before the key test.
+		if (errorMessage === REFUSED_URL_MESSAGE) {
+			throw new HTTPException(400, { message: errorMessage });
+		}
 		// The provider never answered, so the key was never judged: saying it was
 		// rejected would send the user off replacing a perfectly good key. The
 		// endpoint is derived from the submitted base URL / options, so this is a

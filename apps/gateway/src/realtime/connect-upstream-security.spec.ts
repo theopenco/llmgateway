@@ -31,6 +31,7 @@ function preflight(baseUrl: string): RealtimePreflightResult {
 			modelDef: { id: "gpt-realtime" },
 			mapping: { providerId: "azure", externalId: "gpt-realtime" },
 		},
+		organization: { id: "org-id" },
 		providerKey: { baseUrl, options: {} },
 		upstreamToken: "local-fixture",
 		configIndex: 0,

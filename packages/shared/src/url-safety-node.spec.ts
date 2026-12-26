@@ -32,7 +32,7 @@ describe("assertSafeUserContentUrl", () => {
 		it("rejects http URLs before any DNS lookup", async () => {
 			await expect(
 				assertSafeUserContentUrl("http://cdn.example.com/x.png"),
-			).rejects.toThrow("Content URL must use https");
+			).rejects.toMatchObject({ refusal: { reason: "not https" } });
 		});
 
 		it("rejects private/reserved IP literals before any DNS lookup", async () => {
@@ -49,7 +49,7 @@ describe("assertSafeUserContentUrl", () => {
 		it("rejects internal hostnames before any DNS lookup", async () => {
 			await expect(
 				assertSafeUserContentUrl("https://metadata.google.internal/x"),
-			).rejects.toThrow("disallowed internal host");
+			).rejects.toMatchObject({ refusal: { reason: "internal host name" } });
 		});
 
 		it("passes through data URLs without a network fetch", async () => {
@@ -63,56 +63,43 @@ describe("assertSafeUserContentUrl", () => {
 
 			await expect(
 				assertSafeResolvedUserUrl("https://mcp.example.com/rpc"),
-			).rejects.toThrow("resolves to a disallowed address");
+			).rejects.toMatchObject({
+				refusal: {
+					reason: "disallowed address",
+					host: "mcp.example.com",
+					address: "169.254.169.254",
+				},
+			});
 		});
 
-		it("reports an unresolvable hostname as a validation error", async () => {
-			lookupMock.mockRejectedValue(
-				Object.assign(new Error("getaddrinfo ENOTFOUND mcp.example.com"), {
-					code: "ENOTFOUND",
-				}),
-			);
+		it.each([
+			["ENOTFOUND", "no DNS record", 1],
+			["EAI_AGAIN", "DNS lookup failed", 2],
+			["ESERVFAIL", "DNS lookup failed", 2],
+		])("keeps %s as '%s' after %i lookups", async (code, reason, lookups) => {
+			lookupMock.mockRejectedValue(Object.assign(new Error(code), { code }));
 
 			await expect(
 				assertSafeResolvedUserUrl("https://mcp.example.com/rpc"),
 			).rejects.toMatchObject({
-				name: "HostResolutionError",
-				transient: false,
-				message: expect.stringContaining(
-					"User-provided URL host mcp.example.com could not be resolved",
-				),
+				name: "RefusedUrlError",
+				refusal: { reason, code, host: "mcp.example.com" },
 			});
+			expect(lookupMock).toHaveBeenCalledTimes(lookups);
 		});
 
-		it("does not blame the DNS record for a transient resolver failure", async () => {
-			lookupMock.mockRejectedValue(
-				Object.assign(new Error("getaddrinfo EAI_AGAIN mcp.example.com"), {
-					code: "EAI_AGAIN",
-				}),
-			);
-
-			await expect(
-				assertSafeResolvedUserUrl("https://mcp.example.com/rpc"),
-			).rejects.toMatchObject({
-				name: "HostResolutionError",
-				transient: true,
-				message: expect.stringContaining("DNS lookup failed (EAI_AGAIN)"),
-			});
-		});
-
-		it("treats a server failure as a resolver problem, not a missing record", async () => {
-			lookupMock.mockRejectedValue(
-				Object.assign(new Error("getaddrinfo ESERVFAIL mcp.example.com"), {
-					code: "ESERVFAIL",
-				}),
-			);
-
-			await expect(
-				assertSafeResolvedUserUrl("https://mcp.example.com/rpc"),
-			).rejects.toMatchObject({
-				transient: true,
-				message: expect.stringContaining("Try again shortly"),
-			});
+		it("refuses a lookup that never answers", async () => {
+			vi.useFakeTimers();
+			try {
+				lookupMock.mockReturnValue(new Promise(() => {}));
+				const refused = expect(
+					assertSafeResolvedUserUrl("https://mcp.example.com/rpc"),
+				).rejects.toMatchObject({ refusal: { reason: "DNS lookup failed" } });
+				await vi.advanceTimersByTimeAsync(8_000);
+				await refused;
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 
 		it("accepts hostnames only when every resolved address is public", async () => {

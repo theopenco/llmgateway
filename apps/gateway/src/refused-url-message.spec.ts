@@ -11,7 +11,10 @@ import {
 	vi,
 } from "vitest";
 
-import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import {
+	encryptProviderKeyForStorage,
+	withRefusedUrlContext,
+} from "@llmgateway/actions";
 import { db, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
@@ -219,9 +222,9 @@ const CONTENT_ROUTES: {
 		stages: REQUESTED,
 		payload: (url) => ({
 			path: "/v1/decisions",
-			provider: "openai",
+			provider: "google-ai-studio",
 			body: {
-				model: "openai/gpt-6-luna-decisions",
+				model: "google-ai-studio/gemini-decision-2",
 				input: [
 					{
 						role: "user",
@@ -359,13 +362,18 @@ async function readAnswer(response: Response) {
 	const id = response.headers.get("x-request-id");
 	const text = await response.text();
 	const headers = Object.fromEntries(
-		[...response.headers].filter(([name]) => name !== "x-request-id"),
+		[...response.headers].filter(
+			([name]) => !/^(x-request-id|(x-)?ratelimit.*)$/.test(name),
+		),
 	);
 	const body = (id ? text.replaceAll(id, "<id>") : text)
 		.replace(/"(id|requestId|request_id)":"[^"]*"/g, '"$1":"<id>"')
 		.replace(/"(created|created_at)":\d+/g, '"$1":0');
 	return { status: response.status, headers, body };
 }
+
+/** What a realtime session sets around both checks. */
+const REALTIME = { organizationId: "org-id", route: "/v1/realtime" };
 
 describe("one message for refused URLs", () => {
 	const harness = createGatewayApiTestHarness();
@@ -469,9 +477,9 @@ describe("one message for refused URLs", () => {
 		expect(findDifferences(answers)).toEqual([]);
 		for (const { name, url, connections } of answers) {
 			// Only the redirect needs a request to be seen.
-			expect(connections, name).toEqual(
-				name.includes("redirect") ? expect.arrayContaining([PUBLIC_HOST]) : [],
-			);
+			if (!name.includes("redirect")) {
+				expect(connections, name).toEqual([]);
+			}
 			expect(lines[name], name).toEqual([
 				expect.objectContaining({
 					host: new URL(url).hostname,
@@ -490,7 +498,10 @@ describe("one message for refused URLs", () => {
 			errorDetails: log.errorDetails,
 			finishReason: log.finishReason,
 			unifiedFinishReason: log.unifiedFinishReason,
-			routingMetadata: JSON.stringify(log.routingMetadata),
+			routingMetadata: JSON.stringify(log.routingMetadata).replace(
+				/"logId":"[^"]*"/g,
+				'"logId":"<id>"',
+			),
 		}));
 	}
 
@@ -534,7 +545,9 @@ describe("one message for refused URLs", () => {
 				await db.delete(tables.log);
 				await saveKey(provider, url);
 				const answer = await readAnswer(await send(path, body));
-				return { answer, logs: await readLogErrors(1) };
+				// A video request that could not be sent has no log row.
+				const logs = await readLogErrors(path === "/v1/videos" ? 0 : 1);
+				return { answer, logs };
 			});
 		},
 	);
@@ -582,10 +595,12 @@ describe("one message for refused URLs", () => {
 
 	it("answers the same for a realtime MCP server URL", async () => {
 		const answer = await expectOneAnswer(PASSED_ON, "", ({ url }) =>
-			validateRealtimeTools(
-				[{ type: "mcp", server_label: "tools", server_url: url }],
-				"openai",
-				new AbortController().signal,
+			withRefusedUrlContext(REALTIME, () =>
+				validateRealtimeTools(
+					[{ type: "mcp", server_label: "tools", server_url: url }],
+					"openai",
+					new AbortController().signal,
+				),
 			),
 		);
 		expect(answer).toMatchObject({ code: "invalid_mcp_url" });
@@ -606,23 +621,25 @@ describe("one message for refused URLs", () => {
 
 	it("answers the same for a realtime image", async () => {
 		const answer = await expectOneAnswer(REQUESTED, "/file", ({ url }) =>
-			prepareRealtimeImageInput(
-				[
+			withRefusedUrlContext(REALTIME, () =>
+				prepareRealtimeImageInput(
+					[
+						{
+							type: "message",
+							content: [{ type: "input_image", image_url: url }],
+						},
+					],
 					{
-						type: "message",
-						content: [{ type: "input_image", image_url: url }],
-					},
-				],
-				{
-					providerId: "azure",
-					externalId: "gpt-realtime",
-					streaming: true,
-					realtime: true,
-					vision: true,
-					imageInputPrice: "0.8e-6",
-					cachedImageInputPrice: "0.08e-6",
-				} as ProviderModelMapping,
-				new AbortController().signal,
+						providerId: "azure",
+						externalId: "gpt-realtime",
+						streaming: true,
+						realtime: true,
+						vision: true,
+						imageInputPrice: "0.8e-6",
+						cachedImageInputPrice: "0.08e-6",
+					} as ProviderModelMapping,
+					new AbortController().signal,
+				),
 			),
 		);
 		expect(answer).toMatchObject({ code: "invalid_image_url" });

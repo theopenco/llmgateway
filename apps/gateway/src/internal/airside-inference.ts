@@ -51,6 +51,7 @@ import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
 	AIRSIDE_INFERENCE_LOG_SOURCE,
 	calculateCosts,
+	logRefusedUrl,
 	openAirsideInference,
 	redactToken,
 	getProviderApiTransport,
@@ -866,6 +867,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 	} catch (error) {
 		status = signal.aborted ? 504 : 502;
 		failed = true;
+		logRefusedUrl(error);
 		noteUpstreamError(errorText(error));
 		await recordResult();
 		return new Response(upstreamFailureBody(signal), {

@@ -1,14 +1,19 @@
 import { logger } from "@llmgateway/logger";
-import { isProviderUrlGuardEnabled } from "@llmgateway/shared";
+import {
+	isProviderUrlGuardEnabled,
+	isRefusedUrlError,
+	REFUSED_URL_MESSAGE,
+	RefusedUrlError,
+} from "@llmgateway/shared";
 import {
 	assertSafeUserContentUrl,
-	isTransientHostResolutionError,
 	fetchSafeUserUrl,
 } from "@llmgateway/shared/url-safety-node";
 
 import { fetchNoRedirect } from "./fetch-no-redirect.js";
 import { sniffRasterImageMimeType } from "./image-format.js";
 import { parseDataUrl } from "./parse-data-url.js";
+import { logRefusedUrl } from "./refused-url-log.js";
 import { RequestError } from "./request-error.js";
 
 // Types file hosts send for any download; the body decides whether it is an image.
@@ -47,6 +52,11 @@ export class ImageSizeLimitError extends RequestError {
 /** Host only: signed paths and query tokens must not reach logs. */
 function urlHostForLog(url: string): string {
 	return URL.canParse(url) ? new URL(url).host : "invalid";
+}
+
+function refuseImageUrl(error: RefusedUrlError): RequestError {
+	logRefusedUrl(error);
+	return new RequestError(REFUSED_URL_MESSAGE);
 }
 
 /**
@@ -229,10 +239,9 @@ export async function processImageUrl(
 
 	// Validate HTTPS URLs only in production environment
 	if (!url.startsWith("https://") && isProd) {
-		logger.warn("Non-HTTPS URL provided for image fetch in production", {
-			host: urlHostForLog(url),
-		});
-		throw new RequestError("Image URLs must use HTTPS protocol in production");
+		throw refuseImageUrl(
+			new RefusedUrlError({ reason: "not https", host: urlHostForLog(url) }),
+		);
 	}
 
 	// SSRF: remote content must not resolve to an internal host. This also
@@ -244,8 +253,8 @@ export async function processImageUrl(
 	let urlValidated = false;
 	try {
 		await validateImageUrl(url, signal);
-		signal.throwIfAborted();
 		urlValidated = true;
+		signal.throwIfAborted();
 		// Validate the socket's DNS result too: it can change after preflight.
 		const init = signal ? { signal } : undefined;
 		response = await fetchNoRedirect(
@@ -326,29 +335,26 @@ export async function processImageUrl(
 			mimeType,
 		};
 	} catch (error) {
-		// Preserve preflight DNS errors and their transient/non-transient classification.
-		if (!urlValidated && !signal.aborted) {
-			throw error;
+		if (isRefusedUrlError(error)) {
+			throw refuseImageUrl(error);
 		}
 		// Preserve client errors for the gateway's 4xx response and request log.
 		if (error instanceof RequestError) {
 			throw error;
-		}
-		// The guarded connector rejects a rebinding DNS result with EACCES.
-		if (
-			isProviderUrlGuardEnabled() &&
-			error instanceof Error &&
-			(error.cause as NodeJS.ErrnoException | undefined)?.code === "EACCES"
-		) {
-			throw new RequestError(
-				"Image URL is invalid or points to a disallowed host",
-			);
 		}
 		// The caller cancelled or timed out the download; it decides how to report it.
 		if (callerSignal?.aborted) {
 			throw callerSignal.reason;
 		}
 		if (signal.aborted && signal.reason === deadline.timeoutReason) {
+			if (!urlValidated) {
+				throw refuseImageUrl(
+					new RefusedUrlError({
+						reason: "DNS lookup failed",
+						host: urlHostForLog(url),
+					}),
+				);
+			}
 			logger.warn("Timed out fetching image from URL", {
 				timeoutMs: deadline.timeoutMs,
 				host: urlHostForLog(url),
@@ -448,13 +454,7 @@ function validateImageUrl(url: string, signal: AbortSignal): Promise<void> {
 			},
 			(error: unknown) => {
 				signal.removeEventListener("abort", onAbort);
-				reject(
-					isTransientHostResolutionError(error)
-						? (error as Error)
-						: new RequestError(
-								"Image URL is invalid or points to a disallowed host",
-							),
-				);
+				reject(error as Error);
 			},
 		);
 	});

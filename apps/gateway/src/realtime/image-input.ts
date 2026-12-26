@@ -1,7 +1,8 @@
 import { resolveImageFetchTimeoutMs } from "@/chat/tools/convert-images-to-base64.js";
 import { raceClientAbort } from "@/lib/client-abort.js";
 
-import { processImageUrl } from "@llmgateway/actions";
+import { logRefusedUrl, processImageUrl } from "@llmgateway/actions";
+import { assertSafeUserUrl, REFUSED_URL_MESSAGE } from "@llmgateway/shared";
 
 import { supportsRealtimeImageInput } from "./pricing.js";
 
@@ -59,6 +60,9 @@ export async function prepareRealtimeImageInput(
 		for (const image of images) {
 			combined.throwIfAborted();
 			const url = image.image_url;
+			if (typeof url === "string" && /^http:\/\//i.test(url)) {
+				assertSafeUserUrl(url);
+			}
 			if (
 				typeof url !== "string" ||
 				(!/^https:\/\//i.test(url) &&
@@ -101,11 +105,14 @@ export async function prepareRealtimeImageInput(
 			image.image_url = `data:${mimeType};base64,${processed.data}`;
 		}
 		return null;
-	} catch {
+	} catch (error) {
+		logRefusedUrl(error);
 		return {
 			code: "invalid_image_url",
 			message:
-				"Realtime image download failed, exceeded its size limit or timed out.",
+				error instanceof Error && error.message === REFUSED_URL_MESSAGE
+					? REFUSED_URL_MESSAGE
+					: "Realtime image download failed, exceeded its size limit or timed out.",
 		};
 	} finally {
 		clearTimeout(timeout);

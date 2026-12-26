@@ -46,6 +46,7 @@ import {
 	buildGatewayVideoLogContentUrl,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
+	REFUSED_URL_MESSAGE,
 	spendDailyKey,
 	spendMonthlyKey,
 } from "@llmgateway/shared";
@@ -213,8 +214,7 @@ describe("videos", () => {
 		});
 
 		expect(res.status).toBe(400);
-		const json = await res.json();
-		expect(JSON.stringify(json)).toContain("reference_videos");
+		expect((await res.json()).error.message).toBe(REFUSED_URL_MESSAGE);
 	});
 
 	test("/v1/videos limits the length of the callback fields", async () => {
@@ -394,8 +394,7 @@ describe("videos", () => {
 		});
 
 		expect(res.status).toBe(400);
-		const json = await res.json();
-		expect(JSON.stringify(json)).toContain("reference_audios");
+		expect((await res.json()).error.message).toBe(REFUSED_URL_MESSAGE);
 	});
 
 	describe("AtlasCloud Kling 4.5 Preview", () => {

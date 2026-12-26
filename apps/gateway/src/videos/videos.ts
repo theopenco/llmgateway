@@ -141,6 +141,7 @@ import {
 	getCheapestFromAvailableProviders,
 	getDiscountedProviderSelectionPrice,
 	getProviderHeaders,
+	logRefusedUrl,
 	managedCredentialOptions,
 	processImageUrl,
 	providerKeyLabel,
@@ -195,13 +196,16 @@ import {
 	getVariantEnvVarName,
 } from "@llmgateway/models";
 import {
+	assertSafeUserUrl,
 	buildVideoUsage,
 	type ContentFilterClassifier,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	getVideoProxyRedisKey,
 	isCappedOrg,
 	isContentFilterErrorText,
+	isRefusedUrlError,
 	isSpendCapEnabled,
+	REFUSED_URL_MESSAGE,
 	toStorableRow,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 	VIDEO_WALLET_DEBIT_PENDING_KEY,
@@ -216,11 +220,7 @@ import {
 } from "@llmgateway/shared/gcs";
 import { readImageInfo } from "@llmgateway/shared/image-dimensions";
 import { classifyMinimaxError } from "@llmgateway/shared/provider-errors";
-import {
-	assertSafeUserContentUrl,
-	HostResolutionError,
-	isTransientHostResolutionError,
-} from "@llmgateway/shared/url-safety-node";
+import { assertSafeUserContentUrl } from "@llmgateway/shared/url-safety-node";
 import {
 	buildSignedGatewayVideoLogContentUrl,
 	verifyVideoContentAccessToken,
@@ -581,7 +581,6 @@ const MAX_REFERENCE_IMAGES = 30;
 const MAX_REFERENCE_MEDIA = 10;
 const DEFAULT_MAX_REFERENCE_VIDEOS = 3;
 /** Bound on DNS validation of input video URLs before their scan. */
-const VIDEO_URL_VALIDATION_TIMEOUT_MS = 5_000;
 const GEMINI_OMNI_MAX_SOURCE_VIDEO_SECONDS = 10;
 
 const videoReferenceImagesSchema = z
@@ -589,12 +588,7 @@ const videoReferenceImagesSchema = z
 	.min(1)
 	.max(MAX_REFERENCE_IMAGES);
 
-const referenceVideoUrlSchema = z
-	.string()
-	.url()
-	.refine((value) => /^https:\/\//i.test(value), {
-		message: "Reference video URL must be an HTTPS URL",
-	});
+const referenceVideoUrlSchema = z.string().url();
 
 const videoReferenceVideoInputSchema = z
 	.union([
@@ -616,12 +610,7 @@ const videoReferenceVideosSchema = z
 	.min(1)
 	.max(MAX_REFERENCE_MEDIA);
 
-const referenceAudioUrlSchema = z
-	.string()
-	.url()
-	.refine((value) => /^https:\/\//i.test(value), {
-		message: "Reference audio URL must be an HTTPS URL",
-	});
+const referenceAudioUrlSchema = z.string().url();
 
 const videoReferenceAudioInputSchema = z
 	.union([
@@ -643,12 +632,7 @@ const videoReferenceAudiosSchema = z
 	.min(1)
 	.max(MAX_REFERENCE_MEDIA);
 
-const sourceVideoUrlSchema = z
-	.string()
-	.url()
-	.refine((value) => /^https:\/\//i.test(value), {
-		message: "Source video URL must be an HTTPS URL",
-	});
+const sourceVideoUrlSchema = z.string().url();
 
 const videoSourceVideoInputSchema = z
 	.union([
@@ -4984,6 +4968,27 @@ function extractAtlasCloudUploadedMediaUrl(
 	return visitPreferred(response);
 }
 
+const INVALID_IMAGE_PREFIX = "Invalid image input: ";
+
+/** Check an input URL that a provider will fetch. */
+async function assertVideoInputUrl(
+	url: string,
+	messagePrefix = "",
+	check: (url: string) => unknown = assertSafeUserContentUrl,
+): Promise<void> {
+	try {
+		await check(url);
+	} catch (error) {
+		if (!isRefusedUrlError(error)) {
+			throw error;
+		}
+		logRefusedUrl(error);
+		throw new HTTPException(400, {
+			message: `${messagePrefix}${REFUSED_URL_MESSAGE}`,
+		});
+	}
+}
+
 async function getAtlasCloudImageUrl(
 	providerContext: ProviderContext,
 	videoImage: VideoImageInput,
@@ -4991,13 +4996,7 @@ async function getAtlasCloudImageUrl(
 	const imageUrl = getVideoImageUrl(videoImage);
 	if (/^https:\/\//i.test(imageUrl)) {
 		// AtlasCloud fetches the image itself; still refuse internal targets.
-		try {
-			await assertSafeUserContentUrl(imageUrl);
-		} catch (error) {
-			throw new HTTPException(400, {
-				message: `Invalid image URL: ${toError(error).message}`,
-			});
-		}
+		await assertVideoInputUrl(imageUrl, INVALID_IMAGE_PREFIX);
 		return imageUrl;
 	}
 
@@ -5040,13 +5039,7 @@ async function buildAtlasCloudKlingVideoRequest(
 		const [referenceVideoUrl] = referenceVideoUrls;
 		if (referenceVideoUrl) {
 			// AtlasCloud fetches the video itself; still refuse internal targets.
-			try {
-				await assertSafeUserContentUrl(referenceVideoUrl);
-			} catch (error) {
-				throw new HTTPException(400, {
-					message: `Invalid reference video URL: ${toError(error).message}`,
-				});
-			}
+			await assertVideoInputUrl(referenceVideoUrl);
 		}
 		return {
 			model: upstreamModelName,
@@ -5131,13 +5124,7 @@ async function buildAtlasCloudFabricVideoRequest(
 		});
 	}
 	// AtlasCloud fetches the audio itself; still refuse internal targets.
-	try {
-		await assertSafeUserContentUrl(audioUrl);
-	} catch (error) {
-		throw new HTTPException(400, {
-			message: `Invalid audio URL: ${toError(error).message}`,
-		});
-	}
+	await assertVideoInputUrl(audioUrl);
 
 	return {
 		model: upstreamModelName,
@@ -6358,7 +6345,7 @@ async function processVideoImageInput(
 		throw new HTTPException(400, {
 			message:
 				error instanceof Error
-					? `Invalid image input: ${error.message}`
+					? `${INVALID_IMAGE_PREFIX}${error.message}`
 					: "Invalid image input",
 		});
 	}
@@ -6768,6 +6755,15 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 	const referenceAudioInputs = getVideoReferenceAudioInputs(request);
 	const inputMode = getVideoInputMode(request);
 	const sourceVideoInput = getVideoSourceInput(request);
+	for (const url of [
+		...referenceVideoInputs,
+		...referenceAudioInputs,
+		...(sourceVideoInput ? [sourceVideoInput.url] : []),
+	]) {
+		if (!/^https:\/\//i.test(url)) {
+			await assertVideoInputUrl(url, "", assertSafeUserUrl);
+		}
+	}
 	const inputImageCount = getVideoInputImageCount(
 		inputMode,
 		firstFrameInput,
@@ -7171,34 +7167,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		isVideoSafetyActive(videoContentFilterSettings, organization)
 	) {
 		// A URL the guard refuses is rejected here, never forwarded because
-		// its scan failed open. DNS gets the same bound as the scan.
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		try {
-			await Promise.race([
-				Promise.all(inputVideoUrls.map((url) => assertSafeUserContentUrl(url))),
-				new Promise<never>((_resolve, reject) => {
-					timer = setTimeout(
-						() =>
-							reject(
-								new HostResolutionError(
-									"Video URL validation timed out",
-									true,
-									undefined,
-								),
-							),
-						VIDEO_URL_VALIDATION_TIMEOUT_MS,
-					);
-				}),
-			]);
-		} catch (error) {
-			// A resolver outage is ours to retry, not the caller's input to fix.
-			throw new HTTPException(
-				isTransientHostResolutionError(error) ? 503 : 400,
-				{ message: `Invalid video URL: ${toError(error).message}` },
-			);
-		} finally {
-			clearTimeout(timer);
-		}
+		// its scan failed open.
+		await Promise.all(inputVideoUrls.map((url) => assertVideoInputUrl(url)));
 	}
 	const videoInputSafety = videoDraft
 		? null
@@ -8337,13 +8307,7 @@ async function createGoogleAiStudioVideoJob(
 		...referenceVideoUrls,
 	];
 	for (const url of videoUrls) {
-		try {
-			await assertSafeUserContentUrl(url);
-		} catch (error) {
-			throw new HTTPException(400, {
-				message: `Invalid video URL: ${toError(error).message}`,
-			});
-		}
+		await assertVideoInputUrl(url);
 	}
 	const videoParts = videoUrls.map((uri) => ({ type: "video", uri }));
 	// Frame tags tell the model the images are the opening/closing frames rather

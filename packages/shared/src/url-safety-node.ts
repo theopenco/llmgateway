@@ -12,15 +12,92 @@ import { Agent, fetch as undiciFetch } from "undici";
 
 import { postQuantumOnlyTls } from "./post-quantum-tls.js";
 import {
-	assertSafeContentUrl,
-	assertSafeProviderBaseUrl,
 	assertSafeUserUrl,
 	isPrivateOrReservedIp,
 	isProviderUrlGuardEnabled,
+	isRefusedUrlError,
+	RefusedUrlError,
 } from "./url-safety.js";
 
 import type { LookupAddress, LookupAllOptions } from "node:dns";
 import type { LookupFunction } from "node:net";
+
+/** getaddrinfo codes meaning the name has no usable record. */
+const NO_DNS_RECORD_CODES = new Set(["ENOTFOUND", "ENODATA"]);
+
+/** Below the connect timeouts, so a slow lookup is refused like any other. */
+const LOOKUP_TIMEOUT_MS = 8_000;
+
+const MAX_CAUSE_DEPTH = 5;
+
+function getErrorCode(error: unknown): string | undefined {
+	return (error as NodeJS.ErrnoException | undefined)?.code;
+}
+
+/**
+ * Resolve a hostname to public addresses only. A missing record, a failed
+ * lookup and a private or reserved address (incl. IPv4-mapped IPv6) all throw
+ * `RefusedUrlError`. A lookup that fails for a moment is asked once more.
+ */
+async function resolvePublicAddresses(
+	host: string,
+	resolve: () => Promise<LookupAddress[]>,
+): Promise<LookupAddress[]> {
+	const ask = async () => {
+		try {
+			return await resolve();
+		} catch (error) {
+			if (NO_DNS_RECORD_CODES.has(getErrorCode(error) ?? "")) {
+				throw error;
+			}
+			return await resolve();
+		}
+	};
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let addresses: LookupAddress[];
+	try {
+		addresses = await Promise.race([
+			ask(),
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(
+					() => reject(new Error("DNS lookup timed out")),
+					LOOKUP_TIMEOUT_MS,
+				);
+			}),
+		]);
+	} catch (error) {
+		throw refuseFailedLookup(host, getErrorCode(error));
+	} finally {
+		clearTimeout(timer);
+	}
+	const blocked = addresses.find(({ address }) =>
+		isPrivateOrReservedIp(address),
+	);
+	if (blocked) {
+		throw new RefusedUrlError({
+			reason: "disallowed address",
+			host,
+			address: blocked.address,
+		});
+	}
+	if (addresses.length === 0) {
+		throw new RefusedUrlError({ reason: "no DNS record", host });
+	}
+	return addresses;
+}
+
+function refuseFailedLookup(
+	host: string | undefined,
+	code: string | undefined,
+): RefusedUrlError {
+	return new RefusedUrlError({
+		reason: NO_DNS_RECORD_CODES.has(code ?? "")
+			? "no DNS record"
+			: "DNS lookup failed",
+		host,
+		code,
+	});
+}
 
 /**
  * DNS lookup for sockets to tenant-controlled hosts: rejects private/reserved
@@ -31,77 +108,78 @@ export const safeOutboundLookup: LookupFunction = (
 	options,
 	callback,
 ) => {
-	const lookupOptions: LookupAllOptions = {
-		...options,
-		all: true,
-	};
-
-	lookupCallback(hostname, lookupOptions, (error, addresses) => {
-		if (error) {
-			callback(error, []);
-			return;
-		}
-
-		const blockedAddress = addresses.find(({ address }) =>
-			isPrivateOrReservedIp(address),
-		);
-		if (blockedAddress) {
-			const lookupError = new Error(
-				`URL host ${hostname} resolves to a disallowed address (${blockedAddress.address})`,
-			) as NodeJS.ErrnoException;
-			lookupError.code = "EACCES";
-			callback(lookupError, []);
-			return;
-		}
-
-		if (options.all) {
-			callback(null, addresses);
-			return;
-		}
-
-		const [address] = addresses;
-		if (!address) {
-			const lookupError = new Error(
-				`URL host ${hostname} did not resolve`,
-			) as NodeJS.ErrnoException;
-			lookupError.code = "ENOTFOUND";
-			callback(lookupError, []);
-			return;
-		}
-
-		callback(null, address.address, address.family);
-	});
+	const lookupOptions: LookupAllOptions = { ...options, all: true };
+	void resolvePublicAddresses(
+		hostname,
+		() =>
+			new Promise((resolve, reject) => {
+				lookupCallback(hostname, lookupOptions, (error, addresses) => {
+					if (error) {
+						reject(error);
+					} else {
+						resolve(addresses);
+					}
+				});
+			}),
+	).then(
+		(addresses) => {
+			if (options.all) {
+				callback(null, addresses);
+			} else {
+				callback(null, addresses[0].address, addresses[0].family);
+			}
+		},
+		(error: Error) => callback(error, []),
+	);
 };
 
 /**
- * getaddrinfo codes meaning the name has no usable record. Anything else
- * (EAI_AGAIN, ESERVFAIL, timeouts) is the resolver failing, so the record may
- * well exist and the caller should retry rather than fix their input.
+ * The refusal behind a failed request to a customer's URL: from
+ * `safeOutboundLookup`, a failed plain lookup, or a redirect that
+ * `redirect: "error"` stopped. Undefined for every other failure.
  */
-const NO_DNS_RECORD_CODES = new Set(["ENOTFOUND", "ENODATA"]);
-
-/**
- * A tenant-supplied host failed DNS resolution. `transient` separates a
- * resolver outage (retryable, not the caller's fault) from a missing record
- * (the caller's input) so routes can pick the right status code.
- */
-export class HostResolutionError extends Error {
-	public readonly transient: boolean;
-
-	public constructor(message: string, transient: boolean, cause: unknown) {
-		super(message, { cause });
-		this.name = "HostResolutionError";
-		this.transient = transient;
+export function findUrlRefusal(
+	error: unknown,
+	host?: string,
+): RefusedUrlError | undefined {
+	let current = error;
+	for (
+		let depth = 0;
+		depth < MAX_CAUSE_DEPTH && current instanceof Error;
+		depth++
+	) {
+		if (isRefusedUrlError(current)) {
+			return current;
+		}
+		if (current.message.endsWith("unexpected redirect")) {
+			return new RefusedUrlError({ reason: "redirect", host });
+		}
+		if ((current as NodeJS.ErrnoException).syscall === "getaddrinfo") {
+			return refuseFailedLookup(host, getErrorCode(current));
+		}
+		current = current.cause;
 	}
+	return undefined;
 }
 
-/** Name-based check; `instanceof` is unreliable across this package's ES5 build. */
-export function isTransientHostResolutionError(error: unknown): boolean {
-	return (
-		error instanceof Error &&
-		error.name === "HostResolutionError" &&
-		(error as HostResolutionError).transient === true
-	);
+/**
+ * Run a request to a customer's URL and throw `RefusedUrlError` for every
+ * refusal. `fetch` accepts no login in a URL and quotes it in its error, so
+ * that is refused first.
+ */
+export async function requestCustomerUrl<T>(
+	url: URL,
+	request: () => Promise<T>,
+): Promise<T> {
+	const host = url.hostname;
+	if (url.username || url.password) {
+		throw new RefusedUrlError({ reason: "login in URL", host });
+	}
+	try {
+		return await request();
+	} catch (error) {
+		throw findUrlRefusal(error, host) ?? error;
+	}
 }
 
 let safeUserUrlAgent: Agent | undefined;
@@ -113,37 +191,8 @@ function getSafeUserUrlAgent(): Agent {
 	return safeUserUrlAgent;
 }
 
-/**
- * Resolve a hostname and throw if it does not resolve or any returned address
- * is private/reserved (incl. IPv4-mapped IPv6). Shared by the provider and
- * content URL guards.
- */
-async function assertResolvedHostSafe(
-	hostname: string,
-	label: string,
-): Promise<void> {
-	let resolved: LookupAddress[];
-	try {
-		resolved = await lookup(hostname, { all: true });
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException | undefined)?.code;
-		const noRecord = NO_DNS_RECORD_CODES.has(code ?? "");
-		const hint = noRecord
-			? "Check that its DNS record exists."
-			: `DNS lookup failed${code ? ` (${code})` : ""}. Try again shortly.`;
-		throw new HostResolutionError(
-			`${label} host ${hostname} could not be resolved. ${hint}`,
-			!noRecord,
-			error,
-		);
-	}
-	for (const { address } of resolved) {
-		if (isPrivateOrReservedIp(address)) {
-			throw new Error(
-				`${label} host ${hostname} resolves to a disallowed address (${address})`,
-			);
-		}
-	}
+async function assertResolvedHostSafe({ hostname }: URL): Promise<void> {
+	await resolvePublicAddresses(hostname, () => lookup(hostname, { all: true }));
 }
 
 /**
@@ -151,7 +200,8 @@ async function assertResolvedHostSafe(
  * `fetch()` target: https, not an internal host/IP literal, and whose hostname
  * does not resolve to a private/reserved address (incl. IPv4-mapped IPv6).
  * No-op when the guard is disabled via `ALLOW_INSECURE_PROVIDER_URLS` (see
- * `isProviderUrlGuardEnabled`). Throws `Error` on an unsafe target.
+ * `isProviderUrlGuardEnabled`). Throws
+ * `RefusedUrlError` on an unsafe target.
  *
  * Validation happens once, at provider-key registration. The gateway trusts the
  * stored value at request time, so providers must only ever be created through
@@ -162,15 +212,13 @@ export async function assertSafeProviderUrl(rawUrl: string): Promise<void> {
 		return;
 	}
 
-	const url = assertSafeProviderBaseUrl(rawUrl);
-
-	await assertResolvedHostSafe(url.hostname, "Provider base URL");
+	await assertResolvedHostSafe(assertSafeUserUrl(rawUrl));
 }
 
 /** Validate a user-controlled outbound URL, including all current DNS results. */
 export async function assertSafeResolvedUserUrl(rawUrl: string): Promise<URL> {
 	const url = assertSafeUserUrl(rawUrl);
-	await assertResolvedHostSafe(url.hostname, "User-provided URL");
+	await assertResolvedHostSafe(url);
 	return url;
 }
 
@@ -184,12 +232,14 @@ export async function fetchSafeUserUrl(
 	init?: RequestInit,
 ): Promise<Response> {
 	const url = assertSafeUserUrl(input.toString());
-	const requestInit = { ...init, redirect: "error" as const };
-
-	return (await undiciFetch(url, {
-		...requestInit,
+	const requestInit = {
+		...init,
+		redirect: "error",
 		dispatcher: getSafeUserUrlAgent(),
-	} as Parameters<typeof undiciFetch>[1])) as unknown as Response;
+	} as Parameters<typeof undiciFetch>[1];
+	return (await requestCustomerUrl(url, () =>
+		undiciFetch(url, requestInit),
+	)) as unknown as Response;
 }
 
 /**
@@ -199,8 +249,8 @@ export async function fetchSafeUserUrl(
  * private/reserved address. `data:` URLs are not network fetches and pass
  * through. No-op when the guard is disabled via `ALLOW_INSECURE_PROVIDER_URLS`
  * (which also relaxes outbound content fetches so self-hosted/local-test
- * deployments can reach http/localhost media). Throws `Error` on an unsafe
- * target.
+ * deployments can reach http/localhost media). Throws `RefusedUrlError` on
+ * an unsafe target.
  *
  * Unlike provider base URLs, content URLs are validated per request because they
  * arrive in the request body. Callers must still refuse redirects on the fetch
@@ -215,7 +265,5 @@ export async function assertSafeUserContentUrl(rawUrl: string): Promise<void> {
 		return;
 	}
 
-	const url = assertSafeContentUrl(rawUrl);
-
-	await assertResolvedHostSafe(url.hostname, "Content URL");
+	await assertResolvedHostSafe(assertSafeUserUrl(rawUrl));
 }

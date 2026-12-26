@@ -12,6 +12,7 @@ import {
 	isPayableOrganization,
 	listActiveDataStreams,
 	loadActiveDataStream,
+	logRefusedUrl,
 	type MarginPayout,
 	releaseTopUpReservation,
 	reserveMarginPayout,
@@ -74,7 +75,6 @@ import { recordLogPersistLag } from "@llmgateway/instrumentation";
 import { logger } from "@llmgateway/logger";
 import { hasErrorCode, isGatewayWebSearch } from "@llmgateway/models";
 import {
-	assertSafeWebhookUrl,
 	calculateFees,
 	getRemainingDailyAllowance,
 	getRemainingPremiumWeeklyAllowance,
@@ -4128,11 +4128,9 @@ export async function processWebhookDeliveries(): Promise<void> {
 
 			const attempts = delivery.attempts + 1;
 			try {
-				// SSRF guard at delivery time: https + literal checks here, then
-				// fetchSafeUserUrl rejects private/reserved addresses when the socket
-				// connects (no DNS rebinding window) and refuses redirects.
-				assertSafeWebhookUrl(delivery.endpoint.url);
-
+				// Checked at delivery time: https and literal checks, addresses
+				// checked when the socket connects (no DNS rebinding window), and no
+				// redirects.
 				const res = await fetchSafeUserUrl(delivery.endpoint.url, {
 					method: "POST",
 					headers: {
@@ -4164,6 +4162,10 @@ export async function processWebhookDeliveries(): Promise<void> {
 					);
 				}
 			} catch (err) {
+				logRefusedUrl(err, {
+					organizationId: delivery.endpoint.organizationId,
+					route: "webhook delivery",
+				});
 				await scheduleWebhookRetry(
 					delivery.id,
 					attempts,
