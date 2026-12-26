@@ -288,6 +288,10 @@ export {
 } from "./model-error-rate-alerts.js";
 
 export { DAILY_VERIFICATION_CATALOGUE_SETTING_ID } from "./daily-model-verification.js";
+export {
+	RESPONSES_ARCHIVE_SETTING_ID,
+	responsesArchivePrefix,
+} from "./responses-archive.js";
 
 export {
 	FAILING_CREDENTIAL_ERROR_RATE,

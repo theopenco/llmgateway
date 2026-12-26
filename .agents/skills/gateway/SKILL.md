@@ -89,6 +89,17 @@ OpenAI moderation, `/v1/moderations` included, over the eligible managed keys
 order applies. Exclude a key with `excludedKeyIds`, never `filter`: filtering out
 every key of a variant falls back to the `default` ones.
 
+## Stored responses
+
+`responses/tools/response-state.ts` stores a response as a record plus items in
+Redis, or, with `RESPONSES_STORAGE_GCS_BUCKET` and the `responses_archive` admin
+setting (off by default), as one compressed bundle: Redis first, uploaded in the
+background, and only a finished upload drops the Redis TTL to an hour. Storing
+never fails or delays the request. A read that cannot reach the bucket throws
+`StoredResponsesUnavailableError` (503), never "not found". Reads follow the
+bucket variable, not the setting, so turning it off keeps old responses
+readable. Conversations, background state and tombstones stay in Redis.
+
 ## Errors
 
 Keep `getFinishReasonFromError` conservative. It lives with the neutral texts and

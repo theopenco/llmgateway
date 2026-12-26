@@ -1,5 +1,6 @@
 import crypto from "crypto";
 
+import { StoredResponsesUnavailableError } from "@/lib/error-response.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 import { getGatewayTimeoutMs } from "@/lib/timeout-config.js";
 
@@ -17,6 +18,16 @@ import {
 import { logger } from "@llmgateway/logger";
 
 import { readBilledUsageFromLog, ZERO_BILLED_USAGE } from "./billed-usage.js";
+import {
+	ARCHIVED_HOT_TTL_SECONDS,
+	archiveResponse,
+	decodeBundle,
+	deleteArchivedResponse,
+	encodeBundle,
+	isResponsesArchiveConfigured,
+	isResponsesArchiveEnabled,
+	readArchivedResponse,
+} from "./response-archive.js";
 import {
 	getResponsesStorage,
 	type ResponsesStorage,
@@ -122,6 +133,28 @@ interface StoredResponseRecord {
 	toolsRef?: string;
 }
 
+type StoredResponseMeta = Omit<
+	StoredResponseRecord,
+	"inputRefs" | "outputRefs" | "refVersion" | "toolsRef"
+>;
+
+/**
+ * A stored response with its items inline, compressed. This is the form that
+ * moves to object storage, where one object per response beats one per item.
+ * Redis holds it under one key, so its TTL can drop after the upload without
+ * touching items other responses share.
+ */
+interface ResponseBundle {
+	/** Epoch ms; a bundle older than the retention reads as gone. */
+	stored_at: number;
+	meta: StoredResponseMeta;
+	input: unknown[];
+	output: unknown[];
+	/** Per output item: whether the gateway generated it. */
+	generated: boolean[];
+	tools?: unknown[];
+}
+
 // Written in place of a record by DELETE so the legacy log fallback cannot
 // resurrect the response.
 interface DeletedResponseRecord {
@@ -159,6 +192,19 @@ function responseStorageKey(projectId: string, responseId: string): string {
 
 function toolsStorageKey(projectId: string, toolsRef: string): string {
 	return `${RESPONSES_STORAGE_KEY_PREFIX}tools:${projectId}:${toolsRef}`;
+}
+
+function bundleStorageKey(projectId: string, responseId: string): string {
+	return `${RESPONSES_STORAGE_KEY_PREFIX}bundle:${projectId}:${responseId}`;
+}
+
+/** Holds the id of the bundled response whose output has a generated item. */
+function bundledItemKey(projectId: string, itemId: string): string {
+	return `${RESPONSES_STORAGE_KEY_PREFIX}gen-in:${projectId}:${itemId}`;
+}
+
+function isPending(status: StoredResponseStatus | undefined): boolean {
+	return status === "queued" || status === "in_progress";
 }
 
 // A background response's record is written twice: queued, then the outcome,
@@ -422,7 +468,7 @@ function scheduleUsageRecovery(
 /** Live status of a background record that was stored as queued. */
 async function backgroundStatus(
 	storage: ResponsesStorage,
-	record: StoredResponseRecord,
+	record: Pick<StoredResponseRecord, "created_at">,
 	projectId: string,
 	responseId: string,
 ): Promise<{
@@ -700,6 +746,18 @@ export async function resolveItemReferences(
 		return inputItems;
 	}
 
+	const bundled = isResponsesArchiveConfigured()
+		? await resolveBundledItems(
+				inputItems.flatMap((item) => {
+					const { type, id } = (item ?? {}) as { type?: unknown; id?: unknown };
+					return type === "item_reference" && typeof id === "string"
+						? [id]
+						: [];
+				}),
+				projectId,
+			)
+		: undefined;
+
 	const resolved: unknown[] = [];
 	for (const item of inputItems) {
 		if (
@@ -714,7 +772,8 @@ export async function resolveItemReferences(
 		if (typeof id !== "string") {
 			continue;
 		}
-		const found = await resolveStoredItem(id, projectId, options);
+		const found =
+			bundled?.get(id) ?? (await resolveStoredItem(id, projectId, options));
 		if (found) {
 			resolved.push(found);
 		} else {
@@ -722,6 +781,165 @@ export async function resolveItemReferences(
 		}
 	}
 	return resolved;
+}
+
+const BUNDLE_READ_CONCURRENCY = 8;
+
+/**
+ * Generated items found in bundled responses, by id. Throws
+ * StoredResponsesUnavailableError when object storage cannot be read: dropping
+ * the reference would silently send the model an incomplete conversation.
+ */
+async function resolveBundledItems(
+	itemIds: string[],
+	projectId: string,
+): Promise<Map<string, unknown>> {
+	const found = new Map<string, unknown>();
+	const ids = [...new Set(itemIds)];
+	const idsByResponse = new Map<string, string[]>();
+	try {
+		const responseIds = await getResponsesStorage().getMany(
+			ids.map((id) => bundledItemKey(projectId, id)),
+		);
+		responseIds.forEach((responseId, index) => {
+			if (responseId) {
+				idsByResponse.set(responseId, [
+					...(idsByResponse.get(responseId) ?? []),
+					ids[index]!,
+				]);
+			}
+		});
+	} catch (error) {
+		logger.warn("Failed to look up bundled items", { projectId, error });
+		return found;
+	}
+	const queue = [...idsByResponse];
+	const readNext = async () => {
+		for (let next = queue.shift(); next; next = queue.shift()) {
+			const [responseId, wanted] = next;
+			const bundle = await readBundle(responseId, projectId);
+			bundle?.output.forEach((item, index) => {
+				const id = ownItemId(item);
+				if (id !== null && bundle.generated[index] && wanted.includes(id)) {
+					found.set(id, item);
+				}
+			});
+		}
+	};
+	await Promise.all(
+		Array.from(
+			{ length: Math.min(BUNDLE_READ_CONCURRENCY, queue.length) },
+			readNext,
+		),
+	);
+	return found;
+}
+
+/** Whether a DELETE hides the response, whatever else is stored for it. */
+async function isDeleted(
+	storage: ResponsesStorage,
+	responseId: string,
+	projectId: string,
+): Promise<boolean> {
+	const [raw, marker] = await storage.getMany([
+		responseStorageKey(projectId, responseId),
+		backgroundStorageKey("deleted", projectId, responseId),
+	]);
+	return Boolean(marker) || (raw ? "deleted" in JSON.parse(raw) : false);
+}
+
+/**
+ * A bundled response from Redis, else from object storage (which puts it back
+ * in Redis for a while, since a chain usually continues). Null when there is
+ * none, it was deleted, or it is past its retention.
+ */
+async function readBundle(
+	responseId: string,
+	projectId: string,
+): Promise<ResponseBundle | null> {
+	const storage = getResponsesStorage();
+	const key = bundleStorageKey(projectId, responseId);
+	const [hot, deleted] = await Promise.all([
+		storage.getBuffer(key),
+		isDeleted(storage, responseId, projectId),
+	]);
+	if (deleted) {
+		return null;
+	}
+	const data = hot ?? (await readArchivedResponse(projectId, responseId));
+	if (!data) {
+		return null;
+	}
+	const bundle = await decodeBundle<ResponseBundle>(data);
+	const retentionMs = RESPONSES_TTL_SECONDS * 1000;
+	if (Date.now() - bundle.stored_at > retentionMs) {
+		return null;
+	}
+	if (!hot) {
+		try {
+			await storage.setBufferIfAbsent(key, data, ARCHIVED_HOT_TTL_SECONDS);
+		} catch (error) {
+			logger.warn("Failed to cache an archived response", {
+				responseId,
+				projectId,
+				error,
+			});
+		}
+	}
+	return bundle;
+}
+
+/**
+ * Store a response as one bundle: in Redis for the full retention, then in
+ * object storage in the background. Only a finished upload shortens the Redis
+ * copy, so a failed one leaves the response where it is. Pending background
+ * responses are not uploaded; their final bundle replaces them.
+ */
+async function storeBundle(
+	responseId: string,
+	projectId: string,
+	meta: StoredResponseMeta,
+	content: Pick<ResponseBundle, "input" | "output" | "generated" | "tools">,
+): Promise<void> {
+	const storage = getResponsesStorage();
+	const key = bundleStorageKey(projectId, responseId);
+	const bundle: ResponseBundle = { stored_at: Date.now(), meta, ...content };
+	const data = await encodeBundle(bundle);
+
+	const generatedIds = new Set(
+		content.output.flatMap((item, index) => {
+			const id = content.generated[index] ? ownItemId(item) : null;
+			return id === null ? [] : [id];
+		}),
+	);
+	// First, so a readable response always has its items resolvable. An id
+	// another response already holds keeps pointing there.
+	await storage.setManyUnlessDifferent(
+		[...generatedIds].map((id) => ({
+			key: bundledItemKey(projectId, id),
+			value: responseId,
+		})),
+		RESPONSES_TTL_SECONDS,
+	);
+	await storage.setBuffer(key, data, RESPONSES_TTL_SECONDS);
+	if (isPending(meta.status)) {
+		return;
+	}
+	if (meta.response?.background === true) {
+		// Queued before the archive was turned on: that record would outlive the
+		// bundle's time in Redis and read as a run that never finished. This can
+		// remove a tombstone too; the deletion marker still hides the response,
+		// and the run writes the tombstone back (reapplyBackgroundDeletion).
+		await storage.delete([responseStorageKey(projectId, responseId)]);
+	}
+	archiveResponse(projectId, responseId, data, async () => {
+		// Deleted while the upload ran.
+		if (await isDeleted(storage, responseId, projectId)) {
+			deleteArchivedResponse(projectId, responseId);
+			return;
+		}
+		await storage.touch([key], ARCHIVED_HOT_TTL_SECONDS);
+	});
 }
 
 /**
@@ -767,7 +985,28 @@ export async function storeResponse(
 		}
 	}
 
+	const meta: StoredResponseMeta = {
+		model: data.model,
+		instructions: data.instructions,
+		status: data.status,
+		...(data.error && { error: data.error }),
+		incomplete_details: data.incomplete_details ?? null,
+		reasoning: data.reasoning ?? null,
+		usage: data.usage,
+		created_at: data.created_at,
+		response,
+	};
+
 	try {
+		if (await isResponsesArchiveEnabled()) {
+			await storeBundle(responseId, projectId, meta, {
+				input,
+				output,
+				generated: output.map(isGeneratedOutput),
+				...(toolsRef && { tools: data.response?.tools as unknown[] }),
+			});
+			return true;
+		}
 		const refs = await storeItems(
 			projectId,
 			[
@@ -777,18 +1016,10 @@ export async function storeResponse(
 			extraEntries,
 		);
 		const record: StoredResponseRecord = {
-			model: data.model,
-			instructions: data.instructions,
-			status: data.status,
-			...(data.error && { error: data.error }),
-			incomplete_details: data.incomplete_details ?? null,
-			reasoning: data.reasoning ?? null,
-			usage: data.usage,
-			created_at: data.created_at,
+			...meta,
 			inputRefs: refs.slice(0, input.length),
 			outputRefs: refs.slice(input.length),
 			refVersion: 2,
-			response,
 			toolsRef,
 		};
 		const storage = getResponsesStorage();
@@ -804,6 +1035,61 @@ export async function storeResponse(
 	}
 }
 
+/** A stored response as callers see it, with its live status and usage. */
+async function describeStoredResponse(
+	storage: ResponsesStorage,
+	meta: StoredResponseMeta,
+	content: {
+		input: unknown[];
+		inputItemIds: string[];
+		output: unknown[];
+		tools: unknown[];
+	},
+	projectId: string,
+	responseId: string,
+): Promise<StoredResponseData> {
+	const { status, error } = isPending(meta.status)
+		? await backgroundStatus(storage, meta, projectId, responseId)
+		: { status: meta.status ?? "completed", error: meta.error ?? null };
+
+	let usage = meta.usage;
+	if (
+		meta.response?.background === true &&
+		usage === undefined &&
+		(status === "cancelled" || status === "failed")
+	) {
+		try {
+			usage = await backgroundUsage(storage, projectId, responseId);
+		} catch (error) {
+			logger.warn("Failed to read background response usage", {
+				responseId,
+				projectId,
+				error,
+			});
+		}
+	}
+
+	return {
+		id: responseId,
+		input: content.input,
+		output: content.output,
+		instructions: meta.instructions,
+		model: meta.model ?? "",
+		status,
+		error,
+		incomplete_details: meta.incomplete_details ?? null,
+		reasoning: meta.reasoning ?? null,
+		usage,
+		created_at: meta.created_at,
+		response: meta.response && {
+			...meta.response,
+			instructions: meta.instructions ?? null,
+			tools: content.tools,
+		},
+		inputItemIds: content.inputItemIds,
+	};
+}
+
 /**
  * Retrieve stored response data by response ID, scoped to the project. Reads
  * the dedicated storage first and falls back to legacy responses persisted in
@@ -816,12 +1102,32 @@ export async function getStoredResponse(
 	try {
 		const storage = getResponsesStorage();
 		const raw = await storage.get(responseStorageKey(projectId, responseId));
-		if (raw) {
-			const parsed = JSON.parse(raw) as
-				StoredResponseRecord | DeletedResponseRecord;
-			if ("deleted" in parsed) {
-				return null;
+		const parsed = raw
+			? (JSON.parse(raw) as StoredResponseRecord | DeletedResponseRecord)
+			: null;
+		if (parsed && "deleted" in parsed) {
+			return null;
+		}
+		if (!parsed && isResponsesArchiveConfigured()) {
+			const bundle = await readBundle(responseId, projectId);
+			if (bundle) {
+				return await describeStoredResponse(
+					storage,
+					bundle.meta,
+					{
+						input: bundle.input,
+						inputItemIds: bundle.input.map((item) =>
+							publicItemId(item, contentItemRef(JSON.stringify(item))),
+						),
+						output: bundle.output,
+						tools: bundle.tools ?? [],
+					},
+					projectId,
+					responseId,
+				);
 			}
+		}
+		if (parsed) {
 			const record = parsed;
 			const refs = [...new Set([...record.inputRefs, ...record.outputRefs])];
 			const keyFor =
@@ -865,64 +1171,30 @@ export async function getStoredResponse(
 					return [ref];
 				});
 
-			const { status, error } =
-				record.status === "queued" || record.status === "in_progress"
-					? await backgroundStatus(storage, record, projectId, responseId)
-					: {
-							status: record.status ?? "completed",
-							error: record.error ?? null,
-						};
-
-			let usage = record.usage;
-			if (
-				background &&
-				usage === undefined &&
-				(status === "cancelled" || status === "failed")
-			) {
-				try {
-					usage = await backgroundUsage(storage, projectId, responseId);
-				} catch (error) {
-					logger.warn("Failed to read background response usage", {
-						responseId,
-						projectId,
-						error,
-					});
-				}
-			}
-
 			const inputRefs = resolveRefs(record.inputRefs);
 			const input = inputRefs.map((ref) => itemsByRef.get(ref));
-			let response = record.response;
-			if (response) {
-				const toolsJson = record.toolsRef ? values[refs.length] : null;
-				response = {
-					...response,
-					instructions: record.instructions ?? null,
+			const toolsJson = record.toolsRef ? values[refs.length] : null;
+			return await describeStoredResponse(
+				storage,
+				record,
+				{
+					input,
+					inputItemIds: input.map((item, index) =>
+						publicItemId(item, inputRefs[index]!),
+					),
+					output: resolveRefs(record.outputRefs).map((ref) =>
+						itemsByRef.get(ref),
+					),
 					tools: toolsJson ? (JSON.parse(toolsJson) as unknown[]) : [],
-				};
-			}
-
-			return {
-				id: responseId,
-				input,
-				output: resolveRefs(record.outputRefs).map((ref) =>
-					itemsByRef.get(ref),
-				),
-				instructions: record.instructions,
-				model: record.model ?? "",
-				status,
-				error,
-				incomplete_details: record.incomplete_details ?? null,
-				reasoning: record.reasoning ?? null,
-				usage,
-				created_at: record.created_at,
-				response,
-				inputItemIds: input.map((item, index) =>
-					publicItemId(item, inputRefs[index]!),
-				),
-			};
+				},
+				projectId,
+				responseId,
+			);
 		}
 	} catch (error) {
+		if (error instanceof StoredResponsesUnavailableError) {
+			throw error;
+		}
 		logger.warn("Failed to read response from responses storage", {
 			responseId,
 			projectId,
@@ -999,8 +1271,9 @@ export async function getStoredResponse(
 }
 
 /**
- * Delete a stored response. Returns false when there is none. Its items stay
- * until they expire, since later turns of the conversation reference them.
+ * Delete a stored response. Returns false when there is none. A bundled
+ * response goes with its items. Items stored on their own stay until they
+ * expire, since later turns of the conversation reference them.
  */
 export async function deleteStoredResponse(
 	responseId: string,
@@ -1032,7 +1305,14 @@ export async function deleteStoredResponse(
 			RESPONSES_TTL_SECONDS,
 		);
 	}
+	// The tombstone first: it hides the response even if a delete below fails.
 	await writeTombstone(responseId, projectId);
+	if (isResponsesArchiveConfigured()) {
+		deleteArchivedResponse(projectId, responseId);
+		await getResponsesStorage().delete([
+			bundleStorageKey(projectId, responseId),
+		]);
+	}
 	return true;
 }
 

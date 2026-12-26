@@ -24,6 +24,16 @@ export class CodedHTTPException extends HTTPException {
 	}
 }
 
+/** Stored responses exist but could not be read; the caller can retry. */
+export class StoredResponsesUnavailableError extends CodedHTTPException {
+	public constructor() {
+		super(503, {
+			message: "Stored responses are temporarily unavailable. Please retry.",
+			code: "storage_unavailable",
+		});
+	}
+}
+
 /** When to try again if `cause` is an unavailable database. */
 export function getRetryAfter(cause: unknown): string | undefined {
 	return cause instanceof DbCircuitOpenError

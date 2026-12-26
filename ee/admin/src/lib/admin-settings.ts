@@ -18,6 +18,12 @@ export async function getDailyVerificationScope() {
 	return data ?? null;
 }
 
+export async function getResponsesArchive() {
+	const $api = await createServerApiClient();
+	const { data } = await $api.GET("/admin/settings/responses-archive");
+	return data ?? null;
+}
+
 export async function getBlockedSignupCountries() {
 	const $api = await createServerApiClient();
 	const { data } = await $api.GET("/admin/settings/blocked-signup-countries");
