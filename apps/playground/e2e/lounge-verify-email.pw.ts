@@ -267,17 +267,27 @@ for (const [when, refuse] of [
 	});
 }
 
-test("a refused document can be sent again", async ({ page }) => {
-	let refused = true;
+test("a refused document can be sent again until it is read", async ({
+	page,
+}) => {
+	let answer: "refused" | "unavailable" | "read" = "refused";
 	const documents: string[] = [];
 	await page.route("**/api/ocr", (route) => {
 		documents.push(route.request().postDataJSON().document.document_name);
-		return refused
+		if (answer === "read") {
+			return route.fulfill({
+				json: { pages: [{ markdown: "Sow in April." }] },
+			});
+		}
+		return answer === "refused"
 			? route.fulfill({
 					status: 403,
 					json: { error: { message: KEY_EMAIL_NOT_VERIFIED_MESSAGE } },
 				})
-			: route.fulfill({ json: { pages: [{ markdown: "Sow in April." }] } });
+			: route.fulfill({
+					status: 502,
+					json: { error: { message: "Try again later" } },
+				});
 	});
 	await page.goto(`/?${context}&model=mistral-ocr-latest`);
 	await page
@@ -294,12 +304,17 @@ test("a refused document can be sent again", async ({ page }) => {
 	await expect(dialogOf(page)).toBeVisible();
 	await page.keyboard.press("Escape");
 
-	refused = false;
 	const log = page.getByRole("log");
-	await log.getByRole("button", { name: "Retry", exact: true }).click();
+	const retry = log.getByRole("button", { name: "Retry", exact: true });
+	answer = "unavailable";
+	await retry.click();
+	await expect(log.getByRole("alert")).toContainText("Try again later");
+	answer = "read";
+	await retry.click();
 	await expect(log.getByText("Sow in April.")).toBeVisible();
+	await expect(retry).toHaveCount(0);
 	await expect(log.getByText("plan.pdf")).toHaveCount(1);
-	expect(documents).toEqual(["plan.pdf", "plan.pdf"]);
+	expect(documents).toEqual(Array(3).fill("plan.pdf"));
 });
 
 /** How the API passes on that the gateway refused the account's key. */
@@ -401,6 +416,81 @@ test("a refused video keeps the prompt and the frame", async ({ page }) => {
 	await page.keyboard.press("Escape");
 	await expect(prompt).toHaveValue("The beans climb the pole");
 	await expect(button("Replace first")).toBeVisible();
+});
+
+test("a late image refusal keeps pictures from a model without them", async ({
+	page,
+}) => {
+	const held: Route[] = [];
+	await page.route("**/api/image", (route) => {
+		held.push(route);
+	});
+	await page.goto(`/image?${context}&model=gemini-3-pro-image-preview`);
+	await page
+		.locator('input[type="file"]')
+		.setInputFiles({ name: "beds.png", mimeType: "image/png", buffer: png });
+	const prompt = page.getByRole("textbox").first();
+	await prompt.fill("Add a scarecrow");
+	await prompt.press("Enter");
+	await expect.poll(() => held.length).toBe(1);
+	await page
+		.getByRole("combobox")
+		.filter({ hasText: "Gemini 3 Pro Image" })
+		.click();
+	await page.getByPlaceholder("Search models...").fill("cogview-4");
+	await page.getByRole("dialog").getByText("CogView-4").first().click();
+	await held[0].fulfill({
+		contentType: "application/x-ndjson",
+		body: `${JSON.stringify({ error: KEY_EMAIL_NOT_VERIFIED_MESSAGE, status: 403 })}\n`,
+	});
+	await expect(dialogOf(page)).toBeVisible();
+	await page.keyboard.press("Escape");
+	await expect(prompt).toHaveValue("Add a scarecrow");
+	await expect(
+		page.getByRole("button", { name: "Generate", exact: true }),
+	).toBeEnabled();
+});
+
+test("a late video refusal keeps the frame dropped meanwhile", async ({
+	page,
+}) => {
+	const held: Route[] = [];
+	await page.route("**/api/video", (route) => {
+		held.push(route);
+	});
+	await page.goto(`/video?${context}&model=seedance-2-0`);
+	await page
+		.getByPlaceholder("Reference video URL (https://)")
+		.fill("https://example.com/garden.mp4");
+	await page.getByTitle("Add an HTTPS reference video URL").click();
+	const reference = page.getByRole("button", {
+		name: "Remove reference video",
+	});
+	await expect(reference).toHaveCount(1);
+	const prompt = page.getByRole("textbox", { name: "Video prompt" });
+	await prompt.fill("The beans climb the pole");
+	await page.getByRole("button", { name: /^Generate/ }).click();
+	await expect.poll(() => held.length).toBe(1);
+	await prompt.evaluate((element, bytes) => {
+		const data = new DataTransfer();
+		data.items.add(
+			new File([new Uint8Array(bytes)], "pond.png", { type: "image/png" }),
+		);
+		element.dispatchEvent(
+			new DragEvent("drop", { bubbles: true, dataTransfer: data }),
+		);
+	}, Array.from(png));
+	const frame = page.getByRole("button", { name: /^Remove .* frame$/ });
+	await expect(frame).toHaveCount(1);
+	await held[0].fulfill({
+		status: 403,
+		json: { error: KEY_EMAIL_NOT_VERIFIED_MESSAGE },
+	});
+	await expect(dialogOf(page)).toBeVisible();
+	await page.keyboard.press("Escape");
+	await expect(prompt).toHaveValue("The beans climb the pole");
+	await expect(frame).toHaveCount(1);
+	await expect(reference).toHaveCount(0);
 });
 
 test("a call refused while it runs opens the dialog", async ({ page }) => {
