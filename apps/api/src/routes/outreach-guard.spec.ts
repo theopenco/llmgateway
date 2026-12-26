@@ -96,7 +96,7 @@ function fakeGmail(
 	options: {
 		answerSend?: () => Response;
 		answerToken?: () => Response;
-		answerResend?: () => Response;
+		answerResend?: () => Response | Promise<Response>;
 		onSearch?: () => Promise<void>;
 		failMessages?: boolean;
 		goneThreads?: string[];
@@ -125,7 +125,7 @@ function fakeGmail(
 			resendCalls.push(url.pathname);
 			resendKeys.push(new Headers(init?.headers).get("Idempotency-Key"));
 			if (options.answerResend) {
-				return options.answerResend();
+				return await options.answerResend();
 			}
 			return Response.json({ id: `resend-${resendCalls.length}` });
 		}
@@ -3070,6 +3070,32 @@ describe("outreach send guard", () => {
 					expect(await sentTouches(target.id)).toMatchObject([
 						{ contactEmail: "cfo@globex.dev" },
 					]);
+					// One email in the totals, not the attempt and the mark.
+					const overview = (await (
+						await call(cookie, "/growth/overview")
+					).json()) as { metrics: { metric: string; last7d: number }[] };
+					expect(
+						overview.metrics.find((m) => m.metric === "outreachSent")?.last7d,
+					).toBe(1);
+				});
+
+				it("keeps no attempt that Resend refused after the mark", async () => {
+					goLive();
+					await seedSharedInbox();
+					const target = await prospect("vp@globex.dev", "Globex");
+					let marked: Response | undefined;
+					fakeGmail([], {
+						answerResend: async () => {
+							marked = await markByHand(target.id, "vp@globex.dev");
+							return Response.json(
+								{ name: "validation_error", message: "No.", statusCode: 422 },
+								{ status: 422 },
+							);
+						},
+					});
+					expect((await growthSend(target.id)).ok).toBe(false);
+					expect(marked?.status).toBe(200);
+					expect(await ledger(target.id)).toMatchObject([{ mode: "manual" }]);
 				});
 			});
 
