@@ -19,6 +19,11 @@ import { logger } from "@llmgateway/logger";
 export const SENT_NOT_LOGGED =
 	"The email was sent, but it could not be added to the CRM feed. Do not send it again; add a note to the account instead.";
 
+/** Added to an unclear send's message when no note of it could be saved. */
+export function notRecorded(where: string): string {
+	return ` Nothing could be recorded about it, so do not send it again before you have checked ${where}.`;
+}
+
 export function canUseMailbox(row: CrmIntegrationRow, userId: string): boolean {
 	return row.shared || row.userId === userId;
 }
@@ -49,7 +54,8 @@ export async function sharedMailbox(
 
 /**
  * Notes an email that may have gone out on its accounts, so the send guard
- * counts it. The caller still has to report the unclear send itself.
+ * counts it. False unless every account got its note, or when there is no
+ * account to note it on; the caller then adds `notRecorded` to its message.
  */
 export async function noteUnconfirmedMail(input: {
 	accountIds: string[];
@@ -58,7 +64,7 @@ export async function noteUnconfirmedMail(input: {
 	subject: string;
 	text: string;
 	authorEmail: string | null;
-}): Promise<void> {
+}): Promise<boolean> {
 	try {
 		for (const accountId of input.accountIds) {
 			await db
@@ -76,11 +82,13 @@ export async function noteUnconfirmedMail(input: {
 				externalRef: `${UNCONFIRMED_SENT_REF}${randomUUID()}`,
 			});
 		}
+		return input.accountIds.length > 0;
 	} catch (error) {
 		logger.error("Unconfirmed email could not be noted", {
 			accountIds: input.accountIds.map(withoutAddresses),
 			error: errorClass(error),
 		});
+		return false;
 	}
 }
 
@@ -94,7 +102,7 @@ export async function sendCrmMail(
 		return await sendGmail(mailbox, mail);
 	} catch (error) {
 		if (error instanceof GmailSendUnconfirmedError) {
-			await noteUnconfirmedMail({
+			const noted = await noteUnconfirmedMail({
 				accountIds: [context.accountId],
 				from: mailbox.accountEmail,
 				recipients: [...mail.to, ...mail.cc].map((a) => a.email),
@@ -102,6 +110,12 @@ export async function sendCrmMail(
 				text: mail.text,
 				authorEmail: context.authorEmail,
 			});
+			if (!noted) {
+				throw new GmailSendUnconfirmedError(
+					mailbox.accountEmail,
+					notRecorded(`the Sent folder of ${mailbox.accountEmail}`),
+				);
+			}
 		}
 		throw error;
 	}
