@@ -205,6 +205,16 @@ it("names no reason when a key is validated", async () => {
 	expectNoConnection(answers);
 });
 
+it("checks the address again for the web search part of a key test", async () => {
+	const host = "changing-service.example";
+	expect(
+		await validateProviderKey("aws-mantle", "token", `https://${host}`),
+	).toMatchObject({ valid: true });
+	// The key test connected, the web search did not.
+	expect(network.lookups).toEqual([`${host}.`, `${host}.`]);
+	expect(network.connections).toEqual([host]);
+});
+
 it("names no reason when a data stream is saved", async () => {
 	const http = await settle(() =>
 		validateDataStreamConfig(

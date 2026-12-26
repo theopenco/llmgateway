@@ -15,6 +15,7 @@ import {
 	encryptProviderKeyForStorage,
 	runProviderKeySmokeTest,
 	withRefusedUrlContext,
+	resetVertexApiKeyProjectCache,
 } from "@llmgateway/actions";
 import { db, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -254,9 +255,19 @@ const CHAT = {
 	},
 };
 
+/** Tokens the mock provider accepts. */
+const PROVIDER_TOKENS = ["vertex-test-token", "google-test-key"];
+
+const VERTEX_CHAT = {
+	...CHAT,
+	provider: "google-vertex",
+	body: { ...CHAT.body, model: "google-vertex/gemini-3.5-flash" },
+};
+
 const BASE_URL_ROUTES: [string, Payload][] = [
 	["chat", CHAT],
 	["a chat stream", { ...CHAT, body: { ...CHAT.body, stream: true } }],
+	["chat on a key that names its project", VERTEX_CHAT],
 	[
 		"messages",
 		{ ...CHAT, path: "/v1/messages", body: { ...CHAT.body, max_tokens: 10 } },
@@ -436,16 +447,18 @@ describe("one message for refused URLs", () => {
 		vi.unstubAllEnvs();
 	});
 
-	async function saveKey(provider: string, baseUrl: string) {
-		const id = `refused-url-${provider}`;
+	async function saveKey(provider: string, baseUrl: string, count = 1) {
 		await db.delete(tables.providerKey);
-		await db.insert(tables.providerKey).values({
-			id,
-			provider,
-			organizationId: "org-id",
-			baseUrl,
-			...encryptProviderKeyForStorage("provider-token", id, "org-id"),
-		});
+		for (let index = 0; index < count; index++) {
+			const id = `refused-url-${provider}-${index}`;
+			await db.insert(tables.providerKey).values({
+				id,
+				provider,
+				organizationId: "org-id",
+				baseUrl,
+				...encryptProviderKeyForStorage(PROVIDER_TOKENS[index], id, "org-id"),
+			});
+		}
 		await clearCache();
 	}
 
@@ -462,6 +475,7 @@ describe("one message for refused URLs", () => {
 			path,
 			async (testCase) => {
 				resetKeyHealth();
+				resetVertexApiKeyProjectCache();
 				const warn = vi.spyOn(logger, "warn");
 				const answer = await request(testCase);
 				lines[testCase.name] = warn.mock.calls
@@ -588,6 +602,29 @@ describe("one message for refused URLs", () => {
 			expect(findDifferences(answers)).toEqual([]);
 		},
 	);
+
+	it("connects to no refused base URL when it retries on another key", async () => {
+		const attempts: number[] = [];
+		const answers = await answerRefusedUrls(
+			network,
+			["text", "lookup"],
+			"",
+			async ({ url }) => {
+				resetKeyHealth();
+				resetVertexApiKeyProjectCache();
+				await db.delete(tables.log);
+				await saveKey(VERTEX_CHAT.provider, url, 2);
+				const response = await send(VERTEX_CHAT.path, VERTEX_CHAT.body, true);
+				attempts.push(
+					(await waitForLogs(1))[0].routingMetadata?.routing?.length ?? 0,
+				);
+				return await readAnswer(response);
+			},
+		);
+		expect(findDifferences(answers)).toEqual([]);
+		expect(Math.min(...attempts)).toBe(2);
+		expect(answers.flatMap(({ connections }) => connections)).toEqual([]);
+	});
 
 	it("requests any base URL with the guard off", async () => {
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
