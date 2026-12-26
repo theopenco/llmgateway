@@ -282,6 +282,43 @@ describe("responses archive", () => {
 		).toEqual(output);
 	});
 
+	it("rebuilds the index before the Redis copy, for the time that is left", async () => {
+		await storeAndArchive();
+		expireFromRedis();
+		memory.store.clear();
+		const dayMs = 24 * 60 * 60 * 1000;
+		const agedMs = 29 * dayMs;
+		vi.useFakeTimers({ now: Date.now() + agedMs, toFake: ["Date"] });
+		const index = vi
+			.spyOn(memory, "setManyUnlessDifferent")
+			.mockRejectedValueOnce(new Error("down"));
+		expect(await getStoredResponse("resp_1", PROJECT)).not.toBeNull();
+		// The index failed, so the next read must come here again.
+		expect(memory.buffers.size).toBe(0);
+		await getStoredResponse("resp_1", PROJECT);
+		expect(memory.buffers.size).toBe(1);
+		const [, ttlSeconds] = index.mock.calls.at(-1) as unknown as [
+			unknown,
+			number,
+		];
+		expect(ttlSeconds).toBeGreaterThan(0);
+		expect(ttlSeconds).toBeLessThanOrEqual(dayMs / 1000);
+	});
+
+	it("stops a background run it can no longer read when deleting it", async () => {
+		gcs.readGcsObject.mockRejectedValue(new Error("down"));
+		expect(await deleteStoredResponse("resp_1", PROJECT)).toBe(true);
+		// The run cannot claim its outcome any more, nor un-hide the response.
+		expect(await claimBackgroundRunOutcome("resp_1", PROJECT, "run")).toBe(
+			false,
+		);
+		await storeAndArchive(
+			response({ response: { id: "resp_1", background: true } }),
+		);
+		expect(await getStoredResponse("resp_1", PROJECT)).toBeNull();
+		expect(gcs.objects.size).toBe(0);
+	});
+
 	it("removes an upload that finishes after the response was deleted", async () => {
 		let finish = () => {};
 		gcs.writeGcsObject.mockImplementation(

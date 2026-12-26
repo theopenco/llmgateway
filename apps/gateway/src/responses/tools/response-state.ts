@@ -850,13 +850,15 @@ async function isDeleted(
 
 /**
  * Make a bundle's generated items resolvable by id. An id that already names
- * another item, in a bundle or on its own, keeps naming it.
+ * another item, in a bundle or on its own, keeps naming it. The index must not
+ * outlive the bundle, or it would keep an id from a later response.
  */
 async function indexBundledItems(
 	storage: ResponsesStorage,
 	responseId: string,
 	projectId: string,
 	bundle: Pick<ResponseBundle, "output" | "generated">,
+	ttlSeconds: number,
 ): Promise<void> {
 	const items = new Map(
 		bundle.output.flatMap((item, index): [string, string][] => {
@@ -875,7 +877,7 @@ async function indexBundledItems(
 				? [{ key: bundledItemKey(projectId, id), value: responseId }]
 				: [];
 		}),
-		RESPONSES_TTL_SECONDS,
+		ttlSeconds,
 	);
 }
 
@@ -903,14 +905,22 @@ async function readBundle(
 	}
 	const bundle = await decodeBundle<ResponseBundle>(data);
 	const retentionMs = RESPONSES_TTL_SECONDS * 1000;
-	if (Date.now() - bundle.stored_at > retentionMs) {
+	const remainingMs = bundle.stored_at + retentionMs - Date.now();
+	if (remainingMs <= 0) {
 		return null;
 	}
 	if (!hot) {
 		try {
+			// Redis may have evicted the index too. Before the bundle: once that is
+			// back in Redis, no read gets here to retry a failed index.
+			await indexBundledItems(
+				storage,
+				responseId,
+				projectId,
+				bundle,
+				Math.ceil(remainingMs / 1000),
+			);
 			await storage.setBufferIfAbsent(key, data, ARCHIVED_HOT_TTL_SECONDS);
-			// Redis may have evicted these too.
-			await indexBundledItems(storage, responseId, projectId, bundle);
 		} catch (error) {
 			logger.warn("Failed to cache an archived response", {
 				responseId,
@@ -940,7 +950,13 @@ async function storeBundle(
 	const data = await encodeBundle(bundle);
 
 	// First, so a readable response always has its items resolvable.
-	await indexBundledItems(storage, responseId, projectId, bundle);
+	await indexBundledItems(
+		storage,
+		responseId,
+		projectId,
+		bundle,
+		RESPONSES_TTL_SECONDS,
+	);
 	await storage.setBuffer(key, data, RESPONSES_TTL_SECONDS);
 	if (isPending(meta.status)) {
 		return;
@@ -1319,6 +1335,17 @@ export async function deleteStoredResponse(
 	} = {},
 ): Promise<boolean> {
 	const archived = isResponsesArchiveConfigured();
+	const stopBackgroundRun = async () => {
+		await (options.cancelBackground ?? cancelBackgroundOutcome)(
+			responseId,
+			projectId,
+		);
+		await getResponsesStorage().set(
+			backgroundStorageKey("deleted", projectId, responseId),
+			"1",
+			RESPONSES_TTL_SECONDS,
+		);
+	};
 	let stored: StoredResponseData | null;
 	try {
 		stored = await getStoredResponse(responseId, projectId);
@@ -1326,8 +1353,10 @@ export async function deleteStoredResponse(
 		if (!(error instanceof StoredResponsesUnavailableError)) {
 			throw error;
 		}
-		// Hide it now, unread. Only finished responses are archived, so there is
-		// no background run to stop. The delete throws while the bucket is down.
+		// Hide it now, unread. It may be a background response whose run is still
+		// going, evicted from Redis, so stop that too; for any other response this
+		// changes nothing. The delete throws while the bucket is down.
+		await stopBackgroundRun();
 		await writeTombstone(responseId, projectId);
 		await deleteArchivedResponse(projectId, responseId);
 		return true;
@@ -1347,15 +1376,7 @@ export async function deleteStoredResponse(
 	// run claims nothing. The cancel goes first: until the marker hides the
 	// response, a DELETE that failed part-way can be retried.
 	if (stored.response?.background === true) {
-		await (options.cancelBackground ?? cancelBackgroundOutcome)(
-			responseId,
-			projectId,
-		);
-		await getResponsesStorage().set(
-			backgroundStorageKey("deleted", projectId, responseId),
-			"1",
-			RESPONSES_TTL_SECONDS,
-		);
+		await stopBackgroundRun();
 	}
 	// The tombstone first: it hides the response even if a delete below fails.
 	await writeTombstone(responseId, projectId);
