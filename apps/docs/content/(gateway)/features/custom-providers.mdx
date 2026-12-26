@@ -77,9 +77,9 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
   whose URL does not pass stays as it is, but requests with it are refused
   while the URL does not pass
 - A refused URL gets one message, whatever the reason. Check that the host is
-  public and has a DNS record, that the URL uses `https://`, and that it neither
-  redirects nor contains a username or password. If all of that is right, try
-  again shortly
+  public and has a DNS record or is a public IPv4 address, that the URL uses
+  `https://`, and that it neither redirects nor contains a username or password.
+  If all of that is right, try again shortly
 - LLMGateway will append `/v1/chat/completions` automatically — do not include `/v1` in the base URL (it is not stripped, so the path would be doubled)
 - **Example**: `https://api.example.com` → `https://api.example.com/v1/chat/completions`
 - If your provider serves chat completions at another path, enter the full endpoint ending in `/chat/completions` and LLMGateway uses it as-is
