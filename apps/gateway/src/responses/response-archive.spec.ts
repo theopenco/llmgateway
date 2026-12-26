@@ -4,6 +4,8 @@ import { StoredResponsesUnavailableError } from "@/lib/error-response.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { MemoryResponsesStorage } from "@/test-utils/memory-responses-storage.js";
 
+import { swrWrap } from "@llmgateway/cache";
+
 import { ARCHIVED_HOT_TTL_SECONDS } from "./tools/response-archive.js";
 import {
 	claimBackgroundRunOutcome,
@@ -234,6 +236,50 @@ describe("responses archive", () => {
 				{ legacyFallback: false },
 			),
 		).toEqual([]);
+	});
+
+	it("confirms a deletion only once the object is gone", async () => {
+		await storeAndArchive();
+		expireFromRedis();
+		gcs.readGcsObject.mockRejectedValue(new Error("down"));
+		gcs.deleteGcsObject.mockRejectedValue(new Error("down"));
+		await expect(
+			deleteStoredResponse("resp_1", PROJECT),
+		).rejects.toBeInstanceOf(StoredResponsesUnavailableError);
+		// Hidden already, even though the bucket could not be read.
+		expect(await getStoredResponse("resp_1", PROJECT)).toBeNull();
+
+		// The retry removes the object, so losing Redis cannot bring it back.
+		gcs.deleteGcsObject.mockImplementation(
+			async (_bucket: string, path: string) => {
+				gcs.objects.delete(path);
+			},
+		);
+		expect(await deleteStoredResponse("resp_1", PROJECT)).toBe(false);
+		expect(gcs.objects.size).toBe(0);
+	});
+
+	it("reads a legacy response while the bucket is unreachable", async () => {
+		gcs.readGcsObject.mockRejectedValue(new Error("down"));
+		vi.mocked(swrWrap).mockResolvedValueOnce([
+			{ responsesApiData: { input, output, model: "openai/gpt-5.5" } },
+		]);
+		expect((await getStoredResponse("resp_1", PROJECT))?.output).toEqual(
+			output,
+		);
+	});
+
+	it("makes items resolvable again after Redis lost its index", async () => {
+		await storeAndArchive();
+		expireFromRedis();
+		memory.store.clear();
+		await getStoredResponse("resp_1", PROJECT);
+		expect(
+			await resolveItemReferences(
+				[{ type: "item_reference", id: "msg_1" }],
+				PROJECT,
+			),
+		).toEqual(output);
 	});
 
 	it("removes an upload that finishes after the response was deleted", async () => {

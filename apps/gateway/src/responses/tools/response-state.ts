@@ -849,6 +849,37 @@ async function isDeleted(
 }
 
 /**
+ * Make a bundle's generated items resolvable by id. An id that already names
+ * another item, in a bundle or on its own, keeps naming it.
+ */
+async function indexBundledItems(
+	storage: ResponsesStorage,
+	responseId: string,
+	projectId: string,
+	bundle: Pick<ResponseBundle, "output" | "generated">,
+): Promise<void> {
+	const items = new Map(
+		bundle.output.flatMap((item, index): [string, string][] => {
+			const id = bundle.generated[index] ? ownItemId(item) : null;
+			return id === null ? [] : [[id, JSON.stringify(item)]];
+		}),
+	);
+	const ids = [...items.keys()];
+	const standalone = await storage.getMany(
+		ids.map((id) => itemStorageKey(projectId, generatedItemRef(id))),
+	);
+	await storage.setManyUnlessDifferent(
+		ids.flatMap((id, index) => {
+			const existing = standalone[index] ?? null;
+			return existing === null || existing === items.get(id)
+				? [{ key: bundledItemKey(projectId, id), value: responseId }]
+				: [];
+		}),
+		RESPONSES_TTL_SECONDS,
+	);
+}
+
+/**
  * A bundled response from Redis, else from object storage (which puts it back
  * in Redis for a while, since a chain usually continues). Null when there is
  * none, it was deleted, or it is past its retention.
@@ -878,6 +909,8 @@ async function readBundle(
 	if (!hot) {
 		try {
 			await storage.setBufferIfAbsent(key, data, ARCHIVED_HOT_TTL_SECONDS);
+			// Redis may have evicted these too.
+			await indexBundledItems(storage, responseId, projectId, bundle);
 		} catch (error) {
 			logger.warn("Failed to cache an archived response", {
 				responseId,
@@ -906,27 +939,8 @@ async function storeBundle(
 	const bundle: ResponseBundle = { stored_at: Date.now(), meta, ...content };
 	const data = await encodeBundle(bundle);
 
-	const generatedItems = new Map(
-		content.output.flatMap((item, index): [string, string][] => {
-			const id = content.generated[index] ? ownItemId(item) : null;
-			return id === null ? [] : [[id, JSON.stringify(item)]];
-		}),
-	);
-	const ids = [...generatedItems.keys()];
-	// First, so a readable response always has its items resolvable. An id that
-	// already names another item, in a bundle or on its own, keeps naming it.
-	const standalone = await storage.getMany(
-		ids.map((id) => itemStorageKey(projectId, generatedItemRef(id))),
-	);
-	await storage.setManyUnlessDifferent(
-		ids.flatMap((id, index) => {
-			const existing = standalone[index] ?? null;
-			return existing === null || existing === generatedItems.get(id)
-				? [{ key: bundledItemKey(projectId, id), value: responseId }]
-				: [];
-		}),
-		RESPONSES_TTL_SECONDS,
-	);
+	// First, so a readable response always has its items resolvable.
+	await indexBundledItems(storage, responseId, projectId, bundle);
 	await storage.setBuffer(key, data, RESPONSES_TTL_SECONDS);
 	if (isPending(meta.status)) {
 		return;
@@ -941,7 +955,7 @@ async function storeBundle(
 	archiveResponse(projectId, responseId, data, async () => {
 		// Deleted while the upload ran.
 		if (await isDeleted(storage, responseId, projectId)) {
-			deleteArchivedResponse(projectId, responseId);
+			await deleteArchivedResponse(projectId, responseId);
 			return;
 		}
 		await storage.touch([key], ARCHIVED_HOT_TTL_SECONDS);
@@ -1199,6 +1213,12 @@ export async function getStoredResponse(
 		}
 	} catch (error) {
 		if (error instanceof StoredResponsesUnavailableError) {
+			// Not in Redis and the bucket cannot tell. A legacy response is still
+			// readable; without one, the answer is unknown rather than "none".
+			const legacy = await getLegacyResponse(responseId, projectId);
+			if (legacy) {
+				return legacy;
+			}
 			throw error;
 		}
 		logger.warn("Failed to read response from responses storage", {
@@ -1207,7 +1227,13 @@ export async function getStoredResponse(
 			error,
 		});
 	}
+	return await getLegacyResponse(responseId, projectId);
+}
 
+async function getLegacyResponse(
+	responseId: string,
+	projectId: string,
+): Promise<StoredResponseData | null> {
 	// Legacy fallback: responses stored in log.responsesApiData before the move
 	// to dedicated storage. Cached with swrWrap + a pinned cdb entry — these
 	// rows are immutable once written, so a fixed TTL is safe and chained
@@ -1292,8 +1318,28 @@ export async function deleteStoredResponse(
 		) => Promise<unknown>;
 	} = {},
 ): Promise<boolean> {
-	const stored = await getStoredResponse(responseId, projectId);
+	const archived = isResponsesArchiveConfigured();
+	let stored: StoredResponseData | null;
+	try {
+		stored = await getStoredResponse(responseId, projectId);
+	} catch (error) {
+		if (!(error instanceof StoredResponsesUnavailableError)) {
+			throw error;
+		}
+		// Hide it now, unread. Only finished responses are archived, so there is
+		// no background run to stop. The delete throws while the bucket is down.
+		await writeTombstone(responseId, projectId);
+		await deleteArchivedResponse(projectId, responseId);
+		return true;
+	}
 	if (!stored) {
+		// A retry after a failed delete: hidden already, the object maybe not gone.
+		if (
+			archived &&
+			(await isDeleted(getResponsesStorage(), responseId, projectId))
+		) {
+			await deleteArchivedResponse(projectId, responseId);
+		}
 		return false;
 	}
 	// Whatever status it reads as, stop a background run and keep a run still
@@ -1313,11 +1359,11 @@ export async function deleteStoredResponse(
 	}
 	// The tombstone first: it hides the response even if a delete below fails.
 	await writeTombstone(responseId, projectId);
-	if (isResponsesArchiveConfigured()) {
-		deleteArchivedResponse(projectId, responseId);
+	if (archived) {
 		await getResponsesStorage().delete([
 			bundleStorageKey(projectId, responseId),
 		]);
+		await deleteArchivedResponse(projectId, responseId);
 	}
 	return true;
 }

@@ -24,6 +24,7 @@ export const ARCHIVED_HOT_TTL_SECONDS = 60 * 60;
 const SETTING_TIMEOUT_MS = 100;
 const WRITE_TIMEOUT_MS = 10_000;
 const READ_TIMEOUT_MS = 5_000;
+const DELETE_TIMEOUT_MS = 5_000;
 const ATTEMPTS = 2;
 
 // Uploads hold their response in memory. Past either bound a response is not
@@ -188,31 +189,30 @@ export async function readArchivedResponse(
 }
 
 /**
- * Delete an archived response in the background. The caller has already hidden
- * it; if this fails, the bucket's lifecycle rule still deletes it.
+ * Delete an archived response. Throws StoredResponsesUnavailableError when the
+ * object may still exist, so a deletion is only confirmed once it is gone.
  */
-export function deleteArchivedResponse(
+export async function deleteArchivedResponse(
 	projectId: string,
 	responseId: string,
-): void {
+): Promise<void> {
 	const bucket = archiveBucket();
 	const path = objectPath(projectId, responseId);
 	if (!bucket || !path) {
 		return;
 	}
-	void trackPendingWork(
-		withAttempts(() =>
-			deleteGcsObject(bucket, path, { timeoutMs: WRITE_TIMEOUT_MS }),
-		).then(
-			() => responsesArchiveTotal.inc({ operation: "delete", result: "ok" }),
-			(error: unknown) => {
-				responsesArchiveTotal.inc({ operation: "delete", result: "error" });
-				logger.error("Failed to delete an archived response", {
-					projectId,
-					responseId,
-					error,
-				});
-			},
-		),
-	);
+	try {
+		await withAttempts(() =>
+			deleteGcsObject(bucket, path, { timeoutMs: DELETE_TIMEOUT_MS }),
+		);
+		responsesArchiveTotal.inc({ operation: "delete", result: "ok" });
+	} catch (error) {
+		responsesArchiveTotal.inc({ operation: "delete", result: "error" });
+		logger.error("Failed to delete an archived response", {
+			projectId,
+			responseId,
+			error,
+		});
+		throw new StoredResponsesUnavailableError();
+	}
 }
