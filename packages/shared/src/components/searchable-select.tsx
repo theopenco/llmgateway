@@ -60,7 +60,9 @@ function filterOption(value: string, search: string, ids?: string[]): number {
 	const fragment = search.trim().toLowerCase();
 	return (
 		defaultFilter(value, search) ||
-		(ids?.some((id) => id.toLowerCase().includes(fragment)) ? 0.0001 : 0)
+		(ids?.some((id) => id.toLowerCase().includes(fragment))
+			? Number.MIN_VALUE
+			: 0)
 	);
 }
 
