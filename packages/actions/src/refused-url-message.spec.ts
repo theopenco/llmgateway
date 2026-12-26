@@ -165,7 +165,7 @@ it("names no reason when a key is validated", async () => {
 		"",
 		({ url }) => validateProviderKey("openai", "token", url),
 	);
-	// A lookup of an internal name is refused before the validation.
+	// Saving a key refuses a name with an internal address before this.
 	const refused = answers.filter(({ name }) =>
 		/without|fails|times out|login|redirect/.test(name),
 	);
@@ -194,6 +194,20 @@ it("names no reason when a data stream is saved", async () => {
 	expect((http as { text: string }).text.replace(/^\w+: /, "")).toBe(
 		(delivery as { text: string }).text.replace(/^\w+: /, ""),
 	);
+});
+
+it("accepts any URL with the guard off", async () => {
+	vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+	expect(
+		await processImageUrl("https://internal-service.example/file"),
+	).toMatchObject({ mimeType: "image/png" });
+	expect(() =>
+		validateDataStreamConfig(
+			"webhook",
+			{ url: "http://internal-service.example" },
+			SECRET,
+		),
+	).not.toThrow();
 });
 
 it("accepts a public URL as before", async () => {

@@ -12,12 +12,17 @@ import {
 } from "vitest";
 
 import {
+	createAirsideGatewayFetch,
 	encryptProviderKeyForStorage,
+	runProviderKeySmokeTest,
 	withRefusedUrlContext,
 } from "@llmgateway/actions";
 import { db, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
-import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
+import {
+	DEFAULT_CONTENT_FILTER_SETTINGS,
+	REFUSED_URL_MESSAGE,
+} from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import {
 	answerRefusedUrls,
@@ -36,6 +41,7 @@ import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harne
 import { clearCache, waitForLogs } from "./test-utils/test-helpers.js";
 
 import type { RealtimePreflightResult } from "./realtime/preflight.js";
+import type { ProviderModelVerificationTarget } from "@llmgateway/db";
 import type { ProviderModelMapping } from "@llmgateway/models";
 import type {
 	FakeNetwork,
@@ -62,13 +68,13 @@ interface Payload {
 	body: Record<string, unknown> | (() => FormData);
 }
 
-const send = async (path: string, body: Payload["body"]) => {
+const send = async (path: string, body: Payload["body"], fallback = false) => {
 	const form = typeof body === "function" ? body() : null;
 	return await app.request(path, {
 		method: "POST",
 		headers: {
 			Authorization: `Bearer ${TOKEN}`,
-			"x-no-fallback": "true",
+			...(!fallback && { "x-no-fallback": "true" }),
 			...(!form && { "Content-Type": "application/json" }),
 		},
 		body: form ?? JSON.stringify(body),
@@ -565,6 +571,84 @@ describe("one message for refused URLs", () => {
 			expect(requests).toBeGreaterThan(0);
 		},
 	);
+
+	it.each([false, true])(
+		"answers the same for a base URL with fallback on, stream: %s",
+		async (stream) => {
+			const answers = await answerRefusedUrls(
+				network,
+				STORED,
+				"",
+				async ({ url }) => {
+					resetKeyHealth();
+					await db.delete(tables.log);
+					await saveKey(CHAT.provider, url);
+					const body = { ...CHAT.body, stream };
+					const answer = await readAnswer(await send(CHAT.path, body, true));
+					return { answer, logs: await readLogErrors(1) };
+				},
+			);
+			expect(answers.length).toBeGreaterThan(7);
+			expect(findDifferences(answers)).toEqual([]);
+		},
+	);
+
+	it("requests any base URL with the guard off", async () => {
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+		await saveKey(CHAT.provider, "https://internal-service.example");
+		expect((await send(CHAT.path, CHAT.body)).status).toBe(200);
+		await saveKey(CHAT.provider, harness.mockServerUrl);
+		expect((await send(CHAT.path, CHAT.body)).status).toBe(200);
+	});
+
+	it("answers the same for a key test through the gateway", async () => {
+		vi.stubEnv("AIRSIDE_GATEWAY_API_KEY", TOKEN);
+		vi.stubEnv("GATEWAY_URL", "https://gateway.example");
+		const request = globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) =>
+			new URL(input instanceof Request ? input.url : input).hostname ===
+			"gateway.example"
+				? await app.request(input, init)
+				: await request(input, init),
+		);
+		const target = {
+			providerId: "openai",
+			modelName: "listed-model",
+			externalId: "listed-deployment",
+			apiFormat: "openai-chat-completions",
+			streaming: true,
+			vision: false,
+			audio: false,
+			tools: false,
+			jsonOutput: false,
+			jsonOutputSchema: false,
+			reasoning: false,
+			reasoningMaxTokens: false,
+			reasoningEfforts: null,
+			webSearch: false,
+		} satisfies ProviderModelVerificationTarget;
+		const onInfrastructureError = vi.fn();
+		const test = (baseUrl: string) =>
+			runProviderKeySmokeTest({
+				target,
+				token: "provider-token",
+				baseUrl,
+				skipEnvVars: true,
+				fetchImplementation: createAirsideGatewayFetch({
+					runId: "refused-url-run",
+					target,
+					pricing: { inputPrice: "0.000001", outputPrice: "0.000002" },
+					onInfrastructureError,
+				}),
+			});
+		const answers = await answerRefusedUrls(network, REQUESTED, "", ({ url }) =>
+			test(url),
+		);
+		expect(answers[0].answer).toBe(REFUSED_URL_MESSAGE);
+		expect(findDifferences(answers)).toEqual([]);
+		expect(await test(`https://${PUBLIC_HOST}`)).toBeNull();
+		expect(onInfrastructureError).not.toHaveBeenCalled();
+	});
 
 	it("answers the same for a realtime base URL", async () => {
 		const answer = await expectOneAnswer(

@@ -102,6 +102,26 @@ describe("assertSafeUserContentUrl", () => {
 			}
 		});
 
+		it("asks no second time once a slow lookup was refused", async () => {
+			vi.useFakeTimers();
+			try {
+				lookupMock.mockImplementation(
+					() =>
+						new Promise((_resolve, reject) => {
+							setTimeout(() => reject(new Error("EAI_AGAIN")), 10_000);
+						}),
+				);
+				const refused = expect(
+					assertSafeResolvedUserUrl("https://mcp.example.com/rpc"),
+				).rejects.toMatchObject({ refusal: { reason: "DNS lookup failed" } });
+				await vi.advanceTimersByTimeAsync(30_000);
+				await refused;
+				expect(lookupMock).toHaveBeenCalledTimes(1);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
 		it("accepts hostnames only when every resolved address is public", async () => {
 			lookupMock.mockResolvedValue([
 				{ address: "8.8.8.8", family: 4 },
