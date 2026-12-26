@@ -36,6 +36,17 @@ Create a Cloud SQL for PostgreSQL instance with a private IP. Enable automated b
 
 Create a Memorystore for Redis instance in the same VPC and use its endpoint for `externalRedis`. Enable a read replica for production.
 
+#### Optional: keep stored responses in Cloud Storage
+
+The storage Redis holds every stored [Responses API](/features/data-retention#retention-periods) response for 30 days. To keep them in Cloud Storage instead, with only the last hour in Redis:
+
+1. Create a bucket in the gateway's region with a lifecycle rule that deletes objects after 30 days, and turn off soft delete and versioning so deleted responses are really gone.
+2. Give the service account of the gateway and worker `roles/storage.objectUser` on that bucket.
+3. Set `RESPONSES_STORAGE_GCS_BUCKET` on the gateway and worker.
+4. Turn on **Stored responses** in the admin settings.
+
+Responses stored before that stay in Redis until they expire. A response is only dropped from Redis once its upload succeeded. To go back, turn the setting off and keep the variable set for 30 days, so responses already in the bucket stay readable.
+
 ### 3. Compute — GKE
 
 Create a GKE cluster (Autopilot or Standard) sized for your traffic. GKE provisions an HTTP(S) load balancer automatically when you create an Ingress for the gateway.

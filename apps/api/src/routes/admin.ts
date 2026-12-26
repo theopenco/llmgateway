@@ -259,6 +259,7 @@ import {
 	isValidSystemBannerLink,
 	LOG_ERROR_TYPES,
 	modelErrorRateAlertsSettingsSchema,
+	RESPONSES_ARCHIVE_SETTING_ID,
 	MODERATION_MODEL_ID,
 	MODERATION_PROVIDER_ID,
 	parseUsedModel,
@@ -6777,6 +6778,61 @@ admin.openapi(updateDailyVerificationScope, async (c) => {
 	return c.json({
 		includeCatalogue: await getDailyVerificationIncludesCatalogue(),
 	});
+});
+
+// --- Stored responses in object storage ---
+
+const responsesArchiveSchema = z.object({ enabled: z.boolean() }).openapi({});
+
+async function isResponsesArchiveEnabled(): Promise<boolean> {
+	const setting = await db.query.systemSetting.findFirst({
+		where: { id: RESPONSES_ARCHIVE_SETTING_ID },
+	});
+	return setting?.enabled ?? false;
+}
+
+const getResponsesArchive = createRoute({
+	method: "get",
+	path: "/settings/responses-archive",
+	request: {},
+	responses: {
+		200: {
+			content: { "application/json": { schema: responsesArchiveSchema } },
+			description: "Whether stored responses move to object storage.",
+		},
+	},
+});
+
+const updateResponsesArchive = createRoute({
+	method: "put",
+	path: "/settings/responses-archive",
+	request: {
+		body: {
+			content: { "application/json": { schema: responsesArchiveSchema } },
+		},
+	},
+	responses: {
+		200: {
+			content: { "application/json": { schema: responsesArchiveSchema } },
+			description: "Updated stored responses setting.",
+		},
+	},
+});
+
+admin.openapi(getResponsesArchive, async (c) => {
+	return c.json({ enabled: await isResponsesArchiveEnabled() });
+});
+
+admin.openapi(updateResponsesArchive, async (c) => {
+	const { enabled } = c.req.valid("json");
+	await db
+		.insert(tables.systemSetting)
+		.values({ id: RESPONSES_ARCHIVE_SETTING_ID, enabled })
+		.onConflictDoUpdate({
+			target: tables.systemSetting.id,
+			set: { enabled, updatedAt: new Date() },
+		});
+	return c.json({ enabled: await isResponsesArchiveEnabled() });
 });
 
 // --- Tiered gateway content filter ---
