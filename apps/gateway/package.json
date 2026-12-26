@@ -47,6 +47,7 @@
 		"posthog-node": "5.10.4",
 		"redis": "5.9.0",
 		"sharp": "0.35.5",
+		"tiktoken": "1.0.22",
 		"undici": "8.12.3",
 		"worker": "workspace:*",
 		"ws": "8.23.0",

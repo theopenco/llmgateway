@@ -12,7 +12,7 @@ const SAMPLE_CHARS = 256 * 1024;
 /** Read completely: a PNG ends with the checksum of its pixels. */
 const END_CHARS = 4 * 1024;
 /** Longer strings are hashed as they are instead of being serialized. */
-const MAX_INLINE_CHARS = 256;
+export const MAX_INLINE_CHARS = 256;
 const DATA_URL = /^data:[\w.+-]+\/[\w.+-]+(?:;[^;,]{1,100}){0,5};base64,/;
 const MARKER_FIELDS = new Set([
 	"cache_control",
