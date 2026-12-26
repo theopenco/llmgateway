@@ -20,16 +20,29 @@ For anything larger than a small fix, open an issue first so we can agree on the
 
 ## Set up the repo
 
-You need [Node.js and pnpm](.tool-versions) at the pinned versions, and Docker.
+You need [Node.js and pnpm](.tool-versions) at the pinned versions (Node.js 26.15.1, pnpm 10.28.1), and Docker with Compose v2.
 
 ```bash
-cp -n .env.example .env   # local configuration
-pnpm install
-pnpm run setup   # starts Postgres and Redis, creates and seeds the database
-pnpm dev         # starts every app and service
+cp -n .env.example .env   # production template; apply the local overrides below
 ```
 
-`pnpm run setup` runs `docker compose down -v` first, which deletes the local Postgres and Redis data.
+`.env.example` is written for deployments. The local compose stack runs Postgres as `postgres/pw` on `localhost:5432/db` and Redis without a password, so set these three lines in `.env` before starting the dev servers (otherwise `pnpm dev` answers `503 Starting: waiting for Postgres and Redis` and the worker logs `getaddrinfo ENOTFOUND postgres`):
+
+```dotenv
+DATABASE_URL=postgres://postgres:pw@localhost:5432/db
+REDIS_PASSWORD=
+STORAGE_REDIS_PASSWORD=
+```
+
+Leave `DEV_PLAN_CREDITS_MULTIPLIER` **commented out** unless you are intentionally changing plan maths: `.env.example` ships `=3`, while the code default is `2` (`packages/shared/src/dev-plans.ts`), and `apps/api/src/stripe.spec.ts` expects the code default.
+
+```bash
+pnpm install               # first install downloads the mobile app's native assets (RaTeX XCFramework, tree-sitter grammars) from GitHub
+pnpm run setup             # runs docker compose down -v first! Then starts Postgres/Redis, pushes schema, seeds the DB
+pnpm dev                   # starts every app and service
+```
+
+> **`pnpm run setup` deletes data.** It runs `docker compose down -v` before starting Postgres and Redis, which removes the volumes of the `llmgateway` compose project. To run an isolated stack beside other worktrees, see `.agents/skills/local-stack/SKILL.md`.
 
 | Service   | Port | Service | Port |
 | --------- | ---- | ------- | ---- |
@@ -39,6 +52,13 @@ pnpm dev         # starts every app and service
 | Docs      | 3005 | API     | 4002 |
 
 See the [repository map](README.md#repository-map) for what lives where.
+
+Smoke check after `pnpm dev`:
+
+```bash
+curl http://localhost:4001/                                  # {"message":"OK",...}
+curl -s http://localhost:4001/v1/models | head -c 120        # model catalogue JSON
+```
 
 ## Make your change
 
@@ -52,11 +72,20 @@ See the [repository map](README.md#repository-map) for what lives where.
 Run these from the repository root:
 
 ```bash
-pnpm format       # fix formatting and lint issues
-pnpm lint         # catch what format cannot fix
-pnpm build        # build everything
-pnpm test:unit    # unit tests; needs the Docker services from setup
+pnpm format       # auto-fixes formatting and lint issues (tabs, prettier, eslint --fix)
+pnpm lint         # catches what format cannot fix; warnings do not fail
+pnpm build        # builds everything, including the Next.js apps and docs
+pnpm test:unit    # builds core, clones the `test` database per worker, runs all *.spec.ts
 ```
+
+`pnpm test:unit` runs the whole unit suite and needs the Docker services from `pnpm run setup`. To run a single file or package while iterating, use vitest from the repo root:
+
+```bash
+pnpm exec vitest run packages/models
+pnpm exec vitest run apps/gateway/src/airside-models.spec.ts
+```
+
+See `.agents/skills/testing/SKILL.md` for test setup and e2e rules.
 
 ## Open a pull request
 

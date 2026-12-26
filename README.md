@@ -111,15 +111,49 @@ For production, use [Docker Compose or Kubernetes](https://docs.llmgateway.io/se
 
 ## Develop locally
 
-You need Node.js, pnpm and Docker.
+You need Node.js **26.15.1**, pnpm **10.28.1** (both pinned in [`.tool-versions`](.tool-versions)) and Docker with Compose v2.
+
+> **Heads-up:** `pnpm run setup` first runs `docker compose down -v`, which **deletes the local Postgres and Redis volumes** of the `llmgateway` compose project. Stop here if you have local data you want to keep (see [Multiple stacks](#multiple-stacks)).
 
 ```bash
-cp .env.example .env       # local configuration
-pnpm i && pnpm run setup   # install, start Postgres and Redis, create and seed the database
+cp .env.example .env       # .env.example is the production template; for local dev apply the overrides below
+```
+
+Set these three values in `.env` so the dev servers match `docker-compose.yml` (which runs Postgres as `postgres/pw`, database `db`, and Redis without a password):
+
+```dotenv
+DATABASE_URL=postgres://postgres:pw@localhost:5432/db
+REDIS_PASSWORD=
+STORAGE_REDIS_PASSWORD=
+```
+
+```bash
+pnpm install               # 24 workspace projects; first install also downloads the mobile app's native assets from GitHub, which can take several minutes
+pnpm run setup             # build core packages, start Postgres + Redis, push schema, seed the database
 pnpm dev                   # start every app and service
 ```
 
-On WSL2, enable Docker Desktop's WSL integration first.
+| Service   | URL                   | Service | URL                   |
+| --------- | --------------------- | ------- | --------------------- |
+| Dashboard | http://localhost:3002 | Admin   | http://localhost:3006 |
+| Lounge    | http://localhost:3003 | Airside | http://localhost:3007 |
+| DevPass   | http://localhost:3004 | Gateway | http://localhost:4001 |
+| Docs      | http://localhost:3005 | API     | http://localhost:4002 |
+
+Check it is up:
+
+```bash
+curl http://localhost:4001/            # {"message":"OK","version":"v0.0.0-unknown",...}
+curl -s http://localhost:4001/v1/models | head -c 120
+```
+
+On WSL2, enable Docker Desktop's WSL integration first. On macOS with Colima, keep the checkout under your home directory or start Colima with an extra mount (`colima start --mount /path/to/workspace:w`) — otherwise the `packages/db/init` bind mount is empty inside the VM and setup times out waiting for the `test` database.
+
+### Multiple stacks
+
+Every host-facing port and container name can be offset per worktree — see the `.agents/skills/local-stack/SKILL.md` skill (`STACK_SUFFIX`, `COMPOSE_PROJECT_NAME`, `POSTGRES_PORT`, `REDIS_PORT`, `STORAGE_REDIS_PORT`, app port variables). Without those variables, `pnpm run setup` acts on the default `llmgateway` project.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contributor workflow (`pnpm format`, `pnpm lint`, `pnpm build`, `pnpm test:unit`).
 
 ## Repository map
 
