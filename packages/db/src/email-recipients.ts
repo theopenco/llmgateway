@@ -1,5 +1,6 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 
+import { mailboxDomains, mailboxKey } from "@llmgateway/shared/email-address";
 import { normalizeEmail } from "@llmgateway/shared/email-unsubscribe";
 
 import { db } from "./db.js";
@@ -79,28 +80,48 @@ export async function resolveVerifiedOrgRecipient(
 }
 
 /**
- * True when the address has unsubscribed from this category. Address-keyed
- * because org recipients are often `billingEmail`, which need not be a user.
+ * True when the address, or another address for the same mailbox (`+tag`,
+ * case, Gmail dots; see mailboxKey), has unsubscribed from this category.
+ * Address-keyed because org recipients are often `billingEmail`, which need
+ * not be a user.
  */
 export async function isEmailSuppressed(
 	email: string,
 	category: EmailCategory,
 ): Promise<boolean> {
-	const row = await db.query.emailUnsubscribe.findFirst({
-		where: { email: { eq: normalizeEmail(email) }, category: { eq: category } },
-	});
-	return Boolean(row);
+	return (await mailboxSuppressions(email, category)).length > 0;
 }
 
-/** Every category this address has unsubscribed from. */
+/** Suppression rows for the address's mailbox (see isEmailSuppressed). */
+async function mailboxSuppressions(
+	email: string,
+	category?: EmailCategory,
+): Promise<{ email: string; category: EmailCategory }[]> {
+	const key = mailboxKey(email);
+	const rows = await db
+		.select({
+			email: emailUnsubscribe.email,
+			category: emailUnsubscribe.category,
+		})
+		.from(emailUnsubscribe)
+		.where(
+			and(
+				category ? eq(emailUnsubscribe.category, category) : undefined,
+				inArray(
+					sql`split_part(${emailUnsubscribe.email}, '@', 2)`,
+					mailboxDomains(key),
+				),
+			),
+		);
+	return rows.filter((row) => mailboxKey(row.email) === key);
+}
+
+/** Every category this address's mailbox has unsubscribed from. */
 export async function getSuppressedCategories(
 	email: string,
 ): Promise<EmailCategory[]> {
-	const rows = await db.query.emailUnsubscribe.findMany({
-		columns: { category: true },
-		where: { email: { eq: normalizeEmail(email) } },
-	});
-	return rows.map((row) => row.category);
+	const rows = await mailboxSuppressions(email);
+	return [...new Set(rows.map((row) => row.category))];
 }
 
 export async function suppressEmailCategory(
@@ -114,15 +135,19 @@ export async function suppressEmailCategory(
 		.onConflictDoNothing();
 }
 
+/** Resubscribes the address's whole mailbox to one category. */
 export async function unsuppressEmailCategory(
 	email: string,
 	category: EmailCategory,
 ): Promise<void> {
+	const rows = await mailboxSuppressions(email, category);
 	await db
 		.delete(emailUnsubscribe)
 		.where(
 			and(
-				eq(emailUnsubscribe.email, normalizeEmail(email)),
+				inArray(emailUnsubscribe.email, [
+					...new Set([normalizeEmail(email), ...rows.map((row) => row.email)]),
+				]),
 				eq(emailUnsubscribe.category, category),
 			),
 		);
