@@ -3,17 +3,6 @@ import crypto from "crypto";
 import { trackPendingWork } from "@/lib/pending-work.js";
 import { getGatewayTimeoutMs } from "@/lib/timeout-config.js";
 
-import { swrWrap } from "@llmgateway/cache";
-import {
-	and,
-	cdb,
-	desc,
-	eq,
-	getTableName,
-	gte,
-	log,
-	sql,
-} from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 import { readBilledUsageFromLog, ZERO_BILLED_USAGE } from "./billed-usage.js";
@@ -67,29 +56,6 @@ export interface StoredResponseData {
 // organization's data-retention policy.
 export const RESPONSES_TTL_SECONDS = 30 * 24 * 60 * 60;
 
-// The DB fallback (legacy responses stored in log.responsesApiData before the
-// move to dedicated storage) only reads rows within the retention window,
-// which also keeps the (un-indexed) JSONB containment query bounded.
-const LEGACY_FALLBACK_LOOKBACK_MS = RESPONSES_TTL_SECONDS * 1000;
-const DAY_MS = 86_400_000;
-
-// A DELETE tombstone outlives the fallback window's day of slack (below), so a
-// deleted legacy response never comes back through it.
-const TOMBSTONE_SLACK_SECONDS = 2 * 24 * 60 * 60;
-const TOMBSTONE_TTL_SECONDS = RESPONSES_TTL_SECONDS + TOMBSTONE_SLACK_SECONDS;
-
-// Floored to the UTC day so the SQL bind (and with it the Drizzle cache key)
-// stays stable instead of rotating every millisecond; legacy rows are
-// immutable, so a day of slack changes nothing.
-function legacyFallbackCutoff(): Date {
-	const flooredNow = Math.floor(Date.now() / DAY_MS) * DAY_MS;
-	return new Date(flooredNow - LEGACY_FALLBACK_LOOKBACK_MS);
-}
-
-// Pinned cdb/SWR TTL for the legacy log fallback lookups: the underlying rows
-// are immutable, so this only bounds Redis memory, not staleness.
-const LEGACY_FALLBACK_TTL_SECONDS = 300;
-
 /**
  * A stored response is a small record of metadata plus ordered lists of item
  * refs; each referenced item is stored once under its own key. Chained turns
@@ -112,9 +78,10 @@ interface StoredResponseRecord {
 	created_at?: number;
 	inputRefs: string[];
 	outputRefs: string[];
-	// 2 when the refs map to keys through `itemStorageKey`; records stored
-	// before the generated-item split have none, and every ref of theirs is
-	// a key under `item:` (see `legacyItemStorageKey`).
+	// 2 when the refs map to keys through `itemStorageKey`. Records stored
+	// before the generated-item split had none (every ref a key under
+	// `item:`, caller-chosen ids included); they have all expired, and a read
+	// refuses any that is left rather than map its refs.
 	refVersion?: 2;
 	response?: Record<string, unknown>;
 	// Tool lists repeat on every turn of a conversation, so they are stored
@@ -122,8 +89,7 @@ interface StoredResponseRecord {
 	toolsRef?: string;
 }
 
-// Written in place of a record by DELETE so the legacy log fallback cannot
-// resurrect the response.
+// Written in place of a record by DELETE.
 interface DeletedResponseRecord {
 	deleted: true;
 }
@@ -136,20 +102,14 @@ export const RESPONSES_STORAGE_KEY_PREFIX = "responses:";
 const GENERATED_ITEM_REF_PREFIX = "gen:";
 
 /**
- * The key of an item, from its ref in a current record or conversation.
- * Generated items get their own key namespace, which no caller-written key
- * can name: records stored before the split keyed caller items by any id the
- * caller chose (`gen:` ones included) under `item:`.
+ * The key of an item, from its ref in a record or conversation. Generated
+ * items get their own key namespace, which no caller-written key can name:
+ * caller items are keyed by content hash under `item:`.
  */
 export function itemStorageKey(projectId: string, itemRef: string): string {
 	if (itemRef.startsWith(GENERATED_ITEM_REF_PREFIX)) {
 		return `${RESPONSES_STORAGE_KEY_PREFIX}gen-item:${projectId}:${itemRef.slice(GENERATED_ITEM_REF_PREFIX.length)}`;
 	}
-	return legacyItemStorageKey(projectId, itemRef);
-}
-
-/** The key of an item, from its ref in a record stored before the split. */
-function legacyItemStorageKey(projectId: string, itemRef: string): string {
 	return `${RESPONSES_STORAGE_KEY_PREFIX}item:${projectId}:${itemRef}`;
 }
 
@@ -600,80 +560,24 @@ export async function storeItems(
 
 /**
  * Resolve an `item_reference` id to the concrete stored item it points at.
- * Only items the gateway generated resolve: from the item store, then (unless
- * `legacyFallback` is false) from the output of legacy responses stored in
- * log.responsesApiData (scoped to the project). Caller-supplied items never
- * do, so a client cannot plant content under an id another client
- * references. Returns null when the item cannot be found.
+ * Only items the gateway generated resolve, from the item store. Caller-
+ * supplied items never do, so a client cannot plant content under an id
+ * another client references. Returns null when the item cannot be found.
  */
 export async function resolveStoredItem(
 	itemId: string,
 	projectId: string,
-	options: { legacyFallback?: boolean } = {},
 ): Promise<Record<string, unknown> | null> {
 	try {
 		const stored = await getResponsesStorage().get(
 			itemStorageKey(projectId, generatedItemRef(itemId)),
 		);
-		if (stored) {
-			return JSON.parse(stored) as Record<string, unknown>;
-		}
+		return stored ? (JSON.parse(stored) as Record<string, unknown>) : null;
 	} catch (error) {
 		logger.warn("Failed to read item from responses storage", {
 			itemId,
 			error,
 		});
-	}
-
-	if (options.legacyFallback === false) {
-		return null;
-	}
-
-	// Fallback: scan recently stored legacy responses for an output item with
-	// this id (their input items are caller content). Bounded by project and
-	// the retention window to keep the un-indexed JSONB containment query
-	// cheap. Cached with swrWrap + cdb.
-	try {
-		const cutoff = legacyFallbackCutoff();
-		const match = sql`${log.responsesApiData} -> 'output' @> ${JSON.stringify([{ id: itemId }])}::jsonb`;
-		const rows = await swrWrap(
-			`respOutputItem:${projectId}:${itemId}`,
-			[getTableName(log)],
-			async () =>
-				await cdb
-					.select({ responsesApiData: log.responsesApiData })
-					.from(log)
-					.where(
-						and(
-							eq(log.projectId, projectId),
-							gte(log.createdAt, cutoff),
-							match,
-						),
-					)
-					.orderBy(desc(log.createdAt))
-					.limit(1)
-					.$withCache({
-						tag: `resp-output-item:${projectId}:${itemId}`,
-						autoInvalidate: false,
-						config: { ex: LEGACY_FALLBACK_TTL_SECONDS },
-					}),
-		);
-
-		const data = rows[0]?.responsesApiData as
-			{ output?: unknown[] } | undefined;
-		if (!data) {
-			return null;
-		}
-		const found = (data.output ?? []).find(
-			(it) =>
-				it &&
-				typeof it === "object" &&
-				(it as { id?: unknown }).id === itemId &&
-				(it as { type?: unknown }).type !== "item_reference",
-		);
-		return (found as Record<string, unknown>) ?? null;
-	} catch (error) {
-		logger.warn("Failed to resolve stored item from DB", { itemId, error });
 		return null;
 	}
 }
@@ -682,13 +586,10 @@ export async function resolveStoredItem(
  * Replace any `item_reference` input items with the concrete stored items they
  * point at. Unresolvable references are dropped (with a warning) rather than
  * failing the whole request. Non-reference items pass through unchanged.
- * `legacyFallback: false` resolves from the item store only, never reading
- * the log table (see `resolveStoredItem`).
  */
 export async function resolveItemReferences(
 	inputItems: unknown[],
 	projectId: string,
-	options: { legacyFallback?: boolean } = {},
 ): Promise<unknown[]> {
 	const hasReference = inputItems.some(
 		(it) =>
@@ -714,7 +615,7 @@ export async function resolveItemReferences(
 		if (typeof id !== "string") {
 			continue;
 		}
-		const found = await resolveStoredItem(id, projectId, options);
+		const found = await resolveStoredItem(id, projectId);
 		if (found) {
 			resolved.push(found);
 		} else {
@@ -805,9 +706,7 @@ export async function storeResponse(
 }
 
 /**
- * Retrieve stored response data by response ID, scoped to the project. Reads
- * the dedicated storage first and falls back to legacy responses persisted in
- * log.responsesApiData before the storage move.
+ * Retrieve stored response data by response ID, scoped to the project.
  */
 export async function getStoredResponse(
 	responseId: string,
@@ -823,10 +722,17 @@ export async function getStoredResponse(
 				return null;
 			}
 			const record = parsed;
+			if (record.refVersion !== 2) {
+				// Stored before the generated-item split, so past its TTL: its
+				// refs name keys a caller could have written.
+				logger.warn("Ignoring stored response in a retired format", {
+					responseId,
+					projectId,
+				});
+				return null;
+			}
 			const refs = [...new Set([...record.inputRefs, ...record.outputRefs])];
-			const keyFor =
-				record.refVersion === 2 ? itemStorageKey : legacyItemStorageKey;
-			const keys = refs.map((ref) => keyFor(projectId, ref));
+			const keys = refs.map((ref) => itemStorageKey(projectId, ref));
 			if (record.toolsRef) {
 				keys.push(toolsStorageKey(projectId, record.toolsRef));
 			}
@@ -929,73 +835,7 @@ export async function getStoredResponse(
 			error,
 		});
 	}
-
-	// Legacy fallback: responses stored in log.responsesApiData before the move
-	// to dedicated storage. Cached with swrWrap + a pinned cdb entry — these
-	// rows are immutable once written, so a fixed TTL is safe and chained
-	// turns that keep resolving the same legacy response skip the DB.
-	try {
-		const rows = await swrWrap(
-			`respLegacy:${projectId}:${responseId}`,
-			[getTableName(log)],
-			async () =>
-				await cdb
-					.select({ responsesApiData: log.responsesApiData })
-					.from(log)
-					.where(
-						and(
-							eq(log.id, responseId),
-							eq(log.projectId, projectId),
-							gte(log.createdAt, legacyFallbackCutoff()),
-						),
-					)
-					.limit(1)
-					.$withCache({
-						tag: `resp-legacy:${projectId}:${responseId}`,
-						autoInvalidate: false,
-						config: { ex: LEGACY_FALLBACK_TTL_SECONDS },
-					}),
-		);
-
-		const row = rows[0];
-		if (!row?.responsesApiData) {
-			return null;
-		}
-
-		const data = row.responsesApiData as {
-			input: unknown[];
-			output: unknown[];
-			instructions?: string;
-			model?: string;
-			status?: "completed" | "incomplete" | "failed";
-			incomplete_details?: { reason: string } | null;
-			reasoning?: {
-				effort: string | null;
-				summary: string | null;
-				context?: string;
-			} | null;
-			usage?: Record<string, unknown>;
-			created_at?: number;
-		};
-
-		return {
-			id: responseId,
-			input: data.input,
-			output: data.output,
-			instructions: data.instructions,
-			model: data.model ?? "",
-			status: data.status ?? "completed",
-			incomplete_details: data.incomplete_details ?? null,
-			reasoning: data.reasoning ?? null,
-			usage: data.usage,
-			created_at: data.created_at,
-			inputItemIds: data.input.map((item) =>
-				publicItemId(item, contentItemRef(JSON.stringify(item))),
-			),
-		};
-	} catch {
-		return null;
-	}
+	return null;
 }
 
 /**
@@ -1052,6 +892,6 @@ async function writeTombstone(
 	await getResponsesStorage().set(
 		responseStorageKey(projectId, responseId),
 		JSON.stringify(tombstone),
-		TOMBSTONE_TTL_SECONDS,
+		RESPONSES_TTL_SECONDS,
 	);
 }
