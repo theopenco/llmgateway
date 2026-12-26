@@ -1823,7 +1823,7 @@ describe("fallback and error status code handling", () => {
 			const errorPayload = errorEvent.error ?? errorEvent;
 			expect(errorPayload.type).toBe("ValidationException");
 			expect(errorPayload.message).toContain(
-				"The provided model identifier is invalid for this account.",
+				"The text field in the ContentBlock object is blank.",
 			);
 
 			const logs = await waitForLogs(1);
@@ -1834,7 +1834,7 @@ describe("fallback and error status code handling", () => {
 			expect(log.errorDetails?.statusCode).toBe(400);
 			expect(log.errorDetails?.responseText).toContain("ValidationException");
 			expect(log.errorDetails?.responseText).toContain(
-				"The provided model identifier is invalid for this account.",
+				"The text field in the ContentBlock object is blank.",
 			);
 		});
 
