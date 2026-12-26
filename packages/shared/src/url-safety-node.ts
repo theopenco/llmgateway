@@ -7,6 +7,7 @@
  */
 import { lookup as lookupCallback } from "node:dns";
 import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 
 import { Agent, fetch as undiciFetch } from "undici";
 
@@ -35,23 +36,35 @@ function getErrorCode(error: unknown): string | undefined {
 }
 
 /**
+ * The absolute form of a name, so that the lookup adds no search ending of this
+ * machine to it. Only for the lookup: a request keeps the name as it was sent.
+ */
+function toLookupName(host: string): string {
+	const isAddress = isIP(host) !== 0 || host.startsWith("[");
+	return isAddress || host.endsWith(".") || !isProviderUrlGuardEnabled()
+		? host
+		: `${host}.`;
+}
+
+/**
  * Resolve a hostname to public addresses only. A missing record, a failed
  * lookup and a private or reserved address (incl. IPv4-mapped IPv6) all throw
  * `RefusedUrlError`. A lookup that fails for a moment is asked once more.
  */
 async function resolvePublicAddresses(
 	host: string,
-	resolve: () => Promise<LookupAddress[]>,
+	resolve: (name: string) => Promise<LookupAddress[]>,
 ): Promise<LookupAddress[]> {
+	const name = toLookupName(host);
 	let expired = false;
 	const ask = async () => {
 		try {
-			return await resolve();
+			return await resolve(name);
 		} catch (error) {
 			if (expired || NO_DNS_RECORD_CODES.has(getErrorCode(error) ?? "")) {
 				throw error;
 			}
-			return await resolve();
+			return await resolve(name);
 		}
 	};
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -112,9 +125,9 @@ export const safeOutboundLookup: LookupFunction = (
 	const lookupOptions: LookupAllOptions = { ...options, all: true };
 	void resolvePublicAddresses(
 		hostname,
-		() =>
+		(name) =>
 			new Promise((resolve, reject) => {
-				lookupCallback(hostname, lookupOptions, (error, addresses) => {
+				lookupCallback(name, lookupOptions, (error, addresses) => {
 					if (error) {
 						reject(error);
 					} else {
@@ -193,7 +206,7 @@ function getSafeUserUrlAgent(): Agent {
 }
 
 async function assertResolvedHostSafe({ hostname }: URL): Promise<void> {
-	await resolvePublicAddresses(hostname, () => lookup(hostname, { all: true }));
+	await resolvePublicAddresses(hostname, (name) => lookup(name, { all: true }));
 }
 
 /**

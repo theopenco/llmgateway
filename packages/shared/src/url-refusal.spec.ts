@@ -4,6 +4,7 @@ import {
 	answerRefusedUrls,
 	findDifferences,
 	PUBLIC_HOST,
+	SEARCHED_HOST,
 	startFakeNetwork,
 } from "./fake-network.js";
 import * as nodeGuards from "./url-safety-node.js";
@@ -12,9 +13,11 @@ import * as guards from "./url-safety.js";
 import type { FakeNetwork, RefusalStage } from "./fake-network.js";
 
 let network: FakeNetwork;
+let requestedHost: string | undefined;
 
 beforeAll(async () => {
-	network = await startFakeNetwork((_request, response) => {
+	network = await startFakeNetwork((request, response) => {
+		requestedHost = request.headers.host;
 		response.end("ok");
 	});
 });
@@ -90,4 +93,50 @@ it("refuses a name that changes between the check and the connection", async () 
 	await nodeGuards.assertSafeProviderUrl(url);
 	await expect(nodeGuards.fetchSafeUserUrl(url)).rejects.toThrow();
 	expect(network.connections).toEqual([]);
+});
+
+const LOOKUPS: [string, (url: string) => Promise<unknown>][] = [
+	["the check of a URL", nodeGuards.assertSafeProviderUrl],
+	["a connection", nodeGuards.fetchSafeUserUrl],
+];
+
+it.each(LOOKUPS)("looks up absolute names for %s", async (_name, run) => {
+	const recovering = "recovering-lookup.example";
+	for (const [host, asked] of [
+		[PUBLIC_HOST, [`${PUBLIC_HOST}.`]],
+		[`${PUBLIC_HOST}.`, [`${PUBLIC_HOST}.`]],
+		[recovering, [`${recovering}.`, `${recovering}.`]],
+	] as const) {
+		network.reset();
+		await run(`https://${host}/file`);
+		expect(network.lookups).toEqual(asked);
+	}
+});
+
+it.each(LOOKUPS)("adds no search ending to a name for %s", async (_, run) => {
+	await expect(run(`https://${SEARCHED_HOST}/file`)).rejects.toMatchObject({
+		message: guards.REFUSED_URL_MESSAGE,
+		refusal: { reason: "no DNS record", host: SEARCHED_HOST },
+	});
+});
+
+it("keeps the host of a request as it was sent", async () => {
+	for (const host of [PUBLIC_HOST, `${PUBLIC_HOST}.`]) {
+		network.reset();
+		await nodeGuards.fetchSafeUserUrl(`https://${host}/file`);
+		expect(network.connections).toEqual([host]);
+		expect(requestedHost).toBe(host);
+	}
+});
+
+it("looks up a plain address as it is", async () => {
+	await nodeGuards.assertSafeProviderUrl("https://8.8.8.8/file");
+	expect(network.lookups).toEqual(["8.8.8.8"]);
+});
+
+it("looks up names as they are with the guard off", async () => {
+	vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+	await nodeGuards.fetchSafeUserUrl(`https://${PUBLIC_HOST}/file`);
+	await nodeGuards.assertSafeResolvedUserUrl(`https://${PUBLIC_HOST}/file`);
+	expect(network.lookups).toEqual([PUBLIC_HOST, PUBLIC_HOST]);
 });

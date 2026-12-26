@@ -24,6 +24,9 @@ const INTERNAL_ADDRESS = "10.20.30.40";
 const PUBLIC: LookupAddress = { address: "8.8.8.8", family: 4 };
 const INTERNAL: LookupAddress = { address: INTERNAL_ADDRESS, family: 4 };
 
+/** Has a record only through a search ending, not as an absolute name. */
+export const SEARCHED_HOST = "searched-service.example";
+
 type Answer = LookupAddress[] | string;
 
 /** Answers of a name, one per lookup; the last one repeats. */
@@ -39,6 +42,7 @@ const NAMES: Record<string, Answer[]> = {
 	"failing-lookup.example": ["EAI_AGAIN"],
 	"slow-lookup.example": ["ETIMEDOUT"],
 	"recovering-lookup.example": ["EAI_AGAIN", [PUBLIC]],
+	[SEARCHED_HOST]: [[INTERNAL]],
 };
 
 /**
@@ -73,6 +77,7 @@ export function refusedUrlCases(path = "/file"): RefusedUrlCase[] {
 		lookup("a name without a record", "https://missing-service.example"),
 		lookup("a public name without a record", "https://missing.example.com"),
 		lookup("a public and an internal address", "https://mixed-service.example"),
+		lookup("a name with a search ending", `https://${SEARCHED_HOST}`),
 		lookup("a mapped internal address", "https://mapped-service.example"),
 		lookup(
 			"a metadata address behind a name",
@@ -157,6 +162,8 @@ export function findDifferences(answers: RefusedUrlAnswer[]): unknown[] {
 export interface FakeNetwork {
 	/** Hosts a socket was opened to, in order. */
 	connections: string[];
+	/** Names that were looked up, as asked. */
+	lookups: string[];
 	/** Start the answers of every name from the first one again. */
 	reset: () => void;
 	close: () => Promise<void>;
@@ -189,6 +196,8 @@ export async function startFakeNetwork(
 	const server = createServer(
 		{ key: readFileSync(keyPath), cert },
 		(request: IncomingMessage, response: ServerResponse) => {
+			// Every request connects, and looks its name up, anew.
+			response.shouldKeepAlive = false;
 			if (request.url?.startsWith("/redirect")) {
 				response.writeHead(302, {
 					location: "https://internal-service.example/file",
@@ -205,12 +214,15 @@ export async function startFakeNetwork(
 	const { port } = server.address() as AddressInfo;
 
 	const connections: string[] = [];
-	const lookups = new Map<string, number>();
-	const isFake = (host: string) => /\.example(\.com)?$/.test(host);
-	const answer = (host: string): LookupAddress[] => {
-		const answers = NAMES[host] ?? ["ENOTFOUND"];
-		const count = lookups.get(host) ?? 0;
-		lookups.set(host, count + 1);
+	const lookups: string[] = [];
+	const counts = new Map<string, number>();
+	const isFake = (host: string) => /\.example(\.com)?\.?$/.test(host);
+	const answer = (asked: string): LookupAddress[] => {
+		const host = asked.replace(/\.$/, "");
+		const isMissing = host === SEARCHED_HOST && asked !== host;
+		const answers = (isMissing ? undefined : NAMES[host]) ?? ["ENOTFOUND"];
+		const count = counts.get(host) ?? 0;
+		counts.set(host, count + 1);
 		const found = answers[Math.min(count, answers.length - 1)];
 		if (typeof found === "string") {
 			throw Object.assign(new Error(`getaddrinfo ${found} ${host}`), {
@@ -229,12 +241,14 @@ export async function startFakeNetwork(
 	};
 	Reflect.set(dnsPromises, "lookup", async (...args: unknown[]) => {
 		const host = String(args[0]);
+		lookups.push(host);
 		return isFake(host)
 			? answer(host)
 			: await Reflect.apply(original.lookupPromise, dnsPromises, args);
 	});
 	Reflect.set(dns, "lookup", (...args: unknown[]) => {
 		const host = String(args[0]);
+		lookups.push(host);
 		if (!isFake(host)) {
 			return Reflect.apply(original.lookup, dns, args);
 		}
@@ -294,8 +308,10 @@ export async function startFakeNetwork(
 
 	return {
 		connections,
+		lookups,
 		reset() {
-			lookups.clear();
+			counts.clear();
+			lookups.length = 0;
 			connections.length = 0;
 		},
 		async close() {
