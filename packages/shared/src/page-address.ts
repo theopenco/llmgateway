@@ -83,9 +83,11 @@ function cleanWord(word: string): string {
 }
 
 // A word, up to the quote or bracket that ends an address in markup. After a
-// `?` or `#`, one that directly follows a `=` opens a value instead.
+// `?` or `#`, one that directly follows a `=` opens a value instead: "…", the
+// same with escaped quotes, or <…>. No run of characters can be read in two
+// ways, which keeps this linear.
 const WORD =
-	/[^\s"<>?#]*[?#](?:=\\*(?:"[^"]*"?|<[^>]*>?)|[^\s"<>])*|[^\s"<>?#]+/g;
+	/(?=[^\s"<>])[^\s"<>?#]*(?:[?#](?:="(?:\\[\s\S]|[^"\\])*"?|=\\"(?:\\{3}"|\\(?!")|[^"\\])*(?:\\")?|=<[^>]*>?|[^\s"<>])*)?/g;
 
 /** Cleans every address inside a text and leaves the rest of it alone. */
 export function cleanAddressesInText(text: string): string {

@@ -97,6 +97,11 @@ describe("cleanAddressesInText", () => {
 		["app.example/a?x=MARKER&ref=b", "app.example/a?ref=b"],
 		['https://app.example/a?x="one MARKER" b', "https://app.example/a b"],
 		['https://app.example/a?x=\\"MARKER\\" b', "https://app.example/a b"],
+		['https://app.example/a?x="one\\" MARKER" b', "https://app.example/a b"],
+		[
+			'https://app.example/a?x=\\"one\\\\\\" MARKER\\" b',
+			"https://app.example/a b",
+		],
 		['https://app.example/a?x="MARKER', "https://app.example/a"],
 		["https://app.example/a?x=<MARKER> b", "https://app.example/a b"],
 		[
@@ -122,13 +127,21 @@ describe("cleanAddressesInText", () => {
 		expect(cleanAddressesInText(text)).toBe(text);
 	});
 
-	it.each(["a", "a:", "/?", "//", "https://", '?="', "=<"])(
-		"stays fast on repeated %j",
-		(part) => {
-			const text = part.repeat(65_535 / part.length);
-			const start = performance.now();
-			cleanAddressesInText(text);
-			expect(performance.now() - start).toBeLessThan(1000);
-		},
-	);
+	it.each([
+		"!",
+		"a:",
+		"/?",
+		"//",
+		"https://",
+		'?="',
+		'?="\\',
+		'?=\\"',
+		"?=\\",
+		"?=<",
+	])("stays fast on repeated %j", (part) => {
+		const text = part.repeat(65_535 / part.length);
+		const start = performance.now();
+		cleanAddressesInText(text);
+		expect(performance.now() - start).toBeLessThan(1000);
+	});
 });
