@@ -61,6 +61,7 @@ import {
 } from "./drop-empty-assistant-turns.js";
 import { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
 import { toGoogleImageSize } from "./google-image-size.js";
+import { toGoogleInteractionsBody } from "./google-interactions.js";
 import { liftToolResultImages } from "./lift-tool-result-images.js";
 import {
 	addsToolsInPlace,
@@ -2216,6 +2217,8 @@ export async function prepareRequestBody(
 	keepUnsetToolStrict = false,
 	stop?: string | string[],
 	seed?: number,
+	/** The caller opted in to Google's Interactions API where it can serve. */
+	googleInteractions = false,
 ): Promise<ProviderRequestBody | FormData> {
 	const unnamedToolCalls = dropUnnamedToolCalls(messages);
 	if (unnamedToolCalls.droppedToolCalls > 0) {
@@ -2323,11 +2326,28 @@ export async function prepareRequestBody(
 		optionsProvider,
 		usedRegion,
 	);
-	const toolsLoadInPlace = addsToolsInPlace(
-		usedProvider,
-		resolvedProviderMapping ?? providerMappingForOptions,
-		useResponsesApi ?? providerMappingForOptions?.supportsResponsesApi === true,
-	);
+	const toolLoadMapping = resolvedProviderMapping ?? providerMappingForOptions;
+	// Requests that use what the translation does not cover stay on
+	// `generateContent`.
+	const usesGoogleInteractions =
+		googleInteractions &&
+		usedProvider === "google-ai-studio" &&
+		toolLoadMapping?.providerId === "google-ai-studio" &&
+		toolLoadMapping.midConversationTools === true &&
+		!webSearchTool &&
+		!imageGenerations &&
+		image_config === undefined &&
+		(n ?? 1) === 1 &&
+		reasoning_max_tokens === undefined;
+	const toolsLoadInPlace = usesGoogleInteractions
+		? // Google offers added tools only while the choice is `auto`.
+			tool_choice === undefined || tool_choice === "auto"
+		: addsToolsInPlace(
+				usedProvider,
+				toolLoadMapping,
+				useResponsesApi ??
+					providerMappingForOptions?.supportsResponsesApi === true,
+			);
 	// Some models only take a forced tool from the top-level `tools`.
 	const forcedToolName =
 		typeof tool_choice === "object" && "function" in tool_choice
@@ -5951,6 +5971,14 @@ export async function prepareRequestBody(
 					threshold: "OFF",
 				},
 			];
+
+			if (usesGoogleInteractions) {
+				return toGoogleInteractionsBody(
+					requestBody,
+					usedExternalId,
+					stream,
+				) as unknown as ProviderRequestBody;
+			}
 
 			break;
 		}

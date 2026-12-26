@@ -1,0 +1,447 @@
+import type { ProviderId, ProviderRequestBody } from "@llmgateway/models";
+
+/**
+ * A complete call from a stream. Arguments cut off by the token limit become
+ * an empty object, as the rest of the answer is still usable.
+ */
+function parseToolCallArguments(args: string): unknown {
+	try {
+		return JSON.parse(args);
+	} catch {
+		return {};
+	}
+}
+
+/**
+ * Google's Interactions API, reached by translating the `generateContent`
+ * request and answer, so parsing, billing and signature replay stay the same.
+ * Stateless: every request sends the whole conversation with `store: false`.
+ */
+
+interface GeneratePart {
+	text?: string;
+	thought?: boolean;
+	thoughtSignature?: string;
+	inline_data?: { mime_type: string; data: string };
+	functionCall?: { name: string; args: Record<string, unknown> };
+	functionResponse?: { name: string; response: { result: unknown } };
+	/** Tools that become available after this part. */
+	loadsTools?: string[];
+}
+
+interface GenerateContentBody {
+	contents: Array<{ role: "user" | "model"; parts: GeneratePart[] }>;
+	tools?: Array<{ functionDeclarations?: FunctionDeclaration[] }>;
+	toolConfig?: {
+		functionCallingConfig?: { mode: string; allowedFunctionNames?: string[] };
+	};
+	generationConfig?: Record<string, any>;
+	safetySettings?: Array<{ category: string; threshold: string }>;
+}
+
+interface FunctionDeclaration {
+	name: string;
+	description?: string;
+	parameters?: unknown;
+}
+
+type InteractionStep = { type: string } & Record<string, any>;
+
+export interface GoogleInteractionsRequestBody {
+	model: string;
+	input: InteractionStep[];
+	store: false;
+	stream: boolean;
+	tools?: Array<{ type: "function" } & FunctionDeclaration>;
+	generation_config?: Record<string, unknown>;
+	response_format?: Record<string, unknown>;
+	safety_settings?: Array<{ type: string; threshold: string }>;
+	service_tier?: string;
+}
+
+/** Whether a prepared Google request goes to the Interactions API. */
+export function isGoogleInteractionsRequest(
+	provider: ProviderId,
+	body: ProviderRequestBody | FormData,
+): boolean {
+	return (
+		provider === "google-ai-studio" &&
+		!(body instanceof FormData) &&
+		"input" in body
+	);
+}
+
+/** The Interactions endpoint for a `generateContent` one, key included. */
+export function toGoogleInteractionsUrl(generateContentUrl: string): string {
+	const url = new URL(generateContentUrl);
+	url.pathname = url.pathname.replace(/\/models\/[^/]+$/, "/interactions");
+	url.searchParams.delete("alt");
+	return url.toString();
+}
+
+function toContent(part: GeneratePart): Record<string, unknown> {
+	if (part.inline_data) {
+		const { mime_type: mimeType, data } = part.inline_data;
+		const kind = mimeType.split("/")[0]!;
+		return {
+			type: ["image", "audio", "video"].includes(kind) ? kind : "document",
+			mime_type: mimeType,
+			data,
+		};
+	}
+	return { type: "text", text: part.text ?? "" };
+}
+
+function toResultContent(result: unknown): Record<string, unknown>[] {
+	if (typeof result === "string") {
+		return [{ type: "text", text: result }];
+	}
+	return [{ type: "text", text: JSON.stringify(result ?? "") }];
+}
+
+/**
+ * Builds the `input` steps. A tool added after a tool result is declared inside
+ * that result, and one added between turns in a `system_input` step, which
+ * Google accepts only right before a user step and never next to a tool result.
+ * Tools with no such place are left out of `placed`.
+ */
+function toSteps(
+	contents: GenerateContentBody["contents"],
+	declarations: ReadonlyMap<string, Record<string, unknown>>,
+): { steps: InteractionStep[]; placed: Set<string> } {
+	const steps: InteractionStep[] = [];
+	const placed = new Set<string>();
+	let pending: string[] = [];
+	// Google pairs results with calls by id; the parts only carry the name.
+	const openCalls: Array<{ id: string; name: string }> = [];
+	let callCount = 0;
+
+	const declare = (into: Record<string, unknown>[]) => {
+		for (const name of pending) {
+			const declaration = declarations.get(name);
+			if (declaration && !placed.has(name)) {
+				into.push(declaration);
+				placed.add(name);
+			}
+		}
+		pending = [];
+	};
+
+	for (const { role, parts } of contents) {
+		let current: InteractionStep | undefined;
+		for (const part of parts) {
+			if (part.functionResponse) {
+				const { name, response } = part.functionResponse;
+				const index = openCalls.findIndex((call) => call.name === name);
+				const [call] = index === -1 ? [] : openCalls.splice(index, 1);
+				current = {
+					type: "function_result",
+					name,
+					call_id: call?.id ?? name,
+					result: toResultContent(response.result),
+				};
+				steps.push(current);
+			} else if (role === "model") {
+				if (part.thoughtSignature) {
+					steps.push({ type: "thought", signature: part.thoughtSignature });
+					current = undefined;
+				}
+				if (part.functionCall) {
+					const id = `call_${callCount++}`;
+					openCalls.push({ id, name: part.functionCall.name });
+					steps.push({
+						type: "function_call",
+						id,
+						name: part.functionCall.name,
+						arguments: part.functionCall.args,
+					});
+					current = undefined;
+				} else if (!part.thought && (part.inline_data || part.text)) {
+					if (!current) {
+						current = { type: "model_output", content: [] };
+						steps.push(current);
+					}
+					current.content.push(toContent(part));
+				}
+			} else if (current?.type === "function_result" && part.inline_data) {
+				// The image a tool returned follows its result.
+				current.result.push(toContent(part));
+			} else if (part.inline_data || part.text) {
+				if (current?.type !== "user_input") {
+					const previous = steps.at(-1);
+					if (pending.length > 0 && previous?.type === "function_result") {
+						declare(previous.result);
+					} else if (pending.length > 0) {
+						const added: Record<string, unknown>[] = [];
+						declare(added);
+						if (added.length > 0) {
+							steps.push({ type: "system_input", added_tools: added });
+						}
+					}
+					current = { type: "user_input", content: [] };
+					steps.push(current);
+				}
+				current.content.push(toContent(part));
+			}
+			if (part.loadsTools) {
+				pending.push(...part.loadsTools);
+				if (current?.type === "function_result") {
+					declare(current.result);
+				}
+			}
+		}
+	}
+
+	return { steps, placed };
+}
+
+function toGenerationConfig(
+	config: Record<string, any>,
+	toolConfig: GenerateContentBody["toolConfig"],
+): Record<string, unknown> {
+	const { mode, allowedFunctionNames } =
+		toolConfig?.functionCallingConfig ?? {};
+	const toolChoice = mode?.toLowerCase();
+	const thinking = config.thinkingConfig;
+	return Object.fromEntries(
+		Object.entries({
+			temperature: config.temperature,
+			top_p: config.topP,
+			max_output_tokens: config.maxOutputTokens,
+			stop_sequences: config.stopSequences,
+			seed: config.seed,
+			thinking_level: thinking?.thinkingLevel?.toLowerCase(),
+			thinking_summaries: thinking?.includeThoughts ? "auto" : undefined,
+			tool_choice: allowedFunctionNames
+				? { allowed_tools: { mode: toolChoice, tools: allowedFunctionNames } }
+				: toolChoice,
+		}).filter(([, value]) => value !== undefined),
+	);
+}
+
+export function toGoogleInteractionsBody(
+	body: GenerateContentBody,
+	model: string,
+	stream: boolean,
+): GoogleInteractionsRequestBody {
+	const declarations = new Map(
+		(body.tools ?? [])
+			.flatMap((tool) => tool.functionDeclarations ?? [])
+			.map((declaration) => [
+				declaration.name,
+				{ type: "function" as const, ...declaration },
+			]),
+	);
+	const { steps, placed } = toSteps(body.contents, declarations);
+	const tools = [...declarations.values()].filter(
+		(tool) => !placed.has(tool.name),
+	);
+	const config = body.generationConfig ?? {};
+	return {
+		model,
+		input: steps,
+		store: false,
+		stream,
+		...(tools.length > 0 && { tools }),
+		generation_config: toGenerationConfig(config, body.toolConfig),
+		...(config.responseMimeType && {
+			response_format: {
+				type: "text",
+				mime_type: config.responseMimeType,
+				...(config.responseJsonSchema && { schema: config.responseJsonSchema }),
+			},
+		}),
+		...(body.safetySettings && {
+			safety_settings: body.safetySettings.map(({ category, threshold }) => ({
+				type: category.replace("HARM_CATEGORY_", "").toLowerCase(),
+				threshold: threshold.toLowerCase(),
+			})),
+		}),
+	};
+}
+
+function toTokenDetails(
+	details: Array<{ modality: string; tokens: number }> | undefined,
+) {
+	return details?.map(({ modality, tokens }) => ({
+		modality: modality.toUpperCase(),
+		tokenCount: tokens,
+	}));
+}
+
+function toUsageMetadata(
+	usage: Record<string, any> | undefined,
+	serviceTier: string | undefined,
+) {
+	if (!usage) {
+		return undefined;
+	}
+	return {
+		promptTokenCount: usage.total_input_tokens,
+		candidatesTokenCount: usage.total_output_tokens,
+		thoughtsTokenCount: usage.total_thought_tokens,
+		toolUsePromptTokenCount: usage.total_tool_use_tokens,
+		cachedContentTokenCount: usage.total_cached_tokens,
+		totalTokenCount: usage.total_tokens,
+		promptTokensDetails: toTokenDetails(usage.input_tokens_by_modality),
+		cacheTokensDetails: toTokenDetails(usage.cached_tokens_by_modality),
+		candidatesTokensDetails: toTokenDetails(usage.output_tokens_by_modality),
+		serviceTier,
+	};
+}
+
+/** Calls and finished answers are both `STOP` in `generateContent`. */
+function toFinishReason(status: string | undefined): string {
+	switch (status) {
+		case "completed":
+		case "requires_action":
+			return "STOP";
+		case "incomplete":
+		case "requires_continuation":
+			return "MAX_TOKENS";
+		default:
+			return "OTHER";
+	}
+}
+
+/** Puts a thought's signature on the part it led to, as `generateContent` does. */
+function createPartBuilder() {
+	let signature: string | undefined;
+	const sign = (part: Record<string, unknown>) => {
+		const signed = signature ? { ...part, thoughtSignature: signature } : part;
+		signature = undefined;
+		return signed;
+	};
+	const flush = () => (signature ? [sign({ text: "" })] : []);
+	return {
+		sign,
+		flush,
+		thought(next: string | undefined) {
+			const unused = next ? flush() : [];
+			signature = next ?? signature;
+			return unused;
+		},
+	};
+}
+
+/** Translates a finished interaction into a `generateContent` answer. */
+export function fromGoogleInteraction(interaction: Record<string, any>) {
+	const builder = createPartBuilder();
+	const parts = (interaction.steps ?? []).flatMap((step: InteractionStep) => {
+		switch (step.type) {
+			case "thought":
+				return [
+					...builder.thought(step.signature),
+					...(step.summary ?? [])
+						.filter((item: { text?: string }) => item.text)
+						.map((item: { text: string }) => ({
+							text: item.text,
+							thought: true,
+						})),
+				];
+			case "function_call":
+				return [
+					builder.sign({
+						functionCall: { name: step.name, args: step.arguments ?? {} },
+					}),
+				];
+			case "model_output":
+				return (step.content ?? [])
+					.filter((item: { text?: string }) => item.text)
+					.map((item: { text: string }) => builder.sign({ text: item.text }));
+			default:
+				return [];
+		}
+	});
+	return {
+		candidates: [
+			{
+				index: 0,
+				content: { role: "model", parts: [...parts, ...builder.flush()] },
+				finishReason: toFinishReason(interaction.status),
+			},
+		],
+		usageMetadata: toUsageMetadata(interaction.usage, interaction.service_tier),
+		modelVersion: interaction.model,
+	};
+}
+
+/**
+ * Translates the events of a streamed interaction into `generateContent`
+ * chunks. A tool call becomes one chunk once its arguments are complete.
+ */
+export function createGoogleInteractionStreamConverter(responseId: string) {
+	const builder = createPartBuilder();
+	let call: { name: string; args: string } | undefined;
+	const chunk = (parts: Record<string, unknown>[], extra = {}) => ({
+		candidates: [{ index: 0, content: { role: "model", parts }, ...extra }],
+		responseId,
+	});
+	const chunks = (parts: Record<string, unknown>[]) =>
+		parts.length > 0 ? [chunk(parts)] : [];
+
+	return (event: Record<string, any>): Record<string, unknown>[] => {
+		if (event.error) {
+			return [{ error: event.error }];
+		}
+		switch (event.event_type) {
+			case "step.start":
+				call =
+					event.step?.type === "function_call"
+						? { name: event.step.name, args: "" }
+						: undefined;
+				return [];
+			case "step.delta": {
+				const delta = event.delta ?? {};
+				switch (delta.type) {
+					case "thought_signature":
+						return chunks(builder.thought(delta.signature));
+					case "thought_summary":
+						return delta.content?.text
+							? chunks([{ text: delta.content.text, thought: true }])
+							: [];
+					case "text":
+						return delta.text
+							? chunks([builder.sign({ text: delta.text })])
+							: [];
+					case "arguments_delta":
+						if (call) {
+							call.args += delta.arguments ?? "";
+						}
+						return [];
+					default:
+						return [];
+				}
+			}
+			case "step.stop": {
+				if (!call) {
+					return [];
+				}
+				const { name, args } = call;
+				call = undefined;
+				return chunks([
+					builder.sign({
+						functionCall: { name, args: parseToolCallArguments(args) },
+					}),
+				]);
+			}
+			case "interaction.completed": {
+				const {
+					status,
+					usage,
+					service_tier: tier,
+					model,
+				} = event.interaction ?? {};
+				return [
+					{
+						...chunk(builder.flush(), { finishReason: toFinishReason(status) }),
+						usageMetadata: toUsageMetadata(usage, tier),
+						modelVersion: model,
+					},
+				];
+			}
+			default:
+				return [];
+		}
+	};
+}

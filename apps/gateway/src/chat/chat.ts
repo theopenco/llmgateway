@@ -110,11 +110,12 @@ import {
 } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
-import { fetchProvider, getMaxBufferedBytes } from "@/lib/fetch-provider.js";
+import { getMaxBufferedBytes } from "@/lib/fetch-provider.js";
 import {
 	getVertexAnthropicProjectId,
 	usesServiceAccountAccessToken,
 } from "@/lib/gcp-token.js";
+import { fetchChatProvider } from "@/lib/google-interactions.js";
 import { trackHopLogWrite } from "@/lib/hop-log.js";
 import {
 	evaluateProviderAccessRestriction,
@@ -3080,6 +3081,8 @@ chat.openapi(completions, async (c) => {
 	const noFallback =
 		c.req.raw.headers.get("x-no-fallback") === "true" ||
 		c.req.raw.headers.get("X-No-Fallback") === "true";
+	const googleInteractions =
+		c.req.raw.headers.get("x-google-interactions") === "true";
 
 	// Store the original llmgateway model ID for logging purposes
 	const initialRequestedModel = modelInput;
@@ -10782,6 +10785,7 @@ chat.openapi(completions, async (c) => {
 			apiOrigin === "responses",
 			stop,
 			seed,
+			googleInteractions,
 		);
 	} catch (e) {
 		// Surface typed pre-upstream input errors in the activity feed as a
@@ -11057,6 +11061,7 @@ chat.openapi(completions, async (c) => {
 				keepUnsetToolStrict: apiOrigin === "responses",
 				stop,
 				seed,
+				googleInteractions,
 			},
 		);
 		if (replay.stripped) {
@@ -12009,7 +12014,9 @@ chat.openapi(completions, async (c) => {
 							modelChain.deadline.throwIfAborted();
 						}
 						providerCalled = !fetchSignal.aborted;
-						res = await fetchProvider(
+						res = await fetchChatProvider(
+							transportProvider,
+							requestBody,
 							url,
 							{
 								method: "POST",
@@ -16719,7 +16726,9 @@ chat.openapi(completions, async (c) => {
 				modelChain.deadline.throwIfAborted();
 			}
 			providerCalled = !fetchSignal.aborted;
-			res = await fetchProvider(
+			res = await fetchChatProvider(
+				transportProvider,
+				requestBody,
 				url,
 				{
 					method: "POST",
