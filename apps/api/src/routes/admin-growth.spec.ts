@@ -17,6 +17,18 @@ import { db, eq, tables } from "@llmgateway/db";
 
 import { nextFollowUp } from "./admin-growth.js";
 
+import type * as crmIntegrations from "@/lib/crm-integrations.js";
+
+// The connected mailbox is empty; these tests are about Resend.
+vi.mock("@/lib/crm-integrations.js", async (importOriginal) => ({
+	...(await importOriginal<typeof crmIntegrations>()),
+	searchGmailThreads: async () => ({ threads: [], nextPageToken: undefined }),
+	searchGmailMessagePage: async () => ({
+		messages: [],
+		nextPageToken: undefined,
+	}),
+}));
+
 const DAY = 86_400_000;
 const originalAdmins = process.env.ADMIN_FULL_ACCESS_EMAILS;
 const originalSupport = process.env.ADMIN_SUPPORT_EMAILS;
@@ -329,6 +341,19 @@ describe("admin growth routes", () => {
 				method: "POST",
 				body: { subject, body: "Hi Ada,\n\nShort note.\n\nIsmail", step },
 			});
+
+		beforeEach(async () => {
+			const admin = await db.query.user.findFirst({
+				where: { email: "admin@example.com" },
+			});
+			await db.insert(tables.crmIntegration).values({
+				provider: "gmail",
+				userId: admin!.id,
+				accountEmail: "contact@llmgateway.io",
+				credentials: "unused",
+				shared: true,
+			});
+		});
 
 		afterEach(() => {
 			vi.unstubAllEnvs();

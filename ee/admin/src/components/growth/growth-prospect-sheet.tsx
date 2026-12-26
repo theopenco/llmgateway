@@ -184,7 +184,7 @@ function Composer({
 			await Promise.all([invalidate(), mail.refetch()]);
 		},
 	});
-	const markSent = (confirmsAttempt?: string) =>
+	const markSent = (confirmsAttempt?: string, sentTo?: string) =>
 		log.mutate({
 			params: { path: { id: prospect.id } },
 			body: {
@@ -192,6 +192,7 @@ function Composer({
 				subject: subject || null,
 				body: body || null,
 				confirmsAttempt,
+				sentTo,
 			},
 		});
 	const sendNow = (next: boolean) => {
@@ -354,7 +355,12 @@ function Composer({
 						size="sm"
 						variant="outline"
 						disabled={log.isPending || send.isPending}
-						onClick={() => markSent(unconfirmed.attemptId)}
+						onClick={() =>
+							markSent(
+								unconfirmed.attemptId,
+								"sentTo" in unconfirmed ? unconfirmed.sentTo : undefined,
+							)
+						}
 					>
 						It went out
 					</Button>

@@ -52,6 +52,8 @@ export function SendEmailDialog({
 	);
 	const [sending, setSending] = useState(false);
 	const [blocked, setBlocked] = useState<string | null>(null);
+	// Stays in place: a toast is gone before an unclear send is read.
+	const [sendError, setSendError] = useState<string | null>(null);
 	const [generating, setGenerating] = useState(false);
 	const fetchClient = useFetchClient();
 
@@ -97,6 +99,7 @@ export function SendEmailDialog({
 
 		setSending(true);
 		setBlocked(null);
+		setSendError(null);
 		try {
 			const { data, error } = await fetchClient.POST("/admin/send-email", {
 				body: {
@@ -113,7 +116,7 @@ export function SendEmailDialog({
 				if (reason) {
 					setBlocked(reason);
 				} else {
-					toast.error(apiErrorMessage(error, "Failed to send email"));
+					setSendError(apiErrorMessage(error, "Failed to send email"));
 				}
 			} else if (data?.success) {
 				if (data.warning) {
@@ -125,10 +128,10 @@ export function SendEmailDialog({
 				setSubject("");
 				setBody("");
 			} else {
-				toast.error(data?.message ?? "Failed to send email");
+				setSendError(data?.message ?? "Failed to send email");
 			}
 		} catch {
-			toast.error("Failed to send email");
+			setSendError("Failed to send email");
 		} finally {
 			setSending(false);
 		}
@@ -219,6 +222,12 @@ export function SendEmailDialog({
 							className="mt-1 max-h-[300px] overflow-y-auto"
 						/>
 					</div>
+
+					{sendError ? (
+						<p role="alert" className="text-sm text-destructive">
+							{sendError}
+						</p>
+					) : null}
 
 					{blocked ? (
 						<SendGuardOverride

@@ -10,6 +10,7 @@ import {
 import {
 	canUseMailbox,
 	logCrmMail,
+	notRecorded,
 	salesAddress,
 	SENT_NOT_LOGGED,
 	sharedMailbox,
@@ -1365,6 +1366,9 @@ const logTouch = createRoute({
 						// With "sent": the unconfirmed send that did go out (the 428's
 						// attemptId), so the touch belongs to the address it went to.
 						confirmsAttempt: z.string().min(1).optional(),
+						// With "confirmsAttempt": the 502's address, used only when it
+						// could not be saved at the time.
+						sentTo: z.string().trim().email().max(320).optional(),
 					}),
 				},
 			},
@@ -1421,13 +1425,14 @@ adminGrowth.openapi(logTouch, async (c) => {
 				const note = await tx.query.growthTouch.findFirst({
 					where: { eventId: { eq: unconfirmedSendRef(open.id) } },
 				});
-				if (!note?.contactEmail) {
+				const sentTo = note?.contactEmail ?? body.sentTo;
+				if (!sentTo) {
 					throw new HTTPException(409, {
 						message:
 							'The address that send went to was not kept. Look it up where it was sent from; if it is the current contact, use "Mark as sent elsewhere".',
 					});
 				}
-				contactEmail = note.contactEmail;
+				contactEmail = sentTo;
 				confirmed = open.id;
 			}
 			set = sentUpdate(current, campaign?.sequence ?? [], now);
@@ -1493,6 +1498,8 @@ const mailConfig = createRoute({
 							dailyLimit: z.number(),
 							sentToday: z.number(),
 							problem: z.string().nullable(),
+							// Set when no live send may go out, on either route.
+							mailboxProblem: z.string().nullable(),
 						})
 						.openapi({}),
 				},
@@ -1501,6 +1508,31 @@ const mailConfig = createRoute({
 		},
 	},
 });
+
+/**
+ * Why no live Growth email may go out, on either route: with no Gmail mailbox
+ * connected, the send guard has no recent mail to check.
+ */
+async function mailboxProblem(): Promise<string | null> {
+	if (growthMailConfig().mode === "dry_run") {
+		return null;
+	}
+	const connected = await db.query.crmIntegration.findFirst({
+		columns: { id: true },
+		where: { provider: "gmail" },
+	});
+	return connected
+		? null
+		: "Growth emails need a connected Gmail mailbox: without one, recent mail with this contact cannot be checked. Connect a mailbox in the CRM settings first.";
+}
+
+/** A missing requirement, not a guard warning: no override lifts it. */
+async function refuseWithoutMailbox(): Promise<void> {
+	const problem = await mailboxProblem();
+	if (problem) {
+		throw new HTTPException(409, { message: problem });
+	}
+}
 
 // Every growth email that really goes out counts, Resend or Gmail.
 function liveSendsSince(now: Date) {
@@ -1552,6 +1584,8 @@ class UnconfirmedAttemptError extends HTTPException {
 		public readonly attemptId: string,
 		message: string,
 		public readonly code: 428 | 502 = 428,
+		// Where the attempt went, when this request made it.
+		public readonly sentTo?: string,
 	) {
 		super(code, { message });
 	}
@@ -1701,6 +1735,10 @@ interface DeliveryInput {
 	replacesAttempt: string | undefined;
 }
 
+// Without the note, only this answer still knows the address (`sentTo`).
+const CONFIRM_HERE =
+	'If it went out, press "It went out" on this message: later the address is no longer known.';
+
 function unconfirmedSendRef(sendId: string): string {
 	return `unconfirmed-send:${sendId}`;
 }
@@ -1708,31 +1746,39 @@ function unconfirmedSendRef(sendId: string): string {
 /**
  * Keeps the address of a send that got no clear answer, so confirming it
  * later credits the right person even when the target's address has changed.
+ * A retry only looks for the first attempt's note: the address may have changed
+ * since. False when there is none; the caller then says so.
  */
 async function noteUnconfirmedSend(
 	input: DeliveryInput,
 	sendId: string,
-): Promise<void> {
+	isRetry: boolean,
+): Promise<boolean> {
+	const eventId = unconfirmedSendRef(sendId);
 	try {
-		await db
-			.insert(tables.growthTouch)
-			.values({
-				prospectId: input.prospect.id,
-				kind: "note",
-				step: input.step,
-				subject: `Send not confirmed: ${input.subject}`,
-				body: `The email to ${input.to} may have gone out.`,
-				eventId: unconfirmedSendRef(sendId),
-				contactEmail: input.to,
-			})
-			// A retry reuses the attempt; the first address is the one to keep.
-			.onConflictDoNothing();
+		if (isRetry) {
+			const note = await db.query.growthTouch.findFirst({
+				columns: { id: true },
+				where: { eventId: { eq: eventId } },
+			});
+			return note !== undefined;
+		}
+		await db.insert(tables.growthTouch).values({
+			prospectId: input.prospect.id,
+			kind: "note",
+			step: input.step,
+			subject: `Send not confirmed: ${input.subject}`,
+			body: `The email to ${input.to} may have gone out.`,
+			eventId,
+			contactEmail: input.to,
+		});
+		return true;
 	} catch (error) {
-		// The caller still has to report the unclear send itself.
 		logger.error("Unconfirmed outreach send could not be noted", {
 			prospectId: input.prospect.id,
 			error: errorClass(error),
 		});
+		return false;
 	}
 }
 
@@ -1780,15 +1826,20 @@ async function deliverViaResend(
 					),
 				);
 		}
-		if (reservation && delivered === "unknown") {
-			await noteUnconfirmedSend(input, reservation.id);
-		}
+		const noted =
+			reservation && delivered === "unknown"
+				? await noteUnconfirmedSend(input, reservation.id, !reservation.owner)
+				: true;
 		if (error instanceof OutreachSendError) {
 			if (reservation && delivered === "unknown") {
+				// A retry may follow a change of address, so it cannot vouch for
+				// where the first attempt went.
+				const sentTo = reservation.owner ? input.to : undefined;
 				throw new UnconfirmedAttemptError(
 					reservation.id,
-					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.`,
+					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.${noted ? "" : `${notRecorded("the Resend logs")}${sentTo ? ` ${CONFIRM_HERE}` : ""}`}`,
 					502,
+					sentTo,
 				);
 			}
 			throw new AdminOnlyHTTPException(error.status, {
@@ -1912,8 +1963,15 @@ async function deliverViaGmail(
 		// free again. Without a clear answer the lock stays: the email may have
 		// been sent.
 		if (error instanceof GmailSendUnconfirmedError) {
-			await noteUnconfirmedSend(input, reserved.id);
-			throw new UnconfirmedAttemptError(reserved.id, error.message, 502);
+			const noted = await noteUnconfirmedSend(input, reserved.id, false);
+			throw new UnconfirmedAttemptError(
+				reserved.id,
+				noted
+					? error.message
+					: `${error.message}${notRecorded(`the Sent folder of ${mailbox.accountEmail}`)} A second click at this step sends nothing. ${CONFIRM_HERE} If not, "Send anyway".`,
+				502,
+				input.to,
+			);
 		}
 		await db
 			.delete(tables.growthSend)
@@ -1926,6 +1984,7 @@ adminGrowth.openapi(mailConfig, async (c) => {
 	const config = growthMailConfig();
 	return c.json({
 		...config,
+		mailboxProblem: await mailboxProblem(),
 		replyTo: config.replyTo ?? c.get("user")?.email ?? null,
 		sentToday: await liveSendsToday(new Date()),
 	});
@@ -1995,10 +2054,14 @@ const sendEmail = createRoute({
 		},
 		502: {
 			content: {
-				"application/json": { schema: unconfirmedAttemptSchema(502) },
+				"application/json": {
+					schema: unconfirmedAttemptSchema(502).extend({
+						sentTo: z.string().optional(),
+					}),
+				},
 			},
 			description:
-				"This attempt may have gone out. Confirm it (`confirmsAttempt` on a touch), or send again.",
+				"This attempt may have gone out. Confirm it (`confirmsAttempt` and `sentTo` on a touch), or send again.",
 		},
 		428: {
 			content: {
@@ -2053,6 +2116,7 @@ adminGrowth.openapi(sendEmail, async (c) => {
 			message: "This address unsubscribed; it was marked unsubscribed.",
 		});
 	}
+	await refuseWithoutMailbox();
 	// A reply that already reached the shared inbox stops the sequence first,
 	// and the guard below then refuses the send.
 	await syncGrowthReplies({ prospectIds: [id] });
@@ -2088,7 +2152,9 @@ adminGrowth.openapi(sendEmail, async (c) => {
 				noteOn: { prospectId: id },
 			});
 			await renewLock();
-			// The checks take a while; a colleague may have edited the target.
+			// The checks take a while; a colleague may have edited the target or
+			// disconnected the last mailbox.
+			await refuseWithoutMailbox();
 			await refuseIfChanged(prospect);
 			const step = prospect.sequenceStep + 1;
 			// Same key for the same step, so a double click or a retry mails once.
@@ -2247,7 +2313,7 @@ adminGrowth.openapi(sendEmail, async (c) => {
 		throw error;
 	});
 	if (outcome instanceof UnconfirmedAttemptError) {
-		const { code, message, attemptId } = outcome;
+		const { code, message, attemptId, sentTo } = outcome;
 		if (code === 502) {
 			logger.error("Outreach email not confirmed", {
 				prospectId: id,
@@ -2255,7 +2321,16 @@ adminGrowth.openapi(sendEmail, async (c) => {
 			});
 		}
 		return code === 502
-			? c.json({ error: true, status: code, message, attemptId }, code)
+			? c.json(
+					{
+						error: true,
+						status: code,
+						message,
+						attemptId,
+						sentTo,
+					},
+					code,
+				)
 			: c.json({ error: true, status: code, message, attemptId }, code);
 	}
 	const { sent, result, warning } = outcome;
