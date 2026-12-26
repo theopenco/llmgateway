@@ -459,7 +459,7 @@ export function ProviderKeyInsights({
 								window: errorTypesWindow,
 								includeRetried,
 								groupSimilar,
-								errorScope,
+								errorScope: errorTypes.data.errorScope,
 								sampledErrors: errorTypes.data.sampledErrors,
 								errors: errorTypes.data.errors,
 							}
@@ -795,6 +795,7 @@ export function ProviderKeyInsights({
 
 			<ProviderKeyErrorTypes
 				query={errorTypes}
+				byok={!key.managed}
 				window={errorTypesWindow}
 				includeRetried={includeRetried}
 				groupSimilar={groupSimilar}
@@ -956,6 +957,7 @@ export function ProviderKeyInsights({
  */
 function ProviderKeyErrorTypes({
 	query,
+	byok,
 	window,
 	includeRetried,
 	groupSimilar,
@@ -970,6 +972,7 @@ function ProviderKeyErrorTypes({
 		isError: boolean;
 		isPlaceholderData: boolean;
 	};
+	byok: boolean;
 	window: ErrorTypesWindow;
 	includeRetried: boolean;
 	onWindowChange: (window: ErrorTypesWindow) => void;
@@ -980,6 +983,8 @@ function ProviderKeyErrorTypes({
 	onErrorScopeChange: (errorScope: UnstableErrorScope) => void;
 }) {
 	const { data, isError, isPlaceholderData } = query;
+	// Describe the rows on screen, which lag the selection while it loads.
+	const shownScope = data?.errorScope ?? errorScope;
 
 	let body: ReactNode;
 	// An empty placeholder belongs to the previous selection, so it must not claim
@@ -999,7 +1004,7 @@ function ProviderKeyErrorTypes({
 	} else if (data.errors.length === 0) {
 		body = (
 			<p className="py-8 text-center text-sm text-muted-foreground">
-				{ERROR_SCOPE_COPY[errorScope].empty}
+				{ERROR_SCOPE_COPY[shownScope].empty}
 			</p>
 		);
 	} else {
@@ -1029,7 +1034,8 @@ function ProviderKeyErrorTypes({
 							key={errorTypeKey(error)}
 							error={error}
 							timeline={data.timeline}
-							errorScope={errorScope}
+							includeByok={byok}
+							errorScope={shownScope}
 						/>
 					))}
 				</ul>
@@ -1044,7 +1050,7 @@ function ProviderKeyErrorTypes({
 					<div>
 						<CardTitle>Error details</CardTitle>
 						<CardDescription className="mt-1 max-w-3xl">
-							{ERROR_SCOPE_COPY[errorScope].description} The gateway&apos;s own
+							{ERROR_SCOPE_COPY[shownScope].description} The gateway&apos;s own
 							calls are not listed here; content filter calls that failed after
 							retries are under{" "}
 							<Link href="/content-filter/errors" className="underline">

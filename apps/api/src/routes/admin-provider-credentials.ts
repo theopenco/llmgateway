@@ -2111,6 +2111,8 @@ function toErrorSplit(row: z.infer<typeof errorSplitSchema>) {
 
 const providerKeyErrorTypesSchema = incidentErrorTypesSchema.extend({
 	timeline: errorTimelineSchema,
+	/** The error classes these errors cover. */
+	errorScope: errorScopeSchema,
 });
 
 const getProviderKeyErrorTypes = createRoute({
@@ -2241,6 +2243,7 @@ adminProviderCredentials.openapi(getProviderKeyErrorTypes, async (c) => {
 
 	return c.json({
 		...errorTypes,
+		errorScope,
 		timeline: buildErrorTimeline(windowHours, bucketSeconds),
 	});
 });

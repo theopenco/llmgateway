@@ -2974,22 +2974,33 @@ describe("managed credential reorder cache invalidation", () => {
 				},
 			]);
 
-			const statusCodes = async (query: string) => {
+			const scoped = async (query: string) => {
 				const res = await app.request(
 					`/admin/provider-keys/${providerKeyId}/error-types${query}`,
 					{ headers: { Cookie: cookie } },
 				);
 				expect(res.status).toBe(200);
 				const body = (await res.json()) as {
+					errorScope: string;
 					errors: { statusCode: number | null }[];
 				};
-				return body.errors.map((error) => error.statusCode).sort();
+				return {
+					errorScope: body.errorScope,
+					statusCodes: body.errors.map((error) => error.statusCode).sort(),
+				};
 			};
 
-			expect(await statusCodes("")).toEqual([500, 503]);
-			expect(await statusCodes("?errorScope=non_client")).toEqual([500, 503]);
-			expect(await statusCodes("?errorScope=all")).toEqual([400, 500, 503]);
-			expect(await statusCodes("?errorScope=client")).toEqual([400]);
+			const nonClient = { errorScope: "non_client", statusCodes: [500, 503] };
+			expect(await scoped("")).toEqual(nonClient);
+			expect(await scoped("?errorScope=non_client")).toEqual(nonClient);
+			expect(await scoped("?errorScope=all")).toEqual({
+				errorScope: "all",
+				statusCodes: [400, 500, 503],
+			});
+			expect(await scoped("?errorScope=client")).toEqual({
+				errorScope: "client",
+				statusCodes: [400],
+			});
 		});
 	});
 
