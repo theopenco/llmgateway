@@ -94,7 +94,7 @@ function gmailMessage(m: FakeMessage) {
 function fakeGmail(
 	messages: FakeMessage[],
 	options: {
-		answerSend?: () => Response;
+		answerSend?: () => Response | Promise<Response>;
 		answerToken?: () => Response;
 		answerResend?: () => Response | Promise<Response>;
 		onSearch?: () => Promise<void>;
@@ -137,7 +137,7 @@ function fakeGmail(
 		if (path === "/messages/send") {
 			sendCalls.push(path);
 			if (options.answerSend) {
-				return options.answerSend();
+				return await options.answerSend();
 			}
 			const body = JSON.parse(String(init?.body)) as {
 				raw: string;
@@ -2973,35 +2973,75 @@ describe("outreach send guard", () => {
 			});
 
 			describe("by hand", () => {
-				const markByHand = async (
-					id: string,
-					seenContactEmail?: string | null,
-				) =>
+				interface Seen {
+					contactEmail: string | null;
+					step: number;
+					campaignId: string | null;
+				}
+				const markByHand = async (id: string, seen?: Seen) =>
 					await call(cookie, `/growth/prospects/${id}/touches`, {
 						method: "POST",
-						body: { kind: "sent", seenContactEmail },
+						body: { kind: "sent", seen },
 					});
+				/** What a page opened now shows. */
+				const shown = async (id: string): Promise<Seen> => {
+					const row = await db.query.growthProspect.findFirst({
+						where: { id },
+					});
+					return {
+						contactEmail: row!.contactEmail,
+						step: row!.sequenceStep + 1,
+						campaignId: row!.campaignId,
+					};
+				};
 				const sentTouches = async (id: string) =>
 					await db.query.growthTouch.findMany({
 						where: { prospectId: id, kind: "sent" },
 					});
 
+				const emailsSent = async () => {
+					const overview = (await (
+						await call(cookie, "/growth/overview")
+					).json()) as { metrics: { metric: string; last7d: number }[] };
+					return overview.metrics.find((m) => m.metric === "outreachSent")
+						?.last7d;
+				};
+				const CONTACT_CHANGED =
+					"The contact of this target changed after you opened it, so nothing was logged. Mark it again only if the email went to the address shown now.";
+				const MOVED =
+					"This target moved to another step or campaign after you opened it, so nothing was logged. Mark it again only if the email belongs to the step shown now.";
+
 				it.each([
-					{ was: "another address", seen: "vp@globex.dev" },
-					{ was: "no address", seen: null },
+					{
+						was: "another address",
+						seen: { contactEmail: "vp@globex.dev" },
+						message: CONTACT_CHANGED,
+					},
+					{
+						was: "no address",
+						seen: { contactEmail: null },
+						message: CONTACT_CHANGED,
+					},
+					{ was: "an earlier step", seen: { step: 0 }, message: MOVED },
+					{
+						was: "another campaign",
+						seen: { campaignId: null },
+						message: MOVED,
+					},
 				])(
 					"refuses when the page still showed $was, and logs nothing",
-					async ({ seen }) => {
+					async ({ seen, message }) => {
 						const target = await seedLead();
 						fakeGmail([], { answerSend: unclear[0]!.answer });
 						expect((await growthSend(target.id)).status).toBe(502);
 						await replaceContact(target.id);
 						const before = await ledger(target.id);
-						const res = await markByHand(target.id, seen);
+						const res = await markByHand(target.id, {
+							...(await shown(target.id)),
+							...seen,
+						});
 						expect(res.status).toBe(409);
-						expect(await messageOf(res)).toBe(
-							"The contact of this target changed after you opened it, so nothing was logged. Mark it again only if the email went to the address shown now.",
-						);
+						expect(await messageOf(res)).toBe(message);
 						expect(await sentTouches(target.id)).toHaveLength(0);
 						expect(await ledger(target.id)).toEqual(before);
 						expect(
@@ -3013,10 +3053,11 @@ describe("outreach send guard", () => {
 				);
 
 				it.each([
-					{ page: "shows the current address", seen: "vp@globex.dev" },
-					{ page: "is older and sends no address", seen: undefined },
-				])("logs it as before when the page $page", async ({ seen }) => {
+					{ page: "is up to date", older: false },
+					{ page: "is older and sends nothing it showed", older: true },
+				])("logs it as before when the page $page", async ({ older }) => {
 					const target = await seedLead();
+					const seen = older ? undefined : await shown(target.id);
 					expect((await markByHand(target.id, seen)).status).toBe(200);
 					expect(await sentTouches(target.id)).toMatchObject([
 						{ step: 1, contactEmail: "vp@globex.dev" },
@@ -3028,7 +3069,9 @@ describe("outreach send guard", () => {
 
 				it("logs a target without an address", async () => {
 					const target = await prospect(null, "Globex");
-					expect((await markByHand(target.id, null)).status).toBe(200);
+					expect(
+						(await markByHand(target.id, await shown(target.id))).status,
+					).toBe(200);
 					expect(await sentTouches(target.id)).toMatchObject([
 						{ contactEmail: null },
 					]);
@@ -3051,32 +3094,76 @@ describe("outreach send guard", () => {
 						{ id: "other-target", ...key(other.id, 1) },
 					]);
 					await replaceContact(target.id);
-					expect((await markByHand(target.id, "cfo@globex.dev")).status).toBe(
-						200,
-					);
+					expect(
+						(await markByHand(target.id, await shown(target.id))).status,
+					).toBe(200);
 					const rows = await ledger(target.id);
 					expect(rows).toHaveLength(3);
 					expect(rows).toEqual(
 						expect.arrayContaining([
+							// No key: nothing finds it as an open attempt any more.
 							expect.objectContaining({
 								id: attemptId,
-								messageId: `settled:${attemptId}`,
+								idempotencyKey: null,
+								messageId: null,
 							}),
-							expect.objectContaining({ id: "next-step", messageId: null }),
+							expect.objectContaining({
+								id: "next-step",
+								idempotencyKey: key(target.id, 2).idempotencyKey,
+							}),
 							expect.objectContaining({ mode: "manual", step: 1 }),
 						]),
 					);
-					expect(await ledger(other.id)).toMatchObject([{ messageId: null }]);
+					expect(await ledger(other.id)).toMatchObject([
+						{ idempotencyKey: key(other.id, 1).idempotencyKey },
+					]);
+					expect((await confirmSent(target.id, attemptId)).status).toBe(409);
 					expect(await sentTouches(target.id)).toMatchObject([
 						{ contactEmail: "cfo@globex.dev" },
 					]);
 					// One email in the totals, not the attempt and the mark.
-					const overview = (await (
-						await call(cookie, "/growth/overview")
-					).json()) as { metrics: { metric: string; last7d: number }[] };
+					expect(await emailsSent()).toBe(1);
+				});
+
+				it.each(["Resend", "Gmail"])(
+					"counts the step once when %s accepts the email after the mark",
+					async (via) => {
+						goLive();
+						await seedSharedInbox();
+						const target =
+							via === "Gmail"
+								? await seedLead()
+								: await prospect("vp@globex.dev", "Globex");
+						let marked: Response | undefined;
+						const accept = async () => {
+							marked = await markByHand(target.id, await shown(target.id));
+							return Response.json({ id: "accepted-1", threadId: "thread-1" });
+						};
+						const mail = fakeGmail([], {
+							answerSend: accept,
+							answerResend: accept,
+						});
+						expect((await growthSend(target.id)).status).toBe(409);
+						expect(marked?.status).toBe(200);
+						expect(mail.sendCalls.length + mail.resendCalls.length).toBe(1);
+						expect(await emailsSent()).toBe(1);
+						expect(await ledger(target.id)).toHaveLength(2);
+						expect(await sentTouches(target.id)).toHaveLength(1);
+					},
+				);
+
+				it("leaves the attempt open for an older page, as before", async () => {
+					const target = await seedLead();
+					fakeGmail([], { answerSend: unclear[0]!.answer });
+					expect((await growthSend(target.id)).status).toBe(502);
+					const attemptId = await openAttempt(target.id);
+					expect((await markByHand(target.id)).status).toBe(200);
 					expect(
-						overview.metrics.find((m) => m.metric === "outreachSent")?.last7d,
-					).toBe(1);
+						await db.query.growthSend.findFirst({ where: { id: attemptId } }),
+					).toMatchObject({
+						idempotencyKey: `growth-${target.id}-${target.campaignId}-step-1`,
+						messageId: null,
+					});
 				});
 
 				it("keeps no attempt that Resend refused after the mark", async () => {
@@ -3086,7 +3173,7 @@ describe("outreach send guard", () => {
 					let marked: Response | undefined;
 					fakeGmail([], {
 						answerResend: async () => {
-							marked = await markByHand(target.id, "vp@globex.dev");
+							marked = await markByHand(target.id, await shown(target.id));
 							return Response.json(
 								{ name: "validation_error", message: "No.", statusCode: 422 },
 								{ status: 422 },
