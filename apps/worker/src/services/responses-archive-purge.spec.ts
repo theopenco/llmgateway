@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
-import { db, eq, inArray, tables } from "@llmgateway/db";
+import {
+	db,
+	eq,
+	inArray,
+	ORGANIZATION_BLOCK_CATEGORIES,
+	ORGANIZATION_BLOCK_SOURCES,
+	tables,
+} from "@llmgateway/db";
 import { deleteGcsPrefix } from "@llmgateway/shared/gcs";
 
 import { purgeDeletedProjectResponses } from "./responses-archive-purge.js";
@@ -9,7 +16,7 @@ vi.mock("@llmgateway/shared/gcs", () => ({ deleteGcsPrefix: vi.fn() }));
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PAST_LOOKBACK_MS = 40 * DAY_MS;
-const ORGS = ["rap-org", "rap-deleted-org", "rap-held-org"];
+const ORGS = ["rap-org", "rap-deleted-org", "rap-held-org", "rap-blocked-org"];
 const deletePrefix = vi.mocked(deleteGcsPrefix);
 
 beforeEach(async () => {
@@ -29,8 +36,22 @@ beforeEach(async () => {
 			billingEmail: "a@example.com",
 			legalHoldUntil: new Date(Date.now() + DAY_MS),
 		},
+		{
+			id: "rap-blocked-org",
+			name: "blocked",
+			billingEmail: "a@example.com",
+			status: "deleted",
+		},
 	]);
+	await db.insert(tables.organizationBlock).values({
+		id: "rap-block",
+		organizationId: "rap-blocked-org",
+		category: ORGANIZATION_BLOCK_CATEGORIES[0],
+		internalComment: "test",
+		source: ORGANIZATION_BLOCK_SOURCES[0],
+	});
 	await db.insert(tables.project).values([
+		{ id: "rap-of-blocked", name: "p", organizationId: "rap-blocked-org" },
 		{ id: "rap-active", name: "p", organizationId: "rap-org" },
 		{
 			id: "rap-deleted",
@@ -77,6 +98,34 @@ test("purges recently deleted projects from every bucket", async () => {
 	];
 	expect(purgedPrefixes("one")).toEqual(expected);
 	expect(purgedPrefixes("two")).toEqual(expected);
+});
+
+test("leaves a blocked organization alone until the block is lifted", async () => {
+	await purgeDeletedProjectResponses();
+	const prefix = "responses/v1/rap-of-blocked/";
+	expect(purgedPrefixes("one")).not.toContain(prefix);
+	// Lifted, but the organization stays deleted.
+	await db
+		.update(tables.organizationBlock)
+		.set({ unblockedAt: new Date() })
+		.where(eq(tables.organizationBlock.id, "rap-block"));
+	await purgeDeletedProjectResponses();
+	expect(purgedPrefixes("one")).toContain(prefix);
+});
+
+test("ends the pass when the bucket keeps failing", async () => {
+	await db
+		.update(tables.organizationBlock)
+		.set({ unblockedAt: new Date() })
+		.where(eq(tables.organizationBlock.id, "rap-block"));
+	await db.insert(tables.project).values({
+		id: "rap-zz-last",
+		name: "p",
+		organizationId: "rap-deleted-org",
+	});
+	deletePrefix.mockRejectedValue(new Error("down"));
+	expect(await purgeDeletedProjectResponses()).toBe(0);
+	expect(deletePrefix).toHaveBeenCalledTimes(3);
 });
 
 test("goes on after a project fails", async () => {

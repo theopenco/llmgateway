@@ -96,9 +96,11 @@ Redis, or, with `RESPONSES_STORAGE_GCS_BUCKET` and the `responses_archive` admin
 setting (off by default), as one compressed bundle: Redis first, uploaded in the
 background, and only a finished upload drops the Redis TTL to an hour. Storing
 never fails or delays the request. A read that cannot reach the bucket throws
-`StoredResponsesUnavailableError` (503), never "not found". Reads follow the
-bucket variable, not the setting, so turning it off keeps old responses
-readable. Conversations, background state and tombstones stay in Redis.
+`StoredResponsesUnavailableError` (503), never "not found". Reads keep
+asking the bucket after the setting is turned off, so old responses stay
+readable; only a setting that was never used skips it. A delete removes the
+object before it is confirmed, except on legal hold, where it only hides the
+response. Conversations, background state and tombstones stay in Redis.
 
 ## Errors
 

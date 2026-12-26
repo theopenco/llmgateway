@@ -18,7 +18,8 @@ import {
 } from "./tools/response-state.js";
 import { setResponsesStorageForTesting } from "./tools/response-storage.js";
 
-const { gcs, setting } = vi.hoisted(() => ({
+const { gcs, setting, legalHold } = vi.hoisted(() => ({
+	legalHold: vi.fn(),
 	gcs: {
 		objects: new Map<string, Buffer>(),
 		writeGcsObject: vi.fn(),
@@ -30,7 +31,11 @@ const { gcs, setting } = vi.hoisted(() => ({
 
 vi.mock("@llmgateway/shared/gcs", () => gcs);
 vi.mock("@/lib/cached-queries.js", () => ({
-	isResponsesArchiveSettingEnabled: setting,
+	getResponsesArchiveSetting: setting,
+}));
+vi.mock("@llmgateway/db", async (importOriginal) => ({
+	...(await importOriginal<Record<string, unknown>>()),
+	isProjectOnLegalHold: legalHold,
 }));
 vi.mock("@llmgateway/logger", () => ({
 	logger: { warn: vi.fn(), error: vi.fn() },
@@ -82,7 +87,8 @@ beforeEach(() => {
 	memory = new MemoryResponsesStorage();
 	setResponsesStorageForTesting(memory);
 	vi.stubEnv("RESPONSES_STORAGE_GCS_BUCKET", "bucket");
-	setting.mockReset().mockResolvedValue(true);
+	setting.mockReset().mockResolvedValue("on");
+	legalHold.mockReset().mockResolvedValue(false);
 	gcs.objects.clear();
 	gcs.writeGcsObject
 		.mockReset()
@@ -120,7 +126,8 @@ function expireFromRedis() {
 
 describe("responses archive", () => {
 	it.each([
-		["the setting is off", () => setting.mockResolvedValue(false)],
+		["the setting is off", () => setting.mockResolvedValue("off")],
+		["the setting was never used", () => setting.mockResolvedValue("never")],
 		[
 			"the setting cannot be read",
 			() => setting.mockRejectedValue(new Error("down")),
@@ -140,12 +147,12 @@ describe("responses archive", () => {
 	});
 
 	it("reads back the same response from Redis and from the bucket", async () => {
-		setting.mockResolvedValue(false);
+		setting.mockResolvedValue("off");
 		await storeAndArchive();
 		const record = await getStoredResponse("resp_1", PROJECT);
 		memory.store.clear();
 
-		setting.mockResolvedValue(true);
+		setting.mockResolvedValue("on");
 		await storeAndArchive();
 		expect(await getStoredResponse("resp_1", PROJECT)).toEqual(record);
 		expect(gcs.readGcsObject).not.toHaveBeenCalled();
@@ -197,7 +204,7 @@ describe("responses archive", () => {
 	it("still reads archived responses after the setting is turned off", async () => {
 		await storeAndArchive();
 		expireFromRedis();
-		setting.mockResolvedValue(false);
+		setting.mockResolvedValue("off");
 		expect(await getStoredResponse("resp_1", PROJECT)).not.toBeNull();
 	});
 
@@ -319,6 +326,84 @@ describe("responses archive", () => {
 		expect(gcs.objects.size).toBe(0);
 	});
 
+	it("does not touch the bucket while the setting was never used", async () => {
+		setting.mockResolvedValue("never");
+		gcs.readGcsObject.mockRejectedValue(new Error("down"));
+		gcs.deleteGcsObject.mockRejectedValue(new Error("down"));
+		legalHold.mockRejectedValue(new Error("down"));
+		expect(await getStoredResponse("resp_x", PROJECT)).toBeNull();
+		expect(await deleteStoredResponse("resp_x", PROJECT)).toBe(false);
+		await storeAndArchive();
+		expect(await deleteStoredResponse("resp_1", PROJECT)).toBe(true);
+		expect(gcs.readGcsObject).not.toHaveBeenCalled();
+		expect(gcs.deleteGcsObject).not.toHaveBeenCalled();
+	});
+
+	it("handles a new bundle while the setting is still cached as never used", async () => {
+		await storeAndArchive();
+		setting.mockResolvedValue("never");
+		expect(await getStoredResponse("resp_1", PROJECT)).not.toBeNull();
+		expect(await deleteStoredResponse("resp_1", PROJECT)).toBe(true);
+		expect(gcs.objects.size).toBe(0);
+	});
+
+	it("asks the bucket when the setting cannot be read", async () => {
+		await storeAndArchive();
+		expireFromRedis();
+		setting.mockRejectedValue(new Error("down"));
+		expect(await getStoredResponse("resp_1", PROJECT)).not.toBeNull();
+	});
+
+	it("tries a failed read once more, within the same deadline", async () => {
+		await storeAndArchive();
+		expireFromRedis();
+		gcs.readGcsObject.mockRejectedValueOnce(new Error("blip"));
+		expect(await getStoredResponse("resp_1", PROJECT)).not.toBeNull();
+		const timeouts = gcs.readGcsObject.mock.calls.map(
+			([, , options]) => (options as { timeoutMs: number }).timeoutMs,
+		);
+		expect(timeouts).toHaveLength(2);
+		expect(timeouts[0]).toBeLessThan(5_000);
+		expect(timeouts[1]).toBeLessThanOrEqual(5_000);
+	});
+
+	it.each(["readable", "unreadable"])(
+		"only hides a %s response of an organization on legal hold",
+		async (bucket) => {
+			legalHold.mockResolvedValue(true);
+			await storeAndArchive();
+			if (bucket === "unreadable") {
+				expireFromRedis();
+				gcs.readGcsObject.mockRejectedValue(new Error("down"));
+			}
+			expect(await deleteStoredResponse("resp_1", PROJECT)).toBe(true);
+			// Asked again, as a retry or a client would.
+			expect(await deleteStoredResponse("resp_1", PROJECT)).toBe(false);
+			expect(await getStoredResponse("resp_1", PROJECT)).toBeNull();
+			expect(gcs.deleteGcsObject).not.toHaveBeenCalled();
+			expect(gcs.objects.has(OBJECT)).toBe(true);
+			expect(memory.buffers.has(BUNDLE_KEY)).toBe(bucket === "readable");
+		},
+	);
+
+	it("keeps an upload that finishes after a delete on legal hold", async () => {
+		legalHold.mockResolvedValue(true);
+		await storeResponse("resp_1", response(), PROJECT);
+		await deleteStoredResponse("resp_1", PROJECT);
+		await waitForPendingWork(1_000);
+		expect(gcs.objects.has(OBJECT)).toBe(true);
+		expect(await getStoredResponse("resp_1", PROJECT)).toBeNull();
+	});
+
+	it("does not confirm a delete while the hold cannot be checked", async () => {
+		await storeAndArchive();
+		legalHold.mockRejectedValue(new Error("down"));
+		await expect(
+			deleteStoredResponse("resp_1", PROJECT),
+		).rejects.toBeInstanceOf(StoredResponsesUnavailableError);
+		expect(gcs.objects.has(OBJECT)).toBe(true);
+	});
+
 	it("removes an upload that finishes after the response was deleted", async () => {
 		let finish = () => {};
 		gcs.writeGcsObject.mockImplementation(
@@ -363,9 +448,9 @@ describe("responses archive", () => {
 		"keeps a repeated item id on the first response (archived first: %s)",
 		async (archivedFirst) => {
 			const other = { ...output[0]!, content: [] };
-			setting.mockResolvedValue(archivedFirst);
+			setting.mockResolvedValue(archivedFirst ? "on" : "off");
 			await storeAndArchive();
-			setting.mockResolvedValue(!archivedFirst);
+			setting.mockResolvedValue(archivedFirst ? "off" : "on");
 			await storeAndArchive(response({ id: "resp_2", output: [other] }));
 			expect(
 				await resolveItemReferences(
@@ -413,9 +498,9 @@ describe("responses archive", () => {
 		});
 
 		it("finishes a response queued before the archive was turned on", async () => {
-			setting.mockResolvedValue(false);
+			setting.mockResolvedValue("off");
 			await storeAndArchive(queued());
-			setting.mockResolvedValue(true);
+			setting.mockResolvedValue("on");
 			await storeAndArchive(response({ response: background }));
 			expireFromRedis();
 			expect((await getStoredResponse("resp_1", PROJECT))?.status).toBe(
@@ -425,7 +510,7 @@ describe("responses archive", () => {
 
 		it("finishes a response queued before the archive was turned off", async () => {
 			await storeAndArchive(queued());
-			setting.mockResolvedValue(false);
+			setting.mockResolvedValue("off");
 			await storeAndArchive(response({ response: background }));
 			expect((await getStoredResponse("resp_1", PROJECT))?.status).toBe(
 				"completed",

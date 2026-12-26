@@ -547,11 +547,14 @@ export async function getContentFilterSettings(): Promise<ContentFilterSettings>
 
 const RESPONSES_ARCHIVE_SETTING_TTL_SECONDS = 60;
 
+/** "never": the switch has not been used, so nothing was ever archived. */
+export type ResponsesArchiveSetting = "never" | "off" | "on";
+
 /**
  * Whether stored responses move to object storage. Pinned to a fixed TTL like
  * the content filter settings above.
  */
-export async function isResponsesArchiveSettingEnabled(): Promise<boolean> {
+export async function getResponsesArchiveSetting(): Promise<ResponsesArchiveSetting> {
 	return await swrWrap(
 		`systemSetting:${RESPONSES_ARCHIVE_SETTING_ID}`,
 		[systemSettingTableName],
@@ -566,7 +569,10 @@ export async function isResponsesArchiveSettingEnabled(): Promise<boolean> {
 					autoInvalidate: false,
 					config: { ex: RESPONSES_ARCHIVE_SETTING_TTL_SECONDS },
 				});
-			return rows[0]?.enabled ?? false;
+			if (!rows[0]) {
+				return "never";
+			}
+			return rows[0].enabled ? "on" : "off";
 		},
 	);
 }

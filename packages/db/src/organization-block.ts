@@ -29,8 +29,18 @@ import type {
 	OrganizationBlockCategory,
 	OrganizationBlockSource,
 } from "./schema.js";
+import type { AnyColumn, SQL } from "drizzle-orm";
 
 type Executor = Pick<typeof db, "insert">;
+
+/**
+ * True unless the row's organization has a block nobody has lifted. An admin
+ * block gives the organization the status of a deleted one, but it can be
+ * lifted again, so cleanups of deleted organizations must leave it alone.
+ */
+export function organizationHasNoOpenBlock(organizationId: AnyColumn): SQL {
+	return sql`not exists (select 1 from ${organizationBlock} where ${organizationBlock.organizationId} = ${organizationId} and ${organizationBlock.unblockedAt} is null)`;
+}
 
 export const ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH = 4000;
 

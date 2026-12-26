@@ -12,6 +12,7 @@ import {
 	eq,
 	getTableName,
 	gte,
+	isProjectOnLegalHold,
 	log,
 	sql,
 } from "@llmgateway/db";
@@ -26,6 +27,7 @@ import {
 	encodeBundle,
 	isResponsesArchiveConfigured,
 	isResponsesArchiveEnabled,
+	mayHaveArchivedResponses,
 	readArchivedResponse,
 } from "./response-archive.js";
 import {
@@ -811,6 +813,9 @@ async function resolveBundledItems(
 		});
 	} catch (error) {
 		logger.warn("Failed to look up bundled items", { projectId, error });
+		if (!(await mayHaveArchivedResponses())) {
+			return found;
+		}
 		throw new StoredResponsesUnavailableError();
 	}
 	const queue = [...idsByResponse];
@@ -899,7 +904,11 @@ async function readBundle(
 	if (deleted) {
 		return null;
 	}
-	const data = hot ?? (await readArchivedResponse(projectId, responseId));
+	const data =
+		hot ??
+		((await mayHaveArchivedResponses())
+			? await readArchivedResponse(projectId, responseId)
+			: null);
 	if (!data) {
 		return null;
 	}
@@ -971,11 +980,39 @@ async function storeBundle(
 	archiveResponse(projectId, responseId, data, async () => {
 		// Deleted while the upload ran.
 		if (await isDeleted(storage, responseId, projectId)) {
-			await deleteArchivedResponse(projectId, responseId);
-			return;
+			await removeArchivedCopies(storage, responseId, projectId);
 		}
 		await storage.touch([key], ARCHIVED_HOT_TTL_SECONDS);
 	});
+}
+
+/**
+ * Remove what a hidden response still has in Redis and the bucket. Content of
+ * an organization on legal hold stays, hidden, until its retention ends. The
+ * hold is read from the database, so one placed moments ago applies. Throws
+ * StoredResponsesUnavailableError when the hold or the bucket cannot be asked.
+ */
+async function removeArchivedCopies(
+	storage: ResponsesStorage,
+	responseId: string,
+	projectId: string,
+): Promise<void> {
+	let held: boolean;
+	try {
+		held = await isProjectOnLegalHold(projectId);
+	} catch (error) {
+		logger.error("Failed to check for a legal hold before deleting", {
+			responseId,
+			projectId,
+			error,
+		});
+		throw new StoredResponsesUnavailableError();
+	}
+	if (held) {
+		return;
+	}
+	await storage.delete([bundleStorageKey(projectId, responseId)]);
+	await deleteArchivedResponse(projectId, responseId);
 }
 
 /**
@@ -1320,7 +1357,7 @@ async function getLegacyResponse(
 
 /**
  * Delete a stored response. Returns false when there is none. A bundled
- * response goes with its items. Items stored on their own stay until they
+ * response goes with its items, except on legal hold. Items stored on their own stay until they
  * expire, since later turns of the conversation reference them.
  */
 export async function deleteStoredResponse(
@@ -1334,13 +1371,19 @@ export async function deleteStoredResponse(
 		) => Promise<unknown>;
 	} = {},
 ): Promise<boolean> {
-	const archived = isResponsesArchiveConfigured();
+	const storage = getResponsesStorage();
+	// The setting is cached: a bundle in Redis shows it was just turned on.
+	const archived =
+		(await mayHaveArchivedResponses()) ||
+		(isResponsesArchiveConfigured() &&
+			(await storage.getBuffer(bundleStorageKey(projectId, responseId))) !==
+				null);
 	const stopBackgroundRun = async () => {
 		await (options.cancelBackground ?? cancelBackgroundOutcome)(
 			responseId,
 			projectId,
 		);
-		await getResponsesStorage().set(
+		await storage.set(
 			backgroundStorageKey("deleted", projectId, responseId),
 			"1",
 			RESPONSES_TTL_SECONDS,
@@ -1358,16 +1401,13 @@ export async function deleteStoredResponse(
 		// changes nothing. The delete throws while the bucket is down.
 		await stopBackgroundRun();
 		await writeTombstone(responseId, projectId);
-		await deleteArchivedResponse(projectId, responseId);
+		await removeArchivedCopies(storage, responseId, projectId);
 		return true;
 	}
 	if (!stored) {
 		// A retry after a failed delete: hidden already, the object maybe not gone.
-		if (
-			archived &&
-			(await isDeleted(getResponsesStorage(), responseId, projectId))
-		) {
-			await deleteArchivedResponse(projectId, responseId);
+		if (archived && (await isDeleted(storage, responseId, projectId))) {
+			await removeArchivedCopies(storage, responseId, projectId);
 		}
 		return false;
 	}
@@ -1381,10 +1421,7 @@ export async function deleteStoredResponse(
 	// The tombstone first: it hides the response even if a delete below fails.
 	await writeTombstone(responseId, projectId);
 	if (archived) {
-		await getResponsesStorage().delete([
-			bundleStorageKey(projectId, responseId),
-		]);
-		await deleteArchivedResponse(projectId, responseId);
+		await removeArchivedCopies(storage, responseId, projectId);
 	}
 	return true;
 }

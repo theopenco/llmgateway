@@ -1,13 +1,24 @@
-import { and, db, eq, gt, gte, isNull, lte, or, tables } from "@llmgateway/db";
+import {
+	and,
+	db,
+	eq,
+	gt,
+	gte,
+	or,
+	organizationHasNoOpenBlock,
+	organizationNotOnLegalHold,
+	tables,
+} from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { responsesArchivePrefix } from "@llmgateway/shared";
-import { isOnLegalHold } from "@llmgateway/shared/flagged-payload";
 import { deleteGcsPrefix } from "@llmgateway/shared/gcs";
 
 /** 32 days: by then the bucket's 30-day lifecycle rule has deleted everything. */
 const LOOKBACK_MS = 32 * 24 * 60 * 60 * 1000;
 const PAGE_SIZE = 500;
 const REQUEST_TIMEOUT_MS = 30_000;
+/** Failures in a row that end a pass: the bucket is down, tomorrow retries. */
+const MAX_FAILURES = 3;
 
 /**
  * RESPONSES_STORAGE_PURGE_BUCKETS names every bucket when gateways in several
@@ -27,8 +38,9 @@ function purgeBuckets(): string[] {
 /**
  * Delete the archived responses of projects that were deleted, themselves or
  * with their organization. Repeated on every pass while anything could be left,
- * so a response stored during the deletion goes too. Organizations on legal
- * hold are left to the bucket's lifecycle rule. Returns the purged projects.
+ * so a response stored during the deletion goes too. Organizations that are on
+ * legal hold or blocked (which can be undone) are left to the bucket's
+ * lifecycle rule. Returns the purged projects.
  */
 export async function purgeDeletedProjectResponses(
 	now = new Date(),
@@ -40,11 +52,17 @@ export async function purgeDeletedProjectResponses(
 	}
 	const since = new Date(now.getTime() - LOOKBACK_MS);
 	const { organization, project } = tables;
+	const mayPurge = () =>
+		and(
+			organizationNotOnLegalHold(project.organizationId),
+			organizationHasNoOpenBlock(project.organizationId),
+		);
 	let purged = 0;
+	let failures = 0;
 	let after = "";
 	while (!isStopRequested()) {
 		const rows = await db
-			.select({ id: project.id, organizationId: organization.id })
+			.select({ id: project.id })
 			.from(project)
 			.innerJoin(organization, eq(project.organizationId, organization.id))
 			.where(
@@ -57,28 +75,26 @@ export async function purgeDeletedProjectResponses(
 							gte(organization.updatedAt, since),
 						),
 					),
-					or(
-						isNull(organization.legalHoldUntil),
-						lte(organization.legalHoldUntil, now),
-					),
+					mayPurge(),
 				),
 			)
 			.orderBy(project.id)
 			.limit(PAGE_SIZE);
-		for (const { id, organizationId } of rows) {
+		for (const { id } of rows) {
 			if (isStopRequested()) {
 				return purged;
 			}
-			// Asked again before every batch, so a hold placed meanwhile stops it.
+			// Asked again before every batch, so a hold or block placed meanwhile
+			// stops it.
 			const shouldContinue = async () => {
 				if (isStopRequested()) {
 					return false;
 				}
-				const [row] = await db
-					.select({ legalHoldUntil: organization.legalHoldUntil })
-					.from(organization)
-					.where(eq(organization.id, organizationId));
-				return !isOnLegalHold(row?.legalHoldUntil);
+				const allowed = await db
+					.select({ id: project.id })
+					.from(project)
+					.where(and(eq(project.id, id), mayPurge()));
+				return allowed.length > 0;
 			};
 			try {
 				let done = true;
@@ -88,6 +104,7 @@ export async function purgeDeletedProjectResponses(
 						shouldContinue,
 					});
 				}
+				failures = 0;
 				if (done) {
 					purged++;
 				}
@@ -96,6 +113,9 @@ export async function purgeDeletedProjectResponses(
 					projectId: id,
 					error,
 				});
+				if (++failures >= MAX_FAILURES) {
+					return purged;
+				}
 			}
 		}
 		if (rows.length < PAGE_SIZE) {

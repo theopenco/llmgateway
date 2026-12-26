@@ -1,7 +1,10 @@
 import { promisify } from "node:util";
 import { zstdCompress, zstdDecompress } from "node:zlib";
 
-import { isResponsesArchiveSettingEnabled } from "@/lib/cached-queries.js";
+import {
+	getResponsesArchiveSetting,
+	type ResponsesArchiveSetting,
+} from "@/lib/cached-queries.js";
 import { StoredResponsesUnavailableError } from "@/lib/error-response.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
@@ -20,10 +23,12 @@ const decompress = promisify(zstdDecompress);
 /** How long Redis keeps a response once object storage has it. */
 export const ARCHIVED_HOT_TTL_SECONDS = 60 * 60;
 
-/** Storing a response never waits longer than this for the admin setting. */
+/** No request waits longer than this for the admin setting. */
 const SETTING_TIMEOUT_MS = 100;
 const WRITE_TIMEOUT_MS = 10_000;
-const READ_TIMEOUT_MS = 5_000;
+// Reads and their retry share one deadline: a customer is waiting.
+const READ_DEADLINE_MS = 5_000;
+const FIRST_READ_TIMEOUT_MS = 3_000;
 const DELETE_TIMEOUT_MS = 5_000;
 const ATTEMPTS = 2;
 
@@ -39,23 +44,17 @@ function archiveBucket(): string | undefined {
 	return process.env.RESPONSES_STORAGE_GCS_BUCKET?.trim() || undefined;
 }
 
-/**
- * Whether responses may be in object storage. Independent of the admin
- * setting, so responses archived before it was turned off stay readable.
- */
+/** Whether this gateway has a bucket for responses. */
 export function isResponsesArchiveConfigured(): boolean {
 	return archiveBucket() !== undefined;
 }
 
-/** Whether new responses go to object storage. Off when the setting is unreadable. */
-export async function isResponsesArchiveEnabled(): Promise<boolean> {
-	if (!isResponsesArchiveConfigured()) {
-		return false;
-	}
+/** The admin setting, or null when it cannot be read in time. */
+async function readSetting(): Promise<ResponsesArchiveSetting | null> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		return await Promise.race([
-			isResponsesArchiveSettingEnabled(),
+			getResponsesArchiveSetting(),
 			new Promise<never>((_, reject) => {
 				timer = setTimeout(
 					() => reject(new Error("Responses archive setting timed out")),
@@ -64,13 +63,26 @@ export async function isResponsesArchiveEnabled(): Promise<boolean> {
 			}),
 		]);
 	} catch (error) {
-		logger.warn("Responses archive setting unavailable; treated as off", {
-			error,
-		});
-		return false;
+		logger.warn("Responses archive setting unavailable", { error });
+		return null;
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+/** Whether new responses go to object storage. Off when the setting is unreadable. */
+export async function isResponsesArchiveEnabled(): Promise<boolean> {
+	return isResponsesArchiveConfigured() && (await readSetting()) === "on";
+}
+
+/**
+ * Whether the bucket can hold responses: not while the setting was never used,
+ * so a bucket fault cannot affect a gateway that archives nothing. Turned off
+ * later, or unreadable, it can. The setting is cached for a minute, but a new
+ * response stays in Redis for longer than that.
+ */
+export async function mayHaveArchivedResponses(): Promise<boolean> {
+	return isResponsesArchiveConfigured() && (await readSetting()) !== "never";
 }
 
 export async function encodeBundle(bundle: unknown): Promise<Buffer> {
@@ -89,10 +101,12 @@ function objectPath(projectId: string, responseId: string): string | null {
 		: null;
 }
 
-async function withAttempts<T>(work: () => Promise<T>): Promise<T> {
+async function withAttempts<T>(
+	work: (attempt: number) => Promise<T>,
+): Promise<T> {
 	for (let attempt = 1; ; attempt++) {
 		try {
-			return await work();
+			return await work(attempt);
 		} catch (error) {
 			if (attempt >= ATTEMPTS) {
 				throw error;
@@ -169,9 +183,15 @@ export async function readArchivedResponse(
 		return null;
 	}
 	try {
-		const data = await readGcsObject(bucket, path, {
-			timeoutMs: READ_TIMEOUT_MS,
-		});
+		const deadline = Date.now() + READ_DEADLINE_MS;
+		const data = await withAttempts((attempt) =>
+			readGcsObject(bucket, path, {
+				timeoutMs:
+					attempt === 1
+						? FIRST_READ_TIMEOUT_MS
+						: Math.max(deadline - Date.now(), 1),
+			}),
+		);
 		responsesArchiveTotal.inc({
 			operation: "read",
 			result: data ? "ok" : "missing",
