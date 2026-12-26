@@ -13,13 +13,15 @@ declare global {
 	}
 }
 
-let startedTagIds: string[] = [];
 let currentPage = "";
 
 /**
  * Google's automatic events (history changes, outbound links, downloads, forms)
- * pass through the data layer as `gtm.*` entries whose addresses win over the
- * ones given to `config`, so clean them before the tag reads the entry.
+ * pass through the data layer as `gtm.*` entries whose addresses win over ours.
+ * Google reads the same object after this, so change it in place: clean its
+ * addresses, and take the event out of a history change, because
+ * `updateGoogleTagPage` sends that page view. So it does not matter whether
+ * history page views are switched on in Google Analytics.
  */
 function cleanAutomaticEvent(entry: unknown) {
 	if (typeof entry !== "object" || entry === null) {
@@ -30,6 +32,9 @@ function cleanAutomaticEvent(entry: unknown) {
 		if (typeof value === "string" && /^gtm\..*url$/i.test(name)) {
 			fields[name] = cleanAddressReference(value);
 		}
+	}
+	if (fields.event === "gtm.historyChange-v2") {
+		delete fields.event;
 	}
 }
 
@@ -49,29 +54,30 @@ export function startGoogleTag(tagIds: string[]): void {
 		// eslint-disable-next-line prefer-rest-params
 		window.dataLayer?.push(arguments);
 	};
-	startedTagIds = tagIds;
 	currentPage = cleanPageAddress(window.location.href);
 	window.gtag("js", new Date());
+	// Before `config`, which sends the first page view. `set` also reaches
+	// destinations that are linked in Google and not configured here.
+	window.gtag("set", {
+		page_location: currentPage,
+		page_referrer: cleanPageAddress(document.referrer),
+	});
 	for (const id of tagIds) {
-		window.gtag("config", id, {
-			page_location: currentPage,
-			page_referrer: cleanPageAddress(document.referrer),
-		});
+		window.gtag("config", id);
 	}
 }
 
-/** Moves later events to the page now shown, without sending a page view. */
+/** Moves later events to the page now shown; a new path is a page view. */
 export function updateGoogleTagPage(): void {
 	const page = cleanPageAddress(window.location.href);
 	if (!window.gtag || page === currentPage) {
 		return;
 	}
-	for (const id of startedTagIds) {
-		window.gtag("config", id, {
-			page_location: page,
-			page_referrer: currentPage,
-			update: true,
-		});
+	if (page.split("?")[0] === currentPage.split("?")[0]) {
+		window.gtag("set", { page_location: page });
+	} else {
+		window.gtag("set", { page_location: page, page_referrer: currentPage });
+		window.gtag("event", "page_view");
 	}
 	currentPage = page;
 }
