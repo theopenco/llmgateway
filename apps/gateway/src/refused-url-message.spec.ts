@@ -1,0 +1,630 @@
+import { request as httpRequest } from "node:http";
+
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
+
+import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { db, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
+import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
+import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import {
+	answerRefusedUrls,
+	findDifferences,
+	PUBLIC_HOST,
+	startFakeNetwork,
+} from "@llmgateway/shared/fake-network";
+
+import { app } from "./app.js";
+import { resetKeyHealth } from "./lib/api-key-health.js";
+import { connectUpstream } from "./realtime/connect-upstream.js";
+import { RealtimeConnectError } from "./realtime/errors.js";
+import { prepareRealtimeImageInput } from "./realtime/image-input.js";
+import { validateRealtimeTools } from "./realtime/mcp.js";
+import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
+import { clearCache, waitForLogs } from "./test-utils/test-helpers.js";
+
+import type { RealtimePreflightResult } from "./realtime/preflight.js";
+import type { ProviderModelMapping } from "@llmgateway/models";
+import type {
+	FakeNetwork,
+	RefusalStage,
+	RefusedUrlCase,
+} from "@llmgateway/shared/fake-network";
+
+const TOKEN = "refused-url-token";
+const PNG = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+	"base64",
+);
+
+/** The gateway only checks the URL and hands it to the provider. */
+const PASSED_ON: RefusalStage[] = ["text", "lookup"];
+/** The gateway checks the URL and requests it. */
+const REQUESTED: RefusalStage[] = ["text", "lookup", "request", "rebind"];
+/** The gateway requests a stored base URL, whose text was checked when saved. */
+const STORED: RefusalStage[] = ["lookup", "request"];
+
+interface Payload {
+	path: string;
+	provider: string;
+	body: Record<string, unknown> | (() => FormData);
+}
+
+const send = async (path: string, body: Payload["body"]) => {
+	const form = typeof body === "function" ? body() : null;
+	return await app.request(path, {
+		method: "POST",
+		headers: {
+			Authorization: `Bearer ${TOKEN}`,
+			"x-no-fallback": "true",
+			...(!form && { "Content-Type": "application/json" }),
+		},
+		body: form ?? JSON.stringify(body),
+	});
+};
+
+const form = (fields: Record<string, string | File>) => () => {
+	const data = new FormData();
+	for (const [name, value] of Object.entries(fields)) {
+		data.append(name, value);
+	}
+	return data;
+};
+
+const video = (model: string, fields: Record<string, unknown>) => ({
+	path: "/v1/videos",
+	provider: model.split("/")[0],
+	body: {
+		model,
+		prompt: "A quiet lake",
+		size: "1280x720",
+		seconds: 5,
+		...fields,
+	},
+});
+
+const IMAGE_ANSWER = {
+	candidates: [
+		{
+			content: {
+				role: "model",
+				parts: [
+					{
+						inlineData: { mimeType: "image/png", data: PNG.toString("base64") },
+					},
+				],
+			},
+			finishReason: "STOP",
+		},
+	],
+};
+const INLINE_IMAGE = {
+	image_url: `data:image/png;base64,${PNG.toString("base64")}`,
+};
+const audioFile = () => new File(["audio"], "a.mp3", { type: "audio/mpeg" });
+
+const CONTENT_ROUTES: {
+	name: string;
+	stages: RefusalStage[];
+	videoSafety?: boolean;
+	payload: (url: string) => Payload;
+}[] = [
+	{
+		name: "an audio URL",
+		stages: PASSED_ON,
+		payload: (url) => ({
+			path: "/v1/audio/transcriptions",
+			provider: "google-ai-studio",
+			body: form({ model: "gemini-transcribe-1", url }),
+		}),
+	},
+	{
+		name: "a video image the provider requests",
+		stages: PASSED_ON,
+		payload: (url) =>
+			video("atlascloud/kling-v3-0", { image: { image_url: url } }),
+	},
+	{
+		name: "a reference video",
+		stages: PASSED_ON,
+		payload: (url) =>
+			video("atlascloud/kling-v3-0-omni", {
+				reference_videos: [url],
+				audio: false,
+			}),
+	},
+	{
+		name: "a reference video of another provider",
+		stages: PASSED_ON,
+		payload: (url) =>
+			video("google-ai-studio/gemini-omni-1.1-flash", {
+				reference_videos: [url],
+			}),
+	},
+	{
+		name: "a source video",
+		stages: PASSED_ON,
+		payload: (url) =>
+			video("google-ai-studio/gemini-omni-1.1-flash", {
+				video: url,
+				video_task: "edit",
+			}),
+	},
+	{
+		name: "a reference video with video safety on",
+		stages: PASSED_ON,
+		videoSafety: true,
+		payload: (url) =>
+			video("bytedance/seedance-2-0", { reference_videos: [url] }),
+	},
+	{
+		name: "a reference audio",
+		stages: PASSED_ON,
+		payload: (url) =>
+			video("atlascloud/veed-fabric-1-0", {
+				size: "854x480",
+				input_reference: INLINE_IMAGE,
+				reference_audios: [url],
+			}),
+	},
+	{
+		name: "a video image the gateway requests",
+		stages: REQUESTED,
+		payload: (url) =>
+			video("bytedance/seedance-2-0", {
+				reference_images: [{ image_url: url }],
+			}),
+	},
+	{
+		name: "a chat image",
+		stages: REQUESTED,
+		payload: (url) => ({
+			path: "/v1/chat/completions",
+			provider: "google-ai-studio",
+			body: {
+				model: "google-ai-studio/gemini-3.8-flash",
+				messages: [
+					{
+						role: "user",
+						content: [{ type: "image_url", image_url: { url } }],
+					},
+				],
+			},
+		}),
+	},
+	{
+		name: "an image to edit",
+		stages: REQUESTED,
+		payload: (url) => ({
+			path: "/v1/images/edits",
+			provider: "google-ai-studio",
+			body: {
+				model: "google-ai-studio/gemini-3.1-flash-image",
+				prompt: "Add a boat",
+				images: [{ image_url: url }],
+			},
+		}),
+	},
+	{
+		name: "an image to decide on",
+		stages: REQUESTED,
+		payload: (url) => ({
+			path: "/v1/decisions",
+			provider: "openai",
+			body: {
+				model: "openai/gpt-6-luna-decisions",
+				input: [
+					{
+						role: "user",
+						content: [{ type: "input_image", image_url: url }],
+					},
+				],
+				questions: [
+					{ type: "predicate", name: "lake", instructions: "Is it a lake?" },
+				],
+			},
+		}),
+	},
+];
+
+const CHAT = {
+	path: "/v1/chat/completions",
+	provider: "openai",
+	body: {
+		model: "openai/gpt-4o-mini",
+		messages: [{ role: "user", content: "hi" }],
+	},
+};
+
+const BASE_URL_ROUTES: [string, Payload][] = [
+	["chat", CHAT],
+	["a chat stream", { ...CHAT, body: { ...CHAT.body, stream: true } }],
+	[
+		"messages",
+		{ ...CHAT, path: "/v1/messages", body: { ...CHAT.body, max_tokens: 10 } },
+	],
+	[
+		"responses",
+		{
+			...CHAT,
+			path: "/v1/responses",
+			body: { model: "openai/gpt-4o-mini", input: "hi" },
+		},
+	],
+	[
+		"embeddings",
+		{
+			path: "/v1/embeddings",
+			provider: "openai",
+			body: { model: "openai/text-embedding-3-small", input: "hi" },
+		},
+	],
+	[
+		"moderations",
+		{
+			path: "/v1/moderations",
+			provider: "openai",
+			body: { model: "openai/openai-moderation", input: "hi" },
+		},
+	],
+	[
+		"rerank",
+		{
+			path: "/v1/rerank",
+			provider: "cohere",
+			body: {
+				model: "cohere/rerank-v5.0-fast",
+				query: "lake",
+				documents: ["a lake", "a boat"],
+			},
+		},
+	],
+	[
+		"ocr",
+		{
+			path: "/v1/ocr",
+			provider: "mistral",
+			body: {
+				model: "mistral-ocr-latest",
+				document: {
+					type: "document_url",
+					document_url: "data:application/pdf;base64,JVBERi0=",
+				},
+			},
+		},
+	],
+	[
+		"search",
+		{
+			path: "/v1/search",
+			provider: "perplexity",
+			body: { model: "perplexity/perplexity-search", query: "lake" },
+		},
+	],
+	[
+		"decisions",
+		{
+			path: "/v1/decisions",
+			provider: "openai",
+			body: {
+				model: "openai/gpt-6-luna-decisions",
+				input: "A lake",
+				questions: [
+					{ type: "predicate", name: "lake", instructions: "Is it a lake?" },
+				],
+			},
+		},
+	],
+	[
+		"speech",
+		{
+			path: "/v1/audio/speech",
+			provider: "openai",
+			body: { model: "openai/gpt-4o-mini-tts", voice: "alloy", input: "Hi" },
+		},
+	],
+	[
+		"transcriptions",
+		{
+			path: "/v1/audio/transcriptions",
+			provider: "xai",
+			body: form({ model: "grok-stt-2-0", file: audioFile() }),
+		},
+	],
+	[
+		"image generations",
+		{
+			path: "/v1/images/generations",
+			provider: "google-ai-studio",
+			body: {
+				model: "google-ai-studio/gemini-3.1-flash-image",
+				prompt: "a quiet lake",
+			},
+		},
+	],
+	["videos", video("bytedance/seedance-2-0", {})],
+];
+
+/** A response without what differs between two equal requests. */
+async function readAnswer(response: Response) {
+	const id = response.headers.get("x-request-id");
+	const text = await response.text();
+	const headers = Object.fromEntries(
+		[...response.headers].filter(([name]) => name !== "x-request-id"),
+	);
+	const body = (id ? text.replaceAll(id, "<id>") : text)
+		.replace(/"(id|requestId|request_id)":"[^"]*"/g, '"$1":"<id>"')
+		.replace(/"(created|created_at)":\d+/g, '"$1":0');
+	return { status: response.status, headers, body };
+}
+
+describe("one message for refused URLs", () => {
+	const harness = createGatewayApiTestHarness();
+	let network: FakeNetwork;
+	let requests = 0;
+
+	beforeAll(async () => {
+		// The public host serves an image, and the mock provider for the rest.
+		network = await startFakeNetwork((request, response) => {
+			if (request.url?.startsWith("/file")) {
+				response.writeHead(200, { "content-type": "image/png" });
+				response.end(PNG);
+				return;
+			}
+			requests++;
+			// The mock provider only writes text.
+			if (request.url?.includes("-image:generateContent")) {
+				response.writeHead(200, { "content-type": "application/json" });
+				response.end(JSON.stringify(IMAGE_ANSWER));
+				return;
+			}
+			const target = new URL(request.url ?? "/", harness.mockServerUrl);
+			const upstream = httpRequest(
+				target,
+				{
+					method: request.method,
+					headers: { ...request.headers, host: target.host },
+				},
+				(answer) => {
+					response.writeHead(answer.statusCode ?? 500, answer.headers);
+					answer.pipe(response);
+				},
+			);
+			request.pipe(upstream);
+		});
+	});
+
+	afterAll(async () => {
+		await network.close();
+	});
+
+	beforeEach(async () => {
+		network.reset();
+		for (const name of Object.keys(process.env)) {
+			if (name.startsWith("LLM_")) {
+				vi.stubEnv(name, "");
+			}
+		}
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "false");
+		vi.stubEnv("GATEWAY_SPEND_TIER_0_VIDEO_INFLIGHT_LIMIT", "0");
+		await db.insert(tables.apiKey).values({
+			id: "refused-url-api-key",
+			...hashApiKeyForStorage(TOKEN),
+			projectId: "project-id",
+			description: "Refused URL test key",
+			createdBy: "user-id",
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+	});
+
+	async function saveKey(provider: string, baseUrl: string) {
+		const id = `refused-url-${provider}`;
+		await db.delete(tables.providerKey);
+		await db.insert(tables.providerKey).values({
+			id,
+			provider,
+			organizationId: "org-id",
+			baseUrl,
+			...encryptProviderKeyForStorage("provider-token", id, "org-id"),
+		});
+		await clearCache();
+	}
+
+	/** Every case gets the first answer, and one line of our own log. */
+	async function expectOneAnswer(
+		stages: RefusalStage[],
+		path: string,
+		request: (testCase: RefusedUrlCase) => Promise<unknown>,
+	) {
+		const lines: Record<string, unknown> = {};
+		const answers = await answerRefusedUrls(
+			network,
+			stages,
+			path,
+			async (testCase) => {
+				resetKeyHealth();
+				const warn = vi.spyOn(logger, "warn");
+				const answer = await request(testCase);
+				lines[testCase.name] = warn.mock.calls
+					.filter(([message]) => message === "Refused a URL")
+					.map(([, details]) => details);
+				warn.mockRestore();
+				return answer;
+			},
+		);
+		expect(answers.length).toBeGreaterThan(7);
+		expect(findDifferences(answers)).toEqual([]);
+		for (const { name, url, connections } of answers) {
+			// Only the redirect needs a request to be seen.
+			expect(connections, name).toEqual(
+				name.includes("redirect") ? expect.arrayContaining([PUBLIC_HOST]) : [],
+			);
+			expect(lines[name], name).toEqual([
+				expect.objectContaining({
+					host: new URL(url).hostname,
+					reason: expect.any(String),
+					organizationId: "org-id",
+					route: expect.any(String),
+				}),
+			]);
+		}
+		return answers[0].answer;
+	}
+
+	/** The rows of the customer's log, without what each request differs in. */
+	async function readLogErrors(count: number) {
+		return (await waitForLogs(count)).map((log) => ({
+			errorDetails: log.errorDetails,
+			finishReason: log.finishReason,
+			unifiedFinishReason: log.unifiedFinishReason,
+			routingMetadata: JSON.stringify(log.routingMetadata),
+		}));
+	}
+
+	it.each(CONTENT_ROUTES)(
+		"answers the same for $name",
+		async ({ stages, payload, videoSafety }) => {
+			if (videoSafety) {
+				vi.stubEnv("LLM_MODERATION_URL", harness.mockServerUrl);
+				await harness.setContentFilterSettings({
+					videoSafety: {
+						...DEFAULT_CONTENT_FILTER_SETTINGS.videoSafety,
+						enabled: true,
+					},
+				});
+			}
+			await saveKey(payload("").provider, `https://${PUBLIC_HOST}`);
+			const answer = await expectOneAnswer(stages, "/file", async ({ url }) => {
+				const { path, body } = payload(url);
+				return await readAnswer(await send(path, body));
+			});
+			expect(answer).toMatchObject({ status: 400 });
+		},
+	);
+
+	it.each(CONTENT_ROUTES)("accepts a public URL for $name", async (route) => {
+		const { path, provider, body } = route.payload(
+			`https://${PUBLIC_HOST}/file`,
+		);
+		await saveKey(provider, `https://${PUBLIC_HOST}`);
+		const response = await send(path, body);
+		expect({ status: response.status, text: await response.text() }).toEqual({
+			status: 200,
+			text: expect.any(String),
+		});
+	});
+
+	it.each(BASE_URL_ROUTES)(
+		"answers the same for a base URL in %s",
+		async (_name, { path, provider, body }) => {
+			await expectOneAnswer(STORED, "", async ({ url }) => {
+				await db.delete(tables.log);
+				await saveKey(provider, url);
+				const answer = await readAnswer(await send(path, body));
+				return { answer, logs: await readLogErrors(1) };
+			});
+		},
+	);
+
+	it.each(BASE_URL_ROUTES)(
+		"requests a public base URL in %s",
+		async (_name, { path, provider, body }) => {
+			requests = 0;
+			await saveKey(provider, `https://${PUBLIC_HOST}`);
+			const response = await send(path, body);
+			expect({ status: response.status, text: await response.text() }).toEqual({
+				status: 200,
+				text: expect.any(String),
+			});
+			expect(requests).toBeGreaterThan(0);
+		},
+	);
+
+	it("answers the same for a realtime base URL", async () => {
+		const answer = await expectOneAnswer(
+			["text", "lookup", "request"],
+			"",
+			async ({ url }) => {
+				const error: unknown = await connectUpstream({
+					match: {
+						modelId: "gpt-realtime",
+						modelDef: { id: "gpt-realtime" },
+						mapping: { providerId: "azure", externalId: "gpt-realtime" },
+					},
+					providerKey: { baseUrl: url, options: {} },
+					upstreamToken: "local-fixture",
+					configIndex: 0,
+					usedMode: "api-keys",
+					organization: { id: "org-id" },
+				} as unknown as RealtimePreflightResult).catch(
+					(reason: unknown) => reason,
+				);
+				return error instanceof RealtimeConnectError
+					? { status: error.status, code: error.code, message: error.message }
+					: String(error);
+			},
+		);
+		expect(answer).toMatchObject({ status: 400, code: "invalid_base_url" });
+	});
+
+	it("answers the same for a realtime MCP server URL", async () => {
+		const answer = await expectOneAnswer(PASSED_ON, "", ({ url }) =>
+			validateRealtimeTools(
+				[{ type: "mcp", server_label: "tools", server_url: url }],
+				"openai",
+				new AbortController().signal,
+			),
+		);
+		expect(answer).toMatchObject({ code: "invalid_mcp_url" });
+		expect(
+			await validateRealtimeTools(
+				[
+					{
+						type: "mcp",
+						server_label: "tools",
+						server_url: `https://login:word@${PUBLIC_HOST}`,
+					},
+				],
+				"openai",
+				new AbortController().signal,
+			),
+		).toEqual(answer);
+	});
+
+	it("answers the same for a realtime image", async () => {
+		const answer = await expectOneAnswer(REQUESTED, "/file", ({ url }) =>
+			prepareRealtimeImageInput(
+				[
+					{
+						type: "message",
+						content: [{ type: "input_image", image_url: url }],
+					},
+				],
+				{
+					providerId: "azure",
+					externalId: "gpt-realtime",
+					streaming: true,
+					realtime: true,
+					vision: true,
+					imageInputPrice: "0.8e-6",
+					cachedImageInputPrice: "0.08e-6",
+				} as ProviderModelMapping,
+				new AbortController().signal,
+			),
+		);
+		expect(answer).toMatchObject({ code: "invalid_image_url" });
+	});
+});
