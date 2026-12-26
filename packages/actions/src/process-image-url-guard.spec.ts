@@ -44,6 +44,28 @@ describe("image URL guard errors", () => {
 		expect(fetch).not.toHaveBeenCalled();
 	});
 
+	test.each([
+		["https://user@example.com/image.png", "false"],
+		["https://user:pass@example.com/image.png", "false"],
+		["https://:pass@example.com/image.png", "false"],
+		["https://user:pass@example.com/image.png", "true"],
+	])(
+		"rejects credentials in %s as a client error (insecure URLs allowed: %s)",
+		async (url, allowInsecure) => {
+			vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", allowInsecure);
+
+			const error: unknown = await processImageUrl(url).catch(
+				(error: unknown) => error,
+			);
+
+			expect(error).toBeInstanceOf(RequestError);
+			expect(error).toMatchObject({
+				statusCode: 400,
+				message: "Image URLs must not include credentials",
+			});
+		},
+	);
+
 	test("keeps transient DNS failures retryable rather than blaming the caller", async () => {
 		const error = new HostResolutionError("DNS unavailable", true, undefined);
 		vi.mocked(assertSafeUserContentUrl).mockRejectedValueOnce(error);
