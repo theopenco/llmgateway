@@ -84,6 +84,7 @@ export function refusedUrlCases(path = "/file"): RefusedUrlCase[] {
 		text("an IPv4 address inside IPv6", `https://[::ffff:${INTERNAL_ADDRESS}]`),
 		text("localhost", "https://localhost"),
 		text("http", `http://${PUBLIC_HOST}`),
+		text("another protocol", `ftp://${PUBLIC_HOST}`),
 		lookup("a lookup that fails", "https://failing-lookup.example"),
 		lookup("a lookup that times out", "https://slow-lookup.example"),
 		request("a login in the URL", `https://login:word@${PUBLIC_HOST}`),

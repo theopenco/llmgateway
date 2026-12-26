@@ -150,30 +150,37 @@ it("answers the same when a base URL is saved", async () => {
 	expect(await saveCustomProvider(PUBLIC_URL)).toMatchObject({ status: 200 });
 });
 
-it("answers the same when a key test finds the URL refused", async () => {
-	const actual = await vi.importActual<typeof ActionsModule>(
-		"@llmgateway/actions",
-	);
-	vi.mocked(validateProviderKey).mockImplementation(
-		async (provider, token, baseUrl) =>
-			await actual.validateProviderKey(provider, token, baseUrl, false),
-	);
-	vi.stubEnv("ALLOW_PROVIDER_BASE_URL_OVERRIDE", "true");
-	const answers = await answerRefusedUrls(
-		network,
-		["text", "lookup", "request"],
-		"",
-		({ url }) =>
-			post("/keys/provider", {
-				provider: "openai",
-				token: "test-token",
-				organizationId: ORG_ID,
-				baseUrl: url,
-			}),
-	);
-	expect(answers[0].answer).toMatchObject({ status: 400 });
-	expect(findDifferences(answers)).toEqual([]);
-});
+it.each([
+	["test-token"],
+	// A word of the message itself.
+	["URL"],
+])(
+	"answers the same when a key test finds the URL refused (%s)",
+	async (token) => {
+		const actual = await vi.importActual<typeof ActionsModule>(
+			"@llmgateway/actions",
+		);
+		vi.mocked(validateProviderKey).mockImplementation(
+			async (provider, token, baseUrl) =>
+				await actual.validateProviderKey(provider, token, baseUrl, false),
+		);
+		vi.stubEnv("ALLOW_PROVIDER_BASE_URL_OVERRIDE", "true");
+		const answers = await answerRefusedUrls(
+			network,
+			["text", "lookup", "request"],
+			"",
+			({ url }) =>
+				post("/keys/provider", {
+					provider: "openai",
+					token,
+					organizationId: ORG_ID,
+					baseUrl: url,
+				}),
+		);
+		expect(answers[0].answer).toMatchObject({ status: 400 });
+		expect(findDifferences(answers)).toEqual([]);
+	},
+);
 
 async function saveStream(url: string) {
 	return await post("/data-streams", {
