@@ -11,6 +11,7 @@ import {
 	signInThroughCompany,
 } from "@/testing-unverified.js";
 import { deleteAll } from "@/testing.js";
+import { notifyOrgLimitReached } from "@/utils/discord.js";
 import { sendTransactionalEmail } from "@/utils/email.js";
 
 import {
@@ -39,12 +40,20 @@ vi.mock(import("@/utils/email.js"), async (importOriginal) => ({
 	sendTransactionalEmail: vi.fn(async () => true),
 }));
 
+// Our own channel, not the organization's.
+vi.mock(import("@/utils/discord.js"), async (importOriginal) => ({
+	...(await importOriginal()),
+	notifyOrgLimitReached: vi.fn(async () => {}),
+}));
+
 const TEAM = "team-org";
 const OWNER = "team-owner";
 const PERSON = "person";
 const EMAIL = "jane@company.example";
 const GOOGLE_ID = "google-jane";
 const SCIM_TOKEN = "scim_limit_joins_spec_token";
+const NOT_NOW =
+	"This person can't be added right now. Ask them to contact support.";
 
 let ownerCookie: { Cookie: string };
 
@@ -233,6 +242,7 @@ async function createPerson(verified: boolean) {
 beforeEach(async () => {
 	await deleteAll();
 	vi.mocked(sendTransactionalEmail).mockClear();
+	vi.mocked(notifyOrgLimitReached).mockClear();
 	await createUnverifiedUser(OWNER, "owner@staff.example", { verified: true });
 	await addOrganization(TEAM, [[OWNER, "owner"]], {
 		plan: "enterprise",
@@ -331,7 +341,7 @@ describe("an account held back until its email is verified", () => {
 				.set({ emailVerified: true })
 				.where(eq(tables.user.id, PERSON));
 			await setLimit(3);
-			await expectPushRefused(await joins[name](), "organization limit");
+			await expectPushRefused(await joins[name](), NOT_NOW);
 			expect(await membership()).toBeUndefined();
 			expect(await provisioningFailures()).toEqual([
 				"email_unverified",
@@ -421,7 +431,7 @@ describe("a member removed on the Team page", () => {
 			);
 			expect(invited.status).toBe(200);
 
-			await expectPushRefused(await joins[name](), "organization limit");
+			await expectPushRefused(await joins[name](), NOT_NOW);
 			expect(await membership()).toBeUndefined();
 			expect(await inviteStatus(TEAM)).toBe("pending");
 			// A push reports the invite and itself: each is retried differently.
@@ -440,7 +450,7 @@ describe("a member removed on the Team page", () => {
 			await joins["SCIM POST"]();
 			expect((await scim("DELETE", `/${PERSON}`)).status).toBe(204);
 			await fillSlots(3);
-			await expectPushRefused(await joins[name](), "organization limit");
+			await expectPushRefused(await joins[name](), NOT_NOW);
 
 			await setLimit(4);
 			await joins.SSO();
@@ -518,7 +528,7 @@ describe("restoring a blocked organization", () => {
 			const before = await db.query.userOrganization.findMany({
 				where: { userId: { eq: PERSON } },
 			});
-			await expectPushRefused(await joins["SCIM POST"](), "organization limit");
+			await expectPushRefused(await joins["SCIM POST"](), NOT_NOW);
 
 			await block();
 			const person = async () =>
@@ -575,12 +585,127 @@ describe("restoring a blocked organization", () => {
 		});
 		const reviewer = { userId: "staff", email: "staff@staff.example" };
 		await decideChildSafetyReviewCase(caseId, "suspend", reviewer, null);
-		await expectPushRefused(await joins["SCIM POST"](), "organization limit");
+		await expectPushRefused(await joins["SCIM POST"](), NOT_NOW);
 		await decideChildSafetyReviewCase(caseId, "restore", reviewer, null);
 		expect(await organizationsOf()).toEqual([
 			"filled-1",
 			"filled-2",
 			"filled-3",
 		]);
+	});
+});
+
+// An invite needs only an address, so the organization must not learn from the
+// refusal how many organizations its holder belongs to.
+describe("what a refused join tells the organization", () => {
+	const REVEALING = /limit|maximum|too ?many|belong|organization_|\b[34]\b/i;
+
+	beforeEach(async () => {
+		await createPerson(true);
+		await fillSlots(3);
+	});
+
+	it.each(["invite", ...joinNames] as const)(
+		"%s: the alert says only that they can't be added, our channel says why",
+		async (way) => {
+			if (way === "invite") {
+				await insertInvite(TEAM, new Date());
+				await openSession(EMAIL);
+			} else {
+				await joins[way]();
+			}
+			expect(await membership()).toBeUndefined();
+
+			const listed = await send(
+				"GET",
+				"/notifications",
+				undefined,
+				ownerCookie,
+			);
+			const { notifications } = (await listed.json()) as {
+				notifications: { title: string; message: string }[];
+			};
+			expect(notifications).toHaveLength(1);
+			expect(notifications[0]).toMatchObject({
+				title: `${EMAIL} can't be added`,
+				message: NOT_NOW,
+			});
+			expect(vi.mocked(notifyOrgLimitReached).mock.calls).toEqual([
+				[
+					{
+						organizationId: TEAM,
+						organizationName: TEAM,
+						title: "A user could not join: organization limit reached",
+						detail: "User organizations: 3/3",
+					},
+				],
+			]);
+		},
+	);
+
+	it.each(pushNames)("%s: the directory gets a plain 409", async (name) => {
+		const response = await joins[name]();
+		expect(response?.status).toBe(409);
+		const body = await response!.json();
+		expect(body).toEqual({
+			schemas: ["urn:ietf:params:scim:api:messages:2.0:Error"],
+			status: "409",
+			detail: NOT_NOW,
+		});
+	});
+
+	it("the audit log names the reason only in the admin area", async () => {
+		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "staff@staff.example");
+		await createUnverifiedUser("staff", "staff@staff.example", {
+			verified: true,
+		});
+		await joins["SCIM POST"]();
+
+		const refusals = async (path: string, headers: Record<string, string>) => {
+			const response = await send("GET", path, undefined, headers);
+			expect(response.status).toBe(200);
+			const { auditLogs } = (await response.json()) as {
+				auditLogs: { action: string; metadata: { reason?: string } }[];
+			};
+			return auditLogs.filter(
+				(entry) => entry.action === "scim.user.provision_failed",
+			);
+		};
+		const [shown] = await refusals(`/audit-logs/${TEAM}`, ownerCookie);
+		expect(shown.metadata.reason).toBe("cannot_be_added");
+		expect(JSON.stringify(shown.metadata)).not.toMatch(REVEALING);
+
+		const [internal] = await refusals(
+			`/admin/organizations/${TEAM}/audit-logs`,
+			(await openSession("staff@staff.example")).cookie,
+		);
+		expect(internal.metadata.reason).toBe("organization_limit");
+	});
+
+	it("the invite list shows an ordinary waiting invite", async () => {
+		await insertInvite(TEAM, new Date());
+		const list = async () => {
+			const response = await send(
+				"GET",
+				`/team/${TEAM}/members`,
+				undefined,
+				ownerCookie,
+			);
+			return ((await response.json()) as { invites: unknown[] }).invites;
+		};
+		const before = await list();
+		expect(before).toHaveLength(1);
+		await openSession(EMAIL);
+		expect(await limitAlerts()).toHaveLength(1);
+		expect(await list()).toEqual(before);
+	});
+
+	it("the person still reads the real reason", async () => {
+		const { cookie } = await openSession(EMAIL);
+		const response = await createOrganization(cookie);
+		expect(response.status).toBe(403);
+		expect(((await response.json()) as { message: string }).message).toContain(
+			"limit of 3 organizations",
+		);
 	});
 });

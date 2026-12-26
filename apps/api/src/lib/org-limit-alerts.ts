@@ -1,3 +1,4 @@
+import { CANNOT_BE_ADDED_MESSAGE } from "@/lib/user-organization-limit.js";
 import { notifyOrgLimitReached } from "@/utils/discord.js";
 
 import { db, tables } from "@llmgateway/db";
@@ -40,7 +41,14 @@ export function licenseSeatDetail(error: EnterpriseSeatLimitError): string {
 function describe(
 	organizationId: string,
 	event: OrgLimitEvent,
-): { key: string; title: string; message: string; href: string } {
+): {
+	key: string;
+	title: string;
+	message: string;
+	href: string;
+	/** Discord title, where the organization must not see the reason. */
+	internalTitle?: string;
+} {
 	const base = `/dashboard/${organizationId}`;
 	if (event.limit === "api_keys") {
 		return {
@@ -51,15 +59,12 @@ function describe(
 		};
 	}
 	if (event.limit === "user_organizations") {
-		const retry =
-			event.source === "scim"
-				? "then retry the failed provisioning in your identity provider"
-				: "they join on their next sign-in";
 		return {
 			// Per user, and per retry path: SCIM is retried in the identity provider.
 			key: `user_organizations:${event.source === "scim" ? "scim" : "sign_in"}:${event.userId}`,
-			title: "A user could not join: organization limit reached",
-			message: `${event.email} could not be added because they already belong to the maximum number of organizations. They need to be removed from another organization, or contact us to raise their limit; ${retry}.`,
+			title: `${event.email} can't be added`,
+			message: CANNOT_BE_ADDED_MESSAGE,
+			internalTitle: "A user could not join: organization limit reached",
 			href: `${base}/org/${event.source === "scim" ? "audit-logs" : "team"}`,
 		};
 	}
@@ -102,7 +107,10 @@ export async function notifyOrgLimit(
 	event: OrgLimitEvent,
 ): Promise<void> {
 	try {
-		const { key, title, message, href } = describe(organizationId, event);
+		const { key, title, message, href, internalTitle } = describe(
+			organizationId,
+			event,
+		);
 		const day = new Date().toISOString().slice(0, 10);
 		// Org-scoped key: notification rows dedupe on (userId, eventKey).
 		const eventKey = `${organizationId}:org_limit:${key}:${day}`;
@@ -166,7 +174,7 @@ export async function notifyOrgLimit(
 		await notifyOrgLimitReached({
 			organizationId,
 			organizationName: organization?.name ?? organizationId,
-			title,
+			title: internalTitle ?? title,
 			detail:
 				event.limit === "api_keys"
 					? `${event.maxApiKeys} active API keys`

@@ -37,7 +37,10 @@ import {
 	acceptOrganizationInvites,
 	acceptPendingInvitesForUser,
 } from "@/lib/team-invites.js";
-import { UserOrganizationLimitError } from "@/lib/user-organization-limit.js";
+import {
+	CANNOT_BE_ADDED_MESSAGE,
+	UserOrganizationLimitError,
+} from "@/lib/user-organization-limit.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import {
@@ -199,6 +202,10 @@ async function rejectProvisioning(
 			targetUser: user,
 			metadata: { resourceName: user.email, operation, reason },
 		});
+	}
+	if (error instanceof UserOrganizationLimitError) {
+		// No scimType: "tooMany" would name the reason.
+		return scimError(409, CANNOT_BE_ADDED_MESSAGE);
 	}
 	if (error) {
 		return scimError(409, error.message, "tooMany");

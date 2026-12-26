@@ -62,4 +62,16 @@ describe("customer-visible block reasons", () => {
 		expect(customerAuditMetadata({ name: "x" })).toEqual({ name: "x" });
 		expect(customerAuditMetadata(null)).toBeNull();
 	});
+
+	it("replaces only the refusal reason that is about the person", () => {
+		expect(
+			customerAuditMetadata({
+				reason: "organization_limit",
+				operation: "create",
+			}),
+		).toEqual({ reason: "cannot_be_added", operation: "create" });
+		for (const reason of ["seat_limit", "removed_member"]) {
+			expect(customerAuditMetadata({ reason })).toEqual({ reason });
+		}
+	});
 });

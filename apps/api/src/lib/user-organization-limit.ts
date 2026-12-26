@@ -14,6 +14,13 @@ type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 export const DEFAULT_USER_ORGANIZATION_LIMIT = 3;
 
+/**
+ * All the refusing organization and its directory are told. The reason would let
+ * anyone who sends an invite learn how many organizations a person belongs to.
+ */
+export const CANNOT_BE_ADDED_MESSAGE =
+	"This person can't be added right now. Ask them to contact support.";
+
 export class UserOrganizationLimitError extends Error {
 	public constructor(
 		public readonly userId: string,

@@ -190,7 +190,7 @@ describe("user organization limit", () => {
 			expect(await membership(TEAM_ORG)).toBeUndefined();
 			expect(await inviteStatus()).toBe("pending");
 			const [alert] = await ownerAlerts();
-			expect(alert?.message).toContain(EMAIL);
+			expect(alert?.title).toContain(EMAIL);
 			expect(alert?.href).toBe(`/dashboard/${TEAM_ORG}/org/team`);
 
 			await setLimit(4);
@@ -260,7 +260,7 @@ describe("user organization limit", () => {
 			const created = await scim("POST", "/Users");
 			expect(created.status).toBe(409);
 			expect((await created.json()).detail).toBe(
-				"The user has reached their organization limit",
+				"This person can't be added right now. Ask them to contact support.",
 			);
 			expect((await scim("PUT", `/Users/${USER_ID}`)).status).toBe(409);
 			expect(
@@ -285,7 +285,7 @@ describe("user organization limit", () => {
 			]);
 
 			// A sign-in alert on the same day must not hide the SCIM one: only
-			// the latter says to retry in the identity provider.
+			// the latter links to the audit log.
 			await autoJoinSsoProviderOrganization({
 				userId: USER_ID,
 				email: EMAIL,
