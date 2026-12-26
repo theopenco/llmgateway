@@ -28,7 +28,7 @@ test "a host of pictures is read as TypeScript reads it" {
         std.test.assert_eq_str("a download of something else", told("${HEAD}Content-Type: binary/octet-stream\r\nContent-Length: 6\r\n\r\nabcdef"), "URL does not point to a valid image")
         std.test.assert_eq_str("a page", told("${HEAD}Content-Type: text/html\r\nContent-Length: 9999\r\n\r\nabc"), "URL does not point to a valid image")
         std.test.assert_eq_str("not there", told("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"), "Failed to fetch image: HTTP 404")
-        std.test.assert_eq_str("elsewhere", told("HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n"), "URL redirects are not allowed for security reasons. Use the final URL directly.")
+        std.test.assert_eq_str("elsewhere", told("HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n"), gateway.refused_url.MESSAGE)
         std.test.assert_eq_str("announced too large", told("${HEAD}Content-Type: image/png\r\nContent-Length: 2000000\r\n\r\nabc"), "Image size (2.0MB) exceeds your current limit of 0.001MB.")
         let long = std.bytes.Bytes.new()
         for _i in 0..1_200 { long.push_byte('x') }

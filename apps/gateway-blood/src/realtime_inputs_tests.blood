@@ -52,16 +52,18 @@ test "the errands for tools and pictures answer without a name server" {
             let gif: Option<str> = .Some("data:image/gif;base64,R0lGODlh")
             lines.push(told(gateway.realtime_images.run(mut d, [gif.clone(), gif.clone()], 1_000)))
             lines.push(told(gateway.realtime_images.run(mut d, [gif.clone(), .Some("https://127.0.0.1/a.png")], 1_000)))
+            lines.push(told(gateway.realtime_images.run(mut d, [gif.clone(), .Some("http://a.example/a.png")], 1_000)))
             lines.push(told(gateway.realtime_images.run(mut d, [gif.clone(), .None], 1_000)))
             std.text.join(lines, "\n")
         }
         let wanted: Vec<str> = [
             "checked",
             "checked",
-            "invalid_mcp_url: MCP server URLs must use public HTTPS hosts with valid public DNS records.",
+            "invalid_mcp_url: ${gateway.refused_url.MESSAGE}",
             "invalid_tools: Each tool must be an object.",
             "data:image/gif;base64,R0lGODlh data:image/gif;base64,R0lGODlh",
-            "invalid_image_url: Realtime image download failed, exceeded its size limit or timed out.",
+            "invalid_image_url: ${gateway.refused_url.MESSAGE}",
+            "invalid_image_url: ${gateway.refused_url.MESSAGE}",
             "invalid_image_url: Realtime images require a public HTTPS URL or inline base64 PNG, JPEG, WebP or GIF.",
         ]
         std.test.assert_eq_str("errands", said, std.text.join(wanted, "\n"))
@@ -110,7 +112,7 @@ test "pictures are looked at as in TypeScript" {
                 let allowance = gateway.realtime_images.Allowance.new()
                 let done: Vec<str> = []
                 for url in gateway.realtime_images.addresses_in(input) {
-                    if !gateway.realtime_images.is_usable(url) { fail gateway.realtime_images.not_usable() }
+                    gateway.realtime_images.check(url)?
                     done.push(gateway.realtime_images.inline(url ?? "", mut allowance)?)
                 }
                 gateway.realtime_images.put_into(mut input, done)

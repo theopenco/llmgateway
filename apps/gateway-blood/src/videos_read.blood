@@ -353,8 +353,8 @@ priv fn ask(mut d: gateway.desk.Desk, terms: Terms, url: str, move headers: Vec<
     let request = gateway.desk.Request { url: url.clone(), headers, guard, redirects: .Shown, trace: .Some(terms.trace.clone()), head_ms: .Some(patience), idle_ms: .Some(patience), most_bytes, heeds_client: false }
     if terms.until_ns != std.u64.MAX { request.total_ms = .Some(std.u64.saturating_sub(terms.until_ns, gateway.desk.now_ns(d)) / 1_000_000) }
     let res = gateway.desk.fetch(mut d, move request) catch {
-        gateway.desk.Failed { cause, peer, refused, .. } => {
-            gateway.desk.tell(d, gateway.journal.warn("Failed to fetch video content").text("error", refused ?? gateway.failure.unconnected(cause, peer).text))
+        gateway.desk.Failed { cause, peer, .. } => {
+            gateway.desk.tell(d, gateway.journal.warn("Failed to fetch video content").text("error", gateway.failure.unconnected(cause, peer).text))
             fail unreached()
         },
         gateway.desk.Left {} => fail unreached(),
@@ -373,10 +373,9 @@ priv fn open_url(mut d: gateway.desk.Desk, terms: Terms, url: str, move headers:
     needs { gateway.desk.Host }
     fails { gateway.auth.Refusal }
 {
-    let is_guarded = d.cfg.videos.source.guards
+    if d.cfg.videos.source.guards { return ask(mut d, terms, url, move headers, .Content, true)? }
     let .Some(place) = gateway.url.parse(url) else { fail unreached() }
-    if is_guarded && !gateway.video_source.may_open(place) { fail unreached() }
-    ask(mut d, terms, place.href(), move headers, if is_guarded { .Content } else { .Provider }, true)?
+    ask(mut d, terms, place.href(), move headers, .Provider, true)?
 }
 
 /// `joinUrl`. TypeScript answers 500 when the base is no URL.

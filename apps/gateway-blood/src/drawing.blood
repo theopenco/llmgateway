@@ -461,6 +461,7 @@ priv fn go_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
             guards: r.cfg.pictures.guards,
             most_bytes: c.drawing.room,
             trace: .Some(gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: c.sampled }),
+            whose: gateway.refused_url.whose_at("chat", c.organization_id),
         }
         c.drawing.waiting += 1
         gateway.errands.send(mut r, f, .Download(job))

@@ -49,6 +49,8 @@ priv struct Stop {
     /// The time was over.
     is_late: bool = false,
     has_left: bool = false,
+    /// Nobody may go to the carrier's address, which is for the carrier to mend.
+    is_refused: bool = false,
     /// It is this gateway's fault, not the carrier's.
     is_ours: bool = false,
 }
@@ -91,6 +93,8 @@ pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
         }
         is_recorded = claimed.is_recorded
     }
+    let login: Option<gateway.refused_url.Why> = if d.world.video.guards && gateway.url.parse(it.ask.endpoint) is .Some(url) { gateway.refused_url.of_login(url) } else { .None }
+    if login is .Some(why) { return unanswered(mut d, mut c, it, mut course, turned_away(d, why), true)? }
     if it.ask.unsendable(headers) is .Some(words) { return unanswered(mut d, mut c, it, mut course, Stop { words }, true)? }
     let res = call(mut d, c, it, headers) catch { why => return unanswered(mut d, mut c, it, mut course, why, true)? }
     course.status = std.num.min(res.status, 599)
@@ -118,7 +122,7 @@ priv fn admitted(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> Case
     gateway.svc_account.assert_api_key_within_usage_limits(d, key)?
     gateway.svc_account.assert_project_within_budget(mut d, project, key)?
     let organization = gateway.svc_account.present(gateway.svc_account.find_organization_by_id(mut d, project.organization_id)?, 403, "Organization is unavailable")?
-    gateway.svc_account.assert_organization_usable(organization)?
+    gateway.svc_account.assert_organization_usable(mut d, organization)?
     // Nobody's wallet or plan pays for this.
     let has_plan = organization.kind != "default" || organization.dev_plan != "none" || organization.chat_plan != "none"
     if key.session.is_some() || key.end_customer_wallet_id.is_some() || has_plan { fail refused(403, "Internal inference requires an operator project key") }
@@ -182,17 +186,14 @@ priv fn price(ask: gateway.airside_call.Ask, name: str) -> Option<str> { if gate
 
 // The call
 
+priv fn turned_away(d: gateway.desk.Desk, why: gateway.refused_url.Why) -> Stop needs { gateway.desk.Host } {
+    gateway.desk.tell_refusal(d, why)
+    Stop { words: gateway.refused_url.MESSAGE, is_refused: true }
+}
+
 /// `assertSafeProviderUrl`: why the address must not be called.
 priv fn unsafe_address(mut d: gateway.desk.Desk, it: Case) -> Option<Stop> needs { gateway.desk.Host } {
-    if d.world.video.guards {
-        if gateway.url.unsafe_reason(it.ask.endpoint, "Provider base URL") is .Some(words) { return .Some(Stop { words }) }
-        let host = if gateway.url.parse(it.ask.endpoint) is .Some(url) { url.hostname() } else { "" }
-        let why: Option<gateway.desk.Unsafe> = (try gateway.desk.assert_resolved_host_safe(mut d, host, "Provider base URL")).err()
-        if why is .Some(found) {
-            let behind: str = if found.fault is .Some(code) { ": getaddrinfo $code $host" } else { "" }
-            return .Some(Stop { words: "${found.message}$behind" })
-        }
-    }
+    if gateway.desk.why_unsafe(mut d, it.ask.endpoint) is .Some(why) { return .Some(turned_away(d, why)) }
     if gateway.desk.has_left(mut d) { .Some(left()) } else { .None }
 }
 
@@ -227,7 +228,7 @@ priv fn call(mut d: gateway.desk.Desk, c: gateway.desk.Call, it: Case, headers: 
 }
 
 priv fn stop_of(why: gateway.desk.Failed, it: Case) -> Stop needs { gateway.desk.Host } {
-    Stop { words: gateway.airside_call.words_of(why), is_aborted: why.is_late(), is_late: why.is_late() && std.sys.Clock.now() + 5_000_000 >= it.until_ns }
+    Stop { words: gateway.airside_call.words_of(why), is_aborted: why.is_late(), is_late: why.is_late() && std.sys.Clock.now() + 5_000_000 >= it.until_ns, is_refused: why.refused.is_some() }
 }
 
 // Answers
@@ -256,8 +257,8 @@ priv fn unanswered(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case,
     course.note(it, why.words)
     record(mut d, mut c, it, course)?
     if why.has_left { fail gateway.desk.Left {} }
-    let lines = if was_asked { signed(it, course.status) } else { "" }
-    answer(mut d, mut c, course.status, "application/json", gateway.airside_call.failure_body(why.is_late), lines)
+    let lines = if was_asked || why.is_refused { signed(it, course.status) } else { "" }
+    answer(mut d, mut c, course.status, "application/json", gateway.airside_call.failure_body(why.is_late, why.is_refused), lines)
 }
 
 /// The bytes of an answer that is no stream.

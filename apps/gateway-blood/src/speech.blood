@@ -425,9 +425,7 @@ priv fn text_of(all: [u8]) -> str {
 priv fn download(mut d: gateway.desk.Desk, trace: gateway.trace.Trace, json: gateway.value.Value) -> Got<gateway.speech_answer.Download> needs { gateway.desk.Host } {
     let .Some(url) = gateway.speech_answer.audio_url(json) else { return .Came(gateway.speech_answer.Download {}) }
     // An operator can allow places inside the own network.
-    let is_guarded = d.world.video.guards
-    if is_guarded && gateway.url.unsafe_reason(url, "User-provided URL") is .Some(why) { return .Came(gateway.speech_answer.Download { error: .Some(why) }) }
-    let request = gateway.desk.Request { url, guard: if is_guarded { .Content } else { .Provider }, redirects: .Shown, trace: .Some(trace.clone()), total_ms: .Some(d.cfg.plain_timeout_ms), most_bytes: .Some(MOST_LONG) }
+    let request = gateway.desk.Request { url, guard: if d.world.video.guards { .Content } else { .Provider }, redirects: .Shown, trace: .Some(trace.clone()), total_ms: .Some(d.cfg.plain_timeout_ms), most_bytes: .Some(MOST_LONG) }
     let res = match move fetched(mut d, move request) {
         .Came(found) => found,
         .Broke(why) => return .Came(gateway.speech_answer.Download { error: .Some(why.as_failure().text.clone()) }),

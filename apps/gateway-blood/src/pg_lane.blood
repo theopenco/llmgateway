@@ -231,15 +231,15 @@ priv fn follow(mut conn: pg.Conn, first: Query, boxes: [Mailbox], steps: [std.sy
 priv fn is_alive(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } { (try conn.simple_query("select 1")).is_ok() }
 
 /// Looks addresses up until the queue closes.
-pub fn look_up(names: std.sync.Channel<Lookup>, boxes: [Mailbox]) needs { std.sys.Dns } {
+pub fn look_up(names: std.sync.Channel<Lookup>, boxes: [Mailbox]) needs { std.sys.Dns, std.sys.Clock } {
     loop {
         let lookup: Lookup = names.recv() catch { std.sync.ChannelClosed {} => return }
         answer_address(lookup, boxes)
     }
 }
 
-pub fn answer_address(lookup: Lookup, boxes: [Mailbox]) needs { std.sys.Dns } {
-    let (addrs, fault) = gateway.config.resolve(lookup.host, lookup.port)
+pub fn answer_address(lookup: Lookup, boxes: [Mailbox]) needs { std.sys.Dns, std.sys.Clock } {
+    let (addrs, fault) = if lookup.is_strange { gateway.config.resolve_strange(lookup.host, lookup.port) } else { gateway.config.resolve(lookup.host, lookup.port) }
     deliver(lookup.reactor, .Address { origin: lookup.origin, addrs, fault }, boxes)
 }
 

@@ -11,12 +11,21 @@
 // loose       parts that are not compared, because the network decides about them
 import { orgId, token } from "../lib/seed.mjs";
 import { END_USER } from "../lib/realtime-tenants.mjs";
+import { REQUESTED } from "./refused.mjs";
 
 const text = (words) => ({
 	type: "conversation.item.create",
 	item: {
 		...{ type: "message", role: "user" },
 		content: [{ type: "input_text", text: words }],
+	},
+});
+const shows = (image_url) => ({
+	type: "conversation.item.create",
+	item: {
+		type: "message",
+		role: "user",
+		content: [{ type: "input_image", image_url }],
 	},
 });
 const bearer = (name) => ({ Authorization: `Bearer ${token(name)}` });
@@ -568,6 +577,54 @@ function ofOpenAi() {
 			group: "guarded",
 			headers: bearer("rtinside"),
 		},
+		{
+			name: "guard/a login",
+			...azure,
+			group: "guarded",
+			headers: bearer("rtlogin"),
+		},
+		{
+			name: "guard/an unknown host",
+			...talk,
+			group: "guarded",
+			headers: bearer("rtunknown"),
+		},
+		{
+			name: "guard/a reserved address",
+			...talk,
+			group: "guarded",
+			headers: bearer("rtreserved"),
+		},
+		...Object.entries(REQUESTED).flatMap(([place, origin]) => [
+			{
+				name: `guard/a picture from ${place}`,
+				...talk,
+				group: "guarded",
+				steps: [
+					...greet,
+					{ send: shows(`${origin}/a.png`) },
+					{ until: "invalid_image_url" },
+					bye,
+				],
+			},
+			{
+				name: `guard/tools at ${place}`,
+				...talk,
+				group: "guarded",
+				steps: [
+					...greet,
+					{
+						send: update({
+							tools: [
+								{ type: "mcp", server_label: "a", server_url: `${origin}/mcp` },
+							],
+						}),
+					},
+					{ until: "invalid_mcp_url" },
+					bye,
+				],
+			},
+		]),
 	];
 }
 

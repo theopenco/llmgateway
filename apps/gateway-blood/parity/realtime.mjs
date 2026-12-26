@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { connect } from "node:net";
 import path from "node:path";
 
+import { REQUESTED } from "./corpus/refused.mjs";
 import { sessions } from "./corpus/sessions.mjs";
 import { speakerOf } from "./lib/realtime-providers.mjs";
 import {
@@ -86,6 +87,9 @@ const OWNED = {
 		base_url: `https://localhost:${SECURE}`,
 	}),
 	rtinside: ownKey({ provider: "azure", base_url: "https://10.0.0.1" }),
+	rtlogin: ownKey({ provider: "azure", base_url: REQUESTED.login }),
+	rtunknown: ownKey({ provider: "openai", base_url: REQUESTED.unknown }),
+	rtreserved: ownKey({ provider: "openai", base_url: REQUESTED.reserved }),
 };
 const failures = [];
 /** Ids and times are new every time. */

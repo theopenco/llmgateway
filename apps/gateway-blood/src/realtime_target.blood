@@ -111,23 +111,13 @@ priv fn set(mut pairs: Vec<(str, str)>, name: str, value: str) {
     pairs = kept
 }
 
-/// What a client is told when the address an organization brought leads into a network.
-pub fn unsafe_url() -> gateway.auth.Refusal {
-    gateway.auth.Refusal { status: 400, code: .Some("invalid_base_url"), message: "Realtime provider URLs must use public HTTPS hosts without URL credentials." }
-}
+/// What a client is told when nobody may go to the address an organization brought.
+pub fn unsafe_url() -> gateway.auth.Refusal { gateway.auth.Refusal { status: 400, code: .Some("invalid_base_url"), message: gateway.refused_url.MESSAGE.clone() } }
 
-/// The same when it is the host's address that gives it away.
-pub fn unsafe_address() -> gateway.auth.Refusal {
-    gateway.auth.Refusal { status: 400, code: .Some("invalid_base_url"), message: "Realtime provider URLs must resolve to public addresses." }
-}
-
-/// Whether an organization's own address may be called at all, before its host is looked up.
-pub fn is_safe(target: Target) -> bool {
-    let .Some(url) = gateway.url.parse(target.url) else { return false }
-    if (url.scheme != "wss" && url.scheme != "https") || !url.username.is_empty() || !url.password.is_empty() { return false }
-    let host = url.hostname()
-    if host.is_empty() || host == "localhost" || host == "metadata" { return false }
-    if host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".localhost") { return false }
-    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host }
-    if (try std.sys.IpAddr.parse(bare)) is .Ok(ip) { !gateway.video_source.is_private(ip) } else { true }
+/// Why an organization's own address is not called at all, before its host is looked up.
+pub fn why_unsafe(target: Target) -> Option<gateway.refused_url.Why> {
+    let .Some(url) = gateway.url.parse(target.url) else { return .Some(gateway.refused_url.Why { reason: .Invalid }) }
+    if gateway.refused_url.of_login(url) is .Some(why) { return .Some(why) }
+    if url.scheme == "wss" { url.scheme = "https" }
+    gateway.refused_url.of_url(url)
 }

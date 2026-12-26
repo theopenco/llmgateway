@@ -11,6 +11,8 @@ priv struct Batch {
     at_work: Vec<(u64, u64)> = [],
     /// Who handed them out, until it no longer cares.
     owner: Option<u64>,
+    /// See [[Desk.whose]].
+    whose: gateway.refused_url.Whose,
     /// Cached rows its tasks have read. In TypeScript they begin in one moment and share every read; threads may come one
     /// after the other.
     reads: Map<str, str> = Map.new<str, str>(),
@@ -70,7 +72,7 @@ pub fn hand_out(mut d: Desk, move tasks: Vec<gateway.tasks.Task>) -> u64 {
         answers.push(.None)
         list.push(.Some(task))
     }
-    let batch = Batch { tasks: list, answers, owner: .Some(d.seat) }
+    let batch = Batch { tasks: list, answers, owner: .Some(d.seat), whose: d.whose.clone() }
     let id = d.world.common.with { mut c =>
         c.batches_made += 1
         c.batches.insert(c.batches_made, batch)
@@ -144,20 +146,21 @@ priv fn look_at(w: World, seat: u64, batch: u64, at: u64, takes: bool) -> Found 
 priv fn help(mut d: Desk, batch: u64) needs { Host } {
     let seat = d.seat
     d.world.seats[seat].tell_off(false)
-    let taken: Option<(u64, gateway.tasks.Task)> = d.world.common.with { mut c =>
+    let taken: Option<(u64, gateway.tasks.Task, gateway.refused_url.Whose)> = d.world.common.with { mut c =>
         let .Some(b) = c.batches.remove(batch) else { return .None }
-        let taken: Option<(u64, gateway.tasks.Task)> = .None
+        let taken: Option<(u64, gateway.tasks.Task, gateway.refused_url.Whose)> = .None
         for i in 1..=b.tasks.len() {
             if std.mem.take(mut b.tasks[i % b.tasks.len()]) is .Some(task) {
                 b.at_work.push((seat, i % b.tasks.len()))
-                taken = .Some((i % b.tasks.len(), task))
+                taken = .Some((i % b.tasks.len(), task, b.whose.clone()))
                 break
             }
         }
         c.batches.insert(batch, b)
         taken
     }
-    let .Some((at, task)) = taken else { return }
+    let .Some((at, task, whose)) = taken else { return }
+    d.whose = whose
     hold(d) { mut h => h.helping = .Some((batch, at)) }
     d.sharing = .Some(Sharing { batch })
     let answer: gateway.tasks.Answer = gateway.tasks.run(mut d, task) catch { Left {} => .Lost }

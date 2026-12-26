@@ -73,6 +73,7 @@ import "./corpus/batches.mjs";
 import "./corpus/airside.mjs";
 import "./corpus/audio.mjs";
 import "./corpus/transcriptions.mjs";
+import "./corpus/refused.mjs";
 import "./corpus/contents.mjs";
 import "./corpus/decisions.mjs";
 import "./corpus/media.mjs";

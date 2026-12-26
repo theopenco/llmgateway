@@ -11,9 +11,10 @@ pub struct Header {
 pub enum Guard {
     /// A provider of the platform's, as `fetchProvider` calls it.
     Provider,
-    /// A place an organization has named: every address it stands for is checked before it is used.
+    /// A place an organization has named: `https` only, no login, no address of an internal network, and no redirects. Every
+    /// address its host has is checked before it is used. What is refused fails with [[Failed.refused]].
     Tenant,
-    /// Something a user or a provider points to: `https` only, and no address of an internal network.
+    /// Something a user or a provider points to, under the same rules.
     Content,
 }
 
@@ -21,7 +22,7 @@ pub enum Guard {
 pub enum Redirects {
     /// `fetchNoRedirect`: a redirect is answered with a 400 of our own.
     Refused,
-    /// They are followed, at most that many, each one past the guard.
+    /// They are followed, at most that many.
     Followed(u64),
     /// The caller gets the 3xx.
     Shown,
@@ -52,6 +53,8 @@ pub struct Request {
     pub headers: Vec<Header> = [],
     pub body: Body = .Empty,
     pub guard: Guard = .Provider,
+    /// The caller says himself in the process log what was refused.
+    pub is_quiet: bool = false,
     /// It goes to a service of our own, so not through the proxy for providers.
     pub is_direct: bool = false,
     pub redirects: Redirects = .Refused,
@@ -82,8 +85,10 @@ pub struct Failed {
     /// The head of the answer was there.
     pub in_body: bool = false,
     pub is_too_large: bool = false,
-    /// The guard turned the address away, with these words.
-    pub refused: Option<str> = .None,
+    /// The time was over before DNS had answered.
+    pub in_lookup: bool = false,
+    /// The guard turned the URL away.
+    pub refused: Option<gateway.refused_url.Why> = .None,
 }
 
 /// The failure as attempts log it: `fetch failed` or `terminated` with Node's words for the cause, or the timeout.
@@ -182,11 +187,27 @@ priv fn target_of(url: str) -> Option<Target> {
     })
 }
 
+priv fn refused(why: gateway.refused_url.Why) -> Failed { Failed { cause: .Blocked, refused: .Some(why.clone()) } }
+
+/// Says in the process log why a URL was refused.
+pub fn tell_refusal(d: Desk, why: gateway.refused_url.Why) needs { Host } { tell(d, why.line(d.whose)) }
+
 /// A failure that has only words.
 priv fn said(words: str) -> Failed { Failed { cause: .Said, peer: gateway.failure.Peer { words: words.clone() } } }
 
 /// Sends a request and waits for the head of the answer.
 pub fn fetch(mut d: Desk, move request: Request) -> Response needs { Host } fails { Failed, Left } {
+    let is_quiet = request.is_quiet
+    ask_for(mut d, move request) catch {
+        Left {} => fail Left {},
+        failed => {
+            if !is_quiet && failed.refused is .Some(why) { tell_refusal(d, why) }
+            fail failed
+        },
+    }
+}
+
+priv fn ask_for(mut d: Desk, move request: Request) -> Response needs { Host } fails { Failed, Left } {
     let until_ns = if request.total_ms is .Some(ms) { std.sys.Clock.now() + ms * 1_000_000 } else { std.u64.MAX }
     if gateway.url.parse(request.url) is .Some(given) {
         let u = given.clone()
@@ -201,10 +222,18 @@ pub fn fetch(mut d: Desk, move request: Request) -> Response needs { Host } fail
         request.headers.push(Header { name: "content-type", value: "multipart/form-data; boundary=$boundary" })
         request.body = .Bytes(form)
     }
+    let is_guarded = !(request.guard is .Provider)
+    // Before DNS is asked: names of the inside are none of its business, and `.local` ones take it many seconds.
+    if is_guarded && gateway.refused_url.of_request(request.url) is .Some(why) { fail refused(why) }
     let hops: u64 = 0
     loop {
         let res = call(mut d, request, until_ns)?
-        if !(res.status is 301 | 302 | 303 | 307 | 308) || request.redirects is .Shown { return res }
+        if !(res.status is 301 | 302 | 303 | 307 | 308) { return res }
+        if is_guarded {
+            abandon(mut d, mut res)
+            fail refused(gateway.refused_url.redirected(request.url))
+        }
+        if request.redirects is .Shown { return res }
         if request.redirects is .Refused {
             abandon(mut d, mut res)
             return redirect_refused(request.url)
@@ -297,8 +326,7 @@ priv fn peer_named(url: str) -> (str, u16) {
 
 priv fn reach(mut d: Desk, request: Request, until_ns: u64, open: Option<gateway.spans.Open>) -> Response needs { Host } fails { Failed, Left } {
     let .Some(target) = target_of(request.url) else { fail Failed { cause: .Unresolved, peer: gateway.failure.Peer { host: request.url.clone() } } }
-    // Before DNS is asked: names of the inside are none of its business, and `.local` ones take it many seconds.
-    if request.guard is .Content && gateway.url.unsafe_reason(request.url, "Content URL") is .Some(words) { fail Failed { cause: .Refused, refused: .Some(words) } }
+
     if gateway.failure.is_bad_port(target.port) { fail said("Error: bad port") }
     let is_guarded = !(request.guard is .Provider)
     // A guarded address is checked here, so it is called without a proxy, as TypeScript does.
@@ -313,9 +341,9 @@ priv fn reach(mut d: Desk, request: Request, until_ns: u64, open: Option<gateway
     } else {
         let connect_by = std.num.min(until_ns, std.sys.Clock.now() + d.cfg.connect_timeout_ms * 1_000_000)
         let (fd, session) = connect(mut d, host, port, is_secure, is_guarded, connect_by, request.heeds_client) catch {
-            Failed { cause, peer: at, refused, .. } => {
+            Failed { cause, peer: at, refused, in_lookup, .. } => {
                 let late = if cause is .Unanswered && std.sys.Clock.now() >= until_ns { gateway.failure.Cause.TimedOut } else { cause }
-                fail Failed { cause: late, peer: if at.address.is_empty() && at.words.is_empty() { peer } else { at }, refused }
+                fail Failed { cause: late, peer: if at.address.is_empty() && at.words.is_empty() { peer } else { at }, refused, in_lookup }
             },
             Left {} => fail Left {},
         }
@@ -573,19 +601,15 @@ pub fn abandon(mut d: Desk, mut res: Response) needs { Host } {
 /// another thread. Nothing is said about the protocol above TLS.
 pub fn connect(mut d: Desk, host: str, port: u16, is_secure: bool, is_guarded: bool, until_ns: u64, heeds_client: bool = true) -> (i32, u64) needs { Host } fails { Failed, Left } {
     let peer = gateway.failure.Peer { host: host.clone(), port: port.to_u64(), connect_timeout_ms: d.cfg.connect_timeout_ms }
-    // DNS is asked anew where somebody else has chosen the host.
-    if is_guarded { d.world.common.with { mut c => { let _ = c.addresses.remove("$host:$port") } } }
-    let found = addresses(mut d, host, port, until_ns, is_guarded, heeds_client)
-    if is_guarded { d.world.common.with { mut c => { let _ = c.addresses.remove("$host:$port") } } }
+    let found = if is_guarded { strange_addresses(mut d, host, port, until_ns, heeds_client) } else { addresses(mut d, host, port, until_ns, heeds_client) }
     if heeds_client && is_unwanted(d) { fail Left {} }
-    let .Some(addrs) = found else { fail Failed { cause: if std.sys.Clock.now() >= until_ns { .Unanswered } else { .Unresolved }, peer } }
-    if is_guarded {
-        for addr in addrs {
-            if !gateway.video_source.is_private(addr.ip()) { continue }
-            peer.address = addr.ip().text()
-            fail Failed { cause: .Blocked, peer, refused: .Some("URL host $host resolves to a disallowed address (${peer.address})") }
-        }
+    let is_over = std.sys.Clock.now() >= until_ns
+    if is_guarded && !(is_over && found is .None) {
+        let why: Option<gateway.refused_url.Why> = if found is .Some(answer) { gateway.refused_url.of_lookup(host, answer.addrs, answer.fault) } else { .Some(gateway.refused_url.late(host)) }
+        if why is .Some(wrong) { fail refused(wrong) }
     }
+    let addrs: Vec<std.sys.SocketAddr> = if found is .Some(answer) { answer.addrs.clone() } else { [] }
+    if addrs.is_empty() { fail Failed { cause: if is_over { .Unanswered } else { .Unresolved }, peer, in_lookup: is_over } }
     // Only the dispatcher of the platform's providers prefers one family.
     let fd = open_socket(mut d, if is_guarded { addrs } else { gateway.config.v4_first(addrs) }, until_ns, heeds_client)?
     if !is_secure { return (fd, gateway.secure.PLAIN) }
@@ -637,72 +661,65 @@ priv fn note_address(mut c: Common, name: str, move at: Known) {
 /// How often somebody who waits for DNS looks whether the client is still there.
 priv const GLANCE_NS: u64 = 100_000_000
 
-/// What DNS says to `ask`. None when it is late, or when the client has left and that matters.
-priv fn hear_address(mut d: Desk, ask: u64, until_ns: u64, heeds_client: bool) -> Option<Vec<std.sys.SocketAddr>> needs { Host } {
+/// What DNS has said of a host: its addresses, or the code of what went wrong.
+priv struct Looked {
+    addrs: Vec<std.sys.SocketAddr>,
+    fault: Option<str> = .None,
+}
+
+/// Asks DNS for a host. None when it is late, or when the client has left and that matters.
+priv fn ask_dns(mut d: Desk, host: str, port: u16, until_ns: u64, heeds_client: bool, is_strange: bool) -> Option<Looked> needs { Host } {
+    let ask = next_ask(mut d)
+    d.world.ask_address(gateway.pg_lane.Lookup { reactor: d.cfg.reactors + d.seat, origin: ask, host: host.clone(), port, is_strange })
     loop {
         let next = if heeds_client { std.num.min(until_ns, std.sys.Clock.now() + GLANCE_NS) } else { until_ns }
-        if hear(mut d, ask, next) is .Some(.Address { addrs, .. }) { return .Some(addrs.clone()) }
+        if hear(mut d, ask, next) is .Some(.Address { addrs, fault, .. }) { return .Some(Looked { addrs: addrs.clone(), fault: fault.clone() }) }
         if std.sys.Clock.now() < next || next == until_ns || has_left(mut d) { return .None }
     }
 }
 
-/// The addresses of a host, asked of DNS at most as often as `UPSTREAM_DNS_CACHE_TTL_MS` says. None when it has none.
-priv fn addresses(mut d: Desk, host: str, port: u16, until_ns: u64, is_strange: bool = false, heeds_client: bool = false) -> Option<Vec<std.sys.SocketAddr>> needs { Host } {
+/// The addresses of a host, asked of DNS at most as often as `UPSTREAM_DNS_CACHE_TTL_MS` says.
+priv fn addresses(mut d: Desk, host: str, port: u16, until_ns: u64, heeds_client: bool) -> Option<Looked> needs { Host } {
     if gateway.config.literal(host, port) is .Some(addr) {
-        if host == "localhost" && gateway.config.literal("::1", port) is .Some(other) { return .Some([addr, other]) }
-        return .Some([addr])
+        if host == "localhost" && gateway.config.literal("::1", port) is .Some(other) { return .Some(Looked { addrs: [addr, other] }) }
+        return .Some(Looked { addrs: [addr] })
     }
     let name = "$host:$port"
     let now_ns = std.sys.Clock.now()
     let life = d.cfg.address_ms * 1_000_000
     let known: Option<Vec<std.sys.SocketAddr>> = d.world.common.with { mut c => known_address(c, name, now_ns, life) }
-    if known is .Some(_) { return known }
-    let ask = next_ask(mut d)
-    d.world.ask_address(gateway.pg_lane.Lookup { reactor: d.cfg.reactors + d.seat, origin: ask, host: host.clone(), port, is_strange })
-    let .Some(addrs) = hear_address(mut d, ask, until_ns, heeds_client) else { return .None }
-    if addrs.is_empty() { return .None }
-    let at = Known { addrs: addrs.clone(), since_ns: std.sys.Clock.now() }
-    d.world.common.with { mut c => note_address(mut c, name, at) }
-    .Some(addrs)
+    if known is .Some(addrs) { return .Some(Looked { addrs: addrs.clone() }) }
+    let found = ask_dns(mut d, host, port, until_ns, heeds_client, false)?
+    if !found.addrs.is_empty() {
+        let at = Known { addrs: found.addrs.clone(), since_ns: std.sys.Clock.now() }
+        d.world.common.with { mut c => note_address(mut c, name, at) }
+    }
+    .Some(found)
 }
 
-/// Why something must not be fetched from a host: `HostResolutionError` or the guard's own words.
-pub struct Unsafe {
-    pub message: str,
-    /// DNS did not work. The host may be fine, so the client should try again.
-    pub is_transient: bool = false,
-    /// The code DNS failed with.
-    pub fault: Option<str> = .None,
+/// The addresses of a host somebody else has chosen, asked of DNS every time and not for long (`resolvePublicAddresses`).
+priv fn strange_addresses(mut d: Desk, host: str, port: u16, until_ns: u64, heeds_client: bool) -> Option<Looked> needs { Host } {
+    if gateway.config.literal(host, port) is .Some(addr) { return .Some(Looked { addrs: [addr] }) }
+    let name = if d.world.video.guards { gateway.refused_url.absolute(host) } else { host.clone() }
+    let ends_ns = std.num.min(until_ns, std.sys.Clock.now() + gateway.refused_url.LOOKUP_MS * 1_000_000)
+    ask_dns(mut d, name, port, ends_ns, heeds_client, true)
 }
 
-/// How long DNS may take. Node.js leaves that to the resolver, which gives up before this.
-priv const LOOKUP_NS: u64 = 60_000_000_000
+/// `assertSafeProviderUrl`, and `assertSafeUserContentUrl` but for the `data:` URLs that lets through: why nobody may be sent to
+/// this URL, if any are turned away at all.
+pub fn why_unsafe(mut d: Desk, url: str) -> Option<gateway.refused_url.Why> needs { Host } {
+    if !d.world.video.guards { return .None }
+    if gateway.refused_url.of_text(url) is .Some(why) { return .Some(why) }
+    let host = if gateway.url.parse(url) is .Some(parsed) { parsed.hostname() } else { "" }
+    (try assert_resolved_host_safe(mut d, host)).err()
+}
 
-/// `assertResolvedHostSafe`: whether every address `host` has now is one for everybody. `label` names the URL, `Content URL`
-/// for example, and `host` is written as in one. The addresses are asked for anew.
-pub fn assert_resolved_host_safe(mut d: Desk, host: str, label: str) needs { Host } fails { Unsafe } {
+/// `assertResolvedHostSafe`: whether every address `host` has now is one for everybody. It is written as in a URL.
+pub fn assert_resolved_host_safe(mut d: Desk, host: str, until_ns: u64 = std.u64.MAX) needs { Host } fails { gateway.refused_url.Why } {
     // An address of IPv6 is looked up with its brackets on, and nobody has such a name.
-    let (addrs, fault): (Vec<std.sys.SocketAddr>, Option<str>) = if host.starts_with("[") { ([], .Some("ENOTFOUND")) } else if gateway.config.literal(host, 443) is .Some(addr) {
-        ([addr], .None)
-    } else {
-        let ask = next_ask(mut d)
-        d.world.ask_address(gateway.pg_lane.Lookup { reactor: d.cfg.reactors + d.seat, origin: ask, host: host.clone(), port: 443, is_strange: true })
-        if hear(mut d, ask, no_later_than(d, std.sys.Clock.now() + LOOKUP_NS)) is .Some(.Address { addrs, fault, .. }) { (addrs.clone(), fault.clone()) } else { ([], .Some("EAI_AGAIN")) }
-    }
-    if fault is .Some(code) {
-        let is_transient = code != "ENOTFOUND"
-        let hint: str = if is_transient { "DNS lookup failed ($code). Try again shortly." } else { "Check that its DNS record exists." }
-        fail Unsafe { message: "$label host $host could not be resolved. $hint", is_transient, fault: .Some(code.clone()) }
-    }
-    for addr in addrs {
-        if gateway.video_source.is_private(addr.ip()) { fail Unsafe { message: "$label host $host resolves to a disallowed address (${addr.ip().text()})" } }
-    }
-}
-
-/// The addresses a host has at this moment, for somebody who only wants to know whether they are public.
-pub fn resolved(mut d: Desk, host: str, until_ns: u64) -> Option<Vec<std.sys.SocketAddr>> needs { Host } {
-    d.world.common.with { mut c => { let _ = c.addresses.remove("$host:443") } }
-    addresses(mut d, host, 443, until_ns, true)
+    let found: Option<Looked> = if host.starts_with("[") { .Some(Looked { addrs: [], fault: .Some("ENOTFOUND") }) } else { strange_addresses(mut d, host, 443, no_later_than(d, until_ns), false) }
+    let .Some(answer) = found else { fail gateway.refused_url.late(host) }
+    if gateway.refused_url.of_lookup(host, answer.addrs, answer.fault) is .Some(why) { fail why }
 }
 
 /// Connects to the first of `addrs` that answers.

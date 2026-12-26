@@ -431,7 +431,8 @@ function wireOf(answer, chance, isAwaited) {
 		then = pick(["close", "hang"]);
 	}
 	if (chance.chance(0.05)) {
-		bytes = bytes.subarray(0, int(bytes.length + 1));
+		// Always short of something: after a whole answer the gateway keeps the connection, and that is no silence.
+		bytes = bytes.subarray(0, int(bytes.length));
 		then = pick(["close", "reset", "hang"]);
 	}
 	if (isAwaited && then !== "keep") {

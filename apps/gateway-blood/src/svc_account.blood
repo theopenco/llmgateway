@@ -159,7 +159,10 @@ pub fn find_organization_cached_by_id(mut d: gateway.desk.Desk, id: str) -> Opti
 }
 
 /// `assertOrganizationUsable`.
-pub fn assert_organization_usable(o: gateway.account.Organization) fails { gateway.auth.Refusal } { raise(gateway.account.blocked(o))? }
+pub fn assert_organization_usable(mut d: gateway.desk.Desk, o: gateway.account.Organization) fails { gateway.auth.Refusal } {
+    d.whose.organization_id = o.id.clone()
+    raise(gateway.account.blocked(o))?
+}
 
 /// The refusal of coding plans at endpoints they do not include; `what` begins it: `Embeddings are`.
 pub fn assert_no_coding_plan(o: gateway.account.Organization, what: str) fails { gateway.auth.Refusal } { raise(gateway.account.no_coding_plan(o, what))? }
@@ -380,7 +383,7 @@ pub fn get_models_access(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, sup
     let project = present(find_project_by_id(mut d, key.project_id)?, 500, "Could not find project")?
     if project.status == "deleted" { fail refused(410, "Project has been archived") }
     let organization = present(find_organization_by_id(mut d, project.organization_id)?, 500, "Could not find organization")?
-    assert_organization_usable(organization)?
+    assert_organization_usable(mut d, organization)?
     assert_member_project_access(mut d, key, organization.id)?
     let wallet = load_end_user_wallet(mut d, key)?
     if wallet.is_some() { assert_origin_allowed(c, project)? }

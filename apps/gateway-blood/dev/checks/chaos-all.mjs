@@ -148,6 +148,7 @@ async function rudeClient() {
 		const closed = new Promise((done) => socket.once("close", done));
 		socket.once("connect", () => callers.set(socket.localPort, requests));
 		socket.on("data", (data) => answers.push(data));
+		let isInside = false;
 		for (let i = chance.chance(0.15) ? 1 + int(4) : 1; i > 0; i--) {
 			const request = any();
 			requests.push(request);
@@ -161,6 +162,7 @@ async function rudeClient() {
 				await sleep(int(20));
 				if (chance.chance(0.3)) {
 					count("clients that left inside a request");
+					isInside = true;
 					break;
 				}
 				socket.write(bytes.subarray(cut));
@@ -177,7 +179,10 @@ async function rudeClient() {
 		if (chance.chance(0.2)) {
 			await sleep(int(80));
 			count("clients that left early");
-			chance.chance(0.5) ? socket.destroy() : socket.resetAndDestroy();
+			// macOS loses some resets, and like Node.js the gateway waits for the rest of a request for minutes.
+			isInside || chance.chance(0.5)
+				? socket.destroy()
+				: socket.resetAndDestroy();
 		} else if (chance.chance(0.05)) {
 			socket.end();
 			await Promise.race([sleep(2000), closed]);
@@ -239,8 +244,9 @@ function patientAsk(agent) {
 			}, PATIENCE_MS);
 			asked.on("close", () => clearTimeout(timer));
 			asked.on("error", (error) => {
-				if (!asked.res && gateway.isStopping && error.syscall === "connect") {
-					count("came too late");
+				if (!asked.res && error.syscall === "connect") {
+					// The door was closed already, or more than the 128 macOS allows stood before it. The gateway never saw them.
+					count("clients the system did not let in");
 					done({ status: 0, text: "" });
 				} else if (!asked.res) {
 					complain(
@@ -586,7 +592,6 @@ if (gateway.child.end) {
 	await sleep(last.length && 60);
 	// Whoever is still busy keeps the process from ending at once.
 	const stopFrom = Date.now();
-	gateway.isStopping = true;
 	gateway.child.kill("SIGTERM");
 	const end = await Promise.race([gateway.child.ended, sleep(60_000)]);
 	const stopped = (Date.now() - stopFrom) / 1000;

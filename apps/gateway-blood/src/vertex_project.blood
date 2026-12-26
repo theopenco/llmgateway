@@ -6,6 +6,8 @@ pub struct Ask {
     /// Where the request would go: a proxy in front of Google answers for itself.
     pub base: str,
     pub key: str,
+    /// Whether that is an organization's own choice, and hosts are checked.
+    pub is_guarded: bool = false,
     pub trace: gateway.trace.Trace,
 }
 
@@ -94,6 +96,9 @@ priv fn probe(mut d: gateway.desk.Desk, ask: Ask) -> Option<str> needs { gateway
         url: url.into_str_lossy(),
         headers: [gateway.desk.Header { name: "Content-Type", value: "application/json" }],
         body: .Bytes(body),
+        guard: if ask.is_guarded { .Tenant } else { .Provider },
+        // What asks for the chat itself says so too.
+        is_quiet: true,
         total_ms: .Some(PROBE_MS),
         // Others wait for the answer too.
         heeds_client: false,

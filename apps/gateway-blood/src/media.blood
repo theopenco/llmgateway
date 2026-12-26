@@ -384,6 +384,7 @@ priv fn go_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
     let refused_first = c.media.survey.refusal is .Some(_) && (from >= c.media.survey.remotes.len() || c.media.survey.remotes[from].step >= c.media.survey.refused_in)
     if refused_first {
         let refusal = std.mem.take(mut c.media.survey.refusal)
+        if refusal is .Some(found) && found.why is .Some(why) { gateway.chat_journal.tell(mut r, c, why.line(gateway.refused_url.whose_at("chat", c.organization_id))) }
         done(mut r, mut c, f, move refusal)
         return
     }
@@ -397,7 +398,7 @@ priv fn go_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
     let at = from
     while at < c.media.survey.remotes.len() && c.media.survey.remotes[at].step == step {
         let remote = c.media.survey.remotes[at].clone()
-        jobs.push(gateway.contents_fetch.Job { remote, limits: limits.clone(), timeout_ms: r.cfg.pictures.fetch_timeout_ms, guards: r.cfg.pictures.guards, trace: .Some(gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: c.sampled }) })
+        jobs.push(gateway.contents_fetch.Job { remote, limits: limits.clone(), timeout_ms: r.cfg.pictures.fetch_timeout_ms, guards: r.cfg.pictures.guards, trace: .Some(gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: c.sampled }), whose: .Some(gateway.refused_url.whose_at("chat", c.organization_id)) })
         at += 1
     }
     c.media.next = at

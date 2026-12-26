@@ -36,6 +36,7 @@ parts=(
 	tools
 	search
 	inner
+	refused
 	audio
 	embeddings
 	single
@@ -163,10 +164,14 @@ inner() {
 	done
 }
 
+refused() {
+	TESTDATA="$TESTDATA" node "$here/refused/urls.mjs"
+}
+
 audio() {
 	# requests.mjs also writes src/speech_rules.blood, and transcriptions.mjs, which reads what transcripts.mjs wrote,
 	# src/transcript_rules.blood.
-	for name in parts forms urls transcripts transcriptions requests streams answers; do TESTDATA="$TESTDATA" node "$here/audio/$name.mjs"; done
+	for name in parts forms transcripts transcriptions requests streams answers; do TESTDATA="$TESTDATA" node "$here/audio/$name.mjs"; done
 }
 
 embeddings() {

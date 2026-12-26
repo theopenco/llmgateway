@@ -9,7 +9,12 @@ namespace gateway.contents
 pub struct Refused {
     pub message: str,
     pub cause: str = "RequestError",
+    /// What was wrong with its URL, for the process log.
+    pub why: Option<gateway.refused_url.Why> = .None,
 }
+
+/// The same for a URL nobody may go to (`refuseImageUrl`).
+pub fn refused_url(why: gateway.refused_url.Why) -> Refused { Refused { message: gateway.refused_url.MESSAGE, why: .Some(why.clone()) } }
 
 /// Something TypeScript trips over: a 500 the client learns nothing from.
 pub fn unexpected() -> Refused { Refused { message: "", cause: "TypeError" } }
@@ -546,8 +551,8 @@ priv fn look_at(url: [u8], wire: gateway.types.Wire, limits: Limits, walk: Walk,
 
 /// How the refusal of a picture reads for the API it was meant for.
 pub fn shown(wire: gateway.types.Wire, refused: Refused) -> Refused {
-    if wire is .Google { return Refused { message: "Failed to process image: ${refused.message}" } }
-    Refused { message: refused.message.clone(), cause: refused.cause.clone() }
+    if wire is .Google { return Refused { message: "Failed to process image: ${refused.message}", why: refused.why.clone() } }
+    Refused { message: refused.message.clone(), cause: refused.cause.clone(), why: refused.why.clone() }
 }
 
 /// Whether the picture has to be fetched.
@@ -562,10 +567,11 @@ priv fn check_url(url: [u8], limits: Limits) -> bool fails { Refused } {
 
 /// What is wrong with a picture's address before anybody looks it up.
 pub fn check_address(url: [u8], is_production: bool) fails { Refused } {
-    if is_production && !std.bytes.starts_with(url, b"https://") { fail Refused { message: "Image URLs must use HTTPS protocol in production" } }
-    if !url.any({ b => b == '@' }) { return }
-    let .Some(address) = gateway.url.parse(std.bytes.to_str(url) ?? "") else { return }
-    if !address.username.is_empty() || !address.password.is_empty() { fail Refused { message: "Image URLs must not include credentials" } }
+    let is_odd = is_production && !std.bytes.starts_with(url, b"https://")
+    if !is_odd && !url.any({ b => b == '@' }) { return }
+    let address = gateway.url.parse(std.bytes.to_str(url) ?? "")
+    if is_odd { fail refused_url(gateway.refused_url.at(.NotHttps, if address is .Some(known) { known.host_and_port() } else { "invalid" })) }
+    if address is .Some(known) && gateway.refused_url.of_login(known, true) is .Some(why) { fail refused_url(why) }
 }
 
 /// Whether the writer for this API reads `messages_json` itself: the turns nobody gets can still carry a

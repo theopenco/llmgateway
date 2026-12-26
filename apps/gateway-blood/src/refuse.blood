@@ -97,6 +97,11 @@ pub fn routing_with_provider() -> gateway.auth.Refusal {
 /// What went wrong is nothing the caller can do something about. `app.onError` says no more.
 pub fn unexpected() -> gateway.auth.Refusal { plain(500, "Internal Server Error") }
 
+/// What `app.onError` makes of a base URL nobody may go to, on a path without words of its own for that.
+pub fn refused_base_url() -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status: 502, code: .Some("fetch_failed"), message: "Failed to connect to provider: ${gateway.refused_url.MESSAGE}", is_told: true }
+}
+
 /// What `app.onError` writes to the process log about an error that became `refusal`.
 pub fn line_of(refusal: gateway.auth.Refusal) -> gateway.journal.Line {
     let status = refusal.status.to_u64()

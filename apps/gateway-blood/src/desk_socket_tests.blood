@@ -9,7 +9,7 @@ priv fn opened_to(w: World, url: str, is_guarded: bool) -> str needs { Host } {
         "open $deflate ${link.ahead.len()}"
     } catch {
         Unopened.Late => "late",
-        Unopened.Private => "private",
+        Unopened.Refused(_) => "refused",
         Unopened.Declined(status) => "declined $status",
         Unopened.Broken(message) => "broken $message",
     }
@@ -70,7 +70,8 @@ test "a WebSocket to a provider opens as with ws, and fails in its ways" {
         assert dial("", "ws://127.0.0.1:1/").1.contains("connect ECONNREFUSED 127.0.0.1:1")
         assert dial("", "ws://127.0.0.1:PORT/#part").1 == "broken The URL contains a fragment identifier"
         assert dial("", "ftp://127.0.0.1/").1.starts_with("broken The URL's protocol")
-        assert dial("", "ws://127.0.0.1:PORT/", false, true).1 == "private"
+        assert dial("", "ws://127.0.0.1:PORT/", false, true).1 == "refused"
+        assert dial("HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n").1 == "declined 302"
     }
 }
 

@@ -22,6 +22,7 @@ import {
 	withRows,
 } from "../lib/listings.mjs";
 import { FOUR, FOUR_PROVIDERS, models } from "../lib/providers.mjs";
+import { REQUESTED } from "./refused.mjs";
 
 const piece = (delta, finish_reason = null) => ({
 	id: "chatcmpl-out",
@@ -161,6 +162,7 @@ for (const [name, custom_base_url] of Object.entries({
 for (const [name, custom_base_url] of Object.entries({
 	loopback: "http://127.0.0.1:9/x",
 	name: "http://localhost:9/x",
+	...REQUESTED,
 })) {
 	chat(`outside/guarded/${name}`, named(), {
 		...withRows([...carrier("air", { custom_base_url }), AIR_KEY, listed(AIR)]),

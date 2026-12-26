@@ -12,8 +12,8 @@ pub struct Origin {
     pub is_literal: bool = false,
     /// Customers may have chosen the host, so it is not called while DNS names an address of an internal network.
     pub guarded: bool = false,
-    /// The address it was not called for, when DNS named one last time.
-    pub blocked: Option<str> = .None,
+    /// What was wrong with what DNS said last.
+    pub refusal: Option<gateway.refused_url.Why> = .None,
     pub turn: u64 = 0,
     pub dialed: Option<std.sys.SocketAddr> = .None,
     /// When `addr` was last asked for, whether that is still under way, and whether nobody answered there
@@ -31,11 +31,12 @@ pub struct Origin {
     pub idle: Vec<u64> = [],
 }
 
-/// A flight, and its generation when it began to wait.
+/// A flight, its generation when it began to wait, and how long it does.
 @derive(Copy)
 pub struct Waiting {
     pub flight: u64,
     pub gen: u32,
+    pub until_ns: u64,
 }
 
 @derive(Copy, Eq)

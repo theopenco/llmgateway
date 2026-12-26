@@ -21,7 +21,7 @@
 		"reason": "The client closes as soon as it has the last event, while the row is written, in both gateways: the slot goes back when that is heard."
 	},
 	{
-		"case": "respond/.*(stream|leaves).*|(mix|strays|outside)/.*responses.*-stream|defer/v1-responses-stream",
+		"case": "respond/.*(stream|leaves).*|(mix|strays|outside|shared)/(.*/)?responses.*-stream|defer/v1-responses-stream",
 		"area": "redis",
 		"path": "main place of the slot",
 		"reason": "The stream of a response ends with the last event of the chat made for it, and that chat writes its log row at the same time, in both gateways. TypeScript gives the slot back anywhere from before the spending is counted to after the row, Blood does as well."
@@ -247,7 +247,7 @@
 		"reason": "The same: whoever took longer than that the first time asks Postgres again the second time."
 	},
 	{
-		"case": "videos-create/screened/(one-watched|both)/match",
+		"case": "videos-create/screened/((one-watched|both)/match|no-address)",
 		"area": "database",
 		"path": "changed rows\\.audited\\[0\\]\\.metadata\\.trigger",
 		"a": "\"(image|video)_csam_match\"",
@@ -318,7 +318,7 @@
 		"reason": "The same: what TypeScript has read of that key is in its cache."
 	},
 	{
-		"case": "safety/(logs|rules|jev|openai|fallback|after|through)/.*|speech/filter/.*|videos-create/(filter|leaves|screened)/.*|scans/.*",
+		"case": "safety/(logs|rules|jev|openai|fallback|after|through|judged)/.*|speech/filter/.*|videos-create/(filter|leaves|screened)/.*|scans/.*",
 		"area": "redis",
 		"path": "main (command order|place of the slot)",
 		"reason": "What only the log row waits for is judged beside the request, in both gateways: when its commands reach Redis among those of the chat depends on which is faster. None is missing and none is more."
@@ -421,5 +421,53 @@
 		"a": "\\(absent\\)",
 		"b": "mget drizzle:cache:.*",
 		"reason": "A chat without messages, whose provider counts nothing. TypeScript finds nothing to price and does not look up the discounts. Blood asks for them before it knows that; the price is the same."
+	},
+	{
+		"case": "mix/smart\\+session/messages-stream",
+		"area": "redis",
+		"path": "main place of the slot",
+		"reason": "Nobody waits for what is noted of a session once its chat has ended, in both gateways: whether the slot goes back before or after that depends on which is faster."
+	},
+	{
+		"case": "(shared|mix)/.*(coding|responses).*-stream",
+		"area": "redis",
+		"path": "storage command order",
+		"reason": "The response is kept, and the session of the coding tool is noted, once the last event of the chat is out, in both gateways and side by side. The commands are the same."
+	},
+	{
+		"case": ".*",
+		"area": "redis",
+		"path": "main commands",
+		"a": "\\(absent\\)|lpush log_queue_\\w+ <log-row>",
+		"b": "(lpush log_queue_\\w+ <log-row>\\n)?(get drizzle:cache:\\S+:org-spend(-refunds)?:\\S+\\n?)+",
+		"reason": "What an organization has spent is asked for by a chat and by a thread beside it. When both ask at the same moment TypeScript looks once; here each looks for itself."
+	},
+	{
+		"case": "mix/.*redis-full",
+		"area": "mirror",
+		"path": "shape: marker without a copy on (A|B)",
+		"reason": "A full Redis refuses whatever comes next, in both gateways. Which entry that hits first is chance."
+	},
+	{
+		"case": "strays/poor/anthropic",
+		"area": "redis",
+		"path": "main command(s| order)",
+		"a": "\\(absent\\)|mget drizzle:cache:.*|get drizzle:cache:.*",
+		"b": "\\(absent\\)|mget drizzle:cache:.*|get drizzle:cache:.*",
+		"reason": "Two regions are weighed one after the other. A lookup that is still under way is not begun again, in both gateways: whether the second finds the first still at it depends on how fast Postgres is."
+	},
+	{
+		"case": "canceled/guest/.*",
+		"area": "state",
+		"path": "drizzle:cache:.*:wallet-fresh:.*",
+		"reason": "The balance of an empty wallet is kept for two seconds, about as long as these two requests take."
+	},
+	{
+		"case": "video/limit/reached",
+		"area": "response",
+		"path": "header\\.x-ratelimit-reset",
+		"a": "\\d{10}|<now-seconds\\+60s>",
+		"b": "\\d{10}|<now-seconds\\+60s>",
+		"reason": "Once warm, the window is the one the cold run began, at its own second in each gateway."
 	}
 ]

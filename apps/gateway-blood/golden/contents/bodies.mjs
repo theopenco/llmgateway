@@ -4,6 +4,9 @@
 // goes there instead, with all bodies in full beside it.
 //   node bodies.mjs [folder]
 process.env.ALLOW_INSECURE_PROVIDER_URLS = "true";
+// No plans are for sale.
+delete process.env.HOSTED;
+delete process.env.PAID_MODE;
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -95,7 +98,8 @@ for (const exported of catalogue.models) {
 	const model = models.find(({ id }) => id === exported.id);
 	const mappings = expandAllProviderRegions(model.providers);
 	for (const [at, found] of exported.providers.entries()) {
-		if (!found.native) {
+		// Orders for drawings and for agents are another matter, see golden/image and parity/corpus/leftovers.mjs.
+		if (!found.native || found.wire === "image" || found.wire === "agent") {
 			continue;
 		}
 		count++;

@@ -35,6 +35,11 @@ const MODEL = "openai/gpt-4o-mini";
 /** A client that has heard nothing for so long gives up. */
 const PATIENCE_MS = 30_000;
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** A wait that a request names, and never more than a minute. */
+const waitOf = (named) => {
+	const ms = Number(named);
+	return ms > 0 && ms < 60_000 ? ms : 0;
+};
 const base = `http://127.0.0.1:${PORTS.provider}`;
 const ENVIRONMENT = {
 	NODE_ENV: "production",
@@ -203,7 +208,7 @@ function provider() {
 						res.writeHead(200, { "content-type": paid.type });
 						res.end(paid.body);
 					},
-					first === "after" ? Number(ms) : 0,
+					first === "after" ? waitOf(ms) : 0,
 				);
 				return;
 			}
@@ -234,7 +239,7 @@ function provider() {
 					res.end(
 						`${chunkOf({}, "stop")}data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [], usage })}\n\ndata: [DONE]\n\n`,
 					);
-				}, Number(b));
+				}, waitOf(b));
 				res.on("close", () => clearInterval(timer));
 				return;
 			}
@@ -258,7 +263,7 @@ function provider() {
 					res.writeHead(200, { "content-type": "application/json" });
 					res.end(JSON.stringify(answer));
 				},
-				word === "after" ? Number(a) : 0,
+				word === "after" ? waitOf(a) : 0,
 			);
 		});
 	});

@@ -46,7 +46,7 @@ test "the same URLs may be opened as in TypeScript" {
             }
             taken += 1
             std.test.assert_eq("$url: secure", place.scheme == "https", is_true(case, "secure"))
-            std.test.assert_eq("$url: safe", gateway.video_source.may_open(place), is_true(case, "safe"))
+            std.test.assert_eq("$url: safe", gateway.refused_url.of_url(place) is .None, is_true(case, "safe"))
         }
         assert taken >= 50
     }

@@ -124,7 +124,8 @@ test "addresses, dates and numbers of any shape are read or refused" {
                 let _ = url.origin()
                 url.set_search_param("a", text)
             }
-            let _ = gateway.url.unsafe_reason(text, "a")
+            let _ = gateway.refused_url.of_request(text)
+            let _ = gateway.refused_url.has_other_scheme(text)
             let _ = gateway.url.form_text(gateway.url.form_pairs(text))
             let _ = gateway.query.pairs(text)
             let _ = gateway.picture.parse_data_url(text)

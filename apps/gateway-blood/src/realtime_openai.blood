@@ -587,6 +587,7 @@ priv fn go_on(mut s: Session, about: gateway.realtime.About, mut turn: gateway.r
                 let tools = tools_of(work)
                 let seen = gateway.realtime_tools.survey(tools, about.own.provider_id)
                 if seen.hosts.is_empty() && seen.refusal is .Some(refused) {
+                    if refused.why is .Some(why) { turn.note(why.line(about.whose())) }
                     tell(mut s, mut turn, refused.code, refused.message)
                     drop_work(mut s)
                     return
@@ -599,6 +600,9 @@ priv fn go_on(mut s: Session, about: gateway.realtime.About, mut turn: gateway.r
                     .None
                 } else if !gateway.realtime_pricing.takes_images(about.own) {
                     .Some(("image_input_not_supported", "This realtime model does not support metered image input."))
+                } else if gateway.realtime_images.why_refused(urls[0]) is .Some(why) {
+                    turn.note(why.line(about.whose()))
+                    .Some((gateway.realtime_images.CODE, gateway.refused_url.MESSAGE))
                 } else if !gateway.realtime_images.is_usable(urls[0]) {
                     .Some((gateway.realtime_images.CODE, gateway.realtime_images.not_usable().message))
                 } else {

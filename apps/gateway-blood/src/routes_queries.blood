@@ -7,11 +7,12 @@ const MEMBERSHIP_COLUMNS: [str; 16] = [
     "period_usage_duration_value", "period_usage_duration_unit", "scim_external_id",
 ]
 
-const USER_COLUMNS: [str; 25] = [
+const USER_COLUMNS: [str; 26] = [
     "id", "created_at", "updated_at", "name", "email", "email_verified", "image", "onboarding_completed",
     "newsletter_subscribed", "status", "block_reason", "risk_status", "risk_flagged_at", "risk_flag_source",
     "risk_flag_ip", "risk_flag_details", "risk_reviewed_at", "risk_reviewed_by", "risk_archived_at", "username",
     "profile_public", "profile_hide_picture", "bio", "github_username", "x_username",
+    "organization_limit",
 ]
 
 /// Where the user's `email_verified` stands in a row of [[organization_user]].

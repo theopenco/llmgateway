@@ -95,7 +95,7 @@ save("messages-answers", shared(answered, ["given", "answer"]));
 
 const streamed = [];
 for (const { name, text, status, headers } of streams()) {
-	const got = await ask(plain.replace("{", '{"stream":true,'), {}, () =>
+	const got = await ask(`{"stream":true,${plain.slice(1)}`, {}, () =>
 		status
 			? json(text, status, headers)
 			: new Response(text, {

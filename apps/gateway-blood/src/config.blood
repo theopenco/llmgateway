@@ -240,6 +240,16 @@ pub fn resolve(host: str, port: u16) -> (Vec<std.sys.SocketAddr>, Option<str>) n
     (found, code)
 }
 
+/// The same for a host somebody else has chosen: when DNS fails for a moment it is asked once more, unless nobody waits for the
+/// answer any longer (`resolvePublicAddresses`).
+pub fn resolve_strange(host: str, port: u16) -> (Vec<std.sys.SocketAddr>, Option<str>) needs { std.sys.Dns, std.sys.Clock } {
+    let began_ns = std.sys.Clock.now()
+    let (addrs, fault) = resolve(host, port)
+    let is_answer = if fault is .Some(code) { code == "ENOTFOUND" } else { true }
+    if is_answer || std.sys.Clock.now() - began_ns >= gateway.refused_url.LOOKUP_MS * 1_000_000 { return (addrs, fault) }
+    resolve(host, port)
+}
+
 priv fn dns_code(why: std.sys.DnsError) -> str {
     match why {
         .InvalidHost { .. } | .NotFound { .. } => "ENOTFOUND",

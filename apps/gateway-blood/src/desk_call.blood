@@ -223,6 +223,7 @@ priv fn call_of(mut d: Desk, head: gateway.heads.Head) -> Call needs { Host } {
     if c.trace_id.is_empty() { c.trace_id = gateway.ids.hex_id(mut d.entropy, 16) }
     let is_sampled = gateway.spans.is_forcing(gateway.svc_account.header(c, "x-force-trace")) || gateway.ids.is_sampled(d.cfg.sampled_below, c.trace_id)
     d.trace = gateway.trace.Trace { id: c.trace_id.clone(), span: gateway.ids.hex_id(mut d.entropy, 8), is_sampled }
+    d.whose = gateway.refused_url.Whose { route: c.path.clone() }
     c.lines = "x-cloud-trace-context: ${c.trace_id}/${gateway.ids.hex_value(d.trace.span)};o=${if is_sampled { "1" } else { "0" }}\r\nx-trace-id: ${c.trace_id}\r\n"
     let marks = gateway.gates.marks(d.cfg.origins, gateway.svc_account.header(c, "origin") ?? "", d.cfg.is_eu)
     c.lines.push("${marks.first}${marks.place}${if c.method == "OPTIONS" { "" } else { marks.vary }}")

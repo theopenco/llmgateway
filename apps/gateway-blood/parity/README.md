@@ -39,7 +39,8 @@ missing, taken when the run starts, so a rebuild does not disturb it. The report
 `GATEWAY_BLOOD_BIN` and `GATEWAY_CATALOGUE` point somewhere else.
 
 In a checkout that holds only this package, `PARITY_WORKTREE` names one with the built TypeScript, `PARITY_SCRATCH` a
-folder for logs, and `PARITY_SLOT` (1 to 20) gives the run a thousand ports and databases of its own.
+folder for logs, and `PARITY_SLOT` (1 to 20) gives the run a thousand ports and databases of its own. They are copies of the
+database `db`, or of the one `PARITY_DATABASE` names, for TypeScript with migrations that one lacks.
 
 `realtime.mjs` plays whole sessions over WebSockets with both gateways: what the client hears, what the provider is asked and
 told, how both connections end, Redis, the rows and balances that are left, and that the process ends when it is told to. The
@@ -68,7 +69,7 @@ environment after the other and restarts both gateways in between.
 - `keys`: the same with two keys per provider.
 - `enforced`: as `all`, where a request is refused when those that run may cost what is left.
 - `guarded`: as `openai`, where addresses named by customers are checked as in production. `filmed`: as `keys`, checked in the same way,
-  with a bucket for videos.
+  with a bucket for videos. `bounded`: as `openai`, with little room for the answers of hosts that customers name.
 - `browsers`: as `openai`, for browsers of some sites and with few tries for keys. `eu`: the gateway of the EU.
 - `hurried`: as `all`, where all attempts of a request together have 5 seconds.
 - `europe`: as `all`, for the gateway of the EU.

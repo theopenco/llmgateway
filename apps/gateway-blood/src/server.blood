@@ -725,14 +725,12 @@ pub fn find_origin(r: Reactor, host: str, port: u16, secure: bool, guarded: bool
 /// in the background; see [[waits_for_address]]. A `guarded` one shares no connection with one that is not.
 pub fn origin_at(mut r: Reactor, host: str, port: u16, secure: bool, guarded: bool = false) -> u64 {
     if find_origin(r, host, port, secure, guarded) is .Some(known) { return known }
-    let is_here = host == "localhost"
-    // A customer's `localhost` is a name like others, so that its addresses are checked.
-    let addrs: Vec<std.sys.SocketAddr> = if (!is_here || !guarded) && gateway.config.literal(host, port) is .Some(addr) { [addr] } else { [] }
-    if is_here && !guarded && gateway.config.literal("::1", port) is .Some(other) { addrs.push(other) }
+    let addrs: Vec<std.sys.SocketAddr> = if gateway.config.literal(host, port) is .Some(addr) { [addr] } else { [] }
+    if host == "localhost" && gateway.config.literal("::1", port) is .Some(other) { addrs.push(other) }
     let is_asking = addrs.is_empty()
     let standard: u16 = if secure { 443 } else { 80 }
     let o = if guarded { unused_origin(r) } else { r.origins.len() }
-    if is_asking { r.outbox.push(.Lookup(gateway.pg_lane.Lookup { reactor: r.id, origin: o, host: host.clone(), port, is_strange: guarded })) }
+    if is_asking { r.outbox.push(.Lookup(lookup_of(r, o, host, port, guarded))) }
     let origin = gateway.upstream.Origin {
         host: host.clone(),
         port,
@@ -746,6 +744,10 @@ pub fn origin_at(mut r: Reactor, host: str, port: u16, secure: bool, guarded: bo
     }
     if o < r.origins.len() { r.origins[o] = origin } else { r.origins.push(origin) }
     o
+}
+
+priv fn lookup_of(r: Reactor, origin: u64, host: str, port: u16, guarded: bool) -> gateway.pg_lane.Lookup {
+    gateway.pg_lane.Lookup { reactor: r.id, origin, host: if guarded { gateway.refused_url.absolute(host) } else { host.clone() }, port, is_strange: guarded }
 }
 
 /// How many places are remembered before those that customers named and nobody uses make room.
@@ -773,7 +775,9 @@ pub fn waits_for_address(mut r: Reactor, origin: u64, f: u64) -> bool {
     let is_old = r.origins[origin].guarded && !r.origins[origin].is_literal && r.origins[origin].idle.is_empty() && r.now_ns - r.origins[origin].resolved_ns > GUARDED_NS
     if !r.origins[origin].addrs.is_empty() && !is_old { return false }
     if r.origins[origin].addrs.is_empty() || is_old { ask_address(mut r, origin) }
-    r.origins[origin].waiting.push(gateway.upstream.Waiting { flight: f, gen: r.flights[f].gen })
+    let until_ns = if r.origins[origin].guarded { r.now_ns + gateway.refused_url.LOOKUP_MS * 1_000_000 } else { std.u64.MAX }
+    r.due_ns = std.num.min(r.due_ns, until_ns)
+    r.origins[origin].waiting.push(gateway.upstream.Waiting { flight: f, gen: r.flights[f].gen, until_ns })
     true
 }
 
@@ -783,23 +787,21 @@ priv fn ask_address(mut r: Reactor, origin: u64) {
     r.origins[origin].is_asking = true
     r.origins[origin].is_doubtful = false
     r.origins[origin].resolved_ns = r.now_ns
-    r.outbox.push(.Lookup(gateway.pg_lane.Lookup { reactor: r.id, origin, host: r.origins[origin].host.clone(), port: r.origins[origin].port, is_strange: r.origins[origin].guarded }))
+    r.outbox.push(.Lookup(lookup_of(r, origin, r.origins[origin].host, r.origins[origin].port, r.origins[origin].guarded)))
 }
 
-/// Takes the answer to a lookup. When it failed the address in use stays. Redis is no origin.
-pub fn on_address(mut r: Reactor, origin: u64, addrs: Vec<std.sys.SocketAddr>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+/// Takes the answer to a lookup, or the code of what went wrong with it. When it failed the address in use stays, but for a
+/// guarded origin only as long as a connection to it stands. Redis is no origin.
+pub fn on_address(mut r: Reactor, origin: u64, addrs: Vec<std.sys.SocketAddr>, fault: Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
     if origin == NONE {
         if addrs.is_empty() { lose_redis(mut r, "cannot resolve ${r.cfg.redis.host}") } else { connect_redis(mut r, addrs[r.redis.tries % addrs.len()]) }
         return
     }
     r.origins[origin].is_asking = false
-    if !addrs.is_empty() {
-        let blocked: Option<str> = .None
-        if r.origins[origin].guarded {
-            for addr in addrs { if blocked is .None && gateway.video_source.is_private(addr.ip()) { blocked = .Some(addr.ip().text()) } }
-        }
-        r.origins[origin].addrs = if blocked is .Some(_) { [] } else { gateway.config.v4_first(addrs) }
-        r.origins[origin].blocked = blocked
+    if !addrs.is_empty() || (r.origins[origin].guarded && r.origins[origin].idle.is_empty()) {
+        let refusal: Option<gateway.refused_url.Why> = if r.origins[origin].guarded { gateway.refused_url.of_lookup(r.origins[origin].host, addrs, fault) } else { .None }
+        r.origins[origin].addrs = if refusal is .Some(_) { [] } else { gateway.config.v4_first(addrs) }
+        r.origins[origin].refusal = refusal
         for l in r.origins[origin].idle.clone() { if !is_current(r, l) { drop_link(mut r, l) } }
         let links = r.links
         r.origins[origin].idle.retain { l => links[l].phase is .Idle && links[l].origin == origin }
@@ -808,6 +810,19 @@ pub fn on_address(mut r: Reactor, origin: u64, addrs: Vec<std.sys.SocketAddr>) n
     let waiting = std.mem.take(mut r.origins[origin].waiting)
     for w in waiting {
         if r.flights[w.flight].live && r.flights[w.flight].gen == w.gen { gateway.flight.on_address(mut r, w.flight, known) }
+    }
+}
+
+/// Tells those who have waited for an address for too long that there is none.
+fn end_late_lookups(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for o in 0..r.origins.len() {
+        let now = r.now_ns
+        let late: Vec<gateway.upstream.Waiting> = []
+        for w in r.origins[o].waiting { if w.until_ns <= now { late.push(w) } }
+        if late.is_empty() { continue }
+        r.origins[o].waiting.retain { w => w.until_ns > now }
+        r.origins[o].refusal = .Some(gateway.refused_url.late(r.origins[o].host))
+        for w in late { if r.flights[w.flight].live && r.flights[w.flight].gen == w.gen { gateway.flight.on_address(mut r, w.flight, false) } }
     }
 }
 
@@ -843,9 +858,10 @@ pub fn until_timer(r: Reactor, most: u64) -> u64 {
     std.num.min(wait, if r.due_ns > r.now_ns { r.due_ns - r.now_ns } else { 0 })
 }
 
-/// Ends the exchanges that are past their deadline and the connections that did not come about in time.
+/// Ends the exchanges that are past their deadline, and the lookups and connections that did not come about in time.
 pub fn end_late_links(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if r.now_ns < r.due_ns { return }
+    end_late_lookups(mut r)
     for l in 0..r.links.len() {
         match r.links[l].phase {
             .Busy | .Connecting | .Securing if r.now_ns >= r.links[l].deadline_ns => link_failed(mut r, l, .TimedOut),
@@ -854,6 +870,7 @@ pub fn end_late_links(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys
         }
     }
     r.due_ns = std.u64.MAX
+    for origin in r.origins { for w in origin.waiting { r.due_ns = std.num.min(r.due_ns, w.until_ns) } }
     for link in r.links {
         match link.phase {
             .Busy => r.due_ns = std.num.min(r.due_ns, link.deadline_ns),

@@ -159,6 +159,8 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
   408 or cut off. TypeScript has no limit.
 - Names of hosts that callers choose are looked up by 64 threads of their own, eight at most for one domain. In TypeScript
   name servers that say nothing hold up everybody's lookups.
+- The host of a URL that a caller or a key names is looked up once, and what is called is an address that was checked. TypeScript
+  looks once more when it connects, so it refuses a picture whose host has got a private address in between.
 - A chunked body with more than 64 KB of extensions around it, and more than eight times its own length, is refused with 413.
 - A streamed message whose client leaves before the answer begins is logged and charged, like any other whose client
   leaves. TypeScript waits for ever for somebody to read its answer, and forgets the chat: no row, no charge.

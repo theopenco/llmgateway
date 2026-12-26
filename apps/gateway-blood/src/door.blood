@@ -37,7 +37,7 @@ pub fn payer_of(mut d: gateway.desk.Desk, c: gateway.desk.Call, key: gateway.acc
     gateway.svc_account.assert_api_key_within_usage_limits(d, key)?
     if spends { gateway.svc_account.assert_project_within_budget(mut d, project, key)? }
     let organization = gateway.svc_account.present(gateway.svc_account.find_organization_by_id(mut d, project.organization_id)?, 500, "Could not find organization")?
-    gateway.svc_account.assert_organization_usable(organization)?
+    gateway.svc_account.assert_organization_usable(mut d, organization)?
     gateway.svc_account.apply_end_user_session(mut d, c, key, project, organization)?
 }
 

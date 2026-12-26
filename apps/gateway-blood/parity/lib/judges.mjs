@@ -260,5 +260,8 @@ function screen(call) {
 		nulls: () => answer("allow", { signals: null }),
 		late: () => reply({}, { delayMs: 3000 }),
 	};
-	return FAILURES[word] ?? (answers[word] ?? (() => answer("allow")))();
+	if (Object.hasOwn(FAILURES, word)) {
+		return FAILURES[word];
+	}
+	return Object.hasOwn(answers, word) ? answers[word]() : answer("allow");
 }

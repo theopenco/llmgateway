@@ -190,7 +190,7 @@ priv fn endpoint(mut d: gateway.desk.Desk, c: gateway.desk.Call, node: std.json.
         },
     }
     said.push(shown_organization(organization))
-    said.push("usable: ${verdict(try gateway.svc_account.assert_organization_usable(organization))}")
+    said.push("usable: ${verdict(try gateway.svc_account.assert_organization_usable(mut d, organization))}")
 
     let wallet: Option<gateway.account.Wallet> = .None
     let paid = try {

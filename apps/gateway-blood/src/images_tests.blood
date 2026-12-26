@@ -72,6 +72,9 @@ priv fn run(case: gateway.value.Value, catalogue: gateway.catalogue.Catalogue, r
         let picture = gateway.images.read_here(ask.picture(at)) catch {
             gateway.contents.Refused { message, .. } => return refused(gateway.images_request.invalid_picture(at, message).refusal, .Some(gateway.images_request.logged(ask)), images),
         }
+        if gateway.images_request.why_refused(ask.picture(at)) is .Some(_) {
+            return refused(gateway.images_request.invalid_picture(at, gateway.refused_url.MESSAGE).refusal, .Some(gateway.images_request.logged(ask)), images)
+        }
         if picture is .Some(found) { pictures.push(found.clone()) }
     }
     let asked = gateway.images_request.chat_body(ask, images, pictures, now_ms).into_str_lossy()

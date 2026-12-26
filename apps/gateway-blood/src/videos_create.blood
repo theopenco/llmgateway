@@ -137,6 +137,10 @@ priv fn admitted(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move raw: g
     }
 
     let named = gateway.videos_request.find_model(d.catalogue, ask.model, gateway.desk.now_ms(d))?
+    let links = ask.videos.clone()
+    for url in ask.audios { links.push(url.clone()) }
+    if ask.source is .Some(source) { links.push(source.url.clone()) }
+    for url in links { if !gateway.videos_bodies.is_https(url) && gateway.refused_url.of_text(url) is .Some(why) { fail gateway.videos_call.refuse_link(d, why) } }
     let model = d.catalogue.models[named.model].id.clone()
     let limits = d.catalogue.models[named.model].video.clone() ?? gateway.videos_catalogue.Limits {}
     let makers = gateway.videos_choice.makers_of(d.catalogue.models[named.model], gateway.desk.now_ms(d))
@@ -414,7 +418,7 @@ priv fn loaded(mut d: gateway.desk.Desk, urls: Vec<str>, most_mb: f64, trace: ga
             list.push(.Some(gateway.videos_bodies.Picture { mime: image.mime.clone(), data }))
             continue
         }
-        gateway.contents.check_address(text, limits.is_production) catch { gateway.contents.Refused { message, .. } => fail invalid_picture(message) }
+        gateway.contents_fetch.check_address(d, url, limits.is_production) catch { gateway.contents.Refused { message, .. } => fail invalid_picture(message) }
         tasks.push(.Picture(gateway.contents_fetch.Job {
             remote: gateway.contents.Remote { url: url.clone(), step: 0, part: list.len() },
             limits: gateway.contents.Limits { max_mb: most_mb, plan: "", is_production: limits.is_production },

@@ -196,7 +196,10 @@ pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, to: Path) needs
         gateway.desk.Left {} => fail .Left,
         gateway.desk.Unavailable {} => fail .Unavailable,
         gateway.desk.Rejected { code, message } => fail .Broken("Postgres refused a statement: $code $message"),
-        gateway.desk.Failed { cause, .. } => fail .Broken("a call failed: ${gateway.failure.unconnected(cause, gateway.failure.Peer {}).text}"),
+        gateway.desk.Failed { cause, refused, .. } => {
+            if refused is .Some(_) { fail .Refused(gateway.refuse.refused_base_url()) }
+            fail .Broken("a call failed: ${gateway.failure.unconnected(cause, gateway.failure.Peer {}).text}")
+        },
         refusal => fail .Refused(refusal),
     }
 }

@@ -81,6 +81,17 @@ pub fn is_usable(address: Option<str>) -> bool {
     false
 }
 
+/// What is wrong with an address of another scheme than https, which is refused in the words for all URLs.
+pub fn why_refused(address: Option<str>) -> Option<gateway.refused_url.Why> {
+    if address is .Some(url) && gateway.refused_url.has_other_scheme(url) { gateway.refused_url.of_text(url) } else { .None }
+}
+
+/// What a client hears of an address nobody looks at.
+pub fn check(address: Option<str>) fails { Refused } {
+    if why_refused(address).is_some() { fail refused(gateway.refused_url.MESSAGE) }
+    if !is_usable(address) { fail not_usable() }
+}
+
 pub fn not_usable() -> Refused { refused("Realtime images require a public HTTPS URL or inline base64 PNG, JPEG, WebP or GIF.") }
 
 pub fn not_fetched() -> Refused { refused("Realtime image download failed, exceeded its size limit or timed out.") }
@@ -129,12 +140,17 @@ pub fn run(mut d: gateway.desk.Desk, urls: Vec<Option<str>>, timeout_ms: u64) ->
 }
 
 priv fn load(mut d: gateway.desk.Desk, address: Option<str>, mut allowance: Allowance, until_ns: u64) -> str needs { gateway.desk.Host } fails { Refused } {
-    if !is_usable(address) { fail not_usable() }
+    if why_refused(address) is .Some(why) { gateway.desk.tell_refusal(d, why) }
+    check(address)?
     let url = address ?? ""
     if gateway.contents.is_data_url(url) { return inline(url, mut allowance)? }
     let now = gateway.desk.now_ns(d)
     if now >= until_ns { fail not_fetched() }
-    let picture = gateway.contents_fetch.fetch(mut d, url, allowance.limits(), (until_ns - now) / 1_000_000 + 1) catch { _ => fail not_fetched() }
+    let guard: gateway.desk.Guard = if d.cfg.pictures.guards { .Content } else { .Provider }
+    let picture = gateway.contents_fetch.fetch(mut d, url, allowance.limits(), (until_ns - now) / 1_000_000 + 1, guard) catch {
+        gateway.contents.Refused { message, .. } => fail if message == gateway.refused_url.MESSAGE { refused(message) } else { not_fetched() },
+        gateway.desk.Left {} => fail not_fetched(),
+    }
     allowance.take(picture.mime, std.enc.base64_str(picture.bytes, .Standard))?
 }
 

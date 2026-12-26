@@ -3482,7 +3482,7 @@
 		},
 		{
 			"url": "https://localhost./1.mp4",
-			"safe": true,
+			"safe": false,
 			"secure": true,
 			"host": "localhost.",
 			"path": "/1.mp4"

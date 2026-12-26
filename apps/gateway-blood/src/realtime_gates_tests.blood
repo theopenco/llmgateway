@@ -56,7 +56,7 @@ priv fn opened(about: gateway.realtime.About, access: gateway.realtime_target.Ac
         gateway.auth.Refusal { status, code, message, .. } => return "$status ${code ?? ""} $message",
         gateway.calls.Misconfigured { .. } => return "broken",
     }
-    if target.is_guarded && !gateway.realtime_target.is_safe(target) {
+    if target.is_guarded && gateway.realtime_target.why_unsafe(target) is .Some(_) {
         let refusal = gateway.realtime_target.unsafe_url()
         return "${refusal.status} ${refusal.code ?? ""} ${refusal.message}"
     }

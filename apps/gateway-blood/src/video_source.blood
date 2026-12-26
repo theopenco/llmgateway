@@ -1,4 +1,5 @@
-/// How videos are read from the database and fetched, and the addresses nobody may be sent to who names one himself.
+/// How videos are read from the database and fetched, and the addresses nobody may be sent to who names one himself: which
+/// URLs those are in says [[gateway.refused_url]].
 /// Nothing here waits for anything.
 namespace gateway.video_source
 
@@ -38,19 +39,6 @@ priv fn whole(raw: Option<str>, fallback: u64) -> u64 {
 }
 
 // Addresses
-
-/// `assertSafeUserUrl`, but for the addresses its host has: those are [[is_private]]'s.
-pub fn may_open(url: gateway.url.Url) -> bool {
-    let host = url.hostname()
-    if host.starts_with("[") && host.ends_with("]") { host = host[1..(host.len() - 1)].clone() }
-    url.scheme == "https" && is_public_host(host)
-}
-
-priv fn is_public_host(host: str) -> bool {
-    if host == "localhost" || host == "metadata" { return false }
-    if host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".localhost") { return false }
-    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { !is_private(ip) } else { true }
-}
 
 /// `isPrivateOrReservedIp`: addresses inside a network, and those that belong to nobody.
 pub fn is_private(ip: std.sys.IpAddr) -> bool {

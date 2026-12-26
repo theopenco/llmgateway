@@ -19,12 +19,14 @@ pub fn within(mut d: Desk, path: str, move headers: Vec<Header>, move body: std.
     let list = headers
     if !d.trace.id.is_empty() && !d.trace.span.is_empty() { list.push(Header { name: "traceparent", value: "00-${d.trace.id}-${d.trace.span}-0${if d.trace.is_sampled { "1" } else { "0" }}" }) }
     let trace = d.trace.clone()
+    let whose = d.whose.clone()
     let client = std.mem.replace(mut d.client, Client { rx: written(move list, move body, path), is_inner: true })
     let turns = std.mem.replace(mut d.turns, gateway.credentials.Turns {})
     let leaves_ns = std.mem.replace(mut d.leaves_ns, std.sys.Clock.now() + ms * 1_000_000)
     let status = serve_within(mut d)
     let answer = std.mem.replace(mut d.client, client).tx
     d.trace = trace
+    d.whose = whose
     d.turns = turns
     d.leaves_ns = leaves_ns
     let start = std.bytes.find(answer, 0, answer.len(), "\r\n\r\n")
@@ -58,9 +60,11 @@ pub fn call_with(mut d: Desk, head: [u8]) -> Option<Call> needs { Host } {
     let rx = std.bytes.Bytes.new()
     rx.push_bytes(head)
     let trace = d.trace.clone()
+    let whose = d.whose.clone()
     let client = std.mem.replace(mut d.client, Client { rx, is_inner: true })
     let found = inner_call(mut d)
     d.client = client
     d.trace = trace
+    d.whose = whose
     found
 }

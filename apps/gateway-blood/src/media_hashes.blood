@@ -330,6 +330,7 @@ priv fn watch_through(mut d: gateway.desk.Desk) needs { gateway.desk.Host } {
             (try m.reels.remove(0)).ok()
         }
         let .Some(reel) = next else { return }
+        d.whose = gateway.refused_url.whose_at(reel.owner.endpoint, reel.owner.organization_id)
         let row = if now > reel.since_ns + VIDEO_WAIT_NS {
             without(reel.owner, reel.film, "skipped_busy")
         } else {
@@ -406,10 +407,14 @@ pub fn open_video(mut d: gateway.desk.Desk, video: Video, until_ns: u64, most: u
         .Generated { rows, trace: own } => gateway.videos_read.open_whole(mut d, rows, until_ns, own)?,
         .Url(url) => {
             let left_ms = std.u64.saturating_sub(until_ns, gateway.desk.now_ns(d)) / 1_000_000
-            let request = gateway.desk.Request { url: url.clone(), guard: if d.cfg.pictures.guards { .Content } else { .Provider }, trace: trace.clone(), total_ms: .Some(left_ms) }
+            let request = gateway.desk.Request { url: url.clone(), guard: if d.cfg.pictures.guards { .Content } else { .Provider }, is_quiet: true, trace: trace.clone(), total_ms: .Some(left_ms) }
             gateway.desk.fetch(mut d, move request) catch {
                 gateway.desk.Left {} => fail gateway.desk.Left {},
-                _ => fail NoVideo {},
+                failed => {
+                    // TypeScript says it of a URL that was requested, and keeps quiet about one that failed the check before.
+                    if failed.refused is .Some(why) && why.reason is .Login | .Redirect { gateway.desk.tell_refusal(d, why) }
+                    fail NoVideo {}
+                },
             }
         },
     }

@@ -52,8 +52,8 @@ pub fn make(mut d: gateway.desk.Desk, way: Way, order: gateway.videos_bodies.Ord
     let access = gateway.videos_keys.access_of(d, way.held, way.request_id, way.output_uri) catch { refusal => fail refused(refusal) }
     let links = links_of(mut d, way, access, order, deployment)?
     if access.provider == "google-ai-studio" {
-        if order.source is .Some(source) { check_link(mut d, source.url, "Invalid video URL")? }
-        for url in order.videos { check_link(mut d, url, "Invalid video URL")? }
+        if order.source is .Some(source) { check_link(mut d, source.url)? }
+        for url in order.videos { check_link(mut d, url)? }
     }
     let sent = gateway.videos_bodies.build(order, deployment, d.catalogue.video_sizes, access, links) catch {
         gateway.videos_bodies.BadUrl {} => fail bad_url(),
@@ -90,19 +90,18 @@ pub fn settled(answer: gateway.value.Value) -> gateway.value.Value {
 
 // Links
 
-/// `assertSafeUserContentUrl`: why nobody may be sent there.
-pub fn why_unsafe(mut d: gateway.desk.Desk, url: str) -> Option<gateway.desk.Unsafe> needs { gateway.desk.Host } {
-    if !d.world.video.guards || url.starts_with("data:") { return .None }
-    if gateway.url.unsafe_reason(url, "Content URL") is .Some(message) { return .Some(gateway.desk.Unsafe { message }) }
-    let .Some(parsed) = gateway.url.parse(url) else { return .None }
-    gateway.desk.assert_resolved_host_safe(mut d, parsed.hostname(), "Content URL") catch { gateway.desk.Unsafe { message, is_transient } => return .Some(gateway.desk.Unsafe { message, is_transient }) }
-    .None
+/// `assertVideoInputUrl`: refuses a link nobody may be sent to.
+pub fn assert_link(mut d: gateway.desk.Desk, url: str, prefix: str = "") needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    if !url.starts_with("data:") && gateway.desk.why_unsafe(mut d, url) is .Some(why) { fail refuse_link(d, why, prefix) }
+}
+
+pub fn refuse_link(d: gateway.desk.Desk, why: gateway.refused_url.Why, prefix: str = "") -> gateway.auth.Refusal needs { gateway.desk.Host } {
+    gateway.desk.tell_refusal(d, why)
+    gateway.auth.Refusal { status: 400, message: "$prefix${gateway.refused_url.MESSAGE}" }
 }
 
 /// A link the provider is going to follow itself.
-priv fn check_link(mut d: gateway.desk.Desk, url: str, what: str) needs { gateway.desk.Host } fails { Unmade } {
-    if why_unsafe(mut d, url) is .Some(why) { fail refused(gateway.auth.Refusal { status: 400, message: "$what: ${why.message}" }) }
-}
+priv fn check_link(mut d: gateway.desk.Desk, url: str, prefix: str = "") needs { gateway.desk.Host } fails { Unmade } { assert_link(mut d, url, prefix) catch { refusal => fail refused(refusal) } }
 
 /// The pictures as links, for AtlasCloud, which takes nothing else: those the client has as links, and the others uploaded.
 priv fn links_of(mut d: gateway.desk.Desk, way: Way, access: gateway.videos_bodies.Access, order: gateway.videos_bodies.Order, deployment: gateway.videos_catalogue.Deployment) -> gateway.videos_bodies.Links
@@ -121,7 +120,7 @@ priv fn links_of(mut d: gateway.desk.Desk, way: Way, access: gateway.videos_bodi
     if !gateway.videos_bodies.wants_links(order, deployment) { return links }
     if gateway.videos_bodies.refuse_unlinked(deployment, way.first.is_some(), way.last.is_some(), way.references.len(), order.audios) is .Some(refusal) { fail refused(refusal) }
     if deployment.shape is .Fabric {
-        if order.audios.get_view(0) is .Some(audio) { check_link(mut d, audio, "Invalid audio URL")? }
+        if order.audios.get_view(0) is .Some(audio) { check_link(mut d, audio)? }
         links.references = linked(mut d, way, access, [frame(way.references.get_cloned(0) ?? "", order.references.get_cloned(0))])?
         return links
     }
@@ -131,7 +130,7 @@ priv fn links_of(mut d: gateway.desk.Desk, way: Way, access: gateway.videos_bodi
     if way.first is .Some(_) { links.first = urls.get_cloned(0) }
     if way.last is .Some(_) { links.last = urls.get_cloned(1) }
     for at in 2..urls.len() { links.references.push(urls[at].clone()) }
-    if deployment.shape is .KlingOmni && order.mode is .Reference && order.videos.get_view(0) is .Some(video) { check_link(mut d, video, "Invalid reference video URL")? }
+    if deployment.shape is .KlingOmni && order.mode is .Reference && order.videos.get_view(0) is .Some(video) { check_link(mut d, video)? }
     links
 }
 
@@ -153,7 +152,7 @@ priv fn linked(mut d: gateway.desk.Desk, way: Way, access: gateway.videos_bodies
         let url = frames[at].url
         urls.push(url.clone())
         if gateway.videos_bodies.is_https(url) {
-            check_link(mut d, url, "Invalid image URL")?
+            check_link(mut d, url, "Invalid image input: ")?
         } else if frames[at].picture is .Some(picture) {
             let sent = gateway.videos_bodies.upload(access, picture) catch { gateway.videos_bodies.BadUrl {} => fail bad_url() }
             tasks.push(.Call(request_of(d, way, sent)?))
@@ -232,6 +231,7 @@ priv fn told(d: gateway.desk.Desk, way: Way, url: str, reply: gateway.tasks.Repl
 
 /// What `app.onError` makes of a call that did not get through: `isUpstreamTermination` or our own failure.
 priv fn unreached(failed: gateway.desk.Failed) -> Unmade {
+    if failed.refused is .Some(_) { return Unmade { trouble: .Unreached { answer: gateway.refuse.refused_base_url(), why: gateway.refused_url.MESSAGE } } }
     let as_logged = failed.as_failure()
     let is_cut = failed.is_too_large || gateway.failure.is_termination(as_logged)
     let answer = if is_cut { gateway.auth.Refusal { status: 502, message: "Upstream connection terminated" } } else { gateway.refuse.unexpected() }

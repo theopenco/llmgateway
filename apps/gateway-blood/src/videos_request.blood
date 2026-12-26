@@ -69,13 +69,7 @@ pub fn check(body: gateway.value.Value, sizes: Vec<gateway.videos_catalogue.Size
     if issues.is_empty() { .Right(ask_of(parsed.value)) } else { .Wrong(issues) }
 }
 
-priv fn fits(name: str, value: gateway.value.Value) -> bool {
-    match value {
-        .Text(text) => name != "https" || gateway.videos_bodies.is_https(text),
-        .Number(x) => name != "no zero" || x != 0.0,
-        _ => true,
-    }
-}
+priv fn fits(name: str, value: gateway.value.Value) -> bool { if value is .Number(x) { name != "no zero" || x != 0.0 } else { true } }
 
 /// The `superRefine` of the schema.
 priv fn judge_together(mut issues: Vec<gateway.zod.Issue>, body: gateway.value.Value, sizes: Vec<gateway.videos_catalogue.Size>, previews: Vec<str>) {

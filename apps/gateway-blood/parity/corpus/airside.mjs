@@ -14,6 +14,7 @@ import { casesWith, headersFor } from "../lib/cases.mjs";
 import { encodeRequest } from "../lib/client.mjs";
 import { ciphertextOf, orgId, SECRET, token, upsert } from "../lib/seed.mjs";
 import { WORKTREE } from "../lib/stack.mjs";
+import { REQUESTED } from "./refused.mjs";
 
 const { add } = casesWith({ env: "all" });
 const PATH = "/v1/internal/airside/inference";
@@ -1046,6 +1047,17 @@ proves("not-asked", {
 });
 proves("no-format", { ...inactive, payload: { responseFormat: undefined } });
 proves("no-mapping", { ...inactive, payload: { proofMappingId: undefined } });
+
+// Addresses nobody may go to --------------------------------------------------------------------
+
+for (const [place, origin] of Object.entries(REQUESTED)) {
+	call(`guarded/${place}`, {
+		env: "guarded",
+		payload: { endpoint: `${origin}/v1/chat/completions` },
+		expect: 502,
+		coldOnly: true,
+	});
+}
 
 // In the EU -------------------------------------------------------------------------------------
 

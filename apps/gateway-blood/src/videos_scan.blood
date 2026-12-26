@@ -2,9 +2,6 @@
 /// classifier or provider sees them, and their hashes kept (`videos.ts` with `image-safety.ts` and `video-safety.ts`).
 namespace gateway.videos_scan
 
-/// `VIDEO_URL_VALIDATION_TIMEOUT_MS`.
-priv const ADDRESSES_MS: u64 = 5_000
-
 pub struct Subject {
     pub organization: gateway.account.Organization,
     pub about: gateway.videos_log.About,
@@ -128,17 +125,10 @@ priv fn films_of(videos: Vec<str>) -> Vec<gateway.media_hashes.Film> {
     films
 }
 
-/// A video whose address is not for everybody is refused here, and not sent on because its scan failed. DNS has as long as a scan.
+/// A video whose address is not for everybody is refused here, and not sent on because its scan failed.
 priv fn refuse_address(mut d: gateway.desk.Desk, videos: Vec<str>) -> Option<gateway.auth.Refusal> needs { gateway.desk.Host } {
-    gateway.desk.hurry(mut d, ADDRESSES_MS)
-    let found: Option<gateway.desk.Unsafe> = .None
-    for url in videos {
-        found = gateway.videos_call.why_unsafe(mut d, url)
-        if found is .Some(_) { break }
-    }
-    if !gateway.desk.in_time(mut d) { found = .Some(gateway.desk.Unsafe { message: "Video URL validation timed out", is_transient: true }) }
-    let .Some(why) = found else { return .None }
-    .Some(gateway.auth.Refusal { status: if why.is_transient { 503 } else { 400 }, message: "Invalid video URL: ${why.message}" })
+    for url in videos { gateway.videos_call.assert_link(mut d, url) catch { refusal => return .Some(refusal) } }
+    .None
 }
 
 /// `recordImageHashes` and `recordVideoHashes`.

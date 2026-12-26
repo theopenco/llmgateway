@@ -13,8 +13,9 @@ pub struct Job {
     /// The room there is for it. A customer's own server picks the URLs of its answer, and with them how much lands in
     /// the memory all requests share.
     pub most_bytes: Option<u64> = .None,
-    /// The trace of the chat.
+    /// The trace of the chat, and whose it is.
     pub trace: Option<gateway.trace.Trace> = .None,
+    pub whose: gateway.refused_url.Whose = gateway.refused_url.Whose {},
 }
 
 pub struct Outcome {
@@ -30,19 +31,23 @@ priv const BETWEEN_MS: u64 = 1_000
 /// What came of one try.
 priv enum Try {
     Got(gateway.contents_fetch.Picture),
-    /// The host may have it in a moment.
-    Later,
+    /// The host may have it in a moment. If this was the last try, the process log hears why its URL was refused.
+    Later(Option<gateway.refused_url.Why>),
     Never,
 }
 
 pub fn run(mut d: gateway.desk.Desk, job: Job) -> Outcome needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    d.whose = job.whose.clone()
     let tries: u64 = 0
     loop {
         tries += 1
         match move once(mut d, job)? {
             .Got(picture) => return Outcome { at: job.at, url: .Some(data_url(picture)), size: picture.bytes.len() },
             .Never => return Outcome { at: job.at },
-            .Later => if tries == TRIES { return Outcome { at: job.at } },
+            .Later(why) => if tries == TRIES {
+                if why is .Some(refused) { gateway.desk.tell_refusal(d, refused) }
+                return Outcome { at: job.at }
+            },
         }
         gateway.desk.pause(mut d, BETWEEN_MS)?
     }
@@ -53,22 +58,29 @@ priv fn once(mut d: gateway.desk.Desk, job: Job) -> Try needs { gateway.desk.Hos
         url: job.url.clone(),
         guard: if job.guards { .Content } else { .Provider },
         redirects: .Shown,
+        is_quiet: true,
         trace: job.trace.clone(),
         total_ms: .Some(job.timeout_ms),
     }
     let res = gateway.desk.fetch(mut d, move request) catch {
         gateway.desk.Left {} => fail gateway.desk.Left {},
-        // An address nobody should be sent to stays one.
-        failed => return if job.guards && (failed.refused.is_some() || failed.cause is .Unresolved) { .Never } else { .Later },
+        failed => {
+            let .Some(why) = failed.refused else { return if job.guards && failed.in_lookup { .Never } else { .Later(.None) } }
+            // Those are found out by asking.
+            if why.reason is .Login | .Redirect { return .Later(.Some(why.clone())) }
+            // An address nobody should be sent to stays one.
+            gateway.desk.tell_refusal(d, why)
+            return .Never
+        },
     }
     if !res.ok() {
         let status = res.status
         gateway.desk.abandon(mut d, mut res)
         // A server that spreads its files may not have this one everywhere yet. `fetch` fails on a redirect.
-        return if status == 404 || status >= 500 || gateway.retry.is_redirect(status.to_u64()) { .Later } else { .Never }
+        return if status == 404 || status >= 500 || gateway.retry.is_redirect(status.to_u64()) { .Later(.None) } else { .Never }
     }
     let picture = read(mut d, mut res, job.most_bytes) catch { gateway.desk.Left {} => fail gateway.desk.Left {} }
-    if picture is .Later | .Never { gateway.desk.abandon(mut d, mut res) }
+    if picture is .Later(_) | .Never { gateway.desk.abandon(mut d, mut res) }
     picture
 }
 
@@ -79,7 +91,7 @@ priv fn read(mut d: gateway.desk.Desk, mut res: gateway.desk.Response, most: Opt
     loop {
         let piece = gateway.desk.read_some(mut d, mut res, mut bytes) catch {
             gateway.desk.Left {} => fail gateway.desk.Left {},
-            _ => return .Later,
+            _ => return .Later(.None),
         }
         if bytes.len() > room { return .Never }
         if piece is .End { break }

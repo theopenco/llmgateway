@@ -31,7 +31,7 @@ pub enum Cause {
     Unsecured,
     /// The provider answered 407, which `fetch` takes for a proxy's.
     Proxied,
-    /// A host an organization named stands for an address of an internal network.
+    /// The URL is somebody else's choice and not one to call, see [[gateway.refused_url]].
     Blocked,
     /// An answer from such a host is larger than what is held of one, in megabytes.
     TooLarge(f64),
@@ -110,7 +110,7 @@ priv fn node_error(cause: Cause, before_head: bool, peer: Peer) -> (str, str) {
         ),
         .Unsecured => ("ECONNRESET", "Error: Client network socket disconnected before secure TLS connection was established (code: ECONNRESET)"),
         .Proxied => ("", "Error: "),
-        .Blocked => ("EACCES", "Error: URL host ${peer.host} resolves to a disallowed address (${peer.address}) (code: EACCES)"),
+        .Blocked => ("", ""),
         _ => ("UND_ERR_SOCKET", "SocketError: other side closed (code: UND_ERR_SOCKET)"),
     }
 }
@@ -139,6 +139,7 @@ pub fn unconnected(cause: Cause, peer: Peer) -> gateway.retry.Failed {
     if cause is .TimedOut {
         return gateway.retry.Failed { stage: .Connect, timed_out: true, status: 0, status_text: "TimeoutError", text: TIMEOUT, reason: .UpstreamError }
     }
+    if cause is .Blocked { return unsent(gateway.refused_url.MESSAGE, .None, gateway.refused_url.NAME) }
     let (_, why) = node_error(cause, true, peer)
     gateway.retry.Failed { stage: .Connect, status: 0, status_text: "TypeError", text: "fetch failed", reason: .UpstreamError, why: .Some(why) }
 }

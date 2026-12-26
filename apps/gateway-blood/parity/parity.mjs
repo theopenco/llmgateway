@@ -160,10 +160,9 @@ const ENVIRONMENTS = {
 		GATEWAY_SPEND_HOLD_MODE: "enforce",
 	},
 	// As in production: hosts that customers name are checked. Nothing is redirected.
-	guarded: {
-		ALLOW_INSECURE_PROVIDER_URLS: "false",
-		MAX_STREAMING_BUFFER_MB: 1,
-	},
+	guarded: { ALLOW_INSECURE_PROVIDER_URLS: "false" },
+	// Little is held of an answer from a host a customer names.
+	bounded: { MAX_STREAMING_BUFFER_MB: 1 },
 	// The same for videos, with a bucket for those of the platform's own Google project.
 	filmed: {
 		...providerEnvironment({ keys: 2 }),
@@ -295,6 +294,7 @@ ENVIRONMENTS["scanned-europe"] = {
 const CALLED_DIRECTLY = new Set([
 	"openai",
 	"guarded",
+	"bounded",
 	"browsers",
 	"hop",
 	"unsigned",

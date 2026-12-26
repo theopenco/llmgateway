@@ -279,7 +279,7 @@ priv fn asks_project(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
     c.attempt.then = then
     gateway.chat.to(r, mut c, .VertexProject)
     let trace = gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: c.sampled }
-    gateway.errands.send(mut r, f, .Project(gateway.vertex_project.Ask { base: base.clone(), key: key.credential.key.clone(), trace }))
+    gateway.errands.send(mut r, f, .Project(gateway.vertex_project.Ask { base: base.clone(), key: key.credential.key.clone(), is_guarded: r.video.guards && endpoint.guarded, trace }))
     true
 }
 
@@ -475,6 +475,12 @@ priv fn call(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
     c.canceled.is_called = false
     c.attempt.asked_ns = r.now_ns
     if c.chain.is_on() && gave_up(mut r, mut c, f) { return }
+    let refusal: Option<gateway.refused_url.Why> = if is_checked(r, c) && c.attempt.endpoint is .Some(endpoint) { endpoint.refusal.clone() } else { .None }
+    if refusal is .Some(why) {
+        ready(mut r, mut c)
+        refuse_url(mut r, mut c, f, why)
+        return
+    }
     if c.attempt.endpoint is .Some(endpoint) && endpoint.fault is .Some(fault) {
         ready(mut r, mut c)
         failed(mut r, mut c, f, gateway.failure.unsent(fault.text, fault.why))
@@ -528,16 +534,21 @@ pub fn on_address(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
             send(mut r, mut c, f)
         } else {
             ready(mut r, mut c)
-            let origin = origin_of(mut r, c)
-            let peer = peer_of(r, c)
-            let is_blocked = false
-            if origin != gateway.server.NONE && r.origins[origin].blocked.clone() is .Some(address) {
-                is_blocked = true
-                peer.address = address
+            if is_checked(r, c) {
+                let origin = origin_of(mut r, c)
+                let why = r.origins[origin].refusal.clone() ?? gateway.refused_url.late(r.origins[origin].host)
+                refuse_url(mut r, mut c, f, why)
+            } else {
+                failed(mut r, mut c, f, gateway.failure.unconnected(.Unresolved, peer_of(r, c)))
             }
-            failed(mut r, mut c, f, gateway.failure.unconnected(if is_blocked { .Blocked } else { .Unresolved }, peer))
         }
     }
+}
+
+/// The base URL of the key is not one to call. The provider is as good as down for the request.
+priv fn refuse_url(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, why: gateway.refused_url.Why) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.chat_journal.tell(mut r, c, why.line(gateway.refused_url.whose_at("chat", c.organization_id)))
+    failed(mut r, mut c, f, gateway.failure.unconnected(.Blocked, gateway.failure.Peer {}))
 }
 
 priv fn peer_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.failure.Peer {
@@ -793,7 +804,14 @@ pub fn on_head(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, l: u64, 
     }
     if gateway.retry.is_redirect(head.status.to_u64()) {
         gateway.server.drop_link(mut r, l)
-        failed(mut r, mut c, f, gateway.retry.redirected())
+        if is_checked(r, c) {
+            c.attempt.status = 0
+            c.attempt.status_text = ""
+            let host: str = if c.attempt.endpoint is .Some(endpoint) { endpoint.host.clone() } else { "" }
+            refuse_url(mut r, mut c, f, gateway.refused_url.at(.Redirect, host))
+        } else {
+            failed(mut r, mut c, f, gateway.retry.redirected())
+        }
         return
     }
     let is_empty = r.links[l].framing is .Empty

@@ -302,15 +302,19 @@ priv fn takes_formats(model: str, images: gateway.images_catalogue.Images, now_m
 
 // The pictures of an edit
 
-/// The first picture that is neither an https URL nor base64 of a picture.
+/// The first picture that is neither a URL nor base64 of a picture. Those with another scheme than https are refused later, in
+/// the words for all URLs.
 pub fn unusable_picture(ask: Ask) -> Option<Refused> {
     for at in 0..ask.pictures() {
         let url = ask.picture(at)
-        if is_https(url) || is_base64_picture(url) { continue }
+        if is_https(url) || is_base64_picture(url) || gateway.refused_url.has_other_scheme(url) { continue }
         return .Some(bad("images[$at].image_url must be an https URL or a base64 data URL"))
     }
     .None
 }
+
+/// Why such a picture is refused.
+pub fn why_refused(url: str) -> Option<gateway.refused_url.Why> { if gateway.refused_url.has_other_scheme(url) { gateway.refused_url.of_text(url) } else { .None } }
 
 pub fn invalid_picture(at: u64, why: str) -> Refused { bad("images[$at].image_url is invalid: $why") }
 

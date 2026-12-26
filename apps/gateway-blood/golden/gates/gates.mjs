@@ -199,9 +199,9 @@ const LISTS = [
 	"*",
 	"https://*.example.com",
 ];
+const APP = ["https://app.example.com", "http://app.example.com"];
 const ORIGINS = [
-	"https://app.example.com",
-	"http://app.example.com",
+	...APP,
 	"https://a.chat.example",
 	"https://chat.example",
 	"https://.chat.example",
@@ -221,9 +221,7 @@ const browsers = [];
 for (const list of LISTS) {
 	process.env.GATEWAY_CORS_ORIGINS = list;
 	for (const origin of ORIGINS) {
-		for (const requested of origin.endsWith("app.example.com")
-			? REQUESTED
-			: [undefined]) {
+		for (const requested of APP.includes(origin) ? REQUESTED : [undefined]) {
 			const app = new Hono();
 			app.use("*", corsMiddleware);
 			app.get("/", (c) => c.text("ok"));

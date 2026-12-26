@@ -10,6 +10,7 @@ import { exportSchemas } from "../zod/export.mjs";
 const { WT, TESTDATA } = process.env;
 process.env.NODE_ENV = "development";
 process.env.LOG_LEVEL = "fatal";
+delete process.env.ALLOW_INSECURE_PROVIDER_URLS;
 for (const name of Object.keys(process.env)) {
 	if (name.startsWith("LLM_") || name.startsWith("REALTIME_")) {
 		delete process.env[name];
@@ -200,6 +201,7 @@ for (const { entry, kind } of chosen.values()) {
 				{
 					match,
 					sessionType: kind,
+					organization: { id: "org" },
 					providerKey: own,
 					managedKey: managed,
 					configIndex: index,

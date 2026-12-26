@@ -309,7 +309,7 @@ priv fn take_news(mut r: gateway.server.Reactor, w: gateway.desk.World)
         count_work(mut r, w, true)
         match move done {
             .Rows { fetch, gen, rows, reached, trouble } => gateway.reads.on_done(mut r, fetch, gen, rows, reached, trouble),
-            .Address { origin, addrs, .. } => gateway.server.on_address(mut r, origin, addrs),
+            .Address { origin, addrs, fault } => gateway.server.on_address(mut r, origin, addrs, fault),
             .Errand { slip, outcome } => gateway.flight.on_errand(mut r, slip, move outcome),
             .Client { fd, rx } => {
                 gateway.server.take_back(mut r, fd, rx)

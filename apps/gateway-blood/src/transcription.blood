@@ -95,8 +95,11 @@ priv fn admitted(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move ask: g
     if gateway.transcripts.unsupported(provider, ask.options) is .Some(name) {
         return .Out(gateway.transcript_form.Wrong { message: "Parameter `$name` is not supported by ${ask.model}", param: .Some(name), code: "unsupported_parameter" })
     }
-    if ask.options.url is .Some(url) && why_unsafe(mut d, url)? is .Some(why) {
-        return .Out(gateway.transcript_form.Wrong { message: "Invalid audio URL: $why", param: .Some("url"), code: "invalid_url" })
+    if ask.options.url is .Some(url) && why_unsafe(mut d, url) is .Some(why) {
+        // Nobody has asked yet who pays.
+        if gateway.svc_account.find_project_by_id(mut d, key.project_id)? is .Some(project) { d.whose.organization_id = project.organization_id.clone() }
+        gateway.desk.tell_refusal(d, why)
+        return .Out(gateway.transcript_form.Wrong { message: gateway.refused_url.MESSAGE, param: .Some("url"), code: "invalid_url" })
     }
     let source = gateway.svc_account.validate_source(gateway.svc_account.header(c, "x-source"), gateway.svc_account.header(c, "http-referer"))?
 
@@ -129,20 +132,12 @@ priv fn admitted(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move ask: g
     })
 }
 
-/// Why the provider must not be sent to that URL, which it fetches itself. When DNS is down, that is not the client's fault.
-priv fn why_unsafe(mut d: gateway.desk.Desk, url: str) -> Option<str> needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+/// Why the provider must not be sent to that URL, which it fetches itself.
+priv fn why_unsafe(mut d: gateway.desk.Desk, url: str) -> Option<gateway.refused_url.Why> needs { gateway.desk.Host } {
     let start = std.text.ascii_lower_str(gateway.halves.first_units(url, 8))
-    if !start.starts_with("https://") && !start.starts_with("http://") { return .Some("Content URL must use https") }
-    if !d.world.video.guards { return .None }
-    if gateway.url.unsafe_reason(url, "Content URL") is .Some(why) { return .Some(why) }
-    let .Some(parsed) = gateway.url.parse(url) else { return .None }
-    gateway.desk.assert_resolved_host_safe(mut d, parsed.hostname(), "Content URL") catch {
-        gateway.desk.Unsafe { message, is_transient, .. } => {
-            if is_transient { fail gateway.auth.Refusal { status: 503, message } }
-            return .Some(message)
-        },
-    }
-    .None
+    if start.starts_with("https://") || start.starts_with("http://") { return gateway.desk.why_unsafe(mut d, url) }
+    let host: Option<str> = if gateway.url.parse(url) is .Some(parsed) { .Some(parsed.hostname()) } else { .None }
+    .Some(gateway.refused_url.Why { reason: .NotHttps, host })
 }
 
 // Keys

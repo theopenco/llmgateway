@@ -104,21 +104,6 @@ test "forms are refused or taken as TypeScript does" {
     }
 }
 
-test "addresses are turned away as assertSafeContentUrl does it" {
-    provide { std.sys.Host } {
-        let urls = cells(gateway.value.parse(std.sys.Fs.read_text("testdata/audio-urls.json")?)?)
-        assert urls.len() > 80
-        for entry in urls {
-            let case = cells(entry)
-            let url = text(case[0])
-            std.test.assert_eq(url, gateway.url.unsafe_reason(url, "Content URL") ?? "null", maybe(case[1]) ?? "null")
-            if case[1] is .Text(_) { continue }
-            let host: str = if gateway.url.parse(url) is .Some(parsed) { parsed.hostname() } else { "" }
-            std.test.assert_eq("$url host", host, text(case[2]))
-        }
-    }
-}
-
 test "transcriptions cost what they cost in TypeScript" {
     provide { std.sys.Host } {
         let catalogue = gateway.catalogue.parse(std.bytes.of_str(std.sys.Fs.read_text("catalogue.json")?))?

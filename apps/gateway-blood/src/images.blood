@@ -143,6 +143,7 @@ priv fn find_caller(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, mut who:
     let .Some(project) = gateway.svc_account.find_project_by_id(mut d, key.project_id)? else { return }
     if project.status == "deleted" { return }
     let organization = gateway.svc_account.find_organization_by_id(mut d, project.organization_id)?
+    d.whose.organization_id = project.organization_id.clone()
     let retains = if organization is .Some(found) { gateway.svc_account.retains(d, found, key) } else { false }
     who = .Somebody(Caller { key: key.clone(), project: project.clone(), organization: organization.clone(), request_id: gateway.svc_log.request_id_of(mut d, mut c), retains })
 }
@@ -198,7 +199,11 @@ priv fn fetched(mut d: gateway.desk.Desk, c: gateway.desk.Call, ask: gateway.ima
         let url = ask.picture(at)
         let picture = read_here(url) catch { gateway.contents.Refused { message, .. } => fail gateway.images_request.invalid_picture(at, message).refusal }
         if picture.is_none() {
-            gateway.contents.check_address(url, is_production) catch { gateway.contents.Refused { message, .. } => fail gateway.images_request.invalid_picture(at, message).refusal }
+            if gateway.images_request.why_refused(url) is .Some(why) {
+                gateway.desk.tell_refusal(d, why)
+                fail gateway.images_request.invalid_picture(at, gateway.refused_url.MESSAGE).refusal
+            }
+            gateway.contents_fetch.check_address(d, url, is_production) catch { gateway.contents.Refused { message, .. } => fail gateway.images_request.invalid_picture(at, message).refusal }
             tasks.push(.Picture(gateway.contents_fetch.Job {
                 remote: gateway.contents.Remote { url: url.to_owned(), step: 0, part: at },
                 limits: limits(is_production),

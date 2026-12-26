@@ -1836,6 +1836,7 @@ priv fn ask_image_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs
 
 /// The slot comes before a look at what the model can do.
 priv fn after_image_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.image_slot.lend(mut r, mut c, f)
     if c.refusal is .None { gateway.plan_gate.check_model(r, mut c) }
     if c.refusal is .Some(_) || gateway.choice.refuses_abilities(r, mut c) {
         advance(mut r, mut c, f)

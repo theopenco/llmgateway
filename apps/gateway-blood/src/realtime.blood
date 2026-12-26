@@ -74,6 +74,9 @@ pub struct About {
     pub limits: Limits = Limits {},
 }
 
+/// For the lines about URLs a session is refused.
+pub fn About.whose(about: About) -> gateway.refused_url.Whose { gateway.refused_url.whose_at("realtime", about.organization_id) }
+
 /// The settings of sessions, from the environment.
 pub struct Limits {
     pub max_session_ms: i64 = 3_600_000,

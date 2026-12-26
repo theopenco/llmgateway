@@ -363,7 +363,7 @@ priv fn pictures(s: Stage, found: std.json.DocNode) -> gateway.realtime.Answer f
     let allowance = gateway.realtime_images.Allowance.new()
     for at in 0..s.pictures.len() {
         let picture = try {
-            if !gateway.realtime_images.is_usable(s.pictures[at]) { fail gateway.realtime_images.not_usable() }
+            gateway.realtime_images.check(s.pictures[at])?
             let mime: str = "image/png"
             let data: str = "iVBORw0KGgo="
             if found.at(at) is .Some(node) {
@@ -387,7 +387,7 @@ priv fn tools(s: Stage, found: std.json.DocNode) -> gateway.realtime.Answer {
     let refusal = seen.refusal
     for at in 0..seen.hosts.len() {
         if found.at(at) is .Some(node) && !(node.as_bool() ?? true) {
-            refusal = .Some(gateway.realtime_tools.not_public())
+            refusal = .Some(gateway.realtime_tools.not_public(gateway.refused_url.late(seen.hosts[at])))
             break
         }
     }

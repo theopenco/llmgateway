@@ -19,7 +19,7 @@ pub fn World.ask_address(w: World, move lookup: gateway.pg_lane.Lookup) {
 }
 
 /// Looks up what callers have named until the queue closes.
-priv fn look_up_strangers(w: World) needs { std.sys.Dns } {
+priv fn look_up_strangers(w: World) needs { std.sys.Dns, std.sys.Clock } {
     loop {
         let lookup: gateway.pg_lane.Lookup = w.strange_names.recv() catch { std.sync.ChannelClosed {} => return }
         let site = site_of(lookup.host)

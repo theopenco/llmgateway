@@ -194,8 +194,9 @@ priv fn message_in(why: str) -> str {
 }
 
 /// `upstreamFailureBody`
-pub fn failure_body(is_late: bool) -> str {
-    "{\"error\":{\"message\":\"${if is_late { "The provider endpoint did not respond within 300 seconds." } else { "The request to the provider endpoint failed." }}\"}}"
+pub fn failure_body(is_late: bool, is_refused: bool = false) -> str {
+    let message = if is_late { "The provider endpoint did not respond within 300 seconds." } else if is_refused { gateway.refused_url.MESSAGE.clone() } else { "The request to the provider endpoint failed." }
+    "{\"error\":{\"message\":\"$message\"}}"
 }
 
 /// The id a carrier gives the proof it has kept.

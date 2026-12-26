@@ -138,6 +138,8 @@ pub struct Endpoint {
     pub is_wide: bool = false,
     /// Set when nothing can be sent there.
     pub fault: Option<Fault> = .None,
+    /// Why nobody goes there where hosts are checked. Only for a base URL that comes with the key.
+    pub refusal: Option<gateway.refused_url.Why> = .None,
     /// The model name in the body.
     pub model: str,
     /// An organization named the host, so its address has to be checked before connecting.
@@ -221,6 +223,7 @@ pub fn resolve(
         projectless: if asks_project && !target.is_nowhere && url.contains("/v1/publishers/google/models/") && !is_regional(target.host) { .Some(host) } else { .None },
         is_wide: !is_plain,
         fault,
+        refusal: if (credential.base_url ?? "").is_empty() { .None } else { gateway.refused_url.of_request(url) },
         secure: target.secure,
         host: target.host.clone(),
         port: target.port,

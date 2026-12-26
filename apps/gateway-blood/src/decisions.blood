@@ -345,7 +345,7 @@ priv fn load(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, mut album: gate
             album.take(image.mime, if image.encoded is .Some(text) { text.clone() } else { wanted.url[image.from..image.to].clone() })?
             continue
         }
-        gateway.contents.check_address(wanted.url, settings.is_production) catch { gateway.contents.Refused { message, .. } => fail unusable(message) }
+        gateway.contents_fetch.check_address(d, wanted.url, settings.is_production) catch { gateway.contents.Refused { message, .. } => fail unusable(message) }
         let trace = gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: gateway.ids.is_sampled(d.cfg.sampled_below, c.trace_id) }
         let picture = gateway.contents_fetch.fetch(mut d, wanted.url, limits, std.num.min(settings.fetch_timeout_ms, left.to_u64()), if settings.guards { .Content } else { .Provider }, .Some(trace)) catch {
             gateway.desk.Left {} => {

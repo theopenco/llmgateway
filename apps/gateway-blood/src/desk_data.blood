@@ -132,7 +132,8 @@ priv fn send_redis(mut d: Desk, is_storage: bool, tx: std.bytes.Bytes, count: u6
 
 priv fn dial_redis(mut d: Desk, is_storage: bool, until_ns: u64) -> Option<i32> needs { Host } {
     let to = if is_storage { d.cfg.storage_redis.clone() } else { d.cfg.redis.clone() }
-    let fd: i32 = open_socket(mut d, addresses(mut d, to.host, to.port, until_ns) ?? [], until_ns, false) catch { _ => return .None }
+    let addrs: Vec<std.sys.SocketAddr> = if addresses(mut d, to.host, to.port, until_ns, false) is .Some(found) { found.addrs.clone() } else { [] }
+    let fd: i32 = open_socket(mut d, addrs, until_ns, false) catch { _ => return .None }
     let hello = std.bytes.Bytes.new()
     let due: u64 = 0
     if to.password.len() > 0 {

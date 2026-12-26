@@ -10,11 +10,17 @@ pub fn open(mut d: gateway.desk.Desk, about: gateway.realtime.About, access: gat
         _ => ?,
     }
     let is_guarded = target.is_guarded && d.cfg.realtime.guards_addresses
-    if is_guarded && !gateway.realtime_target.is_safe(target) { fail gateway.realtime_target.unsafe_url() }
+    if is_guarded && gateway.realtime_target.why_unsafe(target) is .Some(why) {
+        gateway.desk.tell_refusal(d, why)
+        fail gateway.realtime_target.unsafe_url()
+    }
     let headers = [gateway.desk.Header { name: header.0.clone(), value: header.1.clone() } for header in target.headers]
     gateway.desk.open_socket_to(mut d, target.url, headers, is_guarded, d.cfg.realtime.handshake_ms.to_u64()) catch {
         gateway.desk.Unopened.Late => fail refused(504, "upstream_connect_timeout", "Realtime provider connection timed out."),
-        gateway.desk.Unopened.Private => fail gateway.realtime_target.unsafe_address(),
+        gateway.desk.Unopened.Refused(why) => {
+            gateway.desk.tell_refusal(d, why)
+            fail gateway.realtime_target.unsafe_url()
+        },
         gateway.desk.Unopened.Declined(status) => fail refused(502, "upstream_connect_failed", "Upstream provider rejected the realtime connection (status $status)."),
         gateway.desk.Unopened.Broken(message) => fail unconnected(d, about, message),
     }

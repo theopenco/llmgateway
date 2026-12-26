@@ -13,6 +13,8 @@ pub struct Job {
     pub guards: bool = true,
     /// The trace of the chat.
     pub trace: Option<gateway.trace.Trace> = .None,
+    /// Whose chat it is.
+    pub whose: Option<gateway.refused_url.Whose> = .None,
 }
 
 pub enum Outcome {
@@ -23,9 +25,10 @@ pub enum Outcome {
 
 pub fn run(mut d: gateway.desk.Desk, job: Job) -> Outcome needs { gateway.desk.Host } fails { gateway.desk.Left } {
     if gateway.contents.read_here(job.remote) is .Some(found) { return .Got(move found) }
+    if job.whose is .Some(whose) { d.whose = whose.clone() }
     let picture = fetch(mut d, job.remote.url, job.limits, job.timeout_ms, if job.guards { .Content } else { .Provider }, job.trace.clone()) catch {
-        gateway.contents.Refused { message, cause } => return .Refused(gateway.contents.Refused { message, cause }),
         gateway.desk.Left {} => fail gateway.desk.Left {},
+        refused => return .Refused(refused),
     }
     .Got(gateway.contents.Fetched { part: job.remote.part, mime: .Some(picture.mime.clone()), base64: std.enc.base64_str(picture.bytes, .Standard) })
 }
@@ -36,38 +39,57 @@ pub struct Picture {
     pub bytes: std.bytes.Bytes,
 }
 
+/// What is wrong with a picture's address before anybody looks it up. The process log hears of it too.
+pub fn check_address(d: gateway.desk.Desk, url: str, is_production: bool) needs { gateway.desk.Host } fails { gateway.contents.Refused } {
+    gateway.contents.check_address(url, is_production) catch { refused => {
+        if refused.why is .Some(why) { gateway.desk.tell_refusal(d, why) }
+        fail refused
+    } }
+}
+
 /// Fetches a picture. `guard` is another one where `ALLOW_INSECURE_PROVIDER_URLS` is set, and in tests, whose host has
 /// no certificate.
 pub fn fetch(mut d: gateway.desk.Desk, url: str, limits: gateway.contents.Limits, timeout_ms: u64, guard: gateway.desk.Guard = .Content, move trace: Option<gateway.trace.Trace> = .None) -> Picture
     needs { gateway.desk.Host }
     fails { gateway.contents.Refused, gateway.desk.Left }
 {
-    gateway.contents.check_address(url, false)?
-    let is_guarded = guard is .Content
+    check_address(d, url, false)?
     let request = gateway.desk.Request { url: url.clone(), trace, guard, redirects: .Shown, total_ms: .Some(timeout_ms) }
     let res = gateway.desk.fetch(mut d, move request) catch {
         gateway.desk.Left {} => fail gateway.desk.Left {},
-        // Without the guard nobody looks the name up before the connection.
-        failed => fail gateway.contents.Refused { message: if failed.cause is .Unresolved && !is_guarded { NO_CONNECTION } else { told(failed) } },
-    }
-    if !res.ok() && !is_redirect(res.status) { gateway.desk.tell(d, gateway.journal.warn("Failed to fetch image from URL (${res.status})").text("host", gateway.vertex_project.host_of(url))) }
-    let picture = read(mut d, mut res, limits) catch {
-        gateway.contents.Refused { message, cause } => {
-            gateway.desk.abandon(mut d, mut res)
-            fail gateway.contents.Refused { message, cause }
+        failed => {
+            if failed.refused is .Some(why) { fail gateway.contents.refused_url(why) }
+            // The time was over before DNS had answered. Without the guard nobody asks it before the connection.
+            if guard is .Content && failed.in_lookup {
+                let why = gateway.refused_url.at(.LookupFailed, place_of(url))
+                gateway.desk.tell_refusal(d, why)
+                fail gateway.contents.refused_url(why)
+            }
+            fail gateway.contents.Refused { message: told(failed) }
         },
+    }
+    if is_redirect(res.status) {
+        gateway.desk.abandon(mut d, mut res)
+        let why = gateway.refused_url.at(.Redirect, place_of(url))
+        gateway.desk.tell_refusal(d, why)
+        fail gateway.contents.refused_url(why)
+    }
+    if !res.ok() { gateway.desk.tell(d, gateway.journal.warn("Failed to fetch image from URL (${res.status})").text("host", gateway.vertex_project.host_of(url))) }
+    let picture = read(mut d, mut res, limits) catch {
         gateway.desk.Left {} => fail gateway.desk.Left {},
+        refused => {
+            gateway.desk.abandon(mut d, mut res)
+            fail refused
+        },
     }
     picture
 }
 
-/// What the caller hears about a host that did not answer, or not to the end. TypeScript tells a name server that is
-/// down for the moment from a name nobody has; the desk does not yet, so both read as the latter.
-priv fn told(failed: gateway.desk.Failed) -> str {
-    if failed.refused.is_some() || failed.cause is .Unresolved { return "Image URL is invalid or points to a disallowed host" }
-    if failed.is_late() { return TIMED_OUT }
-    NO_CONNECTION
-}
+/// `urlHostForLog`: the host with its port.
+priv fn place_of(url: str) -> str { if gateway.url.parse(url) is .Some(known) { known.host_and_port() } else { "invalid" } }
+
+/// What the caller hears about a host that did not answer, or not to the end.
+priv fn told(failed: gateway.desk.Failed) -> str { if failed.is_late() { TIMED_OUT } else { NO_CONNECTION } }
 
 priv const NO_CONNECTION: str = "Failed to fetch image: could not connect to the image host (connection or TLS error)"
 
@@ -75,7 +97,6 @@ priv fn read(mut d: gateway.desk.Desk, mut res: gateway.desk.Response, limits: g
     needs { gateway.desk.Host }
     fails { gateway.contents.Refused, gateway.desk.Left }
 {
-    if is_redirect(res.status) { fail gateway.contents.Refused { message: "URL redirects are not allowed for security reasons. Use the final URL directly.", cause: "RedirectError" } }
     if !res.ok() { fail gateway.contents.Refused { message: "Failed to fetch image: HTTP ${res.status}" } }
     // The type first: whoever sends no picture need not hear that it is too large.
     let declared = declared_type(res)

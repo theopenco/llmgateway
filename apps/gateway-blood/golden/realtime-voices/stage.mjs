@@ -15,7 +15,11 @@ export const { Decimal } = createRequire(`${root}/apps/gateway/package.json`)(
 const replaced = {
 	"../chat/tools/convert-images-to-base64.js": ["resolveImageFetchTimeoutMs"],
 	"../lib/client-abort.js": ["raceClientAbort"],
-	"@llmgateway/actions": ["processImageUrl"],
+	"@llmgateway/actions": [
+		"logRefusedUrl",
+		"processImageUrl",
+		"withRefusedUrlContext",
+	],
 	"@llmgateway/shared/url-safety-node": ["assertSafeResolvedUserUrl"],
 	"../lib/provider-rate-limit.js": ["checkProviderRateLimit"],
 	"@llmgateway/db": ["getEffectiveDiscount", "shortid"],
@@ -179,6 +183,8 @@ globalThis.stage = {
 		const [mimeType, data] = picture ?? ["image/png", "iVBORw0KGgo="];
 		return { mimeType, data };
 	},
+	logRefusedUrl: () => {},
+	withRefusedUrlContext: (_context, run) => run(),
 	// Only the signal it is raced against tells one event's lookups from another's.
 	assertSafeResolvedUserUrl: (url) => ({ lookup: url }),
 	raceClientAbort: (work, signal, controller) =>
@@ -405,6 +411,7 @@ export async function open(kind, options = {}) {
 	};
 	const providerId = { gemini: "google-ai-studio", scribe: "elevenlabs" };
 	setting.preflight = {
+		organization: { id: "org" },
 		project: { organizationId: "org", id: "project" },
 		usedMode: setting.usedMode,
 		match: {

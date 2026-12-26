@@ -5,8 +5,8 @@ namespace gateway.desk
 pub enum Unopened {
     /// Not within the time it had.
     Late,
-    /// The host of a guarded address is not a public one.
-    Private,
+    /// The address is guarded, and nobody may go there.
+    Refused(gateway.refused_url.Why),
     /// The provider answered with this status instead of switching.
     Declined(u16),
     /// Anything else, with words for the process log.
@@ -41,7 +41,7 @@ pub fn open_socket_to(mut d: Desk, url: str, headers: [Header], is_guarded: bool
     let (next, next_port, seals): (str, u16, bool) = if proxy is .Some(p) { (p.host.clone(), p.port, p.scheme is http.Scheme.Https) } else { (host, port, is_secure) }
     let (fd, session) = connect(mut d, next, next_port, seals, is_guarded, until_ns, false) catch {
         Failed { cause, peer, refused, .. } => {
-            if refused is .Some(_) { fail .Private }
+            if refused is .Some(why) { fail .Refused(why.clone()) }
             if cause is .Unanswered || std.sys.Clock.now() >= until_ns { fail .Late }
             let failed = gateway.failure.unconnected(cause, peer)
             fail .Broken(failed.why ?? failed.text)
@@ -54,6 +54,7 @@ pub fn open_socket_to(mut d: Desk, url: str, headers: [Header], is_guarded: bool
     let deflate = shake_hands(mut d, mut link, key, until_ns) catch {
         why => {
             close_link(d, link)
+            if is_guarded && why is .Declined(status) && status >= 300 && status < 400 { fail .Refused(gateway.refused_url.redirected(url)) }
             fail why
         },
     }

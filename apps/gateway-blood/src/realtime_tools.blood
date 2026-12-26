@@ -6,6 +6,8 @@ namespace gateway.realtime_tools
 pub struct Refused {
     pub code: str,
     pub message: str,
+    /// What was wrong with the server's URL, for the process log.
+    pub why: Option<gateway.refused_url.Why> = .None,
 }
 
 priv fn refused(code: str, message: str) -> Refused { Refused { code: code.clone(), message: message.clone() } }
@@ -31,8 +33,8 @@ pub fn survey(tools: gateway.value.Value, provider_id: str) -> Survey {
     }
     for tool in list {
         let host = check(tool, provider_id) catch {
-            Refused { code, message } => {
-                s.refusal = .Some(Refused { code, message })
+            refused => {
+                s.refusal = .Some(refused)
                 return s
             },
         }
@@ -62,7 +64,9 @@ priv fn check(tool: gateway.value.Value, provider_id: str) -> Option<str> fails 
     if gateway.value.get_in(fields, "headers") is .Some(headers) && !are_headers(headers) {
         fail refused("invalid_mcp_tool", "MCP headers must be string values without transport-header overrides.")
     }
-    .Some(public_host(address ?? "")?)
+    let place = address ?? ""
+    if gateway.refused_url.of_request(place) is .Some(why) { fail not_public(why) }
+    if gateway.url.parse(place) is .Some(url) { .Some(url.hostname()) } else { .None }
 }
 
 priv fn is_known(field: str) -> bool {
@@ -101,42 +105,18 @@ priv fn has_space(name: [u8]) -> bool {
     false
 }
 
-pub fn not_public() -> Refused { refused("invalid_mcp_url", "MCP server URLs must use public HTTPS hosts with valid public DNS records.") }
-
-/// `assertSafeUserUrl`, and no password in the address.
-priv fn public_host(address: str) -> str fails { Refused } {
-    let .Some(url) = gateway.url.parse(address) else { fail not_public() }
-    if url.scheme != "https" { fail not_public() }
-    let host = url.hostname()
-    if host == "localhost" || host == "metadata" { fail not_public() }
-    if host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".localhost") { fail not_public() }
-    let is_v6 = host.len() > 2 && host.starts_with("[")
-    let bare: view str = if is_v6 { host[1..(host.len() - 1)] } else { host[..] }
-    if (try std.sys.IpAddr.parse(bare)) is .Ok(ip) {
-        if gateway.video_source.is_private(ip) { fail not_public() }
-    } else if is_v6 {
-        fail not_public()
-    }
-    if !url.username.is_empty() || !url.password.is_empty() {
-        fail refused("invalid_mcp_url", "Use MCP authorization or headers instead of credentials in the server URL.")
-    }
-    host
-}
+/// `refuseServerUrl`.
+pub fn not_public(why: gateway.refused_url.Why) -> Refused { Refused { code: "invalid_mcp_url", message: gateway.refused_url.MESSAGE, why: .Some(why.clone()) } }
 
 /// Looks at the tools and at the addresses their hosts have. [[gateway.realtime.Job.Tools]].
 pub fn run(mut d: gateway.desk.Desk, tools: gateway.value.Value, provider_id: str) -> gateway.realtime.Answer needs { gateway.desk.Host } {
     let s = survey(tools, provider_id)
     let until = gateway.desk.now_ns(d) + PATIENCE_MS * 1_000_000
-    for host in s.hosts {
-        // Node.js looks an address of IPv6 up with its brackets on, and nobody has such a name.
-        let addresses: Option<Vec<std.sys.SocketAddr>> = if host.starts_with("[") { .None } else { gateway.desk.resolved(mut d, host, until) }
-        if gateway.desk.now_ns(d) >= until { return .Refused { code: "tools_validation_timeout", message: "Realtime tool validation timed out." } }
-        let is_public = if addresses is .Some(found) { !found.any({ at => gateway.video_source.is_private(at.ip()) }) } else { false }
-        if !is_public {
-            let wrong = not_public()
-            return .Refused { code: wrong.code, message: wrong.message }
-        }
-    }
-    if s.refusal is .Some(wrong) { return .Refused { code: wrong.code.clone(), message: wrong.message.clone() } }
-    .Checked
+    for host in s.hosts { gateway.desk.assert_resolved_host_safe(mut d, host, until) catch { why => return told(d, not_public(why)) } }
+    if s.refusal is .Some(wrong) { told(d, wrong) } else { .Checked }
+}
+
+priv fn told(d: gateway.desk.Desk, wrong: Refused) -> gateway.realtime.Answer needs { gateway.desk.Host } {
+    if wrong.why is .Some(why) { gateway.desk.tell_refusal(d, why) }
+    .Refused { code: wrong.code.clone(), message: wrong.message.clone() }
 }

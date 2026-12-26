@@ -410,8 +410,8 @@ priv fn chat_of(r: gateway.server.Reactor, o: u64) -> u64 {
     if rider.chat == gateway.server.NONE { gateway.server.NONE } else { r.conns[rider.chat].flight }
 }
 
-/// The money a chat holds is given back when the answer to its client is out, behind the slots of its organization, and not
-/// when the chat itself is over (`inflight-scope.ts`). `false`: no client is there, and the chat gives it back itself.
+/// The money and the slot for pictures a chat holds are given back when the answer to its client is out, behind the slot of
+/// its organization, and not when the chat itself is over (`inflight-scope.ts`). `false`: no client is there, and the chat gives it back itself.
 pub fn lend(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64, release: Vec<str>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if is_called(c) && tell_caller(mut r, f, release) { return true }
     let o = client_of(r, f)

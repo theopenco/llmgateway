@@ -75,7 +75,7 @@ export function portsOf(shard) {
 }
 
 const DATABASE_SERVER = "postgres://postgres@127.0.0.1:6332";
-export const SHARED_DATABASE = `${DATABASE_SERVER}/db`;
+export const SHARED_DATABASE = `${DATABASE_SERVER}/${process.env.PARITY_DATABASE || "db"}`;
 
 /** Tables that only fill dashboards, the metrics the routing cases write themselves, and what points to a log row. */
 const LEFT_EMPTY = [

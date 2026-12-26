@@ -11,6 +11,8 @@ pub struct Slot {
     /// The requests that hold one, when there was none left.
     count: i64 = 0,
     is_raised: bool = false,
+    /// The request the chat is made for gives it back, see [[lend]].
+    is_lent: bool = false,
 }
 
 /// Asks for a slot. False when there is nothing to ask: the model writes text alone or nobody counts.
@@ -90,9 +92,16 @@ priv fn turn_away(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     gateway.chat.refuse(mut c, gateway.limits.image_inflight_refusal(limit, r.now_ms))
 }
 
-/// The command that gives the slot back, if one is held. It counts as given back from then on.
+/// Leaves it to the request the chat is made for to give the slot back, once there is one.
+pub fn lend(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.inner is .None || !c.image_slot.held || c.image_slot.is_lent { return }
+    if c.image_slot.ask.clone() is .Some(ask) { c.image_slot.is_lent = gateway.ride.lend(mut r, c, f, gateway.limits.release_command(ask)) }
+}
+
+/// The command that gives the slot back, if one is held and not lent. It counts as given back from then on.
 pub fn release(mut c: gateway.chat.Chat) -> Option<Vec<str>> {
     if !c.image_slot.held { return .None }
     c.image_slot.held = false
+    if c.image_slot.is_lent { return .None }
     if c.image_slot.ask is .Some(ask) { .Some(gateway.limits.release_command(ask)) } else { .None }
 }

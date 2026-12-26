@@ -744,23 +744,6 @@ priv fn ipv6_text(pieces: [u64; 8]) -> str {
     out.into_str_lossy()
 }
 
-/// `assertSafeHttpsUrl`: why a URL somebody else has named must not be fetched, or nothing. `label` is what the caller
-/// names it, `User-provided URL` for example. The addresses its host has are looked at when it is called.
-pub fn unsafe_reason(text: str, label: str) -> Option<str> {
-    let .Some(url) = parse(text) else {
-        let first: str = label[..1].clone()
-        let rest: str = label[1..].clone()
-        return .Some("Invalid ${std.text.ascii_lower_str(first)}$rest")
-    }
-    if url.scheme != "https" { return .Some("$label must use https") }
-    let host = url.hostname()
-    let is_named = host == "localhost" || host == "metadata" || host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".localhost")
-    if is_named { return .Some("$label points at a disallowed internal host") }
-    let bare: str = if host.starts_with("[") && host.ends_with("]") { host[1..(host.len() - 1)].clone() } else { host }
-    if (try std.sys.IpAddr.parse(bare)) is .Ok(ip) && gateway.video_source.is_private(ip) { return .Some("$label points at a private or reserved address") }
-    .None
-}
-
 priv fn push_hex(mut out: std.bytes.Bytes, n: u64) {
     let width: u64 = if n >= 0x1000 { 4 } else if n >= 0x100 { 3 } else if n >= 16 { 2 } else { 1 }
     out.push_hex(n, width, .Lower)

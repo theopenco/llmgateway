@@ -92,6 +92,13 @@ export class Normaliser {
 				`unwritten-log-id-${index}`,
 			);
 		});
+		// Money is held under the id of a row that Redis may have no room for.
+		const held = observation.commands.flatMap(({ args }) => [
+			...args.join(" ").matchAll(/"field":"log:([0-9A-Za-z]{20})"/g),
+		]);
+		[...new Set(held.map(([, id]) => id))].forEach((id, index) =>
+			this.learn(id, SHORT_ID(20), `held-log-id-${index}`),
+		);
 		// A replayed stream repeats the log id of the request that filled the response cache.
 		observation.filled?.rows.forEach((text, index) => {
 			this.learn(
@@ -104,11 +111,13 @@ export class Normaliser {
 			.flatMap(inOrder)
 			.forEach((request, index) => {
 				this.learnTrace(request.headers, `upstream${index}`);
-				this.learn(
-					headerValue(request.headers, "x-client-request-id"),
-					/^lgr_[0-9A-Za-z]{20}$/,
-					`client-request-id-upstream${index}`,
-				);
+				for (const name of ["x-client-request-id", "x-ms-client-request-id"]) {
+					this.learn(
+						headerValue(request.headers, name),
+						/^lgr_[0-9A-Za-z]{20}$/,
+						`client-request-id-upstream${index}`,
+					);
+				}
 				this.learnRequestId(
 					headerValue(request.headers, "x-request-id"),
 					`upstream${index}`,

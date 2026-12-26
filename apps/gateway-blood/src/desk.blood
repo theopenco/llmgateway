@@ -442,6 +442,8 @@ pub struct Desk {
     pub sharing: Option<Sharing> = .None,
     /// The trace of the request at hand, or one without an id.
     pub trace: gateway.trace.Trace = gateway.trace.Trace { id: "", is_sampled: false },
+    /// Whose request it is, for the lines about URLs it is refused.
+    pub whose: gateway.refused_url.Whose = gateway.refused_url.Whose {},
     /// What it asks for now leaves no spans.
     is_unseen: bool = false,
     /// Why the last thing to fail with [[Unavailable]] did.
@@ -715,6 +717,7 @@ priv fn clean_up(mut d: Desk) needs { Host } {
     d.client = Client {}
     d.leaves_ns = 0
     d.trace = gateway.trace.Trace { id: "", is_sampled: false }
+    d.whose = gateway.refused_url.Whose {}
     d.turns = gateway.credentials.Turns {}
     d.sharing = .None
     let held = d.world.seats[d.seat].held.with { mut h => std.mem.replace(mut h, Held {}) }

@@ -14,13 +14,14 @@ import { measured } from "../lib/metrics.mjs";
 import { textRoutes } from "../lib/providers.mjs";
 import { ODD_ROWS, orgId, OWN_HOSTS, upsert } from "../lib/seed.mjs";
 
-const { both, chat } = casesWith({ env: "guarded", model: "gpt-4o-mini" });
+const guarded = casesWith({ env: "guarded", model: "gpt-4o-mini" });
+const { both, chat } = casesWith({ env: "bounded", model: "gpt-4o-mini" });
 const MEGABYTE = 1024 * 1024;
 /** More than a gateway of this environment holds of one answer. */
 const LONG = "word ".repeat(MEGABYTE / 4);
 
 for (const tenant of Object.keys(OWN_HOSTS)) {
-	both(`ownhost/${tenant}`, {}, { tenant });
+	guarded.both(`ownhost/${tenant}`, {}, { tenant });
 }
 both("ownhost/called", {}, { tenant: "byok" });
 chat(

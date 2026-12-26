@@ -355,7 +355,7 @@ export async function written(database) {
 	const payloads = await read(
 		`select to_jsonb(p) - 'created_at' - 'expires_at' as row, (expires_at - created_at)::text as kept_for,
 			created_at > now() at time zone 'utc' - interval '1 minute' as is_new
-		from content_filter_flagged_payload p where organization_id = $1 order by classifier, action, request_id, model, image_count, payload_bytes`,
+		from content_filter_flagged_payload p where organization_id = $1 order by classifier, action, request_id, model, provider, image_count, payload_bytes`,
 	);
 	return {
 		payloads: payloads.map(({ row, ...rest }) => {
@@ -384,7 +384,7 @@ export async function written(database) {
 		),
 		hits: await read(
 			`select to_jsonb(h) - 'id' - 'case_id' - 'created_at' as row from child_safety_review_hit h
-			where organization_id = $1 and request_id not like 'earlier-%' order by source, request_id`,
+			where organization_id = $1 and request_id not like 'earlier-%' order by source, request_id, model, provider`,
 		),
 		audited: await read(
 			`select action, resource_type, user_id, metadata from platform_audit_log

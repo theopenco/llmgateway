@@ -110,12 +110,12 @@ test "an answer that says it is too long is not waited for, and an error keeps i
     }
 }
 
-/// The words with which `guard` turns `url` away. Nobody answers lookups here, so one that is asked for ends as late.
+/// Why `guard` turns `url` away. Nobody answers lookups here, so one that is asked for ends as late.
 priv fn turned_away(w: World, url: str, guard: Guard) -> str needs { Host } {
     let .Some(d) = Desk.open(w, 0) else { return "no desk" }
     let res = fetch(mut d, Request { url: url.clone(), guard, total_ms: .Some(500) }) catch {
         Left {} => return "left",
-        failed => return failed.refused ?? "looked up",
+        failed => return if failed.refused is .Some(why) { why.line(gateway.refused_url.Whose {}).message } else { "looked up" },
     }
     "${res.status}"
 }
@@ -125,7 +125,7 @@ test "a name of the inside is refused before anybody looks it up" {
         let w = world(ONE_EACH)
         let wrong: Vec<str> = []
         for url in ["http://a.example/a.png", "https://printer.local/a.png", "https://db.internal/a.png", "https://metadata/a.png", "https://LOCALHOST/a.png", "https://0x7f.1/a.png", "https://[::ffff:10.0.0.1]/a.png"] {
-            if !turned_away(w, url, .Content).starts_with("Content URL ") { wrong.push(url.clone()) }
+            for guard in [Guard.Content, Guard.Tenant] { if turned_away(w, url, guard) != "Refused a URL" { wrong.push(url.clone()) } }
         }
         let other = turned_away(w, "https://a.example/a.png", .Content)
         w.close()

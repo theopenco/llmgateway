@@ -144,6 +144,7 @@ priv fn texts(names: Vec<str>) -> gateway.value.Value {
 
 /// `storeFlaggedPayload`. Answers whether it is written.
 pub fn store(mut d: gateway.desk.Desk, ask: Request, messages: gateway.value.Value, kept: Kept) -> bool needs { gateway.desk.Host } {
+    d.whose = gateway.refused_url.whose_at(ask.origin.endpoint, ask.organization_id)
     let now = gateway.desk.now_ms(d)
     let payload = gateway.flagged.build(messages)
     let id = gateway.desk.short_id(mut d)
