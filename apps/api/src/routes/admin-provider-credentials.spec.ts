@@ -2937,67 +2937,141 @@ describe("managed credential reorder cache invalidation", () => {
 			);
 			expect(missing.status).toBe(404);
 		});
+
+		test("scopes a key's errors by class, client errors opt-in", async () => {
+			const failure = (statusCode: number) => ({
+				statusCode,
+				statusText: `Status ${statusCode}`,
+				responseText: `body ${statusCode}`,
+			});
+			await seedTraffic([
+				{
+					providerKeyId,
+					cost: 0,
+					error: "upstream_error",
+					errorDetails: failure(503),
+				},
+				{
+					providerKeyId,
+					cost: 0,
+					error: "gateway_error",
+					errorDetails: failure(500),
+				},
+				// A mapping whose only failures are client errors.
+				{
+					providerKeyId,
+					cost: 0,
+					error: "client_error",
+					errorDetails: failure(400),
+					usedModel: "gpt-4o",
+				},
+				// Another credential's client error.
+				{
+					providerKeyId: null,
+					cost: 0,
+					error: "client_error",
+					errorDetails: failure(422),
+				},
+			]);
+
+			const statusCodes = async (query: string) => {
+				const res = await app.request(
+					`/admin/provider-keys/${providerKeyId}/error-types${query}`,
+					{ headers: { Cookie: cookie } },
+				);
+				expect(res.status).toBe(200);
+				const body = (await res.json()) as {
+					errors: { statusCode: number | null }[];
+				};
+				return body.errors.map((error) => error.statusCode).sort();
+			};
+
+			expect(await statusCodes("")).toEqual([500, 503]);
+			expect(await statusCodes("?errorScope=non_client")).toEqual([500, 503]);
+			expect(await statusCodes("?errorScope=all")).toEqual([400, 500, 503]);
+			expect(await statusCodes("?errorScope=client")).toEqual([400]);
+		});
 	});
 
-	test("samples a key's failing mapping the provider rollup misses", async () => {
-		// The key's daily rollup saw errors on this mapping, but the provider-wide
-		// hourly rollup has no row for it, as when it lags or ranks it out.
-		await db.insert(tables.providerKey).values({
-			id: "rollup-gap-cred",
-			...encryptProviderKeyForStorage("sk-rollup-gap", "rollup-gap-cred", null),
-			provider: "openai",
-			managed: true,
-			organizationId: null,
-		});
-		const day = new Date();
-		day.setUTCHours(0, 0, 0, 0);
-		await db.insert(tables.globalProviderKeyModelStats).values({
-			dayTimestamp: day,
-			providerKeyId: "rollup-gap-cred",
-			usedModel: "openai/gpt-4o",
-			usedProvider: "openai",
-			usedMode: "credits",
-			orgKind: "default",
-			requestCount: 1,
-			errorCount: 1,
-			upstreamErrorCount: 1,
-		});
-		await db.insert(tables.log).values({
-			id: "rollup-gap-log",
-			requestId: "rollup-gap-request",
-			organizationId: "test-org-id",
-			projectId: "test-project-id",
-			apiKeyId: "test-api-key-id",
-			providerKeyId: "rollup-gap-cred",
-			hasError: true,
-			unifiedFinishReason: "upstream_error",
-			errorDetails: {
-				statusCode: 503,
-				statusText: "Service Unavailable",
-				responseText: "overloaded",
-			},
-			duration: 100,
-			usedMode: "credits",
-			requestedModel: "gpt-4o",
-			requestedProvider: "openai",
-			usedModel: "openai/gpt-4o",
-			usedProvider: "openai",
-			responseSize: 10,
-			mode: "credits",
-		});
+	test.each([
+		{
+			query: "",
+			rollupColumn: "upstreamErrorCount",
+			classification: "upstream_error",
+			statusCode: 503,
+		},
+		{
+			query: "?errorScope=client",
+			rollupColumn: "clientErrorCount",
+			classification: "client_error",
+			statusCode: 400,
+		},
+	] as const)(
+		"samples a key's $classification mapping the provider rollup misses",
+		async ({ query, rollupColumn, classification, statusCode }) => {
+			// The key's daily rollup saw errors on this mapping, but the provider-wide
+			// hourly rollup has no row for it, as when it lags or ranks it out.
+			await db.insert(tables.providerKey).values({
+				id: "rollup-gap-cred",
+				...encryptProviderKeyForStorage(
+					"sk-rollup-gap",
+					"rollup-gap-cred",
+					null,
+				),
+				provider: "openai",
+				managed: true,
+				organizationId: null,
+			});
+			const day = new Date();
+			day.setUTCHours(0, 0, 0, 0);
+			await db.insert(tables.globalProviderKeyModelStats).values({
+				dayTimestamp: day,
+				providerKeyId: "rollup-gap-cred",
+				usedModel: "openai/gpt-4o",
+				usedProvider: "openai",
+				usedMode: "credits",
+				orgKind: "default",
+				requestCount: 1,
+				errorCount: 1,
+				[rollupColumn]: 1,
+			});
+			await db.insert(tables.log).values({
+				id: "rollup-gap-log",
+				requestId: "rollup-gap-request",
+				organizationId: "test-org-id",
+				projectId: "test-project-id",
+				apiKeyId: "test-api-key-id",
+				providerKeyId: "rollup-gap-cred",
+				hasError: true,
+				unifiedFinishReason: classification,
+				errorDetails: {
+					statusCode,
+					statusText: "Failed",
+					responseText: "failed",
+				},
+				duration: 100,
+				usedMode: "credits",
+				requestedModel: "gpt-4o",
+				requestedProvider: "openai",
+				usedModel: "openai/gpt-4o",
+				usedProvider: "openai",
+				responseSize: 10,
+				mode: "credits",
+			});
 
-		const res = await app.request(
-			"/admin/provider-keys/rollup-gap-cred/error-types",
-			{ headers: { Cookie: cookie } },
-		);
-		expect(res.status).toBe(200);
-		const body = (await res.json()) as {
-			errors: { statusCode: number | null; count: number }[];
-		};
-		expect(body.errors).toEqual([
-			expect.objectContaining({ statusCode: 503, count: 1 }),
-		]);
-	});
+			const res = await app.request(
+				`/admin/provider-keys/rollup-gap-cred/error-types${query}`,
+				{ headers: { Cookie: cookie } },
+			);
+			expect(res.status).toBe(200);
+			const body = (await res.json()) as {
+				errors: { statusCode: number | null; count: number }[];
+			};
+			expect(body.errors).toEqual([
+				expect.objectContaining({ statusCode, count: 1 }),
+			]);
+		},
+	);
 
 	describe("spend overview", () => {
 		const orgId = "overview-org";
