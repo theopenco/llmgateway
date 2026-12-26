@@ -315,7 +315,7 @@ function goLive(limit?: string) {
 	}
 }
 
-/** Runs `run` while inserts into `table` (matching `when`) fail. */
+/** Runs `run` while matching inserts fail with an error that quotes the row. */
 async function whileInsertsFail<T>(
 	table: string,
 	run: () => Promise<T>,
@@ -1473,19 +1473,6 @@ describe("outreach send guard", () => {
 		const said = (message: string) =>
 			logged.filter(([text]) => text === message).map(([, detail]) => detail);
 
-		/** Makes writes to `table` fail with an error that quotes the row. */
-		const failWrites = async (table: string, kind: string) => {
-			await db.execute(
-				sql.raw(`CREATE FUNCTION fail_logged_write() RETURNS trigger AS $$
-					BEGIN RAISE EXCEPTION 'refused %', NEW; END $$ LANGUAGE plpgsql`),
-			);
-			await db.execute(
-				sql.raw(`CREATE TRIGGER fail_logged_write BEFORE INSERT ON ${table}
-					FOR EACH ROW WHEN (NEW.kind = '${kind}')
-					EXECUTE FUNCTION fail_logged_write()`),
-			);
-		};
-
 		const seedGlobex = async () => {
 			await seedSharedInbox();
 			await seedAccount({
@@ -1520,10 +1507,7 @@ describe("outreach send guard", () => {
 			});
 		};
 
-		afterEach(async () => {
-			await db.execute(
-				sql`DROP FUNCTION IF EXISTS fail_logged_write() CASCADE`,
-			);
+		afterEach(() => {
 			const logs = logText();
 			expect(logs).not.toContain(REASON);
 			expect(logs).not.toContain(SUBJECT);
@@ -1610,8 +1594,11 @@ describe("outreach send guard", () => {
 				answerResend: () => new Response("down", { status: 500 }),
 			});
 			const target = await prospect("cto@initech.dev", "Initech");
-			await failWrites("growth_touch", "note");
-			const res = await growthSend(target.id, { subject: SUBJECT });
+			const res = await whileInsertsFail(
+				"growth_touch",
+				async () => await growthSend(target.id, { subject: SUBJECT }),
+				"NEW.kind = 'note'",
+			);
 			expect(res.status).toBe(502);
 			expect(said("Unconfirmed outreach send could not be noted")).toEqual([
 				{ prospectId: target.id, error: "DrizzleQueryError" },
@@ -1644,8 +1631,11 @@ describe("outreach send guard", () => {
 			await seedSharedInbox();
 			fakeGmail([]);
 			const target = await prospect("cto@initech.dev", "Initech");
-			await failWrites("growth_touch", "sent");
-			const res = await growthSend(target.id, { subject: SUBJECT });
+			const res = await whileInsertsFail(
+				"growth_touch",
+				async () => await growthSend(target.id, { subject: SUBJECT }),
+				"NEW.kind = 'sent'",
+			);
 			expect(res.status).toBe(500);
 			expect(said("Outreach email sent but not recorded")).toEqual([
 				{
@@ -1673,8 +1663,7 @@ describe("outreach send guard", () => {
 				const inquiry = await seedInquiry("ada.founder@gmail.com");
 				const target =
 					route === "Growth" ? await prospect("vp@globex.dev", "Globex") : null;
-				await failWrites("crm_activity", "email");
-				const res =
+				const send = async () =>
 					route === "CRM"
 						? await crmMail("globex.dev", {
 								to: ["vp@globex.dev"],
@@ -1693,6 +1682,11 @@ describe("outreach send guard", () => {
 										},
 									})
 								: await replyTo(inquiry);
+				const res = await whileInsertsFail(
+					"crm_activity",
+					send,
+					"NEW.kind = 'email'",
+				);
 				expect(res.status).toBe(200);
 				const details = logged.flatMap(([, detail]) =>
 					detail && typeof detail === "object" && "messageId" in detail
@@ -2539,8 +2533,7 @@ describe("outreach send guard", () => {
 				);
 			const RESEND_STEP =
 				"Resend did not confirm the email, so it may have gone out: Outage. If it went out, confirm that. Send again to retry; this step still goes out only once.";
-			const STEP_HELD =
-				" A second click at this step sends nothing until you say whether it went out.";
+			const BY_HAND = ' If it went out, use "Mark as sent elsewhere"';
 
 			it("over Gmail: today's text once noted, more when the note fails", async () => {
 				const target = await seedLead();
@@ -2556,17 +2549,23 @@ describe("outreach send guard", () => {
 					attemptId: string;
 				};
 				expect(told.message).toBe(
-					GMAIL_UNCLEAR + GMAIL_NOT_RECORDED + STEP_HELD,
+					`${GMAIL_UNCLEAR}${GMAIL_NOT_RECORDED} A second click at this step sends nothing.${BY_HAND}; if not, "Send anyway".`,
 				);
 				// The lock stays: a second click sends nothing and names the attempt.
 				expect(await openAttempt(target.id)).toBe(told.attemptId);
 				expect(mail.sendCalls).toHaveLength(1);
-				// Confirming needs the address the note would have kept.
+				// Confirming needs the address the note would have kept; marking the
+				// step by hand does not, and moves on to the next one.
 				expect((await confirmSent(target.id, told.attemptId)).status).toBe(409);
+				const byHand = await call(
+					cookie,
+					`/growth/prospects/${target.id}/touches`,
+					{ method: "POST", body: { kind: "sent" } },
+				);
+				expect(byHand.status).toBe(200);
 
 				vi.stubEnv("OUTREACH_RECENT_CONTACT_DAYS", "0");
-				await db.delete(tables.growthSend);
-				expect(await messageOf(await growthSend(target.id))).toBe(
+				expect(await messageOf(await growthSend(target.id, { step: 2 }))).toBe(
 					GMAIL_UNCLEAR,
 				);
 			});
@@ -2582,7 +2581,9 @@ describe("outreach send guard", () => {
 					"NEW.kind = 'note'",
 				);
 				expect(res.status).toBe(502);
-				expect(await messageOf(res)).toBe(RESEND_STEP + RESEND_NOT_RECORDED);
+				expect(await messageOf(res)).toBe(
+					`${RESEND_STEP}${RESEND_NOT_RECORDED}${BY_HAND}.`,
+				);
 				const [held, ...more] = await ledger(target.id);
 				expect(more).toHaveLength(0);
 

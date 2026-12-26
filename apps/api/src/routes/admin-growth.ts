@@ -1729,6 +1729,9 @@ interface DeliveryInput {
 	replacesAttempt: string | undefined;
 }
 
+// "It went out" is refused without the note: the address was not kept.
+const MARK_SENT_BY_HAND = 'If it went out, use "Mark as sent elsewhere"';
+
 function unconfirmedSendRef(sendId: string): string {
 	return `unconfirmed-send:${sendId}`;
 }
@@ -1818,7 +1821,7 @@ async function deliverViaResend(
 			if (reservation && delivered === "unknown") {
 				throw new UnconfirmedAttemptError(
 					reservation.id,
-					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.${noted ? "" : notRecorded("the Resend logs")}`,
+					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.${noted ? "" : `${notRecorded("the Resend logs")} ${MARK_SENT_BY_HAND}.`}`,
 					502,
 				);
 			}
@@ -1948,7 +1951,7 @@ async function deliverViaGmail(
 				reserved.id,
 				noted
 					? error.message
-					: `${error.message}${notRecorded(`the Sent folder of ${mailbox.accountEmail}`)} A second click at this step sends nothing until you say whether it went out.`,
+					: `${error.message}${notRecorded(`the Sent folder of ${mailbox.accountEmail}`)} A second click at this step sends nothing. ${MARK_SENT_BY_HAND}; if not, "Send anyway".`,
 				502,
 			);
 		}
