@@ -1,8 +1,8 @@
 "use client";
 
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import Script from "next/script";
-import { useEffect } from "react";
+import { Suspense, useEffect } from "react";
 
 import { startGoogleTag, updateGoogleTagPage } from "@/lib/google-tag";
 
@@ -12,12 +12,21 @@ interface GoogleTagProps {
 	googleAdsPurchaseConversion?: string;
 }
 
+/** Keeps the tag on the page now shown. */
+export function GoogleTagPage() {
+	const pathname = usePathname();
+	const search = useSearchParams().toString();
+	useEffect(() => {
+		updateGoogleTagPage();
+	}, [pathname, search]);
+	return null;
+}
+
 export function GoogleTag({
 	googleTagId,
 	googleAdsSignupConversion,
 	googleAdsPurchaseConversion,
 }: GoogleTagProps) {
-	const pathname = usePathname();
 	const signupAdsTagId = googleAdsSignupConversion?.split("/")[0];
 	const purchaseAdsTagId = googleAdsPurchaseConversion?.split("/")[0];
 	const tagIds = [googleTagId, signupAdsTagId, purchaseAdsTagId]
@@ -33,18 +42,19 @@ export function GoogleTag({
 		}
 	}, [tagIds]);
 
-	useEffect(() => {
-		updateGoogleTagPage();
-	}, [pathname]);
-
 	if (!tagIds) {
 		return null;
 	}
 
 	return (
-		<Script
-			src={`https://www.googletagmanager.com/gtag/js?id=${tagIds.split(",")[0]}`}
-			strategy="afterInteractive"
-		/>
+		<>
+			<Suspense>
+				<GoogleTagPage />
+			</Suspense>
+			<Script
+				src={`https://www.googletagmanager.com/gtag/js?id=${tagIds.split(",")[0]}`}
+				strategy="afterInteractive"
+			/>
+		</>
 	);
 }

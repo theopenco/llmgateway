@@ -71,6 +71,8 @@ describe("cleanAddressReference", () => {
 		["?x=MARKER", ""],
 		["#MARKER", ""],
 		["//app.example/a?x=MARKER", "//app.example/a"],
+		["//MARKER:MARKER@app.example/a?x=MARKER", "//app.example/a"],
+		["//app.example/@team/a", "//app.example/@team/a"],
 		["https://app.example/a?x=one MARKER", "https://app.example/a"],
 		["mailto:team@app.example?subject=MARKER", "mailto:team@app.example"],
 		["file:///a/b.js?x=MARKER", "file:///a/b.js"],
@@ -93,6 +95,15 @@ describe("cleanAddressesInText", () => {
 		["at page?x=MARKER", "at page"],
 		["localhost:3000/a?x=MARKER", "localhost:3000/a"],
 		["app.example/a?x=MARKER&ref=b", "app.example/a?ref=b"],
+		['https://app.example/a?x="one MARKER" b', "https://app.example/a b"],
+		['https://app.example/a?x=\\"MARKER\\" b', "https://app.example/a b"],
+		['https://app.example/a?x="MARKER', "https://app.example/a"],
+		["https://app.example/a?x=<MARKER> b", "https://app.example/a b"],
+		[
+			'<a href="https://app.example/a?x=MARKER" title="b">',
+			'<a href="https://app.example/a" title="b">',
+		],
+		["(//MARKER@app.example/a)", "(//app.example/a)"],
 		["/a?next=https://app.example/b?x=MARKER", "/a"],
 		["from=https://app.example/a#MARKER", "from=https://app.example/a"],
 		["(webpack-internal:///./x.tsx?12)", "(webpack-internal:///./x.tsx"],
@@ -111,7 +122,7 @@ describe("cleanAddressesInText", () => {
 		expect(cleanAddressesInText(text)).toBe(text);
 	});
 
-	it.each(["a", "a:", "/?", "https://"])(
+	it.each(["a", "a:", "/?", "//", "https://", '?="', "=<"])(
 		"stays fast on repeated %j",
 		(part) => {
 			const text = part.repeat(65_535 / part.length);

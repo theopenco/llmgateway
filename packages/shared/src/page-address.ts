@@ -61,7 +61,9 @@ export function cleanAddressReference(reference: string): string {
 	}
 	// Also an address without a host, such as `file:///a.js`.
 	const [, path, search] = /^([^?#]*)(\?[^#]*)?/.exec(reference) ?? [];
-	return `${path ?? ""}${allowedQuery(search ?? "")}`;
+	// `//name:password@host` names credentials without a scheme.
+	const target = path?.replace(/(^|[^\w:/.])\/\/[^/]*@/, "$1//");
+	return `${target ?? ""}${allowedQuery(search ?? "")}`;
 }
 
 function cleanWord(word: string): string {
@@ -80,7 +82,12 @@ function cleanWord(word: string): string {
 		: word;
 }
 
+// A word, up to the quote or bracket that ends an address in markup. After a
+// `?` or `#`, one that directly follows a `=` opens a value instead.
+const WORD =
+	/[^\s"<>?#]*[?#](?:=\\*(?:"[^"]*"?|<[^>]*>?)|[^\s"<>])*|[^\s"<>?#]+/g;
+
 /** Cleans every address inside a text and leaves the rest of it alone. */
 export function cleanAddressesInText(text: string): string {
-	return text.replace(/[^\s"<>]+/g, cleanWord);
+	return text.replace(WORD, cleanWord);
 }
