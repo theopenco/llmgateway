@@ -39,6 +39,7 @@ describe("getFinishReasonFromError", () => {
 			"No such model: foo-bar",
 			"Invalid value for 'model'. Please select a valid text model.",
 			"Unable to access non-serverless model zai-org/GLM-4.7. Please visit https://api.together.ai/models/zai-org/GLM-4.7 to create and start a new dedicated endpoint for the model.",
+			"The provided model identifier is invalid.",
 		]) {
 			expect(
 				getFinishReasonFromError(
@@ -66,6 +67,7 @@ describe("getFinishReasonFromError", () => {
 			"The image for this model was not found",
 			"The file referenced for model foo-bar does not exist",
 			"Invalid request: the tool passed to model foo-bar does not exist",
+			"Invalid value for 'user': The provided model identifier is invalid.",
 			"There is no such model parameter: top_k",
 		]) {
 			expect(

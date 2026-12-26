@@ -16,6 +16,8 @@ const MODEL_DOES_NOT_EXIST_PATTERNS = [
 	/Invalid value for 'model'\. Please select a valid text model\b/i,
 	// Together AI's 400 once a model is only offered on dedicated endpoints.
 	/Unable to access non-serverless model\b/i,
+	// AWS Bedrock's 400 for a model id the selected account or endpoint lacks.
+	/(?:^|")\s*the provided model identifier is invalid\b/i,
 ];
 
 /**
