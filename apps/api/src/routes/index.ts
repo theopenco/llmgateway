@@ -36,6 +36,7 @@ import adminProviderCredentials from "./admin-provider-credentials.js";
 import { adminRoutingAnalytics } from "./admin-routing-analytics.js";
 import { adminSdkAccess } from "./admin-sdk-access.js";
 import { adminSdk } from "./admin-sdk.js";
+import { adminUserLimits } from "./admin-user-limits.js";
 import admin from "./admin.js";
 import { airside } from "./airside.js";
 import { analytics } from "./analytics.js";
@@ -156,6 +157,7 @@ routes.route("/admin", adminCrmIntegrations);
 routes.route("/admin", adminCrmCalls);
 routes.route("/admin", adminGrowth);
 routes.route("/admin", adminCreditAlerts);
+routes.route("/admin", adminUserLimits);
 
 routes.route("/airside", airside);
 

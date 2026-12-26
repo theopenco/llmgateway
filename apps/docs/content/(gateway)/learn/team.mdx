@@ -54,6 +54,12 @@ Use **Project admin** for someone who needs to manage a project's settings and a
 
 Pending invitations reserve a seat. The Members card shows the current seat count and plan limit, and **Add Member** is disabled when the limit is reached. The default limit is **5 seats**, raised to **100** with [Enterprise](https://llmgateway.io/enterprise) access (an organization-specific override may apply; [contact us](mailto:contact@llmgateway.io) if you need more).
 
+### Organizations per user
+
+A user can create or belong to up to **3 organizations**, in any role. DevPass and Chat organizations do not count. At the limit, creating another organization fails, and invites, SSO sign-ins, and directory sync (SCIM) do not add the user: an invite stays pending and is retried on their next sign-in until it expires. Owners and admins of the organization they could not join are [notified](/features/notifications). A pending invite does not use up a slot: it is accepted, and the limit checked, once the invited address is confirmed. [Contact us](mailto:contact@llmgateway.io) to raise a user's limit.
+
+Existing memberships are never removed. A blocked organization does not count while it is blocked. When it is restored, its members keep their membership even if that puts them over the limit; they can then not create or join another one until they are below it. Self-hosted deployments without a white-label license apply the limit only when creating an organization.
+
 ### Remove a member
 
 Removing a member ends their access and deactivates their personal API keys. Pending invitations to their current and former main addresses are revoked, also when a colleague has a former one now. Signing in with SSO or Google does not add them again, and neither does a directory sync that still lists them; [Audit logs](/features/audit-logs) show when that happened, at most once a week per person. Members who remove themselves can join again.

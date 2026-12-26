@@ -25,7 +25,7 @@ LLM Gateway supports per-organization **SAML 2.0 single sign-on (SSO)** and **SC
 
 ## Prerequisites
 
-1. **Membership is granted on sign-in.** Anyone your IdP authenticates for the connection joins the organization on their first SSO sign-in (as a **developer**), except people who were [removed](/learn/team#remove-a-member) before. Members can also join earlier through normal signup/invite or by being pushed via SCIM.
+1. **Membership is granted on sign-in.** Anyone your IdP authenticates for the connection joins the organization on their first SSO sign-in (as a **developer**), except people who were [removed](/learn/team#remove-a-member) before or are at their [organization limit](/learn/team#organizations-per-user). Members can also join earlier through normal signup/invite or by being pushed via SCIM.
 2. **The organization is on the Enterprise plan.** An admin flips the org to `enterprise` to unlock the feature.
 3. **`SSO_ENABLED=true` on the deployment.** This global env flag controls whether the **Sign in with SSO** button appears on the login page. The admin config page works without it, but end users can't log in via SSO until it's on.
 
