@@ -2069,7 +2069,10 @@ export default function ChatPageClient({
 		setError(null);
 		setFinishReason(null);
 		setOcrPending(true);
-		setRefusedOcr(undefined);
+		// Kept until a reply follows it, should the retry fail for another reason.
+		setRefusedOcr((last) =>
+			last?.userMessage.id === userMessage.id ? last : undefined,
+		);
 
 		// Mirror the user's upload into the live message list so it renders
 		// immediately; persistence already happened via handleUserMessage.

@@ -368,6 +368,19 @@ export default function ImagePageClient({
 	// Ensure playground key
 
 	const generationIdRef = useRef(0);
+	const formSelection = [
+		selectedProject?.id,
+		imageFormat,
+		...selectedModels,
+	].join();
+	/** The media as shown, which a late refusal must not mix with older ones. */
+	const mediaRef = useRef({ selection: formSelection, empty: true });
+	useEffect(() => {
+		mediaRef.current = {
+			selection: formSelection,
+			empty: inputImages.length === 0,
+		};
+	}, [formSelection, inputImages]);
 	const ensuredProjectRef = useRef<string | null>(null);
 	useEffect(() => {
 		if (!isAuthenticated || !selectedProject) {
@@ -731,10 +744,9 @@ export default function ImagePageClient({
 				setIsGenerating(false);
 				if (!delivered) {
 					setPrompt((current) => current || currentPrompt);
-					if (refused) {
-						setInputImages((current) =>
-							current.length > 0 ? current : inputImages,
-						);
+					const media = mediaRef.current;
+					if (refused && media.empty && media.selection === formSelection) {
+						setInputImages(inputImages);
 					}
 				}
 			}
@@ -807,6 +819,7 @@ export default function ImagePageClient({
 			selectedOrganization?.id,
 			selectedOrganization?.role,
 			selectedProject?.id,
+			formSelection,
 			isChatPlanContext,
 			chatPlanSubscribed,
 		],

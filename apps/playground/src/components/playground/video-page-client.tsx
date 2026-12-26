@@ -835,6 +835,27 @@ export default function VideoPageClient({
 				videoInputMode === "frames",
 			)
 		: promptText;
+
+	const formSelection = [selectedProject?.id, ...selectedModels].join();
+	/** The media as shown, which a late refusal must not mix with older ones. */
+	const mediaRef = useRef({ selection: formSelection, empty: true });
+	useEffect(() => {
+		mediaRef.current = {
+			selection: formSelection,
+			empty:
+				!frameInputs.start &&
+				!frameInputs.end &&
+				referenceImages.length === 0 &&
+				referenceVideos.length === 0 &&
+				referenceAudios.length === 0,
+		};
+	}, [
+		formSelection,
+		frameInputs,
+		referenceImages,
+		referenceVideos,
+		referenceAudios,
+	]);
 	const generateVideos = useCallback(
 		async (draft?: DraftRender) => {
 			const effectivePrompt = draft?.prompt ?? prompt;
@@ -1066,18 +1087,14 @@ export default function VideoPageClient({
 					return;
 				}
 				setPromptText((current) => current || currentPrompt);
-				setFrameInputs((current) =>
-					current.start || current.end ? current : frameInputs,
-				);
-				setReferenceImages((current) =>
-					current.length > 0 ? current : referenceImages,
-				);
-				setReferenceVideos((current) =>
-					current.length > 0 ? current : referenceVideos,
-				);
-				setReferenceAudios((current) =>
-					current.length > 0 ? current : referenceAudios,
-				);
+				const media = mediaRef.current;
+				if (!media.empty || media.selection !== formSelection) {
+					return;
+				}
+				setFrameInputs(frameInputs);
+				setReferenceImages(referenceImages);
+				setReferenceVideos(referenceVideos);
+				setReferenceAudios(referenceAudios);
 			};
 
 			const createJob = async (
@@ -1250,6 +1267,7 @@ export default function VideoPageClient({
 			selectedOrganization?.id,
 			selectedOrganization?.role,
 			selectedProject?.id,
+			formSelection,
 			isChatPlanContext,
 			chatPlanSubscribed,
 			pathname,
