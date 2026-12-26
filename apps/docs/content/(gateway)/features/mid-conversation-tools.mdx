@@ -49,11 +49,12 @@ The model can call `get_customer` from that point on. Keep the item at the same 
 
 ## In place or up front
 
-| Upstream                                       | What it receives                                                        | Cached prefix |
-| ---------------------------------------------- | ----------------------------------------------------------------------- | ------------- |
-| OpenAI, on its Responses API                   | The `additional_tools` item at its position                             | Kept          |
-| Claude on Anthropic, where the model allows it | A `tool_addition` block after the user turn or tool result it follows   | Kept          |
-| Everything else                                | The tools in the top-level `tools`, as if declared on the first request | Rewritten     |
+| Upstream                                        | What it receives                                                        | Cached prefix |
+| ----------------------------------------------- | ----------------------------------------------------------------------- | ------------- |
+| OpenAI, on its Responses API                    | The `additional_tools` item at its position                             | Kept          |
+| Claude on Anthropic, where the model allows it  | A `tool_addition` block after the user turn or tool result it follows   | Kept          |
+| Gemini on Google AI Studio, [opted in](#gemini) | The definitions inside the tool result, or before the next user turn    | Kept          |
+| Everything else                                 | The tools in the top-level `tools`, as if declared on the first request | Rewritten     |
 
 In place, the earlier turns stay exactly as the model saw them. Keep at least one tool in the top-level `tools`: on Claude, the first tool added to a conversation without any costs one full cache miss. Claude accepts tool additions from Claude Opus 4.8 on, with [some exceptions](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#mid-conversation-tool-changes); some deployments on Microsoft Foundry take them too. AWS Bedrock and Google Cloud cannot take a new definition mid-conversation.
 
@@ -63,6 +64,20 @@ In place, the earlier turns stay exactly as the model saw them. Keep at least on
 </Callout>
 
 A tool goes up front everywhere when `tool_choice` names it, when it is also in `tools`, or when the conversation calls it before the item that adds it.
+
+## Gemini
+
+Gemini takes new tools mid-conversation only on Google's [Interactions API](https://ai.google.dev/gemini-api/docs/interactions-overview). The gateway uses `generateContent` unless you opt in with a header, on every request of the conversation:
+
+```bash
+curl https://api.llmgateway.io/v1/responses \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "x-google-interactions: true" \
+  -d '{ "model": "google-ai-studio/gemini-4-neon", "input": "Look up customer Bob." }'
+```
+
+This is experimental. It covers text, image, audio and document input, function calls, structured output and streaming, on Gemini models that accept new tools mid-conversation. Google stores nothing: the gateway sends the whole conversation with `store: false`. A request with web search, image output, `n` above 1 or a reasoning token budget still uses `generateContent`, as does Google Vertex AI. With a `tool_choice` other than `auto`, the tools go up front.
 
 ## Chat completions
 
