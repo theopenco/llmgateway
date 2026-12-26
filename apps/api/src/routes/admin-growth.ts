@@ -1746,26 +1746,32 @@ function unconfirmedSendRef(sendId: string): string {
 /**
  * Keeps the address of a send that got no clear answer, so confirming it
  * later credits the right person even when the target's address has changed.
- * False when it could not be saved; the caller then says so.
+ * A retry only looks for the first attempt's note: the address may have changed
+ * since. False when there is none; the caller then says so.
  */
 async function noteUnconfirmedSend(
 	input: DeliveryInput,
 	sendId: string,
+	isRetry: boolean,
 ): Promise<boolean> {
+	const eventId = unconfirmedSendRef(sendId);
 	try {
-		await db
-			.insert(tables.growthTouch)
-			.values({
-				prospectId: input.prospect.id,
-				kind: "note",
-				step: input.step,
-				subject: `Send not confirmed: ${input.subject}`,
-				body: `The email to ${input.to} may have gone out.`,
-				eventId: unconfirmedSendRef(sendId),
-				contactEmail: input.to,
-			})
-			// A retry reuses the attempt; the first address is the one to keep.
-			.onConflictDoNothing();
+		if (isRetry) {
+			const note = await db.query.growthTouch.findFirst({
+				columns: { id: true },
+				where: { eventId: { eq: eventId } },
+			});
+			return note !== undefined;
+		}
+		await db.insert(tables.growthTouch).values({
+			prospectId: input.prospect.id,
+			kind: "note",
+			step: input.step,
+			subject: `Send not confirmed: ${input.subject}`,
+			body: `The email to ${input.to} may have gone out.`,
+			eventId,
+			contactEmail: input.to,
+		});
 		return true;
 	} catch (error) {
 		logger.error("Unconfirmed outreach send could not be noted", {
@@ -1822,7 +1828,7 @@ async function deliverViaResend(
 		}
 		const noted =
 			reservation && delivered === "unknown"
-				? await noteUnconfirmedSend(input, reservation.id)
+				? await noteUnconfirmedSend(input, reservation.id, !reservation.owner)
 				: true;
 		if (error instanceof OutreachSendError) {
 			if (reservation && delivered === "unknown") {
@@ -1957,7 +1963,7 @@ async function deliverViaGmail(
 		// free again. Without a clear answer the lock stays: the email may have
 		// been sent.
 		if (error instanceof GmailSendUnconfirmedError) {
-			const noted = await noteUnconfirmedSend(input, reserved.id);
+			const noted = await noteUnconfirmedSend(input, reserved.id, false);
 			throw new UnconfirmedAttemptError(
 				reserved.id,
 				noted

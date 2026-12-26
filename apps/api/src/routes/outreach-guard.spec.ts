@@ -2591,9 +2591,26 @@ describe("outreach send guard", () => {
 				// A second click retries the same attempt, under the same Resend key.
 				const again = await growthSend(target.id);
 				expect(again.status).toBe(502);
-				expect(await messageOf(again)).toBe(RESEND_STEP);
+				expect(await messageOf(again)).toBe(
+					`${RESEND_STEP}${RESEND_NOT_RECORDED}`,
+				);
 				expect(await ledger(target.id)).toMatchObject([{ id: held!.id }]);
 				expect(new Set(mail.resendKeys).size).toBe(1);
+			});
+
+			it("over Resend: a retry goes by the note of the first attempt", async () => {
+				goLive();
+				await seedSharedInbox();
+				const target = await prospect("cto@initech.dev", "Initech");
+				fakeGmail([], { answerResend: outage });
+				expect(await messageOf(await growthSend(target.id))).toBe(RESEND_STEP);
+				const retry = await whileInsertsFail(
+					"growth_touch",
+					async () => await growthSend(target.id),
+					"NEW.kind = 'note'",
+				);
+				expect(retry.status).toBe(502);
+				expect(await messageOf(retry)).toBe(RESEND_STEP);
 			});
 
 			it("says nothing about records when the send was refused for certain", async () => {
@@ -2894,13 +2911,12 @@ describe("outreach send guard", () => {
 				await seedSharedInbox();
 				const target = await prospect("vp@globex.dev", "Globex");
 				const mail = fakeGmail([], { answerResend: unclear[1]!.answer });
-				const noteLost = async () =>
-					await whileInsertsFail(
-						"growth_touch",
-						async () => await growthSend(target.id),
-						"NEW.kind = 'note'",
-					);
-				expect((await noteLost()).status).toBe(502);
+				const first = await whileInsertsFail(
+					"growth_touch",
+					async () => await growthSend(target.id),
+					"NEW.kind = 'note'",
+				);
+				expect(first.status).toBe(502);
 				await replaceContact(target.id);
 				// Same key, another recipient: Resend refuses to replay it.
 				mail.options.answerResend = () =>
@@ -2912,7 +2928,8 @@ describe("outreach send guard", () => {
 						},
 						{ status: 409 },
 					);
-				const retry = await noteLost();
+				// Notes can be saved again, but not with this recipient.
+				const retry = await growthSend(target.id);
 				expect(retry.status).toBe(502);
 				const told = (await retry.json()) as {
 					message: string;
