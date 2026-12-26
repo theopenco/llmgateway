@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 
+import { REFUSED_URL_MESSAGE } from "@llmgateway/shared";
+
 import { RequestError } from "./request-error.js";
 import {
 	googleProviderSupportsAudioFormat,
@@ -145,9 +147,7 @@ describe("transformGoogleMessages — image URL processing errors", () => {
 			expect(err).toBeInstanceOf(RequestError);
 			const e = err as RequestError;
 			expect(e.statusCode).toBe(400);
-			expect(e.message).toBe(
-				"Failed to process image: Image URLs must use HTTPS protocol in production",
-			);
+			expect(e.message).toBe(`Failed to process image: ${REFUSED_URL_MESSAGE}`);
 		}
 	});
 });

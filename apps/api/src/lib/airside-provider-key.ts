@@ -6,6 +6,7 @@ import {
 	runProviderKeySmokeTest,
 	createAirsideGatewayFetch,
 	airsideInferencePricing,
+	getProviderFetch,
 } from "@llmgateway/actions";
 import { db, shortid } from "@llmgateway/db";
 import {
@@ -160,6 +161,7 @@ export async function validateAirsideKey(
 		});
 	}
 	const { abortSignal } = options;
+	const verifiedBaseUrl = baseUrl ?? carrierBaseUrl ?? undefined;
 	let infrastructureError: Error | undefined;
 	const inferenceFetch = options.useGateway
 		? createAirsideGatewayFetch({
@@ -172,11 +174,11 @@ export async function validateAirsideKey(
 					infrastructureError = error;
 				},
 			})
-		: fetch;
+		: getProviderFetch(verifiedBaseUrl);
 	const failure = await runProviderKeySmokeTest({
 		target,
 		token,
-		baseUrl: baseUrl ?? carrierBaseUrl ?? undefined,
+		baseUrl: verifiedBaseUrl,
 		providerKeyOptions: options.providerKeyOptions,
 		skipEnvVars: options.skipEnvVars ?? !isCatalogueProvider,
 		fetchImplementation: abortSignal

@@ -17,6 +17,8 @@ import {
 	vi,
 } from "vitest";
 
+import { REFUSED_URL_MESSAGE } from "@llmgateway/shared";
+
 import {
 	closeUpstreamDispatcher,
 	getTenantUpstreamDispatcher,
@@ -169,7 +171,7 @@ describe("upstream dispatcher", () => {
 				dispatcher: getTenantUpstreamDispatcher(),
 			} as RequestInit),
 		).rejects.toMatchObject({
-			cause: { code: "EACCES" },
+			cause: { name: "RefusedUrlError", message: REFUSED_URL_MESSAGE },
 		});
 	});
 

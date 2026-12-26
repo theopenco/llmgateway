@@ -256,6 +256,7 @@ import {
 	getProviderHeaders,
 	createUpstreamClientRequestId,
 	getUpstreamRequestId,
+	getProviderFetch,
 	routeProjectlessVertexEndpoint,
 	usesAwsBedrockConverse as isAwsBedrockConverse,
 	isPremiumServiceTier,
@@ -9516,6 +9517,7 @@ chat.openapi(completions, async (c) => {
 				: undefined,
 			(project) =>
 				buildUrl({ ...credentialOptions, google_vertex_project_id: project }),
+			getProviderFetch(credentialBaseUrl),
 		);
 
 		// If region is still unset but the provider supports regions, resolve the

@@ -1,6 +1,7 @@
 import { isIP } from "node:net";
 import { connect } from "node:tls";
 
+import { isRefusedUrlError } from "@llmgateway/shared";
 import { POST_QUANTUM_TLS_GROUPS } from "@llmgateway/shared/post-quantum-tls";
 
 import type { ConnectionOptions } from "node:tls";
@@ -30,7 +31,7 @@ function handshake(
 	options: ConnectionOptions,
 	timeoutMs: number,
 ): Promise<Handshake> {
-	return new Promise((resolve) => {
+	return new Promise((resolve, reject) => {
 		const socket = connect(
 			{
 				host,
@@ -53,6 +54,10 @@ function handshake(
 			socket.destroy(new Error("timed out"));
 		});
 		socket.on("error", (error: NodeJS.ErrnoException) => {
+			if (isRefusedUrlError(error)) {
+				reject(error);
+				return;
+			}
 			resolve({ ok: false, error: error.code ?? error.message });
 		});
 	});
@@ -62,7 +67,8 @@ function handshake(
  * Whether an HTTPS endpoint negotiates a post-quantum hybrid ML-KEM key
  * exchange. A refused hybrid-only handshake looks like a network error, so a
  * host counts as classical only when a default handshake on the same attempt
- * succeeds with a classical group, on every attempt.
+ * succeeds with a classical group, on every attempt. Rejects with the
+ * `RefusedUrlError` of `lookup`.
  */
 export async function probePostQuantumTls(
 	endpoint: string,

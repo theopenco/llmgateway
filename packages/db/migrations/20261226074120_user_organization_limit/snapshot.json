@@ -1,0 +1,48 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "0d9dce31-2bbf-4ec9-bd43-b91d073a466e",
+  "prevIds": [
+    "77b629b8-bc9d-4944-abf2-15480909cfee",
+    "cda53da9-dab7-486b-a9e0-f019f7147992"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "user",
+        "organization_limit"
+      ],
+      "writes": [
+        "s|col|public.user.organization_limit",
+        "n|col|public.user.organization_limit",
+        "e|col|public.user.organization_limit"
+      ],
+      "reads": [
+        "n|tbl|public.user",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "user",
+        "name": "organization_limit",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

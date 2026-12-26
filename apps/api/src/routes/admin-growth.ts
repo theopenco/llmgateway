@@ -2,11 +2,25 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import { corporateDomain } from "@/lib/crm.js";
+import {
+	GMAIL_SENT_REF,
+	GmailSendUnconfirmedError,
+	sendGmail,
+} from "@/lib/crm-integrations.js";
+import {
+	canUseMailbox,
+	logCrmMail,
+	notRecorded,
+	salesAddress,
+	SENT_NOT_LOGGED,
+	sharedMailbox,
+} from "@/lib/crm-mail.js";
 import {
 	growthMailConfig,
 	OUTREACH_EMAIL_CATEGORY,
+	outreachOptOut,
 	OutreachSendError,
+	reservedAddressMessage,
 	sendOutreachEmail,
 } from "@/lib/growth-mail.js";
 import {
@@ -26,11 +40,26 @@ import {
 } from "@/lib/growth-metrics.js";
 import { findPlaybook, GROWTH_PLAYBOOKS } from "@/lib/growth-playbooks.js";
 import {
+	promoteProspectToCrm,
+	syncGrowthReplies,
+} from "@/lib/growth-replies.js";
+import {
 	loadTrafficReport,
 	measureTrafficBaseline,
 } from "@/lib/growth-traffic.js";
+import { AdminOnlyHTTPException, errorClass } from "@/lib/log-safe.js";
+import {
+	draftShownFromToken,
+	enforceSendGuard,
+	issueDraftToken,
+	type OutreachAccount,
+	resolveOutreachAccounts,
+	sendGuardFields,
+	withOutreachLock,
+} from "@/lib/outreach-guard.js";
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
+import { isReservedEmailAddress } from "@/utils/email.js";
 
 import {
 	and,
@@ -43,6 +72,7 @@ import {
 	type GrowthSequenceStep,
 	gte,
 	ilike,
+	inArray,
 	isEmailSuppressed,
 	isNotNull,
 	isNull,
@@ -1075,6 +1105,12 @@ const getProspect = createRoute({
 							// An unresolved live attempt at the next step holds today's
 							// slot, so a retry goes through even at the daily cap.
 							pendingSend: z.boolean(),
+							// Where a send goes: a CRM mailbox for companies already
+							// in the CRM, Growth Resend for cold prospects.
+							sendsFrom: z.enum(["crm", "resend"]),
+							// Vouches for the newest email this panel shows (its
+							// touches); pass it back on send. Null when it shows none.
+							draftToken: z.string().nullable(),
 						})
 						.openapi({}),
 				},
@@ -1097,7 +1133,7 @@ async function loadProspect(id: string): Promise<ProspectRow> {
 adminGrowth.openapi(getProspect, async (c) => {
 	const { id } = c.req.valid("param");
 	const prospect = await loadProspect(id);
-	const [touches, campaign, pending] = await Promise.all([
+	const [touches, campaign, pending, accounts] = await Promise.all([
 		db
 			.select()
 			.from(tables.growthTouch)
@@ -1117,10 +1153,23 @@ adminGrowth.openapi(getProspect, async (c) => {
 				attemptedAt: { gte: startOfUtcDay(new Date()) },
 			},
 		}),
+		prospect.contactEmail
+			? resolveOutreachAccounts(prospect.contactEmail, prospect.crmAccountId)
+			: [],
 	]);
 	return c.json({
 		prospect: serializeProspect(prospect),
 		pendingSend: !!pending,
+		sendsFrom: accounts.length > 0 ? "crm" : "resend",
+		// Vouches for the replies this panel lists, under the address that
+		// wrote each one (the prospect's for rows from before that was kept,
+		// as the guard reads them), nothing else.
+		draftToken: issueDraftToken(
+			touches.flatMap((t) => {
+				const from = t.contactEmail ?? prospect.contactEmail;
+				return t.kind === "reply" && from ? [[from, t.createdAt] as const] : [];
+			}),
+		),
 		touches: touches.map((touch) => ({
 			id: touch.id,
 			messageId: touch.messageId,
@@ -1314,6 +1363,12 @@ const logTouch = createRoute({
 						kind: z.enum(["sent", "reply", "note"]),
 						subject: z.string().max(500).nullable().optional(),
 						body: z.string().max(20_000).nullable().optional(),
+						// With "sent": the unconfirmed send that did go out (the 428's
+						// attemptId), so the touch belongs to the address it went to.
+						confirmsAttempt: z.string().min(1).optional(),
+						// With "confirmsAttempt": the 502's address, used only when it
+						// could not be saved at the time.
+						sentTo: z.string().trim().email().max(320).optional(),
 					}),
 				},
 			},
@@ -1344,6 +1399,8 @@ adminGrowth.openapi(logTouch, async (c) => {
 		}
 		let set: Partial<typeof tables.growthProspect.$inferInsert> = {};
 		let step: number | null = null;
+		let contactEmail = current.contactEmail;
+		let confirmed: string | null = null;
 		if (body.kind === "sent") {
 			const campaign = current.campaignId
 				? await tx.query.growthCampaign.findFirst({
@@ -1351,6 +1408,33 @@ adminGrowth.openapi(logTouch, async (c) => {
 					})
 				: undefined;
 			step = current.sequenceStep + 1;
+			if (body.confirmsAttempt) {
+				const open = await tx.query.growthSend.findFirst({
+					where: {
+						id: { eq: body.confirmsAttempt },
+						idempotencyKey: { eq: sendKey(current, step) },
+						messageId: { isNull: true },
+					},
+				});
+				if (!open) {
+					throw new HTTPException(409, {
+						message:
+							"That send is no longer the open one at this step. Reload and try again.",
+					});
+				}
+				const note = await tx.query.growthTouch.findFirst({
+					where: { eventId: { eq: unconfirmedSendRef(open.id) } },
+				});
+				const sentTo = note?.contactEmail ?? body.sentTo;
+				if (!sentTo) {
+					throw new HTTPException(409, {
+						message:
+							'The address that send went to was not kept. Look it up where it was sent from; if it is the current contact, use "Mark as sent elsewhere".',
+					});
+				}
+				contactEmail = sentTo;
+				confirmed = open.id;
+			}
 			set = sentUpdate(current, campaign?.sequence ?? [], now);
 		} else if (body.kind === "reply") {
 			set = {
@@ -1368,8 +1452,15 @@ adminGrowth.openapi(logTouch, async (c) => {
 			subject: body.subject ?? null,
 			body: body.body ?? null,
 			authorEmail: c.get("user")?.email ?? null,
+			contactEmail,
 		});
-		if (body.kind === "sent") {
+		if (confirmed) {
+			// Settled, so no retry can take the attempt for an open one.
+			await tx
+				.update(tables.growthSend)
+				.set({ messageId: `confirmed:${confirmed}` })
+				.where(eq(tables.growthSend.id, confirmed));
+		} else if (body.kind === "sent") {
 			await tx.insert(tables.growthSend).values({
 				prospectId: id,
 				campaignId: current.campaignId,
@@ -1407,6 +1498,8 @@ const mailConfig = createRoute({
 							dailyLimit: z.number(),
 							sentToday: z.number(),
 							problem: z.string().nullable(),
+							// Set when no live send may go out, on either route.
+							mailboxProblem: z.string().nullable(),
 						})
 						.openapi({}),
 				},
@@ -1416,14 +1509,40 @@ const mailConfig = createRoute({
 	},
 });
 
+/**
+ * Why no live Growth email may go out, on either route: with no Gmail mailbox
+ * connected, the send guard has no recent mail to check.
+ */
+async function mailboxProblem(): Promise<string | null> {
+	if (growthMailConfig().mode === "dry_run") {
+		return null;
+	}
+	const connected = await db.query.crmIntegration.findFirst({
+		columns: { id: true },
+		where: { provider: "gmail" },
+	});
+	return connected
+		? null
+		: "Growth emails need a connected Gmail mailbox: without one, recent mail with this contact cannot be checked. Connect a mailbox in the CRM settings first.";
+}
+
+/** A missing requirement, not a guard warning: no override lifts it. */
+async function refuseWithoutMailbox(): Promise<void> {
+	const problem = await mailboxProblem();
+	if (problem) {
+		throw new HTTPException(409, { message: problem });
+	}
+}
+
+// Every growth email that really goes out counts, Resend or Gmail.
 function liveSendsSince(now: Date) {
 	return and(
-		eq(tables.growthSend.mode, "live"),
+		inArray(tables.growthSend.mode, ["live", "gmail"]),
 		gte(tables.growthSend.attemptedAt, startOfUtcDay(now)),
 	);
 }
 
-/** Live sends today, including reserved ones Resend has not answered yet. */
+/** Sends today, including reserved ones not confirmed yet. */
 async function liveSendsToday(now: Date): Promise<number> {
 	const [row] = await db
 		.select({ n: count() })
@@ -1441,6 +1560,72 @@ function sendKey(
 	return `growth-${prospect.id}-${prospect.campaignId ?? "none"}-step-${step}`;
 }
 
+// A Gmail send answers within its request timeout; a lock older than this
+// belongs to an attempt that ended without confirming.
+const GMAIL_LOCK_STALE_MS = 60_000;
+const GMAIL_SENT_FOLDER = "the Sent folder of the CRM mailbox it was sent from";
+
+/** Only a stale lock may go, never one a concurrent send just took. */
+function refuseGmailInProgress(lock: { createdAt: Date }): void {
+	if (lock.createdAt.getTime() > Date.now() - GMAIL_LOCK_STALE_MS) {
+		throw new HTTPException(409, {
+			message:
+				"A send at this step started less than a minute ago. Try again in a minute.",
+		});
+	}
+}
+
+/**
+ * A send at this step got no clear answer: just now (502) or earlier (428).
+ * The admin's answer names the attempt, so it cannot settle a newer one.
+ */
+class UnconfirmedAttemptError extends HTTPException {
+	public constructor(
+		public readonly attemptId: string,
+		message: string,
+		public readonly code: 428 | 502 = 428,
+		// Where the attempt went, when this request made it.
+		public readonly sentTo?: string,
+	) {
+		super(code, { message });
+	}
+}
+
+/**
+ * Refuses a send whose target was edited, closed, contacted or moved since it
+ * was read. In a transaction the target stays locked until it ends.
+ */
+async function refuseIfChanged(
+	read: ProspectRow,
+	tx?: GrowthTx,
+): Promise<void> {
+	const [current] = tx
+		? await tx
+				.select()
+				.from(tables.growthProspect)
+				.where(eq(tables.growthProspect.id, read.id))
+				.for("update")
+		: [await loadProspect(read.id)];
+	if (!current) {
+		throw new HTTPException(404, { message: "Prospect not found" });
+	}
+	if (current.status !== read.status) {
+		throw new HTTPException(409, {
+			message: `This target is ${current.status} now, so nothing was sent.`,
+		});
+	}
+	if (
+		current.contactEmail !== read.contactEmail ||
+		current.sequenceStep !== read.sequenceStep ||
+		current.campaignId !== read.campaignId
+	) {
+		throw new HTTPException(409, {
+			message:
+				"This target changed since you opened it, so nothing was sent. Reload and try again.",
+		});
+	}
+}
+
 interface SendReservation {
 	id: string;
 	// False when an earlier attempt for this step holds the slot.
@@ -1451,7 +1636,7 @@ interface SendReservation {
 /**
  * Takes a slot under the daily cap before Resend is called. A retry of a step
  * whose earlier attempt timed out reuses that attempt's slot and key, within
- * Resend's idempotency window; after it, only an explicit "send anyway" does.
+ * Resend's idempotency window; after it, only "send anyway" replaces it.
  */
 async function reserveLiveSend(
 	prospect: ProspectRow,
@@ -1459,9 +1644,10 @@ async function reserveLiveSend(
 	idempotencyKey: string,
 	dailyLimit: number,
 	now: Date,
-	force: boolean,
+	replacesAttempt: string | undefined,
 ): Promise<SendReservation> {
 	return await db.transaction(async (tx) => {
+		await refuseIfChanged(prospect, tx);
 		await lockSetting(tx, SEND_CAP_SETTING_ID);
 		const existing = await tx.query.growthSend.findFirst({
 			where: { idempotencyKey: { eq: idempotencyKey } },
@@ -1480,8 +1666,11 @@ async function reserveLiveSend(
 		if (existing?.messageId) {
 			return { id: existing.id, owner: false, messageId: existing.messageId };
 		}
+		// Resend's key cannot catch an attempt that went through Gmail.
+		const viaGmail = existing?.mode === "gmail";
 		if (
 			existing &&
+			!viaGmail &&
 			now.getTime() - existing.createdAt.getTime() <= REPLAY_WINDOW_MS
 		) {
 			// A retry on a later day takes a slot under that day's cap.
@@ -1495,11 +1684,16 @@ async function reserveLiveSend(
 			return { id: existing.id, owner: false, messageId: null };
 		}
 		if (existing) {
-			if (!force) {
-				throw new HTTPException(428, {
-					message:
-						"An attempt at this step more than a day ago may have been delivered. Check the Resend logs: if it went out, use Mark as sent elsewhere; if not, send anyway.",
-				});
+			if (existing.id !== replacesAttempt) {
+				throw new UnconfirmedAttemptError(
+					existing.id,
+					viaGmail
+						? `An earlier send at this step was not confirmed. Check ${GMAIL_SENT_FOLDER}: if it went out, confirm that; if not, send anyway.`
+						: "An attempt at this step more than a day ago may have been delivered. Check the Resend logs: if it went out, confirm that; if not, send anyway.",
+				);
+			}
+			if (viaGmail) {
+				refuseGmailInProgress(existing);
 			}
 			// The admin checked: the old attempt never went out.
 			await tx
@@ -1521,14 +1715,290 @@ async function reserveLiveSend(
 	});
 }
 
+interface Delivery {
+	mode: "live" | "dry_run" | "gmail";
+	// Resend id, or `gmail:<id>` for a CRM mailbox send.
+	messageId: string | null;
+	gmailId: string | null;
+	mailbox: string | null;
+	threadId: string | null;
+}
+
+interface DeliveryInput {
+	prospect: ProspectRow;
+	to: string;
+	step: number;
+	idempotencyKey: string;
+	subject: string;
+	text: string;
+	// The unconfirmed attempt the admin checked: it never went out.
+	replacesAttempt: string | undefined;
+}
+
+// Without the note, only this answer still knows the address (`sentTo`).
+const CONFIRM_HERE =
+	'If it went out, press "It went out" on this message: later the address is no longer known.';
+
+function unconfirmedSendRef(sendId: string): string {
+	return `unconfirmed-send:${sendId}`;
+}
+
+/**
+ * Keeps the address of a send that got no clear answer, so confirming it
+ * later credits the right person even when the target's address has changed.
+ * A retry only looks for the first attempt's note: the address may have changed
+ * since. False when there is none; the caller then says so.
+ */
+async function noteUnconfirmedSend(
+	input: DeliveryInput,
+	sendId: string,
+	isRetry: boolean,
+): Promise<boolean> {
+	const eventId = unconfirmedSendRef(sendId);
+	try {
+		if (isRetry) {
+			const note = await db.query.growthTouch.findFirst({
+				columns: { id: true },
+				where: { eventId: { eq: eventId } },
+			});
+			return note !== undefined;
+		}
+		await db.insert(tables.growthTouch).values({
+			prospectId: input.prospect.id,
+			kind: "note",
+			step: input.step,
+			subject: `Send not confirmed: ${input.subject}`,
+			body: `The email to ${input.to} may have gone out.`,
+			eventId,
+			contactEmail: input.to,
+		});
+		return true;
+	} catch (error) {
+		logger.error("Unconfirmed outreach send could not be noted", {
+			prospectId: input.prospect.id,
+			error: errorClass(error),
+		});
+		return false;
+	}
+}
+
+/** A first touch to a cold prospect, through Growth Resend. */
+async function deliverViaResend(
+	input: DeliveryInput & { now: Date; replyTo: string },
+): Promise<Delivery> {
+	const config = growthMailConfig();
+	const reservation =
+		config.mode === "live" && !config.problem
+			? await reserveLiveSend(
+					input.prospect,
+					input.step,
+					input.idempotencyKey,
+					config.dailyLimit,
+					input.now,
+					input.replacesAttempt,
+				)
+			: null;
+	if (reservation?.messageId) {
+		throw new HTTPException(409, { message: "This step was already sent." });
+	}
+	try {
+		const sent = await sendOutreachEmail({
+			to: input.to,
+			subject: input.subject,
+			text: input.text,
+			replyTo: input.replyTo,
+			prospectId: input.prospect.id,
+			idempotencyKey: input.idempotencyKey,
+		});
+		return { ...sent, gmailId: null, mailbox: null, threadId: null };
+	} catch (error) {
+		const delivered =
+			error instanceof OutreachSendError ? error.delivered : "unknown";
+		// A definite rejection frees the slot. When Resend may have taken the
+		// email, the slot stays taken and a retry reuses it with the same key.
+		if (reservation?.owner && delivered === "no") {
+			await db
+				.delete(tables.growthSend)
+				.where(
+					and(
+						eq(tables.growthSend.id, reservation.id),
+						isNull(tables.growthSend.messageId),
+					),
+				);
+		}
+		const noted =
+			reservation && delivered === "unknown"
+				? await noteUnconfirmedSend(input, reservation.id, !reservation.owner)
+				: true;
+		if (error instanceof OutreachSendError) {
+			if (reservation && delivered === "unknown") {
+				// A retry may follow a change of address, so it cannot vouch for
+				// where the first attempt went.
+				const sentTo = reservation.owner ? input.to : undefined;
+				throw new UnconfirmedAttemptError(
+					reservation.id,
+					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.${noted ? "" : `${notRecorded("the Resend logs")}${sentTo ? ` ${CONFIRM_HERE}` : ""}`}`,
+					502,
+					sentTo,
+				);
+			}
+			throw new AdminOnlyHTTPException(error.status, {
+				message: error.message,
+			});
+		}
+		throw error;
+	}
+}
+
+/**
+ * Outreach to a company already in the CRM, from a CRM Gmail mailbox, so the
+ * Sent copy, threading and the account's activity feed stay intact.
+ */
+async function deliverViaGmail(
+	input: DeliveryInput & {
+		account: OutreachAccount;
+		integrationId: string | undefined;
+		userId: string | null;
+	},
+): Promise<Delivery> {
+	const config = growthMailConfig();
+	if (isReservedEmailAddress(input.to)) {
+		throw new HTTPException(400, { message: reservedAddressMessage(input.to) });
+	}
+	// Dry run sends nothing on any route.
+	if (config.mode === "dry_run") {
+		return {
+			mode: "dry_run",
+			messageId: null,
+			gmailId: null,
+			mailbox: null,
+			threadId: null,
+		};
+	}
+	const mailbox = input.integrationId
+		? await db.query.crmIntegration.findFirst({
+				where: { id: input.integrationId, provider: "gmail" },
+			})
+		: await sharedMailbox(salesAddress());
+	if (!mailbox) {
+		throw new HTTPException(409, {
+			message: `${input.account.name} is already in the CRM, so this email goes out from a CRM mailbox, never Growth Resend. Share ${salesAddress()} in CRM settings first.`,
+		});
+	}
+	if (!input.userId || !canUseMailbox(mailbox, input.userId)) {
+		throw new HTTPException(403, {
+			message: `${mailbox.accountEmail} is a private mailbox. Ask its owner to share it or connect your own.`,
+		});
+	}
+	// Sequence mail keeps its opt-out on every route. Built first, so a failure
+	// here leaves the step free.
+	const optOut = outreachOptOut(input.to);
+	// Gmail has no idempotency key, so the ledger row is the lock: one send
+	// per step, whoever clicks. It also takes a slot under the daily cap.
+	const reserved = await db.transaction(async (tx) => {
+		await refuseIfChanged(input.prospect, tx);
+		await lockSetting(tx, SEND_CAP_SETTING_ID);
+		const existing = await tx.query.growthSend.findFirst({
+			where: { idempotencyKey: { eq: input.idempotencyKey } },
+		});
+		if (existing?.messageId) {
+			throw new HTTPException(409, { message: "This step was already sent." });
+		}
+		if (existing) {
+			if (existing.id !== input.replacesAttempt) {
+				// The earlier attempt may predate the move into the CRM and have
+				// gone through Resend, or have used another mailbox than this one,
+				// so no mailbox is named.
+				const where =
+					existing.mode === "live" ? "the Resend logs" : GMAIL_SENT_FOLDER;
+				throw new UnconfirmedAttemptError(
+					existing.id,
+					`An earlier send at this step was not confirmed. Check ${where}: if it went out, confirm that; if not, send anyway.`,
+				);
+			}
+			refuseGmailInProgress(existing);
+			await tx
+				.delete(tables.growthSend)
+				.where(eq(tables.growthSend.id, existing.id));
+		}
+		const [used] = await tx
+			.select({ n: count() })
+			.from(tables.growthSend)
+			.where(liveSendsSince(new Date()));
+		if ((used?.n ?? 0) >= config.dailyLimit) {
+			throw new HTTPException(429, {
+				message: `Today's limit of ${config.dailyLimit} outreach emails is reached.`,
+			});
+		}
+		const [row] = await tx
+			.insert(tables.growthSend)
+			.values({
+				prospectId: input.prospect.id,
+				campaignId: input.prospect.campaignId,
+				mode: "gmail",
+				step: input.step,
+				idempotencyKey: input.idempotencyKey,
+			})
+			.returning({ id: tables.growthSend.id });
+		return row!;
+	});
+	try {
+		const sent = await sendGmail(mailbox, {
+			from: { email: mailbox.accountEmail, name: mailbox.displayName },
+			to: [{ email: input.to.toLowerCase(), name: input.prospect.contactName }],
+			cc: [],
+			subject: input.subject,
+			text: `${input.text.trimEnd()}${optOut.footer}`,
+			headers: optOut.headers,
+		});
+		return {
+			mode: "gmail",
+			messageId: `${GMAIL_SENT_REF}${sent.id}`,
+			gmailId: sent.id,
+			mailbox: mailbox.accountEmail,
+			threadId: sent.threadId,
+		};
+	} catch (error) {
+		// Refused, or never handed to Gmail: nothing went out and the step is
+		// free again. Without a clear answer the lock stays: the email may have
+		// been sent.
+		if (error instanceof GmailSendUnconfirmedError) {
+			const noted = await noteUnconfirmedSend(input, reserved.id, false);
+			throw new UnconfirmedAttemptError(
+				reserved.id,
+				noted
+					? error.message
+					: `${error.message}${notRecorded(`the Sent folder of ${mailbox.accountEmail}`)} A second click at this step sends nothing. ${CONFIRM_HERE} If not, "Send anyway".`,
+				502,
+				input.to,
+			);
+		}
+		await db
+			.delete(tables.growthSend)
+			.where(eq(tables.growthSend.id, reserved.id));
+		throw error;
+	}
+}
+
 adminGrowth.openapi(mailConfig, async (c) => {
 	const config = growthMailConfig();
 	return c.json({
 		...config,
+		mailboxProblem: await mailboxProblem(),
 		replyTo: config.replyTo ?? c.get("user")?.email ?? null,
 		sentToday: await liveSendsToday(new Date()),
 	});
 });
+
+const unconfirmedAttemptSchema = <Status extends 428 | 502>(status: Status) =>
+	z
+		.object({
+			error: z.literal(true),
+			status: z.literal(status),
+			message: z.string(),
+			attemptId: z.string(),
+		})
+		.openapi({});
 
 const sendEmail = createRoute({
 	method: "post",
@@ -1538,21 +2008,28 @@ const sendEmail = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						subject: z
-							.string()
-							.trim()
-							.min(1)
-							.max(200)
-							.regex(/^[^\r\n]*$/, "The subject must be one line"),
-						body: z.string().trim().min(1).max(10_000),
-						// The step the sender saw, so a stale panel cannot send one
-						// step's copy as the next step.
-						step: z.number().int().min(1),
-						// Sends again after an unresolved attempt older than Resend's
-						// idempotency window, once the admin checked it never went out.
-						force: z.boolean().optional(),
-					}),
+					schema: z
+						.object({
+							subject: z
+								.string()
+								.trim()
+								.min(1)
+								.max(200)
+								.regex(/^[^\r\n]*$/, "The subject must be one line"),
+							body: z.string().trim().min(1).max(10_000),
+							// The step the sender saw, so a stale panel cannot send one
+							// step's copy as the next step.
+							step: z.number().int().min(1),
+							// The unconfirmed attempt (the 428's attemptId) to send again,
+							// once the admin checked it never went out.
+							replacesAttempt: z.string().min(1).optional(),
+							// CRM mailbox for a prospect already in the CRM; defaults to
+							// the shared inbox replies go to.
+							integrationId: z.string().min(1).optional(),
+							...sendGuardFields,
+						})
+						// No Bcc or other unknown recipient field slips past the guard.
+						.strict(),
 				},
 			},
 		},
@@ -1564,14 +2041,34 @@ const sendEmail = createRoute({
 					schema: z
 						.object({
 							prospect: prospectSchema,
-							mode: z.enum(["live", "dry_run"]),
+							mode: z.enum(["live", "dry_run", "gmail"]),
 							messageId: z.string().nullable(),
+							// Set when the email went out but its CRM entry failed.
+							warning: z.string().nullable(),
 						})
 						.openapi({}),
 				},
 			},
 			description:
-				"Email sent through Resend (or recorded in dry-run mode) and the sequence advanced.",
+				"Email sent (Resend for cold prospects, a CRM Gmail mailbox for existing leads, or recorded in dry-run mode) and the sequence advanced.",
+		},
+		502: {
+			content: {
+				"application/json": {
+					schema: unconfirmedAttemptSchema(502).extend({
+						sentTo: z.string().optional(),
+					}),
+				},
+			},
+			description:
+				"This attempt may have gone out. Confirm it (`confirmsAttempt` and `sentTo` on a touch), or send again.",
+		},
+		428: {
+			content: {
+				"application/json": { schema: unconfirmedAttemptSchema(428) },
+			},
+			description:
+				"An earlier attempt at this step may have gone out. Confirm it (`confirmsAttempt` on a touch) or replace it (`replacesAttempt`).",
 		},
 	},
 });
@@ -1619,172 +2116,249 @@ adminGrowth.openapi(sendEmail, async (c) => {
 			message: "This address unsubscribed; it was marked unsubscribed.",
 		});
 	}
-	const config = growthMailConfig();
-	const step = prospect.sequenceStep + 1;
-	// Same key for the same step, so a double click or a retry mails once.
-	const idempotencyKey = sendKey(prospect, step);
-	const reservation =
-		config.mode === "live" && !config.problem
-			? await reserveLiveSend(
-					prospect,
-					step,
-					idempotencyKey,
-					config.dailyLimit,
-					now,
-					body.force ?? false,
-				)
-			: null;
-	if (reservation?.messageId) {
-		throw new HTTPException(409, { message: "This step was already sent." });
-	}
-	let sent: Awaited<ReturnType<typeof sendOutreachEmail>>;
-	try {
-		sent = await sendOutreachEmail({
-			to: prospect.contactEmail,
-			subject: body.subject,
-			text: body.body,
-			replyTo: user?.email ?? "contact@llmgateway.io",
-			prospectId: id,
-			idempotencyKey,
-		});
-	} catch (error) {
-		const delivered =
-			error instanceof OutreachSendError ? error.delivered : "unknown";
-		// A definite rejection frees the slot. When Resend may have taken the
-		// email, the slot stays taken and a retry reuses it with the same key.
-		if (reservation?.owner && delivered === "no") {
-			await db
-				.delete(tables.growthSend)
-				.where(
-					and(
-						eq(tables.growthSend.id, reservation.id),
-						isNull(tables.growthSend.messageId),
-					),
-				);
+	await refuseWithoutMailbox();
+	// A reply that already reached the shared inbox stops the sequence first,
+	// and the guard below then refuses the send.
+	await syncGrowthReplies({ prospectIds: [id] });
+	// The sync may have moved the target on (a reply, a bounce): never send
+	// on the earlier read.
+	await refuseIfChanged(prospect);
+	const contactEmail = prospect.contactEmail;
+	// The prospect's own CRM account and the account its address belongs to:
+	// both are checked, and the first one gets the CRM mail.
+	const accounts = await resolveOutreachAccounts(
+		contactEmail,
+		prospect.crmAccountId,
+		now,
+	);
+	const account = accounts[0] ?? null;
+	const shown = draftShownFromToken(body.draftToken);
+	// Locked per contact and account, so two sends to one person cannot both
+	// pass the guard before either is recorded.
+	const outcome = await withOutreachLock(
+		[contactEmail],
+		accounts.map((a) => a.id),
+		async (renewLock) => {
+			await enforceSendGuard({
+				recipients: [contactEmail],
+				accounts,
+				purpose: "outreach",
+				shown,
+				override: body.override,
+				actorEmail: user?.email ?? null,
+				channel: account
+					? "Growth outreach through a CRM mailbox"
+					: "Growth outreach through Resend",
+				noteOn: { prospectId: id },
+			});
+			await renewLock();
+			// The checks take a while; a colleague may have edited the target or
+			// disconnected the last mailbox.
+			await refuseWithoutMailbox();
+			await refuseIfChanged(prospect);
+			const step = prospect.sequenceStep + 1;
+			// Same key for the same step, so a double click or a retry mails once.
+			const idempotencyKey = sendKey(prospect, step);
+			const delivery = {
+				prospect,
+				to: contactEmail,
+				step,
+				idempotencyKey,
+				subject: body.subject,
+				text: body.body,
+				replacesAttempt: body.replacesAttempt,
+			};
+			// Existing leads and customers hear from a CRM mailbox, which keeps the
+			// thread and a Sent copy; Growth Resend is for cold first touches only.
+			const sent = account
+				? await deliverViaGmail({
+						...delivery,
+						account,
+						integrationId: body.integrationId,
+						userId: user?.id ?? null,
+					})
+				: await deliverViaResend({
+						...delivery,
+						now,
+						replyTo: user?.email ?? "contact@llmgateway.io",
+					});
+			const record = async () =>
+				await db.transaction(async (tx) => {
+					// The prospect is locked before the ledger row, the same order a
+					// prospect delete takes them in, so the two cannot deadlock.
+					const [current] = await tx
+						.select()
+						.from(tables.growthProspect)
+						.where(eq(tables.growthProspect.id, id))
+						.for("update");
+					// Every accepted email stays on the ledger, whatever happened to the
+					// prospect meanwhile.
+					if (sent.mode !== "dry_run") {
+						await tx
+							.insert(tables.growthSend)
+							.values({
+								prospectId: current ? id : null,
+								campaignId: prospect.campaignId,
+								mode: sent.mode,
+								step,
+								idempotencyKey,
+								messageId: sent.messageId,
+							})
+							// attemptedAt stays as reserved: a later retry may have moved it
+							// to a newer day, and this request's time must not undo that.
+							.onConflictDoUpdate({
+								target: tables.growthSend.idempotencyKey,
+								set: { messageId: sent.messageId },
+							});
+					}
+					// Deleted meanwhile, or a concurrent request already recorded this
+					// step (Resend's key kept it to one email).
+					if (!current || current.sequenceStep !== prospect.sequenceStep) {
+						return { row: current ?? null, recorded: false, moved: false };
+					}
+					// Moved to another campaign during the send: the email belongs to
+					// the old sequence, so it is logged without advancing the new one.
+					const moved = current.campaignId !== prospect.campaignId;
+					if (sent.mode === "dry_run") {
+						await tx.insert(tables.growthSend).values({
+							prospectId: id,
+							campaignId: prospect.campaignId,
+							mode: "dry_run",
+							step,
+						});
+					}
+					await tx
+						.insert(tables.growthTouch)
+						.values({
+							prospectId: id,
+							kind: "sent",
+							step,
+							subject: body.subject,
+							body: body.body,
+							authorEmail: user?.email ?? null,
+							messageId: sent.messageId,
+							mailbox: sent.mailbox,
+							threadId: sent.threadId,
+							contactEmail,
+						})
+						.onConflictDoNothing();
+					if (moved) {
+						const [updated] = await tx
+							.update(tables.growthProspect)
+							.set({ lastContactedAt: now })
+							.where(eq(tables.growthProspect.id, id))
+							.returning();
+						return { row: updated!, recorded: false, moved: true };
+					}
+					const campaign = current.campaignId
+						? await tx.query.growthCampaign.findFirst({
+								where: { id: { eq: current.campaignId } },
+							})
+						: undefined;
+					// From the locked row: a reply, bounce or unsubscribe recorded during
+					// the send keeps its status and its cleared follow-up.
+					const [updated] = await tx
+						.update(tables.growthProspect)
+						.set(sentUpdate(current, campaign?.sequence ?? [], now))
+						.where(eq(tables.growthProspect.id, id))
+						.returning();
+					return { row: updated!, recorded: true, moved: false };
+				});
+			let result: Awaited<ReturnType<typeof record>>;
+			try {
+				result = await record();
+			} catch (error) {
+				// The email is out; keep its id so the send can be traced and the
+				// webhook still matches events through the prospect tag.
+				logger.error("Outreach email sent but not recorded", {
+					prospectId: id,
+					messageId: sent.messageId,
+					error: errorClass(error),
+				});
+				throw error;
+			}
+			let warning: string | null = null;
+			if (account && sent.mailbox && sent.gmailId) {
+				try {
+					await logCrmMail({
+						accountId: account.id,
+						mailbox: sent.mailbox,
+						messageId: sent.gmailId,
+						to: [{ email: contactEmail.toLowerCase(), name: null }],
+						subject: body.subject,
+						text: body.body,
+						reply: false,
+						authorEmail: user?.email ?? null,
+					});
+				} catch (error) {
+					// The email is out and on the prospect; a retry would be refused,
+					// so only the CRM feed entry is missing.
+					warning = SENT_NOT_LOGGED;
+					logger.error(
+						"Outreach email sent but not logged on its CRM account",
+						{
+							prospectId: id,
+							messageId: sent.messageId,
+							error: errorClass(error),
+						},
+					);
+				}
+			}
+			return { sent, result, warning };
+		},
+	).catch((error: unknown) => {
+		if (error instanceof UnconfirmedAttemptError) {
+			return error;
 		}
-		if (error instanceof OutreachSendError) {
-			throw new HTTPException(error.status, {
-				message:
-					delivered === "unknown"
-						? `${error.message} Send again to retry; this step still goes out only once.`
-						: error.message,
+		throw error;
+	});
+	if (outcome instanceof UnconfirmedAttemptError) {
+		const { code, message, attemptId, sentTo } = outcome;
+		if (code === 502) {
+			logger.error("Outreach email not confirmed", {
+				prospectId: id,
+				attemptId,
 			});
 		}
-		throw error;
+		return code === 502
+			? c.json(
+					{
+						error: true,
+						status: code,
+						message,
+						attemptId,
+						sentTo,
+					},
+					code,
+				)
+			: c.json({ error: true, status: code, message, attemptId }, code);
 	}
-	const record = async () =>
-		await db.transaction(async (tx) => {
-			// The prospect is locked before the ledger row, the same order a
-			// prospect delete takes them in, so the two cannot deadlock.
-			const [current] = await tx
-				.select()
-				.from(tables.growthProspect)
-				.where(eq(tables.growthProspect.id, id))
-				.for("update");
-			// Every accepted email stays on the ledger, whatever happened to the
-			// prospect meanwhile.
-			if (sent.mode === "live") {
-				await tx
-					.insert(tables.growthSend)
-					.values({
-						prospectId: current ? id : null,
-						campaignId: prospect.campaignId,
-						mode: "live",
-						step,
-						idempotencyKey,
-						messageId: sent.messageId,
-					})
-					// attemptedAt stays as reserved: a later retry may have moved it
-					// to a newer day, and this request's time must not undo that.
-					.onConflictDoUpdate({
-						target: tables.growthSend.idempotencyKey,
-						set: { messageId: sent.messageId },
-					});
-			}
-			// Deleted meanwhile, or a concurrent request already recorded this
-			// step (Resend's key kept it to one email).
-			if (!current || current.sequenceStep !== prospect.sequenceStep) {
-				return { row: current ?? null, recorded: false, moved: false };
-			}
-			// Moved to another campaign during the send: the email belongs to
-			// the old sequence, so it is logged without advancing the new one.
-			const moved = current.campaignId !== prospect.campaignId;
-			if (sent.mode === "dry_run") {
-				await tx.insert(tables.growthSend).values({
-					prospectId: id,
-					campaignId: prospect.campaignId,
-					mode: "dry_run",
-					step,
-				});
-			}
-			await tx
-				.insert(tables.growthTouch)
-				.values({
-					prospectId: id,
-					kind: "sent",
-					step,
-					subject: body.subject,
-					body: body.body,
-					authorEmail: user?.email ?? null,
-					messageId: sent.messageId,
-				})
-				.onConflictDoNothing();
-			if (moved) {
-				const [updated] = await tx
-					.update(tables.growthProspect)
-					.set({ lastContactedAt: now })
-					.where(eq(tables.growthProspect.id, id))
-					.returning();
-				return { row: updated!, recorded: false, moved: true };
-			}
-			const campaign = current.campaignId
-				? await tx.query.growthCampaign.findFirst({
-						where: { id: { eq: current.campaignId } },
-					})
-				: undefined;
-			// From the locked row: a reply, bounce or unsubscribe recorded during
-			// the send keeps its status and its cleared follow-up.
-			const [updated] = await tx
-				.update(tables.growthProspect)
-				.set(sentUpdate(current, campaign?.sequence ?? [], now))
-				.where(eq(tables.growthProspect.id, id))
-				.returning();
-			return { row: updated!, recorded: true, moved: false };
-		});
-	let result: Awaited<ReturnType<typeof record>>;
-	try {
-		result = await record();
-	} catch (error) {
-		// The email is out; keep its id so the send can be traced and the
-		// webhook still matches events through the prospect tag.
-		logger.error("Outreach email sent but not recorded", {
-			prospectId: id,
-			messageId: sent.messageId,
-			error: error instanceof Error ? error.message : String(error),
-		});
-		throw error;
-	}
+	const { sent, result, warning } = outcome;
 	if (!result.row) {
 		throw new HTTPException(409, {
 			message:
-				sent.mode === "live"
+				sent.mode !== "dry_run"
 					? "The email went out, but the target was deleted meanwhile."
 					: "The target was deleted meanwhile.",
 		});
 	}
 	if (result.moved) {
 		throw new HTTPException(409, {
-			message: `The email ${sent.mode === "live" ? "went out" : "was recorded"}, but the target moved to another campaign meanwhile, so that sequence did not advance.`,
+			message: `The email ${sent.mode === "dry_run" ? "was recorded" : "went out"}, but the target moved to another campaign meanwhile, so that sequence did not advance.`,
 		});
 	}
 	if (!result.recorded) {
 		throw new HTTPException(409, { message: "This step was already sent." });
 	}
-	return c.json({
-		prospect: serializeProspect(result.row),
-		mode: sent.mode,
-		messageId: sent.messageId,
-	});
+	return c.json(
+		{
+			prospect: serializeProspect(result.row),
+			mode: sent.mode,
+			messageId: sent.messageId,
+			warning,
+		},
+		200,
+	);
 });
 
 const promoteProspect = createRoute({
@@ -1803,64 +2377,50 @@ const promoteProspect = createRoute({
 	},
 });
 
-// A company's own site only: a URL with a path (a subreddit, a GitHub org,
-// a listing page) belongs to another company's domain.
-function companyHost(url: string | null): string | null {
-	if (!url) {
-		return null;
-	}
-	try {
-		const parsed = new URL(url);
-		if (parsed.pathname !== "/" && parsed.pathname !== "") {
-			return null;
-		}
-		return parsed.hostname.replace(/^www\./, "").toLowerCase();
-	} catch {
-		return null;
-	}
-}
-
 adminGrowth.openapi(promoteProspect, async (c) => {
 	const { id } = c.req.valid("param");
 	const prospect = await loadProspect(id);
-	const domain =
-		corporateDomain(prospect.contactEmail) ?? companyHost(prospect.url);
-	if (!domain) {
+	const crmAccountId = await promoteProspectToCrm(
+		prospect,
+		prospect.ownerEmail ?? c.get("user")?.email ?? null,
+		{ mustLink: true },
+	);
+	if (!crmAccountId) {
 		throw new HTTPException(400, {
 			message:
 				"Add a work email or the company's homepage URL before promoting.",
 		});
 	}
-	const ownerEmail = prospect.ownerEmail ?? c.get("user")?.email ?? null;
-	await db.transaction(async (tx) => {
-		await tx
-			.insert(tables.crmAccount)
-			.values({
-				id: domain,
-				displayName: prospect.name,
-				manual: true,
-				ownerEmail,
-				stage: "lead",
-				website: prospect.url,
-			})
-			.onConflictDoUpdate({
-				target: tables.crmAccount.id,
-				set: { manual: true },
-			});
-		if (prospect.contactEmail) {
-			await tx
-				.insert(tables.crmContact)
-				.values({
-					accountId: domain,
-					email: prospect.contactEmail,
-					name: prospect.contactName,
-				})
-				.onConflictDoNothing();
-		}
-		await tx
-			.update(tables.growthProspect)
-			.set({ crmAccountId: domain })
-			.where(eq(tables.growthProspect.id, id));
-	});
-	return c.json({ crmAccountId: domain });
+	return c.json({ crmAccountId });
+});
+
+const syncReplies = createRoute({
+	method: "post",
+	path: "/growth/replies/sync",
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z
+						.object({
+							checked: z.number(),
+							matched: z.number(),
+							bounced: z.number(),
+							// Auto-replies noted on their prospects, not counted.
+							autoReplies: z.number(),
+							errors: z.array(
+								z.object({ mailbox: z.string(), message: z.string() }),
+							),
+						})
+						.openapi({}),
+				},
+			},
+			description:
+				"Replies from contacted prospects found in the CRM mailboxes: each is marked replied, its sequence stopped and the reply logged on its CRM account.",
+		},
+	},
+});
+
+adminGrowth.openapi(syncReplies, async (c) => {
+	return c.json(await syncGrowthReplies());
 });

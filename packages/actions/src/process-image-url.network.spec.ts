@@ -2,6 +2,8 @@ import { createServer } from "node:http";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { REFUSED_URL_MESSAGE } from "@llmgateway/shared";
+
 import {
 	processImageUrl,
 	resolveImageFetchTimeoutMs,
@@ -81,7 +83,7 @@ describe("remote image deadline with native fetch", () => {
 			},
 			async (url) => {
 				await expect(processImageUrl(url)).rejects.toMatchObject({
-					name: "RedirectError",
+					message: REFUSED_URL_MESSAGE,
 					statusCode: 400,
 				});
 			},

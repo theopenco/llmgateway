@@ -12,6 +12,7 @@ import {
 	RequestError,
 	UnsupportedAudioFormatError,
 	UnsupportedDocumentFormatError,
+	withRefusedUrlContext,
 } from "@llmgateway/actions";
 import {
 	DbCircuitOpenError,
@@ -24,7 +25,11 @@ import {
 	createRequestLifecycleMiddleware,
 } from "@llmgateway/instrumentation";
 import { logger, toError } from "@llmgateway/logger";
-import { getAppVersion, HealthChecker } from "@llmgateway/shared";
+import {
+	getAppVersion,
+	HealthChecker,
+	isRefusedUrlError,
+} from "@llmgateway/shared";
 import {
 	getClientIpFromContext,
 	getClientIpHeaderName,
@@ -169,6 +174,7 @@ app.use("*", euRegionMiddleware);
 // Access-Control-* headers browser clients need to surface the 529, and
 // before the org limiter so pod protection costs no Redis/DB lookups.
 app.use("*", backpressureMiddleware);
+app.use("*", (c, next) => withRefusedUrlContext({ route: c.req.path }, next));
 app.use("*", rejectionLogMiddleware);
 // Registered ahead of the key status limiter so its 429s are logged too.
 app.use("*", apiAccessLogMiddleware);
@@ -262,6 +268,16 @@ app.onError((error, c) => {
 			statusCode: error.statusCode,
 		});
 		return renderGatewayError(c, error.statusCode, error.message);
+	}
+
+	// A provider base URL that was refused, on a path without its own mapping.
+	if (isRefusedUrlError(error)) {
+		return renderGatewayError(
+			c,
+			502,
+			`Failed to connect to provider: ${error.message}`,
+			"fetch_failed",
+		);
 	}
 
 	if (error instanceof ProviderKeyRateLimitError && error.retryAfter) {

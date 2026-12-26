@@ -21,7 +21,10 @@ import {
 import { moveResendContact } from "@/lib/resend-contacts.js";
 import { getBlockedSignupEmailDomains } from "@/utils/email-domain-blocking.js";
 import { validateEmail } from "@/utils/email-validation.js";
-import { sendTransactionalEmail } from "@/utils/email.js";
+import {
+	isReservedEmailAddress,
+	sendTransactionalEmail,
+} from "@/utils/email.js";
 
 import { and, db, eq, gt, like, ne, sql, tables } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
@@ -226,6 +229,17 @@ export async function requestEmailChange(
 		throw new HTTPException(503, {
 			message:
 				"Email changes require email delivery. Contact your administrator to configure it.",
+		});
+	}
+
+	// Production never mails these, so the change could not be confirmed.
+	if (
+		process.env.NODE_ENV === "production" &&
+		isReservedEmailAddress(newEmail)
+	) {
+		throw new HTTPException(400, {
+			message:
+				"This email address cannot receive mail. Use a different address.",
 		});
 	}
 

@@ -4,6 +4,7 @@ import { WebSocket } from "ws";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { checkProviderRateLimit } from "@/lib/provider-rate-limit.js";
 
+import { withRefusedUrlContext } from "@llmgateway/actions";
 import { getEffectiveDiscount } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
@@ -2064,11 +2065,20 @@ export class RealtimeProxySession {
 
 	private inputAudioCommitBlocked = false;
 
+	private refusedUrlContext() {
+		return {
+			organizationId: this.preflight.organization.id,
+			route: "/v1/realtime",
+		};
+	}
+
 	private async validateInputImages(input: unknown): Promise<boolean> {
-		const invalid = await prepareRealtimeImageInput(
-			input,
-			this.preflight.match.mapping,
-			this.contentAbortController.signal,
+		const invalid = await withRefusedUrlContext(this.refusedUrlContext(), () =>
+			prepareRealtimeImageInput(
+				input,
+				this.preflight.match.mapping,
+				this.contentAbortController.signal,
+			),
 		);
 		if (invalid) {
 			this.sendToClientRaw(buildErrorEvent(invalid.code, invalid.message));
@@ -2081,10 +2091,12 @@ export class RealtimeProxySession {
 	private readonly pendingMcpCalls = new Set<string>();
 
 	private async validateTools(tools: unknown): Promise<boolean> {
-		const invalid = await validateRealtimeTools(
-			tools,
-			this.preflight.match.mapping.providerId,
-			this.contentAbortController.signal,
+		const invalid = await withRefusedUrlContext(this.refusedUrlContext(), () =>
+			validateRealtimeTools(
+				tools,
+				this.preflight.match.mapping.providerId,
+				this.contentAbortController.signal,
+			),
 		);
 		if (invalid) {
 			this.sendToClientRaw(buildErrorEvent(invalid.code, invalid.message));

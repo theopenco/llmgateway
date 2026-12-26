@@ -364,7 +364,9 @@ Neither measure covers an account whose only sign-in method is the
 email domain; a passkey or another login ends that. Management keys follow the
 first measure, but also keep working when an owner is verified.
 
-A refused request gets a 403 with the code `email_not_verified` (in `error.details.error_code` on `/v1/messages`). An unverified
+A refused request gets a 403 with the code `email_not_verified` (in `error.details.error_code` on `/v1/messages`).
+The web apps then open a dialog that resends the link or changes the address. A
+verified account whose key somebody else created sees the reason instead. An unverified
 account can still verify or change its email address, request a new link, change
 its password, sign out and delete the account. It can also stop a charge or a
 leak: cancel a plan, remove a card, switch off automatic top-ups, delete or
