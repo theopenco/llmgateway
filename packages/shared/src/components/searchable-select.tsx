@@ -1,5 +1,6 @@
 "use client";
 
+import { defaultFilter } from "cmdk";
 import { Check, ChevronsUpDown } from "lucide-react";
 import { useState } from "react";
 
@@ -34,6 +35,11 @@ export interface SearchableSelectOption {
 	 * ids and aliases so "vertex" finds a provider whoever named it differently.
 	 */
 	keywords?: string;
+	/**
+	 * Opaque ids the search should match by a literal fragment. In `keywords`,
+	 * the fuzzy match would find most words somewhere in a list of random ids.
+	 */
+	ids?: string[];
 }
 
 export interface SearchableSelectProps {
@@ -47,6 +53,15 @@ export interface SearchableSelectProps {
 	id?: string;
 	className?: string;
 	"aria-label"?: string;
+}
+
+/** Ranks an id match below any match on the label or keywords. */
+function filterOption(value: string, search: string, ids?: string[]): number {
+	const fragment = search.trim().toLowerCase();
+	return (
+		defaultFilter(value, search) ||
+		(ids?.some((id) => id.toLowerCase().includes(fragment)) ? 0.0001 : 0)
+	);
 }
 
 /**
@@ -106,7 +121,7 @@ export function SearchableSelect({
 				className="w-[--radix-popover-trigger-width] p-0"
 				align="start"
 			>
-				<Command>
+				<Command filter={filterOption}>
 					<CommandInput placeholder={searchPlaceholder} />
 					<CommandList>
 						<CommandEmpty>{emptyMessage}</CommandEmpty>
@@ -114,6 +129,7 @@ export function SearchableSelect({
 							{options.map((option) => (
 								<CommandItem
 									key={option.value}
+									keywords={option.ids}
 									value={
 										option.keywords
 											? `${option.label} ${option.keywords}`
