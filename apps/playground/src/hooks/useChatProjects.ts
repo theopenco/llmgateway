@@ -6,6 +6,8 @@ import { toast } from "sonner";
 import { useApi } from "@/lib/fetch-client";
 import { getErrorMessage } from "@/lib/utils";
 
+import { reportRefusalMessage } from "@llmgateway/shared/unverified-accounts-client";
+
 export const PROJECT_NAME_MAX = 100;
 export const PROJECT_DESCRIPTION_MAX = 2000;
 export const PROJECT_INSTRUCTIONS_MAX = 20000;
@@ -127,6 +129,7 @@ export function useUploadProjectFile() {
 			invalidate(variables.params?.path?.id);
 		},
 		onError: (error) => {
+			reportRefusalMessage(getErrorMessage(error));
 			toast.error(getErrorMessage(error));
 		},
 	});

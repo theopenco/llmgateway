@@ -1419,12 +1419,26 @@ export function scopeManagedKeysToOrganization<T extends DedicatedScope>(
 	];
 }
 
+/** Undefined is the kind of an organization without a plan. */
+const MANAGED_KEY_KINDS = [
+	undefined,
+	"enterprise",
+	"plans",
+] as const satisfies readonly (EnvVarVariant | undefined)[];
+
 /** Whether a credential names the organization kinds it serves. */
 export function hasManagedKeyAudience(
 	key: Pick<ProviderKey, "audience">,
 ): boolean {
 	// Optional: rows cached by the previous release lack the field.
 	return Boolean(key.audience?.length);
+}
+
+/** Whether a credential's `audience` leaves a kind out. */
+export function managedKeyExcludesKind(
+	key: Pick<ProviderKey, "audience">,
+): boolean {
+	return MANAGED_KEY_KINDS.some((kind) => !managedKeyAdmitsKind(key, kind));
 }
 
 /**

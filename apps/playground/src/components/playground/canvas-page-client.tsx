@@ -446,15 +446,18 @@ export default function CanvasPageClient({
 		}
 	}, [selectedModel]);
 
+	const keyRetried = useRef(false);
 	const keyQuery = useQuery({
 		queryKey: ["canvas-playground-key", selectedProject?.id],
 		enabled: isAuthenticated && !!selectedOrganization && !!selectedProject,
 		staleTime: 0,
 		queryFn: async ({ signal }) => {
-			const response = await requestEnsuredKey(
-				selectedProject?.id ?? "",
+			const background = !keyRetried.current;
+			keyRetried.current = false;
+			const response = await requestEnsuredKey(selectedProject?.id ?? "", {
 				signal,
-			);
+				background,
+			});
 			if (!response.ok) {
 				throw new Error("Could not prepare your project for generation.");
 			}
@@ -1048,7 +1051,10 @@ export default function CanvasPageClient({
 										<Button
 											variant="outline"
 											size="sm"
-											onClick={() => void keyQuery.refetch()}
+											onClick={() => {
+												keyRetried.current = true;
+												void keyQuery.refetch();
+											}}
 										>
 											Retry
 										</Button>

@@ -6,6 +6,20 @@ import {
 
 const EMAIL_NOT_VERIFIED_EVENT = "llmgateway:email-not-verified";
 
+/** What the page's dialog needs to know about a refusal. */
+export interface EmailRefusal {
+	/** An API key was refused. Another account may have created it. */
+	byKey?: boolean;
+	/** The page sent the request on its own. */
+	background?: boolean;
+}
+
+function announce(refusal: EmailRefusal): void {
+	window.dispatchEvent(
+		new CustomEvent(EMAIL_NOT_VERIFIED_EVENT, { detail: refusal }),
+	);
+}
+
 async function readErrorBody(
 	response: Response,
 ): Promise<Record<string, unknown>> {
@@ -34,43 +48,49 @@ export async function readErrorCode(
 
 /**
  * {@link reportEmailNotVerified} for an error of which only the message is left:
- * the Lounge's own routes pass that on, not the code.
+ * the Lounge's own routes pass that on from the gateway, not the code.
  */
-export function reportRefusalMessage(message: unknown): void {
-	if (
+export function reportRefusalMessage(message: unknown): boolean {
+	const refused =
 		message === EMAIL_NOT_VERIFIED_MESSAGE ||
-		message === KEY_EMAIL_NOT_VERIFIED_MESSAGE
-	) {
-		window.dispatchEvent(new Event(EMAIL_NOT_VERIFIED_EVENT));
+		message === KEY_EMAIL_NOT_VERIFIED_MESSAGE;
+	if (refused) {
+		announce({ byKey: true });
 	}
+	return refused;
 }
 
 /**
  * Tells the page's {@link EmailVerificationDialog} that a response refused an
- * action because the account's email is not verified. Any other response is
- * left alone, and the caller can still read the body.
+ * action because the account's email is not verified, and returns whether it
+ * did. Any other response is left alone, and the caller can still read the body.
  */
 export async function reportEmailNotVerified(
 	response: Response,
-): Promise<void> {
+	refusal: EmailRefusal = {},
+): Promise<boolean> {
 	if (typeof window === "undefined" || response.ok) {
-		return;
+		return false;
 	}
 	const { code, error } = await readErrorBody(response.clone());
 	if (code === EMAIL_NOT_VERIFIED_CODE) {
-		window.dispatchEvent(new Event(EMAIL_NOT_VERIFIED_EVENT));
-		return;
+		announce(refusal);
+		return true;
 	}
-	reportRefusalMessage(
+	return reportRefusalMessage(
 		error && typeof error === "object" && "message" in error
 			? error.message
 			: error,
 	);
 }
 
-export function onEmailNotVerified(listener: () => void): () => void {
-	window.addEventListener(EMAIL_NOT_VERIFIED_EVENT, listener);
-	return () => window.removeEventListener(EMAIL_NOT_VERIFIED_EVENT, listener);
+export function onEmailNotVerified(
+	listener: (refusal: EmailRefusal) => void,
+): () => void {
+	const handle = (event: Event) =>
+		listener(event instanceof CustomEvent ? event.detail : {});
+	window.addEventListener(EMAIL_NOT_VERIFIED_EVENT, handle);
+	return () => window.removeEventListener(EMAIL_NOT_VERIFIED_EVENT, handle);
 }
 
 /** openapi-fetch middleware for the web apps' API clients. */
