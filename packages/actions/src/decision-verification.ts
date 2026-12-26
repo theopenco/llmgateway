@@ -404,8 +404,8 @@ async function sendDecisionRequest(
 				),
 				signal: AbortSignal.timeout(120_000),
 			};
-			const response = await requestProviderUrl(url, options.baseUrl, () =>
-				(options.fetchImplementation ?? fetch)(url, init),
+			const response = await requestProviderUrl(url, options.baseUrl, (send) =>
+				(options.fetchImplementation ?? send)(url, init),
 			);
 			const text = await readProbeText(response);
 			if (!response.ok) {

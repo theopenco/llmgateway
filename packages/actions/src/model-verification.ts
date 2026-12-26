@@ -1964,8 +1964,8 @@ async function executeCheck(
 		body: payload instanceof FormData ? payload : JSON.stringify(payload),
 		signal: AbortSignal.timeout(checkTimeoutMs(definition)),
 	};
-	const response = await requestProviderUrl(endpoint, options.baseUrl, () =>
-		(options.fetchImplementation ?? fetch)(endpoint, init),
+	const response = await requestProviderUrl(endpoint, options.baseUrl, (send) =>
+		(options.fetchImplementation ?? send)(endpoint, init),
 	);
 	const bodyText = await readProbeText(response);
 	if (!response.ok) {
