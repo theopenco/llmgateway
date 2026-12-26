@@ -23,7 +23,7 @@ import {
 	ChatSidebar,
 	type ChatSidebarHandle,
 } from "@/components/playground/chat-sidebar";
-import { ChatUI } from "@/components/playground/chat-ui";
+import { ChatUI, type OcrDocument } from "@/components/playground/chat-ui";
 import { ProjectContextBanner } from "@/components/playground/project-context-banner";
 import { Button } from "@/components/ui/button";
 import {
@@ -798,6 +798,11 @@ export default function ChatPageClient({
 	const [error, setError] = useState<string | null>(null);
 	const [finishReason, setFinishReason] = useState<string | null>(null);
 	const [ocrPending, setOcrPending] = useState(false);
+	/** What a refused OCR request sent, to send it again. */
+	const [refusedOcr, setRefusedOcr] = useState<{
+		document: OcrDocument;
+		userMessage: { id: string; parts: UIMessage["parts"] };
+	}>();
 	const [showTopUp, setShowTopUp] = useState(false);
 	const [isTemporaryChat, setIsTemporaryChat] = useState(false);
 	// A model the chat cannot serve, offered in the studio that can.
@@ -1690,8 +1695,15 @@ export default function ChatPageClient({
 				return;
 			}
 			if (ensureKeyRequestRef.current?.projectId === projectId) {
-				await ensureKeyRequestRef.current.request;
-				return;
+				try {
+					await ensureKeyRequestRef.current.request;
+					return;
+				} catch (error) {
+					// The page's own request says nothing to somebody who sends.
+					if (background) {
+						throw error;
+					}
+				}
 			}
 
 			const generation = ensureKeyGenerationRef.current;
@@ -2046,24 +2058,23 @@ export default function ChatPageClient({
 	};
 
 	const handleOcrMessage = async (
-		document:
-			| { type: "document_url"; document_url: string; document_name?: string }
-			| { type: "image_url"; image_url: string },
+		document: OcrDocument,
 		userMessage: { id: string; parts: UIMessage["parts"] },
 	) => {
 		const chatId = chatIdRef.current;
 		// Capture before appending: an empty list means this is the chat's first
 		// exchange, so the auto-title should be derived only now (not on later
 		// sends, which would otherwise keep overwriting the title).
-		const isFirstMessage = messages.length === 0;
+		const isFirstMessage = messages.every(({ id }) => id === userMessage.id);
 		setError(null);
 		setFinishReason(null);
 		setOcrPending(true);
+		setRefusedOcr(undefined);
 
 		// Mirror the user's upload into the live message list so it renders
 		// immediately; persistence already happened via handleUserMessage.
 		setMessages((prev) => [
-			...prev,
+			...prev.filter(({ id }) => id !== userMessage.id),
 			{ id: userMessage.id, role: "user", parts: userMessage.parts },
 		]);
 
@@ -2090,7 +2101,9 @@ export default function ChatPageClient({
 				},
 				body: JSON.stringify({ model: ocrModel, document }),
 			});
-			await reportEmailNotVerified(response);
+			if (await reportEmailNotVerified(response)) {
+				setRefusedOcr({ document, userMessage });
+			}
 			const data = await response.json();
 
 			if (!response.ok) {
@@ -2186,6 +2199,14 @@ export default function ChatPageClient({
 			setOcrPending(false);
 			refreshCredits();
 		}
+	};
+
+	const retryRefusedOcr = () => {
+		if (!refusedOcr || !beginTurn()) {
+			return;
+		}
+		trackReply(chatIdRef.current);
+		void handleOcrMessage(refusedOcr.document, refusedOcr.userMessage);
 	};
 
 	const handleSyncedSubmitFromExtraPanel = async (content: string) => {
@@ -2924,6 +2945,12 @@ export default function ChatPageClient({
 										}
 										isOcr={isOcrModel}
 										onOcrMessage={handleOcrMessage}
+										onOcrRetry={
+											refusedOcr &&
+											messages.at(-1)?.id === refusedOcr.userMessage.id
+												? retryRefusedOcr
+												: undefined
+										}
 										ocrPending={ocrPending}
 										isLoading={isLoading || isChatOpening}
 										turnPending={turnPending}
