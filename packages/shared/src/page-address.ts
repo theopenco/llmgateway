@@ -29,12 +29,13 @@ export function isAllowedAddressParameter(name: string): boolean {
 	return name.startsWith("utm_") || ALLOWED_PARAMETERS.has(name);
 }
 
-// The segment after these is a one-time value, not a page. Script names stay.
-const ONE_TIME_VALUE =
-	/(\/(?:invit(?:e|ation)s?|reset-password|verify-email)\/)(?!\[|%5B|[\w.-]+\.(?:m?js|css)(?![\w.-]))[^/?#]+/gi;
+// Pages that differ only in the segment after these are counted together. Script
+// names stay.
+const PATH_VALUE =
+	/(\/(?:invit(?:e|ation)s?|reset-password|share|verify-email)\/)(?!\[|%5B|[\w.-]+\.(?:m?js|css)(?![\w.-]))[^/?#]+/gi;
 
 function cleanPath(path: string): string {
-	return path.replace(ONE_TIME_VALUE, "$1[value]");
+	return path.replace(PATH_VALUE, "$1[value]");
 }
 
 // Credentials of an address that starts a word or follows a separator in it. In

@@ -5,10 +5,11 @@ import { withCleanAddresses } from "./posthog-page-address.js";
 
 import type { CaptureResult, PostHog } from "posthog-js";
 
-const PAGE = "https://app.example/a";
+const SHARE = "https://app.example/share";
+const PAGE = `${SHARE}/[value]`;
 const CLICK_IDS =
 	"gclid=click&gclsrc=c1&dclid=c2&igshid=c3&mc_cid=c4&rdt_cid=c5&epik=c6&qclid=c7&sccid=c8&irclid=c9";
-const DIRTY = `${PAGE}?x=MARKER&utm_source=news&${CLICK_IDS}&_kx=MARKER#MARKER`;
+const DIRTY = `${SHARE}/MARKER?x=MARKER&utm_source=news&${CLICK_IDS}&_kx=MARKER#MARKER`;
 const CLEAN = `${PAGE}?utm_source=news&${CLICK_IDS}`;
 const REFERRER = "https://www.google.com/search?q=MARKER";
 const STORE = "ph_phc_test_posthog";
@@ -95,7 +96,7 @@ describe("PostHog page addresses", () => {
 			STORE,
 			JSON.stringify({
 				distinct_id: "visitor",
-				$initial_person_info: { r: REFERRER, u: DIRTY },
+				$initial_person_info: { r: `${SHARE}/MARKER`, u: DIRTY },
 				$stored_person_properties: { first_page: DIRTY },
 			}),
 		);
@@ -132,7 +133,7 @@ describe("PostHog page addresses", () => {
 
 	it("cleans what an earlier visit stored before anything is sent", () => {
 		expect(posthog.persistence?.props.$initial_person_info).toEqual({
-			r: "https://www.google.com/search",
+			r: PAGE,
 			u: CLEAN,
 		});
 		expect(browser.localStorage.dump()).not.toContain("MARKER");
@@ -143,7 +144,7 @@ describe("PostHog page addresses", () => {
 		const { properties } = capture("$pageview");
 		expect(properties).toMatchObject({
 			$current_url: CLEAN,
-			$pathname: "/a",
+			$pathname: "/share/[value]",
 			$host: "app.example",
 			$referrer: "https://www.google.com/search",
 			$search_engine: "google",
@@ -168,6 +169,7 @@ describe("PostHog page addresses", () => {
 			$el_text: 'Open "it" at /b?x=MARKER',
 			$elements: [
 				{ tag_name: "a", attr__href: "?x=MARKER", nth_child: 1 },
+				{ tag_name: "a", attr__href: "/share/MARKER" },
 				{ tag_name: "form", attr__action: "/c?x=one MARKER&ref=friend" },
 			],
 			$elements_chain:
@@ -177,6 +179,7 @@ describe("PostHog page addresses", () => {
 			$external_click_url: "https://other.example/b",
 			$elements: [
 				{ tag_name: "a", attr__href: "", nth_child: 1 },
+				{ tag_name: "a", attr__href: "/share/[value]" },
 				{ tag_name: "form", attr__action: "/c?ref=friend" },
 			],
 			$elements_chain:
@@ -191,6 +194,11 @@ describe("PostHog page addresses", () => {
 			"a value that ends in a backslash",
 			'a:attr__alt="c\\"attr__href="?x=MARKER"text="d"',
 			'a:attr__alt="c\\"attr__href=""text="d"',
+		],
+		[
+			"a path value",
+			'a:attr__href="/share/MARKER"href="/share/MARKER"',
+			'a:attr__href="/share/[value]"href="/share/[value]"',
 		],
 		[
 			"another attribute",
@@ -240,14 +248,16 @@ describe("PostHog page addresses", () => {
 				$exception_list: [
 					{
 						value: `Failed to fetch ${DIRTY}`,
-						stacktrace: { frames: [{ filename: `${PAGE}.js?x=MARKER` }] },
+						stacktrace: {
+							frames: [{ filename: "https://app.example/a.js?x=MARKER" }],
+						},
 					},
 				],
 			}).properties.$exception_list,
 		).toEqual([
 			{
 				value: `Failed to fetch ${CLEAN}`,
-				stacktrace: { frames: [{ filename: `${PAGE}.js` }] },
+				stacktrace: { frames: [{ filename: "https://app.example/a.js" }] },
 			},
 		]);
 
@@ -255,7 +265,7 @@ describe("PostHog page addresses", () => {
 			capture("$$heatmap", {
 				$heatmap_data: {
 					[DIRTY]: [{ x: 1 }],
-					[`${CLEAN}&x=MARKER`]: [{ x: 2 }],
+					[DIRTY.replace("MARKER", "OTHER")]: [{ x: 2 }],
 				},
 			}).properties.$heatmap_data,
 		).toEqual({ [CLEAN]: [{ x: 1 }, { x: 2 }] });

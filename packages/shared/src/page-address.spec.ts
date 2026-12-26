@@ -55,7 +55,7 @@ describe("cleanPageAddress", () => {
 		],
 		["a path in a value", "?ref=/c%3FMARKER", "?ref=%2Fc"],
 		[
-			"a one-time value in it",
+			"a path value in it",
 			"?ref=https://b.example/invite/MARKER",
 			"?ref=https%3A%2F%2Fb.example%2Finvite%2F%5Bvalue%5D",
 		],
@@ -75,7 +75,8 @@ describe("cleanPageAddress", () => {
 		["/verify-email/MARKER.MARKER/", "/verify-email/[value]/"],
 		["/a/Invite/MARKER/accept", "/a/Invite/[value]/accept"],
 		["/invitations/MARKER?x=MARKER", "/invitations/[value]"],
-	])("replaces the one-time value in %s", (path, expected) => {
+		["/share/MARKER?ref=friend", "/share/[value]?ref=friend"],
+	])("counts %s with its siblings", (path, expected) => {
 		expect(cleanPageAddress(`https://app.example${path}`)).toBe(
 			`https://app.example${expected}`,
 		);
@@ -86,6 +87,9 @@ describe("cleanPageAddress", () => {
 	it.each([
 		"/reset-password",
 		"/reset-password/",
+		"/share",
+		"/shared/a",
+		"/_next/static/chunks/app/share/[shareId]/page-1a2b.js",
 		"/blog/invite-friends/a",
 		"/_next/static/chunks/app/invite/[token]/page-1a2b.js",
 		"/_next/static/chunks/app/invite/%5Btoken%5D/page-1a2b.js",

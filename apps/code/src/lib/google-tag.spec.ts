@@ -23,7 +23,7 @@ describe("Google tag", () => {
 			location: { ...page.location },
 		});
 		vi.stubGlobal("document", {
-			referrer: "https://other.example/b?x=MARKER&utm_source=news",
+			referrer: "https://other.example/share/MARKER?utm_source=news",
 		});
 		tag = await import("./google-tag");
 		tag.startGoogleTag(["G-TEST", "AW-TEST"]);
@@ -42,7 +42,7 @@ describe("Google tag", () => {
 				"set",
 				{
 					page_location: "https://app.example/a?gclid=click",
-					page_referrer: "https://other.example/b?utm_source=news",
+					page_referrer: "https://other.example/share/[value]?utm_source=news",
 				},
 			],
 			["config", "G-TEST"],
@@ -59,6 +59,21 @@ describe("Google tag", () => {
 				"set",
 				{
 					page_location: "https://app.example/c",
+					page_referrer: "https://app.example/a?gclid=click",
+				},
+			],
+			["event", "page_view"],
+		]);
+	});
+
+	it("counts shared chats together", () => {
+		window.location.href = "https://app.example/share/MARKER";
+		tag.updateGoogleTagPage();
+		expect(sent().slice(4)).toEqual([
+			[
+				"set",
+				{
+					page_location: "https://app.example/share/[value]",
 					page_referrer: "https://app.example/a?gclid=click",
 				},
 			],
