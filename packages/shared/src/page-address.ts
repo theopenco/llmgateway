@@ -61,16 +61,21 @@ export function cleanAddressReference(reference: string): string {
 	}
 	// Also an address without a host, such as `file:///a.js`.
 	const [, path, search] = /^([^?#]*)(\?[^#]*)?/.exec(reference) ?? [];
-	// `//name:password@host` names credentials without a scheme. Only the first
-	// slashes can start a host; a later `//` belongs to the path.
-	const target = path?.replace(/^((?:[^/]*[^\w:/.])?)\/\/[^/]*@/, "$1//");
+	// `//name:password@host` names credentials without a scheme.
+	const target = path?.replace(/^(\s*\/\/)[^/]*@/, "$1");
 	return `${target ?? ""}${allowedQuery(search ?? "")}`;
 }
 
-function cleanWord(word: string): string {
-	if (!/[?#@]/.test(word)) {
-		return word;
+// Credentials of an address that starts a word or follows a separator in it. In
+// a path, `//` can also follow other characters and names no host there.
+const CREDENTIALS =
+	/(^|[([{'`,;=|])((?:[a-z][a-z\d+.-]{0,30}:)?\/\/)[^/?#]*@/gi;
+
+function cleanWord(text: string): string {
+	if (!/[?#@]/.test(text)) {
+		return text;
 	}
+	const word = text.replace(CREDENTIALS, "$1$2");
 	// The scheme is bounded so a long run of letters stays linear.
 	const start = word.search(/[a-z][a-z\d+.-]{0,30}:\/\//i);
 	const cut = word.search(/[?#]/);

@@ -110,6 +110,12 @@ describe("cleanAddressesInText", () => {
 			'<a href="https://app.example/a" title="b">',
 		],
 		["(//MARKER@app.example/a)", "(//app.example/a)"],
+		["/b,(//MARKER:MARKER@app.example/a)", "/b,(//app.example/a)"],
+		[
+			"https://app.example/a,https://MARKER:MARKER@app.example/b",
+			"https://app.example/a,https://app.example/b",
+		],
+		["//app.example?x=MARKER@b", "//app.example"],
 		["/a?next=https://app.example/b?x=MARKER", "/a"],
 		["from=https://app.example/a#MARKER", "from=https://app.example/a"],
 		["(webpack-internal:///./x.tsx?12)", "(webpack-internal:///./x.tsx"],
@@ -123,6 +129,7 @@ describe("cleanAddressesInText", () => {
 		"$direct",
 		"a/b",
 		"org/repo#12",
+		"/a-//team@b/c",
 		"",
 	])("leaves %j alone", (text) => {
 		expect(cleanAddressesInText(text)).toBe(text);
@@ -133,6 +140,7 @@ describe("cleanAddressesInText", () => {
 		"a:",
 		"/?",
 		"//",
+		",//a",
 		"https://",
 		'?="',
 		'?="\\',
