@@ -1,6 +1,11 @@
 import { raceClientAbort } from "@/lib/client-abort.js";
 
-import { assertSafeUserUrl } from "@llmgateway/shared";
+import { logRefusedUrl } from "@llmgateway/actions";
+import {
+	assertSafeUserUrl,
+	REFUSED_URL_MESSAGE,
+	RefusedUrlError,
+} from "@llmgateway/shared";
 import { assertSafeResolvedUserUrl } from "@llmgateway/shared/url-safety-node";
 
 export interface RealtimeToolValidationError {
@@ -97,11 +102,10 @@ export async function validateRealtimeTools(
 		try {
 			const url = assertSafeUserUrl(config.server_url);
 			if (url.username || url.password) {
-				return {
-					code: "invalid_mcp_url",
-					message:
-						"Use MCP authorization or headers instead of credentials in the server URL.",
-				};
+				throw new RefusedUrlError({
+					reason: "login in URL",
+					host: url.hostname,
+				});
 			}
 			// Unlike optional provider URL guards, this also resolves DNS in local deployments.
 			await raceClientAbort(
@@ -109,28 +113,31 @@ export async function validateRealtimeTools(
 				validationSignal,
 				new AbortController(),
 			);
-		} catch {
+		} catch (error) {
 			if (validationSignal.aborted) {
-				return validationAborted(signal);
+				return validationAborted(signal, new URL(config.server_url).hostname);
 			}
-			return {
-				code: "invalid_mcp_url",
-				message:
-					"MCP server URLs must use public HTTPS hosts with valid public DNS records.",
-			};
+			return refuseServerUrl(error);
 		}
 	}
 	return validationSignal.aborted ? validationAborted(signal) : null;
 }
 
-function validationAborted(signal: AbortSignal): RealtimeToolValidationError {
+function validationAborted(
+	signal: AbortSignal,
+	host?: string,
+): RealtimeToolValidationError {
 	return signal.aborted
 		? {
 				code: "tools_validation_canceled",
 				message: "Realtime tool validation was canceled.",
 			}
-		: {
-				code: "tools_validation_timeout",
-				message: "Realtime tool validation timed out.",
-			};
+		: refuseServerUrl(
+				new RefusedUrlError({ reason: "DNS lookup failed", host }),
+			);
+}
+
+function refuseServerUrl(error: unknown): RealtimeToolValidationError {
+	logRefusedUrl(error);
+	return { code: "invalid_mcp_url", message: REFUSED_URL_MESSAGE };
 }

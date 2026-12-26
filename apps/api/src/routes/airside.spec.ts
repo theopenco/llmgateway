@@ -37,6 +37,7 @@ import {
 	type ToolChoiceMode,
 	type WebSearchFormat,
 } from "@llmgateway/models";
+import { REFUSED_URL_MESSAGE } from "@llmgateway/shared";
 
 import type { ProviderModelVerificationCheck } from "@llmgateway/db";
 
@@ -45,7 +46,7 @@ import type { ProviderModelVerificationCheck } from "@llmgateway/db";
 // unpublished record looks like to the resolver.
 const txtRecords = new Map<string, string[][]>();
 // getaddrinfo code every A/AAAA lookup fails with; tests swap it to exercise
-// the guard's "missing record" vs "resolver outage" paths.
+// the guard's "missing record" and "resolver outage" paths.
 let lookupErrorCode = "ENOTFOUND";
 
 vi.mock("node:dns/promises", () => ({
@@ -7624,21 +7625,21 @@ describe("airside provider portal", () => {
 		try {
 			const res = await registerCarrier(cookie, company.id);
 			expect(res.status).toBe(400);
-			expect((await res.json()).message).toContain("could not be resolved");
+			expect((await res.json()).message).toBe(REFUSED_URL_MESSAGE);
 		} finally {
 			vi.unstubAllEnvs();
 		}
 	});
 
-	it("reports a resolver outage as 503, not as the registrant's mistake", async () => {
+	it("answers a resolver outage like any other refused base URL", async () => {
 		await setUserEmail("ops@acme-sky.ai");
 		const company = await createCompany(cookie, "Acme Sky");
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "false");
 		lookupErrorCode = "EAI_AGAIN";
 		try {
 			const res = await registerCarrier(cookie, company.id);
-			expect(res.status).toBe(503);
-			expect((await res.json()).message).toContain("Try again shortly");
+			expect(res.status).toBe(400);
+			expect((await res.json()).message).toBe(REFUSED_URL_MESSAGE);
 		} finally {
 			lookupErrorCode = "ENOTFOUND";
 			vi.unstubAllEnvs();

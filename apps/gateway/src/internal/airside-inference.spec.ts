@@ -22,7 +22,7 @@ import {
 	providerVerificationCredentialFingerprint,
 } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
-import { resolvePathRateLimit } from "@llmgateway/shared";
+import { REFUSED_URL_MESSAGE, resolvePathRateLimit } from "@llmgateway/shared";
 import {
 	hashApiKeyForStorage,
 	getApiKeyFingerprint,
@@ -756,7 +756,7 @@ describe("signed exact Airside inference", () => {
 		});
 	});
 
-	test("rejects private upstream destinations without a provider marker", async () => {
+	test("signs the refusal of an upstream URL, without a request", async () => {
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "false");
 		const calls = installUpstream(() => Response.json({}));
 		const response = await request(
@@ -766,7 +766,10 @@ describe("signed exact Airside inference", () => {
 			),
 		);
 		expect(response.status).toBe(502);
-		expect(response.headers.has("x-airside-inference")).toBe(false);
+		expect(response.headers.has("x-airside-inference")).toBe(true);
+		expect(await response.json()).toEqual({
+			error: { message: REFUSED_URL_MESSAGE },
+		});
 		expect(calls).toHaveLength(0);
 	});
 

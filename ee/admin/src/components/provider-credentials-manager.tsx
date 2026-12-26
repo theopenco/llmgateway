@@ -598,8 +598,16 @@ function ManagedCredentialCells({
 				<ProviderCell provider={credential.provider} />
 			</TableCell>
 			<TableCell className="font-mono text-xs">
-				<div className="flex items-center gap-1.5">
-					{credential.maskedToken}
+				<div>{credential.maskedToken}</div>
+				{credential.tokenHash ? (
+					<div
+						className="text-[11px] text-muted-foreground"
+						title={`Matches usedApiKeyHash on logs served by this credential: ${credential.tokenHash}`}
+					>
+						{credential.tokenHash.slice(0, 12)}
+					</div>
+				) : null}
+				<div className="mt-1 flex max-w-44 flex-wrap gap-1">
 					<Badge variant="outline" className="font-sans text-[11px]">
 						{credential.selectionStrategy === "round_robin"
 							? "Round robin"
@@ -633,14 +641,6 @@ function ManagedCredentialCells({
 						</Badge>
 					)}
 				</div>
-				{credential.tokenHash ? (
-					<div
-						className="text-[11px] text-muted-foreground"
-						title={`Matches usedApiKeyHash on logs served by this credential: ${credential.tokenHash}`}
-					>
-						{credential.tokenHash.slice(0, 12)}
-					</div>
-				) : null}
 			</TableCell>
 			<TableCell className="max-w-[260px] text-sm text-muted-foreground">
 				{credential.comment || "—"}

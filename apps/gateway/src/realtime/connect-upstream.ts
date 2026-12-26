@@ -5,10 +5,16 @@ import {
 	getCredentialSetting,
 } from "@/chat/tools/resolve-platform-credential.js";
 
-import { getUpstreamClientRequestIdHeader } from "@llmgateway/actions";
+import {
+	getUpstreamClientRequestIdHeader,
+	logRefusedUrl,
+} from "@llmgateway/actions";
 import {
 	assertSafeUserUrl,
 	isProviderUrlGuardEnabled,
+	isRefusedUrlError,
+	REFUSED_URL_MESSAGE,
+	RefusedUrlError,
 } from "@llmgateway/shared";
 import { postQuantumOnlyTls } from "@llmgateway/shared/post-quantum-tls";
 import { safeOutboundLookup } from "@llmgateway/shared/url-safety-node";
@@ -167,24 +173,29 @@ export async function connectUpstream(
 	const target = resolveUpstreamTarget(preflight, options);
 	const guardTenantTarget =
 		Boolean(preflight.providerKey) && isProviderUrlGuardEnabled();
+	const refuseTarget = (error: unknown) => {
+		logRefusedUrl(error, {
+			organizationId: preflight.organization.id,
+			route: "/v1/realtime",
+		});
+		return new RealtimeConnectError(
+			400,
+			"invalid_base_url",
+			REFUSED_URL_MESSAGE,
+		);
+	};
 	if (guardTenantTarget) {
 		try {
 			const url = new URL(target.url);
-			if (
-				!["wss:", "https:"].includes(url.protocol) ||
-				url.username ||
-				url.password
-			) {
-				throw new Error("Unsafe realtime target");
+			if (url.username || url.password) {
+				throw new RefusedUrlError({
+					reason: "login in URL",
+					host: url.hostname,
+				});
 			}
-			url.protocol = "https:";
-			assertSafeUserUrl(url.href);
-		} catch {
-			throw new RealtimeConnectError(
-				400,
-				"invalid_base_url",
-				"Realtime provider URLs must use public HTTPS hosts without URL credentials.",
-			);
+			assertSafeUserUrl(url.href.replace(/^ws/, "http"));
+		} catch (error) {
+			throw refuseTarget(error);
 		}
 	}
 	const handshakeTimeout = upstreamHandshakeTimeoutMs();
@@ -213,17 +224,8 @@ export async function connectUpstream(
 		const onError = (error: Error) => {
 			cleanup();
 			discardUpstream(upstream);
-			if (
-				guardTenantTarget &&
-				(error as NodeJS.ErrnoException).code === "EACCES"
-			) {
-				reject(
-					new RealtimeConnectError(
-						400,
-						"invalid_base_url",
-						"Realtime provider URLs must resolve to public addresses.",
-					),
-				);
+			if (isRefusedUrlError(error)) {
+				reject(refuseTarget(error));
 			} else if (
 				(error as NodeJS.ErrnoException).code === "ETIMEDOUT" ||
 				error.message === "Opening handshake has timed out"
@@ -246,6 +248,18 @@ export async function connectUpstream(
 			upstream.on("error", () => {});
 			upstreamRes.resume();
 			upstreamReq.destroy();
+			const status = upstreamRes.statusCode ?? 0;
+			if (guardTenantTarget && status >= 300 && status < 400) {
+				reject(
+					refuseTarget(
+						new RefusedUrlError({
+							reason: "redirect",
+							host: new URL(target.url).hostname,
+						}),
+					),
+				);
+				return;
+			}
 			reject(
 				new RealtimeConnectError(
 					502,

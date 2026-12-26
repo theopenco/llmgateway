@@ -18,6 +18,7 @@ import { waitForLogByRequestId } from "@/test-utils/test-helpers.js";
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { REFUSED_URL_MESSAGE } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 describe("blocked redirects", () => {
@@ -79,15 +80,16 @@ describe("blocked redirects", () => {
 		});
 	}
 
-	async function expectClientError(requestId: string) {
+	async function expectClientError(
+		requestId: string,
+		message = "redirects are not allowed",
+	) {
 		const log = await waitForLogByRequestId(requestId);
 		expect(log.finishReason).toBe("client_error");
 		expect(log.unifiedFinishReason).toBe("client_error");
 		expect(log.hasError).toBe(true);
 		expect(log.errorDetails?.statusCode).toBe(400);
-		expect(log.errorDetails?.responseText).toContain(
-			"redirects are not allowed",
-		);
+		expect(log.errorDetails?.responseText).toContain(message);
 		expect(log.retried).toBeFalsy();
 		expect(
 			await db.query.log.findMany({
@@ -127,10 +129,10 @@ describe("blocked redirects", () => {
 			expect(await response.json()).toMatchObject({
 				error: {
 					type: "invalid_request_error",
-					message: expect.stringContaining("Use the final URL directly"),
+					message: expect.stringContaining(REFUSED_URL_MESSAGE),
 				},
 			});
-			await expectClientError(requestId);
+			await expectClientError(requestId, REFUSED_URL_MESSAGE);
 		},
 	);
 

@@ -34,7 +34,10 @@ import {
 	models as catalogueModels,
 	providers as catalogueProviders,
 } from "@llmgateway/models";
-import { CONTENT_FILTER_SETTING_ID } from "@llmgateway/shared";
+import {
+	CONTENT_FILTER_SETTING_ID,
+	REFUSED_URL_MESSAGE,
+} from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
 
@@ -4348,7 +4351,7 @@ describe("managed credential allowed models", () => {
 			config: { baseUrl: "https://127.0.0.1" },
 		});
 		expect(res.status).toBe(400);
-		expect(await res.text()).toContain("private or reserved address");
+		expect((await res.json()).message).toBe(REFUSED_URL_MESSAGE);
 	});
 
 	test("self-test probes custom carriers with their upstream model", async () => {

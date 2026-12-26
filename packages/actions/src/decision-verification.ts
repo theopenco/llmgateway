@@ -16,6 +16,8 @@ import {
 import { getProviderHeaders } from "./get-provider-headers.js";
 import { redactToken } from "./provider-key/redact.js";
 import { readProbeText } from "./read-probe-text.js";
+import { logRefusedUrl } from "./refused-url-log.js";
+import { requestProviderUrl } from "./request-provider-url.js";
 import { parseFileDataUrl } from "./transform-google-messages.js";
 import { RED_IMAGE_DATA_URL } from "./verification-image.js";
 
@@ -378,7 +380,7 @@ async function sendDecisionRequest(
 			if (options.baseUrl) {
 				await assertSafeProviderUrl(options.baseUrl);
 			}
-			const response = await (options.fetchImplementation ?? fetch)(url, {
+			const init: RequestInit = {
 				method: "POST",
 				redirect: "error",
 				headers: {
@@ -401,7 +403,10 @@ async function sendDecisionRequest(
 							: request,
 				),
 				signal: AbortSignal.timeout(120_000),
-			});
+			};
+			const response = await requestProviderUrl(url, options.baseUrl, (send) =>
+				(options.fetchImplementation ?? send)(url, init),
+			);
 			const text = await readProbeText(response);
 			if (!response.ok) {
 				return response.status === 404
@@ -437,6 +442,7 @@ async function sendDecisionRequest(
 			}
 			return decisionResponseDefect(request, body) ?? judge?.(body) ?? null;
 		} catch (error) {
+			logRefusedUrl(error);
 			const timedOut = error instanceof Error && error.name === "TimeoutError";
 			if (timedOut && attempt < CHECK_TIMEOUT_ATTEMPTS) {
 				continue;

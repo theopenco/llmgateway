@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 
 import { z } from "zod";
 
+import { logRefusedUrl } from "@llmgateway/actions";
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
 import type { tables } from "@llmgateway/db";
@@ -360,6 +361,9 @@ async function fetchBatch(options: Batch, id: string, deadline: number) {
 			return fetchSafeUserUrl(baseUrl + "/proofs/" + id, {
 				headers: { authorization: "Bearer " + token },
 				signal: timeout,
+			}).catch((error: unknown) => {
+				logRefusedUrl(error, { route: "inference proof" });
+				throw error;
 			});
 		});
 		if (response.status === 200) {
