@@ -441,7 +441,10 @@ export default function VideoPageClient({
 				return;
 			}
 			try {
-				const response = await requestEnsuredKey(projectId, controller.signal);
+				const response = await requestEnsuredKey(projectId, {
+					signal: controller.signal,
+					background: true,
+				});
 				if (response.ok && !controller.signal.aborted) {
 					ensuredProjectRef.current = projectId;
 				}
@@ -832,6 +835,27 @@ export default function VideoPageClient({
 				videoInputMode === "frames",
 			)
 		: promptText;
+
+	const formSelection = [selectedProject?.id, ...selectedModels].join();
+	/** The media as shown, which a late refusal must not mix with older ones. */
+	const mediaRef = useRef({ selection: formSelection, empty: true });
+	useEffect(() => {
+		mediaRef.current = {
+			selection: formSelection,
+			empty:
+				!frameInputs.start &&
+				!frameInputs.end &&
+				referenceImages.length === 0 &&
+				referenceVideos.length === 0 &&
+				referenceAudios.length === 0,
+		};
+	}, [
+		formSelection,
+		frameInputs,
+		referenceImages,
+		referenceVideos,
+		referenceAudios,
+	]);
 	const generateVideos = useCallback(
 		async (draft?: DraftRender) => {
 			const effectivePrompt = draft?.prompt ?? prompt;
@@ -1056,6 +1080,23 @@ export default function VideoPageClient({
 				return historyChain;
 			};
 
+			// Once every model was refused, everything can be sent again.
+			let refusals = 0;
+			const restoreInputs = () => {
+				if (draft || run.canceled || refusals < modelsToGenerate.length) {
+					return;
+				}
+				setPromptText((current) => current || currentPrompt);
+				const media = mediaRef.current;
+				if (!media.empty || media.selection !== formSelection) {
+					return;
+				}
+				setFrameInputs(frameInputs);
+				setReferenceImages(referenceImages);
+				setReferenceVideos(referenceVideos);
+				setReferenceAudios(referenceAudios);
+			};
+
 			const createJob = async (
 				slot: number,
 				modelId: string,
@@ -1085,7 +1126,10 @@ export default function VideoPageClient({
 						),
 						signal,
 					});
-					await reportEmailNotVerified(response);
+					if (await reportEmailNotVerified(response)) {
+						refusals++;
+						restoreInputs();
+					}
 
 					if (!response.ok) {
 						const errorData = await response.json().catch(() => null);
@@ -1223,6 +1267,7 @@ export default function VideoPageClient({
 			selectedOrganization?.id,
 			selectedOrganization?.role,
 			selectedProject?.id,
+			formSelection,
 			isChatPlanContext,
 			chatPlanSubscribed,
 			pathname,
