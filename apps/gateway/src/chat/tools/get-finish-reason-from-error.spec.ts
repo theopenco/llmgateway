@@ -117,6 +117,15 @@ describe("getFinishReasonFromError", () => {
 		},
 	);
 
+	it("returns upstream_error for Bedrock account access restrictions on 400", () => {
+		expect(
+			getFinishReasonFromError(
+				400,
+				'{"type":"error","error":{"type":"invalid_request_error","message":"Error 002: Access to Bedrock models is not allowed for this account"}}',
+			),
+		).toBe("upstream_error");
+	});
+
 	it.each([
 		"This content type is not allowed for this model",
 		"The requested parameter is not supported for Anthropic models",

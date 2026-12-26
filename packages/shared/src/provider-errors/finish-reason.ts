@@ -68,7 +68,7 @@ export function getFinishReasonFromError(
 	// This restriction belongs to the upstream account, even on a 4xx response.
 	if (
 		errorText &&
-		/access to anthropic models is not allowed for this account/i.test(
+		/access to (?:anthropic|bedrock) models is not allowed for this account/i.test(
 			errorText,
 		)
 	) {
