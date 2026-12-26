@@ -81,6 +81,79 @@ test("another refusal keeps what was typed", async ({ page }) => {
 	).toBeEnabled();
 });
 
+/** A refusal of a key, as the Lounge reports it. */
+const refuse = (page: Page, detail: object, times = 1) =>
+	page.evaluate(
+		([refusal, count]) => {
+			for (let i = 0; i < count; i++) {
+				window.dispatchEvent(
+					new CustomEvent("llmgateway:email-not-verified", {
+						detail: refusal,
+					}),
+				);
+			}
+		},
+		[detail, times] as const,
+	);
+
+test("a refused key asks only an account that is not verified", async ({
+	page,
+}) => {
+	const dialog = await openDialog(page);
+	await page.keyboard.press("Escape");
+	await expect(dialog).toHaveCount(0);
+	let emailVerified = true;
+	let loads = 0;
+	await page.route("**/user/me", (route) => {
+		loads++;
+		return route.fulfill({
+			json: { user: { email: address, emailVerified, accounts: [] } },
+		});
+	});
+	const checked = page.waitForResponse("**/user/me");
+	await refuse(page, { byKey: true });
+	await (await checked).finished();
+	// Long enough for the dialog to open.
+	await page.waitForTimeout(500);
+	await expect(dialog).toHaveCount(0);
+
+	emailVerified = false;
+	loads = 0;
+	await refuse(page, { byKey: true }, 3);
+	await expect(dialog.getByText(address)).toBeVisible();
+	await page.keyboard.press("Escape");
+	await expect(dialog).toHaveCount(0);
+	await page.waitForTimeout(500);
+	await expect(dialog).toHaveCount(0);
+	expect(loads).toBe(1);
+});
+
+test("a refused key opens the dialog when the account cannot be loaded", async ({
+	page,
+}) => {
+	const dialog = await openDialog(page);
+	await page.keyboard.press("Escape");
+	await expect(dialog).toHaveCount(0);
+	await page.route("**/user/me", (route) => route.abort());
+	await refuse(page, { byKey: true });
+	await expect(
+		dialog.getByRole("button", { name: "Resend verification email" }),
+	).toBeEnabled();
+});
+
+test("a background refusal does not open the dialog again", async ({
+	page,
+}) => {
+	const dialog = await openDialog(page);
+	await page.keyboard.press("Escape");
+	await expect(dialog).toHaveCount(0);
+	await refuse(page, { background: true });
+	await page.waitForTimeout(500);
+	await expect(dialog).toHaveCount(0);
+	await refuse(page, {});
+	await expect(dialog).toBeVisible();
+});
+
 test("a sent change can be corrected right away", async ({ page }) => {
 	const dialog = await openDialog(page);
 	await dialog.getByRole("button", { name: "Change email address" }).click();

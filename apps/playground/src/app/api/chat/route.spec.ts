@@ -1,9 +1,13 @@
-import { simulateReadableStream } from "ai";
+import { APICallError, simulateReadableStream } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
+import {
+	EMAIL_NOT_VERIFIED_CODE,
+	KEY_EMAIL_NOT_VERIFIED_MESSAGE,
+} from "@llmgateway/shared/unverified-accounts";
 
 import { POST } from "./route";
 
@@ -405,6 +409,32 @@ describe("Lounge chat stream failures", () => {
 			}),
 		);
 		expect(content.trimEnd().endsWith("data: [DONE]")).toBe(true);
+	});
+
+	it("streams the gateway's words for an unverified key, which the page acts on", async () => {
+		fixture.model = new MockLanguageModelV4({
+			doStream: async () => {
+				throw new APICallError({
+					message: "Forbidden",
+					url: "http://localhost/v1/chat/completions",
+					requestBodyValues: {},
+					statusCode: 403,
+					responseBody: JSON.stringify({
+						error: {
+							message: KEY_EMAIL_NOT_VERIFIED_MESSAGE,
+							code: EMAIL_NOT_VERIFIED_CODE,
+						},
+					}),
+				});
+			},
+		});
+		const response = await POST(request({ connector_ids: [] }));
+		expect(await response.text()).toContain(
+			JSON.stringify({
+				type: "error",
+				errorText: KEY_EMAIL_NOT_VERIFIED_MESSAGE,
+			}),
+		);
 	});
 
 	it("aborts the gateway request when the browser disconnects", async () => {
