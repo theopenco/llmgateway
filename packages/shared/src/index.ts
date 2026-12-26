@@ -494,6 +494,7 @@ export {
 
 export {
 	assertSafeUserUrl,
+	hasOtherUrlScheme,
 	isPrivateOrReservedIp,
 	isProviderUrlGuardEnabled,
 	isRefusedUrlError,

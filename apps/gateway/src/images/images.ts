@@ -48,6 +48,7 @@ import { models, providers } from "@llmgateway/models";
 import {
 	assertSafeUserUrl,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+	hasOtherUrlScheme,
 } from "@llmgateway/shared";
 import { parseDynamicRouteModel } from "@llmgateway/shared/dynamic-route";
 
@@ -1340,8 +1341,6 @@ function isValidHttpsUrl(value: string): boolean {
 	}
 }
 
-const isHttpUrl = (url: string) => /^http:\/\//i.test(url);
-
 function isSupportedInputImageUrl(value: string): boolean {
 	return isValidHttpsUrl(value) || isValidBase64ImageDataUrl(value);
 }
@@ -1658,7 +1657,7 @@ async function processImageEdit(
 			for (const [index, image] of request.images.entries()) {
 				if (
 					!isSupportedInputImageUrl(image.image_url) &&
-					!isHttpUrl(image.image_url)
+					!hasOtherUrlScheme(image.image_url)
 				) {
 					throw new HTTPException(400, {
 						message: `images[${index}].image_url must be an https URL or a base64 data URL`,
@@ -1671,7 +1670,7 @@ async function processImageEdit(
 			const imageResults = await Promise.all(
 				imageUrls.map(async (url, index) => {
 					try {
-						if (isHttpUrl(url)) {
+						if (hasOtherUrlScheme(url)) {
 							assertSafeUserUrl(url);
 						}
 						return await processImageUrl(url, isProd);

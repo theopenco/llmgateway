@@ -837,8 +837,9 @@ keysProvider.openapi(create, async (c) => {
 			? ` using model ${validationResult.model}`
 			: "";
 		// The same answer as when the base URL was refused before the key test.
-		if (errorMessage === REFUSED_URL_MESSAGE) {
-			throw new HTTPException(400, { message: errorMessage });
+		// Compared before redaction, which can change a word of the message.
+		if (validationResult.error === REFUSED_URL_MESSAGE) {
+			throw new HTTPException(400, { message: REFUSED_URL_MESSAGE });
 		}
 		// The provider never answered, so the key was never judged: saying it was
 		// rejected would send the user off replacing a perfectly good key. The

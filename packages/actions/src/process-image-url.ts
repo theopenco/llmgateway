@@ -10,7 +10,7 @@ import {
 	fetchSafeUserUrl,
 } from "@llmgateway/shared/url-safety-node";
 
-import { fetchNoRedirect } from "./fetch-no-redirect.js";
+import { fetchNoRedirect, RedirectError } from "./fetch-no-redirect.js";
 import { sniffRasterImageMimeType } from "./image-format.js";
 import { parseDataUrl } from "./parse-data-url.js";
 import { logRefusedUrl } from "./refused-url-log.js";
@@ -352,6 +352,11 @@ export async function processImageUrl(
 	} catch (error) {
 		if (isRefusedUrlError(error)) {
 			throw refuseImageUrl(error);
+		}
+		if (error instanceof RedirectError) {
+			throw refuseImageUrl(
+				new RefusedUrlError({ reason: "redirect", host: urlHostForLog(url) }),
+			);
 		}
 		// Preserve client errors for the gateway's 4xx response and request log.
 		if (error instanceof RequestError) {

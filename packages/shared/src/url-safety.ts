@@ -263,6 +263,11 @@ export function assertSafeUserUrl(rawUrl: string): URL {
 	return url;
 }
 
+/** Whether a text names a URL of another scheme than https, such as `http://`. */
+export function hasOtherUrlScheme(value: string): boolean {
+	return /^(?!https:)[a-z][a-z0-9+.-]*:\/\//i.test(value);
+}
+
 /**
  * Whether tenant-supplied provider base URLs must be SSRF-validated (https-only,
  * no private/reserved/internal destinations). Enforced by default — including on

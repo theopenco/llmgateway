@@ -491,7 +491,10 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 		try {
 			// The guard lets data: URLs through; the provider must fetch the URL.
 			if (!/^https?:\/\//i.test(url)) {
-				throw new RefusedUrlError({ reason: "not https" });
+				throw new RefusedUrlError({
+					reason: "not https",
+					host: URL.canParse(url) ? new URL(url).hostname : undefined,
+				});
 			}
 			await assertSafeUserContentUrl(url);
 		} catch (error) {

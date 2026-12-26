@@ -2,7 +2,11 @@ import { resolveImageFetchTimeoutMs } from "@/chat/tools/convert-images-to-base6
 import { raceClientAbort } from "@/lib/client-abort.js";
 
 import { logRefusedUrl, processImageUrl } from "@llmgateway/actions";
-import { assertSafeUserUrl, REFUSED_URL_MESSAGE } from "@llmgateway/shared";
+import {
+	assertSafeUserUrl,
+	hasOtherUrlScheme,
+	REFUSED_URL_MESSAGE,
+} from "@llmgateway/shared";
 
 import { supportsRealtimeImageInput } from "./pricing.js";
 
@@ -60,7 +64,7 @@ export async function prepareRealtimeImageInput(
 		for (const image of images) {
 			combined.throwIfAborted();
 			const url = image.image_url;
-			if (typeof url === "string" && /^http:\/\//i.test(url)) {
+			if (typeof url === "string" && hasOtherUrlScheme(url)) {
 				assertSafeUserUrl(url);
 			}
 			if (

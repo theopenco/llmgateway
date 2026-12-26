@@ -152,7 +152,7 @@ The specific formats supported may vary by model provider. Check the individual 
 
 ## Error Handling
 
-When the gateway downloads an image before sending it to a provider, the download has a 15-second deadline covering hostname validation, response headers and the entire body. A timeout returns HTTP 400 with `Timed out fetching image from URL`; the image is not forwarded or replaced with a placeholder. A URL without a DNS answer, with a redirect, with a username or password, or on a private network returns HTTP 400 with one message, whatever the reason.
+When the gateway downloads an image before sending it to a provider, the download has a 15-second deadline covering hostname validation, response headers and the entire body. A timeout after hostname validation returns HTTP 400 with `Timed out fetching image from URL`; the image is not forwarded or replaced with a placeholder. A URL without a DNS answer in time, with a redirect, with a username or password, or on a private network returns HTTP 400 with one message, whatever the reason.
 
 The download must return an `image/*` content type. A host that serves images as `application/octet-stream` (Telegram file URLs, for example), or with no content type, is accepted when the bytes are a PNG, JPEG, WebP or GIF. Other bytes return HTTP 400 with `URL does not point to a valid image`, unless the download first exceeds the image size limit, which returns the size-limit error.
 
