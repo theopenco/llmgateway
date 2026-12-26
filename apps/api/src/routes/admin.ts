@@ -15999,7 +15999,7 @@ async function sendAdminEmail(input: {
 		});
 		return {
 			success: false,
-			message: `Resend did not confirm this email, so it may have gone out. Check the Resend logs before sending it again.${noted ? "" : notRecorded("the Resend logs")}`,
+			message: `Resend did not confirm this email, so it may have gone out. Check the Resend logs before sending it again.${noted === "all" ? "" : notRecorded("the Resend logs", noted)}`,
 			warning: null,
 		};
 	}
