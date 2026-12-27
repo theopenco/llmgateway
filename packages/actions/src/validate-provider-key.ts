@@ -50,6 +50,7 @@ import {
 	getProviderFetch,
 	requestProviderUrl,
 } from "./request-provider-url.js";
+import { buildRerankRequest, isCompleteRanking } from "./rerank-request.js";
 
 import type { ProviderKeyOptions } from "@llmgateway/db";
 import type { ProviderModelKind } from "@llmgateway/shared";
@@ -351,6 +352,15 @@ export function getWebSearchValidationModel(
 		: null;
 }
 
+/** Short enough to bill as the smallest rerank request a provider sells. */
+const VALIDATION_RERANK_INPUT = {
+	query: "What is the capital of France?",
+	documents: [
+		"Berlin is the capital of Germany.",
+		"Paris is the capital of France.",
+	],
+};
+
 const VALIDATION_IMAGE_DATA_URL =
 	"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAAACXBIWXMAAAABAAAAAQBPJcTWAAAC0UlEQVR4nO3TsQnEQBDAQB+4/5bXJTgwzz5opgIlOjNzQdW9HQCbDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAO8OOdsJ3wyM9sJf80ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGIM0ApBmANAOQZgDSDECaAUgzAGkGeDEz2wn8kAFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0gxAmgFIMwBpBiDNAKQZgDQDkGYA0h72yQz4sw8iuwAAAABJRU5ErkJggg==";
 
@@ -540,9 +550,9 @@ export async function validateProviderKey(
 		let payload: unknown;
 		let vertexTokenType: ReturnType<typeof resolveVertexTokenType> | undefined;
 
-		if (validationModel.kind === "embedding" && provider === "aws-bedrock") {
-			// Use the model's own region, not the key's: Bedrock serves embedding
-			// models from specific regions only.
+		// Bedrock serves embedding and rerank models from specific regions only,
+		// so use the model's own region, not the key's.
+		const getBedrockModelBaseUrl = () => {
 			const region =
 				providerMapping?.regions?.[0]?.id ?? providerMapping?.region;
 			const bedrockBaseUrl =
@@ -551,8 +561,26 @@ export async function validateProviderKey(
 				(region
 					? getProviderDefinition(provider)?.regionConfig?.endpointMap[region]
 					: undefined);
+			return getValidationBaseUrl(provider, bedrockBaseUrl, providerKeyOptions);
+		};
+
+		if (validationModel.kind === "rerank") {
+			const request = buildRerankRequest(
+				provider,
+				provider === "aws-bedrock"
+					? getBedrockModelBaseUrl()
+					: getValidationBaseUrl(provider, baseUrl, providerKeyOptions),
+				validationModel.externalId,
+				VALIDATION_RERANK_INPUT,
+			);
+			endpoint = request.url;
+			payload = request.body;
+		} else if (
+			validationModel.kind === "embedding" &&
+			provider === "aws-bedrock"
+		) {
 			endpoint = appendPath(
-				getValidationBaseUrl(provider, bedrockBaseUrl, providerKeyOptions),
+				getBedrockModelBaseUrl(),
 				`model/${validationModel.externalId}/invoke`,
 			);
 			payload = { inputText: "Hello" };
@@ -814,14 +842,44 @@ export async function validateProviderKey(
 				model: validationModel?.modelId,
 			};
 		}
-		try {
-			await response.body?.cancel();
-		} catch (error) {
-			logger.warn("Could not cancel provider key validation response body", {
-				provider,
-				model: validationModel.modelId,
-				error: error instanceof Error ? error.message : String(error),
-			});
+		if (validationModel.kind === "rerank") {
+			const answerText = await readProbeText(response);
+			let answer: unknown;
+			try {
+				answer = JSON.parse(answerText);
+			} catch {
+				// Not JSON, so not a ranking either: fails the check below.
+			}
+			if (
+				!isCompleteRanking(
+					provider,
+					answer,
+					VALIDATION_RERANK_INPUT.documents.length,
+				)
+			) {
+				const error = "The provider answered without a valid ranking";
+				logger.warn("Provider key validation returned no valid ranking", {
+					provider,
+					model: validationModel.modelId,
+					statusCode: response.status,
+				});
+				return {
+					valid: false,
+					error,
+					statusCode: response.status,
+					model: validationModel.modelId,
+				};
+			}
+		} else {
+			try {
+				await response.body?.cancel();
+			} catch (error) {
+				logger.warn("Could not cancel provider key validation response body", {
+					provider,
+					model: validationModel.modelId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
 		}
 
 		const webSearchDenied = await probeWebSearchAccess(

@@ -420,6 +420,7 @@ const catalogEntrySchema = z.object({
 		embedding: z.array(z.string()),
 		video: z.array(z.string()),
 		decision: z.array(z.string()),
+		rerank: z.array(z.string()),
 	}),
 });
 

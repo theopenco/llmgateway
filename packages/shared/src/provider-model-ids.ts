@@ -9,6 +9,7 @@ export const PROVIDER_MODEL_KINDS = [
 	"embedding",
 	"video",
 	"decision",
+	"rerank",
 ] as const;
 
 export type ProviderModelKind = (typeof PROVIDER_MODEL_KINDS)[number];
@@ -23,13 +24,14 @@ export function createEmptyProviderModelsByKind(): ProviderModelsByKind {
 		embedding: [],
 		video: [],
 		decision: [],
+		rerank: [],
 	};
 }
 
 /**
  * The one operational surface a provider mapping uses. Model output metadata
  * catches multimodal image models while mapping flags catch dedicated APIs.
- * Audio, transcription, rerank, search, and realtime mappings intentionally remain
+ * Audio, transcription, search, and realtime mappings intentionally remain
  * unclassified until the admin verifier knows how to probe them.
  */
 export function getProviderModelKind(
@@ -56,16 +58,16 @@ export function getProviderModelKind(
 	if (mapping.decisions || output.includes("decision")) {
 		return "decision";
 	}
+	if (mapping.rerank || output.includes("rerank")) {
+		return "rerank";
+	}
 	if (
 		mapping.speechGenerations ||
 		mapping.transcriptions ||
-		mapping.rerank ||
 		mapping.search ||
 		mapping.realtime ||
 		mapping.realtimeTranscription ||
-		output.some((kind) =>
-			["audio", "transcription", "rerank", "search"].includes(kind),
-		)
+		output.some((kind) => ["audio", "transcription", "search"].includes(kind))
 	) {
 		return null;
 	}
@@ -152,7 +154,8 @@ export function getProviderModelIds(
 /**
  * Providers whose accounts only serve the models deployed or enabled in them,
  * so a managed credential's `allowedModels` goes stale as the account grows.
- * The worker re-probes these daily and enables models that started working.
+ * The worker re-probes these daily and enables models that started working,
+ * except rerank models, which stay manual.
  */
 export const MODEL_SYNC_PROVIDERS: readonly string[] = [
 	"aws-bedrock",
