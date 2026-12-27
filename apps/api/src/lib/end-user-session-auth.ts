@@ -164,7 +164,8 @@ async function signIn(c: Context): Promise<AuthenticatedSession> {
 export async function endUserSessionAuth(c: Context, next: Next) {
 	c.set("endUserSession", await signIn(c));
 	c.set("recheckSignIn", async () => {
-		await signIn(c);
+		// The route reads it after the body, so it sees the current top-up settings.
+		c.set("endUserSession", await signIn(c));
 		return {};
 	});
 	await next();
