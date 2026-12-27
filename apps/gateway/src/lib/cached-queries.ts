@@ -1307,7 +1307,10 @@ export interface FindManagedProviderKeyOptions {
 	 * mirroring `{ENV}__{REGION}` falling back to `{ENV}`.
 	 */
 	region?: string;
-	/** Offer unpinned credentials after those pinned to `region`, not only without any. */
+	/**
+	 * Offer unpinned credentials after those pinned to `region`, not only without
+	 * any. Round-robin credentials of both kinds share one rotation.
+	 */
 	includeUnpinned?: boolean;
 	selectionScope?: string;
 	excludedKeyIds?: ReadonlySet<string>;
