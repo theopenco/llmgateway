@@ -8,6 +8,8 @@ pub struct About {
     pub provider: str,
     priv rules: str = "[]",
     priv draft: Option<str> = .None,
+    /// One of the two could not be read. TypeScript reads them as one, and goes on without any cap then.
+    priv has_no_caps: bool = false,
     pub caps: Option<gateway.caps.Caps> = .None,
     pub peek: Option<gateway.caps.Peek> = .None,
     priv discounts: str = "[]",
@@ -392,8 +394,14 @@ pub fn take_rows(mut c: gateway.chat.Chat, kind: u16, at: u64, rows: std.json.Do
     }
     if at >= c.choice.about.len() { return }
     match kind {
-        gateway.chat.RATE_RULES => c.choice.about[at].rules = json,
-        gateway.chat.DRAFT => c.choice.about[at].draft = .Some(json),
+        gateway.chat.RATE_RULES => {
+            c.choice.about[at].rules = json
+            c.choice.about[at].has_no_caps = rows.is_null()
+        },
+        gateway.chat.DRAFT => {
+            c.choice.about[at].draft = .Some(json)
+            if rows.is_null() { c.choice.about[at].has_no_caps = true }
+        },
         gateway.chat.DISCOUNTS => c.choice.about[at].discounts = json,
         gateway.chat.CARRIER => c.choice.about[at].carrier = json,
         gateway.chat.MULTIPLIERS => c.choice.about[at].multipliers = json,
@@ -548,7 +556,7 @@ priv fn ask_drafts(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
     for at in c.choice.asked {
         let rules = gateway.chat.rows_of(c.choice.about[at].rules)
         c.choice.about[at].draft = .None
-        if gateway.caps.wants_carrier(rules.root(), c.organization_id, c.choice.about[at].provider, model) {
+        if !c.choice.about[at].has_no_caps && gateway.caps.wants_carrier(rules.root(), c.organization_id, c.choice.about[at].provider, model) {
             gateway.chat.read(mut r, f, gateway.queries.provider_draft(c.organization_id, c.choice.about[at].provider, model), gateway.chat.about(gateway.chat.DRAFT, at))
         }
     }
@@ -578,6 +586,7 @@ priv fn ask_windows(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: 
 }
 
 priv fn caps_at(c: gateway.chat.Chat, at: u64, model: str) -> gateway.caps.Caps {
+    if c.choice.about[at].has_no_caps { return gateway.caps.Caps.none() }
     let rules = gateway.chat.rows_of(c.choice.about[at].rules)
     let draft = gateway.chat.rows_of(c.choice.about[at].draft ?? NOTHING)
     let carrier: Option<std.json.DocNode> = if c.choice.about[at].draft is .Some(_) { .Some(draft.root()) } else { .None }
@@ -595,7 +604,7 @@ pub fn wants_draft(mut c: gateway.chat.Chat, provider: str, model: str) -> bool 
     let at = about_of(mut c.choice, provider)
     let rules = gateway.chat.rows_of(c.choice.about[at].rules)
     c.choice.about[at].draft = .None
-    gateway.caps.wants_carrier(rules.root(), c.organization_id, provider, model)
+    !c.choice.about[at].has_no_caps && gateway.caps.wants_carrier(rules.root(), c.organization_id, provider, model)
 }
 
 /// Whether the project's own use of provider caches counts for the ranking.

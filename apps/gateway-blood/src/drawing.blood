@@ -242,7 +242,7 @@ pub fn read(body: [u8], req: gateway.types.ChatRequest, route: gateway.types.Rou
             .Err(fault) => if fault is .Malformed { return .Failed(gateway.completion.rejection(body, status)) },
         }
     }
-    let bytes = if std.bytes.starts_with(body, b"\xef\xbb\xbf") { body[3..] } else { body }
+    let bytes = gateway.bodies.unmarked(body)
     let text = std.text.from_utf8_lossy(bytes)
     if forces_stream(req, route) {
         let found = gateway.image_answer.collapse(text, traits.api, req.has_images) catch { _ => return .Thrown }
@@ -273,7 +273,7 @@ pub enum Unwrapped {
 
 /// Two providers send their pictures in events whatever they are asked over, and those are read by the provider's rules.
 pub fn unwrap(body: [u8], req: gateway.types.ChatRequest, route: gateway.types.Route, status: u64, now_ms: i64) -> Unwrapped {
-    let bytes = if std.bytes.starts_with(body, b"\xef\xbb\xbf") { body[3..] } else { body }
+    let bytes = gateway.bodies.unmarked(body)
     if route.mapping.blind is .Frames {
         let text = std.text.from_utf8_lossy(bytes)
         let found = gateway.image_answer.frame_of(text) catch { _ => return .Failed(bad_frames(text, status)) }

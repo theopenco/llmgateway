@@ -31,8 +31,8 @@ priv const FEW_KEYS: u64 = 24
 // Reading
 // ---------------------------------------------------------------------------
 
-/// `JSON.parse(text)` of bytes decoded as `Response.json()` decodes them: without a byte order mark, and with U+FFFD
-/// for what is not UTF-8.
+/// `JSON.parse(text)` of bytes that a `TextDecoder` has decoded: without a byte order mark, and with U+FFFD for what is not
+/// UTF-8.
 pub fn parse(bytes: [u8]) -> Value fails { std.json.Bad } {
     let mark: [u8; 3] = b"\xef\xbb\xbf"
     let from: u64 = if std.bytes.starts_with(bytes, mark) { 3 } else { 0 }

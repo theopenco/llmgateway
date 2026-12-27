@@ -1091,11 +1091,10 @@ pub fn bytes(mut d: Desk, mut res: Response) -> std.bytes.Bytes needs { Host } f
     all
 }
 
-/// The whole body as `response.text()` reads it: without a byte order mark, and U+FFFD for what is no UTF-8.
+/// The whole body as `response.text()` reads it, see [[gateway.bodies.unmarked]], with U+FFFD for what is no UTF-8.
 pub fn text(mut d: Desk, mut res: Response) -> str needs { Host } fails { Failed, Left } {
     let all = bytes(mut d, mut res)?
-    let from: u64 = if std.bytes.starts_with(all, b"\xef\xbb\xbf") { 3 } else { 0 }
-    std.text.from_utf8_lossy(all.view_of()[from..])
+    std.text.from_utf8_lossy(gateway.bodies.unmarked(all))
 }
 
 /// One server-sent event.

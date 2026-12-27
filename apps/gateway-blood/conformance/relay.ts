@@ -1,5 +1,4 @@
 import { createServer } from "node:http";
-import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as pause } from "node:timers/promises";
 
@@ -95,16 +94,23 @@ async function relay(
 		response.end();
 		return;
 	}
-	await pipeline(apart(answer.body), response);
+	const reader = answer.body.getReader();
+	// Some tests have a `fetch` that takes no notice of the signal.
+	response.once("close", () => {
+		reader.cancel().catch(() => undefined);
+	});
+	await pipeline(apart(reader), response);
 }
 
 /** The chunks of a test's stream mean something, and small ones that are written at once would arrive as one. */
-async function* apart(body: NonNullable<Response["body"]>) {
-	for await (const chunk of Readable.fromWeb(
-		body as Parameters<typeof Readable.fromWeb>[0],
-	)) {
-		yield chunk as Uint8Array;
-		if ((chunk as Uint8Array).length < 16_384) {
+async function* apart(reader: ReadableStreamDefaultReader<Uint8Array>) {
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) {
+			return;
+		}
+		yield value;
+		if (value.length < 16_384) {
 			await pause(2);
 		}
 	}

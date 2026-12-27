@@ -15,7 +15,16 @@ pub fn tidy(body: [u8], max_depth: u64) -> std.bytes.Bytes fails { std.json.Bad 
     out
 }
 
-/// `Response.text()`: without a byte order mark, and with U+FFFD for what is no UTF-8.
+/// The bytes `Response.text()` decodes of an answer: undici leaves out a byte order mark, and its decoder the next one. Of a
+/// request only one is left out, since the server decodes it by itself.
+pub fn unmarked(answer: [u8]) -> [u8] from { answer } {
+    let mark: [u8; 3] = b"\xef\xbb\xbf"
+    let from: u64 = 0
+    while from < 6 && std.bytes.starts_with(answer[from..], mark) { from += 3 }
+    answer[from..]
+}
+
+/// The text of a request: without a byte order mark, and with U+FFFD for what is no UTF-8.
 pub fn decoded(body: [u8]) -> std.bytes.Bytes {
     let mark: [u8; 3] = b"\xef\xbb\xbf"
     let text = if std.bytes.starts_with(body, mark) { body[3..] } else { body }

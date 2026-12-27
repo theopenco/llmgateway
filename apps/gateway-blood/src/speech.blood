@@ -57,12 +57,7 @@ pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
 
 priv fn body_of(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> gateway.value.Value needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left } {
     let all = gateway.desk.body(mut d, mut c)?
-    // `response.json()` leaves out a byte order mark and puts U+FFFD where the text is not UTF-8.
-    let mark: [u8; 3] = b"\xef\xbb\xbf"
-    let given: [u8] = if std.bytes.starts_with(all, mark) { all.view_of()[3..] } else { all.view_of() }
-    let mended: str = if std.bytes.is_valid_utf8(given) { "" } else { std.text.from_utf8_lossy(given) }
-    let json: [u8] = if mended.is_empty() { given } else { std.bytes.of_str(mended) }
-    gateway.value.parse(json) catch { std.json.Bad { .. } => fail gateway.refuse.malformed_json() }
+    gateway.value.parse(all) catch { std.json.Bad { .. } => fail gateway.refuse.malformed_json() }
 }
 
 // Who asks
@@ -415,10 +410,7 @@ priv fn body_text(mut d: gateway.desk.Desk, mut res: gateway.desk.Response, is_e
 }
 
 /// Bytes as `response.text()` reads them.
-priv fn text_of(all: [u8]) -> str {
-    let mark: [u8; 3] = b"\xef\xbb\xbf"
-    std.text.from_utf8_lossy(if std.bytes.starts_with(all, mark) { all[3..] } else { all })
-}
+priv fn text_of(all: [u8]) -> str { std.text.from_utf8_lossy(gateway.bodies.unmarked(all)) }
 
 /// `downloadDashScopeAudio`: fetches what the answer points to. A redirect is refused, and so is an address that is not for
 /// everybody.

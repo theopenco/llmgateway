@@ -951,16 +951,14 @@ priv fn ends_with_tool(messages: str) -> bool {
     std.bytes.starts_with(bytes[at..], b"{\"role\":\"tool\"")
 }
 
-priv const BOM: [u8; 3] = b"\xef\xbb\xbf"
-
-/// `res.text()`: no byte order mark, and broken UTF-8 replaced. `None` when the bytes are fine, or `is_text` already. Only the
-/// first mark goes, another one is part of the text.
+/// `res.text()`, see [[gateway.bodies.unmarked]], with broken UTF-8 replaced. `None` when the bytes are fine, or `is_text` already:
+/// a mark that is left is part of the text.
 priv fn repaired(body: [u8], is_text: bool) -> Option<std.bytes.Bytes> {
     if is_text { return .None }
-    let marked = std.bytes.starts_with(body, BOM)
-    if !marked && std.bytes.is_valid_utf8(body) { return .None }
+    let text = gateway.bodies.unmarked(body)
+    if text.len() == body.len() && std.bytes.is_valid_utf8(body) { return .None }
     let out = std.bytes.Bytes.with_capacity(body.len())
-    out.push_str(std.text.from_utf8_lossy(if marked { body[3..] } else { body }))
+    out.push_str(std.text.from_utf8_lossy(text))
     .Some(move out)
 }
 

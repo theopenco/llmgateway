@@ -482,8 +482,8 @@
 		"case": "missing/.*",
 		"area": "redis",
 		"path": "main command(s| order)",
-		"a": "\\(absent\\)|(mget|get|setex|sadd|expire) drizzle:.*",
-		"b": "\\(absent\\)|(mget|get|setex|sadd|expire) drizzle:.*",
+		"a": "\\(absent\\)|((mget|get|setex|sadd|expire) drizzle|zrem rate_limit:org_inflight):.*",
+		"b": "\\(absent\\)|((mget|get|setex|sadd|expire) drizzle|zrem rate_limit:org_inflight):.*",
 		"reason": "Rows that are asked for together: when one read fails, TypeScript leaves the others to themselves or has not begun them, Blood may be a step further or behind. The answers, rows and charges are the same."
 	},
 	{
@@ -491,12 +491,5 @@
 		"area": "state",
 		"path": "drizzle:.*",
 		"reason": "The same: what one of them has read by then is in the cache."
-	},
-	{
-		"case": "missing/provider_draft_model/limit_tokens",
-		"area": "state",
-		"path": "rate_limit:provider_cap:.*",
-		"a": "\\(absent\\)",
-		"reason": "Without the drafts TypeScript counts no tokens against a provider's caps, Blood counts them against those it knows."
 	}
 ]

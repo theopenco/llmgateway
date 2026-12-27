@@ -1951,7 +1951,8 @@ priv fn is_spared(part: u16) -> bool {
 /// Postgres did not answer, and Redis has no copy of the rows.
 pub fn rows_failed(mut r: gateway.server.Reactor, f: u64, part: u16, trouble: gateway.desk.Trouble) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if is_spared(part) {
-        let none = rows_of("[]")
+        let is_of_caps = part & 0xff == RATE_RULES || part & 0xff == DRAFT
+        let none = rows_of(if is_of_caps { "null" } else { "[]" })
         on_rows(mut r, f, part, none.root())
     } else if part == MEMBER || part == GRANT {
         access_unknown(mut r, f)

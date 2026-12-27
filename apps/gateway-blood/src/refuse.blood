@@ -884,6 +884,7 @@ priv fn Leaving.push_row(mut l: Leaving, mut out: std.bytes.Bytes, about: Reques
     if l.refusal.logged.is_some() {
         if about.understood is .Some(request) {
             l.counted = .Some(gateway.metrics.refused("", end.finish_reason, request.streamed))
+            let from = out.len()
             gateway.log_entry.push_unsent(mut out, gateway.log_entry.Rejection {
                 status_code: end.status.to_u64(),
                 status_text: .Some(end.status_text),
@@ -895,6 +896,7 @@ priv fn Leaving.push_row(mut l: Leaving, mut out: std.bytes.Bytes, about: Reques
                 enqueued_at_ms: now_ms,
                 ..request
             })
+            gateway.value.settle(mut out, from)
         }
         return
     }

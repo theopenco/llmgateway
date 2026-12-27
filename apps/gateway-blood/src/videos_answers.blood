@@ -27,8 +27,7 @@ pub struct Fault {
 /// Reads an answer. `status_text` is the reason phrase it came with. `has_codes` says that the provider has a way of its own
 /// to report an error inside a 200, as Alibaba and the older models of MiniMax do.
 pub fn read(provider: str, stealth: bool, status: u64, status_text: str, bytes: [u8], has_codes: bool = true) -> gateway.value.Value fails { Fault } {
-    let mark: [u8; 3] = b"\xef\xbb\xbf"
-    let text = std.text.from_utf8_lossy(bytes[(if std.bytes.starts_with(bytes, mark) { 3 } else { 0 })..])
+    let text = std.text.from_utf8_lossy(gateway.bodies.unmarked(bytes))
     let body = body_of(text)
     if status < 200 || status > 299 {
         let json = gateway.value.to_json(body)

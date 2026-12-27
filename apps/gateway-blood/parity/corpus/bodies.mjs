@@ -16,6 +16,7 @@ import {
 } from "../lib/cases.mjs";
 import { textRoutes } from "../lib/providers.mjs";
 import { encodeRequest } from "../lib/client.mjs";
+import { reply } from "../lib/answers.mjs";
 import { fail, speak } from "../lib/formats.mjs";
 
 const { call } = casesWith({ model: "openai/gpt-4o-mini", env: "openai" });
@@ -267,13 +268,68 @@ for (const { provider, model } of SIDES) {
 			messages: [{ role: "user", content }],
 		});
 	}
-	for (const marks of [1, 2, 40]) {
+	for (const marks of [1, 2, 3, 40]) {
 		everywhere.chat(
 			`bodies/marks-in-answer/${provider}/${marks}`,
 			{ model: spoken },
 			{ upstream: speak({}, { marks }) },
 		);
 	}
+	everywhere.chat(
+		`bodies/marks-in-refusal/${provider}`,
+		{ model: spoken },
+		{
+			upstream: reply(
+				{ error: { message: "This model does not do that", type: "invalid" } },
+				{ status: 400, marks: 2 },
+			),
+		},
+	);
+}
+
+// How many byte order marks in front of a body are none of it: what reads a request is not what reads an answer.
+const ask = { role: "user", content: "a" };
+const MARKED = {
+	chat: [CHAT, { model: "openai/gpt-4o-mini", messages: [ask] }],
+	messages: [
+		"/v1/messages",
+		{ model: "openai/gpt-4o-mini", max_tokens: 9, messages: [ask] },
+	],
+	responses: ["/v1/responses", { model: "openai/gpt-4o-mini", input: "a" }],
+	embeddings: [
+		"/v1/embeddings",
+		{ model: "openai/text-embedding-3-small", input: "a" },
+	],
+	moderations: ["/v1/moderations", { input: "a" }],
+	speech: [
+		"/v1/audio/speech",
+		{ model: "openai/tts-1", input: "a", voice: "alloy" },
+	],
+	conversations: ["/v1/conversations", { metadata: { a: "b" } }],
+	refused: [CHAT, { model: "openai/gpt-4o-mini", messages: [ask], stream: 0 }],
+};
+for (const [name, [path, body]] of Object.entries(MARKED)) {
+	for (const marks of [1, 2, 3]) {
+		call(`bodies/marks-in-request/${name}/${marks}`, {
+			path,
+			body: "\ufeff".repeat(marks) + JSON.stringify(body),
+		});
+	}
+}
+for (const marks of [1, 2]) {
+	call(`bodies/marks-in-answer/embeddings/${marks}`, {
+		path: "/v1/embeddings",
+		body: MARKED.embeddings[1],
+		upstream: reply(
+			{
+				object: "list",
+				model: "text-embedding-3-small",
+				data: [{ object: "embedding", index: 0, embedding: [0.5, 0.25] }],
+				usage: { prompt_tokens: 3, total_tokens: 3 },
+			},
+			{ marks },
+		),
+	});
 }
 
 // Conversations only the schema allows ----------------------------------------------------------
