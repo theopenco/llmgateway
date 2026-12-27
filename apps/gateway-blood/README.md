@@ -136,7 +136,8 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
 - Whether accounts without a verified address are held back is looked up every 20 seconds while the setting is off, not with every
   request, so switching it on takes that long to work. Once it is on, changes are seen as fast as in TypeScript.
 - Tools that are added in the middle of a conversation (`loads_tools`, `additional_tools`) are declared up front for every
-  model. TypeScript adds them in place for GPT and Claude, so that the provider's cache of the prompt stays valid.
+  model, and `x-google-interactions` is not looked at. TypeScript adds them in place for GPT, Claude and, with that header, Gemini,
+  so that the provider's cache of the prompt stays valid.
 - The prompts of up to eight canceled requests are counted at the same time. In TypeScript one waits for the other, in both a ninth is guessed
   from its length, so under load a few more are counted here.
 - A video that its provider sends compressed goes out in chunks. TypeScript announces the packed length for the unpacked bytes.
