@@ -93,7 +93,7 @@ priv fn turn_away(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
 }
 
 /// Leaves it to the request the chat is made for to give the slot back, once there is one.
-pub fn lend(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn lend(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.inner is .None || !c.image_slot.held || c.image_slot.is_lent { return }
     if c.image_slot.ask.clone() is .Some(ask) { c.image_slot.is_lent = gateway.ride.lend(mut r, c, f, gateway.limits.release_command(ask)) }
 }

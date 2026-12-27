@@ -61,6 +61,7 @@ priv fn once(mut d: gateway.desk.Desk, job: Job) -> Try needs { gateway.desk.Hos
         is_quiet: true,
         trace: job.trace.clone(),
         total_ms: .Some(job.timeout_ms),
+        most_bytes: job.most_bytes,
     }
     let res = gateway.desk.fetch(mut d, move request) catch {
         gateway.desk.Left {} => fail gateway.desk.Left {},
@@ -91,9 +92,8 @@ priv fn read(mut d: gateway.desk.Desk, mut res: gateway.desk.Response, most: Opt
     loop {
         let piece = gateway.desk.read_some(mut d, mut res, mut bytes) catch {
             gateway.desk.Left {} => fail gateway.desk.Left {},
-            _ => return .Later(.None),
+            failed => return if failed.is_too_large { .Never } else { .Later(.None) },
         }
-        if bytes.len() > room { return .Never }
         if piece is .End { break }
     }
     let declared = gateway.contents_fetch.declared_type(res)

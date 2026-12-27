@@ -115,12 +115,14 @@ pub struct Coder {
     coding: Coding,
     zstd: std.compress.zstd.Decoder = std.compress.zstd.Decoder.new(),
     unpacker: gateway.websocket_inflate.Unpacker = gateway.websocket_inflate.Unpacker.gzip(),
-    /// All there is of brotli, whose decoder knows no pieces.
+    /// All there is of brotli, whose decoder knows no pieces. What waits to be decoded, for zstd.
     held: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// How much of `held` was decoded last, how many bytes have come out, and how many were read and written for that.
     tried: u64 = 0,
     given: u64 = 0,
     spent: u64 = 0,
+    /// More comes out of what it has got already.
+    is_paused: bool = false,
 }
 
 /// An answer whose head is there. Its body is read with [[read_some]], [[bytes]], [[text]] or [[next_event]]. A
@@ -144,8 +146,11 @@ pub struct Response {
     /// It says of itself that it is longer than it may be.
     is_refused: bool = false,
     is_done: bool = false,
-    /// What is to be taken off the body, in this order.
+    /// What is to be taken off the body, in this order, and how much may come out of a coding that has no steps.
     coders: Vec<Coder> = [],
+    roof: u64 = 0,
+    /// The connection has given all of the body, though perhaps not all of it is decoded.
+    is_all: bool = false,
     /// Bytes [[next_event]] has read, and how many of them it has given out.
     ahead: std.bytes.Bytes = std.bytes.Bytes.new(),
     passed: u64 = 0,
@@ -399,6 +404,7 @@ priv fn hear_over(mut d: Desk, move link: gateway.upstream.Link, request: Reques
         idle_ns: (request.idle_ms ?? longest_ms(d)) * 1_000_000,
         heeds_client: request.heeds_client,
         left: request.most_bytes ?? std.u64.MAX,
+        roof: std.num.min(request.most_bytes ?? std.u64.MAX, if request.guard is .Provider { MOST_DECODED } else { MOST_DECODED_OF_OTHERS }) + 1,
     }
     link.rx.consume(head.body_start)
     if request.cuts_errors && !res.ok() {
@@ -887,24 +893,31 @@ pub fn read_some(mut d: Desk, mut res: Response, mut into: std.bytes.Bytes, with
     let until = std.num.min(std.num.min(idle_by, res.until_ns), asked_by)
     let before = into.len()
     loop {
-        if res.link.rx.len() > 0 || res.link.framing is .Empty {
+        // Whoever always has something to say would never be waited for.
+        if std.sys.Clock.now() >= res.until_ns { broken(mut d, mut res, .TimedOut)? }
+        let has_more = is_behind(res.coders)
+        if has_more || res.is_all || res.link.rx.len() > 0 || res.link.framing is .Empty {
             let raw = std.bytes.Bytes.new()
-            let state = res.link.take_body(mut raw)
-            if state is .Bad { broken(mut d, mut res, .Garbled)? }
-            decode(mut res, raw, state is .Done, mut into) catch { Undecodable { words, is_too_large } => undecodable(mut d, mut res, words, is_too_large)? }
+            if !has_more && !res.is_all {
+                let state = res.link.take_body(mut raw)
+                if state is .Bad { broken(mut d, mut res, .Garbled)? }
+                res.is_all = state is .Done
+            }
+            decode(mut res, raw, res.is_all, mut into) catch { Undecodable { words, is_too_large } => undecodable(mut d, mut res, words, is_too_large)? }
             if res.is_cut && into.len() - before >= res.left {
                 into.truncate(before + res.left)
                 abandon(mut d, mut res)
                 return .More
             }
             spend(mut d, mut res, into.len() - before)?
-            if state is .Done {
+            if res.is_all && !is_behind(res.coders) {
                 res.is_done = true
                 close_call(d, mut res.open)
                 let_link_go(mut d, mut res)
                 return if into.len() > before { .More } else { .End }
             }
             if into.len() > before { return .More }
+            if is_behind(res.coders) { continue }
         }
         match read_link(mut res.link) {
             .Moved(_) => {},
@@ -922,9 +935,8 @@ pub fn read_some(mut d: Desk, mut res: Response, mut into: std.bytes.Bytes, with
             },
             .Ended => {
                 if !(res.link.framing is .UntilClose) { broken(mut d, mut res, .Closed)? }
-                decode(mut res, [], true, mut into) catch { Undecodable { words, is_too_large } => undecodable(mut d, mut res, words, is_too_large)? }
-                abandon(mut d, mut res)
-                return if into.len() > before { .More } else { .End }
+                res.link.keep = false
+                res.is_all = true
             },
             .Failed => broken(mut d, mut res, .Reset)?,
         }
@@ -938,6 +950,7 @@ priv fn broken(mut d: Desk, mut res: Response, cause: gateway.failure.Cause) nee
 }
 
 priv fn undecodable(mut d: Desk, mut res: Response, words: str, is_too_large: bool) needs { Host } fails { Failed } {
+    if is_too_large { spend(mut d, mut res, std.u64.MAX)? }
     abandon(mut d, mut res)
     fail Failed { cause: .Said, peer: gateway.failure.Peer { words: words.clone() }, in_body: true, is_too_large }
 }
@@ -957,43 +970,75 @@ pub struct Undecodable {
     pub is_too_large: bool = false,
 }
 
-/// The most one piece of a body may hold once it is decoded.
+/// How much is decoded at once, or a few bytes could fill the memory before anybody has looked at how many they come to.
+priv const STEP_BYTES: u64 = 65_536
+priv const WHOLE_STEP_BYTES: u64 = 1_048_576
+/// The most that may come out of a coding that has no steps: from a provider of the catalogue, and from hosts others have named.
 priv const MOST_DECODED: u64 = 1_073_741_824
+priv const MOST_DECODED_OF_OTHERS: u64 = 134_217_728
 /// Brotli is decoded anew with every piece, so that events arrive as they are sent, until so many bytes were read and written
 /// for it. From then on a body waits until it has doubled.
 priv const EAGER_BYTES: u64 = 67_108_864
 
 priv fn decode(mut res: Response, raw: [u8], is_last: bool, mut into: std.bytes.Bytes) fails { Undecodable } {
-    if res.coders.is_empty() {
-        into.push_bytes(raw)
-        return
-    }
-    // One byte more than it may have, and [[spend]] notices.
-    into.push_bytes(decode_piece(mut res.coders, raw, is_last, std.num.min(res.left, MOST_DECODED) + 1)?)
+    if res.coders.is_empty() { into.push_bytes(raw) } else { into.push_bytes(decode_piece(mut res.coders, raw, is_last, STEP_BYTES, res.roof)?) }
 }
 
-/// Takes all codings off the next piece of a body. After the last one nothing is held back.
-pub fn decode_piece(mut coders: Vec<Coder>, raw: [u8], is_last: bool, most: u64) -> Vec<u8> fails { Undecodable } {
+/// Takes all codings off the next piece of a body. Each makes about `step` bytes at once: while they are [[is_behind]] the
+/// next call goes on with what they have, and has to come without a piece. Brotli has no steps, only a `roof` for all of
+/// it. After the last piece nothing is held back.
+pub fn decode_piece(mut coders: Vec<Coder>, raw: [u8], is_last: bool, step: u64, roof: u64) -> Vec<u8> fails { Undecodable } {
+    // What the last of them still has goes out first.
+    let first: u64 = 0
+    for i in 0..coders.len() { if coders[i].is_paused { first = i } }
+    let ends = is_last && !(coders.view_of()[..first].any({ coder => coder.is_paused }))
     let piece: Vec<u8> = raw.to_vec()
-    for i in 0..coders.len() { piece = coders[i].take(piece, is_last, most)? }
-    if piece.len() > MOST_DECODED { fail Undecodable { words: TOO_LARGE, is_too_large: true } }
+    for i in first..coders.len() {
+        piece = coders[i].take(piece, ends, step, roof)?
+        ends = ends && !coders[i].is_paused
+    }
     piece
 }
 
-priv fn Coder.take(mut c: Coder, piece: [u8], is_last: bool, most: u64) -> Vec<u8> fails { Undecodable } {
+/// Whether more comes out of what the codings have got already.
+pub fn is_behind(coders: Vec<Coder>) -> bool { coders.any { coder => coder.is_paused } }
+
+/// All that comes of the next piece of a body at once. Over the whole body the codings may make `most` bytes, together with
+/// those one makes for the next: all of them keep a thread busy.
+pub fn decode_whole(mut coders: Vec<Coder>, raw: [u8], is_last: bool, most: u64) -> Vec<u8> fails { Undecodable } {
+    let all = decode_piece(mut coders, raw, is_last, WHOLE_STEP_BYTES, most + 1)?
+    loop {
+        let made: u64 = 0
+        for coder in coders { made += coder.given }
+        if made > most { fail Undecodable { words: TOO_LARGE, is_too_large: true } }
+        if !is_behind(coders) { return all }
+        all.push_bytes(decode_piece(mut coders, [], is_last, WHOLE_STEP_BYTES, most + 1)?)
+    }
+}
+
+priv fn Coder.take(mut c: Coder, piece: [u8], is_last: bool, step: u64, roof: u64) -> Vec<u8> fails { Undecodable } {
     let out: Vec<u8> = []
     match c.coding {
         .Zstd => {
+            if piece.len() == 0 && !c.is_paused { return out }
+            let packed = std.mem.replace(mut c.held, std.bytes.Bytes.new())
+            packed.push_bytes(piece)
             let at: u64 = 0
-            while piece.len() > 0 && out.len() < most {
-                let (used, made) = c.zstd.push_bounded(piece[at..], std.num.min(most - out.len(), 1_048_576u64), mut out) catch {
+            loop {
+                c.is_paused = out.len() >= step
+                if c.is_paused {
+                    packed.consume(at)
+                    c.held = packed
+                    break
+                }
+                let (used, made) = c.zstd.push_bounded(packed.view_of()[at..], step - out.len(), mut out) catch {
                     _ => fail Undecodable { words: if c.zstd.bytes_out() == 0 { "Error: Unknown frame descriptor (code: ZSTD_error_prefix_unknown)" } else { "Error: Data corruption detected (code: ZSTD_error_corruption_detected)" } },
                 }
                 at += used
                 if used == 0 && made == 0 { break }
             }
         },
-        .Gzip | .Deflate => c.unpacker.take(piece, most, mut out) catch {
+        .Gzip | .Deflate => c.unpacker.take(piece, step, mut out) catch {
             gateway.websocket_inflate.Fault.TooLarge => fail Undecodable { words: TOO_LARGE, is_too_large: true },
             gateway.websocket_inflate.Fault.Invalid(what) => fail Undecodable { words: "Error: $what (code: ${if what == gateway.websocket_inflate.NO_DICTIONARY { "Z_NEED_DICT" } else { "Z_DATA_ERROR" }})" },
         },
@@ -1002,14 +1047,17 @@ priv fn Coder.take(mut c: Coder, piece: [u8], is_last: bool, most: u64) -> Vec<u
             let n = c.held.len()
             if n == 0 || (n == c.tried && !is_last) || !(is_last || c.spent < EAGER_BYTES || n >= 2 * c.tried) { return out }
             c.tried = n
-            let all = unbrotli(c.held, c.given.saturating_add(most), is_last)?
+            let all = unbrotli(c.held, roof, is_last)?
             c.spent += n + all.len()
             if all.len() > c.given {
                 out.push_bytes(all.view_of()[c.given..])
                 c.given = all.len()
             }
+            return out
         },
     }
+    if !(c.coding is .Zstd) { c.is_paused = c.unpacker.is_paused }
+    c.given += out.len()
     out
 }
 
@@ -1043,11 +1091,10 @@ pub fn bytes(mut d: Desk, mut res: Response) -> std.bytes.Bytes needs { Host } f
     all
 }
 
-/// The whole body as `response.text()` reads it: without a byte order mark, and U+FFFD for what is no UTF-8.
+/// The whole body as `response.text()` reads it, see [[gateway.bodies.unmarked]], with U+FFFD for what is no UTF-8.
 pub fn text(mut d: Desk, mut res: Response) -> str needs { Host } fails { Failed, Left } {
     let all = bytes(mut d, mut res)?
-    let from: u64 = if std.bytes.starts_with(all, b"\xef\xbb\xbf") { 3 } else { 0 }
-    std.text.from_utf8_lossy(all.view_of()[from..])
+    std.text.from_utf8_lossy(gateway.bodies.unmarked(all))
 }
 
 /// One server-sent event.

@@ -63,6 +63,8 @@ pub enum Job {
     Later(gateway.later.Job),
 }
 
+///
+/// The large ones are in boxes. There is a mailbox for every thread there may ever be, with room for several of these.
 pub enum Done {
     /// The rows of a [[Query]] as the JSON the cache stores, or `None` when there are none. `reached` is
     /// whether Postgres is there and has capacity, and `trouble` what became of the connection if not.
@@ -73,13 +75,13 @@ pub enum Done {
     Ran { ask: u64, rows: str, changed: u64, lane: u64 },
     Refused { ask: u64, code: str, message: str },
     /// The outcome of an errand of flight `flight`.
-    Errand { slip: gateway.errands.Slip, outcome: gateway.errands.Outcome },
+    Errand { slip: gateway.errands.Slip, outcome: std.Box<gateway.errands.Outcome> },
     /// A client a thread gives back, with what it has sent since.
     Client { fd: i32, rx: std.bytes.Bytes },
     /// A thread asks for a chat over this socket, see [[gateway.desk.chat]].
-    Inner { fd: i32, inner: gateway.desk.Inner },
+    Inner { fd: i32, inner: std.Box<gateway.desk.Inner> },
     /// A thread leaves a client and the chat it asks for, see [[gateway.desk.ride]].
-    Ride(gateway.ride.Ride),
+    Ride(std.Box<gateway.ride.Ride>),
     /// Where the host of a [[Lookup]] is now. Empty when DNS does not know, with the code of Node.js for why.
     Address { origin: u64, addrs: Vec<std.sys.SocketAddr>, fault: Option<str> },
 }

@@ -675,18 +675,24 @@ priv fn without_thinking(text: str) -> Option<(Option<str>, str)> {
     let said = std.bytes.Bytes.with_capacity(rest.len())
     let thought = std.bytes.Bytes.new()
     let at: u64 = 0
-    while first_tag(rest[at..]) is .Some(tag) {
-        let from = at + tag.0 + opening_tag(tag.1).len()
-        let to = std.bytes.find(rest, from, rest.len(), closing_tag(tag.1))
+    // Where each of the tags stands next. One that does not come any more is looked for once.
+    let next: [Option<u64>; 2] = [.None, .None]
+    loop {
+        for i in 0..TAGS.len() { if (next[i] ?? 0) < at || next[i] is .None { next[i] = .Some(std.bytes.find(rest, at, rest.len(), TAGS[i].0)) } }
+        let which: u64 = if (next[1] ?? 0) < (next[0] ?? 0) { 1 } else { 0 }
+        let start = next[which] ?? rest.len()
+        if start == rest.len() { break }
+        let from = start + opening_tag(which).len()
+        let to = std.bytes.find(rest, from, rest.len(), closing_tag(which))
         // A tag that is never closed is part of the text.
         if to == rest.len() { break }
-        said.push_bytes(rest[at..(at + tag.0)])
+        said.push_bytes(rest[at..start])
         let inner = trimmed(rest[from..to])
         if inner.len() > 0 {
             if thought.len() > 0 { thought.push_str("\n\n") }
             thought.push_bytes(inner)
         }
-        at = to + closing_tag(tag.1).len()
+        at = to + closing_tag(which).len()
     }
     if thought.is_empty() { return .None }
     said.push_bytes(rest[at..])
@@ -859,7 +865,7 @@ pub fn read_blocked(body: [u8], root: std.json.DocNode, traits: gateway.types.Tr
 }
 
 /// An answer in another API than chat completions.
-priv fn read_translated(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_marked: bool, caller: gateway.types.Caller, is_edit: bool) -> Reply fails { Fault } {
+priv fn read_translated(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_marked: bool, caller: gateway.types.Caller, is_edit: bool, is_text: bool = false) -> Reply fails { Fault } {
     match try gateway.wire.read(body, route, now_ms, seed, is_marked, caller, is_edit) {
         .Ok(reply) => {
             if !route.mapping.reasoning { answer_with_thought(mut reply) }
@@ -871,7 +877,7 @@ priv fn read_translated(body: [u8], route: gateway.types.Route, now_ms: i64, see
         },
     }
     if is_marked { fail .Malformed }
-    if repaired(body) is .Some(text) { return read_translated(text, route, now_ms, seed, false, caller, is_edit)? }
+    if repaired(body, is_text) is .Some(text) { return read_translated(text, route, now_ms, seed, false, caller, is_edit, true)? }
     if !gateway.heal.is_json(body) || (try std.json.Doc.parse_bytes_with(body, STRICT)).is_ok() { fail .Malformed }
     // JSON that cannot be read has half a character in it, or it nests deeper than Blood reads.
     let marked = gateway.halves.mark(body)
@@ -945,21 +951,21 @@ priv fn ends_with_tool(messages: str) -> bool {
     std.bytes.starts_with(bytes[at..], b"{\"role\":\"tool\"")
 }
 
-priv const BOM: [u8; 3] = b"\xef\xbb\xbf"
-
-/// `res.text()`: no byte order mark, and broken UTF-8 replaced. `None` when the bytes are fine.
-priv fn repaired(body: [u8]) -> Option<std.bytes.Bytes> {
-    let marked = std.bytes.starts_with(body, BOM)
-    if !marked && std.bytes.is_valid_utf8(body) { return .None }
+/// `res.text()`, see [[gateway.bodies.unmarked]], with broken UTF-8 replaced. `None` when the bytes are fine, or `is_text` already:
+/// a mark that is left is part of the text.
+priv fn repaired(body: [u8], is_text: bool) -> Option<std.bytes.Bytes> {
+    if is_text { return .None }
+    let text = gateway.bodies.unmarked(body)
+    if text.len() == body.len() && std.bytes.is_valid_utf8(body) { return .None }
     let out = std.bytes.Bytes.with_capacity(body.len())
-    out.push_str(std.text.from_utf8_lossy(if marked { body[3..] } else { body }))
+    out.push_str(std.text.from_utf8_lossy(text))
     .Some(move out)
 }
 
-priv fn read_body(body: [u8], traits: gateway.types.Traits, asked: Asked, is_straight: bool = false) -> Reply fails { Fault } {
+priv fn read_body(body: [u8], traits: gateway.types.Traits, asked: Asked, is_straight: bool = false, is_text: bool = false) -> Reply fails { Fault } {
     let doc = std.json.Doc.parse_bytes_with(body, STRICT) catch {
         std.json.Bad { .. } => {
-            if repaired(body) is .Some(text) { return read_body(text, traits, asked)? }
+            if repaired(body, is_text) is .Some(text) { return read_body(text, traits, asked, is_straight, true)? }
             if !gateway.heal.is_json(body) { fail .Malformed }
             let marked = gateway.halves.mark(body)
             if (try std.json.Doc.parse_bytes_with(marked, STRICT)).is_err() { fail .Unsupported }
@@ -1486,8 +1492,8 @@ priv const ODD_SHAPE: str = "Provider response body has an unexpected shape"
 
 /// Why a 2xx body that [[read_answer]] refused is no answer, in Node's words. `status` is the
 /// response's.
-pub fn rejection(body: [u8], status: u64) -> gateway.retry.Failed {
-    if repaired(body) is .Some(text) { return rejection(text, status) }
+pub fn rejection(body: [u8], status: u64, is_text: bool = false) -> gateway.retry.Failed {
+    if repaired(body, is_text) is .Some(text) { return rejection(text, status, true) }
     if gateway.json_error.explain(body) is .Some(message) {
         return gateway.retry.Failed { stage: .Body, status, status_text: "SyntaxError", text: message.clone(), reason: .UpstreamError, message }
     }

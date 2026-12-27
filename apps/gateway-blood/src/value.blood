@@ -31,8 +31,8 @@ priv const FEW_KEYS: u64 = 24
 // Reading
 // ---------------------------------------------------------------------------
 
-/// `JSON.parse(text)` of bytes decoded as `Response.json()` decodes them: without a byte order mark, and with U+FFFD
-/// for what is not UTF-8.
+/// `JSON.parse(text)` of bytes that a `TextDecoder` has decoded: without a byte order mark, and with U+FFFD for what is not
+/// UTF-8.
 pub fn parse(bytes: [u8]) -> Value fails { std.json.Bad } {
     let mark: [u8; 3] = b"\xef\xbb\xbf"
     let from: u64 = if std.bytes.starts_with(bytes, mark) { 3 } else { 0 }
@@ -154,6 +154,19 @@ priv fn in_order(move fields: Vec<Field>) -> Vec<Field> {
     indexes.sort_by { a, b => (array_index(a.key) ?? 0).cmp(array_index(b.key) ?? 0) }
     indexes.append_move(move others)
     indexes
+}
+
+/// Where the fields are, in the order JavaScript goes through them.
+pub fn order_of(fields: Vec<Field>) -> Vec<u64> {
+    let indexes: Vec<(u64, u64)> = []
+    let others: Vec<u64> = Vec.with_capacity(fields.len())
+    for at in 0..fields.len() { if array_index(fields[at].key) is .Some(index) { indexes.push((index, at)) } else { others.push(at) } }
+    if indexes.is_empty() { return others }
+    indexes.sort_by { a, b => a.0.cmp(b.0) }
+    let order: Vec<u64> = Vec.with_capacity(fields.len())
+    for entry in indexes { order.push(entry.1) }
+    order.append_move(move others)
+    order
 }
 
 /// The value of a key JavaScript sorts to the front.

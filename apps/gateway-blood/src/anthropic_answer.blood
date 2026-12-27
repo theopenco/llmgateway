@@ -202,14 +202,14 @@ priv fn is_finder(block: std.json.DocNode) -> bool {
 /// Copies the calls and results of tools that ran at the provider, a result only with its call: those of the tool search,
 /// or all of them (`pairedServerToolBlocks`).
 priv fn read_native(mut answer: Answer, blocks: std.json.DocNode, all: bool) {
-    let calls: Vec<str> = []
+    let calls = gateway.places.Places {}
     let each = blocks.elems()
-    while each.next(blocks) is .Some(block) { if text_at(block, "type") == "server_tool_use" && is_forwarded(text_at(block, "name")) { calls.push(text_at(block, "id")) } }
+    while each.next(blocks) is .Some(block) { if text_at(block, "type") == "server_tool_use" && is_forwarded(text_at(block, "name")) { calls.put(text_at(block, "id"), 0) } }
     let items = blocks.elems()
     while items.next(blocks) is .Some(block) {
         if !(if all { is_server_tool(std.bytes.of_str(text_at(block, "type"))) } else { is_finder(block) }) { continue }
         let id = text_at(block, if text_at(block, "type") == "server_tool_use" { "id" } else { "tool_use_id" })
-        if !calls.contains(id) { continue }
+        if calls.find(id) is .None { continue }
         if answer.native.len() > 0 { answer.native.push_byte(',') }
         gateway.completion.push_value(mut answer.native, block)
     }
@@ -886,7 +886,7 @@ priv fn count(mut s: gateway.stream.Stream, counts: Option<Counts>, opens: bool)
     let completion = s.usage.completion_tokens ?? 0
     if s.finish_reason is .Some(_) && (prompt == 0 || completion == 0) {
         if prompt == 0 { prompt = s.prompt_estimate }
-        if completion == 0 { completion = gateway.completion.estimate_tokens(gateway.stream.response_size(s)) }
+        if completion == 0 { completion = gateway.completion.estimate_tokens(gateway.stream.written_units(mut s)) }
         s.usage.prompt_tokens = .Some(prompt)
         s.usage.completion_tokens = .Some(completion)
     }

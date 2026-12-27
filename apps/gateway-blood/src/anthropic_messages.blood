@@ -766,6 +766,7 @@ pub fn thinking_pins(req: gateway.types.ChatRequest) -> Vec<ThinkingPin> {
     }
     system.push_byte(']')
     let prompt = hex_digest(system, 16)
+    let known = std.BTreeSet.new<str>()
     let again = root.elems()
     while again.next(root) is .Some(message) {
         if role_of(message) != .Assistant { continue }
@@ -774,7 +775,8 @@ pub fn thinking_pins(req: gateway.types.ChatRequest) -> Vec<ThinkingPin> {
         while each.next(details) is .Some(detail) {
             if !is_text(detail.get("format"), THINKING_FORMAT) { continue }
             let .Some(signature) = opaque_in(detail) else { continue }
-            if pins.any({ pin => pin.signature == signature }) { continue }
+            if known.contains(signature) { continue }
+            let _ = known.insert(signature.clone())
             let digest = hex_digest("athink:$prompt:$signature", 32)
             pins.push(ThinkingPin { signature: move signature, digest })
         }
@@ -857,16 +859,29 @@ priv fn mark_turn(mut plan: Plan, turn: u64, marker: Marker, mut used: u64) {
 /// Anthropic refuses a marker for an hour behind a shorter one, so the shorter ones go
 /// (`dropCacheMarkersBeforeLongerTtl`).
 priv fn drop_shorter_markers(mut plan: Plan) {
+    // The last one within each block, and for each of them the one before it.
+    let last: Vec<Option<u64>> = Vec.filled(plan.blocks.len(), .None)
+    let before: Vec<Option<u64>> = []
+    for i in 0..plan.within.len() {
+        let block = plan.within[i].block
+        if block >= last.len() {
+            before.push(.None)
+        } else {
+            before.push(last[block])
+            last[block] = .Some(i)
+        }
+    }
     let is_behind = false
     let at = plan.blocks.len()
     while at > 0 {
         at -= 1
         let dropped: Vec<u64> = []
-        for i in 0..plan.within.len() {
-            let inner = plan.within[plan.within.len() - 1 - i]
-            if inner.block != at { continue }
+        let next = last[at]
+        while next is .Some(i) {
+            let inner = plan.within[i]
             is_behind = is_behind || inner.marker == .Hour
             if is_behind && inner.marker != .Hour { dropped.push(inner.item) }
+            next = before[i]
         }
         if !dropped.is_empty() { unmark_within(mut plan, at, dropped) }
         is_behind = is_behind || plan.blocks[at].marker == .Hour

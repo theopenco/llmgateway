@@ -303,7 +303,7 @@ pub fn block(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, me
 }
 
 /// It is recorded, or could not be.
-pub fn on_blocked(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_blocked(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !(c.step is .PolicyBlock) { return }
     gateway.chat.refuse(mut c, gateway.auth.Refusal { status: 403, message: c.policy_gate.message.clone() })
     gateway.chat.advance(mut r, mut c, f)

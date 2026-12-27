@@ -1437,8 +1437,11 @@ async function repair() {
 }
 
 async function main() {
-	if (Number(process.versions.node.split(".")[0]) !== 24) {
-		throw new Error(`run this with Node 24, not ${process.version}`);
+	const [, major] = /^nodejs (\d+)/m.exec(
+		readFileSync(join(root, ".tool-versions"), "utf8"),
+	);
+	if (process.versions.node.split(".")[0] !== major) {
+		throw new Error(`run this with Node ${major}, not ${process.version}`);
 	}
 	sides.forEach(({ kind }) => gatewayScript(kind));
 	log(`results: ${outDir}`);

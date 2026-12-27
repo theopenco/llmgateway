@@ -169,7 +169,7 @@ pub fn settle_drawn(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
 }
 
 /// The answer has these pictures. They are hashed and screened before anybody gets them, and then the answer is billed.
-pub fn look_at_drawn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move urls: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn look_at_drawn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move urls: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     c.media.drawn = urls
     if c.media.drawn.is_empty() {
         gateway.ending.ask_discounts(mut r, mut c, f, .BillDiscounts)
@@ -184,7 +184,7 @@ pub fn look_at_drawn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
 }
 
 /// The settings are there after all. Without them the answer fails, as nobody could say whether its pictures may go out.
-pub fn go_on_drawn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn go_on_drawn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if std.mem.take(mut c.media.rules) is .Some(rules) {
         screen_drawn(mut r, mut c, f, rules)
     } else {
@@ -229,7 +229,7 @@ priv fn remember_drawn(mut r: gateway.server.Reactor, c: gateway.chat.Chat, rule
     r.outbox.push(.Later(.Pictures { owner, messages_json: with_drawn("", c.media.drawn) }))
 }
 
-priv fn screen_drawn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, rules: gateway.safety_plan.Settings) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn screen_drawn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, rules: gateway.safety_plan.Settings) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let urls = std.mem.take(mut c.media.drawn)
     let waits = false
     if screens_pictures(r, c, rules) && c.organization.clone() is .Some(o) {
@@ -256,7 +256,7 @@ priv fn screen_drawn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
 priv const UNSCREENED: str = "The generated image could not be screened and was withheld. Please retry shortly."
 
 /// The scan of the pictures in the answer is over, or its thread has failed.
-pub fn take_drawn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, found: Option<gateway.media_safety.Outcome>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn take_drawn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, found: Option<gateway.media_safety.Outcome>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let outcome = found ?? (if c.media.drawn_rules is .Some(rules) { gateway.media_safety.broken(rules.image_safety) } else { gateway.media_safety.Outcome { action: .FailedClosed } })
     c.media.hides_drawn = outcome.hides()
     match outcome.action {
@@ -347,7 +347,7 @@ priv fn owner_of(c: gateway.chat.Chat) -> gateway.media_hashes.Owner {
 // Before a body
 
 /// Gets ready what the body for `route` needs, and refuses what TypeScript does not write.
-pub fn prepare(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, purpose: Purpose, route: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn prepare(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, purpose: Purpose, route: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     c.media.purpose = purpose
     c.media.route = route
     if c.request.has_media || gateway.drawing.is_ordered(r.routes[route].mapping) { begin(mut r, mut c, f) } else { done(mut r, mut c, f, .None) }
@@ -355,7 +355,7 @@ pub fn prepare(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, 
 
 /// Looks through the messages for the deployment in use, and fetches what has to be fetched. [[done]] follows, at once
 /// when there is nothing to fetch.
-priv fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let route = r.routes[c.media.route]
     let limits = limits_of(r, c)
     c.media.survey = if gateway.drawing.is_ordered(route.mapping) {
@@ -379,7 +379,7 @@ priv fn limits_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.co
 }
 
 /// Goes for the pictures of the next step, all at once, or ends.
-priv fn go_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn go_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let from = c.media.next
     let refused_first = c.media.survey.refusal is .Some(_) && (from >= c.media.survey.remotes.len() || c.media.survey.remotes[from].step >= c.media.survey.refused_in)
     if refused_first {
@@ -407,7 +407,7 @@ priv fn go_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
 }
 
 /// One of them is there, or cannot be had. The first that cannot ends it.
-pub fn take(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, part: u16, move outcome: gateway.contents_fetch.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn take(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, part: u16, move outcome: gateway.contents_fetch.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !(c.step is .Media) || part != c.media.round || c.media.waiting == 0 { return }
     match move outcome {
         .Got(one) => {
@@ -430,7 +430,7 @@ pub fn take(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, par
 }
 
 /// Everything is there for the body, or the caller has to mend something.
-priv fn done(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move refusal: Option<gateway.contents.Refused>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn done(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move refusal: Option<gateway.contents.Refused>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     c.media.survey = gateway.contents.Survey {}
     let found = refusal
     if found is .None { found = gateway.wire.refusal(c.request, r.routes[c.media.route]) }
@@ -462,7 +462,7 @@ priv fn done(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, mo
 
 /// An errand came to nothing because the thread failed. TypeScript says as much to a request when it did not expect
 /// what went wrong; another attempt is given up for it.
-pub fn fail_errand(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn fail_errand(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !(c.step is .Media) { return }
     c.media.waiting = 0
     if c.media.purpose is .Again {

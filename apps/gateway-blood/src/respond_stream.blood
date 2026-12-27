@@ -1008,6 +1008,7 @@ priv fn unescaped(escaped: [u8]) -> str {
 
 priv fn show(mut s: Stream, images: std.json.DocNode, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { gateway.respond_answer.Thrown } {
     if !is_filled(images)? { return }
+    let said: Option<str> = .None
     let items = images.elems()
     while items.next(images) is .Some(image) {
         if image.is_null() { fail gateway.respond_answer.Thrown {} }
@@ -1016,7 +1017,11 @@ priv fn show(mut s: Stream, images: std.json.DocNode, mut entropy: gateway.ids.E
         let .Some(node) = place else { continue }
         let .Some(url) = node.as_str_bytes() else { continue }
         let .Some(from) = gateway.respond_answer.payload_at(url) else { continue }
-        if gateway.respond_answer.is_svg(url) && was_said(s, gateway.respond_answer.drawing(url[from..])) { continue }
+        if gateway.respond_answer.is_svg(url) {
+            if said is .None { said = .Some(all_said(s)) }
+            // The texts hold it already.
+            if (said ?? "").contains(gateway.respond_answer.drawing(url[from..])) { continue }
+        }
         flush_reasoning(mut s, mut entropy, mut out)
         close_search(mut s, mut out)
         let result = std.bytes.Bytes.with_capacity(url.len() - from + 2)
@@ -1033,11 +1038,11 @@ priv fn show(mut s: Stream, images: std.json.DocNode, mut entropy: gateway.ids.E
     }
 }
 
-/// Whether the texts hold that already.
-priv fn was_said(s: Stream, words: str) -> bool {
+/// The texts so far.
+priv fn all_said(s: Stream) -> str {
     let all = std.bytes.Bytes.new()
     for message in s.messages { if !message.refuses { all.push_bytes(message.text) } }
-    unescaped(all).contains(words)
+    unescaped(all)
 }
 
 priv fn push_picture(picture: Picture, is_done: bool, mut out: std.bytes.Bytes) {

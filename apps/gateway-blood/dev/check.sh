@@ -3,7 +3,8 @@
 #   check.sh chaos [--seconds 30] [--clients 48] [--seed 1] [--redis-restarts] [--reactors 1]
 #   check.sh chaos-all [--seconds 60] [--clients 40] [--seed 1] [--redis-restarts] [--postgres-cuts] [--verbose]
 #   check.sh memory [--of big|small] [--gateway blood|ts] [--minutes 10] [--clients 4] [--quiet 120] [--kinds chat,messages]
-#   check.sh broken-stream | client-leaves | connections | downloads | opt-in | refused-rows | shutdown | tls | transactions
+#   check.sh nonsense [--connections 20000] [--seed 1]
+#   check.sh broken-stream | client-leaves | connections | downloads | opt-in | redis-breaks | refused-rows | shutdown | tls | transactions
 # The isolated Postgres (stack.sh up) and a built apps/gateway have to be there.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"

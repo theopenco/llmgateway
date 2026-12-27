@@ -612,7 +612,7 @@ priv fn attempts_of(c: gateway.chat.Chat) -> str {
 
 /// The counts and costs of an answer nobody was asked for: it is free, but its row still says how it is priced.
 pub fn price(r: gateway.server.Reactor, c: gateway.chat.Chat, found: Found, discount: gateway.costs.Multiplier) -> gateway.costs.Settled {
-    let terms = gateway.costs.Terms { now_ms: r.now_ms, explicit_cache: c.request.has_cache_markers }
+    let terms = gateway.costs.Terms { now_ms: c.bill.priced_ms, explicit_cache: c.request.has_cache_markers }
     let costs = gateway.costs.calculate(r.prices[c.attempt.route], found.usage, "", "", discount, terms, false)
     if r.unbilled[c.attempt.route] { costs = gateway.types.Costs {} }
     // Its row still says who has searched for it.
@@ -643,7 +643,7 @@ pub fn now_of(c: gateway.chat.Chat) -> Now {
 priv const LONGEST_MS: f64 = 1_000.0
 
 /// Sends the events whose time has come. True once all are sent.
-pub fn send_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn send_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let .Some(found) = c.cache.found else { return true }
     let .Events { pieces, has_details } = found.form else { return true }
     let now = now_of(c)

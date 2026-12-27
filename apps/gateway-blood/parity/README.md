@@ -35,7 +35,7 @@ four processes that work, so take three on a free machine with ten cores.
 `--shard i/n` runs one part by itself. A second run of the same shard waits for the first.
 
 The Blood side runs a copy of `bin/gateway` with `bin/catalogue.json`, or `catalogue.json` where that is
-missing, taken when the run starts, so a rebuild does not disturb it. The report names both by hash.
+missing, and the `tokens.bin` beside that, taken when the run starts, so a rebuild does not disturb it. The report names both by hash.
 `GATEWAY_BLOOD_BIN` and `GATEWAY_CATALOGUE` point somewhere else.
 
 In a checkout that holds only this package, `PARITY_WORKTREE` names one with the built TypeScript, `PARITY_SCRATCH` a

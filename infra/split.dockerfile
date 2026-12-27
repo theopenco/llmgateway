@@ -240,7 +240,7 @@ FROM debian:12-slim AS gateway-blood
 WORKDIR /app
 COPY --from=base-builder /usr/bin/tini /tini
 COPY --from=base-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=gateway-blood-builder /app/apps/gateway-blood/bin/gateway /app/apps/gateway-blood/catalogue.json ./
+COPY --from=gateway-blood-builder /app/apps/gateway-blood/bin/gateway /app/apps/gateway-blood/catalogue.json /app/apps/gateway-blood/tokens.bin ./
 EXPOSE 80
 ENV PORT=80
 ENV NODE_ENV=production

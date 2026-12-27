@@ -28,12 +28,16 @@ priv const MAX_VALUES: u64 = 1_000_000
 /// Levels of references and nesting followed.
 priv const MAX_LEVELS: u64 = 1000
 
+/// Names in the paths of all references that are being written out at once. Each has its place on the stack.
+priv const MAX_NAMES: u64 = 4000
+
 /// One pass over a schema.
 priv struct Walk {
     /// The references being written out, outermost first.
     seen: Vec<str> = [],
     left: u64,
     level: u64 = 0,
+    names: u64 = 0,
     failed: bool = false,
 }
 
@@ -283,7 +287,11 @@ priv fn expand_at(root: std.json.DocNode, node: std.json.DocNode, ref: str, at: 
     let next = if node.is_object() { node.get(name) } else { node.at(array_index(name) ?? node.len()) }
     // Every object in JavaScript has a prototype, an empty object to a schema.
     let .Some(found) = next else { return if name == "__proto__" && stop >= ref.len() && is_object_like(node) { .Some([]) } else { .None } }
-    expand_at(root, found, ref, stop, of, mut w)
+    w.names += 1
+    if w.names > MAX_NAMES { w.failed = true }
+    let expanded: Option<Vec<Field>> = if w.failed { .None } else { expand_at(root, found, ref, stop, of, mut w) }
+    w.names -= 1
+    expanded
 }
 
 priv fn segment_end(ref: str, from: u64) -> u64 { ref.find_from("/", from) catch { std.NotFound { .. } => ref.len() } }

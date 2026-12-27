@@ -6,7 +6,7 @@ tenants and payloads, one process each, and must do the same work for a run to c
 
 ## Run it
 
-Needs macOS, Node 24, Go, Xcode's clang, `wrk`, `psql`, and the isolated stack
+Needs macOS, the Node.js of `.tool-versions`, Go, Xcode's clang, `wrk`, `psql`, and the isolated stack
 (`apps/gateway-blood/dev/stack.sh up`, which also writes the schema and the seed into an empty database). Build `apps/gateway/dist` and `apps/gateway-blood/bin/gateway` first.
 
 ```sh

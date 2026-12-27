@@ -255,7 +255,7 @@ priv fn packed_in_drops(plain: [u8], coding: str, packed: [u8], step: u64) {
     let got: u64 = 0
     while at < packed.len() {
         let end = std.num.min(at + step, packed.len())
-        if (try gateway.desk.decode_piece(mut coders, packed[at..end], end == packed.len(), 100_000_000)) is .Ok(piece) { got += piece.len() }
+        if (try gateway.desk.decode_whole(mut coders, packed[at..end], end == packed.len(), 100_000_000)) is .Ok(piece) { got += piece.len() }
         at = end
     }
     assert got == plain.len()

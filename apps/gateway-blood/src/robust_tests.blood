@@ -1,8 +1,8 @@
 /// Everything that reads what clients, providers, Redis and Postgres send gets made up and damaged input here: no trap, and
 /// no reading without end. What it answers is the matter of other tests.
 ///
-/// `dev/fuzz.sh` runs the same with more rounds and other seeds: `ROBUST_ROUNDS` and `ROBUST_SEED`, with `ROBUST_TELL` each
-/// test writes its round before it begins, so that one knows where it trapped.
+/// `ROBUST_ROUNDS` and `ROBUST_SEED` have the same done more often and with other inputs. With `ROBUST_TELL` each test writes its
+/// round before it begins, so that one knows where it trapped.
 namespace gateway.robust
 
 /// Makes the inputs of one test.
@@ -302,11 +302,13 @@ test "packed bodies of any shape are opened or refused, and never become longer 
             if got is .Ok(text) { assert text.len() <= most }
             let coders = gateway.desk.coders_of(std.text.join(names, ","))
             let from: u64 = 0
+            let total: u64 = 0
             while from < bytes.len() {
                 let to = m.piece(bytes, from)
-                let piece = try gateway.desk.decode_piece(mut coders, bytes.view_of()[from..to], to == bytes.len(), most)
+                let piece = try gateway.desk.decode_whole(mut coders, bytes.view_of()[from..to], to == bytes.len(), most)
                 let .Ok(plain) = piece else { break }
-                assert plain.len() <= most
+                total += plain.len()
+                assert total <= most
                 from = to
             }
         }

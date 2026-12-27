@@ -221,7 +221,7 @@ pub fn listen(mut r: Reactor) needs { std.sys.Poll } {
 }
 
 /// Accepts everything waiting on the listener.
-pub fn accept_all(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn accept_all(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     loop {
         let l = std.os.from_raw(r.listener)
         let next = try std.sys.Net.accept_nonblocking(l)
@@ -271,7 +271,7 @@ pub fn adopt_inner(mut r: Reactor, outer: u64, move request: std.bytes.Bytes, mo
 }
 
 /// Takes a client in. None when it cannot be listened to.
-pub fn adopt(mut r: Reactor, fd: i32) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn adopt(mut r: Reactor, fd: i32) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let c = seat(mut r, fd)
     let gen = r.conns[c].gen
     let token = gateway.net.token(gateway.net.CLIENT, gen, c)
@@ -282,7 +282,7 @@ pub fn adopt(mut r: Reactor, fd: i32) -> Option<u64> needs { std.sys.Net, std.sy
 }
 
 /// Takes a client back from a thread of the desk. It was answered, and may have asked for more.
-pub fn take_back(mut r: Reactor, fd: i32, move rx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn take_back(mut r: Reactor, fd: i32, move rx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let .Some(c) = adopt(mut r, fd) else { return }
     r.conns[c].asking = false
     r.conns[c].is_new = false
@@ -292,7 +292,7 @@ pub fn take_back(mut r: Reactor, fd: i32, move rx: std.bytes.Bytes) needs { std.
 }
 
 /// Takes in the socket over which a thread of the desk asks for a chat.
-pub fn take_inner(mut r: Reactor, fd: i32, move inner: gateway.desk.Inner) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn take_inner(mut r: Reactor, fd: i32, move inner: gateway.desk.Inner) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if adopt(mut r, fd) is .Some(c) {
         r.conns[c].inner = .Some(inner)
         r.conns[c].reader = gateway.heads.reader(MOST_INNER_HEAD)
@@ -301,7 +301,7 @@ pub fn take_inner(mut r: Reactor, fd: i32, move inner: gateway.desk.Inner) needs
 
 /// Gives a client whose request is for the desk to it, with what was read from it. With `is_left` the rest of its body will not
 /// come, or is none, and only the log hears of it.
-priv fn send_to_desk(mut r: Reactor, c: u64, is_left: bool = false) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn send_to_desk(mut r: Reactor, c: u64, is_left: bool = false) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let fd = r.conns[c].fd
     gateway.net.unwatch(mut r.poll, fd)
     let rx = std.mem.replace(mut r.conns[c].rx, std.bytes.Bytes.new())
@@ -311,7 +311,7 @@ priv fn send_to_desk(mut r: Reactor, c: u64, is_left: bool = false) needs { std.
 }
 
 /// Closes a client connection and cancels what it was waiting for.
-pub fn close_conn(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn close_conn(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !r.conns[c].live { return }
     let fd = r.conns[c].fd
     if fd >= 0 {
@@ -361,7 +361,7 @@ priv fn set_interest(mut r: Reactor, c: u64) needs { std.sys.Poll } {
 
 /// Sends what is queued for the client. Pauses its upstream while the client is too slow, and
 /// closes the connection when that was the plan.
-pub fn flush_conn(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn flush_conn(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !r.conns[c].live { return }
     if r.conns[c].fd < 0 {
         gateway.ride.flush(mut r, c)
@@ -421,7 +421,7 @@ pub fn flush_conn(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std
 }
 
 /// Handles readiness on a client connection.
-pub fn on_client(mut r: Reactor, c: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_client(mut r: Reactor, c: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if ev.writable { flush_conn(mut r, c) }
     if !r.conns[c].live || r.conns[c].closing || !(ev.readable || ev.hangup || ev.error) { return }
     if r.conns[c].deaf {
@@ -473,8 +473,9 @@ pub fn on_client(mut r: Reactor, c: u64, ev: std.sys.PollEvent) needs { std.sys.
 }
 
 /// Starts the next request once all of it has arrived.
-pub fn next_request(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    if !r.conns[c].live || r.conns[c].flight != NONE || r.conns[c].closing { return }
+pub fn next_request(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
+    // While a body nobody wants still comes, what is there is no request, and the reader knows the one before.
+    if !r.conns[c].live || r.conns[c].flight != NONE || r.conns[c].closing || r.conns[c].is_due { return }
     skip_blank_lines(mut r.conns[c].rx)
     if !r.conns[c].asking {
         r.conns[c].since_ns = r.now_ns
@@ -553,7 +554,7 @@ pub fn next_request(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, s
 
 /// Ends a connection on which nonsense follows the request at its front, see [[gateway.heads.flaw]]. A chat has begun by the
 /// time Node.js does that, and goes on as one whose client has left.
-priv fn break_off(mut r: Reactor, c: u64, head: gateway.heads.Head, body_at: u64, status: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn break_off(mut r: Reactor, c: u64, head: gateway.heads.Head, body_at: u64, status: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !head.has_method(r.conns[c].rx, "POST") {
         refuse(mut r, c, status)
         return
@@ -561,9 +562,12 @@ priv fn break_off(mut r: Reactor, c: u64, head: gateway.heads.Head, body_at: u64
     let gen = r.conns[c].gen
     gateway.flight.begin(mut r, c, head, body_at)
     if !r.conns[c].live || r.conns[c].gen != gen { return }
-    let last = std.bytes.Bytes.new()
-    last.push_str(gateway.heads.refusal(status))
-    let _ = gateway.net.write(r.conns[c].fd, last, 0)
+    // Not into the middle of the answer before.
+    if r.conns[c].tx.len() == 0 {
+        let last = std.bytes.Bytes.new()
+        last.push_str(gateway.heads.refusal(status))
+        let _ = gateway.net.write(r.conns[c].fd, last, 0)
+    }
     close_conn(mut r, c)
 }
 
@@ -621,7 +625,7 @@ pub fn claim(mut r: Reactor, c: u64, end: u64) {
 }
 
 /// Takes what still comes of a body nobody wants, so that its client gets to read the answer.
-priv fn drain(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn drain(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let came = arrival(mut r, c)
     if came is .Whole(end) {
         claim(mut r, c, end)
@@ -651,21 +655,21 @@ priv fn drain(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys
 }
 
 /// Hangs up on a client the rest of whose body will not come, with what Node.js says then to one that has heard nothing yet.
-priv fn cut_short(mut r: Reactor, c: u64, status: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn cut_short(mut r: Reactor, c: u64, status: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let f = r.conns[c].flight
     let has_heard = f == NONE || r.flights[f].is_over || r.conns[c].sent < r.conns[c].tx.len()
     if r.conns[c].is_due && has_heard { close_conn(mut r, c) } else { refuse(mut r, c, status) }
 }
 
 /// Answers a request that cannot be parsed, or does not arrive in time, the way Node.js does, and hangs up.
-pub fn refuse(mut r: Reactor, c: u64, status: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn refuse(mut r: Reactor, c: u64, status: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     r.conns[c].tx.push_str(gateway.heads.refusal(status))
     r.conns[c].closing = true
     flush_conn(mut r, c)
 }
 
 /// Node.js answers a request without a `Host` before any handler, but through the usual machinery.
-priv fn refuse_nameless(mut r: Reactor, c: u64, head: gateway.heads.Head) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn refuse_nameless(mut r: Reactor, c: u64, head: gateway.heads.Head) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let date = r.date.at(r.now_ms)
     let body: str = if head.has_method(r.conns[c].rx, "HEAD") { "" } else { "Transfer-Encoding: chunked\r\n\r\n0\r\n" }
     r.conns[c].tx.push_str("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nDate: $date\r\n$body\r\n")
@@ -681,7 +685,7 @@ pub fn may_stay(r: Reactor, c: u64) -> bool { !r.stopping || r.conns[c].rx.len()
 
 /// Ends the current response: the request's bytes are dropped and the connection moves on to the
 /// next one, or closes.
-pub fn finish_response(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn finish_response(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !r.conns[c].live { return }
     if r.conns[c].is_due {
         r.conns[c].flight = NONE
@@ -792,7 +796,7 @@ priv fn ask_address(mut r: Reactor, origin: u64) {
 
 /// Takes the answer to a lookup, or the code of what went wrong with it. When it failed the address in use stays, but for a
 /// guarded origin only as long as a connection to it stands. Redis is no origin.
-pub fn on_address(mut r: Reactor, origin: u64, addrs: Vec<std.sys.SocketAddr>, fault: Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+pub fn on_address(mut r: Reactor, origin: u64, addrs: Vec<std.sys.SocketAddr>, fault: Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, gateway.border.Border } {
     if origin == NONE {
         if addrs.is_empty() { lose_redis(mut r, "cannot resolve ${r.cfg.redis.host}") } else { connect_redis(mut r, addrs[r.redis.tries % addrs.len()]) }
         return
@@ -814,7 +818,7 @@ pub fn on_address(mut r: Reactor, origin: u64, addrs: Vec<std.sys.SocketAddr>, f
 }
 
 /// Tells those who have waited for an address for too long that there is none.
-fn end_late_lookups(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+fn end_late_lookups(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     for o in 0..r.origins.len() {
         let now = r.now_ns
         let late: Vec<gateway.upstream.Waiting> = []
@@ -859,7 +863,7 @@ pub fn until_timer(r: Reactor, most: u64) -> u64 {
 }
 
 /// Ends the exchanges that are past their deadline, and the lookups and connections that did not come about in time.
-pub fn end_late_links(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn end_late_links(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if r.now_ns < r.due_ns { return }
     end_late_lookups(mut r)
     for l in 0..r.links.len() {
@@ -884,7 +888,7 @@ priv fn due(mut timers: std.VecDeque<Timer>, now: u64) -> Option<Timer> {
     if timers.front() is .Some(next) && next.at_ns <= now { timers.pop_front() } else { .None }
 }
 
-pub fn fire_timers(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn fire_timers(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let now = r.now_ns
     loop {
         let next = due(mut r.hold_timers, now)
@@ -1099,7 +1103,7 @@ pub fn release_link(mut r: Reactor, l: u64) needs { std.sys.Net, std.sys.Poll } 
 }
 
 /// Moves a link's TLS handshake on, and sends the request once it is done.
-priv fn shake(mut r: Reactor, l: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn shake(mut r: Reactor, l: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let state = gateway.secure.advance(r.links[l].tls)
     if state is .Open {
         r.links[l].phase = .Busy
@@ -1146,7 +1150,7 @@ priv fn drained(mut r: Reactor, l: u64, got: gateway.net.Io) needs { std.sys.Net
 }
 
 /// Handles readiness on an upstream link.
-pub fn on_link(mut r: Reactor, l: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+pub fn on_link(mut r: Reactor, l: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, gateway.border.Border } {
     if r.links[l].phase is .Connecting {
         if !(ev.writable || ev.hangup || ev.error) { return }
         if !gateway.net.connected(r.links[l].fd) {
@@ -1204,7 +1208,7 @@ pub fn on_link(mut r: Reactor, l: u64, ev: std.sys.PollEvent) needs { std.sys.Ne
 priv const READS_AT_ONCE: u64 = 16
 
 /// Reads what there is on a link over TLS.
-priv fn read_on(mut r: Reactor, l: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn read_on(mut r: Reactor, l: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let gen = r.links[l].gen
     for _ in 0..READS_AT_ONCE {
         if r.links[l].gen != gen || !(r.links[l].phase is .Busy) || r.links[l].paused { return }
@@ -1216,11 +1220,11 @@ priv fn read_on(mut r: Reactor, l: u64) needs { std.sys.Net, std.sys.Poll, std.s
 }
 
 /// Goes on with the links that were left while they still had something to say.
-pub fn read_rest(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn read_rest(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     for (l, gen) in std.mem.take(mut r.relisten) { if r.links[l].gen == gen && r.links[l].tls != gateway.secure.PLAIN { read_on(mut r, l) } }
 }
 
-priv fn arrived(mut r: Reactor, l: u64, got: gateway.net.Io) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn arrived(mut r: Reactor, l: u64, got: gateway.net.Io) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     // A link its flight has let go of has nobody to deliver to.
     let f = r.links[l].owner
     if f == NONE {
@@ -1240,7 +1244,7 @@ priv fn arrived(mut r: Reactor, l: u64, got: gateway.net.Io) needs { std.sys.Net
 }
 
 /// Drops a broken link and tells its flight.
-pub fn link_failed(mut r: Reactor, l: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn link_failed(mut r: Reactor, l: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let f = r.links[l].owner
     let gen = r.links[l].owner_gen
     if cause is .Refused | .Unanswered { pass_over(mut r, r.links[l].origin, r.links[l].dialed) }
@@ -1253,7 +1257,7 @@ pub fn link_failed(mut r: Reactor, l: u64, cause: gateway.failure.Cause) needs {
 // Redis
 
 /// Reads replies and hands each one to the request that asked.
-pub fn on_redis(mut r: Reactor, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { gateway.config.Startup } {
+pub fn on_redis(mut r: Reactor, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } fails { gateway.config.Startup } {
     if !r.redis.connected {
         if !(ev.writable || ev.hangup || ev.error) { return }
         if !gateway.net.connected(r.redis.fd) { fail gateway.config.Startup { message: "cannot reach Redis at ${r.cfg.redis.host}:${r.cfg.redis.port}" } }
@@ -1363,7 +1367,7 @@ pub fn lose_redis(mut r: Reactor, why: str) needs { std.sys.Net, std.sys.Poll, s
 
 /// Tries to reach Redis again while it is away. Requests that have waited for a reply too long by then
 /// go on without it.
-pub fn tend_redis(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+pub fn tend_redis(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, gateway.border.Border } {
     if r.redis.turns_away() { gateway.reads.give_up(mut r, r.redis.take_turned_away()) }
     if r.redis.is_up() {
         if r.outage { gateway.chat_journal.say(mut r, gateway.journal.info("Redis is back")) }
@@ -1380,14 +1384,14 @@ pub fn tend_redis(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Ran
     }
 }
 
-priv fn do_without_redis(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn do_without_redis(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let lost = r.redis.give_up(r.now_ns)
     gateway.reads.forget_claims(mut r)
     gateway.reads.give_up(mut r, lost)
 }
 
 /// Gives up on a Redis that keeps the connection and says nothing.
-pub fn leave_redis(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn leave_redis(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     lose_redis(mut r, "Redis does not answer")
     do_without_redis(mut r)
 }
@@ -1398,7 +1402,7 @@ pub fn leave_redis(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Ra
 /// using; the others get the time `SHUTDOWN_GRACE_PERIOD_MS` gives them to send the rest of their
 /// request and take the rest of their response, like Node.js's `server.close()` in serve.ts. As long it
 /// waits for a Redis that is away, so that every request is logged and billed.
-pub fn is_drained(mut r: Reactor) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn is_drained(mut r: Reactor) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     // Another thread took the time of the stop, perhaps after this turn began.
     let waited = r.now_ns.saturating_sub(r.stopped_ns) / 1_000_000
     let open = false
@@ -1419,7 +1423,7 @@ pub fn is_drained(mut r: Reactor) -> bool needs { std.sys.Net, std.sys.Poll, std
 
 /// Once a second: drops links idle too long, refuses requests that do not finish arriving and closes
 /// connections nobody uses.
-pub fn sweep(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn sweep(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if r.now_ns - r.swept_ns < SWEEP_NS { return }
     r.swept_ns = r.now_ns
     for l in 0..r.links.len() {
@@ -1448,7 +1452,7 @@ pub fn sweep(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random }
     gateway.flight.sweep(mut r)
 }
 
-priv fn sweep_conns(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn sweep_conns(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let unused = r.cfg.keep_alive_seconds * 1_000_000_000
     let head = r.cfg.head_ns()
     let whole = r.cfg.request_ns()

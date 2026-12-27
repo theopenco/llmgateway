@@ -7,6 +7,7 @@ import {
 	FOUR,
 	FOUR_PROVIDERS,
 	models,
+	NICKNAMED,
 	regionalRoutes,
 	textModels,
 } from "../lib/providers.mjs";
@@ -720,4 +721,22 @@ if (renamed) {
 		{ model: `${providerId}/${renamed.alias}` },
 		given,
 	);
+}
+// A model of a carrier's own that is called like another one. A rule against that one is against this one as well.
+const [nickname] = NICKNAMED.names;
+const namesake = withRows([
+	newModel({ id: nickname }),
+	offered(CHEAPEST, { model_id: nickname }),
+]);
+for (const rule of ["", "_model", "_name", "_other_name", "_stranger"]) {
+	for (const [asked, model] of [
+		["bare", nickname],
+		["pinned", `${CHEAPEST}/${nickname}`],
+	]) {
+		chat(
+			`carriers/namesake/${rule.slice(1) || "no-rule"}/${asked}`,
+			{ model },
+			{ ...namesake, tenant: rule ? `iam_namesake${rule}` : "t02" },
+		);
+	}
 }

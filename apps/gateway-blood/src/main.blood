@@ -79,6 +79,8 @@ priv fn serve(cfg: gateway.config.Config, video: gateway.video_source.Settings, 
     fails { gateway.config.Startup }
 {
     let catalogue: gateway.catalogue.Catalogue = load_catalogue(cfg.catalogue_path)?
+    let tokens = gateway.tokens.path_beside(cfg.catalogue_path)
+    if gateway.tokens.fault_of(tokens) is .Some(why) { fail gateway.config.Startup { message: "cannot read the tokens at $tokens: $why. Run scripts/export-catalogue.mjs" } }
     // Without them no organization would be limited.
     if catalogue.gates.is_empty() { fail gateway.config.Startup { message: "the catalogue at ${cfg.catalogue_path} is older than this gateway: it has no `gates`" } }
     let settings: Map<str, str> = Map.new()
@@ -230,7 +232,7 @@ priv fn await_stop(
 
 /// Runs one event loop until the process is asked to stop and its requests are finished.
 pub fn react(id: u64, w: gateway.desk.World)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, gateway.border.Border }
 {
     let cfg = w.cfg
     let opened = try std.sys.Poll.open()
@@ -303,21 +305,21 @@ priv fn count_work(mut r: gateway.server.Reactor, w: gateway.desk.World, works: 
 
 /// Takes up what the threads have finished.
 priv fn take_news(mut r: gateway.server.Reactor, w: gateway.desk.World)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, gateway.border.Border }
 {
     while w.boxes[r.id].done.try_recv() is .Ok(done) {
         count_work(mut r, w, true)
         match move done {
             .Rows { fetch, gen, rows, reached, trouble } => gateway.reads.on_done(mut r, fetch, gen, rows, reached, trouble),
             .Address { origin, addrs, fault } => gateway.server.on_address(mut r, origin, addrs, fault),
-            .Errand { slip, outcome } => gateway.flight.on_errand(mut r, slip, move outcome),
+            .Errand { slip, outcome } => gateway.flight.on_errand(mut r, slip, outcome.take()),
             .Client { fd, rx } => {
                 gateway.server.take_back(mut r, fd, rx)
                 w.end()
             },
-            .Inner { fd, inner } => gateway.server.take_inner(mut r, fd, inner),
+            .Inner { fd, inner } => gateway.server.take_inner(mut r, fd, inner.take()),
             .Ride(ride) => {
-                gateway.ride.begin(mut r, move ride)
+                gateway.ride.begin(mut r, ride.take())
                 w.end()
             },
             .Ran { .. } | .Refused { .. } | .Begun { .. } => {},
@@ -327,7 +329,7 @@ priv fn take_news(mut r: gateway.server.Reactor, w: gateway.desk.World)
 
 /// Gives the threads what this turn has for them.
 priv fn send_jobs(mut r: gateway.server.Reactor, w: gateway.desk.World)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, gateway.border.Border }
 {
     let batch = std.mem.take(mut r.outbox)
     for job in move batch {
@@ -371,7 +373,7 @@ priv fn turn(
     mut events: Vec<std.sys.PollEvent>,
     w: gateway.desk.World,
 )
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, gateway.border.Border }
 {
     events.clear()
     let wait: u64 = if r.revisit.is_empty() && r.relisten.is_empty() { gateway.server.until_timer(r, TURN_NS) } else { 0 }

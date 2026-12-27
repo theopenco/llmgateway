@@ -3,7 +3,7 @@
 import { createHmac } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
-import { FOUR, FOUR_PROVIDERS, textModels } from "./providers.mjs";
+import { FOUR, FOUR_PROVIDERS, NICKNAMED, textModels } from "./providers.mjs";
 import { pg, WORKTREE } from "./stack.mjs";
 import { DECISION_TENANTS } from "./decisions-seed.mjs";
 import { POLICY_TENANTS } from "./policies-seed.mjs";
@@ -158,6 +158,18 @@ const SPECIAL = {
 	},
 	projectlimit: { project: { usage_limit: "100" } },
 	iamdeny: { rules: [["deny_models", { models: ["gpt-4o-mini"] }]] },
+	// Every way to name the model a namesake of carriers.mjs is called after, and one that is none.
+	...Object.fromEntries(
+		Object.entries({
+			model: NICKNAMED.id,
+			name: NICKNAMED.names[0],
+			other_name: NICKNAMED.names[1],
+			stranger: FOUR.id,
+		}).map(([kind, id]) => [
+			`iam_namesake_${kind}`,
+			{ rules: [["deny_models", { models: [id] }]] },
+		]),
+	),
 	iamallow: { rules: [["allow_models", { models: ["gpt-4o-mini"] }]] },
 	iamprovider: { rules: [["deny_providers", { providers: ["openai"] }]] },
 	noretention: { org: { retention_level: "none" } },

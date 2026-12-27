@@ -67,6 +67,7 @@ priv fn read_reply(tape: redis.RespTape, root: u64, mut m: gateway.robust.Maker)
 }
 
 test "times and counts at the end of their range end no process" {
+    for ms in [std.i64.MAX, std.i64.MIN] { assert !gateway.queries.iso_time(ms, "Z").is_empty() }
     let window = gateway.credentials.Window { key: "k", limit: 1, seconds: 60, tokens: true }
     let last = "9223372036854775807"
     assert gateway.credentials.requests_wait(window, 5, .Some(1.0e300), NOW) is .Some(late) && late > 1_000_000

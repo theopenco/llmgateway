@@ -54,7 +54,7 @@ pub fn fetch(mut d: gateway.desk.Desk, url: str, limits: gateway.contents.Limits
     fails { gateway.contents.Refused, gateway.desk.Left }
 {
     check_address(d, url, false)?
-    let request = gateway.desk.Request { url: url.clone(), trace, guard, redirects: .Shown, total_ms: .Some(timeout_ms) }
+    let request = gateway.desk.Request { url: url.clone(), trace, guard, redirects: .Shown, total_ms: .Some(timeout_ms), most_bytes: .Some((limits.max_mb * 1_048_576.0).to_u64()) }
     let res = gateway.desk.fetch(mut d, move request) catch {
         gateway.desk.Left {} => fail gateway.desk.Left {},
         failed => {
@@ -110,9 +110,11 @@ priv fn read(mut d: gateway.desk.Desk, mut res: gateway.desk.Response, limits: g
     loop {
         let piece = gateway.desk.read_some(mut d, mut res, mut bytes) catch {
             gateway.desk.Left {} => fail gateway.desk.Left {},
-            failed => fail gateway.contents.Refused { message: told(failed) },
+            failed => {
+                if failed.is_too_large { fail gateway.contents.over_size(std.num.max(bytes.len().to_f64(), most + 1.0), limits) }
+                fail gateway.contents.Refused { message: told(failed) }
+            },
         }
-        if bytes.len().to_f64() > most { fail gateway.contents.over_size(bytes.len().to_f64(), limits) }
         if piece is .End { break }
     }
     if !is_open { return Picture { mime: declared, bytes } }

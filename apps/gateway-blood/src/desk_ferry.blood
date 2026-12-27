@@ -48,6 +48,8 @@ priv struct Passage {
     /// The client may ask for more afterwards.
     is_kept: bool = false,
     is_chunked: bool = false,
+    /// The body goes out as it comes in, with the length the provider has told.
+    is_plain: bool = false,
     res: Response,
     /// All of it is in the client's buffer, or no more of it will come.
     is_over: bool = false,
@@ -92,7 +94,7 @@ pub fn pass_on(mut d: Desk, mut c: Call, move res: Response, status: u16, lines:
     }
     disown(d, answer.link)
     let Handed { fd, reactor, rx, is_counted, slots } = take(mut d)
-    let p = Passage { client: Client { fd, reactor, rx }, is_counted, slots, is_kept: c.is_kept, is_chunked: length is .None && !c.is_bare, res: answer, moved_ns: std.sys.Clock.now() }
+    let p = Passage { client: Client { fd, reactor, rx }, is_counted, slots, is_kept: c.is_kept, is_chunked: length is .None && !c.is_bare, is_plain: length is .Some(_), res: answer, moved_ns: std.sys.Clock.now() }
     let _ = d.world.passages.send(move p)
     d.world.boxes[d.world.cfg.reactors + d.world.threads.all() - 1].ring()
 }
@@ -211,7 +213,7 @@ priv fn move_on(mut d: Desk, mut poll: std.sys.Poller, mut p: Passage, slot: u64
         p.moved_ns = std.sys.Clock.now()
     }
     // With a load the provider waits, and the client's socket says when to come back.
-    let has_load = p.client.tx.len() > 0 || p.res.link.rx.len() > 0 || p.is_over || p.is_cut
+    let has_load = p.client.tx.len() > 0 || p.res.link.rx.len() > 0 || p.is_over || p.is_cut || is_behind(p.res.coders)
     let wanted = Watch { to_client: has_load, from_client: p.client.rx.len() < MOST_AHEAD && !p.is_half, from_link: !has_load }
     if wanted.to_client != p.watch.to_client || wanted.from_client != p.watch.from_client {
         gateway.net.rewatch(mut poll, p.client.fd, gateway.net.token(gateway.net.CLIENT, p.gen, slot), wanted.from_client, wanted.to_client, mut p.hears_client)
@@ -225,8 +227,7 @@ priv fn move_on(mut d: Desk, mut poll: std.sys.Poller, mut p: Passage, slot: u64
 
 /// Reads the next bytes of the provider into the client's empty buffer. False when there are none now.
 priv fn take_in(mut p: Passage) -> bool needs { Host } {
-    let is_plain = !p.is_chunked
-    if is_plain && p.res.link.rx.len() == 0 {
+    if p.is_plain && p.res.link.rx.len() == 0 {
         // A body with a length goes straight into the buffer it leaves from.
         let got = if p.res.link.tls == gateway.secure.PLAIN { gateway.net.read(p.res.link.fd, mut p.client.tx, gateway.net.READ_BYTES) } else { gateway.secure.read(p.res.link.tls, mut p.client.tx) }
         match got {
@@ -246,10 +247,15 @@ priv fn take_in(mut p: Passage) -> bool needs { Host } {
         }
         return true
     }
+    if is_behind(p.res.coders) {
+        send_on(mut p, [])
+        return true
+    }
     if p.res.link.rx.len() > 0 {
         let raw = std.bytes.Bytes.new()
         let state = p.res.link.take_body(mut raw)
-        send_on(mut p, raw, state is .Done)
+        p.res.is_all = state is .Done
+        send_on(mut p, raw)
         if state is .Bad { p.is_cut = true }
         return true
     }
@@ -258,7 +264,8 @@ priv fn take_in(mut p: Passage) -> bool needs { Host } {
         .Blocked => return false,
         .Ended => if p.res.link.framing is .UntilClose {
             p.res.link.keep = false
-            send_on(mut p, [], true)
+            p.res.is_all = true
+            send_on(mut p, [])
         } else {
             p.is_cut = true
         },
@@ -268,9 +275,10 @@ priv fn take_in(mut p: Passage) -> bool needs { Host } {
 }
 
 /// Unpacks bytes of the body and puts them into the client's buffer as it was promised them.
-priv fn send_on(mut p: Passage, raw: [u8], is_last: bool) needs { Host } {
+priv fn send_on(mut p: Passage, raw: [u8]) needs { Host } {
     let out = std.bytes.Bytes.new()
-    decode(mut p.res, raw, is_last, mut out) catch { Undecodable { .. } => p.is_cut = true }
+    decode(mut p.res, raw, p.res.is_all, mut out) catch { Undecodable { .. } => p.is_cut = true }
+    let is_last = p.res.is_all && !is_behind(p.res.coders)
     if p.res.coders.any({ coder => coder.held.len() > MOST_PACKED }) { p.is_cut = true }
     if p.is_cut { return }
     if p.is_chunked {

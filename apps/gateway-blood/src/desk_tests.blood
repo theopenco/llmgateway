@@ -86,6 +86,33 @@ test "a call sends what fetch sends and reads the answer whole" {
     }
 }
 
+test "a few packed bytes are not a gigabyte before anybody has looked, and are turned away past the limit" {
+    let plain: Vec<u8> = Vec.filled(20_000_000, '0')
+    let once = std.compress.gzip.compress(plain)
+    let packed: [(str, Vec<u8>)] = [("gzip", once.clone()), ("gzip, gzip", std.compress.gzip.compress(once)), ("zstd", std.compress.zstd.compress(plain)), ("deflate", std.compress.deflate.deflate_zlib(plain))]
+    for (coding, bytes) in packed {
+        assert bytes.len() < 100_000
+        let coders = coders_of(coding)
+        let total: u64 = 0
+        let piece: [u8] = bytes
+        loop {
+            let made = decode_piece(mut coders, piece, true, STEP_BYTES, 1_000)?
+            assert made.len() < STEP_BYTES + 258
+            total += made.len()
+            if !is_behind(coders) { break }
+            piece = []
+        }
+        assert total == plain.len()
+        // The codings of one body may make so much together.
+        let most = if coding == "gzip, gzip" { plain.len() + once.len() } else { plain.len() }
+        for (limit, fits) in [(most, true), (most - 1, false)] {
+            let fresh = coders_of(coding)
+            let whole: Option<Vec<u8>> = (try decode_whole(mut fresh, bytes, true, limit)).ok()
+            assert (if whole is .Some(all) { all.len() == plain.len() } else { false }) == fits
+        }
+    }
+}
+
 test "an answer that says it is too long is not waited for, and an error keeps its beginning" {
     provide { Host, std.tasks.PoolTasks } {
         let long = "x".repeat(4000)
@@ -235,8 +262,8 @@ test "an errand comes back to its flight, and one that is recalled ends early" {
             }
         }
         std.sync.Shared.release_with(move shared) { move w => w.close() }
-        assert first is .Some(.Errand { slip, outcome }) && slip.part == 2 && outcome is .Waited
-        assert second is .Some(.Errand { outcome, .. }) && outcome is .Unwanted
+        assert first is .Some(.Errand { slip, outcome }) && slip.part == 2 && outcome.view() is .Waited
+        assert second is .Some(.Errand { outcome, .. }) && outcome.view() is .Unwanted
         assert took_ms < 10_000
     }
 }

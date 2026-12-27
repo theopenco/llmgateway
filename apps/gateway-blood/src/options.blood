@@ -312,7 +312,7 @@ pub fn take_rows(mut c: gateway.chat.Chat, rows: std.json.DocNode) {
     if c.step is .TierKeys { c.options.own = found } else { c.options.managed = found }
 }
 
-pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.step is .TierManaged && c.options.providers.get_cloned(c.options.at) is .Some(provider) {
         if access_of(r, provider) is .Some(access) && gateway.credentials.platform_carries_tier(c.options.managed, access, c.organization_id, gateway.choice.variant_of(r, c), r.cfg.environment) {
             c.options.served.push(provider)

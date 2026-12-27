@@ -16,7 +16,7 @@ priv fn counter(payer_id: str) -> str { "video:submitting:$payer_id" }
 pub fn reserve_submission(mut d: gateway.desk.Desk, payer_id: str, usd: f64) -> f64 needs { gateway.desk.Host } {
     if !(usd > 0.0) { return 0.0 }
     let key = counter(payer_id)
-    let answered: Option<Vec<gateway.desk.Reply>> = (try gateway.desk.redis_batch(mut d, [
+    let answered: Option<Vec<gateway.desk.Reply>> = (try gateway.desk.redis_count(mut d, [
         ["multi"], ["incrbyfloat", key.clone(), number(usd)], ["expire", key, "$SUBMISSION_SECONDS"], ["exec"],
     ])).ok()
     if answered is .Some(replies) && replies.get_view(3) is .Some(last) && total_in(last) is .Some(total) { return total }
@@ -36,10 +36,12 @@ priv fn total_in(reply: gateway.desk.Reply) -> Option<f64> {
 /// Only a counter that is still there goes down, and never below nothing.
 priv const RELEASE: str = "\nif redis.call('EXISTS', KEYS[1]) == 1 then\n  local r = tonumber(redis.call('INCRBYFLOAT', KEYS[1], ARGV[1]))\n  if r < 0 then\n    redis.call('SET', KEYS[1], '0', 'KEEPTTL')\n  end\nend\nreturn 1\n"
 
+pub fn release_command(payer_id: str, usd: f64) -> Vec<str> { ["eval", RELEASE, "1", counter(payer_id), "-${number(usd)}"] }
+
 /// `releaseVideoSubmission`.
 pub fn release_submission(mut d: gateway.desk.Desk, payer_id: str, usd: f64) needs { gateway.desk.Host } {
     if !(usd > 0.0) { return }
-    if (try gateway.desk.eval(mut d, RELEASE, [counter(payer_id)], ["-${number(usd)}"])).is_err() {
+    if (try gateway.desk.redis(mut d, release_command(payer_id, usd))).is_err() {
         gateway.desk.tell(d, gateway.journal.error("Error releasing in-flight video submission:").cause(gateway.desk.REDIS_AWAY))
     }
 }

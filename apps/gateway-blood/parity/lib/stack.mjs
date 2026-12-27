@@ -8,6 +8,7 @@ import {
 	existsSync,
 	mkdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -308,6 +309,14 @@ function bloodCopy(shard) {
 		copyFileSync(BLOOD_BINARY, copies.GATEWAY_BLOOD_BIN);
 		chmodSync(copies.GATEWAY_BLOOD_BIN, 0o755);
 		copyFileSync(BLOOD_CATALOGUE, copies.GATEWAY_CATALOGUE);
+		// The gateway looks for it beside the catalogue, which can be there already.
+		const tokens = path.join(path.dirname(BLOOD_CATALOGUE), "tokens.bin");
+		if (path.dirname(tokens) !== path.resolve(SCRATCH)) {
+			// Other shards read it while this one starts.
+			const copy = path.join(SCRATCH, `tokens-${shard}.bin`);
+			copyFileSync(tokens, copy);
+			renameSync(copy, path.join(SCRATCH, "tokens.bin"));
+		}
 	}
 	return copies;
 }

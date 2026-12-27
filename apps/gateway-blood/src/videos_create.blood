@@ -245,8 +245,11 @@ priv fn admitted(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move raw: g
     }
 }
 
+/// `isProviderIdCompliant`, which hears nothing of what a deployment says of its own data policy.
 priv fn complies(d: gateway.desk.Desk, policy: gateway.compliance.Active, provider: str, model: str) -> bool {
-    gateway.compliance.admits_provider(policy, gateway.compliance.question(d.catalogue, gateway.compliance.Claims.none(), provider, model))
+    let question = gateway.compliance.question(d.catalogue, gateway.compliance.Claims.none(), provider, model)
+    question.mapping = .None
+    gateway.compliance.admits_provider(policy, question)
 }
 
 priv fn only(makers: Vec<gateway.videos_choice.Maker>, fits: gateway.videos_choice.Maker -> bool) -> Vec<gateway.videos_choice.Maker> {
@@ -544,12 +547,14 @@ priv fn shortfall_of(mut d: gateway.desk.Desk, it: Case, estimate: f64, mut hold
     release(mut d, it, mut holds)
     let under_way = gateway.videos_spend.reserve_submission(mut d, payer_id(it), estimate)
     holds.submitted_usd = estimate
+    vouch(d, it, holds)
     let organization = it.payer.organization.clone()
     let running: f64 = 0.0
     if it.payer.wallet is .Some(wallet) {
         let others = gateway.decimal.zero()
         if has_wallet_holds(d, it) {
             holds.in_wallet = true
+            vouch(d, it, holds)
             gateway.svc_purse.hold_wallet_video(mut d, owner_of(it, wallet), gateway.svc_purse.balance_of(wallet), it.id, estimate, gateway.videos_spend.SUBMISSION_SECONDS * 1_000)
             others = gateway.svc_purse.get_wallet_held_usd(mut d, wallet.id, false)
         }
@@ -580,7 +585,18 @@ priv fn release(mut d: gateway.desk.Desk, it: Case, mut holds: Holds) needs { ga
     if holds.submitted_usd > 0.0 {
         gateway.videos_spend.release_submission(mut d, payer_id(it), holds.submitted_usd)
         holds.submitted_usd = 0.0
+        vouch(d, it, holds)
     }
+}
+
+/// Has what is held given back also when a trap ends this thread.
+priv fn vouch(d: gateway.desk.Desk, it: Case, holds: Holds) {
+    let commands: Vec<Vec<str>> = []
+    if holds.submitted_usd > 0.0 { commands.push(gateway.videos_spend.release_command(payer_id(it), holds.submitted_usd)) }
+    if holds.in_wallet && it.payer.wallet is .Some(wallet) {
+        commands.push(gateway.spend.change_command(owner_of(it, wallet), gateway.spend.Change { ends: [gateway.spend.video_field(it.id)] }))
+    }
+    gateway.desk.owe(d, commands)
 }
 
 /// Gives back what is still held at the end of the request.
@@ -588,6 +604,7 @@ priv fn let_go(mut d: gateway.desk.Desk, it: Case, mut holds: Holds) needs { gat
     if holds.in_wallet && it.payer.wallet is .Some(wallet) { gateway.svc_purse.finish_wallet_video(mut d, owner_of(it, wallet), it.id, 0.0) }
     holds.in_wallet = false
     release(mut d, it, mut holds)
+    vouch(d, it, holds)
 }
 
 /// `estimateVideoSpendUsd` for the longest the video can become.
@@ -847,6 +864,7 @@ priv fn stored(mut d: gateway.desk.Desk, it: Case, screened: Screened, held: gat
     let .Some(cells) = rows.root().at(0) else { fail gateway.refuse.unexpected() }
     let .Some(job) = gateway.videos_job.parse(cells) else { fail gateway.refuse.unexpected() }
     holds.in_wallet = false
+    vouch(d, it, holds)
 
     if it.is_preview && counted > 0.0 {
         gateway.svc_purse.mark_org_request_activity(mut d, it.about.organization_id)

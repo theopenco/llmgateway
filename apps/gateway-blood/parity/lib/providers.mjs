@@ -136,6 +136,11 @@ export const aliases = textModels.flatMap(({ id }) =>
 	getModelAliases(id).map((alias) => ({ alias, model: id })),
 );
 
+/** A model that callers know by several names, and two of them. */
+export const NICKNAMED = textModels
+	.map(({ id }) => ({ id, names: getModelAliases(id) }))
+	.find(({ names }) => names.length > 1);
+
 /** Models whose every mapping has been switched off. */
 export const deadModels = models.filter(
 	({ id, providers: all }) =>

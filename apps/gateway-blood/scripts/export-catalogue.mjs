@@ -5,9 +5,12 @@
  * Every mapping is exported, because routing scores and names all of them. `native` says whether the
  * Blood path also serves it: each module in `export/` then found out how, by calling the TypeScript.
  *
+ * `tokens.bin`, what the tokens of a text are counted with, goes into the same folder.
+ *
  * Usage: node scripts/export-catalogue.mjs [output path]
  */
-import { writeFileSync } from "node:fs";
+import { renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
@@ -49,6 +52,7 @@ import { describeMcp } from "./export/mcp.mjs";
 import { describeCache, smart } from "./export/smart.mjs";
 import * as promptCache from "./export/prompt-cache.mjs";
 import { describeStems } from "./export/stems.mjs";
+import { describeTokenizers, tokensFile } from "./export/tokens.mjs";
 // It loads the whole gateway, and the others change some of its modules when they are loaded: only a later import waits for them.
 const { pages } = await import("./export/pages.mjs");
 
@@ -645,8 +649,7 @@ async function exportDeployment(model, mapping) {
 	const isOther =
 		older &&
 		wireAt(model, mapping, true, older) !== wireAt(model, mapping, true);
-	return {
-		...(await exportMapping(model, mapping)),
+	const others = {
 		elsewhere: isOther ? await exportMapping(model, mapping, older) : undefined,
 		uncovered: mayBeUncovered(mapping)
 			? await exportUncovered(model, mapping)
@@ -659,6 +662,14 @@ async function exportDeployment(model, mapping) {
 				})
 			: undefined,
 	};
+	for (const [kind, other] of Object.entries(others)) {
+		if (other?.whole) {
+			throw new Error(
+				`${mapping.providerId}/${model.id}: the port knows no answers in one piece over another API for what is ${kind}`,
+			);
+		}
+	}
+	return { ...(await exportMapping(model, mapping)), ...others };
 }
 
 async function exportModel(model) {
@@ -726,6 +737,7 @@ if (import.meta.main !== false) {
 	const catalogue = {
 		schemaCacheVersion: SCHEMA_CACHE_VERSION,
 		keepMore: promptCache.describeModels(models),
+		tokenizers: describeTokenizers(models),
 		agents,
 		logging,
 		moderation,
@@ -782,6 +794,10 @@ if (import.meta.main !== false) {
 		process.argv[2] ??
 		fileURLToPath(new URL("../catalogue.json", import.meta.url));
 	writeFileSync(output, `${JSON.stringify(catalogue)}\n`);
+	// Whole at any moment: a gateway may be starting in that folder.
+	const tokens = join(dirname(output), "tokens.bin");
+	writeFileSync(`${tokens}.${process.pid}`, tokensFile());
+	renameSync(`${tokens}.${process.pid}`, tokens);
 
 	/**
 	 * Active chat mappings that are served whether streamed or not, and all of them, by `key`. The regions of

@@ -5,7 +5,9 @@ namespace gateway.later
 pub enum Job {
     /// Commands for Redis in one pipeline, whose replies nobody needs.
     Redis(Vec<Vec<str>>),
-    /// The same for the storage Redis.
+    /// The same for commands that count something together, see [[gateway.desk.redis_count]].
+    Counts(Vec<Vec<str>>),
+    /// Those of [[Redis]] for the storage Redis.
     Storage(Vec<Vec<str>>),
     /// The log row of a call the gateway made for itself, with all that is counted along with it.
     OwnRow { row: Vec<gateway.value.Field>, retains: bool },
@@ -65,6 +67,7 @@ pub fn run(mut d: gateway.desk.Desk, move job: Job) needs { gateway.desk.Host } 
             false
         },
         .Redis(commands) => (try gateway.desk.redis_batch(mut d, commands)).is_err(),
+        .Counts(commands) => (try gateway.desk.redis_count(mut d, commands)).is_err(),
         .Storage(commands) => (try gateway.desk.storage_batch(mut d, commands)).is_err(),
         .OwnRow { row, retains } => (try gateway.svc_log.insert(mut d, row.clone(), retains)).is_err(),
         .ResponseStart(run) => {

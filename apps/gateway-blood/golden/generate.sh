@@ -111,7 +111,7 @@ costs() {
 
 canceled() {
 	# Needs neither stack nor gateway, and no thinning.
-	for name in prompt unverified; do TESTDATA="$TESTDATA" node "$here/canceled/$name.mjs"; done
+	for name in prompt tokens unverified; do TESTDATA="$TESTDATA" node "$here/canceled/$name.mjs"; done
 }
 
 contents() {

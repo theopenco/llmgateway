@@ -147,7 +147,7 @@ pub fn record_provider_key_usage(mut d: gateway.desk.Desk, row: gateway.credenti
     let now = gateway.desk.now_ms(d)
     let member = "$now:${gateway.ids.uuid(mut d.entropy)}"
     let commands = gateway.credentials.usage_commands(row, model, tokens, now, member)
-    if !commands.is_empty() && (try gateway.desk.redis_batch(mut d, commands)).is_err() { gateway.desk.tell(d, gateway.journal.error("Error recording provider key usage:").cause(gateway.desk.REDIS_AWAY)) }
+    if !commands.is_empty() && (try gateway.desk.redis_count(mut d, commands)).is_err() { gateway.desk.tell(d, gateway.journal.error("Error recording provider key usage:").cause(gateway.desk.REDIS_AWAY)) }
 }
 
 /// A place in the request windows of a key, taken before the request is sent.
@@ -703,7 +703,7 @@ pub fn record_provider_token_usage(mut d: gateway.desk.Desk, organization_id: st
     try {
         let caps = read_caps(mut d, organization_id, provider, model)?
         let now = gateway.desk.now_ms(d)
-        let _ = gateway.desk.redis_batch(mut d, gateway.caps.usage_commands(caps, organization_id, provider, model, tokens, now))?
+        let _ = gateway.desk.redis_count(mut d, gateway.caps.usage_commands(caps, organization_id, provider, model, tokens, now))?
     } catch {
         gateway.desk.Unavailable {} => gateway.desk.tell(d, gateway.journal.error("Error recording provider token usage:").cause(gateway.desk.REDIS_AWAY)),
     }

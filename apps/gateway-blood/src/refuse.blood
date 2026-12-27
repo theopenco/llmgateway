@@ -105,6 +105,7 @@ pub fn refused_base_url() -> gateway.auth.Refusal {
 /// What `app.onError` writes to the process log about an error that became `refusal`.
 pub fn line_of(refusal: gateway.auth.Refusal) -> gateway.journal.Line {
     let status = refusal.status.to_u64()
+    if refusal.trap is .Some(what) { return gateway.journal.error("Unhandled error").cause(what, "Trap") }
     if status is 502 | 503 | 504 { return gateway.journal.warn("Upstream gateway error").count("status", status).text("message", refusal.message) }
     if status >= 500 { return if refusal == unexpected() { gateway.journal.error("Unhandled error").cause(refusal.message) } else { gateway.journal.error("HTTP 500 exception").cause(refusal.message, "HTTPException") } }
     gateway.journal.warn("HTTP client error").count("status", status).text("message", refusal.message)
@@ -883,6 +884,7 @@ priv fn Leaving.push_row(mut l: Leaving, mut out: std.bytes.Bytes, about: Reques
     if l.refusal.logged.is_some() {
         if about.understood is .Some(request) {
             l.counted = .Some(gateway.metrics.refused("", end.finish_reason, request.streamed))
+            let from = out.len()
             gateway.log_entry.push_unsent(mut out, gateway.log_entry.Rejection {
                 status_code: end.status.to_u64(),
                 status_text: .Some(end.status_text),
@@ -894,6 +896,7 @@ priv fn Leaving.push_row(mut l: Leaving, mut out: std.bytes.Bytes, about: Reques
                 enqueued_at_ms: now_ms,
                 ..request
             })
+            gateway.value.settle(mut out, from)
         }
         return
     }

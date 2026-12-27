@@ -145,11 +145,9 @@ priv fn hold(mut d: gateway.desk.Desk, job: Job, wallet: gateway.account.Wallet,
         found.counts.push(("rejected", verdict.short_of))
         fail Refused { refusal: gateway.spend.end_user_refusal(.Some(gateway.spend.RETRY_SECONDS), .Some(gateway.spend.hold_hit(verdict))) }
     }
-    if d.cfg.limits.hold_mode is .Enforce {
-        found.counts.push(("admitted", 0))
-    } else {
-        found.shadow = .Some((if verdict.short_of == 0 { "admitted" } else { "shadow_rejected" }, verdict.short_of))
-    }
+    // A later call of a request that was let in may lack something, which stops it no more.
+    let outcome = (if verdict.short_of == 0 { "admitted" } else { "shadow_rejected" }, verdict.short_of)
+    if d.cfg.limits.hold_mode is .Enforce { found.counts.push(outcome) } else { found.shadow = .Some(outcome) }
     if shortfall > 0.0 && reached_cap(mut d, job)? is .Some(cap) { refuse_capped(d, cap, mut found)? }
     .Some(shortfall)
 }

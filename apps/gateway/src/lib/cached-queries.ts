@@ -553,27 +553,23 @@ const BLOOD_GATEWAY_ORGANIZATIONS_TTL_SECONDS = 10;
  * the master switch is off. The admin API evicts the tag on every change.
  */
 export async function getBloodGatewayOrganizationIds(): Promise<string[]> {
-	return await swrWrap(
-		"bloodGateway:organizations",
-		[organizationTableName, systemSettingTableName],
-		async () => {
-			const rows = await db
-				.select({ id: organizationTable.id })
-				.from(organizationTable)
-				.where(
-					and(
-						eq(organizationTable.bloodGatewayEnabled, true),
-						sql`not exists (select 1 from ${systemSettingTable} where ${systemSettingTable.id} = ${BLOOD_GATEWAY_SETTING_ID} and not ${systemSettingTable.enabled})`,
-					),
-				)
-				.$withCache({
-					tag: BLOOD_GATEWAY_CACHE_TAG,
-					autoInvalidate: false,
-					config: { ex: BLOOD_GATEWAY_ORGANIZATIONS_TTL_SECONDS },
-				});
-			return rows.map((row) => row.id);
-		},
-	);
+	// Without the stale copy others fall back to: the master switch has to win.
+	const rows = await db
+		.select({ id: organizationTable.id })
+		.from(organizationTable)
+		.where(
+			and(
+				eq(organizationTable.bloodGatewayEnabled, true),
+				sql`${organizationTable.status} is distinct from 'deleted'`,
+				sql`not exists (select 1 from ${systemSettingTable} where ${systemSettingTable.id} = ${BLOOD_GATEWAY_SETTING_ID} and not ${systemSettingTable.enabled})`,
+			),
+		)
+		.$withCache({
+			tag: BLOOD_GATEWAY_CACHE_TAG,
+			autoInvalidate: false,
+			config: { ex: BLOOD_GATEWAY_ORGANIZATIONS_TTL_SECONDS },
+		});
+	return rows.map((row) => row.id);
 }
 
 const UNVERIFIED_ACCOUNT_SETTINGS_TTL_SECONDS = 60;

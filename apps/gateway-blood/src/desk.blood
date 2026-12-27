@@ -108,6 +108,8 @@ priv struct Held {
     is_counted: bool = false,
     /// The commands that give its organization back the slots it has, see [[take_slot]].
     slots: Vec<Vec<str>> = [],
+    /// Commands for what a handler gives back itself, unless a trap stops it, see [[owe]].
+    owed: Vec<Vec<str>> = [],
     /// Sockets of its own, to providers and to Redis, and the TLS sessions that own such sockets.
     sockets: Vec<i32> = [],
     sessions: Vec<u64> = [],
@@ -283,6 +285,7 @@ pub struct World {
     /// Sessions over WebSockets.
     pub realtime: gateway.realtime_loop.Hall,
     authorities: Option<std.sync.Shared<tls.TrustStore>>,
+    pub counter: gateway.prompt_count.Counter,
     common: std.sync.Mutex<Common>,
     /// The rules of guardrails everybody has, compiled. The tests show that all of them can be.
     pub guard: Option<gateway.guard.Rules>,
@@ -359,6 +362,7 @@ pub fn World.new(cfg: gateway.config.Config, video: gateway.video_source.Setting
         state: gateway.svc_state.State.new(),
         realtime: gateway.realtime_loop.Hall.new(threads.loops),
         authorities,
+        counter: gateway.prompt_count.Counter.new(),
         common: std.sync.Mutex.new<Common>(Common {}),
         guard: (try gateway.guard.Rules.new()).ok(),
         session_text: (try gateway.session_text.Patterns.new()).ok(),
@@ -374,7 +378,7 @@ pub fn World.trusted(w: World) -> Option<std.sync.Shared<tls.TrustStore>> { if w
 priv fn part_from(move world: std.sync.Shared<World>) { std.sync.Shared.release_with(move world) { move w => w.close() } }
 
 pub fn World.close(move w: World) {
-    let World { stocks, visits, errands, wanted, later, passages, letters, harbour, queries, names, strange_names, boxes, seats, state, realtime, authorities, common, metrics, spans, events, teller, steps, runs, hops, .. } = move w
+    let World { stocks, visits, errands, wanted, later, passages, letters, harbour, queries, names, strange_names, boxes, seats, state, realtime, authorities, counter, common, metrics, spans, events, teller, steps, runs, hops, .. } = move w
     let _ = std.sync.Mutex.into_inner(move stocks)
     visits.release()
     errands.release()
@@ -394,6 +398,7 @@ pub fn World.close(move w: World) {
         let _ = std.sync.Mutex.into_inner(move poll)
     }
     if move authorities is .Some(store) { store.release() }
+    counter.close()
     let _ = std.sync.Mutex.into_inner(move common)
     let _ = std.sync.Mutex.into_inner(move runs)
     let _ = std.sync.Mutex.into_inner(move hops)
@@ -550,7 +555,7 @@ pub shareable service Shelter {
 }
 
 /// For builds that are a program: there a trap ends the process.
-pub layer Shelter.Direct: Shelter needs { Host, std.os.Libc } {
+pub layer Shelter.Direct: Shelter needs { Host, std.os.Libc, gateway.border.Border } {
     fn sit(chair: u64) -> bool {
         sit(chair)
         true
@@ -578,7 +583,7 @@ shareable extern service Entry {
 
 @c_fn("gateway_desk_sit")
 pub fn sit_guarded(chair: u64) -> u8 {
-    provide { Host, std.os.Libc } { sit(chair) }
+    provide { Host, std.os.Libc, gateway.border.Border } { sit(chair) }
     1
 }
 
@@ -620,7 +625,7 @@ pub fn occupy(world: std.sync.Shared<World>, place: Place) needs { Host, std.os.
 /// The status Blood gives a program that ends at a trap.
 priv const TRAPPED_STATUS: u8 = 101
 
-priv fn sit(chair: u64) needs { Host, std.os.Libc } {
+priv fn sit(chair: u64) needs { Host, std.os.Libc, gateway.border.Border } {
     let _ = std.hot.try_with_box<Chair, ()>(chair) { at =>
         std.sync.Shared.with(at.world) { w =>
             match at.place {
@@ -643,19 +648,37 @@ pub fn Desk.open(w: World, seat: u64) -> Option<Desk> from { w } needs { Host } 
     if !has_poll {
         let opened = try std.sys.Poll.open()
         let .Ok(poll) = opened else { return .None }
-        if (try std.sys.Poller.waker(mut poll, gateway.net.token(gateway.net.WAKE, 0, 0))) is .Ok(bell) { w.boxes[w.cfg.reactors + seat].listen(move bell) }
+        let bell = try std.sys.Poller.waker(mut poll, gateway.net.token(gateway.net.WAKE, 0, 0))
+        if move bell is .Ok(found) {
+            w.boxes[w.cfg.reactors + seat].listen(move found)
+        } else {
+            // Nobody could wake this thread.
+            std.sys.Poll.close(mut poll) ?? ()
+            return .None
+        }
         let next: Option<std.sys.Poller> = .Some(poll)
         w.seats[seat].poll.with { mut slot => std.mem.swap(mut slot, mut next) }
     }
     .Some(Desk { world: w, cfg: w.cfg, catalogue: w.catalogue, seat })
 }
 
+/// Waits until the system has an event queue for the thread at `seat`. Others do its work meanwhile. False when the process ends
+/// before that.
+priv fn World.prepare(w: World, seat: u64) -> bool needs { Host } {
+    let has_said = false
+    while Desk.open(w, seat) is .None {
+        if !has_said { gateway.journal.write(w.cfg.journal, gateway.journal.error("cannot open an event queue for a thread")) }
+        has_said = true
+        if w.is_closing() { return false }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    true
+}
+
 /// What takes much of the stack is in functions of its own, see [[part_from]].
 priv fn work(w: World, seat: u64) needs { Host } {
-    let .Some(d) = Desk.open(w, seat) else {
-        gateway.journal.write(w.cfg.journal, gateway.journal.error("cannot open an event queue for a thread"))
-        return
-    }
+    if !w.prepare(seat) { return }
+    let .Some(d) = Desk.open(w, seat) else { return }
     if seat < w.threads.requests {
         loop {
             w.hosts.wait()
@@ -747,9 +770,12 @@ priv fn recover(w: World, seat: u64) needs { Host } {
     let_go(w, held)
     gateway.respond_background.take_over(w, seat)
     if held.is_counted { w.count_out() }
-    if !held.slots.is_empty() {
-        w.begin()
-        let _ = w.later.send(.Redis(held.slots.clone()))
+    // Each by itself: a group is sent again as a whole when Redis breaks off, and some of these take from a count.
+    for commands in [held.slots, held.owed] {
+        for command in commands {
+            w.begin()
+            let _ = w.later.send(.Redis([command.clone()]))
+        }
     }
     if held.transaction is .Some(open) { w.take_back(open) }
     if held.asking is .Some(key) { answer_waiting(w, key, .None) }
@@ -782,6 +808,12 @@ priv const TRAPPED: str = "{\"error\":{\"message\":\"Internal Server Error\",\"t
 /// Changes what this thread would have to give back.
 priv fn hold(d: Desk, change: (mut Held) -> () from { change }) { d.world.seats[d.seat].held.with { mut h => change(mut h) } }
 
+/// Has `commands` run if a trap stops this thread, instead of those of the last call.
+pub fn owe(d: Desk, move commands: Vec<Vec<str>>) {
+    let owed = commands
+    hold(d) { mut h => std.mem.swap(mut h.owed, mut owed) }
+}
+
 // Waiting
 
 /// Why a wait ended.
@@ -811,15 +843,23 @@ priv fn wait_with(mut d: Desk, mut poll: std.sys.Poller, fd: i32, writes: bool, 
     let own = gateway.net.token(gateway.net.LINK, 0, 0)
     let theirs = gateway.net.token(gateway.net.CLIENT, 0, 0)
     let heard = (heeds_client || d.hears_client) && d.client.fd >= 0 && d.client.fd != fd && !d.client.is_gone && d.client.rx.len() < MOST_AHEAD
-    if fd >= 0 && !gateway.net.watch(mut poll, fd, own, if writes { gateway.net.writes() } else { gateway.net.reads() }, false) { return .Ready }
+    if fd >= 0 && !gateway.net.watch(mut poll, fd, own, if writes { gateway.net.writes() } else { gateway.net.reads() }, false) {
+        // Nobody will tell, so whoever waits has to look again and again.
+        if heeds_client && is_unwanted(d) { return .Unwanted }
+        if std.sys.Clock.now() >= until_ns { return .Late }
+        std.sys.Clock.sleep(std.time.millis(1))
+        return .Ready
+    }
     if heard { let _ = gateway.net.watch(mut poll, d.client.fd, theirs, gateway.net.reads(), false) }
     let events: Vec<std.sys.PollEvent> = []
+    let looks_ns: u64 = if is_rung { std.sys.Clock.now() + UNRUNG_NS } else { std.u64.MAX }
     let woken: Woken = loop {
         if heeds_client && is_unwanted(d) { break .Unwanted }
         let now = std.sys.Clock.now()
         if now >= until_ns { break .Late }
         events.clear()
-        let rest = std.num.min(until_ns - now, LONGEST_NS)
+        if now >= looks_ns { break .Ready }
+        let rest = std.num.min(std.num.min(until_ns, looks_ns) - now, LONGEST_NS)
         if heeds_client && d.leaves_ns > 0 { rest = std.num.min(rest, std.num.max(d.leaves_ns, now) - now) }
         let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rest)) catch { std.sys.IoError { .. } => 0 }
         let is_ready = false
@@ -841,6 +881,9 @@ priv fn wait_with(mut d: Desk, mut poll: std.sys.Poller, fd: i32, writes: bool, 
 }
 
 priv const LONGEST_NS: u64 = 60_000_000_000
+
+/// Who waits for another thread looks by itself this often, so that a ring nobody heard costs a moment and not the request.
+priv const UNRUNG_NS: u64 = 1_000_000_000
 
 /// Reads what the client sends while it is being answered. Node.js takes one that stops sending for one that is gone.
 priv fn listen_to_client(mut d: Desk) needs { Host } {
@@ -930,7 +973,7 @@ priv fn run_errand(mut d: Desk, move errand: gateway.errands.Errand) needs { Hos
 
 priv fn end_errand(w: World, slip: gateway.errands.Slip, move outcome: gateway.errands.Outcome) {
     w.common.with { mut c => c.errands.retain { at => at.0 != slip } }
-    let _ = w.boxes[slip.reactor].done.send(.Errand { slip, outcome })
+    let _ = w.boxes[slip.reactor].done.send(.Errand { slip, outcome: std.Box.new(outcome) })
     w.boxes[slip.reactor].ring()
 }
 

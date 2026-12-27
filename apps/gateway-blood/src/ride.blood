@@ -74,7 +74,7 @@ pub struct Again {
 }
 
 /// Takes the client in and asks for its chat.
-pub fn begin(mut r: gateway.server.Reactor, move ride: Ride) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn begin(mut r: gateway.server.Reactor, move ride: Ride) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let Ride { fd, rx, is_kept, is_gone, is_counted, slots, lines, request, inner, surface, trace, root, behind } = move ride
     if is_counted {
         // The other reactors have been told of it by the thread.
@@ -106,14 +106,14 @@ pub fn begin(mut r: gateway.server.Reactor, move ride: Ride) needs { std.sys.Net
 
 /// Has others made for the chat of flight `o`, one after the other, with searches of the web in between. Its state stays where
 /// it is, and gets the request back when they cannot serve it ([[gateway.chat.take_back]]). `lines` go into the answer.
-pub fn begin_rounds(mut r: gateway.server.Reactor, o: u64, move state: gateway.search_loop.State, move lines: str, move again: Again) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn begin_rounds(mut r: gateway.server.Reactor, o: u64, move state: gateway.search_loop.State, move lines: str, move again: Again) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let next = state.first()
     let rider = Rider { surface: .SearchLoop(state), lines, chat: gateway.server.NONE, outlives_client: false, is_detached: false, behind: .None, again: .Some(again) }
     ask_next(mut r, o, [rider], next)
 }
 
 /// Asks for the next chat. Without a client nobody hears what comes of it, but it is there for the bill.
-priv fn ask_next(mut r: gateway.server.Reactor, o: u64, move riders: Vec<Rider>, next: gateway.search_loop.Next) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_next(mut r: gateway.server.Reactor, o: u64, move riders: Vec<Rider>, next: gateway.search_loop.Next) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let rider = riders
     let .Some(again) = rider[0].again.clone() else { return }
     let request = std.bytes.Bytes.with_capacity(next.body.len() + again.lines.len() + 256)
@@ -146,7 +146,7 @@ priv fn ask_next(mut r: gateway.server.Reactor, o: u64, move riders: Vec<Rider>,
 
 /// Takes what the chat on connection `i` has written to its flight's surface. Whatever the client does not take yet waits
 /// on its own connection, so to the chat it seems as if everything were out at once.
-pub fn flush(mut r: gateway.server.Reactor, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn flush(mut r: gateway.server.Reactor, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let o = r.conns[i].outer
     let gen = r.conns[i].gen
     let tx = std.mem.replace(mut r.conns[i].tx, std.bytes.Bytes.new())
@@ -200,7 +200,7 @@ priv fn hear(mut r: gateway.server.Reactor, mut rider: Rider, news: gateway.surf
 }
 
 /// Does what the surface wants, and gives flight `o` its state back.
-priv fn settle(mut r: gateway.server.Reactor, o: u64, move riders: Vec<Rider>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn settle(mut r: gateway.server.Reactor, o: u64, move riders: Vec<Rider>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let rider = riders
     for line in std.mem.take(mut rider[0].out.notes) { gateway.flight.tell(mut r, o, line) }
     if rider[0].behind.is_some() && rider[0].out.head.is_some() { send_to_settle(mut r, o, mut rider[0]) }
@@ -290,7 +290,7 @@ priv fn tell(mut r: gateway.server.Reactor, mut rider: Rider, c: u64) {
 }
 
 /// The connection of the chat is closed. Most often its answer has ended before.
-pub fn lost(mut r: gateway.server.Reactor, o: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn lost(mut r: gateway.server.Reactor, o: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let riders = std.mem.take(mut r.flights[o].rider)
     if riders.is_empty() { return }
     let rider = riders
@@ -306,7 +306,7 @@ pub fn lost(mut r: gateway.server.Reactor, o: u64) needs { std.sys.Net, std.sys.
 }
 
 /// The client hung up. The chat hears of it unless it outlives its client, and stops the provider.
-pub fn client_gone(mut r: gateway.server.Reactor, o: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn client_gone(mut r: gateway.server.Reactor, o: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     // A refusal is logged for clients that are gone as well, and a response stored.
     let waits = if r.flights[o].rider.get_view(0) is .Some(rider) { rider.is_settling || rider.surface.outlives_client() || rider.behind.is_some() } else { false }
     let f = chat_of(r, o)
@@ -325,7 +325,7 @@ pub fn client_gone(mut r: gateway.server.Reactor, o: u64) needs { std.sys.Net, s
 
 /// The same for a chat that has others made for it. A model that has called for a search by then still gets it, and the chat
 /// after it is billed for that.
-pub fn rounds_abandoned(mut r: gateway.server.Reactor, o: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn rounds_abandoned(mut r: gateway.server.Reactor, o: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let riders = std.mem.take(mut r.flights[o].rider)
     if riders.is_empty() { return }
     let rider = riders
@@ -348,7 +348,7 @@ pub fn rounds_abandoned(mut r: gateway.server.Reactor, o: u64) needs { std.sys.N
 }
 
 /// Once a second: wakes a surface that has asked for it.
-pub fn sweep(mut r: gateway.server.Reactor, o: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn sweep(mut r: gateway.server.Reactor, o: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let is_due = if r.flights[o].rider.get_view(0) is .Some(rider) { r.now_ns >= rider.wakes_ns } else { false }
     if !is_due { return }
     let rider = std.mem.take(mut r.flights[o].rider)
@@ -357,7 +357,7 @@ pub fn sweep(mut r: gateway.server.Reactor, o: u64) needs { std.sys.Net, std.sys
     settle(mut r, o, rider)
 }
 
-pub fn on_errand(mut r: gateway.server.Reactor, o: u64, part: u16, move outcome: gateway.errands.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_errand(mut r: gateway.server.Reactor, o: u64, part: u16, move outcome: gateway.errands.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let riders = std.mem.take(mut r.flights[o].rider)
     if riders.is_empty() { return }
     let rider = riders
@@ -392,7 +392,7 @@ pub fn has_lost_client(r: gateway.server.Reactor, f: u64) -> bool {
 
 /// Passes on to the chat that is made for the one of flight `o` right now that nobody waits for the answer any more. It
 /// answers all the same, as whoever has asked for `o` wants to hear.
-pub fn tell_round(mut r: gateway.server.Reactor, o: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn tell_round(mut r: gateway.server.Reactor, o: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let f = chat_of(r, o)
     if f != gateway.server.NONE && r.flights[f].mode is .Native && !r.flights[f].is_over { gateway.chat.caller_gone(mut r, f) }
 }
@@ -412,7 +412,7 @@ priv fn chat_of(r: gateway.server.Reactor, o: u64) -> u64 {
 
 /// The money and the slot for pictures a chat holds are given back when the answer to its client is out, behind the slot of
 /// its organization, and not when the chat itself is over (`inflight-scope.ts`). `false`: no client is there, and the chat gives it back itself.
-pub fn lend(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64, release: Vec<str>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn lend(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64, release: Vec<str>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if is_called(c) && tell_caller(mut r, f, release) { return true }
     let o = client_of(r, f)
     if o == gateway.server.NONE || r.flights[o].rider.len() == 0 || r.flights[o].rider[0].is_detached { return false }
@@ -446,7 +446,7 @@ pub fn send_behind(mut r: gateway.server.Reactor, asker: (u64, u32), is_whole: b
 pub fn is_called(c: gateway.chat.Chat) -> bool { if c.inner is .Some(inner) { inner.is_called } else { false } }
 
 /// The thread that waits for the chat of flight `f` hears of the hold at once, ahead of the answer.
-priv fn tell_caller(mut r: gateway.server.Reactor, f: u64, release: Vec<str>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn tell_caller(mut r: gateway.server.Reactor, f: u64, release: Vec<str>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let i = r.flights[f].conn
     if i == gateway.server.NONE { return false }
     let words: Vec<gateway.value.Value> = []

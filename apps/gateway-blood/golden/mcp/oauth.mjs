@@ -231,7 +231,7 @@ for (const [authorization, params] of [
 	[undefined, { client_id: id, client_secret: "wrong" }],
 	[basic(`${id}:${secret}`).authorization, {}],
 	[
-		basic(`${encodeURIComponent(id)}:${secret.replace("_", "%5F")}`)
+		basic(`${encodeURIComponent(id)}:${secret.split("_").join("%5F")}`)
 			.authorization,
 		{},
 	],

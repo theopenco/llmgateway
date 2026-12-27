@@ -18,7 +18,7 @@ Needs macOS or Linux (there with Clang 16 or newer), Blood 0.0.23, and `apps/gat
 `gateway-blood` of `infra/split.dockerfile` builds an image.
 
 ```sh
-node scripts/export-catalogue.mjs              # writes catalogue.json from packages/models
+node scripts/export-catalogue.mjs              # writes catalogue.json from packages/models, and tokens.bin
 ./build.sh                                     # writes bin/gateway
 GATEWAY_PORT=4011 METRICS_PORT=9091 bin/gateway
 ```
@@ -28,10 +28,11 @@ system. As there, realtime sessions need `REALTIME_INLINE=true`. `node scripts/c
 
 | Variable                 | Default            | Meaning                                                                                                  |
 | ------------------------ | ------------------ | -------------------------------------------------------------------------------------------------------- |
-| `GATEWAY_CATALOGUE`      | `catalogue.json`   | The exported catalogue                                                                                   |
+| `GATEWAY_CATALOGUE`      | `catalogue.json`   | The exported catalogue. `tokens.bin` is read from the same folder                                        |
 | `GATEWAY_REACTORS`       | 1                  | Event loops, one thread each                                                                             |
 | `GATEWAY_DESK_THREADS`   | 1000               | The most threads for requests that are no plain chats; a lower `GATEWAY_MAX_INFLIGHT_REQUESTS` lowers it |
 | `GATEWAY_ERRAND_THREADS` | 1000               | The same for what chats ask of the desk                                                                  |
+| `GATEWAY_PROVIDER_PROXY` |                    | For tests: a proxy on the same machine that gets every request to a provider, with keys and prompts      |
 | `GATEWAY_TRACE_URL`      | Google Cloud Trace | Where spans go; one that is not `https` gets no credentials, for a collector on the same machine         |
 
 ## How it is built
@@ -92,13 +93,15 @@ The rest is pure and tested on its own:
   and `responses`, `anthropic`, `google` and `converse` for the other APIs, behind `wire`.
 - Decisions: `names`, `iam`, `caps`, `scores`, `choose`, `credentials`, `endpoint`, `retry`, `limits`,
   `budget`, `spend`, `costs`, `discounts`, `source`.
+- What a prompt costs whose client left before it was counted: `prompt_usage`, with `prompt_count` and `tokens`, which cuts text into
+  the tokens of `o200k_base` as `tiktoken` does. Its tables come from `tokens.bin` when the first prompt is counted, 4.5 MB in memory.
 - The shared query cache: `queries` and `rows`. The log: `log_entry`, `refuse` and `failure`.
 
 `response_cache` keeps whole answers and the events of streams for projects that want that, in entries both gateways read. `raw_log` gathers
 what went in and out word for word, for rows of requests with `x-debug: true` and of a process with `FORCE_DEBUG_MODE` or outside of production.
 
-A trap is a bug of ours, and nothing indexes into data from the network unchecked. At the desk one ends its request with 500 and the line `Unhandled error`, in a reactor the process with
-status 101 and the line `Uncaught exception`; `err.message` of both names what happened with its file and line (`library/trap.c`). A build that is a program (`--dev`) always ends, with the same words on standard error.
+A trap is a bug of ours, and nothing indexes into data from the network unchecked. At the desk one ends its request with 500 and the line `Unhandled error`. So does one over the body of a chat, which a
+reactor has read behind the same border (`border`), since nobody needs a key to send one. Elsewhere in a reactor it ends the process with status 101 and the line `Uncaught exception`, where TypeScript would lose one request; `err.message` of both names what happened with its file and line (`library/trap.c`). A build that is a program (`--dev`) always ends, with the same words on standard error.
 
 What operators see: `journal` has the lines of the process log, JSON on standard output with the words of TypeScript, `chat_journal` those about chats.
 `spans` makes a span of each request, statement and call, `desk_spans` sends them in batches from a thread for later work, and `posthog` does the same with
@@ -112,7 +115,7 @@ events. A handler writes with `gateway.desk.tell`; `gateway.desk.note` is a warn
   Redis commands and what is left in Redis.
 - `parity/observe.mjs` compares what both tell operators: log lines, metrics, spans and events. `parity/parity.mjs --told` lists the lines and metrics only one side has, for any part of the corpus.
 - `conformance/` runs the TypeScript gateway's own tests that send requests against this one.
-- `dev/check.sh` has what a comparison cannot show: stops, broken connections, clients that leave, chaos.
+- `dev/check.sh` has what a comparison cannot show: stops, broken connections, clients that leave, chaos, and requests nobody means well (`nonsense`).
 - `bench/` measures both and only counts runs in which they did the same work.
 
 ## When the TypeScript gateway changes
@@ -131,6 +134,8 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
 
 - Whether accounts without a verified address are held back is looked up every 20 seconds while the setting is off, not with every
   request, so switching it on takes that long to work. Once it is on, changes are seen as fast as in TypeScript.
+- The prompts of up to eight canceled requests are counted at the same time. In TypeScript one waits for the other, in both a ninth is guessed
+  from its length, so under load a few more are counted here.
 - A video that its provider sends compressed goes out in chunks. TypeScript announces the packed length for the unpacked bytes.
 - Buckets are signed for with a service account's file or the machine's own account, not with `external_account` or
   `impersonated_service_account` files. The machine is asked for an access token every time, not once an hour.
@@ -162,6 +167,8 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
 - The host of a URL that a caller or a key names is looked up once, and what is called is an address that was checked. TypeScript
   looks once more when it connects, so it refuses a picture whose host has got a private address in between.
 - A chunked body with more than 64 KB of extensions around it, and more than eight times its own length, is refused with 413.
+- Of an answer packed with Brotli, 128 MB are opened at most when a caller, a key or a carrier has named the host, or as much as the
+  call may bring if that is less. Other codings are opened piece by piece as in TypeScript.
 - A streamed message whose client leaves before the answer begins is logged and charged, like any other whose client
   leaves. TypeScript waits for ever for somebody to read its answer, and forgets the chat: no row, no charge.
 - It does not start with settings that TypeScript answers every request with an error for: a timeout that is no whole number of
@@ -185,7 +192,7 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
   stands still until it is done.
 - While DNS does not answer, a provider is called at the addresses it had last. TypeScript fails the attempt.
 - A query that Postgres has not answered after eight seconds counts as failed: the request goes on with a stale
-  copy or ends as it does when Postgres is down. A request waits ten seconds for a Redis that is connected and does
+  copy or ends as it does when Postgres is down. A moderation waits as long for the setting that spreads its keys, TypeScript 100 ms. A request waits ten seconds for a Redis that is connected and does
   not answer, and a minute for word of its log row.
 - While Redis is down each command waits for it as in TypeScript, but only for the first ten seconds of the outage.
   After that requests go on at once without what it would have said, where TypeScript has every command of a request

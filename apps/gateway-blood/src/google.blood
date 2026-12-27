@@ -619,6 +619,15 @@ priv struct Part {
     signature: Option<str> = .None,
     /// Which part of the client's content it is, for one with a signature.
     origin: Option<u64> = .None,
+    /// How long the text is, once somebody has asked.
+    units: Option<u64> = .None,
+}
+
+priv fn Part.len(mut p: Part) -> u64 {
+    if p.units is .Some(known) { return known }
+    let counted = gateway.halves.len(p.text)
+    p.units = .Some(counted)
+    counted
 }
 
 /// What `reasoning_details[].google_part` says about where a signature stood.
@@ -792,7 +801,7 @@ priv fn insert(mut parts: Vec<Part>, place: Place, signature: str, mut next: u64
     for i in 0..parts.len() {
         if parts[i].media is .Some(_) { continue }
         let can_split = !parts[i].thought && parts[i].signature is .None
-        let size: u64 = if parts[i].thought { 0 } else { gateway.halves.len(parts[i].text) }
+        let size: u64 = if parts[i].thought { 0 } else { parts[i].len() }
         let from = position
         position += size
         if i < next || place.offset < from || place.offset > position { continue }
@@ -856,7 +865,7 @@ priv struct Said {
     /// Every signature as a JSON string, separated by commas.
     all_signatures: std.bytes.Bytes,
     /// What binds this answer to the credential that gave it, as looked up when it is replayed.
-    bound: Vec<str> = [],
+    bound: Bound = Bound {},
     /// Images for the client. Their text stays in the body: [[push_images]] copies it.
     images: u64 = 0,
     /// How many of them are not empty, and what those weigh.
@@ -877,6 +886,9 @@ priv struct Progress {
     is_marked: bool = false,
 }
 
+/// Candidates of one answer that are told apart.
+priv const MOST_STANDINGS: u64 = 256
+
 priv fn units_of(text: [u8], is_marked: bool) -> u64 { if is_marked { gateway.halves.len(text) } else { gateway.js.utf16_len(text) } }
 
 priv fn read_parts(parts: Option<std.json.DocNode>, mut p: Progress, most: u64 = std.u64.MAX) -> Said fails { gateway.completion.Fault } {
@@ -890,7 +902,7 @@ priv fn read_parts(parts: Option<std.json.DocNode>, mut p: Progress, most: u64 =
     }
     let .Some(list) = parts else { return said }
     if !list.is_array() { fail .Unsupported }
-    let bound_calls: Vec<str> = []
+    let bound_calls = Bound {}
     let items = list.elems()
     let count: u64 = 0
     while count < most && items.next(list) is .Some(part) {
@@ -914,11 +926,11 @@ priv fn read_parts(parts: Option<std.json.DocNode>, mut p: Progress, most: u64 =
             read_call(call, signature, proper, mut p, mut said, mut bound_calls)?
         } else if signature is .Some(value) && !has_file {
             push_detail(mut said.details, value, text, thought, mut p)
-            add_bound(mut said.bound, "sig:", value)
+            said.bound.add("sig:", value)
         }
         if !thought { p.at.offset += units_of(text, p.is_marked) }
     }
-    for id in bound_calls { if !said.bound.contains(id) { said.bound.push(id.clone()) } }
+    for id in bound_calls.ids { said.bound.add("", id) }
     said
 }
 
@@ -1021,10 +1033,16 @@ priv fn push_separated(mut out: std.bytes.Bytes, text: [u8]) {
     gateway.js.push_bytes(mut out, text)
 }
 
-priv fn add_bound(mut bound: Vec<str>, kind: str, value: [u8]) {
+/// Names, each once, in the order they came.
+priv struct Bound {
+    ids: Vec<str> = [],
+    known: gateway.places.Places = gateway.places.Places {},
+}
+
+priv fn Bound.add(mut b: Bound, kind: str, value: [u8]) {
     let id = kind.clone()
     id.push(std.text.from_utf8_lossy(value))
-    if !bound.contains(id) { bound.push(move id) }
+    if b.known.adds(id.clone()) { b.ids.push(move id) }
 }
 
 /// A signed part as clients get it, to send it back (`buildGoogleReasoningDetails`). Its text is only
@@ -1058,7 +1076,7 @@ priv fn read_call(
     proper: bool,
     mut p: Progress,
     mut said: Said,
-    mut bound: Vec<str>,
+    mut bound: Bound,
 ) fails { gateway.completion.Fault } {
     if !call.is_object() || !gateway.completion.is_ordered(call) { fail .Unsupported }
     let name: str = "undefined"
@@ -1097,8 +1115,8 @@ priv fn read_call(
         push_extra(mut said.calls, "extra_content", value)
         if is_stream { push_extra(mut said.calls, "provider_extra", value) }
         said.signatures.push(Signature { call_id: id.clone(), value: std.text.from_utf8_lossy(value) })
-        add_bound(mut bound, "sig:", value)
-        add_bound(mut bound, "call:", id)
+        bound.add("sig:", value)
+        bound.add("call:", id)
     }
     said.calls.push_byte('}')
     if p.stream_ms is .Some(now_ms) {
@@ -1258,6 +1276,8 @@ priv fn read_candidates(root: std.json.DocNode, mut p: Progress, mut standings: 
             let index = gateway.completion.count(found, "index")? ?? position
             let place: u64 = 0
             while place < standings.len() && standings[place].index != index { place += 1 }
+            // Nobody can ask for more than half as many.
+            if place == MOST_STANDINGS { fail .Unsupported }
             if place == standings.len() { standings.push(Standing { index }) }
             p.at = standings[place]
             let candidate = read_candidate(found, index, mut p, if position == 0 { first_parts } else { std.u64.MAX })?
@@ -1380,7 +1400,7 @@ pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_m
         move usage,
         gateway.js.utf16_len(body),
     )
-    reply.bound_reasoning = said.bound.clone()
+    reply.bound_reasoning = said.bound.ids.clone()
     reply.signatures = said.signatures.clone()
     // What the others bind to the credential TypeScript does not remember.
     for other in others { reply.late_signatures.append_cloned(other.said.signatures) }
@@ -1513,7 +1533,7 @@ pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: 
     s.google.made = p.made
     if s.web_searches == 0 && candidate.searched { s.web_searches = if candidate.questions > 0 { candidate.questions } else if candidate.has_pages { 1 } else { 0 } }
     s.google.signatures.append_cloned(said.signatures)
-    s.bound_reasoning.append_cloned(said.bound)
+    s.bound_reasoning.append_cloned(said.bound.ids)
     for other in others { s.google.signatures.append_cloned(other.said.signatures) }
 }
 
@@ -1673,6 +1693,6 @@ priv fn estimate(mut s: gateway.stream.Stream) {
     let has_completion = (s.usage.completion_tokens ?? 0) > 0
     if has_prompt && has_completion { return }
     if !has_prompt { s.usage.prompt_tokens = .Some(s.prompt_estimate) }
-    if !has_completion { s.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(gateway.stream.response_size(s)) + image_tokens(s.google.image_bytes)) }
+    if !has_completion { s.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(gateway.stream.written_units(mut s)) + image_tokens(s.google.image_bytes)) }
     s.usage.total_tokens = .Some((s.usage.prompt_tokens ?? 0) + (s.usage.completion_tokens ?? 0))
 }

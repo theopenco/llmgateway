@@ -72,7 +72,9 @@ pub fn take_rows(r: gateway.server.Reactor, mut c: gateway.chat.Chat, kind: u16,
                 gateway.chat.refuse(mut c, gateway.refuse.unexpected())
                 return
             }
-            let found = gateway.choice.near(r, parsed)
+            // The platform's keys outside the EU keep the environment out of play all the same, see [[wanted_of]].
+            let is_platform = c.step is .PlatformKeys | .PlatformKeysAgain | .RetryPlatform | .RetryPlatformAgain
+            let found = if is_platform { parsed } else { gateway.choice.near(r, parsed) }
             // The key of an organization's own provider serves whatever that provider is asked for.
             if gateway.custom.serves(c) && gateway.attempt.provider_of(r, c) == "custom" {
                 for key in mut found {
@@ -80,7 +82,7 @@ pub fn take_rows(r: gateway.server.Reactor, mut c: gateway.chat.Chat, kind: u16,
                     key.model_caps = []
                 }
             }
-            if c.step is .PlatformKeys | .PlatformKeysAgain | .RetryPlatform | .RetryPlatformAgain {
+            if is_platform {
                 c.purse.managed = found
                 return
             }
@@ -376,7 +378,7 @@ priv fn pinned_as(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<gat
 // Steps
 
 /// The provider is chosen; finds out what pays for it.
-pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     gateway.dynamic_chat.mark(mut c)
     gateway.attempt.choose_route(r, mut c)
     if gateway.chat.has_late_budgets(mut r, mut c, f) { return }
@@ -389,12 +391,12 @@ pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
     }
 }
 
-priv fn find_bond(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn find_bond(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !gateway.bond.resolve(mut r, mut c, f) { find_payer(mut r, mut c, f) }
 }
 
 /// The key a conversation is bound to takes the place of any other. The platform's still has to be paid for.
-priv fn find_payer(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn find_payer(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.bond.key is .Some(_) { c.purse.first = gateway.attempt.provider_of(r, c) }
     if c.mode is .Credits {
         if !gateway.plan_gate.ask(mut r, mut c, f, .PlanReady) { check_credits(mut r, mut c, f) }
@@ -411,7 +413,7 @@ priv fn ask_own_keys(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
 }
 
 /// The organization can pay for a key of the platform's.
-priv fn pay_platform(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn pay_platform(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.bond.key.clone() is .Some(key) { serve_with_platform(mut r, mut c, f, key) } else { ask_platform_keys(mut r, mut c, f, .PlatformKeys) }
 }
 
@@ -427,7 +429,7 @@ priv fn look_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
     gateway.chat.read(mut r, f, gateway.queries.managed_provider_keys(gateway.attempt.provider_of(r, c)), gateway.chat.KEY_ROWS)
 }
 
-pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     match c.step {
         .KeyWindows => {
             c.purse.known = true
@@ -584,7 +586,7 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
 // Money
 
 /// Goes on with a key of the platform's for a retry, if the organization can still pay for one.
-priv fn pay_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn pay_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let pays = if c.organization is .Some(o) { gateway.spend.credits_refusal(o, .Credits, false, c.is_sponsored) is .None } else { false }
     let is_free = r.catalogue.models[c.choice.model].free
     if is_free || (pays && gateway.plan_gate.refusal(r, c) is .None) {
@@ -596,7 +598,7 @@ priv fn pay_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
 }
 
 /// Whether the organization can pay. A project in credits mode is asked before its spend caps, a hybrid one after.
-priv fn check_credits(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn check_credits(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if gateway.plan_gate.refusal(r, c) is .Some(why) {
         if why.status == 402 { gateway.plan_gate.track(mut r, c) }
         gateway.chat.refuse(mut c, why)
@@ -629,7 +631,7 @@ priv fn lacks_credits(r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> bo
 }
 
 /// Holds the organization's spend against the caps of its tier. Enterprise ones have none.
-priv fn ask_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let capped = if c.organization is .Some(o) { gateway.spend.is_capped(o) } else { false }
     if !capped || !r.cfg.limits.spend_caps || gateway.free_models.needs_no_credits(r, c) {
         after_caps(mut r, mut c, f)
@@ -642,7 +644,7 @@ priv fn ask_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
 }
 
 /// A hybrid project only gets here without a key of its own. For it the caps come before the credits.
-priv fn after_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn after_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !(c.mode is .Hybrid) {
         pay_platform(mut r, mut c, f)
     } else if !gateway.plan_gate.ask(mut r, mut c, f, .PlanReady) {
@@ -706,7 +708,7 @@ pub fn open_own(r: gateway.server.Reactor, mut c: gateway.chat.Chat, row: gatewa
     }
 }
 
-priv fn take_own_key(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn take_own_key(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let found = own_key(mut r, mut c, [])
     if found is .Some(key) {
         serve_with_own(mut r, mut c, f, key, c.purse.keys.clone())
@@ -754,7 +756,7 @@ priv fn elsewhere(r: gateway.server.Reactor, c: gateway.chat.Chat, row: gateway.
 
 /// Goes on with a key of the organization's own, one of `rows`.
 priv fn serve_with_own(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, key: Key, rows: Vec<gateway.credentials.KeyRow>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border }
 {
     for row in rows {
         if !(key.credential.row_id is .Some(id) && id == row.id) { continue }
@@ -765,7 +767,7 @@ priv fn serve_with_own(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, 
     ask_count(mut r, mut c, f)
 }
 
-priv fn serve_with_platform(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, key: Key) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn serve_with_platform(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, key: Key) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     c.purse.key = .Some(key.clone())
     if !gateway.free_models.begin(mut r, mut c, f) { ask_count(mut r, mut c, f) }
 }
@@ -779,9 +781,12 @@ priv fn access_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<gat
 
 priv fn wanted_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.credentials.Wanted {
     let barred: Vec<str> = []
-    if c.options.tier is .Some(_) {
+    if c.options.tier is .Some(_) || r.cfg.is_eu {
         let access = access_of(r, c)
-        for key in c.purse.managed { if !gateway.credentials.carries_tier(key, access) { barred.push(key.id.clone()) } }
+        for key in c.purse.managed {
+            let carries = c.options.tier is .None || gateway.credentials.carries_tier(key, access)
+            if !carries || r.cfg.is_eu && !gateway.eu.admits_key(r.catalogue, key) { barred.push(key.id.clone()) }
+        }
     }
     gateway.credentials.Wanted {
         barred,
@@ -912,7 +917,7 @@ priv fn count_key(mut r: gateway.server.Reactor, c: gateway.chat.Chat, credentia
     r.counted.push(.More { name: .KeySelections, values: gateway.metrics.all_of([if takes_turns { "round_robin" } else { "ordered" }, attempt]), by: 1.0 })
 }
 
-priv fn take_platform_key(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn take_platform_key(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     match platform_key(mut r, mut c) {
         .Key(key) => {
             count_key(mut r, c, key.credential, "initial")
@@ -937,7 +942,7 @@ priv fn take_platform_key(mut r: gateway.server.Reactor, mut c: gateway.chat.Cha
 
 /// Looks for a key for the deployment in use that this request has not tried. What was found, or not, goes
 /// to [[gateway.attempt.resolved]].
-pub fn find_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, purpose: gateway.attempt.Purpose) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn find_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, purpose: gateway.attempt.Purpose) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     c.attempt.purpose = purpose
     c.attempt.spare = .None
     if !(c.mode is .Credits) {
@@ -947,7 +952,7 @@ pub fn find_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
     }
 }
 
-priv fn take_platform_key_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn take_platform_key_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     match platform_key(mut r, mut c) {
         .Key(key) => {
             c.attempt.spare = .Some(key.clone())
@@ -964,12 +969,12 @@ priv fn take_platform_key_again(mut r: gateway.server.Reactor, mut c: gateway.ch
     found_again(mut r, mut c, f)
 }
 
-priv fn found_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn found_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.refusal is .Some(_) { c.attempt.spare = .None }
     if c.attempt.spare is .None || !gateway.carriers.ask_door(mut r, mut c, f, .RetryDoor) { ready_again(mut r, mut c, f) }
 }
 
-priv fn ready_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ready_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.attempt.spare is .Some(_) && gateway.attempt.buys_token(r, c) {
         gateway.attempt.ask_token(mut r, mut c, f, .RetryTokenReady)
     } else {
@@ -979,7 +984,7 @@ priv fn ready_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: 
 
 // The provider's own limit
 
-priv fn ask_count(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_count(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     gateway.choice.read_caps(mut r, mut c, f, [gateway.attempt.provider_of(r, c)], .Count)
 }
 
@@ -1009,7 +1014,7 @@ priv fn admit(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, at: u64) 
     }
 }
 
-priv fn count(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn count(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let provider = gateway.attempt.provider_of(r, c)
     let at = gateway.choice.about_of(mut c.choice, provider)
     let counts = true
@@ -1043,7 +1048,7 @@ priv fn count(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
     check_retention(mut r, mut c, f)
 }
 
-priv fn check_retention(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn check_retention(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     // Whoever a scan blocks is told that instead.
     let refusal: Option<gateway.auth.Refusal> = if gateway.ending.retains(c) && !c.media.is_blocked && c.organization is .Some(o) { gateway.spend.retention_refusal(o) } else { .None }
     if refusal is .Some(why) {
@@ -1057,12 +1062,12 @@ priv fn check_retention(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat,
 }
 
 /// Has the content filter look at the request. Only a verdict that can block it is waited for.
-priv fn judge(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn judge(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if gateway.safety_chat.begin(mut r, mut c, f) { return }
     after_filter(mut r, mut c, f)
 }
 
-priv fn after_filter(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn after_filter(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.safety.message is .Some(_) {
         gateway.ending.begin_block(mut r, mut c, f)
         return
@@ -1080,7 +1085,7 @@ priv fn ask_caching(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: 
 /// Whether the model that was chosen answers with images.
 priv fn gives_images(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool { r.catalogue.models[c.choice.model].emits_images }
 
-priv fn ask_settings(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_settings(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if gateway.options.is_too_dear(r, c) {
         gateway.chat.refuse(mut c, gateway.options.too_dear())
         gateway.chat.advance(mut r, mut c, f)
@@ -1123,13 +1128,13 @@ priv fn note_key(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     c.choice.trace = .Some(t)
 }
 
-priv fn look_in_cache(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } { if !gateway.response_cache.ask(mut r, mut c, f) { check_request(mut r, mut c, f) } }
+priv fn look_in_cache(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } { if !gateway.response_cache.ask(mut r, mut c, f) { check_request(mut r, mut c, f) } }
 
 // The request against the deployment
 
 /// What TypeScript checks last, and what it looks up before it writes the body: signatures of Google's tool
 /// calls, thinking and encrypted reasoning that would be refused.
-priv fn check_request(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn check_request(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.request.has_unnamed_calls && !c.request.is_named { gateway.chat_request.name_calls(mut c.request) }
     let refusal = gateway.attempt.refusal_of(r, c)
     if refusal is .Some(why) {
@@ -1145,12 +1150,12 @@ priv fn check_request(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f
 }
 
 /// The same once the gateway has searched the web, if it had to.
-pub fn after_search(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn after_search(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !gateway.session_share.begin(mut r, mut c, f) { after_sharing(mut r, mut c, f) }
 }
 
 /// The same once a coding session knows what it starts with.
-pub fn after_sharing(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn after_sharing(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.request.has_tool_results || !c.request.call_ends.is_empty() {
         let calls: Vec<str> = if r.routes[c.attempt.route].mapping.wire is .Google && !gateway.policy_gate.keeps_nothing(c) { gateway.google.unsigned_calls(c.request) } else { [] }
         if !calls.is_empty() {
@@ -1164,7 +1169,7 @@ pub fn after_sharing(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
     ask_thinking(mut r, mut c, f)
 }
 
-priv fn ask_thinking(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_thinking(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let pins = gateway.anthropic.thinking_pins(c.request)
     if pins.is_empty() {
         ask_replays(mut r, mut c, f)
@@ -1173,9 +1178,11 @@ priv fn ask_thinking(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
     gateway.chat.to(r, mut c, .Thinking)
     let args: Vec<str> = ["mget"]
     let batch: u64 = 0
-    for i in 0..pins.len() {
+    // A reply names its batch with one byte.
+    let count = std.num.min(pins.len(), 256 * PINS_PER_READ)
+    for i in 0..count {
         args.push("reasoning_credential:${c.organization_id}:${pins[i].digest}")
-        if args.len() > PINS_PER_READ || i + 1 == pins.len() {
+        if args.len() > PINS_PER_READ || i + 1 == count {
             gateway.chat.command(mut r, f, args, gateway.chat.about(gateway.chat.THINKING_REPLY, batch))
             args = ["mget"]
             batch += 1
@@ -1183,7 +1190,7 @@ priv fn ask_thinking(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
     }
 }
 
-priv fn ask_replays(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_replays(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.request.has_reasoning_details && gateway.attempt.binds_reasoning(r, c) {
         let ids = gateway.responses.replayed_ids(c.request.messages_json)
         if !ids.is_empty() {
@@ -1199,19 +1206,19 @@ priv fn ask_replays(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: 
 }
 
 /// Gets what the body needs of pictures, recordings and documents. The hold comes after the body.
-priv fn prepare(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } { gateway.media.prepare(mut r, mut c, f, .First, c.attempt.route) }
+priv fn prepare(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } { gateway.media.prepare(mut r, mut c, f, .First, c.attempt.route) }
 
 // The hold
 
 /// Leaves it to the request the chat is made for to give the hold back. One that an earlier chat took is with it already,
 /// unless that chat was made for this one, which has its own order of giving back.
-pub fn lend_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn lend_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let release = gateway.sessions.release_command(c)
     c.hold_is_lent = if c.search.shared.field.is_empty() { gateway.ride.lend(mut r, c, f, release) } else { !gateway.ride.reclaim(mut r, f, release) }
     gateway.search_chat.share_hold(mut r, c, f)
 }
 
-pub fn ask_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn ask_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.guest.wallet is .Some(_) {
         ask_wallet_hold(mut r, mut c, f)
         return
@@ -1233,7 +1240,7 @@ pub fn ask_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64)
 }
 
 /// The same for an end user's wallet, whose requests only the caps of the organization limit.
-priv fn ask_wallet_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_wallet_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let capped = if c.organization is .Some(o) { gateway.spend.is_capped(o) } else { false }
     if r.cfg.limits.hold_mode is .Off || !r.cfg.limits.spend_caps || !capped || gateway.free_models.needs_no_hold(r, c) {
         gateway.attempt.begin(mut r, mut c, f)
@@ -1261,7 +1268,7 @@ priv fn hurry(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
 
 /// The time is up for a step, unless this is about one before. Without word of a hold TypeScript lets the request
 /// go, and a reservation that is made late is given back with the slot. Without a turn it takes the keys in order.
-pub fn on_late(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_late(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if r.now_ns < c.purse.until_ns { return }
     if c.step is .HoldSpend | .HoldDiscounts | .HoldCarrier | .Hold {
         gateway.flight.forget_answers(mut r, f)
@@ -1318,7 +1325,7 @@ pub fn hold_name(mut r: gateway.server.Reactor, c: gateway.chat.Chat) -> str nee
 }
 
 /// Reserves the most this request can cost, so requests running at once cannot overspend together.
-priv fn take_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn take_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let route = c.attempt.route
     let discount = gateway.costs.Multiplier.from_discount(c.bill.discount) ?? gateway.costs.Multiplier.full()
     let (prompt, most) = most_tokens(r, c)

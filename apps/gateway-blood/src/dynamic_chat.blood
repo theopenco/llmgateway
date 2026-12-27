@@ -69,7 +69,7 @@ pub fn State.again(mut s: State, request_id: str, ip_header: str) -> State {
 }
 
 /// Reads the route before anybody asks for the rules. False when the caller named none.
-pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let .Some(name) = c.dynamic.name.clone() else { return false }
     if gateway.features.has(r, c, "advanced_routing") {
         gateway.chat.to(r, mut c, .RouteGraph)
@@ -98,7 +98,7 @@ pub fn take_rows(mut c: gateway.chat.Chat, kind: u16, at: u64, rows: std.json.Do
 }
 
 /// The graph is there, or nobody has published one.
-pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let asks = if c.dynamic.graph is .Some(graph) { gateway.dynamic.asks_classifier(graph) } else { false }
     // The classifier is paid with credits whoever pays for the request. In the EU the session is still read.
     if !asks || !gateway.smart_chat.has_credit(c) || !gateway.smart_chat.may_rate(r, c, false) {
@@ -115,7 +115,7 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
     gateway.errands.send(mut r, f, .Rate(gateway.smart_run.RouteJob { session, request }))
 }
 
-pub fn take_rating(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move rating: gateway.smart.Rating) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn take_rating(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move rating: gateway.smart.Rating) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     c.dynamic.verdict = rating.verdict.clone()
     settle(mut r, mut c, f)
     // What the walk itself refuses comes before the classifier's row is written, so it still gets one of its own.
@@ -123,7 +123,7 @@ pub fn take_rating(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
 }
 
 /// Walks the graph and turns the request into one for the model at its end.
-priv fn settle(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn settle(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     walk(r, mut c, f)
     let own: Option<(str, str)> = if r.catalogue.smart is .Some(kind) { gateway.dynamic.custom_target(r.catalogue, kind.reserved_names, c.dynamic.model) } else { .None }
     if c.refusal is .None && own is .Some(_) {

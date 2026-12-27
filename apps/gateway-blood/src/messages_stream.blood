@@ -97,6 +97,8 @@ pub struct Stream {
     priv is_error: bool = false,
     priv has_begun: bool = false,
     priv blocks: Vec<Block> = [],
+    /// All blocks before this one are closed.
+    priv closed: u64 = 0,
     priv text: Option<u64> = .None,
     priv thinking: Option<u64> = .None,
     priv calls: Vec<Call> = [],
@@ -319,7 +321,10 @@ priv fn add(mut s: Stream, stopped: bool = false) -> u64 {
     s.blocks.len() - 1
 }
 
-priv fn close_all(mut s: Stream, mut out: std.bytes.Bytes) { for index in 0..s.blocks.len() { if !s.blocks[index].stopped { close(mut s, index, mut out) } } }
+priv fn close_all(mut s: Stream, mut out: std.bytes.Bytes) {
+    for index in s.closed..s.blocks.len() { if !s.blocks[index].stopped { close(mut s, index, mut out) } }
+    s.closed = s.blocks.len()
+}
 
 /// Anthropic's blocks follow one another, so an open text ends before a search is told of.
 priv fn close_text(mut s: Stream, mut out: std.bytes.Bytes) {

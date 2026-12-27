@@ -90,6 +90,8 @@ priv fn tend(mut d: Desk, mut poll: std.sys.Poller, mut p: Passage, slot: u64) n
         drift(mut d, mut poll, mut p, slot, until_ns)
         return
     }
+    // One that sends without end would not be heard when it leaves.
+    if p.client.rx.len() >= MOST_AHEAD { p.client.is_gone = true }
     if !p.client.is_gone {
         match gateway.net.drain(p.client.fd, mut p.client.tx, mut p.sent) {
             .Moved(_) | .Blocked => {},
@@ -102,7 +104,7 @@ priv fn tend(mut d: Desk, mut poll: std.sys.Poller, mut p: Passage, slot: u64) n
         arrive(mut d, mut poll, mut p)
         return
     }
-    let wanted = Watch { to_client: p.client.tx.len() > 0, from_client: p.client.rx.len() < MOST_AHEAD && !p.is_half }
+    let wanted = Watch { to_client: p.client.tx.len() > 0, from_client: !p.is_half }
     if wanted.to_client != p.watch.to_client || wanted.from_client != p.watch.from_client {
         gateway.net.rewatch(mut poll, p.client.fd, gateway.net.token(gateway.net.CLIENT, p.gen, slot), wanted.from_client, wanted.to_client, mut p.hears_client)
     }

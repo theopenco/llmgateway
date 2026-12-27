@@ -565,7 +565,7 @@ pub fn access(catalogue: gateway.catalogue.Catalogue, o: Organization, rules: Ru
         model,
         mappings,
         requested_provider: borrowed(wish.requested_provider),
-        aliases: catalogue.aliases_of(model.id),
+        catalogue,
         requested_alias: borrowed(wish.requested_alias),
         client_ip: borrowed(wish.client_ip),
         custom_name: borrowed(wish.custom_name),

@@ -14,6 +14,12 @@ const { estimateCanceledPromptUsage, rememberPromptUsage } = await import(
 const { estimateChatMessageTokens } = await import(
 	`${WT}/packages/shared/dist/index.js`
 );
+const { hasPublishedTokenizer } = await import(
+	`${WT}/apps/gateway/dist/chat/tools/count-prompt-tokens.js`
+);
+const { supportsOpenAIExplicitPromptCache } = await import(
+	`${WT}/packages/models/dist/index.js`
+);
 
 redisClient.disconnect();
 Object.defineProperty(redisClient, "status", {
@@ -52,6 +58,10 @@ const letters = (length) =>
 const MAKE = {
 	B: (n) => letters(n).join(""),
 	T: (n) => "Lorem ipsum dolor. ".repeat(n),
+	C: (n) => "人人生而自由，在尊严和权利上一律平等。".repeat(n),
+	V: (n) => "Mọi người đều sinh ra tự do. ".normalize("NFD").repeat(n),
+	J: (n) => "{id: 12345, ok: true, items: [null, -1.5e3]} ".repeat(n),
+	D: (n) => "-".repeat(n),
 	W: (n) =>
 		letters(n)
 			.map((c, i) => (i % 1777 === 1776 ? "😀" : i % 1000 === 999 ? "é" : c))
@@ -59,7 +69,7 @@ const MAKE = {
 };
 const made = new Map();
 const grown = (json) =>
-	json.replace(/~([BTW])(\d+)~/g, (token, kind, n) => {
+	json.replace(/~([BTWCVJD])(\d+)~/g, (token, kind, n) => {
 		made.set(token, made.get(token) ?? MAKE[kind](Number(n)));
 		return made.get(token);
 	});
@@ -85,6 +95,10 @@ const text = () =>
 		long(60),
 		long(300),
 		long(900),
+		`~C${1 + below(300)}~`,
+		`~V${1 + below(300)}~`,
+		`~J${1 + below(300)}~`,
+		`~D${1 + below(9000)}~`,
 		`data:image/png;base64,${base64(300)}`,
 		`data:text/plain;charset=utf-8;name=é;base64,${base64(260)}`,
 		`data:a/b;;base64,${base64(260)}`,
@@ -155,6 +169,21 @@ const TOOL = {
 		parameters: { type: "object", properties: { q: { type: "string" } } },
 	},
 };
+const RICH_TOOL = {
+	type: "function",
+	function: {
+		name: "schreibe_größe",
+		description: long(200),
+		parameters: {
+			type: "object",
+			properties: {
+				name: { type: "string", description: "数字" },
+				7: { enum: ["a", 1, null, { b: 2 }] },
+				description: { type: "array", items: { description: "inner" } },
+			},
+		},
+	},
+};
 const FORMATS = [
 	...[undefined, undefined, { type: "text" }, { type: "json_object" }],
 	{
@@ -209,6 +238,40 @@ const block = () =>
 			],
 		}),
 		() => ({ text: long(20) }),
+		() => ({
+			type: "tool_use",
+			name: "look_up",
+			input: pick([
+				{ q: long(20), data: base64(300) },
+				["é", { input: 1 }],
+				long(30),
+				{},
+			]),
+		}),
+		() => ({
+			type: "function_call_output",
+			output: pick([
+				long(30),
+				[
+					{ type: "input_text", text: long(3), ...breakpoint() },
+					{ type: "input_text", text: 'ü\n"'.repeat(90) },
+				],
+				[
+					{
+						type: "input_image",
+						image_url: `data:image/png;base64,${base64(400)}`,
+					},
+				],
+			]),
+		}),
+		() => ({
+			type: "text",
+			content: null,
+			output: [
+				{ type: "text", text: "\ud83d".repeat(17), cache_control: pick(MARKS) },
+				{ 3: "~D270~", b: `\\${long(16)}`, 1: { input: { z: 1, 0: "é" } } },
+			],
+		}),
 		point,
 		breakpoint,
 	])();
@@ -253,8 +316,8 @@ const caches = [
 
 const sha = (value) => createHash("sha256").update(value).digest("hex");
 const cases = [];
-for (let n = 0; n < 225; n++) {
-	const count = n % 60 === 7 ? 70 : n % 50 === 3 ? 0 : 1 + below(5);
+for (let n = 0; n < 210; n++) {
+	const count = n % 120 === 7 ? 70 : n % 50 === 3 ? 0 : 1 + below(5);
 	const small = JSON.stringify(
 		Array.from({ length: count }, (_, i) =>
 			count === 70 ? { role: "user", content: `${i}` } : message(i),
@@ -268,17 +331,29 @@ for (let n = 0; n < 225; n++) {
 		[],
 		[TOOL],
 		[{ ...TOOL, cache_control: MARKS[0] }],
+		[RICH_TOOL, TOOL],
 	]);
 	const responseFormat = pick(FORMATS);
 	const webSearchTool = pick(SEARCHES);
-	const model = pick(["gpt-6-sol", "other-model", "other-model"]);
-	const mapping = pick(caches);
+	const model = pick([
+		"gpt-6-sol",
+		"other-model",
+		"gpt-5",
+		"claude-sonnet-4-6",
+	]);
+	// Every other one can write to a cache.
+	const writes = n % 2 === 1;
+	const mapping = writes ? pick(caches.slice(0, 2)) : pick(caches);
 	const scope = {
 		organizationId: "org_1",
 		providerKeyId: maybe(3, () => "key_1"),
 		sessionId: maybe(2, () => 'ses "é"'),
 		provider: "p",
-		transport: pick(["anthropic", "aws-bedrock", "alibaba", "openai"]),
+		transport: pick(
+			writes
+				? ["anthropic", "aws-bedrock"]
+				: ["anthropic", "aws-bedrock", "alibaba", "openai"],
+		),
 		region: maybe(2, () => "eu"),
 		model,
 		mapping,
@@ -356,7 +431,12 @@ for (let n = 0; n < 225; n++) {
 		session: scope.sessionId,
 		region: scope.region,
 		model,
-		keepsMore: model === "gpt-6-sol",
+		keepsMore: supportsOpenAIExplicitPromptCache(model),
+		tokenizer: hasPublishedTokenizer(model)
+			? "published"
+			: model.startsWith("claude")
+				? "dense"
+				: "other",
 		caching: {
 			writePriced: mapping?.cacheWriteInputPrice !== undefined,
 			readPriced: mapping?.cachedInputPrice !== undefined,

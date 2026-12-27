@@ -43,14 +43,20 @@ pub struct Unpacker {
     length: u64 = 0,
     /// Where the data begins that may be referred to.
     base: u64 = 0,
+    /// As much as was asked for has come out of what is there, and more is to come.
+    is_paused: bool = false,
 }
 
 pub fn Unpacker.gzip() -> Unpacker { Unpacker { frame: .Gzip } }
 
 pub fn Unpacker.deflate() -> Unpacker { Unpacker { frame: .Deflate } }
 
-/// Appends to `into` what `piece` makes known, `most` bytes at the most.
+/// The most one code stands for.
+priv const LONGEST_COPY: u64 = 258
+
+/// Appends to `into` what `piece` makes known. After about `most` bytes it pauses, and the next call goes on from there.
 pub fn Unpacker.take(mut u: Unpacker, piece: [u8], most: u64, mut into: Vec<u8>) fails { Fault } {
+    u.is_paused = false
     if u.stage is .Over { return }
     u.input.data.push_bytes(piece)
     let start = u.out.len()
@@ -85,7 +91,9 @@ priv fn Unpacker.step(mut u: Unpacker, limit: u64) -> bool fails { Fault } {
         },
         .Stored(left) => {
             let n = std.num.min(left, u.input.data.len() - u.input.at)
-            if n > limit - u.out.len() { fail .TooLarge }
+            let room = limit.saturating_sub(u.out.len())
+            u.is_paused = n > room
+            if u.is_paused { n = room }
             u.out.push_bytes(u.input.data.view_of()[u.input.at..(u.input.at + n)])
             u.input.at += n
             u.stage = if n < left { .Stored(left - n) } else if u.is_last { .Tail } else { .Block }
@@ -93,13 +101,18 @@ priv fn Unpacker.step(mut u: Unpacker, limit: u64) -> bool fails { Fault } {
         },
         .Codes => {
             // Nothing takes more than 48 bits, so that far from the end there is no need to remember where it began.
-            while u.input.data.len() - u.input.at >= 8 {
-                if !symbol(mut u.input, mut u.out, u.base, limit, u.codes[0].0, u.codes[0].1)? { continue }
+            let end = limit.saturating_add(LONGEST_COPY)
+            while u.input.data.len() - u.input.at >= 8 && u.out.len() < limit {
+                if !symbol(mut u.input, mut u.out, u.base, end, u.codes[0].0, u.codes[0].1)? { continue }
                 u.stage = if u.is_last { .Tail } else { .Block }
                 return true
             }
+            if u.out.len() >= limit {
+                u.is_paused = true
+                return false
+            }
             let mark = place_of(u.input)
-            match try symbol(mut u.input, mut u.out, u.base, limit, u.codes[0].0, u.codes[0].1) {
+            match try symbol(mut u.input, mut u.out, u.base, end, u.codes[0].0, u.codes[0].1) {
                 .Ok(is_end) => {
                     if is_end { u.stage = if u.is_last { .Tail } else { .Block } }
                     true

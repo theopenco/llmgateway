@@ -237,6 +237,7 @@ function SignupForm() {
 						/>
 						<Form {...form}>
 							<form
+								method="post"
 								onSubmit={form.handleSubmit(onSubmit)}
 								className="space-y-4"
 							>

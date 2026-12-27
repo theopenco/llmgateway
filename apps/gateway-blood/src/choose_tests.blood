@@ -310,7 +310,7 @@ priv fn Scene.access(
         model,
         mappings,
         requested_provider: provider,
-        aliases: world.catalogue.aliases_of(model.id),
+        catalogue: world.catalogue,
         requested_alias: alias,
         client_ip,
     }

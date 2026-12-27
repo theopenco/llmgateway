@@ -469,5 +469,27 @@
 		"a": "\\d{10}|<now-seconds\\+60s>",
 		"b": "\\d{10}|<now-seconds\\+60s>",
 		"reason": "Once warm, the window is the one the cold run began, at its own second in each gateway."
+	},
+	{
+		"case": "airside/stream/frame-too-long.*",
+		"area": "log",
+		"path": "row\\.responseSize",
+		"a": "1(0[4-9]|10)\\d{4}",
+		"b": "1(0[4-9]|10)\\d{4}",
+		"reason": "How much of a frame had come when it was found to be too long depends on the pieces the network brings it in, in both gateways."
+	},
+	{
+		"case": "missing/.*",
+		"area": "redis",
+		"path": "main command(s| order)",
+		"a": "\\(absent\\)|((mget|get|setex|sadd|expire) drizzle|zrem rate_limit:org_inflight):.*",
+		"b": "\\(absent\\)|((mget|get|setex|sadd|expire) drizzle|zrem rate_limit:org_inflight):.*",
+		"reason": "Rows that are asked for together: when one read fails, TypeScript leaves the others to themselves or has not begun them, Blood may be a step further or behind. The answers, rows and charges are the same."
+	},
+	{
+		"case": "missing/.*",
+		"area": "state",
+		"path": "drizzle:.*",
+		"reason": "The same: what one of them has read by then is in the cache."
 	}
 ]

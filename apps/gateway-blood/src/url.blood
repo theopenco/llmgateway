@@ -22,7 +22,9 @@ pub struct Url {
 
 pub fn can_parse(text: str) -> bool { parse(text) is .Some(_) }
 
+/// `new URL(text)`. For half a character, see [[gateway.halves]], it takes U+FFFD.
 pub fn parse(text: str) -> Option<Url> {
+    if gateway.halves.has_stand_ins(text) { return parse(gateway.halves.joined(text)) }
     let given = trimmed(text)
     let input = given.view_of()
     let colon = scheme_end(input)

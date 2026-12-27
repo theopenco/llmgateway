@@ -116,7 +116,7 @@ priv fn add_carrier(mut d: gateway.desk.Desk, mut row: Vec<gateway.value.Field>)
 /// paths that bill without a row of their own as well.
 pub fn record_spend(mut d: gateway.desk.Desk, organization_id: str, cost_usd: f64) needs { gateway.desk.Host } {
     let commands = gateway.spend.record_commands(d.cfg.limits, organization_id, cost_usd, gateway.desk.now_ms(d))
-    let done: Option<Vec<gateway.desk.Reply>> = try gateway.desk.redis_batch(mut d, commands)
+    let done: Option<Vec<gateway.desk.Reply>> = try gateway.desk.redis_count(mut d, commands)
     if done.is_none() { gateway.desk.tell(d, gateway.journal.error("Error recording org spend:").cause(gateway.desk.REDIS_AWAY)) }
 }
 
@@ -215,7 +215,7 @@ pub fn request_id_of(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> str 
 /// `withinRateLimitLogSample`. A count nobody can read lets the row through.
 pub fn is_within_sample(mut d: gateway.desk.Desk, key_id: str) -> bool needs { gateway.desk.Host } {
     let name = "client_error_log:429:$key_id"
-    let replies: Option<Vec<gateway.desk.Reply>> = try gateway.desk.redis_batch(mut d, [["set", name.clone(), "0", "EX", "60", "NX"], ["incr", name]])
+    let replies: Option<Vec<gateway.desk.Reply>> = try gateway.desk.redis_count(mut d, [["set", name.clone(), "0", "EX", "60", "NX"], ["incr", name]])
     if replies is .Some(found) && found.get_view(1) is .Some(.Int(count)) { count <= SAMPLE_SIZE } else { true }
 }
 

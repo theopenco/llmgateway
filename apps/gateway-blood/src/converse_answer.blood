@@ -207,8 +207,9 @@ priv fn read_usage(usage: std.json.DocNode, streamed: bool) -> gateway.types.Usa
         let items = details.elems()
         while items.next(details) is .Some(detail) {
             let tokens = gateway.completion.count_in(detail, "inputTokens", streamed)? ?? 0
-            if is_text(detail.get("ttl"), "1h") { hour += tokens }
-            if is_text(detail.get("ttl"), "5m") { minutes += tokens }
+            // Nobody says how many of them there are.
+            if is_text(detail.get("ttl"), "1h") { hour = hour.saturating_add(tokens) }
+            if is_text(detail.get("ttl"), "5m") { minutes = minutes.saturating_add(tokens) }
         }
     }
     gateway.types.Usage {
@@ -246,8 +247,10 @@ pub struct State {
     pub is_broken: bool = false,
     /// The thinking of blocks that wait for their signature.
     pub thoughts: Vec<OpenThought> = [],
-    /// Which call a content block's arguments belong to.
-    pub calls: Vec<OpenCall> = [],
+    /// The ids of the calls, which ones there are, and which a content block's arguments belong to.
+    calls: Vec<str> = [],
+    known: gateway.places.Places = gateway.places.Places {},
+    blocks: gateway.places.Places = gateway.places.Places {},
     /// Whether the stream ended without a reason and without an answer. What follows is not read.
     pub is_over: bool = false,
 }
@@ -255,11 +258,6 @@ pub struct State {
 pub struct OpenThought {
     index: u64,
     text: str,
-}
-
-pub struct OpenCall {
-    index: u64,
-    id: str,
 }
 
 /// A frame's lengths and their checksum, and the checksum of all of it.
@@ -450,11 +448,13 @@ priv fn start_block(mut s: gateway.stream.Stream, event: std.json.DocNode, mut o
     delta.push_bytes(logged)
     delta.push_str(",\"role\":\"assistant\"")
     push_delta(mut s, delta, .None, .None, mut out)
-    let is_known = s.converse.calls.any({ call => call.id == id })
+    let is_known = s.converse.known.find(id) is .Some(_)
     log_call(mut s, logged)?
     if is_known || event.get("contentBlockIndex") is .None { return }
     // A block started twice belongs to the later call.
-    s.converse.calls.insert(0, OpenCall { index, id: move id }) catch { std.NotFound { .. } => return }
+    s.converse.known.put(id.clone(), 0)
+    s.converse.blocks.put("$index", s.converse.calls.len())
+    s.converse.calls.push(move id)
 }
 
 /// Hands `piece`, a call without its opening brace and with the list's bracket, to the log.
@@ -533,14 +533,8 @@ priv fn add_arguments(mut s: gateway.stream.Stream, index: u64, has_index: bool,
     json.push_str(",\"role\":\"assistant\"")
     push_delta(mut s, json, .None, .None, mut out)
     // The log finds the call by its content block. Arguments of no known call are not logged.
-    let id: Option<str> = .None
-    for call in s.converse.calls {
-        if call.index == index {
-            id = .Some(call.id.clone())
-            break
-        }
-    }
-    let .Some(of) = id else { return }
+    let .Some(call) = s.converse.blocks.find("$index") else { return }
+    let of = s.converse.calls[call].clone()
     let named = std.bytes.Bytes.with_capacity(logged.len() + 48)
     named.push_str("\"id\":")
     gateway.js.push_str(mut named, of)
@@ -556,8 +550,12 @@ priv fn extend_thought(mut state: State, index: u64, text: [u8]) {
             return
         }
     }
+    if state.thoughts.len() == MOST_THOUGHTS { let _ = try state.thoughts.remove(0) }
     state.thoughts.push(OpenThought { index, text: std.text.from_utf8_lossy(text) })
 }
+
+/// Blocks of thinking that wait for their signature. A provider that begins more without one has the oldest forgotten.
+priv const MOST_THOUGHTS: u64 = 512
 
 /// The thinking of a block that got its signature.
 priv fn take_thought(mut state: State, index: u64) -> str {
@@ -646,6 +644,6 @@ priv fn estimate(mut s: gateway.stream.Stream) {
     let has_completion = (s.usage.completion_tokens ?? 0) > 0
     if has_prompt && has_completion { return }
     if !has_prompt { s.usage.prompt_tokens = .Some(s.prompt_estimate) }
-    if !has_completion { s.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(gateway.stream.response_size(s))) }
+    if !has_completion { s.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(gateway.stream.written_units(mut s))) }
     s.usage.total_tokens = .Some((s.usage.prompt_tokens ?? 0) + (s.usage.completion_tokens ?? 0))
 }

@@ -113,7 +113,7 @@ pub fn end_call(mut r: gateway.server.Reactor, f: u64, flaw: Option<(str, str)> 
 
 /// Starts serving the request at the front of connection `c`.
 pub fn begin(mut r: gateway.server.Reactor, c: u64, head: gateway.heads.Head, body_at: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border }
 {
     let f = take(mut r, c)
     r.flights[f].head_only = head.has_method(r.conns[c].rx, "HEAD")
@@ -147,7 +147,7 @@ pub fn begin(mut r: gateway.server.Reactor, c: u64, head: gateway.heads.Head, bo
 }
 
 /// Says whether the process is ready, to load balancers and whoever checks which address it takes the client's to be.
-priv fn front(mut r: gateway.server.Reactor, f: u64, head: gateway.heads.Head) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn front(mut r: gateway.server.Reactor, f: u64, head: gateway.heads.Head) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let trace = trace_lines(mut r, f, head)
     if !r.is_ready {
         reply_json(mut r, f, 503, gateway.health_routes.STARTING, trace)
@@ -166,7 +166,7 @@ pub fn names_client(lines: [u8], name: str) -> bool {
 
 /// Turns a request away while too many are running, so the load balancer hears it at once instead of
 /// watching a connection hang.
-priv fn shed(mut r: gateway.server.Reactor, f: u64, head: gateway.heads.Head) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn shed(mut r: gateway.server.Reactor, f: u64, head: gateway.heads.Head) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let lines = "retry-after: 1\r\n${trace_lines(mut r, f, head)}"
     r.counted.push(.More { name: .Shed, values: "pod", by: 1.0 })
     reply_json(mut r, f, 529, "{\"error\":{\"message\":\"Gateway overloaded, please retry\",\"type\":\"overloaded\",\"param\":null,\"code\":\"overloaded\"}}", lines)
@@ -239,7 +239,7 @@ pub fn take(mut r: gateway.server.Reactor, c: u64) -> u64 {
 
 /// Frees a flight whose response is complete and lets its connection continue. TypeScript waits for `close`, so a
 /// request counts, and keeps what was reserved for it, until the client has taken all of the response.
-pub fn end(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn end(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let c = r.flights[f].conn
     if c != gateway.server.NONE && !r.flights[f].is_over {
         gateway.server.flush_conn(mut r, c)
@@ -286,7 +286,7 @@ priv fn uncount(mut r: gateway.server.Reactor, f: u64) {
 }
 
 /// Answers with a small JSON body and ends the flight. `headers` are whole lines to add.
-priv fn reply_json(mut r: gateway.server.Reactor, f: u64, status: u16, body: str, headers: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn reply_json(mut r: gateway.server.Reactor, f: u64, status: u16, body: str, headers: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let c = r.flights[f].conn
     end_root(mut r, f, status)
     let date = r.date.at(r.now_ms)
@@ -318,7 +318,7 @@ priv fn reason(status: u16) -> str {
 }
 
 /// New bytes on the link of a flight.
-pub fn on_bytes(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_bytes(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let f = r.links[l].owner
     if !r.links[l].answered {
         match r.links[l].scan_head(false, true) {
@@ -334,19 +334,19 @@ pub fn on_bytes(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.
 }
 
 /// The upstream closed its side.
-pub fn on_end(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_end(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let f = r.links[l].owner
     let complete = r.links[l].answered && r.links[l].framing is .UntilClose
     if complete { gateway.chat.on_close(mut r, l, f) } else { gateway.server.link_failed(mut r, l, .Closed) }
 }
 
 /// The link of a flight broke before the response was complete.
-pub fn upstream_failed(mut r: gateway.server.Reactor, f: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn upstream_failed(mut r: gateway.server.Reactor, f: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     gateway.chat.upstream_failed(mut r, f, cause)
 }
 
 /// The client hung up.
-pub fn client_gone(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn client_gone(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     r.flights[f].conn = gateway.server.NONE
     uncount(mut r, f)
     if r.flights[f].is_over {
@@ -374,23 +374,23 @@ pub fn abandon(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.s
 }
 
 /// The address a flight waited for is known, or will not be.
-pub fn on_address(mut r: gateway.server.Reactor, f: u64, known: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_address(mut r: gateway.server.Reactor, f: u64, known: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     gateway.chat.on_address(mut r, f, known)
 }
 
 /// The pause a flight asked for is over.
-pub fn on_timer(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } { gateway.chat.on_timer(mut r, f) }
+pub fn on_timer(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } { gateway.chat.on_timer(mut r, f) }
 
 /// A step takes too long, if the flight is still at it.
-pub fn on_late(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } { gateway.chat.on_late(mut r, f) }
+pub fn on_late(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } { gateway.chat.on_late(mut r, f) }
 
 /// One Redis reply for a flight that asked for it.
-pub fn on_reply(mut r: gateway.server.Reactor, f: u64, gen: u32, part: u16, tape: redis.RespTape, root: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_reply(mut r: gateway.server.Reactor, f: u64, gen: u32, part: u16, tape: redis.RespTape, root: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !r.flights[f].live || r.flights[f].gen != gen { return }
     gateway.chat.on_reply(mut r, f, part, tape, root)
 }
 
-pub fn on_rows(mut r: gateway.server.Reactor, f: u64, part: u16, rows: std.json.DocNode) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_rows(mut r: gateway.server.Reactor, f: u64, part: u16, rows: std.json.DocNode) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     gateway.chat.on_rows(mut r, f, part, rows)
 }
 
@@ -412,7 +412,7 @@ priv fn recall(mut r: gateway.server.Reactor, f: u64) {
 }
 
 /// An errand is back.
-pub fn on_errand(mut r: gateway.server.Reactor, slip: gateway.errands.Slip, move outcome: gateway.errands.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_errand(mut r: gateway.server.Reactor, slip: gateway.errands.Slip, move outcome: gateway.errands.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let f = slip.flight
     if !r.flights[f].live || r.flights[f].gen != slip.gen { return }
     // A verdict is no errand of the flight's: whoever judges goes on after it.
@@ -428,7 +428,7 @@ pub fn on_errand(mut r: gateway.server.Reactor, slip: gateway.errands.Slip, move
 }
 
 /// Once a second for every request still running.
-pub fn sweep(mut r: gateway.server.Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn sweep(mut r: gateway.server.Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     for f in 0..r.flights.len() {
         if !r.flights[f].live { continue }
         match r.flights[f].mode {

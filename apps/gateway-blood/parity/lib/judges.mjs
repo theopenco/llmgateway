@@ -72,17 +72,20 @@ function attemptOf({ req, record }) {
 	return asked.get(key);
 }
 
+const knownFailure = (word) =>
+	Object.hasOwn(FAILURES, word) ? FAILURES[word] : undefined;
+
 /** `judge:<word>` in the text; `<failure>-once` fails the first time only, `<failure>-for-key-N` for one stored key. */
 function failureFor(word, call) {
 	const [, failure, , key] =
 		/^(.*?)(-once|-for-key-(\d))$/.exec(word ?? "") ?? [];
 	if (!failure) {
-		return FAILURES[word];
+		return knownFailure(word);
 	}
 	const fails = key
 		? call.req.headers.authorization?.endsWith(`-key-${key}`)
 		: attemptOf(call) === 1;
-	return fails ? FAILURES[failure] : undefined;
+	return fails ? knownFailure(failure) : undefined;
 }
 const wordIn = (text) => /(?:classify|judge):([\w-]+)/.exec(text)?.[1];
 
@@ -260,8 +263,8 @@ function screen(call) {
 		nulls: () => answer("allow", { signals: null }),
 		late: () => reply({}, { delayMs: 3000 }),
 	};
-	if (Object.hasOwn(FAILURES, word)) {
-		return FAILURES[word];
-	}
-	return Object.hasOwn(answers, word) ? answers[word]() : answer("allow");
+	return (
+		knownFailure(word) ??
+		(Object.hasOwn(answers, word) ? answers[word]() : answer("allow"))
+	);
 }

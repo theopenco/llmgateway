@@ -96,11 +96,9 @@ priv fn read(root: std.json.DocNode, size: u64, has_halves: bool) -> gateway.typ
 }
 
 priv fn read_messages(messages: std.json.DocNode, size: u64, has_halves: bool, mut req: gateway.types.ChatRequest) fails { Foreign } {
-    let w = Written { json: std.bytes.Bytes.with_capacity(size), prompt: std.bytes.Bytes.with_capacity(size) }
+    let w = Written { json: std.bytes.Bytes.with_capacity(size), prompt: std.bytes.Bytes.with_capacity(size), has_halves }
     push_messages(messages, mut w, mut req)?
     if !w.dropped.is_empty() { req.history_json = .Some(without(w.json, w.dropped)?) }
-    // A stand-in is two units long and half a character one.
-    if has_halves { w.units -= gateway.js.utf16_len(w.prompt) - gateway.halves.len(w.prompt) }
     req.prompt_tokens_estimate = gateway.completion.estimate_tokens(w.units)
     req.messages_json = into_text(move w.json)?
     req.prompt_text = into_text(move w.prompt)?
@@ -495,6 +493,8 @@ priv struct Written {
     prompt: std.bytes.Bytes,
     /// The UTF-16 length of all their text, which token estimates are based on.
     units: u64 = 0,
+    /// Halves of characters stand in it, see [[gateway.halves]].
+    has_halves: bool = false,
     /// Where in `json` stands what most providers do not get, in order.
     dropped: Vec<Gap> = [],
     /// The same within the message being written: Anthropic's blocks, and the marker on a result.
@@ -643,13 +643,14 @@ priv fn push_content(node: std.json.DocNode, refusal: Option<str>, is_answer: bo
     }
     let from = w.json.len()
     let blank = true
-    w.units += push_parts(node, mut w.json, mut blank, mut req)?
+    let has_halves = w.has_halves
+    w.units += push_parts(node, has_halves, mut w.json, mut blank, mut req)?
     if refusal is .Some(refused) {
         w.json.truncate(w.json.len() - 1)
         w.json.push_str(",{\"type\":\"text\",\"text\":")
         gateway.js.push_bytes(mut w.json, refused)
         w.json.push_str("}]")
-        w.units += gateway.js.utf16_len(refused)
+        w.units += units_of(refused, has_halves)
         blank = false
     }
     w.prompt.push_bytes(w.json.view_of()[from..])
@@ -659,8 +660,11 @@ priv fn push_content(node: std.json.DocNode, refusal: Option<str>, is_answer: bo
 priv fn push_plain(text: [u8], mut w: Written) {
     gateway.js.push_bytes(mut w.json, text)
     w.prompt.push_bytes(text)
-    w.units += gateway.js.utf16_len(text)
+    w.units += units_of(text, w.has_halves)
 }
+
+/// The length of a text in JavaScript.
+priv fn units_of(text: [u8], has_halves: bool) -> u64 { if has_halves { gateway.halves.len(text) } else { gateway.js.utf16_len(text) } }
 
 /// Appends what an earlier answer carries besides its text and calls, and answers whether some of it
 /// keeps an answer without either in the conversation.
@@ -895,7 +899,7 @@ priv fn push_breakpoint(part: std.json.DocNode, mut json: std.bytes.Bytes, mut r
 }
 
 /// Content given as a list of parts.
-priv fn push_parts(content: std.json.DocNode, mut json: std.bytes.Bytes, mut blank: bool, mut req: gateway.types.ChatRequest) -> u64 fails { Foreign } {
+priv fn push_parts(content: std.json.DocNode, has_halves: bool, mut json: std.bytes.Bytes, mut blank: bool, mut req: gateway.types.ChatRequest) -> u64 fails { Foreign } {
     let units: u64 = 0
     let parts = content.elems()
     let first = true
@@ -926,7 +930,7 @@ priv fn push_parts(content: std.json.DocNode, mut json: std.bytes.Bytes, mut bla
             push_breakpoint(part, mut json, mut req)?
         }
         json.push_byte('}')
-        units += gateway.js.utf16_len(text)
+        units += units_of(text, has_halves)
         blank = blank && gateway.completion.is_blank(text)
     }
     json.push_byte(']')
