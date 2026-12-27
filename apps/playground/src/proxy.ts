@@ -6,6 +6,8 @@ import {
 	isLoungeId,
 } from "@/lib/constants";
 
+import { analyticsProxyHeaders } from "@llmgateway/shared/analytics-proxy";
+
 import type { NextRequest } from "next/server";
 
 /**
@@ -15,6 +17,11 @@ import type { NextRequest } from "next/server";
  * unless they explicitly chose the Chat plan.
  */
 export function proxy(request: NextRequest) {
+	if (request.nextUrl.pathname.startsWith("/ingest/")) {
+		return NextResponse.next({
+			request: { headers: analyticsProxyHeaders(request.headers) },
+		});
+	}
 	if (
 		request.nextUrl.searchParams.has("orgId") ||
 		request.cookies.has(CHAT_CONTEXT_COOKIE)
@@ -31,8 +38,9 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-	// The pages whose billing context comes from ?orgId.
+	// The pages whose billing context comes from ?orgId, and analytics.
 	matcher: [
+		"/ingest/:path*",
 		"/",
 		"/audio",
 		"/canvas",
