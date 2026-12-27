@@ -647,6 +647,37 @@ for (const [studio, refusedModel, answeringModel, answer] of [
 	});
 }
 
+test("a refusal reads the account that loaded meanwhile", async ({ page }) => {
+	const account = Promise.withResolvers<null>();
+	await page.route("**/user/me", async (route) => {
+		await account.promise;
+		await route.fallback();
+	});
+	const held: Route[] = [];
+	await page.route("**/api/video", (route) => {
+		held.push(route);
+	});
+	await page.goto(`/video?${context}&model=muse-video-2.0`);
+	const generate = page.getByRole("button", { name: "Generate", exact: true });
+	await expect(async () => {
+		await page
+			.getByRole("textbox", { name: "Video prompt" })
+			.fill("The beans climb the pole");
+		await expect(generate).toBeEnabled({ timeout: 500 });
+	}).toPass();
+	await generate.click();
+	await expect.poll(() => held.length).toBe(1);
+
+	account.resolve(null);
+	await accountLoaded(page);
+	await refuseFromRoute(held[0]);
+	await expect(dialogOf(page)).toBeVisible();
+	await expect(page.locator("[data-sonner-toast]")).toContainText(
+		EMAIL_NOT_VERIFIED_MESSAGE,
+	);
+	await expectOwnWording(page);
+});
+
 test("a late image refusal keeps pictures from a model without them", async ({
 	page,
 }) => {
