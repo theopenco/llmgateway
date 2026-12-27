@@ -1369,6 +1369,15 @@ const logTouch = createRoute({
 						// With "confirmsAttempt": the 502's address, used only when it
 						// could not be saved at the time.
 						sentTo: z.string().trim().email().max(320).optional(),
+						// With "sent" alone: what the page showed. Refused when that is
+						// not current any more; a page from before this sends none.
+						seen: z
+							.object({
+								contactEmail: z.string().nullable(),
+								step: z.number().int(),
+								campaignId: z.string().nullable(),
+							})
+							.optional(),
 					}),
 				},
 			},
@@ -1434,6 +1443,22 @@ adminGrowth.openapi(logTouch, async (c) => {
 				}
 				contactEmail = sentTo;
 				confirmed = open.id;
+			} else if (body.seen) {
+				if (
+					body.seen.step !== step ||
+					body.seen.campaignId !== current.campaignId
+				) {
+					throw new HTTPException(409, {
+						message:
+							"This target moved to another step or campaign after you opened it, so nothing was logged. Mark it again only if the email belongs to the step shown now.",
+					});
+				}
+				if (body.seen.contactEmail !== current.contactEmail) {
+					throw new HTTPException(409, {
+						message:
+							"The contact of this target changed after you opened it, so nothing was logged. Mark it again only if the email went to the address shown now.",
+					});
+				}
 			}
 			set = sentUpdate(current, campaign?.sequence ?? [], now);
 		} else if (body.kind === "reply") {
@@ -1460,7 +1485,21 @@ adminGrowth.openapi(logTouch, async (c) => {
 				.update(tables.growthSend)
 				.set({ messageId: `confirmed:${confirmed}` })
 				.where(eq(tables.growthSend.id, confirmed));
-		} else if (body.kind === "sent") {
+		} else if (step !== null) {
+			// The step is done, so an attempt left open at it is closed: without
+			// its key nothing finds it again. Only for a page that says which step
+			// it showed. Its note still says where it may have gone.
+			if (body.seen) {
+				await tx
+					.update(tables.growthSend)
+					.set({ idempotencyKey: null })
+					.where(
+						and(
+							eq(tables.growthSend.idempotencyKey, sendKey(current, step)),
+							isNull(tables.growthSend.messageId),
+						),
+					);
+			}
 			await tx.insert(tables.growthSend).values({
 				prospectId: id,
 				campaignId: current.campaignId,
@@ -1598,7 +1637,7 @@ class UnconfirmedAttemptError extends HTTPException {
 async function refuseIfChanged(
 	read: ProspectRow,
 	tx?: GrowthTx,
-): Promise<void> {
+): Promise<ProspectRow> {
 	const [current] = tx
 		? await tx
 				.select()
@@ -1624,12 +1663,16 @@ async function refuseIfChanged(
 				"This target changed since you opened it, so nothing was sent. Reload and try again.",
 		});
 	}
+	return current;
 }
 
 interface SendReservation {
 	id: string;
 	// False when an earlier attempt for this step holds the slot.
 	owner: boolean;
+	// Whether the attempt went to the current contact: a retry only knows that
+	// while nobody has edited the target since.
+	sameContact: boolean;
 	messageId: string | null;
 }
 
@@ -1647,11 +1690,12 @@ async function reserveLiveSend(
 	replacesAttempt: string | undefined,
 ): Promise<SendReservation> {
 	return await db.transaction(async (tx) => {
-		await refuseIfChanged(prospect, tx);
+		const current = await refuseIfChanged(prospect, tx);
 		await lockSetting(tx, SEND_CAP_SETTING_ID);
 		const existing = await tx.query.growthSend.findFirst({
 			where: { idempotencyKey: { eq: idempotencyKey } },
 		});
+		const sameContact = !existing || current.updatedAt < existing.createdAt;
 		const refuseOverCap = async () => {
 			const [used] = await tx
 				.select({ n: count() })
@@ -1664,7 +1708,12 @@ async function reserveLiveSend(
 			}
 		};
 		if (existing?.messageId) {
-			return { id: existing.id, owner: false, messageId: existing.messageId };
+			return {
+				id: existing.id,
+				owner: false,
+				sameContact,
+				messageId: existing.messageId,
+			};
 		}
 		// Resend's key cannot catch an attempt that went through Gmail.
 		const viaGmail = existing?.mode === "gmail";
@@ -1681,7 +1730,7 @@ async function reserveLiveSend(
 					.set({ attemptedAt: now })
 					.where(eq(tables.growthSend.id, existing.id));
 			}
-			return { id: existing.id, owner: false, messageId: null };
+			return { id: existing.id, owner: false, sameContact, messageId: null };
 		}
 		if (existing) {
 			if (existing.id !== replacesAttempt) {
@@ -1711,12 +1760,14 @@ async function reserveLiveSend(
 				idempotencyKey,
 			})
 			.returning({ id: tables.growthSend.id });
-		return { id: row!.id, owner: true, messageId: null };
+		return { id: row!.id, owner: true, sameContact: true, messageId: null };
 	});
 }
 
 interface Delivery {
 	mode: "live" | "dry_run" | "gmail";
+	// The ledger row that held the slot; null for a dry run.
+	sendId: string | null;
 	// Resend id, or `gmail:<id>` for a CRM mailbox send.
 	messageId: string | null;
 	gmailId: string | null;
@@ -1738,6 +1789,8 @@ interface DeliveryInput {
 // Without the note, only this answer still knows the address (`sentTo`).
 const CONFIRM_HERE =
 	'If it went out, press "It went out" on this message: later the address is no longer known.';
+const ADDRESS_LOST =
+	"This target was edited after the first attempt, so the address it went to is not known.";
 
 function unconfirmedSendRef(sendId: string): string {
 	return `unconfirmed-send:${sendId}`;
@@ -1746,21 +1799,21 @@ function unconfirmedSendRef(sendId: string): string {
 /**
  * Keeps the address of a send that got no clear answer, so confirming it
  * later credits the right person even when the target's address has changed.
- * A retry only looks for the first attempt's note: the address may have changed
- * since. False when there is none; the caller then says so.
+ * A retry keeps the first attempt's note, and saves a lost one only while the
+ * contact is still the same. False when there is none; the caller then says so.
  */
 async function noteUnconfirmedSend(
 	input: DeliveryInput,
 	sendId: string,
-	isRetry: boolean,
+	sameContact: boolean,
 ): Promise<boolean> {
 	const eventId = unconfirmedSendRef(sendId);
 	try {
-		if (isRetry) {
-			const note = await db.query.growthTouch.findFirst({
-				columns: { id: true },
-				where: { eventId: { eq: eventId } },
-			});
+		const note = await db.query.growthTouch.findFirst({
+			columns: { id: true },
+			where: { eventId: { eq: eventId } },
+		});
+		if (note || !sameContact) {
 			return note !== undefined;
 		}
 		await db.insert(tables.growthTouch).values({
@@ -1810,7 +1863,13 @@ async function deliverViaResend(
 			prospectId: input.prospect.id,
 			idempotencyKey: input.idempotencyKey,
 		});
-		return { ...sent, gmailId: null, mailbox: null, threadId: null };
+		return {
+			...sent,
+			sendId: reservation?.id ?? null,
+			gmailId: null,
+			mailbox: null,
+			threadId: null,
+		};
 	} catch (error) {
 		const delivered =
 			error instanceof OutreachSendError ? error.delivered : "unknown";
@@ -1828,16 +1887,18 @@ async function deliverViaResend(
 		}
 		const noted =
 			reservation && delivered === "unknown"
-				? await noteUnconfirmedSend(input, reservation.id, !reservation.owner)
+				? await noteUnconfirmedSend(
+						input,
+						reservation.id,
+						reservation.sameContact,
+					)
 				: true;
 		if (error instanceof OutreachSendError) {
 			if (reservation && delivered === "unknown") {
-				// A retry may follow a change of address, so it cannot vouch for
-				// where the first attempt went.
-				const sentTo = reservation.owner ? input.to : undefined;
+				const sentTo = reservation.sameContact ? input.to : undefined;
 				throw new UnconfirmedAttemptError(
 					reservation.id,
-					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.${noted ? "" : `${notRecorded("the Resend logs")}${sentTo ? ` ${CONFIRM_HERE}` : ""}`}`,
+					`${error.message} If it went out, confirm that. Send again to retry; this step still goes out only once.${noted ? "" : `${notRecorded("the Resend logs")} ${sentTo ? CONFIRM_HERE : ADDRESS_LOST}`}`,
 					502,
 					sentTo,
 				);
@@ -1869,6 +1930,7 @@ async function deliverViaGmail(
 	if (config.mode === "dry_run") {
 		return {
 			mode: "dry_run",
+			sendId: null,
 			messageId: null,
 			gmailId: null,
 			mailbox: null,
@@ -1953,6 +2015,7 @@ async function deliverViaGmail(
 		});
 		return {
 			mode: "gmail",
+			sendId: reserved.id,
 			messageId: `${GMAIL_SENT_REF}${sent.id}`,
 			gmailId: sent.id,
 			mailbox: mailbox.accountEmail,
@@ -1963,7 +2026,7 @@ async function deliverViaGmail(
 		// free again. Without a clear answer the lock stays: the email may have
 		// been sent.
 		if (error instanceof GmailSendUnconfirmedError) {
-			const noted = await noteUnconfirmedSend(input, reserved.id, false);
+			const noted = await noteUnconfirmedSend(input, reserved.id, true);
 			throw new UnconfirmedAttemptError(
 				reserved.id,
 				noted
@@ -2191,9 +2254,22 @@ adminGrowth.openapi(sendEmail, async (c) => {
 						.from(tables.growthProspect)
 						.where(eq(tables.growthProspect.id, id))
 						.for("update");
-					// Every accepted email stays on the ledger, whatever happened to the
-					// prospect meanwhile.
-					if (sent.mode !== "dry_run") {
+					const reserved = sent.sendId
+						? await tx.query.growthSend.findFirst({
+								where: { id: { eq: sent.sendId } },
+							})
+						: undefined;
+					// A mark by hand closed the attempt meanwhile and has its own row.
+					const markedByHand = reserved?.idempotencyKey === null;
+					if (markedByHand) {
+						logger.warn("Outreach email accepted after a mark by hand", {
+							prospectId: id,
+							messageId: sent.messageId,
+						});
+					}
+					// Every other accepted email stays on the ledger, whatever happened
+					// to the prospect meanwhile.
+					if (sent.mode !== "dry_run" && !markedByHand) {
 						await tx
 							.insert(tables.growthSend)
 							.values({
