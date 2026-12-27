@@ -229,6 +229,7 @@ priv fn check_told(name: str, case: std.json.DocNode, chat: gateway.messages_req
         let pairs = headers.elems()
         while pairs.next(headers) is .Some(pair) { if pair.at(0) is .Some(key) && pair.at(1) is .Some(value) { sent.push((key.as_str() ?? "", value.as_str() ?? "")) } }
     }
+    if gateway.respond_request_tests.call_with(case.get("headers")) is .Some(c) && case.get("sentHeaders") is .Some(want) { gateway.respond_request_tests.check_headers("$name: headers", gateway.messages_route.passed_on(c, "x-forwarded-for", chat), want, []) }
     std.test.assert_eq("$name: markers", chat.has_markers, sent.any({ pair => pair.0 == "x-internal-client-cache-markers" }))
     std.test.assert_eq("$name: thinking", chat.thinks_by_budget, sent.any({ pair => pair.0 == "x-llmgateway-thinking-type" }))
     if ["x-session-id", "x-session-affinity", "session_id", "session-id"].any({ key => header(case, key).len() > 0 }) { return }
