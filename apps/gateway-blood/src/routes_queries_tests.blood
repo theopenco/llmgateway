@@ -1,0 +1,42 @@
+namespace gateway.data_tests
+
+priv fn build_routes(case: std.json.DocNode) -> gateway.queries.Query fails { Broken } {
+    let set = field(case, "set")?
+    let organization = string(set, "org")?
+    let project = string(set, "project")?
+    let key = string(set, "key")?
+    let name = string(set, "name")?
+    let provider = string(set, "provider")?
+    let model = string(set, "model")?
+    match string(case, "name")? {
+        "organization_user" => gateway.queries.organization_user(organization),
+        "custom_provider_keys" => gateway.queries.custom_provider_keys(organization, name),
+        "custom_model" => gateway.queries.custom_model(key, model),
+        "custom_models" => gateway.queries.custom_models(organization),
+        "carrier_model" => gateway.queries.airside_pair(provider, model),
+        "carrier_claim" => gateway.queries.carrier_claim(provider),
+        "carrier_pairs" => gateway.queries.airside_pairs(),
+        _ => gateway.queries.published_route(project, name),
+    }
+}
+
+test "the reads of custom providers, carriers and dynamic routes equal drizzle's" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.new()
+        doc.parse_into(std.sys.Fs.read_text("testdata/routes-queries.json")?)?
+        let version = string(doc.root(), "version")?
+        let cases = field(doc.root(), "queries")?
+        let each = cases.elems()
+        let checked: u64 = 0
+        while each.next(cases) is .Some(case) {
+            let q = build_routes(case)?
+            assert q.sql == string(case, "sql")?
+            assert param_json(q.params) == json(field(case, "params")?)
+            assert q.coalesce == string(case, "coalesce")?
+            assert command_json(gateway.queries.read_command(q, version)) == json(field(case, "read")?)
+            assert commands_json(gateway.queries.write_commands(q, version, string(case, "rows")?, integer(case, "now")?)) == json(field(case, "put")?)
+            checked += 1
+        }
+        assert checked == 22
+    }
+}

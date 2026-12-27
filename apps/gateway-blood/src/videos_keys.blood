@@ -1,0 +1,371 @@
+/// Which credential makes a video, and the next one after it failed: `resolveProviderContext`, `resolveAlternateVideoKey` and
+/// `getVideoProviderAvailability` of `videos.ts`.
+namespace gateway.videos_keys
+
+/// Google's Vertex AI, whose videos go to a bucket: only credentials that reach it will do.
+priv const VERTEX: str = "google-vertex"
+priv const USUAL_LOCATION: str = "us-central1"
+
+/// Whose video it is.
+pub struct Search {
+    pub organization_id: str,
+    /// `credits`, `hybrid` or `api-keys`.
+    pub mode: str,
+    /// Canonical id.
+    pub model: str,
+    pub variant: gateway.credentials.Variant = .Default,
+    /// The provider the client named.
+    pub named: Option<str> = .None,
+}
+
+priv fn exemption(search: Search, provider: str) -> gateway.svc_keys.Exemption {
+    gateway.svc_keys.Exemption { named: if search.named is .Some(name) { name == provider } else { false } }
+}
+
+/// `ProviderContext`: a credential and where it leads.
+pub struct Held {
+    pub provider: str,
+    pub base_url: str,
+    /// Whether an organization has named the address, which is checked then.
+    pub is_tenant: bool = false,
+    pub credential: gateway.credentials.Credential,
+    /// The stored key.
+    pub row: Option<gateway.credentials.KeyRow> = .None,
+    pub vertex: Option<Vertex> = .None,
+    /// `envSources`: the settings that came from an override for the kind of organization.
+    pub sources: Option<gateway.value.Value> = .None,
+    /// `configIndex`: its place among the keys of the environment, 0 for a stored one of the platform.
+    pub place: Option<u64> = .None,
+}
+
+pub struct Vertex {
+    pub project: str,
+    pub location: str,
+    pub is_oauth: bool,
+}
+
+/// `usedMode === "api-keys"`.
+pub fn Held.is_own(held: Held) -> bool { held.credential.kind is .Own }
+
+/// `usedMode`.
+pub fn Held.mode(held: Held) -> str { if held.is_own() { "api-keys" } else { "credits" } }
+
+/// What a stored key has to have, looked up once so that rows can be judged without the desk.
+priv struct Demands {
+    model: str,
+    is_vertex: bool,
+    /// Where the provider usually is.
+    base: Option<str>,
+    /// `getAllowedVideoBaseUrls`.
+    bases: Vec<str>,
+    /// The project of the bucket.
+    storage_project: Option<str>,
+}
+
+priv fn demands(d: gateway.desk.Desk, provider: str, model: str) -> Demands {
+    let base: Option<str> = if d.catalogue.provider(provider) is .Some(known) { known.video_base.clone() } else { .None }
+    let bases: Vec<str> = []
+    if base is .Some(url) { bases.push(url.clone()) }
+    if from_list(d, provider, "baseUrl", .Default, 0) is .Some(url) { bases.push(url) }
+    Demands { model: model.clone(), is_vertex: provider == VERTEX, base, bases, storage_project: d.cfg.videos.storage_project.clone() }
+}
+
+/// `getProviderEnvValue`.
+priv fn from_list(d: gateway.desk.Desk, provider: str, setting: str, variant: gateway.credentials.Variant, index: u64) -> Option<str> {
+    let .Some(known) = d.catalogue.provider(provider) else { return .None }
+    let .Some(access) = known.credentials else { return .None }
+    let .Some(name) = gateway.credentials.entry(access.variables, setting) else { return .None }
+    d.cfg.environment.entry(name, variant, index)
+}
+
+/// The provider's own address, empty when it has none.
+priv fn Demands.usual(want: Demands) -> str { if want.base is .Some(url) { url.clone() } else { "" } }
+
+/// `getByokVideoKeyFilter`.
+priv fn Demands.admit_own(want: Demands, row: gateway.credentials.KeyRow) -> bool {
+    if !gateway.credentials.allows(row, want.model) || (row.base_url ?? want.base ?? "").is_empty() { return false }
+    if !want.is_vertex { return true }
+    let url = row.base_url ?? ""
+    (url.is_empty() || want.bases.contains(url)) && !(gateway.credentials.entry(row.options, "google_vertex_project_id") ?? "").is_empty()
+}
+
+/// `getManagedVideoCredentialFilter`.
+priv fn Demands.admit_managed(want: Demands, row: gateway.credentials.KeyRow) -> bool {
+    if !want.is_vertex { return true }
+    let url = gateway.credentials.entry(row.config, "baseUrl") ?? ""
+    if !url.is_empty() && !want.bases.contains(url) { return false }
+    let project = gateway.credentials.entry(row.config, "project") ?? ""
+    !project.is_empty() && (if want.storage_project is .Some(known) { project == known } else { true })
+}
+
+/// The filter of `listManagedVideoKeys`.
+priv fn Demands.admit_candidate(want: Demands, row: gateway.credentials.KeyRow) -> bool {
+    gateway.credentials.allows(row, want.model) && !(gateway.credentials.entry(row.config, "baseUrl") ?? want.usual()).is_empty() && want.admit_managed(row)
+}
+
+/// `getVideoExcludedConfigIndices`: entries of the variable whose address or project does not reach the bucket.
+priv fn barred_indexes(d: gateway.desk.Desk, provider: str, variant: gateway.credentials.Variant, want: Demands) -> Vec<u64> {
+    let barred: Vec<u64> = []
+    if !want.is_vertex { return barred }
+    let .Some(known) = d.catalogue.provider(provider) else { return barred }
+    let .Some(access) = known.credentials else { return barred }
+    let .Some(keys) = d.cfg.environment.variable(d.cfg.environment.key_variable(access), variant) else { return barred }
+    let index: u64 = 0
+    for part in keys.split(",") {
+        if part.trim().is_empty() { continue }
+        let url = from_list(d, provider, "baseUrl", variant, index)
+        let project = from_list(d, provider, "project", variant, index)
+        let is_elsewhere = url is .Some(found) && found != (want.base ?? "")
+        let is_foreign = project is .Some(found) && want.storage_project is .Some(own) && found != own
+        if is_elsewhere || is_foreign { barred.push(index) }
+        index += 1
+    }
+    barred
+}
+
+/// Credentials a video has failed on: `TriedVideoKeys`.
+pub struct Tried {
+    pub ids: Vec<str> = [],
+    pub indexes: Vec<u64> = [],
+}
+
+/// `resolveProviderContext`: the organization's own key if the project takes those and there is one, else the platform's.
+pub fn resolve(mut d: gateway.desk.Desk, provider: str, search: Search, tried: Tried) -> Held needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let want = demands(d, provider, search.model)
+    if search.mode != "credits" {
+        let asked = gateway.svc_keys.Search { scope: search.model.clone(), excluded: tried.ids.clone(), model: .Some(search.model.clone()), exemption: exemption(search, provider) }
+        if gateway.svc_keys.find_provider_key(mut d, search.organization_id, provider, asked, { row => want.admit_own(row) })? is .Some(row) {
+            return own(d, provider, want, row)?
+        }
+        if search.mode == "api-keys" {
+            gateway.svc_keys.assert_provider_keys_not_rate_limited(mut d, search.organization_id, provider, asked, { row => want.admit_own(row) })?
+            fail gateway.auth.Refusal {
+                status: 400,
+                message: "No API key set for provider: $provider. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.",
+            }
+        }
+    }
+    platform(mut d, provider, search, tried, want)?
+}
+
+/// `resolveByokVideoProviderContext`.
+priv fn own(d: gateway.desk.Desk, provider: str, want: Demands, row: gateway.credentials.KeyRow) -> Held needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let credential = gateway.svc_keys.read_provider_key(d, row)?
+    let vertex: Option<Vertex> = .None
+    if want.is_vertex {
+        let project = gateway.credentials.entry(row.options, "google_vertex_project_id") ?? ""
+        vertex = .Some(Vertex { project, location: USUAL_LOCATION.clone(), is_oauth: is_oauth(d, provider, credential) })
+    }
+    Held { provider: provider.clone(), base_url: row.base_url.clone() ?? want.usual(), is_tenant: !(row.base_url ?? "").is_empty(), credential, row: .Some(row.clone()), vertex }
+}
+
+priv fn is_oauth(d: gateway.desk.Desk, provider: str, credential: gateway.credentials.Credential) -> bool {
+    gateway.calls.vertex_token_type(d.catalogue.provider(provider), credential, d.cfg.environment) is .OAuth
+}
+
+/// `resolvePlatformVideoProviderContext`.
+priv fn platform(mut d: gateway.desk.Desk, provider: str, search: Search, tried: Tried, want: Demands) -> Held needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let barred = barred_indexes(d, provider, search.variant, want)
+    for index in tried.indexes { barred.push(index) }
+    let options = options_of(provider, search, tried)
+    options.excluded_indexes = move barred
+    let found = gateway.svc_keys.resolve_platform_credential_among(mut d, provider, options, { row => want.admit_managed(row) })?
+    let credential = found.credential.clone()
+    let known = d.catalogue.provider(provider)
+    let base_url = gateway.calls.setting(known, "baseUrl", credential, d.cfg.environment) ?? want.usual()
+    if base_url.is_empty() { fail no_base_url(provider) }
+    let vertex: Option<Vertex> = .None
+    if want.is_vertex {
+        let project = gateway.calls.setting(known, "project", credential, d.cfg.environment) ?? ""
+        if project.is_empty() { fail gateway.auth.Refusal { status: 500, message: "$provider project environment variable is required for video generation" } }
+        let location = gateway.calls.setting(known, "region", credential, d.cfg.environment) ?? USUAL_LOCATION
+        vertex = .Some(Vertex { project, location, is_oauth: is_oauth(d, provider, credential) })
+    }
+    let sources: Option<gateway.value.Value> = if found.row is .None { .Some(sources_of(d, provider, search.variant)) } else { .None }
+    let place: Option<u64> = .Some(credential.index)
+    Held { provider: provider.clone(), base_url, credential, row: found.row.clone(), vertex, sources, place }
+}
+
+priv fn options_of(provider: str, search: Search, tried: Tried) -> gateway.svc_keys.Options {
+    gateway.svc_keys.Options {
+        scope: search.model.clone(),
+        model: .Some(search.model.clone()),
+        variant: search.variant,
+        organization_id: .Some(search.organization_id.clone()),
+        excluded_ids: tried.ids.clone(),
+        exemption: exemption(search, provider),
+    }
+}
+
+/// `videoEnvSources`: which settings an override for this kind of organization replaces, as the job's row keeps it.
+priv fn sources_of(d: gateway.desk.Desk, provider: str, variant: gateway.credentials.Variant) -> gateway.value.Value {
+    let kind: str = match variant {
+        .Default => return .Object([]),
+        .Enterprise => "enterprise",
+        .Plans => "plans",
+    }
+    let fields: Vec<gateway.value.Field> = []
+    let .Some(known) = d.catalogue.provider(provider) else { return .Object([]) }
+    let .Some(access) = known.credentials else { return .Object([]) }
+    for (key, name) in [
+        ("apiKey", d.cfg.environment.key_variable(access)), ("baseUrl", gateway.credentials.entry(access.variables, "baseUrl") ?? ""),
+        ("tokenType", gateway.credentials.entry(access.variables, "tokenType") ?? ""),
+    ] {
+        if !name.is_empty() && d.cfg.environment.overrides(name, variant) { fields.push(gateway.value.named(key, .Text(kind.clone()))) }
+    }
+    .Object(move fields)
+}
+
+/// `resolveAlternateVideoKey`: the same provider with another credential, `None` when all have been tried.
+pub fn alternate(mut d: gateway.desk.Desk, failed: Held, mut tried: Tried, search: Search) -> Option<Held> needs { gateway.desk.Host } {
+    if failed.row is .Some(row) { tried.ids.push(row.id.clone()) } else { tried.indexes.push(failed.credential.index) }
+    let next = resolve(mut d, failed.provider, search, tried) catch {
+        gateway.auth.Refusal { .. } => return .None,
+        gateway.desk.Unavailable {} => {
+            gateway.desk.tell(d, gateway.journal.warn("Failed to resolve an alternate video credential").text("providerId", failed.provider).text("error", "the database does not answer"))
+            return .None
+        },
+    }
+    // Two stored keys can hold the same secret.
+    if next.credential.key == failed.credential.key { .None } else { .Some(next) }
+}
+
+pub const GONE: str = "The credential that created this draft is unavailable"
+
+priv fn gone() -> gateway.auth.Refusal { gateway.auth.Refusal { status: 400, message: GONE.clone() } }
+
+/// `resolveVideoDraftProviderContext`: the credential that rendered a draft, because the provider renders it again on the same
+/// account only.
+pub fn of_draft(mut d: gateway.desk.Desk, job: gateway.videos_job.Job, binding: Option<gateway.videos_pin.Binding>, search: Search) -> Held needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let provider = job.used_provider.clone()
+    let want = demands(d, provider, search.model)
+    if job.used_mode == "api-keys" {
+        let keys = gateway.svc_keys.list_eligible_provider_keys(mut d, job.organization_id, provider, { row => want.admit_own(row) })?
+        let .Some(at) = keys.find_index({ row => job.provider_key_id == .Some(row.id.clone()) }) else {
+            fail gateway.auth.Refusal { status: 400, message: "The API key that created this draft is unavailable" }
+        }
+        let row = keys[at].clone()
+        let base_url = row.base_url.clone() ?? want.usual()
+        let credential = gateway.svc_keys.read_provider_key(d, row)?
+        check_pin(d, binding, provider, base_url, credential.key, .Some(row.id.clone()))?
+        check_capacity(mut d, row, provider, search)?
+        credential.label = .None
+        // TypeScript checks the provider's own address here as well.
+        return Held { provider, base_url, is_tenant: true, credential, row: .Some(row), place: job.config_index }
+    }
+    if job.managed_provider_key_id is .Some(id) && !id.is_empty() {
+        let options = options_of(provider, search, Tried {})
+        options.is_fresh = true
+        let keys = gateway.svc_keys.list_managed_provider_key_candidates(mut d, provider, options, { row => row.id == id && want.admit_candidate(row) })?
+        let .Some(found) = keys.get_view(0) else { fail gone() }
+        let row = found.to_owned()
+        let base_url = gateway.credentials.entry(row.config, "baseUrl") ?? want.usual()
+        let credential = gateway.svc_keys.read_provider_key(d, row)?
+        if row.provider != provider { fail gone() }
+        check_pin(d, binding, provider, base_url, credential.key, .Some(row.id.clone()))?
+        check_capacity(mut d, row, provider, search)?
+        return Held { provider, base_url, credential, row: .Some(row), place: job.config_index }
+    }
+    let .Some(index) = job.config_index else { fail gone() }
+    if gateway.svc_keys.has_managed_provider_credential(mut d, provider, .Some(job.organization_id.clone()))? { fail gone() }
+    let sources: Option<gateway.value.Value> = .Some(sources_of(d, provider, search.variant))
+    let .Some(pinned) = binding else {
+        let credential = gateway.svc_keys.get_provider_env_at(d, provider, search.variant, index)?
+        let base_url = from_list(d, provider, "baseUrl", search.variant, index) ?? want.usual()
+        if base_url.is_empty() { fail no_base_url(provider) }
+        return Held { provider, base_url, credential, sources, place: .Some(index) }
+    }
+    // The list may have changed since, so the key is found by its fingerprint.
+    let at: u64 = 0
+    while (try gateway.svc_keys.get_provider_env_at(d, provider, search.variant, at)) is .Ok(credential) {
+        let base_url = from_list(d, provider, "baseUrl", search.variant, at) ?? want.usual()
+        if !base_url.is_empty() && pinned.fits(provider, base_url, credential.key, .None, d.cfg.hash_secrets) { return Held { provider, base_url, credential: credential.clone(), sources, place: .Some(at) } }
+        at += 1
+    }
+    fail gone()
+}
+
+priv fn no_base_url(provider: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status: 500, message: "Base URL environment variable is required for $provider provider" } }
+
+priv fn check_pin(d: gateway.desk.Desk, binding: Option<gateway.videos_pin.Binding>, provider: str, base_url: str, token: str, key_id: Option<str>) fails { gateway.auth.Refusal } {
+    if binding is .Some(pinned) && !pinned.fits(provider, base_url, token, key_id, d.cfg.hash_secrets) { fail gone() }
+}
+
+/// `assertVideoDraftKeyCapacity`.
+priv fn check_capacity(mut d: gateway.desk.Desk, row: gateway.credentials.KeyRow, provider: str, search: Search) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let waits = gateway.svc_keys.get_rate_limited_provider_keys(mut d, [row.clone()], exemption(search, provider), .Some(search.model.clone()))
+    if !waits.is_empty() { fail all_limited(waits) }
+}
+
+/// Whether a provider can be asked now, and when not, the seconds until each key that is at a cap has room again.
+pub struct Availability {
+    pub is_available: bool,
+    pub waits: Vec<(str, u64)> = [],
+}
+
+/// `getVideoProviderAvailability`.
+pub fn availability(mut d: gateway.desk.Desk, provider: str, search: Search) -> Availability needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let want = demands(d, provider, search.model)
+    let found = Availability { is_available: false }
+    if search.mode != "credits" {
+        let keys = gateway.svc_keys.list_eligible_provider_keys(mut d, search.organization_id, provider, { row => want.admit_own(row) })?
+        weigh(mut d, mut found, keys, exemption(search, provider), search.model)
+    }
+    if found.is_available || search.mode == "api-keys" { return found }
+    let options = options_of(provider, search, Tried {})
+    let keys = gateway.svc_keys.list_managed_provider_key_candidates(mut d, provider, options, { row => want.admit_candidate(row) })?
+    weigh(mut d, mut found, keys, exemption(search, provider), search.model)
+    if !found.is_available && !gateway.svc_keys.has_managed_provider_credential(mut d, provider, .Some(search.organization_id.clone()))? {
+        found.is_available = has_variables(d, provider, search.variant, want)
+    }
+    found
+}
+
+/// Notes whether one of the keys has room.
+priv fn weigh(mut d: gateway.desk.Desk, mut found: Availability, keys: Vec<gateway.credentials.KeyRow>, exempt: gateway.svc_keys.Exemption, model: str) needs { gateway.desk.Host } {
+    let waits = gateway.svc_keys.get_rate_limited_provider_keys(mut d, keys, exempt, .Some(model.clone()))
+    if waits.len() < keys.len() { found.is_available = true } else { found.waits.append_move(move waits) }
+}
+
+/// `hasVideoEnvConfiguration`.
+priv fn has_variables(d: gateway.desk.Desk, provider: str, variant: gateway.credentials.Variant, want: Demands) -> bool needs { gateway.desk.Host } {
+    let picked: Option<gateway.credentials.Credential> = (try gateway.svc_keys.get_provider_env(d, provider, variant, "", barred_indexes(d, provider, variant, want))).ok()
+    let .Some(credential) = picked else { return false }
+    if (from_list(d, provider, "baseUrl", variant, credential.index) ?? want.usual()).is_empty() { return false }
+    !want.is_vertex || from_list(d, provider, "project", variant, credential.index) is .Some(_)
+}
+
+/// `assertVideoKeysNotRateLimited`: the refusal when every key that could serve is at a cap.
+pub fn all_limited(waits: Vec<(str, u64)>) -> gateway.auth.Refusal {
+    let seconds: Vec<(u64, u64)> = []
+    for at in 0..waits.len() { seconds.push((at, waits[at].1)) }
+    gateway.svc_keys.at_cap(gateway.auth.Refusal { status: 429, message: "All eligible video credentials are at their configured rate limit. Please try again later." }, seconds)
+}
+
+/// How a request is sent with the credential. `output_uri` is where the platform's own videos of Vertex go.
+pub fn access_of(d: gateway.desk.Desk, held: Held, request_id: str, output_uri: Option<str>) -> gateway.videos_bodies.Access fails { gateway.auth.Refusal } {
+    let headers: Vec<(str, str)> = []
+    if d.catalogue.provider(held.provider) is .Some(known) {
+        headers = known.call.headers_for(held.credential.key, gateway.calls.About { request_id: request_id.clone() })
+    }
+    let vertex: Option<gateway.videos_bodies.Vertex> = .None
+    if held.vertex is .Some(place) {
+        let project = place.project.clone()
+        if output_uri is .Some(_) {
+            let .Some(storage) = d.cfg.videos.storage_project else {
+                fail gateway.auth.Refusal { status: 500, message: "GOOGLE_CLOUD_PROJECT environment variable is required for vertex-compatible video output storage" }
+            }
+            project = storage.clone()
+        }
+        vertex = .Some(gateway.videos_bodies.Vertex { project, location: place.location.clone(), is_oauth: place.is_oauth, output_uri: output_uri.clone() })
+    }
+    gateway.videos_bodies.Access {
+        provider: held.provider.clone(),
+        base_url: held.base_url.clone(),
+        token: held.credential.key.clone(),
+        request_id: request_id.clone(),
+        headers,
+        vertex,
+        forwards_identifier: !held.is_own() && held.credential.forwards_safety_identifier,
+    }
+}

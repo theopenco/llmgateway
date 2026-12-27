@@ -1418,6 +1418,7 @@ export const googleModels = [
 		providers: [
 			{
 				providerId: "google-ai-studio",
+				midConversationTools: true,
 				externalId: "gemini-3.8-flash",
 				serviceTiers: ["flex", "priority"],
 				inputPrice: "1.5e-6",
@@ -1596,6 +1597,7 @@ export const googleModels = [
 		providers: [
 			{
 				providerId: "google-ai-studio",
+				midConversationTools: true,
 				externalId: "gemini-4-carbon",
 				serviceTiers: ["flex", "priority"],
 				inputPrice: "4e-6",
@@ -1684,6 +1686,7 @@ export const googleModels = [
 		providers: [
 			{
 				providerId: "google-ai-studio",
+				midConversationTools: true,
 				externalId: "gemini-4-hydrogen",
 				serviceTiers: ["flex", "priority"],
 				inputPrice: "1.5e-6",
@@ -1766,6 +1769,7 @@ export const googleModels = [
 		providers: [
 			{
 				providerId: "google-ai-studio",
+				midConversationTools: true,
 				externalId: "gemini-4-neon",
 				serviceTiers: ["flex", "priority"],
 				inputPrice: "3e-6",
@@ -1850,6 +1854,7 @@ export const googleModels = [
 		providers: [
 			{
 				providerId: "google-ai-studio",
+				midConversationTools: true,
 				externalId: "gemini-helium",
 				serviceTiers: ["flex", "priority"],
 				inputPrice: "1.5e-6",

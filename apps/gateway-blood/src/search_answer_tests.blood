@@ -1,0 +1,118 @@
+namespace gateway.search_tests
+
+/// Recorded by `golden/search/answers.mjs`.
+priv const ANSWERS: str = "testdata/search-answers.json"
+
+priv fn searching(forced: bool) -> gateway.types.ChatRequest {
+    gateway.types.ChatRequest { model: "m", messages_json: "[]", prompt_text: "", stream: true, search: .Some(gateway.search.Tool { forced }) }
+}
+
+/// What the client gets as the message of a whole answer.
+priv fn message_of(reply: gateway.completion.Reply, label: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let meta = gateway.completion.Meta {
+        request_id: ""
+        log_id: ""
+        organization_id: ""
+        project_id: ""
+        label: label.clone()
+        requested_model: ""
+        used_model: ""
+        used_provider: ""
+        routing: "[]"
+    }
+    gateway.completion.push(mut out, reply, meta, gateway.types.Costs {})
+    let doc = std.json.Doc.parse_bytes(out) catch { std.json.Bad { .. } => return "no JSON" }
+    let .Some(choices) = doc.root().get("choices") else { return "no choices" }
+    let .Some(choice) = choices.at(0) else { return "no choice" }
+    let .Some(message) = choice.get("message") else { return "no message" }
+    gateway.completion.printed(message)
+}
+
+/// The deltas of a stream's first `count` events for the client, one a line.
+priv fn deltas_of(client: [u8], count: u64) -> str {
+    let found: str = ""
+    let left = count
+    for line in std.text.from_utf8_lossy(client).lines() {
+        if left == 0 { break }
+        if !line.starts_with("data: {") { continue }
+        let json: view str = line[6..]
+        let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => continue }
+        let .Some(choices) = doc.root().get("choices") else { continue }
+        let .Some(choice) = choices.at(0) else { continue }
+        let .Some(delta) = choice.get("delta") else { continue }
+        found.push(gateway.completion.printed(delta))
+        found.push("\n")
+        left -= 1
+    }
+    found
+}
+
+test "answers with a search reach the client and the bill as from TypeScript" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue()?
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(ANSWERS)?)?
+        let root = doc.root()
+        let .Some(cases) = root.get("cases") else { fail Broken {} }
+        let now_ms: i64 = 1_700_000_000_123
+        let wrong: str = ""
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let label = gateway.completion_tests.text(case, "label")
+            let route = route_to(catalogue, label)?
+            let wire = match route.mapping.wire {
+                .Anthropic => "anthropic",
+                .Google => "google",
+                .Responses => "responses",
+                .Agent => "agent",
+                _ => "openai",
+            }
+            let billed = if case.get("count") is .Some(node) { node.as_u64() ?? 0 } else { 0 }
+            if case.get("answer") is .Some(index) {
+                let req = searching(gateway.completion.is_truthy(case.get("forced")))
+                let .Some(given) = root.get("whole") else { fail Broken {} }
+                let .Some(list) = given.get(wire) else { fail Broken {} }
+                let .Some(answer) = list.at(index.as_u64() ?? 0) else { fail Broken {} }
+                let name = "$label answer ${index.as_u64() ?? 0}"
+                let read = try gateway.wire.read(gateway.completion.printed(answer), route, now_ms, 7)
+                match move read {
+                    .Ok(own) => {
+                        let reply = own
+                        if gateway.completion.is_truthy(case.get("found")) && root.get("found") is .Some(found) { reply = reply.with_citations(gateway.completion.printed(found)) }
+                        let message = message_of(reply, label)
+                        let want = gateway.completion_tests.text(case, "message")
+                        if message != want { wrong.push("$name\n got: $message\nwant: $want\n") }
+                        let count = gateway.search.counted(req, route.mapping.search, reply.web_searches)
+                        if count != billed { wrong.push("$name: $count searches, not $billed\n") }
+                    },
+                    .Err(fault) => wrong.push("$name: $fault\n"),
+                }
+                continue
+            }
+            let .Some(index) = case.get("stream") else { fail Broken {} }
+            let .Some(given) = root.get("streams") else { fail Broken {} }
+            let .Some(list) = given.get(wire) else { fail Broken {} }
+            let .Some(events) = list.at(index.as_u64() ?? 0) else { fail Broken {} }
+            let name = "$label stream ${index.as_u64() ?? 0}"
+            let s = gateway.stream.Stream.for_route(searching(false), route)
+            s.now_ms = now_ms
+            let client = std.bytes.Bytes.new()
+            let each = events.elems()
+            while each.next(events) is .Some(event) { let _ = gateway.stream.feed(mut s, "data: ${gateway.completion.printed(event)}\n\n", mut client) }
+            let _ = gateway.stream.end(mut s, mut client)
+            if s.fault is .Some(fault) { wrong.push("$name: $fault\n") }
+            let want: str = ""
+            let .Some(deltas) = case.get("deltas") else { fail Broken {} }
+            let lines = deltas.elems()
+            while lines.next(deltas) is .Some(delta) {
+                want.push(delta.as_str() ?? "")
+                want.push("\n")
+            }
+            let got = deltas_of(client, deltas.len())
+            if got != want { wrong.push("$name\n got: $got\nwant: $want\n") }
+            if s.web_searches != billed { wrong.push("$name: ${s.web_searches} searches, not $billed\n") }
+        }
+        if wrong != "" { std.test.fail_msg(wrong) }
+        assert cases.len() > 100
+    }
+}

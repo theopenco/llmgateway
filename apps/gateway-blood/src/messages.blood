@@ -1,0 +1,482 @@
+/// What the parts of `POST /v1/messages` share: Anthropic's errors, thinking blocks, and pieces of JavaScript.
+///
+/// `messages_request` makes a chat of a request, `messages_answer` and `messages_stream` turn what the chat
+/// answers into Anthropic's format. `anthropic*` is the other direction: it speaks to providers.
+namespace gateway.messages
+
+/// The field with which the inner chat tells the status of an error at the start of a stream.
+pub const STATUS_FIELD: str = "llmgateway_http_status"
+
+pub const THINKING_FORMAT: str = "anthropic-claude-v1"
+
+/// Something TypeScript answers by throwing. `is_known` when its message reaches the client.
+pub struct Fault {
+    pub status: u64 = 500,
+    pub message: str,
+    pub is_known: bool = true,
+}
+
+/// What reading a property of something without any throws.
+pub fn no_property(name: str) -> Fault { Fault { message: "Cannot read properties of null (reading '$name')", is_known: false } }
+
+/// How JSON is read here. TypeScript refuses requests that nest deeper. Half a character is marked before, so nothing is replaced.
+pub const JSON: std.json.ParseOptions = std.json.ParseOptions { max_depth: 256, surrogates: .Replace }
+
+/// Puts the halves of characters behind `from` back, when what was read had to be marked for `gateway.halves`.
+pub fn settle(mut out: std.bytes.Bytes, from: u64, is_marked: bool) { if is_marked { gateway.value.settle(mut out, from) } }
+
+/// Appends a text escaped as in JSON, without quotes.
+pub fn push_escaped(mut out: std.bytes.Bytes, text: [u8]) {
+    let from: u64 = 0
+    let at = std.json.find_escape(text, 0)
+    while at < text.len() {
+        out.push_bytes(text[from..at])
+        let c = text[at]
+        let short: view str = match c {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            8 => "\\b",
+            9 => "\\t",
+            10 => "\\n",
+            12 => "\\f",
+            13 => "\\r",
+            _ => "",
+        }
+        if short.len() > 0 {
+            out.push_str(short)
+        } else if c < 32 {
+            out.push_str("\\u")
+            out.push_hex(c.to_u64(), 4, .Lower)
+        } else {
+            out.push_byte(c)
+        }
+        from = at + 1
+        at = std.json.find_escape(text, from)
+    }
+    out.push_bytes(text[from..])
+}
+
+/// Appends `String(value)` as a part of a JSON text.
+pub fn push_as_text(mut out: std.bytes.Bytes, value: Option<std.json.DocNode>) {
+    let .Some(node) = value else {
+        out.push_str("undefined")
+        return
+    }
+    match node.kind() {
+        .Str => if node.as_str_bytes() is .Some(text) { push_escaped(mut out, text) },
+        .Object => out.push_str("[object Object]"),
+        .Array => {
+            let items = node.elems()
+            let first = true
+            while items.next(node) is .Some(item) {
+                if !first { out.push_byte(',') }
+                first = false
+                if !item.is_null() { push_as_text(mut out, .Some(item)) }
+            }
+        },
+        .Number => {
+            let x = node.as_f64() ?? std.f64.INFINITY
+            if x.is_finite() { gateway.js.push_number(mut out, x) } else { out.push_str("Infinity") }
+        },
+        _ => gateway.completion.push_value(mut out, node),
+    }
+}
+
+/// `value ?? 0` as JSON.
+pub fn push_or_zero(mut out: std.bytes.Bytes, value: Option<std.json.DocNode>) {
+    if value is .Some(node) && !node.is_null() { gateway.completion.push_value(mut out, node) } else { out.push_byte('0') }
+}
+
+/// `value ?? 0` as a number to compute with.
+pub fn number_of(value: Option<std.json.DocNode>) -> f64 {
+    let .Some(node) = value else { return 0.0 }
+    match node.kind() {
+        .Null => 0.0,
+        .Bool => if node.as_bool() ?? false { 1.0 } else { 0.0 },
+        .Number => node.as_f64() ?? std.f64.INFINITY,
+        .Str => {
+            let text = gateway.completion.trimmed(node.as_str_bytes() ?? [])
+            if text.len() == 0 { return 0.0 }
+            let doc = std.json.Doc.parse_bytes(text) catch { std.json.Bad { .. } => return std.f64.NAN }
+            if doc.root().is_number() { doc.root().as_f64() ?? std.f64.INFINITY } else { std.f64.NAN }
+        },
+        _ => std.f64.NAN,
+    }
+}
+
+/// `value === text`.
+pub fn says(node: std.json.DocNode, key: str, text: str) -> bool {
+    let .Some(found) = node.get(key) else { return false }
+    if found.as_str_bytes() is .Some(bytes) { std.bytes.eq(bytes, text) } else { false }
+}
+
+/// `node?.[key]` when it is a text.
+pub fn text_in(node: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { node } {
+    let .Some(found) = node.get(key) else { return .None }
+    if found.is_str() { .Some(found) } else { .None }
+}
+
+/// `node[first] ?? node[second]`.
+pub fn either(node: std.json.DocNode, first: str, second: str) -> Option<std.json.DocNode> from { node } {
+    if gateway.completion.present(node, first) is .Some(found) { return .Some(found) }
+    gateway.completion.present(node, second)
+}
+
+/// `node[0]`.
+pub fn first_of(node: std.json.DocNode) -> Option<std.json.DocNode> from { node } { if node.is_array() { node.at(0) } else { node.get("0") } }
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// The `error.type` Anthropic has for a status.
+pub fn error_type(status: u64) -> view str from {} {
+    match status {
+        400 => "invalid_request_error",
+        401 => "authentication_error",
+        402 => "billing_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        408 | 504 => "timeout_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        529 => "overloaded_error",
+        _ => if status >= 500 { "api_error" } else { "invalid_request_error" },
+    }
+}
+
+/// `buildAnthropicErrorBody`. `message` and `details` are JSON.
+pub fn push_error(mut out: std.bytes.Bytes, kind: [u8], message: [u8], details: [u8]) {
+    out.push_str("{\"type\":\"error\",\"error\":{\"type\":")
+    gateway.js.push_bytes(mut out, kind)
+    out.push_str(",\"message\":")
+    out.push_bytes(message)
+    if details.len() > 0 {
+        out.push_str(",\"details\":")
+        out.push_bytes(details)
+    }
+    out.push_str("}}")
+}
+
+/// The body of an error of the gateway's own.
+pub fn error_body(status: u64, message: str) -> std.bytes.Bytes {
+    let text = std.bytes.Bytes.with_capacity(message.len() + 2)
+    gateway.js.push_str(mut text, message)
+    let out = std.bytes.Bytes.with_capacity(message.len() + 80)
+    push_error(mut out, error_type(status), text, [])
+    out
+}
+
+/// The words of an error, message and details as JSON. No details are empty.
+pub struct Words {
+    pub kind: str = "api_error",
+    pub message: std.bytes.Bytes,
+    pub details: std.bytes.Bytes,
+}
+
+/// `extractAnthropicErrorDetails(body)` as JSON.
+pub fn details_of(body: std.json.DocNode) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if body.get("error") is .Some(error) && error.get("details") is .Some(details) && details.is_object() {
+        gateway.completion.push_value(mut out, details)
+    }
+    out
+}
+
+/// `buildAnthropicErrorEvent(chunk)`, for a chunk without its [[STATUS_FIELD]] when `is_leading`.
+pub fn words_of(chunk: std.json.DocNode, is_leading: bool, is_marked: bool) -> Words {
+    let words = Words { message: std.bytes.Bytes.new(), details: details_of(chunk) }
+    let error = chunk.get("error")
+    if error is .Some(inner) && (inner.is_object() || inner.is_array()) {
+        if says(chunk, "type", "error") {
+            if text_in(inner, "type") is .Some(kind) && kind.len() > 0 { words.kind = kind.as_str() ?? "" }
+        } else {
+            words.kind = known_type(either(inner, "type", "code"))
+        }
+        let said = inner.get("message")
+        if said is .Some(message) && message.is_str() {
+            gateway.completion.push_value(mut words.message, message)
+        } else {
+            push_printed(mut words.message, gateway.value.from_node(inner), is_marked)
+        }
+    } else if chunk.is_str() {
+        gateway.completion.push_value(mut words.message, chunk)
+    } else {
+        let whole: gateway.value.Value = match move gateway.value.from_node(chunk) {
+            .Object(fields) => {
+                let kept = move fields
+                if is_leading { gateway.value.drop_key(mut kept, STATUS_FIELD) }
+                .Object(move kept)
+            },
+            other => other,
+        }
+        push_printed(mut words.message, whole, is_marked)
+    }
+    settle(mut words.message, 0, is_marked)
+    settle(mut words.details, 0, is_marked)
+    words
+}
+
+/// A value as the JSON of a text with its JSON.
+priv fn push_printed(mut out: std.bytes.Bytes, value: gateway.value.Value, is_marked: bool) {
+    let printed = std.bytes.Bytes.new()
+    gateway.value.push(mut printed, value)
+    settle(mut printed, 0, is_marked)
+    gateway.js.push_bytes(mut out, printed)
+}
+
+/// `mapInternalErrorTypeToAnthropic`.
+priv fn known_type(value: Option<std.json.DocNode>) -> str {
+    let .Some(node) = value else { return "api_error" }
+    let name = node.as_str() ?? ""
+    match name {
+        "client_error" => "invalid_request_error",
+        "upstream_timeout" => "timeout_error",
+        "invalid_request_error" | "authentication_error" | "billing_error" | "permission_error" | "not_found_error" | "request_too_large" | "rate_limit_error"
+            | "timeout_error" | "overloaded_error" => name,
+        _ => "api_error",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thinking
+// ---------------------------------------------------------------------------
+
+/// `anthropic:` in front of a signature the Messages API itself issued.
+priv const NATIVE: str = "anthropic:"
+
+/// `exposeAnthropicThinkingBlock` for a signature or redacted payload.
+pub fn exposed(opaque: [u8]) -> [u8] from { opaque } {
+    if opaque.len() > NATIVE.len() && std.bytes.starts_with(opaque, NATIVE) { opaque[NATIVE.len()..] } else { opaque }
+}
+
+/// Whether a signature names the provider that issued it: `/^[a-z][a-z0-9-]*:/`.
+pub fn is_sealed(opaque: [u8]) -> bool {
+    for at in 0..opaque.len() {
+        let c = opaque[at]
+        if c == ':' { return at > 0 }
+        let is_letter = c >= 'a' && c <= 'z'
+        if !is_letter && (at == 0 || !((c >= '0' && c <= '9') || c == '-')) { return false }
+    }
+    false
+}
+
+/// A signed or redacted block in `reasoning_details`.
+@derive(Copy)
+pub enum Signed {
+    Thinking { text: Option<std.json.DocNode>, signature: std.json.DocNode },
+    Redacted { data: std.json.DocNode },
+}
+
+/// `fromAnthropicReasoningDetail`.
+pub fn signed_of(detail: std.json.DocNode) -> Option<Signed> from { detail } fails { Fault } {
+    if detail.is_null() { fail no_property("format") }
+    if !says(detail, "format", THINKING_FORMAT) { return .None }
+    if says(detail, "type", "reasoning.text") && detail.get("signature") is .Some(signature) && signature.is_str() {
+        return .Some(Signed.Thinking { text: gateway.completion.present(detail, "text"), signature })
+    }
+    if says(detail, "type", "reasoning.encrypted") && detail.get("data") is .Some(data) && data.is_str() { return .Some(Signed.Redacted { data }) }
+    .None
+}
+
+/// A signature or payload as the client sees it, in JSON.
+pub fn push_exposed(mut out: std.bytes.Bytes, opaque: std.json.DocNode) { gateway.js.push_bytes(mut out, exposed(opaque.as_str_bytes() ?? [])) }
+
+// ---------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------
+
+/// `determineStopReason`.
+pub fn stop_reason(finish: Option<std.json.DocNode>, refused: bool) -> view str from {} {
+    let reason = if finish is .Some(node) { node.as_str() ?? "" } else { "" }
+    match reason {
+        "length" => "max_tokens",
+        "tool_calls" => "tool_use",
+        "content_filter" => "refusal",
+        _ => if refused { "refusal" } else { "end_turn" },
+    }
+}
+
+/// Anthropic's id for a message with the id `id`.
+pub fn push_message_id(mut out: std.bytes.Bytes, id: Option<std.json.DocNode>, mut entropy: gateway.ids.Entropy) needs { std.sys.Random } {
+    let text: [u8] = if id is .Some(node) { node.as_str_bytes() ?? [] } else { [] }
+    if text.len() == 0 {
+        out.push_str("\"msg_")
+        out.push_str(gateway.ids.uuid(mut entropy))
+        out.push_byte('"')
+        return
+    }
+    if std.bytes.starts_with(text, "msg_") {
+        gateway.js.push_bytes(mut out, text)
+        return
+    }
+    out.push_str("\"msg_")
+    push_escaped(mut out, if std.bytes.starts_with(text, "chatcmpl-") || std.bytes.starts_with(text, "chatcmpl_") { text[9..] } else { text })
+    out.push_byte('"')
+}
+
+/// Appends the counts of `usage` as Anthropic names them, from the brace on and without the last one.
+pub fn push_usage(mut out: std.bytes.Bytes, usage: std.json.DocNode) {
+    match gateway.completion.present(usage, "prompt_tokens_details") {
+        .Some(details) => push_counts(
+            mut out
+            usage
+            gateway.completion.present(details, "cached_tokens")
+            either(details, "cache_write_tokens", "cache_creation_tokens")
+            details.get("cache_creation")
+        ),
+        .None => push_counts(mut out, usage, .None, .None, .None),
+    }
+}
+
+/// [[push_usage]] when nothing was counted.
+pub const NO_USAGE: str = "{\"input_tokens\":0,\"output_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0"
+
+priv fn push_counts(mut out: std.bytes.Bytes, usage: std.json.DocNode, read: Option<std.json.DocNode>, written: Option<std.json.DocNode>, split: Option<std.json.DocNode>) {
+    let fresh = number_of(usage.get("prompt_tokens")) - number_of(read) - number_of(written)
+    out.push_str("{\"input_tokens\":")
+    gateway.js.push_number(mut out, if fresh < 0.0 { 0.0 } else { fresh })
+    out.push_str(",\"output_tokens\":")
+    push_or_zero(mut out, usage.get("completion_tokens"))
+    out.push_str(",\"cache_creation_input_tokens\":")
+    push_or_zero(mut out, written)
+    out.push_str(",\"cache_read_input_tokens\":")
+    push_or_zero(mut out, read)
+    if split is .Some(node) && gateway.completion.is_truthy(split) && number_of(written) > 0.0 {
+        out.push_str(",\"cache_creation\":{\"ephemeral_5m_input_tokens\":")
+        push_or_zero(mut out, node.get("ephemeral_5m_input_tokens"))
+        out.push_str(",\"ephemeral_1h_input_tokens\":")
+        push_or_zero(mut out, node.get("ephemeral_1h_input_tokens"))
+        out.push_byte('}')
+    }
+}
+
+/// Appends what the request cost, behind [[push_usage]].
+pub fn push_costs(mut out: std.bytes.Bytes, node: std.json.DocNode) {
+    if node.get("cost") is .Some(cost) && cost.is_number() {
+        out.push_str(",\"cost\":")
+        gateway.completion.push_value(mut out, cost)
+    }
+    if node.get("cost_details") is .Some(details) && gateway.completion.is_truthy(.Some(details)) {
+        out.push_str(",\"cost_details\":")
+        gateway.completion.push_value(mut out, details)
+    }
+}
+
+/// The searches and fetches of a turn that Anthropic counts (`serverToolUsage`).
+@derive(Copy)
+pub struct Searches {
+    pub web: u64 = 0,
+    pub fetched: u64 = 0,
+}
+
+/// Counts a block the provider itself returned.
+pub fn Searches.add(mut s: Searches, block: std.json.DocNode) {
+    let .Some(content) = block.get("content") else { return }
+    if says(block, "type", "web_search_tool_result") && content.is_array() {
+        s.web += 1
+    } else if says(block, "type", "web_fetch_tool_result") && says(content, "type", "web_fetch_result") {
+        s.fetched += 1
+    }
+}
+
+pub fn Searches.push(s: Searches, mut out: std.bytes.Bytes) {
+    if s.web == 0 && s.fetched == 0 { return }
+    out.push_str(",\"server_tool_use\":{\"web_search_requests\":")
+    out.push_u64(s.web)
+    if s.fetched > 0 {
+        out.push_str(",\"web_fetch_requests\":")
+        out.push_u64(s.fetched)
+    }
+    out.push_byte('}')
+}
+
+/// The results of a search as Anthropic lists them, rebuilt from the citations of another provider. Empty when
+/// there are none that `seen` does not have yet.
+pub fn search_results(annotations: std.json.DocNode, mut seen: Names) -> std.bytes.Bytes needs { std.sys.Random } {
+    let out = std.bytes.Bytes.new()
+    let items = annotations.elems()
+    while items.next(annotations) is .Some(item) {
+        if !says(item, "type", "url_citation") { continue }
+        let .Some(cited) = item.get("url_citation") else { continue }
+        let .Some(address) = text_in(cited, "url") else { continue }
+        let url = address.as_str_bytes() ?? []
+        let title = url
+        if text_in(cited, "title") is .Some(name) && name.len() > 0 { title = name.as_str_bytes() ?? [] }
+        let key = std.bytes.Bytes.with_capacity(url.len() + title.len() + 1)
+        key.push_bytes(url)
+        key.push_byte('\n')
+        key.push_bytes(title)
+        let known = seen.len()
+        let _ = seen.add(key.into_str_lossy())
+        if seen.len() == known { continue }
+        out.push_byte(if out.is_empty() { '[' } else { ',' })
+        out.push_str("{\"type\":\"web_search_result\",\"url\":")
+        gateway.js.push_bytes(mut out, url)
+        out.push_str(",\"title\":")
+        gateway.js.push_bytes(mut out, title)
+        out.push_str(",\"encrypted_content\":\"\",\"page_age\":null}")
+    }
+    if !out.is_empty() { out.push_byte(']') }
+    out
+}
+
+/// Anthropic's id for a search, without hyphens.
+pub fn search_id(mut entropy: gateway.ids.Entropy) -> str needs { std.sys.Random } { "srvtoolu_${gateway.ids.uuid(mut entropy).replace("-", "")}" }
+
+/// Whether an answer of the inner chat passes this header on (`forwardRateLimitHeaders`).
+pub fn is_limit_header(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "retry-after" { return true }
+    let rest: view str = if lower.starts_with("x-") { lower[2..] } else { lower }
+    if !rest.starts_with("ratelimit") { return false }
+    if rest.len() == 9 { return true }
+    if rest.len() == 10 || rest.byte(9) != '-' { return false }
+    for at in 10..rest.len() { if rest.byte(at) < 'a' || rest.byte(at) > 'z' { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------
+
+/// Names from a request, each once and in order. Few are compared one by one, many are looked up in a map that
+/// nobody can slow down with names picked for it.
+pub struct Names {
+    priv list: Vec<str> = [],
+    priv places: Option<std.SecureMap<str, u64>> = .None,
+}
+
+priv const FEW: u64 = 16
+
+pub fn Names.new() -> Names { Names {} }
+
+pub fn Names.len(n: Names) -> u64 { n.list.len() }
+
+pub fn Names.find(n: Names, name: str) -> Option<u64> {
+    if n.places is .Some(map) { return map.get_cloned_str(name) }
+    for at in 0..n.list.len() { if n.list[at] == name { return .Some(at) } }
+    .None
+}
+
+/// Where the name is, behind all others when it is new.
+pub fn Names.add(mut n: Names, move name: str) -> u64 needs { std.sys.Random } {
+    if n.find(name) is .Some(at) { return at }
+    let at = n.list.len()
+    if n.places is .None && at >= FEW {
+        let map = std.SecureMap.new<str, u64>() catch { std.sys.IoError { .. } => return keep(mut n, move name) }
+        for i in 0..at { map.insert(n.list[i].clone(), i) }
+        n.places = .Some(move map)
+    }
+    if move std.mem.take(mut n.places) is .Some(map) {
+        let places = move map
+        places.insert(name.clone(), at)
+        n.places = .Some(move places)
+    }
+    keep(mut n, move name)
+}
+
+priv fn keep(mut n: Names, move name: str) -> u64 {
+    n.list.push(move name)
+    n.list.len() - 1
+}

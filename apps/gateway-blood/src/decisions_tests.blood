@@ -1,0 +1,218 @@
+/// Checks whole requests to `/v1/decisions` and `/v1/systemone` against testdata/decisions-cases.json, which the compiled
+/// TypeScript produced: refusals, what the provider is sent, and what its answer becomes for the client and the log.
+namespace gateway.decisions_tests
+
+priv fn cells(value: Option<view gateway.value.Value>) -> Vec<gateway.value.Value> { if value is .Some(.List(items)) { items.clone() } else { [] } }
+
+priv fn json(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+priv fn json_at(value: gateway.value.Value, key: str) -> str { json(gateway.value.or_null(gateway.value.get(value, key))) }
+
+/// `<<A*9>>` stands for nine letters.
+priv fn unfolded(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let rest: str = text.clone()
+    while (try rest.find("<<")).ok() is .Some(at) {
+        let end = at + (rest[at..].find(">>") ?? 0)
+        let star = at + (rest[at..].find("*") ?? 0)
+        if end <= star { break }
+        let count = gateway.js.number_of(rest[(star + 1)..end]).to_u64()
+        out.push_str(rest[..at])
+        // Some are millions.
+        let run: str = ""
+        for _ in 0..std.num.min(count, 1_000) { run.push(rest[(at + 2)..star]) }
+        for _ in 0..count / 1_000 { out.push_str(run) }
+        for _ in 0..count % 1_000 { out.push_str(rest[(at + 2)..star]) }
+        rest = rest[(end + 2)..].clone()
+    }
+    out.push_str(rest)
+    out.into_str_lossy()
+}
+
+/// What a request came to.
+priv struct Outcome {
+    /// The client's answer.
+    answer: str,
+    asked: str = "null",
+    row: Option<gateway.value.Value> = .None,
+}
+
+priv fn refused(status: u16, message: str) -> Outcome {
+    Outcome { answer: json(.List([.Number(status.to_f64()), .Object([gateway.value.named("refused", .Text(message.clone()))])])) }
+}
+
+priv fn answered(status: u64, body: std.bytes.Bytes) -> str { "[$status,${body.to_str() ?? ""}]" }
+
+/// `count` names as the generator makes them.
+priv fn names(count: u64) -> Vec<str> {
+    let found: Vec<str> = []
+    for i in 0..count {
+        let digits = "$i"
+        let pad: str = ""
+        for _ in digits.len()..12 { pad.push("0") }
+        found.push("image-00000000-0000-4000-8000-$pad$digits")
+    }
+    found
+}
+
+/// Loads pictures that are in the request themselves.
+priv fn load(mut album: gateway.decisions_pictures.Album) fails { gateway.auth.Refusal } {
+    while album.wants()? is .Some(wanted) {
+        let limits = gateway.contents.Limits { max_mb: wanted.max_mb, plan: "" }
+        let image = gateway.contents.read_image(wanted.url, limits) catch { gateway.contents.Refused { message, .. } => fail gateway.decisions_request.bad("Invalid image input: $message") }
+        album.take(image.mime, if image.encoded is .Some(text) { text.clone() } else { wanted.url[image.from..image.to].clone() })?
+    }
+}
+
+priv enum Asked { Decision(gateway.decisions_request.Ask), SystemOne(gateway.systemone_request.Ask, gateway.systemone_request.Moved) }
+
+/// The refusals the handler has between finding a model and asking for it.
+priv fn check(candidate: gateway.decisions_find.Candidate, requested: str, sees: bool, draws: bool) fails { gateway.auth.Refusal } {
+    gateway.svc_account.raise(gateway.decisions_request.unfit(candidate.facts, requested, sees, draws))?
+}
+
+priv fn run(catalogue: gateway.catalogue.Catalogue, case: gateway.value.Value, is_system_one: bool) -> Outcome fails { gateway.auth.Refusal, gateway.zod.Broken, std.json.Bad } {
+    let raw = gateway.value.parse(std.bytes.of_str(unfolded(gateway.value.text_at(case, "body") ?? "")))?
+    let requested: str = ""
+    let asked: Asked = if is_system_one {
+        match gateway.systemone_request.read(raw)? {
+            .Wrong(issues) => return Outcome { answer: answered(400, gateway.zod.answer(issues)) },
+            .Right(ask) => {
+                requested = ask.model.clone()
+                let urls = ask.pictures()?
+                let refs = names(urls.len())
+                let moved = ask.moved(urls, refs)?
+                .SystemOne(ask.clone(), moved)
+            },
+        }
+    } else {
+        match gateway.decisions_request.read(raw)? {
+            .Wrong(issues) => return Outcome { answer: answered(400, gateway.decisions_request.wrong_body(issues)) },
+            .Right(ask) => {
+                requested = ask.model.clone()
+                .Decision(ask.clone())
+            },
+        }
+    }
+    let search = gateway.decisions_find.find(catalogue, requested, gateway.decisions_find.Owned {}, false, { candidate => !is_system_one || gateway.systemone_request.is_served(candidate) })
+    let found = match search {
+        .Found(match_) => match_.clone(),
+        .Unsupported => return Outcome { answer: answered(400, gateway.decisions_request.no_such_model(requested, true, is_system_one)) },
+        .Nothing => return Outcome { answer: answered(400, gateway.decisions_request.no_such_model(requested, false, is_system_one)) },
+    }
+    let it: view gateway.decisions_find.Candidate = found.candidate
+    let upstream = match asked {
+        .Decision(ask) => {
+            check(it, requested, ask.has_part("input_image"), false)?
+            gateway.decisions_request.upstream(ask, it.provider, it.facts.model, "org-identifier", it.facts.wire, names(ask.pictures().len()))?
+        },
+        .SystemOne(ask, moved) => {
+            check(it, requested, ask.sees_pictures(moved), moved.draws_boxes)?
+            gateway.systemone_request.upstream(ask, moved, it.facts.model)
+        },
+    }
+    let body = upstream.body.clone()
+    if upstream.pictures is .Some(pictures) {
+        let album = pictures.clone()
+        load(mut album)?
+        album.fill(mut body)
+    }
+    let base: str = match it.provider {
+        "azure" => "https://our-resource.services.ai.azure.com",
+        "cloudflare" => "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai",
+        _ => if catalogue.provider(it.provider) is .Some(known) { known.call.base_url.clone() ?? "" } else { "" },
+    }
+    let lines: Vec<gateway.value.Value> = []
+    for (name, value) in upstream.headers { lines.push(.List([.Text(name.clone()), .Text(value.clone())])) }
+    let sent = json(.List([.Text(gateway.decisions_request.url_of(it.provider, base, upstream.path)), .List(lines), .Object(body.clone())]))
+
+    let parts = cells(gateway.value.get(case, "reply"))
+    let status: u64 = if parts.get_view(0) is .Some(.Number(x)) { x.to_u64() } else { 0 }
+    let text: str = if parts.get_view(1) is .Some(.Text(found)) { unfolded(found) } else { "" }
+    let said: gateway.value.Value = if text.is_empty() { .Null } else { gateway.value.parse(text) catch { std.json.Bad { .. } => .Text(text.clone()) } }
+    if it.provider == "cloudflare" && gateway.buffered.is_ok(status) && gateway.decisions_answer.is_empty_envelope(said) { status = 502 }
+    if !gateway.buffered.is_ok(status) {
+        let reason = gateway.retry.reason_of(status, text)
+        let refused = gateway.svc_errors.Refused { provider: it.provider.clone(), stealth: false, status, status_text: "", text, reason, is_platform: true }
+        if gateway.svc_errors.provider_account_error_response(refused, [], 0) is .Some(own) { return Outcome { answer: "[${own.status},${own.body}]", asked: sent } }
+        return Outcome { answer: answered(status, gateway.decisions_answer.refusal(it.provider, said, "")), asked: sent }
+    }
+    let model = gateway.log_row.used_model(it.provider, it.model, it.location)
+    let a = match asked {
+        .Decision(ask) => gateway.decisions_answer.answer(ask, it.provider, it.facts.wire, said, model),
+        .SystemOne(ask, moved) => gateway.systemone_request.answer(ask, moved, said, model),
+    }
+    let discount = gateway.decimal.parse(gateway.value.text_at(case, "discount") ?? "0") ?? gateway.decimal.zero()
+    let bill = gateway.decisions_answer.bill(it.facts, a, body, discount)
+    let row: Vec<gateway.value.Field> = [
+        gateway.value.named("messages", .List([.Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .Text(match asked { .Decision(ask) => ask.summary(), .SystemOne(_, moved) => moved.summary() }))])])),
+        gateway.value.named("usedModel", .Text(model)),
+        gateway.value.named("usedModelMapping", .Text(it.facts.model.clone())),
+    ]
+    let outcome = gateway.decisions_answer.logged_as(a, bill, discount)
+    outcome.data_storage_cost = gateway.log_row.storage_cost(.Some(bill.input_tokens), a.output_tokens, .Some("none"))
+    outcome.response_size = gateway.halves.len(text).to_f64()
+    gateway.log_row.finish(mut row, outcome)
+    let shown = gateway.decisions_answer.client_body(a, bill, it.facts.wire)
+    Outcome { answer: answered(200, gateway.value.to_json(.Object(shown))), asked: sent, row: .Some(.Object(row)) }
+}
+
+priv const LOGGED: [str; 19] = [
+    "content", "finishReason", "promptTokens", "completionTokens", "totalTokens", "reasoningTokens", "cachedTokens", "inputCost", "cachedInputCost",
+    "requestCost", "cost", "estimatedCost", "discount", "pricingTier", "dataStorageCost", "messages", "usedModel", "usedModelMapping", "responseSize",
+]
+
+/// Both texts from shortly before the place where they part.
+priv fn apart(what: str, mine: [u8], wanted: [u8]) -> str {
+    let at: u64 = 0
+    while at < mine.len() && at < wanted.len() && mine[at] == wanted[at] { at += 1 }
+    "$what\n   got ${near(mine, at)}\n  want ${near(wanted, at)}"
+}
+
+priv fn near(text: [u8], at: u64) -> str { std.text.from_utf8_lossy(text[(at - std.num.min(at, 120))..std.num.min(text.len(), at + 200)]) }
+
+/// Runs one case and says what differs.
+priv fn complaint(catalogue: gateway.catalogue.Catalogue, case: gateway.value.Value, is_system_one: bool) -> Option<str> {
+    let got = run(catalogue, case, is_system_one) catch {
+        gateway.zod.Broken { .. } => return .Some("the schema is broken"),
+        std.json.Bad { .. } => return .Some("no JSON"),
+        gateway.auth.Refusal { status, message, .. } => refused(status, message),
+    }
+    let parts = cells(gateway.value.get(case, "answer"))
+    let status: str = if parts.get_view(0) is .Some(found) { json(found) } else { "" }
+    let body: str = if parts.get_view(1) is .Some(.Text(found)) { found.clone() } else { "" }
+    let wanted = "[$status,${unfolded(body)}]"
+    if got.answer != wanted { return .Some(apart("answer", got.answer, wanted)) }
+    let asked = unfolded(json_at(case, "asked"))
+    if got.asked != asked { return .Some(apart("asked", got.asked, asked)) }
+    let .Some(row) = got.row else { return .None }
+    let known: gateway.value.Value = gateway.value.or_null(gateway.value.get(case, "row"))
+    for name in LOGGED {
+        let want = unfolded(json_at(known, name))
+        let mine = json_at(row, name)
+        if mine != want { return .Some(apart(name, mine, want)) }
+    }
+    .None
+}
+
+test "requests for decisions are refused, asked, answered and logged as TypeScript does" {
+    provide { std.sys.Host } {
+        let catalogue = gateway.catalogue.parse(std.bytes.of_str(std.sys.Fs.read_text("catalogue.json")?))?
+        // The gateway moves much of a mapping out of the catalogue when it starts.
+        let _ = gateway.route.Table.take(mut catalogue)
+        let place = std.sys.Env.var("DECISIONS_CASES") ?? "testdata/decisions-cases.json"
+        let golden = gateway.value.parse(std.bytes.of_str(std.sys.Fs.read_text(place)?))?
+        let wrong: u64 = 0
+        for (key, is_system_one) in [("decisions", false), ("systemone", true)] {
+            let cases = cells(gateway.value.get(golden, key))
+            assert cases.len() > 40
+            for i in 0..cases.len() {
+                let .Some(why) = complaint(catalogue, cases[i], is_system_one) else { continue }
+                wrong += 1
+                let body = json_at(cases[i], "body")
+                if wrong <= 12 { std.sys.Stdio.eprintln("$key $i: ${gateway.halves.first_units(why, 3_000)}\n  body ${gateway.halves.first_units(body, 1_200)}") }
+            }
+        }
+        assert wrong == 0
+    }
+}

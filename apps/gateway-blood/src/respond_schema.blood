@@ -1,0 +1,116 @@
+/// What requests to `/v1/responses` and `/v1/conversations` have to look like. Mirrors `responses/schemas.ts`, whose zod
+/// schemas are in [[gateway.respond_rules]].
+namespace gateway.respond_schema
+
+/// The sentence behind "Invalid request: ".
+pub struct Wrong {
+    pub message: str,
+    /// What the process log may know of it, see [[gateway.zod.summary]].
+    pub issues: str,
+}
+
+/// A body as zod leaves it, of a schema of [[gateway.respond_rules]].
+pub fn read(rules: str, body: gateway.value.Value) -> gateway.value.Value fails { Wrong, gateway.zod.Broken } {
+    let schema = gateway.zod.Schema.load(rules)?
+    let hooks = gateway.zod.Hooks {
+        refine: { name, value => is_right(name, value) },
+        inspect: { _name, _value, _issues => () },
+        change: { name, value, _issues => change(name, mut value) },
+    }
+    let parsed = gateway.zod.parse(schema, body, hooks)
+    if parsed.issues.len() > 0 { fail Wrong { message: worded(parsed.issues), issues: gateway.zod.summary(parsed.issues) } }
+    parsed.value
+}
+
+priv fn is_right(name: str, value: gateway.value.Value) -> bool {
+    match name {
+        "has model" => sent(value, "model") || sent(value, "prompt"),
+        "has input" => sent(value, "input") || sent(value, "prompt") || names_prompt(value),
+        _ => if value is .Object(fields) { fields.len() <= 16 } else { false },
+    }
+}
+
+priv fn sent(value: gateway.value.Value, key: str) -> bool {
+    let .Some(found) = gateway.value.get(value, key) else { return false }
+    !(found is .Undefined)
+}
+
+priv fn names_prompt(value: gateway.value.Value) -> bool { if gateway.value.text_at(value, "model") is .Some(model) { gateway.validate.is_prompt(model) } else { false } }
+
+priv fn change(name: str, mut value: gateway.value.Value) {
+    match name {
+        "null goes" => { if value is .Null { value = .Undefined } },
+        "or list" => { if gateway.value.is_nullish(value) { value = .List([]) } },
+        "or object" => { if gateway.value.is_nullish(value) { value = .Object([]) } },
+        "only id" => {
+            if gateway.value.is_nullish(value) {
+                value = .Undefined
+            } else if value is .Text(id) {
+                value = .Object([gateway.value.named("id", .Text(id.clone()))])
+            }
+        },
+        "only text" => { if !(value is .Text(_)) { value = .Undefined } },
+        _ => name_messages(mut value),
+    }
+}
+
+/// An item without a type is a message.
+priv fn name_messages(mut value: gateway.value.Value) {
+    if !(value is .Object(_)) || gateway.value.get(value, "type").is_some() { return }
+    let whole = std.mem.replace(mut value, .Null)
+    if move whole is .Object(fields) {
+        fields.push(gateway.value.named("type", .Text("message")))
+        value = .Object(move fields)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Words
+// ---------------------------------------------------------------------------
+
+/// The complaints an answer names.
+priv const MOST_LINES: u64 = 5
+
+priv struct Line {
+    path: str,
+    depth: u64,
+    message: str,
+}
+
+/// `formatValidationError`: every complaint once, the first ones only.
+priv fn worded(issues: Vec<gateway.zod.Issue>) -> str {
+    let lines: Vec<Line> = []
+    for issue in issues { lines.append_move(expand(issue, "", 0)) }
+    let said: Vec<str> = []
+    for line in lines {
+        if said.len() == MOST_LINES { break }
+        let text = "${line.path}: ${line.message}"
+        if !said.any({ other => other == text }) { said.push(text) }
+    }
+    let out: str = ""
+    for at in 0..said.len() {
+        if at > 0 { out.push(", ") }
+        out.push(said[at])
+    }
+    out
+}
+
+/// `expandIssues`: of a union that takes nothing, the complaints of the options that got furthest into the value.
+priv fn expand(issue: gateway.zod.Issue, before: str, depth: u64) -> Vec<Line> {
+    let path = before.clone()
+    let own = issue.dotted()
+    if issue.path.len() > 0 {
+        if depth > 0 { path.push(".") }
+        path.push(own)
+    }
+    let deep = depth + issue.path.len()
+    let nested: Vec<Line> = []
+    if issue.code == "invalid_union" {
+        for option in issue.errors { for inner in option { nested.append_move(expand(inner, path, deep)) } }
+    }
+    if nested.len() == 0 { return [Line { path: move path, depth: deep, message: issue.message.clone() }] }
+    let deepest: u64 = 0
+    for line in nested { deepest = std.num.max(deepest, line.depth) }
+    nested.retain({ line => line.depth == deepest })
+    nested
+}

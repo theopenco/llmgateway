@@ -1,0 +1,464 @@
+/// Whether an organization can pay for a request, and what it spent: credit balance, daily and monthly
+/// caps, and the hold on the worst-case cost of a running request. Keys, scripts and number formats are
+/// the TypeScript gateway's. Every Redis failure lets the request through, there as here.
+namespace gateway.spend
+
+const DAILY_TTL_SECONDS: u64 = 172_800
+const MONTHLY_TTL_SECONDS: u64 = 3_024_000
+const ACTIVITY_TTL_SECONDS: u64 = 2_592_000
+
+/// USD the organization may spend, what is left of its plans included.
+pub fn available_credits(organization: gateway.rows.Organization) -> f64 { organization.plans.credits(organization.credits).total }
+
+/// Whether TypeScript reads the organization again (`queries.organization_fresh`), so a top-up counts at
+/// once. The fresh row takes the place of the cached one, whatever it says.
+pub fn needs_fresh_credits(organization: gateway.rows.Organization) -> bool { organization.plans.is_exhausted(organization.credits) }
+
+/// The refusal of an organization that has to pay with credits and has none. `mode` is the project's. A
+/// `credits` project is checked before the spend caps, a `hybrid` one without a key of its own after
+/// them. A sponsored call needs no credits, but does not get around a plan that is used up.
+pub fn credits_refusal(organization: gateway.rows.Organization, mode: gateway.rows.Mode, model_is_free: bool, is_sponsored: bool = false) -> Option<gateway.auth.Refusal> {
+    if model_is_free || !(available_credits(organization) <= 0.0) { return .None }
+    let prefix: str = if mode is .Hybrid { "No API key set for provider. " } else { "" }
+    if organization.plans.exhausted_refusal(organization.credits, prefix) is .Some(refusal) { return .Some(refusal) }
+    if is_sponsored { return .None }
+    match mode {
+        .Credits => .Some(gateway.auth.Refusal { status: 402, message: "Organization ${organization.id} has insufficient credits" }),
+        .Hybrid => .Some(gateway.auth.Refusal { status: 402, message: "No API key set for provider and organization has insufficient credits" }),
+        .ApiKeys => .None,
+    }
+}
+
+/// The refusal of an organization that pays its provider itself, or uses a free model, but cannot pay
+/// for keeping the payloads.
+pub fn retention_refusal(organization: gateway.rows.Organization) -> Option<gateway.auth.Refusal> {
+    if organization.retention_level != "retain" || !(available_credits(organization) <= 0.0) { return .None }
+    .Some(gateway.auth.Refusal { status: 402, message: NO_STORAGE_CREDITS.clone() })
+}
+
+pub const NO_STORAGE_CREDITS: str = "Organization has insufficient credits for data retention. Data retention requires credits for storage costs ($$0.01 per 1M tokens). Please add credits or disable data retention in organization settings."
+
+pub fn daily_key(organization_id: str, now_ms: i64) -> str {
+    "spend_cap:daily:$organization_id:${gateway.limits.utc_date(now_ms)}"
+}
+
+pub fn monthly_key(organization_id: str, now_ms: i64) -> str {
+    let date = gateway.limits.utc_date(now_ms)
+    let month: view str = date[..(date.len() - 3)]
+    "spend_cap:monthly:$organization_id:$month"
+}
+
+/// Whether spend caps bind the organization. Those made for a plan and enterprise ones have none.
+pub fn is_capped(organization: gateway.rows.Organization) -> bool { organization.plans.kind is .Default && !organization.enterprise }
+
+/// Reads both spend counters. `None` when no cap applies: caps are off or the model is free.
+pub fn caps_command(s: gateway.limits.Settings, organization_id: str, model_is_free: bool, now_ms: i64) -> Option<Vec<str>> {
+    if !s.spend_caps || model_is_free { return .None }
+    .Some(["mget", daily_key(organization_id, now_ms), monthly_key(organization_id, now_ms)])
+}
+
+/// The spend cap that is used up.
+@derive(Copy, Eq, Show)
+pub enum Period { Daily, Monthly }
+
+/// Which of the tier's caps the counters [[caps_command]] returned have used up, if any.
+pub fn reached_cap(tier: gateway.limits.Tier, daily: Option<[u8]>, monthly: Option<[u8]>) -> Option<Period> {
+    if counter(daily) >= tier.daily_cap_usd { return .Some(.Daily) }
+    if counter(monthly) >= tier.monthly_cap_usd { return .Some(.Monthly) }
+    .None
+}
+
+/// The line of the process log about a cap that was reached. `spent` is its counter.
+pub fn cap_line(p: Period, tier: gateway.limits.Tier, organization_id: str, spent: Option<[u8]>) -> gateway.journal.Line {
+    let line = gateway.journal.info(if p is .Daily { "Org daily spend cap reached" } else { "Org monthly spend cap reached" }).text("organizationId", organization_id)
+    line.count("tier", tier.tier).number("current", counter(spent)).number("limit", if p is .Daily { tier.daily_cap_usd } else { tier.monthly_cap_usd })
+}
+
+/// The `limitType` of [[gateway.limits.limit_hit_commands]].
+pub fn Period.hit(p: Period) -> str { if p is .Daily { "spend_cap_daily" } else { "spend_cap_monthly" } }
+
+/// Seconds until the period's counter starts anew, in UTC.
+priv fn seconds_left(p: Period, now_ms: i64) -> f64 {
+    let day = gateway.limits.utc_day(now_ms)
+    let next = day + 1
+    if p is .Monthly {
+        let today = std.time.civil_from_days(day)
+        // The 28th plus four days is always in the next month.
+        let later = std.time.civil_from_days(day - today.day.to_i64() + 32)
+        next = day - today.day.to_i64() + 32 - later.day.to_i64() + 1
+    }
+    std.num.max(1.0, ((next * 86_400_000 - now_ms).to_f64() / 1000.0).ceil())
+}
+
+pub fn cap_refusal(p: Period, tier: gateway.limits.Tier, organization_id: str, now_ms: i64) -> gateway.auth.Refusal {
+    let cap = if p is .Daily { tier.daily_cap_usd } else { tier.monthly_cap_usd }
+    let name = if p is .Daily { "daily" } else { "monthly" }
+    let left = seconds_left(p, now_ms)
+    gateway.auth.Refusal {
+        status: 429,
+        message: "Organization $organization_id has reached its $name spend limit of $$${gateway.limits.number_text(cap)}. Try again later or contact support to raise your limit.",
+        limited: .Some(gateway.limits.Limited {
+            limit: .Some(cap),
+            remaining: .Some(0.0),
+            reset: .Some(left),
+            retry_after: .Some(left),
+            x_limit: .Some(cap),
+            x_remaining: .Some(0.0),
+            x_reset_at: .Some((now_ms / 1000).to_f64() + left),
+        }),
+        hit: .Some(p.hit()),
+    }
+}
+
+/// `Number(value ?? 0) || 0`.
+priv fn counter(value: Option<[u8]>) -> f64 {
+    let .Some(text) = value else { return 0.0 }
+    let n = std.num.parse_f64_bytes(text) catch { std.Malformed { .. } => 0.0 }
+    if n.is_nan() { 0.0 } else { n }
+}
+
+/// The commands that count a finished request's cost and mark the organization as active.
+pub fn record_commands(s: gateway.limits.Settings, organization_id: str, cost_usd: f64, now_ms: i64) -> Vec<Vec<str>> {
+    let commands: Vec<Vec<str>> = []
+    if s.spend_caps && cost_usd > 0.0 {
+        let daily = daily_key(organization_id, now_ms)
+        let monthly = monthly_key(organization_id, now_ms)
+        let cost = gateway.limits.number_text(cost_usd)
+        commands.push(["incrbyfloat", daily.clone(), cost.clone()])
+        commands.push(["expire", daily, "$DAILY_TTL_SECONDS"])
+        commands.push(["incrbyfloat", monthly.clone(), cost])
+        commands.push(["expire", monthly, "$MONTHLY_TTL_SECONDS"])
+    }
+    commands.push(activity_command(organization_id, now_ms))
+    commands
+}
+
+/// `markOrgRequestActivity`: when the organization last asked for something.
+pub fn activity_command(organization_id: str, now_ms: i64) -> Vec<str> {
+    ["set", "org_activity:last_request:$organization_id", "$now_ms", "EX", "$ACTIVITY_TTL_SECONDS"]
+}
+
+/// Counts a video once, with its estimate first and its cost when the worker settles it.
+priv const VIDEO_SPEND: str = """
+
+    local previous = redis.call('GET', KEYS[3])
+    if previous == 'settled' or previous == ARGV[1] then return 0 end
+    local change = previous == 'reserved' and ARGV[3] or ARGV[2]
+    for i = 1, 2 do
+      if tonumber(change) > 0 then
+        redis.call('INCRBYFLOAT', KEYS[i], change)
+        redis.call('EXPIRE', KEYS[i], ARGV[3+i])
+      elseif tonumber(change) < 0 and redis.call('EXISTS', KEYS[i]) == 1 then
+        if tonumber(redis.call('INCRBYFLOAT', KEYS[i], change)) < 0 then
+          redis.call('SET', KEYS[i], '0', 'KEEPTTL')
+        end
+      end
+    end
+    redis.call('SET', KEYS[3], ARGV[1], 'EX', ARGV[5])
+    return 1
+
+    """
+
+/// `recordVideoJobSpend` before the video has a final cost: the script, its keys and its arguments.
+pub fn video_command(s: gateway.limits.Settings, organization_id: str, job_id: str, created_ms: i64, estimate_usd: f64) -> Option<(str, Vec<str>, Vec<str>)> {
+    if !s.spend_caps || !estimate_usd.is_finite() { return .None }
+    .Some((
+        VIDEO_SPEND.clone(),
+        [daily_key(organization_id, created_ms), monthly_key(organization_id, created_ms), "spend_cap:video:$organization_id:$job_id"],
+        ["reserved", gateway.limits.number_text(estimate_usd), "0.000000", "$DAILY_TTL_SECONDS", "$MONTHLY_TTL_SECONDS"],
+    ))
+}
+
+/// What the scripts for holds have in common, those for wallets of end users included: such a wallet leaves what
+/// it cannot cover in the organization's hash.
+priv const HOLD_HELPERS: str = """
+
+    if redis.replicate_commands then redis.replicate_commands() end
+    local t = redis.call('TIME')
+    local now = tonumber(t[1]) * 1000.0 + math.floor(tonumber(t[2]) / 1000)
+    local pruned = 0
+    local function text(number)
+      return tostring(math.floor(number))
+    end
+    -- What is left of a field and until when. Drops one that is over or malformed.
+    local function read(key, field, value)
+      local total, last = 0, nil
+      for amount, expires in string.gmatch(value, '(%d+)|(%d+)') do
+        expires = tonumber(expires)
+        if expires > now then
+          total = total + tonumber(amount)
+          last = math.max(last or 0, expires)
+        end
+      end
+      if not last then
+        redis.call('HDEL', key, field)
+        pruned = pruned + 1
+        return nil
+      end
+      return total, last
+    end
+    local function keep(key, ms)
+      if redis.call('PTTL', key) < ms then
+        redis.call('PEXPIRE', key, ms)
+      end
+    end
+    local function write(key, field, amount, expires)
+      redis.call('HSET', key, field, text(amount) .. '|' .. text(expires))
+      keep(key, math.floor((expires - now) * 2))
+    end
+
+    local function setBalance(walletKey, micros, version)
+      local stored = redis.call('HGET', walletKey, 'balance')
+      local expires, current = string.match(stored or '|0|0', '|(%d+)|(%d+)$$')
+      if tonumber(version) >= tonumber(current) or tonumber(expires) <= now then
+        redis.call('HSET', walletKey, 'balance', micros .. '|' .. text(now + 120000) .. '|' .. version)
+      end
+      keep(walletKey, 120000)
+    end
+    local function share(walletKey, orgKey)
+      local entries = redis.call('HGETALL', walletKey)
+      local parts, ends, order = {}, {}, {}
+      local held = 0
+      local balance = nil
+      for i = 1, #entries, 2 do
+        if entries[i] == 'balance' then
+          balance = math.max(0, tonumber(string.match(entries[i + 1], '^-?%d+')))
+        else
+          local amount, expires = read(walletKey, entries[i], entries[i + 1])
+          if amount then
+            local part = math.floor(expires / 10000)
+            if not parts[part] then
+              order[#order + 1] = part
+            end
+            parts[part] = (parts[part] or 0) + amount
+            ends[part] = math.max(ends[part] or 0, expires)
+            held = held + amount
+          end
+        end
+      end
+      local uncovered = balance and held - balance or 0
+      if uncovered <= 0 then
+        redis.call('HDEL', orgKey, walletKey)
+        return held, balance or 0
+      end
+      table.sort(order)
+      local field = {}
+      local last = now
+      for _, part in ipairs(order) do
+        if uncovered <= 0 then break end
+        local amount = math.min(parts[part], uncovered)
+        uncovered = uncovered - amount
+        last = ends[part]
+        field[#field + 1] = text(amount) .. '|' .. text(last)
+      end
+      redis.call('HSET', orgKey, walletKey, table.concat(field, ','))
+      keep(orgKey, math.floor((last - now) * 2))
+      return held, balance
+    end
+
+    """
+
+/// Reserves a request's worst-case cost next to the organization's other running requests.
+priv const RESERVE_SPEND_HOLD: str = """
+
+    local amount = tonumber(ARGV[2])
+    local expires = now + tonumber(ARGV[3])
+    local walletAmount = amount
+    local own = nil
+    if KEYS[4] then
+      setBalance(KEYS[4], ARGV[9], ARGV[10])
+      local stored = redis.call('HGET', KEYS[4], ARGV[1])
+      own = stored and read(KEYS[4], ARGV[1], stored) or nil
+      redis.call('HDEL', KEYS[4], ARGV[1])
+      local walletHeld, balance = share(KEYS[4], KEYS[1])
+      walletAmount = math.max(own or 0, amount)
+      amount = math.max(0, walletAmount - math.max(0, balance - walletHeld))
+    end
+    local entries = redis.call('HGETALL', KEYS[1])
+    local held = 0
+    local others = 0
+    for i = 1, #entries, 2 do
+      local value = read(KEYS[1], entries[i], entries[i + 1])
+      if value and entries[i] == ARGV[1] then
+        own = value
+        amount = math.max(own, amount)
+      elseif value then
+        held = held + value
+        others = others + 1
+      end
+    end
+    local reason = 0
+    if not own and others > 0 and ARGV[8] ~= '1' and amount > 0 then
+      for i = 1, 3 do
+        local room = tonumber(ARGV[i + 3])
+        if room then
+          if i > 1 then
+            local spent = tonumber(redis.call('GET', KEYS[i]) or '0') or 0
+            room = room - math.floor(spent * 1000000 + 0.5)
+          end
+          if held + amount > room then
+            reason = i
+            break
+          end
+        end
+      end
+    end
+    local shortfall = KEYS[4] and amount or nil
+    if reason > 0 then
+      return {ARGV[7] == '1' and 0 or 1, reason, held, others, pruned, 0, shortfall}
+    end
+    if KEYS[4] then
+      write(KEYS[4], ARGV[1], walletAmount, expires)
+      share(KEYS[4], KEYS[1])
+    else
+      write(KEYS[1], ARGV[1], amount, expires)
+    end
+    return {1, 0, held, others, pruned, 1, shortfall}
+
+    """
+
+/// Extends the lease of a hold that still exists.
+priv const RENEW_SPEND_HOLD: str = """
+
+    local stored = redis.call('HGET', KEYS[1], ARGV[1])
+    local amount = stored and read(KEYS[1], ARGV[1], stored)
+    if not amount then
+      return 0
+    end
+    write(KEYS[1], ARGV[1], amount, now + tonumber(ARGV[2]))
+    if KEYS[2] then
+      share(KEYS[1], KEYS[2])
+    end
+    return 1
+
+    """
+
+pub fn hold_key(organization_id: str) -> str { "spend_hold:$organization_id" }
+
+/// Whether a request of this tier takes a hold. TypeScript takes none without an in-flight slot scope,
+/// that is when the organization limiter is off.
+pub fn takes_hold(s: gateway.limits.Settings, tier: gateway.limits.Tier) -> bool {
+    s.enabled && !(s.hold_mode is .Off) && tier.tier.to_f64() <= s.hold_max_tier
+}
+
+/// `Math.round`.
+priv fn js_round(x: f64) -> f64 {
+    let low = x.floor()
+    if x - low >= 0.5 { low + 1.0 } else { low }
+}
+
+priv fn micros(usd: f64) -> str { gateway.limits.number_text(js_round(usd * 1000000.0)) }
+
+/// Milliseconds a hold lasts without renewal. The gateway renews running holds every third of it.
+pub fn lease_ms(s: gateway.limits.Settings) -> i64 { js_round(std.num.max(15.0, s.hold_lease_seconds) * 1000.0).to_i64() }
+
+/// The `EVAL` that reserves `estimate_usd` under `field`, a fresh UUID. `estimate_usd` is a priced
+/// estimate above zero; a request without one takes no hold. One that is held already is only raised, and let through.
+pub fn reserve_command(
+    s: gateway.limits.Settings,
+    tier: gateway.limits.Tier,
+    organization_id: str,
+    field: str,
+    estimate_usd: f64,
+    available_credits_usd: f64,
+    now_ms: i64,
+    is_held: bool = false,
+) -> Vec<str> {
+    [
+        "eval",
+        "$HOLD_HELPERS$RESERVE_SPEND_HOLD",
+        "3",
+        hold_key(organization_id),
+        daily_key(organization_id, now_ms),
+        monthly_key(organization_id, now_ms),
+        field.clone(),
+        gateway.limits.number_text(std.num.max(1.0, js_round(estimate_usd * 1000000.0))),
+        "${lease_ms(s)}",
+        micros(available_credits_usd),
+        if s.spend_caps { micros(tier.daily_cap_usd) } else { "" },
+        if s.spend_caps { micros(tier.monthly_cap_usd) } else { "" },
+        if s.hold_mode is .Enforce { "1" } else { "0" },
+        if is_held { "1" } else { "0" },
+    ]
+}
+
+/// The reply to [[reserve_command]].
+@derive(Copy)
+pub struct Hold {
+    pub allowed: bool,
+    /// Whether a hold now exists that needs renewing until [[release_hold_command]].
+    pub written: bool,
+    /// The headroom that did not suffice: 1 the balance, 2 the daily cap, 3 the monthly one, else 0. In
+    /// shadow mode a request without headroom is allowed all the same.
+    pub short_of: i64 = 0,
+    /// What the organization's other running requests hold, and how many they are.
+    pub held_micros: i64 = 0,
+    pub others: i64 = 0,
+    /// How many holds were dropped because nobody had renewed them.
+    pub pruned: i64 = 0,
+}
+
+/// Reads the script's six integers; `None` for a reply TypeScript throws on, which lets the request run
+/// without a hold.
+pub fn hold(reply: [i64]) -> Option<Hold> {
+    if reply.len() < 6 || (reply[0] != 0 && reply[0] != 1) { return .None }
+    .Some(Hold { allowed: reply[0] == 1, written: reply[5] == 1, short_of: reply[1], held_micros: reply[2], others: reply[3], pruned: reply[4] })
+}
+
+/// When to try again: once running requests have ended, which most do soon.
+pub const RETRY_SECONDS: f64 = 5.0
+
+/// `$` and the amount with two decimals, as `toFixed` rounds.
+priv fn dollars(usd: f64) -> str { "$$${gateway.js.cents(std.num.max(0.0, usd))}" }
+
+/// The `limitType` of [[gateway.limits.limit_hit_commands]] for a hold that was not allowed. TypeScript
+/// does not wait for these commands.
+pub fn hold_hit(h: Hold) -> str {
+    match h.short_of {
+        2 => "spend_cap_daily",
+        3 => "spend_cap_monthly",
+        _ => "inflight_spend",
+    }
+}
+
+/// The line about a request that goes on without a hold, because `step` took longer than [[HOLD_TIMEOUT_MS]].
+pub fn late_line(organization_id: str, step: str) -> gateway.journal.Line {
+    gateway.journal.warn("In-flight spend hold failed open").text("organizationId", organization_id).text("reason", "spend hold $step timed out after ${HOLD_TIMEOUT_MS}ms")
+}
+
+/// The line of the process log about a hold for which there was no room. In shadow mode the request runs all the same.
+pub fn hold_line(h: Hold, organization_id: str, estimate_usd: f64, available_credits_usd: f64) -> gateway.journal.Line {
+    let line = gateway.journal.info(if h.allowed { "Org in-flight spend hold would reject (shadow)" } else { "Org in-flight spend hold rejected" })
+    let limit = match h.short_of {
+        2 => "daily",
+        3 => "monthly",
+        _ => "balance",
+    }
+    line = line.text("organizationId", organization_id).text("mode", if h.allowed { "shadow" } else { "enforce" }).text("limit", limit).number("estimateUsd", estimate_usd)
+    line.number("heldUsd", h.held_micros.to_f64() / 1000000.0).number("inflight", h.others.to_f64()).number("availableCreditsUsd", available_credits_usd)
+}
+
+/// The answer when a hold was not allowed. The hold is released all the same once the response ends.
+pub fn hold_refusal(h: Hold, organization_id: str, estimate_usd: f64, available_credits_usd: f64) -> gateway.auth.Refusal {
+    let room = match h.short_of {
+        2 => "its remaining daily spend limit",
+        3 => "its remaining monthly spend limit",
+        _ => "its ${dollars(available_credits_usd)} credit balance",
+    }
+    gateway.auth.Refusal {
+        status: 429,
+        message: "Organization $organization_id has ${h.others} running request(s) that may cost up to ${dollars(h.held_micros.to_f64() / 1000000.0)}, and this request may cost up to ${dollars(estimate_usd)}; together they exceed $room. Retry when running requests finish, lower max_tokens, or add credits.",
+        limited: .Some(gateway.limits.Limited { retry_after: .Some(RETRY_SECONDS) }),
+        hit: .Some(hold_hit(h)),
+    }
+}
+
+/// Renews a hold; the reply is 0 when it is gone.
+pub fn renew_hold_command(s: gateway.limits.Settings, organization_id: str, field: str) -> Vec<str> {
+    ["eval", "$HOLD_HELPERS$RENEW_SPEND_HOLD", "1", hold_key(organization_id), field.clone(), "${lease_ms(s)}"]
+}
+
+/// Drops the hold once the response has ended.
+pub fn release_hold_command(organization_id: str, field: str) -> Vec<str> {
+    ["hdel", hold_key(organization_id), field.clone()]
+}

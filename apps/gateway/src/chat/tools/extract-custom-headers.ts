@@ -7,8 +7,9 @@ export function customHeadersFrom(
 ): Record<string, string> {
 	const customHeaders: Record<string, string> = {};
 	for (const [key, value] of headers) {
-		if (value !== undefined && key.toLowerCase().startsWith("x-llmgateway-")) {
-			const suffix = key.toLowerCase().substring("x-llmgateway-".length);
+		const name = key.toLowerCase();
+		if (value !== undefined && name.startsWith("x-llmgateway-")) {
+			const suffix = name.substring("x-llmgateway-".length);
 			customHeaders[suffix] = Array.isArray(value) ? value.join(", ") : value;
 		}
 	}

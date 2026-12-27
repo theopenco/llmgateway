@@ -80,13 +80,12 @@ describe("additional_tools input item", () => {
 		expect(formatValidationError(result.error!)).toContain("input.0.arguments");
 	});
 
-	it("flattens the tool tree into function tools and removes the item", () => {
+	it("flattens the tool tree into function tools", () => {
 		const parsed = responsesRequestSchema.parse(CODEX_REQUEST);
-		const { items, tools, registry } = extractAdditionalTools(
+		const { tools, registry } = extractAdditionalTools(
 			parsed.input as unknown[],
 		);
 
-		expect(items).toHaveLength(1);
 		expect(tools.map((t) => t.name)).toEqual([
 			"exec",
 			"wait",
@@ -130,6 +129,96 @@ describe("additional_tools input item", () => {
 		]);
 		expect(tools).toHaveLength(1);
 		expect(tools[0]!.description).toBe("new");
+	});
+});
+
+describe("tools added mid-conversation", () => {
+	const add = (...names: string[]) => ({
+		type: "additional_tools",
+		role: "developer",
+		tools: names.map((name) => ({ type: "function", name })),
+	});
+	const call = (id: string, name: string) => ({
+		type: "function_call",
+		call_id: id,
+		name,
+		arguments: "{}",
+	});
+	const output = (id: string) => ({
+		type: "function_call_output",
+		call_id: id,
+		output: "ok",
+	});
+	const user = (content: string) => ({ role: "user", content });
+	const loads = (input: unknown[], declared: string[] = []) =>
+		convertResponsesInputToMessages(
+			input as Parameters<typeof convertResponsesInputToMessages>[0],
+			"Be brief.",
+			new Set(declared),
+		).map((message) => [message.role, message.loads_tools]);
+
+	it("names them on the message they follow", () => {
+		expect(
+			loads([
+				user("a"),
+				call("1", "load_skill"),
+				output("1"),
+				add("lookup"),
+				call("2", "lookup"),
+				output("2"),
+			]),
+		).toEqual([
+			["system", undefined],
+			["user", undefined],
+			["assistant", undefined],
+			["tool", ["lookup"]],
+			["assistant", undefined],
+			["tool", undefined],
+		]);
+	});
+
+	it("keeps calls and results together", () => {
+		expect(
+			loads([
+				user("a"),
+				call("1", "x"),
+				add("b"),
+				call("2", "y"),
+				output("1"),
+				add("c"),
+				output("2"),
+			]),
+		).toEqual([
+			["system", undefined],
+			["user", undefined],
+			["assistant", undefined],
+			["tool", undefined],
+			["tool", ["b", "c"]],
+		]);
+	});
+
+	it("skips tools that were available already", () => {
+		// Opening the conversation, on `tools`, or repeated.
+		expect(
+			loads(
+				[
+					add("first"),
+					user("a"),
+					call("1", "first"),
+					output("1"),
+					add("first", "declared", "new"),
+					user("b"),
+					add("new"),
+				],
+				["declared"],
+			),
+		).toEqual([
+			["system", undefined],
+			["user", undefined],
+			["assistant", undefined],
+			["tool", ["new"]],
+			["user", undefined],
+		]);
 	});
 });
 

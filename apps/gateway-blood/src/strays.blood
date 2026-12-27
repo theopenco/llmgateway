@@ -1,0 +1,65 @@
+/// Requests for `<provider>/<model>:<region>` when the provider serves the model, but only others do in the region. chat.ts drops
+/// everything outside of the region from the model and yet goes on with the provider that was named, without a mapping: it is
+/// asked for the model by the gateway's own name for it, and nothing is known of what it can do there. What it is asked then
+/// comes from the exporter (`exportStrays`). Nearly nobody asks for this, so it stays text until somebody does.
+namespace gateway.strays
+
+/// Stands in the texts for a region the provider does not know (`SOMEWHERE` in `scripts/export/uncovered.mjs`).
+priv const SOMEWHERE: str = "the-probed-region"
+
+/// The mappings of a catalogue, by the model: each provider with its own.
+pub fn parse(list: std.json.DocNode) -> Map<str, Vec<(str, str)>> {
+    let found: Map<str, Vec<(str, str)>> = Map.new()
+    let models = list.elems()
+    while models.next(list) is .Some(model) {
+        let (name, texts) = (model.at(0), model.at(1))
+        if name is .None || texts is .None { continue }
+        let entries: Vec<(str, str)> = []
+        if texts is .Some(all) {
+            let each = all.elems()
+            while each.next(all) is .Some(one) { entries.push((text_at(one, 0), text_at(one, 1))) }
+        }
+        if name is .Some(id) { found.insert(id.as_str() ?? "", entries) }
+    }
+    found
+}
+
+priv fn text_at(node: std.json.DocNode, at: u64) -> str { if node.at(at) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+/// Gives the model at `base` one more place, where `provider` serves it in `location`, for as long as flight `f` lasts. Says
+/// where the model is, or nothing when the catalogue does not say how the provider is asked.
+pub fn admit(mut r: gateway.server.Reactor, f: u64, base: u64, provider: str, location: str) -> Option<u64> {
+    let mapping = read(told(r.catalogue.strays, r.catalogue.models[base].id, provider, location)?, location)?
+    mapping.area = if r.cfg.is_eu { gateway.eu.area_of(r.catalogue, provider, .Some(location.clone())) } else { mapping.area }
+    .Some(gateway.guests.extend(mut r, f, base, [gateway.guests.Added { shown: mapping.clone(), used: mapping }]))
+}
+
+/// What the exporter says of the provider for the model in a region that is not its own there.
+priv fn told(strays: Map<str, Vec<(str, str)>>, model: str, provider: str, location: str) -> Option<str> {
+    let texts = strays.lookup_str(model)?
+    let found: Option<u64> = .None
+    for i in 0..texts.len() { if texts[i].0 == provider { found = .Some(i) } }
+    let text: str = texts[found?].1.clone()
+    let said = gateway.value.parse(std.bytes.of_str(text).view_of()) catch { std.json.Bad { .. } => return .None }
+    let .Object(fields) = said else { return .None }
+    let own = fields.clone()
+    if gateway.value.get(said, "places") is .Some(places) && gateway.value.get(places, location) is .Some(.Object(there)) {
+        for field in there { if field.value is .Null { gateway.value.drop_key(mut own, field.key) } else { gateway.value.set(mut own, field.key.clone(), field.value.clone()) } }
+    }
+    gateway.value.drop_key(mut own, "places")
+    gateway.value.set(mut own, "region", .Text(location.clone()))
+    let json: str = gateway.value.to_json(.Object(own)).into_str_lossy()
+    if json.contains(SOMEWHERE) {
+        let quoted: str = gateway.value.to_json(.Text(location.clone())).into_str_lossy()
+        json = std.text.replace(json, SOMEWHERE, quoted[1..(quoted.len() - 1)])
+    }
+    .Some(json)
+}
+
+priv fn read(text: str, location: str) -> Option<gateway.types.Mapping> {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    let mapping = gateway.catalogue.parse_mapping(doc.root()) catch { gateway.catalogue.Invalid { .. } => return .None }
+    mapping.is_stray = true
+    mapping.location = .Some(location.clone())
+    .Some(mapping)
+}

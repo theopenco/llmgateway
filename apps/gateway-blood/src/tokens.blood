@@ -1,0 +1,418 @@
+/// Cuts text into the tokens of OpenAI's `o200k_base`, as `encode_ordinary` of `tiktoken` does. The tokens and what
+/// Unicode says of characters are in `tokens.bin`, which `scripts/export/tokens.mjs` makes out of that package.
+namespace gateway.tokens
+
+/// What the pattern tells apart. Letters without case and marks are both of the first two.
+priv const CAPITAL: u8 = 1
+priv const SMALL: u8 = 2
+priv const LETTER: u8 = 4
+priv const DIGIT: u8 = 8
+priv const SPACE: u8 = 16
+/// `\r` and `\n`, which are spaces as well.
+priv const BREAK: u8 = 32
+/// No letter, digit or space. Marks are among them.
+priv const OTHER: u8 = 64
+/// It may be another character once it is composed, or a part of one.
+priv const RESTLESS: u8 = 128
+
+priv const HEAD: str = "tokens 1"
+/// More characters than Unicode has.
+priv const CODES: u64 = 0x110000
+priv const PAGE: u64 = 256
+/// The table for tokens is not half full, so that a search is short.
+priv const SLOTS: u64 = 524_288
+/// The low bits of a slot are a token and one, the others are of its hash.
+priv const PLACE_BITS: u32 = 18
+priv const PLACE_MASK: u32 = 0x3ffff
+/// Stands for no token.
+priv const NONE: u32 = 0xffffffff
+
+pub struct Table {
+    /// The kinds of the characters: which block each 256 of them have.
+    priv pages: Vec<u16>,
+    priv blocks: Vec<u8>,
+    pub forms: gateway.normal_form.Forms,
+    /// All tokens in the order of their ranks, and where each begins.
+    priv bytes: Vec<u8>,
+    priv starts: Vec<u32>,
+    priv longest: u64,
+    priv slots: Vec<u32>,
+}
+
+/// Whether a file of this size with this beginning is a whole one.
+pub fn is_whole(head: [u8], size: u64) -> bool { head.len() >= 12 && std.bytes.starts_with(head, HEAD) && std.bytes.load_u32_le(head, 8).to_u64() == size }
+
+/// The file is where the catalogue is.
+pub fn path_beside(catalogue: str) -> str { if std.path.parent_view(catalogue) is .Some(folder) && !folder.is_empty() { "$folder/tokens.bin" } else { "tokens.bin" } }
+
+/// Why nothing can be counted with the file, if so. It is not read whole.
+pub fn fault_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, .Read)
+    match move opened {
+        .Err(e) => .Some("$e"),
+        .Ok(file) => {
+            let head = std.bytes.Bytes.new()
+            let is_read = (try std.sys.Fs.read_at(file, 0, 12, mut head)).is_ok()
+            let size = std.sys.Fs.size(file) ?? 0
+            std.sys.Fs.close_quiet(move file)
+            if is_read && is_whole(head, size) { .None } else { .Some("it is not whole, or older than this gateway") }
+        },
+    }
+}
+
+pub fn load(path: str) -> Option<Table> needs { std.sys.Fs } {
+    let file: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    Table.parse(file)
+}
+
+/// `.None` when the file is not what `tokens.mjs` writes.
+pub fn Table.parse(file: [u8]) -> Option<Table> {
+    if !is_whole(file, file.len()) { return .None }
+    let from = std.bytes.Reader.new(file)
+    from.skip(12)?
+    let (pages, blocks) = read_kinds(mut from)?
+    let forms = gateway.normal_form.read(mut from)?
+    let count = from.u32_le()?.to_u64()
+    if count >= PLACE_MASK.to_u64() { return .None }
+    let lengths: Vec<u8> = []
+    lengths.push_bytes(from.take(count)?)
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(from.take(from.remaining())?)
+    let table = Table { pages, blocks, forms, bytes, starts: Vec.with_capacity(count + 1), longest: 0, slots: Vec.filled(SLOTS, 0u32) }
+    let start: u64 = 0
+    for i in 0..count {
+        let length = lengths[i].to_u64()
+        if length == 0 || start + length > table.bytes.len() { return .None }
+        table.longest = std.num.max(table.longest, length)
+        table.starts.push(start.to_u32())
+        let hash = hash_of(table.bytes.view_of()[start..(start + length)])
+        let slot = hash % SLOTS
+        while table.slots[slot] != 0 { slot = (slot + 1) % SLOTS }
+        table.slots[slot] = tag_of(hash) | (i + 1).to_u32()
+        start += length
+    }
+    table.starts.push(start.to_u32())
+    if start != table.bytes.len() { return .None }
+    // A text without them could not be cut to its end.
+    for b in 0..256 {
+        let one: [u8; 1] = [b.to_u8()]
+        if table.find(one) == NONE { return .None }
+    }
+    .Some(table)
+}
+
+/// The kinds as runs, each up to the next. Pages that are alike share a block.
+priv fn read_kinds(mut from: std.bytes.Reader) -> Option<(Vec<u16>, Vec<u8>)> {
+    let kinds: Vec<u8> = Vec.filled(CODES, 0u8)
+    let kind: u8 = 0
+    let at: u64 = 0
+    for _ in 0..from.u32_le()? {
+        let next = from.u32_le()?.to_u64()
+        if next < at || next > CODES { return .None }
+        for code in at..next { kinds[code] = kind }
+        kind = (from.u32_le()? & 255).to_u8()
+        at = next
+    }
+    for code in at..CODES { kinds[code] = kind }
+    let pages: Vec<u16> = Vec.with_capacity(CODES / PAGE)
+    let blocks: Vec<u8> = []
+    for page in 0..CODES / PAGE {
+        let block = kinds.view_of()[(page * PAGE)..((page + 1) * PAGE)]
+        let place: u64 = 0
+        while place < blocks.len() && !std.bytes.eq(blocks.view_of()[place..(place + PAGE)], block) { place += PAGE }
+        if place == blocks.len() { blocks.push_bytes(block) }
+        pages.push((place / PAGE).to_u16())
+    }
+    .Some((pages, blocks))
+}
+
+priv fn hash_of(token: [u8]) -> u64 {
+    let n = token.len()
+    let hash: u64 = n
+    let at: u64 = 0
+    while at + 8 <= n {
+        hash = stirred(hash ^ std.bytes.load_u64_le(token, at))
+        at += 8
+    }
+    if at < n {
+        let rest: u64 = 0
+        for b in token[at..] { rest = (rest << 8) | b.to_u64() }
+        hash = stirred(hash ^ rest)
+    }
+    hash
+}
+
+@inline
+priv fn stirred(x: u64) -> u64 {
+    let y = x.wrapping_mul(0x9e3779b97f4a7c15)
+    y ^ (y >> 32)
+}
+
+@inline
+priv fn tag_of(hash: u64) -> u32 { (hash >> 40).to_u32() << PLACE_BITS }
+
+/// The rank of a token, or [[NONE]].
+priv fn Table.find(t: Table, token: [u8]) -> u32 {
+    if token.len() > t.longest { return NONE }
+    let hash = hash_of(token)
+    let tag = tag_of(hash)
+    let at = hash % SLOTS
+    loop {
+        let slot = t.slots[at]
+        if slot == 0 { return NONE }
+        if slot & ~PLACE_MASK == tag {
+            let rank = (slot & PLACE_MASK) - 1
+            let start = t.starts[rank.to_u64()].to_u64()
+            let end = t.starts[rank.to_u64() + 1].to_u64()
+            if std.bytes.eq(t.bytes.view_of()[start..end], token) { return rank }
+        }
+        at = (at + 1) % SLOTS
+    }
+}
+
+/// The bytes of a token.
+pub fn Table.token(t: Table, rank: u32) -> [u8] from { t } { t.bytes.view_of()[t.starts[rank.to_u64()].to_u64()..t.starts[rank.to_u64() + 1].to_u64()] }
+
+// ---------------------------------------------------------------------------
+// The pattern
+// ---------------------------------------------------------------------------
+
+/// The character at `at` in UTF-8, and its bytes.
+@inline
+pub fn char_at(text: [u8], at: u64) -> (u32, u64) {
+    let c = text[at].to_u32()
+    if c < 128 { return (c, 1) }
+    let width: u64 = if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+    if at + width > text.len() { return (0xfffd, text.len() - at) }
+    let code = if width == 2 { c & 31 } else if width == 3 { c & 15 } else { c & 7 }
+    for b in text[(at + 1)..(at + width)] { code = (code << 6) | (b & 63).to_u32() }
+    (code, width)
+}
+
+/// The kinds of the character at `at` and its bytes, nothing at the end.
+@inline
+priv fn Table.look(t: Table, text: [u8], at: u64) -> (u8, u64) {
+    if at >= text.len() { return (0, 0) }
+    let (code, width) = char_at(text, at)
+    (t.kind_of(code), width)
+}
+
+@inline
+priv fn Table.kind_of(t: Table, code: u32) -> u8 { t.blocks[t.pages[(code >> 8).to_u64()].to_u64() * PAGE + (code & 255).to_u64()] }
+
+/// Whether composing leaves a text as it is.
+pub fn Table.is_composed(t: Table, text: [u8]) -> bool {
+    if std.bytes.is_ascii(text) { return true }
+    let at: u64 = 0
+    while at < text.len() {
+        let (kind, width) = t.look(text, at)
+        if kind & RESTLESS != 0 { return false }
+        at += width
+    }
+    true
+}
+
+/// Behind all characters from `at` on that are of a kind.
+priv fn Table.pass(t: Table, text: [u8], from: u64, kind: u8) -> u64 {
+    let at = from
+    loop {
+        let (found, width) = t.look(text, at)
+        if found & kind == 0 { return at }
+        at += width
+    }
+}
+
+/// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+`. Where no small letter follows, the last character that has
+/// no case takes the place of one.
+priv fn Table.small_word(t: Table, text: [u8], from: u64) -> Option<u64> {
+    let at = from
+    let caseless: Option<u64> = .None
+    loop {
+        let (kind, width) = t.look(text, at)
+        if kind & CAPITAL == 0 {
+            if kind & SMALL == 0 { return caseless }
+            return .Some(t.pass(text, at, SMALL))
+        }
+        at += width
+        if kind & SMALL != 0 { caseless = .Some(at) }
+    }
+}
+
+/// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*`
+priv fn Table.capital_word(t: Table, text: [u8], from: u64) -> Option<u64> {
+    let at = t.pass(text, from, CAPITAL)
+    if at > from { .Some(t.pass(text, at, SMALL)) } else { .None }
+}
+
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)?`. The long s is an s as well.
+priv fn past_ending(text: [u8], at: u64) -> u64 {
+    if at + 1 >= text.len() || text[at] != '\'' { return at }
+    let first = text[at + 1] | 32
+    let second: u8 = if at + 2 < text.len() { text[at + 2] | 32 } else { 0 }
+    if first is 's' | 't' | 'm' | 'd' { return at + 2 }
+    if (first is 'r' | 'v' && second == 'e') || (first == 'l' && second == 'l') { return at + 3 }
+    if text[at + 1] == 0xc5 && at + 2 < text.len() && text[at + 2] == 0xbf { return at + 3 }
+    at
+}
+
+/// Where the piece of a text ends that begins at `at`, for
+/// `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?`
+/// `|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?`
+/// `|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+priv fn Table.split(t: Table, text: [u8], from: u64) -> u64 {
+    let (kind, width) = t.look(text, from)
+    let next = from + width
+    // Any one character but a letter, a digit or a line break may be in front of a word. A mark is also the word itself.
+    let has_front = kind & (OTHER | SPACE) != 0 && kind & BREAK == 0
+    let is_word = kind & (CAPITAL | SMALL) != 0
+    let word: Option<u64> = if has_front { t.small_word(text, next) } else { .None }
+    if word is .None && is_word { word = t.small_word(text, from) }
+    if word is .None && has_front { word = t.capital_word(text, next) }
+    if word is .None && is_word { word = t.capital_word(text, from) }
+    if word is .Some(end) { return past_ending(text, end) }
+    if kind & DIGIT != 0 {
+        let at = next
+        for _ in 0..2 {
+            let (more, size) = t.look(text, at)
+            if more & DIGIT == 0 { break }
+            at += size
+        }
+        return at
+    }
+    let signs = if text[from] == ' ' { next } else { from }
+    let at = t.pass(text, signs, OTHER)
+    if at > signs {
+        while at < text.len() && text[at] is '\r' | '\n' | '/' { at += 1 }
+        return at
+    }
+    // Spaces up to the last line break, or all but the one in front of what follows.
+    let last = from
+    let broken: Option<u64> = .None
+    at = from
+    loop {
+        let (more, size) = t.look(text, at)
+        if more & SPACE == 0 { break }
+        last = at
+        at += size
+        if more & BREAK != 0 { broken = .Some(at) }
+    }
+    if broken is .Some(end) { return end }
+    if at == text.len() || last == from { std.num.max(at, next) } else { last }
+}
+
+// ---------------------------------------------------------------------------
+// The merges
+// ---------------------------------------------------------------------------
+
+/// What [[Table.encode]] works with, used again from text to text.
+pub struct Work {
+    /// The tokens of the last text.
+    pub tokens: Vec<u32> = [],
+    /// Of the part that begins at a byte of a piece: where the next one and the one before it begin, and the rank of the
+    /// token it makes with the next.
+    priv next: Vec<u32> = [],
+    priv previous: Vec<u32> = [],
+    priv ranks: Vec<u32> = [],
+    /// Ranks and where they are, the lowest and of those the first on top.
+    priv queue: std.BinaryHeap<u64> = std.BinaryHeap.new<u64>(),
+}
+
+pub fn Work.new() -> Work { Work {} }
+
+/// Pieces up to so many bytes are searched for the lowest rank each time, longer ones keep a queue.
+priv const SHORT: u64 = 48
+
+/// Cuts a text, which has to be UTF-8, into tokens.
+pub fn Table.encode(t: Table, text: [u8], mut work: Work) {
+    work.tokens.clear()
+    let at: u64 = 0
+    while at < text.len() {
+        let end = t.split(text, at)
+        let piece = text[at..end]
+        let whole = t.find(piece)
+        if whole == NONE { t.merge(piece, mut work) } else { work.tokens.push(whole) }
+        at = end
+    }
+}
+
+/// The rank of what the part at `at` makes with the next.
+priv fn Table.rank_at(t: Table, piece: [u8], work: Work, at: u64) -> u32 {
+    let middle = work.next[at].to_u64()
+    if middle >= piece.len() { return NONE }
+    t.find(piece[at..work.next[middle].to_u64()])
+}
+
+/// Makes one of the part at `at` and the next.
+priv fn Table.join(t: Table, piece: [u8], mut work: Work, at: u64) {
+    let end = work.next[work.next[at].to_u64()].to_u64()
+    work.next[at] = end.to_u32()
+    if end < piece.len() { work.previous[end] = at.to_u32() }
+    let rank = t.rank_at(piece, work, at)
+    work.ranks[at] = rank
+}
+
+/// Makes tokens of a piece that is none: of two parts next to each other those become one that make the token with the
+/// lowest rank, until none do.
+priv fn Table.merge(t: Table, piece: [u8], mut work: Work) {
+    let n = piece.len()
+    work.next.clear()
+    work.previous.clear()
+    work.ranks.clear()
+    for i in 0..n {
+        work.next.push((i + 1).to_u32())
+        work.previous.push(i.saturating_sub(1).to_u32())
+        work.ranks.push(if i + 2 <= n { t.find(piece[i..(i + 2)]) } else { NONE })
+    }
+    if n <= SHORT { t.merge_short(piece, mut work) } else { t.merge_long(piece, mut work) }
+    let at: u64 = 0
+    while at < n {
+        let end = work.next[at].to_u64()
+        work.tokens.push(t.find(piece[at..end]))
+        at = end
+    }
+}
+
+priv fn Table.merge_short(t: Table, piece: [u8], mut work: Work) {
+    loop {
+        let lowest = NONE
+        let place: u64 = 0
+        let at: u64 = 0
+        while at < piece.len() {
+            if work.ranks[at] < lowest {
+                lowest = work.ranks[at]
+                place = at
+            }
+            at = work.next[at].to_u64()
+        }
+        if lowest == NONE { return }
+        t.join(piece, mut work, place)
+        if place > 0 {
+            let before = work.previous[place].to_u64()
+            let rank = t.rank_at(piece, work, before)
+            work.ranks[before] = rank
+        }
+    }
+}
+
+priv fn Table.merge_long(t: Table, piece: [u8], mut work: Work) {
+    work.queue.clear()
+    for i in 0..piece.len() { work.enqueue(i) }
+    while work.queue.pop() is .Some(entry) {
+        let first = ~entry
+        let at = first & 0xffffffff
+        let rank = (first >> 32).to_u32()
+        // A part that was joined to the one before it has none. Where the rank is another now, that has an entry too.
+        if work.ranks[at] != rank { continue }
+        work.ranks[work.next[at].to_u64()] = NONE
+        t.join(piece, mut work, at)
+        work.enqueue(at)
+        if at > 0 {
+            let before = work.previous[at].to_u64()
+            let other = t.rank_at(piece, work, before)
+            work.ranks[before] = other
+            work.enqueue(before)
+        }
+    }
+}
+
+priv fn Work.enqueue(mut w: Work, at: u64) { if w.ranks[at] != NONE { w.queue.push(~((w.ranks[at].to_u64() << 32) | at)) } }

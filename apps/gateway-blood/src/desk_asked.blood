@@ -1,0 +1,113 @@
+/// Chats nobody waits for on a thread of his own: asked by one thread, watched together with many others, and taken up by any
+/// thread once an answer is there.
+namespace gateway.desk
+
+/// A chat that was asked. Whoever has it closes it, with [[take_answer]] or [[give_up]].
+pub struct Asked {
+    link: gateway.upstream.Link,
+}
+
+/// The socket that can be read once the answer begins.
+pub fn Asked.fd(a: Asked) -> i32 { a.link.fd }
+
+/// Asks this process for a chat, like [[chat]], but does not wait for the answer.
+pub fn ask_chat(mut d: Desk, move headers: Vec<Header>, move body: std.bytes.Bytes, inner: Inner) -> Asked needs { Host } fails { Failed } {
+    let lost = Failed { cause: .Reset, peer: gateway.failure.Peer {} }
+    let .Some(link) = line_to_chat(mut d, inner) else { fail lost }
+    link.reset()
+    link.tx = written(move headers, move body)
+    if send_link(mut d, mut link, std.sys.Clock.now() + longest_ms(d) * 1_000_000, false) is .Some(stop) && !(stop is .Broken) {
+        close_link(d, link)
+        fail lost
+    }
+    disown(d, link)
+    Asked { link }
+}
+
+/// The answer to a chat, waiting for the rest of it.
+pub fn take_answer(mut d: Desk, move of: Asked) -> Response needs { Host } fails { Failed, Left } {
+    let Asked { link } = move of
+    own(d, link)
+    hear_over(mut d, link, asked([], std.bytes.Bytes.new(), false), "", std.u64.MAX, std.sys.Clock.now() + longest_ms(d) * 1_000_000, .None, gateway.failure.Peer {})?
+}
+
+/// Leaves a chat as a client does that goes away.
+pub fn give_up(asked: Asked) needs { Host } { gateway.net.close(asked.link.fd) }
+
+/// Waits until one of the sockets can be read, somebody rings for this thread, or it is `until_ns`. Answers those that can be read.
+pub fn wait_for_any(mut d: Desk, sockets: [i32], until_ns: u64) -> Vec<i32> needs { Host } {
+    let taken: Option<std.sys.Poller> = d.world.seats[d.seat].poll.with { mut slot => std.mem.replace(mut slot, .None) }
+    let .Some(poll) = taken else { return [] }
+    let ready: Vec<i32> = []
+    let watched: Vec<i32> = []
+    for at in 0..sockets.len() {
+        let known = gateway.net.watch(mut poll, sockets[at], gateway.net.token(gateway.net.LINK, 0, at), gateway.net.reads(), false)
+        if known { watched.push(sockets[at]) } else { ready.push(sockets[at]) }
+    }
+    let now = std.sys.Clock.now()
+    if ready.is_empty() && now < until_ns {
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(until_ns - now)) catch { std.sys.IoError { .. } => 0 }
+        for event in events {
+            let slot = gateway.net.slot_of(event.token.raw)
+            if gateway.net.kind_of(event.token.raw) == gateway.net.LINK && slot < sockets.len() { ready.push(sockets[slot]) }
+        }
+    }
+    for fd in watched { gateway.net.unwatch(mut poll, fd) }
+    let back: Option<std.sys.Poller> = .Some(poll)
+    d.world.seats[d.seat].poll.with { mut slot => std.mem.swap(mut slot, mut back) }
+    ready
+}
+
+// ---------------------------------------------------------------------------
+// What a chat was billed
+// ---------------------------------------------------------------------------
+
+/// The log row a chat left. Whoever asked needs it when the answer says nothing of its costs, and rows reach the log table
+/// much later (`lib/hop-log.ts`).
+pub enum Hop {
+    /// It never got as far as a row.
+    Nothing,
+    /// The row as it was queued.
+    Row(str),
+    /// Redis did not take the row, or did not say so.
+    Unpublished,
+}
+
+/// What [[row_of]] knows.
+pub enum Billing {
+    Nothing,
+    Row(gateway.value.Value),
+    Unknown,
+}
+
+/// Keeps the row of the chat that logs under `log_id`, until [[unwatch_row]].
+pub fn watch_row(w: World, log_id: str) { w.hops.with { mut h => h.insert(log_id.clone(), .None) } }
+
+pub fn unwatch_row(w: World, log_id: str) { w.hops.with { mut h => let _ = h.remove(log_id) } }
+
+/// Told by the reactor when the chat is over.
+pub fn World.note_hop(w: World, log_id: str, move hop: Hop) { w.hops.with { mut h => if h.contains(log_id) { h.insert(log_id.clone(), .Some(hop)) } } }
+
+/// The row a watched chat left, once the chat is over. Waits for that at most `ms`.
+pub fn row_of(mut d: Desk, log_id: str, ms: u64) -> Billing needs { Host } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let nap: i64 = 2
+    loop {
+        let found: Option<Option<Hop>> = d.world.hops.with { mut h => h.lookup(log_id) }
+        match found {
+            .None => return .Nothing,
+            .Some(.Some(.Nothing)) => return .Nothing,
+            .Some(.Some(.Unpublished)) => return .Unknown,
+            .Some(.Some(.Row(text))) => {
+                let row = try gateway.value.parse(text)
+                if row is .Ok(value) && gateway.value.says(value, "id", log_id) { return .Row(value.clone()) }
+                return .Nothing
+            },
+            .Some(.None) => {},
+        }
+        if std.sys.Clock.now() >= until { return .Unknown }
+        std.sys.Clock.sleep(std.time.millis(nap))
+        nap = std.num.min(nap * 2, 100i64)
+    }
+}

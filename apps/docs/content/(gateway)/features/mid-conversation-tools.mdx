@@ -1,0 +1,163 @@
+---
+title: Mid-Conversation Tools
+description: Add tools partway through a conversation, for example when an agent loads a skill, without declaring them all up front or losing the prompt cache.
+icon: Wrench
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+
+An agent with many skills cannot declare every tool on the first request. On `/v1/responses`, append an `additional_tools` item to `input` at the point where the tools become available, such as right after the result of your skill loader:
+
+```json
+{
+	"model": "anthropic/claude-opus-4-8",
+	"tools": [{ "type": "function", "name": "load_skill", "parameters": {} }],
+	"input": [
+		{ "role": "user", "content": "Look up customer Bob." },
+		{
+			"type": "function_call",
+			"call_id": "call_1",
+			"name": "load_skill",
+			"arguments": "{\"name\":\"crm\"}"
+		},
+		{
+			"type": "function_call_output",
+			"call_id": "call_1",
+			"output": "CRM skill loaded."
+		},
+		{
+			"type": "additional_tools",
+			"role": "developer",
+			"tools": [
+				{
+					"type": "function",
+					"name": "get_customer",
+					"description": "Look up a customer by name.",
+					"parameters": {
+						"type": "object",
+						"properties": { "name": { "type": "string" } },
+						"required": ["name"]
+					}
+				}
+			]
+		}
+	]
+}
+```
+
+The model can call `get_customer` from that point on. Keep the item at the same position on later requests, or use `previous_response_id`, which replays it for you. After `/v1/responses/compact`, send the tools again. With a stored `conversation`, send them on every request; they always go up front there.
+
+## In place or up front
+
+| Upstream                                        | What it receives                                                        | Cached prefix |
+| ----------------------------------------------- | ----------------------------------------------------------------------- | ------------- |
+| OpenAI, on its Responses API                    | The `additional_tools` item at its position                             | Kept          |
+| Claude on Anthropic, where the model allows it  | A `tool_addition` block after the user turn or tool result it follows   | Kept          |
+| Gemini on Google AI Studio, [opted in](#gemini) | The definitions inside the tool result, or before the next user turn    | Kept          |
+| Everything else                                 | The tools in the top-level `tools`, as if declared on the first request | Rewritten     |
+
+In place, the earlier turns stay exactly as the model saw them. Keep at least one tool in the top-level `tools`: on Claude, the first tool added to a conversation without any costs one full cache miss. Claude accepts tool additions from Claude Opus 4.8 on, with [some exceptions](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#mid-conversation-tool-changes); some deployments on Microsoft Foundry take them too. AWS Bedrock and Google Cloud cannot take a new definition mid-conversation.
+
+## Routing
+
+Once a conversation adds a tool, a request without a provider, `auto` and `smart` included, only goes to providers that take it in place. The [log's routing metadata](/features/routing#routing-transparency) lists the others as filtered.
+
+- **Moving providers:** if an earlier turn ran elsewhere, the conversation moves once and pays the full input price on that turn. `auto` and `smart` can also change the model.
+- **Fallback:** a retry stays among these providers too.
+- **Your own keys:** in hybrid mode, a provider that takes the tool in place on credits wins over your own key for one that does not.
+- **No such provider:** the tools go up front, as in the table above. The same happens when none of the models `auto` or `smart` chooses from has one; list one that does in your [smart routing](/features/routing#smart-routing) models. A request that names its provider also stays there, short of the usual [low-uptime protection](/features/routing#low-uptime-protection).
+
+A tool goes up front everywhere when `tool_choice` names it, when it is also in `tools`, or when the conversation calls it before the item that adds it.
+
+## Gemini
+
+<Callout type="info">
+	This is an experimental opt-in, open to everyone. Google's side of it is in
+	preview and can change.
+</Callout>
+
+Gemini takes new tools mid-conversation only on Google's [Interactions API](https://aistudio.google.com/docs/interactions-overview), while the gateway uses `generateContent` by default. To try it, send `x-google-interactions: true` on every request of the conversation:
+
+```bash
+curl https://api.llmgateway.io/v1/responses \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "x-google-interactions: true" \
+  -d '{
+    "model": "google-ai-studio/gemini-4-neon",
+    "tools": [
+      {
+        "type": "function",
+        "name": "load_skill",
+        "description": "Load a skill and its tools.",
+        "parameters": {
+          "type": "object",
+          "properties": { "name": { "type": "string" } },
+          "required": ["name"]
+        }
+      }
+    ],
+    "input": [
+      { "role": "user", "content": "Load the crm skill, then look up customer Bob." },
+      {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "load_skill",
+        "arguments": "{\"name\":\"crm\"}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "CRM skill loaded."
+      },
+      {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [
+          {
+            "type": "function",
+            "name": "get_customer",
+            "description": "Look up a customer by name.",
+            "parameters": {
+              "type": "object",
+              "properties": { "name": { "type": "string" } },
+              "required": ["name"]
+            }
+          }
+        ]
+      }
+    ]
+  }'
+```
+
+The answer is a `function_call` to `get_customer`. On `/v1/chat/completions`, send the same header with [`loads_tools`](#chat-completions). Responses keep their usual shape.
+
+**Check that it works.** In a conversation of several thousand tokens, compare `usage.input_tokens_details.cached_tokens` on the turn that adds the tool. Without the header it is `0`. With it, most of the earlier conversation is read from the cache. Google's caching is best effort, so a single miss can happen.
+
+**What it covers.** Text, image, audio and document input, function calls, structured output and streaming, on Google AI Studio from Gemini 3.8 Flash on. The header is read on `/v1/responses`, `/v1/chat/completions` and `/v1/messages`; `/v4/ai` ignores it. Video input and the flex [service tier](/features/service-tiers) are not tested yet.
+
+**What still uses `generateContent`:**
+
+- Google Vertex AI, and older Gemini models
+- requests with web search, image output, `n` above 1 or a reasoning token budget
+
+**Data.** The gateway sends the whole conversation with `store: false`, so Google keeps no conversation state. Its [abuse monitoring](https://aistudio.google.com/docs/usage-policies) still applies.
+
+With `generateContent`, or a `tool_choice` other than `auto`, the tools go up front.
+
+**Routing.** With the header, a model ID without a provider goes to Google AI Studio from the first turn. A conversation that started on Vertex AI stays there, because Gemini's thought signatures cannot move. To stop, leave the header out: the conversation goes on, with one cache miss if it already added a tool.
+
+## Chat completions
+
+`/v1/chat/completions` has no such item. Declare every tool in `tools` and list the late ones in `loads_tools` on the message they follow:
+
+```json
+{
+	"role": "tool",
+	"tool_call_id": "call_1",
+	"content": "CRM skill loaded.",
+	"loads_tools": ["get_customer"]
+}
+```
+
+On `/v1/messages`, use [tool search](/features/anthropic-endpoint#tool-search) with `defer_loading`.

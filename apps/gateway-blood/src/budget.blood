@@ -1,0 +1,219 @@
+/// Usage limits of an API key, a project and a member: once for good, and per period. Mirrors
+/// `assertApiKeyWithinUsageLimits`, `assertProjectWithinBudget` and `assertMemberWithinBudget`.
+///
+/// Periods are counted in UTC. TypeScript counts those of keys and members in the time zone of its
+/// process, which is UTC on a server.
+namespace gateway.budget
+
+const HOUR_MS: i64 = 3_600_000
+
+@derive(Copy, Eq, Show)
+pub enum Unit { Hour, Day, Week, Month }
+
+/// How long a period lasts.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub count: i64,
+    pub unit: Unit,
+}
+
+/// What may be spent, in USD.
+@derive(Copy, Eq, Show)
+pub struct Budget {
+    pub total: Option<f64> = .None,
+    pub recurring: Option<f64> = .None,
+    /// `None` when the period limit is not fully configured. Then only a key's limit of zero binds.
+    pub span: Option<Span> = .None,
+}
+
+/// Whether nothing is limited.
+pub fn Budget.is_open(b: Budget) -> bool { b.total.is_none() && b.recurring.is_none() }
+
+/// The name of `unit` in the database and in cache keys.
+pub fn Unit.name(unit: Unit) -> str {
+    match unit {
+        .Hour => "hour",
+        .Day => "day",
+        .Week => "week",
+        .Month => "month",
+    }
+}
+
+/// Reads a period from its two columns. `None` for an unknown unit.
+pub fn span_of(wanted: i64, unit: str) -> Option<Span> {
+    // No more than the column holds, so that no time overflows.
+    let count = std.num.max(std.num.min(wanted, 2_147_483_647i64), -2_147_483_648i64)
+    match unit {
+        "hour" => .Some(Span { count, unit: .Hour }),
+        "day" => .Some(Span { count, unit: .Day }),
+        "week" => .Some(Span { count, unit: .Week }),
+        "month" => .Some(Span { count, unit: .Month }),
+        _ => .None,
+    }
+}
+
+/// `ms` moved by `times` periods. A month ends no later than its last day.
+priv fn shifted(ms: i64, span: Span, times: i64) -> i64 {
+    let hours = match span.unit {
+        .Hour => span.count,
+        .Day => span.count * 24,
+        .Week => span.count * 168,
+        .Month => return shifted_months(ms, span.count * times),
+    }
+    ms + hours * HOUR_MS * times
+}
+
+priv fn shifted_months(ms: i64, months: i64) -> i64 {
+    let day = gateway.limits.utc_day(ms)
+    let clock = ms - day * 24 * HOUR_MS
+    let date = std.time.civil_from_days(day)
+    let at = date.year.to_i64() * 12 + date.month.to_i64() - 1 + months
+    let first = first_of_month(at)
+    let days = first_of_month(at + 1) - first
+    (first + std.num.min(date.day.to_i64(), days) - 1) * 24 * HOUR_MS + clock
+}
+
+/// The day a month starts, in days since the epoch. Months are counted from year zero.
+priv fn first_of_month(at: i64) -> i64 {
+    let year = (at / 12).to_i32()
+    let month = std.time.Month.check((at % 12 + 1).to_u8()) ?? std.time.Month(1)
+    std.time.days_from_civil(std.time.Date { year, month, day: 1 })
+}
+
+/// The first hour that counts for a project's or member's period: spend is kept by the hour, and the
+/// oldest hour is dropped when the current one begins (`getHourlyBudgetWindowStart`).
+pub fn window_start(span: Span, now_ms: i64) -> i64 { shifted(this_hour(now_ms), span, -1) + HOUR_MS }
+
+/// When a period that began at `start_ms` is over (`addApiKeyPeriodDuration`).
+pub fn span_end(span: Span, start_ms: i64) -> i64 { shifted(start_ms, span, 1) }
+
+/// The start of the current hour.
+pub fn this_hour(now_ms: i64) -> i64 { now_ms - now_ms % HOUR_MS }
+
+// ---------------------------------------------------------------------------
+// API key
+// ---------------------------------------------------------------------------
+
+/// What a key has used so far.
+@derive(Copy, Eq, Show)
+pub struct Used {
+    pub total: f64 = 0.0,
+    pub period: f64 = 0.0,
+    pub period_started_ms: Option<i64> = .None,
+}
+
+priv fn used_up(status: u16, message: str, code: str) -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status, message: message.clone(), code: .Some(code.clone()) }
+}
+
+/// The refusal of a key whose limits are reached. A model that costs nothing is never refused.
+pub fn key_refusal(budget: Budget, used: Used, now_ms: i64) -> Option<gateway.auth.Refusal> {
+    let code = "api_key_usage_limit_exceeded"
+    if budget.total is .Some(limit) && used.total >= limit {
+        return .Some(used_up(401, "Unauthorized: LLMGateway API key reached its usage limit.", code))
+    }
+    let .Some(limit) = budget.recurring else { return .None }
+    let current: f64 = 0.0
+    if budget.span is .Some(span) && used.period_started_ms is .Some(started) && now_ms < shifted(started, span, 1) {
+        current = used.period
+    }
+    if !(current >= limit) { return .None }
+    .Some(used_up(401, "Unauthorized: LLMGateway API key reached its current period usage limit.", code))
+}
+
+// ---------------------------------------------------------------------------
+// Project
+// ---------------------------------------------------------------------------
+
+/// Whether the project's spend has to be read: all of it (`queries.project_spend`) first, then that of
+/// the period (`queries.project_period_spend`), each only when it is limited. A read that fails lets
+/// the request through.
+pub fn asks_total(budget: Budget) -> bool { budget.total.is_some() }
+
+pub fn asks_period(budget: Budget) -> Option<Span> { if budget.recurring.is_some() { budget.span } else { .None } }
+
+/// The sum in the one row of the two queries.
+pub fn spent(rows: std.json.DocNode) -> f64 {
+    let .Some(row) = rows.at(0) else { return 0.0 }
+    let .Some(cell) = row.at(0) else { return 0.0 }
+    amount(cell)
+}
+
+/// `Number(cell ?? 0)`.
+priv fn amount(cell: std.json.DocNode) -> f64 {
+    if cell.as_f64() is .Some(x) { return x }
+    let .Some(text) = cell.as_str() else { return 0.0 }
+    std.num.parse_f64(text) catch { std.Malformed { .. } => std.f64.NAN }
+}
+
+pub fn project_total_refusal(budget: Budget, spent_usd: f64) -> Option<gateway.auth.Refusal> {
+    let .Some(limit) = budget.total else { return .None }
+    if !(spent_usd >= limit) { return .None }
+    .Some(used_up(401, "Unauthorized: LLMGateway project reached its usage limit.", "project_usage_limit_exceeded"))
+}
+
+pub fn project_period_refusal(budget: Budget, spent_usd: f64) -> Option<gateway.auth.Refusal> {
+    let .Some(limit) = budget.recurring else { return .None }
+    if !(spent_usd >= limit) { return .None }
+    .Some(used_up(401, "Unauthorized: LLMGateway project reached its current period usage limit.", "project_usage_limit_exceeded"))
+}
+
+// ---------------------------------------------------------------------------
+// Member
+// ---------------------------------------------------------------------------
+
+/// One budget a member is held to, and whose it is: `team` or `member`.
+@derive(Copy, Eq, Show)
+pub struct Policy {
+    pub of_team: bool = false,
+    pub budget: Budget,
+}
+
+/// The budgets that bind a member, in the order they are checked. Those of the team and the
+/// organization's defaults bind developers only. An empty list means that nothing else is read.
+pub fn policies(is_developer: bool, own: Budget, team: Option<Budget>, defaults: Budget) -> Vec<Policy> {
+    let effective = own
+    if is_developer {
+        if own.total is .None { effective.total = defaults.total }
+        if own.recurring is .None {
+            effective.recurring = defaults.recurring
+            effective.span = defaults.span
+        }
+    }
+    let list: Vec<Policy> = []
+    if is_developer && team is .Some(budget) { list.push(Policy { of_team: true, budget }) }
+    list.push(Policy { budget: effective })
+    if list.any({ policy => !policy.budget.is_open() }) { list } else { [] }
+}
+
+/// The member's keys in the organization and what they have used, from `queries.member_keys`.
+pub struct Keys {
+    pub ids: Vec<str> = [],
+    pub used: f64 = 0.0,
+}
+
+pub fn keys(rows: std.json.DocNode) -> Keys {
+    let found = Keys {}
+    let each = rows.elems()
+    while each.next(rows) is .Some(row) {
+        if row.at(0) is .Some(id) { found.ids.push(id.as_str() ?? "") }
+        if row.at(1) is .Some(used) { found.used += amount(used) }
+    }
+    found
+}
+
+/// For one policy after the other: this, then [[member_period_refusal]] when the policy has a period
+/// ([[asks_period]]) and the member has keys, with the sum of `queries.member_period_spend`.
+pub fn member_total_refusal(policy: Policy, used_usd: f64) -> Option<gateway.auth.Refusal> {
+    let .Some(limit) = policy.budget.total else { return .None }
+    if !(used_usd >= limit) { return .None }
+    let source = if policy.of_team { "team" } else { "member" }
+    .Some(used_up(403, "Member has reached their $source total spend budget.", "member_budget_exceeded"))
+}
+
+pub fn member_period_refusal(policy: Policy, spent_usd: f64) -> Option<gateway.auth.Refusal> {
+    let .Some(limit) = policy.budget.recurring else { return .None }
+    if !(spent_usd >= limit) { return .None }
+    let source = if policy.of_team { "team" } else { "member" }
+    .Some(used_up(403, "Member has reached their $source period spend budget.", "member_budget_exceeded"))
+}

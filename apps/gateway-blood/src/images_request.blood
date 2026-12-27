@@ -1,0 +1,546 @@
+/// `POST /v1/images/generations` and `/v1/images/edits` up to the chat they are turned into: reading JSON and forms, what is
+/// refused before a chat is asked, and its body. Pure. Mirrors `images.ts` and `image-constraints.ts`.
+namespace gateway.images_request
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Generation, Edit }
+
+/// A request that fits the schema.
+pub struct Ask {
+    pub kind: Kind,
+    /// What zod made of it.
+    pub fields: gateway.value.Value,
+    /// What was sent, for the log.
+    pub raw: gateway.value.Value,
+    /// The model that is asked for, one of ours where the caller leaves the choice to us.
+    pub model: str,
+}
+
+pub enum Reading {
+    Wrong(Vec<gateway.zod.Issue>),
+    Right(Ask),
+}
+
+/// Why a request is refused.
+pub struct Refused {
+    pub refusal: gateway.auth.Refusal,
+    /// The endpoint writes the row itself. The others get theirs from the middleware, in another form.
+    pub is_logged: bool,
+}
+
+priv fn bad(move message: str, is_logged: bool = true) -> Refused { Refused { refusal: gateway.auth.Refusal { status: 400, message }, is_logged } }
+
+pub fn read(images: gateway.images_catalogue.Images, kind: Kind, move raw: gateway.value.Value) -> Reading fails { gateway.zod.Broken } {
+    let schema = gateway.zod.Schema.load(if kind is .Edit { gateway.images_rules.EDIT } else { gateway.images_rules.GENERATION })?
+    let hooks = gateway.zod.Hooks {
+        refine: { _name, _value => true },
+        inspect: { _name, value, issues => animation(value, mut issues) },
+        change: { _name, _value, _issues => () },
+    }
+    let found = gateway.zod.parse(schema, raw, hooks)
+    if !found.issues.is_empty() { return .Wrong(found.issues.clone()) }
+    let named: Option<str> = if gateway.value.text_at(found.value, "model") is .Some(name) { .Some(name.to_owned()) } else { .None }
+    let model = resolved(images, named)
+    .Right(Ask { kind, fields: found.value.clone(), raw, model })
+}
+
+/// `validateImageAnimation`.
+priv fn animation(value: gateway.value.Value, mut issues: Vec<gateway.zod.Issue>) {
+    let is_gif = gateway.value.says(value, "output_format", "gif")
+    for field in ["frame_count", "frame_duration_ms"] {
+        if !is_gif && gateway.value.get(value, field).is_some() { issues.push(gateway.zod.custom([.Key(field.clone())], "$field requires output_format=gif.")) }
+    }
+    if is_gif && gateway.value.get(value, "output_compression").is_some() {
+        issues.push(gateway.zod.custom([.Key("output_compression")], "output_compression is not supported with GIF output."))
+    }
+}
+
+/// `resolveImageRequestModel`.
+pub fn resolved(images: gateway.images_catalogue.Images, model: Option<str>) -> str {
+    if model is .Some(name) && !name.is_empty() && name != "auto" && name != "llmgateway/auto" { return name.clone() }
+    images.stand_in.clone()
+}
+
+/// The words of an issue for a handler that puts them in a sentence.
+pub fn worded(issues: Vec<gateway.zod.Issue>) -> str {
+    let all: str = "Invalid request parameters: "
+    for at in 0..issues.len() {
+        if at > 0 { all.push(", ") }
+        all.push("${issues[at].dotted()}: ${issues[at].message}")
+    }
+    all
+}
+
+// Forms
+
+/// `parseMultipartEditsRequest` up to the schema: the fields as the JSON of the same request has them.
+pub fn read_form(parts: [gateway.desk.Part]) -> gateway.value.Value fails { gateway.auth.Refusal } {
+    let prompt = text_of(first(parts, "prompt"))
+    if prompt.is_empty() { fail gateway.auth.Refusal { status: 400, message: "prompt is required" } }
+    let image = first(parts, "image")
+    if image.is_none() { image = first(parts, "image[]") }
+    if image.is_none() { image = first(parts, "file") }
+    let .Some(picture) = file_of(image) else { fail gateway.auth.Refusal { status: 400, message: "image file is required for multipart/form-data requests" } }
+    let pictures: Vec<gateway.value.Value> = [url_object(picture)]
+    let mask = file_of(first(parts, "mask"))
+    if mask is .Some(part) { pictures.push(url_object(part)) }
+
+    let raw: Vec<gateway.value.Field> = [gateway.value.named("images", .List(pictures)), gateway.value.named("prompt", .Text(prompt))]
+    put(mut raw, parts, "model")
+    let n = parse_int(text_of(first(parts, "n")))
+    if n is .Some(count) { raw.push(gateway.value.named("n", .Number(count))) }
+    for name in ["size", "quality", "moderation", "complexity", "background", "output_format"] { put(mut raw, parts, name) }
+    for name in ["output_compression", "frame_count", "frame_duration_ms"] {
+        let text = text_of(first(parts, name))
+        if !text.is_empty() { raw.push(gateway.value.named(name, .Number(gateway.js.number_of(text)))) }
+    }
+    let author = first(parts, "svg[model]")
+    let effort = first(parts, "svg[reasoning][effort]")
+    if author.is_some() || effort.is_some() {
+        let svg: Vec<gateway.value.Field> = [gateway.value.named("model", entry(author))]
+        if effort.is_some() { svg.push(gateway.value.named("reasoning", .Object([gateway.value.named("effort", entry(effort))]))) }
+        raw.push(gateway.value.named("svg", .Object(svg)))
+    }
+    for name in ["safety_identifier", "user"] { if first(parts, name) is .Some(part) && part.filename is .None { raw.push(gateway.value.named(name, entry(first(parts, name)))) } }
+    if first(parts, "markup") is .Some(part) {
+        if part.filename is .None || mask.is_some() { fail gateway.auth.Refusal { status: 400, message: "markup must be a PNG file and cannot be combined with mask." } }
+        raw.push(gateway.value.named("markup", url_object(part)))
+    }
+    .Object(raw)
+}
+
+/// What the schema says of a form. A file where a text belongs is an empty object here, see [[entry]].
+pub fn form_issues(move issues: Vec<gateway.zod.Issue>) -> str { worded(issues).replace("received object", "received File") }
+
+/// The first entry of that name.
+priv fn first(parts: [gateway.desk.Part], name: str) -> Option<view gateway.desk.Part> from { parts } {
+    for part in parts { if part.name == name { return .Some(part) } }
+    .None
+}
+
+priv fn file_of(part: Option<view gateway.desk.Part>) -> Option<view gateway.desk.Part> from { part } {
+    if part is .Some(found) && found.filename.is_some() { .Some(found) } else { .None }
+}
+
+/// Empty for a file as well.
+priv fn text_of(part: Option<view gateway.desk.Part>) -> str { if part is .Some(found) && found.filename.is_none() { std.text.from_utf8_lossy(found.value) } else { "" } }
+
+priv fn entry(part: Option<view gateway.desk.Part>) -> gateway.value.Value {
+    let .Some(found) = part else { return .Undefined }
+    if found.filename.is_some() { .Object([]) } else { .Text(std.text.from_utf8_lossy(found.value)) }
+}
+
+priv fn put(mut raw: Vec<gateway.value.Field>, parts: [gateway.desk.Part], name: str) {
+    let text = text_of(first(parts, name))
+    if !text.is_empty() { raw.push(gateway.value.named(name, .Text(text))) }
+}
+
+/// `{ image_url: await fileToDataUri(file) }`.
+priv fn url_object(part: gateway.desk.Part) -> gateway.value.Value {
+    let mime = part.content_type.clone() ?? ""
+    if mime.is_empty() { mime = "image/png" }
+    .Object([gateway.value.named("image_url", .Text("data:$mime;base64,${std.enc.base64_str(part.value, .Standard)}"))])
+}
+
+/// `parseInt(text, 10)`, none for what is no number.
+priv fn parse_int(text: str) -> Option<f64> {
+    let rest = gateway.completion.trimmed_start(text)
+    let is_negative = rest.len() > 0 && rest[0] == '-'
+    if rest.len() > 0 && (rest[0] == '-' || rest[0] == '+') { rest = rest[1..] }
+    let end: u64 = 0
+    while end < rest.len() && rest[end] >= '0' && rest[end] <= '9' { end += 1 }
+    if end == 0 { return .None }
+    let x = gateway.js.number_of(std.text.from_utf8_lossy(rest[..end]))
+    .Some(if is_negative { 0.0 - x } else { x })
+}
+
+// What is refused before a chat is asked
+
+/// Everything the catalogue says against the request, in the order of TypeScript. A model that draws nothing but SVG gets that format
+/// where the request names none.
+pub fn check(mut ask: Ask, catalogue: gateway.catalogue.Catalogue, now_ms: i64) -> Option<Refused> {
+    if not_drawing(ask.model, catalogue) is .Some(refusal) { return .Some(Refused { refusal: refusal.clone(), is_logged: false }) }
+    let wanted = gateway.images_catalogue.wanted(ask.model)
+    let mappings = catalogue.images.active(wanted, now_ms)
+    let draws_only_svg = !mappings.is_empty() && mappings.all { m => m.draws_only_svg }
+    let draws_svg = !mappings.is_empty() && mappings.all { m => m.draws_svg }
+    if draws_only_svg && gateway.value.get(ask.fields, "output_format").is_none() && ask.fields is .Object(fields) {
+        let set = fields.clone()
+        gateway.value.set(mut set, "output_format", .Text("svg"))
+        ask.fields = .Object(set)
+    }
+    if svg_error(ask, catalogue.images, draws_svg, draws_only_svg) is .Some(message) { return .Some(bad(message.clone())) }
+    if unfit(ask, wanted, mappings) is .Some(message) { return .Some(bad(message.clone())) }
+    if ask.kind is .Edit && is_set(ask, "markup") && !draws_natively(ask.model, catalogue.images) { return .Some(bad("markup requires an OpenAI or Azure image model.", false)) }
+    .None
+}
+
+/// `assertImageModel`.
+priv fn not_drawing(model: str, catalogue: gateway.catalogue.Catalogue) -> Option<gateway.auth.Refusal> {
+    if model.starts_with("dynamic/") {
+        return .Some(gateway.auth.Refusal { status: 400, message: "Dynamic routes are not supported for image generation. Request an image generation model directly." })
+    }
+    let slash = std.text.find_byte_in(model, 0, model.len(), '/')
+    let key = model.clone()
+    if slash > 0 && slash < model.len() {
+        let provider = model[..slash].clone()
+        if catalogue.provider(provider).is_none() {
+            return .Some(gateway.auth.Refusal { status: 400, message: "Unknown provider $provider. Custom providers are not supported for image generation." })
+        }
+        key = model[(slash + 1)..].clone()
+        if key != "auto" && key != "custom" { key = gateway.images_catalogue.wanted(model).model }
+    }
+    if key == "auto" || key == "custom" { return .None }
+    let .Some(known) = catalogue.model(key) else { return .None }
+    gateway.calls.wrong_output(known, key, ["image"])
+}
+
+/// `getSvgOutputError`.
+priv fn svg_error(ask: Ask, images: gateway.images_catalogue.Images, draws_svg: bool, draws_only_svg: bool) -> Option<str> {
+    if !gateway.value.says(ask.fields, "output_format", "svg") {
+        if draws_only_svg { return .Some("Model ${ask.model} returns only SVG. Omit output_format or set it to \"svg\".") }
+        return if is_set(ask, "svg") { .Some("svg requires output_format=svg.") } else { .None }
+    }
+    if !draws_svg {
+        let able: str = ""
+        for model in images.models {
+            if !model.mappings.any({ m => m.draws_svg }) { continue }
+            if !able.is_empty() { able.push(", ") }
+            able.push(model.id)
+        }
+        return .Some("Model ${ask.model} does not support SVG output. Use one of: $able.")
+    }
+    if ask.count() != 1.0 { return .Some("SVG output supports only n=1.") }
+    if gateway.value.get(ask.fields, "output_compression").is_some() { return .Some("output_compression is not supported with SVG output.") }
+    .None
+}
+
+/// `getImageConstraintError`.
+priv fn unfit(ask: Ask, wanted: gateway.images_catalogue.Wanted, mappings: Vec<gateway.images_catalogue.Mapping>) -> Option<str> {
+    let all: str = ""
+    for mapping in mappings {
+        let reasons = against(ask, mapping)
+        if reasons.is_empty() { return .None }
+        if !all.is_empty() { all.push(". ") }
+        all.push("${mapping.provider}: ${std.text.join(reasons, "; ")}")
+    }
+    if mappings.is_empty() { return .None }
+    let what: str = if mappings.len() == 1 { "${mappings[0].provider}/${wanted.model}" } else { "model ${wanted.model}" }
+    .Some("Requested parameters are not supported for $what. $all.")
+}
+
+/// `getImageMappingConstraintReasons`.
+priv fn against(ask: Ask, m: gateway.images_catalogue.Mapping) -> Vec<str> {
+    let reasons: Vec<str> = []
+    if gateway.value.text_at(ask.fields, "size") is .Some(given) && given != "auto" {
+        let size = given.to_owned()
+        let low = std.text.ascii_lower_str(size)
+        if is_tier(low) {
+            if !m.resolutions.is_empty() {
+                if !m.resolutions.any({ r => std.text.ascii_lower_str(r) == low }) { reasons.push("size $size is unsupported (supported resolutions: ${std.text.join(m.resolutions, ", ")})") }
+            } else if !m.sizes.is_empty() || m.takes_any_size {
+                let known: str = if m.sizes.is_empty() { "" } else { " (supported sizes: ${std.text.join(m.sizes, ", ")})" }
+                reasons.push("size $size is unsupported; use WIDTHxHEIGHT$known")
+            }
+        } else if !m.sizes.is_empty() && !m.sizes.contains(low) && !(m.takes_any_size && is_pixels(low)) {
+            reasons.push("size $size is unsupported (supported sizes: ${std.text.join(m.sizes, ", ")})")
+        }
+    }
+    if gateway.value.text_at(ask.fields, "aspect_ratio") is .Some(ratio) && !m.ratios.is_empty() && !m.ratios.any({ r => r == ratio }) {
+        reasons.push("aspect_ratio $ratio is unsupported (supported aspect ratios: ${std.text.join(m.ratios, ", ")})")
+    }
+    if ask.quality() is .Some(quality) && !m.qualities.is_empty() && !m.qualities.contains(quality) {
+        reasons.push("quality $quality is unsupported (supported qualities: ${std.text.join(m.qualities, ", ")})")
+    }
+    if m.most is .Some(most) && ask.count() > most { reasons.push("n ${gateway.limits.number_text(ask.count())} is unsupported (at most ${gateway.limits.number_text(most)} per request)") }
+    let inputs = ask.pictures()
+    if inputs > 0 {
+        if m.takes_no_input {
+            reasons.push("input images are unsupported")
+        } else if m.most_inputs is .Some(most) && inputs.to_f64() > most {
+            reasons.push("$inputs input images is unsupported (at most ${gateway.limits.number_text(most)})")
+        }
+    }
+    reasons
+}
+
+/// `/^\d+(\.\d+)?k$/`.
+priv fn is_tier(size: str) -> bool {
+    if !size.ends_with("k") { return false }
+    let number: view str = size[..(size.len() - 1)]
+    let dot = std.text.find_byte_in(number, 0, number.len(), '.')
+    if dot == number.len() { return is_digits(number) }
+    is_digits(number[..dot]) && is_digits(number[(dot + 1)..])
+}
+
+/// `/^\d+[x*]\d+$/`.
+priv fn is_pixels(size: str) -> bool { is_pair(size, 'x') || is_pair(size, '*') }
+
+priv fn is_pair(size: str, between: u8) -> bool {
+    let at = std.text.find_byte_in(size, 0, size.len(), between)
+    at < size.len() && is_digits(size[..at]) && is_digits(size[(at + 1)..])
+}
+
+priv fn is_digits(text: [u8]) -> bool { text.len() > 0 && text.all({ b => b >= '0' && b <= '9' }) }
+
+/// `routesOnlyToNativeOutputOptionProviders`.
+priv fn draws_natively(model: str, images: gateway.images_catalogue.Images) -> bool {
+    let slash = std.text.find_byte_in(model, 0, model.len(), '/')
+    if slash > 0 && slash < model.len() { return is_native(model[..slash]) }
+    if images.model(model) is .Some(known) { known.mappings.all { m => is_native(m.provider) } } else { false }
+}
+
+/// `nativeOutputOptionProviders`: those whose API has fields for the format, the compression and the background.
+pub fn is_native(provider: str) -> bool { provider == "openai" || provider == "azure" }
+
+/// `routesOnlyToOutputEncodingFields`: no mapping would read a wish for a format as part of what it shall draw.
+priv fn takes_formats(model: str, images: gateway.images_catalogue.Images, now_ms: i64) -> bool {
+    if draws_natively(model, images) { return true }
+    let mappings = images.active(gateway.images_catalogue.wanted(model), now_ms)
+    !mappings.is_empty() && mappings.all { m => is_native(m.provider) || m.takes_format }
+}
+
+// The pictures of an edit
+
+/// The first picture that is neither a URL nor base64 of a picture. Those with another scheme than https are refused later, in
+/// the words for all URLs.
+pub fn unusable_picture(ask: Ask) -> Option<Refused> {
+    for at in 0..ask.pictures() {
+        let url = ask.picture(at)
+        if is_https(url) || is_base64_picture(url) || gateway.refused_url.has_other_scheme(url) { continue }
+        return .Some(bad("images[$at].image_url must be an https URL or a base64 data URL"))
+    }
+    .None
+}
+
+/// Why such a picture is refused.
+pub fn why_refused(url: str) -> Option<gateway.refused_url.Why> { if gateway.refused_url.has_other_scheme(url) { gateway.refused_url.of_text(url) } else { .None } }
+
+pub fn invalid_picture(at: u64, why: str) -> Refused { bad("images[$at].image_url is invalid: $why") }
+
+priv fn is_https(url: str) -> bool { if gateway.url.parse(url) is .Some(parsed) { parsed.scheme == "https" } else { false } }
+
+/// `isValidBase64ImageDataUrl`.
+priv fn is_base64_picture(url: [u8]) -> bool {
+    let scheme = b"data:image/"
+    if !std.bytes.starts_with(url, scheme) { return false }
+    let head = url[..std.num.min(url.len(), 128)]
+    let at = scheme.len()
+    while at < head.len() && (std.text.is_ascii_alnum(head[at]) || head[at] == '.' || head[at] == '+' || head[at] == '-') { at += 1 }
+    let mark = b";base64,"
+    if at == scheme.len() || !std.bytes.starts_with(head[at..], mark) { return false }
+    let data = url[(at + mark.len())..]
+    data.len() > 0 && data.all({ b => std.text.is_ascii_alnum(b) || b == '+' || b == '/' || b == '=' || b == ' ' || (b >= 9 && b <= 13) })
+}
+
+// Reading a request
+
+priv fn is_set(ask: Ask, key: str) -> bool { if gateway.value.get(ask.fields, key) is .Some(found) { gateway.value.is_truthy(found) } else { false } }
+
+/// A text that is there and not empty.
+priv fn said(ask: Ask, key: str) -> Option<str> { if gateway.value.text_at(ask.fields, key) is .Some(text) && !text.is_empty() { .Some(text.to_owned()) } else { .None } }
+
+pub fn Ask.prompt(ask: Ask) -> str { if gateway.value.text_at(ask.fields, "prompt") is .Some(text) { text.to_owned() } else { "" } }
+
+/// How many pictures the caller gets at most.
+pub fn Ask.count(ask: Ask) -> f64 { if gateway.value.get(ask.fields, "n") is .Some(.Number(n)) { n } else { 1.0 } }
+
+/// How many pictures the caller brings along.
+pub fn Ask.pictures(ask: Ask) -> u64 { if ask.kind is .Edit && gateway.value.get(ask.fields, "images") is .Some(.List(items)) { items.len() } else { 0 } }
+
+/// Where picture `at` is.
+pub fn Ask.picture(ask: Ask, at: u64) -> view str from { ask } {
+    let .Some(images) = gateway.value.get(ask.fields, "images") else { return "" }
+    let .List(items) = images else { return "" }
+    let .Some(item) = items.get_view(at) else { return "" }
+    gateway.value.text_at(item, "image_url") ?? ""
+}
+
+pub fn Ask.format(ask: Ask) -> Option<str> { said(ask, "output_format") }
+
+/// `normalizeQuality`.
+priv fn Ask.quality(ask: Ask) -> Option<str> {
+    match said(ask, "quality") {
+        .Some("standard") => .Some("medium"),
+        .Some("hd") => .Some("high"),
+        .Some(other) => .Some(other.clone()),
+        .None => .None,
+    }
+}
+
+/// The size, without `auto` where an edit has it.
+pub fn Ask.size(ask: Ask) -> Option<str> {
+    let size = said(ask, "size")
+    if ask.kind is .Edit && size is .Some("auto") { .None } else { size }
+}
+
+/// `sizeToAspectRatio`.
+priv fn ratio_of(size: str) -> Option<str> {
+    if !is_pair(size, 'x') { return .None }
+    let at = std.text.find_byte_in(size, 0, size.len(), 'x')
+    let w = gateway.js.number_of(size[..at])
+    let h = gateway.js.number_of(size[(at + 1)..])
+    if w == h { return .Some("1:1") }
+    if w == 1792.0 && h == 1024.0 { return .Some("7:4") }
+    if w == 1024.0 && h == 1792.0 { return .Some("4:7") }
+    if w == 1536.0 && h == 1024.0 { return .Some("3:2") }
+    if w == 1024.0 && h == 1536.0 { return .Some("2:3") }
+    .Some("${side(w)}:${side(h)}")
+}
+
+/// A number in a template of JavaScript.
+priv fn side(x: f64) -> str { if x == std.f64.INFINITY { "Infinity" } else { gateway.limits.number_text(x) } }
+
+// The chat
+
+/// A picture the model gets to see.
+pub struct Picture {
+    pub mime: str,
+    pub base64: str,
+}
+
+/// The body of the chat, as `JSON.stringify` writes it.
+pub fn chat_body(ask: Ask, images: gateway.images_catalogue.Images, pictures: Vec<Picture>, now_ms: i64) -> std.bytes.Bytes {
+    let size: u64 = 4_096
+    for picture in pictures { size += picture.base64.len() + 128 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("{\"model\":")
+    gateway.value.append_json(mut out, .Text(ask.model.clone()))
+    out.push_str(",\"messages\":[{\"role\":\"user\",\"content\":")
+    if ask.kind is .Edit {
+        out.push_byte('[')
+        for picture in pictures {
+            out.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":")
+            // White space may stand in the base64, and nothing else that has to be escaped.
+            gateway.js.push_str(mut out, "data:${picture.mime};base64,${picture.base64}")
+            out.push_str("}},")
+        }
+        out.push_str("{\"type\":\"text\",\"text\":")
+        gateway.value.append_json(mut out, .Text(edit_prompt(ask, images, now_ms)))
+        out.push_str("}]")
+    } else {
+        gateway.value.append_json(mut out, .Text(prompt(ask, images, now_ms)))
+    }
+    out.push_str("}],\"stream\":false")
+    if gateway.log_row.safety_identifier(ask.fields) is .Some(id) {
+        out.push_str(",\"safety_identifier\":")
+        gateway.value.append_json(mut out, .Text(id))
+    }
+    if said(ask, "service_tier") is .Some(tier) {
+        out.push_str(",\"service_tier\":")
+        gateway.js.push_str(mut out, tier)
+    }
+    if settings(ask) is .Some(config) {
+        out.push_str(",\"image_config\":")
+        gateway.value.append_json(mut out, config)
+    }
+    out.push_byte('}')
+    out
+}
+
+/// `buildImagePrompt`.
+priv fn prompt(ask: Ask, images: gateway.images_catalogue.Images, now_ms: i64) -> str {
+    let text: str = "Generate an image based on the following description: ${ask.prompt()}"
+    match said(ask, "style") {
+        .Some("vivid") => text.push("\n\nStyle: vivid, hyper-real, dramatic lighting and colors."),
+        .Some("natural") => text.push("\n\nStyle: natural, realistic, organic look."),
+        _ => {},
+    }
+    if ask.quality() is .Some("high") { text.push("\n\nQuality: high quality, detailed.") }
+    if said(ask, "background") is .Some(background) && background != "auto" {
+        let mappings = images.active(gateway.images_catalogue.wanted(ask.model), now_ms)
+        if !mappings.is_empty() && mappings.all({ m => m.draws_only_svg }) { text.push("\n\nBackground: $background.") }
+    }
+    if ask.count() > 1.0 { text.push("\n\nGenerate ${gateway.limits.number_text(ask.count())} different variations of this image.") }
+    text
+}
+
+/// `buildEditPrompt`.
+priv fn edit_prompt(ask: Ask, images: gateway.images_catalogue.Images, now_ms: i64) -> str {
+    let text: str = "Edit the provided image(s) based on the following description: ${ask.prompt()}"
+    if said(ask, "background") is .Some(background) && background != "auto" && !draws_natively(ask.model, images) { text.push("\n\nBackground: $background.") }
+    if said(ask, "input_fidelity") is .Some("high") { text.push("\n\nFidelity: preserve details from the source image(s).") }
+    match said(ask, "quality") {
+        .Some("high") => text.push("\n\nQuality: high quality, detailed."),
+        .Some("low") => text.push("\n\nQuality: prioritize speed over detail."),
+        _ => {},
+    }
+    if !takes_formats(ask.model, images, now_ms) {
+        if ask.format() is .Some(format) { text.push("\n\nOutput format: $format.") }
+        if gateway.value.get(ask.fields, "output_compression") is .Some(.Number(x)) { text.push("\n\nOutput compression: ${gateway.limits.number_text(x)}.") }
+    }
+    if ask.count() > 1.0 { text.push("\n\nGenerate ${gateway.limits.number_text(ask.count())} different variations of this edit.") }
+    text
+}
+
+/// `image_config`, when anything asks for one.
+priv fn settings(ask: Ask) -> Option<gateway.value.Value> {
+    let is_edit = ask.kind is .Edit
+    let config: Vec<gateway.value.Field> = []
+    let size = ask.size()
+    let ratio: Option<str> = if gateway.value.text_at(ask.fields, "aspect_ratio") is .Some(given) { .Some(given.to_owned()) } else if size is .Some(text) { ratio_of(text) } else { .None }
+    if ratio is .Some(text) && !text.is_empty() { config.push(gateway.value.named("aspect_ratio", .Text(text.clone()))) }
+    if size is .Some(text) { config.push(gateway.value.named("image_size", .Text(text.clone()))) }
+    if ask.quality() is .Some(text) { config.push(gateway.value.named("image_quality", .Text(text))) }
+    for key in ["moderation", "complexity"] { copy(mut config, ask, key) }
+    // Frames, and `svg` of a generation, make no configuration by themselves.
+    let is_wanted = !config.is_empty() || is_set(ask, "background") || is_set(ask, "output_format") || gateway.value.get(ask.fields, "output_compression").is_some() || ask.count() > 1.0
+    if is_edit && (is_set(ask, "markup") || is_set(ask, "svg")) { is_wanted = true }
+    if !is_wanted { return .None }
+    for key in ["frame_count", "frame_duration_ms"] { copy(mut config, ask, key) }
+    if is_edit { copy(mut config, ask, "markup") }
+    copy(mut config, ask, "background")
+    if is_edit { copy(mut config, ask, "n") }
+    copy(mut config, ask, "output_format")
+    copy(mut config, ask, "svg")
+    if gateway.value.get(ask.fields, "output_compression") is .Some(x) { config.push(gateway.value.named("output_compression", x.to_owned())) }
+    if !is_edit { config.push(gateway.value.named("n", .Number(ask.count()))) }
+    .Some(.Object(config))
+}
+
+/// `...(request[key] && { [key]: request[key] })`.
+priv fn copy(mut config: Vec<gateway.value.Field>, ask: Ask, key: str) {
+    if gateway.value.get(ask.fields, key) is .Some(found) && gateway.value.is_truthy(found) { config.push(gateway.value.named(key, found.to_owned())) }
+}
+
+// The log
+
+/// What the row of a refusal says of the request (`ImageClientErrorLogRequest`).
+pub struct Logged {
+    /// As it was sent.
+    pub model: Option<str> = .None,
+    pub prompt: str = "",
+    pub config: gateway.value.Value = .Undefined,
+    pub safety_identifier: Option<str> = .None,
+}
+
+/// `buildImageClientErrorLogRequest` for generations, of what was sent. An edit logs what the schema made of it, and not who the
+/// end user is.
+pub fn logged(ask: Ask) -> Logged {
+    let from: view gateway.value.Value = if ask.kind is .Edit { ask.fields } else { ask.raw }
+    let config: Vec<gateway.value.Field> = []
+    for (key, name) in [("aspect_ratio", "aspect_ratio"), ("size", "image_size"), ("quality", "image_quality"), ("moderation", "moderation")] {
+        if gateway.value.text_at(from, key) is .Some(text) && !text.is_empty() { config.push(gateway.value.named(name, .Text(text.to_owned()))) }
+    }
+    Logged {
+        model: if gateway.value.text_at(from, "model") is .Some(model) { .Some(model.to_owned()) } else { .None },
+        prompt: if gateway.value.text_at(from, "prompt") is .Some(prompt) { prompt.to_owned() } else { "" },
+        config: if config.is_empty() { .Undefined } else { .Object(config) },
+        safety_identifier: if ask.kind is .Edit { .None } else { gateway.log_row.safety_identifier(ask.raw) },
+    }
+}
+
+/// `getStatusText`.
+pub fn status_text(status: u16) -> str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        _ => "Client Error",
+    }
+}

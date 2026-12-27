@@ -1,0 +1,29 @@
+/// Checks gateway.source against testdata/source.json, which the compiled TypeScript produced.
+namespace gateway.source_tests
+
+priv fn header(case: std.json.DocNode, name: str) -> Option<str> { if case.get(name) is .Some(value) { value.as_str() } else { .None } }
+
+test "the tool behind a request is found like in TypeScript" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/source.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let .Some(tools) = doc.root().get("agents") else { fail std.NotFound {} }
+        let .Some(cases) = doc.root().get("cases") else { fail std.NotFound {} }
+        let agents = gateway.source.parse(tools)?
+        assert cases.len() >= 900
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let what = std.bytes.to_str(case.raw_bytes())?
+            let found = gateway.source.find(agents, gateway.source.Headers {
+                source: header(case, "source"),
+                referer: header(case, "referer"),
+                title: header(case, "title"),
+                user_agent: header(case, "userAgent"),
+            })
+            std.test.assert_eq("$what: refused", found.is_none(), gateway.completion.is_truthy(case.get("refused")))
+            let .Some(tool) = found else { continue }
+            std.test.assert_eq("$what: agent", tool.is_agent, gateway.completion.is_truthy(case.get("isAgent")))
+            std.test.assert_eq("$what: logged", tool.logged, header(case, "logged"))
+        }
+    }
+}

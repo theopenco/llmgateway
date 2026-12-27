@@ -198,7 +198,8 @@ function positiveInt(value: unknown): number | undefined {
 /**
  * The output limit a prepared upstream body actually sends, across the wire
  * formats (`max_tokens`, `max_completion_tokens`, Responses
- * `max_output_tokens`, Gemini `generationConfig.maxOutputTokens`, Bedrock
+ * `max_output_tokens`, Gemini `generationConfig.maxOutputTokens` and
+ * `generation_config.max_output_tokens`, Bedrock
  * `inferenceConfig.maxTokens`). Request preparation can raise the client's
  * `max_tokens`, e.g. to fit an Anthropic thinking budget, so the hold must
  * price the prepared value, not only the requested one.
@@ -219,6 +220,7 @@ export function preparedMaxOutputTokens(body: unknown): number | undefined {
 		b.max_completion_tokens,
 		b.max_output_tokens,
 		nested("generationConfig", "maxOutputTokens"),
+		nested("generation_config", "max_output_tokens"),
 		nested("inferenceConfig", "maxTokens"),
 	]
 		.map(positiveInt)

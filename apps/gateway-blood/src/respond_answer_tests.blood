@@ -1,0 +1,207 @@
+/// Replays what golden/respond/answers.mjs and golden/respond/streams.mjs recorded.
+namespace gateway.respond_answer_tests
+
+const ANSWERS: str = "testdata/respond-answers.json"
+
+const STREAMS: str = "testdata/respond-streams.json"
+
+@derive(Copy)
+priv struct Broken {}
+
+priv fn list_at(root: std.json.DocNode, key: str) -> std.json.DocNode from { root } fails { Broken } {
+    let .Some(found) = root.get(key) else { fail Broken {} }
+    found
+}
+
+/// What the recordings share.
+priv struct Shared {
+    requests: Vec<gateway.value.Value>,
+    registry: gateway.respond_tools.Registry,
+    /// Long texts and what is written for them.
+    usual: Vec<(str, str)>,
+}
+
+priv fn shared(root: std.json.DocNode) -> Shared fails { Broken, std.json.Bad } {
+    let requests: Vec<gateway.value.Value> = []
+    let given = list_at(root, "requests")?
+    let each = given.elems()
+    while each.next(given) is .Some(request) { requests.push(gateway.value.parse(std.bytes.of_str(request.as_str() ?? ""))?) }
+    let usual: Vec<(str, str)> = []
+    let pairs = list_at(root, "usual")?
+    let every = pairs.elems()
+    while every.next(pairs) is .Some(pair) { usual.push((word_at(pair, 0), word_at(pair, 1))) }
+    let declared = gateway.value.parse(gateway.completion_tests.text(root, "declared"))?
+    let items: Vec<gateway.value.Value> = []
+    if declared is .List(list) { items = list.clone() }
+    Shared { requests, usual, registry: gateway.respond_tools.lift(move items).registry }
+}
+
+priv fn word_at(pair: std.json.DocNode, at: u64) -> str { if pair.at(at) is .Some(node) { node.as_str() ?? "" } else { "" } }
+
+/// Numbers generated ids in the order they appear and writes the usual members short.
+priv fn short(text: [u8], usual: Vec<(str, str)>) -> str {
+    let kinds = ["msg_", "fc_", "rs_", "ws_", "ig_", "call_", "cmp_gw_"]
+    let seen: Vec<str> = []
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let width: u64 = 0
+        for kind in kinds { if std.bytes.starts_with(text[at..], kind) && is_id(text[(at + kind.len())..]) { width = kind.len() } }
+        if width == 0 {
+            out.push_byte(text[at])
+            at += 1
+            continue
+        }
+        let id = std.text.from_utf8_lossy(text[at..(at + width + 24)])
+        let place = seen.len()
+        for i in 0..seen.len() { if seen[i] == id { place = i } }
+        if place == seen.len() { seen.push(move id) }
+        out.push_bytes(text[at..(at + width)])
+        out.push_str("<${place + 1}>")
+        at += width + 24
+    }
+    let whole = out.into_str_lossy()
+    for (long, name) in usual { whole = whole.replace(long, name) }
+    whole
+}
+
+priv fn is_id(text: [u8]) -> bool {
+    if text.len() < 24 { return false }
+    for c in text[..24] { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false } }
+    true
+}
+
+test "answers become responses" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(ANSWERS)?)?
+        let root = doc.root()
+        let common = shared(root)?
+        let entropy = gateway.ids.Entropy.new()
+        let cases = list_at(root, "answers")?
+        let each = cases.elems()
+        let thrown: u64 = 0
+        while each.next(cases) is .Some(case) {
+            let label = gateway.completion_tests.text(case, "chat")
+            let req = gateway.completion_tests.tokens(case, "req") ?? 0
+            let made = try gateway.respond_answer.response(gateway.value.parse(label)?, "asked", "resp_1", common.requests[req], common.registry, 1_700_000_123, mut entropy)
+            match move made {
+                .Ok(response) => {
+                    let want = gateway.completion_tests.optional_text(case, "whole") ?? "thrown"
+                    gateway.completion_tests.check_same(label, short(gateway.value.to_json(response), common.usual), want)
+                    gateway.respond_answer.strip(mut response)
+                    gateway.completion_tests.check_same("$label: stripped", short(gateway.value.to_json(response), common.usual), gateway.completion_tests.optional_text(case, "stripped") ?? want)
+                },
+                .Err(_) => {
+                    thrown += 1
+                    assert case.get("whole") is .None
+                },
+            }
+        }
+        assert cases.len() > 200 && thrown > 10
+    }
+}
+
+test "summaries become compactions" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(ANSWERS)?)?
+        let common = shared(doc.root())?
+        let entropy = gateway.ids.Entropy.new()
+        let cases = list_at(doc.root(), "compactions")?
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let label = gateway.completion_tests.text(case, "chat")
+            let input = gateway.value.parse(gateway.completion_tests.text(case, "input"))?
+            let items: Vec<gateway.value.Value> = []
+            if input is .List(list) { items = list.clone() }
+            let made = try gateway.respond_compact.compaction(gateway.value.parse(label)?, items, "resp_1", 1_700_000_000, mut entropy)
+            let got: str = if made is .Ok(found) { short(gateway.value.to_json(found), common.usual) } else { "thrown" }
+            gateway.completion_tests.check_same(label, got, gateway.completion_tests.optional_text(case, "made") ?? "thrown")
+        }
+        assert cases.len() > 15
+    }
+}
+
+/// All events of a stream that arrives in pieces of `size`, and behind them its output when it differs from the one sent.
+priv fn streamed(given: [u8], req: gateway.value.Value, common: Shared, size: u64) -> (str, str) needs { std.sys.Random } {
+    let entropy = gateway.ids.Entropy.new()
+    let s = gateway.respond_stream.Stream.new("resp_1", "asked", req, common.registry.clone(), 1_700_000_123)
+    let out = std.bytes.Bytes.new()
+    let step: gateway.respond_stream.Step = .More
+    let from: u64 = 0
+    while from < given.len() && step == .More {
+        let to = std.num.min(given.len(), from + size)
+        step = gateway.respond_stream.feed(mut s, given[from..to], mut entropy, mut out)
+        from = to
+    }
+    if step == .More { step = gateway.respond_stream.end(mut s, mut entropy, mut out) }
+    if step != .Completed { return (short(out, common.usual), "") }
+    let turn = gateway.respond_stream.turn(s)
+    gateway.respond_stream.push_last(s, mut out)
+    let events = short(out, common.usual)
+    let kept = gateway.value.to_json(.List(turn.output.clone()))
+    let sent = if gateway.value.get(turn.response, "output") is .Some(output) { gateway.value.to_json(output) } else { std.bytes.Bytes.new() }
+    if std.bytes.eq(kept, sent) { return (events, "") }
+    out.push_bytes(kept)
+    let all = short(out, common.usual)
+    let output = all[events.len()..].clone()
+    (events, output)
+}
+
+test "streams become the events of a response" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(STREAMS)?)?
+        let common = shared(doc.root())?
+        let cases = list_at(doc.root(), "cases")?
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let given = gateway.completion_tests.text(case, "given")
+            let req = gateway.completion_tests.tokens(case, "req") ?? 0
+            let want = gateway.completion_tests.text(case, "events")
+            // Wherever the pieces are cut, the same comes out.
+            for size in [1_000_000u64, 1, 7] {
+                let (events, output) = streamed(given, common.requests[req], common, size)
+                gateway.completion_tests.check_same("$given in pieces of $size", events, want)
+                gateway.completion_tests.check_same("$given: output", output, gateway.completion_tests.optional_text(case, "output") ?? "")
+            }
+            if gateway.completion_tests.optional_text(case, "queued") is .Some(queued) {
+                let s = gateway.respond_stream.Stream.new("resp_1", "asked", common.requests[req], common.registry.clone(), 1_700_000_123)
+                gateway.completion_tests.check_same("queued", short(gateway.value.to_json(gateway.respond_stream.queued(s)), common.usual), queued)
+            }
+        }
+        assert cases.len() > 200
+    }
+}
+
+test "a stream that breaks fails once" {
+    provide { std.sys.Host } {
+        let entropy = gateway.ids.Entropy.new()
+        let s = gateway.respond_stream.Stream.new("resp_1", "asked", .Object([]), gateway.respond_tools.Registry {}, 5)
+        let out = std.bytes.Bytes.new()
+        gateway.respond_stream.break_off(mut s, "terminated", mut out)
+        let once = out.len()
+        assert std.bytes.find(out, 0, once, b"event: response.failed\n") < once
+        gateway.respond_stream.break_off(mut s, "terminated", mut out)
+        assert gateway.respond_stream.end(mut s, mut entropy, mut out) == .Failed && out.len() == once
+    }
+}
+
+/// A stream of 200 pieces of text, which is what this code spends its day on.
+pub fn bench_stream(mut b: std.perf.Bencher) -> u64 {
+    let given = std.bytes.Bytes.new()
+    for _i in 0u64..200 {
+        given.push_str("data: {\"id\":\"chatcmpl-abc\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"provider/model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" some words\"},\"finish_reason\":null}]}\n\n")
+    }
+    given.push_str("data: [DONE]\n\n")
+    let total: u64 = 0
+    while b.step() {
+        let s = gateway.respond_stream.Stream.new("resp_1", "asked", .Object([]), gateway.respond_tools.Registry {}, 5)
+        let out = std.bytes.Bytes.with_capacity(80_000)
+        provide { std.sys.Random.Fixed } {
+            let entropy = gateway.ids.Entropy.new()
+            let _ = gateway.respond_stream.feed(mut s, given, mut entropy, mut out)
+        }
+        gateway.respond_stream.push_last(s, mut out)
+        total = total.wrapping_add(out.len())
+    }
+    total
+}

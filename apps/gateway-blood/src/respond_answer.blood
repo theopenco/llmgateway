@@ -1,0 +1,613 @@
+/// The answer of the inner chat as the response object of `/v1/responses`.
+/// Mirrors `responses/tools/convert-chat-to-responses.ts`.
+namespace gateway.respond_answer
+
+/// Where TypeScript reads a property of nothing or walks through something that is no list.
+@derive(Copy)
+pub struct Thrown {}
+
+priv const SOURCES_INCLUDE: str = "web_search_call.action.sources"
+
+priv const ENCRYPTED_INCLUDE: str = "reasoning.encrypted_content"
+
+/// `Number.MAX_SAFE_INTEGER`, behind which no message waits.
+priv const LAST: f64 = 9_007_199_254_740_991.0
+
+/// `convertChatResponseToResponses`. `req` is the request as it was understood, with the tools of its input.
+/// Encrypted reasoning is in the output, because that is what gets stored: [[strip]] takes it out.
+pub fn response(
+    chat: gateway.value.Value,
+    model: str,
+    id: str,
+    req: gateway.value.Value,
+    registry: gateway.respond_tools.Registry,
+    now_s: i64,
+    mut entropy: gateway.ids.Entropy,
+) -> gateway.value.Value needs { std.sys.Random } fails { Thrown } {
+    if chat is .Null { fail Thrown {} }
+    let output: Vec<gateway.value.Value> = []
+    let finish: str = ""
+    if first_choice(chat) is .Some(choice) {
+        if gateway.value.text_at(choice, "finish_reason") is .Some(reason) { finish = reason.to_owned() }
+        if gateway.value.get(choice, "message") is .Some(message) { output = output_of(message, shows_sources(req), registry, mut entropy)? }
+    }
+    let reason = cut_reason(finish)
+    let created: gateway.value.Value = if given(chat, "created") is .Some(at) { at.to_owned() } else { .Number(now_s.to_f64()) }
+    let echo = Echo.of(req)
+    let metadata = gateway.value.get(chat, "metadata")
+    let effort = if effort_in(metadata) is .Some(used) { used } else { echo.effort.clone() }
+    let tier = if served_tier(chat) is .Some(served) { gateway.value.Value.Text(served) } else { echo.tier.clone() }
+    let fields: Vec<gateway.value.Field> = Vec.with_capacity(32)
+    fields.push(gateway.value.named("id", .Text(id.clone())))
+    fields.push(gateway.value.named("object", .Text("response")))
+    fields.push(gateway.value.named("created_at", created.clone()))
+    fields.push(gateway.value.named("completed_at", if reason.is_empty() { created } else { .Null }))
+    fields.push(gateway.value.named("status", .Text(if reason.is_empty() { "completed" } else { "incomplete" })))
+    fields.push(gateway.value.named("incomplete_details", if reason.is_empty() { .Null } else { .Object([gateway.value.named("reason", .Text(reason))]) }))
+    fields.push(gateway.value.named("model", given_or(chat, "model", .Text(model.clone()))))
+    fields.append_move(std.mem.take(mut echo.front))
+    fields.push(gateway.value.named("output", .List(move output)))
+    fields.push(gateway.value.named("error", .Null))
+    fields.append_move(std.mem.take(mut echo.middle))
+    let reasoning: Vec<gateway.value.Field> = [
+        gateway.value.named("effort", move effort),
+        gateway.value.named("summary", echo.summary.clone()),
+        gateway.value.named("mode", echo.mode.clone()),
+    ]
+    if gateway.value.text_at(chat, "reasoning_context") is .Some(context) && is_context(context) { reasoning.push(gateway.value.named("context", .Text(context.to_owned()))) }
+    fields.push(gateway.value.named("reasoning", .Object(move reasoning)))
+    fields.push(gateway.value.named("usage", usage_of(chat)))
+    fields.append_move(std.mem.take(mut echo.limits))
+    fields.push(gateway.value.named("service_tier", move tier))
+    let merged: Vec<gateway.value.Field> = []
+    spread_any(mut merged, echo.metadata)
+    if metadata is .Some(found) { spread_any(mut merged, found) }
+    fields.push(gateway.value.named("metadata", .Object(move merged)))
+    fields.append_move(std.mem.take(mut echo.ends))
+    .Object(move fields)
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted reasoning
+// ---------------------------------------------------------------------------
+
+/// Whether the caller asked to see it.
+pub fn shows_encrypted(req: gateway.value.Value) -> bool { includes(req, ENCRYPTED_INCLUDE) }
+
+/// Whether the caller asked for the pages a search read.
+pub fn shows_sources(req: gateway.value.Value) -> bool { includes(req, SOURCES_INCLUDE) }
+
+priv fn includes(req: gateway.value.Value, name: str) -> bool {
+    let .Some(include) = gateway.value.get(req, "include") else { return false }
+    let .List(names) = include else { return false }
+    for asked in names { if asked is .Text(text) && text == name { return true } }
+    false
+}
+
+/// `response.output = stripEncryptedReasoningContent(response.output)`.
+pub fn strip(mut response: gateway.value.Value) {
+    let fields = take_fields(mut response)
+    if gateway.value.find(fields, "output") is .Some(at) {
+        match move std.mem.replace(mut fields[at].value, .Undefined) {
+            .List(output) => fields[at].value = .List(without_encrypted(move output)),
+            other => fields[at].value = move other,
+        }
+    }
+    response = .Object(move fields)
+}
+
+/// The members of an object, which is empty until they are put back.
+pub fn take_fields(mut object: gateway.value.Value) -> Vec<gateway.value.Field> {
+    match move std.mem.replace(mut object, .Undefined) {
+        .Object(fields) => fields,
+        _ => [],
+    }
+}
+
+/// `stripEncryptedReasoningContent`.
+pub fn without_encrypted(move output: Vec<gateway.value.Value>) -> Vec<gateway.value.Value> {
+    for item in mut output { strip_item(mut item) }
+    output
+}
+
+priv fn strip_item(mut item: gateway.value.Value) {
+    if !gateway.value.says(item, "type", "reasoning") { return }
+    let fields = take_fields(mut item)
+    gateway.value.drop_key(mut fields, "encrypted_content")
+    item = .Object(move fields)
+}
+
+// ---------------------------------------------------------------------------
+// What the request said
+// ---------------------------------------------------------------------------
+
+/// The members of a response that repeat the request, in the groups they are written in.
+pub struct Echo {
+    /// Behind `model`.
+    pub front: Vec<gateway.value.Field>,
+    /// Behind `error`.
+    pub middle: Vec<gateway.value.Field>,
+    /// Behind `usage`.
+    pub limits: Vec<gateway.value.Field>,
+    /// Behind `metadata`.
+    pub ends: Vec<gateway.value.Field>,
+    pub effort: gateway.value.Value,
+    pub summary: gateway.value.Value,
+    /// Undefined unless the request has one.
+    pub mode: gateway.value.Value,
+    pub tier: gateway.value.Value,
+    pub metadata: gateway.value.Value,
+}
+
+pub fn Echo.of(req: gateway.value.Value) -> Echo {
+    let front: Vec<gateway.value.Field> = [echoed(req, "previous_response_id", .Null)]
+    if gateway.value.get(req, "conversation") is .Some(conversation) && gateway.value.is_truthy(conversation) {
+        front.push(gateway.value.named("conversation", .Object([gateway.value.named("id", gateway.value.or_undefined(gateway.value.get(conversation, "id")))])))
+    }
+    front.push(echoed(req, "instructions", .Null))
+    let format: gateway.value.Value = .Object([gateway.value.named("type", .Text("text"))])
+    if gateway.value.get(req, "text") is .Some(text) { format = given_or(text, "format", move format) }
+    let effort: gateway.value.Value = .Null
+    let summary: gateway.value.Value = .Null
+    let mode: gateway.value.Value = .Undefined
+    if gateway.value.get(req, "reasoning") is .Some(reasoning) {
+        effort = given_or(reasoning, "effort", .Null)
+        summary = given_or(reasoning, "summary", .Null)
+        if gateway.value.get(reasoning, "mode") is .Some(asked) && gateway.value.is_truthy(asked) { mode = asked.to_owned() }
+    }
+    Echo {
+        front: move front
+        middle: [
+            gateway.value.named("tools", .List(tools_of(req))),
+            echoed(req, "tool_choice", .Text("auto")),
+            echoed(req, "truncation", .Text("disabled")),
+            echoed(req, "parallel_tool_calls", .Bool(true)),
+            gateway.value.named("text", .Object([gateway.value.named("format", move format)])),
+            echoed(req, "top_p", .Number(1.0)),
+            echoed(req, "presence_penalty", .Number(0.0)),
+            echoed(req, "frequency_penalty", .Number(0.0)),
+            echoed(req, "top_logprobs", .Number(0.0)),
+            echoed(req, "temperature", .Number(1.0)),
+        ]
+        limits: [
+            echoed(req, "max_output_tokens", .Null),
+            echoed(req, "max_tool_calls", .Null),
+            echoed(req, "store", .Bool(true)),
+            echoed(req, "background", .Bool(false)),
+        ]
+        ends: [
+            echoed(req, "safety_identifier", .Null),
+            echoed(req, "prompt_cache_key", .Null),
+        ]
+        effort: move effort
+        summary: move summary
+        mode: move mode
+        tier: given_or(req, "service_tier", .Text("default"))
+        metadata: given_or(req, "metadata", .Object([]))
+    }
+}
+
+/// `value[key]` unless it is null.
+priv fn given(value: gateway.value.Value, key: str) -> Option<view gateway.value.Value> from { value } {
+    let .Some(found) = gateway.value.get(value, key) else { return .None }
+    if found is .Null { .None } else { .Some(found) }
+}
+
+/// `value[key] ?? otherwise`.
+priv fn given_or(value: gateway.value.Value, key: str, move otherwise: gateway.value.Value) -> gateway.value.Value {
+    if given(value, key) is .Some(found) { found.to_owned() } else { otherwise }
+}
+
+priv fn echoed(req: gateway.value.Value, key: str, move otherwise: gateway.value.Value) -> gateway.value.Field {
+    gateway.value.named(key, given_or(req, key, move otherwise))
+}
+
+/// `normalizeEchoedTools`.
+priv fn tools_of(req: gateway.value.Value) -> Vec<gateway.value.Value> {
+    let out: Vec<gateway.value.Value> = []
+    let .Some(tools) = gateway.value.get(req, "tools") else { return out }
+    let .List(list) = tools else { return out }
+    for tool in list {
+        if tool is .Object(fields) && gateway.value.says(tool, "type", "function") {
+            let full = fields.clone()
+            for key in ["description", "parameters", "strict"] { gateway.value.set(mut full, key.clone(), given_or(tool, key, .Null)) }
+            out.push(.Object(move full))
+        } else {
+            out.push(tool.clone())
+        }
+    }
+    out
+}
+
+/// `{ ...into, ...from }` for whatever has members of its own.
+priv fn spread_any(mut into: Vec<gateway.value.Field>, from: gateway.value.Value) {
+    match from {
+        .Object(fields) => gateway.value.spread(mut into, fields),
+        .List(items) => for at in 0..items.len() { gateway.value.set(mut into, "$at", items[at].clone()) },
+        _ => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the chat said
+// ---------------------------------------------------------------------------
+
+/// `chat.choices?.[0]`.
+pub fn first_choice(chat: gateway.value.Value) -> Option<view gateway.value.Value> from { chat } {
+    let .Some(choices) = gateway.value.get(chat, "choices") else { return .None }
+    if choices is .List(items) {
+        if items.is_empty() { return .None }
+        return .Some(items[0])
+    }
+    gateway.value.get(choices, "0")
+}
+
+/// Why an answer is incomplete, or nothing. Providers with a Responses API of their own say "incomplete" where others say "length".
+pub fn cut_reason(finish: str) -> str {
+    if finish == "length" || finish == "incomplete" { return "max_output_tokens" }
+    if finish == "content_filter" { "content_filter" } else { "" }
+}
+
+/// Whether that is what a provider may say of the reasoning it used.
+pub fn is_context(context: str) -> bool { context == "current_turn" || context == "all_turns" }
+
+/// The effort that was sent upstream, null when the provider chose. None when the chat does not say.
+priv fn effort_in(metadata: Option<view gateway.value.Value>) -> Option<gateway.value.Value> {
+    let .Some(found) = metadata else { return .None }
+    let .Some(used) = gateway.value.get(found, "used_reasoning_effort") else { return .None }
+    .Some(if used is .Text(_) { used.to_owned() } else { .Null })
+}
+
+/// `resolveServedServiceTier`.
+priv fn served_tier(chat: gateway.value.Value) -> Option<str> {
+    if gateway.value.text_at(chat, "service_tier") is .Some(tier) { return .Some(tier.to_owned()) }
+    let .Some(metadata) = gateway.value.get(chat, "metadata") else { return .None }
+    if gateway.value.text_at(metadata, "requested_service_tier") is .None { return .None }
+    .Some(if gateway.value.text_at(metadata, "used_service_tier") is .Some(used) { used.to_owned() } else { "default" })
+}
+
+/// The usage of a chat completion under the names of the Responses API.
+pub fn usage_of(chat: gateway.value.Value) -> gateway.value.Value {
+    let nothing: gateway.value.Value = .Undefined
+    if gateway.value.get(chat, "usage") is .Some(usage) { usage_from(usage) } else { usage_from(nothing) }
+}
+
+priv fn usage_from(usage: gateway.value.Value) -> gateway.value.Value {
+    let details: gateway.value.Value = .Undefined
+    if gateway.value.get(usage, "prompt_tokens_details") is .Some(found) { details = found.to_owned() }
+    let reasoning: gateway.value.Value = .Number(0.0)
+    if gateway.value.get(usage, "completion_tokens_details") is .Some(found) { reasoning = given_or(found, "reasoning_tokens", .Number(0.0)) }
+    .Object([
+        gateway.value.named("input_tokens", given_or(usage, "prompt_tokens", .Number(0.0))),
+        gateway.value.named("output_tokens", given_or(usage, "completion_tokens", .Number(0.0))),
+        gateway.value.named("total_tokens", given_or(usage, "total_tokens", .Number(0.0))),
+        gateway.value.named("input_tokens_details", gateway.respond_usage.input_details(details)),
+        gateway.value.named("output_tokens_details", .Object([gateway.value.named("reasoning_tokens", move reasoning)])),
+        gateway.value.named("cost", gateway.value.or_undefined(gateway.value.get(usage, "cost"))),
+        gateway.value.named("cost_details", gateway.value.or_undefined(gateway.value.get(usage, "cost_details"))),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// The output
+// ---------------------------------------------------------------------------
+
+/// A message of the turn and how many calls came before it.
+priv struct Said {
+    text: gateway.value.Value,
+    phase: gateway.value.Value,
+    after: f64,
+}
+
+/// A new id behind `prefix`.
+pub fn new_id(prefix: str, mut entropy: gateway.ids.Entropy) -> str needs { std.sys.Random } {
+    let id = prefix.clone()
+    gateway.ids.push_short_id(mut entropy, mut id, 24)
+    id
+}
+
+priv fn output_of(message: gateway.value.Value, with_sources: bool, registry: gateway.respond_tools.Registry, mut entropy: gateway.ids.Entropy) -> Vec<gateway.value.Value> needs { std.sys.Random } fails { Thrown } {
+    let output: Vec<gateway.value.Value> = []
+    let details = list_in(message, "reasoning_details")?
+    push_reasoning(message, details, mut output, mut entropy)
+    // The search that led to the citations stands ahead of the message, as upstream.
+    let annotations = annotations_of(gateway.value.get(message, "annotations"))?
+    let sources = source_urls(annotations)
+    if sources.len() > 0 { output.push(search_item(new_id("ws_", mut entropy), sources, with_sources)) }
+
+    let signed: Vec<gateway.value.Value> = []
+    for detail in details { if gateway.respond_request.is_google_detail(detail) { signed.push(detail.clone()) } }
+    let calls = list_in(message, "tool_calls")?
+    let said = said_in(message, calls.len(), signed.len() > 0)?
+    let first_message = output.len()
+    let next: u64 = 0
+    for at in 0..=calls.len() {
+        let emitted = if at < calls.len() { at.to_f64() } else { LAST }
+        while next < said.len() && said[next].after <= emitted {
+            output.push(message_item(said[next], next + 1 == said.len(), signed, annotations, mut entropy))
+            next += 1
+        }
+        if at < calls.len() { output.push(call_of(calls[at], registry, mut entropy)?) }
+    }
+    push_refusal(message, first_message, mut output, mut entropy)
+    push_images(message, mut output, mut entropy)?
+    output
+}
+
+/// `message[key] ?? []`, which has to be a list then.
+priv fn list_in(message: gateway.value.Value, key: str) -> Vec<gateway.value.Value> fails { Thrown } {
+    let .Some(found) = given(message, key) else { return [] }
+    let .List(items) = found else { fail Thrown {} }
+    for item in items { if item is .Null { fail Thrown {} } }
+    items.clone()
+}
+
+/// Whether an entry is reasoning that OpenAI encrypted. Other providers' would be sent back to it by mistake.
+priv fn is_encrypted(detail: gateway.value.Value) -> bool {
+    if !gateway.value.says(detail, "type", "reasoning.encrypted") || !gateway.value.says(detail, "format", "openai-responses-v1") { return false }
+    if gateway.value.text_at(detail, "data") is .Some(data) { data.len() > 0 } else { false }
+}
+
+priv fn push_reasoning(message: gateway.value.Value, details: Vec<gateway.value.Value>, mut output: Vec<gateway.value.Value>, mut entropy: gateway.ids.Entropy) needs { std.sys.Random } {
+    let summary: Vec<gateway.value.Value> = []
+    if gateway.value.get(message, "reasoning") is .Some(text) && gateway.value.is_truthy(text) {
+        summary.push(.Object([gateway.value.named("type", .Text("summary_text")), gateway.value.named("text", text.to_owned())]))
+    }
+    let has_encrypted = false
+    for detail in details {
+        if !is_encrypted(detail) { continue }
+        has_encrypted = true
+        let id: str = if gateway.value.text_at(detail, "id") is .Some(own) && !own.is_empty() { own.to_owned() } else { new_id("rs_", mut entropy) }
+        output.push(.Object([
+            gateway.value.named("type", .Text("reasoning")),
+            gateway.value.named("id", .Text(move id)),
+            gateway.value.named("summary", .List(std.mem.take(mut summary))),
+            gateway.value.named("encrypted_content", gateway.value.or_undefined(gateway.value.get(detail, "data"))),
+        ]))
+    }
+    if has_encrypted || summary.is_empty() { return }
+    output.push(.Object([
+        gateway.value.named("type", .Text("reasoning")),
+        gateway.value.named("id", .Text(new_id("rs_", mut entropy))),
+        gateway.value.named("summary", .List(move summary)),
+    ]))
+}
+
+/// The messages of a turn. Without a list of them there is one, unless it says nothing: an empty one would come between a
+/// call and its result when the turn is replayed.
+priv fn said_in(message: gateway.value.Value, calls: u64, is_signed: bool) -> Vec<Said> fails { Thrown } {
+    let out: Vec<Said> = []
+    if gateway.value.get(message, "message_items") is .Some(items) && has_length(items) {
+        let .List(list) = items else { fail Thrown {} }
+        for item in list {
+            if item is .Null { fail Thrown {} }
+            let after = if given(item, "preceding_tool_calls") is .Some(count) { number_of(count) } else { calls.to_f64() }
+            out.push(Said { text: gateway.value.or_undefined(gateway.value.get(item, "text")), phase: truthy_in(item, "phase"), after })
+        }
+        return out
+    }
+    let text: gateway.value.Value = given_or(message, "content", .Text(""))
+    let is_said = if text is .Text(words) { !gateway.completion.is_blank(words) } else { false }
+    if is_said || is_signed {
+        let comes_first = !(truthy_in(message, "content_before_tool_calls") is .Undefined)
+        out.push(Said { text: move text, phase: truthy_in(message, "phase"), after: if comes_first { 0.0 } else { calls.to_f64() } })
+    }
+    out
+}
+
+/// `value[key]`, undefined where that is falsy.
+priv fn truthy_in(value: gateway.value.Value, key: str) -> gateway.value.Value {
+    if gateway.value.get(value, key) is .Some(found) && gateway.value.is_truthy(found) { found.to_owned() } else { .Undefined }
+}
+
+/// `Boolean(value?.length)`.
+pub fn has_length(value: gateway.value.Value) -> bool {
+    match value {
+        .List(items) => items.len() > 0,
+        .Text(text) => text.len() > 0,
+        .Object(_) => if gateway.value.get(value, "length") is .Some(length) { gateway.value.is_truthy(length) } else { false },
+        _ => false,
+    }
+}
+
+/// `Number(value)` as a comparison takes it.
+priv fn number_of(value: gateway.value.Value) -> f64 {
+    match value {
+        .Number(x) => x,
+        .Text(text) => gateway.js.number_of(text),
+        .Bool(on) => if on { 1.0 } else { 0.0 },
+        _ => std.f64.NAN,
+    }
+}
+
+priv fn message_item(said: Said, is_last: bool, signed: Vec<gateway.value.Value>, annotations: Vec<gateway.value.Value>, mut entropy: gateway.ids.Entropy) -> gateway.value.Value needs { std.sys.Random } {
+    let item: Vec<gateway.value.Field> = [
+        gateway.value.named("type", .Text("message")),
+        gateway.value.named("id", .Text(new_id("msg_", mut entropy))),
+        gateway.value.named("role", .Text("assistant")),
+    ]
+    if is_last && signed.len() > 0 { item.push(gateway.value.named("reasoning_details", .List(signed.clone()))) }
+    // Nobody knows which message the citations belong to, so the last one has them.
+    let cited: Vec<gateway.value.Value> = if is_last { annotations.clone() } else { [] }
+    item.push(gateway.value.named("content", .List([.Object([
+        gateway.value.named("type", .Text("output_text")),
+        gateway.value.named("text", said.text.clone()),
+        gateway.value.named("annotations", .List(move cited)),
+    ])])))
+    item.push(gateway.value.named("phase", said.phase.clone()))
+    item.push(gateway.value.named("status", .Text("completed")))
+    .Object(move item)
+}
+
+priv fn call_of(call: gateway.value.Value, registry: gateway.respond_tools.Registry, mut entropy: gateway.ids.Entropy) -> gateway.value.Value needs { std.sys.Random } fails { Thrown } {
+    let .Some(function) = given(call, "function") else { fail Thrown {} }
+    let made = gateway.respond_tools.Call {
+        id: new_id("fc_", mut entropy)
+        call_id: gateway.value.or_undefined(gateway.value.get(call, "id"))
+        extra_content: gateway.value.or_undefined(gateway.value.get(call, "extra_content"))
+        name: gateway.value.or_undefined(gateway.value.get(function, "name"))
+        arguments: gateway.value.or_undefined(gateway.value.get(function, "arguments"))
+    }
+    gateway.respond_tools.call_item(registry, made, true)
+}
+
+priv fn push_refusal(message: gateway.value.Value, first_message: u64, mut output: Vec<gateway.value.Value>, mut entropy: gateway.ids.Entropy) needs { std.sys.Random } {
+    let .Some(refusal) = gateway.value.text_at(message, "refusal") else { return }
+    if gateway.completion.is_blank(refusal) { return }
+    let item: gateway.value.Value = .Object([
+        gateway.value.named("type", .Text("message")),
+        gateway.value.named("id", .Text(new_id("msg_", mut entropy))),
+        gateway.value.named("role", .Text("assistant")),
+        gateway.value.named("content", .List([.Object([gateway.value.named("type", .Text("refusal")), gateway.value.named("refusal", .Text(refusal.to_owned()))])])),
+        gateway.value.named("status", .Text("completed")),
+    ])
+    let place = output.len()
+    // One the model sent ahead of its text goes before the text.
+    if !(truthy_in(message, "refusal_before_content") is .Undefined) {
+        for at in first_message..output.len() {
+            if gateway.value.says(output[at], "type", "message") {
+                place = at
+                break
+            }
+        }
+    }
+    output.insert(place, move item) ?? ()
+}
+
+// ---------------------------------------------------------------------------
+// Pictures
+// ---------------------------------------------------------------------------
+
+priv fn push_images(message: gateway.value.Value, mut output: Vec<gateway.value.Value>, mut entropy: gateway.ids.Entropy) needs { std.sys.Random } fails { Thrown } {
+    let .Some(images) = given(message, "images") else { return }
+    // The letters of a text are no pictures.
+    if images is .Text(_) { return }
+    let .List(list) = images else { fail Thrown {} }
+    for image in list {
+        if image is .Null { fail Thrown {} }
+        let place = given(image, "url")
+        if given(image, "image_url") is .Some(nested) && given(nested, "url") is .Some(found) { place = .Some(found) }
+        let .Some(node) = place else { continue }
+        let .Text(url) = node else { continue }
+        let .Some(from) = payload_at(url) else { continue }
+        if is_svg(url) && given(message, "content") is .Some(content) && holds(content, drawing(std.bytes.of_str(url)[from..]))? { continue }
+        output.push(.Object([
+            gateway.value.named("type", .Text("image_generation_call")),
+            gateway.value.named("id", .Text(new_id("ig_", mut entropy))),
+            gateway.value.named("status", .Text("completed")),
+            gateway.value.named("result", .Text(url[from..].clone())),
+        ]))
+    }
+}
+
+/// `content.includes(text)`.
+priv fn holds(content: gateway.value.Value, text: str) -> bool fails { Thrown } {
+    match content {
+        .Text(words) => words.contains(text),
+        .List(items) => items.any({ item => if item is .Text(words) { words == text } else { false } }),
+        _ => fail Thrown {},
+    }
+}
+
+/// Where the base64 of a picture's data URL begins (`getDataImageBase64`). None when it has none.
+pub fn payload_at(url: [u8]) -> Option<u64> {
+    let scheme: [u8] = b"data:image/"
+    let mark: [u8] = b";base64"
+    let comma = std.bytes.find_byte(url, 0, url.len(), ',')
+    if comma + 1 >= url.len() || comma < scheme.len() + mark.len() + 1 { return .None }
+    let head = url[..comma]
+    if !std.bytes.starts_with(head, scheme) || !std.bytes.ends_with(head, mark) { return .None }
+    for c in head[scheme.len()..(comma - mark.len())] {
+        let is_word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !is_word && c != '+' && c != '.' && c != '-' { return .None }
+    }
+    .Some(comma + 1)
+}
+
+pub fn is_svg(url: [u8]) -> bool { std.bytes.starts_with(url, b"data:image/svg+xml") }
+
+/// The code of a drawing, to look for it in the text: some models write it there too.
+pub fn drawing(base64: [u8]) -> str {
+    let bytes = std.bytes.Bytes.from_vec(gateway.js.from_base64(base64))
+    let text = std.bytes.Bytes.new()
+    text.push_str(bytes.into_str_lossy())
+    gateway.halves.protect(mut text)
+    text.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Citations
+// ---------------------------------------------------------------------------
+
+/// `normalizeAnnotationsToResponses`.
+pub fn annotations_of(value: Option<view gateway.value.Value>) -> Vec<gateway.value.Value> fails { Thrown } {
+    let .Some(found) = value else { return [] }
+    if !has_length(found) { return [] }
+    let .List(items) = found else { fail Thrown {} }
+    let out: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+    for item in items { out.push(annotation(item)?) }
+    out
+}
+
+/// Chat completions nests what is known of a citation, the Responses API does not.
+priv fn annotation(value: gateway.value.Value) -> gateway.value.Value fails { Thrown } {
+    if value is .Null { fail Thrown {} }
+    if !gateway.value.says(value, "type", "url_citation") { return value.clone() }
+    if given(value, "url_citation") is .Some(nested) && (nested is .Object(_) || nested is .List(_)) { return cited(nested) }
+    cited(value)
+}
+
+priv fn cited(citation: gateway.value.Value) -> gateway.value.Value {
+    let fields: Vec<gateway.value.Field> = [gateway.value.named("type", .Text("url_citation"))]
+    spread_any(mut fields, citation)
+    gateway.value.set(mut fields, "title", given_or(citation, "title", gateway.value.or_undefined(gateway.value.get(citation, "url"))))
+    gateway.value.set(mut fields, "start_index", given_or(citation, "start_index", .Number(0.0)))
+    gateway.value.set(mut fields, "end_index", given_or(citation, "end_index", .Number(0.0)))
+    .Object(move fields)
+}
+
+/// The pages behind the citations, each once and in order (`webSearchSourceUrls`).
+pub fn source_urls(annotations: Vec<gateway.value.Value>) -> Vec<str> needs { std.sys.Random } {
+    let seen = gateway.messages.Names.new()
+    let out: Vec<str> = []
+    for annotation in annotations {
+        if !gateway.value.says(annotation, "type", "url_citation") { continue }
+        let .Some(url) = gateway.value.text_at(annotation, "url") else { continue }
+        let page = without_utm(url.to_owned())
+        let known = seen.len()
+        if seen.add(page.clone()) == known { out.push(move page) }
+    }
+    out
+}
+
+/// OpenAI adds `utm_source=openai` to the pages it cites, but not to those it lists as sources.
+priv fn without_utm(url: str) -> str {
+    let mark: str = "utm_source=openai"
+    let bytes = std.bytes.of_str(url)
+    let at = std.bytes.find(bytes, 0, bytes.len(), mark)
+    while at < bytes.len() {
+        let end = at + mark.len()
+        let has_more = end < bytes.len() && bytes[end] == '&'
+        if at > 0 && (bytes[at - 1] == '?' || bytes[at - 1] == '&') && (end == bytes.len() || has_more || bytes[end] == '#') {
+            return if has_more { "${url[..at]}${url[(end + 1)..]}" } else { "${url[..(at - 1)]}${url[end..]}" }
+        }
+        at = std.bytes.find(bytes, at + 1, bytes.len(), mark)
+    }
+    url.clone()
+}
+
+/// `buildWebSearchCallItem`. No provider tells what was searched for.
+pub fn search_item(move id: str, urls: Vec<str>, with_sources: bool) -> gateway.value.Value {
+    let action: Vec<gateway.value.Field> = [gateway.value.named("type", .Text("search")), gateway.value.named("query", .Text(""))]
+    if with_sources {
+        let sources: Vec<gateway.value.Value> = Vec.with_capacity(urls.len())
+        for url in urls { sources.push(.Object([gateway.value.named("type", .Text("url")), gateway.value.named("url", .Text(url.clone()))])) }
+        action.push(gateway.value.named("sources", .List(move sources)))
+    }
+    .Object([
+        gateway.value.named("type", .Text("web_search_call")),
+        gateway.value.named("id", .Text(move id)),
+        gateway.value.named("status", .Text("completed")),
+        gateway.value.named("action", .Object(move action)),
+    ])
+}

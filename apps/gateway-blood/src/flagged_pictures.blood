@@ -1,0 +1,107 @@
+/// The pictures of a request that is kept (`hashFlaggedImages`): their hashes, and the files themselves for those who
+/// have to report it.
+namespace gateway.flagged_pictures
+
+/// The newest pictures that are looked at, and how much of them is kept.
+priv const MOST_PICTURES: u64 = 8
+priv const MOST_KEPT: u64 = 10_485_760
+priv const FETCH_MS: u64 = 15_000
+
+/// A picture from elsewhere that somebody has already fetched.
+pub struct Fetched {
+    pub url: str,
+    pub bytes: Vec<u8>,
+    pub mime: str,
+}
+
+pub struct Kept {
+    /// `FlaggedPayloadImageHash`.
+    pub hashes: Vec<gateway.value.Value> = [],
+    /// `FlaggedPayloadImages`.
+    pub files: Vec<gateway.value.Value> = [],
+}
+
+/// Those at the places in `first` come first, then the newest.
+pub fn keep(mut d: gateway.desk.Desk, messages: gateway.value.Value, keeps_files: bool, hashes: bool, fetched: Vec<Fetched>, first: Vec<u64>, trace: gateway.trace.Trace) -> Kept needs { gateway.desk.Host } {
+    let kept = Kept {}
+    let sources = gateway.flagged.pictures_in(messages)
+    let due = gateway.desk.now_ns(d) + FETCH_MS * 1_000_000
+    let left = MOST_KEPT
+    for index in order(sources.len(), first) {
+        let entry: Vec<gateway.value.Field> = [gateway.value.named("index", .Number(index.to_f64())), gateway.value.named("stored", .Bool(false))]
+        let source = sources[index]
+        if hashes && source is .Url(url) && !gateway.flagged.is_data_url(url) {
+            entry.push(gateway.value.named("urlSha256", .Text(std.enc.hex_32(std.crypto.sha256(gateway.halves.joined(url))))))
+        }
+        if load(mut d, source, fetched, due, .Some(trace.clone())) is .Some(loaded) {
+            entry.push(gateway.value.named("bytes", .Number(loaded.bytes.len().to_f64())))
+            if !loaded.mime.is_empty() { entry.push(gateway.value.named("mimeType", .Text(loaded.mime.clone()))) }
+            let trouble: Option<str> = .None
+            if hashes {
+                entry.push(gateway.value.named("sha256", .Text(std.enc.hex_32(std.crypto.sha256(loaded.bytes)))))
+                entry.push(gateway.value.named("md5", .Text(std.enc.hex_str(std.crypto.md5(loaded.bytes)))))
+                let seen: gateway.media_hashes.Seen = gateway.media_hashes.pdq(mut d, loaded.bytes, .By(due)) catch { gateway.desk.Left {} => .Busy }
+                match move seen {
+                    .Hash(hash) => {
+                        entry.push(gateway.value.named("pdq", .Text(hash.hash.clone())))
+                        entry.push(gateway.value.named("pdqQuality", .Number(hash.quality.to_f64())))
+                    },
+                    .Busy => trouble = .Some("skipped_busy"),
+                    .Unreadable => trouble = .Some("decode_failed"),
+                }
+            }
+            if keeps_files {
+                if loaded.bytes.len() > left {
+                    if trouble is .None { trouble = .Some("over_size_cap") }
+                } else {
+                    left -= loaded.bytes.len()
+                    gateway.value.set(mut entry, "stored", .Bool(true))
+                    kept.files.push(file(index, loaded.mime, loaded.bytes))
+                }
+            }
+            if trouble is .Some(why) { entry.push(gateway.value.named("error", .Text(why))) }
+        } else {
+            entry.push(gateway.value.named("error", .Text("fetch_failed")))
+        }
+        kept.hashes.push(.Object(entry))
+    }
+    kept
+}
+
+/// One file as `FlaggedPayloadImages` has it.
+pub fn file(index: u64, mime: str, bytes: [u8]) -> gateway.value.Value {
+    .Object([
+        gateway.value.named("index", .Number(index.to_f64())),
+        gateway.value.named("mimeType", .Text(if mime.is_empty() { "application/octet-stream" } else { mime.clone() })),
+        gateway.value.named("data", .Text(std.enc.base64_str(bytes, .Standard))),
+    ])
+}
+
+/// Which places to look at, one after the other.
+priv fn order(count: u64, first: Vec<u64>) -> Vec<u64> {
+    let places: Vec<u64> = []
+    for is_first in [true, false] {
+        for back in 0u64..count {
+            let index = count - 1 - back
+            if first.contains(index) == is_first && places.len() < MOST_PICTURES { places.push(index) }
+        }
+    }
+    places
+}
+
+/// The bytes of a picture, wherever it is (`loadImageBytes`).
+pub fn load(mut d: gateway.desk.Desk, source: gateway.flagged.Source, fetched: Vec<Fetched>, due_ns: u64, trace: Option<gateway.trace.Trace> = .None) -> Option<gateway.flagged.Loaded> needs { gateway.desk.Host } {
+    let .Url(url) = source else { return source.bytes() }
+    for one in fetched {
+        if one.url == url { return .Some(gateway.flagged.Loaded { bytes: one.bytes.clone(), mime: one.mime.clone() }) }
+    }
+    if gateway.contents.is_data_url(url) { return source.bytes() }
+    let left_ms = std.u64.saturating_sub(due_ns, gateway.desk.now_ns(d)) / 1_000_000
+    if left_ms == 0 { return .None }
+    let limits = d.cfg.pictures.limits("")
+    limits.max_mb = 20.0
+    let timeout_ms = std.num.min(left_ms, d.cfg.pictures.fetch_timeout_ms)
+    let guard: gateway.desk.Guard = if d.cfg.pictures.guards { .Content } else { .Provider }
+    let picture: Option<gateway.contents_fetch.Picture> = (try gateway.contents_fetch.fetch(mut d, url, limits, timeout_ms, guard, trace.clone())).ok()
+    if picture is .Some(found) { .Some(gateway.flagged.Loaded { bytes: found.bytes.view_of().to_vec(), mime: found.mime.clone() }) } else { .None }
+}

@@ -1,0 +1,71 @@
+/// The reads behind the choice of a provider, for [[gateway.choice]].
+namespace gateway.queries
+
+const AIRSIDE_PAIRS_SQL: Statement = prepared(airside_pairs_sql(r#" where "model_provider_mapping"."source" = $2"#))
+const AIRSIDE_PAIR_SQL: Statement = prepared(airside_pairs_sql(r#" where (("model_provider_mapping"."source" = $2) and ("model_provider_mapping"."status" = $3) and ("model_provider_mapping"."provider_id" = $4) and ("model_provider_mapping"."model_id" = $5))"#))
+const CUSTOM_MODELS_SQL: Statement = prepared(custom_models_sql())
+const CUSTOM_MODEL_COLUMNS: [str; 27] = [
+    "id", "created_at", "updated_at", "provider_key_id", "organization_id", "model_name", "display_name", "context_size", "max_output",
+    "input_price", "output_price", "cached_input_price", "cache_read_input_price", "cache_write_input_price", "cache_write_input_price1h",
+    "request_price", "web_search_price", "image_input_price", "audio_input_price", "streaming", "vision", "tools", "reasoning",
+    "json_output", "audio", "supported_parameters", "status",
+]
+const PROJECT_USAGE_SQL: str = r#"select split_part(split_part("used_model", '/', 2), ':', 1) as "model_id", "used_provider", sum("request_count" - "error_count"), sum("input_tokens"), sum("cached_tokens"), sum("output_tokens") from "project_hourly_model_stats" where (("project_hourly_model_stats"."project_id" = $1) and ("project_hourly_model_stats"."hour_timestamp" >= $2) and (split_part(split_part("project_hourly_model_stats"."used_model", '/', 2), ':', 1) in ($3)) and ("project_hourly_model_stats"."cache_count" = $4)) group by split_part(split_part("project_hourly_model_stats"."used_model", '/', 2), ':', 1), "project_hourly_model_stats"."used_provider""#
+const DAY_MS: i64 = 86_400_000
+
+/// The same columns as for one model's listings, of others.
+priv fn airside_pairs_sql(filter: str) -> str {
+    let one = airside_listings_sql()
+    let out = one[..(one.find(" where ") ?? one.len())].clone()
+    out.push(filter)
+    out
+}
+
+/// The organization's own keys for any of `providers`, of which there is at least one. A provider may be
+/// listed more than once, as TypeScript lists it.
+pub fn provider_keys_of(organization_id: str, providers: [str]) -> Query {
+    let params: Vec<Param> = [t("active"), t(organization_id)]
+    let list = ""
+    let sorted: Vec<str> = []
+    for provider in providers {
+        params.push(t(provider))
+        list.push(if list.is_empty() { "$$${params.len()}" } else { ", $$${params.len()}" })
+        sorted.push(provider.clone())
+    }
+    sorted.sort()
+    let sql = provider_keys_sql("(\"provider_key\".\"organization_id\" = $$2) and (\"provider_key\".\"provider\" in ($list))")
+    hashed(prepared(sql), params, ["provider_key"], "providerKey:byProviders:$organization_id:${std.text.join(sorted, ",")}")
+}
+
+priv fn custom_models_sql() -> str {
+    let names: Vec<str> = []
+    for name in CUSTOM_MODEL_COLUMNS { names.push("\"$name\"") }
+    let columns = std.text.join(names, ", ")
+    "select $columns from \"custom_model\" where ((\"custom_model\".\"status\" = $$1) and (\"custom_model\".\"organization_id\" = $$2))"
+}
+
+/// The models an organization serves itself, under names of its own or of the catalogue.
+pub fn custom_models(organization_id: str) -> Query {
+    hashed(CUSTOM_MODELS_SQL, [t("active"), t(organization_id)], ["custom_model"], "customModel:active:$organization_id")
+}
+
+/// Every listing of a carrier, for `auto`.
+pub fn airside_pairs() -> Query {
+    hashed(AIRSIDE_PAIRS_SQL, [t("active"), t("airside")], ["model_provider_mapping", "model", "provider_claim"], "airsidePairs:raw-v3:all")
+}
+
+/// The carrier's listing of a deployment that was chosen without looking for one, which sets its price.
+pub fn airside_pair(provider: str, model: str) -> Query {
+    hashed(
+        AIRSIDE_PAIR_SQL,
+        [t("active"), t("airside"), t("active"), t(provider), t(model)],
+        ["model_provider_mapping", "model", "provider_claim"],
+        "airsidePair:raw-v3:$provider:$model",
+    )
+}
+
+/// How much of the project's own traffic of the last day to a model each provider could serve from its cache.
+pub fn project_usage(project_id: str, model: str, now_ms: i64) -> Query {
+    let tag = "projectRoutingUsage:v2:$project_id:$model"
+    tagged(PROJECT_USAGE_SQL, [t(project_id), .Text(iso_time(now_ms - DAY_MS, "Z")), t(model), .Int(0)], tag, 60, tag.clone())
+}

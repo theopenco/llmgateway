@@ -1,0 +1,207 @@
+/// The answers of the providers that embed, turned into OpenAI's shape, what they cost and what the log keeps of them: the
+/// pure half of `apps/gateway/src/embeddings/embeddings.ts` behind the call.
+namespace gateway.embeddings_answer
+
+// Whether it is one
+
+/// Whether an answer has an embedding of the right size for every input.
+pub fn is_valid(api: gateway.embeddings_request.Api, ask: gateway.embeddings_request.Ask, body: gateway.value.Value) -> bool {
+    let size = ask.dimensions
+    match api {
+        .AiStudio => {
+            let wanted = ask.texts().len()
+            if gateway.value.get(body, "embeddings") is .Some(.List(items)) { return items.len() == wanted && items.all { item => has_vector(gateway.value.get(item, "values"), size) } }
+            let .Some(only) = gateway.value.get(body, "embedding") else { return false }
+            wanted == 1 && has_vector(gateway.value.get(only, "values"), size)
+        },
+        .Vertex => {
+            let .Some(.List(items)) = gateway.value.get(body, "predictions") else { return false }
+            items.len() == ask.texts().len() && items.all { item =>
+                if gateway.value.get(item, "embeddings") is .Some(found) { has_vector(gateway.value.get(found, "values"), size) } else { false }
+            }
+        },
+        .Bedrock => has_vector(gateway.value.get(body, "embedding"), size),
+        .Perplexity => {
+            let .Some(.List(items)) = gateway.value.get(body, "data") else { return false }
+            items.len() == ask.count() && items.all { item =>
+                if signed_bytes(gateway.value.get(item, "embedding")) is .Some(values) { fits(values.len(), size) } else { false }
+            }
+        },
+        .OpenAi | .DeepInfra => {
+            let .Some(.List(items)) = gateway.value.get(body, "data") else { return false }
+            !items.is_empty() && items.len() == ask.count() && items.all { item =>
+                let embedding = gateway.value.get(item, "embedding")
+                if embedding is .Some(.Text(text)) { are_floats(text, size) } else { has_vector(embedding, size) }
+            }
+        },
+    }
+}
+
+priv fn fits(length: u64, size: Option<f64>) -> bool { if size is .Some(wanted) { length.to_f64() == wanted } else { true } }
+
+priv fn has_vector(value: Option<view gateway.value.Value>, size: Option<f64>) -> bool {
+    let .Some(.List(items)) = value else { return false }
+    !items.is_empty() && fits(items.len(), size) && items.all { item => if item is .Number(x) { x.is_finite() } else { false } }
+}
+
+/// Whether base64 holds finite floats of 32 bits.
+priv fn are_floats(text: str, size: Option<f64>) -> bool {
+    let .Some(bytes) = gateway.buffered.decode_base64(text) else { return false }
+    if bytes.len() % 4 != 0 { return false }
+    if size is .Some(wanted) && bytes.len().to_f64() != wanted * 4.0 { return false }
+    let raw: [u8] = bytes.view_of()
+    let at: u64 = 3
+    while at < raw.len() {
+        // An exponent of all ones means infinity or no number.
+        if raw[at] & 0x7f == 0x7f && raw[at - 1] & 0x80 == 0x80 { return false }
+        at += 4
+    }
+    true
+}
+
+/// `decodeInt8Base64`.
+priv fn signed_bytes(value: Option<view gateway.value.Value>) -> Option<Vec<gateway.value.Value>> {
+    let .Some(.Text(text)) = value else { return .None }
+    let .Some(bytes) = gateway.buffered.decode_base64(text) else { return .None }
+    let found: Vec<gateway.value.Value> = Vec.with_capacity(bytes.len())
+    let raw: [u8] = bytes.view_of()
+    for b in raw { found.push(.Number(if b < 128 { b.to_f64() } else { b.to_f64() - 256.0 })) }
+    .Some(found)
+}
+
+// What becomes of it
+
+/// A good answer, for the client and for the log.
+pub struct Answer {
+    /// Before the cost is added.
+    pub body: Vec<gateway.value.Field>,
+    pub prompt_tokens: Option<f64> = .None,
+    pub total_tokens: Option<f64> = .None,
+    /// The provider did not count the tokens.
+    pub is_estimate: bool = false,
+    pub input_cost: f64 = 0.0,
+    pub request_cost: f64 = 0.0,
+    pub cost: f64 = 0.0,
+}
+
+/// Turns an answer [[is_valid]] accepts into the client's. `model` is the name the client reads.
+pub fn answer(api: gateway.embeddings_request.Api, ask: gateway.embeddings_request.Ask, facts: gateway.embeddings_request.Facts, move body: gateway.value.Value, model: str) -> Answer {
+    let a = Answer { body: [] }
+    if api is .OpenAi | .DeepInfra {
+        if gateway.value.get(body, "usage") is .Some(usage) {
+            a.prompt_tokens = number_at(usage, "prompt_tokens")
+            a.total_tokens = number_at(usage, "total_tokens")
+        }
+        if move body is .Object(fields) { a.body = fields }
+        if a.total_tokens.is_none() { a.total_tokens = a.prompt_tokens }
+        gateway.value.set(mut a.body, "model", .Text(model.clone()))
+    } else {
+        let (data, counted) = vectors(api, ask, body)
+        let tokens = counted ?? estimate(if api is .Bedrock | .Perplexity { ask.previews() } else { ask.texts() })
+        a.is_estimate = counted.is_none()
+        a.prompt_tokens = .Some(tokens)
+        a.total_tokens = .Some(tokens)
+        a.body = [
+            gateway.value.named("object", .Text("list")),
+            gateway.value.named("data", .List(move data)),
+            gateway.value.named("model", .Text(model.clone())),
+            gateway.value.named("usage", .Object([gateway.value.named("prompt_tokens", .Number(tokens)), gateway.value.named("total_tokens", .Number(tokens))])),
+        ]
+    }
+    let input = price(facts.input_price).times(gateway.decimal.of(a.prompt_tokens ?? 0.0))
+    let request = price(facts.request_price)
+    a.input_cost = input.to_f64()
+    a.request_cost = request.to_f64()
+    a.cost = input.plus(request).to_f64()
+    a
+}
+
+priv fn price(text: Option<str>) -> gateway.decimal.Decimal { gateway.decimal.parse(text ?? "0") ?? gateway.decimal.zero() }
+
+priv fn number_at(value: gateway.value.Value, key: str) -> Option<f64> { if gateway.value.get(value, key) is .Some(.Number(x)) { .Some(x) } else { .None } }
+
+/// A token for every four characters, at least one for each text.
+priv fn estimate(texts: Vec<str>) -> f64 {
+    let sum = 0.0
+    for text in texts { sum += std.num.max((gateway.halves.len(text) + 3) / 4, 1).to_f64() }
+    sum
+}
+
+/// The embeddings in OpenAI's shape, and the tokens the provider has counted for them.
+priv fn vectors(api: gateway.embeddings_request.Api, ask: gateway.embeddings_request.Ask, body: gateway.value.Value) -> (Vec<gateway.value.Value>, Option<f64>) {
+    let packs = ask.wants_base64()
+    let data: Vec<gateway.value.Value> = []
+    let counted: Option<f64> = .None
+    match api {
+        .AiStudio => {
+            if gateway.value.get(body, "embeddings") is .Some(.List(items)) {
+                for item in items { data.push(entry(data.len().to_f64(), gateway.value.get(item, "values"), packs)) }
+            } else if gateway.value.get(body, "embedding") is .Some(only) {
+                data.push(entry(0.0, gateway.value.get(only, "values"), packs))
+            }
+            if gateway.value.get(body, "usageMetadata") is .Some(usage) { counted = number_at(usage, "promptTokenCount") }
+        },
+        .Vertex => {
+            let sum = 0.0
+            let is_complete = true
+            if gateway.value.get(body, "predictions") is .Some(.List(items)) {
+                for item in items {
+                    let .Some(found) = gateway.value.get(item, "embeddings") else { continue }
+                    data.push(entry(data.len().to_f64(), gateway.value.get(found, "values"), packs))
+                    let tokens: Option<f64> = if gateway.value.get(found, "statistics") is .Some(statistics) { number_at(statistics, "token_count") } else { .None }
+                    if tokens is .Some(n) { sum += n } else { is_complete = false }
+                }
+            }
+            if is_complete && !data.is_empty() { counted = .Some(sum) }
+        },
+        .Bedrock => {
+            data.push(entry(0.0, gateway.value.get(body, "embedding"), packs))
+            counted = number_at(body, "inputTextTokenCount")
+        },
+        .Perplexity => {
+            if gateway.value.get(body, "data") is .Some(.List(items)) {
+                for item in items {
+                    let values: gateway.value.Value = .List(signed_bytes(gateway.value.get(item, "embedding")) ?? [])
+                    data.push(entry(number_at(item, "index") ?? data.len().to_f64(), .Some(values), packs))
+                }
+            }
+            if gateway.value.get(body, "usage") is .Some(usage) { counted = number_at(usage, "prompt_tokens") }
+        },
+        .OpenAi | .DeepInfra => {},
+    }
+    (data, counted)
+}
+
+priv fn entry(index: f64, values: Option<view gateway.value.Value>, packs: bool) -> gateway.value.Value {
+    .Object([
+        gateway.value.named("object", .Text("embedding")),
+        gateway.value.named("index", .Number(index)),
+        gateway.value.named("embedding", if values is .Some(.List(items)) { if packs { .Text(packed(items)) } else { .List(items.clone()) } } else { .List([]) }),
+    ])
+}
+
+/// `packFloat32Base64`.
+priv fn packed(values: Vec<gateway.value.Value>) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for value in values { bytes.push_u32_le((if value is .Number(x) { x } else { 0.0 }).to_f32().to_bits()) }
+    std.enc.base64_str(bytes, .Standard)
+}
+
+/// `getResponseContent`: what the log keeps of an answer, without the numbers.
+pub fn summary(body: gateway.value.Value) -> gateway.value.Value {
+    if gateway.value.is_nullish(body) { return .Null }
+    if !(body is .Object(_) | .List(_)) { return .Text(gateway.value.to_json(body).into_str_lossy()) }
+    let kept: Vec<gateway.value.Field> = []
+    for key in ["object", "model", "usage"] { if gateway.value.get(body, key) is .Some(found) { kept.push(gateway.value.named(key, found.to_owned())) } }
+    if gateway.value.get(body, "data") is .Some(.List(items)) {
+        kept.push(gateway.value.named("data_count", .Number(items.len().to_f64())))
+        if items.get_view(0) is .Some(first) {
+            match gateway.value.get(first, "embedding") {
+                .Some(.List(values)) => kept.push(gateway.value.named("embedding_dimensions", .Number(values.len().to_f64()))),
+                .Some(.Text(_)) => kept.push(gateway.value.named("embedding_dimensions", .Text("base64"))),
+                _ => {},
+            }
+        }
+    }
+    .Text(gateway.value.to_json(.Object(move kept)).into_str_lossy())
+}

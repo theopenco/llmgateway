@@ -1,0 +1,39 @@
+/// What threads share to count, the counts themselves are in [[gateway.tokens_tests]].
+namespace gateway.prompt_count
+
+test "eight requests are counted at a time" {
+    let c = Counter.new()
+    for _ in 0..8 { assert c.enter() }
+    // The ninth leaves as well.
+    assert !c.enter()
+    c.leave()
+    assert !c.enter()
+    c.leave()
+    c.leave()
+    assert c.enter()
+    c.close()
+}
+
+test "the tokens are read once, when they are there" {
+    provide { std.sys.Host } {
+        let c = Counter.new()
+        assert !has_table(c, "testdata/no-tokens.bin")
+        assert !has_table(c, "package.blood")
+        assert has_table(c, "tokens.bin")
+        assert has_table(c, "testdata/no-tokens.bin")
+        c.close()
+        assert gateway.tokens.fault_of("tokens.bin") is .None
+        assert gateway.tokens.fault_of("package.blood") is .Some(_)
+        assert gateway.tokens.fault_of("testdata/no-tokens.bin") is .Some(_)
+        assert gateway.tokens.path_beside("catalogue.json") == "tokens.bin"
+        assert gateway.tokens.path_beside("/app/catalogue.json") == "/app/tokens.bin"
+    }
+}
+
+fn has_table(c: Counter, path: str) -> bool needs { std.sys.Fs } {
+    if c.shared(path) is .Some(table) {
+        table.release()
+        return true
+    }
+    false
+}

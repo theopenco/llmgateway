@@ -1,0 +1,305 @@
+/// `POST /v1/moderations` on the desk. Mirrors the handler of `moderations.ts` and its `rate-limit.ts`: one provider, a fixed
+/// price for each request, and the next key of the platform when one fails.
+namespace gateway.moderations
+
+/// What is known of the request once it was let in.
+priv struct Case {
+    ask: gateway.moderations_request.Ask,
+    facts: gateway.moderations_request.Facts,
+    request_id: str,
+    organization_id: str,
+    variant: gateway.credentials.Variant,
+    retains: bool,
+    began_ms: i64,
+}
+
+/// The credentials that failed.
+priv struct Tried {
+    indexes: Vec<u64> = [],
+    ids: Vec<str> = [],
+}
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left }
+{
+    let raw = gateway.door.json_body(mut d, mut c)?
+    let facts = d.catalogue.moderations.clone()
+    let reading = gateway.moderations_request.read(facts, raw) catch { gateway.zod.Broken { .. } => fail gateway.refuse.unexpected() }
+    let ask = match move reading {
+        .Wrong(issues) => {
+            gateway.door.refuse_body(mut d, mut c, issues)
+            return
+        },
+        .Right(found) => found,
+    }
+    let request_id = gateway.svc_log.request_id_of(mut d, mut c)
+    let began_ms = gateway.desk.now_ms(d)
+    let source = gateway.svc_account.validate_source(gateway.svc_account.header(c, "x-source"), gateway.svc_account.header(c, "http-referer"))?
+    let key = gateway.door.key_of(mut d, c)?
+    let payer = gateway.door.payer_of(mut d, c, key)?
+    let bare_model = ask.bare_model()
+    gateway.svc_account.assert_test_wallet_model_allowed(d, payer.wallet, bare_model)?
+    gateway.svc_account.assert_eu_resident_candidate(d, bare_model, facts.provider)?
+    assert_access(mut d, c, key, payer, facts, ask.upstream_model)?
+    let choice = gateway.svc_account.Choice { provider: facts.provider.clone(), model: bare_model, requested: .Some(ask.upstream_model.clone()) }
+    gateway.svc_account.assert_provider_compliant(mut d, payer.organization, payer.project.organization_id, key, choice)?
+    let it = Case {
+        request_id, began_ms,
+        organization_id: payer.project.organization_id.clone(),
+        variant: gateway.svc_account.get_licensed_organization_env_variant(d, payer.organization),
+        retains: gateway.svc_account.retains(d, payer.organization, key),
+        ask, facts,
+    }
+    let (credential, spreads) = first_key(mut d, it, payer)?
+
+    let o = gateway.svc_log.options(d, c, payer.project, key)
+    o.request_id = it.request_id.clone()
+    if credential.kind is .Own { o.organization_provider_key_id = credential.row_id.clone() }
+    o.used_provider_key_id = credential.row_id.clone()
+    o.used_model = it.facts.model.clone()
+    o.used_model_mapping = .Some(it.ask.upstream_model.clone())
+    o.used_provider = it.facts.provider.clone()
+    o.requested_model = it.facts.model.clone()
+    o.requested_provider = .Some(it.facts.provider.clone())
+    o.messages = it.ask.messages()
+    o.source = source
+    o.api_origin = .Some("moderations")
+    o.raw_request = raw
+    o.upstream_request = it.ask.body()
+    // Every attempt is logged with the key the request began with.
+    let row = gateway.svc_log.create_log_entry(d, o)
+    enforce_limit(mut d, mut c, it, row)?
+    run(mut d, mut c, it, row, move credential, spreads)?
+}
+
+/// Rules about providers and addresses count, those about models cannot name this one. Neither does the list of models an
+/// end user's session has.
+priv fn assert_access(mut d: gateway.desk.Desk, c: gateway.desk.Call, key: gateway.account.Key, payer: gateway.svc_account.Payer, facts: gateway.moderations_request.Facts, upstream_model: str)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let model = gateway.types.Model { id: facts.model.clone(), name: "", family: facts.provider.clone(), free: false }
+    model.providers.push(gateway.types.Mapping { provider_id: facts.provider.clone(), external_id: upstream_model.clone(), streaming: false })
+    let wish = gateway.account.Wish {
+        model: facts.model.clone(),
+        stranger: .Some(model),
+        requested_provider: .Some(facts.provider.clone()),
+        client_ip: c.client_ip.clone(),
+        kinds: ["allow_providers", "deny_providers", "allow_ip_cidrs", "deny_ip_cidrs"],
+    }
+    let asker = key.clone()
+    asker.session = .None
+    let _ = gateway.svc_account.assert_request_model_access(mut d, asker, payer.project.organization_id, payer.organization, wish)?
+}
+
+// Keys
+
+/// The first credential, and whether the platform's keys take turns. A key's own list of models cannot name this one, so it
+/// does not count.
+priv fn first_key(mut d: gateway.desk.Desk, it: Case, payer: gateway.svc_account.Payer) -> (gateway.credentials.Credential, bool) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let peek = gateway.svc_keys.peek_provider_rate_limit(mut d, it.organization_id, it.facts.provider, it.facts.model)
+    let advances = peek.has_room(it.ask.names_provider(it.facts))
+    let mode = payer.project.mode.clone()
+    if mode == "api-keys" || mode == "hybrid" {
+        let search = gateway.svc_keys.Search { scope: it.ask.upstream_model.clone() }
+        let own = gateway.svc_keys.find_provider_key(mut d, it.organization_id, it.facts.provider, search, { _ => true })?
+        if own is .Some(row) { return (usable(gateway.svc_keys.read_provider_key(d, row)?)?, false) }
+        if mode == "api-keys" { fail gateway.refuse.no_provider_key(it.facts.provider) }
+    } else if mode != "credits" {
+        fail gateway.door.wrong_mode(mode)
+    }
+    gateway.svc_purse.assert_credits_available(mut d, payer.organization, false, .Hinted, mode == "hybrid")?
+    let spreads = gateway.svc_keys.is_moderation_key_spread_enabled(mut d)
+    let options = options_of(it)
+    options.advances = advances
+    let platform = gateway.svc_keys.resolve_moderation_credential(mut d, spreads, options)?
+    (usable(platform.credential.clone())?, spreads)
+}
+
+priv fn usable(move credential: gateway.credentials.Credential) -> gateway.credentials.Credential fails { gateway.auth.Refusal } {
+    if credential.key.is_empty() { fail gateway.auth.Refusal { status: 500, message: "No token" } }
+    credential
+}
+
+priv fn options_of(it: Case) -> gateway.svc_keys.Options { gateway.svc_keys.Options { scope: it.ask.upstream_model.clone(), variant: it.variant, organization_id: .Some(it.organization_id.clone()) } }
+
+/// `rotateToNextCredential`: the platform's next key: stored ones, then those of the environment, then stored ones that were
+/// passed over because they were at a limit. An organization has one key and nothing to rotate to.
+priv fn next_key(mut d: gateway.desk.Desk, it: Case, spreads: bool, mut tried: Tried, after: gateway.credentials.Credential) -> Option<gateway.credentials.Credential> needs { gateway.desk.Host } {
+    if after.kind is .Own { return .None }
+    let options = options_of(it)
+    if after.kind is .Managed {
+        tried.ids.push(after.row_id.clone() ?? "")
+        options.excluded_ids = tried.ids.clone()
+        let next: Option<gateway.svc_keys.Platform> = try gateway.svc_keys.resolve_moderation_credential(mut d, spreads, options)
+        let is_spent = if next is .Some(found) { found.row is .None && tried.indexes.contains(found.credential.index) } else { false }
+        if is_spent { next = passed_over(mut d, spreads, options) }
+        let .Some(found) = next else { return .None }
+        return if found.credential.key.is_empty() { .None } else { .Some(found.credential.clone()) }
+    }
+    tried.indexes.push(after.index)
+    options.excluded_ids = tried.ids.clone()
+    let excluded = gateway.svc_keys.get_excluded_moderation_env_indices(d, spreads, after.variable, it.ask.upstream_model, tried.indexes)
+    let next: Option<gateway.credentials.Credential> = try gateway.svc_keys.get_provider_env(d, it.facts.provider, it.variant, it.ask.upstream_model, excluded)
+    if next is .Some(_) { return next }
+    if passed_over(mut d, spreads, options) is .Some(found) { .Some(found.credential.clone()) } else { .None }
+}
+
+priv fn passed_over(mut d: gateway.desk.Desk, spreads: bool, options: gateway.svc_keys.Options) -> Option<gateway.svc_keys.Platform> needs { gateway.desk.Host } {
+    let found: Option<Option<gateway.svc_keys.Platform>> = try gateway.svc_keys.resolve_passed_over_moderation_key(mut d, spreads, options)
+    found ?? .None
+}
+
+// Caps
+
+/// `enforceModerationRateLimit`: takes a place under the caps, once for a request however many keys it needs.
+priv fn enforce_limit(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, row: Vec<gateway.value.Field>) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let is_named = it.ask.names_provider(it.facts)
+    let exemption = gateway.svc_keys.Exemption { named: is_named }
+    let limit = gateway.svc_keys.check_provider_rate_limit(mut d, it.organization_id, it.facts.provider, it.facts.model, exemption)
+    if limit.allowed { return }
+    let refusal = limit.refusal(if is_named { .Some(it.facts.provider.clone()) } else { .None }, it.facts.model, gateway.desk.now_ms(d))
+    if refusal.status == 503 {
+        // Nobody else logs a 503. No key was used, so the row counts against none.
+        let own = row.clone()
+        for key in ["providerKeyId", "usedModelMapping", "upstreamRequest"] { gateway.value.set(mut own, key.clone(), .Null) }
+        gateway.value.set(mut own, "usedModel", .Text(""))
+        gateway.value.set(mut own, "usedProvider", .Text("llmgateway"))
+        for key in ["duration", "responseSize"] { gateway.value.set(mut own, key.clone(), .Number(0.0)) }
+        gateway.value.set(mut own, "finishReason", .Text("gateway_error"))
+        gateway.value.set(mut own, "hasError", .Bool(true))
+        gateway.value.set(mut own, "errorDetails", gateway.log_row.error_details(503.0, "Service Unavailable", refusal.message, .Some("pinned_provider_unavailable")))
+        gateway.value.set(mut own, "cost", .Number(0.0))
+        gateway.value.set(mut own, "dataStorageCost", .Text("0"))
+        if (try gateway.svc_log.insert_log(mut d, mut c, move own, it.retains)).is_err() { gateway.desk.tell(d, gateway.journal.error("Failed to log gateway rejection").fault("error", gateway.desk.REDIS_AWAY).text("cause", "pinned_provider_unavailable")) }
+    }
+    fail refusal
+}
+
+// The provider
+
+/// What came of asking the provider.
+priv enum Asked {
+    Came { status: u64, reason: str, text: str, headers: Vec<gateway.desk.Header> },
+    Broke(gateway.retry.Failed),
+    Left,
+}
+
+priv fn ask_provider(mut d: gateway.desk.Desk, move request: gateway.desk.Request) -> Asked needs { gateway.desk.Host } {
+    try {
+        let res = gateway.desk.fetch(mut d, move request)?
+        let text = gateway.desk.text(mut d, mut res)?
+        Asked.Came { status: res.status.to_u64(), reason: res.reason.clone(), text, headers: res.headers.clone() }
+    } catch {
+        gateway.desk.Left {} => .Left,
+        failure => .Broke(failure.as_failure()),
+    }
+}
+
+/// Asks the provider, with one key after the other until one works or none is left, and answers.
+priv fn run(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, base: Vec<gateway.value.Field>, move first: gateway.credentials.Credential, spreads: bool)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Left }
+{
+    let log_id = gateway.desk.short_id(mut d)
+    let provider = it.facts.provider.clone()
+    // TypeScript listens for the client only from here on. One that has left by now is not noticed any more: the provider is
+    // asked all the same, and its answer is billed.
+    let heeds_client = !gateway.desk.has_left(mut d)
+    let credential = first
+    let tried = Tried {}
+    loop {
+        let known: gateway.calls.Call = if d.catalogue.provider(provider) is .Some(found) { found.call.clone() } else { gateway.calls.Call {} }
+        let client_request_id = known.client_request_id(mut d.entropy)
+        let is_platform = !(credential.kind is .Own)
+        let row = base.clone()
+        // Holds the place TypeScript gives it; every outcome sets it.
+        gateway.value.set(mut row, "id", .Text(log_id.clone()))
+        gateway.value.set(mut row, "upstreamClientRequestId", if client_request_id is .Some(id) { .Text(id.clone()) } else { .Null })
+
+        let .Some(place) = gateway.calls.base_url(d.catalogue.provider(provider), credential, d.cfg.environment) else { fail gateway.calls.no_base_url(provider) }
+        let about = gateway.calls.About { request_id: it.request_id.clone(), client_request_id: client_request_id.clone(), token_type: .ApiKey }
+        let request = gateway.door.request(d, c, "$place/v1/moderations", gateway.door.headers(d, provider, credential.key, about), gateway.value.to_json(it.ask.body()), credential)?
+        request.heeds_client = heeds_client
+        let asked = ask_provider(mut d, move request)
+        // From the beginning, whatever failed before.
+        let duration_ms = (gateway.desk.now_ms(d) - it.began_ms).to_f64()
+
+        if !(asked is .Came { .. }) {
+            // A client that leaves counts against the key as well.
+            gateway.svc_keys.report_key_error(d, credential, 0, "", "")
+            let why: Option<gateway.retry.Failed> = if asked is .Broke(failure) { .Some(failure.clone()) } else { .None }
+            let next: Option<gateway.credentials.Credential> = if why.is_some() { next_key(mut d, it, spreads, mut tried, credential) } else { .None }
+            gateway.log_row.finish(mut row, gateway.log_row.Outcome {
+                id: if next.is_some() { gateway.desk.short_id(mut d) } else { log_id.clone() },
+                duration_ms,
+                finish_reason: .Text(if why.is_some() { "upstream_error" } else { "canceled" }),
+                has_error: why.is_some(),
+                canceled: why.is_none(),
+                error_details: if why is .Some(failure) { gateway.log_row.error_details(0.0, failure.status_text, failure.text) } else { .Null },
+                data_storage_cost: gateway.door.storage(it.retains),
+                retried_by: .Some(if next.is_some() { .Some(log_id.clone()) } else { .None }),
+            })
+            gateway.svc_log.insert_log(mut d, mut c, move row, it.retains)?
+            if move next is .Some(other) {
+                credential = other
+                continue
+            }
+            let .Some(failure) = why else { fail gateway.desk.Left {} }
+            gateway.door.send_unreached(mut d, mut c, failure, is_platform, known.stealth)
+            return
+        }
+
+        let .Came { status, reason, text, headers } = asked else { fail gateway.desk.Left {} }
+        let said = gateway.moderations_request.said(text)
+        let upstream_request_id = gateway.door.upstream_request_id(d, provider, headers)
+        let response_size = gateway.js.utf16_len(text).to_f64()
+        if gateway.buffered.is_ok(status) {
+            gateway.svc_keys.report_key_success(d, credential, "")
+            gateway.log_row.finish(mut row, gateway.log_row.Outcome {
+                id: log_id.clone(),
+                upstream_request_id: .Some(upstream_request_id),
+                duration_ms,
+                response_size,
+                content: gateway.moderations_request.content(said),
+                finish_reason: .Text("stop"),
+                request_cost: it.facts.request_price,
+                cost: it.facts.request_price,
+                data_storage_cost: gateway.door.storage(it.retains),
+            })
+            gateway.svc_log.insert_log(mut d, mut c, move row, it.retains)?
+            gateway.desk.send_json(mut d, mut c, 200, gateway.moderations_request.answer(it.facts, said))
+            return
+        }
+
+        gateway.svc_keys.report_key_error(d, credential, status, text, "")
+        if status == 429 && is_platform {
+            let wait: Option<i64> = if gateway.svc_errors.retry_after_ms(headers, gateway.desk.now_ms(d)) is .Some(ms) { .Some(std.num.min(ms, 1e15).to_i64()) } else { .None }
+            gateway.svc_keys.mark_moderation_key_rate_limited(d, credential, wait)
+        }
+        let finish = gateway.retry.reason_of(status, text)
+        let next: Option<gateway.credentials.Credential> = if finish.may_retry() { next_key(mut d, it, spreads, mut tried, credential) } else { .None }
+        gateway.log_row.finish(mut row, gateway.log_row.Outcome {
+            id: if next.is_some() { gateway.desk.short_id(mut d) } else { log_id.clone() },
+            upstream_request_id: .Some(upstream_request_id),
+            duration_ms,
+            response_size,
+            content: gateway.moderations_request.content(said),
+            finish_reason: .Text(finish.name().to_owned()),
+            has_error: true,
+            error_details: gateway.log_row.error_details(status.to_f64(), reason, text),
+            data_storage_cost: gateway.door.storage(it.retains),
+            retried_by: .Some(if next.is_some() { .Some(log_id.clone()) } else { .None }),
+        })
+        gateway.svc_log.insert_log(mut d, mut c, move row, it.retains)?
+        if move next is .Some(other) {
+            credential = other
+            continue
+        }
+        let refused = gateway.svc_errors.Refused { provider: provider.clone(), stealth: known.stealth, status, status_text: reason.clone(), text: text.clone(), reason: finish, is_platform }
+        if gateway.door.send_account_error(mut d, mut c, refused, headers) { return }
+        gateway.desk.send_json(mut d, mut c, status.to_u16(), gateway.moderations_request.error(status.to_u16(), said))
+        return
+    }
+}

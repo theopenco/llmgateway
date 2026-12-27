@@ -1,0 +1,183 @@
+/// The same as [[chat]] for the APIs whose requests have a shape of their own. What a provider does with any model stands in the
+/// traits of its stem, written by calling the TypeScript for one it knows nothing of.
+namespace gateway.wording
+
+/// The key of the stems that answer over the Responses API for the models the catalogue says that of.
+pub const RESPONDING: str = "responses"
+
+/// What OpenAI's own models, and those of some providers, are let write at least.
+priv const LEAST_OUTPUT: f64 = 16.0
+
+/// How requests are worded over the Responses API. `encrypts` says whether the deployment's reasoning comes sealed.
+pub fn responses(book: Book, l: Listed, stem: gateway.responses.Traits, encrypts: bool) -> Option<gateway.responses.Traits> {
+    let branch = branch_of(l)
+    let own = seen(l)
+    let nuance = book.nuance(branch, l.model)?
+    let traits = stem.clone()
+    let declared = list_in(own, "reasoningEfforts")
+    // Some choose for themselves, as OpenAI's do when they can go without.
+    traits.default_effort = if stem.default_effort is .None || (asked_as(l) == OPENAI && lists(declared, "none")) { .None } else { nuance.default_effort.clone() }
+    traits.efforts = []
+    let refused: Vec<gateway.responses.Effort> = []
+    for name in EFFORTS {
+        match effort_for(l, .Some(name.clone())) {
+            .Refused(why) => refused.push(gateway.responses.Effort { asked: name.clone(), refusal: .Some(why) }),
+            .Asked(effort) => traits.efforts.push(gateway.responses.Effort { asked: name.clone(), sent: sent_over_responses(branch, effort) ?? traits.default_effort.clone() ?? "" }),
+        }
+    }
+    traits.efforts.append_move(refused)
+    let summary = gateway.value.text_at(own, "reasoningSummary") ?? "detailed"
+    traits.summary = if summary == "omit" { .None } else { .Some(summary.to_owned()) }
+    traits.asks_for_encrypted_reasoning = stem.asks_for_encrypted_reasoning && encrypts && !(own is .Undefined)
+    traits.binds_reasoning = encrypts
+    traits.choices = or_auto(choices(own, true))
+    traits.sends_parallel_tool_calls = stem.sends_parallel_tool_calls || lists(list_in(own, "supportedParameters"), "parallel_tool_calls")
+    traits.fixed_temperature = nuance.fixed_temperature
+    if l.family == OPENAI { traits.min_output_tokens = LEAST_OUTPUT }
+    traits.sends_verbosity = is_on(own, "verbosity")
+    traits.cache_retentions = nuance.cache_retentions.clone()
+    traits.explicit_cache_modes = nuance.explicit_cache_modes.clone()
+    traits.replays_text = nuance.replays_text
+    if stem.draws_in_text {
+        traits.qualities = []
+        for name in EFFORTS { if lists(declared, name) { traits.qualities.push(name.clone()) } }
+    }
+    .Some(traits)
+}
+
+/// Whether the listing says that the model thinks, which every API is told whoever's rules it follows.
+priv fn thinks(l: Listed) -> bool { is_on(l.said, "reasoning") }
+
+/// Whether `thinking` can be switched off: the models that think by effort say so.
+priv fn can_stop(own: gateway.value.Value) -> bool { !gateway.value.says(own, "reasoningMode", "adaptive") || lists(list_in(own, "reasoningEfforts"), "none") }
+
+/// Whether the temperature a thinking model has to have is sent.
+priv fn takes_temperature(own: gateway.value.Value) -> bool { if list_in(own, "supportedParameters") is .Some(names) { names.contains("temperature") } else { true } }
+
+priv const USUAL_CACHEABLE: u64 = 1024
+
+/// UTF-16 length from which a text is worth a cache marker. That of `usual` is for as many tokens as nobody says.
+priv fn cacheable_length(own: gateway.value.Value, usual: u64) -> u64 {
+    let tokens = if gateway.value.get(own, "minCacheableTokens") is .Some(.Number(x)) && x >= 0.0 && x < 1.0e12 { x.to_u64() } else { USUAL_CACHEABLE }
+    tokens.saturating_mul(usual / USUAL_CACHEABLE)
+}
+
+priv fn has_price(own: gateway.value.Value, name: str) -> bool { if gateway.value.get(own, name) is .Some(price) { !gateway.value.is_nullish(price) } else { false } }
+
+/// What the model gets whoever serves it.
+priv fn forced(book: Book, l: Listed) -> gateway.chat_request.Forced {
+    gateway.chat_request.Forced {
+        temperature: if book.nuance(OPENAI, l.model) is .Some(nuance) { nuance.fixed_temperature } else { .None },
+        least_output: if l.family == OPENAI { LEAST_OUTPUT } else { 0.0 },
+    }
+}
+
+/// How requests are worded over Anthropic's Messages API.
+pub fn anthropic(book: Book, l: Listed, stem: gateway.anthropic.Traits) -> gateway.anthropic.Traits {
+    let own = seen(l)
+    let traits = stem.clone()
+    traits.forced = forced(book, l)
+    traits.drops_thinking = !thinks(l) && l.family != CLAUDE
+    traits.ignores_limit = own is .Undefined && has_price(l.said, "maxOutput")
+    traits.cacheable_length = cacheable_length(own, stem.cacheable_length)
+    traits.caches_for_an_hour = has_price(own, "cacheWriteInputPrice1h")
+    traits.adaptive = thinks(l) && gateway.value.says(own, "reasoningMode", "adaptive")
+    traits.can_stop_thinking = thinks(l) && can_stop(own)
+    traits.takes_temperature = thinks(l) && takes_temperature(own)
+    traits.binds_thinking = thinks(l) && stem.binds_thinking
+    traits.takes_stop = !leaves_out(list_in(own, "supportedParameters"), "stop")
+    traits.takes_late_system = is_on(own, "midConversationSystem")
+    traits.tool_choices = or_auto(choices(own, true))
+    traits
+}
+
+/// The levels Google knows, weakest first. `max` is the strongest.
+priv const LEVELS: [str; 5] = ["minimal", "low", "medium", "high", "xhigh"]
+
+/// `getGoogleThinkingLevel`.
+priv fn level_for(effort: str, declared: Option<Vec<str>>) -> str {
+    let wanted: u64 = LEVELS.len() - 1
+    for i in 0..LEVELS.len() { if LEVELS[i] == effort { wanted = i } }
+    let known = declared ?? []
+    let best: Option<str> = .None
+    for i in 0..LEVELS.len() {
+        if !(if known.is_empty() { LEVELS[i] != "xhigh" } else { known.contains(LEVELS[i]) }) { continue }
+        best = .Some(LEVELS[i].clone())
+        if i >= wanted { break }
+    }
+    best ?? (if LEVELS[wanted] == "xhigh" { "high" } else { LEVELS[wanted].clone() })
+}
+
+/// How requests are worded over Google's API, Vertex or not.
+pub fn google(book: Book, l: Listed, stem: gateway.google.Traits) -> gateway.google.Traits {
+    let own = seen(l)
+    let parameters = list_in(own, "supportedParameters")
+    let traits = stem.clone()
+    traits.forced = forced(book, l)
+    traits.efforts = []
+    if thinks(l) {
+        for one in stem.efforts {
+            let config: str = if one.name == "none" { one.config.clone() } else if book.budgeted.any({ prefix => l.external_id.starts_with(prefix) }) {
+                "{\"includeThoughts\":true,\"thinkingBudget\":${gateway.limits.number_text(usual_budget(one.name))}}"
+            } else {
+                "{\"includeThoughts\":true,\"thinkingLevel\":\"${level_for(one.name, list_in(own, "reasoningEfforts"))}\"}"
+            }
+            traits.efforts.push(gateway.google.Effort { name: one.name.clone(), config })
+        }
+    } else {
+        traits.thinking = ""
+    }
+    traits.choices = or_auto(choices(own, true))
+    traits.takes_stop = !leaves_out(parameters, "stop")
+    traits.takes_seed = !leaves_out(parameters, "seed")
+    traits.takes_background = is_on(own, "supportsTransparentBackground")
+    traits.layers_svg = is_on(own, "svgOutput")
+    traits
+}
+
+/// `claudeThinkingBudget` for an effort.
+priv fn claude_budget(effort: str, most: Option<f64>) -> u64 {
+    let budget: f64 = match effort {
+        "low" => 1024.0,
+        "high" => 4000.0,
+        "xhigh" => 16_000.0,
+        "max" => 32_000.0,
+        _ => 2000.0,
+    }
+    if most is .Some(limit) { budget = std.num.max(std.num.min(budget, limit - 1000.0), std.num.min(budget, 1024.0)) }
+    budget.to_u64()
+}
+
+/// How requests are worded over Amazon's Converse API.
+pub fn converse(book: Book, l: Listed) -> gateway.converse.Traits {
+    let own = seen(l)
+    let is_claude = l.family == CLAUDE
+    let most: Option<f64> = if gateway.value.get(own, "maxOutput") is .Some(.Number(x)) { .Some(x) } else { .None }
+    let traits = gateway.converse.Traits {
+        claude: is_claude,
+        drops_thinking: !thinks(l) && !is_claude,
+        forced: forced(book, l),
+        takes_temperature: !thinks(l) || takes_temperature(own),
+        takes_stop: !leaves_out(list_in(own, "supportedParameters"), "stop"),
+    }
+    if has_price(own, "cachedInputPrice") || has_price(own, "cacheReadInputPrice") || has_price(own, "cacheWriteInputPrice") {
+        traits.cacheable_length = .Some(std.num.max(cacheable_length(own, 4 * USUAL_CACHEABLE), 1))
+        traits.caches_for_an_hour = has_price(own, "cacheWriteInputPrice1h")
+    }
+    for name in EFFORTS {
+        let is_off = name == "none"
+        traits.efforts.push(gateway.converse.Effort {
+            name: name.clone(),
+            budget: if is_off || !thinks(l) { .None } else { .Some(claude_budget(name, most)) },
+            disables: is_off && is_claude && thinks(l) && can_stop(own),
+        })
+    }
+    if is_claude { for mode in choices(own, true) { if mode is "required" | "function" { traits.choices.push(mode.clone()) } } }
+    traits
+}
+
+/// Sakana knows three efforts, and thinks whatever it is told.
+priv fn sent_over_responses(branch: str, effort: Option<str>) -> Option<str> {
+    if branch != "sakana" { return effort.clone() }
+    if effort is .Some(asked) && asked is "xhigh" | "max" { effort.clone() } else { .None }
+}

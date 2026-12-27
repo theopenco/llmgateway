@@ -1,0 +1,173 @@
+/// What transcribed speech costs in a realtime session: the port of apps/gateway/src/realtime/transcription.ts.
+/// Counts stay doubles, because the provider's numbers are whatever JSON holds and end up in the log row.
+namespace gateway.realtime_transcription
+
+priv const SECONDS_PER_HOUR: u64 = 3600
+
+/// What the provider reported. Fields it did not report are zero, so that only what it did is priced.
+@derive(Copy)
+pub struct Usage {
+    pub total_tokens: f64 = 0.0,
+    pub input_tokens: f64 = 0.0,
+    pub output_tokens: f64 = 0.0,
+    pub input_text_tokens: f64 = 0.0,
+    pub input_audio_tokens: f64 = 0.0,
+    pub input_audio_seconds: f64 = 0.0,
+}
+
+/// A count as `readCount` takes it: absent is zero, anything but a whole number from zero on is refused.
+pub fn read_count(node: Option<std.json.DocNode>) -> Option<f64> {
+    let .Some(found) = node else { return .Some(0.0) }
+    if found.is_null() { return .Some(0.0) }
+    let .Some(n) = found.as_f64() else { return .None }
+    if n < 0.0 || n.floor() != n { return .None }
+    .Some(n)
+}
+
+priv fn refused(reason: str) -> gateway.realtime_pricing.Unpriceable { gateway.realtime_pricing.Unpriceable { reason: reason.clone() } }
+
+/// `normalizeTranscriptionUsage` for the `usage` of a completed transcription.
+pub fn normalize(raw: Option<std.json.DocNode>) -> Usage fails { gateway.realtime_pricing.Unpriceable } {
+    let .Some(usage) = raw else { fail refused("missing usage object") }
+    if usage.is_null() { fail refused("missing usage object") }
+    if !usage.is_object() { fail refused("usage is not an object") }
+    let kind: Option<str> = if usage.get("type") is .Some(node) { node.as_str() } else { .None }
+    if kind is .Some(name) && name == "duration" {
+        let seconds: Option<f64> = if usage.get("seconds") is .Some(node) { node.as_f64() } else { .None }
+        let .Some(n) = seconds else { fail refused("malformed duration seconds") }
+        if n < 0.0 { fail refused("malformed duration seconds") }
+        return Usage { input_audio_seconds: n }
+    }
+    if (kind ?? "missing") != "tokens" { fail gateway.realtime_pricing.Unpriceable { reason: "unsupported usage type: ${kind ?? "missing"}" } }
+
+    let .Some(total) = read_count(usage.get("total_tokens")) else { fail refused("malformed token totals") }
+    let .Some(input) = read_count(usage.get("input_tokens")) else { fail refused("malformed token totals") }
+    let .Some(output) = read_count(usage.get("output_tokens")) else { fail refused("malformed token totals") }
+    if total != input + output { fail refused("total_tokens does not match input + output") }
+
+    let details = usage.get("input_token_details")
+    if details is .Some(node) && !node.is_null() && !node.is_object() { fail refused("malformed input_token_details") }
+    let texts: Option<std.json.DocNode> = if details is .Some(node) { node.get("text_tokens") } else { .None }
+    let audios: Option<std.json.DocNode> = if details is .Some(node) { node.get("audio_tokens") } else { .None }
+    let .Some(text) = read_count(texts) else { fail refused("malformed input modality counts") }
+    let .Some(audio) = read_count(audios) else { fail refused("malformed input modality counts") }
+    if text + audio != input { fail refused("input modality counts do not sum to input_tokens") }
+    Usage {
+        total_tokens: total,
+        input_tokens: input,
+        output_tokens: output,
+        input_text_tokens: text,
+        input_audio_tokens: audio,
+    }
+}
+
+/// The prices a transcription was billed at, as the log row keeps them.
+pub struct Prices {
+    pub text_input: Option<str> = .None,
+    pub audio_input: Option<str> = .None,
+    pub text_output: Option<str> = .None,
+    pub audio_input_hour: Option<str> = .None,
+    /// Kept only so that a mapping with a price per request is refused instead of billed too little.
+    pub request_price: Option<str> = .None,
+}
+
+/// `buildTranscriptionPriceSnapshot` from the prices of a mapping.
+pub fn Prices.of(
+    input: Option<str>,
+    input_audio: Option<str>,
+    output: Option<str>,
+    audio_hour: Option<str>,
+    request: Option<str>,
+) -> Prices {
+    // A mapping billed by time has token prices of zero only because the catalogue asks for some.
+    let by_time = audio_hour.is_some()
+    let audio = if input_audio.is_some() { input_audio.clone() } else { input.clone() }
+    Prices {
+        text_input: token_price(input, by_time),
+        audio_input: token_price(audio, by_time),
+        text_output: token_price(output, by_time),
+        audio_input_hour: audio_hour.clone(),
+        request_price: request.clone(),
+    }
+}
+
+priv fn token_price(price: Option<str>, by_time: bool) -> Option<str> {
+    if by_time && price is .Some(text) && is_free(text) { return .None }
+    price.clone()
+}
+
+/// Whether a price is zero.
+pub fn is_free(price: str) -> bool {
+    let .Some(n) = gateway.scores.Num.parse(price) else { return false }
+    n.is_zero()
+}
+
+/// The prices a mapping has, as the log row keeps them.
+pub fn Prices.list(p: Prices) -> Vec<(str, str)> {
+    let list: Vec<(str, str)> = []
+    add_price(mut list, "textInput", p.text_input)
+    add_price(mut list, "audioInput", p.audio_input)
+    add_price(mut list, "textOutput", p.text_output)
+    add_price(mut list, "audioInputHour", p.audio_input_hour)
+    add_price(mut list, "requestPrice", p.request_price)
+    list
+}
+
+/// Adds one price to a snapshot, if there is one.
+pub fn add_price(mut list: Vec<(str, str)>, name: str, price: Option<str>) {
+    if price is .Some(text) { list.push((name.clone(), text.clone())) }
+}
+
+/// The counts as the log row keeps them.
+pub fn Usage.counts(u: Usage) -> Vec<(str, f64)> {
+    [
+        ("totalTokens", u.total_tokens),
+        ("inputTokens", u.input_tokens),
+        ("outputTokens", u.output_tokens),
+        ("inputTextTokens", u.input_text_tokens),
+        ("inputAudioTokens", u.input_audio_tokens),
+        ("inputAudioSeconds", u.input_audio_seconds),
+    ]
+}
+
+@derive(Copy)
+pub struct Costs {
+    pub input: gateway.scores.Num,
+    pub audio_input: gateway.scores.Num,
+    pub output: gateway.scores.Num,
+    pub total: gateway.scores.Num,
+}
+
+/// `tokens` at `price`. Tokens without a price are refused, never given away.
+pub fn component(tokens: f64, price: Option<str>, label: str) -> gateway.scores.Num fails { gateway.realtime_pricing.Unpriceable } {
+    if tokens == 0.0 { return gateway.scores.ZERO }
+    let .Some(text) = price else { fail gateway.realtime_pricing.Unpriceable { reason: "no price configured for $label tokens" } }
+    let .Some(each) = gateway.scores.Num.parse(text) else { fail gateway.realtime_pricing.Unpriceable { reason: "no price configured for $label tokens" } }
+    each.times(gateway.scores.Num.from_f64(tokens))
+}
+
+/// `seconds` at a price per hour.
+pub fn per_hour(seconds: f64, price: gateway.scores.Num) -> gateway.scores.Num {
+    price.times(gateway.scores.Num.from_f64(seconds)).over(gateway.scores.Num.from_f64(SECONDS_PER_HOUR.to_f64()))
+}
+
+/// `priceTranscriptionUsage`.
+pub fn price(usage: Usage, prices: Prices) -> Costs fails { gateway.realtime_pricing.Unpriceable } {
+    if prices.request_price is .Some(text) && !is_free(text) { fail refused("per-request pricing is not supported for realtime sessions") }
+    let input = component(usage.input_text_tokens, prices.text_input, "text input")?
+    let audio = component(usage.input_audio_tokens, prices.audio_input, "audio input")?
+    if usage.input_audio_seconds > 0.0 {
+        let hour: Option<gateway.scores.Num> = if prices.audio_input_hour is .Some(text) { gateway.scores.Num.parse(text) } else { .None }
+        let .Some(each) = hour else { fail refused("no price configured for audio input duration") }
+        audio = audio.plus(per_hour(usage.input_audio_seconds, each))
+    }
+    let output = component(usage.output_tokens, prices.text_output, "text output")?
+    Costs { input, audio_input: audio, output, total: input.plus(audio).plus(output) }
+}
+
+/// `applyTranscriptionDiscount`: what is left of the costs after a discount between 0 and 1.
+pub fn Costs.after(c: Costs, discount: gateway.scores.Num) -> Costs {
+    if discount.is_zero() { return c }
+    let left = gateway.scores.ONE.minus(discount)
+    Costs { input: c.input.times(left), audio_input: c.audio_input.times(left), output: c.output.times(left), total: c.total.times(left) }
+}

@@ -1,0 +1,157 @@
+/// Holds gateway.aisdk and gateway.aisdk_stream against testdata/aisdk.json, which the compiled TypeScript produced.
+namespace gateway.aisdk_tests
+
+priv struct Missing { what: str }
+
+priv fn golden() -> std.json.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_into(std.sys.Fs.read_text("testdata/aisdk.json")?)?
+    doc
+}
+
+priv fn part(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Missing } {
+    let .Some(found) = node.get(name) else { fail Missing { what: name.clone() } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, name: str) -> Option<str> { if node.get(name) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn text_at(node: std.json.DocNode, at: u64) -> Option<str> { if node.at(at) is .Some(found) { found.as_str() } else { .None } }
+
+/// Tells about the first few differences instead of stopping at the first.
+priv fn compare(what: str, got: str, want: str, mut wrong: u64) needs { std.sys.Stdio } {
+    if alike(got, want) { return }
+    wrong += 1
+    if wrong <= 6 { std.sys.Stdio.eprintln("$what\n  got  $got\n  want $want") }
+}
+
+/// Whether two texts are the same but for ids: `0001xxxx` stands for any id of that length, always the same one.
+priv fn alike(got: [u8], want: [u8]) -> bool {
+    if got.len() != want.len() { return false }
+    let known: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at < want.len() {
+        if at + 8 <= want.len() && want[at..(at + 2)].eq(b"00") && want[at + 4] == 'x' && want[at + 7] == 'x' {
+            let end = at + 4
+            while end < want.len() && want[end] == 'x' { end += 1 }
+            let mark = std.text.from_utf8_lossy(want[at..end])
+            let id = std.text.from_utf8_lossy(got[at..end])
+            if !std.bytes.of_str(id).all({ c => std.text.is_ascii_alnum(c) }) { return false }
+            let is_new = true
+            for pair in known {
+                if pair.0 == mark {
+                    is_new = false
+                    if pair.1 != id { return false }
+                }
+            }
+            if is_new { known.push((move mark, move id)) }
+            at = end
+            continue
+        }
+        if got[at] != want[at] { return false }
+        at += 1
+    }
+    true
+}
+
+test "a call becomes the chat request TypeScript makes of it" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let schema = gateway.zod.Schema.load(gateway.aisdk_schema.CALL)?
+        let list = part(doc.root(), "requests")?
+        let wrong: u64 = 0
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let body = text(item, "body") ?? ""
+            match gateway.aisdk.read_call(schema, gateway.value.parse(body)?) {
+                .Refused(why) => compare(body, why, text(item, "refused") ?? "taken", mut wrong),
+                .Fine(options) => {
+                    let version = part(item, "version")?.as_u64() ?? 0
+                    let built = gateway.aisdk.build(options, "openai/m\"x", part(item, "stream")?.as_bool() ?? false, version)?
+                    compare(body, built.body.to_str()?, text(item, "request") ?? "refused", mut wrong)
+                    compare(body, built.warnings.to_str()?, text(item, "warnings") ?? "", mut wrong)
+                    compare(body, built.search ?? "", text(item, "search") ?? "", mut wrong)
+                },
+            }
+        }
+        assert list.len() > 150 && wrong == 0
+    }
+}
+
+test "an answer becomes the result TypeScript makes of it" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let list = part(doc.root(), "answers")?
+        let e = gateway.ids.Entropy.new()
+        let wrong: u64 = 0
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let answer = text_at(item, 0) ?? ""
+            let version: u64 = if item.at(1) is .Some(found) { found.as_u64() ?? 0 } else { 0 }
+            let search = text_at(item, 2)
+            let warnings: str = if search is .Some(_) { "[{\"type\":\"other\",\"message\":\"w\"}]" } else { "[]" }
+            let got = gateway.aisdk.generate_result(gateway.value.parse(answer)?, version, warnings, search, mut e)
+            compare(answer, got.to_str()?, text_at(item, 3) ?? "", mut wrong)
+        }
+        assert list.len() > 200 && wrong == 0
+    }
+}
+
+test "a stream becomes the parts TypeScript makes of it" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let list = part(doc.root(), "streams")?
+        let e = gateway.ids.Entropy.new()
+        let wrong: u64 = 0
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let state = gateway.aisdk_stream.State.new(part(item, "version")?.as_u64() ?? 0, text(item, "search"), part(item, "raw")?.as_bool() ?? false)
+            let parts = gateway.aisdk_stream.Parts.new()
+            let chunks = part(item, "chunks")?
+            let each = chunks.elems()
+            while each.next(chunks) is .Some(chunk) {
+                let line: str = "data: ${chunk.as_str() ?? ""}\r"
+                state.on_line(line, mut parts, mut e)
+            }
+            state.finish(mut parts)
+            state.finish(mut parts)
+            let got: str = ""
+            for at in 0..parts.len() { got.push("${std.text.from_utf8_lossy(parts.at(at))}\n") }
+            let want: str = ""
+            let steps = part(item, "parts")?
+            let step = steps.elems()
+            while step.next(steps) is .Some(made) {
+                let lines = made.elems()
+                while lines.next(made) is .Some(line) { want.push("${line.as_str() ?? ""}\n") }
+            }
+            let last = part(item, "finish")?
+            let lines = last.elems()
+            while lines.next(last) is .Some(line) { want.push("${line.as_str() ?? ""}\n") }
+            compare(std.text.from_utf8_lossy(chunks.raw_bytes()), got, want, mut wrong)
+        }
+        assert list.len() > 40 && wrong == 0
+    }
+}
+
+test "errors and versions are read as by TypeScript" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let wrong: u64 = 0
+        let list = part(doc.root(), "errors")?
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let status: u64 = if item.at(0) is .Some(found) { found.as_u64() ?? 0 } else { 0 }
+            let body = text_at(item, 1) ?? ""
+            let message = gateway.aisdk.inner_message(body, "Bad Gateway")
+            compare("$status $body", gateway.aisdk.error_body(status, message, .Some("m/\"x")).to_str()?, text_at(item, 3) ?? "", mut wrong)
+            assert item.at(2) is .Some(code) && code.as_u64() == .Some(gateway.aisdk.status_code(status))
+        }
+        let versions = part(doc.root(), "versions")?
+        let each = versions.elems()
+        while each.next(versions) is .Some(item) {
+            let header = text_at(item, 0) ?? ""
+            assert item.at(1) is .Some(version) && version.as_u64() == .Some(gateway.aisdk.spec_version(header))
+        }
+        assert list.len() > 100 && wrong == 0
+    }
+}

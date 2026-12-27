@@ -1,0 +1,78 @@
+/// Which provider keys this process holds, for the admin dashboard, without the keys (`env-inventory.ts`).
+namespace gateway.key_inventory
+
+/// How long the list counts, and how often it is written.
+priv const LIFE_SECONDS: str = "900"
+pub const EVERY_MS: u64 = 300_000
+
+/// The command that writes the list down.
+pub fn command(e: gateway.credentials.Environment, providers: [gateway.types.Provider], secret: str, node_env: str, now_ms: i64) -> Vec<str> {
+    ["set", "provider-env-inventory:v1:$node_env", list(e, providers, secret, now_ms).into_str_lossy(), "EX", LIFE_SECONDS]
+}
+
+/// `buildProviderEnvInventory`.
+priv fn list(e: gateway.credentials.Environment, providers: [gateway.types.Provider], secret: str, now_ms: i64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":1,\"publishedAt\":\"${gateway.queries.iso_time(now_ms, "Z")}\",\"providers\":{")
+    let is_first = true
+    for provider in providers {
+        let .Some(access) = provider.credentials else { continue }
+        let keys = keys_of(e, access, secret)
+        if keys.is_empty() { continue }
+        if !is_first { out.push_byte(',') }
+        is_first = false
+        gateway.js.push_str(mut out, provider.id)
+        out.push_str(":[")
+        out.push_bytes(keys)
+        out.push_byte(']')
+    }
+    out.push_str("}}")
+    out
+}
+
+/// `collectProviderEnvCredentials`, as the items of a JSON array.: [hidden: credential file]
+priv fn keys_of(e: gateway.credentials.Environment, access: gateway.endpoint.Access, secret: str) -> std.bytes.Bytes {
+    let base = e.key_variable(access)
+    let out = std.bytes.Bytes.new()
+    for (variant, suffix) in [("default", ""), ("enterprise", "__ENTERPRISE"), ("plans", "__PLANS")] {
+        push_slot(mut out, e, "$base$suffix", variant, .None, secret)
+        if access.zones is .Some(zones) {
+            for zone in zones.known { push_slot(mut out, e, "$base$suffix${gateway.credentials.zone_suffix(zone)}", variant, .Some(zone.clone()), secret) }
+        }
+    }
+    out
+}
+
+priv fn push_slot(mut out: std.bytes.Bytes, e: gateway.credentials.Environment, variable: str, variant: str, zone: Option<str>, secret: str) {
+    let .Some(value) = e.variable(variable, .Default) else { return }
+    let keys = gateway.credentials.parse_list(value)
+    for i in 0..keys.len() {
+        if !out.is_empty() { out.push_byte(',') }
+        out.push_str("{\"envVar\":")
+        gateway.js.push_str(mut out, variable)
+        out.push_str(",\"variant\":\"$variant\",\"region\":")
+        if zone is .Some(name) { gateway.js.push_str(mut out, name) } else { out.push_str("null") }
+        out.push_str(",\"index\":$i,\"maskedToken\":")
+        gateway.js.push_str(mut out, masked(keys[i]))
+        out.push_str(",\"tokenHash\":\"${gateway.auth.fingerprint(keys[i], secret)}\"}")
+    }
+}
+
+/// `maskToken(token, 6, 4)`. At least four characters stay hidden, and no more than five dots stand for them.
+priv fn masked(token: str) -> str {
+    // Where each character begins, and where the last one ends.
+    let starts: Vec<u64> = []
+    for i in 0..token.len() { if token.byte(i) & 0xc0 != 0x80 { starts.push(i) } }
+    let n = starts.len()
+    starts.push(token.len())
+    let trailing = std.num.min(4u64, n.saturating_sub(4))
+    let leading = std.num.min(6u64, n.saturating_sub(trailing + 4))
+    let hidden = std.num.min(std.num.max(n - leading - trailing, 4u64), 5u64)
+    "${token[..starts[leading]]}${"•".repeat(hidden)}${token[starts[n - trailing]..]}"
+}
+
+test "at least four characters of a key stay hidden" {
+    for (key, seen) in [("k", "••••"), ("abcd", "••••"), ("abcdef", "••••ef"), ("abcdefgh", "••••efgh"), ("abcdefghijk", "abc••••hijk"), ("abcdefghijklmnopqrst", "abcdef•••••qrst")] {
+        std.test.assert_eq(key, masked(key), seen)
+    }
+}

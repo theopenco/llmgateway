@@ -1,0 +1,67 @@
+/// Replays the calls `golden/failure/classify.mjs` made on api-key-health.ts and round-robin-env.ts.
+namespace gateway.health_tests
+
+const GOLDEN: str = "testdata/failure-health.json"
+
+/// `node[key]` as a count, or `None`.
+fn count(node: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(found) = node.get(key) else { return .None }
+    found.as_u64()
+}
+
+fn flag(node: std.json.DocNode, key: str) -> Option<bool> {
+    let .Some(found) = node.get(key) else { return .None }
+    found.as_bool()
+}
+
+fn check_step(mut h: gateway.health.Health, step: std.json.DocNode, name: str) needs { std.test.Asserts } {
+    let now = (count(step, "at") ?? 0).to_i64()
+    let model = gateway.completion_tests.text(step, "model")
+    let key = if gateway.completion_tests.optional_text(step, "id") is .Some(id) {
+        gateway.health.stored_key(id)
+    } else {
+        gateway.health.env_key("KEYS", count(step, "index") ?? 0)
+    }
+    match gateway.completion_tests.text(step, "do") {
+        "success" => h.report_success(key, model, now),
+        "error" => h.report_error(key, model, count(step, "status"), gateway.completion_tests.optional_text(step, "text") ?? "", now),
+        "pick" => {
+            let excluded: Vec<u64> = []
+            if step.get("excluded") is .Some(list) {
+                let items = list.elems()
+                while items.next(list) is .Some(item) { excluded.push(item.as_u64() ?? 0) }
+            }
+            std.test.assert_eq(name, h.pick("KEYS", count(step, "count") ?? 0, model, excluded, now), count(step, "want"))
+        },
+        _ => {
+            let .Some(want) = step.get("want") else { return }
+            std.test.assert_eq("$name: healthy", Option.Some(h.is_healthy(key, model, now)), flag(want, "healthy"))
+            let m = h.metrics(key, model, now)
+            std.test.assert_eq("$name: uptime", Option.Some(m.uptime), gateway.completion_tests.number(want, "uptime"))
+            std.test.assert_eq("$name: requests", Option.Some(m.requests), count(want, "totalRequests"))
+            std.test.assert_eq("$name: errors", Option.Some(m.consecutive_errors), count(want, "consecutiveErrors"))
+            std.test.assert_eq("$name: blocked", Option.Some(m.blocked), flag(want, "permanentlyBlacklisted"))
+        },
+    }
+}
+
+test "keys are blocked, rested and chosen like TypeScript does" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let runs = doc.root()
+        assert runs.len() >= 100
+        let each = runs.elems()
+        let r: u64 = 0
+        while each.next(runs) is .Some(run) {
+            let h = gateway.health.Health.new()
+            let steps = run.elems()
+            let i: u64 = 0
+            while steps.next(run) is .Some(step) {
+                check_step(mut h, step, "run $r step $i")
+                i += 1
+            }
+            r += 1
+        }
+    }
+}

@@ -9,18 +9,14 @@ import {
 } from "@llmgateway/actions";
 
 import { GATEWAY_COMPACTION_ID_PREFIX } from "./convert-chat-to-compaction.js";
-import { flattenToolName } from "./tool-registry.js";
+import { additionalToolNames, flattenToolName } from "./tool-registry.js";
 
 import type { ResponsesRequest } from "@/responses/schemas.js";
 import type { GoogleExtraContent } from "@llmgateway/models";
 
-// Unreplayable items, plus tool declarations already lifted into `tools`. They
-// have no chat completions equivalent, so they are skipped rather than turned
-// into stray messages.
-const SKIPPED_ITEM_TYPES = new Set<string>([
-	...UNREPLAYABLE_ITEM_TYPES,
-	"additional_tools",
-]);
+// They have no chat completions equivalent, so they are skipped rather than
+// turned into stray messages.
+const SKIPPED_ITEM_TYPES = new Set<string>(UNREPLAYABLE_ITEM_TYPES);
 
 function isToolCallItem(item: unknown): item is {
 	type: "function_call" | "custom_tool_call";
@@ -53,6 +49,7 @@ interface ChatMessage {
 	reasoning_details?: Array<Record<string, unknown>>;
 	phase?: "commentary" | "final_answer";
 	content_before_tool_calls?: boolean;
+	loads_tools?: string[];
 }
 
 interface PendingReasoning {
@@ -120,12 +117,48 @@ function takePendingReasoning(pending: PendingReasoning): {
 /**
  * Converts Responses API input items to chat completions messages.
  * This is the inverse of transformMessagesForResponsesApi in prepare-request-body.ts
+ *
+ * @param declaredToolNames - Tools available from the start of the conversation.
+ *   An `additional_tools` item names every other tool it adds on the message it
+ *   follows (`loads_tools`).
  */
 export function convertResponsesInputToMessages(
 	requestInput: ResponsesRequest["input"],
 	instructions?: string,
+	declaredToolNames: ReadonlySet<string> = new Set(),
 ): ChatMessage[] {
 	const messages: ChatMessage[] = [];
+	const availableTools = new Set(declaredToolNames);
+	let pendingLoads: string[] = [];
+
+	const flushLoads = () => {
+		// Tools added before the conversation starts are ordinary tools.
+		if (
+			pendingLoads.length > 0 &&
+			messages.some((message) => message.role !== "system")
+		) {
+			messages[messages.length - 1]!.loads_tools = pendingLoads;
+		}
+		pendingLoads = [];
+	};
+	// Tool results stay next to their calls, so tools added among them count
+	// from the last result on.
+	const pushMessage = (message: ChatMessage) => {
+		if (message.role !== "tool") {
+			flushLoads();
+		}
+		messages.push(message);
+	};
+	const collectLoads = (item: unknown) => {
+		for (const name of additionalToolNames(item)) {
+			if (!availableTools.has(name)) {
+				availableTools.add(name);
+				pendingLoads.push(name);
+			}
+		}
+	};
+	const isAdditionalTools = (item: unknown) =>
+		(item as { type?: unknown } | undefined)?.type === "additional_tools";
 
 	if (instructions) {
 		messages.push({ role: "system", content: instructions });
@@ -163,9 +196,15 @@ export function convertResponsesInputToMessages(
 		// tool messages".
 		if (isToolCallItem(item)) {
 			const toolCalls: ChatMessage["tool_calls"] = [];
+			const toolsAddedInTurn: unknown[] = [];
 
 			while (i < input.length) {
 				const current = input[i]!;
+				if (isAdditionalTools(current)) {
+					toolsAddedInTurn.push(current);
+					i++;
+					continue;
+				}
 				if (!isToolCallItem(current)) {
 					break;
 				}
@@ -197,6 +236,11 @@ export function convertResponsesInputToMessages(
 			pendingToolMessage = undefined;
 			while (i < input.length) {
 				const next = input[i] as Record<string, unknown> | undefined;
+				if (isAdditionalTools(next)) {
+					toolsAddedInTurn.push(next);
+					i++;
+					continue;
+				}
 				if (
 					next &&
 					next.type === "message" &&
@@ -220,7 +264,7 @@ export function convertResponsesInputToMessages(
 				break;
 			}
 
-			messages.push({
+			pushMessage({
 				role: "assistant",
 				content: foldedContent,
 				tool_calls: toolCalls,
@@ -228,6 +272,13 @@ export function convertResponsesInputToMessages(
 				...(contentBeforeToolCalls ? { content_before_tool_calls: true } : {}),
 				...takePendingReasoning(pendingReasoning),
 			});
+			toolsAddedInTurn.forEach(collectLoads);
+			continue;
+		}
+
+		if (isAdditionalTools(item)) {
+			collectLoads(item);
+			i++;
 			continue;
 		}
 
@@ -249,7 +300,7 @@ export function convertResponsesInputToMessages(
 			(item.type === "function_call_output" ||
 				item.type === "custom_tool_call_output")
 		) {
-			messages.push({
+			pushMessage({
 				role: "tool",
 				content: serializeFunctionCallOutput(item.output),
 				tool_call_id: item.call_id,
@@ -276,7 +327,7 @@ export function convertResponsesInputToMessages(
 
 		const compactionSummary = decodeGatewayCompaction(item);
 		if (compactionSummary !== undefined) {
-			messages.push({
+			pushMessage({
 				role: "user",
 				content: `Summary of the earlier conversation:\n${compactionSummary}`,
 			});
@@ -318,7 +369,7 @@ export function convertResponsesInputToMessages(
 		// upstream; reasoning text alone has no replayable value and is dropped.
 		if (role !== "assistant") {
 			if (pendingReasoning.details.length > 0) {
-				messages.push({
+				pushMessage({
 					role: "assistant",
 					content: null,
 					...takePendingReasoning(pendingReasoning),
@@ -374,13 +425,15 @@ export function convertResponsesInputToMessages(
 			chatMsg.tool_call_id = msg.tool_call_id;
 		}
 
-		messages.push(chatMsg);
+		pushMessage(chatMsg);
 		i++;
 	}
 
 	if (pendingGeneratedImages.length > 0) {
-		messages.push({ role: "user", content: pendingGeneratedImages });
+		pushMessage({ role: "user", content: pendingGeneratedImages });
 	}
+
+	flushLoads();
 
 	return messages;
 }

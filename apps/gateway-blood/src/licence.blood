@@ -1,0 +1,252 @@
+/// The licence that makes the plan "enterprise" worth something (packages/shared/src/enterprise-license.ts). Outside
+/// production everything is granted. In production a token signed by the vendor says who may use which features, and
+/// until when. Its signature is checked once, at the start; the time counts on every question.
+namespace gateway.licence
+
+/// Everything that can be granted. The names stand in tokens and in `organization.enterprise_features`.
+pub const FEATURES: [str; 14] = [
+    "sso", "access_control", "audit_logs", "analytics", "guardrails", "compliance", "data_retention", "data_streams",
+    "master_keys", "custom_providers", "advanced_routing", "skills", "shared_sessions", "enterprise_models",
+]
+
+/// Not part of a licence from before features had names.
+priv const LATER_FEATURES: [str; 1] = ["shared_sessions"]
+
+/// How long after its end a licence still counts.
+priv const GRACE_MS: f64 = 604_800_000.0
+
+/// What was found at the start.
+pub enum Licence {
+    /// The process runs outside production.
+    Development,
+    /// None, or one whose signature or content is wrong.
+    Nothing,
+    Signed(Claims),
+}
+
+pub struct Claims {
+    pub is_white_label: bool,
+    pub organization_id: Option<str>,
+    /// In seconds.
+    pub not_before: Option<f64>,
+    pub expires: f64,
+    pub features: Vec<str>,
+    /// When the key it is signed with stops counting.
+    pub retires_ms: Option<f64>,
+    /// What only the process log shows: its id, that of the key, and how many seats it has.
+    pub id: str = "",
+    pub key_id: str = "",
+    pub seats: f64 = 0.0,
+}
+
+/// What it grants at a moment.
+pub struct Status {
+    /// `development`, `missing_or_invalid`, `not_yet_valid`, `active`, `grace` or `expired`.
+    pub state: str,
+    /// Granted to every organization, not only to the one the licence names.
+    pub is_for_all: bool = false,
+    pub organization_id: Option<str> = .None,
+    pub is_enabled: bool = false,
+    pub features: Vec<str> = [],
+}
+
+/// A key licences are signed with. One with `ml_dsa` accepts only tokens signed twice.
+pub struct PublicKey {
+    pub id: str,
+    /// The keys in DER, written as base64.
+    pub ed25519: str,
+    pub ml_dsa: Option<str> = .None,
+    pub retires_ms: Option<f64> = .None,
+}
+
+priv const ED25519_2026_08_01: str = "MCowBQYDK2VwAyEAmutDOhT8U2WTFy5LvagoXXw26rQUcUWmKQmnu607I8g="
+
+/// The vendor's. The first cannot stand up to a quantum computer and ends with the year 2027.
+pub fn public_keys() -> Vec<PublicKey> {
+    [
+        PublicKey { id: "2026-08-01", ed25519: ED25519_2026_08_01, retires_ms: .Some(1_830_297_600_000.0) },
+        PublicKey { id: "2026-12-02", ed25519: ED25519_2026_08_01, ml_dsa: .Some(ML_DSA_2026_12_02) },
+    ]
+}
+
+priv const ML_DSA_2026_12_02: str = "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"
+
+/// Reads the settings. `token` is `LLMGATEWAY_ENTERPRISE_LICENSE`.
+pub fn read(node_env: str, token: str, keys: [PublicKey]) -> Licence {
+    if node_env != "production" { return .Development }
+    if verified(token, keys) is .Some(claims) { .Signed(claims) } else { .Nothing }
+}
+
+/// `verifyEnterpriseLicense`, except for the time.
+pub fn verified(token: str, keys: [PublicKey]) -> Option<Claims> {
+    let parts = token.split(".")
+    if parts.len() != 3 || parts.any({ part => part.is_empty() }) { return .None }
+    let header = decoded(parts[0])?
+    let claims = decoded(parts[1])?
+    if text(header.root(), "typ") != .Some("JWT") { return .None }
+    let id = text(header.root(), "kid")?
+    let algorithm = text(header.root(), "alg") ?? ""
+    let read = claims_of(claims.root())?
+    for key in keys {
+        if key.id != id { continue }
+        let signed = "${parts[0]}.${parts[1]}"
+        let signature = gateway.js.from_base64(parts[2])
+        let is_right = if key.ml_dsa is .Some(second) {
+            // Both halves have to be right, and the key decides what is asked for, never the token.
+            algorithm == "EdDSA+ML-DSA-65" && signature.len() == 64 + gateway.ml_dsa.SIGNATURE_LEN
+                && is_signed(key.ed25519, signed, signature.view_of()[..64])
+                && is_signed_twice(second, signed, signature.view_of()[64..])
+        } else {
+            algorithm == "EdDSA" && is_signed(key.ed25519, signed, signature)
+        }
+        if !is_right { return .None }
+        read.retires_ms = key.retires_ms
+        read.key_id = id
+        return .Some(read)
+    }
+    .None
+}
+
+priv fn decoded(part: str) -> Option<std.json.Doc> {
+    let doc = std.json.Doc.new()
+    doc.parse_into(std.text.from_utf8_lossy(gateway.js.from_base64(part))) catch { std.json.Bad { .. } => return .None }
+    let is_object = doc.root().is_object()
+    if is_object { .Some(doc) } else { .None }
+}
+
+/// The key at the end of its DER, behind a head that is always the same.
+priv fn is_signed(key: str, message: str, signature: [u8]) -> bool {
+    let der = gateway.js.from_base64(key)
+    if der.len() != 44 || signature.len() != 64 { return false }
+    let raw: [u8; 32] = [0; 32]
+    for i in 0u64..32 { raw[i] = der[12 + i] }
+    std.crypto.ed25519_verify_bytes(raw, message, signature) is .Valid
+}
+
+priv fn is_signed_twice(key: str, message: str, signature: [u8]) -> bool {
+    let der = gateway.js.from_base64(key)
+    if der.len() != 22 + gateway.ml_dsa.PUBLIC_KEY_LEN { return false }
+    gateway.ml_dsa.verify(der.view_of()[22..], message, signature)
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(value) { value.as_str() } else { .None }
+}
+
+priv fn whole(node: std.json.DocNode, key: str) -> Option<f64> {
+    let found = node.get(key)?.as_f64()?
+    if found.is_finite() && found == found.trunc() { .Some(found) } else { .None }
+}
+
+/// `isValidClaims`.
+priv fn claims_of(node: std.json.DocNode) -> Option<Claims> {
+    let kind = text(node, "kind")?
+    let organization_id = text(node, "organizationId")
+    let is_white_label = kind == "white_label"
+    if is_white_label {
+        if node.get("organizationId").is_some() { return .None }
+    } else if kind != "enterprise" || (organization_id.clone() ?? "").is_empty() {
+        return .None
+    }
+    let list = node.get("entitlements")?
+    if !list.is_array() { return .None }
+    let entitlements: Vec<str> = []
+    let items = list.elems()
+    while items.next(list) is .Some(item) { entitlements.push(item.as_str()?) }
+    if !entitlements.contains("enterprise") || (is_white_label && !entitlements.contains("white_label")) { return .None }
+    if text(node, "iss") != .Some("https://llmgateway.io") || text(node, "aud") != .Some("llmgateway-enterprise") { return .None }
+    if whole(node, "ver") != .Some(1.0) || (text(node, "jti") ?? "").is_empty() || (text(node, "sub") ?? "").is_empty() { return .None }
+    let issued = whole(node, "iat")?
+    let expires = whole(node, "exp")?
+    let not_before: Option<f64> = .None
+    if node.get("nbf").is_some() {
+        not_before = whole(node, "nbf")
+        if not_before is .Some(at) { if at > expires { return .None } } else { return .None }
+    }
+    let seats = whole(node, "maxSeats")?
+    if issued > expires || !(seats > 0.0) { return .None }
+    .Some(Claims { is_white_label, organization_id, not_before, expires, features: granted_by(entitlements), retires_ms: .None, id: text(node, "jti") ?? "", seats })
+}
+
+/// `getLicenseEnterpriseFeatures`: a licence without any name of a feature has those there were before the names.
+priv fn granted_by(entitlements: Vec<str>) -> Vec<str> {
+    let found = known(entitlements)
+    if !found.is_empty() { return found }
+    let all: Vec<str> = []
+    for feature in FEATURES { if !LATER_FEATURES.any({ late => late == feature }) { all.push(feature.clone()) } }
+    all
+}
+
+/// `normalizeEnterpriseFeatures`.
+priv fn known(names: Vec<str>) -> Vec<str> {
+    let found: Vec<str> = []
+    for feature in FEATURES { if names.contains(feature) { found.push(feature.clone()) } }
+    found
+}
+
+/// `getEnterpriseLicenseStatus`.
+pub fn Licence.at(l: Licence, now_ms: i64) -> Status {
+    match l {
+        .Development => {
+            let all: Vec<str> = []
+            for feature in FEATURES { all.push(feature.clone()) }
+            Status { state: "development", is_for_all: true, is_enabled: true, features: all }
+        },
+        .Nothing => Status { state: "missing_or_invalid" },
+        .Signed(claims) => {
+            let now = now_ms.to_f64()
+            if claims.retires_ms is .Some(end) && now >= end { return Status { state: "missing_or_invalid" } }
+            let seconds = (now / 1000.0).floor()
+            let state = if (claims.not_before ?? seconds) > seconds { "not_yet_valid" }
+                else if seconds < claims.expires { "active" }
+                else if now < claims.expires * 1000.0 + GRACE_MS { "grace" }
+                else { "expired" }
+            let is_enabled = state == "active" || state == "grace"
+            Status {
+                state,
+                is_for_all: claims.is_white_label,
+                organization_id: claims.organization_id.clone(),
+                is_enabled,
+                features: if is_enabled { claims.features.clone() } else { [] },
+            }
+        },
+    }
+}
+
+/// `hasOrganizationEnterpriseAccess`.
+/// A line for the process log at the start. Whom it is for matters as much as its state: one that names an organization can
+/// be active and still grant nothing to all others.
+pub fn Status.summary(s: Status) -> str {
+    let whom: str = if s.is_for_all { " for every organization" } else if s.organization_id is .Some(id) { " for organization $id" } else { "" }
+    "enterprise licence: ${s.state}$whom"
+}
+
+pub fn Status.covers(s: Status, organization_id: str, plan: str) -> bool {
+    plan == "enterprise" && s.is_enabled && (s.is_for_all || (s.organization_id.clone() ?? "") == organization_id)
+}
+
+/// `getLicensedOrganizationPlan`.
+pub fn Status.plan(s: Status, organization_id: str, plan: str) -> str {
+    if plan.is_empty() || (plan == "enterprise" && !s.covers(organization_id, plan)) { "free" } else { plan.clone() }
+}
+
+/// `getOrganizationEnterpriseFeatures`. `chosen` is the organization's own list. The hosted service grants what stands
+/// there and nothing else; elsewhere no list means everything the licence has.
+pub fn Status.features_of(s: Status, organization_id: str, plan: str, chosen: Option<Vec<str>>, is_hosted: bool) -> Vec<str> {
+    if !s.covers(organization_id, plan) { return [] }
+    if chosen is .None && !is_hosted { return s.features.clone() }
+    let names = chosen.clone() ?? []
+    let found: Vec<str> = []
+    for feature in s.features { if names.contains(feature) { found.push(feature.clone()) } }
+    found
+}
+
+/// `hasOrganizationEnterpriseFeature`.
+pub fn Status.grants(s: Status, organization_id: str, plan: str, chosen: Option<Vec<str>>, is_hosted: bool, feature: str) -> bool {
+    s.features_of(organization_id, plan, chosen, is_hosted).contains(feature)
+}
+
+/// `enterpriseOnlyModelMessage`.
+pub fn only_for_enterprise(model: str) -> str {
+    "Model $model is only available on the enterprise plan. Contact us at contact@llmgateway.io to upgrade to enterprise."
+}

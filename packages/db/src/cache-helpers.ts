@@ -50,6 +50,24 @@ export async function invalidateOrganizationsCache(
 }
 
 /**
+ * `system_setting` row of the master switch for the Blood gateway. Without a
+ * row it is on; `enabled = false` keeps every organization on this gateway.
+ */
+export const BLOOD_GATEWAY_SETTING_ID = "blood_gateway";
+
+/** Cache tag of the gateway's list of organizations to forward. */
+export const BLOOD_GATEWAY_CACHE_TAG = "blood-gateway:organizations";
+
+/**
+ * Evict that list after the admin API changed a flag or the master switch, so
+ * every gateway sees it at its next refresh. Never throws: the entry expires
+ * by itself within seconds.
+ */
+export async function invalidateBloodGatewayCache(): Promise<void> {
+	await drizzleCache.onMutate({ tags: BLOOD_GATEWAY_CACHE_TAG });
+}
+
+/**
  * Look up project caching settings.
  *
  * Returns both gateway-side caching settings (`enabled`, `duration`) and the

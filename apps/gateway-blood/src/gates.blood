@@ -1,0 +1,310 @@
+/// What surrounds a request whatever it asks for: the limits its path brings with it (`spend-tier.ts`), browsers that may
+/// call from other sites (`middleware/cors.ts`), and how often somebody may try keys (`middleware/key-checks.ts`). Pure.
+namespace gateway.gates
+
+/// One line of `PATH_RATE_LIMITS`, from the catalogue.
+pub struct Gate {
+    /// Its name in Redis keys and variables.
+    pub key: str,
+    pub prefix: str,
+    /// Only the path itself, not what is below it.
+    pub is_exact: bool = false,
+    pub posts_only: bool = false,
+    /// Requests per minute of organizations that pay as they go, have a coding plan, have a chat plan.
+    pub rpm: Vec<f64>,
+    /// Posted, it is inference: it may take as long as a model writes, and counts among the requests in flight.
+    pub counts: bool = false,
+    /// What log rows call the origin of such a request.
+    pub origin: Option<str> = .None,
+}
+
+pub fn parse(list: std.json.DocNode) -> Vec<Gate> fails { gateway.catalogue.Invalid } {
+    let gates: Vec<Gate> = []
+    let nodes = list.elems()
+    while nodes.next(list) is .Some(node) {
+        let rpm: Vec<f64> = []
+        if node.get("rpm") is .Some(numbers) {
+            for i in 0..numbers.len() { if numbers.at(i) is .Some(n) { rpm.push(n.as_f64() ?? 0.0) } }
+        }
+        gates.push(Gate {
+            key: gateway.catalogue.text(node, "key")?,
+            prefix: gateway.catalogue.text(node, "prefix")?,
+            is_exact: gateway.catalogue.flag(node, "exact")?,
+            posts_only: gateway.catalogue.flag(node, "posts")?,
+            rpm,
+            counts: gateway.catalogue.flag(node, "counts")?,
+            origin: gateway.catalogue.optional_text(node, "origin")?,
+        })
+    }
+    gates
+}
+
+/// `resolvePathRateLimit`: the limits of a path, if it has any.
+pub fn find(gates: Vec<Gate>, path: [u8], is_post: bool) -> Option<view Gate> from { gates } {
+    for gate in gates {
+        if gate.posts_only && !is_post { continue }
+        let prefix: [u8] = gate.prefix
+        if !std.bytes.starts_with(path, prefix) { continue }
+        if path.len() == prefix.len() || (!gate.is_exact && path[prefix.len()] == '/') { return .Some(gate) }
+    }
+    .None
+}
+
+/// `getInferenceApiOrigin`: what log rows call an inference request, none for all others.
+pub fn origin(gates: Vec<Gate>, path: [u8], is_post: bool) -> Option<str> {
+    if !is_post { return .None }
+    if find(gates, path, true) is .Some(gate) { gate.origin.clone() } else { .None }
+}
+
+// Browsers
+
+/// `parseAllowedOrigins`.
+pub fn allowed_origins(raw: str) -> Vec<str> {
+    let list: Vec<str> = []
+    for part in raw.split(",") {
+        let one = gateway.bodies.trimmed(part)
+        if !one.is_empty() { list.push(move one) }
+    }
+    list
+}
+
+/// `isAllowedOrigin`. `https://*.example.com` stands for all names below that one.
+pub fn is_allowed(allowed: Vec<str>, origin: str) -> bool {
+    for pattern in allowed {
+        if pattern == origin { return true }
+        let star = std.bytes.find(std.bytes.of_str(pattern), 0, pattern.len(), "://*.")
+        if star >= pattern.len() { continue }
+        let scheme: view str = pattern[..(star + 3)]
+        let tail: view str = pattern[(star + 4)..]
+        if origin.starts_with(scheme) && origin.ends_with(tail) && origin.len() > scheme.len() + tail.len() { return true }
+    }
+    false
+}
+
+priv const ALLOWED_HEADERS: str = "Content-Type,Content-Encoding,Authorization,Cache-Control,x-api-key,mcp-session-id,MCP-Protocol-Version,x-no-cache,x-no-fallback,x-session-id,x-session-affinity,session_id,session-id,x-request-id,x-source,HTTP-Referer,X-Title"
+priv const EXPOSED_HEADERS: str = "Content-Length,mcp-session-id,WWW-Authenticate,Retry-After,x-should-retry,RateLimit,RateLimit-Policy,RateLimit-Limit,RateLimit-Remaining,RateLimit-Reset,X-RateLimit-Limit,X-RateLimit-Remaining,X-RateLimit-Reset,x-request-id,x-llmgateway-cache,x-llmgateway-prompt-id,x-llmgateway-prompt-version,x-llmgateway-prompt-label,x-llmgateway-smart-model,x-llmgateway-smart-effort,x-llmgateway-smart-change"
+priv const MOST_REFLECTED: u64 = 32
+
+/// `requestedMetadataHeaders`: the `x-llmgateway-` names a browser asks for, which no list can name beforehand.
+pub fn metadata_headers(asked: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for part in asked.split(",") {
+        let name = std.text.ascii_lower_str(gateway.bodies.trimmed(part))
+        if is_metadata(name) && !names.contains(name) { names.push(move name) }
+        if names.len() >= MOST_REFLECTED { break }
+    }
+    names
+}
+
+priv fn is_metadata(name: [u8]) -> bool {
+    if name.len() < 14 || !std.bytes.starts_with(name, b"x-llmgateway-") || name[13] == '-' { return false }
+    for c in name[13..] { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false } }
+    true
+}
+
+/// The header lines an answer gets for the site that asks and for the region of the gateway. TypeScript sorts the
+/// headers of its answers by name, so those that stand apart there are apart here.
+pub struct Marks {
+    /// Before everything else.
+    pub first: str = "",
+    /// Before those that begin with `x-`.
+    pub vary: str = "",
+    /// Behind `x-cloud-trace-context`.
+    pub place: str = "",
+}
+
+/// What `corsMiddleware` and `euRegionMiddleware` add to an answer.
+pub fn marks(allowed: Vec<str>, origin: str, is_eu: bool) -> Marks {
+    let m = Marks {}
+    if is_eu { m.place = "${gateway.eu.DATA_REGION_HEADER}: eu\r\n" }
+    if allowed.is_empty() { return m }
+    if !origin.is_empty() && is_allowed(allowed, origin) { m.first = "access-control-allow-origin: $origin\r\n" }
+    m.first.push("access-control-expose-headers: $EXPOSED_HEADERS\r\n")
+    m.vary = "vary: Origin\r\n"
+    m
+}
+
+/// The value of a header in these lines as `Headers.get` has it, empty when there is none. `name` is in small letters.
+pub fn header_in(lines: [u8], name: str) -> str {
+    let all = gateway.bodies.folded(lines).into_str_lossy()
+    for line in all.split("\r\n") { if line.starts_with("$name: ") { return line[(name.len() + 2)..].clone() } }
+    ""
+}
+
+/// The header lines that answer a browser's question whether it may ask, with status 204.
+pub fn preflight(allowed: Vec<str>, origin: str, asked: str) -> str {
+    let lines: str = "access-control-allow-headers: $ALLOWED_HEADERS"
+    for name in metadata_headers(asked) {
+        lines.push(",")
+        lines.push(name)
+    }
+    lines.push("\r\naccess-control-allow-methods: POST,GET,OPTIONS,PUT,PATCH,DELETE\r\n")
+    if !origin.is_empty() && is_allowed(allowed, origin) { lines.push("access-control-allow-origin: $origin\r\n") }
+    lines.push("access-control-expose-headers: $EXPOSED_HEADERS\r\naccess-control-max-age: 600\r\nvary: Origin, Access-Control-Request-Headers\r\n")
+    lines
+}
+
+// Keys
+
+@derive(Copy, Eq, Show)
+pub enum Watch {
+    Off,
+    /// Only writes down whom it would refuse.
+    Monitor,
+    Enforce,
+}
+
+/// `getKeyCheckLimitMode` and `getKeyCheckLimits`, per minute. Zero is no limit.
+@derive(Copy, Eq, Show)
+pub struct KeyChecks {
+    pub watch: Watch = .Off,
+    pub per_key: f64 = 300.0,
+    pub failed_per_ip: f64 = 30.0,
+}
+
+pub fn key_checks(get: str -> Option<str>) -> KeyChecks {
+    KeyChecks {
+        watch: match std.text.ascii_lower_str(gateway.bodies.trimmed(get("GATEWAY_KEY_CHECK_LIMITS") ?? "")) {
+            "monitor" => .Monitor,
+            "enforce" => .Enforce,
+            _ => .Off,
+        },
+        per_key: whole(get("GATEWAY_KEY_STATUS_RPM_PER_KEY"), 300.0),
+        failed_per_ip: whole(get("GATEWAY_KEY_STATUS_FAILED_PER_IP"), 30.0),
+    }
+}
+
+/// `readLimit`.
+priv fn whole(raw: Option<str>, fallback: f64) -> f64 {
+    let text = gateway.bodies.trimmed(raw ?? "")
+    if text.is_empty() { return fallback }
+    let n = gateway.js.number_of(text)
+    if n >= 0.0 && n < std.f64.INFINITY { n.floor() } else { fallback }
+}
+
+/// `isKeyStatusPath`: paths that only say whether a key works and what it may spend.
+pub fn is_key_status(path: str) -> bool {
+    if path == "/v1/key" { return true }
+    if path.len() < 11 || !path.starts_with("/v") || !path.ends_with("/credits") { return false }
+    let version: view str = path[2..(path.len() - 8)]
+    ["1", "2", "3", "4", "1/ai", "2/ai", "3/ai", "4/ai"].any { known => known == version }
+}
+
+/// `isKeyCheckingRequest`: requests that tell a working key from a broken one without a row in the log.
+pub fn checks_key(gates: Vec<Gate>, path: str, is_post: bool) -> bool { is_key_status(path) || (path.starts_with("/v1/") && origin(gates, path, is_post) is .None) }
+
+/// `hasPerKeyLimit`.
+pub fn is_limited_per_key(path: str) -> bool { is_key_status(path) || path == "/v1/models" }
+
+/// The seconds both limits count over.
+pub const KEY_WINDOW_SECONDS: f64 = 60.0
+
+/// Whether `apiAccessLogMiddleware` writes a line about an answer with that status.
+pub fn writes_access(path: str, status: u16) -> bool { is_key_status(path) || (path.starts_with("/v1/") && (status == 401 || status == 403)) }
+
+/// What the lines in the process log say about a request and its key.
+pub struct Access {
+    pub trace: gateway.trace.Trace,
+    pub style: gateway.journal.Style,
+    pub method: str,
+    pub path: str,
+    /// The first [[gateway.auth.fingerprint]] of its token, if it has one.
+    pub fingerprint: Option<str> = .None,
+    pub client_ip: Option<str> = .None,
+}
+
+priv fn push_start(mut out: std.bytes.Bytes, a: Access, severity: str, level: u64, now_ms: i64) {
+    out.push_str("{\"severity\":\"$severity\",\"level\":$level,\"time\":$now_ms,\"name\":\"llmgateway\"")
+    if a.style.names_trace { gateway.journal.push_trace(mut out, a.style, a.trace) }
+}
+
+/// `most` is where a long text is cut off, a little earlier when a character stands in the way.
+priv fn push_field(mut out: std.bytes.Bytes, name: str, value: Option<str>, most: u64 = std.u64.MAX) {
+    out.push_str(",\"$name\":")
+    if value is .Some(text) { gateway.js.push_str(mut out, text[..text.floor_char_boundary(std.num.min(text.len(), most))]) } else { out.push_str("null") }
+}
+
+/// The line by which somebody who tries keys can be traced. An unknown key leaves nothing else. `key` is its id and that
+/// of its project.
+pub fn push_access(mut out: std.bytes.Bytes, a: Access, status: u16, took_ms: i64, key: Option<(str, str)>, user_agent: Option<str>, now_ms: i64) {
+    push_start(mut out, a, "INFO", 30, now_ms)
+    push_field(mut out, "method", .Some(a.method.clone()))
+    push_field(mut out, "path", .Some(a.path.clone()))
+    out.push_str(",\"status\":$status,\"durationMs\":$took_ms")
+    if key is .Some(known) {
+        push_field(mut out, "apiKeyId", .Some(known.0.clone()))
+        push_field(mut out, "projectId", .Some(known.1.clone()))
+    } else {
+        out.push_str(",\"apiKeyId\":null,\"projectId\":null")
+        if a.fingerprint is .Some(_) { push_field(mut out, "keyFingerprint", a.fingerprint, 16) }
+    }
+    push_field(mut out, "clientIp", a.client_ip)
+    push_field(mut out, "userAgent", user_agent, 200)
+    out.push_str(",\"msg\":\"Gateway API request\"}\n")
+}
+
+/// The line about a limit on keys that is reached: `scope` is `ip` or `key`.
+pub fn push_exceeded(mut out: std.bytes.Bytes, a: Access, scope: str, watch: Watch, now_ms: i64) {
+    push_start(mut out, a, "WARNING", 40, now_ms)
+    push_field(mut out, "scope", .Some(scope.clone()))
+    push_field(mut out, "mode", .Some(if watch is .Enforce { "enforce" } else { "monitor" }))
+    push_field(mut out, "method", .Some(a.method.clone()))
+    push_field(mut out, "path", .Some(a.path.clone()))
+    push_field(mut out, "clientIp", a.client_ip)
+    if a.fingerprint is .Some(_) { push_field(mut out, "keyFingerprint", a.fingerprint, 16) }
+    out.push_str(",\"msg\":\"Key check limit exceeded\"}\n")
+}
+
+/// The answer to too many of them.
+pub fn too_many_checks() -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status: 429, message: "Too many requests with rejected API keys. Please retry later.", code: .Some("rate_limit_exceeded") }
+}
+
+// Content types
+
+/// Whether a middleware of `app.ts` insists on `application/json`: everywhere but where forms and files are posted, or
+/// nothing at all.
+pub fn needs_json(path: str) -> bool {
+    if ["/mcp", "/oauth", "/v1/images", "/v1/audio/transcriptions"].any({ prefix => path.starts_with(prefix) }) { return false }
+    if path == "/v1/files" || path == "/v1/conversations" { return false }
+    !is_cancel(path)
+}
+
+/// `/^\/v1\/(batches|responses)\/[^/]+\/cancel$/`
+priv fn is_cancel(path: str) -> bool {
+    let parts = path.split("/")
+    parts.len() == 5 && parts[1] == "v1" && (parts[2] == "batches" || parts[2] == "responses") && !parts[3].is_empty() && parts[4] == "cancel"
+}
+
+/// What of a body is looked at before anybody reads it (`checkedBodyType`).
+@derive(Copy, Eq, Show)
+pub enum Checked {
+    Nothing,
+    Form,
+    Json,
+}
+
+pub fn checked_as(method: str, content_type: Option<str>) -> Checked {
+    if method == "GET" || method == "HEAD" { return .Nothing }
+    let given = content_type ?? ""
+    let end = std.text.find_byte_in(given, 0, given.len(), ';')
+    let kind = std.text.ascii_lower_str(gateway.bodies.trimmed(given[..end]))
+    match kind {
+        "multipart/form-data" => .Nothing,
+        "application/x-www-form-urlencoded" => .Form,
+        _ => .Json,
+    }
+}
+
+/// `storableTextMiddleware`: why a body cannot be stored.
+pub fn unstorable(body: [u8], checked: Checked) -> Option<gateway.auth.Refusal> {
+    match checked {
+        .Nothing => .None,
+        .Form => if std.bytes.find(body, 0, body.len(), "%00") < body.len() || std.bytes.find_byte(body, 0, body.len(), 0) < body.len() {
+            .Some(gateway.refuse.nul_character())
+        } else {
+            .None
+        },
+        .Json => if gateway.validate.unstorable(body) is .Some(refusal) { .Some(refusal.clone()) } else { .None },
+    }
+}

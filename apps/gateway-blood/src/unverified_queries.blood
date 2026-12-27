@@ -1,0 +1,38 @@
+/// The reads behind [[gateway.unverified]]. All but the first two have no copy for when Postgres is away: an old one would
+/// hold back somebody who has verified the address since, and a read that fails lets the request pass.
+namespace gateway.queries
+
+const UNVERIFIED_TTL_SECONDS: u64 = 60
+
+const KEY_CREATOR_SQL: Statement = prepared(r#"select "email_verified", "created_at" from "user" where "user"."id" = $1 limit $2"#)
+
+const COMPANY_ACCOUNT_SQL: str = r#"select "id" from "user" where (("user"."id" = $1) and (((exists (select "id" from "account" where "account"."user_id" = "user"."id")) and (not exists (select "id" from "account" where (("account"."user_id" = "user"."id") and (not exists (select "sso_provider"."id" from "sso_provider" inner join "user_organization" on "user_organization"."organization_id" = "sso_provider"."organization_id" inner join "organization" on "organization"."id" = "sso_provider"."organization_id" where (("sso_provider"."provider_id" = "account"."provider_id") and ("user_organization"."user_id" = "user"."id") and (((("organization"."status" is null)) or ("organization"."status" <> $2))))))))) and (not exists (select "id" from "passkey" where "passkey"."user_id" = "user"."id"))))) limit $3"#
+
+const VERIFIED_OWNER_SQL: str = r#"select "user_organization"."id" from "user_organization" inner join "user" on "user"."id" = "user_organization"."user_id" where (("user_organization"."organization_id" = $1) and ("user_organization"."role" = $2) and ("user"."email_verified" = $3)) limit $4"#
+
+/// What accounts without a verified address may do.
+pub fn sign_in_protection() -> Query {
+    let q = tagged(CONTENT_FILTER_SETTING_SQL, [t("sign_in_protection"), .Int(1)], "system-setting:sign_in_protection", UNVERIFIED_TTL_SECONDS, "systemSetting:sign_in_protection:unverified")
+    q.copy_tables = ["system_setting"]
+    q
+}
+
+/// Whether the creator of a key has verified the address, and since when the account is there.
+pub fn key_creator(user_id: str) -> Query { hashed(KEY_CREATOR_SQL, [t(user_id), .Int(1)], ["user"], "userVerification:$user_id") }
+
+/// The same as of now.
+pub fn key_creator_fresh(user_id: str) -> Query { uncopied(KEY_CREATOR_SQL.sql, [t(user_id), .Int(1)], "user-verification-fresh:$user_id") }
+
+/// A row if the only way into the account is the sign-in of a company it belongs to, which vouches for it.
+pub fn company_account(user_id: str) -> Query { uncopied(COMPANY_ACCOUNT_SQL, [t(user_id), t("deleted"), .Int(1)], "company-account:$user_id") }
+
+/// A row if an owner of the organization has verified the address.
+pub fn verified_owner(organization_id: str) -> Query {
+    uncopied(VERIFIED_OWNER_SQL, [t(organization_id), t("owner"), .Bool(true), .Int(1)], "verified-owner:$organization_id")
+}
+
+priv fn uncopied(sql: str, move params: Vec<Param>, tag: str) -> Query {
+    let q = tagged(sql, params, tag, FRESH_TTL_SECONDS, tag.clone())
+    q.has_copy = false
+    q
+}

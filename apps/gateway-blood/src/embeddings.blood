@@ -1,0 +1,374 @@
+/// `POST /v1/embeddings` on the desk. Mirrors the handler of `embeddings.ts`: who asks, the one mapping that serves the
+/// model, a key and the next one when it fails, and the answer in OpenAI's shape.
+namespace gateway.embeddings
+
+/// What is known of the request once it was let in.
+priv struct Case {
+    ask: gateway.embeddings_request.Ask,
+    api: gateway.embeddings_request.Api,
+    facts: gateway.embeddings_request.Facts,
+    provider: str,
+    /// The model's id in the catalogue.
+    model: str,
+    is_free: bool,
+    names_provider: bool,
+    /// The deployment, where the provider has several.
+    location: Option<str>,
+    /// The body as the client sent it.
+    raw: gateway.value.Value,
+    request_id: str,
+    source: Option<str>,
+    key: gateway.account.Key,
+    payer: gateway.svc_account.Payer,
+    variant: gateway.credentials.Variant,
+    retains: bool,
+    /// When the handler began with it.
+    began_ms: i64,
+    /// The id of the last log row, which earlier ones point to.
+    log_id: str,
+}
+
+/// A credential and what it is sent.
+priv struct Attempt {
+    credential: gateway.credentials.Credential,
+    url: str,
+    token_type: gateway.calls.TokenType,
+    body: gateway.value.Value,
+}
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left }
+{
+    let raw = gateway.door.json_body(mut d, mut c)?
+    let reading = gateway.embeddings_request.read(raw) catch { gateway.zod.Broken { .. } => fail gateway.refuse.unexpected() }
+    let ask = match move reading {
+        .Wrong(issues) => {
+            gateway.door.refuse_body(mut d, mut c, issues)
+            return
+        },
+        .Right(found) => found,
+    }
+    let it = admitted(mut d, mut c, move raw, move ask)?
+    let failed = gateway.calls.FailedKeys.new()
+    let first = resolve(mut d, it, failed)?
+    let judged = judge(mut d, mut c, it, first)?
+    run(mut d, mut c, it, judged, move first, move failed)?
+}
+
+// Who asks
+
+/// Everything that can refuse the request before a key is looked for, in the order of TypeScript.
+priv fn admitted(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move raw: gateway.value.Value, move ask: gateway.embeddings_request.Ask) -> Case
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let request_id = gateway.svc_log.request_id_of(mut d, mut c)
+    let key = gateway.door.key_of(mut d, c)?
+
+    let .Some(found) = gateway.embeddings_request.find(d.catalogue, ask.model) else { fail gateway.embeddings_request.no_such_model(ask.model) }
+    let model = d.catalogue.models[found.model].id.clone()
+    let is_free = d.catalogue.models[found.model].free
+    let mapping = d.catalogue.models[found.model].providers[found.mapping].clone()
+    let provider = mapping.provider_id.clone()
+    let .Some(facts) = mapping.embeds.clone() else { fail gateway.embeddings_request.no_such_model(ask.model) }
+    gateway.svc_account.assert_eu_resident_candidate(d, ask.model, provider, mapping.location)?
+    gateway.svc_account.raise(gateway.embeddings_request.no_token_ids(ask, provider))?
+    let began_ms = gateway.desk.now_ms(d)
+    let source = gateway.svc_account.validate_source(gateway.svc_account.header(c, "x-source"), gateway.svc_account.header(c, "http-referer"))?
+
+    let payer = gateway.door.payer_of(mut d, c, key)?
+    gateway.svc_account.assert_test_wallet_model_allowed(d, payer.wallet, model)?
+    gateway.svc_account.assert_no_coding_plan(payer.organization, "Embeddings are")?
+    let retains = gateway.svc_account.retains(d, payer.organization, key)
+
+    let wish = gateway.account.Wish { model: model.clone(), requested_provider: .Some(provider.clone()), client_ip: c.client_ip.clone() }
+    let _ = gateway.svc_account.assert_request_model_access(mut d, key, payer.project.organization_id, payer.organization, wish)?
+    let choice = gateway.svc_account.Choice { provider: provider.clone(), model: model.clone(), requested: .Some(ask.model.clone()) }
+    gateway.svc_account.assert_provider_compliant(mut d, payer.organization, payer.project.organization_id, key, choice)?
+    let variant = gateway.svc_account.get_licensed_organization_env_variant(d, payer.organization)
+    Case {
+        api: gateway.embeddings_request.api_of(provider),
+        ask, facts, provider, model, is_free,
+        names_provider: found.names_provider,
+        location: mapping.location.clone(),
+        raw, request_id, source, key, payer, variant, retains, began_ms,
+        log_id: gateway.desk.short_id(mut d),
+    }
+}
+
+// Keys
+
+/// `resolveAttempt`: the organization's own key if the project takes those, else one of the platform's.
+priv fn resolve(mut d: gateway.desk.Desk, it: Case, failed: gateway.calls.FailedKeys) -> Attempt needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let mode = it.payer.project.mode.clone()
+    let organization_id = it.payer.project.organization_id.clone()
+    let excluded_ids = failed.ids_for(it.provider, .None)
+    let own: Option<gateway.credentials.KeyRow> = .None
+    if mode == "api-keys" || mode == "hybrid" {
+        let search = gateway.svc_keys.Search { scope: it.facts.model.clone(), excluded: excluded_ids.clone() }
+        own = gateway.svc_keys.find_provider_key(mut d, organization_id, it.provider, search, { row => gateway.credentials.allows(row, it.model) })?
+        if own.is_none() && mode == "api-keys" { fail gateway.refuse.no_provider_key(it.provider) }
+    } else if mode != "credits" {
+        fail gateway.door.wrong_mode(mode)
+    }
+    let credential = if own is .Some(row) {
+        gateway.svc_keys.read_provider_key(d, row)?
+    } else {
+        gateway.svc_purse.assert_credits_available(mut d, it.payer.organization, it.is_free, .DevFirst, mode == "hybrid")?
+        let options = gateway.svc_keys.Options {
+            scope: it.facts.model.clone(),
+            model: .Some(it.model.clone()),
+            variant: it.variant,
+            organization_id: .Some(organization_id),
+            excluded_indexes: failed.indexes_for(it.provider, .None),
+            excluded_ids,
+        }
+        let platform = gateway.svc_keys.resolve_platform_credential(mut d, it.provider, options)?
+        platform.credential.clone()
+    }
+    gateway.svc_purse.assert_storage_credits(it.payer.organization, it.retains)?
+    if credential.key.is_empty() { fail gateway.auth.Refusal { status: 500, message: "No token" } }
+    address(d, it, move credential)?
+}
+
+/// Where the credential leads and what is sent there.
+priv fn address(d: gateway.desk.Desk, it: Case, move credential: gateway.credentials.Credential) -> Attempt needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let known = d.catalogue.provider(it.provider)
+    let environment = d.cfg.environment
+    let is_azure = it.provider == "azure"
+    let own_place: Option<str> = if known is .Some(provider) && it.location is .Some(place) { gateway.credentials.entry(provider.call.region_base_urls, place) } else { .None }
+    let base: Option<str> = if is_azure {
+        gateway.calls.azure_base_url(known, credential, environment) catch {
+            gateway.calls.Misconfigured { message } => fail gateway.desk.unexpected(d, message),
+        }
+    } else {
+        gateway.calls.base_url(known, credential, environment, own_place)
+    }
+    let .Some(place) = base else { fail gateway.calls.no_base_url(it.provider) }
+    gateway.svc_account.raise(gateway.embeddings_request.unfit(it.api, it.ask, it.facts, it.model))?
+
+    let vertex = gateway.embeddings_request.Vertex {}
+    let token_type = gateway.calls.TokenType.ApiKey
+    if it.api is .Vertex {
+        token_type = gateway.calls.vertex_token_type(known, credential, environment)
+        vertex.is_oauth = token_type is .OAuth
+        vertex.project = gateway.calls.vertex_project(known, credential, environment)
+        if vertex.is_oauth && (vertex.project.clone() ?? "").is_empty() { fail gateway.embeddings_request.no_vertex_project() }
+        if gateway.calls.setting(known, "region", credential, environment) is .Some(named) { vertex.place = named }
+    }
+    let path: str = if known is .Some(provider) { provider.call.open_ai_path.clone() } else { "/v1" }
+    let name = if is_azure { gateway.calls.azure_model(credential, it.facts.model) } else { it.facts.model.clone() }
+    let user: Option<str> = if it.provider == "openai" || is_azure { identifier(it, credential) } else { .None }
+    Attempt {
+        url: gateway.embeddings_request.url(it.api, it.ask, it.facts, place, path, credential.key, vertex),
+        token_type,
+        body: gateway.embeddings_request.body(it.api, it.ask, it.facts, name, user),
+        credential,
+    }
+}
+
+/// The organization's identifier, for a key whose provider may see it.
+priv fn identifier(it: Case, credential: gateway.credentials.Credential) -> Option<str> {
+    if credential.kind is .Own || !credential.forwards_safety_identifier { .None } else { .Some(it.payer.organization.safety_identifier.clone()) }
+}
+
+/// `resolveNextAttempt`: another key of the same provider, if there is one that can be used.
+priv fn resolve_next(mut d: gateway.desk.Desk, it: Case, mut failed: gateway.calls.FailedKeys, after: Attempt) -> Option<Attempt> needs { gateway.desk.Host } {
+    failed.remember(it.provider, .None, after.credential)
+    let next: Option<Attempt> = try resolve(mut d, it, failed)
+    if next is .Some(found) && gateway.calls.is_same_key(found.credential, after.credential) { return .None }
+    next
+}
+
+// The content filter
+
+/// Asks the content filter about the texts where that is switched on. A blocked request ends here, with its row.
+priv fn judge(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, first: Attempt) -> gateway.svc_safety.Judged needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let settings = gateway.svc_safety.get_content_filter_settings(mut d)?
+    let texts = it.ask.judged_messages()
+    if !settings.moderate_embeddings || texts.is_empty() { return gateway.svc_safety.unjudged() }
+    let inquiry = gateway.svc_safety.Inquiry {
+        organization: it.payer.organization.clone(),
+        key: it.key.clone(),
+        organization_id: it.payer.project.organization_id.clone(),
+        provider: it.provider.clone(),
+        messages: gateway.embeddings_request.messages(texts),
+        request_id: it.request_id.clone(),
+        endpoint: "embeddings",
+        model: it.model.clone(),
+    }
+    let judged = gateway.svc_safety.start(mut d, c, settings, inquiry)
+    let .Some(message) = judged.message.clone() else { return judged }
+    let row = row_of(d, c, it, first, .None)
+    gateway.log_row.finish(mut row, gateway.log_row.Outcome {
+        id: it.log_id.clone(),
+        routing_metadata: gateway.door.routing(it.provider, it.names_provider, first.credential, []),
+        duration_ms: (gateway.desk.now_ms(d) - it.began_ms).to_f64(),
+        response_size: gateway.js.utf16_len(message).to_f64(),
+        finish_reason: .Text("llmgateway_content_filter"),
+        unified_finish_reason: .Some("content_filter"),
+        is_filtered: true,
+        error_details: gateway.log_row.error_details(403.0, "Forbidden", message),
+    })
+    if (try gateway.svc_safety.insert_log(mut d, mut c, judged, move row, it.retains)).is_err() { gateway.desk.tell(d, gateway.journal.error("Failed to log gateway content filter block").text("requestId", it.request_id).fault("error", gateway.desk.REDIS_AWAY)) }
+    fail gateway.auth.Refusal { status: 403, message }
+}
+
+// The log
+
+/// `createLogEntry` for an attempt.
+priv fn row_of(d: gateway.desk.Desk, c: gateway.desk.Call, it: Case, attempt: Attempt, client_request_id: Option<str>) -> Vec<gateway.value.Field> {
+    let o = gateway.svc_log.options(d, c, it.payer.project, it.key)
+    o.request_id = it.request_id.clone()
+    if attempt.credential.kind is .Own { o.organization_provider_key_id = attempt.credential.row_id.clone() }
+    o.used_provider_key_id = attempt.credential.row_id.clone()
+    o.used_model = "${it.provider}/${it.model}"
+    o.used_model_mapping = .Some(it.facts.model.clone())
+    o.used_provider = it.provider.clone()
+    o.requested_model = it.ask.model.clone()
+    o.requested_provider = .Some(it.provider.clone())
+    o.messages = gateway.embeddings_request.messages(it.ask.previews())
+    o.source = it.source.clone()
+    o.api_origin = .Some("embeddings")
+    o.raw_request = it.raw.clone()
+    o.upstream_request = attempt.body.clone()
+    o.upstream_client_request_id = client_request_id.clone()
+    gateway.svc_log.create_log_entry(d, o)
+}
+
+// The provider
+
+/// Asks the provider, with one key after the other until one works or none is left, and answers.
+priv fn run(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, judged: gateway.svc_safety.Judged, move first: Attempt, move failed: gateway.calls.FailedKeys)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Left }
+{
+    let attempt = first
+    let tried = failed
+    let attempts: Vec<gateway.choose.Attempt> = []
+    loop {
+        let own_log_id = gateway.desk.short_id(mut d)
+        let known: gateway.calls.Call = if d.catalogue.provider(it.provider) is .Some(provider) { provider.call.clone() } else { gateway.calls.Call {} }
+        let client_request_id = known.client_request_id(mut d.entropy)
+        let is_platform = !(attempt.credential.kind is .Own)
+        let row = row_of(d, c, it, attempt, client_request_id)
+
+        let about = gateway.calls.About { request_id: it.request_id.clone(), client_request_id: client_request_id.clone(), token_type: attempt.token_type }
+        let request = gateway.door.request(d, c, attempt.url, gateway.door.headers(d, it.provider, attempt.credential.key, about), gateway.value.to_json(attempt.body), attempt.credential)?
+        let got = gateway.svc_errors.fetch_buffered_provider(mut d, move request, { body => gateway.embeddings_answer.is_valid(it.api, it.ask, body) })
+
+        if !got.came() {
+            let why: Option<gateway.retry.Failed> = if got.failed is .Some(failure) { .Some(failure.as_failure()) } else { .None }
+            let next: Option<Attempt> = .None
+            if why is .Some(failure) {
+                gateway.svc_keys.report_key_error(d, attempt.credential, 0, "", it.facts.model)
+                next = resolve_next(mut d, it, mut tried, attempt)
+            }
+            let row_id: str = if next.is_some() { own_log_id } else { it.log_id.clone() }
+            if why is .Some(failure) {
+                attempts.push(gateway.calls.routing_attempt(it.provider, it.model, 0, if failure.timed_out { "upstream_timeout" } else { "network_error" }, false, attempt.credential, row_id))
+            }
+            gateway.log_row.finish(mut row, gateway.log_row.Outcome {
+                id: row_id,
+                routing_metadata: gateway.door.routing(it.provider, it.names_provider, attempt.credential, attempts),
+                duration_ms: got.duration_ms.to_f64(),
+                finish_reason: .Text(if why.is_some() { "upstream_error" } else { "canceled" }),
+                has_error: why.is_some(),
+                canceled: why.is_none(),
+                error_details: if why is .Some(failure) { gateway.log_row.error_details(0.0, failure.status_text, failure.text) } else { .Null },
+                data_storage_cost: gateway.door.storage(it.retains),
+                retried_by: .Some(if next.is_some() { .Some(it.log_id.clone()) } else { .None }),
+            })
+            gateway.svc_safety.insert_log(mut d, mut c, judged, move row, it.retains)?
+            if move next is .Some(other) {
+                attempt = other
+                continue
+            }
+            let .Some(failure) = why else { fail gateway.desk.Left {} }
+            gateway.door.send_unreached(mut d, mut c, failure, is_platform, known.stealth)
+            return
+        }
+
+        let status = got.answer.status
+        let reason: str = got.answer.status_text.clone() ?? ""
+        let upstream_request_id = gateway.door.upstream_request_id(d, it.provider, got.headers)
+        let response_size = gateway.js.utf16_len(got.text).to_f64()
+        if gateway.buffered.is_ok(status) {
+            gateway.svc_keys.report_key_success(d, attempt.credential, it.facts.model)
+            let a = gateway.embeddings_answer.answer(it.api, it.ask, it.facts, std.mem.replace(mut got.answer.json, .Null), gateway.log_row.used_model(it.provider, it.model, it.location))
+            // Thousands of numbers, so nobody copies it.
+            let whole: gateway.value.Value = .Object(std.mem.take(mut a.body))
+            if a.prompt_tokens.is_none() { gateway.desk.tell(d, gateway.journal.warn("Embeddings response missing usage.prompt_tokens").text("requestId", it.request_id).text("provider", it.provider).text("model", it.facts.model)) }
+            attempts.push(gateway.calls.routing_attempt(it.provider, it.model, status.to_u16(), "none", true, attempt.credential, it.log_id))
+            gateway.log_row.finish(mut row, gateway.log_row.Outcome {
+                id: it.log_id.clone(),
+                upstream_request_id: .Some(upstream_request_id),
+                routing_metadata: gateway.door.routing(it.provider, it.names_provider, attempt.credential, attempts),
+                duration_ms: got.duration_ms.to_f64(),
+                response_size,
+                content: gateway.embeddings_answer.summary(whole),
+                finish_reason: .Text("stop"),
+                prompt_tokens: a.prompt_tokens,
+                total_tokens: a.total_tokens,
+                input_cost: a.input_cost,
+                request_cost: a.request_cost,
+                cost: a.cost,
+                estimated_cost: a.is_estimate,
+                data_storage_cost: gateway.door.storage(it.retains, a.prompt_tokens),
+            })
+            gateway.svc_safety.insert_log(mut d, mut c, judged, move row, it.retains)?
+            let body: Vec<gateway.value.Field> = if move whole is .Object(fields) { fields } else { [] }
+            gateway.usage_cost.with_usage_cost(mut body, a.cost, [("input_cost", a.input_cost), ("request_cost", a.request_cost)])
+            gateway.desk.send_json(mut d, mut c, 200, gateway.value.to_json(.Object(move body)))
+            return
+        }
+
+        gateway.svc_keys.report_key_error(d, attempt.credential, status, got.text, it.facts.model)
+        let finish = gateway.retry.reason_of(status, got.text)
+        if gateway.svc_errors.has_blocked_safety_identifier_error(got.text) {
+            gateway.svc_errors.report_blocked_safety_identifier(mut d, gateway.svc_errors.Block {
+                organization_id: it.payer.project.organization_id.clone(),
+                project_id: it.payer.project.id.clone(),
+                api_key_id: it.key.id.clone(),
+                request_id: it.request_id.clone(),
+                provider: it.provider.clone(),
+                model: it.facts.model.clone(),
+                was_sent: identifier(it, attempt.credential).is_some(),
+            })
+        }
+        let next: Option<Attempt> = if finish.may_retry() { resolve_next(mut d, it, mut tried, attempt) } else { .None }
+        let row_id: str = if next.is_some() { own_log_id } else { it.log_id.clone() }
+        attempts.push(gateway.calls.routing_attempt(it.provider, it.model, status.to_u16(), gateway.retry.error_type(status).to_owned(), false, attempt.credential, row_id))
+        gateway.log_row.finish(mut row, gateway.log_row.Outcome {
+            id: row_id,
+            upstream_request_id: .Some(upstream_request_id),
+            routing_metadata: gateway.door.routing(it.provider, it.names_provider, attempt.credential, attempts),
+            duration_ms: got.duration_ms.to_f64(),
+            response_size,
+            content: gateway.embeddings_answer.summary(got.answer.json),
+            finish_reason: .Text(finish.name().to_owned()),
+            has_error: true,
+            error_details: gateway.log_row.error_details(status.to_f64(), reason, got.text),
+            data_storage_cost: gateway.door.storage(it.retains),
+            retried_by: .Some(if next.is_some() { .Some(it.log_id.clone()) } else { .None }),
+        })
+        gateway.svc_safety.insert_log(mut d, mut c, judged, move row, it.retains)?
+        if move next is .Some(other) {
+            attempt = other
+            continue
+        }
+        let refused = gateway.svc_errors.Refused { provider: it.provider.clone(), stealth: known.stealth, status, status_text: reason.clone(), text: got.text.clone(), reason: finish, is_platform }
+        if gateway.door.send_account_error(mut d, mut c, refused, got.headers) { return }
+        // What a provider that stays unnamed says is not passed on.
+        let body = if known.stealth {
+            gateway.door.error_body(gateway.failure.redacted(status), "upstream_error", "upstream_error")
+        } else if got.answer.json is .Object(_) | .List(_) {
+            gateway.value.to_json(got.answer.json)
+        } else {
+            gateway.door.error_body(if got.answer.json is .Text(text) { text.clone() } else { reason }, "upstream_error", "upstream_error")
+        }
+        gateway.desk.send_json(mut d, mut c, status.to_u16(), body)
+        return
+    }
+}

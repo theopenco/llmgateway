@@ -1,0 +1,239 @@
+/// What a provider heard, in the form every client gets
+/// (`normalizeTranscriptionResponse` and its neighbours in `apps/gateway/src/transcriptions/providers.ts`).
+namespace gateway.transcript_answer
+
+/// `TranscriptionTokenUsage`, of providers that bill by the token.
+@derive(Copy)
+pub struct Tokens {
+    pub audio: f64,
+    pub text: f64 = 0.0,
+    pub output: f64,
+}
+
+/// Tokens of audio per second.
+priv const TOKENS_PER_SECOND: f64 = 25.0
+
+priv fn number(value: gateway.value.Value, key: str) -> Option<f64> {
+    if gateway.value.get(value, key) is .Some(found) && found is .Number(x) && x - x == 0.0 { .Some(x) } else { .None }
+}
+
+priv fn text(value: gateway.value.Value, key: str) -> Option<str> {
+    if gateway.value.text_at(value, key) is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+/// `records(value[key])`: the objects in a list.
+priv fn records(value: gateway.value.Value, key: str) -> Vec<gateway.value.Value> {
+    let found: Vec<gateway.value.Value> = []
+    if gateway.value.get(value, key) is .Some(list) && list is .List(items) {
+        for item in items { if item is .Object(_) { found.push(item.clone()) } }
+    }
+    found
+}
+
+priv fn trimmed(text: str) -> str { std.bytes.to_str(gateway.completion.trimmed(text)) ?? "" }
+
+/// Adds a field, unless JavaScript would leave it out as undefined.
+priv fn put(mut fields: Vec<gateway.value.Field>, key: str, value: Option<f64>) { if value is .Some(x) { gateway.value.set(mut fields, key.clone(), .Number(x)) } }
+
+priv fn put_text(mut fields: Vec<gateway.value.Field>, key: str, move value: Option<str>) {
+    if value is .Some(found) { gateway.value.set(mut fields, key.clone(), .Text(found.clone())) }
+}
+
+/// The parts of Gemini's answer that are text.
+priv fn gemini_parts(body: gateway.value.Value) -> Vec<gateway.value.Value> {
+    let parts: Vec<gateway.value.Value> = []
+    for step in records(body, "steps") {
+        if gateway.value.get(step, "type").is_some() && !gateway.value.says(step, "type", "model_output") { continue }
+        for part in records(step, "content") { if gateway.value.says(part, "type", "text") && gateway.value.text_at(part, "text").is_some() { parts.push(part.clone()) } }
+    }
+    parts
+}
+
+/// `hasTranscriptOutput`: whether an answer without an error has a transcript.
+pub fn is_answer(provider: str, body: gateway.value.Value) -> bool {
+    if provider == "google-ai-studio" { return !gemini_parts(body).is_empty() }
+    if provider == "alibaba" { return if gateway.value.get(body, "output") is .Some(output) { gateway.value.text_at(output, "text").is_some() } else { false } }
+    if gateway.value.text_at(body, "text").is_some() { return true }
+    if provider != "xai" { return false }
+    if gateway.value.get(body, "channels") is .Some(channels) && channels is .List(list) {
+        for channel in list { if gateway.value.text_at(channel, "text").is_none() { return false } }
+        return !list.is_empty()
+    }
+    false
+}
+
+/// `parseDurationSeconds`: `/^(\d+(?:\.\d+)?)s$/` without the space around it.
+priv fn seconds(value: Option<str>) -> Option<f64> {
+    let .Some(raw) = value else { return .None }
+    let given: str = trimmed(raw)
+    let bytes: [u8] = given
+    if bytes.len() < 2 || bytes[bytes.len() - 1] != 's' { return .None }
+    let digits = bytes[..(bytes.len() - 1)]
+    let points: u64 = 0
+    for at in 0..digits.len() {
+        if digits[at] == '.' {
+            points += 1
+            if points > 1 || at == 0 || at + 1 == digits.len() { return .None }
+        } else if !std.text.is_ascii_digit(digits[at]) {
+            return .None
+        }
+    }
+    (try std.num.parse_f64_bytes(digits)).ok()
+}
+
+/// `parseSpeaker`: the number at the end of a name.
+priv fn speaker_in(value: Option<str>) -> Option<f64> {
+    let .Some(name) = value else { return .None }
+    let bytes: [u8] = name
+    let from = bytes.len()
+    while from > 0 && std.text.is_ascii_digit(bytes[from - 1]) { from -= 1 }
+    if from == bytes.len() { return .None }
+    (try std.num.parse_f64_bytes(bytes[from..])).ok()
+}
+
+/// `extractTranscriptionTokenUsage`.
+pub fn tokens_of(provider: str, body: gateway.value.Value) -> Option<Tokens> {
+    let gemini = provider == "google-ai-studio"
+    if !gemini && provider != "alibaba" { return .None }
+    let .Some(usage) = gateway.value.get(body, "usage") else { return .None }
+    let input = number(usage, if gemini { "total_input_tokens" } else { "input_tokens" })
+    let output = number(usage, if gemini { "total_output_tokens" } else { "output_tokens" })
+    if input.is_none() && output.is_none() { return .None }
+    if !gemini { return .Some(Tokens { audio: input ?? 0.0, output: output ?? 0.0 }) }
+    let audio: f64 = 0.0
+    for entry in records(usage, "input_tokens_by_modality") {
+        if gateway.value.text_at(entry, "modality") is .Some(kind) && std.text.eq_ignore_ascii_case(kind, "audio") { audio += number(entry, "tokens") ?? 0.0 }
+    }
+    if input is .Some(most) && most < audio { audio = most }
+    let rest = (input ?? 0.0) - audio
+    .Some(Tokens { audio, text: if rest > 0.0 { rest } else { 0.0 }, output: (output ?? 0.0) + (number(usage, "total_thought_tokens") ?? 0.0) })
+}
+
+/// The usage in the form OpenAI gives transcriptions billed by the token.
+priv fn put_usage(mut fields: Vec<gateway.value.Field>, tokens: Option<Tokens>) {
+    let .Some(t) = tokens else { return }
+    let details: Vec<gateway.value.Field> = [
+        gateway.value.Field { key: "audio_tokens", value: .Number(t.audio) }, gateway.value.Field { key: "text_tokens", value: .Number(t.text) },
+    ]
+    gateway.value.set(mut fields, "usage", .Object([
+        gateway.value.Field { key: "type", value: .Text("tokens") },
+        gateway.value.Field { key: "input_tokens", value: .Number(t.audio + t.text) },
+        gateway.value.Field { key: "input_token_details", value: .Object(move details) },
+        gateway.value.Field { key: "output_tokens", value: .Number(t.output) },
+        gateway.value.Field { key: "total_tokens", value: .Number(t.audio + t.text + t.output) },
+    ]))
+}
+
+/// `normalizeTranscriptionResponse`. The answer of a provider whose form is ours already comes back as it is.
+pub fn normalized(provider: str, body: gateway.value.Value) -> gateway.value.Value {
+    let fields: Vec<gateway.value.Field> = []
+    let words: Vec<gateway.value.Value> = []
+    match provider {
+        "elevenlabs" => {
+            for entry in records(body, "words") {
+                if gateway.value.says(entry, "type", "spacing") { continue }
+                let .Some(said) = text(entry, "text") else { continue }
+                let word: Vec<gateway.value.Field> = [gateway.value.Field { key: "text", value: .Text(move said) }]
+                put(mut word, "start", number(entry, "start"))
+                put(mut word, "end", number(entry, "end"))
+                if gateway.value.says(entry, "type", "audio_event") { put_text(mut word, "type", .Some("audio_event")) }
+                let name = text(entry, "speaker_id") ?? ""
+                if name.starts_with("speaker_") && speaker_in(.Some(name.clone())) is .Some(id) && all_digits(name, 8) { put(mut word, "speaker", .Some(id)) }
+                words.push(.Object(move word))
+            }
+            put_text(mut fields, "text", .Some(text(body, "text") ?? ""))
+            put_text(mut fields, "language", text(body, "language_code"))
+            put(mut fields, "duration", number(body, "audio_duration_secs"))
+        },
+        "google-ai-studio" => {
+            let heard: str = ""
+            let language: Option<str> = .None
+            for part in gemini_parts(body) {
+                heard.push(text(part, "text") ?? "")
+                for note in records(part, "annotations") {
+                    if !gateway.value.says(note, "type", "word_info") { continue }
+                    let .Some(said) = text(note, "text") else { continue }
+                    if (language ?? "").is_empty() && text(note, "language_code") is .Some(code) { language = .Some(code) }
+                    let word: Vec<gateway.value.Field> = [gateway.value.Field { key: "text", value: .Text(move said) }]
+                    put(mut word, "start", seconds(text(note, "start_offset")))
+                    put(mut word, "end", seconds(text(note, "end_offset")))
+                    put(mut word, "speaker", speaker_in(text(note, "speaker")))
+                    words.push(.Object(move word))
+                }
+            }
+            let tokens = tokens_of(provider, body)
+            put_text(mut fields, "text", .Some(heard))
+            put_text(mut fields, "language", language)
+            // The length of the audio is not in the answer, but follows from its tokens.
+            if tokens is .Some(t) && t.audio > 0.0 { put(mut fields, "duration", .Some(t.audio / TOKENS_PER_SECOND)) }
+            gateway.value.set(mut fields, "words", .List(move words))
+            put_usage(mut fields, tokens)
+            return .Object(move fields)
+        },
+        "alibaba" => {
+            let output: gateway.value.Value = if gateway.value.get(body, "output") is .Some(found) { found.to_owned() } else { .Null }
+            for sentence in sentences_of(output) {
+                for entry in records(sentence, "words") {
+                    let .Some(said) = text(entry, "text") else { continue }
+                    let word: Vec<gateway.value.Field> = [gateway.value.Field { key: "text", value: .Text(trimmed(said)) }]
+                    if number(entry, "begin_time") is .Some(ms) { put(mut word, "start", .Some(ms / 1000.0)) }
+                    if number(entry, "end_time") is .Some(ms) { put(mut word, "end", .Some(ms / 1000.0)) }
+                    let speaker = number(entry, "speaker_id")
+                    put(mut word, "speaker", if speaker.is_some() { speaker } else { number(sentence, "speaker_id") })
+                    words.push(.Object(move word))
+                }
+            }
+            put_text(mut fields, "text", .Some(trimmed(text(output, "text") ?? "")))
+            if gateway.value.get(body, "usage") is .Some(usage) { put(mut fields, "duration", number(usage, "duration")) }
+            gateway.value.set(mut fields, "words", .List(move words))
+            put_usage(mut fields, tokens_of(provider, body))
+            return .Object(move fields)
+        },
+        "mistral" => {
+            let segments: Vec<gateway.value.Value> = []
+            for entry in records(body, "segments") {
+                let .Some(said) = text(entry, "text") else { continue }
+                let segment: Vec<gateway.value.Field> = [gateway.value.Field { key: "text", value: .Text(trimmed(said)) }]
+                put(mut segment, "start", number(entry, "start"))
+                put(mut segment, "end", number(entry, "end"))
+                put(mut segment, "speaker", speaker_in(text(entry, "speaker_id")))
+                segments.push(.Object(move segment))
+            }
+            put_text(mut fields, "text", .Some(trimmed(text(body, "text") ?? "")))
+            put_text(mut fields, "language", text(body, "language"))
+            if gateway.value.get(body, "usage") is .Some(usage) { put(mut fields, "duration", number(usage, "prompt_audio_seconds")) }
+            gateway.value.set(mut fields, "words", .List([]))
+            if !segments.is_empty() { gateway.value.set(mut fields, "segments", .List(move segments)) }
+            return .Object(move fields)
+        },
+        "groq" | "deepinfra" | "prime-intellect" => {
+            for entry in records(body, "words") {
+                let .Some(said) = text(entry, "word") else { continue }
+                let word: Vec<gateway.value.Field> = [gateway.value.Field { key: "text", value: .Text(trimmed(said)) }]
+                put(mut word, "start", number(entry, "start"))
+                put(mut word, "end", number(entry, "end"))
+                words.push(.Object(move word))
+            }
+            put_text(mut fields, "text", .Some(trimmed(text(body, "text") ?? "")))
+            put_text(mut fields, "language", text(body, "language"))
+            put(mut fields, "duration", number(body, "duration"))
+        },
+        _ => return body.clone(),
+    }
+    gateway.value.set(mut fields, "words", .List(move words))
+    .Object(move fields)
+}
+
+/// The sentences of DashScope's answer: a list, or the only one.
+priv fn sentences_of(output: gateway.value.Value) -> Vec<gateway.value.Value> {
+    if gateway.value.get(output, "sentences") is .Some(list) && list is .List(_) { return records(output, "sentences") }
+    let only: Vec<gateway.value.Value> = []
+    if gateway.value.get(output, "sentence") is .Some(sentence) && sentence is .Object(_) { only.push(sentence.to_owned()) }
+    only
+}
+
+priv fn all_digits(name: str, from: u64) -> bool {
+    let bytes: [u8] = name
+    for c in bytes[from..] { if !std.text.is_ascii_digit(c) { return false } }
+    true
+}

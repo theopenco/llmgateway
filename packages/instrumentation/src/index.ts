@@ -165,6 +165,7 @@ export {
 	gatewayRequestBodyInflightBytes,
 	gatewayRequestBodyUncollectedBytes,
 	gatewayRequestsShedTotal,
+	gatewayBloodForwardsTotal,
 	gatewaySpendHoldsTotal,
 	gatewaySpendHoldReleasesTotal,
 	gatewaySpendHoldsExpiredTotal,

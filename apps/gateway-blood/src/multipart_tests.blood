@@ -1,0 +1,55 @@
+/// Checks gateway.multipart against testdata/audio-forms.json, which Hono and undici produced.
+namespace gateway.multipart_tests
+
+priv fn cells(value: gateway.value.Value) -> Vec<gateway.value.Value> { if value is .List(items) { items.clone() } else { [] } }
+
+priv fn text(value: gateway.value.Value) -> str { if value is .Text(found) { found.clone() } else { "" } }
+
+/// Text in which every character stands for a byte.
+priv fn bytes(value: gateway.value.Value) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let given = std.bytes.of_str(text(value))
+    let at: u64 = 0
+    while at < given.len() {
+        let is_pair = given[at] >= 0x80 && at + 1 < given.len()
+        out.push(if is_pair { ((given[at] & 3) << 6) | (given[at + 1] & 0x3f) } else { given[at] })
+        at += if is_pair { 2 } else { 1 }
+    }
+    out
+}
+
+test "forms are read as undici reads them" {
+    provide { std.sys.Host } {
+        let all = cells(gateway.value.parse(std.sys.Fs.read_text("testdata/audio-forms.json")?)?)
+        assert all.len() > 900
+        let unread: u64 = 0
+        for at in 0..all.len() {
+            let case = cells(all[at])
+            let label = "$at ${text(case[0])} ${gateway.value.to_json(case[1]).into_str_lossy()}"
+            match try gateway.multipart.read(bytes(case[1]), text(case[0])) {
+                .Err(why) => {
+                    std.test.assert_eq(label, why.message, text(case[2]))
+                    unread += 1
+                },
+                .Ok(parts) => {
+                    assert case[2] is .List(_)
+                    let wanted = cells(case[2])
+                    std.test.assert_eq("$label parts", parts.len(), wanted.len())
+                    for i in 0..parts.len() {
+                        let cell = cells(wanted[i])
+                        std.test.assert_eq("$label name", parts[i].name, text(cell[0]))
+                        std.test.assert_eq("$label file", parts[i].filename.is_some(), cell.len() > 2)
+                        if cell.len() == 2 {
+                            std.test.assert_eq("$label value", parts[i].value.to_str()?, text(cell[1]))
+                            continue
+                        }
+                        assert std.bytes.eq(parts[i].value, bytes(cell[1]))
+                        std.test.assert_eq("$label file name", parts[i].filename ?? "", text(cell[2]))
+                        std.test.assert_eq("$label type", parts[i].content_type ?? "", text(cell[3]))
+                    }
+                },
+            }
+        }
+        assert unread > 200 && unread < all.len() - 200
+    }
+}

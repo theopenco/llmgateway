@@ -1,0 +1,70 @@
+/// MD5 piece by piece, for files that are never whole in memory. `std.crypto.md5` wants all of it at once.
+namespace gateway.md5
+
+priv const SHIFTS: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
+priv const START: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476]
+
+pub struct Md5 {
+    priv state: [u32; 4],
+    priv sines: [u32; 64],
+    /// What does not fill a block yet.
+    priv rest: Vec<u8>,
+    priv total: u64,
+}
+
+pub fn Md5.new() -> Md5 {
+    let sines: [u32; 64] = [0; 64]
+    for i in 0u64..64 { sines[i] = (std.f64.abs(std.f64.sin((i + 1).to_f64())) * 4_294_967_296.0f64).to_u64().to_u32() }
+    Md5 { state: START, sines, rest: [], total: 0 }
+}
+
+pub fn Md5.update(mut m: Md5, data: [u8]) {
+    m.total += data.len()
+    let at: u64 = 0
+    if m.rest.len() > 0 {
+        at = std.num.min(64 - m.rest.len(), data.len())
+        m.rest.push_bytes(data[..at])
+        if m.rest.len() < 64 { return }
+        let whole = std.mem.take(mut m.rest)
+        m.state = mixed(m.state, m.sines, whole)
+    }
+    while data.len() - at >= 64 {
+        m.state = mixed(m.state, m.sines, data[at..at + 64])
+        at += 64
+    }
+    m.rest.push_bytes(data[at..])
+}
+
+/// The hash in hex.
+pub fn Md5.finish(move m: Md5) -> str {
+    let bits = m.total * 8
+    m.rest.push(0x80)
+    while m.rest.len() % 64 != 56 { m.rest.push(0) }
+    for i in 0u64..8 { m.rest.push((bits >> (i * 8)).to_u8()) }
+    let at: u64 = 0
+    while at < m.rest.len() {
+        m.state = mixed(m.state, m.sines, m.rest.view_of()[at..at + 64])
+        at += 64
+    }
+    let out: [u8; 16] = [0; 16]
+    for i in 0u64..16 { out[i] = (m.state[i / 4] >> (i % 4 * 8).to_u32()).to_u8() }
+    std.enc.hex_str(out)
+}
+
+@overflow(wrap)
+priv fn mixed(state: [u32; 4], sines: [u32; 64], block: [u8]) -> [u32; 4] {
+    let words: [u32; 16] = [0; 16]
+    for i in 0u64..16 { words[i] = std.bytes.load_u32_le(block, i * 4) }
+    let (a, b, c, d) = (state[0], state[1], state[2], state[3])
+    for i in 0u64..64 {
+        let round = i / 16
+        let f: u32 = if round == 0 { (b & c) | (~b & d) } else if round == 1 { (d & b) | (~d & c) } else if round == 2 { b ^ c ^ d } else { c ^ (b | ~d) }
+        let word = if round == 0 { i } else if round == 1 { (5 * i + 1) % 16 } else if round == 2 { (3 * i + 5) % 16 } else { 7 * i % 16 }
+        let sum = a + f + sines[i] + words[word]
+        a = d
+        d = c
+        c = b
+        b = b + sum.rotate_left(SHIFTS[round * 4 + i % 4])
+    }
+    [state[0] + a, state[1] + b, state[2] + c, state[3] + d]
+}

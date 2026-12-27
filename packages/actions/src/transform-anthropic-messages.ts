@@ -226,8 +226,8 @@ export async function transformAnthropicMessages(
 	autoInjectCacheControl = true,
 	automaticCacheTtl?: "1h",
 	unsignedThinkingReplay = false,
-): Promise<AnthropicMessage[]> {
-	const results: AnthropicMessage[] = [];
+): Promise<Array<AnthropicMessage & { loads_tools?: string[] }>> {
+	const results: Array<AnthropicMessage & { loads_tools?: string[] }> = [];
 
 	// Long-block markers are placed before the caller's later markers are
 	// counted, so they can take a caller's slot. Keep them on direct Anthropic
@@ -587,6 +587,13 @@ export async function transformAnthropicMessages(
 			(!m.tool_calls || m.tool_calls.length === 0)
 		) {
 			// Skip messages with no valid content
+			const previous = results.at(-1);
+			if (m.loads_tools && previous) {
+				previous.loads_tools = [
+					...(previous.loads_tools ?? []),
+					...m.loads_tools,
+				];
+			}
 			continue;
 		}
 
@@ -643,6 +650,7 @@ export async function transformAnthropicMessages(
 		results.push({
 			content: [...thinkingBlocks, ...anthropicContent],
 			role: anthropicRole,
+			...(m.loads_tools && { loads_tools: m.loads_tools }),
 		});
 	}
 
@@ -664,6 +672,7 @@ export async function transformAnthropicMessages(
 		) {
 			for (let i = start; i <= end; i++) {
 				results[i] = {
+					...results[i]!,
 					role: "user",
 					content: results[i]!.content.map((part) =>
 						part.type === "text"

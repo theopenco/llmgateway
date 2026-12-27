@@ -1,0 +1,155 @@
+/// The mappings of realtime sessions and how a requested name finds one: the port of `realtime/catalog.ts`.
+/// `scripts/export/realtime.mjs` writes them, in the order that decides between two that fit.
+namespace gateway.realtime_catalog
+
+/// The protocol of a mapping that speaks.
+@derive(Copy, Eq, Show)
+pub enum Protocol { Realtime, Live }
+
+/// One provider's realtime deployment of a model.
+pub struct Entry {
+    /// The catalogue's name of the model, never the provider's.
+    pub model: str,
+    pub aliases: Vec<str> = [],
+    pub provider_id: str,
+    pub external_id: str,
+    pub location: Option<str> = .None,
+    /// Whether sessions run on it (`realtime`), and in which protocol.
+    pub speaks: bool = false,
+    pub protocol: Protocol = .Realtime,
+    /// Whether it writes down what a session hears (`realtimeTranscription`).
+    pub transcribes: bool = false,
+    pub turn_detection: Option<bool> = .None,
+    pub vision: bool = false,
+    pub voices: Vec<str> = [],
+    pub deactivated_at_ms: Option<i64> = .None,
+    /// The header that carries the gateway's own id of a request to the provider, if it takes one.
+    pub request_id_header: Option<str> = .None,
+    pub prices: Prices = Prices {},
+}
+
+/// Prices as the catalogue writes them, in dollars per token, hour or item.
+pub struct Prices {
+    pub input: Option<str> = .None,
+    pub cached_input: Option<str> = .None,
+    pub input_audio: Option<str> = .None,
+    pub cached_input_audio: Option<str> = .None,
+    pub image_input: Option<str> = .None,
+    pub cached_image_input: Option<str> = .None,
+    pub output: Option<str> = .None,
+    pub output_audio: Option<str> = .None,
+    pub request: Option<str> = .None,
+    pub input_audio_hour: Option<str> = .None,
+    pub input_text_item: Option<str> = .None,
+    pub standby_audio_hour: Option<str> = .None,
+}
+
+/// Whether a mapping bills session time instead of tokens (`isDurationBilledRealtime`).
+pub fn Prices.are_by_the_hour(p: Prices) -> bool { p.input_audio_hour is .Some(_) }
+
+/// Reads the `realtime` list of the exported catalogue.
+pub fn parse(list: std.json.DocNode) -> Vec<Entry> fails { gateway.catalogue.Invalid } {
+    let entries: Vec<Entry> = Vec.with_capacity(list.len())
+    let nodes = list.elems()
+    while nodes.next(list) is .Some(node) { entries.push(parse_entry(node)?) }
+    entries
+}
+
+priv fn parse_entry(node: std.json.DocNode) -> Entry fails { gateway.catalogue.Invalid } {
+    let protocol: Protocol = match gateway.catalogue.optional_text(node, "protocol")? {
+        .None => .Realtime,
+        .Some("live") => .Live,
+        .Some(_) => fail gateway.catalogue.Invalid { field: "protocol" },
+    }
+    let .Some(prices) = node.get("prices") else { fail gateway.catalogue.Invalid { field: "prices" } }
+    Entry {
+        model: gateway.catalogue.text(node, "model")?,
+        aliases: gateway.catalogue.texts(node, "aliases")?,
+        provider_id: gateway.catalogue.text(node, "providerId")?,
+        external_id: gateway.catalogue.text(node, "externalId")?,
+        location: gateway.catalogue.optional_text(node, "region")?,
+        speaks: gateway.catalogue.flag(node, "speaks")?,
+        protocol,
+        transcribes: gateway.catalogue.flag(node, "transcribes")?,
+        turn_detection: if node.get("turnDetection") is .Some(found) { found.as_bool() } else { .None },
+        vision: gateway.catalogue.flag(node, "vision")?,
+        voices: gateway.catalogue.texts(node, "voices")?,
+        deactivated_at_ms: gateway.catalogue.optional_time(node, "deactivatedAtMs")?,
+        request_id_header: gateway.catalogue.optional_text(node, "requestIdHeader")?,
+        prices: Prices {
+            input: gateway.catalogue.optional_text(prices, "inputPrice")?,
+            cached_input: gateway.catalogue.optional_text(prices, "cachedInputPrice")?,
+            input_audio: gateway.catalogue.optional_text(prices, "inputAudioPrice")?,
+            cached_input_audio: gateway.catalogue.optional_text(prices, "cachedInputAudioPrice")?,
+            image_input: gateway.catalogue.optional_text(prices, "imageInputPrice")?,
+            cached_image_input: gateway.catalogue.optional_text(prices, "cachedImageInputPrice")?,
+            output: gateway.catalogue.optional_text(prices, "outputPrice")?,
+            output_audio: gateway.catalogue.optional_text(prices, "outputAudioPrice")?,
+            request: gateway.catalogue.optional_text(prices, "requestPrice")?,
+            input_audio_hour: gateway.catalogue.optional_text(prices, "inputAudioHourPrice")?,
+            input_text_item: gateway.catalogue.optional_text(prices, "inputTextItemPrice")?,
+            standby_audio_hour: gateway.catalogue.optional_text(prices, "standbyAudioHourPrice")?,
+        },
+    }
+}
+
+/// Whether the mapping has not been switched off yet.
+pub fn Entry.is_active(e: Entry, now_ms: i64) -> bool { if e.deactivated_at_ms is .Some(end) { now_ms <= end } else { true } }
+
+pub fn Entry.is_called(e: Entry, name: str) -> bool { e.model == name || e.aliases.contains(name) }
+
+/// `formatUsedModelForDisplay`: what a caller sees as the model of a session.
+pub fn Entry.label(e: Entry) -> str {
+    if e.location is .Some(place) { return "${e.provider_id}/${e.model}:$place" }
+    "${e.provider_id}/${e.model}"
+}
+
+/// `provider/model` taken apart, without the provider when none is named.
+pub fn split(requested: str) -> (Option<str>, str) {
+    let slash = requested.find("/") ?? 0
+    if slash == 0 { return (.None, requested.clone()) }
+    let provider: view str = requested[..slash]
+    let name: view str = requested[(slash + 1)..]
+    (.Some(provider.to_owned()), name.to_owned())
+}
+
+priv fn is_from(e: Entry, provider: Option<str>) -> bool { if provider is .Some(id) { e.provider_id == id } else { true } }
+
+/// `findRealtimeMapping`: the first active mapping a session can speak with, in this protocol.
+pub fn find(entries: [Entry], requested: str, protocol: Protocol, now_ms: i64) -> Option<u64> {
+    let (provider, name) = split(requested)
+    for i in 0..entries.len() {
+        let e: view Entry = entries[i]
+        if e.speaks && e.protocol == protocol && e.is_called(name) && is_from(e, provider) && e.is_active(now_ms) { return .Some(i) }
+    }
+    .None
+}
+
+/// `findRealtimeTranscriptionMapping`: a mapping of the session's own provider, also by the name the provider
+/// has for it.
+pub fn find_transcriber(entries: [Entry], requested: str, provider_id: str, now_ms: i64) -> Option<u64> {
+    let (provider, name) = split(requested)
+    if provider is .Some(id) && id != provider_id { return .None }
+    for i in 0..entries.len() {
+        let e: view Entry = entries[i]
+        if e.transcribes && e.provider_id == provider_id && (e.is_called(name) || e.external_id == name) && e.is_active(now_ms) { return .Some(i) }
+    }
+    .None
+}
+
+/// `findTranscriptionSessionMapping`: the mapping of a session that only transcribes.
+pub fn find_transcription_session(entries: [Entry], requested: str, now_ms: i64) -> Option<u64> {
+    let (provider, name) = split(requested)
+    for i in 0..entries.len() {
+        let e: view Entry = entries[i]
+        if e.transcribes && e.is_called(name) && is_from(e, provider) && e.is_active(now_ms) { return .Some(i) }
+    }
+    .None
+}
+
+/// `listRealtimeTranscriptionMappings`: every active one of a provider.
+pub fn transcribers(entries: [Entry], provider_id: str, now_ms: i64) -> Vec<Entry> {
+    let found: Vec<Entry> = []
+    for e in entries { if e.transcribes && e.provider_id == provider_id && e.is_active(now_ms) { found.push(e.clone()) } }
+    found
+}

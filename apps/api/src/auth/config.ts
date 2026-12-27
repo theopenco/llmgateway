@@ -46,6 +46,10 @@ import {
 	rememberProviderSignIn,
 } from "@/lib/recent-provider-sign-in.js";
 import { parseReferralCookie } from "@/lib/referral-cookie.js";
+import {
+	asksForNewsletter,
+	sendRequestedNewsletter,
+} from "@/lib/signup-newsletter.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
 import {
@@ -913,6 +917,17 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					state: { attributes: { maxAge: 10 * 60 } },
 				},
 			},
+			user: {
+				additionalFields: {
+					newsletterRequestedFor: {
+						type: "string",
+						required: false,
+						// Only the create hook below sets it.
+						input: false,
+						returned: false,
+					},
+				},
+			},
 			databaseHooks: {
 				user: {
 					create: {
@@ -922,24 +937,30 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 						// ID-token sign-in on /sign-in/social. SSO provisioning and
 						// creations outside an auth route are exempt.
 						before: async (
-							_user: unknown,
+							user: { email: string },
 							ctx?: {
 								path?: string;
+								body?: unknown;
 								headers?: Headers;
 								request?: Request;
 							} | null,
 						) => {
+							// Stored with the new account itself, so a taken email costs
+							// and changes nothing.
+							const accepted = asksForNewsletter(ctx?.path, ctx?.body)
+								? { data: { newsletterRequestedFor: user.email } }
+								: undefined;
 							if (
 								process.env.NODE_ENV === "development" ||
 								!isSelfServeSignupMethod(resolveSignupMethod(ctx?.path))
 							) {
-								return;
+								return accepted;
 							}
 							const ipAddress = getClientIpFromHeaders(
 								ctx?.headers ?? ctx?.request?.headers,
 							);
 							if (!ipAddress) {
-								return;
+								return accepted;
 							}
 							const result = await recordAccountCreationForIp(ipAddress);
 							if (!result.allowed) {
@@ -950,6 +971,7 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 								});
 								throw accountCreationLimitError(result.retryAfterSeconds);
 							}
+							return accepted;
 						},
 						// Counted here, not in the browser: the client event is lost
 						// to blockers and OAuth redirects. The user id joins it to the
@@ -1226,6 +1248,8 @@ If you didn't request this, you can safely ignore this email. Your password won'
 							},
 							request?: Request,
 						) => {
+							sendRequestedNewsletter(user.id);
+
 							// The email is now proven to belong to this user, so honor any
 							// team invitations that were waiting on the address. The next
 							// sign-in tries again if this fails; the steps below run once.
@@ -1682,6 +1706,7 @@ The LLM Gateway Team`.trim();
 							blockReason: true,
 							name: true,
 							email: true,
+							newsletterRequestedFor: true,
 						},
 					});
 
@@ -1874,6 +1899,13 @@ The LLM Gateway Team`.trim();
 						logger.info("Automatically verified email for SSO user", {
 							userId,
 						});
+					}
+
+					// Self-hosted sign-ups, which confirm no address, an address
+					// confirmed just above, and what an earlier confirmation could not
+					// send. An unconfirmed address of a hosted account gets nothing.
+					if (dbUser?.newsletterRequestedFor) {
+						sendRequestedNewsletter(userId);
 					}
 
 					// Auto-accept pending team invites once the email is trustworthy:

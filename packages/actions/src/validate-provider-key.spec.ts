@@ -8,6 +8,7 @@ import {
 } from "@llmgateway/models";
 import { getProviderModelKind } from "@llmgateway/shared";
 
+import { probeProviderKeyModel } from "./probe-provider-key-model.js";
 import { managedCredentialValidationOptions } from "./provider-key/managed.js";
 import {
 	getPinnedValidationModel,
@@ -30,6 +31,9 @@ describe("getPinnedValidationModel", () => {
 		).toBe("ocr");
 		expect(getPinnedValidationModel("typesafe", "jev-1.13.0")?.kind).toBe(
 			"decision",
+		);
+		expect(getPinnedValidationModel("aws-bedrock", "rerank-v1")?.kind).toBe(
+			"rerank",
 		);
 	});
 });
@@ -756,6 +760,253 @@ describe("validateProviderKey model-specific probes", () => {
 
 		expect(seen.size).toBeGreaterThan(0);
 		expect(fetchMock).toHaveBeenCalledTimes(seen.size);
+	});
+});
+
+describe("rerank model probe", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	const query = "What is the capital of France?";
+	const documents = [
+		"Berlin is the capital of Germany.",
+		"Paris is the capital of France.",
+	];
+	const ranking = {
+		results: [
+			{ index: 1, relevance_score: 0.9 },
+			{ index: 0, relevance_score: 0 },
+		],
+	};
+	const mockAnswer = (body: string, status = 200) =>
+		vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async () => new Response(body, { status }));
+
+	it.each([
+		{
+			provider: "aws-bedrock" as const,
+			model: "rerank-v1",
+			answer: ranking,
+			url: "https://bedrock-runtime.us-west-2.amazonaws.com/model/amazon.rerank-v1:0/invoke",
+			body: { query, documents },
+		},
+		{
+			provider: "cohere" as const,
+			model: "rerank-v5.0-fast",
+			answer: ranking,
+			url: "https://api.cohere.com/v1/rerank",
+			body: { model: "rerank-v5.0-fast", query, documents },
+		},
+		{
+			provider: "deepinfra" as const,
+			model: "nemotron-3.5-rerank-8b",
+			answer: { scores: [-4.2, 3.1] },
+			url: "https://api.deepinfra.com/v1/inference/nvidia/Nemotron-3.5-Rerank-8B-BF16",
+			body: { queries: [query], documents },
+		},
+		{
+			provider: "prime-intellect" as const,
+			model: "qwen3-reranker-8b",
+			answer: ranking,
+			url: "https://api.pinference.ai/api/v1/rerank",
+			body: { model: "qwen/qwen3-reranker-8b", query, documents },
+		},
+	])(
+		"passes $provider when it ranks every document",
+		async ({ provider, model, answer, url, body }) => {
+			const fetchMock = mockAnswer(JSON.stringify(answer));
+
+			expect(
+				await probeProviderKeyModel({
+					provider,
+					token: "test-token",
+					modelId: model,
+				}),
+			).toEqual({
+				model,
+				inCatalog: true,
+				valid: true,
+				statusCode: undefined,
+				error: undefined,
+			});
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			const [calledUrl, init] = fetchMock.mock.calls[0];
+			expect(calledUrl).toBe(url);
+			expect(JSON.parse(String(init?.body))).toEqual(body);
+			expect(new Headers(init?.headers).get("authorization")).toBe(
+				"Bearer test-token",
+			);
+		},
+	);
+
+	it("probes the model's own region for a Bedrock key in another region", async () => {
+		const fetchMock = mockAnswer(JSON.stringify(ranking));
+
+		await probeProviderKeyModel({
+			provider: "aws-bedrock",
+			token: "test-token",
+			modelId: "rerank-v1",
+			validationOptions: { aws_bedrock_region: "eu" },
+		});
+
+		expect(fetchMock.mock.calls[0][0]).toContain("bedrock-runtime.us-west-2.");
+	});
+
+	it.each([
+		["an empty body", "aws-bedrock", "rerank-v1", ""],
+		["no results", "aws-bedrock", "rerank-v1", "{}"],
+		[
+			"a missing document",
+			"aws-bedrock",
+			"rerank-v1",
+			JSON.stringify({ results: ranking.results.slice(1) }),
+		],
+		[
+			"a repeated document",
+			"aws-bedrock",
+			"rerank-v1",
+			JSON.stringify({ results: [ranking.results[0], ranking.results[0]] }),
+		],
+		[
+			"every document plus a repeated one",
+			"aws-bedrock",
+			"rerank-v1",
+			JSON.stringify({ results: [...ranking.results, ranking.results[0]] }),
+		],
+		[
+			"a score that is no number",
+			"deepinfra",
+			"qwen3-reranker-8b",
+			JSON.stringify({ scores: [null, 1] }),
+		],
+		[
+			"a missing score",
+			"aws-bedrock",
+			"rerank-v1",
+			JSON.stringify({ results: [{ index: 0 }, { index: 1 }] }),
+		],
+		[
+			"too few scores",
+			"deepinfra",
+			"qwen3-reranker-8b",
+			JSON.stringify({ scores: [0.5] }),
+		],
+	])("fails on %s", async (_name, provider, modelId, body) => {
+		mockAnswer(body);
+
+		expect(
+			await probeProviderKeyModel({ provider, token: "test-token", modelId }),
+		).toMatchObject({
+			valid: false,
+			statusCode: 200,
+			error: "The provider answered without a valid ranking",
+		});
+	});
+
+	it.each([
+		["aws-bedrock", "rerank-v1", "model/amazon.rerank-v1:0/invoke"],
+		["deepinfra", "qwen3-reranker-4b", "v1/inference/Qwen/Qwen3-Reranker-4B"],
+		["cohere", "rerank-v5.0-pro", "v1/rerank"],
+	])("probes %s at the key's own base URL", async (provider, modelId, path) => {
+		const fetchMock = mockAnswer(JSON.stringify(ranking));
+
+		await probeProviderKeyModel({
+			provider,
+			token: "test-token",
+			modelId,
+			validationOptions: {
+				env_config: { baseUrl: "https://rerank.example.com/base/" },
+			},
+		});
+
+		expect(fetchMock.mock.calls[0][0]).toBe(
+			`https://rerank.example.com/base/${path}`,
+		);
+	});
+
+	it("tries once and logs neither the key nor the answer", async () => {
+		const logs = (["debug", "info", "warn", "error"] as const).map((level) =>
+			vi.spyOn(logger, level).mockImplementation(() => {}),
+		);
+		const fetchMock = mockAnswer('{"results":"answer for secret-test-token"}');
+
+		await probeProviderKeyModel({
+			provider: "cohere",
+			token: "secret-test-token",
+			modelId: "rerank-v5.0-pro",
+		});
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const logged = JSON.stringify(logs.flatMap((log) => log.mock.calls));
+		expect(logged).toContain("no valid ranking");
+		expect(logged).not.toContain("secret-test-token");
+		expect(logged).not.toContain("answer for");
+	});
+
+	it("reports a probe that ran out of time as failed", async () => {
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			async (_url, init) =>
+				await new Promise<Response>((_resolve, reject) => {
+					init?.signal?.addEventListener("abort", () =>
+						reject(init.signal?.reason as Error),
+					);
+				}),
+		);
+
+		const result = await probeProviderKeyModel({
+			provider: "aws-bedrock",
+			token: "test-token",
+			modelId: "rerank-v1",
+			abortSignal: AbortSignal.timeout(10),
+		});
+
+		expect(result).toMatchObject({ inCatalog: true, valid: false });
+		expect(result.error).toMatch(/time|answer/i);
+	});
+
+	it("reports the provider's own error, without the key", async () => {
+		mockAnswer(
+			JSON.stringify({ message: "Key secret-test-token has no access" }),
+			403,
+		);
+
+		const result = await probeProviderKeyModel({
+			provider: "aws-bedrock",
+			token: "secret-test-token",
+			modelId: "rerank-v1",
+		});
+
+		expect(result).toMatchObject({ valid: false, statusCode: 403 });
+		expect(result.error).toContain("has no access");
+		expect(result.error).not.toContain("secret-test-token");
+	});
+
+	it("probes every active rerank mapping", async () => {
+		mockAnswer(JSON.stringify({ ...ranking, scores: [0, 0.9] }));
+		const probed: string[] = [];
+
+		for (const model of models) {
+			for (const mapping of model.providers as readonly ProviderModelMapping[]) {
+				if (
+					!mapping.rerank ||
+					(mapping.deactivatedAt && new Date() >= mapping.deactivatedAt)
+				) {
+					continue;
+				}
+				const key = `${mapping.providerId}/${model.id}`;
+				const result = await probeProviderKeyModel({
+					provider: mapping.providerId,
+					token: "test-token",
+					modelId: model.id,
+				});
+				expect(result, key).toMatchObject({ valid: true });
+				probed.push(key);
+			}
+		}
+
+		expect(probed.length).toBeGreaterThan(0);
 	});
 });
 

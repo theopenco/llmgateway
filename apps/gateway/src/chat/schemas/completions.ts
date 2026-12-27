@@ -221,6 +221,10 @@ export const completionsRequestSchema = z.object({
 					description:
 						"Prompt-cache breakpoint for the Anthropic `tool_result` block this tool message becomes. The OpenAI tool message shape has nowhere to carry it, so it rides here. Applied on the Anthropic Messages API only and stripped for every other provider.",
 				}),
+			loads_tools: z.array(z.string()).optional().openapi({
+				description:
+					"Names of tools in `tools` that become available only after this message, so adding them mid-conversation keeps the cached prefix. Applied where the provider supports it; elsewhere the tools are available from the start.",
+			}),
 		}),
 	),
 	temperature: z

@@ -1,0 +1,44 @@
+/// The statements of `account_queries.blood`, against golden/services/queries.mjs.
+namespace gateway.data_tests
+
+priv fn build_account(case: std.json.DocNode) -> gateway.queries.Query fails { Broken } {
+    let set = field(case, "set")?
+    match string(case, "name")? {
+        "end_user_session" => {
+            // The fingerprints stand between the two fixed parameters and the limit.
+            let params = field(case, "params")?
+            let hashes: Vec<str> = []
+            for i in 2..(params.len() - 1) { if params.at(i) is .Some(hash) { hashes.push(hash.as_str() ?? "") } }
+            gateway.queries.end_user_session(hashes)
+        },
+        "wallet" => gateway.queries.wallet(string(set, "wallet")?),
+        "wallet_fresh" => gateway.queries.wallet_fresh(string(set, "wallet")?),
+        _ => gateway.queries.provider_claims(),
+    }
+}
+
+test "the statements about end users equal drizzle's" {
+    provide { std.sys.Host } {
+        let doc = golden("accounts")?
+        let version = string(golden("queries")?.root(), "version")?
+        let cases = field(doc.root(), "queries")?
+        let each = cases.elems()
+        let checked: u64 = 0
+        while each.next(cases) is .Some(case) {
+            let q = build_account(case)?
+            assert q.sql == string(case, "sql")?
+            assert param_json(q.params) == json(field(case, "params")?)
+            if field(case, "coalesce")?.as_str() is .Some(name) { assert q.coalesce == name }
+            assert command_json(gateway.queries.read_command(q, version)) == json(field(case, "read")?)
+            let rows = string(case, "rowsJson")?
+            assert commands_json(gateway.queries.write_commands(q, version, rows, integer(case, "now")?)) == json(field(case, "put")?)
+            checked += 1
+        }
+        assert checked == 7
+        // One place in the row for every name.
+        let columns = gateway.queries.END_USER_SESSION_COLUMNS
+        assert columns.len() == 92
+        assert columns[19] == "api_key.id"
+        assert columns[91] == "project.period_usage_duration_unit"
+    }
+}
