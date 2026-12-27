@@ -163,6 +163,7 @@ import {
 import { checkProviderCostAlerts } from "./services/provider-cost-alerts.js";
 import { syncProviderKeyModels } from "./services/provider-key-model-sync.js";
 import { tearDownPendingProviderKeys } from "./services/provider-key-teardown.js";
+import { purgeDeletedProjectResponses } from "./services/responses-archive-purge.js";
 import { runRoutingBaselineBackfillStep } from "./services/routing-baseline-backfill.js";
 import {
 	cleanupExpiredSignInRecords,
@@ -224,6 +225,8 @@ const alertTable = tables.creditBalanceAlert;
 // Provider-key statuses that can still spend, so the spend fuse covers them.
 const SPEND_FUSE_STATUSES = ["active", "pending_deletion"] as const;
 const DATA_RETENTION_LOCK_KEY = "data_retention_cleanup";
+const RESPONSES_PURGE_LOCK_KEY = "responses_archive_purge";
+const RESPONSES_PURGE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const MODEL_HISTORY_RETENTION_LOCK_KEY = "model_history_retention_cleanup";
 const END_USER_SESSION_CLEANUP_LOCK_KEY = "end_user_session_cleanup";
 const API_KEY_EXPIRATION_LOCK_KEY = "api_key_expiration";
@@ -3686,6 +3689,7 @@ async function runGlobalStatsLoop() {
 async function runDataRetentionLoop() {
 	activeLoops++;
 	const interval = (process.env.NODE_ENV === "production" ? 300 : 60) * 1000; // 5 minutes in prod, 1 minute in dev
+	let nextResponsesPurgeAt = 0;
 	logger.info(
 		`Starting data retention loop (interval: ${interval / 1000} seconds)...`,
 	);
@@ -3722,6 +3726,21 @@ async function runDataRetentionLoop() {
 				} catch (error) {
 					logger.error(
 						"Error deleting expired sign-in records",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
+					// Lists the bucket once per deleted project, so once a day is enough.
+					if (
+						Date.now() >= nextResponsesPurgeAt &&
+						(await acquireLock(RESPONSES_PURGE_LOCK_KEY))
+					) {
+						await purgeDeletedProjectResponses(new Date(), isStopRequested);
+						nextResponsesPurgeAt = Date.now() + RESPONSES_PURGE_INTERVAL_MS;
+					}
+				} catch (error) {
+					logger.error(
+						"Error purging stored responses of deleted projects",
 						error instanceof Error ? error : new Error(String(error)),
 					);
 				}

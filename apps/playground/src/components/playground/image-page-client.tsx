@@ -23,6 +23,7 @@ import {
 	useImageHistory,
 	useSaveImageHistory,
 } from "@/hooks/usePlaygroundHistory";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import {
 	useStudioSelection,
 	replaceStudioItem,
@@ -101,6 +102,7 @@ export default function ImagePageClient({
 	initialServiceTierPreference,
 }: ImagePageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 
 	const posthog = usePostHog();
 	const config = useAppConfig();
@@ -721,7 +723,7 @@ export default function ImagePageClient({
 								? error.message
 								: "Image generation failed";
 						if (generationIdRef.current === generationId) {
-							toast.error(result.error);
+							toast.error(refusalText(result.error));
 						}
 					}
 					setActiveItems((current) =>
@@ -820,6 +822,7 @@ export default function ImagePageClient({
 			selectedOrganization?.role,
 			selectedProject?.id,
 			formSelection,
+			refusalText,
 			isChatPlanContext,
 			chatPlanSubscribed,
 		],

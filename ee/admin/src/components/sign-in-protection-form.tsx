@@ -77,7 +77,8 @@ const fields: {
 	},
 	{
 		key: "unverifiedKeys",
-		label: "Unverified accounts: requests on their existing API keys",
+		label:
+			"Unverified accounts: requests on their existing API keys and in the Lounge",
 		options: {
 			off: "Keep working (default)",
 			monitor: "Monitor — log what would be refused",

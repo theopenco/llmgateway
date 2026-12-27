@@ -18,6 +18,26 @@ export async function getDailyVerificationScope() {
 	return data ?? null;
 }
 
+export async function getResponsesArchive() {
+	const $api = await createServerApiClient();
+	const { data, error, response } = await $api.GET(
+		"/admin/settings/responses-archive",
+	);
+	if (isSessionRejected(response)) {
+		return null;
+	}
+	if (!response.ok || !data) {
+		throw new Error(
+			apiErrorMessage(
+				error,
+				"Failed to load the stored responses setting",
+				response,
+			),
+		);
+	}
+	return data;
+}
+
 export async function getBlockedSignupCountries() {
 	const $api = await createServerApiClient();
 	const { data } = await $api.GET("/admin/settings/blocked-signup-countries");

@@ -74,6 +74,9 @@ async function isHeldBack(
 	);
 }
 
+/** A slow request is checked twice, but its action is logged once. */
+const loggedRequests = new WeakSet<Context>();
+
 /**
  * Refuses an account action (403) while the admin setting holds this account
  * back, or only logs it while the setting monitors. The log names who, where
@@ -92,6 +95,10 @@ export async function assertMayAct(
 	if (verdict === "allow" || !(await isHeldBack(user.id, keyOrganizationId))) {
 		return;
 	}
+	if (verdict === "monitor" && loggedRequests.has(c)) {
+		return;
+	}
+	loggedRequests.add(c);
 	const route = routePattern(c);
 	logger.warn("Action of an unverified account", {
 		userId: user.id,
@@ -333,6 +340,7 @@ async function readJsonObject(c: Context): Promise<Body> {
 async function isExempt(
 	c: Context,
 	routes: ReturnType<typeof compile>,
+	atBodyEnd = false,
 ): Promise<boolean> {
 	if (READ_METHODS.has(c.req.method)) {
 		return true;
@@ -341,17 +349,24 @@ async function isExempt(
 		({ method, pattern }) =>
 			method === c.req.method && pattern.test(c.req.path),
 	);
-	return (
-		route !== undefined && (!route.when || route.when(await readJsonObject(c)))
-	);
+	if (!route?.when) {
+		return route !== undefined;
+	}
+	// Reading the body from its own end would wait forever. No account loses its
+	// verification, so the check at the start waits for this body and decides.
+	return atBodyEnd || route.when(await readJsonObject(c));
 }
 
-/** The gate in front of every session route. */
+/**
+ * The gate in front of every session route. `atBodyEnd` marks the repeated check
+ * of a slow request, which cannot read the body.
+ */
 export async function assertMayCallRoute(
 	c: Context,
 	user: AccountVerification,
+	{ atBodyEnd = false } = {},
 ): Promise<void> {
-	if (!user.emailVerified && !(await isExempt(c, exemptRoutes))) {
+	if (!user.emailVerified && !(await isExempt(c, exemptRoutes, atBodyEnd))) {
 		await assertMayAct(c, user);
 	}
 }

@@ -21,6 +21,7 @@ import {
 	useUpdateVideoHistory,
 	useVideoHistory,
 } from "@/hooks/usePlaygroundHistory";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import {
 	useStudioSelection,
 	replaceStudioItem,
@@ -156,6 +157,7 @@ export default function VideoPageClient({
 	initialModelPreference,
 }: VideoPageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 	const posthog = usePostHog();
 	const config = useAppConfig();
 	const fetchClient = useFetchClient();
@@ -1161,7 +1163,7 @@ export default function VideoPageClient({
 					}
 					const errorMessage =
 						error instanceof Error ? error.message : "Video generation failed";
-					toast.error(errorMessage);
+					toast.error(refusalText(errorMessage));
 					updateGalleryModel(itemId, slot, {
 						isLoading: false,
 						error: errorMessage,
@@ -1268,6 +1270,7 @@ export default function VideoPageClient({
 			selectedOrganization?.role,
 			selectedProject?.id,
 			formSelection,
+			refusalText,
 			isChatPlanContext,
 			chatPlanSubscribed,
 			pathname,

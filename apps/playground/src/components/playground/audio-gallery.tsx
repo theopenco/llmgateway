@@ -1,10 +1,11 @@
 "use client";
 
-import { AlertCircle, AudioLines, Download } from "lucide-react";
+import { AudioLines, Download } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { memo, useEffect, useState } from "react";
 
 import { Audio } from "@/components/ai-elements/audio";
+import { ModelError } from "@/components/playground/model-error";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -156,10 +157,7 @@ function SingleModeItem({ item }: { item: AudioGalleryItem }) {
 				</span>
 			</div>
 			{model.error ? (
-				<div className="flex items-center gap-2 p-4 rounded-lg border border-destructive/50 bg-destructive/5">
-					<AlertCircle className="h-4 w-4 text-destructive shrink-0" />
-					<p className="text-sm text-destructive">{model.error}</p>
-				</div>
+				<ModelError message={model.error} />
 			) : model.isLoading ? (
 				<LoadingSkeleton />
 			) : model.audio ? (
@@ -208,10 +206,7 @@ function ComparisonModeItem({ item }: { item: AudioGalleryItem }) {
 							{model.voice ? " · " + model.voice : ""}
 						</Badge>
 						{model.error ? (
-							<div className="flex items-center gap-2 p-4 rounded-lg border border-destructive/50 bg-destructive/5">
-								<AlertCircle className="h-4 w-4 text-destructive shrink-0" />
-								<p className="text-sm text-destructive">{model.error}</p>
-							</div>
+							<ModelError message={model.error} />
 						) : model.isLoading ? (
 							<LoadingSkeleton />
 						) : model.audio ? (
