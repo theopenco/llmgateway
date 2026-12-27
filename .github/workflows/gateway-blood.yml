@@ -95,6 +95,10 @@ jobs:
         with:
           images: ${{ env.IMAGE }}
 
+      # What the health endpoints say, as in the other images of the same push.
+      - name: Name the version
+        run: echo "APP_VERSION=v0.0.0-$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v7.4.0
@@ -104,6 +108,7 @@ jobs:
           target: gateway-blood
           platforms: linux/${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: APP_VERSION=${{ env.APP_VERSION }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-linux-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache-linux-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true

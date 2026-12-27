@@ -245,6 +245,8 @@ EXPOSE 80
 ENV PORT=80
 ENV NODE_ENV=production
 ENV GATEWAY_CATALOGUE=/app/catalogue.json
+ARG APP_VERSION=v0.0.0-unknown
+ENV APP_VERSION=$APP_VERSION
 ENTRYPOINT ["/tini", "--"]
 CMD ["/app/gateway"]
 
