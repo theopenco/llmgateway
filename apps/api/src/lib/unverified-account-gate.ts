@@ -333,6 +333,7 @@ async function readJsonObject(c: Context): Promise<Body> {
 async function isExempt(
 	c: Context,
 	routes: ReturnType<typeof compile>,
+	atBodyEnd = false,
 ): Promise<boolean> {
 	if (READ_METHODS.has(c.req.method)) {
 		return true;
@@ -341,17 +342,24 @@ async function isExempt(
 		({ method, pattern }) =>
 			method === c.req.method && pattern.test(c.req.path),
 	);
-	return (
-		route !== undefined && (!route.when || route.when(await readJsonObject(c)))
-	);
+	if (!route?.when) {
+		return route !== undefined;
+	}
+	// Reading the body from its own end would wait forever. The check at the
+	// start of the request is waiting for this body and decides with it.
+	return atBodyEnd || route.when(await readJsonObject(c));
 }
 
-/** The gate in front of every session route. */
+/**
+ * The gate in front of every session route. `atBodyEnd` marks the repeated check
+ * of a slow request, which cannot read the body.
+ */
 export async function assertMayCallRoute(
 	c: Context,
 	user: AccountVerification,
+	{ atBodyEnd = false } = {},
 ): Promise<void> {
-	if (!user.emailVerified && !(await isExempt(c, exemptRoutes))) {
+	if (!user.emailVerified && !(await isExempt(c, exemptRoutes, atBodyEnd))) {
 		await assertMayAct(c, user);
 	}
 }
