@@ -770,10 +770,12 @@ priv fn recover(w: World, seat: u64) needs { Host } {
     let_go(w, held)
     gateway.respond_background.take_over(w, seat)
     if held.is_counted { w.count_out() }
+    // Each by itself: a group is sent again as a whole when Redis breaks off, and some of these take from a count.
     for commands in [held.slots, held.owed] {
-        if commands.is_empty() { continue }
-        w.begin()
-        let _ = w.later.send(.Redis(commands.clone()))
+        for command in commands {
+            w.begin()
+            let _ = w.later.send(.Redis([command.clone()]))
+        }
     }
     if held.transaction is .Some(open) { w.take_back(open) }
     if held.asking is .Some(key) { answer_waiting(w, key, .None) }

@@ -246,7 +246,7 @@ pub fn count_call(d: gateway.desk.Desk, id: str, model: str, status: u64, text: 
         }
     }
     let hour = gateway.desk.now_ms(d) / 3_600_000
-    gateway.desk.later(d, .Redis([["hincrby", CALLS_KEY.clone(), "$hour|$id|$outcome|$model", "1"], ["expire", CALLS_KEY.clone(), "604800"]]))
+    gateway.desk.later(d, .Counts([["hincrby", CALLS_KEY.clone(), "$hour|$id|$outcome|$model", "1"], ["expire", CALLS_KEY.clone(), "604800"]]))
 }
 
 /// `reportContentFilterCredentialResult`. Customers say how the shared keys fare; a key of ours has nobody else to do so.

@@ -1510,7 +1510,13 @@ pub fn leave(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
             },
             .Count(commands) => {
                 for i in 0..commands.len() {
-                    if i + 1 == commands.len() { gateway.chat.command(mut r, f, commands[i].clone(), gateway.chat.COUNT_REPLY) } else { gateway.chat.send(mut r, commands[i].clone()) }
+                    let waiter = if i + 1 == commands.len() {
+                        gateway.chat.waiter_of(mut r, f, gateway.chat.COUNT_REPLY)
+                    } else {
+                        gateway.redis_mux.Waiter { kind: gateway.reads.IGNORE, lasts: true }
+                    }
+                    waiter.follows = i > 0
+                    r.redis.push(commands[i], waiter)
                 }
                 if !commands.is_empty() { return }
                 break

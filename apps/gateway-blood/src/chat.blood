@@ -991,6 +991,11 @@ pub fn goes_on(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.s
 /// Sends a command the request does not wait for.
 pub fn send(mut r: gateway.server.Reactor, args: Vec<str>) { r.redis.push(args, gateway.redis_mux.Waiter { kind: gateway.reads.IGNORE, lasts: true }) }
 
+/// The same for commands that count something together, see [[count]].
+pub fn send_counts(mut r: gateway.server.Reactor, commands: Vec<Vec<str>>) {
+    for i in 0..commands.len() { r.redis.push(commands[i], gateway.redis_mux.Waiter { kind: gateway.reads.IGNORE, lasts: true, follows: i > 0 }) }
+}
+
 pub fn refuse(mut c: Chat, move refusal: gateway.auth.Refusal) { if c.refusal is .None { c.refusal = .Some(refusal) } }
 
 pub fn to(r: gateway.server.Reactor, mut c: Chat, step: Step) {

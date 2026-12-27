@@ -220,5 +220,5 @@ pub fn note(mut r: gateway.server.Reactor, c: gateway.chat.Chat, finish_reason: 
         output_tokens: (usage.completion_tokens ?? 0).to_i64(),
         extended: (usage.cache_write_1h_tokens ?? 0) > 0,
     }
-    for args in session.after(served, r.now_ms) { gateway.chat.send(mut r, args) }
+    gateway.chat.send_counts(mut r, session.after(served, r.now_ms))
 }
