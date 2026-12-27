@@ -1,0 +1,80 @@
+/// What time in a Live session costs: the port of apps/gateway/src/realtime/live-pricing.ts.
+namespace gateway.realtime_live_pricing
+
+/// Billable seconds since the session began, split into those it was active and those it was paused.
+@derive(Copy)
+pub struct Usage {
+    pub seconds: f64 = 0.0,
+    pub active: f64 = 0.0,
+    pub paused: f64 = 0.0,
+}
+
+/// Seconds not charged yet.
+@derive(Copy)
+pub struct Increment {
+    pub active: f64,
+    pub paused: f64,
+}
+
+pub struct Prices {
+    pub active_hour: Option<str> = .None,
+    pub standby_hour: Option<str> = .None,
+}
+
+priv enum Reading { Absent, Broken, Whole(f64) }
+
+priv fn read_seconds(node: Option<std.json.DocNode>) -> Reading {
+    let .Some(found) = node else { return .Absent }
+    if found.is_null() { return .Absent }
+    let .Some(n) = found.as_f64() else { return .Broken }
+    if n < 0.0 || n.floor() != n { .Broken } else { .Whole(n) }
+}
+
+priv fn refused(reason: str) -> gateway.realtime_pricing.Unpriceable {
+    gateway.realtime_pricing.Unpriceable { reason: reason.clone() }
+}
+
+/// `normalizeLiveUsage`: a split that does not add up is refused, one side of it alone is completed.
+pub fn normalize(raw: Option<std.json.DocNode>) -> Usage fails { gateway.realtime_pricing.Unpriceable } {
+    let .Some(usage) = raw else { fail refused("missing usage object") }
+    if !usage.is_object() { fail refused("missing usage object") }
+    let total = read_seconds(usage.get("seconds"))
+    let active = read_seconds(usage.get("active_seconds"))
+    let paused = read_seconds(usage.get("paused_seconds"))
+    if total is .Absent { fail refused("missing seconds") }
+    if active is .Broken || paused is .Broken { fail refused("malformed seconds") }
+    let .Whole(seconds) = total else { fail refused("malformed seconds") }
+    let standing: f64 = if paused is .Whole(n) { n } else if active is .Whole(n) { seconds - n } else { 0.0 }
+    let running: f64 = if active is .Whole(n) { n } else { seconds - standing }
+    if standing < 0.0 || running < 0.0 || running + standing != seconds { fail refused("usage breakdown does not match seconds") }
+    Usage { seconds, active: running, paused: standing }
+}
+
+/// `liveUsageIncrement`. The total decides; the paused share can never exceed it.
+pub fn Usage.beyond(usage: Usage, billed: Usage) -> Increment {
+    let total = std.num.max(0.0, usage.seconds - billed.seconds)
+    let paused = std.num.min(total, std.num.max(0.0, usage.paused - billed.paused))
+    Increment { active: total - paused, paused }
+}
+
+/// `priceLiveUsage`: the total, before any discount.
+pub fn price(increment: Increment, prices: Prices) -> gateway.scores.Num fails { gateway.realtime_pricing.Unpriceable } {
+    let .Some(active) = price_seconds(increment.active, prices.active_hour) else { fail refused("no price configured for active time") }
+    let .Some(standby) = price_seconds(increment.paused, prices.standby_hour) else { fail refused("no price configured for standby time") }
+    active.plus(standby)
+}
+
+priv fn price_seconds(seconds: f64, hour: Option<str>) -> Option<gateway.scores.Num> {
+    if seconds == 0.0 { return .Some(gateway.scores.ZERO) }
+    let .Some(text) = hour else { return .None }
+    let .Some(each) = gateway.scores.Num.parse(text) else { return .None }
+    .Some(gateway.realtime_transcription.per_hour(seconds, each))
+}
+
+/// The prices a mapping has, as the log row keeps them.
+pub fn Prices.list(p: Prices) -> Vec<(str, str)> {
+    let list: Vec<(str, str)> = []
+    gateway.realtime_transcription.add_price(mut list, "activeHour", p.active_hour)
+    gateway.realtime_transcription.add_price(mut list, "standbyHour", p.standby_hour)
+    list
+}

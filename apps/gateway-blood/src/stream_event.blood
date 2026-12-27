@@ -1,0 +1,890 @@
+/// One event of an OpenAI-shaped stream: checked, written for the client and counted. Mirrors
+/// `transformOpenaiStreaming` and the parts of `transformStreamingToOpenai` and `chat.ts` around it.
+namespace gateway.stream
+
+/// Checks, writes and accounts for one event. Answers whether it was plain text that a [[Template]]
+/// may stand for. `is_flat` marks an event [[unflatten]] has put into shape.
+priv fn parsed_event(mut s: Stream, root: std.json.DocNode, is_flat: bool, mut out: std.bytes.Bytes, mut holes: Holes) -> bool fails { gateway.completion.Fault } {
+    if s.traits.reads_sources && root.is_object() && root.get("web_search") is .Some(list) && list.is_array() && list.len() > 0 {
+        let sources = sources_in(list)
+        if sources.len() > 0 {
+            let unlisted = list_of(root) is .None && !gateway.completion.is_truthy(root.get("usage"))
+            let sourced = std.bytes.Bytes.new()
+            if unlisted {
+                let doc = std.json.Doc.parse_bytes(unflatten(s, root)) catch { std.json.Bad { .. } => fail .Unsupported }
+                sourced = with_sources(doc.root(), sources)
+            } else {
+                sourced = with_sources(root, sources)
+            }
+            let whole = std.json.Doc.parse_bytes(sourced) catch { std.json.Bad { .. } => fail .Unsupported }
+            return take_event(mut s, whole.root(), is_flat || unlisted, mut out, mut holes)?
+        }
+    }
+    take_event(mut s, root, is_flat, mut out, mut holes)?
+}
+
+/// An event of chat completions in a stream of another API.
+pub fn add_chat_event(mut s: Stream, root: std.json.DocNode, mut out: std.bytes.Bytes) fails { gateway.completion.Fault } {
+    let holes = Holes {}
+    let _ = parsed_event(mut s, root, false, mut out, mut holes)?
+}
+
+/// The pages a search found, as citations without brackets around them.
+priv fn sources_in(list: std.json.DocNode) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        if !item.is_object() || !(item.get("link") is .Some(link) && link.is_str()) { continue }
+        gateway.search.push_source(mut out, item.get("link"), item.get("title"))
+    }
+    out
+}
+
+/// The event with `sources` behind the citations of its first choice, or in a choice of their own if it has none.
+priv fn with_sources(root: std.json.DocNode, sources: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(sources.len() + 256)
+    out.push_byte('{')
+    let first = true
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if !field.key_eq("choices") {
+            gateway.completion.push_value(mut out, field.value)
+            continue
+        }
+        if field.value.len() == 0 {
+            out.push_str("[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"annotations\":[")
+            out.push_bytes(sources)
+            out.push_str("]},\"finish_reason\":null}]")
+            continue
+        }
+        let choices = field.value.elems()
+        let index: u64 = 0
+        while choices.next(field.value) is .Some(choice) {
+            out.push_byte(if index == 0 { '[' } else { ',' })
+            if index == 0 { push_sourced_choice(mut out, choice, sources) } else { gateway.completion.push_value(mut out, choice) }
+            index += 1
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    out
+}
+
+priv fn push_sourced_choice(mut out: std.bytes.Bytes, choice: std.json.DocNode, sources: [u8]) {
+    out.push_byte('{')
+    let first = true
+    let fields = choice.fields()
+    while fields.next(choice) is .Some(field) {
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if field.key_eq("delta") { push_sourced_delta(mut out, choice, sources) } else { gateway.completion.push_value(mut out, field.value) }
+    }
+    if choice.get("delta") is .None {
+        gateway.completion.push_key(mut out, "delta", mut first)
+        push_sourced_delta(mut out, choice, sources)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_sourced_delta(mut out: std.bytes.Bytes, choice: std.json.DocNode, sources: [u8]) {
+    out.push_byte('{')
+    let first = true
+    if gateway.completion.present(choice, "delta") is .Some(delta) {
+        let own = delta.fields()
+        while own.next(delta) is .Some(field) {
+            if field.key_eq("annotations") { continue }
+            gateway.completion.push_key(mut out, field.key(), mut first)
+            gateway.completion.push_value(mut out, field.value)
+        }
+        if delta.get("role") is .None {
+            gateway.completion.push_key(mut out, "role", mut first)
+            out.push_str("\"assistant\"")
+        }
+        gateway.completion.push_key(mut out, "annotations", mut first)
+        out.push_byte('[')
+        if delta.get("annotations") is .Some(notes) && notes.is_array() {
+            let items = notes.elems()
+            while items.next(notes) is .Some(note) {
+                gateway.completion.push_value(mut out, note)
+                out.push_byte(',')
+            }
+        }
+    } else {
+        out.push_str("\"role\":\"assistant\",\"annotations\":[")
+    }
+    out.push_bytes(sources)
+    out.push_str("]}")
+}
+
+priv fn take_event(mut s: Stream, root: std.json.DocNode, is_flat: bool, mut out: std.bytes.Bytes, mut holes: Holes) -> bool fails { gateway.completion.Fault } {
+    if !root.is_object() { fail .Unsupported }
+    if s.traits.drops_filter_event && is_filter_event(root) { return false }
+    if s.proves_searches { s.web_searches = std.num.max(s.web_searches, gateway.search.reported(root)) }
+    // A typed event belongs to the Responses API, whichever API was asked.
+    if s.traits.knows_typed_events && gateway.completion.is_truthy(root.get("type")) {
+        gateway.responses.on_event(mut s, root, mut out)?
+        return false
+    }
+    // Events of that API count towards a good end wherever they come.
+    if root.get("type") is .Some(kind) && kind.is_str() { gateway.responses.note_event(mut s, root) }
+    let usage: Option<std.json.DocNode> = .None
+    let counts = gateway.types.Usage {}
+    if root.get("usage") is .Some(node) && gateway.completion.is_truthy(.Some(node)) {
+        counts = gateway.completion.read_usage(node, s.traits, true)?
+        usage = .Some(node)
+    }
+    let forwards_usage = if usage is .Some(node) { has_core_counts(node) } else { false }
+    let choices = list_of(root)
+    let is_listed = if choices is .Some(list) { list.len() > 0 } else { false }
+    if !is_listed && ((choices is .None && !forwards_usage) || has_flat_choice(root)) {
+        let doc = std.json.Doc.parse_bytes(unflatten(s, root)) catch { std.json.Bad { .. } => fail .Unsupported }
+        let had_failed = s.failed_reason is .Some(_)
+        let plain = take_event(mut s, doc.root(), true, mut out, mut holes)?
+        // The row shows the event as it came.
+        if !had_failed && s.failed_reason is .Some(_) { s.failed_event = gateway.completion.printed(root) }
+        return plain
+    }
+    let plain = usage is .None && s.usage.prompt_tokens is .None && s.usage.completion_tokens is .None && s.finish_reason is .None
+        && !s.heals && !s.traits.splits_thinking && !is_flat
+    if choices is .Some(list) {
+        plain = check_choices(mut s, list, root, is_flat)? && plain
+    } else {
+        plain = false
+    }
+    if s.traits.reads_service_tier {
+        let tier = gateway.completion.tier_in(root)
+        if tier != .Silent { s.served_tier = tier.name() }
+    }
+    if s.failed_reason is .Some(_) {
+        plain = false
+        // Nothing is left of an event whose choices have all failed, not even its counts.
+        if choices is .Some(list) && !forwards_usage && kept_choices(s, list) == 0 { return false }
+    }
+    // TypeScript looks for calls in the first choice alone. Only one is ever asked for.
+    if choices is .Some(list) && list.at(0) is .Some(choice) && has_calls(choice) && (!is_flat || s.traits.logs_client_calls)
+        && choice.get("delta") is .Some(delta) && delta.get("tool_calls") is .Some(calls) {
+        collect_calls(mut s, calls)?
+    }
+    if s.heals || s.traits.splits_thinking {
+        let json = std.bytes.Bytes.with_capacity(512)
+        push_event(s, root, choices, forwards_usage, mut json, mut holes)
+        send_reworked(mut s, json, mut out)
+    } else {
+        out.push_str("data: ")
+        push_event(s, root, choices, forwards_usage, mut out, mut holes)
+        push_id(mut s, mut out)
+        if choices is .Some(list) { collect(mut s, list) }
+    }
+    if choices is .Some(list) { note_reason(mut s, list, is_flat) }
+    if usage is .Some(node) {
+        count_usage(mut s, node, counts, forwards_usage)
+        note_count(mut s, counts.completion_tokens, counts.reasoning_tokens)
+    }
+    let has_counts = counts.prompt_tokens is .Some(_) || counts.completion_tokens is .Some(_)
+    if has_counts && counts.total_tokens is .None && s.usage.prompt_tokens is .Some(prompt) && s.usage.completion_tokens is .Some(completion) {
+        s.usage.total_tokens = .Some(prompt + completion)
+    }
+    if s.finish_reason is .Some(_) && s.failed_reason is .None { estimate(mut s) }
+    plain
+}
+
+/// The event Azure sends first: only what its filter made of the prompt.
+priv fn is_filter_event(root: std.json.DocNode) -> bool {
+    for key in ["type", "id", "object", "usage"] { if gateway.completion.is_truthy(root.get(key)) { return false } }
+    let .Some(choices) = root.get("choices") else { return true }
+    !gateway.completion.is_truthy(.Some(choices)) || (choices.is_array() && choices.len() == 0)
+}
+
+priv fn list_of(root: std.json.DocNode) -> Option<std.json.DocNode> from { root } {
+    let .Some(node) = root.get("choices") else { return .None }
+    if node.is_array() { .Some(node) } else { .None }
+}
+
+/// Whether an event without choices is one itself.
+priv fn has_flat_choice(root: std.json.DocNode) -> bool {
+    for key in ["finish_reason", "delta", "content", "tool_calls"] { if gateway.completion.is_truthy(root.get(key)) { return true } }
+    false
+}
+
+/// An event without choices, put into the usual shape the way TypeScript does.
+priv fn unflatten(s: Stream, root: std.json.DocNode) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"id\":")
+    if gateway.completion.present(root, "id") is .Some(id) { gateway.completion.push_value(mut out, id) } else { gateway.completion.push_generated_id(mut out, s.now_ms) }
+    out.push_str(",\"object\":\"chat.completion.chunk\",\"created\":")
+    if gateway.completion.present(root, "created") is .Some(created) { gateway.completion.push_value(mut out, created) } else { out.push_i64(s.now_ms / 1000) }
+    out.push_str(",\"model\":null,\"choices\":[{\"index\":")
+    if gateway.completion.present(root, "index") is .Some(index) { gateway.completion.push_value(mut out, index) } else { out.push_byte('0') }
+    out.push_str(",\"delta\":")
+    if root.get("delta") is .Some(delta) && gateway.completion.is_truthy(.Some(delta)) {
+        gateway.completion.push_value(mut out, delta)
+    } else {
+        out.push_str("{\"content\":")
+        if gateway.completion.present(root, "content") is .Some(content) { gateway.completion.push_value(mut out, content) } else { out.push_str("\"\"") }
+        out.push_str(",\"tool_calls\":")
+        if root.get("tool_calls") is .Some(calls) { gateway.completion.push_value(mut out, calls) } else { out.push_str("null") }
+        out.push_byte('}')
+    }
+    out.push_str(",\"finish_reason\":")
+    if root.get("finish_reason") is .Some(reason) { gateway.completion.push_value(mut out, reason) } else { out.push_str("null") }
+    out.push_str("}]")
+    if root.get("usage") is .Some(usage) {
+        out.push_str(",\"usage\":")
+        gateway.completion.push_value(mut out, usage)
+    }
+    out.push_byte('}')
+    out
+}
+
+/// Whether a usage object has both counts a client needs; without them it is sent as null.
+priv fn has_core_counts(usage: std.json.DocNode) -> bool {
+    is_number(usage.get("prompt_tokens")) && is_number(usage.get("completion_tokens"))
+}
+
+priv fn is_number(value: Option<std.json.DocNode>) -> bool { if value is .Some(node) { node.is_number() } else { false } }
+
+// ---------------------------------------------------------------------------
+// Checking
+// ---------------------------------------------------------------------------
+
+/// Refuses what only TypeScript handles and notes choices that call tools or have failed. Answers
+/// whether there is one choice with nothing but text.
+priv fn check_choices(mut s: Stream, list: std.json.DocNode, root: std.json.DocNode, is_flat: bool) -> bool fails { gateway.completion.Fault } {
+    let plain = list.len() == 1
+    let position: u64 = 0
+    let items = list.elems()
+    while items.next(list) is .Some(choice) {
+        plain = check_choice(s, choice)? && plain
+        let index = index_of(choice, position)
+        if s.traits.renames_streamed_tool_stops && has_calls(choice) { note_choice(mut s.calling_choices, index) }
+        if gateway.completion.present(choice, "finish_reason") is .Some(node) {
+            let .Some(reason) = node.as_str() else {
+                // The client gets it as it came.
+                plain = false
+                position += 1
+                continue
+            }
+            let shown = client_reason(s, choice, position) ?? reason.clone()
+            if gateway.completion.is_upstream_failure(reason) || gateway.completion.is_upstream_failure(shown) {
+                if s.failed_reason is .None {
+                    s.failed_reason = .Some(if is_flat { shown.clone() } else { reason.clone() })
+                    s.failed_event = gateway.completion.printed(root)
+                }
+                note_choice(mut s.failed_choices, index)
+            }
+            if reason != "" { plain = false }
+        }
+        position += 1
+    }
+    plain
+}
+
+/// `choice.index ?? position`.
+priv fn index_of(choice: std.json.DocNode, position: u64) -> f64 {
+    if gateway.completion.present(choice, "index") is .Some(node) { place_of(node) } else { position.to_f64() }
+}
+
+priv fn is_failed(s: Stream, choice: std.json.DocNode, position: u64) -> bool {
+    s.failed_reason is .Some(_) && is_noted(s.failed_choices, index_of(choice, position))
+}
+
+/// How many choices of an event the client gets.
+priv fn kept_choices(s: Stream, list: std.json.DocNode) -> u64 {
+    let kept: u64 = 0
+    let position: u64 = 0
+    let items = list.elems()
+    while items.next(list) is .Some(choice) {
+        if !is_failed(s, choice, position) { kept += 1 }
+        position += 1
+    }
+    kept
+}
+
+/// Answers whether the choice is nothing but text so far.
+priv fn check_choice(s: Stream, choice: std.json.DocNode) -> bool fails { gateway.completion.Fault } {
+    if !choice.is_object() { fail .Unsupported }
+    let .Some(delta) = choice.get("delta") else { return false }
+    if !gateway.completion.is_truthy(.Some(delta)) { return false }
+    if !delta.is_object() { fail .Unsupported }
+    let calls_tools = false
+    if gateway.completion.present(delta, "tool_calls") is .Some(calls) {
+        if !calls.is_array() { fail .Unsupported }
+        let items = calls.elems()
+        while items.next(calls) is .Some(call) { check_call(call)? }
+        calls_tools = calls.len() > 0
+    }
+    let has_notes = false
+    if gateway.completion.present(delta, "annotations") is .Some(list) && gateway.completion.is_truthy(.Some(list)) {
+        if !list.is_array() { fail .Unsupported }
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            if item.is_null() { fail .Unsupported }
+            if gateway.completion.is_citation(item) && !(if item.get("url_citation") is .Some(inner) { inner.is_object() } else { false }) { fail .Unsupported }
+        }
+        has_notes = list.len() > 0
+    }
+    for name in ["reasoning", "reasoning_content"] {
+        if delta.get(name) is .Some(node) && gateway.completion.is_truthy(.Some(node)) && !node.is_str() { fail .Unsupported }
+    }
+    if !s.is_straight && !s.anthropic.shows_all && ["anthropic_native_blocks", "anthropic_text_block_start", "anthropic_citation"].any({ name => delta.get(name) is .Some(_) }) { fail .Unsupported }
+    let refused = if delta.get("refusal") is .Some(node) { node.is_str() && node.len() > 0 } else { false }
+    let has_text = if delta.get("content") is .Some(node) { node.is_str() } else { false }
+    has_text && !refused && !calls_tools && !has_notes && read_delta(s.traits, delta).thought is .None
+}
+
+/// Refuses a piece of a tool call that JavaScript would make something odd of.
+priv fn check_call(call: std.json.DocNode) fails { gateway.completion.Fault } {
+    if !call.is_object() || !is_text_or_none(call, "id") { fail .Unsupported }
+    if gateway.completion.present(call, "function") is .Some(function) {
+        if !function.is_object() || !is_text_or_none(function, "name") { fail .Unsupported }
+    }
+}
+
+priv fn is_text_or_none(node: std.json.DocNode, key: str) -> bool {
+    if gateway.completion.present(node, key) is .Some(value) { value.is_str() } else { true }
+}
+
+priv fn has_calls(choice: std.json.DocNode) -> bool {
+    let .Some(delta) = gateway.completion.present(choice, "delta") else { return false }
+    let .Some(calls) = gateway.completion.present(delta, "tool_calls") else { return false }
+    calls.len() > 0
+}
+
+/// What a delta says once it is unpacked.
+priv struct Read {
+    /// The reasoning, whatever its name.
+    thought: Option<str> = .None,
+    /// Text that came as typed parts.
+    content: Option<str> = .None,
+    /// The client gets the thought as its text: the model does not reason, so it is the answer.
+    answers: bool = false,
+}
+
+/// `reasoning || ...` of `reasoning ?? reasoning_content ?? reasoning_details`: an empty first one
+/// hides the others.
+priv fn read_delta(traits: gateway.types.Traits, delta: std.json.DocNode) -> Read {
+    let read = Read {}
+    let typed_thought: Option<str> = .None
+    if traits.streams_typed_text && delta.get("content") is .Some(node) && node.is_array() {
+        let typed = gateway.completion.typed_text(node)
+        typed_thought = typed.reasoning.clone()
+        read.content = .Some(typed.content.clone())
+    }
+    let found = gateway.completion.present(delta, "reasoning")
+    if found is .None && typed_thought is .Some(_) {
+        read.thought = move typed_thought
+    } else {
+        if found is .None { found = gateway.completion.present(delta, "reasoning_content") }
+        if found is .Some(node) {
+            if node.is_str() && node.len() > 0 { read.thought = node.as_str() }
+        } else if delta.get("reasoning_details") is .Some(details) {
+            read.thought = gateway.completion.details_text(.Some(details))
+        }
+    }
+    if read.thought is .Some(_) && !traits.reasoning {
+        read.answers = if read.content is .Some(text) { text == "" } else { !gateway.completion.is_truthy(delta.get("content")) }
+    }
+    read
+}
+
+/// The client's name for a choice's finish reason, if it is another than the provider's.
+priv fn client_reason(s: Stream, choice: std.json.DocNode, position: u64) -> Option<str> {
+    let .Some(node) = choice.get("finish_reason") else { return .None }
+    let .Some(reason) = node.as_str() else { return .None }
+    if s.traits.renames_streamed_tool_stops && reason == "stop" && is_noted(s.calling_choices, index_of(choice, position)) {
+        return .Some("tool_calls")
+    }
+    // TypeScript renames the others for the first choice alone.
+    if position > 0 || !s.traits.maps_stream_finish_reasons { return .None }
+    gateway.completion.renamed(reason)
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------
+
+/// `{ ...event, id, created, model, object, choices, usage }`: known keys keep their place, missing
+/// ones follow in this order.
+priv fn push_event(s: Stream, root: std.json.DocNode, choices: Option<std.json.DocNode>, forwards_usage: bool, mut out: std.bytes.Bytes, mut holes: Holes) {
+    out.push_byte('{')
+    let first = true
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if field.key_eq("choices") {
+            push_choices(mut out, s, choices, mut holes)
+        } else if field.key_eq("model") {
+            gateway.js.push_str(mut out, s.label)
+        } else if field.key_eq("object") {
+            out.push_str("\"chat.completion.chunk\"")
+        } else if field.key_eq("id") && field.value.is_null() {
+            gateway.completion.push_generated_id(mut out, s.now_ms)
+        } else if field.key_eq("created") && field.value.is_null() {
+            out.push_i64(s.now_ms / 1000)
+        } else if field.key_eq("usage") && gateway.completion.is_truthy(.Some(field.value)) {
+            if forwards_usage { push_usage(mut out, field.value) } else { out.push_str("null") }
+        } else if s.hides && field.key_eq("error") {
+            gateway.account_errors.push_error(mut out, field.value, s.is_stealth, s.excused ?? [])
+        } else if s.hides && field.key_eq("base_resp") {
+            gateway.account_errors.push_base_resp(mut out, field.value)
+        } else if field.key_eq("obfuscation") {
+            push_hole(mut out, field.value, mut holes.padding_from, mut holes.padding_to)
+        } else {
+            gateway.completion.push_value(mut out, field.value)
+        }
+    }
+    if root.get("id") is .None {
+        gateway.completion.push_key(mut out, "id", mut first)
+        gateway.completion.push_generated_id(mut out, s.now_ms)
+    }
+    if root.get("created") is .None {
+        gateway.completion.push_key(mut out, "created", mut first)
+        out.push_i64(s.now_ms / 1000)
+    }
+    if root.get("model") is .None {
+        gateway.completion.push_key(mut out, "model", mut first)
+        gateway.js.push_str(mut out, s.label)
+    }
+    if root.get("object") is .None {
+        gateway.completion.push_key(mut out, "object", mut first)
+        out.push_str("\"chat.completion.chunk\"")
+    }
+    if root.get("choices") is .None {
+        gateway.completion.push_key(mut out, "choices", mut first)
+        out.push_str("[]")
+    }
+    out.push_byte('}')
+}
+
+/// Appends a value and notes where its string body starts and ends in `out`.
+priv fn push_hole(mut out: std.bytes.Bytes, value: std.json.DocNode, mut from: u64, mut to: u64) {
+    from = out.len() + 1
+    gateway.completion.push_value(mut out, value)
+    to = out.len() - 1
+}
+
+priv fn push_choices(mut out: std.bytes.Bytes, s: Stream, choices: Option<std.json.DocNode>, mut holes: Holes) {
+    out.push_byte('[')
+    if choices is .Some(list) {
+        let position: u64 = 0
+        let is_first = true
+        let items = list.elems()
+        while items.next(list) is .Some(choice) {
+            position += 1
+            if is_failed(s, choice, position - 1) { continue }
+            if !is_first { out.push_byte(',') }
+            let other_reason = client_reason(s, choice, position - 1)
+            out.push_byte('{')
+            let first = true
+            let fields = choice.fields()
+            while fields.next(choice) is .Some(field) {
+                gateway.completion.push_key(mut out, field.key(), mut first)
+                if field.key_eq("delta") && field.value.is_object() {
+                    push_delta(mut out, s.traits, field.value, is_first, mut holes)
+                } else if field.key_eq("finish_reason") && other_reason is .Some(reason) {
+                    gateway.js.push_str(mut out, reason)
+                } else if s.hides && field.key_eq("error") {
+                    gateway.account_errors.push_error(mut out, field.value, s.is_stealth, s.excused ?? [])
+                } else {
+                    gateway.completion.push_value(mut out, field.value)
+                }
+            }
+            out.push_byte('}')
+            is_first = false
+        }
+    }
+    out.push_byte(']')
+}
+
+/// The delta with a role and its reasoning under `reasoning`, and without an empty `tool_calls`.
+priv fn push_delta(mut out: std.bytes.Bytes, traits: gateway.types.Traits, delta: std.json.DocNode, is_first: bool, mut holes: Holes) {
+    let read = read_delta(traits, delta)
+    let thinks = read.thought is .Some(_)
+    out.push_byte('{')
+    let first = true
+    let fields = delta.fields()
+    while fields.next(delta) is .Some(field) {
+        if field.key_eq("tool_calls") && field.value.is_array() && field.value.len() == 0 { continue }
+        if thinks && (field.key_eq("reasoning_content") || field.key_eq("reasoning_details")) { continue }
+        // What only the Messages API makes use of.
+        if is_first && (field.key_eq("anthropic_text_block_start") || field.key_eq("anthropic_citation")) { continue }
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if field.key_eq("tool_calls") && field.value.is_array() {
+            push_calls(mut out, field.value)
+        } else if field.key_eq("role") && field.value.is_null() {
+            out.push_str("\"assistant\"")
+        } else if thinks && traits.reasoning && field.key_eq("reasoning") {
+            gateway.js.push_str(mut out, read.thought ?? "")
+        } else if field.key_eq("content") {
+            if read.answers {
+                gateway.js.push_str(mut out, read.thought ?? "")
+            } else if read.content is .Some(text) {
+                gateway.js.push_str(mut out, text)
+            } else {
+                push_hole(mut out, field.value, mut holes.text_from, mut holes.text_to)
+            }
+        } else if field.key_eq("annotations") && field.value.is_array() {
+            gateway.completion.push_annotations(mut out, field.value)
+        } else {
+            gateway.completion.push_value(mut out, field.value)
+        }
+    }
+    if delta.get("role") is .None {
+        gateway.completion.push_key(mut out, "role", mut first)
+        out.push_str("\"assistant\"")
+    }
+    if read.thought is .Some(text) {
+        if delta.get("reasoning_details") is .Some(details) { push_opaque_details(mut out, details, mut first) }
+        let name = if traits.reasoning { "reasoning" } else { "content" }
+        if (traits.reasoning || read.answers) && delta.get(name) is .None {
+            gateway.completion.push_key(mut out, name, mut first)
+            gateway.js.push_str(mut out, text)
+        }
+    }
+    out.push_byte('}')
+}
+
+/// Reasoning details without text, such as encrypted ones, which a client has to send back.
+priv fn push_opaque_details(mut out: std.bytes.Bytes, details: std.json.DocNode, mut first: bool) {
+    if !details.is_array() { return }
+    let is_open = false
+    let items = details.elems()
+    while items.next(details) is .Some(item) {
+        if !item.is_object() && !item.is_array() { continue }
+        if item.get("text") is .Some(text) && text.is_str() { continue }
+        if is_open {
+            out.push_byte(',')
+        } else {
+            gateway.completion.push_key(mut out, "reasoning_details", mut first)
+            out.push_byte('[')
+            is_open = true
+        }
+        gateway.completion.push_value(mut out, item)
+    }
+    if is_open { out.push_byte(']') }
+}
+
+priv fn push_calls(mut out: std.bytes.Bytes, calls: std.json.DocNode) {
+    let from: u64 = 0
+    let to: u64 = 0
+    let first = true
+    let items = calls.elems()
+    out.push_byte('[')
+    while items.next(calls) is .Some(call) {
+        if !first { out.push_byte(',') }
+        first = false
+        let _ = push_call(mut out, call, true, mut from, mut to)
+    }
+    out.push_byte(']')
+}
+
+/// The usage as clients get it before the costs are known (`normalizeUsage`).
+priv fn push_usage(mut out: std.bytes.Bytes, usage: std.json.DocNode) {
+    let prompt = number_of(usage, "prompt_tokens")
+    let completion = number_of(usage, "completion_tokens")
+    out.push_str("{\"prompt_tokens\":")
+    gateway.js.push_number(mut out, prompt)
+    out.push_str(",\"completion_tokens\":")
+    gateway.js.push_number(mut out, completion)
+    out.push_str(",\"total_tokens\":")
+    gateway.js.push_number(mut out, if is_number(usage.get("total_tokens")) { number_of(usage, "total_tokens") } else { prompt + completion })
+    push_reasoning(mut out, usage)
+    out.push_str(",\"prompt_tokens_details\":{")
+    let first = true
+    if gateway.completion.present(usage, "prompt_tokens_details") is .Some(details) {
+        // Alibaba's name for tokens written to the cache is translated.
+        let written = number_of(details, "cache_creation_input_tokens")
+        let fields = details.fields()
+        while fields.next(details) is .Some(field) {
+            gateway.completion.push_key(mut out, field.key(), mut first)
+            if field.key_eq("cached_tokens") && field.value.is_null() {
+                out.push_byte('0')
+            } else if written > 0.0 && (field.key_eq("cache_write_tokens") || field.key_eq("cache_creation_tokens")) {
+                gateway.js.push_number(mut out, written)
+            } else {
+                gateway.completion.push_value(mut out, field.value)
+            }
+        }
+        for name in ["cache_write_tokens", "cache_creation_tokens"] {
+            if !(written > 0.0) || details.get(name) is .Some(_) { continue }
+            gateway.completion.push_key(mut out, name, mut first)
+            gateway.js.push_number(mut out, written)
+        }
+        if details.get("cached_tokens") is .None {
+            gateway.completion.push_key(mut out, "cached_tokens", mut first)
+            out.push_byte('0')
+        }
+    } else {
+        out.push_str("\"cached_tokens\":0")
+    }
+    out.push_str("}}")
+}
+
+/// `usage.reasoning_tokens`, else the nested one, as the provider wrote it.
+priv fn push_reasoning(mut out: std.bytes.Bytes, usage: std.json.DocNode) {
+    if usage.get("reasoning_tokens") is .Some(own) {
+        out.push_str(",\"reasoning_tokens\":")
+        gateway.completion.push_value(mut out, own)
+    } else if usage.get("completion_tokens_details") is .Some(details) && details.get("reasoning_tokens") is .Some(_) {
+        push_reasoning(mut out, details)
+    }
+}
+
+/// Whether that is an explicit null, which JavaScript tells from absence.
+priv fn denies_reasoning(usage: std.json.DocNode) -> bool {
+    if usage.get("reasoning_tokens") is .Some(own) { return own.is_null() }
+    if usage.get("completion_tokens_details") is .Some(details) && details.get("reasoning_tokens") is .Some(nested) { nested.is_null() } else { false }
+}
+
+/// The client gets a count as the provider wrote it, whatever [[gateway.completion.count_in]] makes of it.
+priv fn number_of(usage: std.json.DocNode, key: str) -> f64 {
+    if usage.get(key) is .Some(value) && value.is_number() { value.as_f64() ?? std.f64.INFINITY } else { 0.0 }
+}
+
+// ---------------------------------------------------------------------------
+// Accounting
+// ---------------------------------------------------------------------------
+
+priv fn collect(mut s: Stream, choices: std.json.DocNode) {
+    let position: u64 = 0
+    let items = choices.elems()
+    while items.next(choices) is .Some(choice) {
+        position += 1
+        if is_failed(s, choice, position - 1) { continue }
+        let .Some(delta) = gateway.completion.present(choice, "delta") else { continue }
+        let read = read_delta(s.traits, delta)
+        if read.answers {
+            add_content(mut s, read.thought ?? "")
+        } else if read.content is .Some(text) {
+            add_content(mut s, text)
+        } else if delta.get("content") is .Some(node) && node.as_str_bytes() is .Some(text) {
+            add_content(mut s, text)
+        }
+        // Once it is the answer TypeScript drops `reasoning_content`, but not `reasoning`.
+        if read.thought is .Some(text) && (s.traits.reasoning || gateway.completion.present(delta, "reasoning") is .Some(_)) {
+            s.reasoning.push_bytes(text)
+        }
+        if delta.get("refusal") is .Some(node) && node.as_str_bytes() is .Some(text) && text.len() > 0 {
+            s.refusal.push_bytes(text)
+            s.first_token = true
+        }
+    }
+}
+
+/// Keeps the last finish reason as the provider wrote it. A flat event's is the renamed one.
+priv fn note_reason(mut s: Stream, choices: std.json.DocNode, is_flat: bool) {
+    let position: u64 = 0
+    let items = choices.elems()
+    while items.next(choices) is .Some(choice) {
+        position += 1
+        let .Some(node) = choice.get("finish_reason") else { continue }
+        if !gateway.completion.is_truthy(.Some(node)) { continue }
+        let reason = node.as_str() ?? gateway.completion.printed(node)
+        let shown: Option<str> = if is_flat { client_reason(s, choice, position - 1) } else { .None }
+        s.finish_reason = .Some(shown ?? reason)
+    }
+}
+
+/// A count replaces the last one, except that OpenAI's null reasoning count clears it.
+priv fn count_usage(mut s: Stream, node: std.json.DocNode, counts: gateway.types.Usage, forwards_usage: bool) {
+    if forwards_usage && s.traits.logs_client_calls && denies_reasoning(node) { s.usage.reasoning_tokens = .None }
+    take_prompt(mut s, counts.prompt_tokens)
+    if counts.completion_tokens is .Some(_) { s.usage.completion_tokens = counts.completion_tokens }
+    if counts.total_tokens is .Some(_) { s.usage.total_tokens = counts.total_tokens }
+    if counts.reasoning_tokens is .Some(_) { s.usage.reasoning_tokens = counts.reasoning_tokens }
+    if counts.cached_tokens is .Some(_) { s.usage.cached_tokens = counts.cached_tokens }
+    if counts.cache_write_tokens is .Some(_) { s.usage.cache_write_tokens = counts.cache_write_tokens }
+    if counts.cache_write_5m_tokens is .Some(_) { s.usage.cache_write_5m_tokens = counts.cache_write_5m_tokens }
+}
+
+/// Fills in counts the upstream did not report, or reported as zero.
+pub fn estimate(mut s: Stream) {
+    let missing_prompt = (s.usage.prompt_tokens ?? 0) == 0
+    let missing_completion = (s.usage.completion_tokens ?? 0) == 0
+    if !missing_prompt && !missing_completion { return }
+    if missing_prompt && s.prompt_estimate > 0 { s.usage.prompt_tokens = .Some(s.prompt_estimate) }
+    if missing_completion { s.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(written_units(mut s))) }
+    s.usage.total_tokens = .Some((s.usage.prompt_tokens ?? 0) + (s.usage.completion_tokens ?? 0))
+}
+
+// ---------------------------------------------------------------------------
+// Thinking in tags, and text held back for repair
+// ---------------------------------------------------------------------------
+
+/// Sends a chunk of a model that thinks in tags, or whose text is held back.
+priv fn send_reworked(mut s: Stream, json: [u8], mut out: std.bytes.Bytes) {
+    let doc = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    let text = first_text(root)
+    if !s.traits.splits_thinking || text == "" {
+        collect_client(mut s, root)
+        push_chunk(mut s, json, mut out)
+        return
+    }
+    let (said, thought) = split_tags(mut s, text)
+    let split = std.bytes.Bytes.with_capacity(json.len() + 32)
+    push_with_text(mut split, root, if said == "" { .None } else { .Some(said) }, thought)
+    let again = std.json.Doc.parse_bytes(split) catch { std.json.Bad { .. } => return }
+    collect_client(mut s, again.root())
+    push_chunk(mut s, split, mut out)
+}
+
+/// `choices[0].delta.content`, empty when there is none.
+priv fn first_text(root: std.json.DocNode) -> str {
+    let .Some(choices) = root.get("choices") else { return "" }
+    let .Some(choice) = choices.at(0) else { return "" }
+    let .Some(delta) = choice.get("delta") else { return "" }
+    text_under(delta, "content")
+}
+
+/// Counts what a chunk tells the client, as `extractContent` and its like do.
+priv fn collect_client(mut s: Stream, root: std.json.DocNode) {
+    let .Some(choices) = root.get("choices") else { return }
+    let items = choices.elems()
+    while items.next(choices) is .Some(choice) {
+        let .Some(delta) = choice.get("delta") else { continue }
+        add_content(mut s, text_under(delta, "content"))
+        let read = read_delta(gateway.types.Traits { reasoning: true }, delta)
+        if read.thought is .Some(text) { s.reasoning.push_bytes(text) }
+        let refusal = text_under(delta, "refusal")
+        if refusal != "" {
+            s.refusal.push_str(refusal)
+            s.first_token = true
+        }
+    }
+}
+
+/// A chunk with another text in its first choice, or none, and `thought` added to its reasoning.
+priv fn push_with_text(mut out: std.bytes.Bytes, root: std.json.DocNode, text: Option<str>, thought: str) {
+    out.push_byte('{')
+    let first = true
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if !field.key_eq("choices") || !field.value.is_array() {
+            gateway.completion.push_value(mut out, field.value)
+            continue
+        }
+        out.push_byte('[')
+        let position: u64 = 0
+        let items = field.value.elems()
+        while items.next(field.value) is .Some(choice) {
+            if position > 0 { out.push_byte(',') }
+            if position == 0 { push_choice_with_text(mut out, choice, text, thought) } else { gateway.completion.push_value(mut out, choice) }
+            position += 1
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+priv fn push_choice_with_text(mut out: std.bytes.Bytes, choice: std.json.DocNode, text: Option<str>, thought: str) {
+    out.push_byte('{')
+    let first = true
+    let fields = choice.fields()
+    while fields.next(choice) is .Some(field) {
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if !field.key_eq("delta") || !field.value.is_object() {
+            gateway.completion.push_value(mut out, field.value)
+            continue
+        }
+        let delta = field.value
+        out.push_byte('{')
+        let first_part = true
+        let parts = delta.fields()
+        while parts.next(delta) is .Some(part) {
+            if part.key_eq("content") && text is .None { continue }
+            gateway.completion.push_key(mut out, part.key(), mut first_part)
+            if part.key_eq("content") {
+                gateway.js.push_str(mut out, text ?? "")
+            } else if part.key_eq("reasoning") && thought != "" {
+                gateway.js.push_str(mut out, "${part.value.as_str() ?? ""}$thought")
+            } else {
+                gateway.completion.push_value(mut out, part.value)
+            }
+        }
+        if thought != "" && delta.get("reasoning") is .None {
+            gateway.completion.push_key(mut out, "reasoning", mut first_part)
+            gateway.js.push_str(mut out, thought)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+}
+
+/// Splits the next piece of a text into what is said and what is thought. The end of the piece waits if
+/// a tag could begin there (`splitTaggedStreamingContentChunk`).
+priv fn split_tags(mut s: Stream, piece: [u8]) -> (str, str) {
+    let text = std.mem.replace(mut s.tag_start, std.bytes.Bytes.new())
+    text.push_bytes(piece)
+    let said = std.bytes.Bytes.new()
+    let thought = std.bytes.Bytes.new()
+    let rest: [u8] = text
+    let at: u64 = 0
+    while at < rest.len() {
+        if s.open_tag is .Some(which) {
+            let tag = gateway.completion.closing_tag(which)
+            let to = std.bytes.find(rest, at, rest.len(), tag)
+            if to == rest.len() {
+                let keep = partial_tag(rest[at..], tag)
+                thought.push_bytes(rest[at..(rest.len() - keep)])
+                s.tag_start.push_bytes(rest[(rest.len() - keep)..])
+                break
+            }
+            thought.push_bytes(rest[at..to])
+            at = to + tag.len()
+            s.open_tag = .None
+            continue
+        }
+        if gateway.completion.first_tag(rest[at..]) is .Some(found) {
+            said.push_bytes(rest[at..(at + found.0)])
+            at += found.0 + gateway.completion.opening_tag(found.1).len()
+            s.open_tag = .Some(found.1)
+            continue
+        }
+        let keep = std.num.max(partial_tag(rest[at..], gateway.completion.opening_tag(0)), partial_tag(rest[at..], gateway.completion.opening_tag(1)))
+        said.push_bytes(rest[at..(rest.len() - keep)])
+        s.tag_start.push_bytes(rest[(rest.len() - keep)..])
+        break
+    }
+    (said.into_str_lossy(), thought.into_str_lossy())
+}
+
+/// How many bytes at the end of `text` could be the beginning of `tag`.
+priv fn partial_tag(text: [u8], tag: [u8]) -> u64 {
+    let length = std.num.min(text.len(), tag.len() - 1)
+    while length > 0 {
+        if std.bytes.ends_with(text, tag[..length]) { return length }
+        length -= 1
+    }
+    0
+}
+
+/// Whether the first choice of a chunk brings more than text.
+priv fn tells_more(root: std.json.DocNode) -> bool {
+    let .Some(choices) = root.get("choices") else { return false }
+    let .Some(choice) = choices.at(0) else { return false }
+    if gateway.completion.is_truthy(choice.get("finish_reason")) { return true }
+    let .Some(delta) = choice.get("delta") else { return false }
+    gateway.completion.is_truthy(delta.get("tool_calls")) || gateway.completion.is_truthy(delta.get("role"))
+}
+
+/// Keeps the text of a chunk for later and sends the rest of it, if anything is left that matters.
+priv fn hold_text(mut s: Stream, json: [u8], mut out: std.bytes.Bytes) {
+    let doc = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    let text = first_text(root)
+    if text != "" {
+        s.unhealed.push_str(text)
+        if gateway.completion.present(root, "id") is .Some(id) { s.last_id = gateway.completion.printed(id) }
+        if gateway.completion.present(root, "created") is .Some(created) { s.last_created = gateway.completion.printed(created) }
+    }
+    if !gateway.completion.is_truthy(root.get("usage")) && !tells_more(root) { return }
+    if text == "" {
+        send_chunk(mut s, json, mut out)
+        return
+    }
+    let rest = std.bytes.Bytes.with_capacity(json.len())
+    push_with_text(mut rest, root, .None, "")
+    send_chunk(mut s, rest, mut out)
+}

@@ -1,0 +1,314 @@
+/// Audio on its way from the provider to the client, piece by piece: what is passed on, and what of it is billed. The
+/// provider sends either the audio itself or server-sent events, and the client gets the one or the other as it asked. The
+/// pure half of `apps/gateway/src/speech/speech-stream.ts`; [[gateway.speech]] moves the bytes.
+namespace gateway.speech_stream
+
+/// Why there is no audio, or no more of it.
+pub struct Fault {
+    pub message: str,
+    /// The provider's error, when it reported one.
+    pub reported: Option<gateway.value.Value> = .None,
+}
+
+/// What a stream came to.
+pub struct Stats {
+    pub audio_bytes: u64 = 0,
+    pub input_tokens: Option<f64> = .None,
+    pub output_tokens: Option<f64> = .None,
+    pub first_audio_ms: Option<i64> = .None,
+    /// When the provider had sent everything.
+    pub completed_ms: Option<i64> = .None,
+}
+
+pub struct Reader {
+    /// The provider sends events.
+    from_events: bool,
+    /// The client gets events.
+    to_events: bool,
+    /// The answer is bare samples, of which even a few that look like the start of something else are audio.
+    is_pcm: bool,
+    pub stats: Stats = Stats {},
+    /// The event that ends the stream has come.
+    pub is_complete: bool = false,
+    /// The beginning of audio, as long as it may still be something else.
+    prefix: std.bytes.Bytes = std.bytes.Bytes.new(),
+    began_ms: Option<i64> = .None,
+    /// Bytes of a character that has not arrived whole.
+    cut: std.bytes.Bytes = std.bytes.Bytes.new(),
+    is_begun: bool = false,
+    /// The last character was a carriage return, which may be half of a line break.
+    after_return: bool = false,
+    /// The event under way, with line feeds only.
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// How far it was searched for its end.
+    searched: u64 = 0,
+}
+
+/// The most bytes of one event.
+priv const MOST: u64 = 1_048_576
+
+pub const NOTHING: str = "The model did not return any audio. The content may have been filtered."
+
+pub fn Reader.new(from_events: bool, to_events: bool, is_pcm: bool) -> Reader { Reader { from_events, to_events, is_pcm } }
+
+priv fn fault(message: str) -> Fault { Fault { message: message.clone() } }
+
+/// Takes what the provider sent and appends the pieces for the client to `out`. `usage` is what the last event says
+/// besides the provider's counts. After a fault there is nothing to pass on from these bytes.
+pub fn Reader.take(mut r: Reader, bytes: [u8], now_ms: i64, mut out: Vec<std.bytes.Bytes>, usage: (Option<f64>, Option<f64>) -> Vec<gateway.value.Field>) fails { Fault } {
+    if r.from_events {
+        let audio: Vec<std.bytes.Bytes> = []
+        r.parse(bytes, false, now_ms, mut audio, usage)?
+        if r.is_complete && r.stats.audio_bytes == 0 { fail fault(NOTHING) }
+        out.append_move(move audio)
+        return
+    }
+    if bytes.len() == 0 { return }
+    if r.began_ms.is_none() { r.began_ms = .Some(now_ms) }
+    if r.stats.audio_bytes == 0 {
+        let probe = std.bytes.Bytes.new()
+        probe.push_bytes(r.prefix)
+        probe.push_bytes(bytes[..std.num.min(bytes.len(), gateway.speech_payload.PREFIX - std.num.min(r.prefix.len(), gateway.speech_payload.PREFIX))])
+        match gateway.speech_payload.kind_of(probe, false) {
+            .Invalid => fail fault("Expected audio from provider"),
+            .Pending => {
+                r.prefix = probe
+                return
+            },
+            .Audio => {},
+        }
+        if r.prefix.len() > 0 {
+            let first = std.mem.replace(mut r.prefix, std.bytes.Bytes.new())
+            r.pass(first, mut out)
+        }
+    }
+    r.pass(bytes, mut out)
+}
+
+/// The provider has ended its answer. What is appended to `out` is for the client even when there is a fault.
+pub fn Reader.end(mut r: Reader, now_ms: i64, mut out: Vec<std.bytes.Bytes>, usage: (Option<f64>, Option<f64>) -> Vec<gateway.value.Field>) fails { Fault } {
+    if r.from_events {
+        let audio: Vec<std.bytes.Bytes> = []
+        r.parse([], true, now_ms, mut audio, usage)?
+        out.append_move(move audio)
+        if !r.is_complete { fail fault("Speech stream ended before completion") }
+        if r.stats.audio_bytes == 0 { fail fault(NOTHING) }
+        return
+    }
+    r.stats.completed_ms = .Some(now_ms)
+    if r.prefix.len() > 0 && r.is_pcm && gateway.speech_payload.kind_of(r.prefix, true) is .Audio {
+        let all = std.mem.replace(mut r.prefix, std.bytes.Bytes.new())
+        r.pass(all, mut out)
+    }
+    if r.stats.audio_bytes == 0 { fail fault(NOTHING) }
+    if r.to_events {
+        let done = std.bytes.Bytes.new()
+        gateway.speech_payload.push_done(mut done, gateway.value.to_json(.Object(usage(.None, .None))))
+        out.push(done)
+    }
+}
+
+/// Audio that came as it is.
+priv fn Reader.pass(mut r: Reader, audio: [u8], mut out: Vec<std.bytes.Bytes>) {
+    if r.stats.first_audio_ms.is_none() { r.stats.first_audio_ms = r.began_ms }
+    r.stats.audio_bytes += audio.len()
+    let piece = std.bytes.Bytes.new()
+    if r.to_events { gateway.speech_payload.push_delta(mut piece, audio) } else { piece.push_bytes(audio) }
+    out.push(piece)
+}
+
+/// Appends the text in `bytes`, as `TextDecoder` reads it and with every line break as a line feed.
+priv fn Reader.decode(mut r: Reader, bytes: [u8], is_last: bool) {
+    let raw = std.mem.replace(mut r.cut, std.bytes.Bytes.new())
+    raw.push_bytes(bytes)
+    let end = if is_last { raw.len() } else { gateway.speech_payload.whole_characters(raw) }
+    r.cut.push_bytes(raw.view_of()[end..])
+    let from: u64 = 0
+    if !r.is_begun && end > 0 {
+        r.is_begun = true
+        let mark: [u8; 3] = b"\xef\xbb\xbf"
+        if std.bytes.starts_with(raw, mark) { from = 3 }
+    }
+    let piece: [u8] = raw.view_of()[from..end]
+    let mended: str = if std.bytes.is_valid_utf8(piece) { "" } else { std.text.from_utf8_lossy(piece) }
+    let text: [u8] = if mended.is_empty() { piece } else { std.bytes.of_str(mended) }
+    for b in text {
+        if b == '\n' && r.after_return {
+            r.after_return = false
+            continue
+        }
+        r.after_return = b == '\r'
+        r.pending.push_byte(if b == '\r' { '\n' } else { b })
+    }
+}
+
+/// `SpeechEventParser.parse`: appends the audio of the events that are whole now, or the events when the client gets those.
+priv fn Reader.parse(mut r: Reader, bytes: [u8], is_last: bool, now_ms: i64, mut out: Vec<std.bytes.Bytes>, usage: (Option<f64>, Option<f64>) -> Vec<gateway.value.Field>) fails { Fault } {
+    r.decode(bytes, is_last)
+    let at: u64 = 0
+    loop {
+        // A carriage return at the very end may be followed by its line feed, so it ends no event yet.
+        let known = if r.after_return && !is_last { r.pending.len() - 1 } else { r.pending.len() }
+        let end = blank_line(r.pending.view_of()[..known], std.num.max(r.searched, at))
+        let is_open = end.is_none() && is_last && gateway.completion.trimmed_start(r.pending.view_of()[at..]).len() > 0
+        if end.is_none() && !is_open {
+            r.searched = std.num.max(known.saturating_sub(1), at)
+            break
+        }
+        // A provider may close without the blank line behind its last event.
+        let stop = end ?? (if r.pending.view_of()[r.pending.len() - 1] == '\n' && r.pending.len() > at { r.pending.len() - 1 } else { r.pending.len() })
+        if stop - at > MOST { fail fault("Speech event exceeded size limit") }
+        let frame = std.bytes.Bytes.new()
+        frame.push_bytes(r.pending.view_of()[at..stop])
+        at = if is_open { r.pending.len() } else { stop + 2 }
+        r.searched = at
+        if !r.read_event(frame, is_open, now_ms, mut out, usage)? { break }
+    }
+    r.pending.consume(at)
+    r.searched = r.searched.saturating_sub(at)
+    if r.pending.len() > MOST + (if r.after_return && !is_last { 1u64 } else { 0u64 }) { fail fault("Speech event exceeded size limit") }
+}
+
+/// Where the next two line feeds are.
+priv fn blank_line(text: [u8], from: u64) -> Option<u64> {
+    let at = std.bytes.find(text, std.num.min(from, text.len()), text.len(), "\n\n")
+    if at < text.len() { .Some(at) } else { .None }
+}
+
+/// One event. `false`: it was cut off, and nothing more can be read.
+priv fn Reader.read_event(mut r: Reader, frame: [u8], is_open: bool, now_ms: i64, mut out: Vec<std.bytes.Bytes>, usage: (Option<f64>, Option<f64>) -> Vec<gateway.value.Field>) -> bool fails { Fault } {
+    let data = data_of(frame)
+    if data.len() == 0 || std.bytes.eq(data, "[DONE]") {
+        r.forward(frame, mut out)
+        return true
+    }
+    let parsed: Option<gateway.value.Value> = (try gateway.value.parse(data)).ok()
+    let .Some(event) = parsed else {
+        if is_open { return false }
+        fail fault("Invalid speech event JSON")
+    }
+    if !(event is .Object(_) | .List(_)) { fail fault("Invalid speech event") }
+    if gateway.value.says(event, "type", "error") { fail reported(event) }
+    if gateway.value.says(event, "type", "speech.audio.delta") && gateway.value.text_at(event, "audio") is .Some(audio) {
+        if r.is_complete { fail fault("Speech audio received after completion") }
+        if !is_base64(audio) { fail fault("Invalid speech audio encoding") }
+        let samples = gateway.js.from_base64(audio)
+        if samples.len() > 0 {
+            if r.stats.first_audio_ms.is_none() { r.stats.first_audio_ms = .Some(now_ms) }
+            r.stats.audio_bytes += samples.len()
+            if !r.to_events { out.push(std.bytes.Bytes.from_vec(move samples)) }
+        }
+    } else if gateway.value.says(event, "type", "speech.audio.done") {
+        r.is_complete = true
+        r.stats.completed_ms = .Some(now_ms)
+        let told = gateway.value.or_undefined(gateway.value.get(event, "usage"))
+        r.stats.input_tokens = count_in(told, "input_tokens")
+        r.stats.output_tokens = count_in(told, "output_tokens")
+        if r.to_events {
+            let merged = fields_of(told)
+            gateway.value.spread(mut merged, usage(r.stats.input_tokens, r.stats.output_tokens))
+            let whole = fields_of(event)
+            gateway.value.set(mut whole, "usage", .Object(move merged))
+            let piece = std.bytes.Bytes.new()
+            piece.push_str("data: ")
+            piece.push_bytes(gateway.value.to_json(.Object(move whole)))
+            piece.push_str("\n\n")
+            out.push(piece)
+            return true
+        }
+    }
+    r.forward(frame, mut out)
+    true
+}
+
+priv fn Reader.forward(r: Reader, frame: [u8], mut out: Vec<std.bytes.Bytes>) {
+    if !r.to_events { return }
+    let piece = std.bytes.Bytes.with_capacity(frame.len() + 2)
+    piece.push_bytes(frame)
+    piece.push_str("\n\n")
+    out.push(piece)
+}
+
+/// What the `data:` lines of an event say, without the space in front.
+priv fn data_of(frame: [u8]) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    let is_first = true
+    let at: u64 = 0
+    while at <= frame.len() {
+        let end = std.bytes.find_byte(frame, at, frame.len(), '\n')
+        let line: [u8] = frame[at..end]
+        if std.bytes.starts_with(line, "data:") {
+            if !is_first { data.push_byte('\n') }
+            is_first = false
+            data.push_bytes(line[(if line.len() > 5 && line[5] == ' ' { 6u64 } else { 5u64 })..])
+        }
+        at = end + 1
+    }
+    data
+}
+
+/// Letters of base64 and at most two `=` behind them, in a number that can stand for bytes.
+priv fn is_base64(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() % 4 == 1 { return false }
+    let end = bytes.len()
+    while end > 0 && bytes.len() - end < 2 && bytes[end - 1] == '=' { end -= 1 }
+    for b in bytes[..end] { if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/') { return false } }
+    true
+}
+
+/// `usageTokenCount`: a whole number JavaScript can count to.
+priv fn count_in(usage: gateway.value.Value, key: str) -> Option<f64> {
+    let .Some(.Number(x)) = gateway.value.get(usage, key) else { return .None }
+    if x >= 0.0 && x <= 9_007_199_254_740_991.0 && x.to_u64().to_f64() == x { .Some(x) } else { .None }
+}
+
+/// `{ ...value }`.
+priv fn fields_of(value: gateway.value.Value) -> Vec<gateway.value.Field> {
+    let fields: Vec<gateway.value.Field> = []
+    match value {
+        .Object(own) => fields = own.clone(),
+        .List(items) => for i in 0..items.len() { fields.push(gateway.value.named("$i", items[i].clone())) },
+        .Text(text) => {
+            for c in text.chars() {
+                let written = std.bytes.Bytes.new()
+                written.push_scalar(c)
+                let whole = written.into_str_lossy()
+                if gateway.halves.len(whole) == 1 {
+                    fields.push(gateway.value.named("${fields.len()}", .Text(whole)))
+                    continue
+                }
+                let first = gateway.halves.first_units(whole, 1)
+                fields.push(gateway.value.named("${fields.len()}", .Text(first)))
+                fields.push(gateway.value.named("${fields.len()}", .Text(second_half(whole))))
+            }
+        },
+        _ => {},
+    }
+    fields
+}
+
+/// The half of a character beyond the first plane that JavaScript counts second.
+priv fn second_half(whole: str) -> str {
+    let bytes = std.bytes.of_str(whole)
+    if bytes.len() != 4 { return "" }
+    let code = 0xdc00 + (((bytes[2] & 15).to_u64() << 6) | (bytes[3] & 63).to_u64())
+    let escaped = std.bytes.Bytes.new()
+    escaped.push_str("\"\\u")
+    escaped.push_hex(code, 4, .Lower)
+    escaped.push_byte('"')
+    if (try gateway.value.parse(escaped)).ok() is .Some(.Text(half)) { half } else { "" }
+}
+
+/// The fault an `error` event stands for.
+priv fn reported(event: gateway.value.Value) -> Fault {
+    let inner = gateway.value.get(event, "error")
+    let own: Option<gateway.value.Value> = .None
+    if inner is .Some(error) && gateway.value.get(error, "message") is .Some(message) && !(message is .Null) { own = .Some(message.to_owned()) }
+    if own.is_none() && gateway.value.get(event, "message") is .Some(message) && !(message is .Null) { own = .Some(message.to_owned()) }
+    let error: gateway.value.Value = if inner is .Some(found) && !(found is .Null) { found.to_owned() } else { event.clone() }
+    Fault {
+        message: if own is .Some(message) { gateway.aisdk.js_text(message) } else { "Speech stream error" },
+        reported: .Some(.Object(fields_of(error))),
+    }
+}

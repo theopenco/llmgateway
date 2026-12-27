@@ -1,0 +1,167 @@
+/// What an open session asks of a thread that may block: each [[gateway.realtime.Job]] is one function of TypeScript.
+namespace gateway.realtime_jobs
+
+/// Runs a job. `None` for the jobs that belong to others: the loop opens the sockets of providers itself.
+pub fn run(mut d: gateway.desk.Desk, about: gateway.realtime.About, job: gateway.realtime.Job) -> Option<gateway.realtime.Answer> needs { gateway.desk.Host } {
+    match job {
+        .Authorize { model } => .Some(gateway.realtime_account.authorize(mut d, about, model)),
+        .Credits { credits } => .Some(.Left(gateway.realtime_account.available(mut d, about.organization_id, credits))),
+        .RateLimit { model } => .Some(rate(mut d, about, about.entry(model))),
+        .Discount { model } => .Some(.Discount(discount(mut d, about.organization_id, about.entry(model)))),
+        .Record(usage) => .Some(record(mut d, about, usage)),
+        .Mark { provider_session } => .Some(mark(mut d, about, provider_session)),
+        .CloseRecord { failed, reason, bytes_in, bytes_out } => .Some(close(mut d, about, failed, reason, bytes_in, bytes_out)),
+        .Renew => {
+            gateway.realtime_leases.renew(mut d, about.id, about.organization_id, about.api_key_id)
+            .Some(.Checked)
+        },
+        .Release => {
+            gateway.realtime_leases.release(mut d, about.id, about.organization_id, about.api_key_id)
+            .Some(.Checked)
+        },
+        .Denied { code, message } => {
+            gateway.realtime_errors.note_denial(mut d, about, code, message)
+            .Some(.Checked)
+        },
+        .Images { urls } => .Some(gateway.realtime_images.run(mut d, urls, d.cfg.realtime.image_ms)),
+        .Tools { tools } => .Some(gateway.realtime_tools.run(mut d, tools, about.own.provider_id)),
+        _ => .None,
+    }
+}
+
+/// What a job failed with, in the process log and for the session.
+priv fn failed(d: gateway.desk.Desk, about: gateway.realtime.About, what: str, why: str) -> gateway.realtime.Answer needs { gateway.desk.Host } {
+    gateway.desk.tell(d, gateway.journal.error(what).cause(why).text("sessionId", about.id))
+    .Failed { message: why.clone() }
+}
+
+/// Which class of TypeScript would serve the session: each has words of its own.
+priv enum Class { OpenAi, Gemini, Live, Voice }
+
+priv fn class_of(about: gateway.realtime.About) -> Class {
+    if about.own.provider_id == "elevenlabs" { return .Voice }
+    if about.kind is .Live { return .Live }
+    if about.own.provider_id == "google-ai-studio" { .Gemini } else { .OpenAi }
+}
+
+priv fn unbilled(about: gateway.realtime.About) -> str {
+    match class_of(about) {
+        .OpenAi => "Failed to persist realtime billing event; closing session",
+        .Gemini => "Failed to persist Gemini realtime billing event; closing session",
+        .Live => "Failed to persist live billing event; closing session",
+        .Voice => "Failed to persist ElevenLabs realtime billing event; closing session",
+    }
+}
+
+priv fn unmarked(about: gateway.realtime.About) -> str { if class_of(about) is .Live { "Failed to record live upstream session id" } else { "Failed to record upstream realtime session id" } }
+
+priv fn unclosed(about: gateway.realtime.About) -> str {
+    match class_of(about) {
+        .OpenAi => "Failed to finalize realtime session record",
+        .Gemini => "Failed to finalize Gemini realtime session record",
+        .Live => "Failed to finalize live session record",
+        .Voice => "Failed to finalize ElevenLabs realtime session record",
+    }
+}
+
+/// The line of the process log about a session that ended for a reason an operator has to see. TypeScript writes it where it
+/// happens; here every kind of session says so in the reason it is closed with.
+pub fn ending(about: gateway.realtime.About, reason: str) -> Option<gateway.journal.Line> {
+    let class = class_of(about)
+    let line = if reason == "internal_error" {
+        gateway.journal.error(match class {
+            .OpenAi => "Failed to handle realtime upstream event; closing session",
+            .Gemini => "Failed to handle Gemini realtime upstream message; closing session",
+            .Live => "Failed to handle live upstream message; closing session",
+            .Voice => "Failed to handle ElevenLabs realtime upstream message; closing session",
+        })
+    } else if reason == "upstream_protocol_error" {
+        match class {
+            .OpenAi => gateway.journal.error("Unparseable upstream realtime event; closing session"),
+            .Gemini => gateway.journal.error("Unparseable Gemini realtime upstream message"),
+            .Live => gateway.journal.error("Live upstream sent a non-JSON event"),
+            .Voice => gateway.journal.warn("Unparseable ElevenLabs realtime message"),
+        }
+    } else if reason.starts_with("unpriceable_usage:") {
+        let why = reason[18..]
+        gateway.journal.error(match class {
+            .OpenAi => "Unpriceable realtime usage: $why",
+            .Gemini => "Unpriceable Gemini realtime usage: $why",
+            .Live => "Unpriceable live usage: $why",
+            .Voice => "Unpriceable ElevenLabs realtime audio: $why",
+        })
+    } else if reason.starts_with("unpriceable_transcription:") {
+        gateway.journal.error("Unpriceable transcription usage: ${reason[26..]}")
+    } else if reason == "unbillable_response" {
+        gateway.journal.error("Realtime response.done without response id")
+    } else if reason == "unbillable_transcription" {
+        gateway.journal.error("Realtime transcription completed without a pinned ASR mapping or item id")
+    } else if reason == "unbillable_generation" {
+        gateway.journal.error("Gemini realtime generation stage without usage metadata")
+    } else if reason.starts_with("upstream_closed_") && !(class is .OpenAi) {
+        let said: view str = reason[16..]
+        let stop = said.find(": ") ?? said.len()
+        let line = match class {
+            .Gemini => gateway.journal.error("Gemini realtime upstream closed the session"),
+            .Live => gateway.journal.error("Live upstream closed the session"),
+            _ => gateway.journal.warn("ElevenLabs realtime upstream closed the connection"),
+        }
+        line.count("code", std.num.parse_u64(said[..stop]) ?? 0).text("reason", if stop < said.len() { said[(stop + 2)..] } else { "" })
+    } else {
+        return .None
+    }
+    .Some(line.text("sessionId", about.id))
+}
+
+/// `checkProviderRateLimit`, which counts the request.
+priv fn rate(mut d: gateway.desk.Desk, about: gateway.realtime.About, entry: gateway.realtime_catalog.Entry) -> gateway.realtime.Answer needs { gateway.desk.Host } {
+    let limit = gateway.svc_keys.check_provider_rate_limit(mut d, about.organization_id, entry.provider_id, entry.model)
+    if limit.allowed { return .Rate { allowed: true, retry_after: .None } }
+    let wait = limit.peek.rejection(.None, entry.model, false).retry_after
+    .Rate { allowed: false, retry_after: if wait is .Some(seconds) && seconds > 0 { .Some(seconds.to_u64()) } else { .None } }
+}
+
+/// `getEffectiveDiscount`. Without an answer there is none.
+priv fn discount(mut d: gateway.desk.Desk, organization_id: str, entry: gateway.realtime_catalog.Entry) -> str needs { gateway.desk.Host } {
+    try {
+        let rules = gateway.desk.rows(mut d, gateway.queries.discounts(organization_id, entry.provider_id, entry.model))?
+        // The compiler does not see that the rows hold nothing of the desk, so they are kept as text while it is asked again.
+        let kept = rules.root().raw_bytes().to_vec()
+        let carrier = gateway.desk.rows(mut d, gateway.queries.carrier_discounts(organization_id, entry.provider_id, entry.model))?
+        let again = std.json.Doc.new()
+        again.parse_bytes_into(kept)?
+        gateway.discounts.resolve(again.root(), carrier.root(), organization_id, entry.provider_id, entry.model, gateway.desk.now_ms(d)).percent
+    } catch {
+        _ => {
+            gateway.desk.tell(d, gateway.journal.error("Error fetching effective discount:").cause("the database does not answer"))
+            "0"
+        },
+    }
+}
+
+priv fn record(mut d: gateway.desk.Desk, about: gateway.realtime.About, usage: gateway.realtime.Usage) -> gateway.realtime.Answer needs { gateway.desk.Host } {
+    let inserted = gateway.realtime_ledger.record(mut d, about, usage) catch {
+        gateway.desk.Unavailable {} => return failed(d, about, unbilled(about), "the database does not answer"),
+        gateway.desk.Rejected { code, message } => return failed(d, about, unbilled(about), "$code $message"),
+    }
+    .Recorded { inserted }
+}
+
+priv fn mark(mut d: gateway.desk.Desk, about: gateway.realtime.About, provider_session: str) -> gateway.realtime.Answer needs { gateway.desk.Host } {
+    gateway.realtime_ledger.mark(mut d, about.id, provider_session) catch {
+        gateway.desk.Unavailable {} => return failed(d, about, unmarked(about), "the database does not answer"),
+        gateway.desk.Rejected { code, message } => return failed(d, about, unmarked(about), "$code $message"),
+    }
+    .Checked
+}
+
+priv fn close(
+    mut d: gateway.desk.Desk, about: gateway.realtime.About, has_failed: bool, reason: str, bytes_in: u64, bytes_out: u64,
+) -> gateway.realtime.Answer needs { gateway.desk.Host } {
+    if ending(about, reason) is .Some(line) { gateway.desk.tell(d, line) }
+    gateway.realtime_ledger.close(mut d, about.id, has_failed, reason, bytes_in, bytes_out) catch {
+        gateway.desk.Unavailable {} => return failed(d, about, unclosed(about), "the database does not answer"),
+        gateway.desk.Rejected { code, message } => return failed(d, about, unclosed(about), "$code $message"),
+    }
+    .Checked
+}

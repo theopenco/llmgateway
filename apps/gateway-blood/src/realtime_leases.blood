@@ -1,0 +1,60 @@
+/// How many sessions an organization and a key have at once (`realtime/leases.ts`). A lease is a member of two sorted sets
+/// with the time it ends. A session renews its own, so those of a process that died run out by themselves.
+namespace gateway.realtime_leases
+
+priv const LEASE_MS: i64 = 90_000
+
+/// Drops what ran out, checks both limits and adds the session to both sets, all in one step.
+priv const ACQUIRE: str = "\nredis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])\nredis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[1])\nif redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[3]) then\n\treturn 'org'\nend\nif redis.call('ZCARD', KEYS[2]) >= tonumber(ARGV[4]) then\n\treturn 'key'\nend\nredis.call('ZADD', KEYS[1], ARGV[2], ARGV[5])\nredis.call('ZADD', KEYS[2], ARGV[2], ARGV[5])\nreturn 'ok'\n"
+
+priv fn organization_set(id: str) -> str { "realtime:leases:org:$id" }
+
+priv fn key_set(id: str) -> str { "realtime:leases:key:$id" }
+
+priv fn full(code: str, message: str) -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status: 429, code: .Some(code.clone()), message: message.clone() }
+}
+
+/// `acquireRealtimeLease`. Without Redis nobody gets one.
+pub fn acquire(mut d: gateway.desk.Desk, session: str, organization: str, key: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let now = gateway.desk.now_ms(d)
+    let most_there = gateway.limits.number_text(d.cfg.realtime.most_per_organization)
+    let most_here = gateway.limits.number_text(d.cfg.realtime.most_per_key)
+    let args = ["$now", "${now + LEASE_MS}", most_there.clone(), most_here.clone(), session.clone()]
+    let reply = gateway.desk.eval(mut d, ACQUIRE, [organization_set(organization), key_set(key)], args) catch { gateway.desk.Unavailable {} => gateway.desk.Reply.Error("unavailable") }
+    if reply is .Error(message) {
+        gateway.desk.tell(d, gateway.journal.error("Realtime lease check failed, rejecting connection").cause(message))
+        fail gateway.auth.Refusal { status: 503, code: .Some("lease_unavailable"), message: "Realtime session limits are temporarily unavailable. Please retry." }
+    }
+    match reply.text() ?? "" {
+        "org" => fail full("org_session_limit", "Organization has reached its concurrent realtime session limit ($most_there)."),
+        "key" => fail full("key_session_limit", "API key has reached its concurrent realtime session limit ($most_here)."),
+        _ => {},
+    }
+}
+
+/// `renewRealtimeLease`. One that is missed only ends early.
+pub fn renew(mut d: gateway.desk.Desk, session: str, organization: str, key: str) needs { gateway.desk.Host } {
+    let end = "${gateway.desk.now_ms(d) + LEASE_MS}"
+    for name in [organization_set(organization), key_set(key)] {
+        if !is_done(mut d, ["zadd", name.clone(), end.clone(), session.clone()]) {
+            gateway.desk.tell(d, gateway.journal.error("Realtime lease renewal failed").cause(gateway.desk.REDIS_AWAY))
+            return
+        }
+    }
+}
+
+/// `releaseRealtimeLease`.
+pub fn release(mut d: gateway.desk.Desk, session: str, organization: str, key: str) needs { gateway.desk.Host } {
+    for name in [organization_set(organization), key_set(key)] {
+        if !is_done(mut d, ["zrem", name.clone(), session.clone()]) {
+            gateway.desk.tell(d, gateway.journal.error("Realtime lease release failed").cause(gateway.desk.REDIS_AWAY))
+            return
+        }
+    }
+}
+
+priv fn is_done(mut d: gateway.desk.Desk, command: [str]) -> bool needs { gateway.desk.Host } {
+    let .Ok(reply) = try gateway.desk.redis(mut d, command) else { return false }
+    !(reply is .Error(_))
+}

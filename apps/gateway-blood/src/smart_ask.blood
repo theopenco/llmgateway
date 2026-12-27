@@ -1,0 +1,321 @@
+/// What the classifier of `smart` and of dynamic routes is asked, and what its answers say: the pure half of
+/// `jev-request-classifier.ts`. The words of the questions come with the catalogue.
+namespace gateway.smart_ask
+
+/// The most text of a conversation that is sent, in UTF-16 units, and of its system prompt.
+priv const MOST_CONVERSATION: u64 = 8_000
+priv const MOST_SYSTEM: u64 = 1_000
+/// Of how many models the log row says how likely they were.
+priv const MOST_PROBABILITIES: u64 = 5
+
+priv const TASKS: [str; 10] = ["coding", "math", "analysis", "writing", "extraction", "summarization", "translation", "conversation", "agentic", "other"]
+priv const OUTPUTS: [str; 4] = ["short_answer", "long_form", "code", "structured_data"]
+priv const CHANGES: [str; 5] = ["same", "easier", "harder", "different", "unclear"]
+
+pub struct Questions {
+    always: Vec<gateway.value.Field>,
+    best_model: Vec<gateway.value.Field>,
+    effort: gateway.value.Value,
+    /// What is asked about a change of the work stands around how it was rated before.
+    change_before: str,
+    change_after: str,
+    change_criteria: gateway.value.Value,
+}
+
+priv fn object_at(node: std.json.DocNode, name: str) -> Vec<gateway.value.Field> fails { gateway.catalogue.Invalid } {
+    if node.get(name) is .Some(found) && gateway.value.from_node(found) is .Object(fields) { return fields.clone() }
+    fail gateway.catalogue.Invalid { field: name.clone() }
+}
+
+pub fn parse_questions(node: std.json.DocNode) -> Questions fails { gateway.catalogue.Invalid } {
+    let .Some(change) = node.get("workChange") else { fail gateway.catalogue.Invalid { field: "workChange" } }
+    Questions {
+        always: object_at(node, "always")?,
+        best_model: object_at(node, "bestModel")?,
+        effort: .Object(object_at(node, "effort")?),
+        change_before: gateway.catalogue.text(change, "before")?,
+        change_after: gateway.catalogue.text(change, "after")?,
+        change_criteria: .Object(object_at(change, "criteria")?),
+    }
+}
+
+/// A session is looked at again: how it was rated, and what serves it.
+pub struct Recheck {
+    pub previous: Vec<gateway.value.Field>,
+    pub model: str,
+    pub effort: Option<str> = .None,
+}
+
+/// A model the classifier may name.
+pub struct Choosable {
+    pub id: str,
+    pub name: str,
+    pub description: Option<str> = .None,
+    pub band: str,
+}
+
+/// What a request is, for the classifier.
+pub struct Facts {
+    pub tools: Vec<str> = [],
+    pub has_images: bool = false,
+    pub input_tokens: f64 = 0.0,
+    pub options: Vec<Choosable> = [],
+    pub recheck: Option<Recheck> = .None,
+}
+
+pub struct State {
+    pub system: str,
+    pub conversation: str,
+}
+
+/// `[..].map(messageText)` of one message.
+priv fn text_of(message: gateway.value.Value) -> str {
+    let .Some(content) = gateway.value.get(message, "content") else { return "" }
+    if content is .Text(text) { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    if content is .List(parts) {
+        for part in parts {
+            let .Some(text) = gateway.value.text_at(part, "text") else { continue }
+            if text.is_empty() { continue }
+            if out.len() > 0 { out.push_byte('\n') }
+            out.push_str(text)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// `buildClassifierState`: the start of the system prompt, and the newest turns that fit. A second look leaves out what
+/// tools were asked and said, so that instructions and answers have the room.
+pub fn state_of(messages: gateway.value.Value, without_tools: bool) -> State {
+    let system = std.bytes.Bytes.new()
+    let turns: Vec<str> = []
+    let .List(list) = messages else { return State { system: "", conversation: "" } }
+    for message in list {
+        if !gateway.value.says(message, "role", "system") { continue }
+        let text = text_of(message)
+        if text.is_empty() { continue }
+        if system.len() > 0 { system.push_str("\n\n") }
+        system.push_str(text)
+    }
+    let budget = MOST_CONVERSATION
+    let at = list.len()
+    while at > 0 && budget > 0 {
+        at -= 1
+        let role = gateway.value.text_at(list[at], "role") ?? ""
+        if role == "system" || (without_tools && (role == "tool" || calls_tools(list[at]))) { continue }
+        let text: str = gateway.safety_text.trim(text_of(list[at])).to_owned()
+        if text.is_empty() { continue }
+        let turn: str = "$role: "
+        if gateway.halves.len(text) <= budget {
+            turn.push(text)
+        } else {
+            turn.push("…\n")
+            turn.push(gateway.halves.last_units(text, budget))
+        }
+        let taken = gateway.halves.len(turn)
+        budget = if taken < budget { budget - taken } else { 0 }
+        turns.push(turn)
+    }
+    let conversation = std.bytes.Bytes.new()
+    for i in 0..turns.len() {
+        if i > 0 { conversation.push_str("\n\n") }
+        conversation.push_str(turns[turns.len() - 1 - i])
+    }
+    let head = system.into_str_lossy()
+    if gateway.halves.len(head) > MOST_SYSTEM {
+        head = gateway.halves.first_units(head, MOST_SYSTEM)
+        head.push("\n…")
+    }
+    State { system: head, conversation: conversation.into_str_lossy() }
+}
+
+priv fn calls_tools(message: gateway.value.Value) -> bool { if gateway.value.get(message, "tool_calls") is .Some(.List(calls)) { !calls.is_empty() } else { false } }
+
+/// Whether the last message that is no instruction is something the user says.
+pub fn ends_with_user(messages: gateway.value.Value) -> bool {
+    let .List(list) = messages else { return false }
+    let at = list.len()
+    while at > 0 {
+        at -= 1
+        let role = gateway.value.text_at(list[at], "role") ?? ""
+        if role == "system" || role == "developer" { continue }
+        if role != "user" { return false }
+        let .Some(content) = gateway.value.get(list[at], "content") else { return false }
+        if content is .Text(text) { return !gateway.safety_text.trim(text).is_empty() }
+        if content is .List(parts) { for part in parts { if gateway.value.text_at(part, "text") is .Some(text) && !gateway.safety_text.trim(text).is_empty() { return true } } }
+        return false
+    }
+    false
+}
+
+/// `describeAssessment`.
+priv fn assessment(previous: Vec<gateway.value.Field>) -> str {
+    let out = "${gateway.value.text_in(previous, "difficulty") ?? "undefined"} difficulty"
+    if gateway.value.text_in(previous, "task") is .Some(task) && !task.is_empty() { out.push(", a $task task") }
+    if gateway.value.text_in(previous, "effort") is .Some(effort) && !effort.is_empty() { out.push(", $effort reasoning effort") }
+    out
+}
+
+/// `buildClassifierQuestions`. A dynamic route has no models to choose from, and is not asked for one.
+priv fn questions_of(q: Questions, facts: Facts) -> Vec<gateway.value.Field> {
+    let asked = q.always.clone()
+    if !facts.options.is_empty() {
+        let criteria: Vec<gateway.value.Field> = []
+        for option in facts.options {
+            let words = option.name.clone()
+            if option.description is .Some(description) && !description.is_empty() { words.push(" — $description") }
+            words.push(" — ${option.band} price band.")
+            gateway.value.set(mut criteria, option.id.clone(), .Text(words))
+        }
+        let best = q.best_model.clone()
+        gateway.value.set(mut best, "criteria", .Object(criteria))
+        asked.push(gateway.value.named("best_model", .Object(best)))
+        asked.push(gateway.value.named("effort", q.effort.clone()))
+    }
+    if facts.recheck is .Some(recheck) {
+        asked.push(gateway.value.named("work_change", .Object([
+            gateway.value.named("type", .Text("choice")),
+            gateway.value.named("instructions", .Text("${q.change_before}${assessment(recheck.previous)}${q.change_after}")),
+            gateway.value.named("criteria", q.change_criteria.clone()),
+        ])))
+    }
+    asked
+}
+
+/// The body of the request.
+pub fn body_of(kind: gateway.smart.Kind, state: State, facts: Facts) -> std.bytes.Bytes {
+    let tools: Vec<gateway.value.Value> = []
+    for name in facts.tools { tools.push(.Text(name.clone())) }
+    let about: Vec<gateway.value.Field> = [
+        gateway.value.named("system", .Text(state.system.clone())),
+        gateway.value.named("conversation", .Text(state.conversation.clone())),
+        gateway.value.named("tool_names", .List(tools)),
+        gateway.value.named("has_images", .Bool(facts.has_images)),
+        gateway.value.named("estimated_input_tokens", .Number(facts.input_tokens)),
+    ]
+    if facts.recheck is .Some(recheck) {
+        about.push(gateway.value.named("current_model", .Text(recheck.model.clone())))
+        about.push(gateway.value.named("current_effort", if recheck.effort is .Some(effort) { .Text(effort.clone()) } else { .Undefined }))
+    }
+    gateway.value.to_json(.Object([
+        gateway.value.named("model", .Text(kind.model.clone())),
+        gateway.value.named("state", .Object(about)),
+        gateway.value.named("questions", .Object(questions_of(kind.questions, facts))),
+    ]))
+}
+
+/// The names of the functions among the tools.
+pub fn tool_names(tools_json: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let tools = gateway.value.parse_again(tools_json) catch { std.json.Bad { .. } => return names }
+    if tools is .List(list) {
+        for tool in list {
+            if !gateway.value.says(tool, "type", "function") { continue }
+            if gateway.value.get(tool, "function") is .Some(function) && gateway.value.text_at(function, "name") is .Some(name) && !name.is_empty() { names.push(name.to_owned()) }
+        }
+    }
+    names
+}
+
+/// What the call was charged for. A count nobody sent is null.
+pub struct Usage {
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+}
+
+pub fn usage_of(body: gateway.value.Value) -> Usage {
+    Usage { input: count_in(body, "input_tokens"), output: count_in(body, "output_tokens") }
+}
+
+priv fn count_in(body: gateway.value.Value, name: str) -> Option<f64> {
+    let .Some(usage) = gateway.value.get(body, "usage") else { return .None }
+    if gateway.value.get(usage, name) is .Some(.Number(n)) { .Some(n) } else { .None }
+}
+
+/// The answers as the log row keeps them.
+pub fn content_of(body: gateway.value.Value) -> str {
+    let answers = gateway.value.or_null(gateway.value.get(body, "answers"))
+    let json = std.bytes.Bytes.new()
+    gateway.value.push(mut json, answers)
+    gateway.halves.first_units(json.into_str_lossy(), 1_000)
+}
+
+/// `calculateClassifierCost`: for what was read, for the call, and both.
+pub fn cost_of(kind: gateway.smart.Kind, usage: Usage) -> (f64, f64, f64) {
+    let input = (gateway.decimal.parse(kind.input_price) ?? gateway.decimal.zero()).times(gateway.decimal.of(usage.input ?? 0.0))
+    let request = gateway.decimal.parse(kind.request_price) ?? gateway.decimal.zero()
+    (input.to_f64(), request.to_f64(), input.plus(request).to_f64())
+}
+
+priv fn answer(answers: gateway.value.Value, name: str, key: str) -> Option<view gateway.value.Value> from { answers } {
+    let .Some(found) = gateway.value.get(answers, name) else { return .None }
+    gateway.value.get(found, key)
+}
+
+/// The answer to a question with a choice, if it is one that was offered.
+priv fn choice(answers: gateway.value.Value, name: str, offered: [str]) -> gateway.value.Value {
+    if answer(answers, name, "choice") is .Some(.Text(said)) { for one in offered { if one == said { return .Text(said.clone()) } } }
+    .Undefined
+}
+
+/// `probabilities[key]` when that is a number.
+priv fn probability(all: gateway.value.Value, key: str) -> Option<f64> {
+    if all is .List(items) {
+        let .Some(at) = gateway.value.array_index(key) else { return .None }
+        return if items.get_view(at) is .Some(.Number(n)) { .Some(n) } else { .None }
+    }
+    if gateway.value.get(all, key) is .Some(.Number(n)) && n.is_finite() { .Some(n) } else { .None }
+}
+
+/// `parseDifficultyProbabilities`.
+priv fn difficulty_probabilities(all: Option<view gateway.value.Value>) -> gateway.value.Value {
+    let .Some(found) = all else { return .Undefined }
+    let parsed: Vec<gateway.value.Field> = []
+    for i in 0..gateway.smart.LEVELS.len() { if probability(found, "$i") is .Some(n) { parsed.push(gateway.value.named(gateway.smart.LEVELS[i], .Number(n))) } }
+    if parsed.is_empty() { .Undefined } else { .Object(parsed) }
+}
+
+/// `parseModelProbabilities`: the most likely models, the first of them first.
+priv fn model_probabilities(all: Option<view gateway.value.Value>, options: Vec<Choosable>) -> gateway.value.Value {
+    let .Some(found) = all else { return .Undefined }
+    let ranked: Vec<(str, f64)> = []
+    for option in options {
+        let .Some(n) = probability(found, option.id) else { continue }
+        let at = ranked.len()
+        while at > 0 && ranked[at - 1].1 < n { at -= 1 }
+        ranked.insert(at, (option.id.clone(), n)) ?? ()
+    }
+    let parsed: Vec<gateway.value.Field> = []
+    for (id, n) in ranked { if parsed.len() < MOST_PROBABILITIES { parsed.push(gateway.value.named(id, .Number(n))) } }
+    if parsed.is_empty() { .Undefined } else { .Object(parsed) }
+}
+
+/// The verdict in an answer, None when it does not say how hard the request is. The time it took and its cost go last.
+pub fn verdict_of(body: gateway.value.Value, facts: Facts, latency_ms: f64, cost: f64) -> Option<Vec<gateway.value.Field>> {
+    let .Some(answers) = gateway.value.get(body, "answers") else { return .None }
+    let score = if answer(answers, "difficulty", "score") is .Some(.Number(n)) && n.is_finite() { n } else { return .None }
+    let level = (std.f64.min(2.0, std.f64.max(0.0, (score + 0.5).floor()))).to_u64()
+    let ids: Vec<str> = []
+    for option in facts.options { ids.push(option.id.clone()) }
+    let verdict: Vec<gateway.value.Field> = [
+        gateway.value.named("difficulty", .Text(gateway.smart.LEVELS[level].clone())),
+        gateway.value.named("difficultyScore", .Number(score)),
+        gateway.value.named("difficultyProbabilities", difficulty_probabilities(answer(answers, "difficulty", "probabilities"))),
+        gateway.value.named("task", choice(answers, "task", TASKS)),
+        gateway.value.named("outputType", choice(answers, "output_type", OUTPUTS)),
+        gateway.value.named("bestModel", choice(answers, "best_model", ids)),
+        gateway.value.named("bestModelConfidence", gateway.value.or_undefined(answer(answers, "best_model", "confidence"))),
+        gateway.value.named("bestModelProbabilities", model_probabilities(answer(answers, "best_model", "probabilities"), facts.options)),
+        gateway.value.named("effort", choice(answers, "effort", gateway.smart.LEVELS)),
+    ]
+    if facts.recheck is .Some(_) {
+        let change = choice(answers, "work_change", CHANGES)
+        if change is .Text(_) {
+            verdict.push(gateway.value.named("workChange", change))
+            verdict.push(gateway.value.named("workChangeConfidence", gateway.value.or_undefined(answer(answers, "work_change", "confidence"))))
+        }
+    }
+    verdict.push(gateway.value.named("latencyMs", .Number(latency_ms)))
+    verdict.push(gateway.value.named("cost", .Number(cost)))
+    .Some(verdict)
+}

@@ -1,0 +1,114 @@
+/// What a request to `/v1/moderations` asks for and what its answer becomes: the pure half of
+/// `apps/gateway/src/moderations/moderations.ts`.
+namespace gateway.moderations_request
+
+/// The model behind the endpoint, which is none of the catalogue's, as `scripts/export/embeddings.mjs` writes it.
+pub struct Facts {
+    /// What the provider is asked for when the caller names nothing or our own name for it.
+    pub upstream_model: str = "",
+    /// Its name in log rows and caps.
+    pub model: str = "",
+    pub provider: str = "",
+    /// Its name in answers.
+    pub display_model: str = "",
+    /// In USD.
+    pub request_price: f64 = 0.0,
+}
+
+pub fn parse(node: std.json.DocNode) -> Facts fails { gateway.catalogue.Invalid } {
+    Facts {
+        upstream_model: gateway.catalogue.text(node, "upstreamModel")?,
+        model: gateway.catalogue.text(node, "model")?,
+        provider: gateway.catalogue.text(node, "provider")?,
+        display_model: gateway.catalogue.text(node, "displayModel")?,
+        request_price: gateway.catalogue.optional_number(node, "requestPrice")? ?? 0.0,
+    }
+}
+
+pub struct Ask {
+    /// A text, texts, or items with a type.
+    pub input: gateway.value.Value,
+    /// As the caller wrote it.
+    pub model: str,
+    /// As the provider is asked for it.
+    pub upstream_model: str,
+}
+
+/// What zod found wrong with the body, or what it asks for.
+pub enum Reading {
+    Right(Ask),
+    Wrong(Vec<gateway.zod.Issue>),
+}
+
+/// Reads the body with `moderationRequestSchema`.
+pub fn read(facts: Facts, body: gateway.value.Value) -> Reading fails { gateway.zod.Broken } {
+    let schema = gateway.zod.Schema.load(gateway.embeddings_rules.MODERATION)?
+    let found = gateway.zod.parse(schema, body, gateway.zod.no_hooks())
+    if !found.issues.is_empty() { return .Wrong(found.issues.clone()) }
+    let model: str = if gateway.value.text_at(found.value, "model") is .Some(name) { name.to_owned() } else { "" }
+    .Right(Ask {
+        input: gateway.value.or_null(gateway.value.get(found.value, "input")),
+        upstream_model: if model == facts.display_model || model == facts.model { facts.upstream_model.clone() } else { model.clone() },
+        model,
+    })
+}
+
+/// The model without the providers in front of it, for the rules that ask who may use it.
+pub fn Ask.bare_model(ask: Ask) -> str {
+    let at = ask.upstream_model.len()
+    while at > 0 && ask.upstream_model.byte(at - 1) != '/' { at -= 1 }
+    ask.upstream_model[at..].clone()
+}
+
+/// Whether the caller names the provider, which lifts caps set for others.
+pub fn Ask.names_provider(ask: Ask, facts: Facts) -> bool { ask.model.starts_with("${facts.provider}/") }
+
+/// `normalizeModerationInputToMessages`: what the log shows of the input.
+pub fn Ask.messages(ask: Ask) -> gateway.value.Value {
+    let list: Vec<gateway.value.Value> = []
+    if ask.input is .List(items) { for item in items { list.push(message(item)) } } else { list.push(message(ask.input)) }
+    .List(move list)
+}
+
+priv fn message(content: gateway.value.Value) -> gateway.value.Value { .Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", content.clone())]) }
+
+/// The body for the provider.
+pub fn Ask.body(ask: Ask) -> gateway.value.Value { .Object([gateway.value.named("input", ask.input.clone()), gateway.value.named("model", .Text(ask.upstream_model.clone()))]) }
+
+// The answer
+
+/// What the provider said: `JSON.parse` of it, else the text itself, or null.
+pub fn said(text: str) -> gateway.value.Value {
+    if text.is_empty() { return .Null }
+    gateway.value.parse(std.bytes.of_str(text)) catch { std.json.Bad { .. } => .Text(text.clone()) }
+}
+
+/// `getResponseContent`: what the log keeps of it.
+pub fn content(body: gateway.value.Value) -> gateway.value.Value { if gateway.value.is_nullish(body) { .Null } else { .Text(gateway.value.to_json(body).into_str_lossy()) } }
+
+/// The client's answer: the provider's under our name and with what it cost.
+pub fn answer(facts: Facts, body: gateway.value.Value) -> std.bytes.Bytes {
+    let fields: Vec<gateway.value.Field> = []
+    match body {
+        .Object(own) => fields = own.clone(),
+        // JavaScript spreads a list or a text that nobody expected here into its places.
+        .List(items) => for i in 0..items.len() { fields.push(gateway.value.named("$i", items[i].clone())) },
+        .Text(text) => {
+            let units = gateway.halves.units(text)
+            for i in 0..units.len() { fields.push(gateway.value.named("$i", .Text(units[i].clone()))) }
+        },
+        _ => {},
+    }
+    gateway.value.set(mut fields, "model", .Text(facts.display_model.clone()))
+    gateway.usage_cost.with_usage_cost(mut fields, facts.request_price, [("request_cost", facts.request_price)])
+    gateway.value.to_json(.Object(move fields))
+}
+
+/// What the client gets of a provider's error that is about the request.
+pub fn error(status: u16, body: gateway.value.Value) -> std.bytes.Bytes {
+    if !gateway.value.is_nullish(body) && !(body is .Text(_)) { return gateway.value.to_json(body) }
+    let out = std.bytes.Bytes.new()
+    gateway.refuse.push_body(mut out, gateway.auth.Refusal { status, message: if body is .Text(text) { text.clone() } else { "An error occurred" } })
+    gateway.halves.unmark(mut out, 0)
+    out
+}

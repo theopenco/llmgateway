@@ -1,0 +1,156 @@
+/// Non-blocking socket calls on raw descriptors, and the poll tokens that say whose they are.
+/// Descriptors are held raw because connections live in growable tables and `std.os.Fd` is linear.
+namespace gateway.net
+
+/// What one socket call did.
+@derive(Copy)
+pub enum Io {
+    Moved(u64),
+    Blocked,
+    Ended,
+    Failed,
+}
+
+pub const LISTENER: u64 = 1
+pub const CLIENT: u64 = 2
+pub const REDIS: u64 = 3
+pub const LINK: u64 = 4
+pub const WAKE: u64 = 5
+
+/// The largest single read. One buffer this size is reused for every socket of a reactor.
+pub const READ_BYTES: u64 = 65_536
+
+/// Packs an owner into a poll token: kind, generation, slot. The generation makes events that were
+/// already queued for a closed descriptor harmless once its slot is reused.
+pub fn token(kind: u64, gen: u32, slot: u64) -> std.sys.Token {
+    std.sys.Token { raw: (kind << 56) | ((gen.to_u64() & 0xff_ffff) << 32) | (slot & 0xffff_ffff) }
+}
+
+pub fn kind_of(raw: u64) -> u64 { (raw >> 56) & 0x7f }
+
+pub fn gen_of(raw: u64) -> u32 { ((raw >> 32) & 0xff_ffff).to_u32() }
+
+pub fn slot_of(raw: u64) -> u64 { raw & 0xffff_ffff }
+
+/// The generation after `gen`, kept inside the bits a token has for it.
+pub fn next_gen(gen: u32) -> u32 { (gen + 1) & 0xff_ffff }
+
+priv fn io_of(e: std.sys.IoError) -> Io {
+    if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() { .Blocked } else { .Failed }
+}
+
+/// Reads once onto the end of `into`.
+pub fn read(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Io needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Io = match (try std.sys.Net.recv_upto(f, mut into, max)) {
+        .Ok(n) => if n == 0 { .Ended } else { .Moved(n) },
+        .Err(e) => io_of(e),
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// Writes `tx[from..]` once.
+pub fn write(fd: i32, tx: std.bytes.Bytes, from: u64) -> Io needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Io = match (try std.sys.Net.send_from(f, tx, from)) {
+        .Ok(n) => .Moved(n),
+        .Err(e) => io_of(e),
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+/// How much memory an empty buffer keeps for its next use.
+priv const KEPT_BYTES: u64 = 262_144
+
+/// Empties a buffer. One that has grown large gives its memory back, or every connection would keep that of its
+/// largest request.
+pub fn reuse(mut buffer: std.bytes.Bytes) {
+    if buffer.cap() > KEPT_BYTES { buffer = std.bytes.Bytes.new() } else { buffer.clear() }
+}
+
+/// Writes `tx[sent..]` until it is out or the socket is full, advancing `sent`. An emptied buffer
+/// is ready for its next use.
+pub fn drain(fd: i32, mut tx: std.bytes.Bytes, mut sent: u64) -> Io needs { std.sys.Net } {
+    while sent < tx.len() {
+        match write(fd, tx, sent) {
+            .Moved(n) => {
+                if n == 0 { return .Failed }
+                sent += n
+            },
+            .Blocked => return .Blocked,
+            other => return other,
+        }
+    }
+    let n = tx.len()
+    reuse(mut tx)
+    sent = 0
+    .Moved(n)
+}
+
+pub fn close(fd: i32) needs { std.sys.Net } {
+    if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+}
+
+/// The outcome of finishing a non-blocking connect on a writable `fd`.
+pub fn connected(fd: i32) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let up = (try std.sys.Net.connect_finish(f)) is .Ok(_)
+    let _ = std.os.into_raw(move f)
+    up
+}
+
+/// Probes a connection that is quiet for a minute, like undici, so that a firewall on the way does not forget
+/// it while the provider thinks, and a provider that is gone is noticed.
+pub fn probe(fd: i32) needs { std.os.Libc } {
+    let socket = std.os.from_raw(fd)
+    for (level, name, value) in probing() { let _ = try std.os.set_option(socket, level, name, value) }
+    let _ = std.os.into_raw(move socket)
+}
+
+/// The options that ask for it: level, name and value.
+pub fn probing() -> [(i32, i32, i32); 2] {
+    let linux = std.os.linux()
+    [(std.os.SOL_SOCKET, if linux { 9 } else { 8 }, 1), (std.os.IPPROTO_TCP, if linux { 4 } else { 16 }, 60)]
+}
+
+pub fn reads() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
+
+pub fn writes() -> std.sys.Interest { std.sys.Interest.of(.Writable) }
+
+pub fn both() -> std.sys.Interest { std.sys.Interest.of(.Readable).with(.Writable) }
+
+/// Watches `fd`, registering it on first use. Returns `false` when the queue refuses it.
+pub fn watch(mut poll: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest, known: bool) -> bool needs { std.sys.Poll } {
+    if known {
+        (try std.sys.Poll.modify(mut poll, fd, token, interest)) is .Ok(_)
+    } else {
+        (try std.sys.Poll.register(mut poll, fd, token, interest)) is .Ok(_)
+    }
+}
+
+/// Changes what a descriptor is watched for. The queue cannot watch for nothing: then it is taken out until
+/// there is something again.
+pub fn rewatch(mut poll: std.sys.Poller, fd: i32, token: std.sys.Token, wants_reads: bool, wants_writes: bool, mut watched: bool) needs { std.sys.Poll } {
+    if !wants_reads && !wants_writes {
+        if watched { unwatch(mut poll, fd) }
+        watched = false
+        return
+    }
+    let interest = if !wants_writes { reads() } else if wants_reads { both() } else { writes() }
+    let _ = watch(mut poll, fd, token, interest, watched)
+    watched = true
+}
+
+pub fn unwatch(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+}
+
+test "tokens survive a round trip" {
+    let raw = token(LINK, 0xab_cdef, 77).raw
+    assert kind_of(raw) == LINK
+    assert gen_of(raw) == 0xab_cdef
+    assert slot_of(raw) == 77
+    assert next_gen(0xff_ffff) == 0
+}

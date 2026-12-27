@@ -1,0 +1,143 @@
+/// Replays what tiktoken and the compiled TypeScript make of texts, recorded by `golden/canceled/tokens.mjs`.
+namespace gateway.tokens_tests
+
+pub fn table() -> gateway.tokens.Table needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let file = std.sys.Fs.read("tokens.bin")?
+    let .Some(found) = gateway.tokens.Table.parse(file) else { fail std.NotFound {} }
+    found
+}
+
+fn texts_of(value: gateway.value.Value) -> Vec<gateway.value.Value> { if value is .List(items) { items.clone() } else { [] } }
+
+fn text_of(value: gateway.value.Value) -> str { if value is .Text(text) { text.clone() } else { "" } }
+
+fn number_of(value: gateway.value.Value) -> f64 { if value is .Number(x) { x } else { -1.0 } }
+
+/// In a line, to compare it.
+fn listed(tokens: Vec<u32>) -> str {
+    let line: str = ""
+    for token in tokens { line.push("$token ") }
+    line
+}
+
+test "texts are cut into the tokens tiktoken cuts them into" {
+    provide { std.sys.Host } {
+        let table = table()?
+        let work = gateway.tokens.Work.new()
+        let entries = texts_of(gateway.value.parse(std.sys.Fs.read("testdata/tokens-texts.json")?)?)
+        assert entries.len() > 1000
+        for entry in entries {
+            let fields = texts_of(entry)
+            let marked = text_of(fields[0])
+            let text = gateway.halves.joined(marked)
+            let expected: Vec<u32> = []
+            for token in texts_of(fields[1]) { expected.push(number_of(token).to_u32()) }
+            table.encode(text, mut work)
+            assert "$text: ${listed(work.tokens)}" == "$text: ${listed(expected)}"
+            let composed: str = if fields[2] is .Text(other) { gateway.halves.joined(other) } else { text.clone() }
+            assert table.forms.composed(text).into_str_lossy() == composed
+            if table.is_composed(text) { assert text == composed }
+        }
+    }
+}
+
+test "a file that is cut short or changed is refused" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("tokens.bin")?
+        let whole: [u8] = file
+        assert gateway.tokens.is_whole(whole[..12], whole.len())
+        for size in [0u64, 11, 12, 100, 70_000, 300_000, whole.len() - 1] {
+            assert !gateway.tokens.is_whole(whole[..std.num.min(size, 12)], size)
+            // Even where it says that it is whole.
+            let short = std.bytes.Bytes.new()
+            short.push_bytes(whole[..size])
+            if size >= 12 { short.put_u32_le(8, size.to_u32()) }
+            assert gateway.tokens.Table.parse(short) is .None
+        }
+    }
+}
+
+fn grown(recipe: gateway.value.Value, parts: Vec<Vec<u16>>, runs: Vec<Vec<u16>>) -> str {
+    let units: Vec<u16> = []
+    for step in texts_of(recipe) {
+        let pair = texts_of(step)
+        let kind = number_of(pair[0]).to_i64()
+        let length = number_of(pair[1]).to_u64()
+        let part: view Vec<u16> = if kind < 0 { runs[(-1 - kind).to_u64()] } else { parts[kind.to_u64()] }
+        for i in 0..length { units.push(part[i % part.len()]) }
+    }
+    gateway.prompt_count.text_of(units, true).into_str_lossy()
+}
+
+fn units_in(list: Option<view gateway.value.Value>) -> Vec<Vec<u16>> {
+    let all: Vec<Vec<u16>> = []
+    if list is .Some(.List(items)) { for item in items { all.push(gateway.prompt_usage.units_of(text_of(item))) } }
+    all
+}
+
+test "prompts are counted like TypeScript counts them" {
+    provide { std.sys.Host } {
+        let table = table()?
+        let golden = gateway.value.parse(std.sys.Fs.read("testdata/tokens-counts.json")?)?
+        let parts = units_in(gateway.value.get(golden, "parts"))
+        let runs = units_in(gateway.value.get(golden, "runs"))
+        let .Some(.List(entries)) = gateway.value.get(golden, "counts") else { fail std.NotFound {} }
+        assert entries.len() > 100
+        let index: u64 = 0
+        for entry in entries {
+            let fields = texts_of(entry)
+            let group = gateway.prompt_count.Group {}
+            for recipe in texts_of(fields[0]) { group.add(grown(recipe, parts, runs)) }
+            let groups: Vec<gateway.prompt_count.Group> = [group]
+            let kinds: [gateway.prompt_count.Tokenizer; 3] = [.Published, .Dense, .Other]
+            let expected = texts_of(fields[1])
+            for i in 0..3 {
+                let pair = texts_of(expected[i])
+                let counts = gateway.prompt_count.count(table, groups, kinds[i], std.u64.MAX)?
+                assert "$index $i ${counts[0].least} ${counts[0].most}" == "$index $i ${number_of(pair[0]).to_u64()} ${number_of(pair[1]).to_u64()}"
+            }
+            index += 1
+        }
+    }
+}
+
+test "the texts of tools are those TypeScript finds in them" {
+    provide { std.sys.Host } {
+        let entries = texts_of(gateway.value.parse(std.sys.Fs.read("testdata/tokens-tools.json")?)?)
+        assert entries.len() > 5
+        for entry in entries {
+            let fields = texts_of(entry)
+            let group = gateway.prompt_count.Group {}
+            gateway.prompt_usage.add_tools(gateway.value.parse(text_of(fields[0]))?, "", mut group)
+            let found: Vec<gateway.value.Value> = []
+            for one in group.texts { found.push(.Text(one.text.clone())) }
+            assert gateway.value.to_json(.List(found)).into_str_lossy() == gateway.value.to_json(fields[1]).into_str_lossy()
+        }
+    }
+}
+
+test "a count that takes too long is given up, and all are guessed from their length" {
+    provide { std.sys.Host } {
+        let table = table()?
+        let long = gateway.prompt_count.Group {}
+        long.add("ünï 😀 and more")
+        long.add("")
+        let groups: Vec<gateway.prompt_count.Group> = [long, gateway.prompt_count.Group {}]
+        assert (try gateway.prompt_count.count(table, groups, .Other, 0)).is_err()
+        let counts = gateway.prompt_count.guessed(groups)
+        assert counts[0] == gateway.prompt_count.Count { least: 2, most: 15 }
+        assert counts[1] == gateway.prompt_count.Count {}
+    }
+}
+
+test "models have the tokenizer the catalogue says" {
+    let all = gateway.prompt_count.Tokenizers { published: ["gpt-5", "o1"], dense: ["claude"] }
+    assert all.of("gpt-5") is .Published
+    assert all.of("gpt-5.6-sol") is .Published
+    assert all.of("o1-mini") is .Published
+    assert all.of("gpt-50") is .Other
+    assert all.of("o11") is .Other
+    assert all.of("claude") is .Dense
+    assert all.of("claude-2") is .Other
+    assert all.of("") is .Other
+}

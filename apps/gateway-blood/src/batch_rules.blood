@@ -1,0 +1,10 @@
+/// Written by golden/batches/generate.mjs from the TypeScript gateway's zod schemas, for gateway.zod. Do not edit.
+namespace gateway.batch_rules
+
+pub const UPLOAD: str = r#"{"root":0,"nodes":[{"is":"object","names":["file","purpose"],"of":[1,2]},{"is":"any"},{"is":"string"}]}"#
+
+pub const FILES: str = r#"{"root":0,"nodes":[{"is":"object","names":["purpose","limit","after"],"of":[1,3,5]},{"is":"optional","of":[2],"in":1,"out":1},{"is":"values","values":["batch","batch_output","batch_error"]},{"is":"optional","of":[4],"in":1,"out":1},{"is":"string"},{"is":"optional","of":[6],"in":1,"out":1},{"is":"string"}]}"#
+
+pub const CREATE: str = r#"{"root":0,"nodes":[{"is":"object","names":["input_file_id","endpoint","completion_window","metadata"],"of":[1,2,3,4]},{"is":"string"},{"is":"values","values":["/v1/chat/completions","/v1/responses","/v1/embeddings"]},{"is":"values","values":["24h"]},{"is":"optional","of":[5],"in":1,"out":1},{"is":"nullable","of":[6]},{"is":"record","of":[7,8]},{"is":"string"},{"is":"string"}]}"#
+
+pub const BATCHES: str = r#"{"root":0,"nodes":[{"is":"object","names":["limit","after"],"of":[1,3]},{"is":"optional","of":[2],"in":1,"out":1},{"is":"string"},{"is":"optional","of":[4],"in":1,"out":1},{"is":"string"}]}"#

@@ -1,0 +1,154 @@
+/// What golden/services/live-log.mjs asks of [[gateway.svc_log]] and [[gateway.svc_purse]] through the program of
+/// [[gateway.services_probe]]. The gateway does not contain it.
+namespace gateway.purse_probe
+
+priv fn text(node: std.json.DocNode, key: str) -> Option<str> { if node.get(key) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn number(node: std.json.DocNode, key: str) -> f64 { if node.get(key) is .Some(found) { found.as_f64() ?? 0.0 } else { 0.0 } }
+
+priv fn value(node: std.json.DocNode, key: str) -> gateway.value.Value { if node.get(key) is .Some(found) { gateway.value.parse(found.raw_bytes()) ?? .Undefined } else { .Undefined } }
+
+/// Who sends the request, before any session of an end user is applied.
+priv struct Caller {
+    key: gateway.account.Key,
+    project: gateway.account.Project,
+    organization: gateway.account.Organization,
+}
+
+/// The answer to a line whose `helper` is one of these.
+pub fn ask(mut d: gateway.desk.Desk, move c: gateway.desk.Call, node: std.json.DocNode) -> Vec<str> needs { gateway.desk.Host } {
+    let call = c
+    let said = try {
+        match text(node, "helper") ?? "" {
+            "log" => log(mut d, mut call, node)?,
+            "refused" => refused(mut d, mut call, node),
+            "gate" => gate(mut d, call, node)?,
+            "storage" => storage(mut d, call)?,
+            "stored" => stored(mut d, mut call, node)?,
+            "discount" => discount(mut d, node),
+            "video" => video(mut d, node),
+            _ => wallet(mut d, node),
+        }
+    } catch {
+        gateway.desk.Unavailable {} => "unavailable",
+        gateway.desk.Rejected { .. } => "rejected",
+        refusal => "${refusal.status} ${refusal.message}${waits(refusal)}",
+    }
+    [said, if call.is_logged { "logged" } else { "not logged" }]
+}
+
+priv fn waits(refusal: gateway.auth.Refusal) -> str {
+    let .Some(limited) = refusal.limited else { return "" }
+    " limit ${gateway.limits.number_text(limited.limit ?? -1.0)} after ${gateway.limits.number_text(limited.retry_after ?? -1.0)}"
+}
+
+priv fn caller(mut d: gateway.desk.Desk, c: gateway.desk.Call) -> Caller needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let token = gateway.svc_account.extract_api_token(c)?
+    let .Some(key) = gateway.svc_account.find_api_key_by_token(mut d, token)? else { fail gateway.refuse.no_key() }
+    let .Some(project) = gateway.svc_account.find_project_by_id(mut d, key.project_id)? else { fail gateway.refuse.no_key() }
+    let .Some(organization) = gateway.svc_account.find_organization_by_id(mut d, project.organization_id)? else { fail gateway.refuse.no_key() }
+    Caller { key, project, organization }
+}
+
+/// `insertLog` of a row an endpoint made.
+priv fn log(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, node: std.json.DocNode) -> str needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let who = caller(mut d, c)?
+    let o = gateway.svc_log.options(d, c, who.project, who.key)
+    // Every trace differs.
+    o.trace_id = .None
+    o.request_id = "request"
+    o.organization_provider_key_id = text(node, "ownKey")
+    o.used_provider_key_id = text(node, "key")
+    o.used_provider = text(node, "provider") ?? ""
+    o.used_model = text(node, "model") ?? ""
+    o.used_model_mapping = .Some("mapping")
+    o.requested_model = "asked for"
+    o.messages = value(node, "messages")
+    o.api_origin = .Some("embeddings")
+    o.raw_request = value(node, "body")
+    let row = gateway.svc_log.create_log_entry(d, o)
+    let outcome = gateway.log_row.Outcome {
+        id: text(node, "id") ?? "",
+        duration_ms: 12.0,
+        content: .Text("answer"),
+        finish_reason: .Text(text(node, "reason") ?? "stop"),
+        prompt_tokens: .Some(number(node, "tokens")),
+        total_tokens: .Some(number(node, "tokens")),
+        cost: number(node, "cost"),
+        cached: gateway.completion.is_truthy(node.get("cached")),
+    }
+    let retains = gateway.svc_account.retains(d, who.organization, who.key)
+    outcome.data_storage_cost = gateway.log_row.storage_cost(outcome.prompt_tokens, .None, .Some(if retains { "retain" } else { "none" }))
+    gateway.log_row.finish(mut row, outcome)
+    gateway.svc_log.insert_log(mut d, mut c, move row, retains)?
+    "ok"
+}
+
+/// `logGatewayClientError`.
+priv fn refused(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, node: std.json.DocNode) -> str needs { gateway.desk.Host } {
+    let error = gateway.svc_log.ClientError {
+        api_origin: text(node, "origin") ?? "",
+        message: text(node, "message") ?? "",
+        cause: "gateway_rejection",
+        status: std.num.clamp(number(node, "status"), 0.0, 999.0).to_u16(),
+        category: text(node, "category"),
+        body: value(node, "body"),
+    }
+    if text(node, "chain") is .Some(id) { error.chain = .Some((id, "a,b")) }
+    gateway.svc_log.log_gateway_client_error(mut d, mut c, error)
+    "ok"
+}
+
+/// The credit gate of an endpoint, for a session of an end user as well.
+priv fn gate(mut d: gateway.desk.Desk, c: gateway.desk.Call, node: std.json.DocNode) -> str needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let who = caller(mut d, c)?
+    let payer = gateway.svc_account.apply_end_user_session(mut d, c, who.key, who.project, who.organization)?
+    let kind: gateway.credit_gates.Gate = match text(node, "gate") ?? "" {
+        "DevFirst" => .DevFirst,
+        "DevOnly" => .DevOnly,
+        "ChatFirst" => .ChatFirst,
+        "Hinted" => .Hinted,
+        _ => .Plain,
+    }
+    gateway.svc_purse.assert_credits_available(mut d, payer.organization, gateway.completion.is_truthy(node.get("free")), kind, gateway.completion.is_truthy(node.get("hybrid")))?
+    "ok"
+}
+
+/// Whether the organization can pay for what it retains.
+priv fn storage(mut d: gateway.desk.Desk, c: gateway.desk.Call) -> str needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let who = caller(mut d, c)?
+    let retains = gateway.svc_account.retains(d, who.organization, who.key)
+    gateway.svc_purse.assert_storage_credits(who.organization, retains)?
+    if retains { "retain" } else { "none" }
+}
+
+/// A row that goes past the queue.
+priv fn stored(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, node: std.json.DocNode) -> str needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let row: Vec<gateway.value.Field> = if value(node, "row") is .Object(fields) { fields } else { [] }
+    gateway.svc_log.store(mut d, mut c, move row)?
+    "ok"
+}
+
+priv fn discount(mut d: gateway.desk.Desk, node: std.json.DocNode) -> str needs { gateway.desk.Host } {
+    let found = gateway.svc_purse.find_effective_discount(mut d, text(node, "organization") ?? "", text(node, "provider") ?? "", text(node, "model") ?? "")
+    "${found.percent} ${found.spares_search}"
+}
+
+/// The estimate of a video that counts against the spend caps.
+priv fn video(mut d: gateway.desk.Desk, node: std.json.DocNode) -> str needs { gateway.desk.Host } {
+    gateway.svc_purse.mark_org_request_activity(mut d, "org")
+    gateway.svc_purse.record_video_job_spend(mut d, "org", "job", number(node, "created").to_i64(), number(node, "estimate"))
+    "ok"
+}
+
+/// The life of a video a wallet pays, and what others see of it.
+priv fn wallet(mut d: gateway.desk.Desk, node: std.json.DocNode) -> str needs { gateway.desk.Host } {
+    let owner = gateway.spend.Owner { wallet_id: "wallet", organization_id: "org" }
+    let balance = gateway.spend.Balance { usd: "1.5", version: 1_798_065_577_276 }
+    gateway.svc_purse.hold_wallet_video(mut d, owner, balance, "v", number(node, "estimate"), 60_000)
+    let running = gateway.svc_purse.get_wallet_held_usd(mut d, "wallet", true)
+    let others = gateway.svc_purse.get_wallet_held_usd(mut d, "wallet", false)
+    gateway.svc_purse.finish_wallet_video(mut d, owner, "v", number(node, "cost"))
+    let ended = gateway.svc_purse.get_wallet_held_usd(mut d, "wallet", true)
+    "${running.to_text()} ${others.to_text()} ${ended.to_text()}"
+}

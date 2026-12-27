@@ -1,0 +1,263 @@
+/// The content filter for a chat in the reactor: whether anybody looks at it, whether it waits for the verdict, what a block
+/// says, and what the log rows say of it. A thread of the desk does the looking, see [[gateway.safety]].
+namespace gateway.safety_chat
+
+pub struct State {
+    /// The settings as they were read.
+    priv stored: Option<str> = .None,
+    /// What chance says about samples. It is asked once, and the answer holds until the plan is made.
+    priv draws: Option<(f64, f64)> = .None,
+    /// The case whose thread fills in the log rows, see [[gateway.safety_cases]].
+    priv case: Option<gateway.safety_cases.Number> = .None,
+    /// What they say when that is known already.
+    pub notes: Option<gateway.safety_cases.Notes> = .None,
+    /// What the caller of a blocked request is told.
+    pub message: Option<str> = .None,
+    /// Whether the operator's own filter was here, what its classifier said, whether it matches, and the providers the
+    /// request is kept from for that.
+    priv has_screened: bool = false,
+    priv screened: Option<gateway.safety.Screened> = .None,
+    priv is_matched: bool = false,
+    pub excluded: Vec<str> = [],
+}
+
+pub fn State.new() -> State { State {} }
+
+// The operator's own filter, before a provider is chosen
+
+/// Has the operator's filter look at the request if there is one. Answers whether the request waits for it.
+pub fn screen(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    if c.safety.has_screened { return false }
+    c.safety.has_screened = true
+    let .Some(rules) = r.cfg.filter.rules else { return false }
+    let is_exempt = if c.organization is .Some(o) { o.content_filter_exempt } else { true }
+    // The chat before a search had the conversation screened, and what was found is not the caller's.
+    if is_exempt || gateway.search_chat.follows(c) || !rules.covers(requested_model(r, c)) { return false }
+    let .Some(classifier) = rules.classifier else {
+        if c.request.messages_json.len() <= MOST_AT_ONCE {
+            c.safety.is_matched = rules.finds_in(c.request.messages_json)
+            return false
+        }
+        gateway.chat.to(r, mut c, .EnvFilter)
+        gateway.errands.send(mut r, f, .FindWords(c.request.messages_json.clone()))
+        return true
+    }
+    if c.media.is_blocked || (r.cfg.is_eu && !(classifier is .Internal)) { return false }
+    let job = gateway.safety.Screening {
+        classifier,
+        messages_json: c.request.messages_json.clone(),
+        request_id: c.request_id.clone(),
+        trace: gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: c.sampled },
+        organization_id: c.organization_id.clone(),
+        barred: gateway.svc_safety.barred(r.catalogue, r.cfg.is_eu, gateway.policy_gate.active(c)),
+        clearance: gateway.media.clearance(r, c, f),
+    }
+    gateway.chat.to(r, mut c, .EnvFilter)
+    gateway.errands.send(mut r, f, .Screen(job))
+    true
+}
+
+/// The model as TypeScript has it once the name the caller gave is taken apart.
+pub fn requested_model(r: gateway.server.Reactor, c: gateway.chat.Chat) -> str {
+    if gateway.custom.is_named(c) { return c.custom.model.clone() }
+    // So it calls a dynamic route as well, until that leads to a provider of the organization's own.
+    if c.choice.auto { return gateway.smart_chat.asked_name(c) }
+    r.catalogue.models[c.choice.model].id.clone()
+}
+
+/// How long messages may be for the reactor to look for keywords in them itself, which keeps everybody else waiting.
+priv const MOST_AT_ONCE: u64 = 262_144
+
+pub fn take_words(mut c: gateway.chat.Chat, are_there: bool) { c.safety.is_matched = are_there }
+
+pub fn take_screened(mut c: gateway.chat.Chat, move screened: gateway.safety.Screened) {
+    c.safety.is_matched = screened.is_flagged()
+    c.safety.screened = .Some(screened)
+}
+
+priv fn blocks(r: gateway.server.Reactor) -> bool { if r.cfg.filter.rules is .Some(rules) { rules.blocks } else { false } }
+
+/// Whether the request is to go to a provider that does not filter by itself.
+pub fn is_to_be_steered(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool { c.safety.is_matched && blocks(r) }
+
+/// What the row says about where the request went, with what the filter had to do with that.
+pub fn marked(c: gateway.chat.Chat, trace: gateway.choose.Trace) -> gateway.choose.Trace {
+    let t = trace.clone()
+    if c.safety.is_matched { t.steered = .Some(c.safety.excluded.clone()) }
+    t
+}
+
+/// Whether the rows are marked whatever other classifiers say.
+priv fn is_tagged(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool { c.safety.is_matched && (!blocks(r) || !c.safety.excluded.is_empty()) }
+
+/// Blocks a request the filter matches and nobody else can take, unless a classifier has already done so.
+priv fn block_matched(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    if c.safety.message is .None && is_to_be_steered(r, c) && c.safety.excluded.is_empty() { c.safety.message = .Some(gateway.safety_env.MESSAGE.clone()) }
+}
+
+// The filter by tiers, after that
+
+/// What the filter goes by about the organization.
+pub fn who_of(o: gateway.rows.Organization) -> gateway.safety_plan.Who {
+    gateway.safety_plan.Who {
+        enterprise: o.enterprise,
+        dev_pass: o.plans.kind is .Devpass,
+        created_at_ms: o.created_at_ms,
+        trust_pin: o.trust_tier_override,
+        filter_pin: o.content_filter_tier,
+        log_only: o.content_filter_log_only,
+        exempt: o.content_filter_exempt,
+    }
+}
+
+pub fn origin_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.safety.Origin {
+    gateway.safety.Origin {
+        project_id: c.project_id.clone(),
+        api_key_id: c.key_id.clone(),
+        endpoint: "chat",
+        model: r.catalogue.models[c.choice.model].id.clone(),
+        keeps_nothing: gateway.policy_gate.keeps_nothing(c),
+    }
+}
+
+/// Rows of `queries.content_filter_setting`.
+pub fn take_settings(mut c: gateway.chat.Chat, rows: std.json.DocNode) { c.safety.stored = if rows.at(0) is .Some(row) && row.at(0) is .Some(cell) { cell.as_str() } else { .None } }
+
+pub fn settings_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.safety_plan.Settings {
+    if r.cfg.is_eu { gateway.safety_plan.eu_settings(c.safety.stored, r.cfg.hosted) } else { gateway.safety_plan.settings(c.safety.stored, r.cfg.hosted) }
+}
+
+/// Decides who looks at the request (`resolveTieredContentFilterPlan`) and has them begin. Answers whether the request waits,
+/// for what the organization has spent or for the verdict. Then it goes on at `step`.
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Random } {
+    let who = if c.organization is .Some(o) { who_of(o) } else { return false }
+    let spent: Option<f64> = if c.step is .FilterSpend { .Some(gateway.chat.lifetime_spend(c)) } else { .None }
+    let settings = settings_of(r, c)
+    let draws = c.safety.draws ?? (gateway.ids.fraction(mut r.entropy), gateway.ids.fraction(mut r.entropy))
+    c.safety.draws = .Some(draws)
+    let images = gateway.safety_plan.Images { sent: c.request.has_images || gateway.drawing.has_markup(c.request), generated: r.catalogue.models[c.choice.model].emits_images }
+    let provider = gateway.attempt.provider_of(r, c)
+    match gateway.safety_plan.decide(settings, who, provider, images, r.cfg.limits, r.cfg.filter.bars, draws, spent, r.cfg.is_eu, r.now_ms) {
+        .Skip => pass_by(r, mut c),
+        // What a scan has blocked needs no further look.
+        .Run(_) if c.media.is_blocked => pass_by(r, mut c),
+        .NeedsSpend => {
+            let ttl = r.cfg.limits.spend_cache_seconds
+            gateway.chat.to(r, mut c, .FilterSpend)
+            gateway.chat.read(mut r, f, gateway.queries.credits_spent(c.organization_id, ttl), gateway.chat.SPENT)
+            gateway.chat.read(mut r, f, gateway.queries.credits_refunded(c.organization_id, ttl), gateway.chat.REFUNDED)
+            true
+        },
+        .Run(plan) => start(mut r, mut c, f, move plan),
+    }
+}
+
+/// Nobody looks at the request here.
+priv fn pass_by(r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> bool {
+    if c.safety.is_matched || c.safety.screened is .Some(_) { c.safety.notes = .Some(gateway.safety.notes_without(c.safety.screened, is_tagged(r, c))) }
+    if c.media.is_blocked { c.safety.message = .Some(gateway.safety_verdict.CHILD_SAFETY_MESSAGE.clone()) }
+    block_matched(r, mut c)
+    false
+}
+
+/// The number under which those who judge the request leave what they find.
+pub fn number_of(mut r: gateway.server.Reactor, f: u64) -> gateway.safety_cases.Number {
+    if r.flights[f].case is .Some(known) { return known }
+    r.cases += 1
+    let number = gateway.safety_cases.Number { from: r.id, n: r.cases }
+    r.flights[f].case = .Some(number)
+    r.flights[f].parts = gateway.safety_cases.Parts {}
+    number
+}
+
+priv fn start(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move plan: gateway.safety_plan.Plan) -> bool {
+    let number = number_of(mut r, f)
+    let waits = plan.holds()
+    let asker: gateway.safety.Asker = if waits { .Flight(gateway.errands.Slip { reactor: r.id, flight: f, gen: r.flights[f].gen }) } else { .Nobody }
+    let ask = gateway.safety.Ask {
+        case: number,
+        asker,
+        plan,
+        messages_json: gateway.drawing.judged_messages(c.request),
+        request_id: c.request_id.clone(),
+        trace: gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: c.sampled },
+        organization_id: c.organization_id.clone(),
+        origin: origin_of(r, c),
+        barred: gateway.svc_safety.barred(r.catalogue, r.cfg.is_eu, gateway.policy_gate.active(c)),
+        // The operator's own filter never saw the markup.
+        screened: if gateway.drawing.has_markup(c.request) { .None } else { c.safety.screened.clone() },
+        is_tagged: is_tagged(r, c),
+        clearance: gateway.media.clearance(r, c, f),
+        chain: if c.chain.is_on() { .Some(c.log_id.clone()) } else { .None },
+    }
+    r.outbox.push(.Errand(gateway.errands.Errand { slip: gateway.errands.NOBODY, job: .Judge(ask) }))
+    r.flights[f].parts.filter = true
+    r.flights[f].awaits_verdict = waits
+    c.safety.case = .Some(number)
+    if waits { gateway.chat.to(r, mut c, .FilterVerdict) } else { block_matched(r, mut c) }
+    waits
+}
+
+/// The verdict is in.
+pub fn take_verdict(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, verdict: gateway.safety_cases.Verdict) {
+    r.flights[f].awaits_verdict = false
+    c.safety.message = verdict.message.clone()
+    block_matched(r, mut c)
+    if verdict.is_open { return }
+    c.safety.notes = .Some(verdict.notes.clone())
+    c.safety.case = .None
+}
+
+/// The request writes no more rows. A verdict it still waits for is not wanted any more.
+pub fn end(mut r: gateway.server.Reactor, f: u64) {
+    let .Some(case) = std.mem.take(mut r.flights[f].case) else { return }
+    let parts = r.flights[f].parts
+    r.outbox.push(.Case { case, news: if r.flights[f].awaits_verdict { .Dropped(parts) } else { .Closed(parts) } })
+}
+
+/// What the row of a request says of the filter.
+pub fn extras(c: view gateway.chat.Chat) -> gateway.log_entry.Extras from { c } {
+    if c.safety.case is .Some(_) { return gateway.log_entry.Extras { is_judged_later: true } }
+    if c.safety.notes is .Some(notes) {
+        return gateway.log_entry.Extras {
+            is_judged_later: is_judged(c),
+            is_filtered: notes.is_filtered,
+            filter_evaluation_json: if notes.evaluation is .Some(json) { .Some(json) } else { .None },
+            filter_response_json: if notes.response is .Some(json) { .Some(json) } else { .None },
+        }
+    }
+    gateway.log_entry.Extras { is_judged_later: is_judged(c) }
+}
+
+/// Whose word the rows of the request wait for.
+priv fn awaited(c: gateway.chat.Chat) -> gateway.safety_cases.Parts { gateway.safety_cases.Parts { filter: c.safety.case is .Some(_), pictures: c.media.is_aside, drawn: c.media.is_drawn_aside } }
+
+/// Whether a thread is at the request that writes its rows, with all that goes with them.
+pub fn is_judged(c: gateway.chat.Chat) -> bool { awaited(c).any() }
+
+/// Leaves a row to the thread that judges the request, if one does. It is then as good as written: the answer waits for
+/// neither.
+pub fn leave_row(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64, row: std.bytes.Bytes) -> bool {
+    let awaits = awaited(c)
+    if !awaits.any() { return false }
+    let .Some(case) = r.flights[f].case else { return false }
+    let json = std.bytes.Bytes.with_capacity(row.len())
+    json.push_bytes(row)
+    r.outbox.push(.Case { case, news: .Row(gateway.safety_cases.Row { json, retains: gateway.ending.retains(c), awaits }) })
+    true
+}
+
+/// What a blocked request is answered with, as one event of a stream or whole.
+pub fn push_answer(mut out: std.bytes.Bytes, model: str, streamed: bool, message: str, now_ms: i64) {
+    if streamed { out.push_str("data: ") }
+    out.push_str("{\"id\":\"chatcmpl-")
+    out.push_i64(now_ms)
+    out.push_str(if streamed { "\",\"object\":\"chat.completion.chunk\",\"created\":" } else { "\",\"object\":\"chat.completion\",\"created\":" })
+    out.push_i64(now_ms / 1000)
+    out.push_str(",\"model\":")
+    gateway.js.push_str(mut out, model)
+    out.push_str(if streamed { ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":" } else { ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" })
+    gateway.js.push_str(mut out, message)
+    out.push_str("},\"finish_reason\":\"content_filter\"}]")
+    out.push_str(if streamed { "}\nid: 0\n\ndata: [DONE]\n\n" } else { ",\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}" })
+}

@@ -1,0 +1,364 @@
+/// The bytes a speech model answers with: whether they are audio at all, the containers they come in, and
+/// where the formats of the providers hide them (`apps/gateway/src/speech`).
+namespace gateway.speech_payload
+
+/// `speechPayloadPrefix`: what the first bytes of an answer say about it.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Audio,
+    /// A web page or JSON.
+    Invalid,
+    /// Too little has arrived to tell.
+    Pending,
+}
+
+/// Bytes looked at.
+pub const PREFIX: u64 = 64
+
+/// Judges an answer by how it begins. `complete` says that nothing follows.
+pub fn kind_of(bytes: [u8], complete: bool) -> Kind {
+    let sample: [u8] = bytes[..std.num.min(bytes.len(), PREFIX)]
+    let text = std.bytes.Bytes.with_capacity(2 * PREFIX)
+    let utf8 = true
+    if decoded(sample, complete && bytes.len() == sample.len()) is .Some(valid) {
+        text.push_bytes(valid)
+    } else {
+        utf8 = false
+        for b in sample { text.push_scalar(b.to_u32()) }
+    }
+    let prefix = gateway.completion.trimmed_start(text)
+    for c in prefix { if c < ' ' && c != '\t' && c != '\r' && c != '\n' { return .Audio } }
+    let is_long = bytes.len() >= PREFIX
+    if prefix.len() > 0 && prefix[0] == '<' {
+        if !complete && !is_long { return .Pending }
+        return if is_markup(prefix, utf8, is_long) { .Invalid } else { .Audio }
+    }
+    if !utf8 { return .Audio }
+    if prefix.is_empty() { return if complete || is_long { .Invalid } else { .Pending } }
+    if prefix[0] != '{' && prefix[0] != '[' { return .Audio }
+    let rest = gateway.completion.trimmed_start(prefix[1..])
+    if rest.len() > 0 {
+        let may_follow: [u8] = if prefix[0] == '{' { "\"}" } else { "\"{}[]-0123456789tfn" }
+        if !holds(may_follow, rest[0]) { return .Audio }
+    }
+    if is_long { return .Invalid }
+    if !complete { return .Pending }
+    if gateway.heal.is_json(prefix) || opens_like_json(prefix) { .Invalid } else { .Audio }
+}
+
+priv fn holds(set: [u8], c: u8) -> bool {
+    for one in set { if one == c { return true } }
+    false
+}
+
+/// `new TextDecoder("utf-8", { fatal: true })` on the start of a text: without a byte order mark, and without a
+/// character the end cuts off unless this is all there is.
+priv fn decoded(sample: [u8], complete: bool) -> Option<[u8]> from { sample } {
+    let end = sample.len()
+    if !std.bytes.is_valid_utf8(sample) {
+        if complete { return .None }
+        end = 0
+        for cut in 1u64..4 {
+            if cut <= sample.len() && is_cut_off(sample[(sample.len() - cut)..]) && std.bytes.is_valid_utf8(sample[..(sample.len() - cut)]) { end = sample.len() - cut }
+        }
+        if end == 0 && !(sample.len() < 4 && is_cut_off(sample)) { return .None }
+    }
+    let mark: [u8; 3] = b"\xef\xbb\xbf"
+    let from: u64 = if end >= 3 && std.bytes.starts_with(sample, mark) { 3 } else { 0 }
+    .Some(sample[from..end])
+}
+
+/// How many of the bytes come before a character the end cuts off.
+pub fn whole_characters(bytes: [u8]) -> u64 {
+    for cut in 1u64..4 { if cut <= bytes.len() && is_cut_off(bytes[(bytes.len() - cut)..]) { return bytes.len() - cut } }
+    bytes.len()
+}
+
+/// Whether these bytes are a character that lacks its end.
+priv fn is_cut_off(tail: [u8]) -> bool {
+    if tail.is_empty() { return false }
+    let first = tail[0]
+    let width: u64 = if first >= 0xf0 { 4 } else if first >= 0xe0 { 3 } else if first >= 0xc2 { 2 } else { return false }
+    if tail.len() >= width { return false }
+    let whole = std.bytes.Bytes.with_capacity(4)
+    whole.push_bytes(tail)
+    // The second byte of some characters is limited; this one is allowed after any first byte.
+    if whole.len() == 1 { whole.push_byte(if first == 0xe0 { 0xa0 } else if first == 0xf0 { 0x90 } else { 0x80 }) }
+    while whole.len() < width { whole.push_byte(0x80) }
+    std.bytes.is_valid_utf8(whole)
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// Whether a text that begins with `<` is a page.
+priv fn is_markup(prefix: [u8], utf8: bool, is_long: bool) -> bool {
+    if opens_with(prefix, "<!--") { return true }
+    if opens_with(prefix, "<!doctype") && prefix.len() > 9 && gateway.completion.space_at(prefix[9..]) > 0 { return true }
+    if opens_with(prefix, "<?xml") && (prefix.len() == 5 || !is_word(prefix[5])) { return true }
+    // `/^<[a-z][\w:-]*(?:\s+[^<>]*)?(>|$)/i`
+    if prefix.len() < 2 || !is_letter(prefix[1]) { return false }
+    let at: u64 = 2
+    while at < prefix.len() && (is_word(prefix[at]) || prefix[at] == ':' || prefix[at] == '-') { at += 1 }
+    if at < prefix.len() && gateway.completion.space_at(prefix[at..]) > 0 {
+        while at < prefix.len() && prefix[at] != '<' && prefix[at] != '>' { at += 1 }
+    }
+    if at == prefix.len() { return is_long && utf8 }
+    if prefix[at] != '>' { return false }
+    let rest = gateway.completion.trimmed_start(prefix[(at + 1)..])
+    rest.len() > 0 && (utf8 || holds_tag(rest))
+}
+
+priv fn opens_with(text: [u8], word: str) -> bool { text.len() >= word.len() && std.bytes.eq_ignore_ascii_case(text, 0, word.len(), word) }
+
+priv fn is_word(c: u8) -> bool { is_letter(c) || (c >= '0' && c <= '9') || c == '_' }
+
+/// `/<\/?[a-z]/i`
+priv fn holds_tag(text: [u8]) -> bool {
+    for at in 0..text.len() {
+        if text[at] != '<' { continue }
+        let next = if at + 1 < text.len() && text[at + 1] == '/' { at + 2 } else { at + 1 }
+        if next < text.len() && is_letter(text[next]) { return true }
+    }
+    false
+}
+
+/// `/^(?:\[\s*)?\{\s*"[^"]+"\s*:/` or `/^\[\s*"/`
+priv fn opens_like_json(text: [u8]) -> bool {
+    let rest = text
+    if rest.len() > 0 && rest[0] == '[' {
+        rest = gateway.completion.trimmed_start(rest[1..])
+        if rest.len() > 0 && rest[0] == '"' { return true }
+    }
+    if rest.is_empty() || rest[0] != '{' { return false }
+    rest = gateway.completion.trimmed_start(rest[1..])
+    if rest.is_empty() || rest[0] != '"' { return false }
+    let end: u64 = 1
+    while end < rest.len() && rest[end] != '"' { end += 1 }
+    if end == 1 || end == rest.len() { return false }
+    rest = gateway.completion.trimmed_start(rest[(end + 1)..])
+    rest.len() > 0 && rest[0] == ':'
+}
+
+/// `isNonAudioSpeechResponse`: whether the content type of an answer says that it is a page or JSON.
+pub fn is_text_type(content_type: Option<str>) -> bool {
+    let .Some(header) = content_type else { return false }
+    let end = std.text.find(header, ";") ?? header.len()
+    let bytes: [u8] = header
+    let name = std.text.ascii_lower_str(std.bytes.to_str(gateway.completion.trimmed(bytes[..end])) ?? "")
+    name == "text/html" || name == "application/xhtml+xml" || name == "application/json" || name == "text/json" || name.ends_with("+json")
+}
+
+// ---------------------------------------------------------------------------
+// Containers
+// ---------------------------------------------------------------------------
+
+/// The length of a WAV header without samples.
+pub const WAV_HEADER: u64 = 44
+
+/// `pcmToWav` for signed 16-bit mono samples.
+pub fn wav_of(pcm: [u8], sample_rate: f64) -> std.bytes.Bytes {
+    // JavaScript writes the low 32 bits, or throws; a header holds no more.
+    let rate = sample_rate.to_u32()
+    let out = std.bytes.Bytes.with_capacity(WAV_HEADER + pcm.len())
+    out.push_str("RIFF")
+    out.push_u32_le((36 + pcm.len()).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(rate)
+    out.push_u32_le(rate.saturating_mul(2))
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(pcm.len().to_u32())
+    out.push_bytes(pcm)
+    out
+}
+
+/// Whether samples of this rate fit a WAV header, which TypeScript fails to write otherwise.
+pub fn has_header(sample_rate: f64) -> bool { sample_rate * 2.0 <= 4_294_967_295.0 }
+
+priv fn u32_at(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24)
+}
+
+/// `extractWavPcm`: the samples in a WAV file, `None` when it is none.
+pub fn wav_samples(file: [u8]) -> Option<[u8]> from { file } {
+    // Node reads ASCII without the highest bit.
+    if file.len() < 12 || !reads(file[..4], "RIFF") || !reads(file[8..12], "WAVE") { return .None }
+    let at: u64 = 12
+    while at + 8 <= file.len() {
+        let size = u32_at(file, at + 4)
+        let start = at + 8
+        if reads(file[at..(at + 4)], "data") { return .Some(file[start..std.num.min(start + size, file.len())]) }
+        at = start + size + size % 2
+    }
+    .None
+}
+
+priv fn reads(bytes: [u8], name: str) -> bool {
+    for i in 0..bytes.len() { if bytes[i] & 0x7f != name.byte(i) { return false } }
+    true
+}
+
+/// `parseSampleRate`: the `rate` in a type such as `audio/L16;rate=24000`.
+pub fn sample_rate(mime: Option<str>) -> f64 {
+    let .Some(text) = mime else { return 24_000.0 }
+    let bytes: [u8] = text
+    let at = std.bytes.find(bytes, 0, bytes.len(), "rate=")
+    while at < bytes.len() {
+        let from = at + 5
+        let end = from
+        while end < bytes.len() && std.text.is_ascii_digit(bytes[end]) { end += 1 }
+        if end > from {
+            let rate = std.num.parse_f64_bytes(bytes[from..end]) ?? 0.0
+            return if rate > 0.0 && rate < std.f64.INFINITY { rate } else { 24_000.0 }
+        }
+        at = std.bytes.find(bytes, from, bytes.len(), "rate=")
+    }
+    24_000.0
+}
+
+/// `float32PcmToInt16`: samples as numbers from -1 to 1, as 16-bit integers.
+pub fn int16_of(pcm: [u8]) -> std.bytes.Bytes {
+    let count = pcm.len() / 4
+    let out = std.bytes.Bytes.with_capacity(count * 2)
+    for i in 0..count {
+        let sample = std.f32.from_bits(u32_at(pcm, i * 4).to_u32()).to_f64()
+        let level = if sample > 1.0 { 1.0 } else if sample < -1.0 { -1.0 } else { sample }
+        // `Math.round` rounds halves up. What is no number is silence.
+        let scaled = if level.is_nan() { 0.0 } else { (level * (if level < 0.0 { 32_768.0 } else { 32_767.0 }) + 0.5).floor() }
+        out.push_u16_le(scaled.to_i64().to_u16())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------
+
+/// `toHttpsDashScopeResultUrl`: finished audio lies in buckets that are named without encryption but have it.
+pub fn https_result(url: str) -> str {
+    if !opens_with(url, "http://") { return url.clone() }
+    let end: u64 = 7
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' && url.byte(end) != '\\' { end += 1 }
+    let named: str = url[7..end].clone()
+    let host = std.text.ascii_lower_str(named)
+    let port = ""
+    if (try std.text.rfind(host, ":")) is .Ok(colon) {
+        port = host[colon..].clone()
+        host = host[..colon].clone()
+    }
+    if host.contains("@") || !host.ends_with(".aliyuncs.com") { return url.clone() }
+    // The port of HTTP is not written out, and that of HTTPS takes its place.
+    if port == ":80" { port = "" }
+    "https://$host$port${url[end..]}"
+}
+
+/// Encoded audio in an answer of the music models, and what was counted.
+pub struct Song {
+    pub data: Option<str> = .None,
+    pub mime: Option<str> = .None,
+    pub input_tokens: Option<f64> = .None,
+    pub output_tokens: Option<f64> = .None,
+}
+
+priv fn number_at(value: gateway.value.Value, key: str) -> Option<f64> {
+    if gateway.value.get(value, key) is .Some(found) && found is .Number(x) { .Some(x) } else { .None }
+}
+
+priv fn text_of(value: gateway.value.Value, key: str) -> Option<str> {
+    if gateway.value.text_at(value, key) is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+/// `extractMusicAudio`. Lists that are none count as empty; TypeScript fails on them.
+pub fn song_in(body: gateway.value.Value) -> Song {
+    if gateway.value.get(body, "predictions") is .Some(predictions) && predictions is .List(list) {
+        for candidate in list {
+            let data = text_of(candidate, "bytesBase64Encoded")
+            if data.is_none() { data = text_of(candidate, "audioContent") }
+            if data.is_some() { return Song { data, mime: .Some(text_of(candidate, "mimeType") ?? "audio/wav") } }
+        }
+    }
+    let song = Song {}
+    if gateway.value.get(body, "usage") is .Some(usage) {
+        song.input_tokens = number_at(usage, "total_input_tokens")
+        song.output_tokens = number_at(usage, "total_output_tokens")
+    }
+    if gateway.value.get(body, "steps") is .Some(steps) && steps is .List(list) {
+        for step in list {
+            let .Some(content) = gateway.value.get(step, "content") else { continue }
+            // One part may stand there without a list around it.
+            if content is .List(parts) {
+                for part in parts { if take_part(mut song, part) { return song } }
+            } else if take_part(mut song, content) {
+                return song
+            }
+        }
+    }
+    song
+}
+
+priv fn take_part(mut song: Song, part: gateway.value.Value) -> bool {
+    if !gateway.value.says(part, "type", "audio") { return false }
+    let data = text_of(part, "data")
+    if data.is_none() { return false }
+    song.data = data
+    song.mime = text_of(part, "mime_type")
+    true
+}
+
+/// `extractUpstreamErrorMessage`, `None` for its fallback.
+pub fn error_message(body: gateway.value.Value) -> Option<str> {
+    if body is .Text(text) { return if text.is_empty() { .None } else { .Some(text.clone()) } }
+    if gateway.value.get(body, "error") is .Some(error) && filled(text_of(error, "message")) is .Some(found) { return .Some(found) }
+    if filled(text_of(body, "message")) is .Some(found) { return .Some(found) }
+    if gateway.value.get(body, "detail") is .Some(detail) && detail is .List(list) {
+        return if list.get_view(0) is .Some(first) { filled(text_of(first, "msg")) } else { .None }
+    }
+    filled(text_of(body, "detail"))
+}
+
+priv fn filled(move text: Option<str>) -> Option<str> { if text is .Some(found) && found.is_empty() { .None } else { text } }
+
+/// `isElevenLabsVoiceAccessDenied`.
+pub fn denies_voice(body: gateway.value.Value) -> bool {
+    if gateway.value.get(body, "detail") is .Some(detail) { gateway.value.says(detail, "code", "voice_access_denied") } else { false }
+}
+
+// ---------------------------------------------------------------------------
+// Speech events
+// ---------------------------------------------------------------------------
+
+/// The most audio in one event.
+priv const DELTA: u64 = 32_768
+
+/// `speechDeltaFrame`: one event with a piece of audio.
+pub fn push_delta(mut out: std.bytes.Bytes, audio: [u8]) {
+    out.push_str("data: {\"type\":\"speech.audio.delta\",\"audio\":\"")
+    let from = out.len()
+    let size = std.enc.base64_encoded_len(audio.len(), .Standard)
+    out.resize(from + size, 0)
+    std.enc.base64_encode_into(audio, .Standard, mut out.slice_mut(from, from + size))
+    out.push_str("\"}\n\n")
+}
+
+/// `speechDoneFrame`: the event that ends a stream, with `usage` as JSON.
+pub fn push_done(mut out: std.bytes.Bytes, usage: [u8]) {
+    out.push_str("data: {\"type\":\"speech.audio.done\",\"usage\":")
+    out.push_bytes(usage)
+    out.push_str("}\n\n")
+}
+
+/// `encodeSpeechEvents`: audio made in one piece, as the events of a stream.
+pub fn push_events(mut out: std.bytes.Bytes, audio: [u8], usage: [u8]) {
+    out.reserve(audio.len() / 3 * 4 + audio.len() / DELTA * 64 + usage.len() + 128)
+    let at: u64 = 0
+    while at < audio.len() {
+        let end = std.num.min(at + DELTA, audio.len())
+        push_delta(mut out, audio[at..end])
+        at = end
+    }
+    push_done(mut out, usage)
+}

@@ -1,0 +1,33 @@
+/// The bodies of requests in the metrics. That they count as in TypeScript, and when, is for `parity/observe.mjs` to compare.
+namespace gateway.body_count_tests
+
+priv fn has(m: gateway.metrics.Registry, line: str) -> bool { m.text().into_str_lossy().contains(line) }
+
+test "a body counts while it is worked on, and then once by its size" {
+    let m = gateway.metrics.Registry.new()
+    let size = gateway.body_count.Size { endpoint: "messages", bytes: 0 }
+    m.take(size.becomes(1_000))
+    m.take(size.becomes(70_000))
+    assert has(m, "gateway_request_body_inflight_bytes{service=\"llmgateway-gateway\"} 70000\n")
+    m.take(size.becomes(65_000))
+    for event in move size.over(true) { m.take(event) }
+    assert has(m, "gateway_request_body_inflight_bytes{service=\"llmgateway-gateway\"} 0\n")
+    assert has(m, "gateway_request_body_bytes_bucket{le=\"65536\",service=\"llmgateway-gateway\",endpoint=\"messages\",result=\"answered\"} 1\n")
+    assert has(m, "gateway_request_body_bytes_sum{service=\"llmgateway-gateway\",endpoint=\"messages\",result=\"answered\"} 65000\n")
+}
+
+test "a refused body stays refused when its client leaves" {
+    let m = gateway.metrics.Registry.new()
+    let refused = gateway.body_count.Size { endpoint: "other", bytes: 9, is_refused: true }
+    for event in move refused.over(false) { m.take(event) }
+    let left = gateway.body_count.Size { endpoint: "other", bytes: 7 }
+    for event in move left.over(false) { m.take(event) }
+    assert has(m, "gateway_request_body_bytes_sum{service=\"llmgateway-gateway\",endpoint=\"other\",result=\"refused\"} 9\n")
+    assert has(m, "gateway_request_body_bytes_sum{service=\"llmgateway-gateway\",endpoint=\"other\",result=\"canceled\"} 7\n")
+}
+
+test "the memory of the process is what Linux says, or nothing" {
+    assert gateway.desk.resident_in("Name:\tgateway\nVmPeak:\t  999 kB\nVmRSS:\t  128456 kB\nRssAnon:\t       1 kB\n") == .Some(131_538_944.0)
+    assert gateway.desk.resident_in("Name:\tgateway\n") is .None
+    assert gateway.desk.resident_in("") is .None
+}

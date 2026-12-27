@@ -1,0 +1,150 @@
+/// The answer to `POST /v1/messages`, made of the answer of its chat: the second half of the handler of `anthropic.ts`.
+/// What it says is in `messages_stream` and `messages_answer`, this decides what is said when.
+namespace gateway.messages_surface
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// The chat has not answered yet.
+    Asked,
+    /// Its answer is one text, or a refusal.
+    Whole,
+    /// A provider's refusal is the first event of a stream, and Anthropic answers it with its status before any stream
+    /// begins. So the first event is waited for.
+    First,
+    Events,
+    Over,
+}
+
+pub struct State {
+    /// The client has asked for a stream.
+    streamed: bool,
+    phase: Phase = .Asked,
+    status: u16 = 0,
+    /// The header lines the chat's answer adds to ours.
+    lines: str = "",
+    /// What has come and was not passed on yet.
+    held: std.bytes.Bytes = std.bytes.Bytes.new(),
+    stream: gateway.messages_stream.Stream,
+}
+
+pub fn State.new(streamed: bool, move model: str) -> State { State { streamed, stream: gateway.messages_stream.Stream.new(move model) } }
+
+pub const EVENTS: str = "content-type: text/event-stream\r\ncache-control: no-cache\r\n"
+
+pub fn State.hear(mut s: State, news: gateway.surface.News, mut entropy: gateway.ids.Entropy, mut out: gateway.surface.Out) needs { std.sys.Random } {
+    match news {
+        .Head { status, headers } => {
+            s.status = status
+            s.lines = limit_lines(headers)
+            let is_good = status >= 200 && status < 300
+            if is_good {
+                s.lines.push(cache_lines(headers))
+            } else {
+                // An answer that never saw the network has no words for its status.
+                out.notes.push(gateway.journal.warn("Anthropic -> OpenAI request failed").count("status", status.to_u64()).text("statusText", ""))
+            }
+            s.phase = if s.streamed && is_good { .First } else { .Whole }
+            if s.phase is .First { out.wake_ms = .Some(gateway.messages_stream.FIRST_EVENT_MS.to_u64()) }
+        },
+        .Piece(bytes) => if s.phase is .Events {
+            out.is_over = gateway.messages_stream.feed(mut s.stream, bytes, mut entropy, mut out.body)
+        } else {
+            s.held.push_bytes(bytes)
+            if s.phase is .First { look(mut s, mut entropy, mut out) }
+        },
+        .Whole => {
+            if s.phase is .Whole {
+                answer(mut s, mut entropy, mut out)
+                return
+            }
+            if s.phase is .First { begin(mut s, mut entropy, mut out) }
+            if out.is_over { return }
+            gateway.messages_stream.end(mut s.stream, mut out.body)
+            out.is_over = true
+        },
+        .Broken(why) => {
+            if s.phase is .Asked | .Whole {
+                out.answer(500, s.lines, gateway.desk.error_body("/v1/messages", gateway.refuse.unexpected()))
+                return
+            }
+            if s.phase is .First { begin(mut s, mut entropy, mut out) }
+            if out.is_over { return }
+            gateway.messages_stream.fail_with(mut out.body, why)
+            out.is_over = true
+        },
+        .Tick => if s.phase is .First {
+            begin(mut s, mut entropy, mut out)
+        } else if s.phase is .Events {
+            out.body.push_str(gateway.messages_stream.KEEP_ALIVE)
+            out.wake_ms = .Some(gateway.messages_stream.KEEP_ALIVE_MS.to_u64())
+        },
+        .Errand(_) => {},
+    }
+    if out.is_over { s.phase = .Over }
+}
+
+/// Looks whether the stream begins with a refusal, once enough of it is there.
+priv fn look(mut s: State, mut entropy: gateway.ids.Entropy, mut out: gateway.surface.Out) needs { std.sys.Random } {
+    match gateway.messages_stream.first_event(s.held) {
+        .Pending => {},
+        .Stream => begin(mut s, mut entropy, mut out),
+        .Refused { status, body } => out.answer(status.to_u16(), s.lines, body),
+    }
+}
+
+/// Begins the stream to the client with what is there of the chat's.
+priv fn begin(mut s: State, mut entropy: gateway.ids.Entropy, mut out: gateway.surface.Out) needs { std.sys.Random } {
+    s.phase = .Events
+    out.head = .Some(gateway.surface.Head { status: 200, lines: "${s.lines}$EVENTS", is_stream: true })
+    out.wake_ms = .Some(gateway.messages_stream.KEEP_ALIVE_MS.to_u64())
+    let held = std.mem.replace(mut s.held, std.bytes.Bytes.new())
+    out.is_over = gateway.messages_stream.feed(mut s.stream, held, mut entropy, mut out.body)
+}
+
+/// Answers with all of the chat's answer, or with its refusal.
+priv fn answer(mut s: State, mut entropy: gateway.ids.Entropy, mut out: gateway.surface.Out) needs { std.sys.Random } {
+    let held = std.mem.replace(mut s.held, std.bytes.Bytes.new())
+    if s.status >= 200 && s.status < 300 {
+        let message = gateway.messages_answer.read(held, mut entropy) catch {
+            fault => {
+                let refusal = refused(fault)
+                out.answer(refusal.status, s.lines, gateway.desk.error_body("/v1/messages", refusal))
+                return
+            },
+        }
+        out.answer(200, s.lines, message)
+        return
+    }
+    let error = gateway.messages_answer.refusal(s.status.to_u64(), held)
+    if !s.streamed || s.status < 500 {
+        out.answer(s.status, s.lines, error)
+        return
+    }
+    out.head = .Some(gateway.surface.Head { status: 200, lines: "${s.lines}$EVENTS", is_stream: true })
+    gateway.messages_stream.push_failed(mut out.body, error)
+    out.is_over = true
+}
+
+pub fn refused(fault: gateway.messages.Fault) -> gateway.auth.Refusal {
+    if !fault.is_known { return gateway.refuse.unexpected() }
+    gateway.auth.Refusal { status: fault.status.to_u16(), message: fault.message.clone() }
+}
+
+/// The limits the inner chat ran into or came close to, which hold for this request as well.
+pub fn limit_lines(headers: [gateway.desk.Header]) -> str {
+    let lines: str = ""
+    for header in headers { if gateway.messages.is_limit_header(header.name) { lines.push("${header.name}: ${header.value}\r\n") } }
+    lines
+}
+
+priv fn cache_lines(headers: [gateway.desk.Header]) -> str {
+    let lines: str = ""
+    for name in ["x-llmgateway-cache", "x-llmgateway-shared-sessions"] {
+        for header in headers {
+            if header.name != name { continue }
+            if !header.value.is_empty() { lines.push("$name: ${header.value}\r\n") }
+            break
+        }
+    }
+    lines
+}

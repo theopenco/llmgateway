@@ -1,0 +1,543 @@
+/// Every model with all its deployments, and which of them a caller may see: `model-access.ts` and the first half of
+/// `models.ts`. How they are written is in `listing_page.blood`, what carriers add in `listing_carriers.blood`. Nothing here
+/// asks anybody, the rows are read before.
+namespace gateway.listing
+
+/// The models as TypeScript defines them, and the tables behind them, from `scripts/export/listing.mjs`.
+pub struct Shelf {
+    models: Vec<gateway.value.Value> = [],
+    /// Positions by id and by alias. Of a name that comes twice, `first` has the first and `last` the last.
+    first: Map<str, u64> = Map.new(),
+    last: Map<str, u64> = Map.new(),
+    carriers: Map<str, Carrier> = Map.new(),
+    /// What a search costs that the gateway runs itself.
+    search_price: Option<str> = .None,
+    /// Parts of the names the smallest chat plan leaves out.
+    beyond_starter: Vec<str> = [],
+}
+
+/// What is known of a provider apart from its deployments.
+pub struct Carrier {
+    cancels: bool,
+    tiers: Vec<gateway.value.Value>,
+    /// Its regions cost so much more than what is filed for them, if one of them is global.
+    rate: Option<f64>,
+    location: str,
+    regions: Vec<(str, str)>,
+}
+
+pub fn parse(node: std.json.DocNode) -> Shelf fails { gateway.catalogue.Invalid } {
+    let shelf = Shelf { search_price: gateway.catalogue.optional_text(node, "searchPrice")?, beyond_starter: gateway.catalogue.texts(node, "beyondStarter")? }
+    let models = gateway.catalogue.array(node, "models")?
+    let items = models.elems()
+    while items.next(models) is .Some(item) {
+        let at = shelf.models.len()
+        let model = gateway.value.from_node(item)
+        remember(mut shelf, gateway.catalogue.text(item, "id")?, at)
+        for alias in texts(field(model, "aliases")) { remember(mut shelf, alias.clone(), at) }
+        shelf.models.push(model)
+    }
+    let .Some(providers) = node.get("providers") else { fail gateway.catalogue.Invalid { field: "providers" } }
+    let pairs = providers.fields()
+    while pairs.next(providers) is .Some(pair) { shelf.carriers.insert(pair.key_str(), parse_carrier(pair.value)?) }
+    shelf
+}
+
+priv fn remember(mut shelf: Shelf, move name: str, at: u64) {
+    if !shelf.first.contains(name) { shelf.first.insert(name.clone(), at) }
+    shelf.last.insert(name, at)
+}
+
+priv fn parse_carrier(node: std.json.DocNode) -> Carrier fails { gateway.catalogue.Invalid } {
+    let regions: Vec<(str, str)> = []
+    if node.get("regions") is .Some(table) {
+        let pairs = table.fields()
+        while pairs.next(table) is .Some(pair) { regions.push((pair.key_str(), pair.value.as_str() ?? "")) }
+    }
+    let tiers: Vec<gateway.value.Value> = if node.get("serviceTiers") is .Some(list) && gateway.value.from_node(list) is .List(found) { found.clone() } else { [] }
+    Carrier {
+        cancels: if node.get("cancellation") is .Some(flag) { flag.as_bool() ?? false } else { false },
+        tiers,
+        rate: gateway.catalogue.optional_number(node, "regionalRate")?,
+        location: gateway.catalogue.text(node, "location")?,
+        regions,
+    }
+}
+
+/// `getInferenceLocation`.
+pub fn Shelf.location(shelf: Shelf, provider: str, place: Option<str>) -> str {
+    let .Some(carrier) = shelf.carriers.get_view(provider) else { return "global" }
+    let name = place ?? ""
+    if name.is_empty() { return carrier.location.clone() }
+    for pair in carrier.regions { if pair.0 == name { return pair.1.clone() } }
+    "global"
+}
+
+// The list for one caller
+
+/// A deployment: `at` counts the `providers` of the model at `model`.
+@derive(Copy, Eq)
+pub struct Spot { model: u64, at: u64 }
+
+pub struct Item {
+    /// Where its model is, see [[Book.model]].
+    model: u64,
+    spots: Vec<Spot>,
+    /// The name it is listed under, when that is not the model's id.
+    name: Option<str> = .None,
+}
+
+/// The models of the shelf, and behind them those that are there for this request only.
+pub struct Book {
+    shelf: view Shelf,
+    own: Vec<gateway.value.Value> = [],
+    items: Vec<Item> = [],
+    /// A rule has settings on which TypeScript fails, and the whole list with it.
+    is_broken: bool = false,
+}
+
+pub fn Book.new(shelf: Shelf) -> Book from { shelf } {
+    let book = Book { shelf }
+    for at in 0..shelf.models.len() { book.items.push(Item { model: at, spots: spots_of(shelf.models[at], at) }) }
+    book
+}
+
+/// Every deployment of a model.
+priv fn spots_of(model: gateway.value.Value, at: u64) -> Vec<Spot> {
+    let found: Vec<Spot> = []
+    if list_of(field(model, "providers")) is .Some(mappings) { for i in 0..mappings.len() { found.push(Spot { model: at, at: i }) } }
+    found
+}
+
+pub fn Book.model(book: Book, at: u64) -> view gateway.value.Value from { book } {
+    let shared = book.shelf.models.len()
+    if at < shared { book.shelf.models[at] } else { book.own[at - shared] }
+}
+
+/// Adds a model of this request. Answers where it is.
+pub fn Book.add(mut book: Book, move model: gateway.value.Value) -> u64 {
+    book.own.push(model)
+    book.shelf.models.len() + book.own.len() - 1
+}
+
+/// The deployment itself, without its regions. What does not exist has no properties.
+pub fn Book.mapping(book: Book, spot: Spot) -> Option<view gateway.value.Value> from { book } {
+    mapping_in(book.model(spot.model), spot.at)
+}
+
+priv fn mapping_in(model: gateway.value.Value, at: u64) -> Option<view gateway.value.Value> from { model } {
+    let .Some(found) = field(model, "providers") else { return .None }
+    if found is .List(mappings) { mappings.get_view(at) } else { .None }
+}
+
+pub fn Book.get(book: Book, spot: Spot, key: str) -> Option<view gateway.value.Value> from { book } {
+    let .Some(mapping) = book.mapping(spot) else { return .None }
+    field(mapping, key)
+}
+
+pub fn Book.provider(book: Book, spot: Spot) -> str { text_of(book.get(spot, "providerId")) ?? "" }
+
+/// A property with a value: `undefined` is as good as none.
+priv fn field(value: gateway.value.Value, key: str) -> Option<view gateway.value.Value> from { value } {
+    gateway.value.get(value, key)
+}
+
+/// The items, if it is a list.
+priv fn list_of(value: Option<view gateway.value.Value>) -> Option<[gateway.value.Value]> from { value } {
+    let .Some(found) = value else { return .None }
+    if found is .List(items) { .Some(items) } else { .None }
+}
+
+priv fn text_of(value: Option<view gateway.value.Value>) -> Option<str> { if value is .Some(.Text(text)) { .Some(text.clone()) } else { .None } }
+
+/// Whether it is this text.
+priv fn is_text(value: Option<view gateway.value.Value>, text: str) -> bool { if value is .Some(.Text(found)) { found == text } else { false } }
+
+/// The first of two texts that is there.
+priv fn either(first: Option<str>, second: Option<str>) -> Option<str> { if first.is_some() { first.clone() } else { second.clone() } }
+
+priv fn number_in(value: Option<view gateway.value.Value>) -> Option<f64> { if value is .Some(.Number(x)) { .Some(x) } else { .None } }
+
+/// `Number(price)`.
+priv fn price_in(value: Option<view gateway.value.Value>) -> Option<f64> {
+    if value is .Some(.Text(text)) { return .Some(gateway.js.number_of(text)) }
+    number_in(value)
+}
+
+priv fn is_true(value: Option<view gateway.value.Value>) -> bool { value is .Some(.Bool(true)) }
+
+priv fn is_set(value: Option<view gateway.value.Value>) -> bool { if value is .Some(found) { !gateway.value.is_nullish(found) } else { false } }
+
+priv fn texts(value: Option<view gateway.value.Value>) -> Vec<str> {
+    let found: Vec<str> = []
+    if value is .Some(.List(items)) { for item in items { if item is .Text(text) { found.push(text.clone()) } } }
+    found
+}
+
+/// Whether the moment a property names has passed. `now` is written as the dates are, so the texts compare as they do.
+pub fn Book.is_over(book: Book, spot: Spot, key: str, now: str) -> bool {
+    if book.get(spot, key) is .Some(.Text(date)) { now > date } else { false }
+}
+
+// What everybody can ask for
+
+/// What the caller wants to see.
+@derive(Copy)
+pub struct Wish {
+    pub restricted: bool = false,
+    pub deactivated: bool = false,
+    /// Leaves deprecated ones out.
+    pub current: bool = false,
+    pub no_training: bool = false,
+    /// One entry for each deployment.
+    pub mapped: bool = false,
+}
+
+/// Who asks: what `getModelsAccess` found out, and what the organization brings along.
+pub struct Caller {
+    pub reader: gateway.svc_account.Reader,
+    /// What providers state about themselves. Only compliance policies ask.
+    pub claims: gateway.compliance.Claims,
+    /// The keys of the organization that may be used.
+    pub keys: Vec<gateway.credentials.KeyRow> = [],
+    /// The rows of `queries.custom_models`, or nothing.
+    pub customs: str = "[]",
+}
+
+/// `!isDevPlan && !wallet && project.mode !== "credits"`: whether the organization's own models count.
+pub fn has_customs(reader: gateway.svc_account.Reader) -> bool {
+    !reader.organization.has_dev_plan() && reader.wallet.is_none() && reader.project.mode != "credits"
+}
+
+/// What the rules around a list know.
+pub struct Rules {
+    catalogue: view gateway.catalogue.Catalogue,
+    claims: view gateway.compliance.Claims,
+    is_eu: bool,
+    /// The time of the request as `toISOString` writes it.
+    now: str,
+}
+
+/// Leaves out what nobody is shown: deployments that train on data, if that is the wish, or are outside of the EU, where
+/// that counts, and models none of whose deployments are in service.
+priv fn sift(mut book: Book, rules: Rules, wish: Wish) {
+    let kept: Vec<Item> = []
+    let trains: Map<str, bool> = Map.new()
+    let items = std.mem.take(mut book.items)
+    for item in move items {
+        let spots: Vec<Spot> = []
+        for spot in item.spots {
+            if wish.no_training {
+                let provider = book.provider(spot)
+                if !trains.contains(provider) {
+                    let facts = gateway.compliance.facts_of(rules.catalogue, rules.claims, provider)
+                    trains.insert(provider.clone(), !(training_of(if facts is .Some(known) { known.data } else { .None }) is .Some(false)))
+                }
+                if trains.get_cloned(provider) ?? true { continue }
+            }
+            if rules.is_eu && !deployments(book, spot).any({ one => is_resident(rules, book.provider(spot), one.zone()) }) { continue }
+            spots.push(spot)
+        }
+        if spots.is_empty() { continue }
+        if !wish.deactivated && spots.all({ spot => book.is_over(spot, "deactivatedAt", rules.now) }) { continue }
+        if wish.current && spots.all({ spot => book.is_over(spot, "deprecatedAt", rules.now) }) { continue }
+        kept.push(Item { model: item.model, spots, name: item.name.clone() })
+    }
+    book.items = kept
+}
+
+/// Whether it says that data trains models.
+priv fn training_of(data: Option<gateway.compliance.DataPolicy>) -> Option<bool> { if data is .Some(known) { known.api_training } else { .None } }
+
+/// `isEuResidentCandidate`.
+priv fn is_resident(rules: Rules, provider: str, place: Option<str>) -> bool {
+    if !rules.is_eu { return true }
+    if provider == "custom" { return false }
+    let .Some(known) = rules.catalogue.provider(provider) else { return false }
+    gateway.eu.admits(known.eu, provider, place, false)
+}
+
+/// A deployment, or one of its regions with what that has of its own.
+@derive(Copy)
+pub struct Deployment {
+    mapping: view gateway.value.Value,
+    place: Option<view gateway.value.Value> = .None,
+}
+
+pub fn Deployment.get(d: Deployment, key: str) -> Option<view gateway.value.Value> from { d } {
+    // What the region has counts even when that is `undefined`.
+    if d.place is .Some(own) && has(own, key) { return field(own, key) }
+    field(d.mapping, key)
+}
+
+priv fn has(value: gateway.value.Value, key: str) -> bool { if value is .Object(fields) { gateway.value.find(fields, key).is_some() } else { false } }
+
+/// Its region.
+pub fn Deployment.zone(d: Deployment) -> Option<str> { if d.place is .Some(own) { text_of(field(own, "region")) } else { .None } }
+
+/// `expandProviderRegions`: the deployment as such, then its regions.
+priv fn deployments(book: Book, spot: Spot) -> Vec<Deployment> from { book } {
+    let .Some(mapping) = book.mapping(spot) else { return [] }
+    expanded(mapping)
+}
+
+priv fn expanded(mapping: gateway.value.Value) -> Vec<Deployment> from { mapping } {
+    let found: Vec<Deployment> = [Deployment { mapping }]
+    let .Some(regions) = field(mapping, "regions") else { return found }
+    if regions is .List(places) { for at in 0..places.len() { found.push(Deployment { mapping, place: places.get_view(at) }) } }
+    found
+}
+
+// What this caller may see
+
+/// `filterAccessibleModels`.
+priv fn narrow(mut book: Book, rules: Rules, caller: Caller, wish: Wish) {
+    let reader = caller.reader
+    let own_from = book.items.len()
+    let brought = if has_customs(reader) { add_customs(mut book, caller, wish) } else { [] }
+    let policy = gateway.account.policies(reader.organization, reader.key)
+    let has_plan = reader.organization.has_dev_plan()
+    let is_starter = reader.organization.kind == "chat" && reader.organization.chat_plan == "starter"
+    let is_test = if reader.wallet is .Some(wallet) { wallet.mode == "test" } else { false }
+    let mode: str = if reader.wallet.is_some() { "credits" } else { reader.project.mode.clone() }
+    let kept: Vec<Item> = []
+    let items = std.mem.take(mut book.items)
+    for at in 0..items.len() {
+        let item = items[at]
+        let key: Option<view gateway.credentials.KeyRow> = if at >= own_from { caller.keys.get_view(brought[at - own_from]) } else { .None }
+        let model = book.model(item.model)
+        let id = text_of(field(model, "id")) ?? ""
+        let spots: Vec<Spot> = []
+        for spot in item.spots {
+            if !wish.deactivated && book.is_over(spot, "deactivatedAt", rules.now) { continue }
+            if wish.current && book.is_over(spot, "deprecatedAt", rules.now) { continue }
+            spots.push(spot)
+        }
+        if spots.is_empty() || (has_plan && (wish.mapped || !is_coding(book, model, spots))) { continue }
+        if is_starter && is_beyond_starter(book.shelf, rules.catalogue, id) { continue }
+        if is_test && !is_free(book, model, spots) { continue }
+        let question = question_of(rules, id, key)
+        if !policy.is_open() && !gateway.compliance.admits_model(policy, question) { continue }
+
+        let ask = gateway.account.Wish {
+            model: id.clone(),
+            stranger: .Some(plain_model(book, model, spots)),
+            client_ip: reader.client_ip.clone(),
+        }
+        let allowed: Option<Vec<str>> = .None
+        if !wish.mapped {
+            if key is .Some(row) {
+                ask.requested_provider = .Some("custom")
+                ask.custom_name = row.name.clone()
+            }
+            match verdict(rules, reader, ask) {
+                .Allowed(providers) => allowed = .Some(providers.clone()),
+                .Denied(reason) => {
+                    if reason.is_empty() { book.is_broken = true }
+                    continue
+                },
+            }
+        } else if key is .Some(row) {
+            ask.custom_name = row.name.clone()
+        }
+        let served = served_by_own_keys(caller.keys, mode, id)
+        let passed: Vec<Spot> = []
+        for spot in spots {
+            let provider = book.provider(spot)
+            if allowed is .Some(providers) && !providers.contains(provider) { continue }
+            if wish.mapped {
+                ask.requested_provider = .Some(provider.clone())
+                if verdict(rules, reader, ask) is .Denied(reason) {
+                    if reason.is_empty() { book.is_broken = true }
+                    continue
+                }
+            }
+            let is_own = served.contains(provider)
+            let trains = own_key_may_train(rules.catalogue, provider)
+            if !policy.is_open() {
+                question.provider = provider.clone()
+                question.facts = gateway.compliance.facts_of(rules.catalogue, caller.claims, provider)
+                question.mapping = override_of(book.get(spot, "dataPolicy"))
+                question.own_key = is_own
+                if !gateway.compliance.admits_provider(policy, question) { continue }
+            }
+            if wish.no_training && is_own && trains { continue }
+            if has_plan && !is_set(book.get(spot, "cachedInputPrice")) { continue }
+            if reader.wallet.is_none() && reader.project.mode == "api-keys" && provider != "llmgateway" {
+                let has_key = if trains { is_own } else { caller.keys.any({ row => row.provider == provider }) }
+                if !has_key { continue }
+            }
+            passed.push(spot)
+        }
+        if passed.is_empty() { continue }
+        let name: Option<str> = if key is .Some(row) { .Some("${row.name ?? ""}/$id") } else { .None }
+        kept.push(Item { model: item.model, spots: passed, name })
+    }
+    book.items = kept
+}
+
+/// Rows as `desk.rows_text` hands them over. They were read once already.
+priv fn parsed(rows: str) -> std.json.Doc from { rows } {
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into(rows) catch { std.json.Bad { .. } => {} }
+    doc
+}
+
+/// Puts the organization's own models behind the others. Answers which of its keys serves each.
+priv fn add_customs(mut book: Book, caller: Caller, wish: Wish) -> Vec<u64> {
+    let used: Vec<u64> = []
+    let doc = parsed(caller.customs)
+    let rows = doc.root()
+    let each = rows.elems()
+    while each.next(rows) is .Some(row) {
+        let cells = named_cells(row, gateway.queries.CUSTOM_MODEL_COLUMNS, 0)
+        let id = text_of(field(cells, "provider_key_id")) ?? ""
+        // Of an id that comes twice the last key counts, as in a `Map`.
+        let at = caller.keys.len()
+        for i in 0..caller.keys.len() { if caller.keys[i].id == id { at = i } }
+        let .Some(key) = caller.keys.get_view(at) else { continue }
+        if key.provider != "custom" || (key.name ?? "").is_empty() { continue }
+        if wish.no_training && !(training_of(if key.attestation is .Some(said) { .Some(said.0) } else { .None }) is .Some(false)) { continue }
+        let place = book.add(custom_model(cells))
+        book.items.push(Item { model: place, spots: spots_of(book.model(place), place) })
+        used.push(at)
+    }
+    used
+}
+
+/// The cells of a row by the names of their columns, from the cell `from` on.
+pub fn named_cells(row: std.json.DocNode, columns: [str], from: u64) -> gateway.value.Value {
+    let found: Vec<gateway.value.Field> = Vec.with_capacity(columns.len())
+    let cells = row.elems()
+    let at: u64 = 0
+    while cells.next(row) is .Some(cell) {
+        if at >= from + columns.len() { break }
+        if at >= from { found.push(gateway.value.named(columns[at - from], gateway.value.from_node(cell))) }
+        at += 1
+    }
+    .Object(found)
+}
+
+/// `cell ?? undefined`.
+priv fn known(cells: gateway.value.Value, column: str) -> gateway.value.Value {
+    let .Some(found) = field(cells, column) else { return .Undefined }
+    if found is .Null { .Undefined } else { found.to_owned() }
+}
+
+/// Its name on the row and as a property of a mapping (`customModelToProviderMapping`).
+priv const CUSTOM: [(str, str); 21] = [
+    ("model_name", "externalId"), ("input_price", "inputPrice"), ("output_price", "outputPrice"), ("cached_input_price", "cachedInputPrice"),
+    ("cache_read_input_price", "cacheReadInputPrice"), ("cache_write_input_price", "cacheWriteInputPrice"),
+    ("cache_write_input_price1h", "cacheWriteInputPrice1h"), ("request_price", "requestPrice"), ("web_search_price", "webSearchPrice"),
+    ("image_input_price", "imageInputPrice"), ("audio_input_price", "inputAudioPrice"), ("context_size", "contextSize"),
+    ("max_output", "maxOutput"), ("vision", "vision"), ("tools", "tools"), ("reasoning", "reasoning"), ("json_output", "jsonOutput"),
+    ("json_output", "jsonOutputSchema"), ("audio", "audio"), ("supported_parameters", "supportedParameters"), ("model_name", "id"),
+]
+
+priv fn custom_model(cells: gateway.value.Value) -> gateway.value.Value {
+    let mapping: Vec<gateway.value.Field> = [gateway.value.named("providerId", .Text("custom"))]
+    for pair in CUSTOM { mapping.push(gateway.value.named(pair.1, known(cells, pair.0))) }
+    let streaming = text_of(field(cells, "streaming")) ?? ""
+    mapping.push(gateway.value.named("streaming", if streaming == "only" { .Text("only") } else { .Bool(streaming != "false") }))
+    let shown = known(cells, "display_name")
+    .Object([
+        gateway.value.named("id", known(cells, "model_name")),
+        gateway.value.named("name", if shown is .Undefined { known(cells, "model_name") } else { shown }),
+        gateway.value.named("family", .Text("custom")),
+        gateway.value.named("providers", .List([.Object(mapping)])),
+    ])
+}
+
+/// What the rules for keys, members and teams look at.
+priv fn plain_model(book: Book, model: gateway.value.Value, spots: Vec<Spot>) -> gateway.types.Model {
+    let providers: Vec<gateway.types.Mapping> = []
+    for spot in spots {
+        providers.push(gateway.types.Mapping {
+            provider_id: book.provider(spot),
+            external_id: text_of(book.get(spot, "externalId")) ?? "",
+            input_price: text_of(book.get(spot, "inputPrice")),
+            output_price: text_of(book.get(spot, "outputPrice")),
+        })
+    }
+    gateway.types.Model {
+        id: text_of(field(model, "id")) ?? "",
+        name: text_of(field(model, "name")) ?? "",
+        family: text_of(field(model, "family")) ?? "",
+        free: is_true(field(model, "free")),
+        providers,
+    }
+}
+
+/// `validateRequestModelAccess` with rules that were read before.
+priv fn verdict(rules: Rules, reader: gateway.svc_account.Reader, ask: gateway.account.Wish) -> gateway.iam.Access {
+    let early = gateway.account.access_without_rules(rules.catalogue, reader.key, reader.organization, ask)
+    if early is .Some(found) { return found.clone() }
+    gateway.account.access(rules.catalogue, reader.organization, reader.rules, ask)
+}
+
+priv fn question_of(rules: Rules, id: str, key: Option<view gateway.credentials.KeyRow>) -> gateway.compliance.Question {
+    let question = gateway.compliance.Question { provider: "", model: id.clone(), deny_refs: gateway.compliance.deny_refs(rules.catalogue, id) }
+    if key is .Some(row) {
+        question.custom_name = row.name.clone()
+        if row.attestation is .Some(said) {
+            question.attestation = .Some(said.0.clone())
+            question.attested_headquarters = said.1.clone()
+        }
+    }
+    question
+}
+
+priv fn override_of(policy: Option<view gateway.value.Value>) -> Option<gateway.compliance.Override> {
+    let .Some(found) = policy else { return .None }
+    let doc = std.json.Doc.new()
+    if (try doc.parse_bytes_into(gateway.value.to_json(found))) is .Err(_) { return .None }
+    .Some(gateway.compliance.parse_override(doc.root()))
+}
+
+/// `getOwnKeyProviders`.
+priv fn served_by_own_keys(keys: Vec<gateway.credentials.KeyRow>, mode: str, model: str) -> Vec<str> {
+    let found: Vec<str> = []
+    if mode == "credits" { return found }
+    for key in keys { if (key.allowed_models.is_empty() || key.allowed_models.contains(model)) && !found.contains(key.provider) { found.push(key.provider.clone()) } }
+    found
+}
+
+/// `ownKeyMayTrain`.
+priv fn own_key_may_train(catalogue: gateway.catalogue.Catalogue, provider: str) -> bool {
+    let .Some(known) = catalogue.provider(provider) else { return false }
+    if known.compliance is .Some(facts) && facts.own_key is .Some(change) { change.api_training == .Some(true) } else { false }
+}
+
+/// `isCodingModel`.
+priv fn is_coding(book: Book, model: gateway.value.Value, spots: Vec<Spot>) -> bool {
+    if is_true(field(model, "free")) || is_shaky(field(model, "stability")) { return false }
+    spots.any { spot =>
+        !is_shaky(book.get(spot, "stability"))
+            && is_true(book.get(spot, "tools"))
+            && !(book.get(spot, "streaming") is .Some(.Bool(false)))
+            && is_set(book.get(spot, "cachedInputPrice"))
+    }
+}
+
+priv fn is_shaky(stability: Option<view gateway.value.Value>) -> bool {
+    let word = text_of(stability) ?? ""
+    word == "unstable" || word == "experimental"
+}
+
+/// `isModelTrulyFree`.
+priv fn is_free(book: Book, model: gateway.value.Value, spots: Vec<Spot>) -> bool {
+    is_true(field(model, "free")) && !spots.any({ spot =>
+        (price_in(book.get(spot, "requestPrice")) ?? 0.0) > 0.0 || charges(book.get(spot, "perSecondPrice")) || charges(book.get(spot, "perImagePrice"))
+    })
+}
+
+priv fn charges(prices: Option<view gateway.value.Value>) -> bool {
+    if prices is .Some(.Object(fields)) { fields.any({ one => (price_in(.Some(one.value)) ?? 0.0) > 0.0 }) } else { false }
+}
+
+/// `!isChatPlanModelAllowed("starter", id)`.
+pub fn is_beyond_starter(shelf: Shelf, catalogue: gateway.catalogue.Catalogue, id: str) -> bool {
+    if catalogue.model(id) is .Some(known) { return known.plans.beyond_starter }
+    let name = std.text.ascii_lower_str(id)
+    shelf.beyond_starter.any { part => name.contains(part) }
+}

@@ -1,0 +1,110 @@
+// Shares the namespace of custom.blood to fill an `Entry` column by column.
+namespace gateway.custom
+
+/// Written by golden/routes/custom.mjs from the compiled TypeScript.
+const GOLDEN: str = "testdata/routes-custom.json"
+
+priv struct Broken {
+    what: str,
+}
+
+priv fn at(node: std.json.DocNode, index: u64) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.at(index) else { fail Broken { what: "missing element $index" } }
+    found
+}
+
+priv fn named(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: "missing $key" } }
+    found
+}
+
+priv fn plain() -> Kind {
+    Kind {
+        mapping: gateway.types.Mapping { provider_id: "custom", external_id: "" },
+        shapes: [gateway.chat_request.Traits {}],
+        prefixes: [],
+        names: Map.new(),
+        efforts: [("gpt-5", "minimal"), ("", "low")],
+    }
+}
+
+priv fn push(mut out: std.bytes.Bytes, value: Option<f64>) {
+    if out.len() > 1 { out.push_byte(',') }
+    if value is .Some(number) { gateway.js.push_number(mut out, number) } else { out.push_str("null") }
+}
+
+priv fn whole(value: Option<u64>) -> Option<f64> { if value is .Some(number) { .Some(number.to_f64()) } else { .None } }
+
+/// The costs as the golden file prints them.
+priv fn print(costs: gateway.types.Costs) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for value in [costs.input, costs.output, costs.cached_input, costs.cache_write_input, costs.request, costs.web_search] { push(mut out, value) }
+    for value in [costs.image_input, costs.audio_input, costs.total] { push(mut out, value) }
+    for value in [costs.prompt_tokens, costs.completion_tokens, costs.image_input_tokens] { push(mut out, whole(value)) }
+    out.push_byte(']')
+    out.to_str() ?? ""
+}
+
+test "what an organization writes down about a model costs what TypeScript makes of it" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let columns = named(doc.root(), "columns")?
+        let models = named(doc.root(), "models")?
+        let kind = plain()
+        let checked: u64 = 0
+        let each = models.elems()
+        while each.next(models) is .Some(model) {
+            let row = named(model, "row")?
+            let entry = Entry {}
+            for i in 0..columns.len() {
+                let cell = at(row, i)?
+                if !cell.is_null() { take_cell(mut entry, at(columns, i)?.as_str() ?? "", cell) }
+            }
+            let mapping = mapping_of(kind, entry.model, .Some(entry.clone()))
+            std.test.assert_eq(raw(row), mapping.charges, named(model, "charges")?.as_bool() ?? false)
+            let .Some(prices) = mapping.prices else { fail Broken { what: "prices refused" } }
+            let costs = named(model, "costs")?
+            let items = costs.elems()
+            while items.next(costs) is .Some(item) {
+                let counts = at(item, 0)?
+                let usage = gateway.types.Usage {
+                    prompt_tokens: at(counts, 0)?.as_u64(),
+                    completion_tokens: at(counts, 1)?.as_u64(),
+                    cached_tokens: at(counts, 2)?.as_u64(),
+                    cache_write_tokens: at(counts, 3)?.as_u64(),
+                    cache_write_1h_tokens: at(counts, 4)?.as_u64(),
+                    audio_tokens: at(counts, 5)?.as_u64(),
+                    cached_audio_tokens: at(counts, 6)?.as_u64(),
+                    image_input_tokens: at(counts, 7)?.as_u64(),
+                }
+                let terms = gateway.costs.Terms {
+                    sent_images: at(item, 1)?.as_u64() ?? 0,
+                    searches: at(item, 2)?.as_u64() ?? 0,
+                    explicit_cache: at(item, 3)?.as_bool() ?? false,
+                }
+                let discount = gateway.types.Discount { percent: at(item, 5)?.as_str() ?? "" }
+                let .Some(left) = gateway.costs.Multiplier.from_discount(discount) else { fail Broken { what: "discount refused" } }
+                let got = print(gateway.costs.calculate(prices, usage, "", at(item, 4)?.as_str() ?? "", left, terms, false))
+                let want = std.bytes.to_str(at(item, 6)?.raw_bytes()) ?? ""
+                if got != want { std.test.assert_eq("${raw(row)} ${raw(item)}", got, want) }
+                checked += 1
+            }
+        }
+        assert checked >= 900
+    }
+}
+
+priv fn raw(node: std.json.DocNode) -> str { std.bytes.to_str(node.raw_bytes()) ?? "" }
+
+test "the least effort of auto goes by how the name begins" {
+    let kind = plain()
+    std.test.assert_eq("known", kind.least_effort("gpt-5-mini"), "minimal")
+    std.test.assert_eq("others", kind.least_effort("claude-haiku-4-5"), "low")
+}
+
+test "a price of zero is no price for a request that has to be free" {
+    assert Entry {}.is_free()
+    assert Entry { prices: Prices { input: .Some("0"), output: .Some("0.000"), cached_input: .Some("1") } }.is_free()
+    assert !Entry { prices: Prices { request: .Some("0.001") } }.is_free()
+}

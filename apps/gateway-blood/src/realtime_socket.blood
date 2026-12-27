@@ -1,0 +1,238 @@
+/// One WebSocket connection of a session, to its client or to its provider, as the `WebSocket` of `ws` runs it: its
+/// `readyState`, the goodbyes of both sides, the half minute it waits for the other's, the pongs it owes. It does not wait for
+/// anything: [[gateway.realtime_loop]] watches the descriptor and calls [[Socket.flush]] and [[Socket.read]].
+namespace gateway.realtime_socket
+
+/// An open connection as whoever made it hands it over.
+pub struct Link {
+    pub fd: i32 = -1,
+    /// The TLS session, which owns the descriptor. [[gateway.secure.PLAIN]] without one.
+    pub session: u64 = 0,
+    /// What was read behind the handshake.
+    pub ahead: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Written before anything else.
+    pub greeting: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Whether the peer may compress its messages, and if so whether each stands for itself.
+    pub deflate: Option<bool> = .None,
+}
+
+/// Closes the connection.
+pub fn Link.drop(link: Link) needs { std.sys.Net } { if link.session != gateway.secure.PLAIN { gateway.secure.close(link.session) } else { gateway.net.close(link.fd) } }
+
+/// How long `ws` waits for the other side once it has said goodbye (`closeTimeout`).
+priv const GOODBYE_MS: i64 = 30_000
+
+/// The most pings that are answered while the answers cannot leave (`maxPendingAutoPongs`).
+priv const MOST_PONGS: u64 = 60
+
+pub struct Socket {
+    fd: i32,
+    session: u64,
+    /// The other side is a client, so our frames are not masked.
+    is_server: bool,
+    door: gateway.realtime.Door = .Open,
+    reader: gateway.websocket.Reader,
+    tx: std.bytes.Bytes,
+    sent: u64 = 0,
+    /// What TLS has encrypted but the socket has not taken.
+    sealed: u64 = 0,
+    is_paused: bool = false,
+    has_said_goodbye: bool = false,
+    has_heard_goodbye: bool = false,
+    /// The peer broke the rules of the protocol. Nothing it sends is looked at any more.
+    is_broken: bool = false,
+    /// Nothing more will be written once `tx` is out, and our half of the connection is closed.
+    is_ending: bool = false,
+    has_ended: bool = false,
+    /// The peer has closed its half.
+    peer_ended: bool = false,
+    code: u16 = gateway.websocket.NO_GOODBYE,
+    reason: str = "",
+    error: Option<str> = .None,
+    /// When it is closed whatever the other side does.
+    ends_ms: i64 = std.i64.MAX,
+    pongs: u64 = 0,
+}
+
+pub fn Socket.new(move link: Link, is_server: bool, most_bytes: u64) -> Socket {
+    let Link { fd, session, greeting, deflate, .. } = move link
+    let inflater: Option<gateway.websocket_inflate.Inflater> = if deflate is .Some(is_fresh) { .Some(gateway.websocket_inflate.Inflater.new(is_fresh)) } else { .None }
+    Socket { fd, session, is_server, reader: gateway.websocket.Reader.new(gateway.websocket.Rules { is_server, most_bytes }, inflater), tx: greeting }
+}
+
+pub fn Socket.door(s: Socket) -> gateway.realtime.Door { s.door }
+
+pub fn Socket.fd(s: Socket) -> i32 { s.fd }
+
+pub fn Socket.ends_ms(s: Socket) -> i64 { s.ends_ms }
+
+/// `bufferedAmount`.
+pub fn Socket.waiting(s: Socket) -> u64 { s.sealed + s.tx.len() - s.sent }
+
+pub fn Socket.wants_reads(s: Socket) -> bool { s.door != .Closed && !s.is_paused && !s.peer_ended }
+
+pub fn Socket.wants_writes(s: Socket) -> bool { s.door != .Closed && s.waiting() > 0 }
+
+pub fn Socket.pause(mut s: Socket) { s.is_paused = true }
+
+pub fn Socket.resume(mut s: Socket) { s.is_paused = false }
+
+/// What the `close` event says.
+pub fn Socket.farewell(s: Socket, side: gateway.realtime.Side) -> gateway.realtime.Event { .Closed { side, code: s.code, reason: s.reason.clone(), error: s.error.clone() } }
+
+priv fn mask(s: Socket, mut entropy: gateway.ids.Entropy) -> Option<[u8; 4]> needs { std.sys.Random } { if s.is_server { .None } else { .Some([entropy.byte(), entropy.byte(), entropy.byte(), entropy.byte()]) } }
+
+/// Queues a message or a ping if the door is open.
+pub fn Socket.send(mut s: Socket, opcode: u8, payload: [u8], mut entropy: gateway.ids.Entropy) needs { std.sys.Random } {
+    if s.door != .Open { return }
+    let key = mask(s, mut entropy)
+    gateway.websocket.push_frame(mut s.tx, opcode, payload, key)
+}
+
+/// `close(code, reason)`. A goodbye that does not fit into a frame ends the connection instead.
+pub fn Socket.close(mut s: Socket, code: u16, reason: str, now_ms: i64, mut entropy: gateway.ids.Entropy) needs { std.sys.Random } {
+    if s.door == .Closed { return }
+    if s.door == .Open {
+        if reason.len() > gateway.websocket.MOST_REASON || !(code == gateway.websocket.NO_CODE || gateway.websocket.is_valid_code(code)) {
+            s.terminate()
+            return
+        }
+        let key = mask(s, mut entropy)
+        gateway.websocket.push_goodbye(mut s.tx, code, reason, key)
+        s.has_said_goodbye = true
+        s.door = .Closing
+        s.ends_ms = now_ms + GOODBYE_MS
+    }
+    if s.has_said_goodbye && (s.has_heard_goodbye || s.is_broken) { s.is_ending = true }
+}
+
+/// The connection has ended, or ends here whatever the peer thinks (`terminate`). The descriptor stays open until
+/// [[Socket.release]], so that it can be taken out of the event queue first.
+pub fn Socket.terminate(mut s: Socket) {
+    s.door = .Closed
+    s.tx = std.bytes.Bytes.new()
+    s.sent = 0
+    s.sealed = 0
+}
+
+/// Closes the descriptor of a socket that has ended.
+pub fn Socket.release(mut s: Socket) needs { std.sys.Net } {
+    if s.fd >= 0 { Link { fd: s.fd, session: s.session }.drop() }
+    s.fd = -1
+}
+
+/// Writes what the connection takes. Says whether anything left.
+pub fn Socket.flush(mut s: Socket) -> bool needs { std.sys.Net } {
+    if s.door == .Closed { return false }
+    let before = s.waiting()
+    if before > 0 {
+        let done = if s.session == gateway.secure.PLAIN {
+            gateway.net.drain(s.fd, mut s.tx, mut s.sent)
+        } else {
+            seal(mut s)
+        }
+        match done {
+            .Moved(_) => s.pongs = 0,
+            .Blocked => {},
+            _ => {
+                s.terminate()
+                return true
+            },
+        }
+    }
+    if s.waiting() == 0 && s.is_ending && !s.has_ended { end(mut s) }
+    s.waiting() != before
+}
+
+/// TLS takes everything at once and says only whether all of it is out, so nothing new is given to it before that.
+priv fn seal(mut s: Socket) -> gateway.net.Io needs { std.sys.Net } {
+    loop {
+        let n = if s.sealed == 0 { s.tx.len() } else { 0 }
+        let done = if n > 0 {
+            gateway.secure.drain(s.session, mut s.tx)
+        } else {
+            let nothing = std.bytes.Bytes.new()
+            gateway.secure.drain(s.session, mut nothing)
+        }
+        match done {
+            .Moved(_) => {
+                s.sealed = 0
+                if s.tx.len() == 0 { return .Moved(n) }
+            },
+            .Blocked => {
+                s.sealed += n
+                return .Blocked
+            },
+            other => return other,
+        }
+    }
+}
+
+/// `socket.end()`: closes our half once everything is written. TLS cannot close half of a connection. There the peer has said
+/// goodbye and waits for nothing, or it has broken the rules and gets until [[GOODBYE_MS]] to read why.
+priv fn end(mut s: Socket) needs { std.sys.Net } {
+    s.has_ended = true
+    if s.peer_ended || (s.session != gateway.secure.PLAIN && s.has_heard_goodbye) {
+        s.terminate()
+        return
+    }
+    if s.session == gateway.secure.PLAIN {
+        let fd = std.os.from_raw(s.fd)
+        let is_shut = (try std.sys.Net.shutdown_write(fd)) is .Ok(_)
+        let _ = std.os.into_raw(move fd)
+        if !is_shut { s.terminate() }
+    }
+}
+
+/// Reads once onto the end of `into`.
+pub fn Socket.read(mut s: Socket, mut into: std.bytes.Bytes, now_ms: i64) -> gateway.net.Io needs { std.sys.Net } {
+    if s.door == .Closed { return .Failed }
+    let got = if s.session == gateway.secure.PLAIN { gateway.net.read(s.fd, mut into, gateway.net.READ_BYTES) } else { gateway.secure.read(s.session, mut into) }
+    match got {
+        .Ended => hear_end(mut s, now_ms),
+        .Failed => s.terminate(),
+        _ => {},
+    }
+    got
+}
+
+/// The peer has closed its half. Node.js closes ours when everything is written.
+priv fn hear_end(mut s: Socket, now_ms: i64) {
+    s.peer_ended = true
+    s.is_ending = true
+    if s.door == .Open { s.door = .Closing }
+    if s.waiting() == 0 { s.terminate() } else if s.ends_ms == std.i64.MAX { s.ends_ms = now_ms + GOODBYE_MS }
+}
+
+/// Takes the next message, pong or goodbye out of a chunk that was read, from `at` on, and does what `ws` does on its own: it
+/// answers pings and goodbyes. None when the chunk is used up.
+pub fn Socket.next(mut s: Socket, side: gateway.realtime.Side, chunk: [u8], mut at: u64, now_ms: i64, mut entropy: gateway.ids.Entropy) -> Option<gateway.realtime.Event> needs { std.sys.Random } {
+    while s.door != .Closed {
+        let .Some(incoming) = s.reader.next(chunk, mut at) else { return .None }
+        match move incoming {
+            .Message { data, is_binary } => return .Some(.Message { side, data, is_binary }),
+            .Pong => return .Some(.Pong { side }),
+            .Ping(data) => if s.door == .Open {
+                if s.pongs >= MOST_PONGS {
+                    s.terminate()
+                } else {
+                    s.pongs += 1
+                    s.send(gateway.websocket.PONG, data, mut entropy)
+                }
+            },
+            .Goodbye { code, reason } => {
+                s.has_heard_goodbye = true
+                s.code = code
+                s.reason = reason.clone()
+                s.close(code, reason, now_ms, mut entropy)
+                return .Some(.Leaving { side })
+            },
+            .Broken { code, message } => {
+                s.is_broken = true
+                s.error = .Some(message)
+                s.close(code, "", now_ms, mut entropy)
+            },
+        }
+    }
+    .None
+}

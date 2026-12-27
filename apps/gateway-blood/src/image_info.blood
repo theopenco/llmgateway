@@ -1,0 +1,78 @@
+/// Kind and size of a picture by its first bytes: `packages/shared/src/image-dimensions.ts`.
+namespace gateway.image_info
+
+pub struct Info {
+    pub mime: str,
+    pub width: u64,
+    pub height: u64,
+}
+
+/// `readImageInfo`. `None` for an unknown kind and for a broken head.
+pub fn read(bytes: [u8]) -> Option<Info> {
+    if std.bytes.starts_with(bytes, b"\x89PNG\r\n\x1a\n") { return known("image/png", png(bytes)?) }
+    if std.bytes.starts_with(bytes, b"\xff\xd8\xff") { return known("image/jpeg", jpeg(bytes)?) }
+    if std.bytes.starts_with(bytes, b"GIF87a") || std.bytes.starts_with(bytes, b"GIF89a") {
+        if bytes.len() < 10 { return .None }
+        return known("image/gif", (little(bytes, 6), little(bytes, 8)))
+    }
+    if std.bytes.starts_with(bytes, b"RIFF") { return known("image/webp", webp(bytes)?) }
+    .None
+}
+
+priv fn known(mime: str, size: (u64, u64)) -> Option<Info> {
+    if size.0 < 1 || size.1 < 1 { .None } else { .Some(Info { mime: mime.clone(), width: size.0, height: size.1 }) }
+}
+
+/// Two bytes, the high one first. The callers have looked that they are there.
+priv fn big(bytes: [u8], at: u64) -> u64 { bytes[at].to_u64() * 256 + bytes[at + 1].to_u64() }
+
+priv fn little(bytes: [u8], at: u64) -> u64 { bytes[at + 1].to_u64() * 256 + bytes[at].to_u64() }
+
+priv fn png(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 33 || !std.bytes.starts_with(bytes[12..], b"IHDR") { return .None }
+    .Some((big(bytes, 16) * 65_536 + big(bytes, 18), big(bytes, 20) * 65_536 + big(bytes, 22)))
+}
+
+priv fn jpeg(bytes: [u8]) -> Option<(u64, u64)> {
+    let at: u64 = 2
+    while at + 4 <= bytes.len() {
+        if bytes[at] != 0xff { return .None }
+        let marker = bytes[at + 1]
+        if marker == 0xff {
+            at += 1
+            continue
+        }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+            at += 2
+            continue
+        }
+        // The end, or the picture itself before anything told its size.
+        if marker == 0xd9 || marker == 0xda { return .None }
+        let length = big(bytes, at + 2)
+        if length < 2 { return .None }
+        if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
+            if length < 7 || at + 9 > bytes.len() { return .None }
+            return .Some((big(bytes, at + 7), big(bytes, at + 5)))
+        }
+        at += 2 + length
+    }
+    .None
+}
+
+priv fn webp(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 30 || !std.bytes.starts_with(bytes[8..], b"WEBP") { return .None }
+    let chunk = bytes[12..]
+    if std.bytes.starts_with(chunk, b"VP8 ") {
+        if !std.bytes.starts_with(bytes[23..], b"\x9d\x01\x2a") { return .None }
+        return .Some((little(bytes, 26) & 0x3fff, little(bytes, 28) & 0x3fff))
+    }
+    if std.bytes.starts_with(chunk, b"VP8L") {
+        if bytes[20] != 0x2f { return .None }
+        let bits = little(bytes, 21) + little(bytes, 23) * 65_536
+        return .Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+    }
+    if std.bytes.starts_with(chunk, b"VP8X") {
+        return .Some((little(bytes, 24) + bytes[26].to_u64() * 65_536 + 1, little(bytes, 27) + bytes[29].to_u64() * 65_536 + 1))
+    }
+    .None
+}

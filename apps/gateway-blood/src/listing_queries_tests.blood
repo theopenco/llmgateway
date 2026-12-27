@@ -1,0 +1,27 @@
+namespace gateway.data_tests
+
+test "the reads behind the list of models and the credits equal drizzle's" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.new()
+        doc.parse_into(std.sys.Fs.read_text("testdata/listing-queries.json")?)?
+        let version = string(doc.root(), "version")?
+        let cases = field(doc.root(), "queries")?
+        let each = cases.elems()
+        let checked: u64 = 0
+        while each.next(cases) is .Some(case) {
+            let organization = string(case, "organization")?
+            let q = match string(case, "name")? {
+                "listed_discounts" => gateway.queries.listed_discounts(organization),
+                "listed_carrier_discounts" => gateway.queries.listed_carrier_discounts(organization),
+                _ => gateway.queries.credits_used(organization),
+            }
+            assert q.sql == string(case, "sql")?
+            assert param_json(q.params) == json(field(case, "params")?)
+            assert q.coalesce == string(case, "coalesce")?
+            assert command_json(gateway.queries.read_command(q, version)) == json(field(case, "read")?)
+            assert commands_json(gateway.queries.write_commands(q, version, string(case, "rows")?, integer(case, "now")?)) == json(field(case, "put")?)
+            checked += 1
+        }
+        assert checked == 4
+    }
+}

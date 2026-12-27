@@ -1,0 +1,19 @@
+/// `usage` of a billed answer: what the request cost, in the shape chats use (apps/gateway/src/lib/usage-cost.ts).
+namespace gateway.usage_cost
+
+/// `usageCost`: `{ cost, cost_details }`. `details` name the parts, such as `input_cost`.
+pub fn usage_cost(cost: f64, details: [(str, f64)]) -> Vec<gateway.value.Field> {
+    let parts: Vec<gateway.value.Field> = []
+    for (name, usd) in details { gateway.value.set(mut parts, name.clone(), .Number(usd)) }
+    gateway.value.set(mut parts, "total_cost", .Number(cost))
+    [gateway.value.named("cost", .Number(cost)), gateway.value.named("cost_details", .Object(move parts))]
+}
+
+/// `withUsageCost`: adds it to an answer, next to the usage the provider reported. `quantities` are what was billed, when
+/// the answer does not say so itself.
+pub fn with_usage_cost(mut body: Vec<gateway.value.Field>, cost: f64, details: [(str, f64)], quantities: Vec<gateway.value.Field> = []) {
+    let usage: Vec<gateway.value.Field> = if gateway.value.get_in(body, "usage") is .Some(.Object(fields)) { fields.clone() } else { [] }
+    gateway.value.spread(mut usage, quantities)
+    gateway.value.spread(mut usage, usage_cost(cost, details))
+    gateway.value.set(mut body, "usage", .Object(move usage))
+}

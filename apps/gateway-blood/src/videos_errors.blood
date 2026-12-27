@@ -1,0 +1,303 @@
+/// The `error` of a video job as its customer reads it: `packages/shared/src/video-job-errors.ts`.
+namespace gateway.videos_errors
+
+/// Why a job is over.
+@derive(Copy, Eq)
+pub enum Cause {
+    /// Its provider says so.
+    Provider,
+    PollErrorLimit,
+    Timeout,
+}
+
+pub struct About {
+    pub provider: str,
+    /// Whether the organization's own key made the job.
+    pub own_key: bool = false,
+    /// Whether nobody may learn who the provider is.
+    pub stealth: bool = false,
+}
+
+priv const PUBLIC_TEXT: str = "Upstream provider error (502 Bad Gateway)"
+priv const NEUTRAL: str = "The upstream provider could not complete this request. Please retry later."
+priv const REJECTION: str = "The upstream provider rejected this request."
+
+/// Fields that repeat what the customer sent, whose words prove nothing.
+priv const ECHOED: [str; 5] = ["input", "prompt", "negative_prompt", "orig_prompt", "actual_prompt"]
+
+/// `clientFacingVideoJobError`: the error for an answer of the provider, `None` while there is none to tell.
+pub fn client_facing(about: About, status: str, upstream: gateway.value.Value, cause: Cause) -> Option<gateway.value.Value> {
+    let error = error_of(upstream)?
+    if about.stealth { return .Some(told(.None, PUBLIC_TEXT)) }
+    if about.own_key || cause == .Timeout { return .Some(move error) }
+    if cause == .PollErrorLimit { return .Some(neutral()) }
+    // Some providers send an error with every status: nothing has failed yet.
+    if status == "completed" || !gateway.videos_job.is_over(status) { return .None }
+    .Some(platform(error, about.provider, upstream))
+}
+
+/// `extractVideoJobError`: code, message and the whole error of an answer.
+pub fn error_of(body: gateway.value.Value) -> Option<gateway.value.Value> {
+    let candidate = gateway.value.get(body, "error")?
+    if !(candidate is .Object(_) | .List(_)) { return .None }
+    let code: Option<str> = if gateway.value.text_at(candidate, "code") is .Some(found) { .Some(found.to_owned()) } else { .None }
+    let message: str = if gateway.value.text_at(candidate, "message") is .Some(found) { found.to_owned() } else { "Video generation failed" }
+    let fields: Vec<gateway.value.Field> = []
+    if code is .Some(found) { fields.push(gateway.value.named("code", .Text(found.clone()))) }
+    fields.push(gateway.value.named("message", .Text(move message)))
+    fields.push(gateway.value.named("details", candidate.to_owned()))
+    .Some(.Object(move fields))
+}
+
+/// `getReportedVideoError`: the error an answer reports, whatever its status says. An empty one, which some providers send with
+/// every status, is none.
+pub fn error_in(answer: gateway.value.Value) -> Option<gateway.value.Value> {
+    let found: gateway.value.Value = gateway.value.or_undefined(gateway.value.get(answer, "error"))
+    if gateway.value.get(answer, "errors") is .Some(list) && list is .List(all) && all.get_view(0) is .Some(first) && gateway.value.is_truthy(first) { found = first.to_owned() }
+    if found is .Text(message) { found = .Object([gateway.value.named("message", .Text(message.clone()))]) }
+    for key in ["code", "message"] {
+        if gateway.value.get(found, key) is .Some(told) && gateway.value.is_truthy(told) { return .Some(move found) }
+    }
+    .None
+}
+
+/// `getFinishedVideoError`: the error of an answer to a request for a video that is over already. Its status can still say that
+/// all went well, so the error decides.
+pub fn finished_error(answer: gateway.value.Value) -> Option<gateway.value.Value> {
+    let is_done = gateway.value.get(answer, "done") is .Some(done) && done is .Bool(true)
+    if !is_done && !(gateway.videos_job.status_of(gateway.value.get(answer, "status")) is "completed" | "failed") { return .None }
+    error_in(answer)
+}
+
+priv fn told(code: Option<str>, message: str) -> gateway.value.Value {
+    let fields: Vec<gateway.value.Field> = []
+    if code is .Some(found) { fields.push(gateway.value.named("code", .Text(found.clone()))) }
+    fields.push(gateway.value.named("message", .Text(message.clone())))
+    .Object(move fields)
+}
+
+priv fn neutral() -> gateway.value.Value { told(.Some("upstream_error"), NEUTRAL) }
+
+/// `platformVideoJobError`: a job on our own key. The provider's text stays only when a code or a moderation block says
+/// that the request was refused.
+pub fn platform(error: gateway.value.Value, provider: str, upstream: gateway.value.Value) -> gateway.value.Value {
+    let body = gateway.value.to_json(without_echo(error))
+    let statuses = reported(error, provider, upstream)
+    let filtered = gateway.retry.is_content_filtered(gateway.retry.Text.of(body))
+    let is_moderation = if statuses.is_empty() { is_filtered(400, body, filtered) } else { statuses.all({ status => is_filtered(status, body, filtered) }) }
+    let is_refusal = !statuses.is_empty()
+        && statuses.all({ status => status == 400 || status == 413 || status == 415 || status == 422 })
+        // The text also has errors that arrive as JSON inside a string.
+        && !gateway.retry.reason_of(400, body).may_retry()
+        && !gateway.retry.reason_of(400, text_in(error)).may_retry()
+    if !is_moderation && !is_refusal { return neutral() }
+    let code: Option<str> = if gateway.value.text_at(error, "code") is .Some(found) { .Some(found.to_owned()) } else { .None }
+    let message: str = if gateway.value.text_at(error, "message") is .Some(found) { found.to_owned() } else { "" }
+    if names_account("${code ?? ""} $message") { return told(.Some("invalid_request_error"), REJECTION) }
+    told(code, message)
+}
+
+priv fn is_filtered(status: u64, body: [u8], filtered: bool) -> bool {
+    if status >= 500 { filtered } else { gateway.retry.reason_of(status, body) is .ContentFilter }
+}
+
+/// The error without the fields that repeat the request, at every level.
+priv fn without_echo(value: gateway.value.Value) -> gateway.value.Value {
+    match value {
+        .Object(fields) => {
+            let kept: Vec<gateway.value.Field> = []
+            for field in fields { if !is_echo(field.key) { kept.push(gateway.value.named(field.key, without_echo(field.value))) } }
+            .Object(move kept)
+        },
+        .List(items) => {
+            let kept: Vec<gateway.value.Value> = []
+            for item in items { kept.push(without_echo(item)) }
+            .List(move kept)
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn is_echo(key: str) -> bool { ECHOED.any({ known => known == key }) }
+
+/// `collectText`: every text of the provider, a line each.
+priv fn text_in(value: gateway.value.Value) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_text(mut out, value)
+    out
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, value: gateway.value.Value) {
+    match value {
+        .Undefined => {},
+        .Text(text) => out.push_str(text),
+        .Number(x) => gateway.js.push_number(mut out, x),
+        .Null => out.push_str("null"),
+        .Bool(on) => out.push_str(if on { "true" } else { "false" }),
+        .List(items) => {
+            for at in 0..items.len() {
+                if at > 0 { out.push_byte('\n') }
+                push_text(mut out, items[at])
+            }
+        },
+        .Object(fields) => {
+            let first = true
+            for field in fields {
+                if is_echo(field.key) { continue }
+                if !first { out.push_byte('\n') }
+                first = false
+                push_text(mut out, field.value)
+            }
+        },
+    }
+}
+
+/// `reportedStatuses`: what every code in the answer would be as an HTTP status.
+priv fn reported(error: gateway.value.Value, provider: str, upstream: gateway.value.Value) -> Vec<u64> {
+    let found: Vec<u64> = []
+    note(mut found, gateway.value.get(error, "code"), provider)
+    if record(error, "details") is .Some(details) {
+        note_all(mut found, details, provider)
+        if record(details, "error") is .Some(inner) { note_all(mut found, inner, provider) }
+        if record(details, "details") is .Some(answer) {
+            note_all(mut found, answer, provider)
+            if record(answer, "data") is .Some(data) && record(data, "error") is .Some(inner) { note_all(mut found, inner, provider) }
+            if gateway.value.get(answer, "detail") is .Some(detail) && detail is .List(entries) {
+                for entry in entries {
+                    if !(entry is .Object(_)) { continue }
+                    if status_of(gateway.value.get(entry, "type"), provider) is .Some(status) {
+                        found.push(status)
+                    } else if gateway.value.get(entry, "loc") is .Some(place) && place is .List(steps) && steps.len() > 1 {
+                        // It points at a field, not at the whole job.
+                        found.push(422)
+                    }
+                }
+            }
+        }
+    }
+    // Older models of MiniMax report the code beside the job.
+    if record(upstream, "base_resp") is .Some(base) { note(mut found, gateway.value.get(base, "status_code"), provider) }
+    found
+}
+
+priv fn note_all(mut found: Vec<u64>, source: gateway.value.Value, provider: str) {
+    for key in ["code", "status", "type"] { note(mut found, gateway.value.get(source, key), provider) }
+}
+
+priv fn note(mut found: Vec<u64>, value: Option<view gateway.value.Value>, provider: str) {
+    if status_of(value, provider) is .Some(status) { found.push(status) }
+}
+
+priv fn record(value: gateway.value.Value, key: str) -> Option<view gateway.value.Value> from { value } {
+    let .Some(found) = gateway.value.get(value, key) else { return .None }
+    if found is .Object(_) { .Some(found) } else { .None }
+}
+
+/// A status between two whole ones, which means nothing but its class.
+priv const SOME_REFUSAL: u64 = 499
+
+/// `codeStatus`.
+priv fn status_of(value: Option<view gateway.value.Value>, provider: str) -> Option<u64> {
+    let .Some(code) = value else { return .None }
+    let x: f64 = match code {
+        .Number(n) => n,
+        .Text(text) => gateway.js.number_of(text),
+        _ => return .None,
+    }
+    if x >= 400.0 && x <= 599.0 {
+        if x == x.floor() || x >= 500.0 { return .Some(x.floor().to_u64()) }
+        return .Some(SOME_REFUSAL)
+    }
+    if provider == "minimax" && x > 0.0 {
+        let (status, is_about_request) = minimax_status(x)
+        return .Some(if is_about_request { 400 } else { status })
+    }
+    if provider.starts_with("google-") && grpc_status(x) is .Some(status) { return .Some(status) }
+    let .Text(text) = code else { return .None }
+    named_status(letters(text))
+}
+
+/// `classifyMinimaxError`: a status for a code of MiniMax, and whether the provider refused the request itself.
+pub fn minimax_status(code: f64) -> (u64, bool) {
+    let is_about_request = code == 1026.0 || code == 1027.0 || code == 1042.0 || code == 2013.0
+    let status: u64 = if code == 1002.0 || code == 1041.0 || code == 2056.0 {
+        429
+    } else if code == 1004.0 || code == 2049.0 {
+        401
+    } else if code == 1008.0 {
+        402
+    } else {
+        502
+    }
+    (status, is_about_request)
+}
+
+/// The codes of gRPC, which Google's long operations report.
+priv fn grpc_status(code: f64) -> Option<u64> {
+    if code != code.floor() || code < 2.0 || code > 16.0 { return .None }
+    match code.to_u64() {
+        2 | 9 | 13 => .Some(500),
+        3 | 11 => .Some(400),
+        4 => .Some(504),
+        5 => .Some(404),
+        7 => .Some(403),
+        8 => .Some(429),
+        14 => .Some(503),
+        16 => .Some(401),
+        _ => .None,
+    }
+}
+
+/// `toLowerCase().replace(/[^a-z]/g, "")`.
+priv fn letters(text: [u8]) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text[at] | 32
+        if text[at] < 128 && c >= 'a' && c <= 'z' {
+            out.push_byte(c & 127)
+        } else if std.bytes.starts_with(text[at..], b"\xe2\x84\xaa") {
+            // The sign for Kelvin and the Turkish I are the only other ones with such a small letter.
+            out.push("k")
+        } else if std.bytes.starts_with(text[at..], b"\xc4\xb0") {
+            out.push("i")
+        }
+        at += 1
+    }
+    out
+}
+
+/// The first that fits counts: a code that blames the account is never a bad request.
+priv const CODES: [(str, u64); 5] = [
+    ("ratelimit|toomanyrequests|throttl|burst|quota|resourceexhausted|overload|overdue|arrear|setlimitexceeded", 429),
+    ("apikey|unauthori[sz]ed|unauthenticated|authentication", 401),
+    ("permissiondenied|accessdenied|forbidden|modelnotopen|operationdenied", 403),
+    (
+        "invalid(?:parameter|argument|request|input|image|video|audio|url|value)|badrequest|datainspection|moderationblocked|riskdetection|infringement|missingparameter|outofrange",
+        400,
+    ),
+    (
+        "^internal|internal(?:server|service)?error|servererror|serviceerror|systemerror|unavailable|failedprecondition|^unknown(?:error)?$|deadlineexceeded|^(?:generation|task|request)?timeout$",
+        500,
+    ),
+]
+
+priv fn named_status(name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    for i in 0..CODES.len() { if fits(CODES[i].0, name) { return .Some(CODES[i].1) } }
+    .None
+}
+
+/// `ACCOUNT_WORDING_PATTERN`, `INFRASTRUCTURE_PATTERN` and, tested with underscores as spaces, `ACCOUNT_LIMIT_PATTERN`.
+priv const WORDING: str = r"(?i)\bapi[ _-]?key\b|\bbilling\b|\bcredit balance\b|\bprojects?/[\w-]+|\bproject (?:number|id)?\s*(?:[:#]\s*)?\d{6,}|\b(?:org|proj)[-_][A-Za-z0-9]{8,}"
+priv const INFRASTRUCTURE: str = r"(?i)\bgs://|gserviceaccount|\bservice agent\b|\bstorage\.(?:objects|buckets)\b|\bE(?:CONN|HOST|NET|AI_)[A-Z_]+\b|\bETIMEDOUT\b|\b(?:\d{1,3}\.){3}\d{1,3}\b"
+priv const LIMITS: str = r"(?i)\baccounts?\b|\bquotas?\b|\b(?:rate|usage)[ -]?limit|\btoo many requests\b|\bconcurren(?:t|cy)\b|\bresource exhausted\b|\bcredits\b|\b(?:insufficient|exhausted|not enough) (?:credit|funds|balance)\b|\bbalance (?:is )?(?:insufficient|exhausted|not enough|too low)\b|\brecharge\b|\bsubscription\b|\b(?:your|current|token) plan\b|\bapi secret\b"
+
+priv fn names_account(text: str) -> bool { fits(WORDING, text) || fits(INFRASTRUCTURE, text) || fits(LIMITS, text.replace("_", " ")) }
+
+/// Whether the pattern, one of the constants here, is somewhere in the text.
+priv fn fits(pattern: str, text: str) -> bool {
+    let options = regex.CompileOptions { unicode: false }
+    let matcher = regex.Matcher.compile(pattern, options) catch { regex.Refused { .. } => return true }
+    regex.is_match(matcher, text)
+}

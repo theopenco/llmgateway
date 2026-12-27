@@ -1,0 +1,220 @@
+/// Everything that is checked before a realtime session: `realtime/preflight.ts`. Who calls, what model they get, whether
+/// they may use it and pay for it, and with which credential.
+namespace gateway.realtime_preflight
+
+/// `RealtimePreflightInput`.
+pub struct Wish {
+    pub token: Option<str> = .None,
+    pub model: Option<str> = .None,
+    /// The `intent` of the URL, whatever it says.
+    pub intent: Option<str> = .None,
+    /// Whether it is for the Live endpoint.
+    pub is_live: bool = false,
+    pub client_ip: Option<str> = .None,
+    pub client_safety_identifier: Option<str> = .None,
+    /// Whether a session follows. A client secret only wants to know that there is a key, so it takes nobody's turn.
+    pub takes_turn: bool = true,
+}
+
+/// `RealtimePreflightResult`.
+pub struct Admission {
+    pub key: gateway.account.Key,
+    pub project: gateway.account.Project,
+    pub organization: gateway.account.Organization,
+    pub kind: gateway.realtime.SessionType,
+    pub own: gateway.realtime_catalog.Entry,
+    pub access: gateway.realtime_target.Access,
+    /// Of the transcription models of the provider those the key may use.
+    pub allowed_transcribers: Vec<str> = [],
+    pub provider_request_id: Option<str> = .None,
+    /// It was noted that nobody has verified the account behind the key.
+    pub was_noted: bool = false,
+}
+
+priv fn refused(status: u16, code: str, message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status, code: .Some(code.clone()), message: message.clone() } }
+
+/// `toConnectError`: a refusal that names no code of its own gets one.
+priv fn coded(refusal: gateway.auth.Refusal) -> gateway.auth.Refusal {
+    let named = refusal.clone()
+    if named.code is .None { named.code = .Some("request_rejected") }
+    named
+}
+
+/// `getRealtimeCreditBalance`: sessions are paid with credits, never from the pool of a plan.
+pub fn credits(o: gateway.account.Organization) -> gateway.scores.Num { gateway.scores.Num.parse(o.credits) ?? gateway.scores.ZERO }
+
+/// `runRealtimePreflight`.
+pub fn run(mut d: gateway.desk.Desk, wish: Wish) -> Admission needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    examine(mut d, wish) catch {
+        gateway.desk.Unavailable {} => fail gateway.desk.Unavailable {},
+        refusal => fail coded(refusal),
+    }
+}
+
+priv const NO_KEY: str = "Unauthorized: No API key provided. Expected 'Authorization: Bearer your-api-token' header."
+priv const NO_LIVE_MODEL: str = "Missing required 'model' query parameter, e.g. /v1/live/sessions?model=gpt-live-1.2. The gateway pins the model at connection time."
+priv const NO_TRANSCRIBER: str = "Missing required 'model' query parameter, e.g. /v1/realtime?intent=transcription&model=gpt-live-transcribe. The gateway pins the transcription model at connection time."
+priv const NO_MODEL: str = "Missing required 'model' query parameter, e.g. /v1/realtime?model=gpt-realtime."
+
+/// The mapping of a session, by the name that was asked for.
+pub fn find(entries: [gateway.realtime_catalog.Entry], wish: Wish, now_ms: i64) -> (gateway.realtime.SessionType, gateway.realtime_catalog.Entry) fails { gateway.auth.Refusal } {
+    let requested = wish.model ?? ""
+    let transcribes = (wish.intent ?? "") == "transcription"
+    let protocol: gateway.realtime_catalog.Protocol = if wish.is_live { .Live } else { .Realtime }
+    if !transcribes && gateway.realtime_catalog.find(entries, requested, protocol, now_ms) is .Some(at) {
+        return (if wish.is_live { .Live } else { .Realtime }, entries[at].clone())
+    }
+    if wish.is_live { fail refused(400, "model_not_found", "Live model not found: $requested") }
+    if gateway.realtime_catalog.find_transcription_session(entries, requested, now_ms) is .Some(at) {
+        // Gemini has no sessions that only write down.
+        if entries[at].provider_id == "google-ai-studio" { fail refused(400, "model_not_found", "Realtime transcription model not found: $requested") }
+        return (.Transcription, entries[at].clone())
+    }
+    if gateway.realtime_catalog.find(entries, requested, .Live, now_ms) is .Some(_) {
+        let name = std.bytes.Bytes.with_capacity(requested.len() + 8)
+        gateway.endpoint.push_encoded(mut name, requested)
+        fail refused(400, "model_not_found", "$requested speaks the OpenAI Live protocol. Connect to /v1/live/sessions?model=${name.into_str_lossy()} instead.")
+    }
+    fail refused(400, "model_not_found", if transcribes { "Realtime transcription model not found: $requested" } else { "Realtime model not found: $requested" })
+}
+
+priv fn examine(mut d: gateway.desk.Desk, wish: Wish) -> Admission needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let token = wish.token ?? ""
+    if token.is_empty() { fail refused(401, "missing_api_key", NO_KEY) }
+    if wish.intent is .Some(intent) && (wish.is_live || intent != "transcription") {
+        fail refused(400, "invalid_intent", "Unsupported 'intent' query parameter: $intent. Omit it for a realtime session or use intent=transcription.")
+    }
+    let requested = wish.model ?? ""
+    if requested.is_empty() { fail refused(400, "missing_model", if wish.is_live { NO_LIVE_MODEL } else if wish.intent.is_some() { NO_TRANSCRIBER } else { NO_MODEL }) }
+    // Who calls comes before what for, so that nobody without a key learns the catalogue.
+    let .Some(key) = gateway.svc_account.find_api_key_by_token(mut d, token)? else {
+        fail refused(401, "invalid_api_key", "Unauthorized: Invalid LLMGateway API token. The token could not be found. Go to the LLMGateway 'API Keys' page to generate a new token.")
+    }
+    if key.status != "active" { fail refused(401, "inactive_api_key", "Unauthorized: This LLMGateway API token is not active (it may be disabled or deleted).") }
+    let was_noted = false
+    gateway.unverified.assert_verified(mut d, token, "/v1/realtime", mut was_noted)?
+    let now = gateway.desk.now_ms(d)
+    let (kind, own) = find(d.catalogue.realtime, wish, now)?
+    if own.provider_id == "google-ai-studio" && d.cfg.realtime.gemini_disabled {
+        fail refused(503, "realtime_gemini_disabled", "Gemini realtime sessions are temporarily unavailable.")
+    }
+    if key.key_type != "user" || key.session.is_some() {
+        fail refused(403, "unsupported_key_type", "Realtime sessions currently require a regular developer API key. End-user session tokens and platform keys are not supported yet.")
+    }
+    let .Some(project) = gateway.svc_account.find_project_by_id(mut d, key.project_id)? else { fail refused(500, "project_not_found", "Could not find project") }
+    if project.status == "deleted" { fail refused(410, "project_archived", "Project has been archived and is no longer accessible") }
+    gateway.svc_account.assert_member_project_access(mut d, key, project.organization_id)?
+    gateway.svc_account.assert_member_within_budget(mut d, key.created_by, project.organization_id)?
+    gateway.svc_account.assert_api_key_within_usage_limits(d, key)?
+    gateway.svc_account.assert_project_within_budget(mut d, project, key)?
+    let .Some(organization) = gateway.svc_account.find_organization_by_id(mut d, project.organization_id)? else { fail refused(500, "organization_not_found", "Could not find organization") }
+    if gateway.account.blocked(organization) is .Some(block) {
+        fail refused(block.status, if block.status == 403 { "organization_high_risk" } else { "organization_disabled" }, block.message)
+    }
+    if organization.kind != "default" {
+        fail refused(403, "unsupported_plan", "Realtime sessions are not available for coding or chat plan organizations. Use a regular pay-as-you-go organization.")
+    }
+    match model_access(mut d, key, project.organization_id, organization, own, requested_alias(d, requested, own.model), wish.client_ip)? {
+        .Denied(reason) => fail gateway.iam.refusal(reason),
+        _ => {},
+    }
+    let choice = gateway.svc_account.Choice { provider: own.provider_id.clone(), model: own.model.clone(), requested: .Some(requested.clone()) }
+    gateway.svc_account.assert_provider_compliant(mut d, organization, project.organization_id, key, choice)?
+    let allowed = transcribers(mut d, key, project.organization_id, organization, kind, own, wish.client_ip, now)?
+    let (credential, row) = credential_for(mut d, project, organization, own, wish.takes_turn)?
+    if credential.kind is .Own && !(credential.base_url ?? "").is_empty() && own.provider_id != "azure" {
+        fail refused(400, "custom_base_url_unsupported", "Realtime sessions do not support provider keys with a custom base URL. Remove the base URL override or use credits mode.")
+    }
+    if credential.key.is_empty() { fail refused(500, "no_token", "No token") }
+    // They write down with the same credential, so it has to be one for them.
+    if row is .Some(stored) { allowed.retain { id => gateway.credentials.allows(stored, id) } }
+    let safety_identifier = gateway.svc_account.forwarded_safety_identifier(row, organization.safety_identifier)
+    let provider_request_id: Option<str> = .None
+    if own.request_id_header.is_some() { provider_request_id = .Some("lgr_${gateway.desk.short_id(mut d)}") }
+    Admission {
+        key: key.clone(), project: project.clone(), organization: organization.clone(), kind, own,
+        access: gateway.realtime_target.Access { credential, safety_identifier }, allowed_transcribers: allowed, provider_request_id,
+        was_noted,
+    }
+}
+
+/// `getRequestedModelAlias`: the alias the caller used for the model, if any.
+pub fn requested_alias(d: gateway.desk.Desk, requested: str, model: str) -> Option<str> {
+    let slash = std.text.find_byte_in(requested, 0, requested.len(), '/')
+    let name = if slash < requested.len() { requested[slash + 1..].clone() } else { requested.clone() }
+    if slash < requested.len() {
+        let end = name.len()
+        while end > 0 && name.byte(end - 1) != ':' { end -= 1 }
+        if end > 0 { name = name[..end - 1].clone() }
+    }
+    if name != model && d.catalogue.is_alias_of(name, model) { .Some(name) } else { .None }
+}
+
+/// `validateRequestModelAccess` for a mapping of the realtime catalogue.
+pub fn model_access(
+    mut d: gateway.desk.Desk, key: gateway.account.Key, organization_id: str, organization: gateway.account.Organization, entry: gateway.realtime_catalog.Entry,
+    alias: Option<str>, client_ip: Option<str>,
+) -> gateway.iam.Access needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let wish = gateway.account.Wish {
+        model: entry.model.clone(), requested_provider: .Some(entry.provider_id.clone()), requested_alias: alias.clone(), client_ip: client_ip.clone(),
+    }
+    gateway.svc_account.validate_request_model_access(mut d, key, organization_id, organization, wish)?
+}
+
+/// Writing down what a session hears is billed work on another model, so the rules of the key count for each of them.
+priv fn transcribers(
+    mut d: gateway.desk.Desk, key: gateway.account.Key, organization_id: str, organization: gateway.account.Organization, kind: gateway.realtime.SessionType,
+    own: gateway.realtime_catalog.Entry, client_ip: Option<str>, now_ms: i64,
+) -> Vec<str> needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    if kind is .Transcription { return [own.model.clone()] }
+    let found: Vec<str> = []
+    if !(kind is .Realtime) { return found }
+    let active = gateway.svc_account.get_active_compliance_policy(organization, key)
+    for entry in gateway.realtime_catalog.transcribers(d.catalogue.realtime, own.provider_id, now_ms) {
+        if model_access(mut d, key, organization_id, organization, entry, .None, client_ip)? is .Denied(_) { continue }
+        if !active.is_open() {
+            // Only the lists of models count here: the provider has passed already.
+            let nothing = std.json.Doc.new()
+            let question = gateway.compliance.question(d.catalogue, gateway.compliance.parse_claims(nothing.root()), own.provider_id, entry.model)
+            if !gateway.compliance.admits_model(active, question) { continue }
+        }
+        found.push(entry.model.clone())
+    }
+    found
+}
+
+/// The credential the session is opened with, and its row when it is a stored one.
+priv fn credential_for(
+    mut d: gateway.desk.Desk, project: gateway.account.Project, organization: gateway.account.Organization, own: gateway.realtime_catalog.Entry, takes_turn: bool,
+) -> (gateway.credentials.Credential, Option<gateway.credentials.KeyRow>) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let mode = project.mode.clone()
+    if mode != "api-keys" && mode != "credits" && mode != "hybrid" { fail refused(400, "invalid_project_mode", "Invalid project mode: $mode") }
+    if mode != "credits" {
+        let search = gateway.svc_keys.Search { scope: own.model.clone(), model: .Some(own.model.clone()) }
+        let row = gateway.svc_keys.find_provider_key(mut d, project.organization_id, own.provider_id, search, { row => gateway.credentials.allows(row, own.model) })?
+        if row is .Some(stored) { return (gateway.svc_keys.read_provider_key(d, stored)?, .Some(stored.clone())) }
+        if mode == "api-keys" {
+            fail refused(400, "no_provider_key", "No API key set for provider: ${own.provider_id}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.")
+        }
+    }
+    if !credits(organization).is_positive() { fail refused(402, "insufficient_credits", "Organization ${organization.id} has insufficient credits") }
+    let options = gateway.svc_keys.Options {
+        scope: own.model.clone(), model: .Some(own.model.clone()), variant: gateway.svc_account.get_licensed_organization_env_variant(d, organization),
+        organization_id: .Some(project.organization_id.clone()), advances: takes_turn,
+    }
+    let platform = gateway.svc_keys.resolve_platform_credential(mut d, own.provider_id, options)?
+    (platform.credential.clone(), platform.row.clone())
+}
+
+/// What the session itself gets to know (everything but what its URL and its client secret add).
+pub fn Admission.about(a: Admission, id: str, token: str, requested: str, entries: [gateway.realtime_catalog.Entry], now_ms: i64) -> gateway.realtime.About {
+    gateway.realtime.About {
+        id: id.clone(), kind: a.kind, token: token.clone(), requested_model: requested.clone(), organization_id: a.project.organization_id.clone(),
+        project_id: a.project.id.clone(), project_mode: a.project.mode.clone(), api_key_id: a.key.id.clone(),
+        uses_credits: !(a.access.credential.kind is .Own), own: a.own.clone(),
+        provider_model: gateway.realtime_target.provider_model(a.own, a.access.credential),
+        transcribers: gateway.realtime_catalog.transcribers(entries, a.own.provider_id, now_ms), allowed_transcribers: a.allowed_transcribers.clone(),
+        tracked_key_id: a.access.credential.row_id.clone(), provider_request_id: a.provider_request_id.clone(),
+        was_noted: a.was_noted,
+    }
+}

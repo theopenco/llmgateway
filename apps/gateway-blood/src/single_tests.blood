@@ -1,0 +1,146 @@
+/// Checks whole requests to `/v1/rerank`, `/v1/ocr` and `/v1/search` against testdata/single-cases.json, which the compiled
+/// TypeScript produced: refusals, what the provider is sent, and what its answer becomes for the client and the log.
+namespace gateway.single_tests
+
+priv fn text(value: gateway.value.Value, key: str) -> str { if gateway.value.text_at(value, key) is .Some(found) { found.to_owned() } else { "" } }
+
+priv fn json(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+priv fn json_at(value: gateway.value.Value, key: str) -> str { json(gateway.value.or_null(gateway.value.get(value, key))) }
+
+priv fn count(value: Option<f64>) -> gateway.value.Value { if value is .Some(x) { .Text(gateway.limits.number_text(x)) } else { .Null } }
+
+priv fn refusal(status: u64, body: std.bytes.Bytes) -> str { "$status ${std.text.from_utf8_lossy(body)}" }
+
+/// What a request came to.
+priv struct Outcome {
+    /// The status and body of the client's answer, when it is made here.
+    answer: Option<str> = .None,
+    asked: str = "null",
+    /// The fields of the row that are made here.
+    row: Vec<gateway.value.Field> = [],
+}
+
+priv fn api_of(name: str) -> gateway.single_request.Api {
+    match name {
+        "rerank" => .Rerank,
+        "ocr" => .Ocr,
+        _ => .Search,
+    }
+}
+
+/// The status and text of the provider's answer.
+priv fn reply_of(case: gateway.value.Value) -> (u64, str) {
+    let .Some(.List(parts)) = gateway.value.get(case, "reply") else { return (0, "") }
+    let status: u64 = if parts.get_view(0) is .Some(.Number(x)) { x.to_u64() } else { 0 }
+    (status, if parts.get_view(1) is .Some(.Text(found)) { found.clone() } else { "" })
+}
+
+priv fn ask_all(catalogue: gateway.catalogue.Catalogue, case: gateway.value.Value) -> Outcome fails { gateway.auth.Refusal, gateway.zod.Broken, std.json.Bad } {
+    let api = api_of(text(case, "api"))
+    let ask = match gateway.single_request.read(api, catalogue.searches, gateway.value.parse(std.bytes.of_str(text(case, "body")))?)? {
+        .Wrong(issues) => return Outcome { answer: .Some(refusal(400, gateway.zod.answer(issues))) },
+        .Right(found) => found.clone(),
+    }
+    if gateway.single_request.unsupported(ask) is .Some(why) { fail why.clone() }
+    let .Some(found) = gateway.single_request.find(catalogue, ask, 1_798_000_000_000) else { fail gateway.single_request.no_such_model(ask) }
+    let model = catalogue.models[found.model].id.clone()
+    let mapping: view gateway.types.Mapping = catalogue.models[found.model].providers[found.mapping]
+    let provider = mapping.provider_id.clone()
+    let .Some(facts) = mapping.single else { return Outcome {} }
+    if gateway.single_request.conflict(ask, facts) is .Some(why) { fail why.clone() }
+
+    let base: str = ""
+    if catalogue.provider(provider) is .Some(known) {
+        base = known.call.base_url.clone() ?? ""
+        if mapping.location is .Some(place) && gateway.credentials.entry(known.call.region_base_urls, place) is .Some(url) { base = url }
+    }
+    let asked = json(.List([.Text(gateway.single_request.url(ask, facts, provider, base)), gateway.single_request.body(ask, facts, provider)]))
+
+    let (status, said) = reply_of(case)
+    let verdict = if api is .Ocr {
+        let parsed: gateway.value.Value = if said.is_empty() { .Null } else { (try gateway.value.parse(said)).ok() ?? .Text(said.clone()) }
+        gateway.buffered.Verdict { status, json: move parsed }
+    } else {
+        gateway.buffered.judge(said, status, gateway.single_answer.complaint(api), { body => gateway.single_answer.is_valid(ask, provider, body) })
+    }
+    let among: Vec<gateway.value.Value> = []
+    for name in found.among { among.push(.Text(name.clone())) }
+    let is_auto = !found.among.is_empty()
+    if !is_auto { among.push(.Text(provider.clone())) }
+    let row: Vec<gateway.value.Field> = [
+        gateway.value.named("messages", ask.messages()),
+        gateway.value.named("requestedProvider", .Text(if is_auto { "llmgateway" } else { provider.clone() })),
+        gateway.value.named("routing", .List([.List(move among), .Text(if is_auto { "price-only" } else if found.names_provider { "direct-provider-specified" } else { "single-provider-available" })])),
+    ]
+    if !gateway.buffered.is_ok(verdict.status) {
+        row.push(gateway.value.named("content", if api is .Ocr { gateway.single_answer.summary(verdict.json) } else { .Null }))
+        // An answer that hides what the provider said about our account is up to the services.
+        let reason = gateway.retry.reason_of(verdict.status, said).name()
+        if verdict.status == 404 || reason != "client_error" { return Outcome { asked, row } }
+        return Outcome { answer: .Some(refusal(verdict.status, gateway.single_answer.error(api, verdict.status, verdict.status_text.clone() ?? "", verdict.json))), asked, row }
+    }
+    let a = gateway.single_answer.answer(ask, facts, provider, verdict.json, gateway.log_row.used_model(provider, model, mapping.location), "request-1")
+    for field in [
+        gateway.value.named("content", a.content.clone()),
+        gateway.value.named("finishReason", a.finish_reason.clone()),
+        gateway.value.named("promptTokens", count(a.tokens)),
+        gateway.value.named("totalTokens", count(a.tokens)),
+        gateway.value.named("inputCost", .Number(a.input_cost)),
+        gateway.value.named("requestCost", .Number(a.request_cost)),
+        gateway.value.named("cost", .Number(a.cost)),
+        gateway.value.named("estimatedCost", .Bool(a.is_estimate)),
+    ] { row.push(field.clone()) }
+    let body = a.body.clone()
+    gateway.usage_cost.with_usage_cost(mut body, a.cost, a.details, a.quantities)
+    Outcome { answer: .Some(refusal(200, gateway.value.to_json(.Object(move body)))), asked, row }
+}
+
+/// Compares and counts what differs, so that one run shows all of it.
+priv fn compare(what: str, mine: str, theirs: str, mut wrong: u64) needs { std.sys.Stdio } {
+    if mine == theirs { return }
+    wrong += 1
+    if wrong < 12 { std.sys.Stdio.eprintln("$what\n  blood $mine\n  node  $theirs") }
+}
+
+test "requests to one provider are refused, asked for and answered as in TypeScript" {
+    provide { std.sys.Host } {
+        let catalogue = gateway.catalogue.parse(std.bytes.of_str(std.sys.Fs.read_text("catalogue.json")?))?
+        let golden = gateway.value.parse(std.bytes.of_str(std.sys.Fs.read_text("testdata/single-cases.json")?))?
+        let cases: Vec<gateway.value.Value> = if golden is .List(items) { items.clone() } else { [] }
+        let wrong: u64 = 0
+        let answered: u64 = 0
+        for case in cases {
+            let o = ask_all(catalogue, case) catch {
+                gateway.zod.Broken { .. } => Outcome { answer: .Some("broken schema") },
+                std.json.Bad { .. } => Outcome { answer: .Some("bad JSON") },
+                why => {
+                    let out = std.bytes.Bytes.new()
+                    gateway.refuse.push_body(mut out, why)
+                    gateway.halves.unmark(mut out, 0)
+                    Outcome { answer: .Some(refusal(why.status.to_u64(), out)) }
+                },
+            }
+            let name = "${text(case, "api")} ${text(case, "body")}"
+            if o.answer is .Some(answer) {
+                let status: u64 = if gateway.value.get(case, "status") is .Some(.Number(x)) { x.to_u64() } else { 0 }
+                compare("answer to $name", answer, "$status ${text(case, "answer")}", mut wrong)
+                answered += 1
+            }
+            compare("asked for $name", o.asked, json_at(case, "asked"), mut wrong)
+            let row = gateway.value.or_null(gateway.value.get(case, "row"))
+            for field in o.row { compare("${field.key} of $name", json(field.value), json_at(row, field.key), mut wrong) }
+        }
+        assert wrong == 0
+        assert answered > 150
+    }
+}
+
+test "search units count long documents several times" {
+    let hundred: Vec<str> = []
+    for _ in 0..100 { hundred.push("a") }
+    assert gateway.single_answer.search_units("a", hundred) == 1
+    hundred.push("a")
+    assert gateway.single_answer.search_units("a", hundred) == 2
+    assert gateway.single_answer.search_units("a", []) == 1
+}

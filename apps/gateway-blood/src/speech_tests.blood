@@ -1,0 +1,274 @@
+/// Checks what speech asks of its providers and what becomes of their streams against testdata/audio-requests.json and
+/// testdata/audio-streams.json, which the compiled TypeScript produced.
+namespace gateway.speech_tests
+
+priv fn golden(name: str) -> gateway.value.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } { gateway.value.parse(std.sys.Fs.read_text("testdata/audio-$name.json")?)? }
+
+priv fn cells(value: gateway.value.Value) -> Vec<gateway.value.Value> { if value is .List(items) { items.clone() } else { [] } }
+
+priv fn text(value: gateway.value.Value) -> str { if value is .Text(found) { found.clone() } else { "" } }
+
+priv fn json(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+priv fn number(value: gateway.value.Value) -> u64 { if value is .Number(x) { x.to_u64() } else { 0 } }
+
+priv fn is_on(value: gateway.value.Value) -> bool { value is .Bool(true) }
+
+/// `[model, provider, external id, named]` of what serves a request.
+priv fn place(catalogue: gateway.catalogue.Catalogue, found: Option<gateway.audio.Found>) -> str {
+    let .Some(it) = found else { return "null" }
+    let mapping: view gateway.types.Mapping = catalogue.models[it.model].providers[it.mapping]
+    json(.List([.Text(catalogue.models[it.model].id.clone()), .Text(mapping.provider_id.clone()), .Text(mapping.external_id.clone()), .Bool(it.names_provider)]))
+}
+
+/// What a request comes to, as the golden data has it: the refusal, or the URL and body for the provider.
+priv fn outcome(catalogue: gateway.catalogue.Catalogue, body: gateway.value.Value, vertex: gateway.value.Value) -> (str, str) fails { gateway.auth.Refusal, gateway.zod.Broken } {
+    let ask = match gateway.speech_request.read(body)? {
+        .Wrong(issues) => {
+            let error: gateway.value.Value = .Object([gateway.value.named("name", .Text("ZodError")), gateway.value.named("message", .Text(gateway.zod.error_message(issues)))])
+            return (json(.List([.Number(400.0), .Object([gateway.value.named("success", .Bool(false)), gateway.value.named("error", error)])])), "null")
+        },
+        .Right(found) => found.clone(),
+    }
+    let .Some(found) = gateway.audio.find_speech(catalogue, ask.model) else { fail gateway.speech_request.no_such_model(ask.model) }
+    let mapping: view gateway.types.Mapping = catalogue.models[found.model].providers[found.mapping]
+    let facts = mapping.audio.clone() ?? gateway.audio.Facts {}
+    let plan = gateway.speech_request.plan(ask, catalogue.models[found.model].id, mapping, facts)?
+    let known = catalogue.provider(plan.provider)
+    let base: str = "https://our-resource.openai.azure.com"
+    let path: str = "/v1"
+    if known is .Some(provider) {
+        path = provider.call.open_ai_path.clone()
+        if gateway.speech_request.usual_base(plan) is .Some(url) { base = url } else if provider.call.base_url is .Some(url) { base = url.clone() }
+    }
+    let where = gateway.speech_request.Vertex {}
+    let parts = cells(vertex)
+    if parts.len() == 3 {
+        if parts[0] is .Text(project) { where.project = .Some(project.clone()) }
+        if parts[1] is .Text(named) { where.place = named.clone() }
+        where.is_oauth = text(parts[2]) == "oauth"
+    }
+    let url = gateway.speech_request.url(plan, facts, base, path, "platform-key", where)
+    ("null", json(.List([.Text(url), gateway.speech_request.body(plan, ask, facts, plan.upstream_model)])))
+}
+
+test "requests for speech are refused or sent on as TypeScript does" {
+    provide { std.sys.Host } {
+        let catalogue = gateway.catalogue.parse(std.bytes.of_str(std.sys.Fs.read_text("catalogue.json")?))?
+        // The gateway moves much of a mapping out of the catalogue when it starts.
+        let _ = gateway.route.Table.take(mut catalogue)
+        let list = cells(gateway.value.or_null(gateway.value.get(golden("requests")?, "requests")))
+        assert list.len() > 300
+        for case in list {
+            let row = cells(case)
+            let body = gateway.value.parse(text(row[0]))?
+            let (refused, sent) = outcome(catalogue, body, row[3]) catch {
+                gateway.zod.Broken { .. } => ("broken schema", ""),
+                refusal => {
+                    let out = std.bytes.Bytes.new()
+                    gateway.refuse.push_body(mut out, refusal)
+                    gateway.halves.unmark(mut out, 0)
+                    ("[${refusal.status},${out.into_str_lossy()}]", "null")
+                },
+            }
+            std.test.assert_eq("${text(row[0])}: refused", refused, json(row[1]))
+            std.test.assert_eq("${text(row[0])}: sent", sent, json(row[2]))
+        }
+    }
+}
+
+test "the mapping of a model that speaks or transcribes is found" {
+    provide { std.sys.Host } {
+        let catalogue = gateway.catalogue.parse(std.bytes.of_str(std.sys.Fs.read_text("catalogue.json")?))?
+        let _ = gateway.route.Table.take(mut catalogue)
+        let list = cells(gateway.value.or_null(gateway.value.get(golden("requests")?, "mappings")))
+        assert list.len() > 60
+        for case in list {
+            let row = cells(case)
+            std.test.assert_eq("${text(row[0])} speaks", place(catalogue, gateway.audio.find_speech(catalogue, text(row[0]))), json(row[1]))
+            std.test.assert_eq("${text(row[0])} transcribes", place(catalogue, gateway.audio.find_transcription(catalogue, text(row[0]), 1_798_000_000_000)), json(row[2]))
+        }
+    }
+}
+
+/// The answer of a provider in the golden data.
+priv struct Reply { status: u64, kind: Option<str>, body: Vec<u8> }
+
+priv fn replies_of(value: gateway.value.Value) -> Vec<Reply> fails { std.Malformed } {
+    let found: Vec<Reply> = []
+    for one in cells(value) {
+        let row = cells(one)
+        found.push(Reply { status: number(row[0]), kind: if row[1] is .Text(kind) { .Some(kind.clone()) } else { .None }, body: std.enc.base64_decode_vec(text(row[2]), .Standard)? })
+    }
+    found
+}
+
+/// What the desk would find behind the URL.
+priv fn downloaded(json: gateway.value.Value, reply: Option<view Reply>) -> gateway.speech_answer.Download {
+    let .Some(url) = gateway.speech_answer.audio_url(json) else { return gateway.speech_answer.Download {} }
+    let .Some(found) = reply else {
+        return gateway.speech_answer.Download { error: .Some(if url.starts_with("https") { "User-provided URL points at a private or reserved address" } else { "User-provided URL must use https" }) }
+    }
+    if found.status == 0 { return gateway.speech_answer.Download { error: .Some(std.text.from_utf8_lossy(found.body)) } }
+    gateway.speech_answer.downloaded(found.status.to_u16(), found.kind, found.body)
+}
+
+/// Runs the pure halves in the order the handler does.
+priv fn ending_of(catalogue: gateway.catalogue.Catalogue, ask: gateway.speech_request.Ask, replies: Vec<Reply>) -> gateway.speech_answer.Ending fails { gateway.auth.Refusal, gateway.speech_answer.Unreadable } {
+    let .Some(found) = gateway.audio.find_speech(catalogue, ask.model) else { fail gateway.speech_request.no_such_model(ask.model) }
+    let mapping: view gateway.types.Mapping = catalogue.models[found.model].providers[found.mapping]
+    let facts = mapping.audio.clone() ?? gateway.audio.Facts {}
+    let plan = gateway.speech_request.plan(ask, catalogue.models[found.model].id, mapping, facts)?
+    let body: [u8] = replies[0].body.view_of()
+    if plan.passes_through() {
+        let kind = gateway.speech_request.answer_type(plan, ask, replies[0].kind)
+        let r = gateway.speech_stream.Reader.new(plan.upstream_events, ask.wants_events, gateway.speech_request.is_pcm(plan, replies[0].kind))
+        let out: Vec<std.bytes.Bytes> = []
+        let stopped = (try r.take(body, 1, mut out, { a, b => gateway.speech_answer.streamed_usage(plan, ask, facts, a, b) })).err()
+        if stopped.is_none() && !r.is_complete { stopped = (try r.end(2, mut out, { a, b => gateway.speech_answer.streamed_usage(plan, ask, facts, a, b) })).err() }
+        let stop = gateway.speech_answer.Stop {}
+        if stopped is .Some(fault) { stop.error = .Some(fault.message.clone()) }
+        let sent: u64 = 0
+        for piece in out { sent += piece.len() }
+        let e = gateway.speech_answer.of_stream(plan, ask, facts, r.stats, stop, 200, kind, if stopped.is_some() { 0 } else { sent })
+        if stopped is .Some(fault) {
+            if out.is_empty() {
+                e.status = 502
+                e.content_type = "application/json"
+                e.body = gateway.speech_answer.error_body(.Text(fault.message.clone()), "upstream_error", "no_audio")
+            } else {
+                e.body.push_str("cut off")
+            }
+        } else {
+            for piece in out { e.body.push_bytes(piece) }
+        }
+        return e
+    }
+    let verdict = gateway.buffered.judge(body, replies[0].status, "Expected an audio response from provider", { _ => true })
+    let said = std.text.from_utf8_lossy(body)
+    if plan.answers_base64() { return gateway.speech_answer.of_base64(plan, ask, facts, verdict.json, said, 200) }
+    if plan.api is .DashScope {
+        return gateway.speech_answer.of_dashscope(ask, facts, verdict.json, said, 200, downloaded(verdict.json, replies.get_view(1)), { error => "Failed to download synthesized audio: $error" }, { _ => .None })
+    }
+    gateway.speech_answer.of_google(plan, ask, facts, verdict.json, said, 200)?
+}
+
+priv fn tokens_text(value: Option<f64>) -> gateway.value.Value { if value is .Some(x) { .Text(json(.Number(x))) } else { .Null } }
+
+/// The part of the log row the golden data has.
+priv fn row_of(e: gateway.speech_answer.Ending, streamed: bool) -> str {
+    json(.Object([
+        gateway.value.named("attempt", .List([.Number(e.attempt_status.to_f64()), .Text(e.attempt_error.clone()), .Bool(!e.has_error)])),
+        gateway.value.named("finish", .List([.Text(e.finish_reason.clone()), .Bool(e.has_error), .Bool(e.canceled), .Bool(streamed)])),
+        gateway.value.named("size", .Number(e.response_size)),
+        gateway.value.named("content", e.content.clone()),
+        gateway.value.named("tokens", .List([tokens_text(e.input_tokens), tokens_text(e.output_tokens), tokens_text(gateway.speech_answer.total(e.input_tokens, e.output_tokens))])),
+        gateway.value.named("costs", .List([.Number(e.charge.input), .Number(e.charge.output), .Number(e.charge.request), .Number(e.charge.cost)])),
+        gateway.value.named("estimated", .Bool(e.is_estimate)),
+        gateway.value.named("details", e.error_details.clone()),
+    ]))
+}
+
+test "answers of the providers become ours, with their price and their log row" {
+    provide { std.sys.Host } {
+        let catalogue = gateway.catalogue.parse(std.bytes.of_str(std.sys.Fs.read_text("catalogue.json")?))?
+        let _ = gateway.route.Table.take(mut catalogue)
+        let list = cells(golden("answers")?)
+        assert list.len() > 200
+        for at in 0..list.len() {
+            let row = cells(list[at])
+            let .Right(ask) = gateway.speech_request.read(gateway.value.parse(text(row[0]))?)? else { continue }
+            let replies = replies_of(row[1])?
+            let told = cells(row[2])
+            let streamed = if row[3] is .Object(_) { is_on(cells(gateway.value.or_null(gateway.value.get(row[3], "finish")))[3]) } else { false }
+            let ended: Option<gateway.speech_answer.Ending> = try ending_of(catalogue, ask, replies)
+            // Outside of the whole gateway Hono writes this error itself.
+            let client = "[500,\"text/plain; charset=UTF-8\",\"${std.enc.base64_str(std.bytes.of_str("Internal Server Error"), .Standard)}\"]"
+            let logged = "null"
+            if ended is .Some(e) {
+                client = json(.List([.Number(e.status.to_f64()), .Text(e.content_type.clone()), .Text(std.enc.base64_str(e.body, .Standard))]))
+                logged = row_of(e, streamed)
+            }
+            std.test.assert_eq("$at ${text(row[0])}: client", client, json(.List([told[0].clone(), told[1].clone(), told[3].clone()])))
+            std.test.assert_eq("$at ${text(row[0])}: row", logged, json(row[3]))
+        }
+    }
+}
+
+priv fn usage_of(input: Option<f64>, output: Option<f64>) -> Vec<gateway.value.Field> {
+    [gateway.value.named("in", count(input)), gateway.value.named("out", count(output)), gateway.value.named("cost", .Number(1.0))]
+}
+
+priv fn count(value: Option<f64>) -> gateway.value.Value { if value is .Some(x) { .Number(x) } else { .Null } }
+
+/// Reads the pieces as TypeScript read them and says what came of it in the words of the golden data.
+priv fn streamed(pieces: Vec<Vec<u8>>, events: bool, to_events: bool, is_pcm: bool) -> str {
+    let r = gateway.speech_stream.Reader.new(events, to_events, is_pcm)
+    let out: Vec<std.bytes.Bytes> = []
+    let stopped: Option<gateway.speech_stream.Fault> = .None
+    let at: u64 = 0
+    while stopped.is_none() && at < pieces.len() && !r.is_complete {
+        stopped = (try r.take(pieces[at], 1, mut out, { a, b => usage_of(a, b) })).err()
+        at += 1
+    }
+    if stopped.is_none() && !r.is_complete { stopped = (try r.end(2, mut out, { a, b => usage_of(a, b) })).err() }
+    let parts: Vec<gateway.value.Value> = []
+    for piece in out { parts.push(.Text(std.enc.base64_str(piece, .Standard))) }
+    let error: gateway.value.Value = .Null
+    if stopped is .Some(fault) { error = .List([.Text(fault.message.clone()), .Text(if fault.reported is .Some(told) { json(told) } else { "null" })]) }
+    json(.List([
+        .List(move parts), error,
+        .List([.Number(r.stats.audio_bytes.to_f64()), count(r.stats.input_tokens), count(r.stats.output_tokens)]),
+        .List([.Bool(r.stats.first_audio_ms.is_some()), .Bool(r.stats.completed_ms.is_some())]),
+    ]))
+}
+
+test "streams of audio are passed on, counted and ended as TypeScript does" {
+    provide { std.sys.Host } {
+        let list = cells(golden("streams")?)
+        assert list.len() > 300
+        for case in list {
+            let row = cells(case)
+            if row.len() != 6 { continue }
+            let bytes = std.enc.base64_decode_vec(text(row[0]), .Standard)?
+            let pieces: Vec<Vec<u8>> = []
+            if row[1] is .List(sizes) {
+                let at: u64 = 0
+                for size in sizes {
+                    let end = std.num.min(at + number(size), bytes.len())
+                    let piece: Vec<u8> = []
+                    for b in bytes.view_of()[at..end] { piece.push(b) }
+                    pieces.push(piece)
+                    at = end
+                }
+            } else {
+                for b in bytes { pieces.push([b]) }
+            }
+            let wanted = cells(row[5])
+            wanted.truncate(4)
+            std.test.assert_eq("${std.text.from_utf8_lossy(bytes)} ${json(row[1])} ${is_on(row[3])}", streamed(pieces, is_on(row[2]), is_on(row[3]), is_on(row[4])), json(.List(wanted)))
+        }
+    }
+}
+
+test "an event has a limit" {
+    provide { std.sys.Host } {
+        for case in cells(golden("streams")?) {
+            let row = cells(case)
+            if row.len() != 3 { continue }
+            let size = number(row[0])
+            let filler: Vec<u8> = [':', ' ']
+            while filler.len() < size { filler.push('x') }
+            let audio = "data: {\"type\":\"speech.audio.delta\",\"audio\":\"//MBAgM=\"}\n\n"
+            let done = "data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":7,\"output_tokens\":90,\"total_tokens\":97}}\n\n"
+            let whole = filler.clone()
+            whole.append_copy(std.bytes.of_str("\n\n"))
+            let first = cells(row[1])
+            first.truncate(4)
+            std.test.assert_eq("$size whole", streamed([whole, std.bytes.of_str("$audio$done")], true, false, false), json(.List(first)))
+            let second = cells(row[2])
+            second.truncate(4)
+            std.test.assert_eq("$size open", streamed([filler, std.bytes.of_str("x\n\n$audio")], true, false, false), json(.List(second)))
+        }
+    }
+}

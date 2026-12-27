@@ -1,0 +1,358 @@
+/// What the classifiers are sent and what their answers say: `internal-content-filter.ts`, `content-filter-error.ts` and the
+/// reading side of `openai-content-filter.ts`. Whoever makes the calls hands the answers in; a call that fails lets the
+/// request pass and leaves a note.
+namespace gateway.safety_calls
+
+/// How long all calls to the internal classifier may take together, and how many run at once.
+pub const INTERNAL_TIMEOUT_MS: u64 = 5_000
+pub const INTERNAL_AT_ONCE: u64 = 8
+pub const INTERNAL_PATH: str = "/v1/classify"
+pub const INTERNAL_MODEL: str = "internal-classifier"
+/// What a block without a topic is called.
+priv const NO_TOPIC: str = "blocked"
+
+/// The end of one call.
+pub enum Answer {
+    Got { status: u64, body: str },
+    /// The time for all calls was up.
+    TimedOut,
+    /// `is_network` for what `fetch` reports as a `TypeError`. The message has the cause behind a colon.
+    Threw { is_network: bool, code: Option<str>, message: str },
+}
+
+/// The URL calls go to, from `LLM_CONTENT_FILTER_INTERNAL_URL`. None when the classifier is not deployed.
+pub fn internal_url(raw: Option<str>) -> Option<str> {
+    let base = gateway.safety_text.trim(raw ?? "")
+    if base.is_empty() { return .None }
+    let to = base.len()
+    while to > 0 && base.byte(to - 1) == '/' { to -= 1 }
+    let kept: view str = base[..to]
+    .Some("$kept$INTERNAL_PATH")
+}
+
+pub fn internal_body(prompt: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(prompt.len() + 32)
+    out.push_str("{\"prompt\":")
+    gateway.js.push_str(mut out, prompt)
+    out.push_byte('}')
+    if gateway.halves.has_stand_ins(out) { gateway.halves.unmark(mut out, 0) }
+    out
+}
+
+// Errors
+
+/// Longest message that is kept, in UTF-16 units.
+priv const MOST_MESSAGE: u64 = 200
+
+priv fn is_space_at(text: str, at: u64) -> u64 {
+    let rest: view str = text[at..]
+    rest.len() - gateway.safety_text.trim_start(rest).len()
+}
+
+/// Runs of white space become one space, and a long text ends in an ellipsis.
+pub fn shorten(text: str) -> str {
+    let out = ""
+    let units: u64 = 0
+    let cut: u64 = 0
+    // Half a character is all JavaScript leaves of one that sits on the limit.
+    let half = ""
+    let at: u64 = 0
+    let whole = gateway.safety_text.trim(text)
+    while at < whole.len() {
+        let gap = is_space_at(whole, at)
+        let size = if gap > 0 { gap } else { character_len(whole.byte(at)) }
+        let piece: view str = if gap > 0 { " " } else { whole[at..(at + size)] }
+        let wide: u64 = if gap == 0 && size == 4 { 2 } else { 1 }
+        if units + wide <= MOST_MESSAGE - 1 { cut = out.len() + piece.len() } else if units < MOST_MESSAGE - 1 { half = "\u{fffd}" }
+        units += wide
+        out.push(piece)
+        at += size
+        if units > MOST_MESSAGE { return "${out[..cut]}$half…" }
+    }
+    out
+}
+
+priv fn character_len(first: u8) -> u64 { if first < 0x80 { 1 } else if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 } }
+
+/// `summarizeUpstreamBody`: of an error page only the title says anything.
+priv fn summary(text: str) -> str {
+    let small = std.text.ascii_lower_str(text)
+    let from: u64 = 0
+    while (try small.find_from("<title>", from)).ok() is .Some(at) {
+        let start = at + 7
+        let next = (try small.find_from("<", start)).ok() ?? small.len()
+        if small[next..].starts_with("</title>") {
+            // An empty title is no title.
+            if next > start { return shorten(text[start..next]) }
+            break
+        }
+        from = start
+    }
+    shorten(text)
+}
+
+/// What the body of an error says: its message, or the text itself when it is no JSON.
+priv fn message_in(body: str) -> Option<str> {
+    if body.is_empty() { return .None }
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => return filled(summary(body)) }
+    let root = doc.root()
+    if root.is_str() { return filled(summary(root.as_str() ?? "")) }
+    if !root.is_object() { return .None }
+    let message: Option<str> = .None
+    let is_set = false
+    if root.get("error") is .Some(error) && error.is_object() && error.get("message") is .Some(found) && !found.is_null() {
+        is_set = true
+        message = found.as_str()
+    }
+    if !is_set && root.get("message") is .Some(found) { message = found.as_str() }
+    let .Some(text) = message else { return .None }
+    if text.is_empty() { .None } else { .Some(shorten(text)) }
+}
+
+priv fn filled(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+priv fn code_in(body: str) -> Option<str> {
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => return .None }
+    if doc.root().get("error") is .Some(error) && error.get("code") is .Some(code) { return filled(code.as_str() ?? "") }
+    .None
+}
+
+/// `classifyContentFilterError` for an answer that is no verdict.
+pub fn refused(source: gateway.safety_plan.Classifier, input_type: Option<str>, status: u64, body: str) -> gateway.safety_verdict.Failed {
+    let is_error = status >= 400
+    gateway.safety_verdict.Failed {
+        source,
+        kind: if status >= 500 { "upstream_5xx" } else if is_error { "upstream_4xx" } else { "bad_response" },
+        input_type: input_type.clone(),
+        status: .Some(status),
+        code: if is_error { code_in(body) } else { .None },
+        message: message_in(body) ?? if is_error { "HTTP $status" } else { "unexpected moderation response" },
+    }
+}
+
+/// The same for a call without an answer.
+pub fn thrown(source: gateway.safety_plan.Classifier, input_type: Option<str>, is_network: bool, code: Option<str>, message: str) -> gateway.safety_verdict.Failed {
+    gateway.safety_verdict.Failed { source, kind: if is_network { "network" } else { "unexpected" }, input_type: input_type.clone(), code: code.clone(), message: shorten(message) }
+}
+
+/// A call that broke off, as `fetch` says it.
+pub fn broken(failed: gateway.desk.Failed) -> Answer {
+    if failed.is_late() { return .TimedOut }
+    let known = failed.as_failure()
+    let code = gateway.failure.code_of(failed.cause, !failed.in_body)
+    .Threw { is_network: true, code: if code.is_empty() { .None } else { .Some(code) }, message: if known.why is .Some(why) { "${known.text}: $why" } else { known.text.clone() } }
+}
+
+/// `redirect: "error"`.
+pub fn redirected() -> Answer { .Threw { is_network: true, code: .None, message: "fetch failed: Error: unexpected redirect" } }
+
+/// What is noted about a call without an answer.
+pub fn failure_of(source: gateway.safety_plan.Classifier, input_type: Option<str>, answer: Answer) -> gateway.safety_verdict.Failed {
+    match answer {
+        .Threw { is_network, code, message } => thrown(source, input_type, is_network, code.clone(), message),
+        _ => timed_out(source, input_type),
+    }
+}
+
+pub fn timed_out(source: gateway.safety_plan.Classifier, input_type: Option<str>) -> gateway.safety_verdict.Failed {
+    gateway.safety_verdict.Failed { source, kind: "timeout", input_type: input_type.clone(), message: "moderation call timed out" }
+}
+
+// The internal classifier
+
+/// Whether a `block` was said at all, what it means, and the verdict as the log row keeps it.
+priv struct Verdict {
+    is_scored: bool,
+    scored: gateway.safety_verdict.Scored,
+    json: str,
+}
+
+priv fn push_once(mut list: Vec<str>, name: str) { if !list.contains(name) { list.push(name.clone()) } }
+
+/// `toInternalModerationResult`. Topics without a block say nothing, so only a block has scores, and all of them are 1.
+priv fn verdict_of(root: std.json.DocNode, is_eu: bool) -> Verdict {
+    let block: Option<bool> = if root.get("block") is .Some(value) { value.as_bool() } else { .None }
+    let blocks = block ?? false
+    let tags: Vec<str> = []
+    if root.get("tags") is .Some(list) && list.is_array() {
+        let items = list.elems()
+        while items.next(list) is .Some(item) { push_once(mut tags, item.as_str() ?? std.text.from_utf8_lossy(item.raw_bytes())) }
+    }
+    let rules: Vec<str> = []
+    if root.get("reasons") is .Some(list) && list.is_array() {
+        let items = list.elems()
+        while items.next(list) is .Some(item) { if item.as_str() is .Some(rule) && !rule.starts_with("signal:") { rules.push(rule) } }
+    }
+    let scored = gateway.safety_verdict.Scored { flagged: blocks, categories: if blocks { tags.clone() } else { [] }, rules: if blocks { .Some(rules.clone()) } else { .None } }
+    if blocks {
+        for tag in tags { scored.scores.push((tag.clone(), 1.0)) }
+        if tags.is_empty() { scored.scores.push((NO_TOPIC.clone(), 1.0)) }
+    }
+    Verdict { is_scored: block.is_some(), json: verdict_json(root, scored, tags, blocks, is_eu), scored }
+}
+
+/// The result with the answer's own fields laid over it.
+priv fn verdict_json(root: std.json.DocNode, scored: gateway.safety_verdict.Scored, tags: Vec<str>, blocks: bool, is_eu: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let own: Vec<str> = ["flagged", "categories", "category_scores"]
+    if blocks { own.push("rules") }
+    out.push_byte('{')
+    // An array spread into an object leaves its places as names.
+    if root.is_array() && !is_eu {
+        for i in 0..root.len() {
+            if root.at(i) is .Some(value) {
+                out.push_str("\"$i\":")
+                gateway.js.push_node(mut out, value)
+                out.push_byte(',')
+            }
+        }
+    }
+    for i in 0..own.len() {
+        if i > 0 { out.push_byte(',') }
+        gateway.js.push_str(mut out, own[i])
+        out.push_byte(':')
+        if !is_eu && root.get(own[i]) is .Some(value) {
+            gateway.js.push_node(mut out, value)
+            continue
+        }
+        match own[i] {
+            "flagged" => out.push_str(if blocks { "true" } else { "false" }),
+            "categories" => push_map(mut out, tags, if blocks { "true" } else { "false" }),
+            "category_scores" => {
+                let names: Vec<str> = []
+                for (name, _) in scored.scores { names.push(name.clone()) }
+                push_map(mut out, names, "1")
+            },
+            _ => push_list(mut out, scored.rules.clone() ?? []),
+        }
+    }
+    if root.is_object() {
+        let fields = root.fields()
+        while fields.next(root) is .Some(field) {
+            let name = field.key_str()
+            if is_eu && !(name == "tags" || name == "block" || name == "score" || name == "reasons") { continue }
+            if own.contains(name) { continue }
+            out.push_byte(',')
+            gateway.js.push_str(mut out, name)
+            out.push_byte(':')
+            gateway.js.push_node(mut out, field.value)
+        }
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn push_map(mut out: std.bytes.Bytes, names: Vec<str>, value: str) {
+    out.push_byte('{')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        gateway.js.push_str(mut out, names[i])
+        out.push_byte(':')
+        out.push_str(value)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_list(mut out: std.bytes.Bytes, names: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        gateway.js.push_str(mut out, names[i])
+    }
+    out.push_byte(']')
+}
+
+/// `checkInternalContentFilter` once the calls are over. `answers` are those of the prompts that were sent, in order; `prompts`
+/// is how many there were to send, and `expired` whether time ran out.
+pub fn internal_check(prompts: u64, answers: Vec<Answer>, expired: bool, is_eu: bool) -> gateway.safety_verdict.Check {
+    let check = gateway.safety_verdict.Check { classifier: .Internal, requests: .Some(answers.len()) }
+    if prompts == 0 { return check }
+    let text = gateway.safety_verdict.TextCheck { expected: prompts, scored: 0 }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":\"")
+    out.push_str(INTERNAL_MODEL)
+    out.push_str("\",\"results\":[")
+    for answer in answers {
+        match answer {
+            .TimedOut => {},
+            .Threw { is_network, code, message } => check.errors.push(thrown(.Internal, .Some("text"), is_network, code.clone(), message)),
+            .Got { status, body } => {
+                let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => std.json.Doc.new() }
+                let root = doc.root()
+                if status < 200 || status > 299 || !(root.is_object() || root.is_array()) {
+                    check.errors.push(refused(.Internal, .Some("text"), status, body))
+                    continue
+                }
+                if root.get("truncated") is .Some(cut) && (cut.as_bool() ?? false) {
+                    check.errors.push(gateway.safety_verdict.Failed {
+                        source: .Internal,
+                        kind: "bad_response",
+                        input_type: .Some("text"),
+                        status: .Some(status),
+                        message: "classifier truncated the prompt",
+                    })
+                    continue
+                }
+                let verdict = verdict_of(root, is_eu)
+                if !check.results.is_empty() { out.push_byte(',') }
+                out.push_str(verdict.json)
+                if verdict.is_scored { text.scored += 1 }
+                check.flagged = check.flagged || verdict.scored.flagged
+                check.results.push(verdict.scored)
+            },
+        }
+    }
+    out.push_str("]}")
+    if expired && check.results.len() < prompts { check.errors.push(timed_out(.Internal, .Some("text"))) }
+    check.partial = !check.results.is_empty() && check.results.len() < prompts
+    if !check.results.is_empty() { check.responses.push(out.into_str_lossy()) }
+    text.results = check.results.clone()
+    check.text = .Some(text)
+    check
+}
+
+// Moderation results of OpenAI's
+
+pub fn moderation_result(item: std.json.DocNode, is_image: bool) -> gateway.safety_verdict.Scored {
+    let scored = gateway.safety_verdict.Scored { is_image }
+    if item.get("flagged") is .Some(flagged) { scored.flagged = flagged.as_bool() ?? false }
+    if item.get("categories") is .Some(categories) && categories.is_object() {
+        let fields = categories.fields()
+        while fields.next(categories) is .Some(field) { if field.value.as_bool() ?? false { scored.categories.push(field.key_str()) } }
+    }
+    if item.get("category_scores") is .Some(scores) && scores.is_object() {
+        let fields = scores.fields()
+        while fields.next(scores) is .Some(field) {
+            if field.value.is_number() && field.value.as_f64() is .Some(score) && score.is_finite() { scored.scores.push((field.key_str(), score)) }
+        }
+    }
+    scored
+}
+
+/// The internal classifier reads text alone. What became of the pictures, which OpenAI looks at beside it: nobody asked for
+/// that, nobody could look, or this is what came of it.
+pub enum Pictures {
+    Unasked,
+    Unseen,
+    Seen(gateway.safety_verdict.Check),
+}
+
+/// `runClassifierChecks` for a classifier that reads text, with the time its calls took.
+pub fn with_pictures(move check: gateway.safety_verdict.Check, classifier_ms: u64, pictures: Pictures) -> gateway.safety_verdict.Check {
+    let c = check
+    let text_failed = c.results.is_empty() || c.partial
+    c.classifier_ms = .Some(classifier_ms)
+    match pictures {
+        .Unasked => {},
+        .Unseen => c.partial = true,
+        .Seen(images) => {
+            c.image_ms = .Some(images.duration_ms)
+            for error in images.errors { c.errors.push(error.clone()) }
+            c.partial = text_failed || images.results.is_empty()
+            for result in images.results { c.results.push(result.clone()) }
+            for response in images.responses { c.responses.push(response.clone()) }
+            c.flagged = c.flagged || images.flagged
+        },
+    }
+    c
+}

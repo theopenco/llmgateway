@@ -1,0 +1,97 @@
+/// An answer in pieces to a client that may be slower than its provider: pieces wait here while the provider is read on,
+/// up to a limit. [[write]] waits for the client with every piece instead.
+namespace gateway.desk
+
+pub struct Pipe {
+    queue: Vec<std.bytes.Bytes> = [],
+    /// How many of them are gone.
+    from: u64 = 0,
+    queued: u64 = 0,
+    /// How much of the piece under way the client has taken.
+    sent: u64 = 0,
+    /// Bytes given to the client's connection, without what frames them.
+    pub delivered: u64 = 0,
+}
+
+/// How waiting for the client ended.
+@derive(Copy, Eq)
+pub enum Taken {
+    /// It took something, or there is nothing left for it.
+    Moved,
+    Left,
+    /// It took nothing for the time given.
+    Stalled,
+    /// The time for the whole request is up.
+    Late,
+}
+
+priv const LOOK_NS: u64 = 250_000_000
+
+/// Puts a piece in line and sends what the client takes at once.
+pub fn put(mut d: Desk, mut c: Call, mut p: Pipe, move piece: std.bytes.Bytes) needs { Host } {
+    if piece.len() == 0 { return }
+    p.queued += piece.len()
+    p.queue.push(move piece)
+    let _ = flush(mut d, mut c, mut p)
+}
+
+/// Whether a piece of `size` bytes fits in: a line that is empty takes one of any size.
+pub fn Pipe.has_room(p: Pipe, size: u64, most_bytes: u64, most_pieces: u64) -> bool {
+    let waiting = p.queue.len() - p.from
+    waiting == 0 || (p.queued + size <= most_bytes && waiting < most_pieces)
+}
+
+/// Whether the client has everything.
+pub fn is_drained(d: Desk, p: Pipe) -> bool { p.from == p.queue.len() && p.sent >= d.client.tx.len() }
+
+/// Sends what the client takes without waiting. `true` when a piece went on its way.
+pub fn flush(mut d: Desk, mut c: Call, mut p: Pipe) -> bool needs { Host } {
+    let moved = false
+    if !(c.told is .Head) { return false }
+    loop {
+        while p.sent < d.client.tx.len() {
+            if d.client.is_gone { return moved }
+            match gateway.net.write(d.client.fd, d.client.tx, p.sent) {
+                .Moved(n) => p.sent += n,
+                .Blocked => return moved,
+                _ => d.client.is_gone = true,
+            }
+        }
+        gateway.net.reuse(mut d.client.tx)
+        p.sent = 0
+        if p.from == p.queue.len() {
+            p.queue.clear()
+            p.from = 0
+            return moved
+        }
+        let piece = std.mem.replace(mut p.queue[p.from], std.bytes.Bytes.new())
+        p.from += 1
+        p.queued -= piece.len()
+        p.delivered += piece.len()
+        moved = true
+        if c.is_bare { d.client.tx.push_bytes(piece) } else { push_chunk(mut d.client.tx, piece) }
+    }
+}
+
+/// Waits until the client takes a piece, leaves, takes nothing for `stall_ms`, or `until_ns` is reached.
+pub fn wait_taken(mut d: Desk, mut c: Call, mut p: Pipe, stall_ms: Option<u64>, until_ns: u64) -> Taken needs { Host } {
+    let began = now_ns(d)
+    let stall_by = if stall_ms is .Some(ms) { began + ms * 1_000_000 } else { std.u64.MAX }
+    loop {
+        if flush(mut d, mut c, mut p) || is_drained(d, p) { return if d.client.is_gone { .Left } else { .Moved } }
+        if d.client.is_gone { return .Left }
+        // While it waits to write, the desk does not hear a client that leaves, so it looks from time to time.
+        let woken = wait_for(mut d, d.client.fd, true, std.num.min(std.num.min(stall_by, until_ns), now_ns(d) + LOOK_NS), true)
+        if woken is .Unwanted || has_left(mut d) { return .Left }
+        let now = now_ns(d)
+        if now >= until_ns { return .Late }
+        if woken is .Late && now >= stall_by { return .Stalled }
+    }
+}
+
+/// Hangs up in the middle of an answer, so that the client does not take it for a whole one.
+pub fn cut(mut d: Desk, mut c: Call) {
+    d.client.is_gone = true
+    d.client.tx.clear()
+    c.told = .Everything
+}

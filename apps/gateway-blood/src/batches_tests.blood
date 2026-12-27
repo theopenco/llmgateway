@@ -1,0 +1,119 @@
+/// Checks the pure parts of gateway.batches and gateway.batch_files against testdata/batches.json, which the compiled
+/// TypeScript produced.
+namespace gateway.batches_tests
+
+priv fn golden(part: str) -> Vec<gateway.value.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all = gateway.value.parse(std.sys.Fs.read_text("testdata/batches.json")?)?
+    let found: Vec<gateway.value.Value> = []
+    if gateway.value.get(all, part) is .Some(list) && list is .List(items) { for item in items { found.push(item.clone()) } }
+    found
+}
+
+priv fn cells(case: gateway.value.Value) -> Vec<gateway.value.Value> { if case is .List(items) { items.clone() } else { [] } }
+
+priv fn text(value: gateway.value.Value) -> Option<str> { if value is .Text(found) { .Some(found.clone()) } else { .None } }
+
+priv fn json(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+test "bodies, forms and questions are read as zod reads them" {
+    provide { std.sys.Host } {
+        let list = golden("readings")?
+        assert list.len() > 500
+        for case in list {
+            let c = cells(case)
+            let name = text(c[0]) ?? ""
+            let rules: str = match name {
+                "CREATE" => gateway.batch_rules.CREATE,
+                "FILES" => gateway.batch_rules.FILES,
+                "BATCHES" => gateway.batch_rules.BATCHES,
+                _ => gateway.batch_rules.UPLOAD,
+            }
+            let read = gateway.batches.judged(rules, c[1])?
+            if gateway.value.text_at(c[2], "refused") is .Some(wanted) {
+                std.test.assert_eq("$name ${json(c[1])}", gateway.zod.answer(read.issues).into_str_lossy(), wanted.to_owned())
+            } else {
+                assert read.issues.is_empty()
+                std.test.assert_eq("$name ${json(c[1])}", json(read.value), json(gateway.value.or_undefined(gateway.value.get(c[2], "data"))))
+            }
+        }
+    }
+}
+
+test "limits are read as JavaScript reads numbers" {
+    provide { std.sys.Host } {
+        for case in golden("limits")? {
+            let c = cells(case)
+            let .Number(usual) = c[1] else { continue }
+            let .Number(most) = c[2] else { continue }
+            let said = try { "${gateway.batches.limit_of(text(c[0]), usual, most)?}" } catch { gateway.auth.Refusal { message, .. } => message.clone() }
+            let wanted = if gateway.value.text_at(c[3], "message") is .Some(message) { message.to_owned() } else { json(gateway.value.or_null(gateway.value.get(c[3], "value"))) }
+            std.test.assert_eq("limit ${json(c[0])}", said, wanted)
+        }
+    }
+}
+
+test "metadata has its limits" {
+    provide { std.sys.Host } {
+        for case in golden("metadata")? {
+            let c = cells(case)
+            let given = text(c[0]) ?? ""
+            let body: gateway.value.Value = .Object([gateway.value.named("metadata", gateway.value.parse(given)?)])
+            let kept: Option<str> = .None
+            let said = try {
+                if gateway.batches.metadata_of(body)? is .Text(json) { kept = .Some(json.clone()) }
+                "null"
+            } catch { gateway.auth.Refusal { message, .. } => message.clone() }
+            std.test.assert_eq("metadata $given", said, text(c[1]) ?? "null")
+            if said == "null" && given != "null" { assert kept == .Some(given) }
+        }
+    }
+}
+
+test "lines of results are put together as TypeScript does it" {
+    provide { std.sys.Host } {
+        let list = golden("lines")?
+        assert list.len() > 100
+        for case in list {
+            let c = cells(case)
+            let row: Vec<gateway.value.Value> = []
+            for key in ["id", "customId", "responseStatus", "responseBody", "requestId", "error"] { row.push(gateway.value.or_null(gateway.value.get(c[0], key))) }
+            let doc = std.json.Doc.new()
+            doc.parse_bytes_into(gateway.value.to_json(.List(move row)))?
+            let out = std.bytes.Bytes.new()
+            gateway.batch_files.push_line(mut out, doc.root())
+            std.test.assert_eq("line", out.into_str_lossy(), text(c[1]) ?? "")
+        }
+    }
+}
+
+test "a token is sealed as the worker opens it" {
+    provide { std.sys.Host } {
+        let all = gateway.value.parse(std.sys.Fs.read_text("testdata/batches.json")?)?
+        let wanted = (gateway.value.text_at(all, "sealed") ?? "").to_owned()
+        let bytes = std.enc.base64_decode_vec(wanted.split(":")[3], .UrlNoPad)?
+        let nonce: [u8; 12] = [0; 12]
+        for at in 0u64..12 { nonce[at] = bytes[at] }
+        assert gateway.flagged.seal_key("llmgtwy_token", "batch:batch_1", "org-1", "golden", nonce) == .Some(wanted)
+    }
+}
+
+test "how many batches may run" {
+    assert gateway.batches.most(.None) == 100.0
+    assert gateway.batches.most(.Some("0")) == 100.0
+    assert gateway.batches.most(.Some("x")) == 100.0
+    assert gateway.batches.most(.Some("7")) == 7.0
+    assert gateway.batches.most(.Some("-1")) == -1.0
+}
+
+test "which requests are for files and batches" {
+    assert gateway.batch_files.asked("GET", "/v1/files")
+    assert gateway.batch_files.asked("HEAD", "/v1/files/a/content")
+    assert gateway.batch_files.asked("DELETE", "/v1/files/a")
+    assert !gateway.batch_files.asked("DELETE", "/v1/files")
+    assert !gateway.batch_files.asked("GET", "/v1/files/")
+    assert !gateway.batch_files.asked("GET", "/v1/files//content")
+    assert !gateway.batch_files.asked("GET", "/v1/files/a/b")
+    assert gateway.batches.asked("POST", "/v1/batches/a/cancel")
+    assert !gateway.batches.asked("POST", "/v1/batches/a")
+    assert !gateway.batches.asked("GET", "/v1/batches/a/cancel")
+}

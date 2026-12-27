@@ -1,0 +1,115 @@
+/// The row of a job a provider has accepted (`storeAcceptedVideoJob`). From then on the worker asks the provider about it, bills
+/// it and tells the customer.
+namespace gateway.videos_row
+
+/// What only helps to find mistakes. The second try to store a job goes without it.
+priv const DEBUG_KEYS: [str; 2] = ["llmgateway_raw_request", "llmgateway_upstream_request"]
+
+priv const ANSWER: str = "upstream_create_response"
+
+priv fn is_json(column: str) -> bool { column is "error" | "routing_metadata" | "upstream_create_response" | "upstream_status_response" }
+
+/// A time as drizzle writes a `Date`. `None` for one it cannot write, for which TypeScript fails.
+pub fn time_of(moment: gateway.videos_job.Moment) -> Option<gateway.value.Value> {
+    match moment {
+        .None => .Some(.Null),
+        .At(ms) => .Some(.Text(gateway.queries.iso_time(ms, "Z"))),
+        .Beyond => .None,
+    }
+}
+
+/// The statement for a row whose fields have the names of the columns. What it does not name gets the default of its column.
+pub fn insertion(row: Vec<gateway.value.Field>, is_again: bool) -> (str, Vec<gateway.queries.Param>) {
+    let names: Vec<str> = []
+    let marks: Vec<str> = []
+    let params: Vec<gateway.queries.Param> = []
+    for field in row {
+        if field.value is .Undefined { continue }
+        params.push(gateway.log_row.param(field.value, is_json(field.key)))
+        names.push("\"${field.key}\"")
+        marks.push("$$${params.len()}")
+    }
+    let known: Vec<str> = []
+    for column in gateway.queries.VIDEO_JOB_COLUMNS { known.push("\"$column\"") }
+    let conflict: str = if is_again { " on conflict (\"id\") do nothing" } else { "" }
+    let sql = "insert into \"video_job\" (${std.text.join(names, ", ")}) values (${std.text.join(marks, ", ")})$conflict returning ${std.text.join(known, ", ")}"
+    (sql, params)
+}
+
+/// Stores the job and gives back its row with [[gateway.queries.VIDEO_JOB_COLUMNS]], in a list, as JSON. The provider already
+/// works on it, so that a row Postgres does not take is tried again in short.
+pub fn store(mut d: gateway.desk.Desk, move row: Vec<gateway.value.Field>) -> Vec<u8>
+    needs { gateway.desk.Host }
+    fails { gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    let fields = row
+    gateway.log_row.make_storable(mut fields)
+    let id = gateway.log_row.text_of(fields, "id")
+    let why: Option<gateway.desk.Rejected> = .None
+    let first = store_once(mut d, fields, mut why)
+    if move first is .Some(rows) { return rows }
+    let reason: str = if why is .Some(said) { said.message.clone() } else { "the database does not answer" }
+    gateway.desk.tell(d, gateway.journal.warn("Storing a submitted video job again without debug payload").text("videoJobId", id).text("error", reason))
+    let second = store_again(mut d, fields)?
+    if move second is .Some(rows) { return rows }
+    if why is .Some(said) { fail gateway.desk.Rejected { code: said.code.clone(), message: said.message.clone() } }
+    fail gateway.desk.Unavailable {}
+}
+
+priv fn store_once(mut d: gateway.desk.Desk, row: Vec<gateway.value.Field>, mut why: Option<gateway.desk.Rejected>) -> Option<Vec<u8>> needs { gateway.desk.Host } {
+    let (statement, params) = insertion(row, false)
+    let rows = gateway.desk.sql(mut d, statement, params) catch {
+        gateway.desk.Unavailable {} => return .None,
+        gateway.desk.Rejected { code, message } => {
+            why = .Some(gateway.desk.Rejected { code, message })
+            return .None
+        },
+    }
+    .Some(rows.root().raw_bytes().to_vec())
+}
+
+/// The row without debug payload, or the one that is there after all.
+priv fn store_again(mut d: gateway.desk.Desk, row: Vec<gateway.value.Field>) -> Option<Vec<u8>>
+    needs { gateway.desk.Host }
+    fails { gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    let fields = row.clone()
+    if gateway.value.get_in(fields, ANSWER) is .Some(answer) && answer is .Object(all) {
+        let short = all.clone()
+        for key in DEBUG_KEYS { gateway.value.drop_key(mut short, key) }
+        gateway.value.set(mut fields, ANSWER.clone(), .Object(move short))
+    }
+    let (statement, params) = insertion(fields, true)
+    let stored = gateway.desk.sql(mut d, statement, params)?
+    if stored.root().len() > 0 { return .Some(stored.root().raw_bytes().to_vec()) }
+    let (question, about) = same_job(fields)
+    let found = gateway.desk.sql(mut d, question, about)?
+    if found.root().len() == 0 { return .None }
+    .Some(found.root().raw_bytes().to_vec())
+}
+
+/// The row an earlier try has stored without our hearing of it.
+priv fn same_job(row: Vec<gateway.value.Field>) -> (str, Vec<gateway.queries.Param>) {
+    let known: Vec<str> = []
+    for column in gateway.queries.VIDEO_JOB_COLUMNS { known.push("\"$column\"") }
+    let rules: Vec<str> = []
+    let params: Vec<gateway.queries.Param> = []
+    for column in ["id", "project_id", "organization_id", "api_key_id", "request_id", "used_provider", "upstream_id"] {
+        params.push(.Text(gateway.halves.joined(gateway.log_row.text_of(row, column))))
+        rules.push("\"$column\" = $$${params.len()}")
+    }
+    ("select ${std.text.join(known, ", ")} from \"video_job\" where ${std.text.join(rules, " and ")} limit 1", params)
+}
+
+test "a row becomes a statement, and what is undefined is left to Postgres" {
+    let row: Vec<gateway.value.Field> = [
+        gateway.value.named("id", .Text("v1")),
+        gateway.value.named("log_id", .Undefined),
+        gateway.value.named("progress", .Number(0.0)),
+        gateway.value.named("error", .Null),
+        gateway.value.named("upstream_create_response", .Object([gateway.value.named("a", .Number(1.0)), gateway.value.named("b", .Undefined)])),
+    ]
+    let (sql, params) = insertion(row, true)
+    assert sql.starts_with("insert into \"video_job\" (\"id\", \"progress\", \"error\", \"upstream_create_response\") values ($$1, $$2, $$3, $$4) on conflict (\"id\") do nothing returning \"id\", ")
+    assert params == [.Text("v1"), .Text("0"), .Null, .Text("{\"a\":1}")]
+}

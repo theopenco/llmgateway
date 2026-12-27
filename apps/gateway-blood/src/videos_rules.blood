@@ -1,0 +1,287 @@
+/// What a request for a video may ask of a model, what it gets when it does not say, and what the job
+/// reserves: the pure rules of `videos.ts` before a provider is called.
+namespace gateway.videos_rules
+
+/// What one request wants of a model.
+pub struct Wish {
+    pub size: gateway.videos_catalogue.Size,
+    /// [[AUTO]] when the model may choose.
+    pub seconds: i64,
+    pub mode: gateway.videos_catalogue.Mode = .None,
+    pub images: u64 = 0,
+    /// Reference videos and audio clips.
+    pub videos: u64 = 0,
+    pub audios: u64 = 0,
+    pub audio: bool = true,
+}
+
+/// `seconds: -1`.
+pub const AUTO: i64 = -1
+
+priv const USUAL_IMAGES: u64 = 3
+priv const USUAL_VIDEOS: u64 = 3
+priv const SEEDANCE_IMAGES: u64 = 9
+priv const WAN_IMAGES: u64 = 10
+priv const META_IMAGES: u64 = 20
+/// Pictures the omni model takes, alone and beside a video.
+priv const OMNI_IMAGES: u64 = 7
+priv const OMNI_IMAGES_WITH_VIDEO: u64 = 4
+
+priv const DEFAULT_SIZE: str = "1280x720"
+
+/// `getVideoProviderConstraintReasons`: every reason why `mapping` cannot serve the wish.
+pub fn complaints(model: str, provider: str, d: gateway.videos_catalogue.Deployment, wish: Wish) -> Vec<str> {
+    let found: Vec<str> = []
+    if wish.audio {
+        if !d.speaks { found.push("audio output is not supported by $model, which generates silent video; set audio to false") }
+    } else if !d.stays_silent {
+        found.push("audio=false is unsupported: $model always generates audio")
+    }
+    let size: view str = wish.size.size
+    if !d.sizes.is_empty() && !d.sizes.contains(size) {
+        found.push("size $size is unsupported (supported sizes: ${std.text.join(d.sizes, ", ")})")
+    }
+    let seconds = wish.seconds
+    if seconds == AUTO {
+        if !d.picks_length { found.push("seconds -1 (model-picked length) is unsupported; send a duration") }
+    } else if !d.durations.is_empty() && !d.durations.any({ length => length.to_i64() == seconds }) {
+        let known: Vec<str> = []
+        for length in d.durations { known.push("${length}s") }
+        found.push("duration ${seconds}s is unsupported (supported durations: ${std.text.join(known, ", ")})")
+    }
+    if provider == "minimax" && !(d.shape is .MinimaxV2) && wish.size.resolution == "1080p" && seconds != 6 {
+        found.push("duration ${seconds}s is unsupported at $size (1080p supports 6s only; use 1366x768 for longer videos)")
+    }
+    if wish.mode is .Frames && wish.images > 1 && d.refuses_last_frame { found.push("last_frame is not supported by $model") }
+    if wish.mode is .Source {
+        if provider != "google-ai-studio" { found.push("source video edit/extend is currently only supported through google-ai-studio") }
+        return found
+    }
+    if d.shape is .Fabric {
+        if !(wish.mode is .Reference) || wish.images != 1 || wish.audios != 1 || wish.videos > 0 {
+            found.push("VEED Fabric requires exactly one input_reference image and one reference_audios clip, and no other image or video inputs")
+        }
+        return found
+    }
+    match provider {
+        "fal-ai" => {
+            if !(d.shape is .Flux) { found.push("unsupported fal video model") }
+            if wish.videos > 0 || wish.audios > 0 || (wish.mode is .Reference && wish.images != 1) {
+                found.push("FLUX 3 Max supports only a single reference image or first/last frames")
+            }
+            return found
+        },
+        "alibaba" => {
+            if !(wish.mode is .None) && !(d.shape is .Wan | .HappyHorse) {
+                found.push("image inputs are only supported on Alibaba Wan 3.0, HappyWan and HappyHorse video models")
+            }
+            if wish.videos > 0 || wish.audios > 0 { found.push("reference videos and audio are unsupported on alibaba") }
+            if wish.mode is .Reference { limit_images(mut found, model, wish.images, d.max_images ?? WAN_IMAGES) }
+            return found
+        },
+        "meta" => {
+            if wish.mode is .Frames { found.push("frame inputs are unsupported on meta; pass images as reference_images") }
+            if wish.videos > 0 || wish.audios > 0 { found.push("reference videos and audio are unsupported on meta") }
+            if wish.mode is .Reference { limit_images(mut found, model, wish.images, d.max_images ?? META_IMAGES) }
+            return found
+        },
+        "google-ai-studio" => {
+            if wish.audios > 0 { found.push("reference audio is unsupported on google-ai-studio") }
+            if wish.videos > USUAL_VIDEOS { found.push("$model supports at most $USUAL_VIDEOS reference videos") }
+            limit_images(mut found, model, wish.images, d.max_images ?? USUAL_IMAGES)
+            return found
+        },
+        _ => {},
+    }
+    if wish.mode is .Frames { judge_frames(mut found, provider, d, seconds) }
+    if wish.mode is .Reference { judge_references(mut found, model, provider, d, wish) }
+    found
+}
+
+priv fn limit_images(mut found: Vec<str>, model: str, asked: u64, most: u64) {
+    if asked > most { found.push("$model supports at most $most reference images") }
+}
+
+priv fn judge_frames(mut found: Vec<str>, provider: str, d: gateway.videos_catalogue.Deployment, seconds: i64) {
+    if d.shape is .Sora {
+        found.push("Sora models do not support image/last_frame inputs. Use input_reference or reference_images with exactly one image.")
+    } else if provider == "bytedance" {
+        if !(d.shape is .Seedance | .SeedanceLong) {
+            found.push("frame inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash, seedance-2-6, seedance-2-6-flash)")
+        }
+    } else if provider == "atlascloud" {
+        if d.shape is .Luma && seconds != 5 { found.push("Luma Ray only supports 5s outputs with frame inputs") }
+        if d.shape is .KlingPreview | .KlingOmni | .Luma { return }
+        if !(d.shape is .Kling) { found.push("frame inputs are only supported on AtlasCloud KLING and Luma Ray video models") }
+        if seconds != 5 && seconds != 10 {
+            found.push("duration is unsupported because AtlasCloud KLING v3.0 only supports 5s and 10s outputs")
+        }
+    } else if provider != "google-vertex" && provider != "minimax" && provider != "xai" {
+        found.push("frame inputs are currently only supported through google-vertex, google-ai-studio, minimax, xai, or bytedance")
+    }
+}
+
+priv fn judge_references(mut found: Vec<str>, model: str, provider: str, d: gateway.videos_catalogue.Deployment, wish: Wish) {
+    if d.shape is .Sora {
+        if wish.videos > 0 { found.push("Sora models do not support reference videos. Use reference_images with exactly one image.") }
+        if wish.audios > 0 { found.push("Sora models do not support reference audio. Use reference_images with exactly one image.") }
+        if wish.images != 1 { found.push("Sora reference-image video generation supports exactly 1 input image") }
+        return
+    }
+    if provider == "atlascloud" {
+        if !(d.shape is .KlingOmni) {
+            found.push("reference inputs are only supported on AtlasCloud Kling 3.0 Omni")
+            return
+        }
+        if wish.size.resolution == "4k" { found.push("reference inputs are unsupported at 4k on Kling 3.0 Omni") }
+        if wish.audios > 0 { found.push("reference audio is unsupported on Kling 3.0 Omni") }
+        if wish.videos > 1 { found.push("Kling 3.0 Omni supports at most 1 reference video") }
+        if wish.videos > 0 && wish.audio { found.push("Kling 3.0 Omni generates no audio with a reference video; set audio to false") }
+        let most = if wish.videos > 0 { OMNI_IMAGES_WITH_VIDEO } else { OMNI_IMAGES }
+        if wish.images > most {
+            found.push("Kling 3.0 Omni supports at most $most reference images${if wish.videos > 0 { " with a reference video" } else { "" }}")
+        }
+        return
+    }
+    if provider == "bytedance" {
+        if !(d.shape is .Seedance | .SeedanceLong) {
+            found.push("reference inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash, seedance-2-6, seedance-2-6-flash)")
+            return
+        }
+        limit_images(mut found, model, wish.images, d.max_images ?? SEEDANCE_IMAGES)
+        if wish.videos > d.max_media { found.push("$model supports at most ${d.max_media} reference videos") }
+        if wish.audios > d.max_media { found.push("$model supports at most ${d.max_media} reference audio clips") }
+        if wish.audios > 0 && wish.images == 0 && wish.videos == 0 && !(d.shape is .SeedanceLong) {
+            found.push("$model needs a reference image or video alongside reference audio")
+        }
+        return
+    }
+    if wish.videos > 0 { found.push("reference videos are currently only supported on bytedance Seedance 2.x models") }
+    if wish.audios > 0 { found.push("reference audio is currently only supported on bytedance Seedance 2.x models") }
+    limit_images(mut found, model, wish.images, USUAL_IMAGES)
+    if provider != "google-vertex" {
+        found.push("reference images are currently only supported through google-vertex")
+    } else if !(d.shape is .VeoReferences) {
+        found.push("reference images are currently only supported on $provider/veo-3.1-generate-preview")
+    }
+    if wish.seconds != 8 { found.push("reference images are currently only supported for 8 second outputs") }
+}
+
+/// `formatVideoProviderConstraintSummary`: what each provider has against the wish. The list is empty when none is left to ask.
+pub fn summary(model: str, objections: Vec<(str, Vec<str>)>) -> str {
+    if objections.len() == 1 { return "Requested parameters are not supported by $model: ${std.text.join(objections[0].1, "; ")}." }
+    let parts: Vec<str> = []
+    for (provider, reasons) in objections { parts.push("$provider: ${std.text.join(reasons, "; ")}") }
+    "Requested parameters are not supported by $model. ${std.text.join(parts, ". ")}."
+}
+
+/// `getVideoSizeConfig`.
+pub fn find_size(sizes: Vec<gateway.videos_catalogue.Size>, name: str) -> Option<view gateway.videos_catalogue.Size> from { sizes } {
+    for size in sizes { if size.size == name { return .Some(size) } }
+    .None
+}
+
+/// `getDefaultVideoSize`. `offers` has the sizes of each mapping that may be used, an empty list for one that takes all.
+pub fn default_size(sizes: Vec<gateway.videos_catalogue.Size>, offers: Vec<Vec<str>>) -> str {
+    if offers.any({ offer => offer.is_empty() || offer.contains(DEFAULT_SIZE) }) { return DEFAULT_SIZE.clone() }
+    let best: Option<(u64, u64)> = .None
+    let chosen: str = DEFAULT_SIZE.clone()
+    let names: Vec<str> = []
+    for offer in offers { for name in offer { names.push(name.clone()) } }
+    for name in names {
+        let .Some(size) = find_size(sizes, name) else { continue }
+        let short = std.num.min(size.width, size.height)
+        let rank: (u64, u64) = (if size.width >= size.height { 0 } else { 1 }, if short > 720 { short - 720 } else { 720 - short })
+        let is_better = if best is .Some(found) { rank.0 < found.0 || (rank.0 == found.0 && rank.1 < found.1) } else { true }
+        if is_better {
+            best = .Some(rank)
+            chosen = name.clone()
+        }
+    }
+    chosen
+}
+
+/// `getClosestVideoRatio`.
+pub fn closest_ratio(width: u64, height: u64) -> view str from {} {
+    let ratios: [(str, f64); 6] = [("21:9", 21.0 / 9.0), ("16:9", 16.0 / 9.0), ("4:3", 4.0 / 3.0), ("1:1", 1.0), ("3:4", 3.0 / 4.0), ("9:16", 9.0 / 16.0)]
+    let target = (width.to_f64() / height.to_f64()).ln()
+    let best: u64 = 0
+    for i in 1u64..6 { if (ratios[i].1.ln() - target).abs() < (ratios[best].1.ln() - target).abs() { best = i } }
+    match best {
+        0 => "21:9",
+        1 => "16:9",
+        2 => "4:3",
+        3 => "1:1",
+        4 => "3:4",
+        _ => "9:16",
+    }
+}
+
+/// `getVideoSizeForRatio`: the size with the same resolution at another ratio, nearest in pixels.
+pub fn size_for_ratio(
+    sizes: Vec<gateway.videos_catalogue.Size>,
+    d: gateway.videos_catalogue.Deployment,
+    asked: gateway.videos_catalogue.Size,
+    ratio: str,
+) -> Option<gateway.videos_catalogue.Size> {
+    if closest_ratio(asked.width, asked.height) == ratio { return .Some(asked.clone()) }
+    let area = asked.width * asked.height
+    let best: Option<(u64, u64)> = .None
+    for i in 0..sizes.len() {
+        let size = sizes[i]
+        if size.resolution != asked.resolution || closest_ratio(size.width, size.height) != ratio { continue }
+        if !d.sizes.is_empty() && !d.sizes.contains(size.size) { continue }
+        let pixels = size.width * size.height
+        let gap = if pixels > area { pixels - area } else { area - pixels }
+        let is_better = if best is .Some(found) { gap < found.1 } else { true }
+        if is_better { best = .Some((i, gap)) }
+    }
+    let .Some(found) = best else { return .None }
+    sizes.get_cloned(found.0)
+}
+
+/// `getVideoUpstreamModelName`.
+pub fn upstream_name(external_id: str, d: gateway.videos_catalogue.Deployment, resolution: str, mode: gateway.videos_catalogue.Mode) -> str {
+    for renamed in d.upstream { if renamed.mode == mode.name() && renamed.resolution == resolution { return renamed.name.clone() } }
+    external_id.clone()
+}
+
+/// `getVideoDurationSeconds`: the refusal of a length the model does not make.
+pub fn refused_length(model: str, limits: gateway.videos_catalogue.Limits, picks_length: bool, seconds: i64) -> Option<str> {
+    if seconds == AUTO {
+        return if picks_length { .None } else { .Some("seconds -1 (model-picked length) is not supported by model $model") }
+    }
+    if limits.max_seconds is .Some(most) && seconds > most.to_i64() {
+        return .Some("duration ${seconds}s exceeds the maximum supported duration of ${most}s for model $model")
+    }
+    .None
+}
+
+/// `estimateVideoSpendUsd`: what a job holds of its payer's money until it is billed.
+pub fn reserved(d: gateway.videos_catalogue.Deployment, resolution: str, seconds: u64, images: u64, input_seconds: u64) -> f64 {
+    let sum = gateway.scores.Num.from_f64(images.to_f64()).times(d.image_price)
+    for prices in d.prices {
+        if prices.resolution != resolution { continue }
+        let length = gateway.scores.Num.from_f64((seconds + input_seconds).to_f64())
+        sum = sum.plus(prices.reserved.fixed).plus(prices.reserved.second.times(length))
+    }
+    sum.up_to_millionths()
+}
+
+/// `getProviderSelectionPrice` for a video of that length: what routing notes, before any discount.
+pub fn routing_price(d: gateway.videos_catalogue.Deployment, resolution: str, seconds: u64, audio: bool) -> gateway.scores.Num {
+    for prices in d.prices {
+        if prices.resolution != resolution { continue }
+        let line: view gateway.videos_catalogue.Line = if audio { prices.loud } else { prices.silent }
+        return line.fixed.plus(line.second.times(gateway.scores.Num.from_f64(seconds.to_f64())))
+    }
+    gateway.scores.ZERO
+}
+
+/// `estimateVideoInputDurationSeconds`: how long the reference videos may be together.
+pub fn input_seconds(provider: str, d: gateway.videos_catalogue.Deployment, limits: gateway.videos_catalogue.Limits, videos: u64) -> u64 {
+    if provider != "bytedance" || videos == 0 { return 0 }
+    let longest = limits.max_seconds ?? 0
+    for length in d.durations { longest = std.num.max(longest, length) }
+    if longest > 0 { longest } else { 30 }
+}

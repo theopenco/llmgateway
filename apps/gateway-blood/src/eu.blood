@@ -1,0 +1,386 @@
+/// The gateway of the EU (`GATEWAY_REGION=eu`), which computes and keeps everything there: the rules of
+/// apps/gateway/src/lib/eu-mode.ts and packages/actions/src/eu-residency.ts. Pure. The callers ask only when
+/// `Config.is_eu`; what nobody can place counts as outside.
+namespace gateway.eu
+
+/// The regions of a provider that are in the EU, from the catalogue. `""` is the provider without a region.
+@derive(Eq, Show)
+pub struct Places {
+    pub regions: Vec<str> = [],
+    /// The same for the customer's own keys.
+    pub own_regions: Vec<str> = [],
+    /// The option of a key that names its region.
+    pub option: Option<str> = .None,
+}
+
+pub fn parse_places(rules: std.json.DocNode) -> Places fails { gateway.catalogue.Invalid } {
+    Places {
+        regions: gateway.catalogue.texts(rules, "eu")?,
+        own_regions: gateway.catalogue.texts(rules, "euOwn")?,
+        option: gateway.catalogue.optional_text(rules, "regionOption")?,
+    }
+}
+
+/// `header` that tells customers where their data stays.
+pub const DATA_REGION_HEADER: str = "x-llmgateway-data-region"
+
+/// Paths that keep content or the state of jobs in the US.
+priv const ELSEWHERE: [str; 6] = ["/v1/realtime", "/v1/videos", "/v1/video-assets", "/v1/batches", "/v1/files", "/v1/search"]
+
+/// `isEuUnavailableRoute`.
+pub fn is_unavailable(path: [u8]) -> bool {
+    for prefix in ELSEWHERE {
+        let known: [u8] = prefix
+        if std.bytes.starts_with(path, known) && (path.len() == known.len() || path[known.len()] == '/') { return true }
+    }
+    false
+}
+
+priv const AWS_REGIONS: [str; 6] = ["eu-central-1", "eu-north-1", "eu-west-1", "eu-west-3", "eu-south-1", "eu-south-2"]
+
+/// Google's regions in member states. London and Zurich are none.
+priv const GCP_REGIONS: [str; 11] = [
+    "europe-central2", "europe-north1", "europe-north2", "europe-southwest1", "europe-west1", "europe-west3", "europe-west4",
+    "europe-west8", "europe-west9", "europe-west10", "europe-west12",
+]
+
+/// `isEuGcpRegion`: one of them, or Google's `eu`, which spans several.
+pub fn is_gcp_region(name: str) -> bool { name == "eu" || GCP_REGIONS.any({ known => known == name }) }
+
+/// `isEuBedrockModelPrefix`: a profile of the EU, or none, where the host decides.
+pub fn is_bedrock_prefix(prefix: str) -> bool { prefix.is_empty() || prefix == "eu." }
+
+priv const PROFILES: [str; 8] = ["global.", "us.", "us-gov.", "eu.", "apac.", "au.", "jp.", "ca."]
+
+/// The profile a Bedrock model id starts with, with its dot.
+priv fn profile_of(id: str) -> str {
+    for profile in PROFILES { if id.starts_with(profile) { return profile.clone() } }
+    ""
+}
+
+/// Resources of an ARN that compute in the region it names.
+priv const IN_REGION: [str; 5] = ["foundation-model", "provisioned-model", "custom-model", "custom-model-deployment", "imported-model"]
+
+/// `isEuBedrockModelId`.
+pub fn is_bedrock_model(model: str) -> bool {
+    let id = std.text.ascii_lower_str(model)
+    if !id.starts_with("arn:") { return is_bedrock_prefix(profile_of(id)) }
+    // `arn:<partition>:bedrock:<region>:<account>:<kind>/<id>`
+    let parts = id.split(":")
+    if parts.len() < 6 || parts[2] != "bedrock" || !is_partition(parts[1]) || !all(parts[4], { b => b >= '0' && b <= '9' }) { return false }
+    let place = parts[3]
+    if !AWS_REGIONS.any({ known => known == place }) { return false }
+    let resource = std.text.join(parts.slice(5, parts.len()), ":")
+    let slash = resource.find("/") catch { NotFound { .. } => return false }
+    let kind = resource[..slash].clone()
+    let name = resource[(slash + 1)..].clone()
+    if name.is_empty() || name.contains("\n") || kind.is_empty() || !all(kind, { b => b >= 'a' && b <= 'z' || b == '-' }) { return false }
+    if kind == "inference-profile" { return profile_of(name) == "eu." }
+    IN_REGION.any { known => known == kind }
+}
+
+priv fn is_partition(name: str) -> bool { name.starts_with("aws") && all(name, { b => b >= 'a' && b <= 'z' || b == '-' }) }
+
+priv fn all(text: str, holds: u8 -> bool) -> bool {
+    let bytes: [u8] = text
+    for b in bytes { if !holds(b) { return false } }
+    true
+}
+
+priv struct Target {
+    scheme: str,
+    host: str,
+    /// `None` for the usual one.
+    port: Option<u64>,
+    path: str,
+}
+
+/// The parts of an address of the web, as `new URL` reads them. `None` for any other, and for hosts that are written in
+/// a way no provider's is.
+priv fn split(url: str) -> Option<Target> {
+    let raw: [u8] = url
+    let clean = std.bytes.Bytes.new()
+    let from: u64 = 0
+    let to = raw.len()
+    while from < to && raw[from] <= ' ' { from += 1 }
+    while to > from && raw[to - 1] <= ' ' { to -= 1 }
+    for b in raw[from..to] { if b != '\t' && b != '\n' && b != '\r' { clean.push_byte(if b == '\\' { '/' } else { b }) } }
+    let text = clean.into_str_lossy()
+    let colon = text.find(":") catch { NotFound { .. } => return .None }
+    let scheme = std.text.ascii_lower_str(text[..colon].clone())
+    let usual: u64 = match scheme {
+        "https" => 443,
+        "http" => 80,
+        "ftp" => 21,
+        _ => return .None,
+    }
+    let at = colon + 1
+    let bytes: [u8] = text
+    while at < bytes.len() && bytes[at] == '/' { at += 1 }
+    let end = at
+    while end < bytes.len() && bytes[end] != '/' && bytes[end] != '?' && bytes[end] != '#' { end += 1 }
+    let start = at
+    for i in at..end { if bytes[i] == '@' { start = i + 1 } }
+    let stop = start
+    while stop < end && bytes[stop] != ':' {
+        let b = bytes[stop]
+        let known = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '-'
+        if !known { return .None }
+        stop += 1
+    }
+    let port: u64 = 0
+    for i in (stop + 1)..end {
+        if bytes[i] < '0' || bytes[i] > '9' { return .None }
+        port = port * 10 + (bytes[i] - '0').to_u64()
+        if port > 65_535 { return .None }
+    }
+    if start == stop { return .None }
+    let finish = end
+    while finish < bytes.len() && bytes[finish] != '?' && bytes[finish] != '#' { finish += 1 }
+    .Some(Target {
+        scheme,
+        host: std.text.ascii_lower_str(text[start..stop].clone()),
+        port: if stop + 1 < end && port != usual { .Some(port) } else { .None },
+        path: without_dots(text[end..finish].clone()),
+    })
+}
+
+/// The path without its `.` and `..`.
+priv fn without_dots(path: str) -> str {
+    if !path.contains("/.") && !path.contains("%2") { return path.clone() }
+    let kept: Vec<str> = []
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        let part = std.text.ascii_lower_str(parts[i]).replace("%2e", ".")
+        let is_last = i + 1 == parts.len()
+        if part == ".." {
+            let _ = try kept.pop()
+            if is_last { kept.push("") }
+        } else if part == "." {
+            if is_last { kept.push("") }
+        } else {
+            kept.push(parts[i].clone())
+        }
+    }
+    "/${std.text.join(kept, "/")}"
+}
+
+/// What stands between `before` and `after` in a host, if it is one label.
+priv fn between(host: str, before: str, after: str) -> Option<str> {
+    if host.len() <= before.len() + after.len() || !host.starts_with(before) || !host.ends_with(after) { return .None }
+    let name = host[before.len()..(host.len() - after.len())].clone()
+    if name.contains(".") { .None } else { .Some(name) }
+}
+
+/// `isEuHost`. `hosts` are the catalogue's `eu_hosts`.
+priv fn is_host(host: str, hosts: [str]) -> bool {
+    if between(host, "bedrock-runtime.", ".amazonaws.com") is .Some(name) { return AWS_REGIONS.any { known => known == name } }
+    if between(host, "bedrock-mantle.", ".api.aws") is .Some(name) { return AWS_REGIONS.any { known => known == name } }
+    // The trial host is shared by everybody.
+    if between(host, "", ".eu-central-1.maas.aliyuncs.com") is .Some(name) { return name != "trial" }
+    if host == "aiplatform.eu.rep.googleapis.com" { return true }
+    if between(host, "", "-aiplatform.googleapis.com") is .Some(name) { return GCP_REGIONS.any { known => known == name } }
+    hosts.any { known => known == host }
+}
+
+/// The first segment after `name` that has another one behind it.
+priv fn segment_after(path: str, name: str) -> Option<str> {
+    let from: u64 = 0
+    loop {
+        let at = path.find_from(name, from) catch { NotFound { .. } => return .None }
+        let start = at + name.len()
+        let end = path.find_from("/", start) catch { NotFound { .. } => return .None }
+        if end > start {
+            let found = path[start..end].clone()
+            return .Some(found)
+        }
+        from = at + 1
+    }
+}
+
+/// `isEuResidentUpstreamUrl`.
+pub fn is_resident_url(url: str, hosts: [str]) -> bool {
+    let .Some(Target { scheme, host, path, .. }) = split(url) else { return false }
+    if scheme != "https" { return false }
+    if !is_host(host, hosts) { return false }
+    if segment_after(path, "/locations/") is .Some(location) && !is_gcp_region(location) { return false }
+    if segment_after(path, "/model/") is .Some(model) {
+        let .Some(id) = decoded(model) else { return false }
+        if !is_bedrock_model(id) { return false }
+    }
+    true
+}
+
+/// `decodeURIComponent`.
+priv fn decoded(text: str) -> Option<str> {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != '%' {
+            out.push_byte(bytes[i])
+            i += 1
+            continue
+        }
+        let high = hex(bytes, i + 1)?
+        let low = hex(bytes, i + 2)?
+        out.push_byte((high * 16 + low).to_u8())
+        i += 3
+    }
+    let all: [u8] = out
+    (try std.bytes.to_str(all)).ok()
+}
+
+priv fn hex(bytes: [u8], at: u64) -> Option<u64> {
+    if at >= bytes.len() { return .None }
+    let b = bytes[at]
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    .None
+}
+
+/// `isEuResidentUpstreamRequest`: on Bedrock the body can name a model of another region. `None` for a body that is
+/// no text at all counts as none; an empty one is no JSON and so outside.
+pub fn is_resident_request(url: str, body: Option<[u8]>, hosts: [str]) -> bool {
+    if !is_resident_url(url, hosts) { return false }
+    let .Some(bytes) = body else { return true }
+    let .Some(Target { host, .. }) = split(url) else { return false }
+    if between(host, "bedrock-runtime.", ".amazonaws.com").is_none() && between(host, "bedrock-mantle.", ".api.aws").is_none() { return true }
+    let doc = std.json.Doc.parse_bytes(bytes) catch { std.json.Bad { .. } => return false }
+    let .Some(model) = doc.root().get("model") else { return true }
+    let .Some(id) = model.as_str() else { return false }
+    is_bedrock_model(id)
+}
+
+/// `isEuCompliantProviderKey` for a customer's own key. `options` are the key's.
+pub fn admits_own_key(provider: str, places: Places, base_url: Option<str>, options: Vec<(str, str)>) -> bool {
+    if provider == "custom" || !(base_url ?? "").is_empty() || provider == "azure" || provider == "azure-anthropic" { return false }
+    let google: Option<str> = match provider {
+        "google-vertex" => .Some("google_vertex_region"),
+        "vertex-anthropic" => .Some("vertex_anthropic_region"),
+        "vertex-openai" => .Some("vertex_openai_region"),
+        _ => .None,
+    }
+    if google is .Some(option) {
+        let .Some(name) = gateway.credentials.entry(options, option) else { return false }
+        return is_gcp_region(name)
+    }
+    let .Some(option) = places.option else { return places.own_regions.contains("") }
+    let .Some(name) = gateway.credentials.entry(options, option) else { return false }
+    if name.is_empty() || !places.own_regions.contains(name) { return false }
+    provider != "aws-bedrock" || is_bedrock_prefix(gateway.credentials.entry(options, "aws_bedrock_region_prefix") ?? "")
+}
+
+/// `isEuResidentManagedKey` for a key of the platform's.
+pub fn admits_managed_key(base_url: Option<str>, config: Vec<(str, str)>, hosts: [str]) -> bool {
+    let set = gateway.credentials.entry(config, "baseUrl") ?? ""
+    let url = if set.is_empty() { base_url.clone() ?? "" } else { set.clone() }
+    url.is_empty() || is_resident_url(url, hosts)
+}
+
+/// `isEuResidentProviderKey` for a stored key, whoever it belongs to.
+pub fn admits_key(catalogue: gateway.catalogue.Catalogue, row: gateway.credentials.KeyRow) -> bool {
+    if row.managed { return admits_managed_key(row.base_url, row.config, catalogue.eu_hosts) }
+    let .Some(provider) = catalogue.provider(row.provider) else { return false }
+    admits_own_key(row.provider, provider.eu, row.base_url, row.options)
+}
+
+/// Marks every deployment of the catalogue as in the EU or not.
+pub fn place(mut catalogue: gateway.catalogue.Catalogue) {
+    for m in 0..catalogue.models.len() {
+        for i in 0..catalogue.models[m].providers.len() {
+            let provider: str = catalogue.models[m].providers[i].provider_id.clone()
+            let location = catalogue.models[m].providers[i].location.clone()
+            catalogue.models[m].providers[i].area = area_of(catalogue, provider, location)
+        }
+    }
+}
+
+/// Whether a deployment is in the EU. Nobody knows that of a provider the catalogue does not have.
+pub fn area_of(catalogue: gateway.catalogue.Catalogue, provider: str, location: Option<str>) -> gateway.types.Area {
+    let is_inside = if catalogue.provider(provider) is .Some(known) { admits(known.eu, provider, location, false) } else { false }
+    if is_inside { .Inside } else { .Outside }
+}
+
+/// `isEuResidentCandidate` for a deployment, without a key.
+pub fn admits(places: Places, provider: str, location: Option<str>, is_custom: bool) -> bool {
+    provider != "custom" && !is_custom && places.regions.contains(location ?? "")
+}
+
+priv fn refuse(status: u16, message: str, code: str) -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status, message: message.clone(), code: .Some(code.clone()) }
+}
+
+pub fn no_deployment(model: str) -> gateway.auth.Refusal {
+    refuse(400, "Model \"$model\" has no EU-hosted deployment available on eu.llmgateway.io", "model_not_available_in_region")
+}
+
+/// What `app.onError` makes of an `EuResidencyError`: nothing was sent.
+pub fn outside() -> gateway.auth.Refusal { refuse(400, "The requested model has no EU-hosted deployment available on eu.llmgateway.io", "model_not_available_in_region") }
+
+pub fn no_endpoint() -> gateway.auth.Refusal { refuse(404, "This endpoint is not available on eu.llmgateway.io", "endpoint_not_available_in_region") }
+
+pub fn no_web_search() -> gateway.auth.Refusal {
+    refuse(400, "Gateway-run web search is not available on eu.llmgateway.io. Remove the web_search tool or choose a model with native web search.", "endpoint_not_available_in_region")
+}
+
+// Start
+
+/// `assertGatewayRegionConfig` and `assertEuGatewayInfraConfig`: why the process must not start with these settings.
+pub fn bad_settings(get: str -> Option<str>, hosts: [str]) -> Option<str> {
+    let area = get("GATEWAY_REGION") ?? ""
+    if area.is_empty() || area == "us" { return .None }
+    if area != "eu" { return .Some("GATEWAY_REGION must be one of us, eu (got \"$area\")") }
+    for name in ["LLM_GOOGLE_VERTEX_REGION", "LLM_VERTEX_ANTHROPIC_REGION", "LLM_VERTEX_OPENAI_REGION"] {
+        for value in listed(get(name)) {
+            if !is_gcp_region(value) { return .Some("$name must be an EU region when GATEWAY_REGION=eu (got \"$value\")") }
+        }
+    }
+    for value in listed(get("LLM_AWS_BEDROCK_BASE_URL")) {
+        if !is_resident_url(value, hosts) { return .Some("LLM_AWS_BEDROCK_BASE_URL must be an EU Bedrock host when GATEWAY_REGION=eu") }
+    }
+    for value in listed(get("LLM_AWS_BEDROCK_REGION")) {
+        if !is_bedrock_prefix(value) { return .Some("LLM_AWS_BEDROCK_REGION must be \"eu.\" or empty when GATEWAY_REGION=eu (got \"$value\")") }
+    }
+    let stage = get("NODE_ENV") ?? ""
+    let is_local = stage == "test" || stage == "development"
+    for name in ["REDIS_HOST", "STORAGE_REDIS_HOST"] {
+        let host = std.text.ascii_lower_str((get(name) ?? "").trim())
+        if host.is_empty() { return .Some("$name must be set in EU mode") }
+        if !is_local && ["localhost", "127.0.0.1", "::1", "[::1]"].any({ known => known == host }) { return .Some("$name must not point at localhost in EU mode") }
+    }
+    let mode = get("LLM_CONTENT_FILTER_MODE") ?? ""
+    let method = get("LLM_CONTENT_FILTER_METHOD") ?? ""
+    if !method.is_empty() && method != "internal" { return .Some("LLM_CONTENT_FILTER_METHOD must be unset or \"internal\" in EU mode (got \"$method\")") }
+    let is_off = mode.is_empty() || mode == "off" || mode == "disabled"
+    if !is_off && !((mode == "monitor" || mode == "enabled") && method == "internal") {
+        return .Some("LLM_CONTENT_FILTER_MODE must be unset or \"off\" in EU mode, or \"monitor\"/\"enabled\" with LLM_CONTENT_FILTER_METHOD=internal (got \"$mode\")")
+    }
+    if is_local { return .None }
+    let classifier = (get("LLM_CONTENT_FILTER_INTERNAL_URL") ?? "").trim()
+    if classifier.is_empty() { return .Some("LLM_CONTENT_FILTER_INTERNAL_URL must be set in EU mode") }
+    let .Some(target) = split(classifier) else { return .Some("LLM_CONTENT_FILTER_INTERNAL_URL must be a valid URL") }
+    if target.scheme == "ftp" || !is_cluster_host(target.host) {
+        return .Some("LLM_CONTENT_FILTER_INTERNAL_URL must point at an in-cluster service in EU mode (got host \"${target.host}\")")
+    }
+    .None
+}
+
+priv fn listed(value: Option<str>) -> Vec<str> {
+    let found: Vec<str> = []
+    for part in (value ?? "").split(",") { if !part.trim().is_empty() { found.push(part.trim()) } }
+    found
+}
+
+/// `isClusterLocalHost`: a service of the cluster. A name with a dot at its end is looked up as it is, so it has to be
+/// complete.
+pub fn is_cluster_host(host: str) -> bool {
+    let lower = std.text.ascii_lower_str(host)
+    let is_absolute = lower.ends_with(".")
+    let name = if is_absolute { lower[..(lower.len() - 1)].clone() } else { lower.clone() }
+    if name.is_empty() || name == "localhost" { return false }
+    if !all(name, { b => b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '.' || b == '-' }) { return false }
+    if is_absolute { return name.ends_with(".svc.cluster.local") }
+    !name.contains(".") || name.ends_with(".svc") || name.ends_with(".svc.cluster.local")
+}

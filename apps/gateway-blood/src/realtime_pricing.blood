@@ -1,0 +1,275 @@
+/// Reads what a provider says a spoken answer used and prices it: the port of `realtime/pricing.ts`. Anything that
+/// does not add up is refused with a reason and never estimated; the session then closes, because it cannot be billed.
+namespace gateway.realtime_pricing
+
+/// Why something cannot be priced, in TypeScript's words.
+pub struct Unpriceable {
+    pub reason: str,
+}
+
+/// `NormalizedRealtimeUsage`. Whole numbers, as JavaScript counts.
+@derive(Copy)
+pub struct Counts {
+    pub total: f64 = 0.0,
+    pub input: f64 = 0.0,
+    pub output: f64 = 0.0,
+    pub input_text: f64 = 0.0,
+    pub input_audio: f64 = 0.0,
+    pub input_image: f64 = 0.0,
+    pub cached: f64 = 0.0,
+    pub cached_text: f64 = 0.0,
+    pub cached_audio: f64 = 0.0,
+    pub cached_image: f64 = 0.0,
+    pub output_text: f64 = 0.0,
+    pub output_audio: f64 = 0.0,
+}
+
+/// The counts as `realtimeUsage.usage` names them, in its order.
+pub fn Counts.named(c: Counts) -> Vec<(str, f64)> {
+    [
+        ("totalTokens", c.total),
+        ("inputTokens", c.input),
+        ("outputTokens", c.output),
+        ("inputTextTokens", c.input_text),
+        ("inputAudioTokens", c.input_audio),
+        ("inputImageTokens", c.input_image),
+        ("cachedTokens", c.cached),
+        ("cachedTextTokens", c.cached_text),
+        ("cachedAudioTokens", c.cached_audio),
+        ("cachedImageTokens", c.cached_image),
+        ("outputTextTokens", c.output_text),
+        ("outputAudioTokens", c.output_audio),
+    ]
+}
+
+priv fn refuse(reason: str) -> Unpriceable { Unpriceable { reason: reason.clone() } }
+
+/// A count, zero when it is missing or null.
+priv fn count(object: Option<std.json.DocNode>, key: str, reason: str) -> f64 fails { Unpriceable } {
+    let .Some(owner) = object else { return 0.0 }
+    let .Some(node) = owner.get(key) else { return 0.0 }
+    if node.is_null() { return 0.0 }
+    let .Some(x) = node.as_f64() else { fail refuse(reason) }
+    if x < 0.0 || x.floor() != x || x == std.f64.INFINITY { fail refuse(reason) }
+    x
+}
+
+/// An object, none when it is missing or null.
+priv fn details(object: std.json.DocNode, key: str, reason: str) -> Option<std.json.DocNode> from { object } fails { Unpriceable } {
+    let .Some(node) = object.get(key) else { return .None }
+    if node.is_null() { return .None }
+    if !node.is_object() { fail refuse(reason) }
+    .Some(node)
+}
+
+/// Text tokens. A provider billed by the hour counts part of them as `grok_tokens`.
+priv fn text_count(object: Option<std.json.DocNode>, folds: bool, reason: str) -> f64 fails { Unpriceable } {
+    if folds && object is .Some(owner) {
+        if owner.get("grok_tokens") is .Some(more) && owner.get("text_tokens") is .Some(text) {
+            if more.as_f64() is .Some(extra) && text.as_f64() is .Some(own) {
+                let sum = own + extra
+                if sum < 0.0 || sum.floor() != sum || sum == std.f64.INFINITY { fail refuse(reason) }
+                return sum
+            }
+        }
+    }
+    count(object, "text_tokens", reason)?
+}
+
+/// `normalizeRealtimeUsage`.
+pub fn normalize(usage: Option<std.json.DocNode>) -> Counts fails { Unpriceable } { read(usage, false)? }
+
+priv fn read(usage: Option<std.json.DocNode>, folds: bool) -> Counts fails { Unpriceable } {
+    let .Some(root) = usage else { fail refuse("missing usage object") }
+    if root.is_null() { fail refuse("missing usage object") }
+    if !root.is_object() { fail refuse("usage is not an object") }
+    let totals = "malformed token totals"
+    let c = Counts {
+        total: count(.Some(root), "total_tokens", totals)?,
+        input: count(.Some(root), "input_tokens", totals)?,
+        output: count(.Some(root), "output_tokens", totals)?,
+    }
+    if c.total != c.input + c.output { fail refuse("total_tokens does not match input + output") }
+    let input = details(root, "input_token_details", "malformed input_token_details")?
+    let heard = "malformed input modality counts"
+    c.input_text = text_count(input, folds, heard)?
+    c.input_audio = count(input, "audio_tokens", heard)?
+    c.input_image = count(input, "image_tokens", heard)?
+    c.cached = count(input, "cached_tokens", heard)?
+    if c.input_text + c.input_audio + c.input_image != c.input { fail refuse("input modality counts do not sum to input_tokens") }
+    let cached: Option<std.json.DocNode> = if input is .Some(owner) { details(owner, "cached_tokens_details", "malformed cached_tokens_details")? } else { .None }
+    let kept = "malformed cached modality counts"
+    c.cached_text = count(cached, "text_tokens", kept)?
+    c.cached_audio = count(cached, "audio_tokens", kept)?
+    c.cached_image = count(cached, "image_tokens", kept)?
+    let is_split = if cached is .Some(owner) { owner.len() > 0 } else { false }
+    if (c.cached > 0.0 || is_split) && c.cached_text + c.cached_audio + c.cached_image != c.cached {
+        fail refuse("cached modality counts do not sum to cached_tokens")
+    }
+    if c.cached_text > c.input_text || c.cached_audio > c.input_audio || c.cached_image > c.input_image {
+        fail refuse("cached modality counts exceed input modality counts")
+    }
+    let output = details(root, "output_token_details", "malformed output_token_details")?
+    let spoken = "malformed output modality counts"
+    c.output_text = text_count(output, folds, spoken)?
+    c.output_audio = count(output, "audio_tokens", spoken)?
+    if c.output_text + c.output_audio != c.output { fail refuse("output modality counts do not sum to output_tokens") }
+    c
+}
+
+/// What a provider that bills by the hour reports, and the running total of seconds in it.
+@derive(Copy)
+pub struct Timed {
+    pub counts: Counts,
+    pub seconds: f64,
+}
+
+/// `normalizeDurationRealtimeUsage`.
+pub fn normalize_timed(usage: Option<std.json.DocNode>) -> Timed fails { Unpriceable } {
+    let .Some(root) = usage else { fail refuse("missing usage object") }
+    if !root.is_object() { fail refuse("missing usage object") }
+    if root.get("total_tokens") is .None && root.get("billable_audio_seconds") is .None && root.get("output_audio_seconds") is .None {
+        fail refuse("missing usage object")
+    }
+    let seconds: f64 = 0.0
+    if root.get("billable_audio_seconds") is .Some(node) && !node.is_null() {
+        let .Some(x) = node.as_f64() else { fail refuse("malformed billable_audio_seconds") }
+        if x < 0.0 || x == std.f64.INFINITY { fail refuse("malformed billable_audio_seconds") }
+        seconds = x
+    }
+    Timed { counts: read(.Some(root), true)?, seconds }
+}
+
+/// `buildRealtimePriceSnapshot`: the prices of a mapping as they are stored with each row, in order.
+pub struct Snapshot {
+    pub text_input: Option<str> = .None,
+    pub cached_text_input: Option<str> = .None,
+    pub audio_input: Option<str> = .None,
+    pub cached_audio_input: Option<str> = .None,
+    pub image_input: Option<str> = .None,
+    pub cached_image_input: Option<str> = .None,
+    pub text_output: Option<str> = .None,
+    pub audio_output: Option<str> = .None,
+    pub request: Option<str> = .None,
+    pub audio_input_hour: Option<str> = .None,
+    pub text_input_item: Option<str> = .None,
+}
+
+priv fn either(first: Option<str>, second: Option<str>) -> Option<str> { if first is .Some(_) { first.clone() } else { second.clone() } }
+
+pub fn snapshot(p: gateway.realtime_catalog.Prices) -> Snapshot {
+    Snapshot {
+        text_input: p.input.clone(),
+        cached_text_input: p.cached_input.clone(),
+        audio_input: either(p.input_audio, p.input),
+        cached_audio_input: either(p.cached_input_audio, p.cached_input),
+        image_input: p.image_input.clone(),
+        // Without a price of their own cached pictures cannot be billed: providers do not price them like text.
+        cached_image_input: p.cached_image_input.clone(),
+        text_output: p.output.clone(),
+        audio_output: either(p.output_audio, p.output),
+        request: p.request.clone(),
+        audio_input_hour: p.input_audio_hour.clone(),
+        text_input_item: p.input_text_item.clone(),
+    }
+}
+
+/// As `realtimeUsage.pricing` holds it.
+pub fn Snapshot.named(s: Snapshot) -> Vec<(str, str)> {
+    let list: Vec<(str, str)> = []
+    let add = [
+        ("textInput", s.text_input.clone()),
+        ("cachedTextInput", s.cached_text_input.clone()),
+        ("audioInput", s.audio_input.clone()),
+        ("cachedAudioInput", s.cached_audio_input.clone()),
+        ("imageInput", s.image_input.clone()),
+        ("cachedImageInput", s.cached_image_input.clone()),
+        ("textOutput", s.text_output.clone()),
+        ("audioOutput", s.audio_output.clone()),
+        ("requestPrice", s.request.clone()),
+        ("audioInputHour", s.audio_input_hour.clone()),
+        ("textInputItem", s.text_input_item.clone()),
+    ]
+    for entry in add { if entry.1 is .Some(price) { list.push((entry.0.clone(), price.clone())) } }
+    list
+}
+
+priv fn number(price: str) -> gateway.scores.Num { gateway.scores.Num.parse(price) ?? gateway.scores.ZERO }
+
+priv fn part(tokens: f64, price: Option<str>, label: str) -> gateway.scores.Num fails { Unpriceable } {
+    if tokens == 0.0 { return gateway.scores.ZERO }
+    let .Some(found) = price else { fail Unpriceable { reason: "no price configured for $label tokens" } }
+    number(found).times(gateway.scores.Num.from_f64(tokens))
+}
+
+/// `priceRealtimeUsage`.
+pub fn price(c: Counts, s: Snapshot) -> gateway.realtime.Costs fails { Unpriceable } {
+    if s.request is .Some(flat) && !number(flat).is_zero() { fail refuse("per-request pricing is not supported for realtime sessions") }
+    let input = part(c.input_text - c.cached_text, s.text_input, "text input")?
+    let cached_input = part(c.cached_text, s.cached_text_input, "cached text input")?
+    let audio = part(c.input_audio - c.cached_audio, s.audio_input, "audio input")?
+    let image = part(c.input_image - c.cached_image, s.image_input, "image input")?
+    let output = part(c.output_text, s.text_output, "text output")?
+    let audio_output = part(c.output_audio, s.audio_output, "audio output")?
+    let cached_audio = part(c.cached_audio, s.cached_audio_input, "cached audio input")?
+    let cached_image = part(c.cached_image, s.cached_image_input, "cached image input")?
+    let audio_input = audio.plus(cached_audio)
+    let image_input = image.plus(cached_image)
+    gateway.realtime.Costs {
+        input,
+        cached_input,
+        audio_input,
+        image_input,
+        output,
+        audio_output,
+        total: input.plus(cached_input).plus(audio_input).plus(image_input).plus(output).plus(audio_output),
+    }
+}
+
+/// `priceDurationRealtimeUsage`: the same with seconds of audio by the hour and texts by the piece.
+pub fn price_timed(c: Counts, seconds: f64, texts: f64, s: Snapshot) -> gateway.realtime.Costs fails { Unpriceable } {
+    let costs = price(c, s)?
+    let audio = gateway.scores.ZERO
+    let text = gateway.scores.ZERO
+    if seconds > 0.0 {
+        let .Some(hour) = s.audio_input_hour else { fail refuse("no price configured for audio duration") }
+        audio = number(hour).times(gateway.scores.Num.from_f64(seconds)).over(gateway.scores.Num.from_f64(3600.0))
+    }
+    if texts > 0.0 {
+        let .Some(item) = s.text_input_item else { fail refuse("no price configured for text input items") }
+        text = number(item).times(gateway.scores.Num.from_f64(texts))
+    }
+    gateway.realtime.Costs {
+        input: costs.input.plus(text),
+        audio_input: costs.audio_input.plus(audio),
+        total: costs.total.plus(text).plus(audio),
+        ..costs
+    }
+}
+
+/// `applyRealtimeDiscount`: every part with this share taken off.
+pub fn discounted(costs: gateway.realtime.Costs, share: gateway.scores.Num) -> gateway.realtime.Costs {
+    if share.is_zero() { return costs }
+    let factor = gateway.scores.ONE.minus(share)
+    gateway.realtime.Costs {
+        input: costs.input.times(factor),
+        cached_input: costs.cached_input.times(factor),
+        audio_input: costs.audio_input.times(factor),
+        image_input: costs.image_input.times(factor),
+        output: costs.output.times(factor),
+        audio_output: costs.audio_output.times(factor),
+        total: costs.total.times(factor),
+    }
+}
+
+/// `supportsRealtimeImageInput`: whether a session may be shown pictures, which takes both prices for them.
+pub fn takes_images(e: gateway.realtime_catalog.Entry) -> bool {
+    if !e.speaks || !e.vision || e.prices.are_by_the_hour() { return false }
+    let .Some(fresh) = e.prices.image_input else { return false }
+    let .Some(cached) = e.prices.cached_image_input else { return false }
+    let .Some(a) = gateway.scores.Num.parse(fresh) else { return false }
+    let .Some(b) = gateway.scores.Num.parse(cached) else { return false }
+    let flat: str = if e.prices.request is .Some(found) { found.clone() } else { "0" }
+    let .Some(request) = gateway.scores.Num.parse(flat) else { return false }
+    !a.less_than(gateway.scores.ZERO) && !b.less_than(gateway.scores.ZERO) && request.is_zero()
+}

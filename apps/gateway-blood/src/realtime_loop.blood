@@ -1,0 +1,641 @@
+/// Threads that run realtime sessions, many each. A loop owns the sockets and the states of its sessions and waits for
+/// all of them at once: it turns what arrives into events, lets the kind of the session answer with acts and carries them
+/// out. What takes time goes to other threads as a [[Task]] and comes back as a [[Note]].
+namespace gateway.realtime_loop
+
+/// A session of a loop. The generation tells it from the next one in its slot.
+@derive(Copy, Eq)
+pub struct Place {
+    pub loop_id: u64,
+    pub session: u64,
+    pub gen: u32,
+}
+
+pub struct Task {
+    pub place: Place,
+    /// What its answer is called, or none when nobody waits for it.
+    pub ask: Option<u64>,
+    pub about: gateway.realtime.About,
+    pub access: gateway.realtime_target.Access,
+    pub job: gateway.realtime.Job,
+}
+
+/// A client, and the provider unless the kind connects by itself, for a new session.
+pub struct Arrival {
+    pub about: gateway.realtime.About,
+    /// Handed on with every task. No kind sees it.
+    pub access: gateway.realtime_target.Access,
+    pub client: gateway.realtime_socket.Link,
+    pub provider: Option<gateway.realtime_socket.Link> = .None,
+}
+
+pub enum Note {
+    Arrived(Arrival),
+    /// What came of a task. `link` belongs to `Answer.Connected`.
+    Did { place: Place, ask: u64, answer: gateway.realtime.Answer, link: Option<gateway.realtime_socket.Link> },
+}
+
+/// Where a loop hears from other threads.
+pub struct Inbox {
+    notes: std.sync.Channel<Note>,
+    wake: std.sync.Mutex<Option<std.sys.Waker>>,
+    /// Its sessions, those on their way to it included.
+    load: std.sync.Atomic<u64>,
+}
+
+/// What loops and the threads that work for them share. Its parts are linear, so it ends with [[Hall.close]].
+pub struct Hall {
+    pub tasks: std.sync.Channel<Task>,
+    pub inboxes: Vec<Inbox>,
+    /// Sessions that have not ended and tasks that are not done.
+    busy: std.sync.Atomic<u64>,
+    /// Loops that have not ended. The process does not end before them, see [[Hall.is_over]].
+    looping: std.sync.Atomic<u64>,
+}
+
+pub fn Hall.new(loops: u64) -> Hall {
+    let inboxes: Vec<Inbox> = Vec.new_linear<Inbox>()
+    for _i in 0..loops {
+        inboxes.push_linear(Inbox {
+            notes: std.sync.Channel.unbounded<Note>(),
+            wake: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
+            load: std.sync.Atomic.new<u64>(0),
+        })
+    }
+    Hall { tasks: std.sync.Channel.unbounded<Task>(), inboxes, busy: std.sync.Atomic.new<u64>(0), looping: std.sync.Atomic.new<u64>(loops) }
+}
+
+/// Whether every loop has ended.
+pub fn Hall.is_over(h: Hall) -> bool { h.looping.load(.Acquire) == 0 }
+
+/// Sessions that have not ended.
+pub fn Hall.sessions(h: Hall) -> u64 {
+    let n: u64 = 0
+    for i in 0..h.inboxes.len() { n += h.inboxes[i].count() }
+    n
+}
+
+/// Sessions that have not ended and tasks that are not done.
+pub fn Hall.left(h: Hall) -> u64 { h.busy.load(.Acquire) }
+
+pub fn Hall.close(move h: Hall) {
+    let Hall { tasks, inboxes, .. } = move h
+    tasks.release()
+    Vec.drain_with<Inbox>(move inboxes) { move inbox =>
+        let Inbox { notes, wake, .. } = move inbox
+        notes.release()
+        if std.sync.Mutex.into_inner(move wake) is .Some(w) { w.release() }
+    }
+}
+
+priv fn Inbox.ring(i: Inbox) {
+    i.wake.with { mut slot => if slot is .Some(w) { w.wake() } }
+}
+
+priv fn Inbox.count(i: Inbox) -> u64 { i.load.load(.Acquire) }
+
+priv fn Inbox.count_in(i: Inbox) { let _ = i.load.fetch_add(1, .AcqRel) }
+
+priv fn Inbox.count_out(i: Inbox) { let _ = i.load.fetch_sub(1, .AcqRel) }
+
+priv fn Hall.begin(h: Hall) { let _ = h.busy.fetch_add(1, .AcqRel) }
+
+priv fn Hall.end(h: Hall) { let _ = h.busy.fetch_sub(1, .AcqRel) }
+
+priv fn Hall.loop_over(h: Hall) { let _ = h.looping.fetch_sub(1, .AcqRel) }
+
+/// Starts a session on the loop that has the fewest.
+pub fn Hall.admit(h: Hall, move arrival: Arrival) {
+    let best: u64 = 0
+    for i in 1..h.inboxes.len() { if h.inboxes[i].count() < h.inboxes[best].count() { best = i } }
+    h.begin()
+    h.inboxes[best].count_in()
+    let _ = h.inboxes[best].notes.send(.Arrived(arrival))
+    h.inboxes[best].ring()
+}
+
+/// Says what came of a task.
+pub fn Hall.answer(h: Hall, place: Place, ask: Option<u64>, move answer: gateway.realtime.Answer, move link: Option<gateway.realtime_socket.Link> = .None) {
+    if ask is .Some(id) && place.loop_id < h.inboxes.len() {
+        let _ = h.inboxes[place.loop_id].notes.send(.Did { place, ask: id, answer, link })
+        h.inboxes[place.loop_id].ring()
+    }
+    h.end()
+}
+
+@derive(Copy)
+pub struct Settings {
+    /// The most bytes of a message, `REALTIME_MAX_MESSAGE_BYTES`. 0 for no limit.
+    pub most_message: u64 = 8_388_608,
+    /// How long sessions may go on when the process is asked to stop, `REALTIME_SHUTDOWN_GRACE_PERIOD_MS`.
+    pub grace_ms: i64 = 480_000,
+}
+
+/// No session, or no socket.
+priv const NONE: u64 = std.u64.MAX
+
+/// The longest wait, so that a request to stop is noticed.
+priv const LONGEST_MS: i64 = 250
+
+/// How long clients get to say goodbye when the process ends, and how long their last tasks.
+priv const LEAVE_MS: i64 = 2_000
+priv const LAST_TASKS_MS: i64 = 20_000
+
+/// How often in a row one socket is read before the others get their turn.
+priv const READS: u64 = 4
+
+/// How much of its reading buffer a loop keeps.
+priv const CHUNK_KEPT: u64 = 1_048_576
+
+priv struct Session<K: std.Storable> {
+    gen: u32 = 0,
+    /// None in a free slot, and while an event is being answered.
+    kind: Option<K> = .None,
+    about: Option<Box<gateway.realtime.About>> = .None,
+    access: Option<gateway.realtime_target.Access> = .None,
+    is_live: bool = false,
+    /// Indexes of its sockets, and what became of those it has no more.
+    client: u64 = NONE,
+    provider: u64 = NONE,
+    client_door: gateway.realtime.Door = .Missing,
+    provider_door: gateway.realtime.Door = .Missing,
+    is_finished: bool = false,
+    /// It was told that the process ends.
+    is_hung: bool = false,
+    /// Tasks it waits for.
+    asks: u64 = 0,
+    /// The kind was last told that something waits to be written.
+    is_clogged: bool = false,
+    /// The earliest time it is in the queue of timers with.
+    queued_ms: i64 = std.i64.MAX,
+}
+
+/// A socket and whose it is.
+priv struct End {
+    gen: u32 = 0,
+    socket: Option<gateway.realtime_socket.Socket> = .None,
+    side: gateway.realtime.Side = .Client,
+    /// A provider's socket whose session has a newer one has no owner.
+    owner: u64 = NONE,
+    is_dirty: bool = false,
+    /// It is in [[Loop.again]].
+    is_again: bool = false,
+    reads: bool = false,
+    writes: bool = false,
+    queued_ms: i64 = std.i64.MAX,
+}
+
+/// A timer. The queue gives out the largest first, so the time is negated.
+@derive(Copy, Eq, Ord)
+priv struct Due {
+    rank: i64,
+    is_session: bool,
+    index: u64,
+    gen: u32,
+}
+
+priv struct Loop<K: std.Storable> {
+    id: u64,
+    hall: view Hall,
+    settings: Settings,
+    poll: std.sys.Poller,
+    entropy: gateway.ids.Entropy = gateway.ids.Entropy.new(),
+    turn: gateway.realtime.Turn = gateway.realtime.Turn.new(0, .Missing, .Missing, []),
+    chunk: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sessions: Vec<Session<K>> = [],
+    free: Vec<u64> = [],
+    live: u64 = 0,
+    ends: Vec<End> = [],
+    free_ends: Vec<u64> = [],
+    /// Sockets something happened to, which [[settle]] looks after.
+    dirty: Vec<u64> = [],
+    /// Sockets that may hold more than was read.
+    again: Vec<u64> = [],
+    timers: std.BinaryHeap<Due> = std.BinaryHeap.new<Due>(),
+    now_ms: i64 = 0,
+}
+
+priv fn clock() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// The life of loop `id`. It ends when `stop` is set, its sessions and all tasks are over and nobody can bring another: `others`
+/// counts those who might. When the time for that is up it ends all the same.
+pub fn run<K: gateway.realtime.Kind + std.Storable>(
+    hall: Hall,
+    id: u64,
+    settings: Settings,
+    open: (gateway.realtime.About, mut gateway.realtime.Turn) -> K from {},
+    stop: std.sync.Atomic<bool>,
+    others: std.sync.Atomic<u64>,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let opened = try std.sys.Poll.open()
+    let .Ok(poll) = opened else {
+        gateway.journal.write(gateway.journal.Style {}, gateway.journal.error("cannot open an event queue for realtime sessions"))
+        stop.store(true, .Release)
+        hall.loop_over()
+        return
+    }
+    let l: Loop<K> = Loop { id, hall, settings, poll }
+    if (try std.sys.Poller.waker(mut l.poll, gateway.net.token(gateway.net.WAKE, 0, 0))) is .Ok(bell) {
+        let next: Option<std.sys.Waker> = .Some(move bell)
+        hall.inboxes[id].wake.with { mut slot => std.mem.swap(mut slot, mut next) }
+        if move next is .Some(old) { old.release() }
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
+    let stopped_ms: Option<i64> = .None
+    let hung_ms: Option<i64> = .None
+    loop {
+        events.clear()
+        l.now_ms = clock()
+        let wait_ms = if l.again.is_empty() && l.dirty.is_empty() { until_due(l) } else { 0 }
+        // A signal can cut the wait short. The turn then goes on without events.
+        let _ = std.sys.Poll.wait(mut l.poll, mut events, .Some(wait_ms.to_u64() * 1_000_000)) catch { std.sys.IoError { .. } => 0 }
+        l.now_ms = clock()
+        for i in std.mem.take(mut l.again) {
+            l.ends[i].is_again = false
+            read_end(mut l, i)
+        }
+        for ev in events {
+            if gateway.net.kind_of(ev.token.raw) != gateway.net.LINK { continue }
+            let i = gateway.net.slot_of(ev.token.raw)
+            if i >= l.ends.len() || l.ends[i].gen != gateway.net.gen_of(ev.token.raw) { continue }
+            if ev.writable { touch(mut l, i) }
+            // One that has had its share of this turn waits for the next.
+            if (ev.readable || ev.hangup || ev.error) && !l.ends[i].is_again { read_end(mut l, i) }
+        }
+        settle(mut l)
+        loop {
+            match move hall.inboxes[id].notes.try_recv() {
+                .Ok(note) => take_note(mut l, note, open),
+                .Err(_) => break,
+            }
+        }
+        settle(mut l)
+        fire(mut l)
+        settle(mut l)
+        if !stop.load(.Acquire) { continue }
+        let since = stopped_ms ?? l.now_ms
+        stopped_ms = .Some(since)
+        if l.live == 0 && hall.left() == 0 && others.load(.Acquire) == 0 { break }
+        if l.now_ms - since < settings.grace_ms { continue }
+        let hung = hung_ms ?? l.now_ms
+        hung_ms = .Some(hung)
+        for s in 0..l.sessions.len() {
+            if !l.sessions[s].is_live || l.sessions[s].is_finished || l.sessions[s].is_hung { continue }
+            l.sessions[s].is_hung = true
+            tell(mut l, s, .HangUp { code: 1001, reason: "server_shutdown" })
+        }
+        if l.now_ms - hung >= LEAVE_MS { for i in 0..l.ends.len() { end_now(mut l, i) } }
+        settle(mut l)
+        if l.now_ms - hung >= LAST_TASKS_MS { break }
+    }
+    std.sys.Poll.close(mut l.poll) ?? ()
+    hall.loop_over()
+}
+
+priv fn until_due<K: std.Storable>(l: Loop<K>) -> i64 {
+    let .Some(first) = l.timers.peek_view() else { return LONGEST_MS }
+    let left = (0 - first.rank) - l.now_ms
+    if left <= 0 { 0 } else { std.num.min(left, LONGEST_MS) }
+}
+
+// Sessions
+
+priv fn take_note<K: gateway.realtime.Kind + std.Storable>(mut l: Loop<K>, move note: Note, open: (gateway.realtime.About, mut gateway.realtime.Turn) -> K from {}) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    match move note {
+        .Arrived(arrival) => begin(mut l, arrival, open),
+        .Did { place, ask, answer, link } => {
+            let s = place.session
+            if s >= l.sessions.len() || !l.sessions[s].is_live || l.sessions[s].gen != place.gen {
+                if link is .Some(unused) { unused.drop() }
+                return
+            }
+            l.sessions[s].asks -= 1
+            let ahead = std.bytes.Bytes.new()
+            if link is .Some(given) {
+                let older = l.sessions[s].provider
+                if older != NONE { orphan(mut l, older) }
+                ahead = std.mem.replace(mut given.ahead, std.bytes.Bytes.new())
+                l.sessions[s].provider = add_end(mut l, given, .Provider, s)
+            }
+            tell(mut l, s, .Answered { id: ask, answer })
+            let i = l.sessions[s].provider
+            if ahead.len() > 0 && i != NONE { feed(mut l, i, ahead) }
+        },
+    }
+}
+
+priv fn begin<K: gateway.realtime.Kind + std.Storable>(mut l: Loop<K>, move arrival: Arrival, open: (gateway.realtime.About, mut gateway.realtime.Turn) -> K from {}) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let Arrival { about, access, client, provider } = move arrival
+    let s = if (try l.free.pop()) is .Ok(slot) { slot } else {
+        l.sessions.push(Session {})
+        l.sessions.len() - 1
+    }
+    l.live += 1
+    l.sessions[s] = Session { gen: l.sessions[s].gen, access: .Some(access), is_live: true }
+    let ahead = std.mem.replace(mut client.ahead, std.bytes.Bytes.new())
+    l.sessions[s].client = add_end(mut l, client, .Client, s)
+    let early = std.bytes.Bytes.new()
+    if provider is .Some(link) {
+        early = std.mem.replace(mut link.ahead, std.bytes.Bytes.new())
+        l.sessions[s].provider = add_end(mut l, link, .Provider, s)
+    }
+    ready_turn(mut l, s)
+    let kind = open(about, mut l.turn)
+    l.sessions[s].about = .Some(Box.new(about))
+    let wakes = kind.wakes_at()
+    l.sessions[s].kind = .Some(kind)
+    follow(mut l, s, wakes)
+    if ahead.len() > 0 && l.sessions[s].client != NONE { feed(mut l, l.sessions[s].client, ahead) }
+    if early.len() > 0 && l.sessions[s].provider != NONE { feed(mut l, l.sessions[s].provider, early) }
+}
+
+priv fn door<K: std.Storable>(l: Loop<K>, s: u64, side: gateway.realtime.Side) -> gateway.realtime.Door {
+    let i = if side == .Client { l.sessions[s].client } else { l.sessions[s].provider }
+    if i != NONE && l.ends[i].socket is .Some(socket) { return socket.door() }
+    if side == .Client { l.sessions[s].client_door } else { l.sessions[s].provider_door }
+}
+
+/// The random bytes an event may use.
+priv const CHANCE: u64 = 256
+
+priv fn ready_turn<K: std.Storable>(mut l: Loop<K>, s: u64) needs { std.sys.Clock, std.sys.Random } {
+    l.now_ms = clock()
+    let client = door(l, s, .Client)
+    let provider = door(l, s, .Provider)
+    l.turn.begin(l.now_ms, client, provider)
+    if l.turn.wants_chance() {
+        let chance: Vec<u8> = Vec.with_capacity(CHANCE)
+        for _i in 0..CHANCE { chance.push(l.entropy.byte()) }
+        l.turn.refill(chance)
+    }
+}
+
+/// Gives an event to a session and does what it says.
+priv fn tell<K: gateway.realtime.Kind + std.Storable>(mut l: Loop<K>, s: u64, move event: gateway.realtime.Event) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let taken: Option<K> = std.mem.replace(mut l.sessions[s].kind, .None)
+    let .Some(kind) = taken else { return }
+    let held: Option<Box<gateway.realtime.About>> = std.mem.replace(mut l.sessions[s].about, .None)
+    let .Some(about) = held else { return }
+    ready_turn(mut l, s)
+    kind.on(about.view(), event, mut l.turn)
+    l.sessions[s].about = .Some(about)
+    let wakes = kind.wakes_at()
+    l.sessions[s].kind = .Some(kind)
+    follow(mut l, s, wakes)
+}
+
+/// Carries out the acts of the turn and sets the session's timer.
+priv fn follow<K: std.Storable>(mut l: Loop<K>, s: u64, wakes: Option<i64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let acts = std.mem.take(mut l.turn.acts)
+    for act in move acts { carry_out(mut l, s, act) }
+    if wakes is .Some(at) {
+        // One that is over comes in the next turn, so that a kind that always wants to wake cannot stop the others.
+        let next = std.num.max(at, l.now_ms + 1)
+        if next < l.sessions[s].queued_ms {
+            l.sessions[s].queued_ms = next
+            l.timers.push(Due { rank: 0 - next, is_session: true, index: s, gen: l.sessions[s].gen })
+        }
+    }
+    reap(mut l, s)
+}
+
+priv fn end_of<K: std.Storable>(l: Loop<K>, s: u64, side: gateway.realtime.Side) -> u64 { if side == .Client { l.sessions[s].client } else { l.sessions[s].provider } }
+
+priv fn carry_out<K: std.Storable>(mut l: Loop<K>, s: u64, move act: gateway.realtime.Act) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    match move act {
+        .Send { side, data } => {
+            let i = end_of(l, s, side)
+            if i != NONE { with_socket(mut l, i) { mut socket, mut entropy, _now => socket.send(gateway.websocket.TEXT, data, mut entropy) } }
+        },
+        .Close { side, code, reason } => {
+            let i = end_of(l, s, side)
+            if i != NONE { with_socket(mut l, i) { mut socket, mut entropy, now => socket.close(code, reason, now, mut entropy) } }
+        },
+        .Terminate { side } => {
+            let i = end_of(l, s, side)
+            if i != NONE { end_now(mut l, i) }
+        },
+        .Pause { side } => {
+            let i = end_of(l, s, side)
+            if i != NONE { with_socket(mut l, i) { mut socket, mut _entropy, _now => socket.pause() } }
+        },
+        .Resume { side } => {
+            let i = end_of(l, s, side)
+            if i != NONE {
+                with_socket(mut l, i) { mut socket, mut _entropy, _now => socket.resume() }
+                read_again(mut l, i)
+            }
+        },
+        .Ping { side } => {
+            let i = end_of(l, s, side)
+            if i != NONE { with_socket(mut l, i) { mut socket, mut entropy, _now => socket.send(gateway.websocket.PING, b"", mut entropy) } }
+        },
+        .Ask { id, job } => {
+            l.sessions[s].asks += 1
+            order(mut l, s, .Some(id), job)
+        },
+        .Start(job) => order(mut l, s, .None, job),
+        .Finish => l.sessions[s].is_finished = true,
+        .Note(line) => gateway.journal.write(gateway.journal.Style {}, line),
+    }
+}
+
+/// Changes a socket and has [[settle]] look after it.
+priv fn with_socket<K: std.Storable>(mut l: Loop<K>, i: u64, change: (mut gateway.realtime_socket.Socket, mut gateway.ids.Entropy, i64) -> () from { change }) {
+    let taken: Option<gateway.realtime_socket.Socket> = std.mem.replace(mut l.ends[i].socket, .None)
+    let .Some(socket) = taken else { return }
+    change(mut socket, mut l.entropy, l.now_ms)
+    l.ends[i].socket = .Some(socket)
+    touch(mut l, i)
+}
+
+priv fn order<K: std.Storable>(mut l: Loop<K>, s: u64, ask: Option<u64>, move job: gateway.realtime.Job) {
+    let .Some(about) = l.sessions[s].about else { return }
+    let .Some(access) = l.sessions[s].access else { return }
+    l.hall.begin()
+    let _ = l.hall.tasks.send(Task { place: Place { loop_id: l.id, session: s, gen: l.sessions[s].gen }, ask, about: about.get(), access: access.clone(), job })
+}
+
+/// Frees a session that has ended, whose sockets are gone and that waits for nothing.
+priv fn reap<K: std.Storable>(mut l: Loop<K>, s: u64) {
+    let is_over = l.sessions[s].is_live && l.sessions[s].is_finished && l.sessions[s].client == NONE && l.sessions[s].provider == NONE && l.sessions[s].asks == 0
+    if !is_over { return }
+    l.sessions[s] = Session { gen: gateway.net.next_gen(l.sessions[s].gen) }
+    l.free.push(s)
+    l.live -= 1
+    l.hall.inboxes[l.id].count_out()
+    l.hall.end()
+}
+
+/// Wakes the sessions whose time has come, and ends sockets that have waited long enough.
+priv fn fire<K: gateway.realtime.Kind + std.Storable>(mut l: Loop<K>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let now = clock()
+    while l.timers.peek_view() is .Some(first) && 0 - first.rank <= now {
+        let .Some(due) = l.timers.pop() else { break }
+        if due.is_session {
+            let s = due.index
+            if !l.sessions[s].is_live || l.sessions[s].gen != due.gen || 0 - due.rank != l.sessions[s].queued_ms { continue }
+            l.sessions[s].queued_ms = std.i64.MAX
+            let wakes: Option<i64> = if l.sessions[s].kind is .Some(kind) { kind.wakes_at() } else { .None }
+            if wakes is .Some(at) && at <= now { tell(mut l, s, .Wake) } else { follow(mut l, s, wakes) }
+        } else {
+            let i = due.index
+            if l.ends[i].gen != due.gen || 0 - due.rank != l.ends[i].queued_ms { continue }
+            l.ends[i].queued_ms = std.i64.MAX
+            if l.ends[i].socket is .Some(socket) && socket.ends_ms() <= now { end_now(mut l, i) } else { touch(mut l, i) }
+        }
+    }
+}
+
+// Sockets
+
+priv fn add_end<K: std.Storable>(mut l: Loop<K>, move link: gateway.realtime_socket.Link, side: gateway.realtime.Side, owner: u64) -> u64 {
+    let i = if (try l.free_ends.pop()) is .Ok(slot) { slot } else {
+        l.ends.push(End {})
+        l.ends.len() - 1
+    }
+    let socket = gateway.realtime_socket.Socket.new(link, side == .Client, l.settings.most_message)
+    l.ends[i] = End { gen: l.ends[i].gen, socket: .Some(socket), side, owner }
+    touch(mut l, i)
+    i
+}
+
+priv fn touch<K: std.Storable>(mut l: Loop<K>, i: u64) {
+    if l.ends[i].is_dirty || l.ends[i].socket is .None { return }
+    l.ends[i].is_dirty = true
+    l.dirty.push(i)
+}
+
+/// The socket is read in the next turn, whatever the system says of it.
+priv fn read_again<K: std.Storable>(mut l: Loop<K>, i: u64) {
+    if l.ends[i].is_again { return }
+    l.ends[i].is_again = true
+    l.again.push(i)
+}
+
+/// The end of a connection, which its session hears of from [[settle]].
+priv fn end_now<K: std.Storable>(mut l: Loop<K>, i: u64) { with_socket(mut l, i) { mut socket, mut _entropy, _now => socket.terminate() } }
+
+/// The session of this provider's socket gets a newer one. This one finishes its goodbye alone.
+priv fn orphan<K: std.Storable>(mut l: Loop<K>, i: u64) {
+    l.ends[i].owner = NONE
+    if l.ends[i].socket is .Some(socket) && socket.door() == .Open { end_now(mut l, i) }
+    touch(mut l, i)
+}
+
+/// Reads what a socket has and tells its session.
+priv fn read_end<K: gateway.realtime.Kind + std.Storable>(mut l: Loop<K>, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let gen = l.ends[i].gen
+    let rounds: u64 = 0
+    loop {
+        if l.ends[i].gen != gen { return }
+        let taken: Option<gateway.realtime_socket.Socket> = std.mem.replace(mut l.ends[i].socket, .None)
+        let .Some(socket) = taken else { return }
+        if !socket.wants_reads() {
+            l.ends[i].socket = .Some(socket)
+            return
+        }
+        if rounds == READS {
+            l.ends[i].socket = .Some(socket)
+            read_again(mut l, i)
+            return
+        }
+        rounds += 1
+        let chunk = std.mem.replace(mut l.chunk, std.bytes.Bytes.new())
+        chunk.clear()
+        let got = socket.read(mut chunk, l.now_ms)
+        l.ends[i].socket = .Some(socket)
+        touch(mut l, i)
+        if got is .Moved(_) { feed(mut l, i, chunk) }
+        l.chunk = if chunk.cap() > CHUNK_KEPT { std.bytes.Bytes.new() } else { chunk }
+        if !(got is .Moved(_)) { return }
+    }
+}
+
+/// Takes the messages out of what one read brought.
+priv fn feed<K: gateway.realtime.Kind + std.Storable>(mut l: Loop<K>, i: u64, chunk: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let side = l.ends[i].side
+    let at: u64 = 0
+    loop {
+        let taken: Option<gateway.realtime_socket.Socket> = std.mem.replace(mut l.ends[i].socket, .None)
+        let .Some(socket) = taken else { return }
+        let found = socket.next(side, chunk, mut at, l.now_ms, mut l.entropy)
+        l.ends[i].socket = .Some(socket)
+        touch(mut l, i)
+        let .Some(event) = found else { return }
+        let owner = l.ends[i].owner
+        if owner != NONE { tell(mut l, owner, event) }
+    }
+}
+
+/// How often [[settle]] goes over the sockets in one turn. More work waits for the next.
+priv const PASSES: u64 = 8
+
+/// Writes what was queued, watches each socket for what it needs, and says goodbye to those that have ended.
+priv fn settle<K: gateway.realtime.Kind + std.Storable>(mut l: Loop<K>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for _pass in 0..PASSES {
+        if l.dirty.is_empty() { return }
+        for i in std.mem.take(mut l.dirty) {
+            l.ends[i].is_dirty = false
+            let taken: Option<gateway.realtime_socket.Socket> = std.mem.replace(mut l.ends[i].socket, .None)
+            let .Some(socket) = taken else { continue }
+            let has_moved = socket.flush()
+            if socket.door() == .Closed {
+                bury(mut l, i, socket)
+                continue
+            }
+            watch(mut l, i, socket)
+            let is_waiting = socket.waiting() > 0
+            l.ends[i].socket = .Some(socket)
+            let s = l.ends[i].owner
+            if s != NONE && ((is_waiting && has_moved) || (is_waiting && !l.sessions[s].is_clogged) || (!is_waiting && l.sessions[s].is_clogged)) { report(mut l, s) }
+        }
+    }
+}
+
+/// Tells a session how much waits to be written.
+priv fn report<K: gateway.realtime.Kind + std.Storable>(mut l: Loop<K>, s: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let client = waiting(l, l.sessions[s].client)
+    let provider = waiting(l, l.sessions[s].provider)
+    l.sessions[s].is_clogged = client + provider > 0
+    tell(mut l, s, .Buffered { client, provider })
+}
+
+priv fn waiting<K: std.Storable>(l: Loop<K>, i: u64) -> u64 { if i != NONE && l.ends[i].socket is .Some(socket) { socket.waiting() } else { 0 } }
+
+priv fn watch<K: std.Storable>(mut l: Loop<K>, i: u64, socket: gateway.realtime_socket.Socket) needs { std.sys.Poll } {
+    let reads = socket.wants_reads()
+    let writes = socket.wants_writes()
+    if reads != l.ends[i].reads || writes != l.ends[i].writes {
+        let is_watched = l.ends[i].reads || l.ends[i].writes
+        gateway.net.rewatch(mut l.poll, socket.fd(), gateway.net.token(gateway.net.LINK, l.ends[i].gen, i), reads, writes, mut is_watched)
+        l.ends[i].reads = reads
+        l.ends[i].writes = writes
+    }
+    let ends = socket.ends_ms()
+    if ends < l.ends[i].queued_ms {
+        l.ends[i].queued_ms = ends
+        l.timers.push(Due { rank: 0 - ends, is_session: false, index: i, gen: l.ends[i].gen })
+    }
+}
+
+/// Closes a socket that has ended and tells its session.
+priv fn bury<K: gateway.realtime.Kind + std.Storable>(mut l: Loop<K>, i: u64, move socket: gateway.realtime_socket.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if l.ends[i].reads || l.ends[i].writes { gateway.net.unwatch(mut l.poll, socket.fd()) }
+    socket.release()
+    let side = l.ends[i].side
+    let s = l.ends[i].owner
+    l.ends[i] = End { gen: gateway.net.next_gen(l.ends[i].gen) }
+    l.free_ends.push(i)
+    if s == NONE { return }
+    if side == .Client {
+        l.sessions[s].client = NONE
+        l.sessions[s].client_door = .Closed
+    } else {
+        l.sessions[s].provider = NONE
+        l.sessions[s].provider_door = .Closed
+    }
+    tell(mut l, s, socket.farewell(side))
+}

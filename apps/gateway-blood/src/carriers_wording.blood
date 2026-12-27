@@ -1,0 +1,337 @@
+/// Listings the catalogue has no deployment for, or one that is asked in another way: they are made of what a provider does with
+/// any model ([[gateway.wording.Book]]) and of what the listing says.
+namespace gateway.carriers
+
+/// What the catalogue knows of the model a listing is about.
+priv struct Kin {
+    model: str,
+    family: str,
+    /// Of any of its deployments: what the choice of a model goes by.
+    facts: Option<gateway.scores.Facts>,
+    /// Whether OpenAI itself serves the model in tiers, which is what counts for whoever speaks its API.
+    is_tiered: bool,
+    /// What carriers say of a model only they have.
+    is_stable: bool,
+    /// Whether only they have it.
+    is_unlisted: bool,
+}
+
+priv fn kin_of(model: gateway.types.Model, said: gateway.value.Value) -> Kin {
+    let stability = text_of(said, "stability") ?? ""
+    // `prepareRequestBody` looks for the family in the catalogue, where a model only carriers have is not.
+    let kin = Kin { model: model.id.clone(), family: if model.is_guest { "" } else { model.family.clone() }, facts: .None, is_tiered: false, is_stable: stability != "unstable" && stability != "experimental", is_unlisted: model.is_guest }
+    for mapping in model.providers {
+        if kin.facts is .None { kin.facts = mapping.routing.clone() }
+        kin.is_tiered = kin.is_tiered || (mapping.provider_id == OPENAI && !mapping.offer.tiers.is_empty())
+    }
+    kin
+}
+
+/// Where the model with this name is. One that only carriers have gets a place for as long as flight `f` lasts, without any
+/// deployment. None when nobody lists it.
+priv fn base_of(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64, id: str) -> Option<u64> {
+    if r.catalogue.position(id) is .Some(at) { return .Some(at) }
+    let said = c.carriers.listings.get_view(0)?.said.clone()
+    let outputs = gateway.wording.list_in(said, "output") ?? []
+    if outputs.is_empty() { outputs = ["text"] }
+    let model = gateway.types.Model {
+        id: id.clone(),
+        name: text_of(said, "name") ?? id.clone(),
+        family: text_of(said, "family") ?? "",
+        free: is_on(said, "free"),
+        free_of_charge: is_on(said, "free"),
+        native: true,
+        emits_images: outputs.contains("image"),
+        needs_image: is_on(said, "imageInputRequired"),
+        outputs,
+        description: text_of(said, "description"),
+        plans: gateway.plans.Access { beyond_starter: gateway.listing.is_beyond_starter(r.catalogue.listing, r.catalogue, id) },
+    }
+    .Some(gateway.guests.admit(mut r, f, model))
+}
+
+/// The endpoints that are no chats. The gateway searches the web for all others that cannot.
+priv const NO_CHATS: [str; 12] = [
+    "imageGenerations", "videoGenerations", "musicGenerations", "embeddings", "speechGenerations", "transcriptions", "realtime",
+    "realtimeTranscription", "ocr", "rerank", "decisions", "search",
+]
+
+/// What of a deployment is worked out.
+@derive(Copy, Eq)
+priv enum Side {
+    Usual
+    /// How it is asked by requests that search, where the catalogue has another API for those.
+    Searching
+    /// The same for those that may only search stored pages. They stay with the API of the listing.
+    Stored
+}
+
+/// The deployment a listing describes. `root` is the catalogue's of the same provider, in the same region if it has that, of which
+/// `before` is said, and `own` what the listing says with what it is made of. `usual` are the prices of the provider's usual
+/// deployment. None for the two names the gateway has for itself, of which the catalogue has no stem.
+priv fn remade(book: gateway.wording.Book, maker: Maker, kin: Kin, root: Option<gateway.types.Mapping>, usual: Option<gateway.costs.Prices>, before: gateway.value.Value, own: gateway.value.Value, dates: Dates, side: Side = .Usual) -> Option<gateway.types.Mapping> {
+    let provider = text_of(own, "providerId") ?? ""
+    let searches = side is .Searching
+    let api = text_of(own, if searches { "webSearchApiFormat" } else { "apiFormat" }) ?? ""
+    let draws = is_on(own, "imageGenerations")
+    let responding = book.stem(provider, gateway.wording.RESPONDING, .None)
+    let branch: str = if maker.is_known { provider.clone() } else { gateway.wording.STRANGER.clone() }
+    let place = text_of(own, "region")
+    let spot: Option<str> = if maker.is_placeless { .None } else { place.clone() }
+    // The endpoint goes by what the catalogue says, whatever the listing does. Of a deployment that is gone it only has the name.
+    let keeps_api = root.is_some() && (searches || (text_of(before, "apiFormat") ?? "") == api)
+    let keeps_way = keeps_api && if root is .Some(old) { old.endpoint is .Some(_) && (maker.is_placeless || old.location == place) } else { false }
+    let way = way_of(own, api, draws, searches, responding.is_some())
+    let blank = (book.stem(branch, way, spot))?.to_owned()
+    blank.provider_id = provider.clone()
+    let mapping = if keeps_way { root.clone()? } else { blank.clone() }
+    // It is not known where the carrier's own deployment runs.
+    if maker.is_placeless && place is .Some(_) { mapping.inference_location = .Some("global") }
+    mapping.location = place.clone()
+    // An older deployment has another API than its stem.
+    let stem = if mapping.wire is .Responses && !(blank.wire is .Responses) { responding?.to_owned() } else if mapping.wire is .OpenAi && !(blank.wire is .OpenAi) { (book.stem(branch, "", spot))?.to_owned() } else { blank.clone() }
+    let l = gateway.wording.Listed {
+        provider: branch,
+        external_id: text_of(own, "externalId") ?? "",
+        api: api.clone(),
+        model: kin.model.clone(),
+        family: kin.family.clone(),
+        said: own.clone(),
+        searches: !(side is .Usual),
+    }
+    let known = root ?? mapping.clone()
+    let zones = gateway.wording.list_in(own, "serviceTierRegions") ?? []
+    let has_regions = if gateway.value.get(before, "regions") is .Some(.List(list)) { !list.is_empty() } else { false }
+    // `getSupportedServiceTiers` asks the catalogue for the region.
+    if place is .Some(name) && ((!zones.is_empty() && !zones.contains(name)) || (has_regions && known.location != place)) {
+        known.offer.tiers = []
+        known.offer.tier_slot = .Early
+        if known.prices.clone() is .Some(tiered) { known.prices = .Some(tiered.untiered()) }
+    }
+    take_columns(mut mapping, own, dates)
+    mapping.blind = if !draws || mapping.wire is .Image { .No } else if known.images is .Some(traits) && traits.streams { .Streams } else if known.images is .Some(traits) && traits.api is .Tencent { .Frames } else { .Yes }
+    if keeps_way {
+        rename(mut mapping, known)
+    } else {
+        mapping.endpoint = book.addressed(l.provider, way, spot, gateway.wording.Names {
+            sent: mapping.external_id.clone(),
+            known: if root is .Some(found) { found.external_id.clone() } else { mapping.external_id.clone() },
+            family: kin.family.clone(),
+            kind: kind_of(kin, before),
+        })
+    }
+    let encrypts = is_on(own, "reasoning") && (if gateway.value.get(own, "encryptedReasoning") is .Some(.Bool(said)) { said } else { book.encrypting.contains(provider) })
+    match mapping.wire {
+        .OpenAi => {
+            let traits = gateway.wording.chat(book, l)?
+            traits.model = usual_name(mapping) ?? traits.model.clone()
+            mapping.openai = .Some(traits)
+        },
+        .Responses => mapping.responses = .Some(gateway.wording.responses(book, l, stem.responses?, encrypts)?),
+        .Anthropic => mapping.anthropic = .Some(gateway.wording.anthropic(book, l, stem.anthropic?)),
+        .Google => mapping.google = .Some(gateway.wording.google(book, l, stem.google?)),
+        .Converse => mapping.converse = .Some(gateway.wording.converse(book, l)),
+        // The catalogue says all there is to know of it.
+        .Agent => {},
+        .Image => {
+            let traits = (if api.is_empty() && known.images is .Some(_) { known.images.clone() } else { blank.images.clone() })?
+            traits.caps_edits = traits.api is .Alibaba && book.capped.any({ prefix => mapping.external_id.starts_with(prefix) })
+            if traits.api is .Responses {
+                let words = gateway.wording.responses(book, l, stem.responses?, encrypts)?
+                if known.responses is .Some(old) {
+                    words.drawn_sizes = old.drawn_sizes.clone()
+                    words.size_refusal = old.size_refusal.clone()
+                }
+                mapping.responses = .Some(words)
+            }
+            mapping.images = .Some(traits)
+        },
+    }
+    if mapping.whole is .Some(_) {
+        mapping.whole = .Some(gateway.wording.responses(book, l, responding?.responses?, encrypts)?)
+        mapping.whole_search = gateway.wording.search(l, responding?.search, false)
+    }
+    let has_plain_roles = mapping.images is .None && (!(mapping.wire is .OpenAi) || mapping.whole is .Some(_))
+    // Google knows neither of them.
+    mapping.renames_developer = has_plain_roles && !(mapping.wire is .Google) && gateway.wording.renames_developer(l)
+    mapping.renames_system = has_plain_roles && book.without_system.contains(kin.model)
+    mapping.replaced_by = known.replaced_by.clone()
+    mapping.data_policy = known.data_policy.clone()
+    mapping.decides = known.decides.clone()
+    mapping.audio = known.audio.clone()
+    mapping.embeds = known.embeds.clone()
+    mapping.single = known.single.clone()
+    mapping.video = known.video.clone()
+    mapping.streaming = !(gateway.value.get(own, "streaming") is .Some(.Bool(false)))
+    mapping.reasoning = is_on(own, "reasoning")
+    if mapping.answers.clone() is .Some(answers) {
+        let read = answers
+        read.reasoning = mapping.reasoning
+        read.takes_back_calls = api.is_empty() && book.taking_back.contains("$provider/${mapping.external_id}")
+        read.splits_thinking = is_on(own, "splitTaggedReasoning")
+        read.heals_json = read.heals_json || read.splits_thinking || is_on(own, "healStreamingJsonOutput")
+        mapping.answers = .Some(read)
+    }
+    mapping.search = if mapping.wire is .Image { gateway.search.Shape {} } else { gateway.wording.search(l, stem.search, mapping.wire is .OpenAi) }
+    if side is .Stored { mapping.search.takes_cached = mapping.wire is .Responses && is_on(own, "webSearch") }
+    let parameters = gateway.wording.list_in(own, "supportedParameters") ?? []
+    mapping.dropped_parameters = []
+    if !parameters.is_empty() { for name in gateway.custom.SAMPLING { if !parameters.contains(name) { mapping.dropped_parameters.push(name.clone()) } } }
+    let takes = gateway.wording.choices(own, true)
+    mapping.forces_function = takes.contains("function")
+    let most = std.num.min(blank.max_temperature ?? HIGHEST_TEMPERATURE, if gateway.value.get(own, "maxTemperature") is .Some(.Number(x)) { x } else { HIGHEST_TEMPERATURE })
+    mapping.max_temperature = if most < HIGHEST_TEMPERATURE { .Some(most) } else { .None }
+    mapping.caching.least = count_of(own, "minCacheableTokens") ?? gateway.prompt_usage.Caching {}.least
+    mapping.caching.prices_pictures = has(own, "imageInputPrice")
+    mapping.extras = gateway.refuse.Extras {
+        verbosity: is_on(own, "verbosity"),
+        reasoning_budget: is_on(own, "reasoningMaxTokens") || has(own, "chatTemplateThinkingKey"),
+        reasoning_modes: gateway.wording.list_in(own, "reasoningModes") ?? [],
+        effort: parameters.contains("effort"),
+        documents: is_on(own, "document"),
+        search: is_on(own, "webSearch") || !(NO_CHATS.any({ name => is_on(own, name) })),
+        search_on_demand: is_on(own, "webSearchForcedOnly"),
+        adaptive: gateway.value.says(own, "reasoningMode", "adaptive"),
+        ..mapping.extras.clone()
+    }
+    // Amazon has them for Claude alone, which it knows by the name (`mappingSupportsAnthropicSafeguards`).
+    if provider == gateway.wording.BEDROCK { mapping.extras.safeguards = mapping.external_id.starts_with("anthropic.") && mapping.wire is .Converse | .Anthropic }
+    mapping.offer = known.offer.clone()
+    if !keeps_api && mapping.offer.tier_slot is .Early | .Late {
+        let is_told = !(mapping.wire is .OpenAi | .Responses) || mapping.offer.tiers.is_empty() || kin.is_tiered
+        mapping.offer.tier_slot = if is_told { .Early } else { .Nowhere }
+    }
+    mapping.offer.ceilings = ceilings(own, known)
+    let flat = flat_of(mapping, own)
+    if known.image_prices is .Some(found) {
+        mapping.image_prices = found.refiled(flat)
+        mapping.prices = .None
+    } else {
+        let there = if known.prices is .Some(_) { known.prices.clone() } else { blank.prices.clone() }
+        mapping.prices = gateway.costs.Prices.refiled(if usual.is_some() { usual } else { there.clone() }, there, flat)
+    }
+    mapping.routing = .Some(facts_of(book, kin, known.routing ?? mapping.routing.clone()?, mapping, own, dates, encrypts))
+    mapping.native = mapping.prices is .Some(_) || mapping.image_prices is .Some(_)
+    .Some(mapping)
+}
+
+/// The stem a deployment is made of, see `scripts/export/stems.mjs`.
+priv fn way_of(own: gateway.value.Value, api: str, draws: bool, searches: bool, may_respond: bool) -> str {
+    if searches { return "searching $api" }
+    let known = gateway.wording.names_api(api)
+    let word: str = if api.is_empty() { "" } else if known { api.clone() } else { gateway.wording.UNKNOWN_API.clone() }
+    // Only what goes to the provider's own address depends on what the catalogue says of the model.
+    let kind: str = if known { "" } else if is_on(own, "supportsResponsesApi") && (draws || may_respond) { "responding" } else if is_on(own, "usesPerplexityAgentApi") { "agent" } else if draws && api.is_empty() { "own" } else { "" }
+    let parts: Vec<str> = []
+    for part in [if draws { "drawing" } else { "" }, word, kind] { if !part.is_empty() { parts.push(part.clone()) } }
+    std.text.join(parts, " ")
+}
+
+/// What the address depends on besides the listing, see [[gateway.wording.Names]]: Amazon's goes by the API the catalogue has.
+priv fn kind_of(kin: Kin, before: gateway.value.Value) -> str {
+    if kin.is_unlisted { return "unlisted" }
+    if before is .Undefined { return "" }
+    if is_on(before, "crossRegionProfiles") { "profiles" } else { text_of(before, "apiFormat") ?? "native" }
+}
+
+/// The name the model is sent by where the endpoint has one for it and no key says otherwise.
+priv fn usual_name(mapping: gateway.types.Mapping) -> Option<str> {
+    for one in mapping.endpoint.clone()?.models? { if one.when.is_empty() && one.text is .Some(text) { return .Some(text.replace("{commonPrefix}", COMMON_PREFIX)) } }
+    .None
+}
+
+/// Amazon's own for keys without a region.
+priv const COMMON_PREFIX: str = "global."
+
+/// What the choice of a provider goes by.
+priv fn facts_of(book: gateway.wording.Book, kin: Kin, usual: gateway.scores.Facts, mapping: gateway.types.Mapping, own: gateway.value.Value, dates: Dates, encrypts: bool) -> gateway.scores.Facts {
+    let facts = usual.priced(mapping.input_price, mapping.output_price, mapping.cached_input_price, mapping.request_price, has(own, "perImagePrice"))
+    if kin.facts is .Some(others) {
+        facts.model_scored = others.model_scored
+        facts.auto = others.auto
+        facts.auto_max_tokens = others.auto_max_tokens
+    } else {
+        facts.model_scored = kin.is_stable
+    }
+    facts.scored = if text_of(own, "stability") is .Some(stability) { stability != "unstable" && stability != "experimental" } else { facts.model_scored }
+    facts.cache_write_price = text_of(own, "cacheWriteInputPrice")
+    facts.deprecated_at_ms = dates.deprecated_at_ms
+    facts.assistant_prefill = mapping.takes_prefill
+    facts.encrypted_reasoning = encrypts
+    facts.reasoning_efforts = gateway.wording.list_in(own, "reasoningEfforts")
+    facts.reasoning_max_tokens = is_on(own, "reasoningMaxTokens")
+    facts.tool_choices = without_auto(gateway.wording.choices(own, true))
+    facts.tool_choices_without_thinking = without_auto(gateway.wording.choices(own, false))
+    facts.auto_effort = book.liked(kin.model, facts.reasoning_efforts, "low")
+    facts.medium_effort = book.liked(kin.model, facts.reasoning_efforts, "medium")
+    facts.high_effort = book.liked(kin.model, facts.reasoning_efforts, "high")
+    facts
+}
+
+priv fn without_auto(modes: Vec<str>) -> Vec<str> {
+    let left = modes.clone()
+    left.retain({ mode => mode != "auto" })
+    left
+}
+
+/// A listing under one of the two names the gateway has for itself. They have no keys, so nobody comes to be asked.
+priv fn unreachable(own: gateway.value.Value, dates: Dates) -> gateway.types.Mapping {
+    let mapping = gateway.types.Mapping { provider_id: text_of(own, "providerId") ?? "", external_id: "", location: text_of(own, "region") }
+    take_columns(mut mapping, own, dates)
+    mapping
+}
+
+/// What a listing says when it is asked over `api`.
+priv fn asked_over(own: gateway.value.Value, api: str) -> gateway.value.Value {
+    let .Object(fields) = own else { return own.clone() }
+    let changed = fields.clone()
+    gateway.value.set(mut changed, "apiFormat", .Text(api.clone()))
+    .Object(changed)
+}
+
+/// What a listing says without what the catalogue says of the Responses API.
+priv fn without_responses(own: gateway.value.Value) -> gateway.value.Value {
+    let .Object(fields) = own else { return own.clone() }
+    let changed = fields.clone()
+    gateway.value.drop_key(mut changed, "supportsResponsesApi")
+    .Object(changed)
+}
+
+/// The deployment a listing stands for, and those of its regions, by what the catalogue's `model` has of the same provider.
+/// `before` is what it says of that, and `full` gives one of its deployments with all there is to it.
+pub fn forms(book: gateway.wording.Book, maker: Maker, model: gateway.types.Model, listing: Listing, before: gateway.value.Value, full: u64 -> Known) -> Vec<gateway.guests.Added> {
+    let root: Option<u64> = .None
+    for i in 0..model.providers.len() { if root is .None && model.providers[i].provider_id == listing.provider && model.providers[i].location is .None { root = .Some(i) } }
+    let said = deployment(listing.said)
+    let kin = kin_of(model, listing.said)
+    let regions = regions_of(listing.said)
+    let usual: Option<gateway.costs.Prices> = if root is .Some(at) { full(at).own.prices.clone() } else { .None }
+    let found: Vec<gateway.guests.Added> = []
+    for i in 0..regions.len() + 1 {
+        let own = with_region(said, if i == 0 { .Undefined } else { regions[i - 1].clone() })
+        let place = text_of(own, "region")
+        let twin = root
+        if root is .Some(at) && place is .Some(_) {
+            for other in at + 1..std.num.min(at + 1 + model.providers[at].regions, model.providers.len()) { if model.providers[other].location == place { twin = .Some(other) } }
+        }
+        let known: Option<Known> = if twin is .Some(at) { .Some(full(at)) } else { .None }
+        let stood: Option<gateway.types.Mapping> = if known is .Some(all) { .Some(all.own.clone()) } else { .None }
+        let mapping = remade(book, maker, kin, stood, usual, before, own, listing.dates) ?? unreachable(own, listing.dates)
+        if i == 0 { mapping.regions = regions.len() }
+        let one = gateway.guests.Added { shown: mapping.clone(), used: mapping }
+        if text_of(own, "webSearchApiFormat") is .Some(other) {
+            one.searching = remade(book, maker, kin, if known is .Some(all) { all.searching.clone() } else { .None }, usual, before, own, listing.dates, .Searching)
+            one.searched = remade(book, maker, kin, stood, usual, before, asked_over(own, other), listing.dates)
+            if has(own, "apiFormat") { one.stored = remade(book, maker, kin, stood, usual, before, own, listing.dates, .Stored) }
+        }
+        // Some keys reach it over another API, which the listing changes as well. No key does when the listing names one.
+        if known is .Some(all) && all.elsewhere.clone() is .Some(older) && !gateway.wording.names_api(text_of(own, "apiFormat") ?? "") {
+            one.elsewhere = remade(book, maker, kin, .Some(older), .None, before, if has(own, "apiFormat") { without_responses(own) } else { own.clone() }, listing.dates)
+            // The keys choose between addresses of one plan.
+            if one.elsewhere.clone() is .Some(other) && has(own, "apiFormat") { one.elsewhere = .Some(gateway.types.Mapping { endpoint: one.used.endpoint.clone(), ..other }) }
+        }
+        if place is .Some(_) { one.uncovered = remade(book, maker, kin, stood, usual, before, blinded(own, kin.model), listing.dates) }
+        found.push(one)
+    }
+    found
+}

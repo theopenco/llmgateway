@@ -1,0 +1,593 @@
+/// Listings of carriers, which stand in the place of the catalogue's deployments of the same provider: the rows as
+/// `groupAirsideRows` sorts them, and the deployments a chat makes of them (`resolve-airside-model.ts`). What a listing says
+/// is put together in [[gateway.listing.definition]].
+namespace gateway.carriers
+
+/// One row of `queries.airside_listings` and its siblings, by the names of its columns.
+pub struct Row {
+    pub model: gateway.value.Value,
+    pub mapping: gateway.value.Value,
+    pub carrier: gateway.value.Value,
+}
+
+/// A column of its deployment, if it holds a text.
+pub fn Row.text(row: Row, column: str) -> str { (gateway.value.text_at(row.mapping, column) ?? "").to_owned() }
+
+/// Whether its mapping is for one region only.
+pub fn Row.is_regional(row: Row) -> bool {
+    if gateway.value.get(row.mapping, "region") is .Some(found) { !gateway.value.is_nullish(found) } else { false }
+}
+
+/// The moment in a column.
+priv fn Row.time(row: Row, column: str) -> Option<i64> {
+    if gateway.value.text_at(row.mapping, column) is .Some(text) { gateway.rows.timestamp_ms(text) } else { .None }
+}
+
+/// What carriers have taken over.
+pub struct Owned {
+    pub rows: Vec<Row> = [],
+    /// Those of `rows` that are listings in service. Their regions are rows of their own.
+    pub listings: Vec<u64> = [],
+    /// Model and provider of the listings out of service. The catalogue's deployment is gone with them.
+    pub unlisted: Vec<(str, str)> = [],
+}
+
+pub fn Owned.is_empty(o: Owned) -> bool { o.listings.is_empty() && o.unlisted.is_empty() }
+
+/// `groupAirsideRows`, for the models `wants` names.
+pub fn owned(catalogue: gateway.catalogue.Catalogue, rows: std.json.DocNode, wants: str -> bool) -> Owned {
+    let found = Owned {}
+    let each = rows.elems()
+    let models = gateway.queries.MODEL_COLUMNS.len()
+    let mappings = gateway.queries.MAPPING_COLUMNS.len()
+    while each.next(rows) is .Some(cells) {
+        if cells.at(0) is .Some(id) && !wants(id.as_str() ?? "") { continue }
+        found.rows.push(Row {
+            model: gateway.listing.named_cells(cells, gateway.queries.MODEL_COLUMNS, 0),
+            mapping: gateway.listing.named_cells(cells, gateway.queries.MAPPING_COLUMNS, models),
+            carrier: gateway.listing.named_cells(cells, gateway.queries.CLAIM_COLUMNS, models + mappings),
+        })
+    }
+    for at in 0..found.rows.len() {
+        if found.rows[at].is_regional() { continue }
+        let provider = found.rows[at].text("provider_id")
+        let has_door = gateway.value.says(found.rows[at].carrier, "status", "active") && !(gateway.value.text_at(found.rows[at].carrier, "custom_base_url") ?? "").is_empty()
+        if found.rows[at].text("status") == "active" && (catalogue.provider(provider).is_some() || has_door) {
+            found.listings.push(at)
+        } else {
+            found.unlisted.push((found.rows[at].text("model_id"), provider))
+        }
+    }
+    found
+}
+
+// One request
+
+/// A listing as a chat knows it.
+pub struct Listing {
+    provider: str,
+    /// What it says, with the property names of the catalogue: a model with one deployment.
+    said: gateway.value.Value,
+    dates: Dates,
+}
+
+/// Its own, whatever the catalogue says of the deployment it stands for.
+@derive(Copy)
+pub struct Dates {
+    pub deactivated_at_ms: Option<i64> = .None,
+    pub deprecated_at_ms: Option<i64> = .None,
+}
+
+pub struct State {
+    /// The name the listings were found by.
+    name: str = "",
+    listings: Vec<Listing> = [],
+    unlisted: Vec<(str, str)> = [],
+    /// The model made for the request, once a name was understood through a listing.
+    pub model: Option<u64> = .None,
+    pub provider: Option<str> = .None,
+    pub location: Option<str> = .None,
+    /// What they have taken over of the models `auto` may go to.
+    offers: Vec<Offer> = [],
+    /// The base URL of the carrier in use, if the catalogue does not know it.
+    pub door: Option<str> = .None,
+}
+
+/// Whether carriers have anything to do with the name.
+pub fn has_any(c: gateway.chat.Chat) -> bool { !c.carriers.listings.is_empty() || !c.carriers.unlisted.is_empty() }
+
+/// Whether the names after this one need not be asked about. Another name of a model only counts for listings in service,
+/// a model behind a provider's name also for those that are not.
+pub fn is_settled(c: gateway.chat.Chat) -> bool { if c.request.model.contains("/") { has_any(c) } else { !c.carriers.listings.is_empty() } }
+
+pub fn take_rows(r: gateway.server.Reactor, mut c: gateway.chat.Chat, name: str, rows: std.json.DocNode) {
+    c.carriers = State { name: name.clone() }
+    if rows.len() == 0 { return }
+    let found = owned(r.catalogue, rows, { _ => true })
+    c.carriers.listings = listings_in(r.catalogue.listing, found, r.now_ms)
+    c.carriers.unlisted = found.unlisted.clone()
+}
+
+pub fn listings_in(shelf: gateway.listing.Shelf, found: Owned, now_ms: i64) -> Vec<Listing> {
+    let now = gateway.queries.iso_time(now_ms, "Z")
+    let listings: Vec<Listing> = []
+    for at in found.listings {
+        listings.push(Listing {
+            provider: found.rows[at].text("provider_id"),
+            said: gateway.listing.definition(shelf, found.rows, at, now),
+            dates: Dates { deactivated_at_ms: found.rows[at].time("deactivated_at"), deprecated_at_ms: found.rows[at].time("deprecated_at") },
+        })
+    }
+    listings
+}
+
+/// Asks for the address of the carrier in use when the catalogue does not know it (`resolveAirsideProviderBaseUrl`), before
+/// every attempt. False when there is nothing to ask.
+pub fn ask_door(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, step: gateway.chat.Step) -> bool {
+    if !r.catalogue.models[c.choice.model].is_guest { return false }
+    let provider = gateway.attempt.provider_of(r, c)
+    if r.catalogue.provider(provider) is .Some(_) { return false }
+    c.carriers.door = .None
+    gateway.chat.to(r, mut c, step)
+    gateway.chat.read(mut r, f, gateway.queries.carrier_claim(provider), gateway.chat.CARRIER_DOOR)
+    true
+}
+
+pub fn take_door(r: gateway.server.Reactor, mut c: gateway.chat.Chat, rows: std.json.DocNode) {
+    c.carriers.door = door_in(rows)
+    if c.carriers.door is .None && c.step is .Door {
+        gateway.chat.refuse(mut c, gateway.auth.Refusal { status: 400, message: "Provider ${gateway.attempt.provider_of(r, c)} is not active" })
+    }
+}
+
+/// The base URL in the rows of `queries.carrier_claim`.
+pub fn door_in(rows: std.json.DocNode) -> Option<str> {
+    let url = (rows.at(0)?.at(2)?).as_str()?
+    if url.is_empty() { .None } else { .Some(url) }
+}
+
+/// What a name comes to when carriers have taken over some of what it means.
+pub enum Answer {
+    /// The catalogue alone answers.
+    Catalogue
+    Refused(gateway.auth.Refusal)
+    /// `State.model` is what serves the request.
+    Found
+}
+
+/// `resolveAirsideModel`, once the rows are there.
+pub fn resolve(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> Answer {
+    if !has_any(c) { return .Catalogue }
+    let input: str = c.request.model.clone()
+    let name: str = c.carriers.name.clone()
+    let slash = input.find("/") ?? 0
+    if slash == 0 {
+        // Another name of a model counts as a model when a carrier lists it.
+        return settle(mut r, mut c, f, name, .None, .None, input)
+    }
+    let provider: str = input[..slash].clone()
+    let rest: view str = input[(slash + 1)..]
+    let colon = rest.find(":") ?? rest.len()
+    let location: Option<str> = if colon < rest.len() { .Some(rest[(colon + 1)..].clone()) } else { .None }
+    let listed: Option<u64> = .None
+    for i in 0..c.carriers.listings.len() { if listed is .None && c.carriers.listings[i].provider == provider { listed = .Some(i) } }
+    let .Some(at) = listed else { return beside(mut r, mut c, f, name, provider, input) }
+    if location is .Some(wanted) && !names_region(c.carriers.listings[at].said, wanted) {
+        return .Refused(gateway.auth.Refusal { status: 400, message: "Region '$wanted' is not available for model $name" })
+    }
+    settle(mut r, mut c, f, name, .Some(provider), location, input)
+}
+
+/// The caller named a provider that lists nothing, but others do, or its own listing is out of service.
+priv fn beside(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, name: str, provider: str, input: str) -> Answer {
+    if c.carriers.unlisted.any({ pair => pair.1 == provider }) {
+        if r.catalogue.model(name) is .Some(model) {
+            let replaced = model.providers.any { mapping => mapping.provider_id == provider && mapping.location is .None && !(mapping.replaced_by ?? "").is_empty() && gateway.choose.is_retired(mapping, r.now_ms) }
+            if replaced { return .Refused(gateway.names.no_longer_served(r.catalogue, name, provider, serves_anywhere(r, c, model))) }
+        }
+        return .Refused(gateway.auth.Refusal { status: 400, message: "Provider $provider does not support model $name" })
+    }
+    // The carrier has the name of an organization's own provider, see [[join_own]].
+    if r.catalogue.provider(provider) is .None { return .Catalogue }
+    match gateway.names.resolve(r.catalogue, input, r.now_ms) {
+        .Refuse(refusal) => .Refused(refusal),
+        .Model(target) => {
+            let id: str = target.model.id.clone()
+            let named: Option<str> = if target.provider is .Some(found) { .Some(found.to_owned()) } else { .None }
+            let place: Option<str> = if target.location is .Some(found) { .Some(found.to_owned()) } else { .None }
+            settle(mut r, mut c, f, id, named, place, input)
+        },
+        .NoRegion { model, .. } => elsewhere(mut r, mut c, f, model.clone(), provider, input),
+        .Astray(target) => {
+            let id: str = target.model.id.clone()
+            elsewhere(mut r, mut c, f, id, provider, input)
+        },
+        .Stranger | .Auto(_) | .Smart(_) | .Route { .. } => .Catalogue,
+    }
+}
+
+/// The provider that was named is not in the region the caller wants. Whether others are decides between two answers, and
+/// carriers may have added some of those or taken them away.
+priv fn elsewhere(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, id: str, provider: str, input: str) -> Answer {
+    let wanted: str = input[((input.find(":") ?? input.len() - 1) + 1)..].clone()
+    let is_listed = c.carriers.listings.any { listing => !is_over(listing, r.now_ms) && names_region(listing.said, wanted) }
+    let is_known = if r.catalogue.model(id) is .Some(model) {
+        model.providers.any { mapping => mapping.location == .Some(wanted.clone()) && !gateway.choose.is_retired(mapping, r.now_ms) && !is_taken(c.carriers.listings, c.carriers.unlisted, mapping.provider_id) }
+    } else { false }
+    if is_listed || is_known {
+        let answer = settle(mut r, mut c, f, id, .Some(provider.clone()), .Some(wanted.clone()), input)
+        if answer is .Found { stray(mut r, mut c, f, provider, wanted) }
+        return answer
+    }
+    .Refused(if r.cfg.is_eu { gateway.eu.no_deployment(id) } else { gateway.auth.Refusal { status: 400, message: "Region '$wanted' is not available for model $id" } })
+}
+
+priv fn names_region(said: gateway.value.Value, wanted: str) -> bool {
+    for one in regions_of(said) { if gateway.value.says(one, "region", wanted) { return true } }
+    false
+}
+
+/// What a listing says of its deployment.
+priv fn deployment(said: gateway.value.Value) -> gateway.value.Value {
+    if gateway.value.get(said, "providers") is .Some(.List(list)) { list.get_cloned(0) ?? .Undefined } else { .Undefined }
+}
+
+/// The prices of a listing by region.
+priv fn regions_of(said: gateway.value.Value) -> Vec<gateway.value.Value> {
+    if gateway.value.get(deployment(said), "regions") is .Some(.List(list)) { list.clone() } else { [] }
+}
+
+/// Whether anybody serves the model once carriers have taken over what is theirs.
+priv fn serves_anywhere(r: gateway.server.Reactor, c: gateway.chat.Chat, model: gateway.types.Model) -> bool {
+    is_served(model, c.carriers.listings, c.carriers.unlisted, r.now_ms)
+}
+
+priv fn is_served(model: gateway.types.Model, listings: [Listing], unlisted: [(str, str)], now_ms: i64) -> bool {
+    if listings.any({ listing => !is_over(listing, now_ms) }) { return true }
+    model.providers.any { mapping => !is_taken(listings, unlisted, mapping.provider_id) && !gateway.choose.is_retired(mapping, now_ms) }
+}
+
+priv fn is_over(listing: Listing, now_ms: i64) -> bool { if listing.dates.deactivated_at_ms is .Some(at) { at <= now_ms } else { false } }
+
+/// Whether carriers have taken over what the catalogue says of the provider.
+priv fn is_taken(listings: [Listing], unlisted: [(str, str)], provider: str) -> bool { listings.any { listing => listing.provider == provider } || unlisted.any { pair => pair.1 == provider } }
+
+/// Decides who serves the model once the listings are in the place of the catalogue's deployments.
+priv fn settle(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, id: str, provider: Option<str>, location: Option<str>, input: str) -> Answer {
+    let .Some(base) = base_of(mut r, c, f, id) else { return .Refused(gateway.auth.Refusal { status: 400, message: "Requested model $input not supported" }) }
+    {
+        let model = r.catalogue.models[base]
+        // Of a model only carriers have nobody says that it is gone: none of its providers is allowed then.
+        if !serves_anywhere(r, c, model) && !(model.is_guest && provider is .None) {
+            if provider is .Some(named) { return .Refused(gateway.names.no_longer_served(r.catalogue, id, named, false)) }
+            let is_retired = !c.carriers.listings.is_empty() || model.providers.any { mapping => !is_taken(c.carriers.listings, c.carriers.unlisted, mapping.provider_id) }
+            if !is_retired { return .Refused(gateway.auth.Refusal { status: 400, message: "Requested model $input not supported" }) }
+            return .Refused(gateway.auth.Refusal { status: 410, message: gateway.names.retired_as(r.catalogue, input, model, .None) })
+        }
+        if provider is .Some(named) && c.carriers.listings.any({ listing => listing.provider == named && is_over(listing, r.now_ms) }) {
+            return .Refused(gateway.names.no_longer_served(r.catalogue, id, named, true))
+        }
+    }
+    c.carriers.model = .Some(merged(mut r, f, base, c.carriers.listings, c.carriers.unlisted))
+    c.carriers.provider = provider.clone()
+    c.carriers.location = location.clone()
+    .Found
+}
+
+/// Makes the model with the listings in the place of the catalogue's deployments (`mergeAirsideListingsIntoModel`).
+priv fn merged(mut r: gateway.server.Reactor, f: u64, base: u64, listings: [Listing], unlisted: [(str, str)]) -> u64 {
+    let keep: Vec<u64> = []
+    for i in 0..r.catalogue.models[base].providers.len() { if !is_taken(listings, unlisted, r.catalogue.models[base].providers[i].provider_id) { keep.push(i) } }
+    let added: Vec<gateway.guests.Added> = []
+    for listing in listings { added.append_move(deployments(r, base, listing)) }
+    let at = gateway.guests.compose(mut r, f, base, keep, added)
+    r.catalogue.models[at].plans.coding = suits_coding(r, at)
+    at
+}
+
+/// What a caller is told who asks for a chat with a model that is for other endpoints once carriers have taken over what is
+/// theirs, or without the picture it works on.
+pub fn turned_away(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<gateway.auth.Refusal> {
+    let model = r.catalogue.models[c.carriers.model?]
+    let active: Vec<gateway.value.Value> = []
+    for listing in c.carriers.listings { if !is_over(listing, r.now_ms) { active.push(deployment(listing.said)) } }
+    if r.catalogue.position(model.id) is .Some(base) {
+        for mapping in r.catalogue.models[base].providers {
+            if mapping.location is .Some(_) || gateway.choose.is_retired(mapping, r.now_ms) || is_taken(c.carriers.listings, c.carriers.unlisted, mapping.provider_id) { continue }
+            active.push(said_before(r.catalogue.listing, model.id, mapping.provider_id))
+        }
+    }
+    if !active.is_empty() && active.all({ said => is_on(said, "realtime") || is_on(said, "realtimeTranscription") }) {
+        let place = if active.any({ said => gateway.value.says(said, "realtimeProtocol", "live") }) { "/v1/live/sessions" } else { "/v1/realtime" }
+        return .Some(gateway.auth.Refusal { status: 400, message: "Model ${model.id} is a realtime model and cannot be used with /v1/chat/completions. Connect to the $place WebSocket endpoint instead." })
+    }
+    if gateway.calls.wrong_output(model, model.id, ["text", "image"]) is .Some(refusal) { return .Some(refusal.clone()) }
+    if model.needs_image && !c.request.has_images { return .Some(gateway.names.no_picture(model.id)) }
+    .None
+}
+
+/// Puts the listings behind the organization's own provider, whose name is that of a carrier that lists nothing of the model
+/// (`staticResolutionWithAirside`). Nobody asks them, but policies and price limits go by who is left, and the log names them.
+pub fn join_own(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+    if c.carriers.listings.is_empty() { return }
+    let name: str = c.carriers.name.clone()
+    let .Some(base) = base_of(mut r, c, f, name) else { return }
+    let list: Vec<gateway.guests.Added> = []
+    for listing in c.carriers.listings {
+        for one in deployments(r, base, listing) {
+            let it = one.clone()
+            // The own provider's model is neither stable nor unstable, so the listing alone says what it is.
+            if it.shown.routing is .Some(facts) {
+                let judged = facts.clone()
+                judged.model_scored = true
+                judged.scored = !is_shaky(deployment(listing.said))
+                it.shown.routing = .Some(judged)
+            }
+            list.push(it)
+        }
+    }
+    c.choice.model = gateway.guests.compose(mut r, f, c.choice.model, [0], list)
+}
+
+priv fn is_shaky(own: gateway.value.Value) -> bool { if text_of(own, "stability") is .Some(word) { word == "unstable" || word == "experimental" } else { false } }
+
+/// Whether a listing of the provider draws pictures.
+pub fn draws(c: gateway.chat.Chat, provider: str) -> bool { c.carriers.listings.any { listing => listing.provider == provider && is_on(deployment(listing.said), "imageGenerations") } }
+
+/// `isCodingModel`, which a listing can decide either way.
+priv fn suits_coding(r: gateway.server.Reactor, at: u64) -> bool {
+    let model = r.catalogue.models[at]
+    if model.free { return false }
+    for i in 0..model.providers.len() {
+        let mapping = model.providers[i]
+        if mapping.location is .Some(_) || !mapping.tools || mapping.cached_input_price is .None || gateway.choose.is_retired(mapping, r.now_ms) { continue }
+        if mapping.routing is .Some(facts) && facts.model_scored && facts.scored && r.routes[r.offsets[at] + i].mapping.streaming { return true }
+    }
+    false
+}
+
+/// Goes on with the provider that was named for a region the request's model, `State.model`, only has elsewhere. The
+/// catalogue says how for all models that take chats; the others are refused.
+priv fn stray(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, provider: str, location: str) {
+    let .Some(base) = c.carriers.model else { return }
+    if gateway.strays.admit(mut r, f, base, provider, location) is .Some(at) { c.carriers.model = .Some(at) }
+}
+
+/// Goes on with the catalogue's model at `base` when only others than the provider that was named have it in the region.
+pub fn go_astray(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, base: u64, provider: str, location: str) {
+    c.carriers.model = .Some(base)
+    c.carriers.provider = .Some(provider.clone())
+    c.carriers.location = .Some(location.clone())
+    stray(mut r, mut c, f, provider, location)
+}
+
+/// What the caller asked for, and what it came to if a carrier has to do with it.
+pub struct Asked {
+    pub input: str,
+    pub model: Option<u64>,
+    pub provider: Option<str>,
+    pub location: Option<str>,
+}
+
+pub fn Asked.of(c: gateway.chat.Chat) -> Asked from {} {
+    Asked { input: c.request.model.clone(), model: c.carriers.model, provider: c.carriers.provider.clone(), location: c.carriers.location.clone() }
+}
+
+/// The model of the listings, as [[gateway.names.resolve]] would name it.
+pub fn target(r: gateway.server.Reactor, asked: Asked) -> Option<gateway.names.Target> from { r, asked } {
+    let .Some(at) = asked.model else { return .None }
+    let provider: Option<view str> = if asked.provider is .Some(found) { .Some(found) } else { .None }
+    let location: Option<view str> = if asked.location is .Some(found) { .Some(found) } else { .None }
+    .Some(gateway.names.Target { model: r.catalogue.models[at], provider, location, alias: gateway.names.alias_in(r.catalogue, asked.input, r.catalogue.models[at].id) })
+}
+
+/// Whether the model of the request has a listing of the provider.
+pub fn lists(c: gateway.chat.Chat, provider: str) -> bool { c.carriers.model is .Some(_) && c.carriers.listings.any { listing => listing.provider == provider } }
+
+// Deployments
+
+/// What a provider does whatever the model.
+pub struct Maker {
+    /// Whether the catalogue has it. All others are called at the address of their claim.
+    is_known: bool = false,
+    /// Whether it is asked the same way whatever region a listing names.
+    is_placeless: bool = true,
+}
+
+pub fn Maker.of(catalogue: gateway.catalogue.Catalogue, provider: str) -> Maker {
+    if catalogue.provider(provider) is .Some(found) {
+        let has_zones = if found.credentials is .Some(access) { access.zones is .Some(_) } else { false }
+        Maker { is_known: true, is_placeless: !has_zones }
+    } else {
+        Maker {}
+    }
+}
+
+/// One of the catalogue's deployments with the other ways to it, see [[gateway.types.Route]].
+pub struct Known {
+    pub own: gateway.types.Mapping,
+    pub searching: Option<gateway.types.Mapping> = .None,
+    pub elsewhere: Option<gateway.types.Mapping> = .None,
+}
+
+/// What the catalogue says of the provider's deployment of a model.
+pub fn said_before(shelf: gateway.listing.Shelf, id: str, provider: str) -> gateway.value.Value {
+    if gateway.listing.model_named(shelf, id) is .Some(known) && gateway.value.get(known, "providers") is .Some(.List(list)) {
+        for one in list { if gateway.value.says(one, "providerId", provider) { return one.clone() } }
+    }
+    .Undefined
+}
+
+/// What a listing puts into the model.
+priv fn deployments(r: gateway.server.Reactor, base: u64, listing: Listing) -> Vec<gateway.guests.Added> {
+    let model = r.catalogue.models[base]
+    let before = said_before(r.catalogue.listing, model.id, listing.provider)
+    let made = forms(r.catalogue.wording, Maker.of(r.catalogue, listing.provider), model, listing, before, { at => full(r, base, at) })
+    if r.cfg.is_eu {
+        for one in mut made {
+            one.shown.area = gateway.eu.area_of(r.catalogue, listing.provider, one.shown.location)
+            one.used.area = one.shown.area
+        }
+    }
+    made
+}
+
+/// What a listing comes to in a region no key is known to reach, once the caller insists: the model is asked for by the gateway's
+/// name for it, and nobody looks whether it thinks.
+priv fn blinded(own: gateway.value.Value, id: str) -> gateway.value.Value {
+    let .Object(fields) = own else { return own.clone() }
+    let changed = fields.clone()
+    gateway.value.set(mut changed, "externalId", .Text(id.clone()))
+    gateway.value.set(mut changed, "reasoning", .Bool(false))
+    .Object(changed)
+}
+
+/// What a listing says with what it says of one region over it. A region without a price has none, whatever the rest says.
+priv fn with_region(said: gateway.value.Value, place: gateway.value.Value) -> gateway.value.Value {
+    let fields: Vec<gateway.value.Field> = []
+    if said is .Object(all) { fields = all.clone() }
+    gateway.value.drop_key(mut fields, "regions")
+    if place is .Object(own) { gateway.value.spread(mut fields, own) }
+    .Object(fields)
+}
+
+/// The catalogue's deployment with all that is known of it, which is kept in two places.
+priv fn full(r: gateway.server.Reactor, model: u64, at: u64) -> Known {
+    let route = r.routes[r.offsets[model] + at]
+    let facts = r.catalogue.models[model].providers[at].routing
+    Known {
+        own: gateway.types.Mapping { routing: facts.clone(), ..route.mapping.clone() },
+        searching: if route.searching is .Some(other) { .Some(gateway.types.Mapping { routing: facts.clone(), ..r.routes[other].mapping.clone() }) } else { .None },
+        elsewhere: if route.elsewhere is .Some(other) { .Some(gateway.types.Mapping { routing: facts.clone(), ..r.routes[other].mapping.clone() }) } else { .None },
+    }
+}
+
+/// What a listing says of a deployment that has nothing to do with how it is asked.
+priv fn take_columns(mut mapping: gateway.types.Mapping, own: gateway.value.Value, dates: Dates) {
+    mapping.external_id = text_of(own, "externalId") ?? ""
+    mapping.input_price = text_of(own, "inputPrice")
+    mapping.output_price = text_of(own, "outputPrice")
+    mapping.cached_input_price = text_of(own, "cachedInputPrice")
+    mapping.request_price = text_of(own, "requestPrice")
+    mapping.context_size = count_of(own, "contextSize")
+    mapping.max_output = count_of(own, "maxOutput")
+    mapping.tools = is_on(own, "tools")
+    mapping.json_output = is_on(own, "jsonOutput")
+    mapping.json_output_schema = is_on(own, "jsonOutputSchema")
+    mapping.inlines_images = is_on(own, "requiresBase64Images")
+    mapping.takes_prefill = !(gateway.value.get(own, "supportsAssistantPrefill") is .Some(.Bool(false)))
+    mapping.extras.vision = is_on(own, "vision")
+    mapping.extras.audio = is_on(own, "audio")
+    mapping.extras.most_images = count_of(own, "maxChatInputImages")
+    mapping.deactivated_at_ms = dates.deactivated_at_ms
+    mapping.is_aggregate = false
+    mapping.regions = 0
+    mapping.charges = costs(own, false, 0)
+    mapping.caching.is_write_priced = has(own, "cacheWriteInputPrice")
+    mapping.caching.is_read_priced = has(own, "cachedInputPrice")
+
+}
+
+priv fn flat_of(mapping: gateway.types.Mapping, own: gateway.value.Value) -> gateway.costs.Flat {
+    gateway.costs.Flat {
+        input: mapping.input_price.clone(),
+        output: mapping.output_price.clone(),
+        cached: mapping.cached_input_price.clone(),
+        cache_read: text_of(own, "cacheReadInputPrice"),
+        cache_write: text_of(own, "cacheWriteInputPrice"),
+        cache_write_1h: text_of(own, "cacheWriteInputPrice1h"),
+        request: mapping.request_price.clone(),
+        web_search: text_of(own, "webSearchPrice"),
+        max_output: mapping.max_output ?? 0,
+        context_size: mapping.context_size ?? 0,
+    }
+}
+
+/// What the schema of a request takes.
+priv const HIGHEST_TEMPERATURE: f64 = 2.0
+
+/// Whose deployments TypeScript finds again when it words a request for this API.
+priv const OPENAI: str = "openai"
+
+/// Puts the listing's name for the model wherever the catalogue's stands.
+priv fn rename(mut mapping: gateway.types.Mapping, known: gateway.types.Mapping) {
+    let after: str = mapping.external_id.clone()
+    if mapping.openai.clone() is .Some(traits) && traits.model.ends_with(known.external_id) {
+        let changed = traits
+        changed.model = "${changed.model[..(changed.model.len() - known.external_id.len())]}$after"
+        mapping.openai = .Some(changed)
+    }
+    if mapping.endpoint.clone() is .Some(plan) && plan.models.clone() is .Some(cases) {
+        let changed = plan
+        let names = cases
+        for one in mut names {
+            let shown: str = one.text.clone() ?? ""
+            if shown.ends_with(known.external_id) { one.text = .Some("${shown[..(shown.len() - known.external_id.len())]}$after") }
+        }
+        changed.models = .Some(names)
+        mapping.endpoint = .Some(changed)
+    }
+}
+
+priv fn has(value: gateway.value.Value, name: str) -> bool { if gateway.value.get(value, name) is .Some(found) { !gateway.value.is_nullish(found) } else { false } }
+
+priv fn is_on(value: gateway.value.Value, name: str) -> bool { gateway.value.get(value, name) is .Some(.Bool(true)) }
+
+priv fn text_of(value: gateway.value.Value, name: str) -> Option<str> {
+    match gateway.value.get(value, name) {
+        .Some(.Text(text)) => .Some(text.clone()),
+        .Some(.Number(x)) => {
+            let out = std.bytes.Bytes.new()
+            gateway.js.push_number(mut out, x)
+            .Some(std.bytes.to_str(out) ?? "")
+        },
+        _ => .None,
+    }
+}
+
+priv fn count_of(value: gateway.value.Value, name: str) -> Option<u64> { if gateway.value.get(value, name) is .Some(.Number(x)) && x >= 0.0 && x < 1.0e15 { .Some(x.to_u64()) } else { .None } }
+
+priv fn names_price(key: str) -> bool { std.text.ascii_lower_str(key).contains("price") }
+
+/// Whether anything about it has a price (`isZeroCostModel`).
+priv fn costs(value: gateway.value.Value, is_price: bool, depth: u64) -> bool {
+    if depth > 8 { return true }
+    match value {
+        .Text(text) => is_price && gateway.js.number_of(text) > 0.0,
+        .Number(x) => is_price && x > 0.0,
+        .List(items) => items.any { item => costs(item, is_price, depth + 1) },
+        .Object(fields) => fields.any { one => costs(one.value, is_price || names_price(one.key), depth + 1) },
+        _ => false,
+    }
+}
+
+/// What else a token of input, and what one of output may cost instead of its price (`priceWithinCeiling`).
+priv const INPUT_RATES: [str; 8] = [
+    "cachedInputPrice", "cacheReadInputPrice", "cacheWriteInputPrice", "cacheWriteInputPrice1h", "inputAudioPrice", "cachedInputAudioPrice",
+    "imageInputPrice", "cachedImageInputPrice",
+]
+priv const OUTPUT_RATES: [str; 2] = ["imageOutputPrice", "outputAudioPrice"]
+/// With one of these the price of a request is not known before.
+priv const OPEN_ENDED: [str; 7] = [
+    "perSecondPrice", "perImagePrice", "perInputImagePrice", "videoOutputPrice", "inputCharacterPrice", "inputAudioHourPrice", "ocrPagePrice",
+]
+
+priv fn raised(rate: f64, factor: f64) -> f64 { gateway.decimal.of(rate).times(gateway.decimal.of(factor)).to_f64() }
+
+priv fn ceilings(own: gateway.value.Value, known: gateway.types.Mapping) -> Vec<gateway.options.Ceiling> {
+    if OPEN_ENDED.any({ name => has(own, name) }) { return [] }
+    let inputs: Vec<Option<str>> = []
+    for name in INPUT_RATES { inputs.push(text_of(own, name)) }
+    let outputs: Vec<Option<str>> = []
+    for name in OUTPUT_RATES { outputs.push(text_of(own, name)) }
+    let found = gateway.options.ceilings_of(text_of(own, "inputPrice"), inputs, text_of(own, "outputPrice"))
+    let answers = gateway.options.ceilings_of(text_of(own, "outputPrice"), outputs, .Some("0"))
+    let .Some(flat) = found.get_view(0) else { return [] }
+    let .Some(most) = answers.get_view(0) else { return [] }
+    let list: Vec<gateway.options.Ceiling> = [gateway.options.Ceiling { tier: "", input: flat.input, output: most.input }]
+    for tier in known.offer.tiers {
+        let factor = if known.prices is .Some(prices) { std.num.max(prices.tier_factor(tier), 1.0) } else { 1.0 }
+        list.push(gateway.options.Ceiling { tier: tier.clone(), input: raised(flat.input, factor), output: raised(most.input, factor) })
+    }
+    list
+}

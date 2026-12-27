@@ -1,0 +1,82 @@
+/// How videos are read from the database and fetched, and the addresses nobody may be sent to who names one himself: which
+/// URLs those are in says [[gateway.refused_url]].
+/// Nothing here waits for anything.
+namespace gateway.video_source
+
+/// What the environment says about videos.
+pub struct Settings {
+    /// How long the row of a job is cached. With 0 it is read anew every time.
+    pub cache_seconds: u64,
+    /// Whether URLs and hosts that customers may have chosen are kept away from internal addresses.
+    pub guards: bool,
+    /// How long the provider may send nothing: the longest any request may take, as for undici.
+    pub idle_ms: u64,
+}
+
+/// TypeScript's defaults for a whole request and for a stream, in milliseconds.
+priv const REQUEST_MS: u64 = 1_500_000
+priv const STREAM_MS: u64 = 1_200_000
+
+/// Reads the settings by their environment names through `get`.
+pub fn settings(get: str -> Option<str>) -> Settings {
+    let is_test = (get("NODE_ENV") ?? "") == "test" || (get("E2E_TEST") ?? "") == "true"
+    let request_ms = whole(get("GATEWAY_TIMEOUT_MS"), REQUEST_MS)
+    if request_ms == 0 { request_ms = REQUEST_MS }
+    let plain_ms = whole(get("AI_TIMEOUT_MS"), 0)
+    let stream_ms = whole(get("AI_STREAMING_TIMEOUT_MS"), 0)
+    Settings {
+        cache_seconds: whole(get("GATEWAY_VIDEO_JOB_CACHE_SECONDS"), if is_test { 0 } else { 2 }),
+        guards: (get("ALLOW_INSECURE_PROVIDER_URLS") ?? "") != "true",
+        idle_ms: std.num.max(std.num.max(request_ms, STREAM_MS), std.num.max(plain_ms, stream_ms)),
+    }
+}
+
+/// A whole number, `fallback` when nothing is set and 0 for any other text.
+priv fn whole(raw: Option<str>, fallback: u64) -> u64 {
+    let .Some(text) = raw else { return fallback }
+    if text.is_empty() || !std.bytes.of_str(text).all({ b => b >= '0' && b <= '9' }) || text.len() > 9 { return 0 }
+    std.num.parse_u64(text) ?? 0
+}
+
+// Addresses
+
+/// `isPrivateOrReservedIp`: addresses inside a network, and those that belong to nobody.
+pub fn is_private(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => is_private_v4(v4.bits()),
+        .V6(v6) => is_private_v6(v6.hi, v6.lo),
+    }
+}
+
+/// The networks as their first address and the length of their prefix.
+priv const PRIVATE_V4: [(u32, u32); 15] = [
+    (0x0a00_0000, 8), (0x7f00_0000, 8), (0x0000_0000, 8), (0xac10_0000, 12), (0xc0a8_0000, 16),
+    // Link-local with the metadata of clouds, and carriers' own networks.
+    (0xa9fe_0000, 16), (0x6440_0000, 10),
+    // Protocol assignments, documentation, relays, benchmarks, multicast and what is left over.
+    (0xc000_0000, 24), (0xc000_0200, 24), (0xc058_6300, 24), (0xc612_0000, 15), (0xc633_6400, 24), (0xcb00_7100, 24),
+    (0xe000_0000, 4), (0xf000_0000, 4),
+]
+
+priv fn is_private_v4(ip: u32) -> bool {
+    for net in PRIVATE_V4 { if ip >> (32 - net.1) == net.0 >> (32 - net.1) { return true } }
+    false
+}
+
+priv fn is_private_v6(hi: u64, lo: u64) -> bool {
+    let first = hi >> 48
+    let second = (hi >> 32) & 0xffff
+    let inner = (lo & 0xffff_ffff).to_u32()
+    // `::1`, and IPv4 addresses in an IPv6 one, which lead to the IPv4 address.
+    if hi == 0 && lo <= 1 { return true }
+    if hi == 0 && (lo >> 32 == 0xffff || lo >> 32 == 0) { return is_private_v4(inner) }
+    if hi == 0x0064_ff9b_0000_0000 && lo >> 32 == 0 { return is_private_v4(inner) }
+    (first == 0x64 && second == 0xff9b && (hi >> 16) & 0xffff == 1)
+        || first == 0x2002
+        || (first == 0x2001 && (second <= 0x01ff || second == 0x0db8))
+        || (first == 0x3fff && second & 0xf000 == 0)
+        || hi == 0x0100_0000_0000_0000
+        || first & 0xffc0 == 0xfe80
+        || first & 0xfe00 == 0xfc00
+        || first & 0xff00 == 0xff00
+}

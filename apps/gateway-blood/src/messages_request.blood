@@ -1,0 +1,1135 @@
+/// A request for `/v1/messages` as the chat that TypeScript makes of it, byte for byte.
+///
+/// Mirrors the first half of `anthropic.ts`, `content-blocks.ts`, `tool-choice.ts` and
+/// `thinking-to-reasoning.ts`. Everything is written straight from the parsed body, which has to be one
+/// that `messages_schema` or the schema itself takes.
+namespace gateway.messages_request
+
+pub struct Lowered {
+    /// The JSON of the request to `/v1/chat/completions`.
+    pub body: std.bytes.Bytes,
+    pub model: str,
+    pub streamed: bool,
+    /// Whether the client set cache markers of its own, also ones that do not survive the lowering.
+    pub has_markers: bool,
+    /// Whether the client asked for thinking by a budget, which the chat has to be told.
+    pub thinks_by_budget: bool,
+    /// The session named in `metadata.user_id`.
+    pub session: Option<str>,
+}
+
+/// A content block, or the note a tool change becomes.
+@derive(Copy)
+priv struct Block {
+    kind: gateway.messages_schema.Kind,
+    node: std.json.DocNode,
+}
+
+/// The tools a conversation adds and takes away.
+priv struct Changes {
+    /// Names of tools announced by reference. A name that was taken back is empty at its place.
+    surfaced: gateway.messages.Names,
+    is_surfaced: Vec<bool> = [],
+    /// Names of tools defined in the conversation, and where each definition is in `definitions`.
+    inline: gateway.messages.Names,
+    places: Vec<u64> = [],
+    definitions: Vec<Option<Definition>> = [],
+}
+
+/// A tool defined in the conversation, written already but for whether it loads late, which is known at the end.
+priv struct Definition {
+    name: str,
+    head: std.bytes.Bytes,
+    loads_late: bool,
+    tail: std.bytes.Bytes,
+}
+
+priv fn define(tool: std.json.DocNode) -> Definition {
+    let head = std.bytes.Bytes.new()
+    push_custom_head(mut head, tool)
+    let tail = std.bytes.Bytes.new()
+    push_custom_tail(mut tail, tool)
+    Definition { name: name_of(tool), head, loads_late: loads_late(tool), tail }
+}
+
+/// One lowering.
+priv struct Work {
+    is_marked: bool,
+    changes: Changes,
+    /// Ids of the calls whose results come without one.
+    waiting: Vec<str> = [],
+    first_waiting: u64 = 0,
+    /// Whether no message was written yet.
+    is_first: bool = true,
+}
+
+/// Makes the chat. `betas` is the client's `anthropic-beta`. `is_marked` tells that the body was marked for
+/// `gateway.halves`.
+pub fn lower(root: std.json.DocNode, betas: [u8], is_marked: bool, mut entropy: gateway.ids.Entropy) -> Lowered needs { std.sys.Random } fails { gateway.messages.Fault } {
+    let w = Work { is_marked, changes: Changes { surfaced: gateway.messages.Names.new(), inline: gateway.messages.Names.new() } }
+    let out = std.bytes.Bytes.with_capacity(root.raw_bytes().len() + 1024)
+    out.push_str("{\"model\":")
+    push(mut out, root.get("model"))
+    let user: Option<std.json.DocNode> = if root.get("metadata") is .Some(metadata) { gateway.messages.text_in(metadata, "user_id") } else { .None }
+    if user is .Some(name) && name.len() > 0 && (name.as_str() ?? "").char_count() <= 128 { member(mut out, "safety_identifier", user) }
+    out.push_str(",\"messages\":[")
+    push_system(mut out, root, mut w)
+    if root.get("messages") is .Some(messages) {
+        let items = messages.elems()
+        while items.next(messages) is .Some(message) { push_message(mut out, message, mut w, mut entropy)? }
+    }
+    out.push_byte(']')
+    for key in ["max_tokens", "temperature", "top_p"] { member(mut out, key, root.get(key)) }
+    let streamed = root.get("stream") is .Some(flag) && (flag.as_bool() ?? false)
+    out.push_str(if streamed { ",\"stream\":true" } else { ",\"stream\":false" })
+    push_tools(mut out, root, w.changes)
+    push_settings(mut out, root, betas)
+    out.push_byte('}')
+    gateway.messages.settle(mut out, 0, is_marked)
+    Lowered {
+        body: out
+        model: if root.get("model") is .Some(name) { name.as_str() ?? "" } else { "" }
+        streamed
+        has_markers: has_markers(root)
+        thinks_by_budget: root.get("thinking") is .Some(thinking) && gateway.messages.says(thinking, "type", "enabled")
+        session: if user is .Some(name) { session_of(name.as_str() ?? "") } else { .None }
+    }
+}
+
+/// `extractAnthropicSessionId`.
+pub fn session_of(user: str) -> Option<str> {
+    let name = gateway.completion.trimmed(user)
+    if name.len() == 0 { return .None }
+    if name[0] == '{' {
+        let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse_bytes_with(name, gateway.messages.JSON)
+        if parsed is .Ok(doc) {
+            let .Some(id) = gateway.messages.text_in(doc.root(), "session_id") else { return .None }
+            let text = gateway.completion.trimmed(id.as_str_bytes() ?? [])
+            return if text.len() > 0 { .Some(std.text.from_utf8_lossy(text)) } else { .None }
+        }
+    }
+    let at = std.bytes.find(name, 0, name.len(), "session_")
+    while at < name.len() {
+        let end = at + 8
+        while end < name.len() && is_word(name[end]) { end += 1 }
+        if end > at + 8 { return .Some(std.text.from_utf8_lossy(name[at..end])) }
+        at = std.bytes.find(name, at + 1, name.len(), "session_")
+    }
+    .Some(std.text.from_utf8_lossy(name))
+}
+
+/// `[A-Za-z0-9-]`.
+priv fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' }
+
+// ---------------------------------------------------------------------------
+// Pieces
+// ---------------------------------------------------------------------------
+
+/// Appends a value that the schema says is there.
+priv fn push(mut out: std.bytes.Bytes, value: Option<std.json.DocNode>) { if value is .Some(node) { gateway.completion.push_value(mut out, node) } }
+
+/// Appends `,"key":value`, or nothing without a value.
+priv fn member(mut out: std.bytes.Bytes, key: str, value: Option<std.json.DocNode>) {
+    let .Some(node) = value else { return }
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    gateway.completion.push_value(mut out, node)
+}
+
+/// Appends the escaped text of a block without quotes.
+priv fn push_part(mut out: std.bytes.Bytes, block: Block) {
+    match block.kind {
+        .Text => if block.node.get("text") is .Some(text) { gateway.messages.push_escaped(mut out, text.as_str_bytes() ?? []) },
+        .Added | .Removed => {
+            out.push_str(if block.kind == .Added { "\\nTool now available: " } else { "\\nTool no longer available: " })
+            gateway.messages.push_escaped(mut out, changed_name(block.node))
+        },
+        _ => return,
+    }
+}
+
+/// The name of the tool that a change is about.
+priv fn changed_name(change: std.json.DocNode) -> str {
+    let .Some(tool) = change.get("tool") else { return "" }
+    if tool.get("definition") is .Some(definition) && gateway.messages.says(tool, "type", "tool_definition") { return name_of(definition) }
+    name_of(tool)
+}
+
+priv fn name_of(node: std.json.DocNode) -> str { if node.get("name") is .Some(name) { name.as_str() ?? "" } else { "" } }
+
+priv fn is_note(block: Block) -> bool { block.kind == .Added || block.kind == .Removed }
+
+/// Whether the block is text for the model, which the note of a tool change is.
+priv fn is_text(block: Block) -> bool { block.kind == .Text || is_note(block) }
+
+/// `!block.text`.
+priv fn is_silent(block: Block) -> bool { block.kind == .Text && !gateway.completion.is_truthy(block.node.get("text")) }
+
+priv fn has_marker(node: std.json.DocNode) -> bool { gateway.completion.is_truthy(node.get("cache_control")) }
+
+/// Appends `,"cache_control":{…}` as the schema leaves it.
+priv fn push_marker(mut out: std.bytes.Bytes, node: std.json.DocNode, key: str = "cache_control") {
+    let .Some(marker) = node.get("cache_control") else { return }
+    if marker.is_null() { return }
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":{\"type\":\"ephemeral\"")
+    member(mut out, "ttl", marker.get("ttl"))
+    out.push_byte('}')
+}
+
+/// Appends a text block or a note, with its marker.
+priv fn push_text_block(mut out: std.bytes.Bytes, block: Block) {
+    out.push_str("{\"type\":\"text\",\"text\":\"")
+    push_part(mut out, block)
+    out.push_byte('"')
+    push_marker(mut out, block.node)
+    out.push_byte('}')
+}
+
+/// Appends the text of all text blocks as one JSON text.
+priv fn push_joined(mut out: std.bytes.Bytes, blocks: Vec<Block>) {
+    out.push_byte('"')
+    for block in blocks { if is_text(block) { push_part(mut out, block) } }
+    out.push_byte('"')
+}
+
+/// Appends a record as the schema leaves it: without `__proto__`.
+priv fn push_record(mut out: std.bytes.Bytes, record: std.json.DocNode) {
+    if record.get("__proto__") is .None {
+        gateway.completion.push_value(mut out, record)
+        return
+    }
+    let fields = fields_of(record)
+    gateway.value.drop_key(mut fields, "__proto__")
+    gateway.value.push(mut out, .Object(move fields))
+}
+
+priv fn fields_of(node: std.json.DocNode) -> Vec<gateway.value.Field> {
+    match move gateway.value.from_node(node) {
+        .Object(fields) => fields,
+        _ => [],
+    }
+}
+
+/// Appends an object the schema lets through whole: the fields it names first, then the others.
+priv fn push_open(mut out: std.bytes.Bytes, node: std.json.DocNode, named: [str]) {
+    let given = fields_of(node)
+    gateway.value.drop_key(mut given, "__proto__")
+    let ordered: Vec<gateway.value.Field> = []
+    let is_index = false
+    for name in named {
+        let .Some(at) = gateway.value.find(given, name) else { continue }
+        let value = std.mem.replace(mut given[at].value, .Undefined)
+        gateway.value.drop_key(mut given, name)
+        // The schema copies records key by key, and leaves out this one.
+        let clean: gateway.value.Value = match move value {
+            .Object(record) => {
+                let kept = move record
+                gateway.value.drop_key(mut kept, "__proto__")
+                .Object(move kept)
+            },
+            other => other,
+        }
+        ordered.push(gateway.value.Field { key: name.clone(), value: move clean })
+    }
+    // Array indexes come first whatever happens.
+    let fields: Vec<gateway.value.Field> = []
+    let others: Vec<gateway.value.Field> = []
+    for field in move given {
+        is_index = gateway.value.array_index(field.key) is .Some(_)
+        if is_index { fields.push(move field) } else { others.push(move field) }
+    }
+    fields.append_move(move ordered)
+    fields.append_move(move others)
+    gateway.value.push(mut out, .Object(move fields))
+}
+
+/// Appends a block as the schema leaves it.
+priv fn push_block(mut out: std.bytes.Bytes, block: Block) {
+    let node = block.node
+    match block.kind {
+        .Text | .Added | .Removed => push_text_block(mut out, block),
+        .Image => {
+            out.push_str("{\"type\":\"image\",\"source\":{\"type\":")
+            if node.get("source") is .Some(source) {
+                push(mut out, source.get("type"))
+                if gateway.messages.says(source, "type", "base64") {
+                    member(mut out, "media_type", source.get("media_type"))
+                    member(mut out, "data", source.get("data"))
+                } else {
+                    member(mut out, "url", source.get("url"))
+                }
+            }
+            out.push_str("}}")
+        },
+        .Document => {
+            out.push_str("{\"type\":\"document\",\"source\":")
+            if node.get("source") is .Some(source) { push_open(mut out, source, ["type"]) }
+            member(mut out, "title", node.get("title"))
+            out.push_byte('}')
+        },
+        .ToolUse => {
+            out.push_str("{\"type\":\"tool_use\"")
+            member(mut out, "id", node.get("id"))
+            member(mut out, "name", node.get("name"))
+            out.push_str(",\"input\":")
+            if node.get("input") is .Some(input) { push_record(mut out, input) }
+            out.push_byte('}')
+        },
+        .ToolResult => {
+            out.push_str("{\"type\":\"tool_result\"")
+            for key in ["tool_use_id", "content", "is_error"] { member(mut out, key, node.get(key)) }
+            push_marker(mut out, node)
+            out.push_byte('}')
+        },
+        .Thinking => {
+            out.push_str("{\"type\":\"thinking\"")
+            for key in ["thinking", "signature"] { member(mut out, key, node.get(key)) }
+            out.push_byte('}')
+        },
+        .Redacted => {
+            out.push_str("{\"type\":\"redacted_thinking\"")
+            member(mut out, "data", node.get("data"))
+            out.push_byte('}')
+        },
+        .ServerToolUse => push_open(mut out, node, ["type", "id", "name", "input"]),
+        .SearchResult | .FetchResult | .ToolSearchResult => push_open(mut out, node, ["type", "tool_use_id", "content"]),
+        .Unknown => return,
+    }
+}
+
+/// Appends all blocks as a list, the way the schema leaves them.
+priv fn push_blocks(mut out: std.bytes.Bytes, blocks: Vec<Block>) {
+    out.push_byte('[')
+    for i in 0..blocks.len() {
+        if i > 0 { out.push_byte(',') }
+        push_block(mut out, blocks[i])
+    }
+    out.push_byte(']')
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+priv fn open_message(mut out: std.bytes.Bytes, role: str, mut w: Work) {
+    if !w.is_first { out.push_byte(',') }
+    w.is_first = false
+    out.push_str("{\"role\":\"")
+    out.push_str(role)
+    out.push_str("\",\"content\":")
+}
+
+priv fn push_system(mut out: std.bytes.Bytes, root: std.json.DocNode, mut w: Work) {
+    let .Some(system) = root.get("system") else { return }
+    if system.is_str() {
+        if system.len() == 0 { return }
+        open_message(mut out, "system", mut w)
+        gateway.completion.push_value(mut out, system)
+        out.push_byte('}')
+        return
+    }
+    let is_kept = false
+    let look = system.elems()
+    while look.next(system) is .Some(block) { is_kept = is_kept || has_marker(block) }
+    open_message(mut out, "system", mut w)
+    out.push_byte(if is_kept { '[' } else { '"' })
+    let first = true
+    let items = system.elems()
+    while items.next(system) is .Some(block) {
+        // Without markers the blocks are one text, as they were before markers were known.
+        if !first { out.push_byte(if is_kept { ',' } else { ' ' }) }
+        first = false
+        let piece = Block { kind: .Text, node: block }
+        if is_kept { push_text_block(mut out, piece) } else { push_part(mut out, piece) }
+    }
+    out.push_byte(if is_kept { ']' } else { '"' })
+    out.push_byte('}')
+}
+
+/// The blocks of a message without those nobody knows.
+priv fn read_blocks(content: std.json.DocNode) -> Vec<Block> from { content } {
+    let blocks: Vec<Block> = Vec.with_capacity(content.len())
+    let items = content.elems()
+    while items.next(content) is .Some(node) {
+        let kind = gateway.messages_schema.kind_of(node)
+        if kind == .Unknown { continue }
+        blocks.push(Block { kind, node })
+    }
+    blocks
+}
+
+priv fn change(mut c: Changes, block: std.json.DocNode, is_added: bool) needs { std.sys.Random } {
+    let name = changed_name(block)
+    let .Some(tool) = block.get("tool") else { return }
+    let definition = tool.get("definition")
+    let is_defined = definition is .Some(_) && gateway.messages.says(tool, "type", "tool_definition")
+    if is_added && !is_defined {
+        let at = c.surfaced.add(move name)
+        while c.is_surfaced.len() <= at { c.is_surfaced.push(false) }
+        c.is_surfaced[at] = true
+        return
+    }
+    if !is_added {
+        if c.surfaced.find(name) is .Some(at) { c.is_surfaced[at] = false }
+        if c.inline.find(name) is .Some(at) { c.definitions[c.places[at]] = .None }
+        return
+    }
+    let .Some(node) = definition else { return }
+    let at = c.inline.add(move name)
+    if at < c.places.len() && c.definitions[c.places[at]] is .Some(_) {
+        // Defined again, it keeps its place.
+        c.definitions[c.places[at]] = .Some(define(node))
+        return
+    }
+    while c.places.len() <= at { c.places.push(0) }
+    c.places[at] = c.definitions.len()
+    c.definitions.push(.Some(define(node)))
+}
+
+priv fn push_message(mut out: std.bytes.Bytes, message: std.json.DocNode, mut w: Work, mut entropy: gateway.ids.Entropy) needs { std.sys.Random } fails { gateway.messages.Fault } {
+    let role = if message.get("role") is .Some(name) { name.as_str() ?? "" } else { "" }
+    let .Some(content) = message.get("content") else { return }
+    let is_list = content.is_array()
+    let blocks: Vec<Block> = if is_list { read_blocks(content) } else { [] }
+    for block in blocks { if is_note(block) { change(mut w.changes, block.node, block.kind == .Added) } }
+    if role == "tool" {
+        open_message(mut out, role, mut w)
+        if is_list { push_nested(mut out, w.is_marked) { mut inner => push_blocks(mut inner, blocks) } } else { gateway.completion.push_value(mut out, content) }
+        member(mut out, "tool_call_id", message.get("tool_call_id"))
+        out.push_byte('}')
+        return
+    }
+    if role == "function" {
+        open_message(mut out, "tool", mut w)
+        if is_list { push_blocks(mut out, blocks) } else { gateway.completion.push_value(mut out, content) }
+        if message.get("tool_call_id") is .Some(_) {
+            member(mut out, "tool_call_id", message.get("tool_call_id"))
+        } else if w.first_waiting < w.waiting.len() {
+            out.push_str(",\"tool_call_id\":")
+            out.push_str(w.waiting[w.first_waiting])
+            w.first_waiting += 1
+        } else {
+            member(mut out, "tool_call_id", message.get("name"))
+        }
+        out.push_byte('}')
+        return
+    }
+    let is_assistant = role == "assistant"
+    if is_assistant && (message.get("tool_calls") is .Some(_) || message.get("function_call") is .Some(_)) {
+        open_message(mut out, role, mut w)
+        if is_list { push_blocks(mut out, blocks) } else { gateway.completion.push_value(mut out, content) }
+        push_openai_calls(mut out, message, mut w, mut entropy)
+        return
+    }
+    if !is_list {
+        open_message(mut out, role, mut w)
+        gateway.completion.push_value(mut out, content)
+        out.push_byte('}')
+        return
+    }
+    if is_assistant && blocks.any({ block => block.kind == .ToolUse }) {
+        push_calling(mut out, blocks, mut w)
+        return
+    }
+    if role == "user" && blocks.any({ block => block.kind == .ToolResult }) {
+        push_results(mut out, blocks, mut w)?
+        return
+    }
+    push_plain(mut out, role, blocks, mut w)?
+}
+
+/// Appends as a JSON text what `write` appends as JSON.
+priv fn push_nested(mut out: std.bytes.Bytes, is_marked: bool, write: (mut std.bytes.Bytes) -> ()) {
+    let inner = std.bytes.Bytes.new()
+    write(mut inner)
+    gateway.messages.settle(mut inner, 0, is_marked)
+    gateway.js.push_bytes(mut out, inner)
+}
+
+/// The calls of a message in OpenAI's own format, or its old one.
+priv fn push_openai_calls(mut out: std.bytes.Bytes, message: std.json.DocNode, mut w: Work, mut entropy: gateway.ids.Entropy) needs { std.sys.Random } {
+    out.push_str(",\"tool_calls\":[")
+    if message.get("tool_calls") is .Some(calls) {
+        let first = true
+        let items = calls.elems()
+        while items.next(calls) is .Some(call) {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("{\"id\":")
+            push(mut out, call.get("id"))
+            out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+            if call.get("function") is .Some(function) {
+                push(mut out, function.get("name"))
+                member(mut out, "arguments", function.get("arguments"))
+            }
+            out.push_str("}}")
+        }
+    } else if message.get("function_call") is .Some(function) {
+        let id = if function.get("id") is .Some(given) { gateway.completion.printed(given) } else { "\"call_${gateway.ids.uuid(mut entropy)}\"" }
+        out.push_str("{\"id\":")
+        out.push_str(id)
+        w.waiting.push(move id)
+        out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+        push(mut out, function.get("name"))
+        out.push_str(",\"arguments\":")
+        if function.get("arguments") is .Some(arguments) {
+            if arguments.is_str() {
+                gateway.completion.push_value(mut out, arguments)
+            } else {
+                push_nested(mut out, w.is_marked) { mut inner => push_record(mut inner, arguments) }
+            }
+        }
+        out.push_str("}}")
+    }
+    out.push_str("]}")
+}
+
+/// An assistant's turn that calls tools.
+priv fn push_calling(mut out: std.bytes.Bytes, blocks: Vec<Block>, mut w: Work) needs { std.sys.Random } {
+    open_message(mut out, "assistant", mut w)
+    push_joined(mut out, blocks)
+    out.push_str(",\"tool_calls\":[")
+    let first = true
+    for block in blocks {
+        if block.kind != .ToolUse { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"id\":")
+        push(mut out, block.node.get("id"))
+        out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+        push(mut out, block.node.get("name"))
+        out.push_str(",\"arguments\":")
+        if block.node.get("input") is .Some(input) { push_nested(mut out, w.is_marked) { mut inner => push_record(mut inner, input) } }
+        out.push_str("}}")
+    }
+    out.push_byte(']')
+    push_native(mut out, server_blocks(blocks))
+    push_thinking(mut out, blocks)
+    out.push_byte('}')
+}
+
+/// Everything else: texts, pictures, documents, and turns without a call.
+priv fn push_plain(mut out: std.bytes.Bytes, role: str, blocks: Vec<Block>, mut w: Work) needs { std.sys.Random } fails { gateway.messages.Fault } {
+    let is_assistant = role == "assistant"
+    let count: u64 = 0
+    let only_text = true
+    let any_marker = false
+    for block in blocks {
+        if is_response_only(block.kind) { continue }
+        count += 1
+        if is_text(block) { any_marker = any_marker || has_marker(block.node) } else { only_text = false }
+    }
+    let native: Vec<Block> = if is_assistant { server_blocks(blocks) } else { [] }
+    if count == 0 {
+        // A turn that only searched still has to reach Anthropic.
+        if native.len() == 0 { return }
+        open_message(mut out, role, mut w)
+        out.push_str("\"\"")
+        push_native(mut out, native)
+        out.push_byte('}')
+        return
+    }
+    open_message(mut out, role, mut w)
+    if only_text && !any_marker {
+        push_joined(mut out, blocks)
+    } else {
+        out.push_byte('[')
+        let first = true
+        for block in blocks {
+            if is_response_only(block.kind) { continue }
+            if !first { out.push_byte(',') }
+            first = false
+            match block.kind {
+                .Image => push_picture(mut out, block.node.get("source")),
+                .Document => push_document(mut out, block.node)?,
+                _ => push_block(mut out, block),
+            }
+        }
+        out.push_byte(']')
+    }
+    push_native(mut out, native)
+    if is_assistant { push_thinking(mut out, blocks) }
+    out.push_byte('}')
+}
+
+/// Blocks only an answer has. Chats have no place for them in a message's content.
+priv fn is_response_only(kind: gateway.messages_schema.Kind) -> bool {
+    kind == .Thinking || kind == .Redacted || kind == .ServerToolUse || kind == .SearchResult || kind == .FetchResult || kind == .ToolSearchResult
+}
+
+// ---------------------------------------------------------------------------
+// Pictures and documents
+// ---------------------------------------------------------------------------
+
+/// `anthropicImageSourceToOpenAIPart`, also for sources nobody has checked.
+priv fn push_picture(mut out: std.bytes.Bytes, source: Option<std.json.DocNode>) {
+    out.push_str("{\"type\":\"image_url\",\"image_url\":{")
+    if source is .Some(node) {
+        if gateway.messages.says(node, "type", "base64") {
+            out.push_str("\"url\":\"data:")
+            gateway.messages.push_as_text(mut out, node.get("media_type"))
+            out.push_str(";base64,")
+            gateway.messages.push_as_text(mut out, node.get("data"))
+            out.push_byte('"')
+        } else if node.get("url") is .Some(url) {
+            out.push_str("\"url\":")
+            gateway.completion.push_value(mut out, url)
+        }
+    }
+    out.push_str("}}")
+}
+
+/// `documentBlockToFilePart`. Only documents sent inline are taken: a provider would fetch the others itself.
+priv fn push_document(mut out: std.bytes.Bytes, block: std.json.DocNode) fails { gateway.messages.Fault } {
+    let .Some(source) = block.get("source") else { return }
+    let data = gateway.messages.text_in(source, "data")
+    let media = gateway.messages.text_in(source, "media_type")
+    let is_base64 = gateway.messages.says(source, "type", "base64") && media is .Some(_)
+    if data is .None || !(is_base64 || gateway.messages.says(source, "type", "text")) {
+        let kind = if source.get("type") is .Some(name) { name.as_str() ?? "" } else { "" }
+        fail gateway.messages.Fault {
+            status: 400
+            message: "Document source type \"$kind\" is not supported. Send the document inline with a \"base64\" or \"text\" source."
+        }
+    }
+    out.push_str("{\"type\":\"file\",\"file\":{")
+    if gateway.completion.is_truthy(block.get("title")) {
+        out.push_str("\"filename\":")
+        push(mut out, block.get("title"))
+        out.push_byte(',')
+    }
+    out.push_str("\"file_data\":\"data:")
+    if data is .Some(bytes) {
+        if is_base64 {
+            if media is .Some(name) { gateway.messages.push_escaped(mut out, name.as_str_bytes() ?? []) }
+            out.push_str(";base64,")
+            gateway.messages.push_escaped(mut out, bytes.as_str_bytes() ?? [])
+        } else {
+            out.push_str("text/plain;base64,")
+            out.push_str(std.enc.base64_str(std.bytes.of_str(gateway.halves.joined(bytes.as_str() ?? "")), .Standard))
+        }
+    }
+    out.push_str("\"}}")
+}
+
+// ---------------------------------------------------------------------------
+// Results of tools
+// ---------------------------------------------------------------------------
+
+/// A user's turn that answers calls: one message for each call, then the rest of the turn.
+priv fn push_results(mut out: std.bytes.Bytes, blocks: Vec<Block>, mut w: Work) needs { std.sys.Random } fails { gateway.messages.Fault } {
+    let ids = gateway.messages.Names.new()
+    // Where the next block with the same id is, for each block. Most ids have one.
+    let next: Vec<u64> = Vec.filled(blocks.len(), std.u64.MAX)
+    let firsts: Vec<u64> = []
+    let lasts: Vec<u64> = []
+    for i in 0..blocks.len() {
+        if blocks[i].kind != .ToolResult { continue }
+        let id = if blocks[i].node.get("tool_use_id") is .Some(name) { name.as_str() ?? "" } else { "" }
+        let at = ids.add(move id)
+        if at == firsts.len() {
+            firsts.push(i)
+            lasts.push(i)
+        } else {
+            next[lasts[at]] = i
+            lasts[at] = i
+        }
+    }
+    for first in firsts {
+        let group: Vec<std.json.DocNode> = []
+        let at = first
+        while at < blocks.len() {
+            let node = blocks[at].node
+            group.push(node)
+            at = next[at]
+        }
+        push_result(mut out, group, mut w)?
+    }
+    let has_document = false
+    let has_picture = false
+    let has_words = false
+    let any_marker = false
+    for block in blocks {
+        if block.kind == .Document { has_document = true }
+        if block.kind == .Image { has_picture = true }
+        if is_text(block) {
+            any_marker = any_marker || has_marker(block.node)
+            has_words = has_words || !is_silent(block)
+        }
+    }
+    if !has_document && !has_picture && !any_marker {
+        if !has_words { return }
+        open_message(mut out, "user", mut w)
+        push_joined(mut out, blocks)
+        out.push_byte('}')
+        return
+    }
+    open_message(mut out, "user", mut w)
+    out.push_byte('[')
+    let first = true
+    for block in blocks {
+        let is_used = block.kind == .Document || block.kind == .Image || (is_text(block) && !(has_document && is_silent(block)))
+        if !is_used { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        match block.kind {
+            .Document => push_document(mut out, block.node)?,
+            .Image => push_picture(mut out, block.node.get("source")),
+            _ => push_text_block(mut out, block),
+        }
+    }
+    out.push_str("]}")
+}
+
+/// Whether a part of a result is a picture (`isAnthropicImageBlock`). Parts of results are not checked before.
+priv fn is_picture(part: std.json.DocNode) -> bool {
+    if !gateway.messages.says(part, "type", "image") { return false }
+    let .Some(source) = part.get("source") else { return false }
+    gateway.messages.says(source, "type", "base64") || gateway.messages.says(source, "type", "url")
+}
+
+/// The results of one call as one message.
+priv fn push_result(mut out: std.bytes.Bytes, group: Vec<std.json.DocNode>, mut w: Work) fails { gateway.messages.Fault } {
+    let has_picture = false
+    let has_references = false
+    // JSON of the last marker, which ends the prefix that is cached. One of a part is sent as it came.
+    let marker = std.bytes.Bytes.new()
+    for result in group {
+        let content = result.get("content")
+        if content is .Some(parts) && parts.is_array() {
+            let items = parts.elems()
+            while items.next(parts) is .Some(part) {
+                has_picture = has_picture || is_picture(part)
+                has_references = has_references || gateway.messages.says(part, "type", "tool_reference")
+                if gateway.completion.present(part, "cache_control") is .Some(found) {
+                    marker.clear()
+                    if gateway.completion.is_truthy(.Some(found)) { member(mut marker, "tool_result_cache_control", .Some(found)) }
+                }
+            }
+        }
+        if result.get("cache_control") is .Some(_) {
+            marker.clear()
+            push_marker(mut marker, result, "tool_result_cache_control")
+        }
+    }
+    open_message(mut out, "tool", mut w)
+    if has_picture { push_result_parts(mut out, group, w.is_marked)? } else { push_result_text(mut out, group, w.is_marked) }
+    if group.len() > 0 { member(mut out, "tool_call_id", group[0].get("tool_use_id")) }
+    if has_references {
+        out.push_str(",\"anthropic_native_blocks\":[")
+        let first = true
+        for result in group {
+            let .Some(parts) = result.get("content") else { continue }
+            let items = parts.elems()
+            while items.next(parts) is .Some(part) {
+                if !gateway.messages.says(part, "type", "tool_reference") { continue }
+                if !first { out.push_byte(',') }
+                first = false
+                gateway.completion.push_value(mut out, part)
+            }
+        }
+        out.push_byte(']')
+    }
+    out.push_bytes(marker)
+    out.push_byte('}')
+}
+
+/// Results without a picture as one text, lists of parts as their JSON without markers.
+priv fn push_result_text(mut out: std.bytes.Bytes, group: Vec<std.json.DocNode>, is_marked: bool) {
+    let inner = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..group.len() {
+        if i > 0 { out.push_str("\\n") }
+        let .Some(content) = group[i].get("content") else {
+            out.push_str("[]")
+            continue
+        }
+        if content.is_str() {
+            gateway.messages.push_escaped(mut out, content.as_str_bytes() ?? [])
+            continue
+        }
+        inner.clear()
+        inner.push_byte('[')
+        let first = true
+        let parts = content.elems()
+        while parts.next(content) is .Some(part) {
+            if !first { inner.push_byte(',') }
+            first = false
+            push_unmarked(mut inner, part)
+        }
+        inner.push_byte(']')
+        gateway.messages.settle(mut inner, 0, is_marked)
+        gateway.messages.push_escaped(mut out, inner)
+    }
+    out.push_byte('"')
+}
+
+/// Appends a part of a result without its `cache_control`.
+priv fn push_unmarked(mut out: std.bytes.Bytes, part: std.json.DocNode) {
+    if part.get("cache_control") is .None {
+        gateway.completion.push_value(mut out, part)
+        return
+    }
+    if !gateway.completion.is_regular(part) {
+        let fields = fields_of(part)
+        gateway.value.drop_key(mut fields, "cache_control")
+        gateway.value.push(mut out, .Object(move fields))
+        return
+    }
+    out.push_byte('{')
+    let first = true
+    let fields = part.fields()
+    while fields.next(part) is .Some(field) {
+        if field.key_eq("cache_control") { continue }
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        gateway.completion.push_value(mut out, field.value)
+    }
+    out.push_byte('}')
+}
+
+/// `toolResultToOpenAIParts` for all results of a call: a picture only survives as a part.
+priv fn push_result_parts(mut out: std.bytes.Bytes, group: Vec<std.json.DocNode>, is_marked: bool) fails { gateway.messages.Fault } {
+    out.push_byte('[')
+    let first = true
+    for result in group {
+        let .Some(content) = result.get("content") else { continue }
+        if content.is_str() {
+            if content.len() == 0 { continue }
+            if !first { out.push_byte(',') }
+            first = false
+            push_words(mut out, content)
+            continue
+        }
+        let parts = content.elems()
+        while parts.next(content) is .Some(part) {
+            if part.is_null() { fail gateway.messages.no_property("type") }
+            if !first { out.push_byte(',') }
+            first = false
+            if is_picture(part) {
+                push_picture(mut out, part.get("source"))
+            } else if gateway.messages.says(part, "type", "text") && gateway.messages.text_in(part, "text") is .Some(text) {
+                push_words(mut out, text)
+            } else {
+                out.push_str("{\"type\":\"text\",\"text\":")
+                push_nested(mut out, is_marked) { mut inner => gateway.completion.push_value(mut inner, part) }
+                out.push_byte('}')
+            }
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn push_words(mut out: std.bytes.Bytes, text: std.json.DocNode) {
+    out.push_str("{\"type\":\"text\",\"text\":")
+    gateway.completion.push_value(mut out, text)
+    out.push_byte('}')
+}
+
+// ---------------------------------------------------------------------------
+// What only Anthropic understands
+// ---------------------------------------------------------------------------
+
+/// The blocks of Anthropic's own tools that can be sent back: calls of tools the gateway knows, with their
+/// results. Not those the gateway rebuilt from another provider's citations (`collectServerToolBlocks`).
+priv fn server_blocks(blocks: Vec<Block>) -> Vec<Block> needs { std.sys.Random } {
+    if !blocks.any({ block => block.kind == .ServerToolUse }) { return [] }
+    let calls = gateway.messages.Names.new()
+    for block in blocks {
+        if block.kind != .ServerToolUse { continue }
+        let name = name_of(block.node)
+        if name == "web_search" || name == "web_fetch" || name.starts_with("tool_search_tool") { let _ = calls.add(id_of(block)) }
+    }
+    let rebuilt = gateway.messages.Names.new()
+    for block in blocks { if block.kind == .SearchResult && calls.find(id_of(block)) is .Some(_) && is_rebuilt(block.node) { let _ = rebuilt.add(id_of(block)) } }
+    let kept: Vec<Block> = []
+    for i in 0..blocks.len() {
+        let block = blocks[i]
+        if block.kind != .ServerToolUse && block.kind != .SearchResult && block.kind != .FetchResult && block.kind != .ToolSearchResult { continue }
+        let id = id_of(block)
+        if calls.find(id) is .Some(_) && rebuilt.find(id) is .None { kept.push(block) }
+    }
+    kept
+}
+
+/// The id of a call, or the one of the call that a result is for.
+priv fn id_of(block: Block) -> str {
+    let id = block.node.get(if block.kind == .ServerToolUse { "id" } else { "tool_use_id" })
+    if id is .Some(node) { node.as_str() ?? "" } else { "" }
+}
+
+/// Whether a result has an entry without Anthropic's sealed content (`isSynthesizedWebSearchResult`).
+priv fn is_rebuilt(result: std.json.DocNode) -> bool {
+    let .Some(content) = result.get("content") else { return false }
+    let items = content.elems()
+    while items.next(content) is .Some(entry) { if gateway.messages.says(entry, "encrypted_content", "") { return true } }
+    false
+}
+
+priv fn push_native(mut out: std.bytes.Bytes, blocks: Vec<Block>) {
+    if blocks.len() == 0 { return }
+    out.push_str(",\"anthropic_native_blocks\":")
+    push_blocks(mut out, blocks)
+}
+
+/// The signed thinking of a turn, for the provider that signed it (`collectThinkingDetails`).
+priv fn push_thinking(mut out: std.bytes.Bytes, blocks: Vec<Block>) {
+    let first = true
+    for i in 0..blocks.len() {
+        let is_open = blocks[i].kind == .Thinking
+        if !is_open && blocks[i].kind != .Redacted { continue }
+        let .Some(opaque) = blocks[i].node.get(if is_open { "signature" } else { "data" }) else { continue }
+        if opaque.len() == 0 { continue }
+        out.push_str(if first { ",\"reasoning_details\":[" } else { "," })
+        first = false
+        if is_open {
+            out.push_str("{\"type\":\"reasoning.text\"")
+            member(mut out, "text", blocks[i].node.get("thinking"))
+            out.push_str(",\"signature\":\"")
+        } else {
+            out.push_str("{\"type\":\"reasoning.encrypted\",\"data\":\"")
+        }
+        // Anthropic's own signatures go out without its name, so one without a name is Anthropic's.
+        let bytes: [u8] = opaque.as_str_bytes() ?? []
+        if !gateway.messages.is_sealed(bytes) { out.push_str("anthropic:") }
+        gateway.messages.push_escaped(mut out, bytes)
+        out.push_str("\",\"format\":\"")
+        out.push_str(gateway.messages.THINKING_FORMAT)
+        out.push_str("\",\"block_index\":")
+        out.push_u64(i)
+        out.push_byte('}')
+    }
+    if !first { out.push_byte(']') }
+}
+
+/// Whether the client marked anything for a cache.
+priv fn has_markers(root: std.json.DocNode) -> bool {
+    for key in ["tools", "system"] { if root.get(key) is .Some(list) && marks_any(list, false) { return true } }
+    let .Some(messages) = root.get("messages") else { return false }
+    let items = messages.elems()
+    while items.next(messages) is .Some(message) { if message.get("content") is .Some(content) && marks_any(content, true) { return true } }
+    false
+}
+
+/// `has_changes` when the items are blocks, whose tool definitions count as well.
+priv fn marks_any(list: std.json.DocNode, has_changes: bool) -> bool {
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        if has_marker(item) { return true }
+        let kind = gateway.messages_schema.kind_of(item)
+        if !has_changes || (kind != .Added && kind != .Removed) { continue }
+        let .Some(tool) = item.get("tool") else { continue }
+        if gateway.messages.says(tool, "type", "tool_definition") && tool.get("definition") is .Some(definition) && has_marker(definition) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+priv fn push_tools(mut out: std.bytes.Bytes, root: std.json.DocNode, c: Changes) needs { std.sys.Random } {
+    let from = out.len()
+    out.push_str(",\"tools\":[")
+    let begin = out.len()
+    let declared = gateway.messages.Names.new()
+    let has_inline = c.definitions.any({ definition => definition is .Some(_) })
+    if root.get("tools") is .Some(tools) {
+        let items = tools.elems()
+        while items.next(tools) is .Some(tool) {
+            if has_inline { let _ = declared.add(name_of(tool)) }
+            push_tool(mut out, tool, c, begin)
+        }
+    }
+    for definition in c.definitions {
+        let .Some(tool) = definition else { continue }
+        if declared.find(tool.name) is .Some(_) { continue }
+        if out.len() > begin { out.push_byte(',') }
+        out.push_bytes(tool.head)
+        if tool.loads_late && !is_loaded(c, tool.name) { out.push_str(LATE) }
+        out.push_bytes(tool.tail)
+        out.push_byte('}')
+    }
+    if out.len() == begin {
+        out.truncate(from)
+        return
+    }
+    out.push_byte(']')
+    let .Some(choice) = root.get("tool_choice") else { return }
+    let kind = if gateway.messages.text_in(choice, "type") is .Some(name) { name.as_str() ?? "" } else { "" }
+    match kind {
+        "auto" => out.push_str(",\"tool_choice\":\"auto\""),
+        "any" => out.push_str(",\"tool_choice\":\"required\""),
+        "none" => out.push_str(",\"tool_choice\":\"none\""),
+        "tool" => {
+            out.push_str(",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":")
+            push(mut out, choice.get("name"))
+            out.push_str("}}")
+        },
+        _ => return,
+    }
+    if kind != "none" && choice.get("disable_parallel_tool_use") is .Some(alone) && (alone.as_bool() ?? false) { out.push_str(",\"parallel_tool_calls\":false") }
+}
+
+/// Appends a tool, behind a comma unless the list begins at the end of `out`. Tools of Anthropic's own that chats
+/// have no name for are left out.
+priv fn push_tool(mut out: std.bytes.Bytes, tool: std.json.DocNode, c: Changes, begin: u64) {
+    let is_custom = gateway.messages_schema.is_custom_tool(tool)
+    let is_search = !is_custom && gateway.messages_schema.is_search_tool(tool)
+    let is_web = !is_custom && !is_search && gateway.messages_schema.begins(tool, "web_search")
+    let is_fetch = !is_custom && !is_search && gateway.messages_schema.begins(tool, "web_fetch_")
+    if !is_custom && !is_search && !is_web && !is_fetch { return }
+    if out.len() > begin { out.push_byte(',') }
+    if is_custom {
+        push_custom_head(mut out, tool)
+        if loads_late(tool) && !is_loaded(c, name_of(tool)) { out.push_str(LATE) }
+        push_custom_tail(mut out, tool)
+    } else if is_search {
+        out.push_str("{\"type\":\"tool_search\"")
+        member(mut out, "tool_search_type", tool.get("type"))
+        if gateway.completion.is_truthy(tool.get("name")) { member(mut out, "name", tool.get("name")) }
+    } else if is_web {
+        out.push_str("{\"type\":\"web_search\"")
+        member(mut out, "max_uses", tool.get("max_uses"))
+        if tool.get("user_location") is .Some(place) {
+            out.push_str(",\"user_location\":")
+            push_known(mut out, place, ["type", "city", "region", "country", "timezone"])
+        }
+        for key in ["allowed_domains", "blocked_domains"] { member(mut out, key, tool.get(key)) }
+    } else {
+        out.push_str("{\"type\":\"web_fetch\"")
+        member(mut out, "web_fetch_type", tool.get("type"))
+        for key in ["name", "max_uses", "allowed_domains", "blocked_domains"] { member(mut out, key, tool.get(key)) }
+        if tool.get("citations") is .Some(citations) {
+            out.push_str(",\"citations\":")
+            push_known(mut out, citations, ["enabled"])
+        }
+        member(mut out, "max_content_tokens", tool.get("max_content_tokens"))
+    }
+    out.push_byte('}')
+}
+
+/// Appends an object with only the fields the schema names.
+priv fn push_known(mut out: std.bytes.Bytes, node: std.json.DocNode, keys: [str]) {
+    let from = out.len()
+    for key in keys { member(mut out, key, node.get(key)) }
+    if out.len() == from { out.push_byte('{') } else { out.set(from, '{') }
+    out.push_byte('}')
+}
+
+priv const LATE: str = ",\"defer_loading\":true"
+
+priv fn loads_late(tool: std.json.DocNode) -> bool { tool.get("defer_loading") is .Some(later) && (later.as_bool() ?? false) }
+
+/// Whether the client announced the tool in the conversation, which loads it.
+priv fn is_loaded(c: Changes, name: str) -> bool { if c.surfaced.find(name) is .Some(at) { c.is_surfaced[at] } else { false } }
+
+/// A tool of the client's up to [[LATE]].
+priv fn push_custom_head(mut out: std.bytes.Bytes, tool: std.json.DocNode) {
+    out.push_str("{\"type\":\"function\",\"function\":{\"name\":")
+    push(mut out, tool.get("name"))
+    member(mut out, "description", tool.get("description"))
+    out.push_str(",\"parameters\":")
+    if tool.get("input_schema") is .Some(schema) { push_record(mut out, schema) }
+    member(mut out, "strict", tool.get("strict"))
+    out.push_byte('}')
+}
+
+/// The rest of it, without the closing brace.
+priv fn push_custom_tail(mut out: std.bytes.Bytes, tool: std.json.DocNode) {
+    push_marker(mut out, tool)
+    member(mut out, "allowed_callers", tool.get("allowed_callers"))
+    member(mut out, "eager_input_streaming", tool.get("eager_input_streaming"))
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+/// What follows the tools: stop sequences, the format of the answer, reasoning, safeguards.
+priv fn push_settings(mut out: std.bytes.Bytes, root: std.json.DocNode, betas: [u8]) {
+    if root.get("stop_sequences") is .Some(stops) && stops.len() > 0 {
+        out.push_str(",\"stop\":[")
+        // Chats take four. More were ignored before, so they still are.
+        for i in 0..std.num.min(stops.len(), 4) {
+            if i > 0 { out.push_byte(',') }
+            push(mut out, stops.at(i))
+        }
+        out.push_byte(']')
+    }
+    let effort: Option<std.json.DocNode> = .None
+    if root.get("output_config") is .Some(output) {
+        effort = output.get("effort")
+        if output.get("format") is .Some(format) && gateway.messages.says(format, "type", "json_schema") && format.get("schema") is .Some(schema) {
+            out.push_str(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"response\",\"schema\":")
+            push_record(mut out, schema)
+            out.push_str("}}")
+        }
+    }
+    push_reasoning(mut out, root.get("thinking"), effort)
+    if root.get("safeguards") is .Some(safeguards) { push_safeguards(mut out, safeguards, betas) }
+}
+
+/// `mapAnthropicThinkingToReasoning`.
+priv fn push_reasoning(mut out: std.bytes.Bytes, thinking: Option<std.json.DocNode>, effort: Option<std.json.DocNode>) {
+    let kind = ""
+    if thinking is .Some(node) {
+        if gateway.messages.text_in(node, "type") is .Some(name) { kind = name.as_str() ?? "" }
+        if kind == "enabled" && node.get("budget_tokens") is .Some(budget) {
+            out.push_str(",\"reasoning\":{\"max_tokens\":")
+            gateway.completion.push_value(mut out, budget)
+            out.push_byte('}')
+            return
+        }
+    }
+    if effort is .Some(level) {
+        out.push_str(",\"reasoning\":{\"effort\":")
+        gateway.completion.push_value(mut out, level)
+        out.push_byte('}')
+    } else if kind == "adaptive" || kind == "enabled" {
+        out.push_str(",\"reasoning\":{\"effort\":\"high\"}")
+    } else if kind == "disabled" {
+        out.push_str(",\"reasoning_effort\":\"none\"")
+    }
+}
+
+/// `extractAnthropicSafeguards`: Claude Code's reviews and the betas that belong to them, both or neither.
+priv fn push_safeguards(mut out: std.bytes.Bytes, safeguards: std.json.DocNode, betas: [u8]) {
+    if safeguards.len() == 0 { return }
+    let names = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at <= betas.len() {
+        let end = std.bytes.find_byte(betas, at, betas.len(), ',')
+        let name = gateway.completion.trimmed(betas[at..end])
+        if is_safeguard_beta(name) {
+            if !names.is_empty() { names.push_byte(',') }
+            gateway.js.push_bytes(mut names, name)
+        }
+        at = end + 1
+    }
+    if names.is_empty() { return }
+    out.push_str(",\"anthropic_safeguards\":{\"safeguards\":[")
+    let first = true
+    let items = safeguards.elems()
+    while items.next(safeguards) is .Some(item) {
+        if !first { out.push_byte(',') }
+        first = false
+        push_open(mut out, item, ["type"])
+    }
+    out.push_str("],\"betas\":[")
+    out.push_bytes(names)
+    out.push_str("]}")
+}
+
+/// `/^(?:dangerous-tool-use|auto-mode-classifier)-\d{4}-\d{2}-\d{2}$/`.
+pub fn is_safeguard_beta(name: [u8]) -> bool {
+    let from: u64 = if std.bytes.starts_with(name, "dangerous-tool-use-") { 19 } else if std.bytes.starts_with(name, "auto-mode-classifier-") { 21 } else { return false }
+    if name.len() != from + 10 { return false }
+    for i in 0u64..10 {
+        let c = name[from + i]
+        if i == 4 || i == 7 { if c != '-' { return false } } else if c < '0' || c > '9' { return false }
+    }
+    true
+}

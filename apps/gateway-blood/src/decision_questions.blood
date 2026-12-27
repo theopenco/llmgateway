@@ -1,0 +1,292 @@
+/// Typed questions in the shape providers take that want them under names, and their answers back
+/// (`packages/actions/src/decision-questions.ts`).
+namespace gateway.decision_questions
+
+/// Who is asked: a provider that speaks System One, or Gemini.
+@derive(Copy, Eq, Show)
+pub enum Format { SystemOne, Gemini }
+
+pub struct Choice {
+    /// A text or a boolean.
+    pub value: gateway.value.Value,
+    pub description: Option<str> = .None,
+}
+
+pub struct Level {
+    pub label: str,
+    pub description: Option<str> = .None,
+}
+
+pub enum Kind {
+    Predicate,
+    Choice(Vec<Choice>),
+    /// From the lowest level to the highest.
+    Score(Vec<Level>),
+}
+
+pub struct Question {
+    pub name: Option<str> = .None,
+    pub instructions: str,
+    pub kind: Kind,
+}
+
+/// A choice under the name the provider knows it by.
+priv struct Slot {
+    value: gateway.value.Value,
+    key: str,
+    description: gateway.value.Value,
+}
+
+/// `description ? `${label}: ${description}` : label`.
+priv fn described(label: str, description: Option<str>) -> str { if description is .Some(text) && !text.is_empty() { "$label: $text" } else { label.clone() } }
+
+priv fn key_of(value: gateway.value.Value) -> str {
+    match value {
+        .Text(text) => text.clone(),
+        .Bool(on) => if on { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+/// `choiceOptions`.
+priv fn slots(choices: Vec<Choice>, format: Format) -> Vec<Slot> fails { gateway.auth.Refusal } {
+    let keys: Vec<str> = []
+    let collides = false
+    let repeats = false
+    for i in 0..choices.len() {
+        let key = key_of(choices[i].value)
+        for j in 0..i {
+            if keys[j] != key { continue }
+            collides = true
+            if (choices[j].value is .Bool(_)) == (choices[i].value is .Bool(_)) { repeats = true }
+        }
+        keys.push(key)
+    }
+    if repeats || (format is .SystemOne && collides) { fail gateway.auth.Refusal { status: 400, message: "Choice values must be unique for this model." } }
+    let by_place = format is .Gemini && (collides || keys.any({ key => !is_plain(key) }))
+    let found: Vec<Slot> = Vec.with_capacity(choices.len())
+    for i in 0..choices.len() {
+        let value = choices[i].value.clone()
+        if by_place {
+            let label = gateway.value.to_json(value).into_str_lossy()
+            found.push(Slot { value, key: "c$i", description: .Text(described(label, choices[i].description)) })
+            continue
+        }
+        let description: gateway.value.Value = if choices[i].description is .Some(text) { .Text(text.clone()) } else if format is .Gemini { .Text("") } else { .Null }
+        found.push(Slot { value, key: keys[i].clone(), description })
+    }
+    found
+}
+
+/// Whether Gemini takes the text as a name: not empty nor long, no space around it, and no other than plain spaces in it.
+priv fn is_plain(key: str) -> bool {
+    if key.is_empty() || gateway.halves.len(key) > 128 { return false }
+    if key.starts_with(" ") || key.ends_with(" ") { return false }
+    for c in key.chars() {
+        let code: u32 = c
+        if code < 32 || (code >= 127 && code <= 160) { return false }
+        if code == 0x1680 || (code >= 0x2000 && code <= 0x200a) || code == 0x2028 || code == 0x2029 || code == 0x202f || code == 0x205f || code == 0x3000 || code == 0xfeff { return false }
+    }
+    true
+}
+
+/// `toKeyedQuestion`.
+pub fn to_keyed(question: Question, format: Format) -> gateway.value.Value fails { gateway.auth.Refusal } {
+    let instructions = gateway.value.named("instructions", .Text(question.instructions.clone()))
+    match question.kind {
+        .Predicate => .Object([gateway.value.named("type", .Text("noul")), instructions]),
+        .Choice(choices) => {
+            let criteria: Vec<gateway.value.Field> = []
+            for slot in slots(choices, format)? { criteria.push(gateway.value.named(slot.key, slot.description.clone())) }
+            .Object([gateway.value.named("type", .Text("choice")), instructions, gateway.value.named("criteria", .Object(move criteria))])
+        },
+        .Score(levels) => {
+            let criteria: Vec<gateway.value.Value> = []
+            for level in levels { criteria.push(.Text(described(level.label, level.description))) }
+            .Object([gateway.value.named("type", .Text("score")), instructions, gateway.value.named("criteria", .List(move criteria))])
+        },
+    }
+}
+
+/// `toGeminiQuestions`.
+pub fn to_gemini(questions: Vec<Question>) -> gateway.value.Value fails { gateway.auth.Refusal } {
+    let found: Vec<gateway.value.Field> = Vec.with_capacity(questions.len())
+    for i in 0..questions.len() { found.push(gateway.value.named("q$i", to_keyed(questions[i], .Gemini)?)) }
+    .Object(move found)
+}
+
+// Names
+
+/// Names and where each is first, for as many as a request may bring.
+pub struct Names { priv sorted: Vec<(str, u64)> }
+
+pub fn Names.of(move names: Vec<(str, u64)>) -> Names {
+    let sorted = names
+    sorted.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    Names { sorted }
+}
+
+pub fn Names.find(n: Names, name: str) -> Option<u64> {
+    let from: u64 = 0
+    let to = n.sorted.len()
+    while from < to {
+        let middle = from + (to - from) / 2
+        if n.sorted[middle].0 < name { from = middle + 1 } else { to = middle }
+    }
+    if from < n.sorted.len() && n.sorted[from].0 == name { .Some(n.sorted[from].1) } else { .None }
+}
+
+/// The first name, in the order they were given, that was there before.
+priv fn Names.repeated(n: Names) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 1..std.num.max(n.sorted.len(), 1) {
+        if n.sorted[i].0 != n.sorted[i - 1].0 { continue }
+        if n.sorted[i].1 < (first ?? std.u64.MAX) { first = .Some(n.sorted[i].1) }
+    }
+    first
+}
+
+/// `questionKeys`: what each question is called at a provider of System One.
+pub fn keys(questions: Vec<Question>) -> Vec<str> fails { gateway.auth.Refusal } {
+    let given: Vec<(str, u64)> = []
+    for i in 0..questions.len() { if questions[i].name is .Some(name) { given.push((name.clone(), i)) } }
+    let names = Names.of(given)
+    if names.repeated() is .Some(at) { fail gateway.auth.Refusal { status: 400, message: "Duplicate question name: ${questions[at].name.clone() ?? ""}" } }
+    let found: Vec<str> = Vec.with_capacity(questions.len())
+    for i in 0..questions.len() {
+        if questions[i].name is .Some(name) {
+            found.push(name.clone())
+            continue
+        }
+        let key: str = "question_${i + 1}"
+        while names.find(key).is_some() { key = "_$key" }
+        found.push(key)
+    }
+    found
+}
+
+// Answers
+
+/// `fromKeyedAnswers`: the answers in the order of the questions. One that says nothing of use is a refusal.
+pub fn from_keyed(value: Option<view gateway.value.Value>, questions: Vec<Question>, keys: Vec<str>, format: Format) -> gateway.value.Value {
+    let known: Vec<(str, u64)> = []
+    if value is .Some(.Object(fields)) { for i in 0..fields.len() { known.push((fields[i].key.clone(), i)) } }
+    let names = Names.of(known)
+    let found: Vec<gateway.value.Value> = Vec.with_capacity(questions.len())
+    let nothing: gateway.value.Value = .Undefined
+    for i in 0..questions.len() {
+        let given: Option<u64> = if i < keys.len() { names.find(keys[i]) } else { .None }
+        let answer: Option<gateway.value.Value> = if given is .Some(at) && value is .Some(.Object(fields)) { try answer_of(questions[i], fields[at].value, format) } else { try answer_of(questions[i], nothing, format) }
+        found.push(answer ?? refusal(questions[i]))
+    }
+    .List(move found)
+}
+
+/// `fromGeminiAnswers`.
+pub fn from_gemini(value: Option<view gateway.value.Value>, questions: Vec<Question>) -> gateway.value.Value {
+    let keys: Vec<str> = Vec.with_capacity(questions.len())
+    for i in 0..questions.len() { keys.push("q$i") }
+    from_keyed(value, questions, keys, .Gemini)
+}
+
+priv fn name_of(question: Question) -> gateway.value.Field { gateway.value.named("name", if question.name is .Some(name) { .Text(name.clone()) } else { .Null }) }
+
+priv fn refusal(question: Question) -> gateway.value.Value { .Object([gateway.value.named("type", .Text("refusal")), name_of(question)]) }
+
+/// `toDecisionAnswer`.
+priv fn answer_of(question: Question, answer: gateway.value.Value, format: Format) -> gateway.value.Value fails { gateway.auth.Refusal } {
+    let nothing: gateway.value.Value = .Undefined
+    let probabilities: view gateway.value.Value = gateway.value.get(answer, "probabilities") ?? nothing
+    match question.kind {
+        .Predicate => {
+            if !gateway.value.says(answer, "type", "noul") || !is_probability(answer, "noul") { return refusal(question) }
+            let fields: Vec<gateway.value.Field> = [
+                gateway.value.named("type", .Text("predicate")),
+                name_of(question),
+                gateway.value.named("probability", gateway.value.or_undefined(gateway.value.get(answer, "noul"))),
+            ]
+            if gateway.value.get(answer, "confidence") is .Some(.Number(x)) { fields.push(gateway.value.named("confidence", .Number(x))) }
+            .Object(move fields)
+        },
+        .Choice(choices) => {
+            let chosen = gateway.value.text_at(answer, "choice")
+            if !gateway.value.says(answer, "type", "choice") || chosen.is_none() { return refusal(question) }
+            let options = slots(choices, format)?
+            let at: Option<u64> = .None
+            for i in 0..options.len() { if at.is_none() && chosen is .Some(key) && options[i].key == key { at = .Some(i) } }
+            let .Some(place) = at else { return refusal(question) }
+            if format is .Gemini && !is_probability(probabilities, options[place].key) { return refusal(question) }
+            let shares: Vec<gateway.value.Value> = Vec.with_capacity(options.len())
+            for option in options {
+                shares.push(.Object([gateway.value.named("value", option.value.clone()), gateway.value.named("probability", .Number(share(probabilities, option.key)))]))
+            }
+            .Object([
+                gateway.value.named("type", .Text("choice")),
+                name_of(question),
+                gateway.value.named("choice", options[place].value.clone()),
+                gateway.value.named("probabilities", .List(move shares)),
+                gateway.value.named("confidence", gateway.value.or_undefined(gateway.value.get(answer, "confidence"))),
+            ])
+        },
+        .Score(levels) => {
+            let .Some(.Number(score)) = gateway.value.get(answer, "score") else { return refusal(question) }
+            if !gateway.value.says(answer, "type", "score") { return refusal(question) }
+            let is_any = false
+            let shares: Vec<gateway.value.Value> = Vec.with_capacity(levels.len())
+            for i in 0..levels.len() {
+                if is_probability(probabilities, "$i") { is_any = true }
+                shares.push(.Object([
+                    gateway.value.named("value", .Number(i.to_f64())),
+                    gateway.value.named("label", .Text(levels[i].label.clone())),
+                    gateway.value.named("probability", .Number(share(probabilities, "$i"))),
+                ]))
+            }
+            if format is .Gemini && !is_any { return refusal(question) }
+            .Object([
+                gateway.value.named("type", .Text("score")),
+                name_of(question),
+                gateway.value.named("score", .Number(score)),
+                gateway.value.named("probabilities", .List(move shares)),
+                gateway.value.named("confidence", gateway.value.or_undefined(gateway.value.get(answer, "confidence"))),
+            ])
+        },
+    }
+}
+
+priv fn is_probability(record: gateway.value.Value, key: str) -> bool { if gateway.value.get(record, key) is .Some(.Number(x)) { x >= 0.0 && x <= 1.0 } else { false } }
+
+priv fn share(probabilities: gateway.value.Value, key: str) -> f64 { if gateway.value.get(probabilities, key) is .Some(found) { number_from(found) } else { 0.0 } }
+
+/// `Number(value ?? 0)`. A list is read as the text of its items, so one with a single item counts as that.
+priv fn number_from(value: gateway.value.Value) -> f64 {
+    let at: view gateway.value.Value = value
+    let is_inside = false
+    loop {
+        match at {
+            .Undefined | .Null => return 0.0,
+            .Bool(on) => return if is_inside { std.f64.NAN } else if on { 1.0 } else { 0.0 },
+            .Number(x) => return x,
+            .Text(text) => return gateway.js.number_of(text),
+            .Object(_) => return std.f64.NAN,
+            .List(items) => {
+                if items.is_empty() { return 0.0 }
+                if items.len() > 1 { return std.f64.NAN }
+                at = items[0]
+                is_inside = true
+            },
+        }
+    }
+}
+
+/// `geminiDecisionInputTokens`. The sum also holds what was written and thought.
+pub fn gemini_input_tokens(usage: gateway.value.Value) -> Option<f64> {
+    if token_count(gateway.value.get(usage, "total_input_tokens")) is .Some(n) { return .Some(n) }
+    let .Some(total) = token_count(gateway.value.get(usage, "total_tokens")) else { return .None }
+    let output = (token_count(gateway.value.get(usage, "total_output_tokens")) ?? 0.0) + (token_count(gateway.value.get(usage, "total_thought_tokens")) ?? 0.0)
+    .Some(std.num.max(total - output, 0.0))
+}
+
+/// A number of tokens that can be billed: whole, not negative and exact.
+pub fn token_count(value: Option<view gateway.value.Value>) -> Option<f64> {
+    if value is .Some(.Number(x)) && x >= 0.0 && x <= 9_007_199_254_740_991.0 && x == x.trunc() { .Some(x) } else { .None }
+}

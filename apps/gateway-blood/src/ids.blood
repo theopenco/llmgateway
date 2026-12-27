@@ -1,0 +1,169 @@
+/// Random identifiers and the `Date` header.
+namespace gateway.ids
+
+pub const ALPHABET: [u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+priv const HEX: [u8; 16] = b"0123456789abcdef"
+priv const REFILL: u64 = 4_096
+
+/// Random bytes from the system, fetched in bulk so one request does not cost ten system calls.
+pub struct Entropy {
+    priv pool: Vec<u8> = [],
+    priv at: u64 = 0,
+}
+
+pub fn Entropy.new() -> Entropy { Entropy {} }
+
+/// The next random byte.
+pub fn Entropy.byte(mut e: Entropy) -> u8 needs { std.sys.Random } {
+    if e.at >= e.pool.len() {
+        e.pool = std.sys.Random.bytes(REFILL) catch {
+            // Identifiers that repeat would corrupt logs and rate limits, so stop instead.
+            _ => {
+                assert false
+                []
+            },
+        }
+        e.at = 0
+    }
+    let b = e.pool[e.at]
+    e.at += 1
+    b
+}
+
+/// Randomness for one TLS handshake, wiped from the pool.
+pub fn Entropy.seed(mut e: Entropy) -> [u8; 32] needs { std.sys.Random } {
+    let seed: [u8; 32] = [0; 32]
+    for i in 0u64..32 {
+        seed[i] = e.byte()
+        e.pool[e.at - 1] = 0
+    }
+    seed
+}
+
+/// Whether OpenTelemetry's `TraceIdRatioBasedSampler` takes a trace: its id, folded to 32 bits, lies below the
+/// share of all such numbers that `OTEL_SAMPLE_RATE` asks for.
+pub fn is_sampled(below: u64, trace_id: str) -> bool {
+    let folded: u64 = 0
+    let part: u64 = 0
+    let read: u64 = 0
+    for c in std.bytes.of_str(trace_id) {
+        part = part * 16 + (if c >= 'a' { c - 'a' + 10 } else if c >= 'A' { c - 'A' + 10 } else { c - '0' }).to_u64()
+        read += 1
+        if read % 8 == 0 {
+            folded ^= part
+            part = 0
+        }
+    }
+    folded < below
+}
+
+test "traces are sampled like OpenTelemetry does it" {
+    let trace: str = "0af7651916cd43dd8448eb211c80319c"
+    // 0x0af76519 ^ 0x16cd43dd ^ 0x8448eb21 ^ 0x1c80319c
+    assert is_sampled(0x84f2_fc7a, trace) && !is_sampled(0x84f2_fc79, trace)
+}
+
+/// Appends `n` characters of the alphabet nanoid is configured with, without modulo bias.
+pub fn push_short_id(mut e: Entropy, mut out: str, n: u64) needs { std.sys.Random } {
+    let left = n
+    while left > 0 {
+        let v = (e.byte() & 63).to_u64()
+        if v < 62 {
+            out.push_byte(ALPHABET[v] & 127)
+            left -= 1
+        }
+    }
+}
+
+pub fn short_id(mut e: Entropy, n: u64) -> str needs { std.sys.Random } {
+    let out: str = ""
+    push_short_id(mut e, mut out, n)
+    out
+}
+
+/// `n` random bytes in lowercase hex.
+pub fn hex_id(mut e: Entropy, n: u64) -> str needs { std.sys.Random } {
+    let out: str = ""
+    for _i in 0..n {
+        push_hex(mut out, e.byte())
+    }
+    out
+}
+
+priv fn push_hex(mut out: str, b: u8) {
+    out.push_byte(HEX[(b >> 4).to_u64()] & 127)
+    out.push_byte(HEX[(b & 15).to_u64()] & 127)
+}
+
+/// A random version 4 UUID.
+pub fn uuid(mut e: Entropy) -> str needs { std.sys.Random } {
+    let out: str = ""
+    for i in 0u64..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
+        let b = e.byte()
+        if i == 6 { b = (b & 0x0f) | 0x40 }
+        if i == 8 { b = (b & 0x3f) | 0x80 }
+        push_hex(mut out, b)
+    }
+    out
+}
+
+/// Eight random bytes as a number.
+pub fn word(mut e: Entropy) -> u64 needs { std.sys.Random } {
+    let n: u64 = 0
+    for _i in 0u64..8 { n = (n << 8) | e.byte().to_u64() }
+    n
+}
+
+/// A number from zero up to one, `Math.random`.
+pub fn fraction(mut e: Entropy) -> f64 needs { std.sys.Random } { (word(mut e) >> 11).to_f64() / 9_007_199_254_740_992.0 }
+
+/// The value of 16 hex digits.
+pub fn hex_value(s: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) {
+        let d = if b >= 'a' { b - 'a' + 10 } else { b - '0' }
+        n = (n << 4) | d.to_u64()
+    }
+    n
+}
+
+/// The `Date` header value, rebuilt when the second changes.
+pub struct HttpDate {
+    priv second: i64 = -1,
+    priv text: str = "",
+}
+
+pub fn HttpDate.new() -> HttpDate { HttpDate {} }
+
+pub fn HttpDate.at(mut d: HttpDate, now_ms: i64) -> str {
+    let second = now_ms / 1_000
+    if second != d.second {
+        d.second = second
+        d.text = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: second * 1_000_000_000 }), "%a, %d %b %Y %H:%M:%S GMT")
+    }
+    d.text.clone()
+}
+
+test "ids have the right shape" {
+    provide { std.sys.Random.Live } {
+        let e = Entropy.new()
+        let id = short_id(mut e, 40)
+        assert id.len() == 40
+        assert id != short_id(mut e, 40)
+        let u = uuid(mut e)
+        assert u.len() == 36
+        assert u.byte(14) == '4'
+        assert hex_id(mut e, 16).len() == 32
+    }
+}
+
+test "hex values" {
+    assert hex_value("00000000000000ff") == 255
+    assert hex_value("f5837b462539296e") == 0xf583_7b46_2539_296e
+}
+
+test "dates are IMF-fixdate" {
+    let d = HttpDate.new()
+    assert d.at(1_798_065_577_276) == "Wed, 23 Dec 2026 22:39:37 GMT"
+}
