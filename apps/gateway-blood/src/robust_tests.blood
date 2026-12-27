@@ -1,8 +1,8 @@
 /// Everything that reads what clients, providers, Redis and Postgres send gets made up and damaged input here: no trap, and
 /// no reading without end. What it answers is the matter of other tests.
 ///
-/// `dev/fuzz.sh` runs the same with more rounds and other seeds: `ROBUST_ROUNDS` and `ROBUST_SEED`, with `ROBUST_TELL` each
-/// test writes its round before it begins, so that one knows where it trapped.
+/// `ROBUST_ROUNDS` and `ROBUST_SEED` have the same done more often and with other inputs. With `ROBUST_TELL` each test writes its
+/// round before it begins, so that one knows where it trapped.
 namespace gateway.robust
 
 /// Makes the inputs of one test.

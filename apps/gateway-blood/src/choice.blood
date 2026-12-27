@@ -494,12 +494,12 @@ priv fn take_window(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, at:
 
 // Reads several steps share
 
-priv fn go_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn go_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let step = c.then
     gateway.chat.go(mut r, mut c, f, step)
 }
 
-priv fn go_on_after(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn go_on_after(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let step = c.after
     gateway.chat.go(mut r, mut c, f, step)
 }
@@ -524,7 +524,7 @@ priv fn model_id(r: gateway.server.Reactor, c: Choice) -> str { r.catalogue.mode
 
 /// Reads the rate limits of `providers` for the model and how far they are used up, then goes to `then`.
 pub fn read_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, providers: [str], then: gateway.chat.Step)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border }
 {
     let model = model_id(r, c.choice)
     c.choice.asked = places_of(mut c.choice, providers)
@@ -542,7 +542,7 @@ pub fn read_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
     if c.choice.asked.is_empty() { gateway.chat.go(mut r, mut c, f, then) }
 }
 
-priv fn ask_drafts(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_drafts(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let model = model_id(r, c.choice)
     gateway.chat.to(r, mut c, .CapDrafts)
     for at in c.choice.asked {
@@ -555,7 +555,7 @@ priv fn ask_drafts(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
     if r.flights[f].pending == 0 { ask_windows(mut r, mut c, f) }
 }
 
-priv fn ask_windows(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_windows(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let model = model_id(r, c.choice)
     gateway.chat.to(r, mut c, .CapWindows)
     c.choice.windows = []
@@ -612,7 +612,7 @@ priv fn read_traffic(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
 
 /// Reads discounts, and with `adjusted` what else weighs on the price of `providers`, then goes to `then`.
 priv fn read_terms(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, providers: [str], adjusted: bool, then: gateway.chat.Step)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border }
 {
     let model = model_id(r, c.choice)
     c.choice.asked = places_of(mut c.choice, providers)
@@ -657,7 +657,7 @@ priv fn place_regions(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
 /// of a provider with several among themselves, and looks everything up again to rank the providers: those of `fit` alone,
 /// where some are left out in between.
 priv fn read_ranking(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, list: Vec<u64>, then: gateway.chat.Step, fit: Option<Vec<u64>> = .None)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border }
 {
     let stable = scored(r, c, list)
     let every = gateway.choose.providers_of(r.catalogue.models[c.choice.model], stable)
@@ -696,13 +696,13 @@ priv fn scored(r: gateway.server.Reactor, c: gateway.chat.Chat, list: [u64]) -> 
     kept
 }
 
-priv fn rank_all(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn rank_all(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let ids = c.choice.ranked.clone()
     let step = c.after
     read_terms(mut r, mut c, f, ids, true, step)
 }
 
-priv fn ask_carriers(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, step: gateway.chat.Step) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_carriers(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, step: gateway.chat.Step) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let model = model_id(r, c.choice)
     gateway.chat.to(r, mut c, step)
     for at in c.choice.asked {
@@ -712,7 +712,7 @@ priv fn ask_carriers(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
     if r.flights[f].pending == 0 { gateway.chat.advance(mut r, mut c, f) }
 }
 
-priv fn ask_adjustments(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_adjustments(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let model = model_id(r, c.choice)
     gateway.chat.to(r, mut c, .Adjustments)
     if c.choice.adjusted {
@@ -1029,7 +1029,7 @@ priv fn allow(r: gateway.server.Reactor, mut c: gateway.chat.Chat, model: view g
 }
 
 /// The caller is known and so are the rules: finds the deployments the request may go to.
-pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     c.choice.now_ms = r.now_ms
     gateway.dynamic_chat.settle_costs(r, mut c)
     if c.choice.auto {
@@ -1053,14 +1053,14 @@ pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
 }
 
 /// All that narrows the deployments is known.
-priv fn settle_pool(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn settle_pool(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let named = c.choice.pool.provider.clone()
     if !enforce(mut r, mut c, f, named) { return }
     if !gateway.options.ask_keys(mut r, mut c, f, keyed_providers(r, c)) { keep_reviewed(mut r, mut c, f) }
 }
 
 /// Leaves what review calls for Anthropic's safeguards, if the caller wants them, then goes on.
-priv fn keep_reviewed(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn keep_reviewed(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.request.wants_safeguards {
         let is_left = {
             let pool = pool_of(r, c.choice)
@@ -1078,7 +1078,7 @@ priv fn keep_reviewed(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f
 }
 
 /// Leaves out what costs more than the caller allows, then goes on.
-priv fn keep_affordable(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn keep_affordable(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if gateway.options.price_limit(c) is .Some(limit) {
         let is_left = {
             let pool = pool_of(r, c.choice)
@@ -1111,7 +1111,7 @@ priv fn enforce(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64,
 }
 
 /// The organization's own provider is known: goes on with the model unless something speaks against the provider.
-pub fn admit_custom(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn admit_custom(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !enforce(mut r, mut c, f, .Some("custom")) { return }
     if c.request.wants_safeguards { gateway.chat.refuse(mut c, gateway.safeguards.refusal()) }
     if c.refusal is .Some(_) { gateway.chat.advance(mut r, mut c, f) } else { gateway.custom.ask_entry(mut r, mut c, f) }
@@ -1131,7 +1131,7 @@ priv fn keyed_providers(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Vec<
 }
 
 /// Goes on with the providers that have a credential for the processing tier.
-pub fn keep_keyed(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, served: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn keep_keyed(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, served: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let tier: str = c.options.tier.clone() ?? ""
     {
         let pool = pool_of(r, c.choice)
@@ -1166,7 +1166,7 @@ pub fn has_deployments(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool 
     !pool.mappings.is_empty()
 }
 
-priv fn ask_session(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_session(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !c.chain.is_fallback() && !stays_bound(r, mut c) && gateway.routing.session_of(c) is .Some(session) {
         gateway.chat.to(r, mut c, .Session)
         gateway.chat.command(mut r, f, ["get", session_key(c.organization_id, model_id(r, c.choice), session)], gateway.chat.SESSION_REPLY)
@@ -1186,7 +1186,7 @@ priv fn ask_late(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
 }
 
 /// Finds out whether anybody screens what there is. A named provider is asked about its caps before.
-priv fn look_at_media(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn look_at_media(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if has_caps_first(r, c) || !screen(mut r, mut c, f) { weigh(mut r, mut c, f) }
 }
 
@@ -1288,7 +1288,7 @@ priv fn covers(r: gateway.server.Reactor, found: gateway.credentials.Availabilit
 
 pub fn session_key(organization: str, model: str, session: str) -> str { "session_provider:$organization:$model:$session" }
 
-priv fn weigh(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn weigh(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if is_placeholder(r, c) {
         settle_pair(mut r, mut c, f)
         return
@@ -1305,7 +1305,7 @@ priv fn weigh(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
 
 // Steps
 
-pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     match c.step {
         .Claims => if c.choice.auto { list_own_keys(mut r, mut c, f) } else if gateway.custom.serves(c) { admit_custom(mut r, mut c, f) } else { settle_pool(mut r, mut c, f) },
         .Session => look_at_media(mut r, mut c, f),
@@ -1397,7 +1397,7 @@ pub fn provider_at(r: gateway.server.Reactor, c: Choice, at: u64) -> str {
     if r.catalogue.models[c.model].providers.get_view(at) is .Some(mapping) { mapping.provider_id.clone() } else { "" }
 }
 
-priv fn named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let requested: str = c.choice.pool.provider.clone() ?? ""
     match c.step {
         .NamedCap => {
@@ -1556,7 +1556,7 @@ priv fn named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
 }
 
 /// Reads what the log says about the deployments a request that was not ranked could have gone to.
-priv fn show(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn show(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let shown: Vec<u64> = {
         let pool = pool_of(r, c.choice)
         gateway.choose.listed(pool, c.choice.used, needs_of(c), c.choice.lock)
@@ -1581,7 +1581,7 @@ priv fn root_of(r: gateway.server.Reactor, c: Choice) -> Option<u64> {
     .None
 }
 
-priv fn rank_named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn rank_named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let candidates: Vec<u64> = {
         let pool = pool_of(r, c.choice)
         gateway.choose.pinned_candidates(pool, needs_of(c), c.choice.lock)
@@ -1610,7 +1610,7 @@ priv fn rank_named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
 }
 
 /// Goes elsewhere when the named provider is at its rate limit, or refuses.
-priv fn check_named_cap(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn check_named_cap(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let requested: str = c.choice.pool.provider.clone() ?? ""
     let peeks = peeks_of(c.choice, [requested.clone()])
     let is_first = !c.chain.is_fallback()
@@ -1722,7 +1722,7 @@ priv fn without(list: [u64], gone: [u64]) -> Vec<u64> {
 }
 
 /// Looks how the provider has been doing, unless nothing could come of it.
-priv fn check_uptime(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn check_uptime(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let bound = {
         let pool = pool_of(r, c.choice)
         let provider = provider_at(r, c.choice, c.choice.used)
@@ -1741,7 +1741,7 @@ priv fn check_uptime(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
 }
 
 /// Collects what the log says about a request that was not ranked.
-priv fn list_named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn list_named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.choice.trace is .Some(_) {
         done(mut r, mut c, f)
         return
@@ -1778,7 +1778,7 @@ pub fn reject(r: gateway.server.Reactor, mut c: gateway.chat.Chat, rejection: ga
 
 // Any provider of the model
 
-priv fn weigh_open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn weigh_open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let refusal: Option<gateway.auth.Refusal> = .None
     let sole: Option<u64> = .None
     let ids: Vec<str> = []
@@ -1803,7 +1803,7 @@ priv fn weigh_open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
     gateway.chat.read(mut r, f, gateway.queries.provider_keys_of(c.organization_id, ids), gateway.chat.CHOICE_KEYS)
 }
 
-priv fn open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     match c.step {
         .OpenKeys => {
             if ask_caps(mut r, mut c, f, true) { return }
@@ -1874,7 +1874,7 @@ priv fn open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
 }
 
 /// Leaves at most one of the organization's own deployments, and none that fails while others would do.
-priv fn weigh_own(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn weigh_own(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let filtered = std.mem.take(mut c.choice.left.filtered)
     let fit = c.choice.fit.clone()
     c.choice.fit = gateway.rivals.drop_failing(mut r, mut c, fit, mut filtered)
@@ -1884,7 +1884,7 @@ priv fn weigh_own(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
 
 /// Reads the discount on the organization's own deployments, for each of the `left` ones as TypeScript does, and leaves
 /// the cheapest of them.
-priv fn price_own(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, left: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn price_own(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, left: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if left > 0 {
         c.choice.own_left = left - 1
         read_terms(mut r, mut c, f, ["custom"], false, .OpenOwn)
@@ -1904,7 +1904,7 @@ priv fn price_own(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
 }
 
 /// Reads how far the caps of the deployments that would do are used up.
-priv fn cap_open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn cap_open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if gateway.safety_chat.is_to_be_steered(r, c) {
         let (kept, excluded) = gateway.choose.steer(r.catalogue.providers, r.catalogue.models[c.choice.model], c.choice.fit)
         c.choice.fit = kept
@@ -1967,7 +1967,7 @@ priv fn rank_open(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
 
 priv fn preferred_key(r: gateway.server.Reactor, c: gateway.chat.Chat) -> str { "preferred_provider:${c.organization_id}:${model_id(r, c.choice)}" }
 
-priv fn ask_preferred(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_preferred(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     c.choice.saved = .None
     let is_settled = !c.routing.sticky.is_on || is_bound(r, c) || gateway.options.price_limit(c) is .Some(_)
     let asks = if c.choice.picked is .Some(picked) { gateway.choose.uses_preferred(picked, ask_of(r, c), is_settled) } else { false }
@@ -2043,7 +2043,7 @@ priv fn keep_preferred(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) 
 priv fn note(r: gateway.server.Reactor, c: gateway.chat.Chat, key: str, seconds: str) -> Vec<str> { ["set", key.clone(), pin_of(r, c.choice), "EX", seconds.clone()] }
 
 /// Reads the prices of the deployments a retry can fall back to, which the log lists as well.
-priv fn trace_open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn trace_open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.choice.conversation.clone() is .Some(key) {
         let seconds = sticky_seconds(c)
         let args = note(r, c, session_key(c.organization_id, model_id(r, c.choice), key), seconds)
@@ -2072,7 +2072,7 @@ priv fn finish_open(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
 
 // auto
 
-priv fn begin_auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn begin_auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let model = r.catalogue.models[c.choice.model]
     if allow(r, mut c, model, [0], .Some("llmgateway"), .None) is .None {
         if c.choice.denial.clone() is .Some(reason) { gateway.chat.refuse(mut c, gateway.iam.refusal(reason)) }
@@ -2088,7 +2088,7 @@ priv fn list_own_keys(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f
     gateway.chat.read(mut r, f, gateway.queries.active_provider_keys(c.organization_id), gateway.chat.CHOICE_KEYS)
 }
 
-priv fn auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     match c.step {
         .AutoKeys => {
             if gateway.purse.ask_windows(mut r, mut c, f, usable_keys(r, c), "", .Wide, false) { return }
@@ -2278,7 +2278,7 @@ pub fn take_pick(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
 }
 
 /// Turns to the next model `auto` may choose, or ranks the providers of the cheapest one.
-priv fn next_auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn next_auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     c.rivals.list = []
     if c.choice.models.get_cloned(c.choice.next_model) is .Some(at) {
         c.choice.next_model += 1
@@ -2379,7 +2379,7 @@ priv fn find_auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
     save(mut c.choice, pool)
 }
 
-priv fn cap_auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn cap_auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let ids = gateway.choose.providers_of(r.catalogue.models[c.choice.model], c.choice.fit)
     read_caps(mut r, mut c, f, ids, .AutoCaps)
 }
@@ -2586,13 +2586,13 @@ pub fn pick_effort_again(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
 // The end
 
 /// The provider is found.
-priv fn done(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn done(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     // `auto` knows only now where it goes, and the rest have asked before.
     if c.choice.auto && screen(mut r, mut c, f) { return }
     settle_pair(mut r, mut c, f)
 }
 
-priv fn settle_pair(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn settle_pair(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     gateway.rivals.settle(mut r, mut c)
     if gateway.custom.is_named(c) { gateway.guests.leave_first(mut r, c.choice.model) }
     // Deployments of the catalogue were left out for their price before.

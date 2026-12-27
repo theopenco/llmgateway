@@ -56,7 +56,8 @@ pub fn Table.take(mut catalogue: gateway.catalogue.Catalogue) -> Table {
             table.add(settle(catalogue, catalogue.models[m], mapping.clone()), at)
         }
     }
-    for i in 0..table.routes.len() {
+    // Only the usual one of a deployment: the others above lead back to it.
+    for i in 0..total {
         let .Some(traits) = table.routes[i].mapping.whole else { continue }
         let twin = table.routes[i].clone()
         twin.mapping.wire = .Responses
@@ -75,7 +76,7 @@ pub fn Table.take(mut catalogue: gateway.catalogue.Catalogue) -> Table {
         twin.location = .None
         twin.label = "${twin.provider_id}/${twin.model.id}"
         table.routes[i].unplaced = .Some(table.routes.len())
-        table.whole.push(table.whole[i])
+        table.whole.push(if i < total { i } else { table.whole[i] })
         table.prices.push(table.prices[i].clone())
         table.unbilled.push(false)
         table.routes.push(twin)

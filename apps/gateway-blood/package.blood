@@ -7,7 +7,7 @@ Package {
         symbols: [
             "getrlimit", "setrlimit", "setsockopt", "socketpair", "pthread_create", "pthread_attr_init", "pthread_attr_setstacksize",
             "pthread_attr_setdetachstate", "pthread_attr_destroy", "gateway_thread", "gateway_desk_sit", "gateway_main",
-            "gateway_trap_text",
+            "gateway_trap_text", "gateway_read_chat",
         ]
         common: Link { c_sources: ["library/trap.c"] }
     }

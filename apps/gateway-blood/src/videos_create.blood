@@ -245,8 +245,11 @@ priv fn admitted(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move raw: g
     }
 }
 
+/// `isProviderIdCompliant`, which hears nothing of what a deployment says of its own data policy.
 priv fn complies(d: gateway.desk.Desk, policy: gateway.compliance.Active, provider: str, model: str) -> bool {
-    gateway.compliance.admits_provider(policy, gateway.compliance.question(d.catalogue, gateway.compliance.Claims.none(), provider, model))
+    let question = gateway.compliance.question(d.catalogue, gateway.compliance.Claims.none(), provider, model)
+    question.mapping = .None
+    gateway.compliance.admits_provider(policy, question)
 }
 
 priv fn only(makers: Vec<gateway.videos_choice.Maker>, fits: gateway.videos_choice.Maker -> bool) -> Vec<gateway.videos_choice.Maker> {

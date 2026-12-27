@@ -555,7 +555,7 @@ pub shareable service Shelter {
 }
 
 /// For builds that are a program: there a trap ends the process.
-pub layer Shelter.Direct: Shelter needs { Host, std.os.Libc } {
+pub layer Shelter.Direct: Shelter needs { Host, std.os.Libc, gateway.border.Border } {
     fn sit(chair: u64) -> bool {
         sit(chair)
         true
@@ -583,7 +583,7 @@ shareable extern service Entry {
 
 @c_fn("gateway_desk_sit")
 pub fn sit_guarded(chair: u64) -> u8 {
-    provide { Host, std.os.Libc } { sit(chair) }
+    provide { Host, std.os.Libc, gateway.border.Border } { sit(chair) }
     1
 }
 
@@ -625,7 +625,7 @@ pub fn occupy(world: std.sync.Shared<World>, place: Place) needs { Host, std.os.
 /// The status Blood gives a program that ends at a trap.
 priv const TRAPPED_STATUS: u8 = 101
 
-priv fn sit(chair: u64) needs { Host, std.os.Libc } {
+priv fn sit(chair: u64) needs { Host, std.os.Libc, gateway.border.Border } {
     let _ = std.hot.try_with_box<Chair, ()>(chair) { at =>
         std.sync.Shared.with(at.world) { w =>
             match at.place {

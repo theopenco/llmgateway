@@ -129,7 +129,7 @@ priv fn skip_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Skip {
 }
 
 /// Searches for the request, in one way or the other.
-pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if r.cfg.is_eu {
         give_up(mut r, mut c, f, gateway.eu.no_web_search())
         return
@@ -153,7 +153,7 @@ pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
     look_ahead(mut r, mut c, f)
 }
 
-priv fn give_up(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move refusal: gateway.auth.Refusal) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn give_up(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move refusal: gateway.auth.Refusal) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     gateway.chat.refuse(mut c, refusal)
     gateway.chat.advance(mut r, mut c, f)
 }
@@ -206,7 +206,7 @@ priv fn loop_of(r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) -> Opti
     gateway.search_loop.State.new(body, plan)
 }
 
-priv fn begin_loop(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64, state: gateway.search_loop.State) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn begin_loop(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64, state: gateway.search_loop.State) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let given: Option<gateway.desk.Inner> = c.inner.clone()
     let inner = gateway.desk.Inner { origin: "chat-completions", trace_id: .Some(c.trace_id.clone()) }
     if given is .Some(outer) {
@@ -220,13 +220,13 @@ priv fn begin_loop(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64, 
 }
 
 /// The first chat of a loop failed on the provider's side, and the client has heard nothing: the request goes the other way.
-pub fn declined(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn declined(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.step is .Rounds { look_ahead(mut r, mut c, f) }
 }
 
 // A search before the model is asked
 
-priv fn look_ahead(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn look_ahead(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let skip = skip_of(r, c)
     let is_forced = if c.request.search is .Some(tool) { tool.forced } else { false }
     if skip != .No {
@@ -256,7 +256,7 @@ priv fn unavailable() -> gateway.auth.Refusal {
 }
 
 /// The search is over, or the thread that was at it is.
-pub fn take(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, outcome: gateway.search_plan.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn take(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, outcome: gateway.search_plan.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !(c.step is .SearchAhead) { return }
     let is_forced = if c.request.search is .Some(tool) { tool.forced } else { false }
     if is_forced && outcome.was_needed && outcome.found is .None {
@@ -272,7 +272,7 @@ pub fn take(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, out
 }
 
 /// From here on it is a plain chat, also for the providers it may move on to.
-priv fn settle(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn settle(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     c.request.search = .None
     if r.routes[c.attempt.route].searched is .Some(other) { c.attempt.route = other }
     if c.request.tools is .None && c.request.empty_tools {

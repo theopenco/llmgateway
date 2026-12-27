@@ -643,7 +643,7 @@ pub fn now_of(c: gateway.chat.Chat) -> Now {
 priv const LONGEST_MS: f64 = 1_000.0
 
 /// Sends the events whose time has come. True once all are sent.
-pub fn send_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn send_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let .Some(found) = c.cache.found else { return true }
     let .Events { pieces, has_details } = found.form else { return true }
     let now = now_of(c)

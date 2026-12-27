@@ -234,7 +234,7 @@ pub fn without_key(body: [u8]) -> gateway.auth.Refusal {
 }
 
 /// The body names a prompt: asks whose key it is.
-pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     gateway.chat.to(r, mut c, .PromptKey)
     let named: Option<Reference> = .None
     if parsed(r, c, f) is .Some(body) {
@@ -278,7 +278,7 @@ pub fn take_rows(mut c: gateway.chat.Chat, kind: u16, rows: std.json.DocNode) {
     c.prompt.search = .Some(s)
 }
 
-pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     match move std.mem.replace(mut c.prompt.next, .Missing) {
         .Read(query) => {
             gateway.chat.to(r, mut c, .Prompt)
@@ -296,7 +296,7 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
     }
 }
 
-priv fn fill_in(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, found: Found) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn fill_in(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, found: Found) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let .Some(search) = std.mem.take(mut c.prompt.search) else { return }
     let body = parsed(r, c, f) ?? .Null
     match move (try expand(body, search.reference, found)) {

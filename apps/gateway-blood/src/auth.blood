@@ -33,6 +33,8 @@ pub struct Refusal {
     pub has_row: bool = false,
     /// Whether the handler has written its own line to the process log, because TypeScript throws nothing there.
     pub is_told: bool = false,
+    /// The bug of ours that ended the request, for the process log.
+    pub trap: Option<str> = .None,
 }
 
 /// What `logGatewayRejection` is given.

@@ -649,8 +649,7 @@ async function exportDeployment(model, mapping) {
 	const isOther =
 		older &&
 		wireAt(model, mapping, true, older) !== wireAt(model, mapping, true);
-	return {
-		...(await exportMapping(model, mapping)),
+	const others = {
 		elsewhere: isOther ? await exportMapping(model, mapping, older) : undefined,
 		uncovered: mayBeUncovered(mapping)
 			? await exportUncovered(model, mapping)
@@ -663,6 +662,14 @@ async function exportDeployment(model, mapping) {
 				})
 			: undefined,
 	};
+	for (const [kind, other] of Object.entries(others)) {
+		if (other?.whole) {
+			throw new Error(
+				`${mapping.providerId}/${model.id}: the port knows no answers in one piece over another API for what is ${kind}`,
+			);
+		}
+	}
+	return { ...(await exportMapping(model, mapping)), ...others };
 }
 
 async function exportModel(model) {

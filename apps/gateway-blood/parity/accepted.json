@@ -471,6 +471,14 @@
 		"reason": "Once warm, the window is the one the cold run began, at its own second in each gateway."
 	},
 	{
+		"case": "airside/stream/frame-too-long.*",
+		"area": "log",
+		"path": "row\\.responseSize",
+		"a": "1(0[4-9]|10)\\d{4}",
+		"b": "1(0[4-9]|10)\\d{4}",
+		"reason": "How much of a frame had come when it was found to be too long depends on the pieces the network brings it in, in both gateways."
+	},
+	{
 		"case": "missing/.*",
 		"area": "redis",
 		"path": "main command(s| order)",

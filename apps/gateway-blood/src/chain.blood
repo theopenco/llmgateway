@@ -51,7 +51,7 @@ pub fn only_for_callers() -> gateway.auth.Refusal {
 }
 
 /// Turns to the first model.
-pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let named = gateway.bodies.trimmed(c.request.model)
     let models: Vec<str> = if named.is_empty() { [] } else { [named] }
     for name in c.request.models { models.push(name.clone()) }
@@ -63,14 +63,14 @@ pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
 }
 
 /// Turns to the next model. What was reserved is the request's and stays.
-pub fn next_model(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn next_model(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     gateway.flight.leave_behind(mut r, f)
     c.chain.at += 1
     c.chain.goes_on = false
     serve(mut r, mut c, f)
 }
 
-priv fn serve(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn serve(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if r.flights[f].conn == gateway.server.NONE {
         gateway.ending.end(mut r, mut c, f)
         return

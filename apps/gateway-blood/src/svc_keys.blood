@@ -713,14 +713,20 @@ pub fn record_provider_token_usage(mut d: gateway.desk.Desk, organization_id: st
 
 priv const MODERATOR: str = "openai"
 
+/// How long a moderation waits for the setting below.
+priv const SETTING_TIMEOUT_MS: u64 = 100
+
 /// `isModerationKeySpreadEnabled`: the setting that makes moderations take turns among all keys. One that cannot be read
 /// is off.
 pub fn is_moderation_key_spread_enabled(mut d: gateway.desk.Desk) -> bool needs { gateway.desk.Host } {
-    let read: Option<std.json.Doc> = (try gateway.desk.rows(mut d, gateway.queries.content_filter_setting(d.cfg.is_eu))).ok()
-    let .Some(rows) = read else {
+    gateway.desk.hurry(mut d, SETTING_TIMEOUT_MS)
+    let read: Option<str> = (try gateway.desk.rows_text(mut d, gateway.queries.content_filter_setting(d.cfg.is_eu))).ok()
+    if !gateway.desk.in_time(mut d) { read = .None }
+    let .Some(text) = read else {
         gateway.desk.tell(d, gateway.journal.warn("Moderation key spread setting unavailable; treated as off").fault("error", "the database does not answer"))
         return false
     }
+    let rows = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return false }
     spreads(rows.root())
 }
 

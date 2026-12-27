@@ -110,16 +110,18 @@ export const cut = (record, res) => {
 /** Answers with a body as given: an object is serialised, a string or Buffer is sent untouched. */
 export function reply(
 	body,
-	{ status = 200, headers = {}, delayMs = 0, cutAt } = {},
+	{ status = 200, headers = {}, delayMs = 0, cutAt, marks = 0 } = {},
 ) {
 	return async ({ res, record }) => {
 		if (delayMs) {
 			await sleep(delayMs);
 		}
-		const bytes =
+		const said =
 			Buffer.isBuffer(body) || typeof body === "string"
 				? Buffer.from(body)
 				: Buffer.from(JSON.stringify(body));
+		// Byte order marks in front of it.
+		const bytes = Buffer.concat([Buffer.from("\ufeff".repeat(marks)), said]);
 		res.writeHead(status, {
 			"content-type": "application/json",
 			"content-length": bytes.length,

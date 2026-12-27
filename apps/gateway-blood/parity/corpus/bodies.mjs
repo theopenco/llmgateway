@@ -16,7 +16,7 @@ import {
 } from "../lib/cases.mjs";
 import { textRoutes } from "../lib/providers.mjs";
 import { encodeRequest } from "../lib/client.mjs";
-import { fail } from "../lib/formats.mjs";
+import { fail, speak } from "../lib/formats.mjs";
 
 const { call } = casesWith({ model: "openai/gpt-4o-mini", env: "openai" });
 const plain = JSON.stringify({
@@ -218,6 +218,64 @@ for (const [name, body] of [
 ]) {
 	call(`bodies/json-${name}`, { body });
 }
+// Halves of characters in parts beside the text, with less text than halves.
+const HALF = "\ud83d";
+const everywhere = casesWith({ env: "all", upstream: speak(), coldOnly: true });
+const SIDES = ["openai", "anthropic", "google-ai-studio", "aws-bedrock"].map(
+	(provider) =>
+		textRoutes.find(
+			(route) => route.provider === provider && route.mapping.vision,
+		),
+);
+for (const { provider, model } of SIDES) {
+	const spoken = `${provider}/${model.id}`;
+	for (const [name, content] of Object.entries({
+		picture: [{ type: "image_url", image_url: { url: HALF } }],
+		"many-pictures": Array.from({ length: 4 }, () => ({
+			type: "image_url",
+			image_url: { url: `https://pictures.example/${HALF}${HALF}` },
+		})),
+		"picture-and-text": [
+			{ type: "text", text: "a" },
+			{
+				type: "image_url",
+				image_url: { url: `data:image/png;base64,${HALF}` },
+			},
+		],
+		sound: [
+			{ type: "input_audio", input_audio: { data: HALF, format: "wav" } },
+		],
+		file: [
+			{
+				type: "file",
+				file: {
+					filename: `${HALF}.txt`,
+					file_data: "data:text/plain;base64,YQ==",
+				},
+			},
+		],
+		signature: [
+			{
+				type: "text",
+				text: "",
+				extra_content: { google: { thought_signature: HALF.repeat(3) } },
+			},
+		],
+	})) {
+		everywhere.chat(`bodies/half-beside/${provider}/${name}`, {
+			model: spoken,
+			messages: [{ role: "user", content }],
+		});
+	}
+	for (const marks of [1, 2, 40]) {
+		everywhere.chat(
+			`bodies/marks-in-answer/${provider}/${marks}`,
+			{ model: spoken },
+			{ upstream: speak({}, { marks }) },
+		);
+	}
+}
+
 // Conversations only the schema allows ----------------------------------------------------------
 const deep = (levels) => `${'{"a":['.repeat(levels)}1${"]}".repeat(levels)}`;
 for (const [name, messages, more = ""] of [

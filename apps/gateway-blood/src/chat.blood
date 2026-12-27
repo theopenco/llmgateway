@@ -604,12 +604,12 @@ pub fn first_body_in(bytes: [u8], c: view Chat) -> [u8] from { bytes, c } {
 }
 
 /// Reads the body. One that `is_final` stands for nothing else any more, whatever it calls its model.
-priv fn take_body(mut c: Chat, body: [u8], is_final: bool = false) {
+priv fn take_body(mut c: Chat, body: [u8], is_final: bool = false) needs { gateway.border.Border } {
     if !c.is_json {
         c.refusal = .Some(gateway.validate.unstorable(body) ?? gateway.refuse.unsupported_type())
         return
     }
-    match move gateway.chat_request.parse(body) {
+    match move gateway.border.read_chat(body) {
         .Native(request) => {
             c.request = request
             if is_final { c.request.is_indirect = false }
@@ -638,7 +638,7 @@ priv fn take_body(mut c: Chat, body: [u8], is_final: bool = false) {
 }
 
 /// Goes on with the request `body` instead of the one the caller wrote, which only stood for it.
-pub fn go_on_with(mut r: gateway.server.Reactor, mut c: Chat, f: u64, move body: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn go_on_with(mut r: gateway.server.Reactor, mut c: Chat, f: u64, move body: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let by_budget = c.request.thinks_by_budget
     take_body(mut c, body, true)
     c.request.thinks_by_budget = by_budget
@@ -735,7 +735,7 @@ priv fn refuse_unread(mut c: Chat, move refusal: gateway.auth.Refusal) {
 }
 
 /// Reads the body if nobody has yet, and goes on to the caller.
-priv fn open_body(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn open_body(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !c.is_unseen || c.unread {
         identify(mut r, mut c, f)
         return
@@ -772,7 +772,7 @@ priv fn open_body(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { st
 }
 
 /// Goes on with a large body once all of it is there.
-priv fn take_upload(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn take_upload(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let conn = r.flights[f].conn
     let came = gateway.server.arrival(mut r, conn)
     if came is .Whole(end) { gateway.server.claim(mut r, conn, end) }
@@ -790,7 +790,7 @@ priv fn take_upload(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { 
 }
 
 /// More of the body of flight `f` has come. False: nobody wants it yet.
-pub fn on_upload(mut r: gateway.server.Reactor, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_upload(mut r: gateway.server.Reactor, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let held = enter(mut r, f)
     if held.is_empty() { return false }
     let is_wanted = held[0].step is .Body
@@ -802,7 +802,7 @@ pub fn on_upload(mut r: gateway.server.Reactor, f: u64) -> bool needs { std.sys.
 /// The most bytes that are unpacked right here.
 priv const MOST_AT_ONCE: u64 = 1_048_576
 
-priv fn take_unpacked(mut r: gateway.server.Reactor, mut c: Chat, f: u64, move outcome: gateway.bodies.Opened) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn take_unpacked(mut r: gateway.server.Reactor, mut c: Chat, f: u64, move outcome: gateway.bodies.Opened) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     match move outcome {
         .Text(text) => {
             see_body(r, mut c, text)
@@ -815,7 +815,7 @@ priv fn take_unpacked(mut r: gateway.server.Reactor, mut c: Chat, f: u64, move o
 }
 
 /// Reads a body that was not there or compressed when the chat began.
-priv fn see_body(r: gateway.server.Reactor, mut c: Chat, body: [u8]) {
+priv fn see_body(r: gateway.server.Reactor, mut c: Chat, body: [u8]) needs { gateway.border.Border } {
     c.is_unseen = false
     let is_strange = c.refusal is .Some(_)
     c.refusal = .None
@@ -826,7 +826,7 @@ priv fn see_body(r: gateway.server.Reactor, mut c: Chat, body: [u8]) {
 }
 
 /// Starts serving flight `f`.
-pub fn begin(mut r: gateway.server.Reactor, f: u64, head: gateway.heads.Head, body_at: u64) needs { std.sys.Random } {
+pub fn begin(mut r: gateway.server.Reactor, f: u64, head: gateway.heads.Head, body_at: u64) needs { std.sys.Random, gateway.border.Border } {
     let conn = r.flights[f].conn
     let from = head.headers.off.to_u64()
     let to = from + head.headers.len.to_u64()
@@ -984,7 +984,7 @@ pub fn waiter_of(mut r: gateway.server.Reactor, f: u64, part: u16) -> gateway.re
 }
 
 /// After `QUIET` commands: goes on at once if none of them is waited for.
-pub fn goes_on(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn goes_on(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if r.flights[f].pending == 0 { advance(mut r, mut c, f) }
 }
 
@@ -1012,7 +1012,7 @@ pub fn rows_of(json: str) -> std.json.Doc { std.json.Doc.parse_with(json, gatewa
 /// [[leave]]. In between it is empty, which tells a call that comes in from below that it is too early.
 priv fn enter(mut r: gateway.server.Reactor, f: u64) -> Vec<Chat> { std.mem.take(mut r.flights[f].chat) }
 
-priv fn leave(mut r: gateway.server.Reactor, f: u64, move held: Vec<Chat>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn leave(mut r: gateway.server.Reactor, f: u64, move held: Vec<Chat>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !r.flights[f].live || !(r.flights[f].mode is .Native) {
         // A flight that ended while its chat was worked on could not give back what the chat holds.
         gateway.ending.release(mut r, mut held[0])
@@ -1039,7 +1039,7 @@ priv fn leave(mut r: gateway.server.Reactor, f: u64, move held: Vec<Chat>) needs
 }
 
 /// Takes the rows of one read, and moves on once nothing else is owed.
-pub fn on_rows(mut r: gateway.server.Reactor, f: u64, part: u16, rows: std.json.DocNode) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_rows(mut r: gateway.server.Reactor, f: u64, part: u16, rows: std.json.DocNode) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     r.flights[f].pending -= 1
     let held = enter(mut r, f)
     if held.is_empty() { return }
@@ -1055,7 +1055,7 @@ pub fn on_rows(mut r: gateway.server.Reactor, f: u64, part: u16, rows: std.json.
 }
 
 /// Takes one Redis reply to a command of this request.
-pub fn on_reply(mut r: gateway.server.Reactor, f: u64, part: u16, tape: redis.RespTape, root: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_reply(mut r: gateway.server.Reactor, f: u64, part: u16, tape: redis.RespTape, root: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     r.flights[f].pending -= 1
     let held = enter(mut r, f)
     if held.is_empty() { return }
@@ -1275,7 +1275,7 @@ priv fn take_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64, tape: redi
 }
 
 /// Past the base limit the tier decides, and may allow more.
-priv fn raise_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn raise_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let .Some(slot) = c.slot.clone() else { return }
     let .Some(tier) = c.tier else { return }
     match gateway.limits.inflight_ceiling(r.cfg.limits, tier) {
@@ -1334,14 +1334,14 @@ pub fn is_gate(step: Step) -> bool {
 }
 
 /// Goes to `step` as if what it waits for had just arrived.
-pub fn go(mut r: gateway.server.Reactor, mut c: Chat, f: u64, step: Step) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn go(mut r: gateway.server.Reactor, mut c: Chat, f: u64, step: Step) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     to(r, mut c, step)
     advance(mut r, mut c, f)
 }
 
 /// Acts on the answers to the current step and asks for the next one. A step that has nothing to ask
 /// goes straight on.
-pub fn advance(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn advance(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.step is .Refused {
         gateway.ending.leave(mut r, mut c, f)
         return
@@ -1375,7 +1375,7 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.s
 /// Whether the refusal came from the request window or the slots, not from the content type.
 priv fn limits_said_no(c: Chat) -> bool { if c.refusal is .Some(refusal) { refusal.hit is .Some(_) } else { false } }
 
-priv fn gates(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn gates(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let ttl = r.cfg.limits.spend_cache_seconds
     match c.step {
         .GateKey => {
@@ -1459,7 +1459,7 @@ priv fn gates(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sy
 }
 
 /// Counts the request against `limit` requests a minute, if there is one, and goes on to its slot.
-priv fn ask_rate(mut r: gateway.server.Reactor, mut c: Chat, f: u64, limit: Option<f64>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_rate(mut r: gateway.server.Reactor, mut c: Chat, f: u64, limit: Option<f64>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let .Some(most) = limit else {
         ask_slot(mut r, mut c, f)
         return
@@ -1472,7 +1472,7 @@ priv fn ask_rate(mut r: gateway.server.Reactor, mut c: Chat, f: u64, limit: Opti
     c.rate = .Some(ask)
 }
 
-priv fn ask_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let limit = most_inflight(r, c, .Requests)
     let .Some(most) = limit else {
         identify(mut r, mut c, f)
@@ -1488,7 +1488,7 @@ priv fn ask_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std
 
 /// Reads the caller's key again: the route handler starts from scratch after the middlewares. A request
 /// that is refused for its body never gets that far.
-priv fn identify(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn identify(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if r.holds_back && !c.is_vouched && c.inner is .None && !c.token.is_empty() {
         c.is_vouched = true
         to(r, mut c, .Vouched)
@@ -1513,7 +1513,7 @@ priv fn identify(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std
 }
 
 /// Finds out what a body stands for that names several models or a managed prompt.
-priv fn resolve(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn resolve(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.request.models.is_empty() {
         gateway.prompts.begin(mut r, mut c, f)
     } else if c.is_sponsored || c.inner is .Some(_) {
@@ -1564,7 +1564,7 @@ pub fn lifetime_spend(c: Chat) -> f64 {
     gateway.limits.lifetime_spend(spent.root(), refunded.root())
 }
 
-priv fn identity(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn identity(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     match c.step {
         .Key | .Carrier => {
             if c.step is .Key && gateway.custom.ask_carrier(mut r, mut c, f) { return }
@@ -1665,7 +1665,7 @@ priv fn identity(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std
 priv fn out_of_credits(c: Chat) -> bool { if c.organization is .Some(o) { gateway.spend.needs_fresh_credits(o) } else { false } }
 
 /// Before the route is chosen, budgets stop only what surely costs something.
-priv fn ask_budgets(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_budgets(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !gateway.choice.may_cost_nothing(r, c) {
         ask_policies(mut r, mut c, f)
         return
@@ -1696,7 +1696,7 @@ priv fn is_expired(r: gateway.server.Reactor, mut c: Chat) -> bool {
 }
 
 /// The budgets let the request pass.
-priv fn after_budgets(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn after_budgets(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.budgets is .Late {
         c.budgets = .Done
         gateway.purse.begin(mut r, mut c, f)
@@ -1711,7 +1711,7 @@ priv fn ask_policies(mut r: gateway.server.Reactor, mut c: Chat, f: u64) {
 }
 
 /// The budgets that count for the key's creator, now that the organization's defaults are known.
-priv fn find_policies(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn find_policies(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let defaults = if c.organization is .Some(o) { o.developer_budget } else { gateway.budget.Budget {} }
     let rows = rows_of(c.membership)
     match gateway.rows.member_policies(rows.root(), defaults) {
@@ -1731,7 +1731,7 @@ priv fn find_policies(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs 
 }
 
 /// Holds the member's and the team's budget against what their keys have used, one after the other.
-priv fn ask_policy(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_policy(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     while c.policies.get_view(c.policy) is .Some(policy) {
         if gateway.budget.member_total_refusal(policy, c.policy_keys.used) is .Some(refusal) {
             refuse(mut c, refusal)
@@ -1748,7 +1748,7 @@ priv fn ask_policy(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { s
     check_key(mut r, mut c, f)
 }
 
-priv fn check_key(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn check_key(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let refusal: Option<gateway.auth.Refusal> = .None
     if c.key is .Some(key) {
         refusal = gateway.rows.expired(key, r.now_ms)
@@ -1773,7 +1773,7 @@ priv fn check_key(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { st
     ask_project_period(mut r, mut c, f)
 }
 
-priv fn ask_project_period(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_project_period(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let span: Option<gateway.budget.Span> = if c.project is .Some(project) { gateway.budget.asks_period(project.budget) } else { .None }
     if span is .Some(period) {
         to(r, mut c, .ProjectPeriod)
@@ -1783,7 +1783,7 @@ priv fn ask_project_period(mut r: gateway.server.Reactor, mut c: Chat, f: u64) n
     after_budgets(mut r, mut c, f)
 }
 
-priv fn check_organization(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn check_organization(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let blocked: Option<gateway.auth.Refusal> = if c.organization is .Some(o) { o.blocked.clone() } else { .None }
     if blocked is .Some(refusal) {
         refuse(mut c, refusal)
@@ -1794,7 +1794,7 @@ priv fn check_organization(mut r: gateway.server.Reactor, mut c: Chat, f: u64) n
 }
 
 /// What the request asks for against the plan of its organization and what the model can do.
-pub fn check_wishes(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn check_wishes(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     gateway.plan_gate.check_tier(mut c)
     gateway.options.check_tier(r, mut c)
     gateway.plan_gate.check_request(mut c)
@@ -1809,7 +1809,7 @@ pub fn check_wishes(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { 
 
 /// The organization again and which credentials the project holds. Those of the platform are looked at once the kind
 /// of the organization is known.
-priv fn ask_credentials(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_credentials(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !gateway.sessions.enter(mut c) {
         advance(mut r, mut c, f)
         return
@@ -1821,7 +1821,7 @@ priv fn ask_credentials(mut r: gateway.server.Reactor, mut c: Chat, f: u64) need
 
 /// Asks which credential produced the reasoning behind the replayed turns. Such a conversation goes on
 /// with that same credential.
-priv fn ask_pins(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_pins(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let ids = gateway.responses.conversation_ids(c.request.messages_json)
     if ids.is_empty() {
         ask_guardrails(mut r, mut c, f)
@@ -1834,17 +1834,17 @@ priv fn ask_pins(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std
 }
 
 /// The guardrails may change the messages, but what they answer stays with its key.
-priv fn ask_guardrails(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_guardrails(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !gateway.features.ask_guardrails(mut r, mut c, f) { ask_image_slot(mut r, mut c, f) }
 }
 
-priv fn ask_image_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn ask_image_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     gateway.plan_gate.check_images(r, mut c)
     if c.refusal is .Some(_) || !gateway.image_slot.begin(mut r, mut c, f) { after_image_slot(mut r, mut c, f) }
 }
 
 /// The slot comes before a look at what the model can do.
-priv fn after_image_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn after_image_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     gateway.image_slot.lend(mut r, mut c, f)
     if c.refusal is .None { gateway.plan_gate.check_model(r, mut c) }
     if c.refusal is .Some(_) || gateway.choice.refuses_abilities(r, mut c) {
@@ -1867,7 +1867,7 @@ pub fn ask_rules(mut r: gateway.server.Reactor, mut c: Chat, f: u64) {
 
 /// A timer of this request is due: the pause before another attempt is over, or a request that asks
 /// nothing of Redis can go on.
-pub fn on_timer(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_timer(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let held = enter(mut r, f)
     if held.is_empty() { return }
     if held[0].step is .GateKey {
@@ -1879,7 +1879,7 @@ pub fn on_timer(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.
 }
 
 /// The time is up for a step, which may be over long since.
-pub fn on_late(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_late(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let held = enter(mut r, f)
     if held.is_empty() { return }
     gateway.purse.on_late(mut r, mut held[0], f)
@@ -1893,7 +1893,7 @@ pub fn give_back(mut r: gateway.server.Reactor, f: u64) {
 }
 
 /// The provider's address is known, or DNS has no answer.
-pub fn on_address(mut r: gateway.server.Reactor, f: u64, known: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_address(mut r: gateway.server.Reactor, f: u64, known: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let held = enter(mut r, f)
     if held.is_empty() { return }
     gateway.attempt.on_address(mut r, mut held[0], f, known)
@@ -1901,7 +1901,7 @@ pub fn on_address(mut r: gateway.server.Reactor, f: u64, known: bool) needs { st
 }
 
 /// The provider's response head. Answers whether the body is still wanted.
-pub fn on_head(mut r: gateway.server.Reactor, l: u64, f: u64, head: http.ReplyHeadSpan) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_head(mut r: gateway.server.Reactor, l: u64, f: u64, head: http.ReplyHeadSpan) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let held = enter(mut r, f)
     if held.is_empty() { return false }
     let exchange = r.links[l].exchange
@@ -1911,7 +1911,7 @@ pub fn on_head(mut r: gateway.server.Reactor, l: u64, f: u64, head: http.ReplyHe
 }
 
 /// The provider's body as it arrives.
-pub fn on_body(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_body(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let held = enter(mut r, f)
     if held.is_empty() { return }
     gateway.attempt.on_body(mut r, mut held[0], l, f)
@@ -1919,7 +1919,7 @@ pub fn on_body(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.Ne
 }
 
 /// The provider closed a response that has no length of its own: that is its end.
-pub fn on_close(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_close(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let held = enter(mut r, f)
     if held.is_empty() { return }
     gateway.attempt.on_close(mut r, mut held[0], l, f)
@@ -1927,7 +1927,7 @@ pub fn on_close(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.N
 }
 
 /// The link to the provider broke.
-pub fn upstream_failed(mut r: gateway.server.Reactor, f: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn upstream_failed(mut r: gateway.server.Reactor, f: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let held = enter(mut r, f)
     if held.is_empty() { return }
     gateway.attempt.on_broken(mut r, mut held[0], f, cause)
@@ -1944,7 +1944,7 @@ priv fn is_spared(part: u16) -> bool {
 }
 
 /// Postgres did not answer, and Redis has no copy of the rows.
-pub fn rows_failed(mut r: gateway.server.Reactor, f: u64, part: u16, trouble: gateway.desk.Trouble) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn rows_failed(mut r: gateway.server.Reactor, f: u64, part: u16, trouble: gateway.desk.Trouble) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if is_spared(part) {
         let none = rows_of("[]")
         on_rows(mut r, f, part, none.root())
@@ -1959,7 +1959,7 @@ pub fn rows_failed(mut r: gateway.server.Reactor, f: u64, part: u16, trouble: ga
 
 /// Nobody knows what a member or a project has spent. A budget does not stand in the way of a request then, and the rest of
 /// it is not looked at.
-priv fn spending_unknown(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn spending_unknown(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     r.flights[f].pending -= 1
     let held = enter(mut r, f)
     if held.is_empty() { return }
@@ -1974,7 +1974,7 @@ priv fn spending_unknown(mut r: gateway.server.Reactor, f: u64) needs { std.sys.
 
 /// Nothing, not even an old copy, says whether the key's creator may use the project. Unlike a budget that decides who may
 /// call, so nobody is let in until it is known.
-priv fn access_unknown(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn access_unknown(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     r.flights[f].pending -= 1
     let held = enter(mut r, f)
     if held.is_empty() { return }
@@ -1987,7 +1987,7 @@ priv fn access_unknown(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Ne
 
 /// Before the provider was called that ends the request. After that the provider has been paid, so the request is
 /// finished with what was read before the call, and logged.
-priv fn read_failed(mut r: gateway.server.Reactor, f: u64, trouble: gateway.desk.Trouble) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn read_failed(mut r: gateway.server.Reactor, f: u64, trouble: gateway.desk.Trouble) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     gateway.flight.forget_answers(mut r, f)
     let held = enter(mut r, f)
     if held.is_empty() { return }
@@ -1997,7 +1997,7 @@ priv fn read_failed(mut r: gateway.server.Reactor, f: u64, trouble: gateway.desk
 
 /// The chats made for this one did not serve it: it goes on by itself, or is refused as they were. TypeScript answers with
 /// the refusal of the chat itself then, which has an id of its own and none of the headers noted for this request.
-pub fn take_back(mut r: gateway.server.Reactor, f: u64, move refusal: Option<gateway.auth.Refusal>, refused_as: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn take_back(mut r: gateway.server.Reactor, f: u64, move refusal: Option<gateway.auth.Refusal>, refused_as: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let held = enter(mut r, f)
     if held.is_empty() { return }
     if move refusal is .Some(why) {
@@ -2024,7 +2024,7 @@ priv fn forget_headers(mut r: gateway.server.Reactor, mut c: Chat, f: u64) {
 
 /// The client hung up. Answers whether the flight goes on without it: once the provider was called the
 /// request is billed and logged.
-pub fn client_gone(mut r: gateway.server.Reactor, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn client_gone(mut r: gateway.server.Reactor, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let held = enter(mut r, f)
     if held.is_empty() {
         r.flights[f].left = true
@@ -2036,14 +2036,14 @@ pub fn client_gone(mut r: gateway.server.Reactor, f: u64) -> bool needs { std.sy
 }
 
 /// Tells the chat that its client is gone. The rest of its body will not come then.
-priv fn lose_client(mut r: gateway.server.Reactor, mut c: Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn lose_client(mut r: gateway.server.Reactor, mut c: Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let goes_on = gateway.attempt.client_gone(mut r, mut c, f)
     if goes_on && c.step is .Body { open_body(mut r, mut c, f) }
     goes_on
 }
 
 /// The same for the client of a ride this chat was asked for, which still wants to hear how it ends.
-pub fn caller_gone(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn caller_gone(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let held = enter(mut r, f)
     if held.is_empty() {
         r.flights[f].left = true
@@ -2055,14 +2055,14 @@ pub fn caller_gone(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, s
 }
 
 /// Ends a chat nobody waits for any more before a provider was asked. Whoever asked for it logs that.
-priv fn dismiss(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn dismiss(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     gateway.flight.forget_answers(mut r, f)
     c.refusal = .Some(gateway.auth.Refusal { status: 499, message: "Client Closed Request", code: .Some("request_cancelled") })
     gateway.ending.begin_refusal(mut r, mut c, f)
 }
 
 /// Once a second: gives up on answers that do not come, and keeps long streams and spend holds alive.
-pub fn sweep(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn sweep(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     // Without word of its log row a request does not end as long as Redis is there.
     let late = r.flights[f].pending > 0 && if r.flights[f].chat.get_view(0) is .Some(c) { r.now_ms - c.stepped_ms > (if r.redis.is_up() && c.step is .Log | .FailedLog { ROW_PATIENCE_MS } else { PATIENCE_MS }) } else { false }
     if late {
@@ -2078,7 +2078,7 @@ pub fn sweep(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys
 }
 
 /// An errand of this chat is back, see [[gateway.errands]]. A step that sends one takes its outcome from here.
-pub fn on_errand(mut r: gateway.server.Reactor, f: u64, part: u16, move outcome: gateway.errands.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_errand(mut r: gateway.server.Reactor, f: u64, part: u16, move outcome: gateway.errands.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !r.flights[f].rider.is_empty() && !(outcome is .Verdict(_)) {
         gateway.ride.on_errand(mut r, f, part, move outcome)
         return

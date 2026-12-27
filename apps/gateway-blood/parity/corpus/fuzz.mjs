@@ -379,7 +379,7 @@ function rewrite(random, text) {
 				/"([a-z])/g,
 				(_, char) => `"\\u00${char.charCodeAt(0).toString(16)}`,
 			),
-		() => text.replace(/\//g, "\\/"),
+		() => text.split("/").join("\\/"),
 		() => `\n ${text}\r\n`,
 		() => `\u{feff}${text}`,
 		() => `${text}x`,

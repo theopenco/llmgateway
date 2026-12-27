@@ -170,11 +170,11 @@ priv fn add_up(output: std.json.DocNode) -> Answer fails { gateway.completion.Fa
 
 /// Every page the searches read, behind those the text cites.
 priv fn add_sources(mut a: Answer, output: std.json.DocNode) {
-    let cited: Vec<str> = []
+    let cited = gateway.places.Places {}
     if a.annotations.len() > 0 {
         let doc = std.json.Doc.parse("[${std.text.from_utf8_lossy(a.annotations)}]") catch { std.json.Bad { .. } => return }
         let notes = doc.root().elems()
-        while notes.next(doc.root()) is .Some(note) { if note.get("url_citation") is .Some(citation) { cited.push(text_at(citation, "url")) } }
+        while notes.next(doc.root()) is .Some(note) { if note.get("url_citation") is .Some(citation) { let _ = cited.adds(text_at(citation, "url")) } }
     }
     let items = output.elems()
     while items.next(output) is .Some(item) {
@@ -184,14 +184,13 @@ priv fn add_sources(mut a: Answer, output: std.json.DocNode) {
 }
 
 /// Appends the pages a search read, with `once` only those not in `cited` yet.
-priv fn push_pages(mut out: std.bytes.Bytes, item: std.json.DocNode, mut cited: Vec<str>, once: bool) {
+priv fn push_pages(mut out: std.bytes.Bytes, item: std.json.DocNode, mut cited: gateway.places.Places, once: bool) {
     let .Some(action) = item.get("action") else { return }
     let .Some(list) = action.get("sources") else { return }
     if !list.is_array() { return }
     let sources = list.elems()
     while sources.next(list) is .Some(source) {
-        if !is_page(source) || (once && cited.contains(text_at(source, "url"))) { continue }
-        if once { cited.push(text_at(source, "url")) }
+        if !is_page(source) || (once && !cited.adds(text_at(source, "url"))) { continue }
         gateway.search.push_source(mut out, source.get("url"), .None)
     }
 }
@@ -661,7 +660,7 @@ priv fn push_item_end(mut s: gateway.stream.Stream, mut out: std.bytes.Bytes, ev
     let .Some(node) = item else { return }
     if is_item(item, "web_search_call") {
         let pages = std.bytes.Bytes.new()
-        let cited: Vec<str> = []
+        let cited = gateway.places.Places {}
         push_pages(mut pages, node, mut cited, false)
         push_list(mut out, "annotations", pages)
     }

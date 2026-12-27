@@ -12,7 +12,10 @@ pub fn mark(json: [u8]) -> std.bytes.Bytes {
     while at < json.len() {
         let stop = at + (std.bytes.find_any2(json[at..], '\\', 0xf4) ?? (json.len() - at))
         out.push_bytes(json[at..stop])
-        if stop + 1 >= json.len() { break }
+        if stop + 1 >= json.len() {
+            out.push_bytes(json[stop..])
+            break
+        }
         if json[stop] == 0xf4 {
             at = std.num.min(stop + 4, json.len())
             if stand_in_at(json, stop) is .Some(offset) { push_halves(mut out, offset) } else { out.push_bytes(json[stop..at]) }
@@ -49,7 +52,7 @@ pub fn protect(mut text: std.bytes.Bytes) {
         let stop = std.bytes.find_byte(given, at, given.len(), 0xf4)
         text.push_bytes(given.view_of()[at..stop])
         if stop == given.len() { return }
-        at = stop + 4
+        at = std.num.min(stop + 4, given.len())
         if stand_in_at(given, stop) is .Some(offset) { push_halves(mut text, offset) } else { text.push_bytes(given.view_of()[stop..at]) }
     }
 }
@@ -102,7 +105,7 @@ priv fn half_at(json: [u8], at: u64) -> Option<u64> {
 
 /// The half whose stand-in is at `at` in a text.
 priv fn stand_in_at(text: [u8], at: u64) -> Option<u64> {
-    if at + 4 > text.len() || text[at] != 0xf4 || text[at + 1] != 0x8d || text[at + 2] < 0xa0 { return .None }
+    if at + 4 > text.len() || text[at] != 0xf4 || text[at + 1] != 0x8d || text[at + 2] < 0xa0 || text[at + 3] < 0x80 { return .None }
     .Some((text[at + 2] - 0xa0).to_u64() * 64 + (text[at + 3] - 0x80).to_u64())
 }
 
@@ -203,7 +206,7 @@ pub fn unmark(mut out: std.bytes.Bytes, from: u64) {
         let stop = std.bytes.find_byte(written, at, written.len(), 0xf4)
         out.push_bytes(written.view_of()[at..stop])
         if stop == written.len() { return }
-        at = stop + 4
+        at = std.num.min(stop + 4, written.len())
         let .Some(first) = stand_in_at(written, stop) else {
             out.push_bytes(written.view_of()[stop..at])
             continue
@@ -228,7 +231,7 @@ pub fn join(mut text: std.bytes.Bytes) {
         let stop = std.bytes.find_byte(given, at, given.len(), 0xf4)
         text.push_bytes(given.view_of()[at..stop])
         if stop == given.len() { return }
-        at = stop + 4
+        at = std.num.min(stop + 4, given.len())
         let .Some(first) = stand_in_at(given, stop) else {
             text.push_bytes(given.view_of()[stop..at])
             continue

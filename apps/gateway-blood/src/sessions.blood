@@ -63,7 +63,7 @@ pub fn put_off(mut c: gateway.chat.Chat, refusal: gateway.auth.Refusal) -> bool 
 }
 
 /// Whether the wallet, if one pays, can be used. If not, the request has gone on already.
-pub fn admits(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn admits(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !is_guest(c) { return true }
     if c.step is .Project && c.guest.wallet.clone() is .Some(w) && gateway.account.amount(w.balance) <= 0.0 {
         gateway.chat.to(r, mut c, .Wallet)
@@ -174,7 +174,7 @@ pub fn ask_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64,
 }
 
 /// The hold is there, or was refused, or nobody could say in time, which lets the request go.
-pub fn on_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, outcome: gateway.wallet_hold.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_hold(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, outcome: gateway.wallet_hold.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if !(c.step is .WalletHold) { return }
     c.guest.is_judged = outcome.is_judged || c.search.shared.is_judged
     // The next model of a chain goes by the same tier.

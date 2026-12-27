@@ -105,6 +105,7 @@ pub fn refused_base_url() -> gateway.auth.Refusal {
 /// What `app.onError` writes to the process log about an error that became `refusal`.
 pub fn line_of(refusal: gateway.auth.Refusal) -> gateway.journal.Line {
     let status = refusal.status.to_u64()
+    if refusal.trap is .Some(what) { return gateway.journal.error("Unhandled error").cause(what, "Trap") }
     if status is 502 | 503 | 504 { return gateway.journal.warn("Upstream gateway error").count("status", status).text("message", refusal.message) }
     if status >= 500 { return if refusal == unexpected() { gateway.journal.error("Unhandled error").cause(refusal.message) } else { gateway.journal.error("HTTP 500 exception").cause(refusal.message, "HTTPException") } }
     gateway.journal.warn("HTTP client error").count("status", status).text("message", refusal.message)

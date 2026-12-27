@@ -71,7 +71,9 @@ async function relay(
 	}
 	const left = new AbortController();
 	response.once("close", () => left.abort());
-	const answer = await globalThis.fetch(url, {
+	// The one of this moment: a test puts its own in the place of it.
+	const ask = Reflect.get(globalThis, "fetch") as typeof fetch;
+	const answer = await ask(url, {
 		method: request.method,
 		headers,
 		...(body.length > 0 && { body: await asGiven(type, body) }),

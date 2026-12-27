@@ -101,7 +101,7 @@ pub fn take_rows(mut c: gateway.chat.Chat, kind: u16, at: u64, rows: std.json.Do
     if kind == gateway.chat.PLAN_DISCOUNTS { c.plan.offers[at].discounts = json } else { c.plan.offers[at].carrier = json }
 }
 
-pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let id: str = r.catalogue.models[c.choice.model].id.clone()
     if c.step is .PlanDiscounts {
         gateway.chat.to(r, mut c, .PlanCarriers)

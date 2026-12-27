@@ -327,7 +327,7 @@ priv fn settle(mut r: gateway.server.Reactor, c: gateway.chat.Chat) {
 }
 
 /// Asks for the provider's keys once the rules let the request pass. In the EU there are none.
-pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if r.cfg.is_eu {
         gateway.chat.go(mut r, mut c, f, .CustomKeys)
         return
@@ -347,7 +347,7 @@ pub fn take_rows(mut c: gateway.chat.Chat, kind: u16, rows: std.json.DocNode) {
 }
 
 /// The steps between the rules and the choice. Answers false when the provider and the model are known.
-pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let provider: str = c.custom.provider.clone() ?? ""
     if c.step is .CustomEntry {
         let model: str = c.custom.model.clone()
