@@ -65,6 +65,19 @@ describe("cleanPageAddress", () => {
 		expect(cleanPageAddress(PAGE + query)).toBe(PAGE + expected);
 	});
 
+	it.each([" ", "\t", "\n", "\r\n", "\u00a0"])(
+		"cleans an address after %j in a value",
+		(space) => {
+			const value = `Read${space}https://MARKER:MARKER@b.example/c#MARKER`;
+			const url = new URL(
+				cleanPageAddress(`${PAGE}?ref=${encodeURIComponent(value)}`),
+			);
+			expect(url.searchParams.get("ref")).toBe(
+				`Read${space}https://b.example/c`,
+			);
+		},
+	);
+
 	it("keeps punctuation in a campaign value", () => {
 		const url = new URL(cleanPageAddress(`${PAGE}?utm_campaign=Q%26A+%231`));
 		expect(url.searchParams.get("utm_campaign")).toBe("Q&A #1");
@@ -76,6 +89,7 @@ describe("cleanPageAddress", () => {
 		["/a/Invite/MARKER/accept", "/a/Invite/[value]/accept"],
 		["/invitations/MARKER?x=MARKER", "/invitations/[value]"],
 		["/share/MARKER?ref=friend", "/share/[value]?ref=friend"],
+		["/org/a1/chat/MARKER?ref=friend", "/org/a1/chat/[value]?ref=friend"],
 	])("counts %s with its siblings", (path, expected) => {
 		expect(cleanPageAddress(`https://app.example${path}`)).toBe(
 			`https://app.example${expected}`,
@@ -89,6 +103,10 @@ describe("cleanPageAddress", () => {
 		"/reset-password/",
 		"/share",
 		"/shared/a",
+		"/org/a1",
+		"/org/a1/chat",
+		"/org/a1/settings/b2",
+		"/_next/static/chunks/app/org/[orgId]/chat/[shareId]/page-1a2b.js",
 		"/_next/static/chunks/app/share/[shareId]/page-1a2b.js",
 		"/blog/invite-friends/a",
 		"/_next/static/chunks/app/invite/[token]/page-1a2b.js",
@@ -102,6 +120,30 @@ describe("cleanPageAddress", () => {
 		if (path.endsWith(".js")) {
 			expect(cleanAddressesInText(frame)).toBe(frame);
 		}
+	});
+
+	it.each([
+		["/p%3Fname=MARKER", "/p"],
+		["/p%3fname%3DMARKER/b", "/p"],
+		["/p%3Fa%3Fname=MARKER", "/p%3Fa"],
+		["/p%3Fname=MARKER&x=MARKER?utm_source=a", "/p?utm_source=a"],
+		["/what%3F", "/what%3F"],
+		["/what%3F/a=b", "/what%3F/a=b"],
+		["/caf%C3%A9%20a=b", "/caf%C3%A9%20a=b"],
+	])("cuts a path at an encoded query in %s", (path, expected) => {
+		expect(cleanPageAddress(`https://app.example${path}`)).toBe(
+			`https://app.example${expected}`,
+		);
+		expect(cleanAddressReference(path)).toBe(expected);
+		expect(cleanAddressesInText(`GET ${path}`)).toBe(`GET ${expected}`);
+	});
+
+	it("keeps the campaign after an encoded address in a query", () => {
+		expect(
+			cleanAddressesInText(
+				"/a?ref=https%3A%2F%2Fb.example%2Fc%3Fx%3DMARKER&utm_source=a",
+			),
+		).toBe("/a?ref=https%3A%2F%2Fb.example%2Fc&utm_source=a");
 	});
 
 	it("drops credentials", () => {
@@ -183,6 +225,12 @@ describe("cleanAddressesInText", () => {
 		["//app.example?x=MARKER@b", "//app.example"],
 		["/a?next=https://app.example/b?x=MARKER", "/a"],
 		["from=https://app.example/a#MARKER", "from=https://app.example/a"],
+		["app.example/a#MARKER", "app.example/a"],
+		["(from=app.example/a#MARKER", "(from=app.example/a"],
+		["app.example#MARKER", "app.example"],
+		["localhost:3000/a#MARKER", "localhost:3000/a"],
+		["localhost/a#MARKER", "localhost/a"],
+		["10.0.0.1/a#MARKER", "10.0.0.1/a"],
 		["(webpack-internal:///./x.tsx?12)", "(webpack-internal:///./x.tsx"],
 	])("cleans %s", (text, expected) => {
 		expect(cleanAddressesInText(text)).toBe(expected);
@@ -194,6 +242,9 @@ describe("cleanAddressesInText", () => {
 		"$direct",
 		"a/b",
 		"org/repo#12",
+		"org/repo.git#12",
+		"version 1.2#3",
+		"Do you know app.example?",
 		"/a-//team@b/c",
 		"",
 	])("leaves %j alone", (text) => {
@@ -209,6 +260,13 @@ describe("cleanAddressesInText", () => {
 		"/invite/a",
 		"/invite/",
 		"a.",
+		"a.a#",
+		"a:1",
+		"1.1.1.1",
+		"%3F",
+		"%3Fa",
+		"/org/",
+		"/org/a/chat/",
 		"https://",
 		'?="',
 		'?="\\',

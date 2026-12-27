@@ -32,10 +32,14 @@ export function isAllowedAddressParameter(name: string): boolean {
 // Pages that differ only in the segment after these are counted together. Script
 // names stay.
 const PATH_VALUE =
-	/(\/(?:invit(?:e|ation)s?|reset-password|share|verify-email)\/)(?!\[|%5B|[\w.-]+\.(?:m?js|css)(?![\w.-]))[^/?#]+/gi;
+	/(\/(?:invit(?:e|ation)s?|reset-password|share|verify-email|org\/[^/?#]+\/chat)\/)(?!\[|%5B|[\w.-]+\.(?:m?js|css)(?![\w.-]))[^/?#]+/gi;
+
+// A query whose `?` arrives encoded, inside the path.
+const ENCODED_QUERY =
+	/^([^?#]*?)%3F(?:(?!%3F|%3D)[^/?#&;=\s])*(?:=|%3D)[^?#]*/i;
 
 function cleanPath(path: string): string {
-	return path.replace(PATH_VALUE, "$1[value]");
+	return path.replace(ENCODED_QUERY, "$1").replace(PATH_VALUE, "$1[value]");
 }
 
 // Credentials of an address that starts a word or follows a separator in it. In
@@ -49,7 +53,7 @@ const CREDENTIALS =
  */
 export function cleanParameterValue(value: string): string {
 	const words: string[] = [];
-	for (const word of value.split(/[?#&;][^?#&;=\s]*=/)[0].split(" ")) {
+	for (const word of value.split(/[?#&;][^?#&;=\s]*=/)[0].split(/(\s)/)) {
 		const start = word.split(/[?#]/)[0];
 		// A path or a host. Anything else is text, such as `Q&A #1`.
 		const isAddress = /\/|\.[a-z]{2,}$/i.test(start);
@@ -59,7 +63,7 @@ export function cleanParameterValue(value: string): string {
 			break;
 		}
 	}
-	return words.join(" ");
+	return words.join("");
 }
 
 function allowedQuery(search: string): string {
@@ -102,6 +106,10 @@ export function cleanAddressReference(reference: string): string {
 	return `${cleanPath(target ?? "")}${allowedQuery(search ?? "")}`;
 }
 
+// An address without a scheme: a host, then a path, query or fragment.
+const BARE_HOST =
+	/(?:^|[^\w./-])(?:[\w.-]+:\d+|localhost|(?:[\w-]+\.)+[a-z]{2,}|\d+(?:\.\d+){3})(?:\/|[?#].)/i;
+
 function cleanWord(text: string): string {
 	const path = cleanPath(text);
 	if (!/[?#@]/.test(path)) {
@@ -114,8 +122,8 @@ function cleanWord(text: string): string {
 	if (start !== -1 && (cut === -1 || start < cut)) {
 		return word.slice(0, start) + cleanAddressReference(word.slice(start));
 	}
-	// A path from the root or a parent, or anything with a query.
-	return /(?:^|[^\w.])\.{0,2}\/|\?[^?=]+=/.test(word)
+	// A path from the root or a parent, a bare host, or anything with a query.
+	return /(?:^|[^\w.])\.{0,2}\/|\?[^?=]+=/.test(word) || BARE_HOST.test(word)
 		? cleanAddressReference(word)
 		: word;
 }
