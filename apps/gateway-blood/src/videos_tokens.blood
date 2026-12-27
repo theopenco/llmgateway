@@ -1,0 +1,83 @@
+/// Links to videos that carry their own permission: a token over the log row, for clients, and one over the job, for
+/// other services of the platform (`packages/shared/src/video-access.ts`).
+namespace gateway.videos_tokens
+
+/// `{"alg":"HS256"}`
+priv const HEADER: str = "eyJhbGciOiJIUzI1NiJ9"
+
+/// How long a link works.
+priv const LIFE_SECONDS: i64 = 604_800
+
+priv fn sign(input: str, secret: str) -> str {
+    let mac = std.crypto.HmacSha256.new(secret)
+    mac.update(input)
+    std.enc.base64_str(mac.finish(), .UrlNoPad)
+}
+
+priv fn token(field: str, id: str, secret: str, now_ms: i64) -> str {
+    let claim = std.bytes.Bytes.with_capacity(64)
+    claim.push_str("{\"$field\":")
+    gateway.js.push_str(mut claim, id)
+    claim.push_str(",\"exp\":${now_ms / 1_000 + LIFE_SECONDS}}")
+    let input = "$HEADER.${std.enc.base64_str(claim, .UrlNoPad)}"
+    "$input.${sign(input, secret)}"
+}
+
+/// `createVideoContentAccessToken`.
+pub fn log_token(log_id: str, secret: str, now_ms: i64) -> str { token("l", log_id, secret, now_ms) }
+
+/// `verifyVideoContentAccessToken`.
+pub fn opens_log(given: str, log_id: str, secret: str, now_ms: i64) -> bool {
+    let parts = given.split(".")
+    if parts.len() != 3 || parts.any({ part => part.is_empty() }) { return false }
+    is_same(parts[2], sign("${parts[0]}.${parts[1]}", secret)) && claims(parts[1], "l", log_id, now_ms)
+}
+
+/// `verifyVideoJobContentAccessToken`, with any of the secrets that hash keys.
+pub fn opens_job(given: str, job_id: str, secret: str, hash_secrets: Vec<str>, now_ms: i64) -> bool {
+    let parts = given.split(".")
+    if parts.len() != 3 || parts[0] != HEADER || parts[1].is_empty() || parts[2].is_empty() { return false }
+    let input = "${parts[0]}.${parts[1]}"
+    let is_signed = false
+    for hash_secret in hash_secrets { if is_same(parts[2], sign(input, job_secret(secret, hash_secret))) { is_signed = true } }
+    is_signed && claims(parts[1], "j", job_id, now_ms)
+}
+
+priv fn job_secret(secret: str, hash_secret: str) -> str {
+    let mac = std.crypto.HmacSha256.new(hash_secret)
+    mac.update("video-job-content:v1:")
+    mac.update(secret)
+    std.enc.hex_32(mac.finish())
+}
+
+/// Compares every byte, so that the time it takes says nothing about where they differ.
+priv fn is_same(given: [u8], wanted: [u8]) -> bool {
+    if given.len() != wanted.len() { return false }
+    let gap: u8 = 0
+    for i in 0..given.len() { gap |= given[i] ^ wanted[i] }
+    gap == 0
+}
+
+/// Whether what was signed names `id` and has not run out. A token over a job has to say when in whole seconds.
+priv fn claims(payload: str, field: str, id: str, now_ms: i64) -> bool {
+    let doc = std.json.Doc.parse_bytes(gateway.js.from_base64(payload)) catch { std.json.Bad { .. } => return false }
+    let .Some(named) = doc.root().get(field) else { return false }
+    let .Some(limit) = doc.root().get("exp") else { return false }
+    if named.as_str() != .Some(id.clone()) || !limit.is_number() { return false }
+    let until = limit.as_f64() ?? 0.0
+    if field == "j" && (until.floor() != until || until > MOST_SAFE) { return false }
+    until > (now_ms / 1_000).to_f64()
+}
+
+/// `Number.MAX_SAFE_INTEGER`
+priv const MOST_SAFE: f64 = 9007199254740991.0
+
+/// `buildSignedGatewayVideoLogContentUrl`. None when the public address is no URL.
+pub fn log_url(public_url: str, log_id: str, secret: str, now_ms: i64) -> Option<str> { linked(public_url, "/v1/videos/logs/$log_id/content", log_token(log_id, secret, now_ms)) }
+
+priv fn linked(public_url: str, path: str, token: str) -> Option<str> {
+    let origin = gateway.url.parse(public_url)?.origin()
+    let url = gateway.url.parse("$origin$path")?
+    url.set_search_param("token", token)
+    .Some(url.href())
+}

@@ -1,0 +1,538 @@
+/// How a request is worded for a deployment that is not in the catalogue. A row of the database can say anything of it, so its
+/// traits are not looked up but worked out here the way `prepareRequestBody` goes by a mapping: what a provider does with the
+/// model by its name comes from `scripts/export/stems.mjs`, what the columns change of that is below.
+namespace gateway.wording
+
+/// Which shape a provider's requests have, by the name of the model.
+pub struct Shapes {
+    usual: u64,
+    prefixes: Vec<(str, u64)> = [],
+    names: Map<str, u64> = Map.new(),
+}
+
+pub struct Book {
+    /// A deployment of every provider for each API and region, of a model nobody knows, with nothing said about it.
+    stems: Vec<gateway.types.Mapping> = [],
+    places: Map<str, u64> = Map.new(),
+    /// How a model is reached that the catalogue has otherwise, or not at all: by the place of the stem and by [[Names.kind]],
+    /// where that is another way.
+    ways: Map<str, gateway.endpoint.Plan> = Map.new(),
+    /// How the names of Google's models begin that think by a budget.
+    pub budgeted: Vec<str> = [],
+    /// And of those that change no picture into a large one.
+    pub capped: Vec<str> = [],
+    shapes: Map<str, Shapes> = Map.new(),
+    traits: Vec<gateway.chat_request.Traits> = [],
+    nuances: Vec<Nuance> = [],
+    /// Providers whose reasoning comes encrypted.
+    pub encrypting: Vec<str> = [],
+    /// Provider and name of the models whose calls after a tool's answer are none.
+    pub taking_back: Vec<str> = [],
+    /// The models that know no system messages.
+    pub without_system: Vec<str> = [],
+    /// The efforts `auto` and `smart` like best, by how the name of the model begins. The last one is for all others.
+    likings: Vec<Liking> = [],
+}
+
+/// What requests over the Responses API go by in the name of the model.
+pub struct Nuance {
+    pub fixed_temperature: Option<f64>,
+    pub default_effort: Option<str>,
+    pub cache_retentions: Vec<str>,
+    pub explicit_cache_modes: Vec<str>,
+    pub replays_text: bool,
+}
+
+pub struct Liking {
+    prefix: str,
+    low: Vec<str>,
+    medium: Vec<str>,
+    high: Vec<str>,
+}
+
+/// `pickAutoReasoningEffort`: of `tier` `low`, `medium` or `high`.
+pub fn Book.liked(book: Book, model: str, declared: Option<Vec<str>>, tier: str) -> Option<str> {
+    for one in book.likings {
+        if !model.starts_with(one.prefix) { continue }
+        let names = match tier {
+            "low" => one.low.clone(),
+            "medium" => one.medium.clone(),
+            _ => one.high.clone(),
+        }
+        for name in names { if declared is .None || lists(declared, name) { return .Some(name.clone()) } }
+        return .None
+    }
+    .None
+}
+
+/// No shape: nobody here knows how such a request is worded.
+priv const UNKNOWN: u64 = 1_000_000_000
+
+pub fn parse(node: std.json.DocNode) -> Book fails { gateway.catalogue.Invalid } {
+    let book = Book { encrypting: gateway.catalogue.texts(node, "encrypting")?, taking_back: gateway.catalogue.texts(node, "takingBack")?, without_system: gateway.catalogue.texts(node, "withoutSystem")?, budgeted: gateway.catalogue.texts(node, "budgeted")?, capped: gateway.catalogue.texts(node, "capped")? }
+    let likings = gateway.catalogue.array(node, "efforts")?
+    let liked = likings.elems()
+    while liked.next(likings) is .Some(item) {
+        book.likings.push(Liking {
+            prefix: gateway.catalogue.text(item, "prefix")?,
+            low: gateway.catalogue.texts(item, "low")?,
+            medium: gateway.catalogue.texts(item, "medium")?,
+            high: gateway.catalogue.texts(item, "high")?,
+        })
+    }
+    let stems = gateway.catalogue.array(node, "stems")?
+    let each = stems.elems()
+    while each.next(stems) is .Some(item) {
+        let mapping = gateway.catalogue.parse_mapping(item)?
+        book.places.insert(place_of(mapping.provider_id, gateway.catalogue.text(item, "api")?, mapping.location), book.stems.len())
+        if item.get("ways") is .Some(ways) {
+            let kinds = ways.fields()
+            while kinds.next(ways) is .Some(way) { book.ways.insert("${book.stems.len()} ${way.key_str()}", gateway.endpoint.parse_plan(way.value)?) }
+        }
+        book.stems.push(mapping)
+    }
+    let traits = gateway.catalogue.array(node, "traits")?
+    let items = traits.elems()
+    while items.next(traits) is .Some(item) { book.traits.push(gateway.chat_request.parse_traits(item)?) }
+    let nuances = gateway.catalogue.array(node, "nuances")?
+    let subtle = nuances.elems()
+    while subtle.next(nuances) is .Some(item) {
+        book.nuances.push(Nuance {
+            fixed_temperature: gateway.catalogue.optional_number(item, "fixedTemperature")?,
+            default_effort: gateway.catalogue.optional_text(item, "defaultEffort")?,
+            cache_retentions: gateway.catalogue.texts(item, "cacheRetentions")?,
+            explicit_cache_modes: gateway.catalogue.texts(item, "explicitCacheModes")?,
+            replays_text: gateway.completion.is_truthy(item.get("replaysText")),
+        })
+    }
+    let .Some(shapes) = node.get("shapes") else { fail gateway.catalogue.Invalid { field: "shapes" } }
+    let branches = shapes.fields()
+    while branches.next(shapes) is .Some(branch) {
+        let own = Shapes { usual: shape_in(branch.value.get("usual")) }
+        let pairs = gateway.catalogue.array(branch.value, "prefixes")?
+        let one = pairs.elems()
+        while one.next(pairs) is .Some(pair) { if pair.at(0) is .Some(prefix) { own.prefixes.push((prefix.as_str() ?? "", shape_in(pair.at(1)))) } }
+        if branch.value.get("names") is .Some(names) {
+            let fields = names.fields()
+            while fields.next(names) is .Some(field) { own.names.insert(field.key_str(), shape_in(.Some(field.value))) }
+        }
+        book.shapes.insert(branch.key_str(), own)
+    }
+    book
+}
+
+priv fn shape_in(node: Option<std.json.DocNode>) -> u64 { if node is .Some(found) { found.as_u64() ?? UNKNOWN } else { UNKNOWN } }
+
+priv fn place_of(provider: str, api: str, location: Option<str>) -> str { "$provider $api ${location ?? ""}" }
+
+/// Stands for any carrier the catalogue does not know, see `scripts/export/stems.mjs`.
+pub const STRANGER: str = "?"
+
+/// Stand for any region a provider is not known to have: one that can be part of the name of a host, and one that cannot.
+priv const SOMEWHERE: str = "the-probed-region"
+priv const NOWHERE: str = "the_probed_region"
+
+/// `isProviderHostnameLabel`.
+priv fn fits_host(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.is_empty() || bytes.len() > 64 { return false }
+    for b in bytes { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-') { return false } }
+    true
+}
+
+priv fn Book.place(book: Book, provider: str, api: str, location: Option<str>) -> Option<u64> {
+    if book.places.get_cloned(place_of(provider, api, location)) is .Some(at) { return .Some(at) }
+    let name = location?
+    book.places.get_cloned(place_of(provider, api, .Some(if fits_host(name) { SOMEWHERE } else { NOWHERE })))
+}
+
+/// `api` is the one a listing names, empty for the provider's own.
+/// The other ways are named in `scripts/export/stems.mjs`.
+pub fn Book.stem(book: Book, provider: str, api: str, location: Option<str>) -> Option<view gateway.types.Mapping> from { book } {
+    if book.place(provider, api, location) is .Some(at) { .Some(book.stems[at]) } else { .None }
+}
+
+/// A model as an endpoint names it.
+pub struct Names {
+    /// Sent in the body.
+    pub sent: str,
+    /// In URLs and errors, which is what the catalogue has for it.
+    pub known: str,
+    pub family: str,
+    /// What the catalogue says of it that the address depends on: `unlisted` when it does not have the model, else the API
+    /// of the provider's own deployment.
+    pub kind: str,
+}
+
+/// How the stem of this place is reached for a model.
+pub fn Book.addressed(book: Book, provider: str, api: str, location: Option<str>, names: Names) -> Option<gateway.endpoint.Plan> {
+    let at = book.place(provider, api, location)?
+    let stem = book.stems[at]
+    let plan = stem.endpoint.clone()?
+    if book.ways.get_cloned("$at ${names.kind}") is .Some(other) { plan = other }
+    let probe: str = stem.external_id
+    let known = names.known
+    let sent = names.sent
+    for one in mut plan.hosts { put_name(mut one, probe, known) }
+    for one in mut plan.urls { put_name(mut one, probe, known) }
+    for one in mut plan.urls { put_name(mut one, FAMILY, names.family) }
+    if location is .Some(name) && stem.location is .Some(place) && place != name {
+        for one in mut plan.hosts { put_name(mut one, place, name) }
+        for one in mut plan.urls { put_name(mut one, place, name) }
+        let refusals = plan.misshapen.clone()
+        for one in mut refusals { put_name(mut one.1, place, name) }
+        plan.misshapen = refusals
+        if plan.streams.clone() is .Some(cases) {
+            let changed = cases
+            for one in mut changed { put_name(mut one, place, name) }
+            plan.streams = .Some(changed)
+        }
+    }
+    if plan.streams.clone() is .Some(cases) {
+        let changed = cases
+        for one in mut changed { put_name(mut one, probe, known) }
+        plan.streams = .Some(changed)
+    }
+    if plan.models.clone() is .Some(cases) {
+        let changed = cases
+        for one in mut changed { put_name(mut one, probe, sent) }
+        plan.models = .Some(changed)
+    }
+    .Some(plan)
+}
+
+priv fn put_name(mut one: gateway.endpoint.Case, probe: str, name: str) {
+    if one.text.clone() is .Some(text) { one.text = .Some(text.replace(probe, name)) }
+    one.error = one.error.replace(probe, name)
+}
+
+/// Stands for the family of the model where an address has it.
+priv const FAMILY: str = "the-probed-family"
+
+priv fn Book.shape(book: Book, branch: str, model: str) -> Option<u64> {
+    let .Some(shapes) = book.shapes.get_view(branch) else { return .None }
+    if shapes.names.get_cloned(model) is .Some(at) { return .Some(at) }
+    for pair in shapes.prefixes { if model.starts_with(pair.0) { return .Some(pair.1) } }
+    .Some(shapes.usual)
+}
+
+/// What the Responses API of a provider goes by in the name of the model.
+pub fn Book.nuance(book: Book, branch: str, model: str) -> Option<view Nuance> from { book } { book.nuances.get_view(book.shape("$branch responses", model)?) }
+
+/// A deployment as a listing describes it.
+pub struct Listed {
+    pub provider: str,
+    pub external_id: str,
+    /// `apiFormat`, empty for the provider's own API.
+    pub api: str,
+    pub model: str,
+    /// Of the catalogue's model with this name, else empty.
+    pub family: str,
+    /// All that is said of it, by the names of the catalogue.
+    pub said: gateway.value.Value,
+    /// Whether it is for requests that search over an API of their own (`webSearchApiFormat`).
+    pub searches: bool = false,
+}
+
+/// What `apiFormat` says besides nothing (`REQUEST_API_FORMATS`).
+priv const CHAT: str = "openai-chat-completions"
+pub const RESPONSES: str = "openai-responses"
+priv const MESSAGES: str = "anthropic-messages"
+priv const VERTEX: str = "google-vertex"
+/// Stands for any other word: the provider is asked where it always is, but in OpenAI's words.
+pub const UNKNOWN_API: str = "the-probed-format"
+pub fn names_api(api: str) -> bool { api == CHAT || api == RESPONSES || api == MESSAGES || api == VERTEX }
+/// The provider that speaks it, and the family of the models it makes.
+priv const CLAUDE: str = "anthropic"
+priv const OPENAI: str = "openai"
+
+/// Whose rules `prepareRequestBody` follows (`getProviderApiTransport`).
+priv fn branch_of(l: Listed) -> str {
+    if l.api.is_empty() { l.provider.clone() } else if l.api == MESSAGES { CLAUDE } else if l.api == VERTEX { VERTEX } else { OPENAI }
+}
+
+/// Whose mapping it looks for (`optionsProvider`).
+priv fn asked_as(l: Listed) -> str {
+    let keeps_name = (l.api == RESPONSES && l.provider == "vertex-openai") || (l.api == MESSAGES && l.provider == BEDROCK)
+    if keeps_name || l.searches { l.provider.clone() } else { branch_of(l) }
+}
+
+pub const BEDROCK: str = "aws-bedrock"
+
+/// What is said, or nothing where TypeScript looks for the mapping under the name of an API and does not find it.
+priv fn seen(l: Listed) -> gateway.value.Value { if asked_as(l) == l.provider { l.said.clone() } else { .Undefined } }
+
+/// Whether developers speak as the system, for the APIs whose traits say nothing of roles.
+pub fn renames_developer(l: Listed) -> bool { gateway.value.get(seen(l), "supportsDeveloperRole") is .Some(.Bool(false)) }
+
+// Lists and flags
+
+priv fn is_on(said: gateway.value.Value, name: str) -> bool { gateway.value.get(said, name) is .Some(.Bool(true)) }
+
+/// The texts of a list. An empty list is not the same as none.
+pub fn list_in(said: gateway.value.Value, name: str) -> Option<Vec<str>> {
+    let .Some(.List(items)) = gateway.value.get(said, name) else { return .None }
+    let found: Vec<str> = []
+    for item in items { if item is .Text(text) { found.push(text.clone()) } }
+    .Some(found)
+}
+
+/// Whether a list that says something lacks the name.
+priv fn leaves_out(list: Option<Vec<str>>, name: str) -> bool { if list is .Some(names) { !names.is_empty() && !names.contains(name) } else { false } }
+
+priv fn lists(list: Option<Vec<str>>, name: str) -> bool { if list is .Some(names) { names.contains(name) } else { false } }
+
+// The choice of tools
+
+priv const CHOICES: [str; 4] = ["auto", "none", "required", "function"]
+
+/// The modes of `tool_choice` a deployment takes (`mappingSupportsToolChoice`).
+pub fn choices(said: gateway.value.Value, thinks: bool) -> Vec<str> {
+    if leaves_out(list_in(said, "supportedParameters"), "tool_choice") { return [] }
+    let declared = list_in(said, "supportedToolChoices") ?? []
+    let quiet: Vec<str> = if thinks { [] } else { list_in(said, "supportedToolChoicesWithThinkingDisabled") ?? [] }
+    let found: Vec<str> = []
+    for name in CHOICES { if declared.is_empty() || declared.contains(name) || quiet.contains(name) { found.push(name.clone()) } }
+    found
+}
+
+/// The same with `auto`, which stands for all others as well.
+priv fn or_auto(modes: Vec<str>) -> Vec<str> {
+    let found: Vec<str> = ["auto"]
+    for mode in modes { if mode != "auto" { found.push(mode.clone()) } }
+    found
+}
+
+// Efforts
+
+/// Weakest first.
+priv const EFFORTS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+/// Nobody pays for more than this who asked for less.
+priv const HIGHEST_RAISED_TO: u64 = 2
+
+/// Whose models take `none` whether or not the mapping says so (`handlesNoneNatively`).
+priv fn takes_none(branch: str) -> bool {
+    branch is "openai" | "azure" | "aws-mantle" | "moonshot" | "alibaba" | "minimax" | "xiaomi" | "deepseek" | "fireworks" | "together-ai" | "bytedance" | "zai"
+}
+
+priv fn rank(effort: str) -> u64 {
+    for i in 0..EFFORTS.len() { if EFFORTS[i] == effort { return i } }
+    EFFORTS.len()
+}
+
+/// `refusesUndeclaredEffort`.
+priv fn refuses(provider: str, family: str, effort: str, declared: Vec<str>) -> bool {
+    match provider {
+        "openai" | "azure" | "mistral" => true,
+        "zai" => !declared.contains("none"),
+        "inference.net" => family == "deepseek" && (effort == "minimal" || effort == "medium"),
+        _ => false,
+    }
+}
+
+/// What becomes of an effort before a request is worded: another one, none, or a refusal.
+pub enum Effort { Asked(Option<str>), Refused(str) }
+
+pub fn effort_for(l: Listed, effort: Option<str>) -> Effort {
+    let provider = asked_as(l)
+    let declared = list_in(seen(l), "reasoningEfforts")
+    let .Some(asked) = effort else { return .Asked(.None) }
+    let sent: str = asked.clone()
+    if leaves_out(declared, asked) && refuses(provider, l.family, asked, declared ?? []) {
+        let known = declared ?? []
+        let lowest: Option<u64> = .None
+        let nearest: Option<str> = .None
+        let highest: Option<str> = .None
+        for i in 0..EFFORTS.len() {
+            if !known.contains(EFFORTS[i]) { continue }
+            if lowest is .None && i > 0 { lowest = .Some(i) }
+            if nearest is .None && i >= rank(asked) { nearest = .Some(EFFORTS[i].clone()) }
+            highest = .Some(EFFORTS[i].clone())
+        }
+        if lowest is .Some(least) && rank(asked) < least && least > HIGHEST_RAISED_TO {
+            return .Refused("Model ${l.model} on $provider does not support reasoning_effort \"$asked\". Supported values are: ${std.text.join(known, ", ")}.")
+        }
+        sent = nearest ?? highest ?? asked.clone()
+    }
+    if sent == "none" && !takes_none(branch_of(l)) && !lists(declared, "none") { return .Asked(.None) }
+    .Asked(.Some(sent))
+}
+
+// Chat completions
+
+/// How requests are worded over chat completions, or none when nobody here knows how the provider wants them.
+pub fn chat(book: Book, l: Listed) -> Option<gateway.chat_request.Traits> {
+    let branch = branch_of(l)
+    let traits = book.traits.get_cloned(book.shape(branch, l.model)?)?
+    let own = seen(l)
+    let parameters = list_in(own, "supportedParameters")
+    traits.model = sent_name(l, branch)
+    if gateway.value.get(own, "supportsDeveloperRole") is .Some(.Bool(false)) { traits.developer_role = traits.system_role.clone() }
+    traits.sends_stop = traits.sends_stop && !leaves_out(parameters, "stop")
+    traits.sends_seed = traits.sends_seed && !leaves_out(parameters, "seed")
+    traits.sends_parallel_tool_calls = traits.sends_parallel_tool_calls || lists(parameters, "parallel_tool_calls")
+    traits.sends_verbosity = is_on(own, "verbosity") && is_openai_like(branch)
+    traits.choices = or_auto(choices(own, true))
+    traits.quiet_choices = match effort_for(l, .Some("none")) {
+        .Asked(sent) => or_auto(choices(own, sent != .Some("none"))),
+        .Refused(_) => [],
+    }
+    traits.quiets_forced_tools = branch == "alibaba" && !is_on(own, "reasoning") && ["required", "function"].any({ mode => traits.choices.contains(mode) || traits.quiet_choices.contains(mode) })
+    traits.tails = tails(l, branch, own, traits.limits_completion)
+    .Some(traits)
+}
+
+/// The providers `prepareRequestBody` treats like OpenAI.
+priv fn is_openai_like(branch: str) -> bool { branch is "openai" | "azure" | "sakana" | "meta" | "meta-contributor" | "aws-mantle" | "quiver" }
+
+/// The name of the model in the body.
+priv fn sent_name(l: Listed, branch: str) -> str {
+    let name: str = l.external_id
+    let owner = "$branch/"
+    if branch is "inference.net" | "together-ai" && name.starts_with(owner) { return name[owner.len()..].clone() }
+    if branch == "vertex-openai" && !name.contains("/") && !l.family.is_empty() { return "${l.family}/$name" }
+    name.clone()
+}
+
+/// The endings for every way to ask for reasoning, only those that differ from the one another stands for.
+priv fn tails(l: Listed, branch: str, own: gateway.value.Value, limits_completion: bool) -> Vec<gateway.chat_request.Tail> {
+    let found: Vec<gateway.chat_request.Tail> = []
+    for has_budget in [false, true] {
+        for i in 0..EFFORTS.len() + 1 {
+            let name: str = if i == 0 { "" } else { EFFORTS[i - 1].clone() }
+            let asked: Option<str> = if i == 0 { .None } else { .Some(name.clone()) }
+            for is_shaped in [false, true] {
+                let tail = match effort_for(l, asked) {
+                    .Refused(why) => gateway.chat_request.Tail { json: "", refusal: .Some(why) },
+                    .Asked(effort) => ending(branch, own, is_on(l.said, "reasoning"), effort, has_budget, is_shaped, limits_completion),
+                }
+                tail.effort = name.clone()
+                tail.for_budgets = has_budget
+                tail.for_shaped = is_shaped
+                if !gateway.chat_request.is_covered(found, tail) { found.push(tail) }
+            }
+        }
+    }
+    found
+}
+
+/// What stands behind the sampling parameters of a body. `limits_completion` marks the models that go by a rule of their
+/// own at Moonshot and MiniMax.
+priv fn ending(branch: str, own: gateway.value.Value, thinks: bool, effort: Option<str>, has_budget: bool, is_shaped: bool, limits_completion: bool) -> gateway.chat_request.Tail {
+    let json = ""
+    let budget: Option<f64> = .None
+    let declared = list_in(own, "reasoningEfforts")
+    let parameters = list_in(own, "supportedParameters")
+    let can_stop = lists(declared, "none")
+    let wants = effort is .Some(asked) && asked != "none" && asked != "minimal"
+    let field: str = if effort is .Some(asked) { ",\"reasoning_effort\":\"$asked\"" } else { "" }
+    match branch {
+        "openai" | "azure" | "meta" | "meta-contributor" | "aws-mantle" | "quiver" | "cerebras" => json = field.clone(),
+        "sakana" => if effort is .Some(asked) { json = if asked is "xhigh" | "max" { field.clone() } else { ",\"reasoning_effort\":\"high\"" } },
+        "zai" => if thinks {
+            if declared.is_some() && !can_stop {
+                json = "${thinking("enabled")}$field"
+            } else if effort == .Some("none") {
+                json = thinking("disabled")
+            } else if wants || !is_shaped {
+                json = thinking(if wants { "enabled" } else { "disabled" })
+            }
+        },
+        "moonshot" => if thinks && effort is .Some(_) {
+            if limits_completion {
+                if wants { json = field.clone() }
+            } else if wants {
+                json = thinking("enabled")
+            } else if can_stop {
+                json = thinking("disabled")
+            }
+        },
+        "alibaba" => if thinks && is_on(own, "reasoningMaxTokens") && (effort is .Some(_) || has_budget) {
+            if effort == .Some("none") && !has_budget {
+                json = ",\"enable_thinking\":false"
+            } else {
+                json = ",\"enable_thinking\":true,\"thinking_budget\":"
+                budget = .Some(if has_budget { 0.0 } else { usual_budget(effort ?? "") })
+            }
+        } else if thinks && lists(parameters, "reasoning_effort") {
+            json = field.clone()
+        },
+        "minimax" => if thinks {
+            if !limits_completion { json = ",\"extra_body\":{\"reasoning_split\":true}" }
+            if effort is .Some(asked) {
+                if lists(parameters, "reasoning_effort") {
+                    let least: str = if declared is .Some(names) && !names.is_empty() { names[0].clone() } else { "low" }
+                    json = "$json,\"reasoning_effort\":\"${if wants { asked } else { least }}\""
+                } else if wants {
+                    json = "$json${thinking("adaptive")}"
+                } else if can_stop {
+                    json = "$json${thinking("disabled")}"
+                }
+            }
+        },
+        "inference.net" | "together-ai" => if thinks && (effort != .Some("none") || can_stop) { json = field.clone() },
+        "perplexity" => {},
+        "xiaomi" | "deepseek" => json = if effort != .Some("none") { field.clone() } else if thinks && can_stop { thinking("disabled") } else { "" },
+        _ => if !leaves_out(parameters, "reasoning_effort") { json = field.clone() },
+    }
+    if thinks && effort == .Some("none") && can_stop && is_on(own, "requiresDisableThinkingParam") { json = "${json.replace(field, "").replace(thinking("disabled"), "")}${thinking("disabled")}" }
+    if branch == "bytedance" && gateway.value.get(own, "cachedInputPrice") is .Some(price) && gateway.value.is_truthy(price) { json = "$json,\"caching\":{\"type\":\"enabled\"}" }
+    if thinks && (effort is .Some(_) || has_budget) {
+        if gateway.value.text_at(own, "chatTemplateThinkingKey") is .Some(key) && !key.is_empty() {
+            json = "$json,\"chat_template_kwargs\":{\"$key\":${effort != .Some("none")}}"
+        } else if is_on(own, "requiresEnableThinking") {
+            json = "$json,\"chat_template_kwargs\":{\"thinking\":true}"
+        }
+    }
+    gateway.chat_request.Tail { json, budget }
+}
+
+priv fn thinking(mode: str) -> str { ",\"thinking\":{\"type\":\"$mode\"}" }
+
+/// The tokens DashScope may think for by effort.
+priv fn usual_budget(effort: str) -> f64 {
+    match effort {
+        "minimal" => 512.0,
+        "low" => 2048.0,
+        "high" => 24576.0,
+        "xhigh" | "max" => 65536.0,
+        _ => 8192.0,
+    }
+}
+
+// Searches
+
+priv const REQUIRED: str = "\"required\""
+
+/// How a search is asked for. `usual` is what the provider does unless the listing names a form, which counts for chat
+/// completions alone: the other APIs have one of their own.
+pub fn search(l: Listed, usual: gateway.search.Shape, is_chat: bool) -> gateway.search.Shape {
+    if !is_on(l.said, "webSearch") { return gateway.search.Shape {} }
+    let shape = usual.clone()
+    shape.native = true
+    shape.forced_only = is_on(l.said, "webSearchForcedOnly")
+    let branch = branch_of(l)
+    let .Some(form) = gateway.value.text_at(l.said, "webSearchFormat") else {
+        // Models that do nothing but search.
+        if is_chat && is_openai_like(branch) && l.model.contains("-search-") {
+            shape.form = .Options
+            shape.choice_json = .None
+        }
+        return shape
+    }
+    shape.assumes = .Never
+    shape.stream_assumes = .Never
+    if !is_chat { return shape }
+    shape.choice_json = .None
+    shape.json = ""
+    if branch == "perplexity" {
+        shape.form = .None
+    } else if form == "web_search_options" {
+        shape.form = .DeclaredOptions
+    } else {
+        shape.form = .DeclaredTool
+        if !leaves_out(list_in(l.said, "supportedToolChoices"), "required") { shape.choice_json = .Some(REQUIRED) }
+    }
+    shape
+}

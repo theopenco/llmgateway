@@ -1,0 +1,116 @@
+/// Requests few clients send, in the words of every kind of mapping. Recorded by `golden/leftovers/odd.mjs`.
+namespace gateway.odd_requests_tests
+
+priv const CATALOGUE: str = "testdata/odd-catalogue.json"
+priv const BODIES: str = "testdata/odd-bodies.json"
+/// Hexadecimal digits kept of a hash.
+priv const KEPT: u64 = 6
+
+priv struct Broken {}
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken {} }
+    found
+}
+
+priv fn route_of(catalogue: gateway.catalogue.Catalogue, case: std.json.DocNode) -> gateway.types.Route fails { Broken } {
+    let wanted = gateway.completion_tests.text(case, "model")
+    let at = field(case, "at")?.as_u64() ?? 0
+    for model in catalogue.models {
+        if model.id != wanted { continue }
+        let mapping = model.providers[at].clone()
+        if gateway.completion_tests.text(case, "way") == "elsewhere" { for (place, other) in model.elsewhere { if place == at { mapping = other.clone() } } }
+        return gateway.types.Route { model: model.clone(), provider_id: mapping.provider_id.clone(), label: gateway.completion_tests.text(case, "label"), traits: mapping.answers ?? gateway.types.Traits {}, mapping: move mapping }
+    }
+    fail Broken {}
+}
+
+/// Where a text begins to differ from another.
+priv fn apart(a: [u8], b: [u8]) -> str {
+    let at: u64 = 0
+    while at < a.len() && at < b.len() && a[at] == b[at] { at += 1 }
+    std.text.from_utf8_lossy(a[at.saturating_sub(60)..std.num.min(a.len(), at + 200)])
+}
+
+/// `asked` as a client sends it, with a model.
+priv fn parsed(asked: str) -> Option<gateway.types.ChatRequest> {
+    let client = std.bytes.Bytes.new()
+    client.push_str("{\"model\":\"m\",")
+    client.push_str(asked[1..])
+    if move gateway.chat_request.parse(client) is .Native(req) { .Some(req) } else { .None }
+}
+
+test "requests few clients send are written like TypeScript writes them" {
+    provide { std.sys.Host } {
+        let folder = std.sys.Env.var("ODD") ?? ""
+        let catalogue = gateway.catalogue.parse(std.sys.Fs.read(if folder == "" { CATALOGUE } else { "$folder/odd-catalogue.json" })?)?
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(if folder == "" { BODIES } else { "$folder/odd-bodies.json" })?)?
+        // With the bodies themselves a difference shows where it is.
+        let full = std.json.Doc.parse(if folder == "" { "{}" } else { std.sys.Fs.read_text("$folder/full.json")? })?
+        let refusals = field(doc.root(), "refusals")?
+        let requests: Vec<gateway.types.ChatRequest> = []
+        let texts: Vec<str> = []
+        let asked = field(doc.root(), "requests")?.elems()
+        while asked.next(field(doc.root(), "requests")?) is .Some(node) {
+            let text = node.as_str() ?? ""
+            let .Some(req) = parsed(text) else {
+                std.test.fail_msg("not read: $text")
+                fail Broken {}
+            }
+            requests.push(req)
+            texts.push(text)
+        }
+        let wrong: str = ""
+        let count: u64 = 0
+        let checked: u64 = 0
+        let cases = field(doc.root(), "cases")?
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let label = gateway.completion_tests.text(case, "label")
+            let route = route_of(catalogue, case)?
+            let digests = gateway.completion_tests.text(case, "bodies")
+            let efforts = field(case, "efforts")?
+            let effort: u64 = 0
+            for i in 0..requests.len() {
+                let want: view str = digests[i * KEPT..(i + 1) * KEPT]
+                let got: str = ""
+                let shown: str = ""
+                if gateway.wire.refusal(requests[i], route) is .Some(why) {
+                    shown = "! ${why.message}"
+                    let at: u64 = 0
+                    let said = refusals.elems()
+                    while said.next(refusals) is .Some(node) {
+                        if node.as_str() is .Some(message) && message == why.message {
+                            got = "!"
+                            std.text.push_u64_pad_start(mut got, at, 5, std.text.Char('0'))
+                        }
+                        at += 1
+                    }
+                } else {
+                    let out = std.bytes.Bytes.new()
+                    gateway.wire.push_body(mut out, requests[i], route, gateway.types.Outgoing {})
+                    if requests[i].has_halves { gateway.halves.unmark(mut out, 0) }
+                    got = std.enc.hex_str(std.crypto.sha256(out)[..3])
+                    shown = out.into_str_lossy()
+                }
+                if requests[i].reasoning_effort is .Some(_) {
+                    let applied: Option<str> = if got.starts_with("!") { .None } else { gateway.wire.applied_effort(requests[i], route) }
+                    let expected: Option<str> = if efforts.at(effort) is .Some(node) { node.as_str() } else { .None }
+                    effort += 1
+                    if applied != expected {
+                        count += 1
+                        if wrong.len() < 9000 { wrong.push("$label $i ${texts[i]}\n effort: ${applied ?? "null"}, not ${expected ?? "null"}\n") }
+                    }
+                }
+                checked += 1
+                if got == want { continue }
+                count += 1
+                if wrong.len() > 9000 { continue }
+                let expected = if full.root().get(label) is .Some(list) && list.at(i) is .Some(node) { node.as_str() ?? "" } else { want.to_owned() }
+                wrong.push("$label $i ${texts[i][..texts[i].floor_char_boundary(300)]}\n got: ${apart(shown, expected)}\nwant: ${apart(expected, shown)}\n")
+            }
+        }
+        if count > 0 { std.test.fail_msg("$count of $checked\n$wrong") }
+        assert checked > 15_000
+    }
+}

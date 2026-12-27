@@ -1,0 +1,818 @@
+/// The log row of a request that is no plain chat, as the JavaScript object TypeScript makes of it: [[create]] is
+/// `createLogEntry`, the endpoint adds what came of the request ([[Outcome]] or `gateway.value.set`), and [[settle]] and
+/// [[message]] are what `insertLog` (apps/gateway/src/lib/logs.ts) does before the row is on the queue. Pure;
+/// [[gateway.svc_log]] asks Redis and Postgres. Chats print theirs at once, see [[gateway.log_entry]].
+///
+/// A row is a list of fields, which keep the order in which TypeScript adds them.
+namespace gateway.log_row
+
+/// What the log has to know of providers, from the catalogue (`scripts/export/logging.mjs`).
+pub struct Providers {
+    pub list: Map<str, Provider> = Map.new<str, Provider>(),
+    /// `provider/model id of the provider` of deployments that offer the smallest size of Gemini's images.
+    pub half_sizes: Set<str> = Set.new<str>(),
+}
+
+pub struct Provider {
+    /// Its errors would tell who it is.
+    pub stealth: bool = false,
+    /// Where it computes, by region. `""` is the provider without one, `*` any region that is not listed.
+    pub places: Map<str, str> = Map.new<str, str>(),
+    /// The same for the customer's own keys. Empty when it is the same.
+    pub own_places: Map<str, str> = Map.new<str, str>(),
+}
+
+pub fn parse_providers(node: std.json.DocNode) -> Providers fails { gateway.catalogue.Invalid } {
+    let found = Providers {}
+    let .Some(list) = node.get("providers") else { fail gateway.catalogue.Invalid { field: "logging.providers" } }
+    let fields = list.fields()
+    while fields.next(list) is .Some(field) {
+        found.list.insert(field.key_str(), Provider {
+            stealth: gateway.completion.is_truthy(field.value.get("stealth")),
+            places: texts_by_key(field.value.get("places")),
+            own_places: texts_by_key(field.value.get("ownPlaces")),
+        })
+    }
+    for name in gateway.catalogue.texts(node, "halfSizes")? { found.half_sizes.insert(name.clone()) }
+    found
+}
+
+priv fn texts_by_key(node: Option<std.json.DocNode>) -> Map<str, str> {
+    let found: Map<str, str> = Map.new<str, str>()
+    let .Some(object) = node else { return found }
+    let fields = object.fields()
+    while fields.next(object) is .Some(field) { found.insert(field.key_str(), field.value.as_str() ?? "") }
+    found
+}
+
+/// `isStealthProvider`.
+pub fn Providers.is_stealth(p: Providers, provider: str) -> bool { if p.list.get_view_str(provider) is .Some(known) { known.stealth } else { false } }
+
+/// `getLogInferenceLocation`: where a provider computes, `None` for a customer's own endpoint and the gateway itself.
+pub fn Providers.place(p: Providers, provider: str, location: str, is_own: bool) -> Option<str> {
+    if provider.is_empty() || provider == "custom" || provider == "llmgateway" { return .None }
+    let .Some(known) = p.list.get_view_str(provider) else { return .Some("global") }
+    let places: view Map<str, str> = if is_own && known.own_places.len() > 0 { known.own_places } else { known.places }
+    if places.get_view_str(location) is .Some(place) { return .Some(place.to_owned()) }
+    .Some(places.get_str("*") ?? "global")
+}
+
+/// `inferenceLocationOfUsedModel`. `used_model` is `provider/model[:region]`.
+pub fn Providers.place_of_model(p: Providers, used_provider: str, used_model: str, is_own: bool) -> Option<str> {
+    let location: str = ""
+    if !used_provider.is_empty() && used_model.starts_with("$used_provider/") {
+        let rest = used_model[(used_provider.len() + 1)..]
+        let colon = rest.find(":") ?? rest.len()
+        if colon < rest.len() { location = rest[(colon + 1)..].clone() }
+    }
+    p.place(used_provider, location, is_own)
+}
+
+/// `canonicalImageSize`: our name for a size that came under Google's, on deployments that have it.
+pub fn Providers.image_size(p: Providers, size: str, provider: str, mapping: Option<str>) -> str {
+    if size == "512" && mapping is .Some(id) && p.half_sizes.contains("$provider/$id") { "0.5K" } else { size.clone() }
+}
+
+/// What `createLogEntry` is called with. Values from the request or from a provider may be anything JSON can hold;
+/// one that is left out is undefined.
+pub struct Options {
+    pub request_id: str,
+    pub organization_id: str,
+    pub project_id: str,
+    /// `project.mode`.
+    pub mode: str,
+    pub api_key_id: str,
+    pub end_user_session_id: Option<str> = .None,
+    pub end_customer_wallet_id: Option<str> = .None,
+    /// The organization's OWN key that served the request. It alone decides that the organization owes no more than the
+    /// storage, so never give the id of a managed key here.
+    pub organization_provider_key_id: Option<str> = .None,
+    /// The stored key whose token was sent, own or managed.
+    pub used_provider_key_id: Option<str> = .None,
+    pub used_model: str,
+    pub used_model_mapping: Option<str> = .None,
+    pub used_provider: str,
+    pub requested_model: str,
+    pub requested_provider: Option<str> = .None,
+    pub messages: gateway.value.Value,
+    pub temperature: gateway.value.Value = .Undefined,
+    pub max_tokens: gateway.value.Value = .Undefined,
+    pub top_p: gateway.value.Value = .Undefined,
+    pub frequency_penalty: gateway.value.Value = .Undefined,
+    pub presence_penalty: gateway.value.Value = .Undefined,
+    pub reasoning_effort: gateway.value.Value = .Undefined,
+    pub reasoning_max_tokens: gateway.value.Value = .Undefined,
+    pub effort: gateway.value.Value = .Undefined,
+    pub response_format: gateway.value.Value = .Undefined,
+    pub tools: gateway.value.Value = .Undefined,
+    pub tool_choice: gateway.value.Value = .Undefined,
+    /// The `x-source` header.
+    pub source: Option<str> = .None,
+    /// `embeddings`, `speech`, …
+    pub api_origin: Option<str> = .None,
+    /// [[custom_headers]].
+    pub custom_headers: Vec<gateway.value.Field> = [],
+    /// The caller sent `x-debug: true`, so the bodies are kept.
+    pub debug_mode: bool = false,
+    pub user_agent: Option<str> = .None,
+    /// `image_config` of the request, under the names it has there.
+    pub image_config: gateway.value.Value = .Undefined,
+    pub routing_metadata: gateway.value.Value = .Undefined,
+    /// The body of the request, which also says who the end user is.
+    pub raw_request: gateway.value.Value = .Undefined,
+    pub raw_response: gateway.value.Value = .Undefined,
+    pub upstream_request: gateway.value.Value = .Undefined,
+    pub upstream_response: gateway.value.Value = .Undefined,
+    pub plugins: Vec<str> = [],
+    pub plugin_results: gateway.value.Value = .Undefined,
+    pub gateway_content_filter_response: gateway.value.Value = .Undefined,
+    pub upstream_client_request_id: Option<str> = .None,
+    /// The trace of the request, `Call.trace_id`.
+    pub trace_id: Option<str> = .None,
+}
+
+/// `value ?? null`.
+priv fn or_null(value: gateway.value.Value) -> gateway.value.Value { if value is .Undefined { .Null } else { value.clone() } }
+
+priv fn text_or_null(value: Option<str>) -> gateway.value.Value { if value is .Some(text) { .Text(text.clone()) } else { .Null } }
+
+priv fn text_or_undefined(value: Option<str>) -> gateway.value.Value { if value is .Some(text) { .Text(text.clone()) } else { .Undefined } }
+
+/// `createLogEntry`: what a row says before anybody knows how the request ends.
+pub fn create(providers: Providers, agents: gateway.source.Agents, o: Options) -> Vec<gateway.value.Field> {
+    let keeps = o.debug_mode
+    let row: Vec<gateway.value.Field> = [
+        gateway.value.named("requestId", .Text(o.request_id.clone())),
+        gateway.value.named("organizationId", .Text(o.organization_id.clone())),
+        gateway.value.named("projectId", .Text(o.project_id.clone())),
+        gateway.value.named("apiKeyId", .Text(o.api_key_id.clone())),
+        gateway.value.named("endUserSessionId", text_or_null(o.end_user_session_id)),
+        gateway.value.named("endCustomerWalletId", text_or_null(o.end_customer_wallet_id)),
+        gateway.value.named("usedMode", .Text(if (o.organization_provider_key_id ?? "").is_empty() { "credits" } else { "api-keys" })),
+        gateway.value.named("providerKeyId", text_or_null(o.used_provider_key_id)),
+        gateway.value.named("usedModel", .Text(o.used_model.clone())),
+        gateway.value.named("usedModelMapping", text_or_undefined(o.used_model_mapping)),
+        gateway.value.named("usedProvider", .Text(o.used_provider.clone())),
+        gateway.value.named("requestedModel", .Text(o.requested_model.clone())),
+        gateway.value.named("requestedProvider", text_or_undefined(o.requested_provider)),
+        gateway.value.named("messages", o.messages.clone()),
+        gateway.value.named("temperature", or_null(o.temperature)),
+        gateway.value.named("maxTokens", or_null(o.max_tokens)),
+        gateway.value.named("topP", or_null(o.top_p)),
+        gateway.value.named("frequencyPenalty", or_null(o.frequency_penalty)),
+        gateway.value.named("presencePenalty", or_null(o.presence_penalty)),
+        gateway.value.named("reasoningEffort", or_null(o.reasoning_effort)),
+        gateway.value.named("reasoningMaxTokens", or_null(o.reasoning_max_tokens)),
+        gateway.value.named("effort", or_null(o.effort)),
+        gateway.value.named("responseFormat", or_null(o.response_format)),
+        gateway.value.named("tools", or_null(o.tools)),
+        gateway.value.named("toolChoice", or_null(o.tool_choice)),
+        gateway.value.named("mode", .Text(o.mode.clone())),
+        gateway.value.named("apiOrigin", text_or_null(o.api_origin)),
+        gateway.value.named("source", text_or_null(gateway.source.logged_as(agents, o.source ?? ""))),
+        gateway.value.named("customHeaders", if o.custom_headers.is_empty() { .Null } else { .Object(o.custom_headers.clone()) }),
+        gateway.value.named("params", params(providers, o)),
+        gateway.value.named("routingMetadata", or_null(o.routing_metadata)),
+        gateway.value.named("traceId", text_or_null(o.trace_id)),
+    ]
+    if o.upstream_client_request_id is .Some(id) && !id.is_empty() { row.push(gateway.value.named("upstreamClientRequestId", .Text(id.clone()))) }
+    let nothing: gateway.value.Value = .Null
+    row.push(gateway.value.named("userAgent", text_or_null(o.user_agent)))
+    row.push(gateway.value.named("rawRequest", if keeps { or_null(o.raw_request) } else { nothing.clone() }))
+    row.push(gateway.value.named("rawResponse", if keeps { or_null(o.raw_response) } else { nothing.clone() }))
+    row.push(gateway.value.named("upstreamRequest", if keeps { or_null(o.upstream_request) } else { nothing.clone() }))
+    row.push(gateway.value.named("upstreamResponse", if keeps { or_null(o.upstream_response) } else { nothing }))
+    let plugins: Vec<gateway.value.Value> = []
+    for plugin in o.plugins { plugins.push(.Text(plugin.clone())) }
+    row.push(gateway.value.named("plugins", if plugins.is_empty() { .Null } else { .List(move plugins) }))
+    row.push(gateway.value.named("pluginResults", or_null(o.plugin_results)))
+    row.push(gateway.value.named("gatewayContentFilterResponse", or_null(o.gateway_content_filter_response)))
+    row
+}
+
+/// The settings of an image a row keeps, in its order.
+priv const IMAGE_SETTINGS: [str; 11] = [
+    "aspect_ratio", "image_size", "image_quality", "moderation", "background", "output_format", "output_compression",
+    "complexity", "frame_count", "frame_duration_ms", "markup",
+]
+
+/// The settings of `config` that a row keeps.
+priv fn kept_settings(providers: Providers, config: gateway.value.Value, provider: str, mapping: Option<str>) -> Vec<gateway.value.Field> {
+    let settings: Vec<gateway.value.Field> = []
+    if !gateway.value.is_truthy(config) { return settings }
+    for name in IMAGE_SETTINGS {
+        let .Some(given) = gateway.value.get(config, name) else { continue }
+        let kept: gateway.value.Value = match name {
+            "image_size" => if given is .Text(size) { .Text(providers.image_size(size.clone(), provider, mapping)) } else { given.to_owned() },
+            "markup" => if gateway.value.is_truthy(given) { .Bool(true) } else { .Undefined },
+            _ => given.to_owned(),
+        }
+        if !(kept is .Undefined) { settings.push(gateway.value.named(name, kept)) }
+    }
+    settings
+}
+
+/// The same as JSON, for [[gateway.log_entry.Extras.image_config_json]]. `None` when nothing is kept.
+pub fn Providers.image_settings(p: Providers, config: gateway.value.Value, provider: str, mapping: str) -> Option<str> {
+    let settings = kept_settings(p, config, provider, .Some(mapping.clone()))
+    if settings.is_empty() { return .None }
+    let out = std.bytes.Bytes.with_capacity(128)
+    gateway.value.push(mut out, .Object(move settings))
+    .Some(out.into_str_lossy())
+}
+
+priv fn params(providers: Providers, o: Options) -> gateway.value.Value {
+    let settings = kept_settings(providers, o.image_config, o.used_provider, o.used_model_mapping)
+    let fields: Vec<gateway.value.Field> = []
+    if !settings.is_empty() { fields.push(gateway.value.named("image_config", .Object(move settings))) }
+    if safety_identifier(o.raw_request) is .Some(id) { fields.push(gateway.value.named("safety_identifier", .Text(id))) }
+    if fields.is_empty() { .Null } else { .Object(move fields) }
+}
+
+/// `getClientSafetyIdentifierParams`: who the end user is, if the request says it in at most 128 characters.
+pub fn safety_identifier(body: gateway.value.Value) -> Option<str> {
+    let given = gateway.value.get(body, "safety_identifier")
+    let value = if given is .Some(found) && !gateway.value.is_nullish(found) { given } else { gateway.value.get(body, "user") }
+    if value is .Some(.Text(text)) && !text.is_empty() && points_of(text) <= 128 { .Some(text.clone()) } else { .None }
+}
+
+/// `Array.from(text).length`.
+priv fn points_of(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in text { if b < 128 || b >= 192 { n += 1 } }
+    n
+}
+
+/// `extractCustomHeaders`: the headers `x-llmgateway-…` without that prefix. Headers with the same name were joined by
+/// `Headers` before TypeScript sees them, which also gives them in the order of their names.
+pub fn custom_headers(headers: [(str, str)]) -> Vec<gateway.value.Field> {
+    let found: Vec<gateway.value.Field> = []
+    for (name, value) in headers {
+        let low = std.text.ascii_lower_str(name)
+        if !low.starts_with("x-llmgateway-") { continue }
+        let key = low["x-llmgateway-".len()..].clone()
+        let joined: str = if gateway.value.text_in(found, key) is .Some(before) { "$before, $value" } else { value.clone() }
+        gateway.value.set(mut found, key, .Text(joined))
+    }
+    found.sort_by { a, b => a.key.cmp(b.key) }
+    found
+}
+
+/// The key the endpoints on the desk give every row besides [[create]]'s, in their order. Numbers and texts that are
+/// left out are logged as null.
+pub struct Outcome {
+    pub id: str,
+    /// Set for endpoints that name the provider's id for the request, also when it sent none.
+    pub upstream_request_id: Option<Option<str>> = .None,
+    /// Left out when undefined.
+    pub routing_metadata: gateway.value.Value = .Undefined,
+    pub duration_ms: f64,
+    pub time_to_first_token_ms: Option<f64> = .None,
+    pub time_to_first_reasoning_token_ms: Option<f64> = .None,
+    pub response_size: f64 = 0.0,
+    pub content: gateway.value.Value = .Null,
+    pub reasoning_content: gateway.value.Value = .Null,
+    pub finish_reason: gateway.value.Value,
+    /// For a row that says itself what the reason means, such as one of the content filter.
+    pub unified_finish_reason: Option<str> = .None,
+    /// The content filter ended it.
+    pub is_filtered: bool = false,
+    /// Counts are logged as text.
+    pub prompt_tokens: Option<f64> = .None,
+    pub completion_tokens: Option<f64> = .None,
+    pub total_tokens: Option<f64> = .None,
+    pub reasoning_tokens: Option<f64> = .None,
+    pub cached_tokens: Option<f64> = .None,
+    pub has_error: bool = false,
+    pub streamed: bool = false,
+    pub canceled: bool = false,
+    /// [[error_details]].
+    pub error_details: gateway.value.Value = .Null,
+    pub input_cost: f64 = 0.0,
+    pub output_cost: f64 = 0.0,
+    pub cached_input_cost: f64 = 0.0,
+    pub request_cost: f64 = 0.0,
+    pub web_search_cost: f64 = 0.0,
+    pub cost: f64 = 0.0,
+    pub estimated_cost: bool = false,
+    pub discount: Option<f64> = .None,
+    pub pricing_tier: Option<str> = .None,
+    /// [[storage_cost]].
+    pub data_storage_cost: str = "0",
+    pub cached: bool = false,
+    pub tool_results: gateway.value.Value = .Null,
+    /// For rows that say whether the request went on: the id of the row that follows, or that none does.
+    pub retried_by: Option<Option<str>> = .None,
+}
+
+/// `{ statusCode, statusText, responseText }`, with a `cause` if there is one.
+pub fn error_details(status: f64, status_text: str, response_text: str, cause: Option<str> = .None) -> gateway.value.Value {
+    let fields: Vec<gateway.value.Field> = [
+        gateway.value.named("statusCode", .Number(status)),
+        gateway.value.named("statusText", .Text(status_text.clone())),
+        gateway.value.named("responseText", .Text(response_text.clone())),
+    ]
+    if cause is .Some(text) { fields.push(gateway.value.named("cause", .Text(text.clone()))) }
+    .Object(move fields)
+}
+
+priv fn number_or_null(value: Option<f64>) -> gateway.value.Value { if value is .Some(x) { .Number(x) } else { .Null } }
+
+priv fn count_or_null(value: Option<f64>) -> gateway.value.Value { if value is .Some(x) { .Text(gateway.limits.number_text(x)) } else { .Null } }
+
+/// `{ ...row, ...outcome }`.
+pub fn finish(mut row: Vec<gateway.value.Field>, o: Outcome) {
+    gateway.value.set(mut row, "id", .Text(o.id.clone()))
+    if o.upstream_request_id is .Some(id) { gateway.value.set(mut row, "upstreamRequestId", text_or_null(id)) }
+    if !(o.routing_metadata is .Undefined) { gateway.value.set(mut row, "routingMetadata", o.routing_metadata.clone()) }
+    gateway.value.set(mut row, "duration", .Number(o.duration_ms))
+    gateway.value.set(mut row, "timeToFirstToken", number_or_null(o.time_to_first_token_ms))
+    gateway.value.set(mut row, "timeToFirstReasoningToken", number_or_null(o.time_to_first_reasoning_token_ms))
+    gateway.value.set(mut row, "responseSize", .Number(o.response_size))
+    gateway.value.set(mut row, "content", o.content.clone())
+    gateway.value.set(mut row, "reasoningContent", o.reasoning_content.clone())
+    gateway.value.set(mut row, "finishReason", o.finish_reason.clone())
+    if o.unified_finish_reason is .Some(meaning) { gateway.value.set(mut row, "unifiedFinishReason", .Text(meaning.clone())) }
+    if o.is_filtered { gateway.value.set(mut row, "internalContentFilter", .Bool(true)) }
+    gateway.value.set(mut row, "promptTokens", count_or_null(o.prompt_tokens))
+    gateway.value.set(mut row, "completionTokens", count_or_null(o.completion_tokens))
+    gateway.value.set(mut row, "totalTokens", count_or_null(o.total_tokens))
+    gateway.value.set(mut row, "reasoningTokens", count_or_null(o.reasoning_tokens))
+    gateway.value.set(mut row, "cachedTokens", count_or_null(o.cached_tokens))
+    gateway.value.set(mut row, "hasError", .Bool(o.has_error))
+    gateway.value.set(mut row, "streamed", .Bool(o.streamed))
+    gateway.value.set(mut row, "canceled", .Bool(o.canceled))
+    gateway.value.set(mut row, "errorDetails", o.error_details.clone())
+    gateway.value.set(mut row, "inputCost", .Number(o.input_cost))
+    gateway.value.set(mut row, "outputCost", .Number(o.output_cost))
+    gateway.value.set(mut row, "cachedInputCost", .Number(o.cached_input_cost))
+    gateway.value.set(mut row, "requestCost", .Number(o.request_cost))
+    gateway.value.set(mut row, "webSearchCost", .Number(o.web_search_cost))
+    for name in ["imageInputTokens", "imageOutputTokens", "imageInputCost", "imageOutputCost"] { gateway.value.set(mut row, name.clone(), .Null) }
+    gateway.value.set(mut row, "cost", .Number(o.cost))
+    gateway.value.set(mut row, "estimatedCost", .Bool(o.estimated_cost))
+    gateway.value.set(mut row, "discount", number_or_null(o.discount))
+    gateway.value.set(mut row, "pricingTier", text_or_null(o.pricing_tier))
+    gateway.value.set(mut row, "dataStorageCost", .Text(o.data_storage_cost.clone()))
+    gateway.value.set(mut row, "cached", .Bool(o.cached))
+    gateway.value.set(mut row, "toolResults", o.tool_results.clone())
+    if o.retried_by is .Some(next) {
+        gateway.value.set(mut row, "retried", .Bool(next.is_some()))
+        gateway.value.set(mut row, "retriedByLogId", text_or_null(next))
+    }
+}
+
+/// What `writeClientErrorLog` adds for a request that was refused and cost nothing.
+pub fn refuse(mut row: Vec<gateway.value.Field>, status: u16, message: str, cause: str, category: Option<str>) {
+    let reason = if status == 400 { "Bad Request" } else { "Request Rejected" }
+    gateway.value.set(mut row, "duration", .Number(0.0))
+    gateway.value.set(mut row, "timeToFirstToken", .Null)
+    gateway.value.set(mut row, "timeToFirstReasoningToken", .Null)
+    gateway.value.set(mut row, "responseSize", .Number(gateway.halves.len(message).to_f64()))
+    gateway.value.set(mut row, "content", .Null)
+    gateway.value.set(mut row, "reasoningContent", .Null)
+    gateway.value.set(mut row, "finishReason", .Text("client_error"))
+    for name in ["promptTokens", "completionTokens", "totalTokens", "reasoningTokens", "cachedTokens", "cacheWriteTokens"] { gateway.value.set(mut row, name.clone(), .Null) }
+    gateway.value.set(mut row, "hasError", .Bool(true))
+    gateway.value.set(mut row, "errorCategory", text_or_undefined(category))
+    gateway.value.set(mut row, "streamed", .Bool(false))
+    gateway.value.set(mut row, "canceled", .Bool(false))
+    gateway.value.set(mut row, "errorDetails", error_details(status.to_f64(), reason, message, .Some(cause.clone())))
+    for name in ["inputCost", "outputCost", "cachedInputCost", "cacheWriteInputCost", "requestCost", "webSearchCost"] { gateway.value.set(mut row, name.clone(), .Number(0.0)) }
+    for name in ["contentFilterCost", "imageInputTokens", "imageOutputTokens", "imageInputCost", "imageOutputCost", "audioInputTokens", "audioInputCost"] { gateway.value.set(mut row, name.clone(), .Null) }
+    gateway.value.set(mut row, "cost", .Number(0.0))
+    gateway.value.set(mut row, "estimatedCost", .Bool(false))
+    for name in ["discount", "pricingTier", "requestedServiceTier", "usedServiceTier"] { gateway.value.set(mut row, name.clone(), .Null) }
+    gateway.value.set(mut row, "dataStorageCost", .Text("0"))
+    gateway.value.set(mut row, "cached", .Bool(false))
+    for name in ["tools", "toolResults", "toolChoice"] { gateway.value.set(mut row, name.clone(), .Null) }
+}
+
+/// `calculateDataStorageCost`: a cent per million tokens. `retention` is the level, `None` where TypeScript calls it
+/// without one, which costs like `retain`.
+pub fn storage_cost(prompt_tokens: Option<f64>, completion_tokens: Option<f64>, retention: Option<str>) -> str {
+    if retention is .Some("none") { return "0" }
+    let tokens = gateway.decimal.of(prompt_tokens ?? 0.0).plus(gateway.decimal.of(completion_tokens ?? 0.0))
+    let millions = tokens.over(gateway.decimal.of(1_000_000.0)) ?? gateway.decimal.zero()
+    millions.times(gateway.decimal.of(0.01)).to_text()
+}
+
+// What insertLog does
+
+/// What decides about a row besides itself.
+@derive(Copy)
+pub struct Rules {
+    /// The organization keeps what was asked and answered (its level is `retain`).
+    pub retains: bool,
+    /// This is the gateway of the EU, which keeps none of it.
+    pub is_eu: bool = false,
+}
+
+/// What nobody keeps who does not want to (`RETENTION_SENSITIVE_LOG_FIELDS`).
+priv const PAYLOAD: [str; 11] = [
+    "messages", "content", "reasoningContent", "tools", "toolChoice", "toolResults", "responsesApiData", "rawRequest",
+    "rawResponse", "upstreamRequest", "upstreamResponse",
+]
+
+priv const MOST_REASON: u64 = 512
+priv const MOST_NAME: u64 = 512
+priv const MOST_ERROR_TEXT: u64 = 10_000
+
+/// A row above this size goes without its payload (`QUEUE_ITEM_MAX_BYTES`).
+pub const MOST_BYTES: u64 = 268_435_456
+
+/// Lays what the content filter found over a row that is still to be settled.
+pub fn note_filter(mut row: Vec<gateway.value.Field>, notes: gateway.safety_cases.Notes) {
+    if notes.is_filtered { gateway.value.set(mut row, "internalContentFilter", .Bool(true)) } else if gateway.value.get_in(row, "internalContentFilter") is .Some(.Null) { gateway.value.set(mut row, "internalContentFilter", .Undefined) }
+    if notes.response is .Some(json) { gateway.value.set(mut row, "gatewayContentFilterResponse", gateway.value.parse(json) ?? .Null) }
+    if notes.evaluation is .Some(json) { gateway.value.set(mut row, "gatewayContentFilterEvaluation", gateway.value.parse(json) ?? .Null) }
+}
+
+/// `row[key] ??= value`.
+priv fn default_to(mut row: Vec<gateway.value.Field>, key: str, move value: gateway.value.Value) {
+    if gateway.value.get_in(row, key) is .Some(found) && !(found is .Null) { return }
+    gateway.value.set(mut row, key.clone(), move value)
+}
+
+priv fn strip(mut row: Vec<gateway.value.Field>) { for key in PAYLOAD { gateway.value.set(mut row, key.clone(), .Null) } }
+
+/// The text under `key`, or nothing.
+pub fn text_of(row: Vec<gateway.value.Field>, key: str) -> str { if gateway.value.text_in(row, key) is .Some(text) { text.to_owned() } else { "" } }
+
+priv fn is_true(row: Vec<gateway.value.Field>, key: str) -> bool { if gateway.value.get_in(row, key) is .Some(value) { gateway.value.is_truthy(value) } else { false } }
+
+/// `Number(row[key] ?? 0)`, and zero for what is no number.
+pub fn number_in(row: Vec<gateway.value.Field>, key: str) -> f64 {
+    let .Some(value) = gateway.value.get_in(row, key) else { return 0.0 }
+    let x: f64 = match value {
+        .Number(x) => x,
+        .Text(text) => gateway.js.number_of(text),
+        .Bool(on) => if on { 1.0 } else { 0.0 },
+        _ => 0.0,
+    }
+    if x.is_nan() { 0.0 } else { x }
+}
+
+priv fn is_error(meaning: str) -> bool { meaning == "client_error" || meaning == "gateway_error" || meaning == "upstream_error" }
+
+/// Everything `insertLog` changes in a row before it asks anybody. `unknown` is what TypeScript complains about in its
+/// own log: a reason of the provider that nobody has placed yet.
+pub fn settle(mut row: Vec<gateway.value.Field>, providers: Providers, rules: Rules) -> Option<str> {
+    if rules.is_eu || !rules.retains { strip(mut row) }
+    if rules.is_eu { gateway.value.set(mut row, "dataStorageCost", .Text("0")) }
+    let provider = text_of(row, "usedProvider")
+    default_to(mut row, "gatewayRegion", if rules.is_eu { .Text("eu") } else { .Null })
+    default_to(mut row, "inferenceLocation", text_or_null(providers.place_of_model(provider, text_of(row, "usedModel"), text_of(row, "usedMode") == "api-keys")))
+    if is_true(row, "errorDetails") && providers.is_stealth(provider) {
+        gateway.value.set(mut row, "internalErrorDetails", gateway.value.or_null(gateway.value.get_in(row, "errorDetails")))
+        redact(mut row, "errorDetails")
+    }
+    if rules.is_eu {
+        redact(mut row, "errorDetails")
+        redact(mut row, "internalErrorDetails")
+    }
+    let reason = stored_reason(row)
+    gateway.value.set(mut row, "finishReason", reason.clone())
+    let words: str = if reason is .Text(text) { text } else { "" }
+    let unknown: Option<str> = .None
+    if gateway.value.get_in(row, "unifiedFinishReason") is .None {
+        let meaning: str = if is_true(row, "canceled") { "canceled" } else { gateway.log_entry.unified_finish_reason(words, provider).to_owned() }
+        if meaning == "unknown" && !words.is_empty() && !is_expected_unknown(words, provider) { unknown = .Some(words.clone()) }
+        gateway.value.set(mut row, "unifiedFinishReason", .Text(meaning))
+    }
+    if is_error(text_of(row, "unifiedFinishReason")) { gateway.value.set(mut row, "hasError", .Bool(true)) }
+    default_to(mut row, "errorCategory", text_or_null(category(row)))
+    shorten_rejected(mut row)
+    unknown
+}
+
+/// `redactErrorDetails`, for details that are there: only the status is left.
+priv fn redact(mut row: Vec<gateway.value.Field>, key: str) {
+    if !is_true(row, key) { return }
+    let details = gateway.value.or_null(gateway.value.get_in(row, key))
+    let status: f64 = if gateway.value.get(details, "statusCode") is .Some(.Number(code)) { code } else { 0.0 }
+    let code = status.to_u64()
+    let known: str = gateway.failure.status_text(code).to_owned()
+    gateway.value.set(mut row, key.clone(), error_details(status, known, gateway.failure.redacted(code)))
+}
+
+/// `toStoredFinishReason`: a customer's provider can send any value.
+priv fn stored_reason(row: Vec<gateway.value.Field>) -> gateway.value.Value {
+    let .Some(reason) = gateway.value.get_in(row, "finishReason") else { return .Undefined }
+    match reason {
+        .Null => .Null,
+        .Text(text) => .Text(gateway.halves.first_units(text.clone(), MOST_REASON)),
+        other => .Text(gateway.halves.first_units(gateway.value.to_json(other).into_str_lossy(), MOST_REASON)),
+    }
+}
+
+/// `isExpectedUnknownFinishReason`.
+priv fn is_expected_unknown(reason: str, provider: str) -> bool {
+    (provider == "google-ai-studio" || provider == "google-vertex" || provider == "quartz") &&
+        (reason == "OTHER" || reason == "IMAGE_OTHER" || reason == "NO_IMAGE" || reason == "MALFORMED_RESPONSE")
+}
+
+/// `getLogErrorCategory`.
+pub fn category(row: Vec<gateway.value.Field>) -> Option<str> {
+    let reason = text_of(row, "finishReason")
+    let details = gateway.value.get_in(row, "errorDetails")
+    if reason == "llmgateway_content_filter" { return .Some("guardrail") }
+    if details is .Some(found) && gateway.value.says(found, "cause", "guardrail_violation") { return .Some("guardrail") }
+    if !is_true(row, "hasError") { return .None }
+    if reason == "gateway_error" { return .Some("gateway") }
+    if text_of(row, "usedProvider") != "llmgateway" { return .Some("upstream") }
+    let status: f64 = if details is .Some(found) && gateway.value.get(found, "statusCode") is .Some(.Number(code)) { code } else { 400.0 }
+    .Some(
+        if status == 401.0 { "authentication" }
+        else if status == 402.0 { "billing" }
+        else if status == 403.0 || status == 410.0 { "permission" }
+        else if status == 429.0 { "rate_limit" }
+        else if status >= 500.0 { "gateway" }
+        else { "validation" },
+    )
+}
+
+/// `shortenRejectedLog`: the error of a request that was refused can repeat all of it.
+priv fn shorten_rejected(mut row: Vec<gateway.value.Field>) {
+    let reason = text_of(row, "finishReason")
+    if reason != "client_error" && reason != "gateway_error" { return }
+    shorten_errors(mut row)
+    if text_of(row, "usedProvider") == "llmgateway" { shorten_models(mut row) }
+}
+
+priv fn shorten_errors(mut row: Vec<gateway.value.Field>) {
+    for key in ["errorDetails", "internalErrorDetails"] {
+        let .Some(at) = gateway.value.find(row, key) else { continue }
+        if row[at].value is .Object(fields) {
+            let kept: Vec<gateway.value.Field> = []
+            for field in fields { kept.push(gateway.value.Field { key: field.key.clone(), value: shortened(field.value) }) }
+            row[at].value = .Object(move kept)
+        }
+    }
+}
+
+priv fn shortened(value: gateway.value.Value) -> gateway.value.Value {
+    match value {
+        .Text(text) => .Text(gateway.halves.first_units(text, MOST_ERROR_TEXT)),
+        .List(_) | .Object(_) => {
+            let json = gateway.value.to_json(value).into_str_lossy()
+            if gateway.js.utf16_len(json) > MOST_ERROR_TEXT { .Text(gateway.halves.first_units(json, MOST_ERROR_TEXT)) } else { value.clone() }
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn shorten_models(mut row: Vec<gateway.value.Field>) {
+    for key in ["requestedModel", "requestedProvider", "usedModel", "usedModelMapping"] {
+        if gateway.value.text_in(row, key) is .Some(name) {
+            let short = indexed(name.to_owned())
+            gateway.value.set(mut row, key.clone(), .Text(short))
+        }
+    }
+}
+
+/// `toIndexedText`: a long name keeps its start and the hash of the whole.
+pub fn indexed(name: str) -> str {
+    if gateway.halves.len(name) <= MOST_NAME { return name.clone() }
+    // Node.js hashes halves as U+FFFD.
+    let suffix = ":${std.enc.hex_32(std.crypto.sha256(gateway.halves.joined(name)))}"
+    "${gateway.halves.first_units(name, MOST_NAME - suffix.len())}$suffix"
+}
+
+/// `organizationBilledCost`: what the row takes from the credits of the organization.
+pub fn organization_cost(row: Vec<gateway.value.Field>) -> f64 {
+    let storage = gateway.decimal.of(number_in(row, "dataStorageCost"))
+    let pays = !is_true(row, "endCustomerWalletId") && text_of(row, "usedMode") == "credits" && !is_true(row, "cached")
+    if pays { gateway.decimal.of(inference_cost(row)).plus(storage).to_f64() } else { storage.to_f64() }
+}
+
+/// `billingCost ?? cost`.
+pub fn inference_cost(row: Vec<gateway.value.Field>) -> f64 {
+    let own = gateway.value.get_in(row, "billingCost")
+    number_in(row, if own is .Some(found) && !(found is .Null) { "billingCost" } else { "cost" })
+}
+
+/// `fitLogColumns`, for a row that goes straight into the table. The worker does it for those of the queue.
+pub fn fit(mut row: Vec<gateway.value.Field>) {
+    shorten_rejected(mut row)
+    for at in 0..row.len() {
+        let kind = kind_of(row[at].key)
+        if row[at].value is .Undefined { continue }
+        let fitted: gateway.value.Value = match kind {
+            .Indexed => if row[at].value is .Text(name) { .Text(indexed(name)) } else { continue },
+            .Integer => if finite(row[at].value) is .Some(x) { .Number(std.num.clamp(x.ceil(), -MOST_INTEGER, MOST_INTEGER)) } else { .Null },
+            .Real => real(row[at].value),
+            .Decimal => decimal(row[at].value),
+            .Storage => {
+                let cost = decimal(row[at].value)
+                if cost is .Null { .Text("0") } else { cost }
+            },
+            .Other | .Json => continue,
+        }
+        row[at].value = move fitted
+    }
+}
+
+/// How the table stores a value.
+@derive(Copy)
+priv enum Kind { Indexed, Integer, Real, Decimal, Storage, Json, Other }
+
+priv fn kind_of(key: str) -> Kind {
+    match key {
+        "requestId" | "sessionId" | "usedModel" => .Indexed,
+        "maxTokens" | "reasoningMaxTokens" | "webSearchCount" => .Integer,
+        "temperature" | "topP" | "frequencyPenalty" | "presencePenalty" | "cost" | "inputCost" | "outputCost" | "cachedInputCost" |
+            "cacheWriteInputCost" | "requestCost" | "webSearchCost" | "contentFilterCost" | "imageInputCost" | "imageOutputCost" |
+            "audioInputCost" | "audioOutputCost" | "videoOutputCost" | "routingBaselineCost" => .Real,
+        "promptTokens" | "completionTokens" | "totalTokens" | "reasoningTokens" | "cachedTokens" | "cacheWriteTokens" |
+            "cacheWrite5mTokens" | "cacheWrite1hTokens" | "imageInputTokens" | "imageOutputTokens" | "audioInputTokens" |
+            "audioOutputTokens" => .Decimal,
+        "dataStorageCost" => .Storage,
+        "tools" | "toolChoice" | "toolResults" | "messages" | "responseFormat" | "errorDetails" | "internalErrorDetails" |
+            "customHeaders" | "routingMetadata" | "params" | "plugins" | "pluginResults" | "rawRequest" | "rawResponse" |
+            "upstreamRequest" | "upstreamResponse" | "gatewayContentFilterResponse" | "gatewayContentFilterEvaluation" |
+            "responsesApiData" | "realtimeUsage" => .Json,
+        _ => .Other,
+    }
+}
+
+priv const MOST_INTEGER: f64 = 2_147_483_647.0
+
+/// `toFiniteNumber`.
+priv fn finite(value: gateway.value.Value) -> Option<f64> {
+    let number: f64 = match value {
+        .Number(x) => x,
+        .Text(text) if !text.trim().is_empty() => gateway.js.number_of(text),
+        _ => return .None,
+    }
+    if number.is_finite() { .Some(number) } else { .None }
+}
+
+/// `toReal`: nothing above what four bytes hold, zero below.
+priv fn real(value: gateway.value.Value) -> gateway.value.Value {
+    let .Some(x) = finite(value) else { return .Null }
+    if x.abs() >= 3.402_823_567_797_336_6e38 { return .Null }
+    .Number(if x.abs() <= 7.006_492_321_624_085e-46 { 0.0 } else { x })
+}
+
+/// `toDecimal`: plain decimals stay as they are written.
+priv fn decimal(value: gateway.value.Value) -> gateway.value.Value {
+    let .Some(x) = finite(value) else { return .Null }
+    if value is .Text(text) && is_plain(text) { return .Text(text.clone()) }
+    .Text(gateway.limits.number_text(x))
+}
+
+/// An optional minus and one to thirty digits, with as many after a point.
+priv fn is_plain(text: str) -> bool {
+    let bytes: [u8] = text
+    let first: u64 = if text.starts_with("-") { 1 } else { 0 }
+    let before: u64 = 0
+    let after: Option<u64> = .None
+    for i in first..bytes.len() {
+        let b = bytes[i]
+        if b == '.' && after.is_none() {
+            after = .Some(0)
+        } else if b < '0' || b > '9' {
+            return false
+        } else if after is .Some(n) {
+            after = .Some(n + 1)
+        } else {
+            before += 1
+        }
+    }
+    before >= 1 && before <= 30 && (after ?? 1) >= 1 && (after ?? 1) <= 30
+}
+
+/// The statement that stores a row, and its parameters. What the row does not name gets the default of its column.
+pub fn insertion(row: Vec<gateway.value.Field>) -> (str, Vec<gateway.queries.Param>) {
+    let names: str = ""
+    let marks: str = ""
+    let params: Vec<gateway.queries.Param> = []
+    for field in row {
+        if field.value is .Undefined { continue }
+        params.push(param(field.value, kind_of(field.key) is .Json))
+        let comma: str = if params.len() == 1 { "" } else { ", " }
+        names.push("$comma\"${column(field.key)}\"")
+        marks.push("$comma$$${params.len()}")
+    }
+    ("insert into \"log\" ($names) values ($marks)", params)
+}
+
+/// A value as Postgres is given it.
+pub fn param(value: gateway.value.Value, is_json: bool) -> gateway.queries.Param {
+    if value is .Null { return .Null }
+    if !is_json {
+        if value is .Bool(yes) { return .Bool(yes) }
+        if value is .Number(x) { return .Text(gateway.limits.number_text(x)) }
+        if value is .Text(text) { return .Text(gateway.halves.joined(text)) }
+    }
+    .Text(gateway.value.to_json(value).into_str_lossy())
+}
+
+/// `usedModel` stands in `used_model`.
+priv fn column(key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 6)
+    for b in std.bytes.of_str(key) {
+        let is_capital = b >= 'A' && b <= 'Z'
+        if is_capital { out.push_byte('_') }
+        out.push_byte(if is_capital { b + 32 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+/// The tokens that count against the limits of a provider or a key.
+pub fn tokens(row: Vec<gateway.value.Field>) -> f64 {
+    let total = number_in(row, "totalTokens")
+    if total != 0.0 { total } else { number_in(row, "promptTokens") + number_in(row, "completionTokens") }
+}
+
+/// `formatUsedModelForDisplay` for a provider of the catalogue: `provider/model[:region]`, in rows and in answers.
+pub fn used_model(provider: str, model: str, location: Option<str>) -> str {
+    let place = location ?? ""
+    if place.is_empty() { "$provider/$model" } else { "$provider/$model:$place" }
+}
+
+/// `rootModelIdFromUsedModel`: `provider/model[:region]` without either.
+pub fn root_model(used_model: str) -> str {
+    let slash = used_model.find("/") ?? used_model.len()
+    let model: view str = if slash == used_model.len() { used_model[0..] } else { used_model[(slash + 1)..] }
+    model[..(model.find(":") ?? model.len())].clone()
+}
+
+/// The message for the queue. One above its limit goes without what was asked and answered.
+pub fn message(mut row: Vec<gateway.value.Field>, id: str, enqueued_at_ms: i64) -> std.bytes.Bytes {
+    gateway.value.set(mut row, "id", .Text(id.clone()))
+    gateway.value.set(mut row, "enqueuedAt", .Number(enqueued_at_ms.to_f64()))
+    let whole = std.bytes.Bytes.with_capacity(2_048)
+    gateway.value.append_json(mut whole, .Object(row.clone()))
+    if whole.len() > MOST_BYTES { reduced(mut row) } else { whole }
+}
+
+/// `withoutLogPayload`, as JSON.
+priv fn reduced(mut row: Vec<gateway.value.Field>) -> std.bytes.Bytes {
+    strip(mut row)
+    shorten_errors(mut row)
+    shorten_models(mut row)
+    gateway.value.set(mut row, "responseFormat", .Null)
+    gateway.value.set(mut row, "dataStorageCost", .Text("0"))
+    let small = std.bytes.Bytes.with_capacity(2_048)
+    gateway.value.append_json(mut small, .Object(row.clone()))
+    small
+}
+
+/// The line of the process log when Redis has not taken a row for `queue`.
+pub fn lost_line(row: Vec<gateway.value.Field>, queue: str, why: str) -> gateway.journal.Line {
+    let item: Vec<gateway.value.Field> = []
+    for key in ["requestId", "organizationId", "projectId", "usedModel", "usedProvider"] {
+        if gateway.value.text_in(row, key) is .Some(text) { item.push(gateway.value.named(key, .Text(text.to_owned()))) }
+    }
+    gateway.journal.error("Error publishing to queue").cause(why).text("queue", queue).json("item", gateway.value.to_json(.Object(move item)))
+}
+
+/// The same for a row that is printed already, such as a chat's.
+pub fn without_payload(printed: [u8]) -> std.bytes.Bytes {
+    let row: Vec<gateway.value.Field> = if (try gateway.value.parse(printed)) is .Ok(.Object(fields)) { fields } else { [] }
+    reduced(mut row)
+}
+
+/// `toStorableRow`: without what Postgres cannot store, for a row made of a request nobody checked. Texts lose their NUL
+/// characters; in values of JSON halves of characters become U+FFFD as well.
+pub fn make_storable(mut row: Vec<gateway.value.Field>) {
+    for at in 0..row.len() {
+        let clean = storable(row[at].value, false)
+        row[at].value = move clean
+    }
+}
+
+priv fn storable(value: gateway.value.Value, inside: bool) -> gateway.value.Value {
+    match value {
+        .Text(text) => .Text(storable_text(text, inside)),
+        .List(items) => {
+            let kept: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+            for item in items { kept.push(storable(item, true)) }
+            .List(move kept)
+        },
+        .Object(fields) => {
+            let kept: Vec<gateway.value.Field> = Vec.with_capacity(fields.len())
+            for field in fields {
+                if field.value is .Undefined { continue }
+                // Two names can become the same, of which the last value counts.
+                gateway.value.set(mut kept, storable_text(field.key, true), storable(field.value, true))
+            }
+            .Object(move kept)
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn storable_text(text: str, inside: bool) -> str {
+    let bytes: [u8] = text
+    let plain: str = if std.bytes.find_byte(bytes, 0, bytes.len(), 0) == bytes.len() {
+        text.clone()
+    } else {
+        let out = std.bytes.Bytes.with_capacity(bytes.len())
+        for b in bytes { if b != 0 { out.push_byte(b) } }
+        out.into_str_lossy()
+    }
+    if inside && gateway.halves.has_stand_ins(plain) { gateway.halves.joined(plain) } else { plain }
+}

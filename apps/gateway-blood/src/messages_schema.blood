@@ -1,0 +1,241 @@
+/// What `/v1/messages` takes: `anthropicRequestSchema` and the schemas of `content-blocks.ts`.
+///
+/// Bodies of coding agents are megabytes and nearly always right, so [[accepts]] only answers yes or no and
+/// builds nothing. What is wrong with a body is told by the schema itself, in `messages_refusal`.
+namespace gateway.messages_schema
+
+/// Whether TypeScript's schema takes the body.
+pub fn accepts(root: std.json.DocNode) -> bool {
+    root.is_object() && is_text(root.get("model")) && is_within(root.get("max_tokens"), 1.0, std.f64.INFINITY) && is_conversation(root)
+        && takes_settings(root) && takes_tools(root)
+}
+
+priv fn is_conversation(root: std.json.DocNode) -> bool {
+    let .Some(messages) = root.get("messages") else { return false }
+    if !messages.is_array() { return false }
+    let items = messages.elems()
+    while items.next(messages) is .Some(message) { if !is_message(message) { return false } }
+    let .Some(system) = root.get("system") else { return true }
+    system.is_str() || each(.Some(system), { block => block.is_object() && gateway.messages.says(block, "type", "text") && is_text(block.get("text")) && may_be_marked(block, false) })
+}
+
+priv const ROLES: [str; 6] = ["system", "developer", "user", "assistant", "tool", "function"]
+priv const EFFORTS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+priv fn is_message(message: std.json.DocNode) -> bool {
+    if !message.is_object() || !is_one_of(message.get("role"), ROLES) { return false }
+    let .Some(content) = message.get("content") else { return false }
+    if !content.is_str() && !each(.Some(content), { block => is_block(block) }) { return false }
+    if !may_be_text(message, "tool_call_id") || !may_be_text(message, "name") { return false }
+    let calls = message.get("tool_calls")
+    if calls is .Some(_) && !each(calls, { call => is_call(call) }) { return false }
+    let .Some(function) = message.get("function_call") else { return true }
+    if !function.is_object() || !may_be_text(function, "id") || !is_text(function.get("name")) { return false }
+    let arguments = function.get("arguments")
+    is_text(arguments) || is_record(arguments)
+}
+
+priv fn is_call(call: std.json.DocNode) -> bool {
+    if !call.is_object() || !is_text(call.get("id")) || !gateway.messages.says(call, "type", "function") { return false }
+    let .Some(function) = call.get("function") else { return false }
+    function.is_object() && is_text(function.get("name")) && is_text(function.get("arguments"))
+}
+
+/// What a content block is, from its `type`.
+@derive(Copy, Eq)
+pub enum Kind {
+    Text,
+    Image,
+    Document,
+    ToolUse,
+    ToolResult,
+    Thinking,
+    Redacted,
+    /// Blocks of Anthropic's own tools, in the order their fields are written.
+    ServerToolUse,
+    SearchResult,
+    FetchResult,
+    ToolSearchResult,
+    /// Tools that come or go in the middle of a conversation.
+    Added,
+    Removed,
+    /// What a newer client sends. TypeScript drops it.
+    Unknown,
+}
+
+pub fn kind_of(block: std.json.DocNode) -> Kind {
+    let .Some(name) = gateway.messages.text_in(block, "type") else { return .Unknown }
+    kind_named(name.as_str_bytes() ?? [])
+}
+
+pub fn kind_named(name: [u8]) -> Kind {
+    for i in 0..KINDS.len() { if std.bytes.eq(name, KINDS[i].0) { return KINDS[i].1 } }
+    .Unknown
+}
+
+priv const KINDS: [(str, Kind); 13] = [
+    ("text", .Text), ("tool_use", .ToolUse), ("tool_result", .ToolResult), ("thinking", .Thinking), ("image", .Image), ("document", .Document),
+    ("redacted_thinking", .Redacted), ("server_tool_use", .ServerToolUse), ("web_search_tool_result", .SearchResult), ("web_fetch_tool_result", .FetchResult),
+    ("tool_search_tool_result", .ToolSearchResult), ("tool_addition", .Added), ("tool_removal", .Removed),
+]
+
+priv fn is_block(block: std.json.DocNode) -> bool {
+    if !block.is_object() || !is_text(block.get("type")) { return false }
+    match kind_of(block) {
+        .Text => is_text(block.get("text")) && may_be_marked(block, false),
+        .Image => is_picture(block.get("source")),
+        .Document => is_typed(block.get("source")) && (may_be_text(block, "title") || is_null(block.get("title"))),
+        .ToolUse => is_text(block.get("id")) && is_text(block.get("name")) && is_record(block.get("input")),
+        .ToolResult => is_result(block),
+        .Thinking => is_text(block.get("thinking")) && may_be_text(block, "signature"),
+        .Redacted => is_text(block.get("data")),
+        .ServerToolUse => is_text(block.get("id")) && is_text(block.get("name")) && may_be_record(block, "input"),
+        .SearchResult => is_text(block.get("tool_use_id")) && (may_be_record(block, "content") || is_list(block.get("content"))),
+        .FetchResult | .ToolSearchResult => is_text(block.get("tool_use_id")) && may_be_record(block, "content"),
+        .Added | .Removed => is_tool_change(block),
+        .Unknown => true,
+    }
+}
+
+priv fn is_picture(source: Option<std.json.DocNode>) -> bool {
+    let .Some(node) = source else { return false }
+    if !node.is_object() { return false }
+    (gateway.messages.says(node, "type", "base64") && is_text(node.get("media_type")) && is_text(node.get("data")))
+        || (gateway.messages.says(node, "type", "url") && is_text(node.get("url")))
+}
+
+priv fn is_result(block: std.json.DocNode) -> bool {
+    if !is_text(block.get("tool_use_id")) || !may_be_bool(block, "is_error") || !may_be_marked(block, false) { return false }
+    let content = block.get("content")
+    content is .None || is_text(content) || is_list(content)
+}
+
+priv fn is_tool_change(block: std.json.DocNode) -> bool {
+    if !may_be_marked(block, false) { return false }
+    let .Some(tool) = block.get("tool") else { return false }
+    if !tool.is_object() { return false }
+    if gateway.messages.says(tool, "type", "tool_reference") { return is_text(tool.get("name")) }
+    let .Some(definition) = tool.get("definition") else { return false }
+    gateway.messages.says(tool, "type", "tool_definition") && is_custom_tool(definition)
+}
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+priv fn takes_tools(root: std.json.DocNode) -> bool {
+    let tools = root.get("tools")
+    if tools is .Some(_) && !each(tools, { tool => tool.is_object() && (is_custom_tool(tool) || is_search_tool(tool) || is_server_tool(tool)) }) { return false }
+    // Choices that are not Anthropic's are dropped before they are checked.
+    let .Some(choice) = root.get("tool_choice") else { return true }
+    if gateway.messages.says(choice, "type", "tool") { return is_text(choice.get("name")) && may_be_bool(choice, "disable_parallel_tool_use") }
+    if gateway.messages.says(choice, "type", "auto") || gateway.messages.says(choice, "type", "any") { return may_be_bool(choice, "disable_parallel_tool_use") }
+    true
+}
+
+/// `anthropicCustomToolSchema`. The first of a tool's three schemas that takes it says what it is.
+pub fn is_custom_tool(tool: std.json.DocNode) -> bool {
+    tool.is_object() && (tool.get("type") is .None || gateway.messages.says(tool, "type", "custom")) && is_text(tool.get("name")) && is_record(tool.get("input_schema"))
+        && may_be_text(tool, "description") && may_be_marked(tool, true) && may_be_bool(tool, "defer_loading") && may_be_bool(tool, "strict")
+        && may_be_texts(tool, "allowed_callers") && may_be_bool(tool, "eager_input_streaming")
+}
+
+/// `anthropicToolSearchToolSchema`.
+pub fn is_search_tool(tool: std.json.DocNode) -> bool { begins(tool, "tool_search_tool") && may_be_text(tool, "name") }
+
+/// Whether the type of a tool begins with `prefix`.
+pub fn begins(tool: std.json.DocNode, prefix: str) -> bool {
+    let .Some(name) = gateway.messages.text_in(tool, "type") else { return false }
+    std.bytes.starts_with(name.as_str_bytes() ?? [], prefix)
+}
+
+priv fn is_server_tool(tool: std.json.DocNode) -> bool {
+    if !is_text(tool.get("type")) || !is_text(tool.get("name")) || !may_be_number(tool, "max_uses") || !may_be_marked(tool, true) { return false }
+    if !may_be_texts(tool, "allowed_domains") || !may_be_texts(tool, "blocked_domains") || !may_be_count(tool, "max_content_tokens") { return false }
+    if tool.get("citations") is .Some(citations) && !(citations.is_object() && citations.get("enabled") is .Some(on) && on.is_bool()) { return false }
+    let .Some(place) = tool.get("user_location") else { return true }
+    place.is_object() && (place.get("type") is .None || gateway.messages.says(place, "type", "approximate")) && may_be_text(place, "city")
+        && may_be_text(place, "region") && may_be_text(place, "country") && may_be_text(place, "timezone")
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+priv fn takes_settings(root: std.json.DocNode) -> bool {
+    for key in ["temperature", "top_p"] { if root.get(key) is .Some(_) && !is_within(root.get(key), 0.0, 1.0) { return false } }
+    if !may_be_texts(root, "stop_sequences") || !may_be_bool(root, "stream") { return false }
+    if root.get("metadata") is .Some(metadata) && !(metadata.is_object() && may_be_text(metadata, "user_id")) { return false }
+    if root.get("thinking") is .Some(thinking) && !(is_typed(.Some(thinking)) && may_be_count(thinking, "budget_tokens")) { return false }
+    let safeguards = root.get("safeguards")
+    if safeguards is .Some(_) && !each(safeguards, { item => is_typed(.Some(item)) }) { return false }
+    let .Some(output) = root.get("output_config") else { return true }
+    if !output.is_object() { return false }
+    if output.get("effort") is .Some(_) && !is_one_of(output.get("effort"), EFFORTS) { return false }
+    let .Some(format) = output.get("format") else { return true }
+    format.is_null() || (is_typed(.Some(format)) && may_be_record(format, "schema"))
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+priv fn is_text(value: Option<std.json.DocNode>) -> bool { if value is .Some(node) { node.is_str() } else { false } }
+
+priv fn is_null(value: Option<std.json.DocNode>) -> bool { if value is .Some(node) { node.is_null() } else { false } }
+
+priv fn is_list(value: Option<std.json.DocNode>) -> bool { if value is .Some(node) { node.is_array() } else { false } }
+
+priv fn is_record(value: Option<std.json.DocNode>) -> bool { if value is .Some(node) { node.is_object() } else { false } }
+
+/// An object with a text as its `type`.
+priv fn is_typed(value: Option<std.json.DocNode>) -> bool { if value is .Some(node) { node.is_object() && is_text(node.get("type")) } else { false } }
+
+priv fn is_one_of(value: Option<std.json.DocNode>, names: [str]) -> bool {
+    let .Some(node) = value else { return false }
+    let .Some(bytes) = node.as_str_bytes() else { return false }
+    for name in names { if std.bytes.eq(bytes, name) { return true } }
+    false
+}
+
+/// A number between the two, which infinity is not.
+priv fn is_within(value: Option<std.json.DocNode>, least: f64, most: f64) -> bool {
+    let .Some(node) = value else { return false }
+    let .Some(x) = node.as_f64() else { return false }
+    node.is_number() && x.is_finite() && x >= least && x <= most
+}
+
+priv fn each(value: Option<std.json.DocNode>, holds: std.json.DocNode -> bool) -> bool {
+    let .Some(list) = value else { return false }
+    if !list.is_array() { return false }
+    let items = list.elems()
+    while items.next(list) is .Some(item) { if !holds(item) { return false } }
+    true
+}
+
+priv fn may_be_text(node: std.json.DocNode, key: str) -> bool { node.get(key) is .None || is_text(node.get(key)) }
+
+priv fn may_be_record(node: std.json.DocNode, key: str) -> bool { node.get(key) is .None || is_record(node.get(key)) }
+
+priv fn may_be_number(node: std.json.DocNode, key: str) -> bool { node.get(key) is .None || is_within(node.get(key), -std.f64.INFINITY, std.f64.INFINITY) }
+
+/// `z.number().int().positive()`.
+priv fn may_be_count(node: std.json.DocNode, key: str) -> bool {
+    let .Some(value) = node.get(key) else { return true }
+    let x = value.as_f64() ?? 0.0
+    is_within(.Some(value), 1.0, 9_007_199_254_740_991.0) && x.floor() == x
+}
+
+priv fn may_be_bool(node: std.json.DocNode, key: str) -> bool {
+    let .Some(value) = node.get(key) else { return true }
+    value.is_bool()
+}
+
+priv fn may_be_texts(node: std.json.DocNode, key: str) -> bool { node.get(key) is .None || each(node.get(key), { item => item.is_str() }) }
+
+/// A cache marker, if there is one.
+priv fn may_be_marked(node: std.json.DocNode, takes_null: bool) -> bool {
+    let .Some(marker) = node.get("cache_control") else { return true }
+    if takes_null && marker.is_null() { return true }
+    marker.is_object() && gateway.messages.says(marker, "type", "ephemeral") && (marker.get("ttl") is .None || is_one_of(marker.get("ttl"), ["5m", "1h"]))
+}

@@ -1,0 +1,277 @@
+/// What becomes of a provider's answer at `/v1/rerank`, `/v1/ocr` and `/v1/search`: whether it is one, the client's body, what
+/// it costs and what the log keeps.
+namespace gateway.single_answer
+
+/// Whether an answer has what the endpoint asked for. OCR takes any.
+pub fn is_valid(ask: gateway.single_request.Ask, provider: str, body: gateway.value.Value) -> bool {
+    match ask.api {
+        .Ocr => true,
+        .Search => {
+            let .Some(.List(items)) = gateway.value.get(body, "results") else { return false }
+            items.all { item => gateway.value.text_at(item, "url").is_some() && gateway.value.text_at(item, "title").is_some() }
+        },
+        .Rerank => {
+            if provider == "deepinfra" {
+                let .Some(.List(scores)) = gateway.value.get(body, "scores") else { return false }
+                return scores.len() == ask.documents().len() && scores.all({ score => if score is .Number(x) { x.is_finite() } else { false } })
+            }
+            let .Some(.List(items)) = gateway.value.get(body, "results") else { return false }
+            !items.is_empty() && items.all { item =>
+                let index = number_at(item, "index")
+                let score = number_at(item, "relevance_score")
+                index is .Some(at) && at.is_finite() && at.trunc() == at && score is .Some(x) && x.is_finite()
+            }
+        },
+    }
+}
+
+/// The words for an answer that does not.
+pub fn complaint(api: gateway.single_request.Api) -> str { if api is .Search { "Invalid upstream search response" } else { "Invalid response from upstream provider" } }
+
+priv fn number_at(value: gateway.value.Value, key: str) -> Option<f64> { if gateway.value.get(value, key) is .Some(.Number(x)) { .Some(x) } else { .None } }
+
+/// A good answer, for the client and for the log.
+pub struct Answer {
+    /// Before the cost is added.
+    pub body: Vec<gateway.value.Field>,
+    /// What the log keeps of it.
+    pub content: gateway.value.Value = .Null,
+    pub finish_reason: gateway.value.Value = .Null,
+    pub tokens: Option<f64> = .None,
+    /// What the provider should have counted is missing.
+    pub is_estimate: bool = false,
+    pub input_cost: f64 = 0.0,
+    pub request_cost: f64 = 0.0,
+    pub cost: f64 = 0.0,
+    /// The parts of the cost as the client reads them.
+    pub details: Vec<(str, f64)> = [],
+    /// What was billed.
+    pub quantities: Vec<gateway.value.Field> = [],
+}
+
+/// Turns an answer [[is_valid]] accepts into the client's. `model` is the name the client reads.
+pub fn answer(ask: gateway.single_request.Ask, facts: gateway.single_request.Facts, provider: str, json: gateway.value.Value, model: str, request_id: str) -> Answer {
+    match ask.api {
+        .Rerank => rerank(ask, facts, provider, json, model, request_id),
+        .Ocr => ocr(facts, json, model),
+        .Search => search(facts, json, model, request_id),
+    }
+}
+
+/// `Number(price)`.
+priv fn price(text: Option<str>) -> f64 { gateway.js.number_of(text ?? "0") }
+
+priv fn fields_of(json: gateway.value.Value) -> Vec<gateway.value.Field> { if json is .Object(fields) { fields.clone() } else { [] } }
+
+/// `if (!body.id) body.id = requestId`.
+priv fn identify(mut body: Vec<gateway.value.Field>, request_id: str) {
+    let has_id = if gateway.value.get_in(body, "id") is .Some(id) { gateway.value.is_truthy(id) } else { false }
+    if !has_id { gateway.value.set(mut body, "id", .Text(request_id.clone())) }
+}
+
+/// `JSON.stringify(body).slice(0, 1000)`.
+priv fn beginning(body: Vec<gateway.value.Field>) -> gateway.value.Value {
+    .Text(gateway.halves.first_units(gateway.value.to_json(.Object(body.clone())).into_str_lossy(), 1000))
+}
+
+// Search
+
+priv fn search(facts: gateway.single_request.Facts, json: gateway.value.Value, model: str, request_id: str) -> Answer {
+    let a = Answer { body: fields_of(json) }
+    identify(mut a.body, request_id)
+    gateway.value.set(mut a.body, "model", .Text(model.clone()))
+    a.content = beginning(a.body)
+    a.request_cost = price(facts.request_price)
+    a.cost = a.request_cost
+    a.details = [("request_cost", a.request_cost)]
+    a
+}
+
+// OCR
+
+priv fn ocr(facts: gateway.single_request.Facts, json: gateway.value.Value, model: str) -> Answer {
+    let a = Answer { body: spread(json), content: summary(json), finish_reason: .Text("stop") }
+    gateway.value.set(mut a.body, "model", .Text(model.clone()))
+    let pages: Option<f64> = if gateway.value.get(json, "usage_info") is .Some(usage) { number_at(usage, "pages_processed") } else { .None }
+    a.is_estimate = pages.is_none()
+    if pages is .Some(count) {
+        a.input_cost = count * price(facts.page_price)
+        a.quantities = [gateway.value.named("pages_processed", .Number(count))]
+    }
+    a.request_cost = price(facts.request_price)
+    a.cost = a.input_cost + a.request_cost
+    a.details = [("page_cost", a.input_cost), ("request_cost", a.request_cost)]
+    a
+}
+
+/// `{ ...json }`: nobody checks that the answer is an object, and texts and lists have keys as well.
+priv fn spread(json: gateway.value.Value) -> Vec<gateway.value.Field> {
+    let fields: Vec<gateway.value.Field> = []
+    match json {
+        .Object(found) => return found.clone(),
+        .Text(text) => for unit in gateway.halves.units(text) { fields.push(gateway.value.named("${fields.len()}", .Text(unit.clone()))) },
+        .List(items) => for item in items { fields.push(gateway.value.named("${fields.len()}", item.clone())) },
+        _ => {},
+    }
+    fields
+}
+
+/// `getResponseContent`: what the log keeps of an answer of OCR, also of a bad one.
+pub fn summary(json: gateway.value.Value) -> gateway.value.Value {
+    if gateway.value.is_nullish(json) { return .Null }
+    if !(json is .Object(_) | .List(_)) { return .Text(gateway.value.to_json(json).into_str_lossy()) }
+    let kept: Vec<gateway.value.Field> = []
+    for key in ["model", "usage_info"] { if gateway.value.get(json, key) is .Some(found) { kept.push(gateway.value.named(key, found.to_owned())) } }
+    if gateway.value.get(json, "pages") is .Some(.List(pages)) { kept.push(gateway.value.named("page_count", .Number(pages.len().to_f64()))) }
+    .Text(gateway.value.to_json(.Object(move kept)).into_str_lossy())
+}
+
+// Rerank
+
+priv fn rerank(ask: gateway.single_request.Ask, facts: gateway.single_request.Facts, provider: str, json: gateway.value.Value, model: str, request_id: str) -> Answer {
+    let a = Answer { body: [] }
+    let documents = ask.documents()
+    if provider == "deepinfra" {
+        a.tokens = number_at(json, "input_tokens")
+        let billed: gateway.value.Value = .Number(a.tokens ?? 0.0)
+        a.body = [
+            gateway.value.named("id", .Text(request_id.clone())),
+            gateway.value.named("results", .List(ranked(ask, facts, documents, json))),
+            gateway.value.named("meta", .Object([
+                gateway.value.named("api_version", .Object([gateway.value.named("version", .Text("1"))])),
+                gateway.value.named("billed_units", .Object([gateway.value.named("input_tokens", billed.clone()), gateway.value.named("total_tokens", billed.clone())])),
+            ])),
+        ]
+    } else {
+        a.body = fields_of(json)
+        identify(mut a.body, request_id)
+        if gateway.value.get(json, "results") is .Some(.List(items)) {
+            let attaches = provider == "aws-bedrock" && ask.returns_documents()
+            let results: Vec<gateway.value.Value> = []
+            for item in items { results.push(result(item, documents, attaches)) }
+            gateway.value.set(mut a.body, "results", .List(move results))
+        }
+        a.tokens = billed_tokens(json)
+    }
+    gateway.value.set(mut a.body, "model", .Text(model.clone()))
+    a.content = beginning(a.body)
+
+    if a.tokens is .Some(count) {
+        a.input_cost = price(facts.input_price) * count
+        a.quantities = [gateway.value.named("input_tokens", .Number(count)), gateway.value.named("total_tokens", .Number(count))]
+    }
+    let request = gateway.single_request.price_of(facts.request_price)
+    if facts.by_search_unit {
+        let units = search_units(ask.text("query") ?? "", documents).to_f64()
+        a.request_cost = request.times(gateway.decimal.of(units)).to_f64()
+        a.quantities.push(gateway.value.named("search_units", .Number(units)))
+    } else {
+        a.request_cost = request.to_f64()
+    }
+    a.cost = a.input_cost + a.request_cost
+    a.is_estimate = a.tokens.is_none() && !facts.by_search_unit
+    a.details = [("input_cost", a.input_cost), ("request_cost", a.request_cost)]
+    a
+}
+
+/// Scores without order as Cohere's results, the best first.
+priv fn ranked(ask: gateway.single_request.Ask, facts: gateway.single_request.Facts, documents: Vec<str>, json: gateway.value.Value) -> Vec<gateway.value.Value> {
+    let found: Vec<(u64, f64)> = []
+    if gateway.value.get(json, "scores") is .Some(.List(scores)) {
+        for at in 0..scores.len() {
+            if scores[at] is .Number(score) { found.push((at, if facts.is_logit { 1.0 / (1.0 + exp(-score)) } else { score })) }
+        }
+    }
+    // Equal scores keep the order of their documents.
+    found.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) } }
+    let results: Vec<gateway.value.Value> = []
+    for (index, score) in found {
+        if ask.top_n() is .Some(most) && results.len().to_f64() >= most { break }
+        let fields: Vec<gateway.value.Field> = [gateway.value.named("index", .Number(index.to_f64())), gateway.value.named("relevance_score", .Number(score))]
+        if ask.returns_documents() && documents.get_view(index) is .Some(text) { fields.push(gateway.value.named("document", .Text(text.to_owned()))) }
+        results.push(.Object(move fields))
+    }
+    results
+}
+
+/// A result with its document as text. Where the provider sends none back, the one that was asked about is `attached`.
+priv fn result(item: gateway.value.Value, documents: Vec<str>, attaches: bool) -> gateway.value.Value {
+    let .Object(found) = item else { return item.clone() }
+    let fields = found.clone()
+    if gateway.value.get(item, "document") is .Some(document) && gateway.value.text_at(document, "text") is .Some(text) {
+        gateway.value.set(mut fields, "document", .Text(text.to_owned()))
+    }
+    if attaches && number_at(item, "index") is .Some(index) {
+        let text: Option<str> = if index >= 0.0 && index < documents.len().to_f64() { .Some(documents[index.to_u64()].clone()) } else { .None }
+        if text is .Some(own) { gateway.value.set(mut fields, "document", .Text(own.clone())) } else { gateway.value.drop_key(mut fields, "document") }
+    }
+    .Object(move fields)
+}
+
+/// The tokens a provider bills: `meta.billed_units.input_tokens` of Cohere, or `usage.total_tokens`.
+priv fn billed_tokens(json: gateway.value.Value) -> Option<f64> {
+    if gateway.value.get(json, "meta") is .Some(meta) && gateway.value.get(meta, "billed_units") is .Some(units) && gateway.value.get(units, "input_tokens") is .Some(count) && !gateway.value.is_nullish(count) {
+        return if count is .Number(x) && x.is_finite() { .Some(x) } else { .None }
+    }
+    let .Some(usage) = gateway.value.get(json, "usage") else { return .None }
+    if number_at(usage, "total_tokens") is .Some(x) && x.is_finite() { .Some(x) } else { .None }
+}
+
+/// `countRerankSearchUnits`: one for every 100 pieces of 512 tokens, the query counted with each document and four
+/// characters as a token.
+pub fn search_units(query: str, documents: Vec<str>) -> u64 {
+    let asked = gateway.halves.len(query)
+    let pieces: u64 = 0
+    for document in documents { pieces += std.num.max(((asked + gateway.halves.len(document) + 3) / 4 + 511) / 512, 1) }
+    std.num.max((pieces + 99) / 100, 1)
+}
+
+/// `Math.exp` to the last bit, as V8 computes it (fdlibm's e_exp.c): the client compares scores.
+pub fn exp(x: f64) -> f64 {
+    let top = x.to_bits() >> 32
+    let minus = top >> 31 == 1
+    let size = top & 0x7fff_ffff
+    if x.is_nan() { return x }
+    if x > 709.782712893384 { return std.f64.INFINITY }
+    if x < -745.1332191019411 { return 0.0 }
+    // x = k ln 2 + r, with r in two parts.
+    let hi = 0.0
+    let lo = 0.0
+    let k: i64 = 0
+    let r = x
+    if size > 0x3fd6_2e42 {
+        if size < 0x3ff0_a2b2 {
+            if x == 1.0 { return 2.718281828459045 }
+            k = if minus { -1 } else { 1 }
+        } else {
+            k = (1.4426950408889634 * x + (if minus { -0.5 } else { 0.5 })).to_i64()
+        }
+        hi = x - k.to_f64() * 0.6931471803691238
+        lo = k.to_f64() * 0.00000000019082149292705877
+        r = hi - lo
+    } else if size < 0x3e30_0000 {
+        return 1.0 + x
+    }
+    let t = r * r
+    let c = r - t * (0.16666666666666602 + t * (-0.0027777777777015593 + t * (0.00006613756321437934 + t * (-0.0000016533902205465252 + t * 0.000000041381367970572385))))
+    if k == 0 { return 1.0 - ((r * c) / (c - 2.0) - r) }
+    let y = 1.0 - ((lo - (r * c) / (2.0 - c)) - hi)
+    if k == 1024 { return y * 2.0 * std.f64.from_bits(0x7fe0_0000_0000_0000) }
+    if k >= -1021 { return y * std.f64.from_bits((k + 1023).to_u64() << 52) }
+    y * std.f64.from_bits((k + 2023).to_u64() << 52) * std.f64.from_bits(0x0170_0000_0000_0000)
+}
+
+// Failures
+
+/// What the client gets of the provider's own error: its body, or its words in one of ours.
+pub fn error(api: gateway.single_request.Api, status: u64, reason: str, json: gateway.value.Value) -> std.bytes.Bytes {
+    if json is .Object(_) | .List(_) { return gateway.value.to_json(json) }
+    let message: str = if json is .Text(text) {
+        text.clone()
+    } else if api is .Search && reason.is_empty() {
+        "Upstream error ($status)"
+    } else {
+        reason.clone()
+    }
+    gateway.door.error_body(message, "upstream_error", "upstream_error")
+}

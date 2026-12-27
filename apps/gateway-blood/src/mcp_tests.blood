@@ -1,0 +1,172 @@
+/// Holds gateway.mcp against testdata/mcp.json: what the compiled handler of `/mcp` answered, and what its tools asked others for.
+namespace gateway.mcp_tests
+
+priv struct Missing { what: str }
+
+priv fn part(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Missing } {
+    let .Some(found) = node.get(key) else { fail Missing { what: key.clone() } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> str { if node.get(key) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn item(list: std.json.DocNode, at: u64) -> str { if list.at(at) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn flag(node: std.json.DocNode, key: str) -> bool { if node.get(key) is .Some(found) { found.as_bool() ?? false } else { false } }
+
+/// Compares what the tools of a case ask.
+priv struct Play {
+    /// The answers and questions used up.
+    at: u64 = 0,
+    wrong: Vec<str> = [],
+}
+
+priv fn Play.expect(mut p: Play, what: str, got: str, want: str) { if got != want { p.wrong.push("$what\n  got  $got\n  want $want") } }
+
+priv struct Reply {
+    status: u16 = 0,
+    body: str = "",
+}
+
+/// Compares the next question with the one TypeScript asked. The answer to it is found with [[reply_in]].
+priv fn Play.hear(mut p: Play, case: std.json.DocNode, question: str) {
+    let want = question_in(case, p.at)
+    p.expect("question", question, want)
+    p.at += 1
+}
+
+priv fn question_in(case: std.json.DocNode, at: u64) -> str {
+    let .Some(all) = case.get("asked") else { return "none" }
+    let .Some(asked) = all.at(at) else { return "none" }
+    "${text(asked, "method")} ${text(asked, "url")} ${text(asked, "body")}"
+}
+
+priv fn reply_in(case: std.json.DocNode, at: u64) -> Reply {
+    let .Some(all) = case.get("answers") else { return Reply {} }
+    let .Some(pair) = all.at(at) else { return Reply {} }
+    let status: u64 = if pair.at(0) is .Some(number) { number.as_u64() ?? 0 } else { 0 }
+    Reply { status: status.to_u16(), body: item(pair, 1) }
+}
+
+priv fn Play.use(mut p: Play, case: std.json.DocNode, book: gateway.mcp.Book, ask: gateway.mcp.Ask) -> gateway.value.Value from {} {
+    let now: i64 = if case.get("now") is .Some(found) { found.as_i64() ?? 0 } else { 0 }
+    match ask.tool {
+        .ListModels => gateway.mcp.list_models(book, ask.input, now),
+        .ListImageModels => gateway.mcp.list_image_models(book),
+        .Account | .Usage | .Breakdown => {
+            let (path, body) = gateway.mcp.usage_question(ask)
+            let is_read = body is .None
+            let sent: str = if body is .Some(bytes) { bytes.clone().into_str_lossy() } else { "" }
+            p.hear(case, "${if is_read { "GET" } else { "POST" }} http://api.example:4002/mcp/$path $sent")
+            let Reply { status, body: said } = reply_in(case, p.at - 1)
+            if status == 200 { gateway.mcp.usage_answered(book, ask, said) } else { gateway.mcp.usage_refused(status) }
+        },
+        .ListSessions | .GetSession => gateway.mcp.mistake("not played here"),
+        _ => {
+            let refusal = text(case, "refuses")
+            if !refusal.is_empty() { return gateway.mcp.thrown(refusal) }
+            p.hear(case, "POST https://gateway.example/v1/chat/completions ${gateway.mcp.chat_body(book, ask).into_str_lossy()}")
+            let drawing = drawn(case, ask, reply_in(case, p.at - 1), now)
+            let files: str = ""
+            for file in drawing.files { files.push("${file.path} ${std.enc.base64_str(file.bytes, .Standard)}\n") }
+            p.expect("files", files, files_in(case))
+            drawing.result
+        },
+    }
+}
+
+priv fn drawn(case: std.json.DocNode, ask: gateway.mcp.Ask, reply: Reply, now: i64) -> gateway.mcp.Drawing from {} {
+    let saves = flag(case, "saves") && !flag(case, "keepsNothing")
+    let folder: Option<gateway.mcp.Folder> = if saves { .Some(gateway.mcp.Folder { path: "/uploads", now_ms: now }) } else { .None }
+    match reply.status {
+        0 => gateway.mcp.Drawing { result: gateway.mcp.thrown("fetch failed") },
+        200 => gateway.mcp.chat_answered(ask, reply.body, folder),
+        other => gateway.mcp.Drawing { result: gateway.mcp.chat_refused(other, reply.body) },
+    }
+}
+
+priv fn files_in(case: std.json.DocNode) -> str {
+    let out: str = ""
+    let .Some(all) = case.get("files") else { return out }
+    let files = all.elems()
+    while files.next(all) is .Some(file) { out.push("${item(file, 0)} ${item(file, 1)}\n") }
+    out
+}
+
+/// The status and the body of the whole answer.
+priv fn Play.converse(mut p: Play, case: std.json.DocNode, book: gateway.mcp.Book) -> (u16, str) from {} {
+    let accept = text(case, "accept")
+    let kit = gateway.mcp.Kit { saves: flag(case, "saves"), keeps_nothing: flag(case, "keepsNothing") }
+    let body = text(case, "body")
+    if !text(case, "version").is_empty() || (accept.contains("application/json") && accept.contains("text/event-stream")) {
+        let step = gateway.mcp.read_message(book, kit, accept, text(case, "type"), body)
+        return p.follow(case, book, .Streamable, step)
+    }
+    match gateway.mcp.read_payload(book, body) {
+        .Garbled(answer) | .Refused(answer) => (answer.status, answer.body.clone().into_str_lossy()),
+        .One(message) => p.follow(case, book, .Legacy, gateway.mcp.bridge(book, kit, message)),
+        .Many(messages) => {
+            let all: Vec<str> = []
+            for message in messages {
+                let (status, said) = p.follow(case, book, .Legacy, gateway.mcp.bridge(book, kit, message))
+                if status != 200 { return (status, said) }
+                all.push(said)
+            }
+            (200, "[${std.text.join(all, ",")}]")
+        },
+    }
+}
+
+priv fn Play.follow(mut p: Play, case: std.json.DocNode, book: gateway.mcp.Book, framing: gateway.mcp.Framing, move step: gateway.mcp.Step) -> (u16, str) from {} {
+    match move step {
+        .Said(json) => (200, json.into_str_lossy()),
+        .Ended(answer) => (answer.status, answer.body.clone().into_str_lossy()),
+        .Wanted(ask) => {
+            let given = p.use(case, book, ask)
+            p.follow(case, book, framing, gateway.mcp.settle(book, framing, ask.id, given))
+        },
+    }
+}
+
+test "messages are answered and tools ask as in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/mcp.json")?)?
+        let told = part(doc.root(), "book")?
+        let book = gateway.mcp.parse_book(told)?
+        let long: Vec<(str, str)> = [
+            ("<tools>", item(part(part(told, "tools")?, "streamable")?, 0)),
+            ("<legacy tools>", item(part(part(told, "tools")?, "legacy")?, 0)),
+        ]
+        for pair in [("<images>", 0u64), ("<image data>", 1u64)] {
+            let json = std.bytes.Bytes.new()
+            gateway.js.push_str(mut json, item(part(told, "images")?, pair.1))
+            let quoted = json.into_str_lossy()
+            long.push((pair.0.clone(), quoted[1..(quoted.len() - 1)].clone()))
+        }
+        let count: u64 = 0
+        let wrong: u64 = 0
+        for file in ["mcp", "mcp-legacy", "mcp-streamable"] {
+            let recorded = std.json.Doc.parse(std.sys.Fs.read_text("testdata/$file.json")?)?
+            let cases = part(recorded.root(), "cases")?
+            let each = cases.elems()
+            while each.next(cases) is .Some(case) {
+                let play = Play {}
+                let (status, said) = play.converse(case, book)
+                for pair in long { said = said.replace(pair.1, pair.0) }
+                let want = part(case, "status")?.as_u64() ?? 0
+                play.expect("answer", "$status $said", "$want ${text(case, "text")}")
+                if play.at < part(case, "asked")?.len() { play.wrong.push("asked too seldom") }
+                for line in play.wrong {
+                    wrong += 1
+                    if wrong <= 6 { std.sys.Stdio.eprintln("${text(case, "name")}: ${line[..line.floor_char_boundary(1_500)]}") }
+                }
+                count += 1
+            }
+        }
+        assert count > 400 && wrong == 0
+    }
+}
+
+test "what a client without a key learns of the server" {
+    assert gateway.mcp.speaks("2025-06-18") && !gateway.mcp.speaks("2025-06-19")
+}

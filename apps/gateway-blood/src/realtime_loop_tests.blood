@@ -1,0 +1,450 @@
+/// The loop with real sockets and a small kind of session that passes messages on. A test plays the client, the provider and
+/// the threads that take tasks.
+namespace gateway.realtime_loop_tests
+
+/// Passes on what either side says. The client can ask for more: `!ask`, `!again`, `!wake`, `!close`, `!drop`, `!count`.
+priv struct Echo {
+    most: u64,
+    is_paused: bool = false,
+    pauses: u64 = 0,
+    peak: u64 = 0,
+    wake_ms: Option<i64> = .None,
+}
+
+priv fn open(about: gateway.realtime.About, mut turn: gateway.realtime.Turn) -> Echo {
+    let _ = turn.send_text(.Client, std.bytes.of_str("hello ${about.id} ${turn.short_id(8).len()}"))
+    Echo { most: about.limits.max_buffered }
+}
+
+impl gateway.realtime.Kind for Echo {
+    fn on(mut s: Echo, about: gateway.realtime.About, move event: gateway.realtime.Event, mut turn: gateway.realtime.Turn) {
+        match move event {
+            .Message { side, data, is_binary } => if side == .Client && data.len() > 0 && data.byte(0) == '!' {
+                obey(mut s, data.to_str() ?? "", mut turn)
+            } else if is_binary {
+                say(mut turn, side.other(), "binary ${data.len()}")
+            } else {
+                let _ = turn.send(side.other(), data)
+            },
+            .Leaving { .. } => {},
+            .Closed { side, code, reason, error } => {
+                if side == .Client { turn.close(.Provider, 1000, "") } else { turn.close(.Client, 1011, "$code $reason ${error ?? ""}") }
+                if (turn.client == .Closed || turn.client == .Missing) && (turn.provider == .Closed || turn.provider == .Missing) { turn.finish() }
+            },
+            .Pong { side } => if side == .Provider { say(mut turn, .Client, "pong") },
+            .Wake => if s.wake_ms is .Some(at) && at <= turn.now_ms {
+                s.wake_ms = .None
+                say(mut turn, .Client, "awake")
+            },
+            .Answered { id, answer } => {
+                let what: str = match answer {
+                    .Discount(text) => text.clone(),
+                    .Connected => "connected",
+                    .Failed { message } => message.clone(),
+                    _ => "?",
+                }
+                say(mut turn, .Client, "answer $id $what")
+            },
+            .HangUp { code, reason } => {
+                turn.close(.Client, code, reason)
+                turn.close(.Provider, 1000, "")
+                turn.finish()
+            },
+            .Buffered { client, .. } => {
+                s.peak = std.num.max(s.peak, client)
+                if client > s.most && !s.is_paused {
+                    s.is_paused = true
+                    s.pauses += 1
+                    turn.pause(.Provider)
+                } else if client <= s.most / 4 && s.is_paused {
+                    s.is_paused = false
+                    turn.resume(.Provider)
+                }
+            },
+        }
+    }
+
+    fn wakes_at(s: Echo) -> Option<i64> { s.wake_ms }
+}
+
+priv fn say(mut turn: gateway.realtime.Turn, side: gateway.realtime.Side, text: str) { let _ = turn.send_text(side, std.bytes.of_str(text)) }
+
+priv fn obey(mut s: Echo, order: str, mut turn: gateway.realtime.Turn) {
+    match order {
+        "!ask" => turn.ask(7, .Credits { credits: "3" }),
+        "!again" => {
+            turn.close(.Provider, 1000, "again")
+            turn.ask(8, .Connect { query: "" })
+        },
+        "!wake" => s.wake_ms = .Some(turn.now_ms + 20),
+        "!ping" => turn.ping(.Provider),
+        "!close" => turn.close(.Client, 4001, "as you wish"),
+        "!long" => turn.close(.Client, 1000, "ä".repeat(120)),
+        "!drop" => turn.acts.push(.Terminate { side: .Provider }),
+        "!count" => say(mut turn, .Client, "${s.pauses} ${s.peak}"),
+        _ => {},
+    }
+}
+
+/// The other end of a connection.
+priv struct Peer {
+    fd: i32,
+    is_client: bool,
+    reader: gateway.websocket.Reader,
+    chunk: std.bytes.Bytes = std.bytes.Bytes.new(),
+    at: u64 = 0,
+}
+
+priv fn Peer.new(fd: i32, is_client: bool) -> Peer { Peer { fd, is_client, reader: gateway.websocket.Reader.new(gateway.websocket.Rules { is_server: !is_client, most_bytes: 0 }) } }
+
+priv fn Peer.mask(p: Peer) -> Option<[u8; 4]> { if p.is_client { .Some([1, 2, 3, 4]) } else { .None } }
+
+/// Sends all of it, or as much as is taken before the other side hangs up.
+priv fn Peer.push(p: Peer, bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
+    let nobody = std.sync.Atomic.new<bool>(false)
+    push_until_stuck(p, bytes, nobody)
+}
+
+/// The same, and says when nothing has been taken for a while.
+priv fn push_until_stuck(p: Peer, bytes: std.bytes.Bytes, is_stuck: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let sent: u64 = 0
+    let naps: u64 = 0
+    while sent < bytes.len() {
+        match gateway.net.write(p.fd, bytes, sent) {
+            .Moved(n) => {
+                sent += n
+                naps = 0
+            },
+            .Blocked => {
+                naps += 1
+                if naps == 200 { is_stuck.store(true, .Release) }
+                std.sys.Clock.sleep(std.time.millis(1))
+            },
+            _ => return,
+        }
+    }
+}
+
+priv fn Peer.send(p: Peer, text: str) needs { std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    gateway.websocket.push_frame(mut out, gateway.websocket.TEXT, std.bytes.of_str(text), p.mask())
+    p.push(out)
+}
+
+priv fn Peer.leave(p: Peer, code: u16, reason: str) needs { std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    gateway.websocket.push_goodbye(mut out, code, reason, p.mask())
+    p.push(out)
+}
+
+/// The next thing the other side says, `end` when it has closed, `late` when it says nothing for ten seconds.
+priv fn Peer.hear(mut p: Peer) -> str needs { std.sys.Net, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        if p.reader.next(p.chunk, mut p.at) is .Some(incoming) {
+            return match incoming {
+                .Message { data, .. } => data.to_str() ?? "?",
+                .Ping(data) => {
+                    let out = std.bytes.Bytes.new()
+                    gateway.websocket.push_frame(mut out, gateway.websocket.PONG, data, p.mask())
+                    p.push(out)
+                    "ping"
+                },
+                .Pong => "pong",
+                .Goodbye { code, reason } => "goodbye $code $reason",
+                .Broken { code, message } => "broken $code $message",
+            }
+        }
+        p.chunk.clear()
+        p.at = 0
+        match gateway.net.read(p.fd, mut p.chunk, 65_536) {
+            .Moved(_) => {},
+            .Blocked => {
+                if std.sys.Clock.now() > until { return "late" }
+                std.sys.Clock.sleep(std.time.nanos(100_000))
+            },
+            _ => return "end",
+        }
+    }
+}
+
+/// Two connected sockets, ours and that of a peer.
+priv fn joined(listener: std.os.Fd) -> (i32, i32) needs { std.sys.Net } {
+    let theirs = (try std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener) ?? 0), .None)).ok()
+    let ours = (try std.sys.Net.accept(listener)).ok()
+    let raw: (i32, i32) = (-1, -1)
+    if move ours is .Some(fd) {
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        raw.0 = std.os.into_raw(move fd)
+    }
+    if move theirs is .Some(fd) {
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        raw.1 = std.os.into_raw(move fd)
+    }
+    raw
+}
+
+/// What a test works with: the hall, a listener for its connections and what went wrong.
+priv struct Stage {
+    hall: view gateway.realtime_loop.Hall,
+    listener: view std.os.Fd,
+    count: u64 = 0,
+    faults: Vec<str> = [],
+}
+
+/// A thread cannot assert, so it takes notes.
+priv fn Stage.same(mut s: Stage, got: str, wanted: str) {
+    if got == wanted || s.faults.len() > 5 { return }
+    let most: view str = got[..got.floor_char_boundary(std.num.min(got.len(), 100u64))]
+    let best: view str = wanted[..wanted.floor_char_boundary(std.num.min(wanted.len(), 100u64))]
+    s.faults.push("s${s.count}: $most, not $best")
+}
+
+priv fn about(id: str) -> gateway.realtime.About {
+    gateway.realtime.About {
+        id: id.clone(),
+        token: "",
+        requested_model: "",
+        organization_id: "",
+        project_id: "",
+        project_mode: "",
+        api_key_id: "",
+        uses_credits: false,
+        own: gateway.realtime_catalog.Entry { model: "", provider_id: "", external_id: "" },
+        provider_model: "",
+        limits: gateway.realtime.Limits { max_buffered: 100_000 },
+    }
+}
+
+/// Opens a session and gives its client and its provider.
+priv fn Stage.open(mut s: Stage, ahead: str = "") -> (Peer, Peer) needs { std.sys.Net, std.sys.Clock } {
+    let (client, far_client) = joined(s.listener)
+    let (provider, far_provider) = joined(s.listener)
+    s.count += 1
+    let early = std.bytes.Bytes.new()
+    if !ahead.is_empty() { gateway.websocket.push_frame(mut early, gateway.websocket.TEXT, std.bytes.of_str(ahead), .Some([9, 9, 9, 9])) }
+    s.hall.admit(gateway.realtime_loop.Arrival {
+        about: about("s${s.count}"),
+        access: gateway.realtime_target.Access { credential: gateway.credentials.Credential { key: "" } },
+        client: gateway.realtime_socket.Link { fd: client, ahead: early },
+        provider: .Some(gateway.realtime_socket.Link { fd: provider }),
+    })
+    let one = Peer.new(far_client, true)
+    s.same(one.hear(), "hello s${s.count} 8")
+    (one, Peer.new(far_provider, false))
+}
+
+/// Takes tasks until there are no more. A `Connect` leads to a provider that says `new` and leaves.
+priv fn work(hall: gateway.realtime_loop.Hall, listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let task: gateway.realtime_loop.Task = hall.tasks.recv() catch { std.sync.ChannelClosed {} => return }
+        match task.job {
+            .Credits { credits } => hall.answer(task.place, task.ask, .Discount("$credits of ${task.about.id}")),
+            .Connect { .. } => {
+                let (ours, theirs) = joined(listener)
+                let ahead = std.bytes.Bytes.new()
+                gateway.websocket.push_frame(mut ahead, gateway.websocket.TEXT, b"new", .None)
+                hall.answer(task.place, task.ask, .Connected, .Some(gateway.realtime_socket.Link { fd: ours, ahead }))
+                let brief = Peer.new(theirs, false)
+                brief.leave(1000, "over")
+                let _ = brief.hear()
+                gateway.net.close(theirs)
+            },
+            _ => hall.answer(task.place, task.ask, .Checked),
+        }
+    }
+}
+
+/// Runs `play` beside a loop and a thread for tasks, then has the process stop. Says what went wrong, and how many sessions
+/// and tasks were left.
+priv fn on_stage(settings: gateway.realtime_loop.Settings, play: (mut Stage) -> () from { play }) -> str needs { std.sys.Host, std.tasks.Tasks } {
+    let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1024 })
+    let .Ok(listener) = opened else { return "cannot listen" }
+    let hall = gateway.realtime_loop.Hall.new(1)
+    let stop = std.sync.Atomic.new<bool>(false)
+    let others = std.sync.Atomic.new<u64>(0)
+    let said = scope {
+        let looping = fork { gateway.realtime_loop.run<Echo>(hall, 0, settings, open, stop, others) }
+        let working = fork { work(hall, listener) }
+        let s = Stage { hall, listener }
+        play(mut s)
+        stop.store(true, .Release)
+        looping.join_ok()
+        hall.tasks.close()
+        working.join_ok()
+        std.text.join(s.faults, "; ")
+    }
+    let left = if hall.is_over() { hall.left() } else { 999 }
+    std.sys.Net.close_quiet(move listener)
+    hall.close()
+    if left == 0 { said } else { "$left left; $said" }
+}
+
+priv fn done(client: Peer, provider: Peer) needs { std.sys.Net } {
+    gateway.net.close(client.fd)
+    gateway.net.close(provider.fd)
+}
+
+test "messages pass both ways, whatever their size, and what came with the upgrade first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let said = on_stage(gateway.realtime_loop.Settings {}) { mut s =>
+            let (client, provider) = s.open("early")
+            s.same(provider.hear(), "early")
+            for i in 0u64..600 {
+                let text = "$i ${"x".repeat(if i % 500 == 0 { 70_000 } else { i % 300 })}"
+                client.send(text)
+                s.same(provider.hear(), text)
+                provider.send(text)
+                s.same(client.hear(), text)
+            }
+            for _round in 0..5 {
+                for i in 0u64..1_000 { client.send("many $i") }
+                for i in 0u64..1_000 { s.same(provider.hear(), "many $i") }
+            }
+            let split = std.bytes.Bytes.new()
+            http.ws_encode_frame_into(mut split, false, 1, b"in ", .Some([5, 6, 7, 8]))
+            http.ws_encode_frame_into(mut split, true, 9, b"p", .Some([5, 6, 7, 8]))
+            http.ws_encode_frame_into(mut split, true, 0, b"two", .Some([5, 6, 7, 8]))
+            client.push(split)
+            s.same(client.hear(), "pong")
+            s.same(provider.hear(), "in two")
+            client.leave(3_000, "enough")
+            s.same(client.hear(), "goodbye 3000 enough")
+            s.same(client.hear(), "end")
+            gateway.net.close(client.fd)
+            s.same(provider.hear(), "goodbye 1000 ")
+            provider.leave(1_000, "")
+            s.same(provider.hear(), "end")
+            gateway.net.close(provider.fd)
+        }
+        assert said == ""
+    }
+}
+
+test "asks, timers, pings and a new provider" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let said = on_stage(gateway.realtime_loop.Settings {}) { mut s =>
+            let (client, provider) = s.open()
+            client.send("!ask")
+            s.same(client.hear(), "answer 7 3 of s1")
+            client.send("!wake")
+            s.same(client.hear(), "awake")
+            client.send("!ping")
+            s.same(provider.hear(), "ping")
+            s.same(client.hear(), "pong")
+            // The old provider's goodbye goes on by itself, and only the new one is listened to.
+            client.send("!again")
+            s.same(provider.hear(), "goodbye 1000 again")
+            s.same(client.hear(), "answer 8 connected")
+            provider.send("too late")
+            s.same(client.hear(), "new")
+            s.same(client.hear(), "goodbye 1011 1000 over ")
+            client.leave(1011, "")
+            s.same(client.hear(), "end")
+            done(client, provider)
+        }
+        assert said == ""
+    }
+}
+
+test "broken frames, lost connections and goodbyes end as in ws" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let said = on_stage(gateway.realtime_loop.Settings { most_message: 1_000 }) { mut s =>
+            let (client, provider) = s.open()
+            client.push(std.bytes.Bytes.from_vec(b"GET / HTTP/1.1\r\n\r\n"))
+            s.same(client.hear(), "goodbye 1002 ")
+            s.same(client.hear(), "end")
+            // The session hears of it when the client is gone.
+            gateway.net.close(client.fd)
+            s.same(provider.hear(), "goodbye 1000 ")
+            gateway.net.close(provider.fd)
+
+            let (second, its_provider) = s.open()
+            second.send("y".repeat(1_001))
+            s.same(second.hear(), "goodbye 1009 ")
+            gateway.net.close(second.fd)
+            s.same(its_provider.hear(), "goodbye 1000 ")
+            gateway.net.close(its_provider.fd)
+
+            let (third, broken) = s.open()
+            broken.push(std.bytes.Bytes.from_vec(b"\x81\x02\xff\xff"))
+            s.same(broken.hear(), "goodbye 1007 ")
+            gateway.net.close(broken.fd)
+            s.same(third.hear(), "goodbye 1011 1006  Invalid WebSocket frame: invalid UTF-8 sequence")
+            gateway.net.close(third.fd)
+
+            let (fourth, dropped) = s.open()
+            fourth.send("!drop")
+            s.same(dropped.hear(), "end")
+            s.same(fourth.hear(), "goodbye 1011 1006  ")
+            done(fourth, dropped)
+
+            let (fifth, quiet) = s.open()
+            fifth.send("!long")
+            s.same(fifth.hear(), "end")
+            s.same(quiet.hear(), "goodbye 1000 ")
+            done(fifth, quiet)
+
+            let (sixth, other) = s.open()
+            let pings = std.bytes.Bytes.new()
+            for _i in 0..61 { gateway.websocket.push_frame(mut pings, gateway.websocket.PING, b"", .Some([1, 1, 1, 1])) }
+            sixth.push(pings)
+            s.same(sixth.hear(), "end")
+            done(sixth, other)
+        }
+        assert said == ""
+    }
+}
+
+/// Of 50 kB each. Linux keeps up to ten megabytes for a connection nobody reads from.
+priv const MESSAGES: u64 = 500
+
+test "a client that reads slowly holds its provider back and loses nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let said = on_stage(gateway.realtime_loop.Settings {}) { mut s =>
+            let (client, provider) = s.open()
+            let line = "z".repeat(50_000)
+            let is_stuck = std.sync.Atomic.new<bool>(false)
+            scope {
+                let sending = fork {
+                    for i in 0u64..MESSAGES {
+                        let out = std.bytes.Bytes.new()
+                        gateway.websocket.push_frame(mut out, gateway.websocket.TEXT, std.bytes.of_str("$i $line"), .None)
+                        push_until_stuck(provider, out, is_stuck)
+                    }
+                    is_stuck.store(true, .Release)
+                }
+                // Nothing is read until the provider cannot send any more.
+                while !is_stuck.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(10)) }
+                for i in 0u64..MESSAGES { s.same(client.hear(), "$i $line") }
+                sending.join_ok()
+            }
+            client.send("!count")
+            let counted = client.hear()
+            let space = counted.find(" ") ?? 0
+            let pauses: view str = counted[..space]
+            let peak: view str = counted[std.num.min(space + 1, counted.len())..]
+            if (std.num.parse_u64(pauses) ?? 0) == 0 { s.same(counted, "a pause") }
+            // What one turn reads on top of the limit, not all that was sent.
+            if (std.num.parse_u64(peak) ?? std.u64.MAX) > 500_000 { s.same(counted, "less than half a megabyte") }
+            done(client, provider)
+        }
+        assert said == ""
+    }
+}
+
+test "sessions are hung up when the process ends, those that say nothing too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kept: Vec<(Peer, Peer)> = []
+        let said = on_stage(gateway.realtime_loop.Settings { grace_ms: 200 }) { mut s =>
+            for _i in 0..30 { kept.push(s.open()) }
+        }
+        assert said == ""
+        assert kept.len() == 30
+        for pair in mut kept {
+            assert pair.0.hear() == "goodbye 1001 server_shutdown"
+            assert pair.1.hear() == "goodbye 1000 "
+            done(pair.0, pair.1)
+        }
+    }
+}

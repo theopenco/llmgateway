@@ -4,7 +4,7 @@ import { db } from "@llmgateway/db";
 import { accountBlockMessage } from "@llmgateway/shared/account-block";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
 
-import type { Context, Next } from "hono";
+import type { Context, MiddlewareHandler } from "hono";
 
 /**
  * LLM SDK: authentication for a developer's backend using a platform
@@ -37,7 +37,8 @@ declare module "hono" {
 	}
 }
 
-export async function platformSecretAuth(c: Context, next: Next) {
+/** The caller's platform key. Throws the answer for a key that may not act. */
+async function signIn(c: Context): Promise<AuthenticatedPlatformKey> {
 	const authHeader = c.req.header("Authorization");
 	const token = authHeader?.startsWith("Bearer ")
 		? authHeader.slice("Bearer ".length).trim()
@@ -87,13 +88,33 @@ export async function platformSecretAuth(c: Context, next: Next) {
 		});
 	}
 
-	c.set("platformKey", {
+	return {
 		apiKeyId: row.id,
 		projectId: row.projectId,
 		organizationId: row.project.organizationId,
 		createdBy: row.createdBy,
 		mode: platformKeyMode(token),
-	});
+	};
+}
 
-	await next();
+/**
+ * Signs a caller in with a platform key. `assertMayUse` holds what a router
+ * asks beyond a valid key, so a slow body has that asked again as well.
+ */
+export function platformSecretAuth(
+	assertMayUse?: (c: Context, key: AuthenticatedPlatformKey) => Promise<void>,
+): MiddlewareHandler {
+	const signInForRouter = async (c: Context) => {
+		const platformKey = await signIn(c);
+		await assertMayUse?.(c, platformKey);
+		return platformKey;
+	};
+	return async (c, next) => {
+		c.set("platformKey", await signInForRouter(c));
+		c.set("recheckSignIn", async () => {
+			await signInForRouter(c);
+			return {};
+		});
+		await next();
+	};
 }

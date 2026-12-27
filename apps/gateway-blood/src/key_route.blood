@@ -1,0 +1,78 @@
+/// `GET /v1/key`: what is left of a key's limits and of its organization's coding plan (`key.ts`). It is answered for a key
+/// that has used up everything as well, because that is when its owner asks.
+namespace gateway.key_route
+
+priv const WEEK_MS: i64 = 604_800_000
+priv const DAY_MS: i64 = 86_400_000
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let reader = gateway.svc_account.get_authenticated_read_access(mut d, mut c)?
+    let body = answer(reader.key, reader.organization, d.catalogue.plans, d.cfg.plan_multiplier, gateway.desk.now_ms(d))?
+    gateway.desk.send_json(mut d, mut c, 200, body)
+}
+
+/// The body. It fails for a plan nobody sells, as TypeScript does.
+pub fn answer(key: gateway.account.Key, o: gateway.account.Organization, rules: gateway.plans.Rules, multiplier: f64, now_ms: i64) -> std.bytes.Bytes fails { gateway.auth.Refusal } {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"data\":{")
+    let first = true
+    text(mut out, "label", .Some(key.description.clone()), mut first)
+    text(mut out, "usage", .Some(key.usage.clone()), mut first)
+    text(mut out, "limit", key.usage_limit, mut first)
+    text(mut out, "periodLimit", key.period_usage_limit, mut first)
+    gateway.value.push_key(mut out, "periodDurationValue", mut first)
+    out.push_str(if key.period_value is .Some(count) { "$count" } else { "null" })
+    text(mut out, "periodDurationUnit", key.period_unit, mut first)
+    let ends = period_end(key, now_ms)
+    text(mut out, "periodUsage", .Some(if ends.is_some() { key.period_usage.clone() } else { "0" }), mut first)
+    text(mut out, "periodResetsAt", iso(ends), mut first)
+    if !o.has_dev_plan() {
+        for pair in [
+            ("devPlan", "none"), ("devPlanCreditsUsed", "0"), ("devPlanCreditsLimit", "0"), ("devPlanCreditsRemaining", "0"),
+            ("devPlanPremiumWeeklyLimit", "0"), ("devPlanPremiumCreditsUsed", "0"), ("devPlanPremiumWeekResetsAt", ""),
+            ("devPlanDailyLimit", "0"), ("devPlanDailyCreditsUsed", "0"), ("devPlanDayResetsAt", ""),
+        ] { text(mut out, pair.0, if pair.1.is_empty() { .None } else { .Some(pair.1.clone()) }, mut first) }
+        out.push_str("}}")
+        return out
+    }
+    let .Some(caps) = gateway.plans.caps(o.dev_plan, o.dev_plan_credits_limit, rules, multiplier) else { fail gateway.refuse.unexpected() }
+    let week = window_end(o.dev_plan_premium_week_start_ms, WEEK_MS, now_ms)
+    let day = window_end(o.dev_plan_day_start_ms, DAY_MS, now_ms)
+    let left = std.num.max(0.0, gateway.account.amount(o.dev_plan_credits_limit) - gateway.account.amount(o.dev_plan_credits_used))
+    text(mut out, "devPlan", .Some(o.dev_plan.clone()), mut first)
+    text(mut out, "devPlanCreditsUsed", .Some(o.dev_plan_credits_used.clone()), mut first)
+    text(mut out, "devPlanCreditsLimit", .Some(o.dev_plan_credits_limit.clone()), mut first)
+    dollars(mut out, "devPlanCreditsRemaining", left, mut first)
+    dollars(mut out, "devPlanPremiumWeeklyLimit", caps.0, mut first)
+    dollars(mut out, "devPlanPremiumCreditsUsed", if week.is_some() { gateway.account.amount(o.dev_plan_premium_credits_used) } else { 0.0 }, mut first)
+    text(mut out, "devPlanPremiumWeekResetsAt", iso(week), mut first)
+    dollars(mut out, "devPlanDailyLimit", caps.1, mut first)
+    dollars(mut out, "devPlanDailyCreditsUsed", if day.is_some() { gateway.account.amount(o.dev_plan_daily_credits_used) } else { 0.0 }, mut first)
+    text(mut out, "devPlanDayResetsAt", iso(day), mut first)
+    out.push_str("}}")
+    out
+}
+
+/// When the key's current period ends (`getApiKeyCurrentPeriodState`), if it has one that has begun and is not over.
+priv fn period_end(key: gateway.account.Key, now_ms: i64) -> Option<i64> {
+    if key.period_usage_limit.is_none() { return .None }
+    let .Some(span) = gateway.budget.span_of(key.period_value?, key.period_unit?) else { return .None }
+    let ends = gateway.budget.span_end(span, key.period_started_ms?)
+    if now_ms >= ends { .None } else { .Some(ends) }
+}
+
+/// When a window of the plan ends, if it has begun and is not over.
+priv fn window_end(began_ms: Option<i64>, length: i64, now_ms: i64) -> Option<i64> {
+    let .Some(began) = began_ms else { return .None }
+    if now_ms.saturating_sub(began) >= length { .None } else { .Some(began.saturating_add(length)) }
+}
+
+priv fn iso(ms: Option<i64>) -> Option<str> { if ms is .Some(at) { .Some(gateway.queries.iso_time(at, "Z")) } else { .None } }
+
+priv fn text(mut out: std.bytes.Bytes, name: str, value: Option<str>, mut first: bool) {
+    gateway.value.push_key(mut out, name, mut first)
+    if value is .Some(found) { gateway.js.push_str(mut out, found) } else { out.push_str("null") }
+}
+
+/// `value.toFixed(2)`.
+priv fn dollars(mut out: std.bytes.Bytes, name: str, value: f64, mut first: bool) { text(mut out, name, .Some(gateway.js.cents(value)), mut first) }

@@ -1,0 +1,111 @@
+/// Realtime sessions that hear nonsense: the messages of the recordings damaged, in between whatever else can happen to a
+/// session. A trap in one would end all sessions of its loop.
+namespace gateway.realtime_voices_tests
+
+/// What a session is told of something it has asked for.
+priv fn made_up(mut m: gateway.robust.Maker, job: gateway.realtime.Job) -> gateway.realtime.Answer {
+    if m.below(8) == 0 { return .Failed { message: "broken" } }
+    if m.below(8) == 0 { return .Refused { code: "no", message: "No.", severity: if m.flips() { .Close } else { .Transient }, key_expired: m.flips() } }
+    match job {
+        .Authorize { .. } => .Allowed { credits: m.number() },
+        .Credits { .. } => .Left(gateway.scores.Num.parse(m.number())),
+        .RateLimit { .. } => .Rate { allowed: m.below(4) > 0, retry_after: if m.flips() { .Some(m.rng.next()) } else { .None } },
+        .Discount { .. } => .Discount(m.pick(["0", "0.1", "1", "-5", "2", "1e30", "x"])),
+        .Record(_) => .Recorded { inserted: m.flips() },
+        .Images { urls } => {
+            let found: Vec<str> = []
+            for _ in urls { found.push("data:image/png;base64,iVBORw0KGgo=") }
+            .Images(found)
+        },
+        .Connect { .. } => .Connected,
+        _ => .Checked,
+    }
+}
+
+priv fn stir<K: gateway.realtime.Kind>(mut m: gateway.robust.Maker, record: std.json.DocNode, texts: std.json.DocNode, open: fn(gateway.realtime.About, mut gateway.realtime.Turn) -> K) fails { Broken } {
+    let kind = named(record, "kind")?.as_str() ?? ""
+    let given = named(record, "options")?
+    let written: str = if given.get("t").is_some() { words(given, texts)? } else { "{}" }
+    let apart = std.json.Doc.parse(written) catch { std.json.Bad { .. } => fail Broken { what: "options" } }
+    let about = about(kind, if given.get("t").is_some() { apart.root() } else { given }, texts)?
+    let now = START
+    let client = gateway.realtime.Door.Open
+    let provider: gateway.realtime.Door = if kind == "scribe" { .Missing } else { .Open }
+    let chance: Vec<u8> = Vec.filled(16, 7)
+    let turn = gateway.realtime.Turn.new(now, client, provider, chance.clone())
+    let k = open(about, mut turn)
+    let due: Vec<gateway.realtime.Event> = []
+    let acts = std.mem.take(mut turn.acts)
+    let steps = named(record, "steps")?
+    let at: u64 = 0
+    // So many events after the last message.
+    let left: u64 = 20
+    while left > 0 {
+        let news = std.mem.take(mut acts)
+        for act in move news {
+            match act {
+                .Ask { id, job } => due.push(.Answered { id, answer: made_up(mut m, job) }),
+                .Close { side: .Provider, .. } => provider = .Closing,
+                .Terminate { side: .Provider } => provider = .Closed,
+                _ => {},
+            }
+        }
+        let event: gateway.realtime.Event = .Wake
+        if due.len() > 0 && m.flips() {
+            event = due.remove(m.below(due.len())) catch { _ => .Wake }
+            if event is .Answered { answer: .Connected, .. } { provider = .Open }
+        } else if m.below(12) == 0 {
+            now += m.below(40_000).to_i64()
+        } else if m.below(30) == 0 {
+            event = .Buffered { client: m.below(10_000_000), provider: m.below(10_000_000) }
+        } else if m.below(100) == 0 && provider != .Missing {
+            provider = .Closed
+            event = .Closed { side: .Provider, code: (1000 + m.below(20)).to_u16(), reason: "gone", error: .None }
+        } else if m.below(200) == 0 {
+            event = .HangUp { code: 1001, reason: "server_shutdown" }
+        } else if steps.at(at) is .Some(pair) {
+            at += 1
+            let given = child(pair, 0)?
+            let what = child(given, 0)?.as_str() ?? ""
+            let is_client = what == "client" || what == "client_binary"
+            if !is_client && what != "up" { continue }
+            let said = words(child(given, if is_client { 1 } else { 2 })?, texts)?
+            if said.len() > 200_000 || (!is_client && provider != .Open) { continue }
+            let data = if m.below(3) == 0 { bytes(said) } else { bytes(std.text.from_utf8_lossy(m.changed(said))) }
+            event = .Message { side: if is_client { .Client } else { .Provider }, data, is_binary: what == "client_binary" }
+        } else {
+            left -= 1
+        }
+        now += 20
+        let next = gateway.realtime.Turn.new(now, client, provider, chance.clone())
+        K.on(mut k, about, event, mut next)
+        client = next.client
+        provider = next.provider
+        acts = std.mem.take(mut next.acts)
+        if acts.any({ act => act is .Finish }) { left = std.num.min(left, 3) }
+    }
+}
+
+priv fn stir_all<K: gateway.realtime.Kind>(kind: str, open: fn(gateway.realtime.About, mut gateway.realtime.Turn) -> K) needs { std.sys.Host } fails { Broken, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let m = gateway.robust.maker(300)
+    let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/voices-$kind.json")?)?
+    let texts = named(doc.root(), "texts")?
+    let cases = named(doc.root(), "cases")?
+    while m.goes_on() { if cases.at(m.below(cases.len())) is .Some(record) { stir<K>(mut m, record, texts, open)? } }
+}
+
+test "sessions of Gemini Live survive nonsense" {
+    provide { std.sys.Host } { stir_all<gateway.realtime_gemini.Session>("gemini", { about, mut turn => gateway.realtime_gemini.open(about, turn) })? }
+}
+
+test "sessions of OpenAI Live survive nonsense" {
+    provide { std.sys.Host } { stir_all<gateway.realtime_live.Session>("live", { about, mut turn => gateway.realtime_live.open(about, turn) })? }
+}
+
+test "sessions of OpenAI survive nonsense" {
+    provide { std.sys.Host } { stir_all<gateway.realtime_openai.Session>("openai", { about, mut turn => gateway.realtime_openai.open(about, turn) })? }
+}
+
+test "sessions of ElevenLabs survive nonsense" {
+    provide { std.sys.Host } { stir_all<gateway.realtime_scribe.Session>("scribe", gateway.realtime_scribe.open)? }
+}

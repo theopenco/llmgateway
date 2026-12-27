@@ -1,0 +1,41 @@
+/// Replays what golden/respond/requests.mjs recorded.
+namespace gateway.respond_request_tests
+
+const GOLDEN: str = "testdata/respond-requests.json"
+
+@derive(Copy)
+priv struct Broken {}
+
+test "an input becomes the messages TypeScript makes of it" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let .Some(cases) = doc.root().get("conversions") else { fail Broken {} }
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let label = gateway.completion_tests.text(case, "input")
+            let input = gateway.value.parse(label)?
+            let items: Vec<gateway.value.Value> = []
+            if input is .List(list) { items = list.clone() }
+            let made = try gateway.respond_request.messages(items, gateway.completion_tests.text(case, "instructions"))
+            match move made {
+                .Ok(messages) => gateway.completion_tests.check_same(label, gateway.value.to_json(.List(move messages)), gateway.completion_tests.optional_text(case, "messages") ?? "refused"),
+                .Err(refused) => std.test.assert_eq(label, refused.message, gateway.completion_tests.optional_text(case, "refused") ?? "taken"),
+            }
+        }
+        assert cases.len() > 250
+    }
+}
+
+test "a request becomes the chat request TypeScript makes of it" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let .Some(cases) = doc.root().get("requests") else { fail Broken {} }
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let label = gateway.completion_tests.text(case, "req")
+            let chat = gateway.respond_request.chat_request(gateway.value.parse(label)?, [])
+            gateway.completion_tests.check_same(label, gateway.value.to_json(chat), gateway.completion_tests.text(case, "chat"))
+        }
+        assert cases.len() > 120
+    }
+}

@@ -425,7 +425,12 @@ export async function confirmEmailChange(
 			}
 			await tx
 				.update(tables.user)
-				.set({ email: change.newEmail, emailVerified: true })
+				.set({
+					email: change.newEmail,
+					emailVerified: true,
+					// It was asked for with the old address only.
+					newsletterRequestedFor: null,
+				})
 				.where(eq(tables.user.id, change.userId));
 			await recordEmailChange(tx, user, change.newEmail);
 			await tx

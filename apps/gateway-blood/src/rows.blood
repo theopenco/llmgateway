@@ -1,0 +1,605 @@
+/// Typed views of the cached rows a request depends on. A decoder answers with the row or with the error
+/// TypeScript gives for it.
+///
+/// The gates are independent of each other; `gateway.chat` asks for the rows in TypeScript's order.
+namespace gateway.rows
+
+const API_KEY_COLUMNS: [str; 22] = gateway.queries.API_KEY_COLUMNS
+const PROJECT_COLUMNS: [str; 26] = gateway.queries.PROJECT_COLUMNS
+const ORGANIZATION_COLUMNS: [str; 98] = gateway.queries.ORGANIZATION_COLUMNS
+
+pub enum Read<T> {
+    Plain(T),
+    Refused(gateway.auth.Refusal),
+}
+
+/// [[Read]] for rows that only decide whether a request may go on.
+pub enum Gate {
+    Pass,
+    Refused(gateway.auth.Refusal),
+}
+
+pub struct ApiKey {
+    pub id: str,
+    pub project_id: str,
+    /// User who created the key; member access, budget and IAM rules are theirs.
+    pub created_by: str,
+    /// Checked by [[expired]].
+    pub expires_at_ms: Option<i64> = .None,
+    /// Checked by [[gateway.budget.key_refusal]], after the project and the member.
+    pub budget: gateway.budget.Budget = gateway.budget.Budget {},
+    pub used: gateway.budget.Used = gateway.budget.Used {},
+    /// Whether it is a member's, whose projects and rules bind it, and can expire. That of end users is not.
+    pub is_members: bool = true,
+    /// Not one the playground has made for itself.
+    pub is_regular: bool = true,
+    /// The wallet its log rows are billed to, and the session of the end user who pays from it.
+    pub wallet_id: Option<str> = .None,
+    pub session: Option<gateway.account.Session> = .None,
+    /// Whom it may send requests to, besides what the organization says; see [[gateway.policy_gate]].
+    pub policy: Option<gateway.compliance.Policy> = .None,
+}
+
+/// Whose credentials pay: the platform's, the organization's own where it has one, or only those.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Credits,
+    Hybrid,
+    ApiKeys,
+}
+
+/// `project.mode` as logged.
+pub fn Mode.name(mode: Mode) -> str {
+    match mode {
+        .Credits => "credits",
+        .Hybrid => "hybrid",
+        .ApiKeys => "api-keys",
+    }
+}
+
+pub struct Project {
+    pub id: str,
+    pub organization_id: str,
+    pub mode: Mode,
+    /// Checked by [[gateway.budget]], after the key's own limits.
+    pub budget: gateway.budget.Budget = gateway.budget.Budget {},
+    /// `auto`, `price`, `throughput` or `latency`. Counts only when the caller names no provider.
+    pub routing_strategy: str = "auto",
+    /// The models `smart` stands for, when the project has a list of its own.
+    pub smart_json: Option<str> = .None,
+    /// Where the pages of end users may be. Empty for anywhere.
+    pub allowed_origins: Vec<str> = [],
+    /// How coding sessions of its members are shared, see [[gateway.shared_sessions.read_settings]].
+    pub sharing_json: Option<str> = .None,
+}
+
+pub struct Organization {
+    pub id: str,
+    /// Set for an organization that may make no requests at all. The refusal comes after the checks of
+    /// the project, the member and the key, but the request counts against the rate limits.
+    pub blocked: Option<gateway.auth.Refusal> = .None,
+    /// Has no request window, a limit of its own for requests in flight, and no spend caps or holds.
+    pub enterprise: bool = false,
+    /// The features of the enterprise plan it was given; `None` when nobody chose.
+    pub features: Option<Vec<str>> = .None,
+    /// `free`, `pro` or `enterprise`. What it is worth without a licence says [[gateway.licence]].
+    pub plan: str = "free",
+    /// What a developer may spend when nobody set a budget for them.
+    pub developer_budget: gateway.budget.Budget = gateway.budget.Budget {},
+    /// `provider_access_restriction`, the first thing [[gateway.choose]] narrows the providers by.
+    pub access_restriction_json: Option<str> = .None,
+    pub created_at_ms: i64,
+    pub credits: f64,
+    /// Forwarded to providers that take an abuse-attribution identifier.
+    pub safety_identifier: str,
+    /// `retain` or `none`: whether the log row keeps messages and content.
+    pub retention_level: str,
+    /// Trust tier pinned by an admin.
+    pub trust_tier_override: Option<i64> = .None,
+    /// The tier an admin pinned for the content filter.
+    pub content_filter_tier: Option<i64> = .None,
+    pub content_filter_exempt: bool = false,
+    /// An admin decided that the content filter never blocks it.
+    pub content_filter_log_only: bool = false,
+    /// Who searches the web for it, if it has chosen.
+    pub search_engine: Option<str> = .None,
+    pub plans: gateway.plans.Plans = gateway.plans.Plans {},
+    /// The models `smart` stands for.
+    pub smart_json: Option<str> = .None,
+    /// Whom its requests may go to, see [[gateway.policy_gate]].
+    pub policy: Option<gateway.compliance.Policy> = .None,
+}
+
+const KEY_ID: u64 = index_of(API_KEY_COLUMNS, "id")
+const KEY_STATUS: u64 = index_of(API_KEY_COLUMNS, "status")
+const KEY_TYPE: u64 = index_of(API_KEY_COLUMNS, "key_type")
+const KEY_KIND: u64 = index_of(API_KEY_COLUMNS, "kind")
+const KEY_WALLET: u64 = index_of(API_KEY_COLUMNS, "end_customer_wallet_id")
+const KEY_EXPIRES_AT: u64 = index_of(API_KEY_COLUMNS, "expires_at")
+const KEY_COMPLIANCE: u64 = index_of(API_KEY_COLUMNS, "provider_compliance_policy")
+const KEY_USAGE: u64 = index_of(API_KEY_COLUMNS, "usage")
+const KEY_PERIOD_USAGE: u64 = index_of(API_KEY_COLUMNS, "current_period_usage")
+const KEY_PERIOD_START: u64 = index_of(API_KEY_COLUMNS, "current_period_started_at")
+const KEY_BUDGET: BudgetColumns = BudgetColumns {
+    total: index_of(API_KEY_COLUMNS, "usage_limit"),
+    recurring: index_of(API_KEY_COLUMNS, "period_usage_limit"),
+    count: index_of(API_KEY_COLUMNS, "period_usage_duration_value"),
+    unit: index_of(API_KEY_COLUMNS, "period_usage_duration_unit"),
+}
+const KEY_PROJECT_ID: u64 = index_of(API_KEY_COLUMNS, "project_id")
+const KEY_CREATED_BY: u64 = index_of(API_KEY_COLUMNS, "created_by")
+
+const PROJECT_ID: u64 = index_of(PROJECT_COLUMNS, "id")
+const PROJECT_ORGANIZATION: u64 = index_of(PROJECT_COLUMNS, "organization_id")
+const PROJECT_MODE: u64 = index_of(PROJECT_COLUMNS, "mode")
+const PROJECT_STRATEGY: u64 = index_of(PROJECT_COLUMNS, "default_routing_strategy")
+const PROJECT_STATUS: u64 = index_of(PROJECT_COLUMNS, "status")
+const PROJECT_ORIGINS: u64 = index_of(PROJECT_COLUMNS, "allowed_origins")
+const PROJECT_SHARED_SESSIONS: u64 = index_of(PROJECT_COLUMNS, "shared_sessions")
+const PROJECT_SMART: u64 = index_of(PROJECT_COLUMNS, "smart_routing_config")
+const PROJECT_BUDGET: BudgetColumns = BudgetColumns {
+    total: index_of(PROJECT_COLUMNS, "usage_limit"),
+    recurring: index_of(PROJECT_COLUMNS, "period_usage_limit"),
+    count: index_of(PROJECT_COLUMNS, "period_usage_duration_value"),
+    unit: index_of(PROJECT_COLUMNS, "period_usage_duration_unit"),
+}
+
+const ORG_ID: u64 = index_of(ORGANIZATION_COLUMNS, "id")
+const ORG_CREATED_AT: u64 = index_of(ORGANIZATION_COLUMNS, "created_at")
+const ORG_SAFETY_IDENTIFIER: u64 = index_of(ORGANIZATION_COLUMNS, "safety_identifier")
+const ORG_CREDITS: u64 = index_of(ORGANIZATION_COLUMNS, "credits")
+const ORG_PLAN: u64 = index_of(ORGANIZATION_COLUMNS, "plan")
+const ORG_FEATURES: u64 = index_of(ORGANIZATION_COLUMNS, "enterprise_features")
+const ORG_RETENTION: u64 = index_of(ORGANIZATION_COLUMNS, "retention_level")
+const ORG_COMPLIANCE: u64 = index_of(ORGANIZATION_COLUMNS, "provider_compliance_policy")
+const ORG_SEARCH_ENGINE: u64 = index_of(ORGANIZATION_COLUMNS, "web_search_engine")
+const ORG_RESTRICTION: u64 = index_of(ORGANIZATION_COLUMNS, "provider_access_restriction")
+const ORG_SMART: u64 = index_of(ORGANIZATION_COLUMNS, "smart_routing_config")
+const ORG_DEVELOPER_BUDGET: BudgetColumns = BudgetColumns {
+    total: index_of(ORGANIZATION_COLUMNS, "default_developer_usage_limit"),
+    recurring: index_of(ORGANIZATION_COLUMNS, "default_developer_period_usage_limit"),
+    count: index_of(ORGANIZATION_COLUMNS, "default_developer_period_usage_duration_value"),
+    unit: index_of(ORGANIZATION_COLUMNS, "default_developer_period_usage_duration_unit"),
+}
+const ORG_STATUS: u64 = index_of(ORGANIZATION_COLUMNS, "status")
+const ORG_BLOCK_REASON: u64 = index_of(ORGANIZATION_COLUMNS, "block_reason")
+const ORG_RISK_FLAGGED: u64 = index_of(ORGANIZATION_COLUMNS, "risk_flagged")
+const ORG_TIER_OVERRIDE: u64 = index_of(ORGANIZATION_COLUMNS, "trust_tier_override")
+const ORG_FILTER_TIER: u64 = index_of(ORGANIZATION_COLUMNS, "content_filter_tier_override")
+const ORG_FILTER_EXEMPT: u64 = index_of(ORGANIZATION_COLUMNS, "content_filter_exempt")
+const ORG_FILTER_LOG_ONLY: u64 = index_of(ORGANIZATION_COLUMNS, "content_filter_log_only")
+const ORG_KIND: u64 = index_of(ORGANIZATION_COLUMNS, "kind")
+const ORG_DEV_PLAN: u64 = index_of(ORGANIZATION_COLUMNS, "dev_plan")
+const ORG_CHAT_PLAN: u64 = index_of(ORGANIZATION_COLUMNS, "chat_plan")
+const ORG_DEV_LIMIT: u64 = index_of(ORGANIZATION_COLUMNS, "dev_plan_credits_limit")
+const ORG_DEV_USED: u64 = index_of(ORGANIZATION_COLUMNS, "dev_plan_credits_used")
+const ORG_DEV_ENDS: u64 = index_of(ORGANIZATION_COLUMNS, "dev_plan_expires_at")
+const ORG_DEV_OVERFLOWS: u64 = index_of(ORGANIZATION_COLUMNS, "dev_plan_payg_enabled")
+const ORG_DEV_TIER: u64 = index_of(ORGANIZATION_COLUMNS, "dev_plan_service_tier")
+const ORG_DEV_WEEK_USED: u64 = index_of(ORGANIZATION_COLUMNS, "dev_plan_premium_credits_used")
+const ORG_DEV_WEEK: u64 = index_of(ORGANIZATION_COLUMNS, "dev_plan_premium_week_start")
+const ORG_DEV_DAY_USED: u64 = index_of(ORGANIZATION_COLUMNS, "dev_plan_daily_credits_used")
+const ORG_DEV_DAY: u64 = index_of(ORGANIZATION_COLUMNS, "dev_plan_day_start")
+const ORG_CHAT_LIMIT: u64 = index_of(ORGANIZATION_COLUMNS, "chat_plan_credits_limit")
+const ORG_CHAT_USED: u64 = index_of(ORGANIZATION_COLUMNS, "chat_plan_credits_used")
+const ORG_CHAT_ENDS: u64 = index_of(ORGANIZATION_COLUMNS, "chat_plan_expires_at")
+
+const ROUTING_STRATEGIES: [str; 4] = ["auto", "price", "throughput", "latency"]
+
+// `queries.member_budget`: role, key count, then the member's budget, the team and the team's budget.
+const MEMBER_BUDGET: BudgetColumns = BudgetColumns { total: 2, recurring: 3, count: 4, unit: 5 }
+const MEMBER_TEAM: u64 = 6
+const TEAM_BUDGET: BudgetColumns = BudgetColumns { total: 8, recurring: 9, count: 10, unit: 11 }
+
+/// Where a row keeps a budget.
+@derive(Copy)
+priv struct BudgetColumns {
+    total: u64,
+    recurring: u64,
+    count: u64,
+    unit: u64,
+}
+
+/// Position of `name` in a statement's column list, resolved when the program is built.
+priv fn index_of(columns: [str], name: str) -> u64 {
+    let at: u64 = 0
+    while columns[at] != name { at += 1 }
+    at
+}
+
+priv fn refuse(status: u16, message: str) -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status, message: message.clone() }
+}
+
+priv fn is_set(row: std.json.DocNode, at: u64) -> bool {
+    if row.at(at) is .Some(cell) { !cell.is_null() } else { false }
+}
+
+priv fn text(row: std.json.DocNode, at: u64) -> Option<str> {
+    if row.at(at) is .Some(cell) { cell.as_str() } else { .None }
+}
+
+priv fn texts(row: std.json.DocNode, at: u64) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(cell) = row.at(at) else { return found }
+    if !cell.is_array() { return found }
+    let items = cell.elems()
+    while items.next(cell) is .Some(item) { if item.as_str() is .Some(text) { found.push(text) } }
+    found
+}
+
+priv fn text_is(row: std.json.DocNode, at: u64, want: str) -> bool {
+    let .Some(cell) = row.at(at) else { return false }
+    let .Some(bytes) = cell.as_str_bytes() else { return false }
+    bytes.eq(want)
+}
+
+priv fn is_true(row: std.json.DocNode, at: u64) -> bool {
+    if row.at(at) is .Some(cell) { cell.as_bool() ?? false } else { false }
+}
+
+/// A decimal column; `None` when it is null. Postgres also keeps `NaN`, which is neither more nor less than
+/// anything, so that it limits nothing.
+priv fn decimal(row: std.json.DocNode, at: u64) -> Option<f64> {
+    let .Some(cell) = row.at(at) else { return .None }
+    if cell.is_null() { return .None }
+    .Some(cell.as_f64() ?? gateway.js.number_of(cell.as_str() ?? "NaN"))
+}
+
+/// The budget in `row`. A period in a unit nobody can choose is none.
+priv fn budget(row: std.json.DocNode, at: BudgetColumns) -> gateway.budget.Budget {
+    let found = gateway.budget.Budget { total: decimal(row, at.total), recurring: decimal(row, at.recurring) }
+    if found.recurring.is_some() && row.at(at.count) is .Some(count) && !count.is_null() {
+        found.span = gateway.budget.span_of(count.as_i64() ?? 0, text(row, at.unit) ?? "")
+    }
+    found
+}
+
+priv fn policy(row: std.json.DocNode, at: u64) -> Option<gateway.compliance.Policy> { gateway.compliance.parse_policy(row.at(at)?) }
+
+/// Milliseconds since the epoch of a Postgres `timestamp`, read as UTC and cut to milliseconds the way
+/// `new Date(text + "+0000")` does. `None` for what JavaScript has no time for, such as years before Christ.
+pub fn timestamp_ms(text: [u8]) -> Option<i64> {
+    // V8 passes over words it does not know, and a year it cannot find is 2000.
+    if text.eq("infinity") || text.eq("-infinity") { return .Some(946_684_800_000) }
+    let dash = std.num.min(std.bytes.find_byte(text, 0, text.len(), '-'), 7u64)
+    if dash < 4 || dash == 7 || dash >= text.len() { return .None }
+    let year = digits(text[..dash])?
+    // Two digits of a year mean one of our time, whatever zeros are in front.
+    let shift: i64 = if dash > 4 { 0 } else if year < 50 { 2000 } else if year < 100 { 1900 } else { 0 }
+    let late: i64 = if dash > 4 { year / 400 * 400 - 2000 } else { 0 }
+    let near = year - late + shift
+    let zero = if near < 1000 { "0" } else { "" }
+    let ms = near_ms("$zero$near${std.bytes.to_str(text[dash..]) ?? ""}")? + late / 400 * 146_097 * 86_400_000
+    if ms <= 8_640_000_000_000_000 { .Some(ms) } else { .None }
+}
+
+/// The same for a year of four digits.
+priv fn near_ms(text: [u8]) -> Option<i64> {
+    if text.len() < 19 || text[4] != '-' || text[7] != '-' || text[10] != ' ' || text[13] != ':' || text[16] != ':' {
+        return .None
+    }
+    let ms: i64 = 0
+    if text.len() > 19 {
+        if text[19] != '.' || text.len() == 20 || text.len() > 26 { return .None }
+        for i in 20..23u64 {
+            ms *= 10
+            if i < text.len() { ms += digits(text[i..(i + 1)])? }
+        }
+        digits(text[20..])?
+    }
+    let date = std.time.parse_date(std.bytes.to_str(text[0..10]) ?? "") catch { std.Malformed { .. } => return .None }
+    let clock = digits(text[11..13])? * 3600 + digits(text[14..16])? * 60 + digits(text[17..19])?
+    .Some((std.time.days_from_civil(date) * 86_400 + clock) * 1000 + ms)
+}
+
+priv fn digits(text: [u8]) -> Option<i64> {
+    let n: i64 = 0
+    for b in text {
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// Later than any time that is compared with it, and early enough to reckon with. An invalid `Date` is neither
+/// before nor after another; wherever TypeScript asks, that is as if it were still to come.
+priv const NEVER_MS: i64 = 4_000_000_000_000_000
+
+/// Decodes `queries.api_key`. The token of an end user's session is in another table, see [[guest]].
+pub fn api_key(rows: std.json.DocNode) -> Read<ApiKey> {
+    let .Some(row) = rows.at(0) else { return .Refused(unknown_key()) }
+    if row.len() != API_KEY_COLUMNS.len() { return broken() }
+    // A copy of the row can be older than the statement that leaves these out.
+    if text_is(row, KEY_TYPE, "platform_publishable") { return .Refused(unknown_key()) }
+    if !text_is(row, KEY_STATUS, "active") { return .Refused(inactive_key()) }
+    let limits = budget(row, KEY_BUDGET)
+    let used = gateway.budget.Used { total: decimal(row, KEY_USAGE) ?? 0.0, period: decimal(row, KEY_PERIOD_USAGE) ?? 0.0 }
+    if text(row, KEY_PERIOD_START) is .Some(at) { used.period_started_ms = .Some(timestamp_ms(at) ?? NEVER_MS) }
+    let expires_at_ms: Option<i64> = if text(row, KEY_EXPIRES_AT) is .Some(at) { timestamp_ms(at) } else { .None }
+    if text(row, KEY_ID) is .Some(id) {
+        if text(row, KEY_PROJECT_ID) is .Some(project_id) {
+            if text(row, KEY_CREATED_BY) is .Some(created_by) {
+                return .Plain(ApiKey { id, project_id, created_by, expires_at_ms, budget: limits, used, is_members: text_is(row, KEY_TYPE, "user"), is_regular: text_is(row, KEY_KIND, "regular"), wallet_id: text(row, KEY_WALLET), policy: policy(row, KEY_COMPLIANCE) })
+            }
+        }
+    }
+    broken()
+}
+
+priv fn unknown_key() -> gateway.auth.Refusal {
+    refuse(401, "Unauthorized: Invalid LLMGateway API token. The token could not be found. Go to the LLMGateway 'API Keys' page to generate a new token.")
+}
+
+priv fn inactive_key() -> gateway.auth.Refusal {
+    refuse(401, "Unauthorized: This LLMGateway API token is not active (it may be disabled or deleted). Go to the LLMGateway 'API Keys' page to generate a new token.")
+}
+
+/// Decodes `queries.end_user_session`: the project's key for end users, with the limits of the session.
+pub fn guest(rows: std.json.DocNode) -> Read<ApiKey> {
+    let .Some(key) = gateway.account.session_key(rows) else { return .Refused(unknown_key()) }
+    if key.status != "active" { return .Refused(inactive_key()) }
+    .Plain(ApiKey {
+        id: key.id.clone(),
+        project_id: key.project_id.clone(),
+        created_by: key.created_by.clone(),
+        expires_at_ms: key.expires_at_ms,
+        budget: key.budget(),
+        used: key.used(),
+        is_members: false,
+        wallet_id: key.end_customer_wallet_id.clone(),
+        session: key.session.clone(),
+        policy: key.policy.clone(),
+    })
+}
+
+/// For a row without what every row has. TypeScript fails somewhere.
+priv fn broken<T>() -> Read<T> { .Refused(gateway.refuse.unexpected()) }
+
+/// The refusal for a key whose expiry has passed.
+pub fn expired(key: ApiKey, now_ms: i64) -> Option<gateway.auth.Refusal> {
+    if !key.is_members { return .None }
+    let .Some(at) = key.expires_at_ms else { return .None }
+    if at > now_ms { return .None }
+    .Some(refuse(401, "Unauthorized: LLMGateway API key has expired. Set a new expiration date to reactivate it."))
+}
+
+/// Decodes `queries.project`. Response caching and provider cache modes live in the same table but
+/// TypeScript reads them through their own query, see [[caching]].
+pub fn project(rows: std.json.DocNode) -> Read<Project> {
+    let .Some(row) = rows.at(0) else { return .Refused(refuse(500, "Could not find project")) }
+    if row.len() != PROJECT_COLUMNS.len() { return broken() }
+    if text_is(row, PROJECT_STATUS, "deleted") {
+        return .Refused(refuse(410, "Project has been archived and is no longer accessible"))
+    }
+    let mode: Mode = match text(row, PROJECT_MODE) ?? "" {
+        "credits" => .Credits,
+        "hybrid" => .Hybrid,
+        "api-keys" => .ApiKeys,
+        other => return .Refused(refuse(400, "Invalid project mode: $other")),
+    }
+    let routing_strategy = text(row, PROJECT_STRATEGY) ?? ""
+    if !ROUTING_STRATEGIES.any({ known => routing_strategy == known }) { routing_strategy = "auto" }
+    let limits = budget(row, PROJECT_BUDGET)
+    if text(row, PROJECT_ID) is .Some(id) {
+        if text(row, PROJECT_ORGANIZATION) is .Some(organization_id) {
+            return .Plain(Project { id, organization_id, mode, budget: limits, routing_strategy, allowed_origins: texts(row, PROJECT_ORIGINS), sharing_json: json_in(row, PROJECT_SHARED_SESSIONS), smart_json: json_in(row, PROJECT_SMART) })
+        }
+    }
+    broken()
+}
+
+/// `ACCOUNT_BLOCK_REASONS`: what a customer may be told. Any other text, which staff may have written for
+/// themselves, reads as the second.
+priv const BLOCK_REASONS: [str; 5] = [
+    "Content that violates our Terms of Use", "Activity that violates our Terms of Use", "Sharing or reselling of account access",
+    "Multiple accounts created to bypass limits", "A payment dispute on this account",
+]
+
+/// Why an organization may not make requests at all.
+priv fn organization_block(row: std.json.DocNode) -> Option<gateway.auth.Refusal> {
+    block_of(text(row, ORG_STATUS) ?? "", text(row, ORG_BLOCK_REASON) ?? "", is_true(row, ORG_RISK_FLAGGED))
+}
+
+/// `getOrganizationBlockReason` for the columns `status`, `block_reason` and `risk_flagged`.
+pub fn block_of(status: str, block_reason: str, risk_flagged: bool) -> Option<gateway.auth.Refusal> {
+    let child_safety = "This organization is suspended pending a review under our Terms of Use. Please contact support."
+    let under_review = block_reason == "child_safety_review"
+    if status == "deleted" {
+        if under_review { return .Some(refuse(410, child_safety)) }
+        let reason = block_reason.trim()
+        if reason.is_empty() {
+            return .Some(refuse(410, "Organization has been disabled and is no longer accessible"))
+        }
+        let shown = if reason == "child_safety_review" { child_safety } else if BLOCK_REASONS.any({ known => known == reason }) { reason } else { BLOCK_REASONS[1] }
+        return .Some(refuse(410, "Your account has been blocked. Reason: $shown"))
+    }
+    if under_review && status == "inactive" { return .Some(refuse(403, child_safety)) }
+    if risk_flagged {
+        return .Some(refuse(403, "This account is under review and cannot be used. Please use the Contact Us link or email contact@llmgateway.io so we can unlock your account."))
+    }
+    .None
+}
+
+/// The plans of an organization, most of which have none.
+priv fn plans(row: std.json.DocNode) -> gateway.plans.Plans {
+    let kind = gateway.plans.Kind.of(text(row, ORG_KIND) ?? "")
+    if kind is .Default && text_is(row, ORG_DEV_PLAN, "none") && text_is(row, ORG_CHAT_PLAN, "none") { return gateway.plans.Plans {} }
+    gateway.plans.Plans {
+        kind,
+        dev: text(row, ORG_DEV_PLAN) ?? "none",
+        dev_limit: text(row, ORG_DEV_LIMIT) ?? "0",
+        dev_used: decimal(row, ORG_DEV_USED) ?? 0.0,
+        dev_ends_ms: moment(row, ORG_DEV_ENDS),
+        overflows: is_true(row, ORG_DEV_OVERFLOWS),
+        prefers_flex: text_is(row, ORG_DEV_TIER, "flex"),
+        week: gateway.plans.Window { used: decimal(row, ORG_DEV_WEEK_USED) ?? 0.0, since_ms: moment(row, ORG_DEV_WEEK) },
+        day: gateway.plans.Window { used: decimal(row, ORG_DEV_DAY_USED) ?? 0.0, since_ms: moment(row, ORG_DEV_DAY) },
+        chat: text(row, ORG_CHAT_PLAN) ?? "none",
+        chat_limit: decimal(row, ORG_CHAT_LIMIT) ?? 0.0,
+        chat_used: decimal(row, ORG_CHAT_USED) ?? 0.0,
+        chat_ends_ms: moment(row, ORG_CHAT_ENDS),
+    }
+}
+
+priv fn moment(row: std.json.DocNode, at: u64) -> Option<i64> { timestamp_ms(text(row, at)?) }
+
+/// A column of JSON as text, unless it is empty.
+priv fn json_in(row: std.json.DocNode, column: u64) -> Option<str> {
+    let .Some(cell) = row.at(column) else { return .None }
+    if cell.is_null() { return .None }
+    let json = std.bytes.Bytes.new()
+    gateway.js.push_node(mut json, cell)
+    .Some(json.into_str_lossy())
+}
+
+/// Decodes `queries.organization`.
+pub fn organization(rows: std.json.DocNode) -> Read<Organization> {
+    let .Some(row) = rows.at(0) else { return .Refused(refuse(500, "Could not find organization")) }
+    if row.len() != ORGANIZATION_COLUMNS.len() { return broken() }
+    let plans = plans(row)
+    let enterprise = text_is(row, ORG_PLAN, "enterprise")
+    let access_restriction_json = json_in(row, ORG_RESTRICTION)
+    let developer_budget = budget(row, ORG_DEVELOPER_BUDGET)
+    let created_at_ms = timestamp_ms(text(row, ORG_CREATED_AT) ?? "") ?? NEVER_MS
+    let credits = decimal(row, ORG_CREDITS) ?? 0.0
+    let trust_tier_override: Option<i64> = if row.at(ORG_TIER_OVERRIDE) is .Some(cell) { cell.as_i64() } else { .None }
+    if text(row, ORG_ID) is .Some(id) {
+        if text(row, ORG_SAFETY_IDENTIFIER) is .Some(safety_identifier) {
+            if text(row, ORG_RETENTION) is .Some(retention_level) {
+                return .Plain(Organization {
+                    id,
+                    blocked: organization_block(row),
+                    enterprise,
+                    features: if enterprise && is_set(row, ORG_FEATURES) { .Some(texts(row, ORG_FEATURES)) } else { .None },
+                    plan: text(row, ORG_PLAN) ?? "free",
+                    developer_budget,
+                    access_restriction_json,
+                    created_at_ms,
+                    credits,
+                    safety_identifier,
+                    retention_level,
+                    trust_tier_override,
+                    content_filter_tier: if row.at(ORG_FILTER_TIER) is .Some(cell) { cell.as_i64() } else { .None },
+                    content_filter_exempt: is_true(row, ORG_FILTER_EXEMPT),
+                    content_filter_log_only: is_true(row, ORG_FILTER_LOG_ONLY),
+                    search_engine: text(row, ORG_SEARCH_ENGINE),
+                    plans,
+                    smart_json: json_in(row, ORG_SMART),
+                    policy: policy(row, ORG_COMPLIANCE),
+                })
+            }
+        }
+    }
+    broken()
+}
+
+/// What the log row of a refused request takes from its key, whatever state the key is in.
+pub struct LoggedKey {
+    pub id: str,
+    pub project_id: str,
+    /// Its compliance policy forbids keeping payloads.
+    pub keeps_nothing: bool,
+    /// See [[ApiKey]].
+    pub wallet_id: Option<str> = .None,
+    pub session_id: Option<str> = .None,
+}
+
+/// Reads `queries.api_key` for a log row; `None` for an unknown key.
+pub fn logged_key(rows: std.json.DocNode) -> Option<LoggedKey> {
+    let row = rows.at(0)?
+    .Some(LoggedKey { id: text(row, KEY_ID)?, project_id: text(row, KEY_PROJECT_ID)?, keeps_nothing: keeps_nothing(row, KEY_COMPLIANCE), wallet_id: text(row, KEY_WALLET) })
+}
+
+/// The same for `queries.end_user_session`.
+pub fn logged_guest(rows: std.json.DocNode) -> Option<LoggedKey> {
+    let key = gateway.account.session_key(rows)?
+    let session_id: Option<str> = if key.session is .Some(session) { .Some(session.id.clone()) } else { .None }
+    let keeps_nothing = if key.policy is .Some(policy) { policy.zero_retention } else { false }
+    .Some(LoggedKey { id: key.id.clone(), project_id: key.project_id.clone(), keeps_nothing, wallet_id: key.end_customer_wallet_id.clone(), session_id })
+}
+
+/// The project of a key that is switched on, whatever else is wrong with it.
+pub fn active_project(rows: std.json.DocNode) -> Option<str> {
+    let row = rows.at(0)?
+    if text(row, KEY_STATUS)? != "active" { return .None }
+    text(row, KEY_PROJECT_ID)
+}
+
+/// The same for `queries.project`.
+pub struct LoggedProject {
+    pub id: str,
+    pub organization_id: str,
+    pub mode: str,
+}
+
+pub fn logged_project(rows: std.json.DocNode) -> Option<LoggedProject> {
+    let row = rows.at(0)?
+    .Some(LoggedProject { id: text(row, PROJECT_ID)?, organization_id: text(row, PROJECT_ORGANIZATION)?, mode: text(row, PROJECT_MODE)? })
+}
+
+/// The same for `queries.organization`. Without a row nothing is retained.
+@derive(Default)
+pub struct LoggedOrganization {
+    pub retain: bool = false,
+    pub blocked: Option<gateway.auth.Refusal> = .None,
+}
+
+pub fn logged_organization(rows: std.json.DocNode) -> LoggedOrganization {
+    let .Some(row) = rows.at(0) else { return LoggedOrganization {} }
+    LoggedOrganization {
+        retain: text_is(row, ORG_RETENTION, "retain") && !keeps_nothing(row, ORG_COMPLIANCE),
+        blocked: organization_block(row),
+    }
+}
+
+/// `isZeroDataRetentionEnabled` for one of the two policies; either is enough.
+priv fn keeps_nothing(row: std.json.DocNode, at: u64) -> bool {
+    let .Some(policy) = row.at(at) else { return false }
+    holds_true(policy, "enabled") && holds_true(policy, "zeroDataRetention")
+}
+
+priv fn holds_true(node: std.json.DocNode, key: str) -> bool {
+    if node.get(key) is .Some(value) { value.as_bool() ?? false } else { false }
+}
+
+/// A member who only reaches the projects they were given.
+pub struct Scoped {
+    pub id: str,
+    /// Its projects bound those of the member.
+    pub team_id: Option<str> = .None,
+}
+
+/// The member of `queries.member_access` when their role is bound to projects. Then
+/// `queries.member_grant` says whether they were given the project and, when they are in a team,
+/// `queries.team_grant` whether the team was. Both rows go to [[grant]].
+pub fn scoped_member(rows: std.json.DocNode) -> Option<Scoped> {
+    let .Some(row) = rows.at(0) else { return .None }
+    if !text_is(row, 1, "developer") && !text_is(row, 1, "project_admin") { return .None }
+    let .Some(id) = text(row, 0) else { return .None }
+    .Some(Scoped { id, team_id: text(row, 2) })
+}
+
+/// Decodes `queries.member_access`: whether the key's creator still reaches the project. One who is a
+/// [[scoped_member]] does not by this row alone.
+pub fn member_access(rows: std.json.DocNode) -> Gate {
+    let .Some(row) = rows.at(0) else { return grant(rows) }
+    if row.len() != 3 || text(row, 1).is_none() { return .Refused(gateway.refuse.unexpected()) }
+    if scoped_member(rows).is_some() { no_access() } else { .Pass }
+}
+
+/// For `queries.member_grant` and `queries.team_grant`: without a row there is no access.
+pub fn grant(rows: std.json.DocNode) -> Gate { if rows.at(0).is_some() { .Pass } else { no_access() } }
+
+priv fn no_access() -> Gate { .Refused(refuse(403, "This API key's creator no longer has access to the key's project.")) }
+
+/// The budgets of `queries.member_budget` that bind the key's creator, for [[gateway.budget]]. When
+/// there is a row, TypeScript reads the organization once more, afresh if it has no credits.
+pub fn member_policies(rows: std.json.DocNode, defaults: gateway.budget.Budget) -> Read<Vec<gateway.budget.Policy>> {
+    let .Some(row) = rows.at(0) else { return .Plain([]) }
+    if row.len() != 12 { return broken() }
+    let own = budget(row, MEMBER_BUDGET)
+    let team: Option<gateway.budget.Budget> = if is_set(row, MEMBER_TEAM) { .Some(budget(row, TEAM_BUDGET)) } else { .None }
+    .Plain(gateway.budget.policies(text_is(row, 0, "developer"), own, team, defaults))
+}
+

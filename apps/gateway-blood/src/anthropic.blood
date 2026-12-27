@@ -1,0 +1,610 @@
+/// The Anthropic Messages API: the request but for its conversation, which `anthropic_messages.blood`
+/// lays out. `anthropic_answer.blood` reads what comes back.
+///
+/// Mirrors the Anthropic branches of `prepareRequestBody` and `chat.ts`.
+namespace gateway.anthropic
+
+/// What the catalogue says about a mapping served this way, written by `scripts/export/anthropic.mjs`.
+@derive(Eq)
+pub struct Traits {
+    /// Prefixed to every thinking signature, which only the provider that issued it can check.
+    pub signer: str,
+    /// Whether every earlier answer has to open with thinking, even if that is unsigned or empty.
+    pub fills_thinking: bool = false,
+    /// Whether earlier thinking stays out, as it does for a model that neither is a Claude nor thinks.
+    pub drops_thinking: bool = false,
+    /// Whether what the model can write is not known where the request is made, see [[gateway.wording.seen]].
+    pub ignores_limit: bool = false,
+    pub forced: gateway.chat_request.Forced = gateway.chat_request.Forced {},
+    /// UTF-16 length from which a text is worth a cache marker.
+    pub cacheable_length: u64,
+    /// Whether long texts in the conversation get cache markers, not only its last turns.
+    pub marks_long_texts: bool,
+    /// Whether the model takes markers that last an hour.
+    pub caches_for_an_hour: bool,
+    /// Whether thinking is asked for by effort instead of by a token budget.
+    pub adaptive: bool,
+    pub can_stop_thinking: bool,
+    /// Whether the model still takes a temperature, which has to be 1 when it thinks.
+    pub takes_temperature: bool,
+    pub takes_stop: bool,
+    /// Whether a system message may stand in the middle of a conversation.
+    pub takes_late_system: bool,
+    /// The modes of `tool_choice` sent as asked. The others become `auto`.
+    pub tool_choices: Vec<str>,
+    /// Whether the organization's safety identifier is sent.
+    pub sends_user: bool,
+    /// Whether `allowed_callers` of a tool is sent.
+    pub sends_callers: bool,
+    /// Whether Anthropic's own tool that fetches pages is sent.
+    pub sends_web_fetch: bool,
+    /// Whether the pages it fetched in earlier turns are left out.
+    pub forgets_web_fetch: bool = false,
+    /// Whether the provider can be told to drop thinking that no longer fits the prompt.
+    pub binds_thinking: bool,
+    /// Whether features beyond the published API are switched on by a header.
+    pub names_betas: bool,
+    /// Whether the URL names the model instead of the body.
+    pub model_in_url: bool,
+    pub version: Option<str>,
+}
+
+/// Reads the `wireTraits` of a mapping.
+pub fn parse_traits(node: std.json.DocNode) -> Traits fails { gateway.catalogue.Invalid } {
+    Traits {
+        signer: gateway.catalogue.text(node, "signer")?
+        fills_thinking: gateway.completion.is_truthy(node.get("fillsThinking"))
+        drops_thinking: gateway.completion.is_truthy(node.get("dropsThinking"))
+        ignores_limit: gateway.completion.is_truthy(node.get("ignoresLimit"))
+        forced: gateway.chat_request.parse_forced(node)?
+        cacheable_length: gateway.catalogue.optional_count(node, "cacheableLength")? ?? std.u64.MAX
+        marks_long_texts: gateway.catalogue.flag(node, "marksLongTexts")?
+        caches_for_an_hour: gateway.catalogue.flag(node, "cachesForAnHour")?
+        adaptive: gateway.catalogue.flag(node, "adaptive")?
+        can_stop_thinking: gateway.catalogue.flag(node, "canStopThinking")?
+        takes_temperature: gateway.catalogue.flag(node, "takesTemperature")?
+        takes_stop: gateway.catalogue.flag(node, "takesStop")?
+        takes_late_system: gateway.catalogue.flag(node, "takesLateSystem")?
+        tool_choices: gateway.catalogue.texts(node, "toolChoices")?
+        sends_user: gateway.catalogue.flag(node, "sendsUser")?
+        sends_callers: gateway.catalogue.flag(node, "sendsCallers")?
+        sends_web_fetch: gateway.completion.is_truthy(node.get("sendsWebFetch"))
+        forgets_web_fetch: gateway.completion.is_truthy(node.get("forgetsWebFetch"))
+        binds_thinking: gateway.catalogue.flag(node, "bindsThinking")?
+        names_betas: gateway.catalogue.flag(node, "namesBetas")?
+        model_in_url: gateway.catalogue.flag(node, "modelInUrl")?
+        version: gateway.catalogue.optional_text(node, "version")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What is sent
+// ---------------------------------------------------------------------------
+
+/// Why TypeScript does not send `req` to such a deployment, if it does not.
+pub fn refusal(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> Option<gateway.contents.Refused> {
+    gateway.tool_ids.trouble(req, .Anthropic, !mapping.anthropic?.takes_late_system)
+}
+
+/// Temperature and `top_p` as TypeScript hands them on and logs them. Of the two only the temperature
+/// is kept.
+@derive(Copy)
+pub struct Sampling {
+    pub temperature: Option<f64> = .None,
+    pub top_p: Option<f64> = .None,
+}
+
+pub fn sampling(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> Sampling {
+    let temperature: Option<f64> = if mapping.dropped_parameters.contains("temperature") { .None } else { req.temperature }
+    // Anthropic takes one of the two, which TypeScript minds unless it takes the provider's API for another one.
+    let is_minded = mapping.heard() is .Anthropic
+    let top_p: Option<f64> = if mapping.dropped_parameters.contains("top_p") || (is_minded && temperature is .Some(_)) { .None } else { req.top_p }
+    if temperature is .Some(asked) && mapping.max_temperature is .Some(limit) && asked > limit { temperature = .Some(limit) }
+    Sampling { temperature, top_p }
+}
+
+/// The effort TypeScript reports as `used_reasoning_effort` next to the one the caller asked for.
+pub fn applied_effort(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> Option<str> {
+    let .Some(traits) = mapping.anthropic else { return .None }
+    if req.effort is .Some(effort) { return .Some(effort.clone()) }
+    let thinking = thinking_for(req, mapping, traits)
+    match thinking.depth {
+        .Unset => .None,
+        .Off => .Some("none"),
+        .Budget => req.reasoning_effort.clone(),
+        .Adaptive => if asked_effort(req) == "" { .None } else { .Some(effort_name(asked_effort(req)).to_owned()) },
+    }
+}
+
+/// `max_tokens` as sent: what the caller asked for, or all the model can write, and never less than
+/// what thinking needs. The spend hold is sized with it.
+pub fn max_tokens(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> f64 {
+    let .Some(traits) = mapping.anthropic else { return 0.0 }
+    let thinking = thinking_for(req, mapping, traits)
+    let limit = output_limit(mapping, traits)
+    let floor = at_most(thinking.budget + LEAST_ANSWER, limit)
+    let asked: Option<f64> = if mapping.dropped_parameters.contains("max_tokens") { .None } else { traits.forced.output(req.max_tokens) }
+    let most = asked ?? at_least(limit ?? 4096.0, floor)
+    if thinking.depth is .Budget { at_least(most, floor) } else { most }
+}
+
+priv const LEAST_BUDGET: f64 = 1024.0
+priv const MOST_BUDGET: f64 = 128_000.0
+/// Tokens left for the answer beside the thinking.
+priv const LEAST_ANSWER: f64 = 1000.0
+
+@derive(Copy, Eq)
+priv enum Depth { Unset, Off, Budget, Adaptive }
+
+@derive(Copy)
+priv struct Thinking {
+    depth: Depth,
+    budget: f64,
+}
+
+priv fn at_least(a: f64, b: f64) -> f64 { if a < b { b } else { a } }
+
+priv fn at_most(a: f64, limit: Option<f64>) -> f64 {
+    if limit is .Some(b) && a > b { b } else { a }
+}
+
+priv fn output_limit(mapping: gateway.types.Mapping, traits: Traits) -> Option<f64> {
+    if !traits.ignores_limit && mapping.most_output() is .Some(n) { .Some(n.to_f64()) } else { .None }
+}
+
+/// `reasoning_effort` unless it asks for no thinking.
+priv fn asked_effort(req: gateway.types.ChatRequest) -> view str from { req } {
+    if req.reasoning_effort is .Some(effort) && effort != "none" { effort } else { "" }
+}
+
+priv fn effort_name(effort: str) -> view str from {} {
+    match effort {
+        "minimal" | "low" => "low",
+        "medium" => "medium",
+        "xhigh" => "xhigh",
+        "max" => "max",
+        _ => "high",
+    }
+}
+
+priv fn thinking_for(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping, traits: Traits) -> Thinking {
+    if !mapping.reasoning { return Thinking { depth: .Unset, budget: 0.0 } }
+    let effort = asked_effort(req)
+    let budget: f64 = if req.reasoning_max_tokens is .Some(asked) {
+        at_least(at_most(asked, .Some(MOST_BUDGET)), LEAST_BUDGET)
+    } else {
+        match effort {
+            "" => 0.0,
+            "low" => 1024.0,
+            "high" => 4000.0,
+            "xhigh" => 16_000.0,
+            "max" => 32_000.0,
+            _ => 2000.0,
+        }
+    }
+    if output_limit(mapping, traits) is .Some(limit) {
+        budget = at_least(at_most(budget, .Some(limit - LEAST_ANSWER)), at_most(budget, .Some(LEAST_BUDGET)))
+    }
+    if effort != "" || (req.reasoning_max_tokens ?? 0.0) != 0.0 {
+        return Thinking { depth: if traits.adaptive { .Adaptive } else { .Budget }, budget }
+    }
+    let stops = traits.can_stop_thinking && req.reasoning_effort is .Some(_) && req.reasoning_max_tokens is .None
+    Thinking { depth: if stops { .Off } else { .Unset }, budget }
+}
+
+/// Appends the request body.
+pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {
+    let .Some(traits) = route.mapping.anthropic else { return }
+    let doc = std.json.Doc.parse_bytes_with(req.messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let tools_doc = std.json.Doc.parse_with(tools_text(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let plan = plan_messages(doc.root(), own_markers(tools_doc.root(), with), traits, with)
+    let mapping = route.mapping
+    out.push_byte('{')
+    if !traits.model_in_url {
+        out.push_str("\"model\":")
+        gateway.js.push_str(mut out, if with.model != "" { with.model } else { mapping.external_id })
+        out.push_byte(',')
+    }
+    out.push_str("\"messages\":")
+    push_turns(mut out, plan)
+    out.push_str(if req.stream { ",\"stream\":true" } else { ",\"stream\":false" })
+    let search = gateway.search.sent(req, mapping)
+    let has_functions = if req.tools is .Some(tools) { tools.has_functions } else { false }
+    let has_tools = has_functions && push_tools(mut out, tools_doc.root(), plan.tools, traits, search)
+    if traits.sends_user && with.safety_identifier is .Some(id) {
+        out.push_str(",\"metadata\":{\"user_id\":")
+        gateway.js.push_str(mut out, id)
+        out.push_byte('}')
+    }
+    out.push_str(",\"max_tokens\":")
+    gateway.js.push_number(mut out, max_tokens(req, mapping))
+    push_system(mut out, plan)
+    // JavaScript puts a key that was not there at the end.
+    if !has_functions { has_tools = push_tools(mut out, tools_doc.root(), plan.tools, traits, search) }
+    let demands_search = if search is .Some(tool) { tool.forced && traits.tool_choices.contains("required") && !(thinking_for(req, mapping, traits).depth is .Budget) } else { false }
+    let has_choice = push_choice(mut out, req, traits, has_tools, demands_search)
+    push_controls(mut out, req, mapping, traits, plan.replays_thinking)
+    if demands_search && !has_choice { out.push_str(",\"tool_choice\":{\"type\":\"tool\",\"name\":\"web_search\"}") }
+    if traits.version is .Some(version) {
+        out.push_str(",\"anthropic_version\":")
+        gateway.js.push_str(mut out, version)
+    }
+    if req.wants_safeguards && gateway.safeguards.wanted(req) is .Some(review) {
+        out.push_str(",\"safeguards\":")
+        out.push_str(review.json)
+    }
+    out.push_byte('}')
+}
+
+/// Thinking, sampling, stop sequences and the output format.
+priv fn push_controls(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, mapping: gateway.types.Mapping, traits: Traits, replays_thinking: bool) {
+    let thinking = thinking_for(req, mapping, traits)
+    let sampled = sampling(req, mapping)
+    sampled.temperature = traits.forced.heat(sampled.temperature)
+    let effort: view str = if req.effort is .None && thinking.depth is .Adaptive && asked_effort(req) != "" { effort_name(asked_effort(req)) } else { "" }
+    match thinking.depth {
+        .Unset => {},
+        .Off => out.push_str(",\"thinking\":{\"type\":\"disabled\"}"),
+        .Budget => {
+            out.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":")
+            gateway.js.push_number(mut out, thinking.budget)
+        },
+        .Adaptive => out.push_str(",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\""),
+    }
+    if thinking.depth is .Budget | .Adaptive {
+        if traits.binds_thinking && replays_thinking { out.push_str(",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}") }
+        out.push_byte('}')
+        sampled.temperature = if traits.takes_temperature { .Some(1.0) } else { .None }
+        if (sampled.top_p ?? 1.0) < 0.95 { sampled.top_p = .None }
+    }
+    if effort != "" { push_output_config(mut out, req, effort) }
+    if sampled.temperature is .Some(x) {
+        out.push_str(",\"temperature\":")
+        gateway.js.push_number(mut out, x)
+    }
+    if sampled.top_p is .Some(x) {
+        out.push_str(",\"top_p\":")
+        gateway.js.push_number(mut out, x)
+    }
+    if traits.takes_stop && req.stop_json is .Some(stop) { push_stop(mut out, stop) }
+    if effort == "" { push_output_config(mut out, req, req.effort ?? "") }
+}
+
+/// The stop sequences, without blank ones, which Anthropic refuses.
+priv fn push_stop(mut out: std.bytes.Bytes, stop: str) {
+    let doc = std.json.Doc.parse(stop) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    let first = true
+    if root.as_str_bytes() is .Some(text) {
+        if gateway.completion.is_blank(text) { return }
+        out.push_str(",\"stop_sequences\":[")
+        gateway.js.push_bytes(mut out, text)
+        out.push_byte(']')
+        return
+    }
+    let items = root.elems()
+    while items.next(root) is .Some(item) {
+        let .Some(text) = item.as_str_bytes() else { continue }
+        if gateway.completion.is_blank(text) { continue }
+        out.push_str(if first { ",\"stop_sequences\":[" } else { "," })
+        first = false
+        gateway.js.push_bytes(mut out, text)
+    }
+    if !first { out.push_byte(']') }
+}
+
+/// Effort and answer format, if there is either.
+priv fn push_output_config(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, effort: str) {
+    let formats = req.response_format_type == "json_schema"
+    if effort == "" && !formats { return }
+    out.push_str(",\"output_config\":{")
+    if effort != "" {
+        out.push_str("\"effort\":")
+        gateway.js.push_str(mut out, effort)
+    }
+    if formats {
+        let doc = std.json.Doc.parse_with(req.response_format_json ?? "", gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+        if doc.root().get("json_schema") is .Some(named) && named.get("schema") is .Some(schema) {
+            out.push_str(if effort != "" { ",\"format\":{\"type\":\"json_schema\",\"schema\":" } else { "\"format\":{\"type\":\"json_schema\",\"schema\":" })
+            push_closed_schema(mut out, schema)
+            out.push_byte('}')
+        }
+    }
+    out.push_byte('}')
+}
+
+/// Appends the header lines that depend on the request, each as `\r\nname: value`.
+pub fn push_headers(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {
+    let .Some(traits) = route.mapping.anthropic else { return }
+    let first = true
+    let thinking = thinking_for(req, route.mapping, traits)
+    if traits.names_betas {
+        if thinking.depth is .Adaptive || req.effort is .Some(_) { push_beta(mut out, "effort-2025-11-24", mut first) }
+        let tools_doc = std.json.Doc.parse_with(tools_text(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+        let strict = false
+        let has_callers = false
+        let items = tools_doc.root().elems()
+        while items.next(tools_doc.root()) is .Some(tool) {
+            if is_strict(tool) { strict = true }
+            if traits.sends_callers && tool.get("allowed_callers") is .Some(_) { has_callers = true }
+        }
+        if strict || req.response_format_type == "json_schema" { push_beta(mut out, "structured-outputs-2025-11-13", mut first) }
+        if has_callers { push_beta(mut out, "advanced-tool-use-2025-11-20", mut first) }
+    }
+    // The first version of the tool that fetches pages is a beta of its own.
+    if traits.sends_web_fetch && req.tools is .Some(tools) && tools.has_server_tools && fetches_as(req, "web_fetch_20250910") { push_beta(mut out, "web-fetch-2025-09-10", mut first) }
+    if traits.binds_thinking && req.has_reasoning_details && thinking.depth is .Budget | .Adaptive && replays_thinking(req, traits, with) {
+        push_beta(mut out, "thinking-binding-controls-2026-08-01", mut first)
+    }
+    if req.wants_safeguards && gateway.safeguards.wanted(req) is .Some(review) { for beta in review.betas { push_beta(mut out, beta, mut first) } }
+}
+
+priv fn push_beta(mut out: std.bytes.Bytes, name: str, mut first: bool) {
+    out.push_str(if first { "\r\nanthropic-beta: " } else { "," })
+    first = false
+    out.push_str(name)
+}
+
+priv fn replays_thinking(req: gateway.types.ChatRequest, traits: Traits, with: gateway.types.Outgoing) -> bool {
+    let doc = std.json.Doc.parse_with(req.messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+    plan_messages(doc.root(), [], traits, with).replays_thinking
+}
+
+// ---------------------------------------------------------------------------
+// Tools and schemas
+// ---------------------------------------------------------------------------
+
+priv fn tools_text(req: gateway.types.ChatRequest) -> view str from { req } {
+    let .Some(tools) = req.tools else { return "[]" }
+    if tools.completed_json is .Some(json) { json } else { tools.json }
+}
+
+/// The cache markers the caller put on tools.
+priv fn own_markers(tools: std.json.DocNode, with: gateway.types.Outgoing) -> Vec<Marker> {
+    let found: Vec<Marker> = []
+    let items = tools.elems()
+    while items.next(tools) is .Some(tool) {
+        if tool.get("function") is .None { continue }
+        found.push(if with.cache_mode == "off" { .None } else { marker_on(tool) })
+    }
+    found
+}
+
+priv fn is_strict(tool: std.json.DocNode) -> bool {
+    if tool.get("function") is .Some(function) && function.get("strict") is .Some(strict) { strict.as_bool() ?? false } else { false }
+}
+
+priv fn has_type(tool: std.json.DocNode, name: str) -> bool { is_text(tool.get("type"), name) }
+
+priv fn fetches_as(req: gateway.types.ChatRequest, version: str) -> bool {
+    let doc = std.json.Doc.parse_with(tools_text(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+    let items = doc.root().elems()
+    while items.next(doc.root()) is .Some(tool) { if has_type(tool, "web_fetch") && is_text(tool.get("web_fetch_type"), version) { return true } }
+    false
+}
+
+/// Appends the tools: the one that finds tools first, because it is never deferred, then the functions, the one that
+/// fetches pages and the web search. False when there are none.
+priv fn push_tools(mut out: std.bytes.Bytes, tools: std.json.DocNode, markers: Vec<Marker>, traits: Traits, search: Option<view gateway.search.Tool>) -> bool {
+    let mark = out.len()
+    out.push_str(",\"tools\":[")
+    let from = out.len()
+    let finders = tools.elems()
+    while finders.next(tools) is .Some(tool) {
+        if !has_type(tool, "tool_search") { continue }
+        if out.len() > from { out.push_byte(',') }
+        out.push_str("{\"type\":")
+        push_raw(mut out, tool.get("tool_search_type"))
+        out.push_str(",\"name\":")
+        if tool.get("name") is .Some(name) { push_raw(mut out, .Some(name)) } else { gateway.js.push_str(mut out, undated(text_at(tool, "tool_search_type"))) }
+        out.push_byte('}')
+    }
+    push_functions(mut out, from, tools, markers, traits)
+    let fetchers = tools.elems()
+    while fetchers.next(tools) is .Some(tool) {
+        if !traits.sends_web_fetch || !has_type(tool, "web_fetch") { continue }
+        if out.len() > from { out.push_byte(',') }
+        out.push_str("{\"type\":")
+        push_raw(mut out, tool.get("web_fetch_type"))
+        out.push_str(",\"name\":")
+        if tool.get("name") is .Some(name) { push_raw(mut out, .Some(name)) } else { out.push_str("\"web_fetch\"") }
+        for key in ["max_uses", "allowed_domains", "blocked_domains", "citations", "max_content_tokens"] {
+            if tool.get(key) is .Some(value) {
+                let first = false
+                gateway.completion.push_key(mut out, key, mut first)
+                gateway.completion.push_value(mut out, value)
+            }
+        }
+        out.push_byte('}')
+    }
+    if search is .Some(tool) {
+        if out.len() > from { out.push_byte(',') }
+        push_search(mut out, tool)
+    }
+    if out.len() == from {
+        out.truncate(mark)
+        return false
+    }
+    out.push_byte(']')
+    true
+}
+
+/// The type of a tool without the date of its version, `_` and eight digits.
+priv fn undated(kind: str) -> str {
+    let bytes: [u8] = kind
+    if bytes.len() < 9 || bytes[bytes.len() - 9] != '_' { return kind.clone() }
+    for c in bytes[(bytes.len() - 8)..] { if c < '0' || c > '9' { return kind.clone() } }
+    kind[..(kind.len() - 9)]
+}
+
+priv fn push_search(mut out: std.bytes.Bytes, tool: gateway.search.Tool) {
+    out.push_str("{\"type\":\"web_search_20250305\",\"name\":\"web_search\"")
+    if tool.max_uses is .Some(uses) && uses != 0.0 {
+        out.push_str(",\"max_uses\":")
+        gateway.js.push_number(mut out, uses)
+    }
+    if !tool.allowed_domains.is_empty() {
+        gateway.search.push_texts(mut out, "allowed_domains", tool.allowed_domains)
+    } else if !tool.blocked_domains.is_empty() {
+        gateway.search.push_texts(mut out, "blocked_domains", tool.blocked_domains)
+    }
+    if tool.location_json is .Some(place) {
+        out.push_str(",\"user_location\":")
+        gateway.search.push_approximate(mut out, place)
+    }
+    out.push_byte('}')
+}
+
+/// `from` is where the list begins.
+priv fn push_functions(mut out: std.bytes.Bytes, from: u64, tools: std.json.DocNode, markers: Vec<Marker>, traits: Traits) {
+    let items = tools.elems()
+    let index: u64 = 0
+    while items.next(tools) is .Some(tool) {
+        let .Some(function) = tool.get("function") else { continue }
+        out.push_str(if out.len() == from { "{\"name\":" } else { ",{\"name\":" })
+        push_raw(mut out, function.get("name"))
+        if function.get("description") is .Some(description) {
+            out.push_str(",\"description\":")
+            push_raw(mut out, .Some(description))
+        }
+        out.push_str(",\"input_schema\":")
+        push_raw(mut out, function.get("parameters"))
+        if tool.get("defer_loading") is .Some(late) && (late.as_bool() ?? false) { out.push_str(",\"defer_loading\":true") }
+        if is_strict(tool) { out.push_str(",\"strict\":true") }
+        if traits.sends_callers && tool.get("allowed_callers") is .Some(callers) {
+            out.push_str(",\"allowed_callers\":")
+            push_raw(mut out, .Some(callers))
+        }
+        if tool.get("eager_input_streaming") is .Some(eager) {
+            out.push_str(",\"eager_input_streaming\":")
+            push_raw(mut out, .Some(eager))
+        }
+        push_marker(mut out, markers.get_cloned(index) ?? .None)
+        out.push_byte('}')
+        index += 1
+    }
+}
+
+/// Appends `tool_choice` and answers whether there is any.
+priv fn push_choice(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, traits: Traits, has_tools: bool, demands_search: bool) -> bool {
+    let asked = gateway.chat_request.tool_choice_mode(req)
+    let mode: view str = if traits.tool_choices.contains(asked) { asked } else { "auto" }
+    let one_call = has_tools && req.parallel_tool_calls is .Some(parallel) && !parallel && mode != "none"
+    if mode == "auto" && !one_call { return false }
+    out.push_str(",\"tool_choice\":")
+    if demands_search {
+        out.push_str("{\"type\":\"tool\",\"disable_parallel_tool_use\":true,\"name\":\"web_search\"}")
+        return true
+    }
+    match mode {
+        "none" => out.push_str("{\"type\":\"none\""),
+        "required" => out.push_str("{\"type\":\"any\""),
+        "function" => {
+            out.push_str("{\"type\":\"tool\",\"name\":")
+            let .Some(choice) = gateway.chat_request.tool_choice_json(req) else { return true }
+            let doc = std.json.Doc.parse(choice) catch { std.json.Bad { .. } => return true }
+            if doc.root().get("function") is .Some(function) { push_raw(mut out, function.get("name")) }
+        },
+        _ => out.push_str("{\"type\":\"auto\""),
+    }
+    out.push_str(if one_call { ",\"disable_parallel_tool_use\":true}" } else { "}" })
+    true
+}
+
+/// The schema as `{ ...schema, additionalProperties: false }` without refused keywords.
+pub fn push_closed_schema(mut out: std.bytes.Bytes, schema: std.json.DocNode) { push_schema_object(mut out, schema, true) }
+
+priv fn push_schema(mut out: std.bytes.Bytes, schema: std.json.DocNode) {
+    if schema.is_object() {
+        push_schema_object(mut out, schema, false)
+    } else if schema.is_array() {
+        out.push_byte('[')
+        let items = schema.elems()
+        let first = true
+        while items.next(schema) is .Some(item) {
+            if !first { out.push_byte(',') }
+            first = false
+            push_schema(mut out, item)
+        }
+        out.push_byte(']')
+    } else {
+        out.push_bytes(schema.raw_bytes())
+    }
+}
+
+/// Constraints Claude's structured outputs refuse. They move into the description, so the model still
+/// sees them.
+priv const REFUSED_KEYWORDS: [str; 10] = [
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "maxItems", "uniqueItems", "contains",
+    "minContains", "maxContains",
+]
+
+priv fn is_refused(field: std.json.DocField) -> bool {
+    if field.key_eq("minItems") { return !(field.value.as_f64() is .Some(n) && (n == 0.0 || n == 1.0)) }
+    REFUSED_KEYWORDS.any({ name => field.key_eq(name) })
+}
+
+priv const SUBSCHEMAS: [str; 6] = ["items", "prefixItems", "additionalProperties", "anyOf", "oneOf", "allOf"]
+priv const SUBSCHEMA_MAPS: [str; 3] = ["properties", "$$defs", "definitions"]
+
+priv fn push_schema_object(mut out: std.bytes.Bytes, schema: std.json.DocNode, closes: bool) {
+    let refused = std.bytes.Bytes.new()
+    let each = schema.fields()
+    while each.next(schema) is .Some(field) {
+        if !is_refused(field) { continue }
+        if refused.len() > 0 { refused.push_str(", ") }
+        refused.push_bytes(field.key())
+        refused.push_str(": ")
+        gateway.completion.push_value(mut refused, field.value)
+    }
+    out.push_byte('{')
+    let first = true
+    let fields = schema.fields()
+    while fields.next(schema) is .Some(field) {
+        if is_refused(field) { continue }
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if closes && field.key_eq("additionalProperties") {
+            out.push_str("false")
+        } else if refused.len() > 0 && field.key_eq("description") {
+            push_description(mut out, field.value, refused)
+        } else if SUBSCHEMAS.any({ name => field.key_eq(name) }) {
+            push_schema(mut out, field.value)
+        } else if field.value.is_object() && SUBSCHEMA_MAPS.any({ name => field.key_eq(name) }) {
+            push_schema_map(mut out, field.value)
+        } else {
+            gateway.completion.push_value(mut out, field.value)
+        }
+    }
+    if refused.len() > 0 && schema.get("description") is .None {
+        gateway.completion.push_key(mut out, "description", mut first)
+        gateway.js.push_bytes(mut out, refused)
+    }
+    if closes && schema.get("additionalProperties") is .None {
+        gateway.completion.push_key(mut out, "additionalProperties", mut first)
+        out.push_str("false")
+    }
+    out.push_byte('}')
+}
+
+priv fn push_description(mut out: std.bytes.Bytes, own: std.json.DocNode, refused: [u8]) {
+    let text = std.bytes.Bytes.new()
+    let said = own.as_str_bytes() ?? b""
+    if said.len() > 0 {
+        text.push_bytes(said)
+        text.push_str(" (")
+    }
+    text.push_bytes(refused)
+    if said.len() > 0 { text.push_byte(')') }
+    gateway.js.push_bytes(mut out, text)
+}
+
+priv fn push_schema_map(mut out: std.bytes.Bytes, members: std.json.DocNode) {
+    out.push_byte('{')
+    let first = true
+    let fields = members.fields()
+    while fields.next(members) is .Some(field) {
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        push_schema(mut out, field.value)
+    }
+    out.push_byte('}')
+}

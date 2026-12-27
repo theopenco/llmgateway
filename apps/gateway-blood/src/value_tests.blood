@@ -1,0 +1,45 @@
+namespace gateway.value_tests
+
+/// `JSON.stringify(JSON.parse(text))`.
+priv fn again(text: [u8]) -> str fails { std.json.Bad, std.Malformed } {
+    let value = gateway.value.parse(text)?
+    gateway.value.to_json(value).to_str()?
+}
+
+test "values are written as JavaScript writes what it read" {
+    std.test.assert_eq("spaces and numbers", again(b" { \"a\" : [ 1.0 , -0, 1e21, 1e999, -1e999 ] } ")?, "{\"a\":[1,0,1e+21,null,null]}")
+    std.test.assert_eq("indexes first", again(b"{\"b\":1,\"10\":2,\"9\":3,\"01\":4,\"a\":5}")?, "{\"9\":3,\"10\":2,\"b\":1,\"01\":4,\"a\":5}")
+    std.test.assert_eq("a key twice", again(b"{\"a\":1,\"b\":2,\"a\":3}")?, "{\"a\":3,\"b\":2}")
+    std.test.assert_eq("a byte order mark", again(b"\xef\xbb\xbf{}")?, "{}")
+    std.test.assert_eq("not UTF-8", again(b"\"a\xff\"")?, "\"a\u{fffd}\"")
+    std.test.assert_eq("a half", again(b"\"\\ud83d x \\uD83D\\ude00 \\ude00\"")?, "\"\\ud83d x \u{1f600} \\ude00\"")
+    std.test.assert_eq("a stand-in that was sent", again(b"\"\xf4\x8d\xa0\x80\"")?, "\"\u{10d800}\"")
+}
+
+test "of many keys the first place and the last value count" {
+    let json: str = "{"
+    for i in 0u64..60 { json.push("\"k${i % 40}\":$i,") }
+    json.push("\"7\":0,\"3\":1}")
+    let want: str = "{\"3\":1,\"7\":0"
+    for i in 0u64..40 { want.push(",\"k$i\":${if i < 20 { i + 40 } else { i }}") }
+    want.push("}")
+    std.test.assert_eq("many keys", again(json)?, want)
+}
+
+test "undefined keeps its place and is not written" {
+    let fields: Vec<gateway.value.Field> = []
+    gateway.value.set(mut fields, "id", .Undefined)
+    gateway.value.set(mut fields, "type", .Text("message"))
+    let copy: Vec<gateway.value.Field> = []
+    gateway.value.spread(mut copy, fields)
+    std.test.assert_eq("not written", gateway.value.to_json(.Object(move copy)).to_str()?, "{\"type\":\"message\"}")
+    gateway.value.set(mut fields, "id", .Text("x"))
+    std.test.assert_eq("in its place", gateway.value.to_json(.Object(move fields)).to_str()?, "{\"id\":\"x\",\"type\":\"message\"}")
+}
+
+test "nesting is counted from the outermost value" {
+    let value = gateway.value.parse(b"[{\"a\":[1]}]")?
+    assert gateway.value.nests_deeper(value, 2)
+    assert !gateway.value.nests_deeper(value, 3)
+    assert !gateway.value.nests_deeper(.Null, 0)
+}

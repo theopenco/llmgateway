@@ -1,0 +1,162 @@
+/// What `robust_tests.blood` does, with the surfaces that word the answer of a chat for another API, which run in a reactor, and
+/// with the answers and requests of the other endpoints.
+namespace gateway.robust
+
+priv const CHAT: str = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hel\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"r\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"r\",\"signature\":\"s\",\"index\":0}]}}]}\n\ndata: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t\",\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\"}}]}}]}\n\ndata: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a\\\"}\"}}],\"images\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}],\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://a.example\",\"title\":\"t\",\"start_index\":0,\"end_index\":2}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7,\"total_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":2},\"cost\":0.5}}\n\ndata: [DONE]\n\n"
+
+priv const WHOLE: str = "{\"id\":\"c1\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello\",\"reasoning\":\"r\",\"refusal\":null,\"tool_calls\":[{\"id\":\"t\",\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"a\\\"}\"}}],\"images\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}]},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7,\"total_tokens\":12}}"
+
+/// What the chat behind a surface says, piece by piece.
+priv fn news_of(mut m: Maker, body: [u8]) -> Vec<gateway.surface.News> from { body } {
+    let status: u16 = if m.below(6) == 0 { 429 } else { 200 }
+    let all: Vec<gateway.surface.News> = [.Head { status, headers: [gateway.desk.Header { name: "ratelimit-limit", value: "9" }] }]
+    if m.below(20) == 0 { return [.Broken("fetch failed")] }
+    let from: u64 = 0
+    while from < body.len() {
+        let to = m.piece(body, from)
+        all.push(.Piece(body[from..to]))
+        if m.below(10) == 0 { all.push(.Tick) }
+        from = to
+    }
+    all.push(if m.below(8) == 0 { .Broken("terminated") } else { .Whole })
+    all
+}
+
+test "surfaces get through any chat" {
+    provide { std.sys.Host } {
+        let m = maker(1_000)
+        let streams = recorded_in(["transform-streams", "respond-streams", "messages-streams", "respond-parts", "aisdk"])?
+        let answers = recorded_in(["respond-answers", "messages-answers", "aisdk", "transform-completions"])?
+        while m.goes_on() {
+            let streamed = m.below(4) > 0
+            let body = if streamed { m.changed(if m.flips() { CHAT } else { m.pick(streams) }) } else { m.changed(if m.flips() { WHOLE } else { m.pick(answers) }) }
+            let entropy = gateway.ids.Entropy.new()
+            let news = news_of(mut m, body)
+            let messages = gateway.messages_surface.State.new(streamed, "m")
+            let is_over = false
+            for one in news {
+                let out = gateway.surface.Out {}
+                if !is_over { messages.hear(one, mut entropy, mut out) }
+                is_over = is_over || out.is_over
+            }
+            let req: gateway.value.Value = .Object([gateway.value.named("model", .Text("m"))])
+            let stream: Vec<gateway.respond_stream.Stream> = if streamed { [gateway.respond_stream.Stream.new("resp_1", "m", req, gateway.respond_tools.Registry {}, 1)] } else { [] }
+            let responses = gateway.respond_surface.State.new(gateway.respond_surface.About { id: "resp_1", model: "m", project_id: "p", req, input: [], stores: m.flips() }, move stream)
+            is_over = false
+            for one in news {
+                let out = gateway.surface.Out {}
+                if !is_over { responses.hear(one, mut entropy, mut out) }
+                is_over = is_over || out.is_over
+            }
+            let built = gateway.aisdk.Built { body: std.bytes.Bytes.new(), warnings: std.bytes.Bytes.from_vec(std.bytes.of_str("[]")), search: if m.flips() { .Some("web_search") } else { .None } }
+            let sdk = gateway.aisdk_surface.State.new(streamed, "m", 2 + m.below(3), built, m.flips())
+            is_over = false
+            for one in news {
+                let out = gateway.surface.Out {}
+                if !is_over { sdk.hear(one, mut entropy, mut out) }
+                is_over = is_over || out.is_over
+            }
+            let plan = gateway.search_loop.Plan {
+                provider: "first",
+                model: "m",
+                location: .None,
+                streamed,
+                tool: gateway.search.Tool { forced: m.flips() },
+                can_force: true,
+                engine: gateway.web_search.Engine { id: "exa", name: "Exa", price: "0.007", form: .Exa },
+                about: gateway.web_search.About { request_id: "r", organization_id: "o", trace: gateway.trace.Trace { id: "", is_sampled: false } },
+            }
+            if gateway.search_loop.State.new(ASKED[2], plan) is .Some(begun) {
+                let looped = begun
+                let _ = looped.first()
+                is_over = false
+                for one in news {
+                    let out = gateway.surface.Out {}
+                    if !is_over { looped.hear(one, mut out) }
+                    is_over = is_over || out.is_over || out.next is .Some(_) || out.errand is .Some(_)
+                }
+            }
+        }
+    }
+}
+
+test "what the other endpoints get from a provider is read or turned down" {
+    provide { std.sys.Host } {
+        let m = maker(2_000)
+        let bodies = recorded_in(["airside", "airside-calls", "audio-answers", "audio-transcriptions", "decisions-cases", "embeddings-cases", "images-cases", "image-answers", "videos-jobs", "videos-finished", "single-cases", "search-answers", "search-engine", "video", "image-responses"])?
+        let providers: [str; 16] = ["openai", "anthropic", "google-ai-studio", "google-vertex", "alibaba", "minimax", "mistral", "xai", "bytedance", "elevenlabs", "meta", "tencent", "zai", "fal", "aws-bedrock", "azure"]
+        let apis: [gateway.image_body.Api; 8] = [.OpenAi, .Xai, .Zai, .MiniMax, .Meta, .Alibaba, .ByteDance, .Tencent]
+        let read: u64 = 0
+        while m.goes_on() {
+            let body = m.changed(m.pick(bodies))
+            let said = std.text.from_utf8_lossy(body)
+            let provider = m.pick(providers)
+            let api = apis[m.below(8)]
+            let _ = gateway.airside_usage.usage(said, provider, m.pick(["application/json", "text/event-stream", ""]))
+            let _ = gateway.airside_usage.redacted(said, "https://a.example/v1?key=secret", [("authorization", "Bearer secret")])
+            let _ = try gateway.image_answer.read(said, api, m.flips())
+            let _ = try gateway.image_answer.read_stray(body, provider, m.flips())
+            let _ = gateway.image_answer.is_drawn(body, provider)
+            let _ = try gateway.image_answer.collapse(said, api, m.flips())
+            let _ = gateway.image_answer.whole(said, 5)
+            let _ = try gateway.image_answer.frame_of(said)
+            let _ = try gateway.videos_answers.read(provider, m.flips(), 200, "OK", body)
+            let _ = try gateway.videos_answers.read(provider, m.flips(), 400, "Bad", body)
+            let _ = gateway.images_answer.failed(400, said)
+            let _ = try gateway.web_search.read(if m.flips() { .Exa } else { .Perplexity }, body, gateway.search.Tool {})
+            let parsed = try gateway.value.parse(body)
+            let .Ok(value) = parsed else { continue }
+            read += 1
+            let _ = gateway.airside_usage.asked(value)
+            let _ = gateway.airside_usage.text_asked(value)
+            let ids: Vec<str> = []
+            for _ in 0..40 { ids.push("i") }
+            let state = gateway.airside_stream.State {}
+            for _ in 0..2 { let _ = try gateway.airside_stream.transform(mut state, gateway.airside_stream.About { provider: provider.clone(), is_known: m.flips(), model: "m", reasons: m.flips(), now_ms: 5 }, value, mut ids) }
+            let _ = gateway.transcript_answer.is_answer(provider, value)
+            let _ = gateway.transcript_answer.tokens_of(provider, value)
+            let _ = gateway.transcript_answer.normalized(provider, value)
+            let _ = gateway.embeddings_answer.summary(value)
+            let _ = gateway.single_answer.summary(value)
+            let _ = gateway.images_answer.pictures(value)
+            let _ = gateway.images_answer.pictures_in_text(value)
+            let _ = gateway.videos_job.status_of(.Some(value))
+            let _ = gateway.videos_job.progress_of(value)
+            let _ = gateway.videos_job.content_url_of(value)
+            let _ = gateway.videos_job.storage_uri_of(value)
+            let _ = gateway.decision_questions.gemini_input_tokens(value)
+            let _ = gateway.speech_payload.song_in(value)
+            let _ = gateway.speech_payload.error_message(value)
+            let _ = gateway.smart_ask.usage_of(value)
+            let _ = gateway.smart_ask.content_of(value)
+            if gateway.value.get(value, "usage") is .Some(.Object(fields)) && gateway.value.get_in(fields, "completed_at") is .Some(moment) { let _ = gateway.videos_job.moment_of(.Some(moment)) }
+        }
+        assert read > m.rounds / 10
+    }
+}
+
+test "what clients ask of the other endpoints is read or refused" {
+    provide { std.sys.Host } {
+        let m = maker(1_000)
+        let bodies = recorded_in(["messages-requests", "respond-requests", "embeddings-cases", "decisions-cases", "images-cases", "single-cases", "respond-schemas", "shared-sessions", "zod", "videos-requests", "audio-requests"])?
+        let folds = gateway.session_text.Patterns.new()?
+        while m.goes_on() {
+            let body = m.changed(m.pick(bodies))
+            let entropy = gateway.ids.Entropy.new()
+            if (try std.json.Doc.parse_bytes_with(body, gateway.messages.JSON)) is .Ok(doc) { let _ = try gateway.messages_request.lower(doc.root(), "interleaved-thinking-2025-05-14", m.flips(), mut entropy) }
+            let parsed = try gateway.value.parse(body)
+            let .Ok(value) = parsed else { continue }
+            let _ = try gateway.embeddings_request.read(value)
+            if gateway.value.get(value, "input") is .Some(.List(items)) {
+                if (try gateway.respond_request.messages(items, "be brief")) is .Ok(messages) { let _ = gateway.respond_request.chat_request(value, messages) }
+            }
+            let messages = gateway.value.or_undefined(gateway.value.get(value, "messages"))
+            let _ = gateway.smart_ask.state_of(messages, m.flips())
+            let _ = gateway.smart_ask.ends_with_user(messages)
+            let _ = try gateway.session_text.analyze(folds, "secret", messages)
+            let _ = try gateway.session_text.touched(folds, value)
+            let _ = try gateway.airside_call.read(value)
+            let _ = try gateway.prompts.reference(value)
+        }
+    }
+}

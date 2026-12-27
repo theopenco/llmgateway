@@ -16,6 +16,11 @@ import {
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
 import {
+	requireSignInMethod,
+	serializedDeviceAuthorization,
+	serializedPasskey,
+} from "@/auth/sign-in-methods.js";
+import {
 	signInProtection,
 	signUpHidesExistingAccounts,
 } from "@/auth/sign-in-protection.js";
@@ -31,13 +36,20 @@ import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import { runInBackground } from "@/lib/background-tasks.js";
 import { skipIfChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
-import { isEmailConfirmed } from "@/lib/email-confirmed.js";
+import {
+	isConfirmedByPasswordReset,
+	isEmailConfirmed,
+} from "@/lib/email-confirmed.js";
 import { getGoogleSignInEmail } from "@/lib/google-sign-in.js";
 import {
 	isProviderSignInPath,
 	rememberProviderSignIn,
 } from "@/lib/recent-provider-sign-in.js";
 import { parseReferralCookie } from "@/lib/referral-cookie.js";
+import {
+	asksForNewsletter,
+	sendRequestedNewsletter,
+} from "@/lib/signup-newsletter.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
 import {
@@ -905,6 +917,17 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					state: { attributes: { maxAge: 10 * 60 } },
 				},
 			},
+			user: {
+				additionalFields: {
+					newsletterRequestedFor: {
+						type: "string",
+						required: false,
+						// Only the create hook below sets it.
+						input: false,
+						returned: false,
+					},
+				},
+			},
 			databaseHooks: {
 				user: {
 					create: {
@@ -914,24 +937,30 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 						// ID-token sign-in on /sign-in/social. SSO provisioning and
 						// creations outside an auth route are exempt.
 						before: async (
-							_user: unknown,
+							user: { email: string },
 							ctx?: {
 								path?: string;
+								body?: unknown;
 								headers?: Headers;
 								request?: Request;
 							} | null,
 						) => {
+							// Stored with the new account itself, so a taken email costs
+							// and changes nothing.
+							const accepted = asksForNewsletter(ctx?.path, ctx?.body)
+								? { data: { newsletterRequestedFor: user.email } }
+								: undefined;
 							if (
 								process.env.NODE_ENV === "development" ||
 								!isSelfServeSignupMethod(resolveSignupMethod(ctx?.path))
 							) {
-								return;
+								return accepted;
 							}
 							const ipAddress = getClientIpFromHeaders(
 								ctx?.headers ?? ctx?.request?.headers,
 							);
 							if (!ipAddress) {
-								return;
+								return accepted;
 							}
 							const result = await recordAccountCreationForIp(ipAddress);
 							if (!result.allowed) {
@@ -942,6 +971,7 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 								});
 								throw accountCreationLimitError(result.retryAfterSeconds);
 							}
+							return accepted;
 						},
 						// Counted here, not in the browser: the client event is lost
 						// to blockers and OAuth redirects. The user id joins it to the
@@ -1029,28 +1059,32 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					consumeEmailQuota: consumePasswordResetEmailQuota,
 				}),
 				bearer(),
-				deviceAuthorization({
-					verificationUri: `${uiUrl}/connect/device`,
-					expiresIn: "10m",
-					interval: "5s",
-					validateClient: (clientId) =>
-						["llmgateway-cli", "llmgateway-lounge-ios"].includes(clientId),
-					onDeviceAuthRequest: async () => {
-						await db
-							.delete(tables.deviceCode)
-							.where(lt(tables.deviceCode.expiresAt, new Date()));
-					},
-				}),
-				passkey({
-					rpID: process.env.PASSKEY_RP_ID ?? "localhost",
-					rpName: process.env.PASSKEY_RP_NAME ?? "LLMGateway",
-					// Accept passkey ceremonies from the main dashboard, the DevPass
-					// (code) app, the admin dashboard and the Airside provider portal,
-					// which all share the same registrable rpID. Passkeys are
-					// registered on the main dashboard; listing the other origins lets
-					// users reuse them to sign in there.
-					origin: [uiUrl, codeUrl, adminUrl, airsideUrl],
-				}),
+				serializedDeviceAuthorization(
+					deviceAuthorization({
+						verificationUri: `${uiUrl}/connect/device`,
+						expiresIn: "10m",
+						interval: "5s",
+						validateClient: (clientId) =>
+							["llmgateway-cli", "llmgateway-lounge-ios"].includes(clientId),
+						onDeviceAuthRequest: async () => {
+							await db
+								.delete(tables.deviceCode)
+								.where(lt(tables.deviceCode.expiresAt, new Date()));
+						},
+					}),
+				),
+				serializedPasskey(
+					passkey({
+						rpID: process.env.PASSKEY_RP_ID ?? "localhost",
+						rpName: process.env.PASSKEY_RP_NAME ?? "LLMGateway",
+						// Accept passkey ceremonies from the main dashboard, the DevPass
+						// (code) app, the admin dashboard and the Airside provider portal,
+						// which all share the same registrable rpID. Passkeys are
+						// registered on the main dashboard; listing the other origins lets
+						// users reuse them to sign in there.
+						origin: [uiUrl, codeUrl, adminUrl, airsideUrl],
+					}),
+				),
 				sso({
 					// This app uses a custom organization model (userOrganization),
 					// not Better Auth's organization plugin, so SSO login must not
@@ -1120,17 +1154,29 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					user,
 					url,
 				}: {
-					user: { email: string; name?: string | null };
+					user: { id: string; email: string; name?: string | null };
 					url: string;
 					token: string;
 				}) => {
+					const account = await db.query.user.findFirst({
+						where: { id: user.id },
+						columns: { email: true, emailVerified: true, status: true },
+					});
+					const removalNotice =
+						account && isConfirmedByPasswordReset(account)
+							? `
+
+Setting a new password also confirms this email address. It signs out every device and removes the other sign-in methods of the account: passkeys and linked logins such as Google, GitHub or SSO. You have to add them again afterwards: passkeys in the dashboard, linked logins by signing in with one that uses this email address. If your company's SSO does not accept this email address, an administrator first has to add and verify its domain on the SSO connection.
+
+Your API keys stay active. Review them in the dashboard after you sign in. Also review the members of your organization: people who were added before stay members.`
+							: "";
 					const text = `Hey${user.name ? ` ${user.name}` : ""},
 
 We received a request to reset the password for your LLM Gateway account.
 
 Click the link below to set a new password — it expires in 1 hour:
 
-${url}
+${url}${removalNotice}
 
 If you didn't request this, you can safely ignore this email. Your password won't change.
 
@@ -1202,12 +1248,22 @@ If you didn't request this, you can safely ignore this email. Your password won'
 							},
 							request?: Request,
 						) => {
+							sendRequestedNewsletter(user.id);
+
 							// The email is now proven to belong to this user, so honor any
-							// team invitations that were waiting on the address.
-							await acceptPendingInvitesForUser({
-								id: user.id,
-								email: user.email,
-							});
+							// team invitations that were waiting on the address. The next
+							// sign-in tries again if this fails; the steps below run once.
+							try {
+								await acceptPendingInvitesForUser({
+									id: user.id,
+									email: user.email,
+								});
+							} catch (error) {
+								logger.error(
+									"Accepting invites of a confirmed address failed",
+									error instanceof Error ? error : new Error(String(error)),
+								);
+							}
 
 							// Throwaway accounts are routinely registered from a clean
 							// address and only activated from the abusive one, so the
@@ -1639,6 +1695,7 @@ The LLM Gateway Team`.trim();
 					if (!newSession?.user) {
 						return;
 					}
+					await requireSignInMethod(ctx, newSession);
 
 					const userId = newSession.user.id;
 
@@ -1649,6 +1706,7 @@ The LLM Gateway Team`.trim();
 							blockReason: true,
 							name: true,
 							email: true,
+							newsletterRequestedFor: true,
 						},
 					});
 
@@ -1841,6 +1899,13 @@ The LLM Gateway Team`.trim();
 						logger.info("Automatically verified email for SSO user", {
 							userId,
 						});
+					}
+
+					// Self-hosted sign-ups, which confirm no address, an address
+					// confirmed just above, and what an earlier confirmation could not
+					// send. An unconfirmed address of a hosted account gets nothing.
+					if (dbUser?.newsletterRequestedFor) {
+						sendRequestedNewsletter(userId);
 					}
 
 					// Auto-accept pending team invites once the email is trustworthy:

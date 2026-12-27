@@ -48,6 +48,7 @@ import { replyToEmail } from "@llmgateway/shared/email";
 import { getGatewayApiBaseUrl } from "@llmgateway/shared/gateway-url";
 
 import type { ServerTypes } from "@/vars.js";
+import type { Context } from "hono";
 
 function escapeHtml(text: string): string {
 	const htmlEscapeMap: Record<string, string> = {
@@ -572,24 +573,38 @@ export const publicChatSupport = new Hono<{
 	};
 }>();
 
+/** The visitor's session, or the answer for somebody who may not chat. */
+async function signIn(c: Context) {
+	const session = await apiAuth.api.getSession({ headers: c.req.raw.headers });
+	if (!session?.user) {
+		return {
+			refusal: c.json({ error: "Please sign in to use chat support." }, 401),
+		};
+	}
+	if (!session.user.emailVerified) {
+		return {
+			refusal: c.json(
+				{ error: "Please verify your email address to use chat support." },
+				403,
+			),
+		};
+	}
+	return { session };
+}
+
 // Signed-in users with a verified email only. The widget used to be open to
 // anonymous visitors, then to any account, and drew a steady stream of spam
 // from throwaway signups; the visitor's identity comes from the session rather
 // than the request body. Past this point only paying and enterprise customers
 // get through (see isChatSupportEligible).
 publicChatSupport.use("*", async (c, next) => {
-	const session = await apiAuth.api.getSession({ headers: c.req.raw.headers });
-	if (!session?.user) {
-		return c.json({ error: "Please sign in to use chat support." }, 401);
-	}
-	if (!session.user.emailVerified) {
-		return c.json(
-			{ error: "Please verify your email address to use chat support." },
-			403,
-		);
+	const { refusal, session } = await signIn(c);
+	if (refusal) {
+		return refusal;
 	}
 	c.set("user", session.user);
 	c.set("session", session.session);
+	c.set("recheckSignIn", () => signIn(c));
 	return await next();
 });
 

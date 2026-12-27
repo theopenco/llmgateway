@@ -1,0 +1,35 @@
+namespace gateway.robust
+
+/// The start of an object with `n` keys that `std.Map` would put into one place: its hash is known, and picking takes seconds.
+priv fn picked_keys(n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let found: u64 = 0
+    let i: u64 = 10_000_000
+    while found < n {
+        i += 1
+        let key = "k$i"
+        if (key.hash().wrapping_mul(0xd134_2543_de82_ef95).rotate_right(32) & 0x3fff) != 0 { continue }
+        out.push_str("\"$key\":1,")
+        found += 1
+    }
+    out
+}
+
+priv fn seconds_with(keys: [u8]) -> f64 needs { std.sys.Clock } {
+    let body = framed("{\"model\":\"a/b\",\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],", keys, "\"n\":1}")
+    let began = std.sys.Clock.now()
+    ask(body)
+    value_of(body)
+    answer(body)
+    (std.sys.Clock.now() - began).to_f64() / 1_000_000_000.0
+}
+
+test "keys picked for one place cost no more than others" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ROBUST_GROWTH") is .None { return }
+        let any = seconds_with(numbered("\"k1#\":1,", 80_000))
+        let picked = seconds_with(picked_keys(80_000))
+        std.sys.Stdio.eprintln("any keys: $any s, picked ones: $picked s")
+        assert picked < 0.5 + 5.0 * any
+    }
+}

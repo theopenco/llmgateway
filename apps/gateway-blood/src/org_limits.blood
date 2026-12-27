@@ -1,0 +1,161 @@
+/// How many requests an organization may send to a path, and how many may run at once: `spend-tier.ts` for every path.
+/// [[gateway.limits]] has the same for chats in the reactor, and the scripts and trust tiers both use. Pure.
+namespace gateway.org_limits
+
+/// `getPlanClass`: organizations with a coding or a chat plan have limits of their own.
+@derive(Copy, Eq, Show)
+pub enum Class {
+    Regular,
+    Coding,
+    Chat,
+}
+
+pub fn class_of(o: gateway.account.Organization) -> Class {
+    if o.kind == "devpass" { return .Coding }
+    if o.kind == "chat" { return .Chat }
+    if !o.dev_plan.is_empty() && o.dev_plan != "none" { return .Coding }
+    if !o.chat_plan.is_empty() && o.chat_plan != "none" { return .Chat }
+    .Regular
+}
+
+pub fn class_for(kind: gateway.plans.Kind) -> Class {
+    match kind {
+        .Default | .Other => .Regular,
+        .Devpass => .Coding,
+        .Chat => .Chat,
+    }
+}
+
+priv fn Class.name(c: Class) -> str {
+    match c {
+        .Regular => "regular",
+        .Coding => "dev",
+        .Chat => "chat",
+    }
+}
+
+/// The line of the process log about a full window. `refusal` is what the client is told.
+pub fn window_line(organization_id: str, key: str, class: Class, count: i64, limit: f64, multiplier: f64, refusal: gateway.auth.Refusal) -> gateway.journal.Line {
+    let line = gateway.journal.info("Org rate limit exceeded").text("organizationId", organization_id).text("path", key).text("planClass", class.name())
+    line = line.number("currentCount", count.to_f64()).number("limit", limit).number("multiplier", multiplier)
+    if refusal.limited is .Some(told) && told.retry_after is .Some(seconds) { line.number("retryAfter", seconds) } else { line }
+}
+
+/// The same for requests in flight. `occupied` are the videos that are still made.
+pub fn slot_line(organization_id: str, key: str, media: Option<Media>, count: i64, occupied: f64, limit: f64) -> gateway.journal.Line {
+    let line = gateway.journal.info("Org inflight limit exceeded").text("organizationId", organization_id).text("endpointKey", key)
+    if media is .Some(kind) { line = line.text("mediaClass", if kind is .Images { "images" } else { "videos" }) }
+    line.number("currentCount", count.to_f64()).number("occupied", occupied).number("limit", limit)
+}
+
+/// What is made runs long and costs much, so it has slots of its own besides those for all requests.
+@derive(Copy, Eq, Show)
+pub enum Media {
+    Images,
+    Videos,
+}
+
+/// `getMediaInflightClass`.
+pub fn media_of(key: str) -> Option<Media> {
+    match key {
+        "images" => .Some(.Images),
+        "videos" => .Some(.Videos),
+        _ => .None,
+    }
+}
+
+/// The variables of the process that set limits.
+pub struct Variables { priv values: Map<str, str> }
+
+pub fn Variables.new() -> Variables { Variables { values: Map.new() } }
+
+/// Takes one variable of the process; those that set none are skipped.
+pub fn Variables.add(mut v: Variables, name: str, value: str) { if name.starts_with("GATEWAY_RATE_LIMIT_") || name.starts_with("GATEWAY_ORG_") { v.values.insert(name.clone(), value.clone()) } }
+
+priv fn setting(v: Variables, name: str, fallback: f64) -> f64 { gateway.limits.env_number(v.values.lookup_str(name), fallback) }
+
+/// `getBaseLimit`: requests per minute before the tier multiplies them. Zero or less is no limit.
+pub fn base_rpm(e: Variables, gate: gateway.gates.Gate, class: Class) -> f64 {
+    let (at, plan): (u64, str) = match class {
+        .Regular => (0, ""),
+        .Coding => (1, "DEV_"),
+        .Chat => (2, "CHATPLAN_"),
+    }
+    setting(e, "GATEWAY_RATE_LIMIT_$plan${std.text.ascii_upper_str(gate.key)}_RPM", gate.rpm.get(at) ?? 0.0)
+}
+
+/// `getOrgInflightLimit` and `getOrgMediaInflightLimit`: requests that may run at once before the tier is asked. Zero or
+/// less is no limit.
+pub fn base_slots(e: Variables, s: gateway.limits.Settings, class: Class, is_enterprise: bool, media: Option<Media>) -> f64 {
+    let name: str = match media {
+        .None => "GATEWAY_ORG_INFLIGHT_LIMIT",
+        .Some(.Images) => "GATEWAY_ORG_IMAGES_INFLIGHT_LIMIT",
+        .Some(.Videos) => "GATEWAY_ORG_VIDEOS_INFLIGHT_LIMIT",
+    }
+    let (enterprise, coding, chat): (f64, f64, f64) = match media {
+        .None => (2000.0, 50.0, 10.0),
+        .Some(.Images) => (500.0, 1.0, 2.0),
+        .Some(.Videos) => (200.0, 1.0, 1.0),
+    }
+    if is_enterprise { return setting(e, "${name}_ENTERPRISE", enterprise) }
+    match class {
+        .Regular => tier_slots(s.tiers[0].grants, media),
+        .Coding => setting(e, "${name}_DEV", coding),
+        .Chat => setting(e, "${name}_CHATPLAN", chat),
+    }
+}
+
+/// What a trust tier allows of it.
+pub fn tier_slots(tier: gateway.limits.Tier, media: Option<Media>) -> f64 {
+    match media {
+        .None => tier.inflight_limit,
+        .Some(.Images) => tier.image_inflight_limit,
+        .Some(.Videos) => tier.video_inflight_limit,
+    }
+}
+
+/// Asks the window of a path for one request. `id` is a fresh UUID.
+pub fn window(s: gateway.limits.Settings, organization_id: str, key: str, limit: f64, now_ms: i64, id: str) -> gateway.limits.Admission {
+    gateway.limits.Admission { key: "rate_limit:org_path:$organization_id:$key", ..gateway.limits.rpm_admission(s, organization_id, limit, now_ms, id) }
+}
+
+/// Asks for a slot, held until [[gateway.limits.release_command]].
+pub fn slot(s: gateway.limits.Settings, organization_id: str, media: Option<Media>, limit: f64, now_ms: i64, id: str) -> gateway.limits.Admission {
+    let key: str = match media {
+        .None => "rate_limit:org_inflight:$organization_id",
+        .Some(.Images) => "rate_limit:org_inflight_images:$organization_id",
+        .Some(.Videos) => "rate_limit:org_inflight_videos:$organization_id",
+    }
+    gateway.limits.Admission { key, ..gateway.limits.inflight_admission(s, organization_id, limit, now_ms, id) }
+}
+
+/// The answer when the window of `path` is full.
+pub fn window_refusal(s: gateway.limits.Settings, path: str, limit: f64, oldest: Option<[u8]>, now_ms: i64) -> gateway.auth.Refusal {
+    let refusal = gateway.limits.rpm_refusal(s, limit, oldest, now_ms)
+    refusal.message = refusal.message.replace("/v1/chat/completions", path)
+    refusal.hit = .None
+    refusal
+}
+
+/// `renderConcurrencyLimit`.
+pub fn slot_refusal(limit: f64, media: Option<Media>, now_ms: i64) -> gateway.auth.Refusal {
+    let refusal = match media {
+        .None => gateway.limits.inflight_refusal(limit, now_ms),
+        .Some(.Images) => gateway.limits.image_inflight_refusal(limit, now_ms),
+        // One is free again when a video is done, minutes from now.
+        .Some(.Videos) => gateway.auth.Refusal {
+            status: 429,
+            message: "Too many concurrent video generations for this organization (limit: ${gateway.limits.number_text(limit)}). Retry shortly, or reduce the number of running video jobs. Limits rise with your trust tier.",
+            limited: .Some(gateway.limits.exhausted(.Concurrency, limit, 15.0, now_ms)),
+        },
+    }
+    refusal.hit = .None
+    refusal
+}
+
+/// `recordLimitHit`: counts a refusal for the statistics of the organization. `kind` is `rpm` or `concurrency`.
+pub fn hit_commands(organization_id: str, kind: str, key: str, now_ms: i64) -> Vec<Vec<str>> {
+    let commands = gateway.limits.limit_hit_commands(organization_id, kind, now_ms)
+    commands[0][2] = "c|$organization_id|$kind|$key"
+    commands
+}

@@ -1,0 +1,397 @@
+/// What is kept of a request that breaks the rules (`flagged-payload.ts`, `flagged-payload-crypto.ts`): its texts and
+/// calls as they are, and of pictures, recordings and files only hash, type and size, sealed for the people who may
+/// read it. [[gateway.safety_after]] decides whether.
+namespace gateway.flagged
+
+/// The most one payload has, and what is left of that for all around the messages.
+priv const MOST_BYTES: u64 = 1_048_576
+priv const ENVELOPE_BYTES: u64 = 256
+priv const MOST_URL: u64 = 2_048
+/// Base64 of this length without a break is no text any more.
+priv const MEDIA_UNITS: u64 = 512
+priv const MOST_SCRUBBED_LEVELS: u64 = 32
+priv const MOST_NATIVE_LEVELS: u64 = 8
+
+pub struct Payload {
+    pub json: str,
+    pub is_cut: bool,
+    pub images: u64,
+}
+
+// Pictures of the request
+
+/// How many pictures the messages have (`listRequestImages`), those in the blocks of Anthropic included.
+pub fn count_images(messages: gateway.value.Value) -> u64 {
+    let .List(list) = messages else { return 0 }
+    let n: u64 = 0
+    for message in list {
+        if gateway.value.get(message, "content") is .Some(.List(parts)) {
+            for part in parts { if gateway.value.says(part, "type", "image_url") || gateway.value.says(part, "type", "image") { n += 1 } }
+        }
+        if gateway.value.get(message, "anthropic_native_blocks") is .Some(blocks) { n += count_native(blocks, 0) }
+    }
+    n
+}
+
+priv fn count_native(value: gateway.value.Value, level: u64) -> u64 {
+    if level > MOST_NATIVE_LEVELS { return 0 }
+    let n: u64 = 0
+    match value {
+        .List(items) => for item in items { n += count_native(item, level + 1) },
+        .Object(fields) => {
+            if is_native_image(value) { return 1 }
+            for field in fields { n += count_native(field.value, level + 1) }
+        },
+        _ => {},
+    }
+    n
+}
+
+/// Where the bytes of a picture are.
+pub enum Source {
+    Url(str),
+    Data { base64: str, mime: str },
+}
+
+pub struct Loaded {
+    pub bytes: Vec<u8>,
+    pub mime: str,
+}
+
+/// The pictures of the messages in their order (`listRequestImages`).
+pub fn pictures_in(messages: gateway.value.Value) -> Vec<Source> {
+    let found: Vec<Source> = []
+    let .List(list) = messages else { return found }
+    for message in list {
+        if gateway.value.get(message, "content") is .Some(.List(parts)) {
+            for part in parts {
+                if gateway.value.says(part, "type", "image_url") && gateway.value.get(part, "image_url") is .Some(image) {
+                    found.push(.Url(text_or_empty(image, "url")))
+                } else if gateway.value.says(part, "type", "image") && gateway.value.get(part, "source") is .Some(source) {
+                    found.push(.Data { base64: text_or_empty(source, "data"), mime: text_or_empty(source, "media_type") })
+                }
+            }
+        }
+        if gateway.value.get(message, "anthropic_native_blocks") is .Some(blocks) { take_native(blocks, 0, mut found) }
+    }
+    found
+}
+
+priv fn take_native(value: gateway.value.Value, level: u64, mut found: Vec<Source>) {
+    if level > MOST_NATIVE_LEVELS { return }
+    match value {
+        .List(items) => for item in items { take_native(item, level + 1, mut found) },
+        .Object(fields) => {
+            if !is_native_image(value) {
+                for field in fields { take_native(field.value, level + 1, mut found) }
+                return
+            }
+            if gateway.value.get(value, "source") is .Some(source) {
+                if gateway.value.says(source, "type", "url") { found.push(.Url(text_or_empty(source, "url"))) } else {
+                    let mime = if gateway.value.text_at(source, "media_type") is .Some(named) { named.to_owned() } else { "application/octet-stream" }
+                    found.push(.Data { base64: text_or_empty(source, "data"), mime })
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Whether a URL holds its picture itself.
+pub fn is_inline(url: str) -> bool { std.bytes.eq_ignore_ascii_case(gateway.safety_text.trim_start(url), 0, 5, "data:") }
+
+/// Whether one also has a comma, without which there is nothing in it.
+pub fn is_data_url(url: str) -> bool { data_url(url) is .Some(_) }
+
+/// How many characters of the request it takes up.
+pub fn Source.inline_chars(s: Source) -> u64 {
+    match s {
+        .Url(url) => if is_inline(url) { url.len() } else { 0 },
+        .Data { base64, .. } => base64.len(),
+    }
+}
+
+/// The picture, if the request has it and it is one (`loadImageBytes` without the network).
+pub fn Source.bytes(s: Source) -> Option<Loaded> {
+    match s {
+        .Data { base64, mime } => .Some(Loaded { bytes: gateway.picture.decode_base64(base64), mime: mime.clone() }),
+        .Url(url) => {
+            let whole: [u8] = url
+            let found = gateway.contents.read_image(whole, gateway.contents.Limits { max_mb: 20.0 }) catch { gateway.contents.Refused { .. } => return .None }
+            let bytes = if found.encoded is .Some(text) { gateway.picture.decode_base64(text) } else { gateway.picture.decode_base64(whole[found.from..found.to]) }
+            .Some(Loaded { bytes, mime: found.mime.clone() })
+        },
+    }
+}
+
+pub fn is_native_image(value: gateway.value.Value) -> bool {
+    if !gateway.value.says(value, "type", "image") { return false }
+    let .Some(source) = gateway.value.get(value, "source") else { return false }
+    (gateway.value.says(source, "type", "url") && gateway.value.text_at(source, "url").is_some()) || (gateway.value.says(source, "type", "base64") && gateway.value.text_at(source, "data").is_some())
+}
+
+// What stands for them
+
+priv fn hash(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+priv fn hashed(bytes: [u8]) -> Vec<gateway.value.Field> {
+    [gateway.value.named("sha256", .Text(hash(bytes))), gateway.value.named("bytes", .Number(bytes.len().to_f64()))]
+}
+
+/// Hash and size of what the base64 stands for.
+priv fn of_base64(text: str) -> Vec<gateway.value.Field> { hashed(gateway.picture.decode_base64(text)) }
+
+/// A data URL taken apart: its type, whether the rest is base64, and where that begins.
+priv struct DataUrl {
+    mime: str,
+    is_base64: bool,
+    from: u64,
+}
+
+priv fn data_url(url: str) -> Option<DataUrl> {
+    let start = url.len() - gateway.safety_text.trim_start(url).len()
+    if start + 5 > url.len() || !std.bytes.eq_ignore_ascii_case(url, start, start + 5, "data:") { return .None }
+    let comma = std.bytes.find_byte(url, start + 5, url.len(), ',')
+    if comma >= url.len() { return .None }
+    let semicolon = std.bytes.find_byte(url, start + 5, comma, ';')
+    let options = std.text.ascii_lower_str(url[semicolon..comma].clone())
+    .Some(DataUrl { mime: url[(start + 5)..semicolon].clone(), is_base64: options.contains(";base64"), from: comma + 1 })
+}
+
+/// An address on the network without what may be secret in it, and the hash of the whole to find it by.
+priv fn of_remote(url: str) -> Vec<gateway.value.Field> {
+    let digest = hash(gateway.halves.joined(url))
+    let fields: Vec<gateway.value.Field> = []
+    if gateway.url.parse(url) is .Some(parsed) && (parsed.scheme == "https" || parsed.scheme == "http") {
+        let shown = "${parsed.origin()}${parsed.path}"
+        fields.push(gateway.value.named("url", .Text(gateway.halves.first_units(shown, MOST_URL))))
+    }
+    fields.push(gateway.value.named("urlSha256", .Text(digest)))
+    fields
+}
+
+/// `describeImageUrl` without its type.
+priv fn of_url(url: str) -> Vec<gateway.value.Field> {
+    let .Some(found) = data_url(url) else { return of_remote(url) }
+    let body: str = url[found.from..].clone()
+    let fields = if found.is_base64 { of_base64(body) } else { hashed(gateway.halves.joined(body)) }
+    if !found.mime.is_empty() { fields.push(gateway.value.named("mimeType", .Text(found.mime))) }
+    fields
+}
+
+priv fn typed(kind: str, move more: Vec<gateway.value.Field>) -> gateway.value.Value {
+    let fields: Vec<gateway.value.Field> = [gateway.value.named("type", .Text(kind.clone()))]
+    for field in move more { fields.push(field) }
+    .Object(fields)
+}
+
+priv fn text_or_empty(value: gateway.value.Value, key: str) -> str { if gateway.value.text_at(value, key) is .Some(text) { text.to_owned() } else { "" } }
+
+/// `describeMediaBlock`: what a block in the data of a tool stands for, if it is one of media.
+priv fn media_block(value: gateway.value.Value) -> Option<gateway.value.Value> {
+    if gateway.value.get(value, "image_url") is .Some(.Object(image)) && gateway.value.text_in(image, "url") is .Some(url) { return .Some(typed("image", of_url(url.to_owned()))) }
+    if gateway.value.get(value, "input_audio") is .Some(.Object(audio)) && gateway.value.text_in(audio, "data") is .Some(data) { return .Some(typed("audio", of_base64(data.to_owned()))) }
+    let .Some(source) = gateway.value.get(value, "source") else { return .None }
+    if !(source is .Object(_)) { return .None }
+    let kind = if gateway.value.says(value, "type", "image") { "image" } else { "file" }
+    if gateway.value.says(source, "type", "base64") && gateway.value.text_at(source, "data") is .Some(data) {
+        let fields: Vec<gateway.value.Field> = []
+        if gateway.value.text_at(source, "media_type") is .Some(mime) { fields.push(gateway.value.named("mimeType", .Text(mime.to_owned()))) }
+        for field in of_base64(data.to_owned()) { fields.push(field.clone()) }
+        return .Some(typed(kind, fields))
+    }
+    if gateway.value.says(source, "type", "url") && gateway.value.text_at(source, "url") is .Some(url) { return .Some(typed(kind, of_remote(url.to_owned()))) }
+    .None
+}
+
+/// Whether a text is nothing but base64, long enough for a file.
+priv fn is_long_base64(text: str) -> bool {
+    if text.len() < MEDIA_UNITS { return false }
+    let bytes = std.bytes.of_str(text)
+    let end = bytes.len()
+    while end > 0 && bytes.len() - end < 2 && bytes[end - 1] == '=' { end -= 1 }
+    for c in bytes[..end] {
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+/// `scrubNestedMedia`: the data of a tool, with media at any depth replaced.
+pub fn scrub(value: gateway.value.Value, level: u64 = 0) -> gateway.value.Value {
+    if value is .Text(text) {
+        if data_url(text) is .Some(_) { return typed("media", of_url(text)) }
+        if is_long_base64(text) { return typed("media", of_base64(text)) }
+        return value.clone()
+    }
+    if level >= MOST_SCRUBBED_LEVELS { return .Text("[nested too deep]") }
+    match value {
+        .List(items) => {
+            let list: Vec<gateway.value.Value> = []
+            for item in items { list.push(scrub(item, level + 1)) }
+            .List(list)
+        },
+        .Object(fields) => {
+            if media_block(value) is .Some(block) { return block }
+            let kept: Vec<gateway.value.Field> = []
+            for field in fields { kept.push(gateway.value.Field { key: field.key.clone(), value: scrub(field.value, level + 1) }) }
+            .Object(kept)
+        },
+        _ => value.clone(),
+    }
+}
+
+/// `scrubJsonText`: the same for a text that may be JSON.
+priv fn scrub_text(text: str) -> str {
+    let parsed: gateway.value.Value = gateway.value.parse_again(text) catch { std.json.Bad { .. } => .Undefined }
+    let scrubbed = if parsed is .Object(_) | .List(_) { scrub(parsed) } else { scrub(.Text(text.clone())) }
+    if scrubbed is .Text(plain) { plain.clone() } else { gateway.value.to_json(scrubbed).into_str_lossy() }
+}
+
+/// `describePart`.
+priv fn part_of(part: gateway.value.Value) -> gateway.value.Value {
+    let kind = text_or_empty(part, "type")
+    let inner = gateway.value.or_undefined(gateway.value.get(part, kind))
+    match kind {
+        "text" => typed("text", [gateway.value.named("text", gateway.value.or_undefined(gateway.value.get(part, "text")))]),
+        "image_url" => typed("image", of_url(text_or_empty(inner, "url"))),
+        "image" => {
+            let source = gateway.value.or_undefined(gateway.value.get(part, "source"))
+            let fields: Vec<gateway.value.Field> = [gateway.value.named("mimeType", gateway.value.or_undefined(gateway.value.get(source, "media_type")))]
+            for field in of_base64(text_or_empty(source, "data")) { fields.push(field.clone()) }
+            typed("image", fields)
+        },
+        "input_audio" => {
+            let fields: Vec<gateway.value.Field> = [gateway.value.named("mimeType", .Text("audio/${text_or_empty(inner, "format")}"))]
+            for field in of_base64(text_or_empty(inner, "data")) { fields.push(field.clone()) }
+            typed("audio", fields)
+        },
+        "file" => {
+            let fields: Vec<gateway.value.Field> = []
+            let name = text_or_empty(inner, "filename")
+            if !name.is_empty() { fields.push(gateway.value.named("filename", .Text(name))) }
+            let id = text_or_empty(inner, "file_id")
+            if !id.is_empty() { fields.push(gateway.value.named("fileId", .Text(id))) }
+            let data = text_or_empty(inner, "file_data")
+            if !data.is_empty() { for field in of_url(if data_url(data) is .Some(_) { data } else { "data:;base64,$data" }) { fields.push(field.clone()) } }
+            typed("file", fields)
+        },
+        "tool_use" => typed("tool_use", [
+            gateway.value.named("name", gateway.value.or_undefined(gateway.value.get(part, "name"))),
+            gateway.value.named("input", scrub(gateway.value.or_undefined(gateway.value.get(part, "input")))),
+        ]),
+        "tool_result" => {
+            let content = gateway.value.or_undefined(gateway.value.get(part, "content"))
+            typed("tool_result", [gateway.value.named("content", if content is .Text(text) { .Text(scrub_text(text)) } else { scrub(content) })])
+        },
+        _ => typed("other", [gateway.value.named("originalType", .Text(if gateway.value.get(part, "type").is_some() { kind } else { "undefined" }))]),
+    }
+}
+
+/// `describeMessage`.
+priv fn message_of(message: gateway.value.Value) -> gateway.value.Value {
+    let fields: Vec<gateway.value.Field> = [gateway.value.named("role", gateway.value.or_undefined(gateway.value.get(message, "role")))]
+    let name = text_or_empty(message, "name")
+    if !name.is_empty() { fields.push(gateway.value.named("name", .Text(name))) }
+    let content: gateway.value.Value = match gateway.value.or_undefined(gateway.value.get(message, "content")) {
+        .Text(text) => .Text(if gateway.value.says(message, "role", "tool") { scrub_text(text) } else { text }),
+        .List(parts) => {
+            let list: Vec<gateway.value.Value> = []
+            for part in parts { list.push(part_of(part)) }
+            .List(list)
+        },
+        _ => .List([]),
+    }
+    fields.push(gateway.value.named("content", content))
+    if gateway.value.get(message, "tool_calls") is .Some(.List(calls)) && !calls.is_empty() {
+        let list: Vec<gateway.value.Value> = []
+        for call in calls {
+            let asked = gateway.value.or_undefined(gateway.value.get(call, "function"))
+            list.push(.Object([
+                gateway.value.named("name", gateway.value.or_undefined(gateway.value.get(asked, "name"))),
+                gateway.value.named("arguments", .Text(scrub_text(text_or_empty(asked, "arguments")))),
+            ]))
+        }
+        fields.push(gateway.value.named("toolCalls", .List(list)))
+    }
+    .Object(fields)
+}
+
+// The payload
+
+/// `buildFlaggedPayload`: the newest messages that fit. One that does not fit alone is cut.
+pub fn build(messages: gateway.value.Value, most: u64 = MOST_BYTES) -> Payload {
+    let images = count_images(messages)
+    let .List(list) = messages else { return Payload { json: wrapped([], 0), is_cut: false, images } }
+    let budget = most.saturating_sub(ENVELOPE_BYTES)
+    let kept: Vec<std.bytes.Bytes> = []
+    let newest: gateway.value.Value = .Undefined
+    let total: u64 = 0
+    for i in 1..=list.len() {
+        let described = message_of(list[list.len() - i])
+        let json = gateway.value.to_json(described)
+        let size = json.len() + 1
+        if !kept.is_empty() && total + size > budget { break }
+        total += size
+        if kept.is_empty() { newest = described }
+        kept.push(json)
+    }
+    let dropped = list.len() - kept.len()
+    if total <= budget { return Payload { json: wrapped(kept, dropped), is_cut: dropped > 0, images } }
+    let cut = budget
+    loop {
+        let start = std.text.from_utf8_lossy(kept[0].view_of()[..std.num.min(cut, kept[0].len())])
+        let part = gateway.value.to_json(.Object([gateway.value.named("role", gateway.value.or_undefined(gateway.value.get(newest, "role"))), gateway.value.named("content", .Text(start))]))
+        let json = wrapped([part], dropped)
+        if json.len() <= most || cut == 0 { return Payload { json, is_cut: true, images } }
+        cut = (cut.to_f64() * 0.8).floor().to_u64()
+    }
+}
+
+/// `messages` as JSON, newest first.
+priv fn wrapped(messages: Vec<std.bytes.Bytes>, dropped: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":1,\"messages\":[")
+    for i in 1..=messages.len() {
+        if i > 1 { out.push_byte(',') }
+        out.push_bytes(messages[messages.len() - i])
+    }
+    out.push_str("],\"droppedMessages\":$dropped}")
+    out.into_str_lossy()
+}
+
+// The seal
+
+priv const SEAL_INFO: str = "content-filter-flagged-payload:v1"
+priv const KEY_ID_INFO: str = "gateway-secret-key-id:v1"
+
+priv fn derived(secret: str, info: str, bytes: u64) -> Option<Vec<u8>> {
+    let prk = std.crypto.hkdf_sha256_extract(b"", secret)
+    let key = std.crypto.hkdf_sha256_expand(prk, info, bytes) catch { _ => return .None }
+    .Some(move key)
+}
+
+/// `encryptFlaggedPayload`: AES-256-GCM with the current secret, which only opens for this row of this organization.
+pub fn seal(plain: str, row_id: str, organization_id: str, secret: str, nonce: [u8; 12]) -> Option<str> {
+    sealed("llmgw:cfp1", SEAL_INFO, "content_filter_flagged_payload|$row_id|$organization_id", plain, secret, nonce)
+}
+
+/// `encryptFlaggedPayloadImages`.
+pub fn seal_files(plain: str, row_id: str, organization_id: str, secret: str, nonce: [u8; 12]) -> Option<str> {
+    sealed("llmgw:cfp1", SEAL_INFO, "content_filter_flagged_payload_images|$row_id|$organization_id", plain, secret, nonce)
+}
+
+/// `encryptProviderKey`: the same for a key or token, which [[gateway.credentials.open]] and the worker read.
+pub fn seal_key(plain: str, row_id: str, organization_id: str, secret: str, nonce: [u8; 12]) -> Option<str> {
+    sealed("llmgw:v2", "provider-key-token:v1", "provider_key|$row_id|$organization_id", plain, secret, nonce)
+}
+
+priv fn sealed(prefix: str, info: str, bound_to: str, plain: str, secret: str, nonce: [u8; 12]) -> Option<str> {
+    let .Some(key) = derived(secret, info, 32) else { return .None }
+    let .Some(key_id) = derived(secret, KEY_ID_INFO, 4) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(plain.len() + 16)
+    std.crypto.aes_gcm_seal(key, nonce, bound_to, plain, mut out) catch { _ => return .None }
+    if out.len() < 16 { return .None }
+    let text = std.enc.base64_str(out.view_of()[..(out.len() - 16)], .UrlNoPad)
+    let tag = std.enc.base64_str(out.view_of()[(out.len() - 16)..], .UrlNoPad)
+    .Some("$prefix:${std.enc.hex_str(key_id)}:${std.enc.base64_str(nonce, .UrlNoPad)}:$text:$tag")
+}

@@ -1,0 +1,1207 @@
+/// The row a request leaves on the log queue: what `createLogEntry`, `insertLogEntry` (chat.ts),
+/// `writeClientErrorLog` (client-error-log.ts) and `insertLog` (apps/gateway/src/lib/logs.ts) build
+/// and `JSON.stringify` prints.
+///
+/// TypeScript spreads objects over each other, so every way a request can end has a key order of its
+/// own: [[push]] for answers, [[push_canceled]], [[push_attempt]] for a provider that failed, and for
+/// requests no provider got [[push_rejection]] and [[push_client_error]].
+namespace gateway.log_entry
+
+/// `errorDetails`: why a request failed.
+pub struct Failure {
+    pub status_code: u64,
+    pub status_text: view str,
+    pub response_text: view str,
+    pub cause: Option<view str> = .None,
+    /// The provider's own message, which only a whole answer with a `client_error` status carries.
+    pub message: Option<view str> = .None,
+}
+
+/// What only some rows have. Everything that ends in `_json` is JSON as it goes into the row.
+@derive(Copy)
+pub struct Extras {
+    /// `log.api_origin`: the endpoint the client called, which made a chat of its request. `chat-completions` when `None`.
+    pub api_origin: Option<view str> = .None,
+    /// The session of an end user, and the wallet that pays instead of the organization.
+    pub end_user_session_id: Option<view str> = .None,
+    pub end_customer_wallet_id: Option<view str> = .None,
+    /// `eu` in the gateway of the EU, whose rows are never retained.
+    pub gateway_region: Option<view str> = .None,
+    /// The settings of an image, as [[gateway.log_row]] picks them.
+    pub image_config_json: Option<view str> = .None,
+    /// What went in and out, for a caller that sent `x-debug: true`. Only logged for one that is retained.
+    pub raw_request_json: Option<view str> = .None,
+    pub raw_response_json: Option<view str> = .None,
+    pub upstream_request_json: Option<view str> = .None,
+    pub upstream_response_json: Option<view str> = .None,
+    pub plugins_json: Option<view str> = .None,
+    /// What the content filter answered and what was made of it. `is_filtered` marks a row it had a say in.
+    pub filter_response_json: Option<view str> = .None,
+    pub filter_evaluation_json: Option<view str> = .None,
+    pub is_filtered: bool = false,
+    /// The filter is still at it. The row ends where `insertLog` takes over, and has places for what is still to come.
+    pub is_judged_later: bool = false,
+    /// The id was there before the row, which puts it further to the front.
+    pub has_id: bool = false,
+    /// The managed prompt it was made of.
+    pub prompt: Option<view gateway.prompts.Applied> = .None,
+}
+
+/// One row about a request some provider got. Text is borrowed; `None` prints as `null` unless a
+/// field says otherwise.
+pub struct Entry {
+    pub streamed: bool,
+    /// The caller went away before the stream ended. Implies the finish reason `canceled`.
+    pub canceled: bool = false,
+    /// Whether the organization keeps payloads (`retentionLevel` is `retain`).
+    pub retain: bool,
+    pub id: view str,
+    pub request_id: view str,
+    /// `None` for a provider that takes no id of ours; its own is not logged either.
+    pub upstream_client_request_id: Option<view str> = .None,
+    pub upstream_request_id: Option<view str> = .None,
+    /// `flex` or `priority`, as asked for and as served.
+    pub requested_service_tier: Option<view str> = .None,
+    pub used_service_tier: Option<view str> = .None,
+    /// Left out of the row when `None`: only the last row of a request `auto` decided about has one,
+    /// and only if [[gateway.costs.has_baseline]].
+    pub baseline: Option<view gateway.costs.Baseline> = .None,
+    pub organization_id: view str,
+    pub project_id: view str,
+    pub api_key_id: view str,
+    /// Whether the organization's own provider key paid (`usedMode` is `api-keys`).
+    pub own_key: bool = false,
+    /// The row of `provider_key` whose token was sent, be it the organization's or a managed one.
+    pub provider_key_id: Option<view str> = .None,
+    /// `provider/model`, with `:region` if there is one.
+    pub used_model: view str,
+    /// The upstream's name for the model.
+    pub used_model_mapping: view str,
+    pub used_provider: view str,
+    /// `model` as the caller sent it.
+    pub requested_model: view str,
+    /// Left out of the row when `None`: the caller named no provider.
+    pub requested_provider: Option<view str> = .None,
+    /// `JSON.stringify(messages)`.
+    pub messages_json: view str,
+    /// The request's `tools` and `tool_choice`, and the calls the model made, as JSON.
+    pub tools_json: Option<view str> = .None,
+    pub tool_choice_json: Option<view str> = .None,
+    pub tool_results_json: Option<view str> = .None,
+    pub temperature: Option<f64> = .None,
+    pub max_tokens: Option<f64> = .None,
+    pub top_p: Option<f64> = .None,
+    pub frequency_penalty: Option<f64> = .None,
+    pub presence_penalty: Option<f64> = .None,
+    pub reasoning_effort: Option<view str> = .None,
+    pub reasoning_max_tokens: Option<f64> = .None,
+    pub effort: Option<view str> = .None,
+    pub response_format_json: Option<view str> = .None,
+    /// `project.mode`.
+    pub project_mode: view str,
+    /// `normalizeLogSource` of the `x-source` header.
+    pub source: Option<view str> = .None,
+    /// The `x-llmgateway-*` headers without that prefix, as a JSON object; `None` without any.
+    pub custom_headers_json: Option<view str> = .None,
+    /// The caller's `safety_identifier`, else its `user`.
+    pub safety_identifier: Option<view str> = .None,
+    pub session_id: Option<view str> = .None,
+    /// `routingMetadata` as JSON.
+    pub routing_json: view str,
+    /// `pluginResults` as JSON, for an answer whose JSON was repaired.
+    pub plugin_results_json: Option<view str> = .None,
+    pub trace_id: Option<view str> = .None,
+    pub user_agent: Option<view str> = .None,
+    pub duration_ms: i64,
+    pub time_to_first_token_ms: Option<i64> = .None,
+    pub time_to_first_reasoning_token_ms: Option<i64> = .None,
+    /// UTF-16 length of the content when streamed. Otherwise the upstream's `Content-Length`, or the
+    /// UTF-16 length of its body when it sent no such header, as it is of an error's body.
+    pub response_size: u64,
+    pub content: view str,
+    /// What the model thought. A stream logs none as null, a whole answer an empty one as it is.
+    pub reasoning: Option<view str> = .None,
+    /// As the provider spelled it. Ignored for a canceled or failed request.
+    pub finish_reason: Option<view str>,
+    /// What the finish reason means, if it was read from another API or another reason than the row
+    /// shows; else it follows from the reason and `used_provider`.
+    pub unified: Option<view str> = .None,
+    /// Counts and costs from [[gateway.costs.settle]], waived for a failed request.
+    pub settled: view gateway.costs.Settled,
+    /// Why the answer counts as failed although the provider answered 200, or why an attempt failed.
+    pub failure: Option<Failure> = .None,
+    /// `errorDetails` as JSON, instead of `failure`.
+    pub error_details_json: Option<view str> = .None,
+    /// The finish reason of a failed answer, if it is not `upstream_error`.
+    pub failed_as: Option<view str> = .None,
+    /// What really happened, when `failure` hides it because nobody may learn who the provider is.
+    /// Left out of the row when `None`.
+    pub hidden_failure: Option<Failure> = .None,
+    /// The same as JSON, instead of `hidden_failure`.
+    pub hidden_details_json: Option<view str> = .None,
+    /// Where the deployment runs, from the catalogue.
+    pub inference_location: Option<view str> = .None,
+    pub carrier: gateway.discounts.Snapshot = gateway.discounts.Snapshot {},
+    pub extras: Extras = Extras {},
+    pub enqueued_at_ms: i64,
+}
+
+/// How far an attempt got that ended without an answer to show. Each kind lists other costs.
+@derive(Copy, Eq)
+pub enum Stage {
+    /// It timed out or could not connect, or the first event of its stream reported an error.
+    Opening
+    /// The provider answered with an error status.
+    Status
+    /// A whole answer broke off or was no JSON. TypeScript never tries again after that.
+    Body
+}
+
+/// What a row says about a failed attempt besides its [[Entry]].
+@derive(Copy)
+pub struct Attempt {
+    pub stage: Stage,
+    /// `upstream_error`, `gateway_error`, `client_error` or `content_filter`. The last is no error,
+    /// has no `failure`, and with a `Status` it costs what `settled` holds
+    /// ([[gateway.costs.refused]]).
+    pub finish_reason: view str,
+    /// The id of the request's last row if the request goes on with another attempt.
+    pub retried_by: Option<view str> = .None,
+}
+
+/// One row about a request the gateway refused before any provider got it.
+pub struct Rejection {
+    /// Whether the organization keeps payloads.
+    pub retain: bool,
+    pub id: view str,
+    pub request_id: view str,
+    pub organization_id: view str,
+    pub project_id: view str,
+    pub api_key_id: view str,
+    pub requested_model: view str,
+    /// Left out of the row when `None`.
+    pub requested_provider: Option<view str> = .None,
+    pub messages_json: view str,
+    pub tools_json: Option<view str> = .None,
+    pub tool_choice_json: Option<view str> = .None,
+    pub temperature: Option<f64> = .None,
+    pub max_tokens: Option<f64> = .None,
+    pub top_p: Option<f64> = .None,
+    pub frequency_penalty: Option<f64> = .None,
+    pub presence_penalty: Option<f64> = .None,
+    pub reasoning_effort: Option<view str> = .None,
+    pub reasoning_max_tokens: Option<f64> = .None,
+    pub effort: Option<view str> = .None,
+    pub response_format_json: Option<view str> = .None,
+    pub project_mode: view str,
+    pub source: Option<view str> = .None,
+    pub custom_headers_json: Option<view str> = .None,
+    /// Not logged by [[push_rejection]].
+    pub safety_identifier: Option<view str> = .None,
+    pub session_id: Option<view str> = .None,
+    /// `flex` or `priority`, as asked for. Not logged by [[push_client_error]].
+    pub requested_service_tier: Option<view str> = .None,
+    pub trace_id: Option<view str> = .None,
+    pub user_agent: Option<view str> = .None,
+    pub streamed: bool = false,
+    pub status_code: u64,
+    /// `Bad Request` when `None`. [[push_client_error]] goes by the status instead.
+    pub status_text: Option<view str> = .None,
+    pub response_text: view str,
+    pub cause: view str,
+    /// `gateway_error`, or `client_error` when `None`.
+    pub finish_reason: Option<view str> = .None,
+    /// `account_disabled`, `account_review` or another one the caller decided on; else it follows from
+    /// the status.
+    pub error_category: Option<view str> = .None,
+    pub inference_location: Option<view str> = .None,
+    pub carrier: gateway.discounts.Snapshot = gateway.discounts.Snapshot {},
+    pub extras: Extras = Extras {},
+    /// It is one model of several. [[push_client_error]] names no used model then.
+    pub is_of_chain: bool = false,
+    /// Which provider would have got it, when that was settled. Only [[push_unsent]] logs that.
+    pub used: Option<Used> = .None,
+    pub enqueued_at_ms: i64,
+}
+
+/// The provider and what it calls the model.
+pub struct Used {
+    pub provider: view str,
+    pub model: view str,
+    /// What the caller may see of the error of a provider nobody is told of.
+    pub shown_details_json: Option<view str> = .None,
+}
+
+/// `MAX_INDEXED_LENGTH`: what a column with an index takes.
+priv const MAX_NAME: u64 = 512
+
+/// `MAX_ERROR_TEXT_LENGTH`.
+priv const MAX_ERROR_TEXT: u64 = 10_000
+
+/// `MAX_FINISH_REASON_LENGTH`.
+priv const MAX_FINISH_REASON: u64 = 512
+
+/// What a provider gives as its reason can be any text, with half a character in it too.
+priv fn push_reason(mut out: std.bytes.Bytes, reason: Option<view str>) {
+    let .Some(text) = reason else {
+        out.push_str("null")
+        return
+    }
+    if gateway.halves.has_stand_ins(text) {
+        push_start(mut out, gateway.halves.joined(text), MAX_FINISH_REASON, "")
+    } else {
+        push_start(mut out, text, MAX_FINISH_REASON, "")
+    }
+}
+
+/// Appends the row of a request the provider answered, or whose stream broke or was left.
+pub fn push(mut out: std.bytes.Bytes, e: Entry) {
+    let failed = e.failure.is_some() || e.error_details_json.is_some()
+    push_request(mut out, e, !e.retain)
+    out.push_str(",\"timeToFirstToken\":")
+    if e.time_to_first_token_ms is .Some(ms) { out.push_i64(ms) } else { out.push_str("null") }
+    out.push_str(",\"timeToFirstReasoningToken\":")
+    if e.time_to_first_reasoning_token_ms is .Some(ms) { out.push_i64(ms) } else { out.push_str("null") }
+    out.push_str(",\"responseSize\":")
+    out.push_u64(e.response_size)
+    out.push_str(",\"content\":")
+    if e.retain && (e.streamed || !e.content.is_empty()) {
+        gateway.js.push_str(mut out, e.content)
+    } else {
+        out.push_str("null")
+    }
+    let reason: Option<view str> = if failed {
+        .Some(e.failed_as ?? "upstream_error")
+    } else if e.canceled {
+        .Some("canceled")
+    } else {
+        e.finish_reason
+    }
+    push_text(mut out, ",\"reasoningContent\":", if e.retain { e.reasoning } else { .None })
+    out.push_str(",\"finishReason\":")
+    push_reason(mut out, reason)
+    let known: Option<view str> = if failed || e.canceled { .None } else { e.unified }
+    text_field(mut out, ",\"unifiedFinishReason\":", known ?? unified_finish_reason(reason ?? "", e.used_provider))
+    push_outcome(mut out, e, failed)
+    push_costs(mut out, e.settled.costs)
+    push_origin(mut out, e)
+    push_hidden(mut out, e, is_rejected(reason ?? ""))
+    push_text(mut out, ",\"errorCategory\":", if failed { .Some(category(reason ?? "", e.used_provider, failed_status(e))) } else { .None })
+    push_end(mut out, e)
+}
+
+/// Appends the row of a request whose caller left before the provider answered. Only the prompt is
+/// billed, and TypeScript writes this row with fewer fields and in an order of its own. When canceled
+/// requests are not billed at all, `settled` holds no counts and no costs, and only that nothing was
+/// answered when no provider was asked.
+pub fn push_canceled(mut out: std.bytes.Bytes, e: Entry) {
+    let costs = e.settled.costs
+    push_request(mut out, e, true)
+    out.push_str(",\"timeToFirstToken\":null,\"timeToFirstReasoningToken\":null,\"responseSize\":0,\"content\":null")
+    out.push_str(",\"reasoningContent\":null,\"finishReason\":\"canceled\"")
+    let usage = e.settled.usage
+    let prompt: Option<u64> = if costs.prompt_tokens is .Some(_) { costs.prompt_tokens } else { usage.prompt_tokens }
+    push_count(mut out, ",\"promptTokens\":", prompt)
+    push_count(mut out, ",\"completionTokens\":", if prompt is .Some(_) || usage.completion_tokens is .Some(_) { .Some(0) } else { .None })
+    push_count(mut out, ",\"totalTokens\":", prompt)
+    out.push_str(",\"reasoningTokens\":null")
+    push_count(mut out, ",\"cachedTokens\":", usage.cached_tokens)
+    push_count(mut out, ",\"cacheWriteTokens\":", usage.cache_write_tokens)
+    push_count(mut out, ",\"cacheWrite1hTokens\":", usage.cache_write_1h_tokens)
+    out.push_str(",\"hasError\":false")
+    out.push_str(if e.streamed { ",\"streamed\":true" } else { ",\"streamed\":false" })
+    out.push_str(",\"canceled\":true,\"errorDetails\":null")
+    push_number(mut out, ",\"inputCost\":", costs.input)
+    push_number(mut out, ",\"outputCost\":", costs.output)
+    push_number(mut out, ",\"cachedInputCost\":", costs.cached_input)
+    push_number(mut out, ",\"cacheWriteInputCost\":", costs.cache_write_input)
+    push_number(mut out, ",\"requestCost\":", costs.request)
+    push_number(mut out, ",\"webSearchCost\":", costs.web_search)
+    push_media(mut out, costs)
+    push_number(mut out, ",\"cost\":", costs.total)
+    out.push_str(if costs.estimated { ",\"estimatedCost\":true" } else { ",\"estimatedCost\":false" })
+    push_pricing(mut out, costs)
+    text_field(mut out, ",\"dataStorageCost\":", costs.data_storage)
+    push_origin(mut out, e)
+    out.push_str(",\"unifiedFinishReason\":\"canceled\",\"errorCategory\":null")
+    push_end(mut out, e)
+}
+
+/// Appends the row of a provider that failed. The caller either gets the error or never hears of it
+/// because the request goes on elsewhere.
+pub fn push_attempt(mut out: std.bytes.Bytes, e: Entry, a: Attempt) {
+    let filtered = a.finish_reason == "content_filter"
+    let billed = filtered && a.stage == .Status
+    push_request(mut out, e, true)
+    out.push_str(",\"timeToFirstToken\":null,\"timeToFirstReasoningToken\":null,\"responseSize\":")
+    out.push_u64(e.response_size)
+    out.push_str(",\"content\":null,\"reasoningContent\":null")
+    text_field(mut out, ",\"finishReason\":", a.finish_reason)
+    let prompt: Option<u64> = if billed { e.settled.usage.prompt_tokens } else { .None }
+    push_count(mut out, ",\"promptTokens\":", prompt)
+    out.push_str(",\"completionTokens\":null")
+    push_count(mut out, ",\"totalTokens\":", prompt)
+    out.push_str(",\"reasoningTokens\":null,\"cachedTokens\":null")
+    out.push_str(if filtered { ",\"hasError\":false" } else { ",\"hasError\":true" })
+    out.push_str(if e.streamed { ",\"streamed\":true" } else { ",\"streamed\":false" })
+    out.push_str(",\"canceled\":false")
+    push_details(mut out, e, is_rejected(a.finish_reason))
+    if a.stage == .Status {
+        let none = gateway.types.Costs {}
+        push_fee(mut out, if billed { e.settled.costs } else { none }, e.streamed)
+    } else {
+        out.push_str(",\"cachedInputCost\":null,\"requestCost\":null,\"webSearchCost\":null")
+        out.push_str(",\"imageInputTokens\":null,\"imageOutputTokens\":null,\"imageInputCost\":null,\"imageOutputCost\":null")
+        if !e.streamed { out.push_str(",\"estimatedCost\":false") }
+        out.push_str(",\"discount\":null")
+    }
+    out.push_str(",\"dataStorageCost\":\"0\",\"cached\":false,\"toolResults\":null")
+    if a.stage != .Body {
+        out.push_str(if a.retried_by.is_some() { ",\"retried\":true" } else { ",\"retried\":false" })
+        push_text(mut out, ",\"retriedByLogId\":", a.retried_by)
+    }
+    push_context(mut out, e)
+    if !e.retain { out.push_str(",\"responsesApiData\":null") }
+    push_place(mut out, e.extras, e.inference_location)
+    push_hidden(mut out, e, is_rejected(a.finish_reason))
+    text_field(mut out, ",\"unifiedFinishReason\":", unified_finish_reason(a.finish_reason, e.used_provider))
+    push_text(mut out, ",\"errorCategory\":", if filtered { .None } else { .Some(category(a.finish_reason, e.used_provider, failed_status(e))) })
+    push_end(mut out, e)
+}
+
+/// Appends the row of a request the response cache had the answer to. It costs nothing, and `e.settled` still says what was
+/// counted. A whole answer has its counts as the numbers they were kept as.
+pub fn push_replayed(mut out: std.bytes.Bytes, e: Entry, content: Option<view str>) {
+    let costs = e.settled.costs
+    let usage = e.settled.usage
+    let meaning = e.unified ?? "unknown"
+    let has_failed = is_rejected(meaning) || meaning == "upstream_error"
+    push_request(mut out, e, true)
+    out.push_str(",\"timeToFirstToken\":null,\"timeToFirstReasoningToken\":null,\"responseSize\":")
+    out.push_u64(e.response_size)
+    push_text(mut out, ",\"content\":", if e.retain { content } else { .None })
+    push_text(mut out, ",\"reasoningContent\":", if e.retain { e.reasoning } else { .None })
+    out.push_str(",\"finishReason\":")
+    push_reason(mut out, e.finish_reason)
+    if !e.streamed { text_field(mut out, ",\"unifiedFinishReason\":", meaning) }
+    push_count(mut out, ",\"promptTokens\":", usage.prompt_tokens)
+    push_kept_count(mut out, ",\"completionTokens\":", usage.completion_tokens, e.streamed)
+    push_kept_count(mut out, ",\"totalTokens\":", usage.total_tokens, e.streamed)
+    push_kept_count(mut out, ",\"reasoningTokens\":", usage.reasoning_tokens, e.streamed)
+    push_kept_count(mut out, ",\"cachedTokens\":", usage.cached_tokens, e.streamed)
+    push_count(mut out, ",\"cacheWriteTokens\":", usage.cache_write_tokens)
+    push_count(mut out, ",\"cacheWrite5mTokens\":", usage.cache_write_5m_tokens)
+    push_count(mut out, ",\"cacheWrite1hTokens\":", usage.cache_write_1h_tokens)
+    out.push_str(if has_failed { ",\"hasError\":true" } else { ",\"hasError\":false" })
+    out.push_str(if e.streamed { ",\"streamed\":true" } else { ",\"streamed\":false" })
+    out.push_str(",\"canceled\":false,\"errorDetails\":null,\"inputCost\":0,\"outputCost\":0,\"cachedInputCost\":0,\"cacheWriteInputCost\":0")
+    out.push_str(",\"requestCost\":0,\"webSearchCost\":0")
+    push_count_text(mut out, ",\"imageInputTokens\":", costs.image_input_tokens)
+    push_count_text(mut out, ",\"imageOutputTokens\":", costs.image_output_tokens)
+    out.push_str(",\"imageInputCost\":0,\"imageOutputCost\":0")
+    push_count_text(mut out, ",\"audioInputTokens\":", costs.audio_input_tokens)
+    out.push_str(",\"audioInputCost\":0,\"cost\":0")
+    out.push_str(if costs.estimated { ",\"estimatedCost\":true" } else { ",\"estimatedCost\":false" })
+    push_pricing(mut out, costs)
+    out.push_str(",\"dataStorageCost\":\"0\",\"cached\":true")
+    push_tooling(mut out, ",\"toolResults\":", if e.retain { e.tool_results_json } else { .None }, true)
+    push_context(mut out, e)
+    if !e.retain { out.push_str(",\"responsesApiData\":null") }
+    push_place(mut out, e.extras, e.inference_location)
+    if e.streamed { text_field(mut out, ",\"unifiedFinishReason\":", meaning) }
+    push_text(mut out, ",\"errorCategory\":", if has_failed { .Some(category(e.finish_reason ?? "", e.used_provider, 0)) } else { .None })
+    push_end(mut out, e)
+}
+
+priv fn push_kept_count(mut out: std.bytes.Bytes, key: str, count: Option<u64>, is_text: bool) {
+    if is_text {
+        push_count(mut out, key, count)
+        return
+    }
+    out.push_str(key)
+    if count is .Some(n) { out.push_u64(n) } else { out.push_str("null") }
+}
+
+/// Appends the row of a request the content filter blocked. No provider was asked, though the one it was meant for is named.
+pub fn push_blocked(mut out: std.bytes.Bytes, e: Entry, message: str) {
+    out.push_byte('{')
+    push_base(mut out, Base { routing_json: .None, reasoning_effort: .None, provider_key_id: .None, own_key: false, ..base(e, true) })
+    if e.extras.has_id { text_field(mut out, ",\"id\":", e.id) }
+    if e.retain { text_field(mut out, ",\"content\":", message) } else { out.push_str(",\"content\":null") }
+    out.push_str(",\"responseSize\":")
+    out.push_u64(gateway.js.utf16_len(message))
+    out.push_str(",\"finishReason\":\"llmgateway_content_filter\",\"unifiedFinishReason\":\"content_filter\",\"internalContentFilter\":true")
+    out.push_str(",\"promptTokens\":null,\"completionTokens\":null,\"totalTokens\":null,\"reasoningTokens\":null,\"cachedTokens\":null,\"hasError\":false")
+    out.push_str(if e.streamed { ",\"streamed\":true" } else { ",\"streamed\":false" })
+    out.push_str(",\"canceled\":false,\"errorDetails\":null,\"duration\":0,\"timeToFirstToken\":null")
+    out.push_str(",\"inputCost\":0,\"outputCost\":0,\"cachedInputCost\":0,\"requestCost\":0,\"webSearchCost\":0")
+    out.push_str(",\"imageInputTokens\":null,\"imageOutputTokens\":null,\"imageInputCost\":null,\"imageOutputCost\":null")
+    out.push_str(",\"cost\":0,\"estimatedCost\":false,\"discount\":null,\"pricingTier\":null,\"dataStorageCost\":\"0\"")
+    if e.extras.is_judged_later && !e.extras.has_id { text_field(mut out, ",\"id\":", e.id) }
+    push_text(mut out, ",\"sessionId\":", e.session_id)
+    push_prompt(mut out, e.extras)
+    push_json(mut out, ",\"gatewayContentFilterEvaluation\":", e.extras.filter_evaluation_json)
+    if e.extras.is_judged_later {
+        out.push_byte('}')
+        return
+    }
+    if !e.retain { out.push_str(",\"reasoningContent\":null,\"toolResults\":null,\"responsesApiData\":null") }
+    push_place(mut out, e.extras, e.inference_location)
+    out.push_str(",\"errorCategory\":\"guardrail\"")
+    push_carrier(mut out, e.carrier)
+    if !e.extras.has_id { text_field(mut out, ",\"id\":", e.id) }
+    push_time(mut out, e.enqueued_at_ms)
+}
+
+/// Appends the row of a request chat.ts refused itself (`logGatewayRejection`): its parameters were
+/// read, but no provider was asked.
+pub fn push_rejection(mut out: std.bytes.Bytes, r: Rejection) {
+    out.push_byte('{')
+    push_base(mut out, base_of(r, .None))
+    if r.extras.has_id { text_field(mut out, ",\"id\":", r.id) }
+    push_text(mut out, ",\"sessionId\":", r.session_id)
+    push_refusal(mut out, r, failure_of(r, r.status_text ?? "Bad Request"))
+    push_text(mut out, ",\"requestedServiceTier\":", r.requested_service_tier)
+    out.push_str(",\"usedServiceTier\":null,\"dataStorageCost\":\"0\"")
+    push_refused_end(mut out, r)
+}
+
+/// Appends the row of a request that has something in it the provider's API cannot be sent, such as a picture its host
+/// does not hand out. Everything was settled by then, but the provider was not asked.
+pub fn push_unsent(mut out: std.bytes.Bytes, r: Rejection) {
+    let .Some(used) = r.used else { return push_rejection(mut out, r) }
+    push_text(mut out, "{\"requestedServiceTier\":", r.requested_service_tier)
+    out.push_str(",\"usedServiceTier\":null,\"upstreamClientRequestId\":null,\"upstreamRequestId\":null,")
+    push_base(mut out, Base { used_model: .Some(used.model), used_provider: .Some(used.provider), ..base_of(r, r.safety_identifier) })
+    let failure = failure_of(r, r.status_text ?? "Bad Request")
+    push_refusal(mut out, r, failure, used.shown_details_json)
+    out.push_str(",\"dataStorageCost\":\"0\"")
+    if r.extras.has_id { text_field(mut out, ",\"id\":", r.id) }
+    push_text(mut out, ",\"sessionId\":", r.session_id)
+    push_prompt(mut out, r.extras)
+    push_json(mut out, ",\"gatewayContentFilterEvaluation\":", r.extras.filter_evaluation_json)
+    if !r.retain { out.push_str(",\"reasoningContent\":null,\"toolResults\":null,\"responsesApiData\":null") }
+    push_place(mut out, r.extras, r.inference_location)
+    if used.shown_details_json is .Some(_) {
+        out.push_str(",\"internalErrorDetails\":")
+        push_told(mut out, r.extras, failure, true)
+    }
+    out.push_str(",\"unifiedFinishReason\":\"client_error\"")
+    text_field(mut out, ",\"errorCategory\":", category("client_error", used.provider, r.status_code))
+    push_carrier(mut out, r.carrier)
+    if !r.extras.has_id { text_field(mut out, ",\"id\":", r.id) }
+    push_time(mut out, r.enqueued_at_ms)
+}
+
+/// Appends the row of a request that was refused before chat.ts read it or without a row of its own
+/// (`writeClientErrorLog`). It shows `requested_model`, or `unknown`, as the model that was used, the
+/// messages as they came, and of the parameters only the identifier. NUL characters are dropped, and
+/// half characters replaced.
+pub fn push_client_error(mut out: std.bytes.Bytes, r: Rejection) {
+    let model = without_nul(r.requested_model)
+    let agent = without_nul(r.user_agent ?? "")
+    let identifier = without_nul(r.safety_identifier ?? "")
+    let said = without_nul(r.response_text)
+    let messages = std.bytes.Bytes.new()
+    push_storable(mut messages, r.messages_json)
+    let messages_json = messages.to_str() ?? "[]"
+    out.push_byte('{')
+    push_base(mut out, Base {
+        used_model: .Some(if r.is_of_chain { "" } else { model }),
+        requested_model: model,
+        messages_json,
+        safety_identifier: if r.safety_identifier is .Some(_) { .Some(identifier) } else { .None },
+        user_agent: if r.user_agent is .Some(_) { .Some(agent) } else { .None },
+        requested_provider: .None,
+        tools_json: .None,
+        tool_choice_json: .None,
+        temperature: .None,
+        max_tokens: .None,
+        top_p: .None,
+        frequency_penalty: .None,
+        presence_penalty: .None,
+        reasoning_effort: .None,
+        reasoning_max_tokens: .None,
+        effort: .None,
+        response_format_json: .None,
+        ..base_of(r, .None)
+    })
+    if r.extras.has_id { text_field(mut out, ",\"id\":", r.id) }
+    out.push_str(",\"duration\":0,\"timeToFirstToken\":null,\"timeToFirstReasoningToken\":null,\"responseSize\":")
+    out.push_u64(gateway.js.utf16_len(r.response_text))
+    out.push_str(",\"content\":null,\"reasoningContent\":null,\"finishReason\":\"client_error\",\"promptTokens\":null")
+    out.push_str(",\"completionTokens\":null,\"totalTokens\":null,\"reasoningTokens\":null,\"cachedTokens\":null")
+    out.push_str(",\"cacheWriteTokens\":null,\"hasError\":true")
+    text_field(mut out, ",\"errorCategory\":", r.error_category ?? category("client_error", "llmgateway", r.status_code))
+    out.push_str(",\"streamed\":false,\"canceled\":false,\"errorDetails\":")
+    let failure = failure_of(r, if r.status_code == 400 { "Bad Request" } else { "Request Rejected" })
+    failure.response_text = said
+    push_told(mut out, r.extras, failure, true)
+    out.push_str(",\"inputCost\":0,\"outputCost\":0,\"cachedInputCost\":0,\"cacheWriteInputCost\":0,\"requestCost\":0")
+    out.push_str(",\"webSearchCost\":0,\"contentFilterCost\":null")
+    out.push_str(NO_MEDIA)
+    out.push_str(",\"cost\":0,\"estimatedCost\":false,\"discount\":null,\"pricingTier\":null,\"requestedServiceTier\":null")
+    out.push_str(",\"usedServiceTier\":null,\"dataStorageCost\":\"0\",\"cached\":false,\"toolResults\":null")
+    if !r.retain { out.push_str(",\"responsesApiData\":null") }
+    push_place(mut out, r.extras, r.inference_location)
+    out.push_str(",\"unifiedFinishReason\":\"client_error\"")
+    push_carrier(mut out, r.carrier)
+    if !r.extras.has_id { text_field(mut out, ",\"id\":", r.id) }
+    push_time(mut out, r.enqueued_at_ms)
+}
+
+priv const NO_MEDIA: str = ",\"imageInputTokens\":null,\"imageOutputTokens\":null,\"imageInputCost\":null,\"imageOutputCost\":null,\"audioInputTokens\":null,\"audioInputCost\":null"
+
+/// What a refusal says about its end, up to the price tier. `shown` stands in for `failure` where that is not told.
+priv fn push_refusal(mut out: std.bytes.Bytes, r: Rejection, failure: Failure, shown: Option<view str> = .None) {
+    out.push_str(",\"content\":null,\"responseSize\":0")
+    text_field(mut out, ",\"finishReason\":", r.finish_reason ?? "client_error")
+    out.push_str(",\"promptTokens\":null,\"completionTokens\":null,\"totalTokens\":null,\"reasoningTokens\":null")
+    out.push_str(",\"cachedTokens\":null,\"hasError\":true")
+    out.push_str(if r.streamed { ",\"streamed\":true" } else { ",\"streamed\":false" })
+    out.push_str(",\"canceled\":false,\"errorDetails\":")
+    if shown is .Some(json) { push_told_json(mut out, r.extras, json) } else { push_told(mut out, r.extras, failure, true) }
+    out.push_str(",\"duration\":0,\"timeToFirstToken\":null,\"inputCost\":0,\"outputCost\":0,\"cachedInputCost\":0")
+    out.push_str(",\"requestCost\":0,\"webSearchCost\":0,\"imageInputTokens\":null,\"imageOutputTokens\":null")
+    out.push_str(",\"imageInputCost\":null,\"imageOutputCost\":null,\"cost\":0,\"estimatedCost\":false")
+    out.push_str(",\"discount\":null,\"pricingTier\":null")
+}
+
+/// The fields `insertLog` adds to a refusal's row.
+priv fn push_refused_end(mut out: std.bytes.Bytes, r: Rejection) {
+    if !r.retain { out.push_str(",\"reasoningContent\":null,\"toolResults\":null,\"responsesApiData\":null") }
+    push_place(mut out, r.extras, r.inference_location)
+    let reason: view str = r.finish_reason ?? "client_error"
+    text_field(mut out, ",\"unifiedFinishReason\":", reason)
+    if r.cause == "guardrail_violation" {
+        out.push_str(",\"errorCategory\":\"guardrail\"")
+    } else {
+        text_field(mut out, ",\"errorCategory\":", r.error_category ?? category(reason, "llmgateway", r.status_code))
+    }
+    push_carrier(mut out, r.carrier)
+    if !r.extras.has_id { text_field(mut out, ",\"id\":", r.id) }
+    push_time(mut out, r.enqueued_at_ms)
+}
+
+priv fn failure_of(r: Rejection, status_text: view str) -> Failure from { r, status_text } {
+    Failure { status_code: r.status_code, status_text, response_text: r.response_text, cause: .Some(r.cause) }
+}
+
+/// `getLogErrorCategory` of a row with an error.
+priv fn category(finish_reason: str, provider: str, status: u64) -> view str {
+    if finish_reason == "gateway_error" { return "gateway" }
+    if provider != "llmgateway" { return "upstream" }
+    match status {
+        401 => "authentication",
+        402 => "billing",
+        403 | 410 => "permission",
+        429 => "rate_limit",
+        _ => if status >= 500 { "gateway" } else { "validation" },
+    }
+}
+
+/// `errorDetails.statusCode`, which only a row of `llmgateway/custom` is sorted by.
+priv fn failed_status(e: Entry) -> u64 {
+    if e.used_provider != "llmgateway" { return 0 }
+    if e.error_details_json is .Some(json) {
+        let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return 0 }
+        return if doc.root().get("statusCode") is .Some(status) { status.as_u64() ?? 0 } else { 0 }
+    }
+    if e.failure is .Some(known) { known.status_code } else { 0 }
+}
+
+/// Whether `shortenRejectedLog` cuts the error text of a row.
+priv fn is_rejected(finish_reason: str) -> bool { finish_reason == "client_error" || finish_reason == "gateway_error" }
+
+priv fn push_origin(mut out: std.bytes.Bytes, e: Entry) {
+    out.push_str(",\"cached\":false")
+    push_tooling(mut out, ",\"toolResults\":", if e.retain { e.tool_results_json } else { .None }, true)
+    push_context(mut out, e)
+    if !e.retain { out.push_str(",\"responsesApiData\":null") }
+    push_place(mut out, e.extras, e.inference_location)
+}
+
+/// What `publishLog` (chat.ts) adds to a row.
+priv fn push_context(mut out: std.bytes.Bytes, e: Entry) {
+    push_text(mut out, ",\"sessionId\":", e.session_id)
+    push_prompt(mut out, e.extras)
+    if e.extras.is_filtered { out.push_str(",\"internalContentFilter\":true") } else if e.extras.is_judged_later { out.push_str(",\"internalContentFilter\":null") }
+    push_json(mut out, ",\"gatewayContentFilterEvaluation\":", e.extras.filter_evaluation_json)
+}
+
+priv fn push_prompt(mut out: std.bytes.Bytes, extras: Extras) {
+    let .Some(applied) = extras.prompt else {
+        out.push_str(",\"promptId\":null,\"promptVersion\":null,\"promptLabel\":null")
+        return
+    }
+    text_field(mut out, ",\"promptId\":", applied.id)
+    out.push_str(",\"promptVersion\":")
+    out.push_i64(applied.version)
+    push_text(mut out, ",\"promptLabel\":", if applied.label is .Some(label) { .Some(label) } else { .None })
+}
+
+priv fn push_place(mut out: std.bytes.Bytes, extras: Extras, inference_location: Option<view str>) {
+    push_text(mut out, ",\"gatewayRegion\":", extras.gateway_region)
+    push_text(mut out, ",\"inferenceLocation\":", inference_location)
+}
+
+priv fn push_hidden(mut out: std.bytes.Bytes, e: Entry, cut: bool) {
+    if e.hidden_details_json is .Some(json) {
+        out.push_str(",\"internalErrorDetails\":")
+        push_told_json(mut out, e.extras, json)
+    } else if e.hidden_failure is .Some(known) {
+        out.push_str(",\"internalErrorDetails\":")
+        push_told(mut out, e.extras, known, cut)
+    }
+}
+
+priv fn push_carrier(mut out: std.bytes.Bytes, carrier: gateway.discounts.Snapshot) {
+    push_number(mut out, ",\"providerMarginPercent\":", carrier.margin_percent)
+    push_number(mut out, ",\"providerDiscountPercent\":", carrier.discount_percent)
+}
+
+priv fn push_time(mut out: std.bytes.Bytes, enqueued_at_ms: i64) {
+    out.push_str(",\"enqueuedAt\":")
+    out.push_i64(enqueued_at_ms)
+    out.push_byte('}')
+}
+
+priv fn push_end(mut out: std.bytes.Bytes, e: Entry) {
+    if e.extras.is_judged_later {
+        out.push_byte('}')
+        return
+    }
+    push_carrier(mut out, e.carrier)
+    push_time(mut out, e.enqueued_at_ms)
+}
+
+/// What `createLogEntry` is called with.
+priv struct Base {
+    retain: bool,
+    /// Whether tools the request has none of are logged as `null` instead of being left out.
+    names_tools: bool = true,
+    request_id: view str,
+    organization_id: view str,
+    project_id: view str,
+    api_key_id: view str,
+    own_key: bool = false,
+    provider_key_id: Option<view str> = .None,
+    /// Nothing and `llmgateway` when `None`.
+    used_model: Option<view str>,
+    used_model_mapping: Option<view str> = .None,
+    used_provider: Option<view str>,
+    requested_model: view str,
+    requested_provider: Option<view str>,
+    messages_json: view str,
+    tools_json: Option<view str>,
+    tool_choice_json: Option<view str>,
+    temperature: Option<f64>,
+    max_tokens: Option<f64>,
+    top_p: Option<f64>,
+    frequency_penalty: Option<f64>,
+    presence_penalty: Option<f64>,
+    reasoning_effort: Option<view str>,
+    reasoning_max_tokens: Option<f64>,
+    effort: Option<view str>,
+    response_format_json: Option<view str>,
+    project_mode: view str,
+    source: Option<view str>,
+    custom_headers_json: Option<view str>,
+    safety_identifier: Option<view str>,
+    routing_json: Option<view str> = .None,
+    plugin_results_json: Option<view str> = .None,
+    trace_id: Option<view str>,
+    user_agent: Option<view str>,
+    extras: Extras,
+}
+
+priv fn base_of(r: Rejection, safety_identifier: Option<view str>) -> Base from { r, safety_identifier } {
+    Base {
+        retain: r.retain,
+        request_id: r.request_id,
+        organization_id: r.organization_id,
+        project_id: r.project_id,
+        api_key_id: r.api_key_id,
+        used_model: .None,
+        used_provider: .None,
+        requested_model: r.requested_model,
+        requested_provider: r.requested_provider,
+        messages_json: r.messages_json,
+        tools_json: r.tools_json,
+        tool_choice_json: r.tool_choice_json,
+        temperature: r.temperature,
+        max_tokens: r.max_tokens,
+        top_p: r.top_p,
+        frequency_penalty: r.frequency_penalty,
+        presence_penalty: r.presence_penalty,
+        reasoning_effort: r.reasoning_effort,
+        reasoning_max_tokens: r.reasoning_max_tokens,
+        effort: r.effort,
+        response_format_json: r.response_format_json,
+        project_mode: r.project_mode,
+        source: r.source,
+        custom_headers_json: r.custom_headers_json,
+        safety_identifier,
+        trace_id: r.trace_id,
+        user_agent: r.user_agent,
+        extras: r.extras,
+    }
+}
+
+/// The first half of a row: who asked for what, up to how long it took. `names_tools` writes the tool
+/// fields as `null` where TypeScript does not leave them out.
+priv fn push_request(mut out: std.bytes.Bytes, e: Entry, names_tools: bool) {
+    push_text(mut out, "{\"requestedServiceTier\":", e.requested_service_tier)
+    push_text(mut out, ",\"usedServiceTier\":", e.used_service_tier)
+    push_text(mut out, ",\"upstreamClientRequestId\":", e.upstream_client_request_id)
+    push_text(mut out, ",\"upstreamRequestId\":", e.upstream_request_id)
+    if e.settled.costs.searches > 0 {
+        let is_ours = !e.settled.costs.engine.is_empty()
+        if is_ours { text_field(mut out, ",\"webSearchEngine\":", e.settled.costs.engine) } else { text_field(mut out, ",\"webSearchEngine\":", e.used_provider) }
+        out.push_str(if is_ours { ",\"webSearchType\":\"gateway\",\"webSearchCount\":" } else { ",\"webSearchType\":\"native\",\"webSearchCount\":" })
+        out.push_u64(e.settled.costs.searches)
+    }
+    if e.baseline is .Some(baseline) {
+        text_field(mut out, ",\"routingBaselineModel\":", baseline.model)
+        push_number(mut out, ",\"routingBaselineCost\":", .Some(baseline.cost))
+    }
+    out.push_byte(',')
+    push_base(mut out, base(e, names_tools))
+    text_field(mut out, ",\"id\":", e.id)
+    out.push_str(",\"duration\":")
+    out.push_i64(e.duration_ms)
+}
+
+priv fn base(e: Entry, names_tools: bool) -> Base from { e } {
+    Base {
+        retain: e.retain,
+        names_tools,
+        request_id: e.request_id,
+        organization_id: e.organization_id,
+        project_id: e.project_id,
+        api_key_id: e.api_key_id,
+        own_key: e.own_key,
+        provider_key_id: e.provider_key_id,
+        used_model: .Some(e.used_model),
+        used_model_mapping: .Some(e.used_model_mapping),
+        used_provider: .Some(e.used_provider),
+        requested_model: e.requested_model,
+        requested_provider: e.requested_provider,
+        messages_json: e.messages_json,
+        tools_json: e.tools_json,
+        tool_choice_json: e.tool_choice_json,
+        temperature: e.temperature,
+        max_tokens: e.max_tokens,
+        top_p: e.top_p,
+        frequency_penalty: e.frequency_penalty,
+        presence_penalty: e.presence_penalty,
+        reasoning_effort: e.reasoning_effort,
+        reasoning_max_tokens: e.reasoning_max_tokens,
+        effort: e.effort,
+        response_format_json: e.response_format_json,
+        project_mode: e.project_mode,
+        source: e.source,
+        custom_headers_json: e.custom_headers_json,
+        safety_identifier: e.safety_identifier,
+        routing_json: .Some(e.routing_json),
+        plugin_results_json: e.plugin_results_json,
+        trace_id: e.trace_id,
+        user_agent: e.user_agent,
+        extras: e.extras,
+    }
+}
+
+/// `buildLogEntry`, without a comma or brace before it.
+priv fn push_base(mut out: std.bytes.Bytes, b: Base) {
+    text_field(mut out, "\"requestId\":", b.request_id)
+    text_field(mut out, ",\"organizationId\":", b.organization_id)
+    text_field(mut out, ",\"projectId\":", b.project_id)
+    text_field(mut out, ",\"apiKeyId\":", b.api_key_id)
+    push_text(mut out, ",\"endUserSessionId\":", b.extras.end_user_session_id)
+    push_text(mut out, ",\"endCustomerWalletId\":", b.extras.end_customer_wallet_id)
+    out.push_str(if b.own_key { ",\"usedMode\":\"api-keys\"" } else { ",\"usedMode\":\"credits\"" })
+    push_text(mut out, ",\"providerKeyId\":", b.provider_key_id)
+    // Nobody checked these names when no provider took the request, so they can be of any length.
+    let cut = b.used_provider.is_none()
+    push_name(mut out, ",\"usedModel\":", b.used_model ?? "", cut)
+    if b.used_model_mapping is .Some(mapping) { text_field(mut out, ",\"usedModelMapping\":", mapping) }
+    text_field(mut out, ",\"usedProvider\":", b.used_provider ?? "llmgateway")
+    push_name(mut out, ",\"requestedModel\":", b.requested_model, cut)
+    if b.requested_provider is .Some(provider) { push_name(mut out, ",\"requestedProvider\":", provider, cut) }
+    push_json(mut out, ",\"messages\":", if b.retain { .Some(b.messages_json) } else { .None })
+    push_number(mut out, ",\"temperature\":", b.temperature)
+    push_number(mut out, ",\"maxTokens\":", b.max_tokens)
+    push_number(mut out, ",\"topP\":", b.top_p)
+    push_number(mut out, ",\"frequencyPenalty\":", b.frequency_penalty)
+    push_number(mut out, ",\"presencePenalty\":", b.presence_penalty)
+    push_text(mut out, ",\"reasoningEffort\":", b.reasoning_effort)
+    push_number(mut out, ",\"reasoningMaxTokens\":", b.reasoning_max_tokens)
+    push_text(mut out, ",\"effort\":", b.effort)
+    push_json(mut out, ",\"responseFormat\":", b.response_format_json)
+    push_tooling(mut out, ",\"tools\":", if b.retain { b.tools_json } else { .None }, b.names_tools)
+    push_tooling(mut out, ",\"toolChoice\":", if b.retain { b.tool_choice_json } else { .None }, b.names_tools)
+    text_field(mut out, ",\"mode\":", b.project_mode)
+    text_field(mut out, ",\"apiOrigin\":", b.extras.api_origin ?? "chat-completions")
+    push_text(mut out, ",\"source\":", b.source)
+    push_json(mut out, ",\"customHeaders\":", b.custom_headers_json)
+    if b.extras.image_config_json is .Some(config) {
+        push_json(mut out, ",\"params\":{\"image_config\":", .Some(config))
+        if b.safety_identifier is .Some(identifier) { text_field(mut out, ",\"safety_identifier\":", identifier) }
+        out.push_byte('}')
+    } else if b.safety_identifier is .Some(identifier) {
+        text_field(mut out, ",\"params\":{\"safety_identifier\":", identifier)
+        out.push_byte('}')
+    } else {
+        out.push_str(",\"params\":null")
+    }
+    push_json(mut out, ",\"routingMetadata\":", b.routing_json)
+    push_text(mut out, ",\"traceId\":", b.trace_id)
+    push_text(mut out, ",\"userAgent\":", b.user_agent)
+    push_json(mut out, ",\"rawRequest\":", if b.retain { b.extras.raw_request_json } else { .None })
+    push_json(mut out, ",\"rawResponse\":", if b.retain { b.extras.raw_response_json } else { .None })
+    push_json(mut out, ",\"upstreamRequest\":", if b.retain { b.extras.upstream_request_json } else { .None })
+    push_json(mut out, ",\"upstreamResponse\":", if b.retain { b.extras.upstream_response_json } else { .None })
+    push_json(mut out, ",\"plugins\":", b.extras.plugins_json)
+    push_json(mut out, ",\"pluginResults\":", b.plugin_results_json)
+    push_json(mut out, ",\"gatewayContentFilterResponse\":", b.extras.filter_response_json)
+}
+
+/// The token counts and how the request ended. The two paths of chat.ts list the latter in a
+/// different order.
+priv fn push_outcome(mut out: std.bytes.Bytes, e: Entry, failed: bool) {
+    let usage = e.settled.usage
+    push_count(mut out, ",\"promptTokens\":", usage.prompt_tokens)
+    push_count(mut out, ",\"completionTokens\":", usage.completion_tokens)
+    if e.settled.total_is_text {
+        push_count(mut out, ",\"totalTokens\":", usage.total_tokens)
+    } else {
+        out.push_str(",\"totalTokens\":")
+        if usage.total_tokens is .Some(total) { out.push_u64(total) } else { out.push_str("null") }
+    }
+    push_count(mut out, ",\"reasoningTokens\":", usage.reasoning_tokens)
+    push_count(mut out, ",\"cachedTokens\":", usage.cached_tokens)
+    push_count(mut out, ",\"cacheWriteTokens\":", usage.cache_write_tokens)
+    push_count(mut out, ",\"cacheWrite5mTokens\":", usage.cache_write_5m_tokens)
+    push_count(mut out, ",\"cacheWrite1hTokens\":", usage.cache_write_1h_tokens)
+    out.push_str(if failed { ",\"hasError\":true" } else { ",\"hasError\":false" })
+    let cut = failed && is_rejected(e.failed_as ?? "")
+    if e.streamed {
+        push_details(mut out, e, cut)
+        out.push_str(if e.canceled { ",\"streamed\":true,\"canceled\":true" } else { ",\"streamed\":true,\"canceled\":false" })
+    } else {
+        out.push_str(",\"streamed\":false,\"canceled\":false")
+        push_details(mut out, e, cut)
+    }
+}
+
+priv fn push_details(mut out: std.bytes.Bytes, e: Entry, cut: bool) {
+    out.push_str(",\"errorDetails\":")
+    if e.error_details_json is .Some(json) {
+        push_told_json(mut out, e.extras, json)
+    } else if e.failure is .Some(known) {
+        push_told(mut out, e.extras, known, cut)
+    } else {
+        out.push_str("null")
+    }
+}
+
+/// Why it failed. The row of the EU has the status alone: what a provider says can repeat the prompt.
+priv fn push_told(mut out: std.bytes.Bytes, extras: Extras, known: Failure, cut: bool) {
+    if extras.gateway_region is .Some(_) { push_status(mut out, known.status_code) } else { push_failure(mut out, known, cut) }
+}
+
+priv fn push_told_json(mut out: std.bytes.Bytes, extras: Extras, json: str) {
+    if extras.gateway_region is .None {
+        out.push_str(json)
+        return
+    }
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => std.json.Doc.new() }
+    push_status(mut out, if doc.root().get("statusCode") is .Some(code) { code.as_u64() ?? 0 } else { 0 })
+}
+
+/// `redactErrorDetails`.
+priv fn push_status(mut out: std.bytes.Bytes, status: u64) {
+    let text = gateway.failure.redacted(status)
+    push_failure(mut out, Failure { status_code: status, status_text: gateway.failure.status_text(status), response_text: text }, false)
+}
+
+/// `cut` shortens every text, for an error that can repeat the request.
+priv fn push_failure(mut out: std.bytes.Bytes, known: Failure, cut: bool) {
+    let most: u64 = if cut { MAX_ERROR_TEXT } else { std.u64.MAX }
+    out.push_str("{\"statusCode\":")
+    out.push_u64(known.status_code)
+    out.push_str(",\"statusText\":")
+    push_start(mut out, known.status_text, most, "")
+    out.push_str(",\"responseText\":")
+    push_start(mut out, known.response_text, most, "")
+    if known.cause is .Some(cause) {
+        out.push_str(",\"cause\":")
+        push_start(mut out, cause, most, "")
+    }
+    if known.message is .Some(message) {
+        out.push_str(",\"message\":")
+        push_start(mut out, message, most, "")
+    }
+    out.push_byte('}')
+}
+
+priv fn push_costs(mut out: std.bytes.Bytes, costs: gateway.types.Costs) {
+    push_number(mut out, ",\"inputCost\":", costs.input)
+    push_number(mut out, ",\"outputCost\":", costs.output)
+    push_number(mut out, ",\"cachedInputCost\":", costs.cached_input)
+    push_number(mut out, ",\"cacheWriteInputCost\":", costs.cache_write_input)
+    push_number(mut out, ",\"requestCost\":", costs.request)
+    push_number(mut out, ",\"webSearchCost\":", costs.web_search)
+    push_number(mut out, ",\"contentFilterCost\":", costs.content_filter)
+    push_media(mut out, costs)
+    push_number(mut out, ",\"cost\":", costs.total)
+    out.push_str(if costs.estimated { ",\"estimatedCost\":true" } else { ",\"estimatedCost\":false" })
+    if costs.discount is .Some(discount) { push_number(mut out, ",\"discount\":", .Some(discount)) }
+    if costs.pricing_tier is .Some(name) { text_field(mut out, ",\"pricingTier\":", name) }
+    if costs.pricing_period is .Some(name) { text_field(mut out, ",\"pricingPeriod\":", name) }
+    text_field(mut out, ",\"dataStorageCost\":", costs.data_storage)
+}
+
+/// What pictures and recordings count for and cost.
+priv fn push_media(mut out: std.bytes.Bytes, costs: gateway.types.Costs) {
+    push_count_text(mut out, ",\"imageInputTokens\":", costs.image_input_tokens)
+    push_count_text(mut out, ",\"imageOutputTokens\":", costs.image_output_tokens)
+    // Waiving the costs of a failed request zeroes even those that never applied.
+    let nothing: Option<f64> = if costs.waived { .Some(0.0) } else { .None }
+    push_number(mut out, ",\"imageInputCost\":", if costs.image_input is .None { nothing } else { costs.image_input })
+    push_number(mut out, ",\"imageOutputCost\":", if costs.image_output is .None { nothing } else { costs.image_output })
+    push_count_text(mut out, ",\"audioInputTokens\":", costs.audio_input_tokens)
+    push_number(mut out, ",\"audioInputCost\":", if costs.audio_input is .None { nothing } else { costs.audio_input })
+}
+
+/// A count the row keeps as text.
+priv fn push_count_text(mut out: std.bytes.Bytes, name: str, count: Option<u64>) {
+    out.push_str(name)
+    let .Some(n) = count else {
+        out.push_str("null")
+        return
+    }
+    out.push_byte('"')
+    out.push_u64(n)
+    out.push_byte('"')
+}
+
+/// What the provider charges for a request it refused, in the order of an error status' row.
+priv fn push_fee(mut out: std.bytes.Bytes, costs: gateway.types.Costs, streamed: bool) {
+    push_number(mut out, ",\"cost\":", costs.total)
+    push_number(mut out, ",\"inputCost\":", costs.input)
+    push_number(mut out, ",\"outputCost\":", costs.output)
+    push_number(mut out, ",\"cachedInputCost\":", costs.cached_input)
+    push_number(mut out, ",\"requestCost\":", costs.request)
+    push_number(mut out, ",\"webSearchCost\":", costs.web_search)
+    push_number(mut out, ",\"contentFilterCost\":", costs.content_filter)
+    let media: str = if costs.waived { "0" } else { "null" }
+    out.push_str(",\"imageInputTokens\":null,\"imageOutputTokens\":null,\"imageInputCost\":")
+    out.push_str(media)
+    out.push_str(",\"imageOutputCost\":")
+    out.push_str(media)
+    if !streamed { out.push_str(",\"estimatedCost\":false") }
+    push_pricing(mut out, costs)
+}
+
+/// The discount and the price tier where TypeScript writes them even without a value.
+priv fn push_pricing(mut out: std.bytes.Bytes, costs: gateway.types.Costs) {
+    push_number(mut out, ",\"discount\":", costs.discount)
+    out.push_str(",\"pricingTier\":")
+    if costs.pricing_tier is .Some(name) { gateway.js.push_str(mut out, name) } else { out.push_str("null") }
+    out.push_str(",\"pricingPeriod\":")
+    if costs.pricing_period is .Some(name) { gateway.js.push_str(mut out, name) } else { out.push_str("null") }
+}
+
+/// Appends a tool field, which a row without tools leaves out unless it `names` them as null.
+priv fn push_tooling(mut out: std.bytes.Bytes, key: str, json: Option<view str>, names: bool) {
+    if json is .None && !names { return }
+    push_json(mut out, key, json)
+}
+
+priv fn push_json(mut out: std.bytes.Bytes, key: str, json: Option<view str>) {
+    out.push_str(key)
+    out.push_str(json ?? "null")
+}
+
+priv fn text_field(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(key)
+    gateway.js.push_str(mut out, value)
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, key: str, value: Option<view str>) {
+    out.push_str(key)
+    if value is .Some(text) { gateway.js.push_str(mut out, text) } else { out.push_str("null") }
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, key: str, value: Option<f64>) {
+    out.push_str(key)
+    if value is .Some(x) { gateway.js.push_number(mut out, x) } else { out.push_str("null") }
+}
+
+/// A count as the string a decimal column takes.
+priv fn push_count(mut out: std.bytes.Bytes, key: str, value: Option<u64>) {
+    out.push_str(key)
+    let .Some(n) = value else {
+        out.push_str("null")
+        return
+    }
+    out.push_byte('"')
+    out.push_u64(n)
+    out.push_byte('"')
+}
+
+/// A request id as it is stored, told to the client and sent on: `toIndexedText` for the text of a header, whose
+/// characters JavaScript all counts as one.
+pub fn indexed(id: str) -> str {
+    if id.len() <= MAX_NAME || gateway.js.utf16_len(id) <= MAX_NAME { return id.clone() }
+    let suffix = ":${std.enc.hex_32(std.crypto.sha256(id))}"
+    let end: u64 = 0
+    for _i in 0..(MAX_NAME - suffix.len()) {
+        end += 1
+        while end < id.len() && !std.text.is_char_boundary(id, end) { end += 1 }
+    }
+    "${id[..std.num.min(end, id.len())]}$suffix"
+}
+
+/// `toIndexedText` if `cut`: a long name keeps its start and the hash of the whole.
+priv fn push_name(mut out: std.bytes.Bytes, key: str, name: str, cut: bool) {
+    out.push_str(key)
+    if !cut || name.len() <= MAX_NAME || gateway.js.utf16_len(name) <= MAX_NAME {
+        gateway.js.push_str(mut out, name)
+        return
+    }
+    let suffix = ":${std.enc.hex_32(std.crypto.sha256(name))}"
+    push_start(mut out, name, MAX_NAME - suffix.len(), suffix)
+}
+
+/// `JSON.stringify(text.slice(0, most) + suffix)`. JavaScript counts and cuts in UTF-16 code units, so
+/// half a character can be left, which JSON shows as an escape.
+priv fn push_start(mut out: std.bytes.Bytes, text: str, most: u64, suffix: str) {
+    let bytes: [u8] = text
+    let at: u64 = 0
+    let units: u64 = 0
+    let half: Option<u64> = .None
+    if bytes.len() > most {
+        while at < bytes.len() && units < most {
+            let first = bytes[at]
+            let width: u64 = if first < 128 { 1 } else if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+            if width == 4 && units + 2 > most {
+                half = .Some(high_surrogate(bytes[at..]))
+                break
+            }
+            units += if width == 4 { 2 } else { 1 }
+            at += width
+        }
+    } else {
+        at = bytes.len()
+    }
+    if at >= bytes.len() && suffix.is_empty() {
+        gateway.js.push_str(mut out, text)
+        return
+    }
+    let start = std.bytes.Bytes.with_capacity(at + 2)
+    gateway.js.push_bytes(mut start, bytes[..std.num.min(at, bytes.len())])
+    // Without the closing quote.
+    start.truncate(start.len() - 1)
+    out.push_bytes(start.view_of())
+    if half is .Some(unit) {
+        out.push_str("\\u")
+        out.push_hex(unit, 4, .Lower)
+    }
+    out.push_str(suffix)
+    out.push_byte('"')
+}
+
+/// The first UTF-16 code unit of a character that takes four bytes in UTF-8.
+priv fn high_surrogate(bytes: [u8]) -> u64 {
+    if bytes.len() < 3 { return 0xFFFD }
+    let code = ((bytes[0] & 7).to_u64() << 18) | ((bytes[1] & 63).to_u64() << 12) | ((bytes[2] & 63).to_u64() << 6)
+    0xD7C0 + (code >> 10)
+}
+
+/// `text.replaceAll("\0", "")`.
+priv fn without_nul(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        if b != 0 { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// `JSON.parse(toStorableJson(json))` printed again, for the output of `JSON.stringify`: drops the
+/// characters Postgres cannot store and replaces lone surrogates.
+priv fn push_storable(mut out: std.bytes.Bytes, json: str) {
+    let bytes: [u8] = json
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] != '\\' {
+            at += 1
+            continue
+        }
+        let escape = bytes[at..std.num.min(at + 6, bytes.len())]
+        let is_nul = escape == b"\\u0000"[..]
+        let is_half = escape.len() == 6 && escape[1] == 'u' && escape[2] == 'd' && escape[3] >= '8'
+        if is_nul || is_half {
+            out.push_bytes(bytes[from..at])
+            if is_half { out.push_str("\u{FFFD}") }
+            at += 6
+            from = at
+        } else {
+            at += 2
+        }
+    }
+    out.push_bytes(bytes[std.num.min(from, bytes.len())..])
+}
+
+/// `getUnifiedFinishReason`: what a provider's finish reason means. An empty reason is `unknown`.
+pub fn unified_finish_reason(reason: str, provider: str) -> view str {
+    match reason {
+        "" => return "unknown",
+        "canceled" => return "canceled",
+        "abort" | "error" | "network_error" | "timeout" | "upstream_error" => return "upstream_error",
+        "gateway_error" => return "gateway_error",
+        "client_error" => return "client_error",
+        "llmgateway_content_filter" | "refusal" => return "content_filter",
+        "model_context_window_exceeded" | "schema_enforcement_failed" => return "length_limit",
+        _ => {},
+    }
+    match provider {
+        "anthropic" | "vertex-anthropic" | "azure-anthropic" => match reason {
+            "stop" | "stop_sequence" | "end_turn" => "completed",
+            "max_tokens" | "length" => "length_limit",
+            "tool_use" | "tool_calls" => "tool_calls",
+            "content_filter" => "content_filter",
+            _ => "unknown",
+        },
+        "aws-bedrock" => match reason {
+            "end_turn" | "stop_sequence" => "completed",
+            "max_tokens" => "length_limit",
+            "tool_use" => "tool_calls",
+            _ => openai_finish_reason(reason),
+        },
+        "google-ai-studio" | "google-vertex" | "quartz" => match reason {
+            "STOP" | "stop" => "completed",
+            "MAX_TOKENS" | "length" => "length_limit",
+            "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "tool_calls" => "tool_calls",
+            "SAFETY" | "PROHIBITED_CONTENT" | "RECITATION" | "BLOCKLIST" | "SPII" | "LANGUAGE" => "content_filter",
+            "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" | "content_filter" => "content_filter",
+            _ => "unknown",
+        },
+        "mistral" => if reason == "model_length" { "length_limit" } else { openai_finish_reason(reason) },
+        "zai" | "novita" => if reason == "sensitive" { "content_filter" } else { openai_finish_reason(reason) },
+        _ => openai_finish_reason(reason),
+    }
+}
+
+priv fn openai_finish_reason(reason: str) -> view str {
+    match reason {
+        "stop" => "completed",
+        "length" | "incomplete" => "length_limit",
+        "content_filter" => "content_filter",
+        "tool_calls" => "tool_calls",
+        _ => "unknown",
+    }
+}

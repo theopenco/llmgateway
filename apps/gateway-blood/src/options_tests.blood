@@ -1,0 +1,46 @@
+/// What the comparison with TypeScript cannot reach, because no deployment of today's catalogue has it.
+namespace gateway.options_tests
+
+priv fn request(n: f64, stream: bool) -> gateway.types.ChatRequest {
+    gateway.types.ChatRequest { model: "m", messages_json: "[]", prompt_text: "", stream, n: .Some(n) }
+}
+
+priv fn deployment(move offer: gateway.options.Offer) -> gateway.types.Mapping {
+    gateway.types.Mapping { provider_id: "p", external_id: "", offer }
+}
+
+priv fn words(refusal: Option<gateway.auth.Refusal>) -> str { if refusal is .Some(why) { why.message.clone() } else { "" } }
+
+priv fn refused(offer: gateway.options.Offer, n: f64, stream: bool) -> str { words(gateway.options.no_choices(offer, request(n, stream), "m", "p")) }
+
+priv fn unserved(model: gateway.types.Model, fit: [u64], n: f64, stream: bool) -> str {
+    words(gateway.options.no_provider_for_choices(model, fit, gateway.choose.Needs.of(request(n, stream))))
+}
+
+test "a deployment gives as many answers as it says" {
+    let bounded = gateway.options.Offer { choices: true, most_choices: .Some(8.0), streams_choices: false }
+    assert refused(gateway.options.Offer {}, 1.0, true) == ""
+    assert refused(gateway.options.Offer {}, 2.0, false) == "Model m with provider p does not support the n parameter for multiple choices. Send n separate requests instead."
+    assert refused(bounded, 8.0, false) == ""
+    assert refused(bounded, 9.0, false) == "Model m with provider p supports at most 8 choices per request (n <= 8)."
+    assert refused(bounded, 9.0, true) == "Model m with provider p supports at most 8 choices per request (n <= 8)."
+    assert refused(bounded, 2.0, true) == "Model m with provider p does not support the n parameter for multiple choices with streaming. Send a non-streaming request instead."
+}
+
+test "a model nobody serves so often says how often it is" {
+    let model = gateway.types.Model {
+        id: "m",
+        name: "",
+        family: "",
+        providers: [
+            deployment(gateway.options.Offer { choices: true, most_choices: .Some(4.0), streams_choices: false }),
+            deployment(gateway.options.Offer { choices: true, most_choices: .Some(8.0) }),
+            deployment(gateway.options.Offer {}),
+        ],
+    }
+    assert unserved(model, [0, 1, 2], 9.0, false) == "Model m supports at most 8 choices per request (n <= 8)."
+    assert unserved(model, [0, 2], 2.0, true) == "Model m does not support the n parameter for multiple choices with streaming. Send a non-streaming request instead."
+    assert unserved(model, [0, 1], 6.0, true) == ""
+    assert unserved(model, [2], 2.0, false) == ""
+    assert unserved(model, [0, 1, 2], 1.0, true) == ""
+}

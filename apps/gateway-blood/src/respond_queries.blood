@@ -1,0 +1,58 @@
+/// The reads behind stored responses. Responses from before they had a storage of their own are in the log table.
+namespace gateway.queries
+
+const LEGACY_RESPONSE_SQL: str = r#"select "responses_api_data" from "log" where (("log"."id" = $1) and ("log"."project_id" = $2) and ("log"."created_at" >= $3)) limit $4"#
+const LEGACY_ITEM_SQL: str = r#"select "responses_api_data" from "log" where (("log"."project_id" = $1) and ("log"."created_at" >= $2) and "log"."responses_api_data" -> 'output' @> $3::jsonb) order by "log"."created_at" desc limit $4"#
+
+/// These rows never change, so the time only bounds what Redis keeps.
+priv const LEGACY_TTL_SECONDS: u64 = 300
+
+/// The columns [[gateway.respond_usage.from_log_row]] reads, by their names in TypeScript.
+pub const BILLED_COLUMNS: [(str, str); 22] = [
+    ("prompt_tokens", "promptTokens"), ("completion_tokens", "completionTokens"), ("total_tokens", "totalTokens"), ("reasoning_tokens", "reasoningTokens"),
+    ("cached_tokens", "cachedTokens"), ("cache_write_tokens", "cacheWriteTokens"), ("cache_write5m_tokens", "cacheWrite5mTokens"),
+    ("cache_write1h_tokens", "cacheWrite1hTokens"), ("audio_input_tokens", "audioInputTokens"), ("cost", "cost"), ("input_cost", "inputCost"),
+    ("output_cost", "outputCost"), ("cached_input_cost", "cachedInputCost"), ("cache_write_input_cost", "cacheWriteInputCost"), ("request_cost", "requestCost"),
+    ("web_search_cost", "webSearchCost"), ("content_filter_cost", "contentFilterCost"), ("image_input_cost", "imageInputCost"),
+    ("image_output_cost", "imageOutputCost"), ("audio_input_cost", "audioInputCost"), ("data_storage_cost", "dataStorageCost"), ("cached", "cached"),
+]
+
+/// What a request was billed. Never cached.
+pub const BILLED_SQL: str = billed_sql()
+
+priv fn billed_sql() -> str {
+    let out = "select "
+    for at in 0..BILLED_COLUMNS.len() {
+        if at > 0 { out.push(", ") }
+        out.push("\"${BILLED_COLUMNS[at].0}\"")
+    }
+    out.push(r#" from "log" where (("log"."id" = $1) and ("log"."project_id" = $2)) limit $3"#)
+    out
+}
+
+priv fn legacy(sql: str, move params: Vec<Param>, tag: str, coalesce: str) -> Query {
+    let q = tagged(sql, params, tag, LEGACY_TTL_SECONDS, coalesce.clone())
+    q.copy_tables = ["log"]
+    q
+}
+
+/// A response in the log, not older than `since_ms`.
+pub fn legacy_response(project_id: str, response_id: str, since_ms: i64) -> Query {
+    legacy(
+        LEGACY_RESPONSE_SQL,
+        [t(response_id), t(project_id), .Text(iso_time(since_ms, "Z")), .Int(1)],
+        "resp-legacy:$project_id:$response_id",
+        "respLegacy:$project_id:$response_id",
+    )
+}
+
+/// The last response in the log with this item in its output.
+pub fn legacy_item(project_id: str, item_id: str, since_ms: i64) -> Query {
+    let wanted = gateway.value.to_json(.List([.Object([gateway.value.named("id", .Text(item_id.clone()))])])).into_str_lossy()
+    legacy(
+        LEGACY_ITEM_SQL,
+        [t(project_id), .Text(iso_time(since_ms, "Z")), .Text(wanted), .Int(1)],
+        "resp-output-item:$project_id:$item_id",
+        "respOutputItem:$project_id:$item_id",
+    )
+}

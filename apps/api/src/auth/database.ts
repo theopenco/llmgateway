@@ -4,9 +4,10 @@ import { tables } from "@llmgateway/db";
 
 import type { db } from "@llmgateway/db";
 
-type Database = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
+export type AuthDatabase =
+	typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
 
-export function createAuthDatabase(database: Database) {
+export function createAuthDatabase(database: AuthDatabase) {
 	return drizzleAdapter(database, {
 		provider: "pg",
 		schema: {

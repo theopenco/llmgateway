@@ -1,0 +1,305 @@
+/// What a request for embeddings asks for, which mapping serves it, what of it the provider cannot do, and how the provider
+/// is asked: the pure half of `apps/gateway/src/embeddings/embeddings.ts` before the call.
+namespace gateway.embeddings_request
+
+/// What the endpoint reads of a mapping, as `scripts/export/embeddings.mjs` writes it. Prices are in USD, as text.
+pub struct Facts {
+    /// The model's name at the provider.
+    pub model: str,
+    pub input_price: Option<str> = .None,
+    pub request_price: Option<str> = .None,
+    /// The provider embeds one text at a time and is not asked several times for one request.
+    pub takes_one: bool = false,
+    /// The sizes there are, where they are few.
+    pub sizes: Vec<f64> = [],
+}
+
+pub fn parse(node: std.json.DocNode) -> Facts fails { gateway.catalogue.Invalid } {
+    let sizes: Vec<f64> = []
+    if node.get("sizes") is .Some(list) {
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let .Some(size) = item.as_f64() else { fail gateway.catalogue.Invalid { field: "sizes" } }
+            sizes.push(size)
+        }
+    }
+    Facts {
+        model: gateway.catalogue.text(node, "model")?,
+        input_price: gateway.catalogue.optional_text(node, "inputPrice")?,
+        request_price: gateway.catalogue.optional_text(node, "requestPrice")?,
+        takes_one: node.get("takesOne") is .Some(_),
+        sizes,
+    }
+}
+
+pub struct Ask {
+    pub model: str,
+    /// A text, texts, token ids, or lists of them.
+    pub input: gateway.value.Value,
+    /// `encoding_format`: `float` or `base64`.
+    pub format: Option<str> = .None,
+    pub dimensions: Option<f64> = .None,
+    pub input_type: Option<str> = .None,
+}
+
+/// What zod found wrong with the body, or what it asks for.
+pub enum Reading {
+    Right(Ask),
+    Wrong(Vec<gateway.zod.Issue>),
+}
+
+/// Reads the body with `embeddingRequestSchema`.
+pub fn read(body: gateway.value.Value) -> Reading fails { gateway.zod.Broken } {
+    let schema = gateway.zod.Schema.load(gateway.embeddings_rules.BODY)?
+    let found = gateway.zod.parse(schema, body, gateway.zod.no_hooks())
+    if !found.issues.is_empty() { return .Wrong(found.issues.clone()) }
+    .Right(Ask {
+        model: said(found.value, "model") ?? "",
+        input: gateway.value.or_null(gateway.value.get(found.value, "input")),
+        format: said(found.value, "encoding_format"),
+        dimensions: if gateway.value.get(found.value, "dimensions") is .Some(.Number(x)) { .Some(x) } else { .None },
+        input_type: said(found.value, "input_type"),
+    })
+}
+
+priv fn said(body: gateway.value.Value, key: str) -> Option<str> { if gateway.value.text_at(body, key) is .Some(value) { .Some(value.to_owned()) } else { .None } }
+
+pub fn Ask.wants_base64(ask: Ask) -> bool { ask.format is .Some("base64") }
+
+/// How many embeddings answer the request.
+pub fn Ask.count(ask: Ask) -> u64 {
+    let .List(items) = ask.input else { return 1 }
+    if items.get_view(0) is .Some(.Number(_)) { 1 } else { items.len() }
+}
+
+/// Whether there are token ids among the inputs. No input at all counts as such.
+pub fn Ask.has_token_ids(ask: Ask) -> bool {
+    let .List(items) = ask.input else { return false }
+    are_numbers(items) || items.any { item => if item is .List(ids) { are_numbers(ids) } else { false } }
+}
+
+priv fn are_numbers(items: Vec<gateway.value.Value>) -> bool { items.all { item => item is .Number(_) } }
+
+/// The inputs as texts, for providers that take nothing else.
+pub fn Ask.texts(ask: Ask) -> Vec<str> {
+    let found: Vec<str> = []
+    match ask.input {
+        .Text(text) => found.push(text.clone()),
+        .List(items) => for item in items { if item is .Text(text) { found.push(text.clone()) } },
+        _ => {},
+    }
+    found
+}
+
+/// `normalizeEmbeddingInputToMessages`: what the log shows of the input. Token ids are only counted.
+pub fn Ask.previews(ask: Ask) -> Vec<str> {
+    let .List(items) = ask.input else { return ask.texts() }
+    if are_numbers(items) { return [ids_of(items)] }
+    let found: Vec<str> = []
+    for item in items {
+        match item {
+            .Text(text) => found.push(text.clone()),
+            .List(ids) => found.push(ids_of(ids)),
+            other => found.push(gateway.value.to_json(other).into_str_lossy()),
+        }
+    }
+    found
+}
+
+priv fn ids_of(items: Vec<gateway.value.Value>) -> str { "[token ids: length=${items.len()}]" }
+
+/// Texts as messages of a user.
+pub fn messages(texts: Vec<str>) -> gateway.value.Value {
+    let list: Vec<gateway.value.Value> = []
+    for text in texts { list.push(.Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .Text(text.clone()))])) }
+    .List(move list)
+}
+
+/// `getEmbeddingModerationMessages`: what the content filter reads.
+pub fn Ask.judged_messages(ask: Ask) -> Vec<str> { ask.texts().filter { text => !text.is_empty() } }
+
+// Which mapping
+
+/// The mapping that serves a request, as positions in the catalogue.
+@derive(Copy, Eq, Show)
+pub struct Found {
+    pub model: u64,
+    pub mapping: u64,
+    /// The caller named the provider.
+    pub names_provider: bool,
+}
+
+/// `findEmbeddingMapping`: the first one in the catalogue, also one that is no longer active.
+pub fn find(catalogue: gateway.catalogue.Catalogue, requested: str) -> Option<Found> {
+    let slash = std.text.find_byte_in(requested, 0, requested.len(), '/')
+    // A slash in front names no provider and stays part of the model.
+    let names_provider = slash > 0 && slash < requested.len()
+    let provider: str = if names_provider { requested[..slash].clone() } else { "" }
+    let named: str = if names_provider { requested[(slash + 1)..].clone() } else { requested.clone() }
+    for i in 0..catalogue.models.len() {
+        let model: view gateway.types.Model = catalogue.models[i]
+        if !named.starts_with(model.id) { continue }
+        for root in gateway.calls.roots(model) {
+            let mapping: view gateway.types.Mapping = model.providers[root]
+            if mapping.embeds.is_none() || (names_provider && mapping.provider_id != provider) { continue }
+            if gateway.calls.deployment(model, root, named) is .Some(at) { return .Some(Found { model: i, mapping: at, names_provider }) }
+        }
+    }
+    .None
+}
+
+pub fn no_such_model(requested: str) -> gateway.auth.Refusal { bad("Embedding model not found: $requested", "model", "model_not_found") }
+
+priv fn bad(message: str, param: str, code: str) -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status: 400, message: message.clone(), kind: .Some("invalid_request_error"), param: .Some(param.clone()), code: .Some(code.clone()) }
+}
+
+// How the provider is asked
+
+/// The shape of a provider's request and answer.
+@derive(Copy, Eq, Show)
+pub enum Api {
+    OpenAi,
+    /// The same without the `v1` of OpenAI's paths.
+    DeepInfra,
+    /// `embedContent` or, for several texts, `batchEmbedContents`.
+    AiStudio,
+    /// `:predict`.
+    Vertex,
+    /// Titan on Bedrock.
+    Bedrock,
+    /// OpenAI's request, but the numbers come as signed bytes in base64.
+    Perplexity,
+}
+
+pub fn api_of(provider: str) -> Api {
+    match provider {
+        "deepinfra" => .DeepInfra,
+        "google-ai-studio" => .AiStudio,
+        "google-vertex" => .Vertex,
+        "aws-bedrock" => .Bedrock,
+        "perplexity" => .Perplexity,
+        _ => .OpenAi,
+    }
+}
+
+/// The refusal of token ids by a provider that only takes texts.
+pub fn no_token_ids(ask: Ask, provider: str) -> Option<gateway.auth.Refusal> {
+    if api_of(provider) is .OpenAi | .DeepInfra || !ask.has_token_ids() { return .None }
+    .Some(bad("Provider $provider does not support token-ID inputs for embeddings. Pass a string or array of strings instead.", "input", "unsupported_input"))
+}
+
+/// What the provider cannot do with an otherwise good request. `model` is its id in the catalogue.
+pub fn unfit(api: Api, ask: Ask, facts: Facts, model: str) -> Option<gateway.auth.Refusal> {
+    let count = ask.texts().len()
+    if api is .Vertex && facts.takes_one && count > 1 {
+        return .Some(bad(
+            "Model ${facts.model} accepts only one input per request on google-vertex. Pass a single string instead of an array, loop client-side, or use the same model via the google-ai-studio provider which supports native batching via batchEmbedContents.",
+            "input", "batch_not_supported",
+        ))
+    }
+    if !(api is .Bedrock) { return .None }
+    if count != 1 { return .Some(bad("Model $model accepts only one input per request. Pass a single string and send one request per text.", "input", "batch_not_supported")) }
+    if ask.dimensions is .Some(size) && !facts.sizes.contains(size) {
+        let list: str = ""
+        for known in facts.sizes {
+            if !list.is_empty() { list.push(", ") }
+            list.push(gateway.limits.number_text(known))
+        }
+        return .Some(bad("Model $model supports dimensions $list.", "dimensions", "unsupported_dimensions"))
+    }
+    .None
+}
+
+pub fn no_vertex_project() -> gateway.auth.Refusal {
+    gateway.auth.Refusal {
+        status: 500,
+        message: "Google Vertex requires a project ID. Set LLM_GOOGLE_CLOUD_PROJECT or configure google_vertex_project_id on the provider key.",
+        kind: .Some("invalid_request_error"),
+        code: .Some("missing_project_id"),
+    }
+}
+
+/// Where Vertex runs the model, for the URL.
+pub struct Vertex {
+    pub project: Option<str> = .None,
+    pub place: str = "global",
+    pub is_oauth: bool = false,
+}
+
+/// The URL the provider is asked at. `base` has no slash at its end, `open_ai_path` is what stands between it and OpenAI's
+/// paths.
+pub fn url(api: Api, ask: Ask, facts: Facts, base: str, open_ai_path: str, token: str, vertex: Vertex) -> str {
+    match api {
+        .OpenAi => "$base$open_ai_path/embeddings",
+        .DeepInfra => "$base/embeddings",
+        .Perplexity => "$base/v1/embeddings",
+        .Bedrock => "$base/model/${facts.model}/invoke",
+        .AiStudio => "$base/v1beta/models/${facts.model}:${if ask.texts().len() > 1 { "batchEmbedContents" } else { "embedContent" }}?key=${encoded(token)}",
+        .Vertex => {
+            let access: str = if vertex.is_oauth { "" } else { "?key=${encoded(token)}" }
+            "$base${gateway.calls.vertex_model_path(facts.model, vertex.project, vertex.place)}:predict$access"
+        },
+    }
+}
+
+priv fn encoded(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.endpoint.push_encoded(mut out, value)
+    out.into_str_lossy()
+}
+
+/// The body for the provider. `name` is what this credential calls the model, `user` the organization's identifier where the
+/// provider may see it.
+pub fn body(api: Api, ask: Ask, facts: Facts, name: str, user: Option<str> = .None) -> gateway.value.Value {
+    let size: Option<gateway.value.Value> = if ask.dimensions is .Some(x) { .Some(.Number(x)) } else { .None }
+    match api {
+        .AiStudio => {
+            let texts = ask.texts()
+            if texts.len() < 2 { return .Object(content_of(texts.get_cloned(0) ?? "", size)) }
+            let requests: Vec<gateway.value.Value> = []
+            for text in texts {
+                let one: Vec<gateway.value.Field> = [gateway.value.named("model", .Text("models/${facts.model}"))]
+                gateway.value.spread(mut one, content_of(text, size))
+                requests.push(.Object(move one))
+            }
+            .Object([gateway.value.named("requests", .List(move requests))])
+        },
+        .Vertex => {
+            let instances: Vec<gateway.value.Value> = []
+            for text in ask.texts() { instances.push(.Object([gateway.value.named("content", .Text(text.clone()))])) }
+            let fields: Vec<gateway.value.Field> = [gateway.value.named("instances", .List(move instances))]
+            if size is .Some(x) { fields.push(gateway.value.named("parameters", .Object([gateway.value.named("outputDimensionality", x.clone())]))) }
+            .Object(move fields)
+        },
+        .Bedrock => {
+            let fields: Vec<gateway.value.Field> = [gateway.value.named("inputText", .Text(ask.texts().get_cloned(0) ?? ""))]
+            if size is .Some(x) { fields.push(gateway.value.named("dimensions", x.clone())) }
+            .Object(move fields)
+        },
+        .Perplexity => {
+            let fields: Vec<gateway.value.Field> = [
+                gateway.value.named("input", ask.input.clone()),
+                gateway.value.named("model", .Text(name.clone())),
+                gateway.value.named("input_type", .Text(ask.input_type.clone() ?? "document")),
+                gateway.value.named("encoding_format", .Text("base64_int8")),
+            ]
+            if size is .Some(x) { fields.push(gateway.value.named("dimensions", x.clone())) }
+            .Object(move fields)
+        },
+        .OpenAi | .DeepInfra => {
+            let fields: Vec<gateway.value.Field> = [gateway.value.named("input", ask.input.clone()), gateway.value.named("model", .Text(name.clone()))]
+            if ask.format is .Some(format) { fields.push(gateway.value.named("encoding_format", .Text(format.clone()))) }
+            if size is .Some(x) { fields.push(gateway.value.named("dimensions", x.clone())) }
+            if user is .Some(identifier) { fields.push(gateway.value.named("user", .Text(identifier.clone()))) }
+            .Object(move fields)
+        },
+    }
+}
+
+priv fn content_of(text: str, size: Option<gateway.value.Value>) -> Vec<gateway.value.Field> {
+    let part: gateway.value.Value = .Object([gateway.value.named("text", .Text(text.clone()))])
+    let fields: Vec<gateway.value.Field> = [gateway.value.named("content", .Object([gateway.value.named("parts", .List([move part]))]))]
+    if size is .Some(x) { fields.push(gateway.value.named("outputDimensionality", x.clone())) }
+    fields
+}

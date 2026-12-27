@@ -151,6 +151,7 @@ export {
 export { createHonoRequestLogger } from "./logger.js";
 
 // Re-export metrics
+export { registerMemoryMetrics } from "./memory-metrics.js";
 export {
 	metricsRegistry,
 	chatCompletionsTotal,
@@ -160,7 +161,11 @@ export {
 	finishReasonTotal,
 	tokenUsage,
 	gatewayInflightRequests,
+	gatewayRequestBodyBytes,
+	gatewayRequestBodyInflightBytes,
+	gatewayRequestBodyUncollectedBytes,
 	gatewayRequestsShedTotal,
+	gatewayBloodForwardsTotal,
 	gatewaySpendHoldsTotal,
 	gatewaySpendHoldReleasesTotal,
 	gatewaySpendHoldsExpiredTotal,

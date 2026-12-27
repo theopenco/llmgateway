@@ -1,0 +1,78 @@
+/// What the environment says about the content of videos: how links to it are signed, and where Google keeps it.
+namespace gateway.videos_settings
+
+pub struct Settings {
+    /// How rows are cached, which addresses are out of bounds and how long a provider may send nothing.
+    pub source: gateway.video_source.Settings,
+    /// `getGatewayPublicBaseUrl`.
+    pub public_url: str = "http://localhost:4001",
+    /// Signs links. Without one no link can be made or accepted.
+    pub link_secret: Option<str> = .None,
+    /// Where videos of the platform's own Vertex credentials are written.
+    pub output_bucket: Option<str> = .None,
+    pub output_prefix: Option<str> = .None,
+    /// The project of that bucket.
+    pub storage_project: Option<str> = .None,
+    /// How long a signed URL of a bucket is good for.
+    pub signed_seconds: f64 = 900.0,
+    /// Set in tests, where the URLs of buckets are made up: they begin with it.
+    pub made_up_base: Option<str> = .None,
+    pub storage_url: str = "https://storage.googleapis.com",
+    /// The file with Google's credentials, and whether it was named or is where `gcloud` puts it.
+    pub credentials_path: Option<str> = .None,
+    pub is_path_named: bool = false,
+    /// Tells a program inside Google's cloud who it is.
+    pub metadata_url: str = "http://169.254.169.254",
+}
+
+/// The settings of an environment that names none.
+pub fn unset() -> Settings { settings { _ => .None } }
+
+/// Reads the settings by their environment names through `get`.
+pub fn settings(get: str -> Option<str>) -> Settings {
+    let node_env = get("NODE_ENV") ?? ""
+    let link_secret = filled(get("LLM_VIDEO_CONTENT_JWT_SECRET"))
+    if link_secret is .None && (node_env == "development" || (get("VIDEO_CONTENT_TOKEN_ALLOW_DEV") ?? "").trim() == "true") {
+        link_secret = .Some("llmgateway-dev-video-content-secret")
+    }
+    let named = get("GOOGLE_APPLICATION_CREDENTIALS") ?? ""
+    if named.is_empty() { named = get("google_application_credentials") ?? "" }
+    let home = get("HOME") ?? ""
+    let metadata = get("GCE_METADATA_IP") ?? ""
+    if metadata.is_empty() { metadata = get("GCE_METADATA_HOST") ?? "" }
+    if metadata.is_empty() { metadata = "169.254.169.254" }
+    Settings {
+        source: gateway.video_source.settings { name => get(name) },
+        public_url: filled(get("GATEWAY_URL")) ?? if node_env == "production" { "https://api.llmgateway.io" } else { "http://localhost:4001" },
+        link_secret,
+        output_bucket: filled(get("LLM_GOOGLE_VERTEX_VIDEO_OUTPUT_BUCKET")),
+        output_prefix: filled(get("LLM_GOOGLE_VERTEX_VIDEO_OUTPUT_PREFIX")),
+        storage_project: filled(get("GOOGLE_CLOUD_PROJECT")),
+        signed_seconds: signed_seconds(get("LLM_GOOGLE_VERTEX_SIGNED_URL_TTL_SECONDS")),
+        made_up_base: if node_env == "test" { .Some(filled(get("LLM_GOOGLE_VERTEX_TEST_SIGNED_URL_BASE_URL")) ?? "https://storage.googleapis.com") } else { .None },
+        storage_url: if get("STORAGE_EMULATOR_HOST") is .Some(host) { without_slashes(with_scheme(host, "https")) } else { "https://storage.googleapis.com" },
+        credentials_path: if !named.is_empty() { .Some(named.clone()) } else if home.is_empty() { .None } else { .Some("$home/.config/gcloud/application_default_credentials.json") },
+        is_path_named: !named.is_empty(),
+        metadata_url: without_slashes(with_scheme(metadata, "http")),
+    }
+}
+
+priv fn filled(raw: Option<str>) -> Option<str> {
+    let found = raw?.trim()
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
+/// `getGoogleVertexSignedUrlTtlSeconds`.
+priv fn signed_seconds(raw: Option<str>) -> f64 {
+    let .Some(text) = filled(raw) else { return 900.0 }
+    let seconds = gateway.js.number_of(text)
+    if seconds > 0.0 && seconds != std.f64.INFINITY { seconds.floor() } else { 900.0 }
+}
+
+priv fn with_scheme(url: str, scheme: str) -> str { if url.starts_with("http://") || url.starts_with("https://") { url.clone() } else { "$scheme://$url" } }
+
+priv fn without_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[..end].clone()
+}

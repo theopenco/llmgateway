@@ -1,0 +1,272 @@
+/// Forms a client sends as `multipart/form-data`, read as `bufferToFormData` of Hono reads them: undici's parser with its
+/// habits, and the words of its errors.
+namespace gateway.multipart
+
+/// Why a body is no form, in the words of the error.
+pub struct Unreadable { pub message: str }
+
+priv fn broken() -> Unreadable { Unreadable { message: "Failed to parse body as FormData." } }
+
+/// The entries of a form in their order. `content_type` is the header, with its characters as Node.js reads them. A part
+/// with a file name is a file, which always has a type, though that may be empty; the value of any other is text.
+pub fn read(body: [u8], content_type: str) -> Vec<gateway.desk.Part> fails { Unreadable } {
+    let kind = media_type(content_type)
+    if kind.essence != "multipart/form-data" {
+        fail Unreadable { message: "Content-Type was not one of \"multipart/form-data\" or \"application/x-www-form-urlencoded\"." }
+    }
+    let .Some(boundary) = kind.boundary else { fail broken() }
+    let mark = std.bytes.of_str("--$boundary")
+    let entries: Vec<gateway.desk.Part> = []
+    // What comes before the first boundary does not count, nor what comes after the last.
+    let at = std.bytes.find(body, 0, body.len(), mark)
+    loop {
+        if !std.bytes.starts_with(body[at..], mark) { fail broken() }
+        at += mark.len()
+        if std.bytes.starts_with(body[at..], "--") { return entries }
+        at = after_break(body, at)?
+        let part = headers(body, mut at)?
+        at = after_break(body, at)?
+        // It looks for the boundary without its dashes and takes the four bytes before it for granted.
+        let named: [u8] = mark[2..]
+        let next = if named.len() == 0 { at } else { std.bytes.find(body, at, body.len(), named) }
+        if next == body.len() { fail broken() }
+        let end = if next >= at + 4 { next - 4 } else { at }
+        let value = body[at..end]
+        at = after_break(body, end)?
+        entries.push(entry(part, value))
+    }
+}
+
+priv fn entry(part: Head, value: [u8]) -> gateway.desk.Part {
+    let content: Vec<u8> = if part.is_base64 { gateway.js.from_base64(value) } else { value.to_vec() }
+    let bytes = if part.filename.is_some() { std.bytes.Bytes.from_vec(content) } else { std.bytes.Bytes.from_vec(std.bytes.of_str(std.text.from_utf8_lossy(content))) }
+    gateway.desk.Part {
+        name: part.name.clone() ?? "",
+        value: bytes,
+        filename: part.filename.clone(),
+        content_type: if part.filename.is_some() { .Some(blob_type(part.content_type ?? "text/plain")) } else { .None },
+    }
+}
+
+/// The `type` of a `File`: in small letters, and empty when there is anything in it that is not printable ASCII.
+priv fn blob_type(given: str) -> str {
+    let bytes: [u8] = given
+    if bytes.all({ b => b >= 0x20 && b <= 0x7e }) { std.text.ascii_lower_str(given) } else { "" }
+}
+
+priv fn after_break(body: [u8], at: u64) -> u64 fails { Unreadable } {
+    if at > body.len() || !std.bytes.starts_with(body[at..], "\r\n") { fail broken() }
+    at + 2
+}
+
+// The head of a part
+
+priv struct Head {
+    name: Option<str> = .None,
+    filename: Option<str> = .None,
+    content_type: Option<str> = .None,
+    is_base64: bool = false,
+}
+
+/// Where the line ends that goes on at `at`.
+priv fn line_end(body: [u8], at: u64) -> u64 { std.bytes.find_byte2(body, at, body.len(), '\r', '\n') }
+
+priv fn skip_blanks(body: [u8], mut at: u64) { while at < body.len() && (body[at] == ' ' || body[at] == '\t') { at += 1 } }
+
+/// Reads up to the empty line, and leaves `at` in front of it.
+priv fn headers(body: [u8], mut at: u64) -> Head fails { Unreadable } {
+    let head = Head {}
+    loop {
+        if std.bytes.starts_with(body[at..], "\r\n") {
+            if head.name.is_none() { fail broken() }
+            return head
+        }
+        let colon = std.bytes.find_byte3(body, at, body.len(), '\r', '\n', ':')
+        let name = blanks_off(body[at..colon])
+        if name.len() == 0 || !name.all(is_name_byte) || colon == body.len() || body[colon] != ':' { fail broken() }
+        at = colon + 1
+        skip_blanks(body, mut at)
+        match std.text.ascii_lower_str(std.text.from_utf8_lossy(name)) {
+            "content-disposition" => disposition(body, mut at, mut head)?,
+            "content-type" => head.content_type = .Some(rest_of_line(body, mut at)),
+            "content-transfer-encoding" => head.is_base64 = rest_of_line(body, mut at) == "base64",
+            _ => at = line_end(body, at),
+        }
+        at = after_break(body, at)?
+    }
+}
+
+priv fn rest_of_line(body: [u8], mut at: u64) -> str {
+    let from = at
+    at = line_end(body, from)
+    let end = at
+    while end > from && (body[end - 1] == ' ' || body[end - 1] == '\t') { end -= 1 }
+    gateway.auth.latin1(body[from..end])
+}
+
+priv fn blanks_off(text: [u8]) -> [u8] from { text } {
+    let from: u64 = 0
+    let end = text.len()
+    while from < end && (text[from] == ' ' || text[from] == '\t') { from += 1 }
+    while end > from && (text[end - 1] == ' ' || text[end - 1] == '\t') { end -= 1 }
+    text[from..end]
+}
+
+/// `HTTP_TOKEN_CODEPOINTS`.
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || std.bytes.find_byte("-!#$$%&'*+.^_`|~", 0, 15, b) < 15 }
+
+/// What may be in the parameters of `Content-Disposition` without quotes.
+priv fn is_token_byte(b: u8) -> bool { b > ' ' && b < 0x7f && std.bytes.find_byte("()<>@,;:\\\"/[]?=", 0, 15, b) == 15 }
+
+priv fn disposition(body: [u8], mut at: u64, mut head: Head) fails { Unreadable } {
+    head.name = .None
+    head.filename = .None
+    // A name in the extended form counts more than a plain one, wherever it is.
+    let is_extended = false
+    let from = at
+    while at < body.len() && is_token_byte(body[at]) { at += 1 }
+    if at - from != 9 || !std.bytes.eq_ignore_ascii_case(body, from, at, "form-data") { fail broken() }
+    while at < body.len() && !std.bytes.starts_with(body[at..], "\r\n") {
+        let .Some(found) = attribute(body, mut at)? else { break }
+        if found.name == "name" { head.name = .Some(found.value.clone()) }
+        if found.name == "filename" && (found.is_extended || !is_extended) {
+            head.filename = .Some(found.value.clone())
+            is_extended = found.is_extended
+        }
+    }
+    if head.name.is_none() { fail broken() }
+}
+
+priv struct Attribute {
+    name: str,
+    value: str,
+    is_extended: bool,
+}
+
+priv fn attribute(body: [u8], mut at: u64) -> Option<Attribute> fails { Unreadable } {
+    if body[at] == ';' { at += 1 }
+    skip_blanks(body, mut at)
+    let from = at
+    while at < body.len() && is_token_byte(body[at]) && body[at] != '*' { at += 1 }
+    if at == from { return .None }
+    let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(body[from..at]))
+    let is_extended = at < body.len() && body[at] == '*'
+    if is_extended { at += 1 }
+    if at >= body.len() || body[at] != '=' { return .None }
+    at += 1
+    skip_blanks(body, mut at)
+    if is_extended {
+        let start = at
+        while at < body.len() && body[at] != ' ' && body[at] != '\r' && body[at] != '\n' && body[at] != ';' { at += 1 }
+        let given = body[start..at]
+        // `utf-8'language'text`
+        if given.len() < 6 || !std.bytes.eq_ignore_ascii_case(given, 0, 6, "utf-8'") { fail broken() }
+        let quote = std.bytes.find_byte(given, 6, given.len(), '\'')
+        if quote == given.len() { fail broken() }
+        let text = decoded(given[(quote + 1)..])
+        let value = gateway.image_body.percent_decoded(text) catch { gateway.image_body.BadEscape {} => fail Unreadable { message: "URI malformed" } }
+        return .Some(Attribute { name, value: std.text.from_utf8_lossy(value), is_extended })
+    }
+    if at < body.len() && body[at] == '"' {
+        let start = at + 1
+        at = std.bytes.find_byte3(body, start, body.len(), '\r', '\n', '"')
+        if at >= body.len() || body[at] != '"' { fail broken() }
+        let value = unescaped(decoded(body[start..at]))
+        at += 1
+        return .Some(Attribute { name, value, is_extended })
+    }
+    let start = at
+    while at < body.len() && is_token_byte(body[at]) { at += 1 }
+    .Some(Attribute { name, value: decoded(body[start..at]), is_extended })
+}
+
+/// `new TextDecoder().decode(bytes)`.
+priv fn decoded(bytes: [u8]) -> str {
+    let mark: [u8; 3] = b"\xef\xbb\xbf"
+    std.text.from_utf8_lossy(if std.bytes.starts_with(bytes, mark) { bytes[3..] } else { bytes })
+}
+
+/// Undoes what browsers do to a name. One kind of character after the other, as undici goes about it.
+priv fn unescaped(text: str) -> str { text.replace("%0A", "\n").replace("%0a", "\n").replace("%0D", "\r").replace("%0d", "\r").replace("%22", "\"") }
+
+// The content type
+
+priv struct Kind {
+    essence: str = "",
+    boundary: Option<str> = .None,
+}
+
+/// `extractMimeType`: the last of the types in a header that is one.
+priv fn media_type(header: str) -> Kind {
+    let bytes: [u8] = header
+    let kind = Kind {}
+    let from: u64 = 0
+    while from <= bytes.len() {
+        let at = from
+        while at < bytes.len() && bytes[at] != ',' { if bytes[at] == '"' { let _ = quoted(bytes, mut at) } else { at += 1 } }
+        if one_type(blanks_off(bytes[from..at])) is .Some(found) { kind = found }
+        from = at + 1
+    }
+    kind
+}
+
+/// The string in quotes that begins at `at`, which goes behind it.
+priv fn quoted(text: [u8], mut at: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    at += 1
+    while at < text.len() {
+        let b = text[at]
+        at += 1
+        if b == '"' { break }
+        if b != '\\' {
+            out.push_byte(b)
+            continue
+        }
+        if at >= text.len() {
+            out.push_byte('\\')
+            break
+        }
+        out.push_byte(text[at])
+        at += 1
+    }
+    out
+}
+
+/// `parseMIMEType`.
+priv fn one_type(text: [u8]) -> Option<Kind> {
+    let slash = std.bytes.find_byte(text, 0, text.len(), '/')
+    if slash == 0 || slash >= text.len() || !text[..slash].all(is_name_byte) { return .None }
+    let at = std.bytes.find_byte(text, slash, text.len(), ';')
+    let end = at
+    while end > slash && is_space(text[end - 1]) { end -= 1 }
+    if end == slash + 1 || !text[(slash + 1)..end].all(is_name_byte) { return .None }
+    let essence = std.text.ascii_lower_str(std.text.from_utf8_lossy(text[..end]))
+    let kind = Kind { essence }
+    while at < text.len() {
+        at += 1
+        while at < text.len() && is_space(text[at]) { at += 1 }
+        let from = at
+        at = std.bytes.find_byte2(text, at, text.len(), ';', '=')
+        let name = text[from..at]
+        if at < text.len() && text[at] == ';' { continue }
+        at += 1
+        if at >= text.len() { break }
+        let value: Vec<u8> = []
+        if text[at] == '"' {
+            value = quoted(text, mut at).view_of().to_vec()
+            at = std.bytes.find_byte(text, at, text.len(), ';')
+        } else {
+            let start = at
+            at = std.bytes.find_byte(text, at, text.len(), ';')
+            let stop = at
+            while stop > start && is_space(text[stop - 1]) { stop -= 1 }
+            if stop == start { continue }
+            value = text[start..stop].to_vec()
+        }
+        let is_sound = value.view_of().all({ b => b == '\t' || (b >= ' ' && b != 0x7f) })
+        if kind.boundary.is_none() && is_sound && name.len() == 8 && std.bytes.eq_ignore_ascii_case(name, 0, 8, "boundary") { kind.boundary = .Some(std.text.from_utf8_lossy(value)) }
+    }
+    .Some(kind)
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }

@@ -12,6 +12,7 @@ import { adminAirsideCertification } from "./admin-airside-certification.js";
 import { adminAirsidePayouts } from "./admin-airside-payouts.js";
 import { adminAirside } from "./admin-airside.js";
 import { adminBenchmarks } from "./admin-benchmarks.js";
+import { adminBloodGateway } from "./admin-blood-gateway.js";
 import { adminChildSafetyReview } from "./admin-child-safety-review.js";
 import { adminChildSafetyStats } from "./admin-child-safety-stats.js";
 import { adminContentFilterClassifiers } from "./admin-content-filter-classifiers.js";
@@ -85,15 +86,16 @@ import { user } from "./user.js";
 import { video } from "./video.js";
 
 import type { ServerTypes } from "@/vars.js";
+import type { Context } from "hono";
 
 export const routes = new OpenAPIHono<ServerTypes>();
 
-// Middleware to verify authentication
-routes.use("/*", async (c, next) => {
+/** The caller's session, or the answer for somebody who may not act. */
+async function signIn(c: Context<ServerTypes>, atBodyEnd = false) {
 	const session = await auth.api.getSession({ headers: c.req.raw.headers });
 
 	if (!session?.user) {
-		return c.json({ message: "Unauthorized" }, 401);
+		return { refusal: c.json({ message: "Unauthorized" }, 401) };
 	}
 
 	const user = await db.query.user.findFirst({
@@ -107,10 +109,23 @@ routes.use("/*", async (c, next) => {
 		},
 	});
 	if (user?.status === "deactivated") {
-		return c.json({ message: accountBlockMessage(user.blockReason) }, 403);
+		return {
+			refusal: c.json({ message: accountBlockMessage(user.blockReason) }, 403),
+		};
 	}
 	if (user) {
-		await assertMayCallRoute(c, user);
+		await assertMayCallRoute(c, user, { atBodyEnd });
+	}
+	return { session };
+}
+
+// Middleware to verify authentication
+routes.use("/*", async (c, next) => {
+	// Set first: signing in an unverified account may read the body.
+	c.set("recheckSignIn", () => signIn(c, true));
+	const { refusal, session } = await signIn(c);
+	if (refusal) {
+		return refusal;
 	}
 
 	c.set("user", session.user);
@@ -157,6 +172,7 @@ routes.route("/admin", adminCrmIntegrations);
 routes.route("/admin", adminCrmCalls);
 routes.route("/admin", adminGrowth);
 routes.route("/admin", adminCreditAlerts);
+routes.route("/admin", adminBloodGateway);
 routes.route("/admin", adminUserLimits);
 
 routes.route("/airside", airside);

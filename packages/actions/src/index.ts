@@ -47,6 +47,7 @@ export * from "./decision-verification.js";
 export * from "./model-verification.js";
 export { MAX_VERIFIED_CHAT_IMAGES } from "./verification-image.js";
 export * from "./provider-api-format.js";
+export * from "./rerank-request.js";
 export * from "./web-search-format.js";
 
 export * from "./refused-url-log.js";

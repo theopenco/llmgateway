@@ -212,6 +212,30 @@ const job = (name, next) =>
 		workflow.indexOf(`\n  ${name}:\n`),
 		workflow.indexOf(`\n  ${next}:\n`),
 	);
+// GitHub blocks pull_request_target in public repositories, so PR events reach
+// the gate through the relay.
+assert.doesNotMatch(workflow, /^ {2}pull_request_target:/m);
+assert.match(
+	workflow,
+	/workflow_run:\n {4}workflows:\n {6}- pr-review-relay\n/,
+);
+const relay = readFileSync(
+	new URL("../workflows/pr-review-relay.yml", import.meta.url),
+	"utf8",
+);
+const pullRequestEvents = relay.slice(
+	relay.indexOf("\n  pull_request:\n"),
+	relay.indexOf("\n  pull_request_review:\n"),
+);
+for (const type of [
+	"opened",
+	"reopened",
+	"synchronize",
+	"labeled",
+	"unlabeled",
+]) {
+	assert.match(pullRequestEvents, new RegExp(`- ${type}$`, "m"));
+}
 // One concurrency group per PR for every gate trigger.
 assert.match(
 	job("gate", "merge-queue"),

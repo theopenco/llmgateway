@@ -1,0 +1,1221 @@
+/// Which of several deployments of a model is the best one right now: the port of
+/// `getCheapestFromAvailableProviders`, `computeWeightedProviderScores`
+/// (packages/actions/src) and the metrics they read.
+///
+/// TypeScript computes with decimal.js at its defaults: operands are exact and every result is rounded
+/// half up to 20 significant digits. [[Num]] does the same, so scores compare and print alike.
+namespace gateway.scores
+
+/// Significant digits of a result.
+priv const PRECISION: u64 = 20
+
+/// Operands may have more, up to this many.
+priv const MAX_DIGITS: u64 = 38
+
+/// `10^0` to `10^76`, all that fit 256 bits.
+priv const POW10: [uint.U256; 77] = powers()
+
+/// A decimal number: `digits * 10^exponent`.
+@derive(Copy, Eq)
+pub struct Num {
+    priv negative: bool,
+    priv digits: uint.U128,
+    priv exponent: i64,
+}
+
+pub const ZERO: Num = Num { negative: false, digits: uint.U128 { limbs: [0, 0] }, exponent: 0 }
+pub const ONE: Num = Num { negative: false, digits: uint.U128 { limbs: [1, 0] }, exponent: 0 }
+priv const TWO: Num = Num { negative: false, digits: uint.U128 { limbs: [2, 0] }, exponent: 0 }
+priv const TEN: Num = Num { negative: false, digits: uint.U128 { limbs: [10, 0] }, exponent: 0 }
+
+priv fn powers() -> [uint.U256; 77] {
+    let table: [uint.U256; 77] = [uint.U256.ONE; 77]
+    for i in 1u64..77 { table[i] = table[i - 1].wrapping_mul_u64(10) }
+    table
+}
+
+/// `new Decimal(text)`; `None` when it is not a number of up to 38 digits.
+pub fn Num.parse(text: str) -> Option<Num> {
+    let digits = uint.U128.zero()
+    let count: u64 = 0
+    let exponent: i64 = 0
+    let seen_digit = false
+    let seen_point = false
+    let negative = text.starts_with("-")
+    let at: u64 = if negative { 1 } else { 0 }
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '.' && !seen_point {
+            seen_point = true
+        } else if c >= '0' && c <= '9' {
+            seen_digit = true
+            if count > 0 || c != '0' {
+                count += 1
+                if count > MAX_DIGITS { return .None }
+            }
+            digits = digits.wrapping_mul_u64(10).wrapping_add(uint.U128.from_u64((c - '0').to_u64()))
+            if seen_point { exponent -= 1 }
+        } else if c == 'e' || c == 'E' {
+            if at + 1 < text.len() && text.byte(at + 1) == '+' { at += 1 }
+            let shown: view str = text[(at + 1)..]
+            let power = std.num.parse_i64(shown) catch { _ => return .None }
+            if power > 400 || power < -400 { return .None }
+            exponent += power
+            break
+        } else {
+            return .None
+        }
+        at += 1
+    }
+    if !seen_digit { return .None }
+    .Some(Num { negative, digits, exponent })
+}
+
+/// `new Decimal(x)` for a finite double.
+pub fn Num.from_f64(x: f64) -> Num {
+    let text: str = ""
+    text.push_f64_shortest_compact(x)
+    Num.parse(text) ?? ZERO
+}
+
+/// `toNumber()`: the nearest double.
+pub fn Num.to_f64(n: Num) -> f64 {
+    if n.is_zero() { return 0.0 }
+    let text: str = if n.negative { "-" } else { "" }
+    text.push("${n.digits}e${n.exponent}")
+    std.num.parse_f64(text) ?? 0.0
+}
+
+/// `toDecimalPlaces(3).toNumber()`.
+pub fn Num.to_thousandths(n: Num) -> f64 {
+    if n.exponent >= -3 { return n.to_f64() }
+    let drop = (-3 - n.exponent).to_u64()
+    if drop > MAX_DIGITS { return 0.0 }
+    let kept = half_up(n.digits.to_u256(), drop)
+    Num { negative: n.negative, digits: kept.low_u128(), exponent: -3 }.to_f64()
+}
+
+pub fn Num.is_zero(n: Num) -> bool { n.digits.is_zero() }
+
+/// `a.greaterThanOrEqualTo(b)`.
+pub fn Num.at_least(a: Num, b: Num) -> bool { !a.less_than(b) }
+
+/// `toString()`: no zeros at the end, and an exponent from `1e-7` down and from `1e21` up.
+pub fn Num.to_text(n: Num) -> str {
+    if n.is_zero() { return if n.negative { "-0" } else { "0" } }
+    let digits: str = "${n.digits}"
+    let end = digits.len()
+    while end > 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    let out = std.bytes.Bytes.with_capacity(48)
+    if n.negative { out.push_byte('-') }
+    gateway.js.push_digits(mut out, std.bytes.of_str(digits)[..end], digits.len().to_i64() + n.exponent)
+    out.into_str_lossy()
+}
+
+/// `toDecimalPlaces(6, Decimal.ROUND_CEIL).toNumber()` of a number that is not negative.
+pub fn Num.up_to_millionths(n: Num) -> f64 {
+    if n.exponent >= -6 || n.is_zero() { return n.to_f64() }
+    let drop = (-6 - n.exponent).to_u64()
+    let kept = uint.U256.one()
+    if drop <= MAX_DIGITS {
+        let (whole, rest) = n.digits.to_u256().div_rem(POW10[drop]) catch { std.DivByZero { .. } => return n.to_f64() }
+        kept = if rest.is_zero() { whole } else { whole.wrapping_add(uint.U256.one()) }
+    }
+    Num { negative: false, digits: kept.low_u128(), exponent: -6 }.to_f64()
+}
+
+priv fn Num.negated(n: Num) -> Num { Num { negative: !n.negative, ..n } }
+
+pub fn Num.is_positive(n: Num) -> bool { !n.negative && !n.is_zero() }
+
+pub fn Num.less_than(a: Num, b: Num) -> bool {
+    let gap = a.minus(b)
+    gap.negative && !gap.is_zero()
+}
+
+/// How many decimal digits `x` has.
+priv fn width(x: uint.U256) -> u64 {
+    if x.is_zero() { return 0 }
+    // 1233 / 4096 is just above log10(2), so this is the width or one less.
+    let least = x.bit_len() * 1233 / 4096
+    if least < 77 && x.ge(POW10[least]) { least + 1 } else { least }
+}
+
+/// `x / 10^drop`, rounded half up.
+priv fn half_up(x: uint.U256, drop: u64) -> uint.U256 {
+    if drop == 0 { return x }
+    if drop > 76 { return uint.U256.zero() }
+    let (kept, rest) = x.div_rem(POW10[drop]) catch { std.DivByZero { .. } => return x }
+    // Doubling the rest could overflow; half of the divisor cannot.
+    if rest.ge(POW10[drop].shr(1)) { kept.wrapping_add(uint.U256.one()) } else { kept }
+}
+
+priv fn rounded(negative: bool, digits: uint.U256, exponent: i64) -> Num {
+    let wide = width(digits)
+    if wide <= PRECISION { return Num { negative, digits: digits.low_u128(), exponent } }
+    let drop = wide - PRECISION
+    Num { negative, digits: half_up(digits, drop).low_u128(), exponent: exponent + drop.to_i64() }
+}
+
+pub fn Num.times(a: Num, b: Num) -> Num {
+    rounded(a.negative != b.negative, a.digits.mul_wide(b.digits), a.exponent + b.exponent)
+}
+
+/// `a.div(b)`. Callers divide by positive numbers only.
+pub fn Num.over(a: Num, b: Num) -> Num {
+    let top = a.digits.to_u256()
+    let bottom = b.digits.to_u256()
+    // One digit more than is kept decides the rounding.
+    let wanted = PRECISION + 1 + width(bottom)
+    let shift = wanted.saturating_sub(width(top))
+    let (quotient, _) = top.wrapping_mul(POW10[shift]).div_rem(bottom) catch { std.DivByZero { .. } => return ZERO }
+    rounded(a.negative != b.negative, quotient, a.exponent - b.exponent - shift.to_i64())
+}
+
+pub fn Num.minus(a: Num, b: Num) -> Num { a.plus(b.negated()) }
+
+pub fn Num.plus(a: Num, b: Num) -> Num {
+    if a.is_zero() { return rounded(b.negative, b.digits.to_u256(), b.exponent) }
+    if b.is_zero() { return rounded(a.negative, a.digits.to_u256(), a.exponent) }
+    if a.exponent < b.exponent { return b.plus(a) }
+    let shift = (a.exponent - b.exponent).to_u64()
+    let small = b.digits.to_u256()
+    // The other number is too small to reach any digit that is kept.
+    if width(a.digits.to_u256()) + shift > 76 { return rounded(a.negative, a.digits.to_u256(), a.exponent) }
+    let large = a.digits.to_u256().wrapping_mul(POW10[shift])
+    if a.negative == b.negative { return rounded(a.negative, large.wrapping_add(small), b.exponent) }
+    if large.ge(small) {
+        rounded(a.negative, large.wrapping_sub(small), b.exponent)
+    } else {
+        rounded(b.negative, small.wrapping_sub(large), b.exponent)
+    }
+}
+
+/// Prices per token of one context tier, or of a mapping without tiers.
+@derive(Copy, Eq)
+priv struct Rate {
+    input: Num,
+    output: Num,
+    cached: Option<Num> = .None,
+    /// The largest prompt of the tier; `None` for the last one.
+    up_to: Option<u64> = .None,
+}
+
+@derive(Eq)
+priv struct Rates {
+    flat: Rate,
+    tiers: Vec<Rate> = [],
+}
+
+/// What routing knows about a mapping, from `scripts/export/routing.mjs`.
+@derive(Eq)
+pub struct Facts {
+    priv rates: Rates,
+    /// In force during `peak_hours` (UTC, end excluded) except on `off_peak_days` (0 is Sunday).
+    priv peak_rates: Option<Rates> = .None,
+    priv peak_hours: Vec<(u64, u64)> = [],
+    priv off_peak_days: Vec<u64> = [],
+    /// Ranks a mapping whose tokens are free.
+    priv unit_price: Option<Num> = .None,
+    pub caches: bool = false,
+    /// Whether the mapping is stable enough to be chosen at all.
+    pub scored: bool = true,
+    /// The same as far as the model as a whole goes, which counts for a deployment without a price.
+    pub model_scored: bool = true,
+    pub encrypted_reasoning: bool = false,
+    /// `None` when the catalogue does not list them.
+    pub reasoning_efforts: Option<Vec<str>> = .None,
+    pub reasoning_max_tokens: bool = false,
+    /// Modes of `tool_choice` other than `auto` that are sent as asked, also with thinking turned off.
+    pub tool_choices: Vec<str> = [],
+    pub tool_choices_without_thinking: Vec<str> = [],
+    /// Whether a conversation may end with an assistant turn.
+    pub assistant_prefill: bool = true,
+    pub deprecated_at_ms: Option<i64> = .None,
+    pub default_location: Option<str> = .None,
+    /// Whether requests that ask for no region stay in the default one.
+    pub pins_default_location: bool = false,
+    /// Whether `auto` may choose the model, and up to which prompt size.
+    pub auto: bool = false,
+    pub auto_max_tokens: Option<u64> = .None,
+    /// Whether `auto` ends here when nothing else can serve a request.
+    pub auto_fallback: bool = false,
+    /// The effort `auto` asks for when the caller named none.
+    pub auto_effort: Option<str> = .None,
+    /// The same for a request `smart` rated higher.
+    pub medium_effort: Option<str> = .None,
+    pub high_effort: Option<str> = .None,
+    /// What a token costs that is written to the cache, for sessions of `smart`.
+    pub cache_write_price: Option<str> = .None,
+}
+
+/// The same at other prices, as decimal text, which stay the same at every hour and for every length. One that is ranked by
+/// what a picture costs still is when `sells_pictures`.
+pub fn Facts.priced(f: Facts, input: Option<str>, output: Option<str>, cached: Option<str>, request: Option<str>, sells_pictures: bool = false) -> Facts {
+    let flat = Rate { input: number_in(input) ?? ZERO, output: number_in(output) ?? ZERO, cached: number_in(cached) }
+    Facts { rates: Rates { flat }, peak_rates: .None, peak_hours: [], off_peak_days: [], unit_price: if sells_pictures { f.unit_price } else { number_in(request) }, caches: cached is .Some(_), ..f.clone() }
+}
+
+/// Those of a mapping that costs `price` for this request, whatever its size and the hour.
+pub fn Facts.fixed(price: Num, scored: bool, caches: bool) -> Facts { Facts { rates: Rates { flat: Rate { input: ZERO, output: ZERO } }, unit_price: .Some(price), scored, caches } }
+
+priv fn number_in(text: Option<str>) -> Option<Num> { if text is .Some(price) { Num.parse(price) } else { .None } }
+
+pub fn parse_facts(node: std.json.DocNode) -> Facts fails { gateway.catalogue.Invalid } {
+    let .Some(rates) = node.get("rates") else { fail gateway.catalogue.Invalid { field: "rates" } }
+    Facts {
+        rates: parse_rates(rates)?,
+        peak_rates: if node.get("peakRates") is .Some(peak) { .Some(parse_rates(peak)?) } else { .None },
+        peak_hours: parse_hours(node)?,
+        off_peak_days: parse_days(node)?,
+        unit_price: price(node, "unitPrice")?,
+        caches: gateway.catalogue.flag(node, "caches")?,
+        scored: gateway.catalogue.flag(node, "scored")?,
+        model_scored: gateway.catalogue.flag(node, "modelScored")?,
+        encrypted_reasoning: gateway.catalogue.flag(node, "encryptedReasoning")?,
+        reasoning_efforts: if node.get("reasoningEfforts").is_some() { .Some(gateway.catalogue.texts(node, "reasoningEfforts")?) } else { .None },
+        reasoning_max_tokens: gateway.catalogue.flag(node, "reasoningMaxTokens")?,
+        tool_choices: gateway.catalogue.texts(node, "toolChoices")?,
+        tool_choices_without_thinking: gateway.catalogue.texts(node, "toolChoicesWithoutThinking")?,
+        assistant_prefill: gateway.catalogue.flag(node, "assistantPrefill")?,
+        deprecated_at_ms: gateway.catalogue.optional_time(node, "deprecatedAtMs")?,
+        default_location: gateway.catalogue.optional_text(node, "defaultRegion")?,
+        pins_default_location: gateway.catalogue.flag(node, "pinsDefaultRegion")?,
+        auto: gateway.catalogue.flag(node, "auto")?,
+        auto_max_tokens: gateway.catalogue.optional_count(node, "autoMaxTokens")?,
+        auto_fallback: gateway.catalogue.flag(node, "autoFallback")?,
+        auto_effort: gateway.catalogue.optional_text(node, "autoEffort")?,
+        medium_effort: if node.get("autoEfforts") is .Some(efforts) { gateway.catalogue.optional_text(efforts, "medium")? } else { .None },
+        high_effort: if node.get("autoEfforts") is .Some(efforts) { gateway.catalogue.optional_text(efforts, "high")? } else { .None },
+        cache_write_price: gateway.catalogue.optional_text(node, "cacheWritePrice")?,
+    }
+}
+
+priv fn price(node: std.json.DocNode, field: str) -> Option<Num> fails { gateway.catalogue.Invalid } {
+    let .Some(text) = gateway.catalogue.optional_text(node, field)? else { return .None }
+    let .Some(found) = Num.parse(text) else { fail gateway.catalogue.Invalid { field: field.clone() } }
+    .Some(found)
+}
+
+priv fn parse_rate(node: std.json.DocNode) -> Rate fails { gateway.catalogue.Invalid } {
+    Rate {
+        input: price(node, "input")? ?? ZERO,
+        output: price(node, "output")? ?? ZERO,
+        cached: price(node, "cached")?,
+        up_to: gateway.catalogue.optional_count(node, "upTo")?,
+    }
+}
+
+priv fn parse_rates(node: std.json.DocNode) -> Rates fails { gateway.catalogue.Invalid } {
+    let list = gateway.catalogue.array(node, "tiers")?
+    let tiers: Vec<Rate> = []
+    let items = list.elems()
+    while items.next(list) is .Some(item) { tiers.push(parse_rate(item)?) }
+    Rates { flat: parse_rate(node)?, tiers }
+}
+
+priv fn parse_hours(node: std.json.DocNode) -> Vec<(u64, u64)> fails { gateway.catalogue.Invalid } {
+    let found: Vec<(u64, u64)> = []
+    if node.get("peakHours").is_none() { return found }
+    let list = gateway.catalogue.array(node, "peakHours")?
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        found.push((hour(item, 0)?, hour(item, 1)?))
+    }
+    found
+}
+
+priv fn hour(pair: std.json.DocNode, at: u64) -> u64 fails { gateway.catalogue.Invalid } {
+    if pair.at(at) is .Some(cell) && cell.as_u64() is .Some(n) { return n }
+    fail gateway.catalogue.Invalid { field: "peakHours" }
+}
+
+priv fn parse_days(node: std.json.DocNode) -> Vec<u64> fails { gateway.catalogue.Invalid } {
+    let found: Vec<u64> = []
+    if node.get("offPeakDays").is_none() { return found }
+    let list = gateway.catalogue.array(node, "offPeakDays")?
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        let .Some(day) = item.as_u64() else { fail gateway.catalogue.Invalid { field: "offPeakDays" } }
+        found.push(day)
+    }
+    found
+}
+
+/// The share of a prompt assumed to come from the provider's cache, and how much shorter than the
+/// prompt an answer is, when prompts are large enough for that to matter.
+@derive(Copy)
+pub struct CacheMix {
+    pub hit_rate: f64,
+    pub output_ratio: f64,
+}
+
+priv fn is_peak(f: Facts, now_ms: i64) -> bool {
+    // 1 January 1970 was a Thursday.
+    let day = ((now_ms / 86_400_000 + 4) % 7).to_u64()
+    if f.off_peak_days.contains(day) { return false }
+    let now = (now_ms % 86_400_000 / 3_600_000).to_u64()
+    for (start, end) in f.peak_hours { if now >= start && now < end { return true } }
+    false
+}
+
+/// `getProviderSelectionPrice`. Without `prompt_tokens` the flat rates count.
+pub fn selection_price(f: Facts, now_ms: i64, prompt_tokens: Option<u64>, mix: Option<CacheMix>) -> Num {
+    let peak = is_peak(f, now_ms)
+    let rate = if f.peak_rates is .Some(rates) && peak { pick_rate(rates, prompt_tokens) } else { pick_rate(f.rates, prompt_tokens) }
+    if !rate.input.is_positive() && !rate.output.is_positive() && f.unit_price is .Some(unit) { return unit }
+    let hit_rate: f64 = if mix is .Some(m) { m.hit_rate } else { 0.0 }
+    let ratio: f64 = if mix is .Some(m) { m.output_ratio } else { 1.0 }
+    let input = rate.input
+    if hit_rate > 0.0 && rate.cached is .Some(cached) {
+        input = cached.times(Num.from_f64(hit_rate)).plus(rate.input.times(Num.from_f64(1.0 - hit_rate)))
+    }
+    input.plus(rate.output.times(Num.from_f64(ratio))).over(TWO)
+}
+
+priv fn pick_rate(rates: Rates, prompt_tokens: Option<u64>) -> Rate {
+    let .Some(tokens) = prompt_tokens else { return rates.flat }
+    let last = rates.flat
+    for tier in rates.tiers {
+        last = tier
+        if tier.up_to is .Some(most) { if tokens <= most { return tier } } else { return tier }
+    }
+    last
+}
+
+/// How the scores are weighed: `DEFAULT_ROUTING_*` of packages/shared/src/routing-defaults.ts under a
+/// project's strategy.
+@derive(Copy)
+pub struct Config {
+    pub price: f64 = 0.6,
+    /// Used instead of `price` for a model that answers with images.
+    pub image_price: f64 = 1.0,
+    pub uptime: f64 = 0.5,
+    pub throughput: f64 = 0.3,
+    /// Counts for streamed requests alone.
+    pub latency: f64 = 0.075,
+    /// Counts against deployments without a cache where prompts are large enough for one.
+    pub cache: f64 = 0.0,
+    /// Share of requests sent to a random deployment to keep its metrics fresh.
+    pub exploration: f64 = 0.01,
+    /// Prompts from this size on are ranked by what a cached workload pays.
+    pub cache_tokens: f64 = 5000.0,
+    /// Below this uptime a deployment gets no preference and a pinned provider is left.
+    pub low_uptime: f64 = 90.0,
+    /// Down to this one it keeps its sessions.
+    pub session_uptime: f64 = 85.0,
+    /// From here down a deployment loses more the less it is up.
+    pub uptime_penalty: f64 = 95.0,
+    /// What counts while nothing is known.
+    pub default_uptime: f64 = 100.0,
+    pub default_latency: f64 = 1000.0,
+    pub default_throughput: f64 = 50.0,
+}
+
+/// Whether a prompt is large enough for a provider's cache.
+pub fn Config.caches(config: Config, prompt_tokens: u64) -> bool { prompt_tokens.to_f64() >= config.cache_tokens }
+
+/// How such a workload is cached until the project's own use of a provider tells, in general and for coding
+/// agents.
+pub const CACHE_MIX: CacheMix = CacheMix { hit_rate: 0.1, output_ratio: 0.2 }
+pub const AGENT_CACHE_MIX: CacheMix = CacheMix { hit_rate: 0.9, output_ratio: 0.02 }
+/// The same for organizations made for a chat plan.
+pub const CHAT_CACHE_MIX: CacheMix = CacheMix { hit_rate: 0.5, output_ratio: 0.1 }
+
+/// `applyRoutingPreference` to what is usual or a project has set. `exploration` is the rate of
+/// [[gateway.route.exploration_rate]]; a strategy stops exploring unless the environment names a rate (`forced`). `None` for
+/// an unknown strategy.
+pub fn Config.for_strategy(strategy: str, exploration: f64, forced: bool, usual: Config = Config {}) -> Option<Config> {
+    let config = usual
+    config.exploration = exploration
+    if strategy == "auto" { return .Some(config) }
+    if !forced { config.exploration = 0.0 }
+    config.price = 0.0
+    config.image_price = 0.0
+    config.uptime = 0.1
+    config.throughput = 0.0
+    config.latency = 0.0
+    config.cache = 0.0
+    match strategy {
+        "price" => {
+            config.price = 0.9
+            config.image_price = 0.9
+        },
+        "throughput" => config.throughput = 0.9,
+        "latency" => config.latency = 0.9,
+        _ => return .None,
+    }
+    .Some(config)
+}
+
+/// Recent performance of a provider for the model, from the traffic paid with credits.
+pub struct Metrics {
+    pub provider: str,
+    pub uptime: Option<f64> = .None,
+    /// Milliseconds to the first token.
+    pub latency: Option<f64> = .None,
+    /// Tokens per second.
+    pub throughput: Option<f64> = .None,
+    priv cache_hit_rate: Option<f64> = .None,
+    priv cache_output_ratio: Option<f64> = .None,
+}
+
+/// Columns of one `providerMetrics:history` row: three keys, then a request count and ten weighted
+/// sums for all traffic, flex traffic and priority traffic.
+priv const TOTAL_AT: u64 = 3
+priv const FLEX_AT: u64 = 14
+priv const PRIORITY_AT: u64 = 25
+
+/// Offsets inside one of those three groups.
+priv const REQUESTS: u64 = 0
+priv const LOGS: u64 = 1
+priv const CLIENT_ERRORS: u64 = 2
+priv const GATEWAY_ERRORS: u64 = 3
+priv const UPSTREAM_ERRORS: u64 = 4
+priv const OUTPUT_TOKENS: u64 = 5
+priv const DURATION: u64 = 6
+priv const FIRST_TOKEN_TIME: u64 = 7
+priv const FIRST_REASONING_TIME: u64 = 8
+priv const FIRST_TOKEN_COUNT: u64 = 9
+priv const FIRST_REASONING_COUNT: u64 = 10
+
+/// The metrics of `candidates` (positions in `model.providers`) among the rows of
+/// `queries.provider_metrics`. Traffic at `tier` counts where there is any, else that at the standard tier. Providers
+/// without either are left out.
+pub fn metrics(rows: std.json.DocNode, model: gateway.types.Model, candidates: [u64], tier: Option<str> = .None) -> Vec<Metrics> fails { std.Malformed } {
+    let from: Slice = if tier is .Some(name) { if name == "priority" { .Priority } else { .Flex } } else { .Standard }
+    if !rows.is_array() { fail std.Malformed { at: 0 } }
+    let found: Vec<Metrics> = []
+    let items = rows.elems()
+    while items.next(rows) is .Some(row) {
+        if !holds(row, 0, model.id) { continue }
+        for at in candidates {
+            let .Some(mapping) = model.providers.get_view(at) else { continue }
+            if !holds(row, 1, mapping.provider_id) || metrics_of(found, mapping.provider_id).is_some() { continue }
+            let known = row_metrics(row, mapping.provider_id, from)?
+            if known is .None && from != .Standard { known = row_metrics(row, mapping.provider_id, .Standard)? }
+            if known is .Some(m) { found.push(m.clone()) }
+        }
+    }
+    found
+}
+
+/// Puts `uptime` in the place of what is known about `provider`.
+pub fn set_uptime(mut list: Vec<Metrics>, provider: str, uptime: f64) {
+    for m in mut list {
+        if m.provider == provider {
+            m.uptime = .Some(uptime)
+            return
+        }
+    }
+    list.push(Metrics { provider: provider.clone(), uptime: .Some(uptime) })
+}
+
+pub fn metrics_of(list: [Metrics], provider: str) -> Option<view Metrics> from { list } {
+    for m in list { if m.provider == provider { return .Some(m) } }
+    .None
+}
+
+priv fn text_of(node: Option<std.json.DocNode>) -> Option<str> { if node is .Some(found) { found.as_str() } else { .None } }
+
+priv fn lists(positions: [u64], at: u64) -> bool {
+    for position in positions { if position == at { return true } }
+    false
+}
+
+priv fn holds(row: std.json.DocNode, column: u64, want: str) -> bool {
+    if row.at(column) is .Some(cell) && cell.as_str_bytes() is .Some(bytes) {
+        let wanted: [u8] = want
+        return std.slice.eq(bytes, wanted)
+    }
+    false
+}
+
+/// Whose traffic counts. The standard tier is all that is neither flex nor priority.
+@derive(Copy, Eq)
+priv enum Slice { Standard, Flex, Priority }
+
+priv fn row_metrics(row: std.json.DocNode, provider: str, from: Slice) -> Option<Metrics> fails { std.Malformed } {
+    let logs = traffic(row, LOGS, from)?
+    if traffic(row, REQUESTS, from)? <= 0.0 || logs <= 0.0 { return .None }
+    let counted = logs - least(traffic(row, CLIENT_ERRORS, from)?, logs)
+    if counted == 0.0 { return .None }
+    let errors = least(traffic(row, GATEWAY_ERRORS, from)? + traffic(row, UPSTREAM_ERRORS, from)?, counted)
+    let time = traffic(row, FIRST_TOKEN_TIME, from)?
+    let samples = traffic(row, FIRST_TOKEN_COUNT, from)?
+    let reasoning_samples = traffic(row, FIRST_REASONING_COUNT, from)?
+    if reasoning_samples > 0.0 {
+        time = traffic(row, FIRST_REASONING_TIME, from)?
+        samples = reasoning_samples
+    }
+    let duration = traffic(row, DURATION, from)?
+    let tokens = traffic(row, OUTPUT_TOKENS, from)?
+    .Some(Metrics {
+        provider: provider.clone(),
+        uptime: .Some(100.0 - errors / counted * 100.0),
+        latency: if time > 0.0 && samples > 0.0 { .Some(time / samples) } else { .None },
+        throughput: if duration > 0.0 { .Some(tokens / duration * 1000.0) } else { .None },
+    })
+}
+
+priv fn traffic(row: std.json.DocNode, offset: u64, from: Slice) -> f64 fails { std.Malformed } {
+    match from {
+        .Standard => standard(row, offset)?,
+        .Flex => cell(row, FLEX_AT + offset)?,
+        .Priority => cell(row, PRIORITY_AT + offset)?,
+    }
+}
+
+priv fn standard(row: std.json.DocNode, offset: u64) -> f64 fails { std.Malformed } {
+    let rest = most(cell(row, TOTAL_AT + offset)? - cell(row, FLEX_AT + offset)?, 0.0)
+    most(rest - cell(row, PRIORITY_AT + offset)?, 0.0)
+}
+
+/// `Number(column)`; Postgres sends `bigint` as text.
+priv fn cell(row: std.json.DocNode, column: u64) -> f64 fails { std.Malformed } {
+    let .Some(node) = row.at(column) else { fail std.Malformed { at: column } }
+    if node.as_f64() is .Some(n) { return n }
+    let .Some(digits) = node.as_str_bytes() else { fail std.Malformed { at: column } }
+    std.num.parse_f64_bytes(digits)?
+}
+
+priv fn least(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+
+priv fn most(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+/// Requests and tokens a project sent to one provider in the last day.
+@derive(Copy)
+priv struct Traffic {
+    requests: f64 = 0.0,
+    input: f64 = 0.0,
+    cached: f64 = 0.0,
+    output: f64 = 0.0,
+}
+
+priv fn Traffic.is_sample(t: Traffic) -> bool { t.requests >= 20.0 && t.input >= 20_000.0 }
+
+priv fn Traffic.with(a: Traffic, b: Traffic) -> Traffic {
+    Traffic { requests: a.requests + b.requests, input: a.input + b.input, cached: a.cached + b.cached, output: a.output + b.output }
+}
+
+/// Adds the project's own cache usage to `list`: the rows `[model, provider, requests, input, cached,
+/// output]` of `queries.project_usage`, which TypeScript reads for prompts that are large enough for a cache
+/// (`getProjectRoutingUsage`).
+pub fn add_project_usage(mut list: Vec<Metrics>, rows: std.json.DocNode, model: gateway.types.Model, candidates: [u64], mix: CacheMix) {
+    let total = Traffic {}
+    let unsampled = Traffic {}
+    let best: Option<f64> = .None
+    let known: Vec<(str, Traffic)> = []
+    let items = rows.elems()
+    while items.next(rows) is .Some(row) {
+        if !holds(row, 0, model.id) { continue }
+        let .Some(provider) = text_of(row.at(1)) else { continue }
+        let .Some(traffic) = traffic_of(row) else { continue }
+        total = total.with(traffic)
+        if traffic.is_sample() {
+            best = .Some(most(best ?? 0.0, traffic.cached / traffic.input))
+        } else {
+            unsampled = unsampled.with(traffic)
+        }
+        known.push((provider, traffic))
+    }
+    if unsampled.is_sample() { best = .Some(most(best ?? 0.0, unsampled.cached / unsampled.input)) }
+    let .Some(best_rate) = best else { return }
+    for at in candidates {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        // Never assume an unsampled provider caches worse than the default.
+        let hit_rate = most(best_rate, mix.hit_rate)
+        for (provider, traffic) in known {
+            // A provider's last row counts, as in a JavaScript map.
+            if provider == mapping.provider_id { hit_rate = if traffic.is_sample() { traffic.cached / traffic.input } else { most(best_rate, mix.hit_rate) } }
+        }
+        let output_ratio = total.output / total.input
+        let merged = false
+        for m in mut list {
+            if m.provider == mapping.provider_id {
+                m.cache_hit_rate = .Some(hit_rate)
+                m.cache_output_ratio = .Some(output_ratio)
+                merged = true
+            }
+        }
+        if !merged {
+            list.push(Metrics { provider: mapping.provider_id.clone(), cache_hit_rate: .Some(hit_rate), cache_output_ratio: .Some(output_ratio) })
+        }
+    }
+}
+
+/// Whether the project's usage of the model says anything, see [[add_project_usage]].
+pub fn has_usage(rows: std.json.DocNode, model: gateway.types.Model) -> bool {
+    let list: Vec<Metrics> = []
+    add_project_usage(mut list, rows, model, [0], CACHE_MIX)
+    !list.is_empty()
+}
+
+priv fn traffic_of(row: std.json.DocNode) -> Option<Traffic> {
+    let requests = cell(row, 2) ?? -1.0
+    let input = cell(row, 3) ?? -1.0
+    let cached = cell(row, 4) ?? -1.0
+    let output = cell(row, 5) ?? -1.0
+    if !(requests >= 0.0 && input >= 0.0 && cached >= 0.0 && output >= 0.0) { return .None }
+    .Some(Traffic { requests, input, cached: least(cached, input), output })
+}
+
+/// What the database says about one provider for the model.
+pub struct Terms {
+    pub provider: str,
+    /// Taken off the price; zero when it is not above zero and at most one.
+    priv discount: Num,
+    /// What the ranking multiplies the price with, on top of the discount.
+    priv factor: Num,
+}
+
+/// `adjustment` is [[routing_adjustment]]. A discount that is no number counts as none.
+pub fn Terms.of(provider: str, discount: gateway.types.Discount, adjustment: f64) -> Terms {
+    let cut = Num.parse(discount.percent) ?? ZERO
+    if !cut.is_positive() || ONE.less_than(cut) { cut = ZERO }
+    let factor = ONE
+    if adjustment >= -1.0 && adjustment < std.f64.INFINITY { factor = Num.from_f64(adjustment).plus(ONE) }
+    Terms { provider: provider.clone(), discount: cut, factor }
+}
+
+/// `getRoutingScoreAdjustment`: the admins' multiplier for the pair (`rows` are `[id, provider, model,
+/// score_multiplier, expires_at]` of `queries.score_multipliers`) plus what the carrier's margin
+/// (`queries.carrier_margins`) makes up.
+pub fn routing_adjustment(rows: std.json.DocNode, margin_rows: std.json.DocNode, provider: str, model: str, now_ms: i64) -> f64 {
+    let found: f64 = 0.0
+    let rank: u64 = 3
+    let items = rows.elems()
+    while items.next(rows) is .Some(row) {
+        let by_provider = holds(row, 1, provider)
+        let by_model = holds(row, 2, model)
+        let place: u64 = if by_provider && by_model { 0 } else if by_provider && is_null(row, 2) { 1 } else if by_model && is_null(row, 1) { 2 } else { 3 }
+        if place >= rank || expired(row, now_ms) { continue }
+        rank = place
+        found = cell(row, 3) ?? 0.0
+    }
+    let settings = gateway.discounts.snapshot(margin_rows, model)
+    if settings.margin_percent is .Some(margin) {
+        let change = 1.0 + 0.2 - margin - 1.0
+        change = least(0.9, most(-0.9, change))
+        found += (change * 10000.0 + 0.5).floor() / 10000.0
+    }
+    found
+}
+
+priv fn is_null(row: std.json.DocNode, column: u64) -> bool {
+    if row.at(column) is .Some(cell) { cell.is_null() } else { true }
+}
+
+priv fn expired(row: std.json.DocNode, now_ms: i64) -> bool {
+    let .Some(cell) = row.at(4) else { return false }
+    let .Some(text) = cell.as_str_bytes() else { return false }
+    // A date JavaScript cannot read compares as expired.
+    let .Some(at) = gateway.rows.timestamp_ms(text) else { return true }
+    at < now_ms
+}
+
+/// Random numbers from one seed, so a test can repeat a choice.
+@derive(Copy)
+pub struct Draws { pub seed: u64 }
+
+@overflow(wrap)
+priv fn Draws.next(mut d: Draws) -> f64 {
+    d.seed += 0x9E37_79B9_7F4A_7C15
+    let z = d.seed
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() / 9_007_199_254_740_992.0
+}
+
+/// Whether this request is one of those that go anywhere to keep the metrics fresh.
+pub fn Draws.explores(mut d: Draws, ask: Ask) -> bool { d.next() < ask.config.exploration }
+
+/// What the ranking depends on besides the candidates.
+pub struct Ask {
+    pub config: Config = Config {},
+    /// Providers that count for less than others, see [[gateway.routing.Routing]].
+    pub priorities: Vec<(str, f64)> = [],
+    pub streaming: bool = false,
+    pub now_ms: i64 = 0,
+    /// `routingPromptTokens`: the prompt with its tools.
+    pub prompt_tokens: u64 = 0,
+    /// `preferred_max_latency` in seconds and `preferred_min_throughput`.
+    pub max_latency: Option<f64> = .None,
+    pub min_throughput: Option<f64> = .None,
+    /// Whether the request belongs to a session (`x-session-id` and the like).
+    pub session: bool = false,
+    pub mix: CacheMix = CACHE_MIX,
+    /// Whether `mix` holds for every provider, whatever the project's own use of it says.
+    pub fixes_hit_rate: bool = false,
+    pub fixes_output_ratio: bool = false,
+}
+
+/// Where a session or a conversation went before. `{"providerId":…,"region":…}` in Redis.
+pub struct Pin {
+    pub provider: str,
+    pub location: Option<str> = .None,
+}
+
+/// `None` when TypeScript could not read it either.
+pub fn Pin.parse(value: [u8]) -> Option<Pin> {
+    let doc = std.json.Doc.parse_bytes(value) catch { std.json.Bad { .. } => return .None }
+    let .Some(provider) = text_of(doc.root().get("providerId")) else { return .None }
+    .Some(Pin { provider, location: text_of(doc.root().get("region")) })
+}
+
+/// The value that pins a provider, and its region if there is one.
+pub fn pin_value(provider: str, location: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("{\"providerId\":")
+    gateway.js.push_str(mut out, provider)
+    if location is .Some(place) {
+        out.push_str(",\"region\":")
+        gateway.js.push_str(mut out, place)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub fn Pin.names(p: Pin, mapping: gateway.types.Mapping) -> bool {
+    if p.provider != mapping.provider_id { return false }
+    if p.location is .Some(location) { (mapping.location ?? "") == location } else { true }
+}
+
+/// Whether a choice is kept for the turns that follow.
+pub enum Store {
+    None,
+    /// It will be, and nothing was kept before.
+    Empty,
+    Saved(Pin),
+}
+
+/// Why a provider was chosen, as `selectionReason` names it.
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    Exploration
+    PriceOnly
+    Weighted
+    SessionSticky
+    StablePreferred
+    ConversationSticky
+    LowUptimeFallback
+    RateLimitFallback
+    Direct
+    SingleProvider
+    SingleAfterFiltering
+    FirstAvailable
+    ProviderOrder
+}
+
+pub fn Reason.text(r: Reason) -> str {
+    match r {
+        .Exploration => "random-exploration",
+        .PriceOnly => "price-only-no-metrics",
+        .Weighted => "weighted-score",
+        .SessionSticky => "session-sticky",
+        .StablePreferred => "stable-preferred",
+        .ConversationSticky => "conversation-sticky",
+        .LowUptimeFallback => "low-uptime-fallback",
+        .RateLimitFallback => "rate-limit-fallback",
+        .Direct => "direct-provider-specified",
+        .SingleProvider => "single-provider-available",
+        .SingleAfterFiltering => "single-candidate-after-filtering",
+        .FirstAvailable => "fallback-first-available",
+        .ProviderOrder => "provider-order",
+    }
+}
+
+/// Which fields an [[Entry]] is printed with, and in which order.
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    Explored
+    Priced
+    Weighted
+    /// The one deployment of a region the caller or the key named.
+    Named
+    /// A pinned provider that was left because of its uptime.
+    Left
+    /// Kept for a retry after every better candidate.
+    Demoted
+    HybridDemoted
+}
+
+/// One element of `providerScores`.
+pub struct Entry {
+    pub provider: str,
+    pub location: Option<str> = .None,
+    /// Lower is better.
+    pub score: f64,
+    pub price: f64,
+    pub discount: f64,
+    pub meets_targets: bool = false,
+    pub uptime: Option<f64> = .None,
+    pub latency: Option<f64> = .None,
+    pub throughput: Option<f64> = .None,
+    pub caches: bool = false,
+    pub rate_limited: bool = false,
+    pub priority: f64 = 1.0,
+    pub shape: Shape,
+}
+
+/// Appends `e` without its closing brace, so that the caller can add how attempts at it went.
+pub fn Entry.push_open(e: Entry, mut out: std.bytes.Bytes) {
+    out.push_str("{\"providerId\":")
+    gateway.js.push_str(mut out, e.provider)
+    if e.location is .Some(location) {
+        out.push_str(",\"region\":")
+        gateway.js.push_str(mut out, location)
+    }
+    push_field(mut out, "score", e.score)
+    if e.meets_targets { out.push_str(",\"meetsPerformanceTargets\":true") }
+    match e.shape {
+        .Explored | .Weighted => {
+            push_metrics(mut out, e)
+            push_field(mut out, "price", e.price)
+            push_field(mut out, "priority", e.priority)
+            push_caches(mut out, e)
+            push_field(mut out, "discount", e.discount)
+        },
+        .Priced => {
+            push_field(mut out, "price", e.price)
+            push_field(mut out, "priority", e.priority)
+            push_field(mut out, "discount", e.discount)
+        },
+        .Named => {
+            push_field(mut out, "price", e.price)
+            push_field(mut out, "discount", e.discount)
+            push_metrics(mut out, e)
+        },
+        .Left => {
+            push_field(mut out, "price", e.price)
+            push_field(mut out, "discount", e.discount)
+            push_metrics(mut out, e)
+            push_caches(mut out, e)
+        },
+        .Demoted | .HybridDemoted => {
+            push_field(mut out, "price", e.price)
+            push_field(mut out, "discount", e.discount)
+            push_caches(mut out, e)
+            if e.shape is .HybridDemoted { out.push_str(",\"hybrid_demoted\":true") }
+        },
+    }
+    if e.rate_limited { out.push_str(",\"rate_limited\":true") }
+}
+
+priv fn push_metrics(mut out: std.bytes.Bytes, e: Entry) {
+    if e.uptime is .Some(uptime) { push_field(mut out, "uptime", uptime) }
+    if e.latency is .Some(latency) { push_field(mut out, "latency", latency) }
+    if e.throughput is .Some(throughput) { push_field(mut out, "throughput", throughput) }
+}
+
+priv fn push_caches(mut out: std.bytes.Bytes, e: Entry) {
+    out.push_str(if e.caches { ",\"cacheSupported\":true" } else { ",\"cacheSupported\":false" })
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, name: str, value: f64) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":")
+    gateway.js.push_number(mut out, value)
+}
+
+/// The deployment chosen among several.
+pub struct Picked {
+    /// Its position in `model.providers`.
+    pub at: u64,
+    pub reason: Reason,
+    /// One per candidate that may be chosen at all, in their order.
+    pub entries: Vec<Entry>,
+}
+
+/// A candidate while it is ranked.
+priv struct Runner {
+    at: u64,
+    /// The place of its provider in the order somebody gave.
+    place: u64 = 0,
+    preferred: bool,
+    caches: bool,
+    price: Num,
+    routing_price: Num,
+    discount: Num,
+    priority: f64,
+    score: Num = ZERO,
+}
+
+/// What a runner costs when nothing but prices is known.
+priv fn Runner.effective_price(r: Runner) -> Num { if r.priority > 0.0 && r.priority != 1.0 { r.routing_price.over(Num.from_f64(r.priority)) } else { r.routing_price } }
+
+/// `getCheapestFromAvailableProviders`: the best of `candidates`, positions in `model.providers`.
+/// `metrics` holds what is known about any of them, `priced` lists the deployments TypeScript finds a
+/// price for, `order` the providers that go before others whatever they cost. `None` when none is stable.
+pub fn select(
+    model: gateway.types.Model,
+    priced: [u64],
+    candidates: [u64],
+    metrics: [Metrics],
+    terms: [Terms],
+    ask: Ask,
+    store: Store,
+    mut draws: Draws,
+    order: Vec<str> = [],
+) -> Option<Picked> {
+    let picked = rank(model, priced, candidates, metrics, terms, ask, !(store is .None), mut draws, order)?
+    if store is .None { return .Some(picked) }
+    picked.reason = .SessionSticky
+    let .Saved(pin) = store else { return .Some(picked) }
+    for at in candidates {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        if !pin.names(mapping) || !takes_part(mapping, lists(priced, at), ask.priorities) { continue }
+        // Another provider could not read the reasoning of a conversation under way.
+        let bound = if mapping.routing is .Some(facts) { facts.encrypted_reasoning && lists(priced, at) } else { false }
+        let uptime: Option<f64> = if metrics_of(metrics, mapping.provider_id) is .Some(m) { m.uptime } else { .None }
+        if bound || (if uptime is .Some(known) { known >= ask.config.session_uptime } else { true }) { picked.at = at }
+        break
+    }
+    .Some(picked)
+}
+
+priv fn rank(
+    model: gateway.types.Model,
+    priced: [u64],
+    candidates: [u64],
+    metrics: [Metrics],
+    terms: [Terms],
+    ask: Ask,
+    sticky: bool,
+    mut draws: Draws,
+    order: Vec<str>,
+) -> Option<Picked> {
+    let is_cached = sticky || ask.session || ask.config.caches(ask.prompt_tokens)
+    let mix: Option<CacheMix> = if is_cached { .Some(CacheMix { hit_rate: least(1.0, most(0.0, ask.mix.hit_rate)), output_ratio: most(0.0, ask.mix.output_ratio) }) } else { .None }
+    let runners: Vec<Runner> = Vec.with_capacity(candidates.len())
+    let encrypted = false
+    let any_preferred = false
+    for at in candidates {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        let known_price = lists(priced, at)
+        if !takes_part(mapping, known_price, ask.priorities) { continue }
+        let known = metrics_of(metrics, mapping.provider_id)
+        let runner = quote(mapping, at, known_price, known, terms, ask, mix)
+        if !order.is_empty() { runner.place = place_in(order, mapping.provider_id) }
+        any_preferred = any_preferred || runner.preferred
+        if mapping.routing is .Some(facts) && known_price { encrypted = encrypted || facts.encrypted_reasoning }
+        runners.push(runner)
+    }
+    if runners.is_empty() { return .None }
+    if !sticky && order.is_empty() && !any_preferred && !encrypted && draws.explores(ask) {
+        let chosen = (draws.next() * runners.len().to_f64()).to_u64()
+        return .Some(Picked { at: runners[chosen % runners.len()].at, reason: .Exploration, entries: entries(model, runners, metrics, .Explored) })
+    }
+    let latency_weight: f64 = if ask.streaming { ask.config.latency } else { 0.0 }
+    let price_weight = if model.emits_images { ask.config.image_price } else { ask.config.price }
+    let cache_weight: f64 = if is_cached { ask.config.cache } else { 0.0 }
+    let total = price_weight + ask.config.uptime + ask.config.throughput + latency_weight + cache_weight
+    // A project that lets nothing count goes by the price.
+    if metrics.is_empty() || total <= 0.0 {
+        let best: u64 = 0
+        for i in 1u64..runners.len() { if beats(runners[i], runners[best], runners[i].effective_price(), runners[best].effective_price()) { best = i } }
+        return .Some(Picked { at: runners[best].at, reason: if order.is_empty() { .PriceOnly } else { .ProviderOrder }, entries: entries(model, runners, [], .Priced) })
+    }
+    weigh(mut runners, model, metrics, ask, Shares {
+        price: Num.from_f64(price_weight).over(Num.from_f64(total)), uptime: Num.from_f64(ask.config.uptime).over(Num.from_f64(total)),
+        throughput: Num.from_f64(ask.config.throughput).over(Num.from_f64(total)), latency: Num.from_f64(latency_weight).over(Num.from_f64(total)),
+        cache: Num.from_f64(cache_weight).over(Num.from_f64(total)),
+    })
+    let best: u64 = 0
+    for i in 1u64..runners.len() { if beats(runners[i], runners[best], runners[i].score, runners[best].score) { best = i } }
+    .Some(Picked { at: runners[best].at, reason: if order.is_empty() { .Weighted } else { .ProviderOrder }, entries: entries(model, runners, metrics, .Weighted) })
+}
+
+/// Whether a ranking considers the deployment: only stable ones take part, of providers the project has not ruled out.
+pub fn takes_part(mapping: gateway.types.Mapping, known_price: bool, priorities: [(str, f64)]) -> bool {
+    is_scored(mapping, known_price) && (priorities.is_empty() || gateway.routing.priority_of(priorities, mapping.provider_id) > 0.0)
+}
+
+pub fn is_scored(mapping: gateway.types.Mapping, known_price: bool) -> bool {
+    let .Some(facts) = mapping.routing else { return true }
+    if known_price { facts.scored } else { facts.model_scored }
+}
+
+/// The place of a provider in an order, behind all others when it is not in it.
+pub fn place_in(order: Vec<str>, provider: str) -> u64 {
+    for i in 0..order.len() { if order[i] == provider { return i } }
+    order.len()
+}
+
+/// Whether `a` goes before `b` (`compareProviderOrder`): by the order given, then preferred deployments, then the lower
+/// number.
+priv fn beats(a: Runner, b: Runner, a_rank: Num, b_rank: Num) -> bool {
+    if a.place != b.place { return a.place < b.place }
+    if a.preferred != b.preferred { return a.preferred }
+    a_rank.less_than(b_rank)
+}
+
+/// The price a mapping competes with, zero when TypeScript finds none.
+priv fn quote(
+    mapping: gateway.types.Mapping,
+    at: u64,
+    known_price: bool,
+    known: Option<view Metrics>,
+    terms: [Terms],
+    ask: Ask,
+    mix: Option<CacheMix>,
+) -> Runner {
+    let observed = mix
+    if mix is .Some(assumed) && known is .Some(m) {
+        observed = .Some(CacheMix {
+            hit_rate: if ask.fixes_hit_rate { assumed.hit_rate } else { m.cache_hit_rate ?? assumed.hit_rate },
+            output_ratio: if ask.fixes_output_ratio { assumed.output_ratio } else { m.cache_output_ratio ?? assumed.output_ratio },
+        })
+    }
+    let list_price = ZERO
+    let discount = ZERO
+    let factor = ONE
+    if mapping.routing is .Some(facts) && known_price { list_price = selection_price(facts, ask.now_ms, .Some(ask.prompt_tokens), observed) }
+    for t in terms {
+        if t.provider == mapping.provider_id {
+            if known_price { discount = t.discount }
+            factor = t.factor
+        }
+    }
+    let price = list_price.times(ONE.minus(discount))
+    let caches = if mapping.routing is .Some(facts) { facts.caches && known_price } else { false }
+    let priority = gateway.routing.priority_of(ask.priorities, mapping.provider_id)
+    Runner { at, caches, preferred: meets_targets(known, ask), price, routing_price: price.times(factor), discount, priority }
+}
+
+/// Whether the recent averages meet the targets the request names, and the uptime is not low.
+priv fn meets_targets(known: Option<view Metrics>, ask: Ask) -> bool {
+    if ask.max_latency.is_none() && ask.min_throughput.is_none() { return false }
+    let .Some(m) = known else { return false }
+    if ask.max_latency is .Some(seconds) {
+        let .Some(latency) = m.latency else { return false }
+        if latency > seconds * 1000.0 { return false }
+    }
+    if ask.min_throughput is .Some(wanted) {
+        let .Some(throughput) = m.throughput else { return false }
+        if throughput < wanted { return false }
+    }
+    if m.uptime is .Some(uptime) { uptime >= ask.config.low_uptime } else { true }
+}
+
+priv fn entries(model: gateway.types.Model, runners: [Runner], metrics: [Metrics], shape: Shape) -> Vec<Entry> {
+    let list: Vec<Entry> = Vec.with_capacity(runners.len())
+    for r in runners {
+        let .Some(mapping) = model.providers.get_view(r.at) else { continue }
+        let entry = Entry {
+            provider: mapping.provider_id.clone(),
+            location: mapping.location.clone(),
+            score: r.score.to_thousandths(),
+            price: r.price.to_f64(),
+            discount: r.discount.to_f64(),
+            meets_targets: r.preferred,
+            caches: r.caches,
+            priority: r.priority,
+            shape,
+        }
+        if metrics_of(metrics, mapping.provider_id) is .Some(m) {
+            entry.uptime = m.uptime
+            entry.latency = m.latency
+            entry.throughput = m.throughput
+        }
+        list.push(entry)
+    }
+    list
+}
+
+/// The weight of each thing in one of them all.
+@derive(Copy)
+priv struct Shares {
+    price: Num,
+    uptime: Num,
+    throughput: Num,
+    latency: Num,
+    cache: Num,
+}
+
+/// `computeWeightedProviderScores`: ratios against the best candidate, weighed and added up.
+priv fn weigh(mut runners: Vec<Runner>, model: gateway.types.Model, metrics: [Metrics], ask: Ask, shares: Shares) {
+    let cheapest = runners[0].routing_price
+    let cheapest_paid: Option<Num> = .None
+    let best_uptime = 0.0 - std.f64.INFINITY
+    let best_throughput = 0.0 - std.f64.INFINITY
+    let best_latency = std.f64.INFINITY
+    let seen: Vec<(f64, f64, f64)> = Vec.with_capacity(runners.len())
+    for r in runners {
+        if r.routing_price.less_than(cheapest) { cheapest = r.routing_price }
+        if r.routing_price.is_positive() && (if cheapest_paid is .Some(paid) { r.routing_price.less_than(paid) } else { true }) {
+            cheapest_paid = .Some(r.routing_price)
+        }
+        let uptime = ask.config.default_uptime
+        let throughput = ask.config.default_throughput
+        let latency = ask.config.default_latency
+        if model.providers.get_view(r.at) is .Some(mapping) && metrics_of(metrics, mapping.provider_id) is .Some(m) {
+            uptime = m.uptime ?? uptime
+            throughput = m.throughput ?? throughput
+            latency = m.latency ?? latency
+        }
+        best_uptime = most(best_uptime, uptime)
+        best_throughput = most(best_throughput, throughput)
+        best_latency = least(best_latency, latency)
+        seen.push((uptime, throughput, latency))
+    }
+    let at: u64 = 0
+    for r in mut runners {
+        let (uptime, throughput, latency) = seen[at]
+        at += 1
+        let price_score = ZERO
+        if cheapest.is_positive() {
+            price_score = r.routing_price.over(cheapest).minus(ONE)
+        } else if cheapest_paid is .Some(paid) && r.routing_price.is_positive() {
+            price_score = r.routing_price.over(paid)
+        }
+        let uptime_score = if uptime > 0.0 { Num.from_f64(best_uptime).over(Num.from_f64(uptime)).minus(ONE) } else { ONE }
+        let throughput_score = TEN
+        if throughput > 0.0 {
+            let ratio = Num.from_f64(best_throughput).over(Num.from_f64(throughput)).minus(ONE)
+            if ratio.less_than(TEN) { throughput_score = ratio }
+        }
+        let latency_score = ZERO
+        if ask.streaming && best_latency > 0.0 { latency_score = Num.from_f64(latency).over(Num.from_f64(best_latency)).minus(ONE) }
+        r.score = shares.price.times(price_score)
+            .plus(shares.uptime.times(uptime_score))
+            .plus(shares.throughput.times(throughput_score))
+            .plus(shares.latency.times(latency_score))
+        if !r.caches && !shares.cache.is_zero() { r.score = r.score.plus(shares.cache) }
+        if r.priority != 1.0 { r.score = r.score.plus(ONE.minus(Num.from_f64(r.priority))) }
+        r.score = r.score.plus(Num.from_f64(uptime_penalty(uptime, ask.config.uptime_penalty)))
+    }
+}
+
+/// `calculateUptimePenalty`.
+priv fn uptime_penalty(uptime: f64, threshold: f64) -> f64 {
+    if uptime >= threshold { return 0.0 }
+    let deficit = (threshold - uptime) / threshold * 5.0
+    deficit * deficit
+}
+
+/// The price `auto` ranks a mapping by, and the one a retry target is listed with.
+pub fn list_price(mapping: gateway.types.Mapping, terms: [Terms], now_ms: i64) -> Num {
+    let .Some(facts) = mapping.routing else { return ZERO }
+    selection_price(facts, now_ms, .None, .None).times(ONE.minus(discount_of(terms, mapping.provider_id)))
+}
+
+priv fn discount_of(terms: [Terms], provider: str) -> Num {
+    for t in terms { if t.provider == provider { return t.discount } }
+    ZERO
+}
+
+/// An entry of a deployment that was not ranked against others.
+pub fn single_entry(mapping: gateway.types.Mapping, terms: [Terms], now_ms: i64, score: f64, shape: Shape) -> Entry {
+    Entry {
+        provider: mapping.provider_id.clone(),
+        location: mapping.location.clone(),
+        score,
+        price: list_price(mapping, terms, now_ms).to_f64(),
+        discount: discount_of(terms, mapping.provider_id).to_f64(),
+        caches: if mapping.routing is .Some(facts) { facts.caches } else { false },
+        shape,
+    }
+}

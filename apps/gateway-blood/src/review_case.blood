@@ -1,0 +1,267 @@
+/// Child-safety reviews (`packages/db/src/child-safety-review.ts`): what an organization is suspected of is put before a
+/// person as one open case with its hits.
+namespace gateway.review_case
+
+/// One hit. What is not known of it is null in its row.
+pub struct Evidence {
+    pub organization_id: str,
+    /// Who noticed, and what.
+    pub source: str,
+    pub trigger: str,
+    pub request_id: str,
+    pub project_id: Option<str> = .None,
+    pub api_key_id: Option<str> = .None,
+    pub endpoint: Option<str> = .None,
+    pub provider: Option<str> = .None,
+    pub model: Option<str> = .None,
+    /// From zero to one, and what it comes from as JSON.
+    pub score: Option<f64> = .None,
+    pub details: Option<str> = .None,
+    /// Set when hits that show a pattern suspend the organization before anybody has looked.
+    pub pattern: Option<Pattern> = .None,
+    /// Set for a match with a list of known pictures or videos, see [[alert_key]]. An open case may then alert its reviewers
+    /// again. `details` have to be an object with something in it.
+    pub alert_keys: Vec<str> = [],
+}
+
+/// `childSafetyMatchAlertKey`: one match, by what stands for the picture, the list, and whether the service has confirmed it.
+pub fn alert_key(is_confirmed: bool, fingerprint: str, list: str) -> str { "${if is_confirmed { "confirmed" } else { "unconfirmed" }}:$fingerprint:$list" }
+
+/// `ChildSafetyHitPatternRule`: so many hits, or such a share of the organization's requests in percent.
+@derive(Copy)
+pub struct Pattern {
+    pub min_hits: f64,
+    pub min_rate: f64,
+}
+
+/// `isChildSafetyHitPattern`. `settled` are hits in hours whose requests are counted already, and `requests` those.
+pub fn Pattern.shows(p: Pattern, hits: f64, settled: f64, requests: f64) -> bool {
+    if hits >= std.num.max(2.0, p.min_hits) { return true }
+    if settled < 2.0 || requests <= 0.0 { return false }
+    settled / std.num.max(requests, settled) * 100.0 >= p.min_rate
+}
+
+/// What came of a hit.
+pub struct Opened {
+    pub case_id: str,
+    pub is_new: bool,
+    pub is_suspended: bool = false,
+}
+
+/// A new case, or one hit more for the organization's open one, whose reviewers are to hear of it again when `$6` is true.
+priv const UPSERT: str = r#"insert into "child_safety_review_case" ("id", "organization_id", "hit_count", "first_seen_at", "last_seen_at", "top_request_id", "max_score") values ($1, $2, 1, $3, $3, $4, $5) on conflict ("organization_id") where status = 'open' do update set "hit_count" = "child_safety_review_case"."hit_count" + 1, "last_seen_at" = greatest("child_safety_review_case"."last_seen_at", excluded.last_seen_at), "max_score" = greatest("child_safety_review_case"."max_score", excluded.max_score), "top_request_id" = case when "child_safety_review_case"."max_score" is null or excluded.max_score > "child_safety_review_case"."max_score" then excluded.top_request_id else "child_safety_review_case"."top_request_id" end, "reviewers_alerted_at" = case when $6 then null else "child_safety_review_case"."reviewers_alerted_at" end, "updated_at" = $3 returning "id", xmax = 0, (extract(epoch from "first_seen_at") * 1000)::bigint"#
+
+// Whether reviewers hear of a match again
+
+priv const OPEN: str = r#"select "id", (extract(epoch from "reviewers_alerted_at") * 1000)::float8 from "child_safety_review_case" where "organization_id" = $1 and "status" = 'open' for update"#
+priv const KEYS: str = r#"select distinct jsonb_array_elements_text("details"->'alertKeys') from "child_safety_review_hit" where "case_id" = $1 and jsonb_typeof("details"->'alertKeys') = 'array'"#
+/// Matches from before there were keys.
+priv const KEYLESS: str = r#"select "id" from "child_safety_review_hit" where "case_id" = $1 and "trigger" in ('image_csam_match', 'video_csam_match', 'image_unconfirmed_match', 'video_unconfirmed_match') and "details"->'alertKeys' is null limit 1"#
+/// Matches somebody has confirmed alert them again after this long.
+priv const ALERT_MS: f64 = 86_400_000.0
+
+/// The lists that have confirmed matches among `keys`.
+priv fn confirmed_lists(keys: Vec<str>) -> Vec<str> {
+    let lists: Vec<str> = []
+    for key in keys {
+        if !key.starts_with("confirmed:") { continue }
+        let rest: view str = key[10..]
+        if (try rest.find(":")).ok() is .Some(at) { lists.push(rest[(at + 1)..].clone()) }
+    }
+    lists
+}
+
+/// `shouldRealertChildSafetyCase`: for the first confirmed match on a list, the first match at all, and a confirmed one once
+/// the last alert is a day old.
+pub fn alerts_again(keys: Vec<str>, known: Vec<str>, alerted_ms: Option<f64>, now_ms: i64) -> bool {
+    let lists = confirmed_lists(keys)
+    let known_lists = confirmed_lists(known)
+    if lists.any({ list => !known_lists.contains(list) }) || (known.is_empty() && !keys.is_empty()) { return true }
+    if alerted_ms is .Some(at) { !lists.is_empty() && now_ms.to_f64() - at >= ALERT_MS } else { false }
+}
+
+priv const HIT: str = r#"insert into "child_safety_review_hit" ("id", "created_at", "case_id", "organization_id", "source", "trigger", "request_id", "project_id", "api_key_id", "endpoint", "provider", "model", "score", "details") values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)"#
+
+priv const AUDIT: str = r#"insert into "platform_audit_log" ("id", "action", "resource_type", "resource_id", "metadata") values ($1, $2, 'child_safety_review_case', $3, $4)"#
+
+// What a suspension takes
+
+/// A reviewer's decision and a suspension wait for each other here.
+priv const LOCK: str = r#"select "id" from "organization" where "id" = $1 for update"#
+/// Whether somebody has cleared the organization lately.
+priv const CLEARED: str = r#"select "id" from "child_safety_review_case" where "organization_id" = $1 and "status" in ('dismissed', 'restored') and "resolved_at" > $2 limit 1"#
+priv const CLEARED_MS: i64 = 2_592_000_000
+/// The hits of a case, one for each request unless one detector has reported it more often, all and those before `$2`.
+/// Matches nobody has confirmed do not count.
+priv const COUNT: str = r#"select coalesce(sum(hits), 0)::float8 from (select max(hits) as hits from (select "request_id", count(*) as hits from "child_safety_review_hit" where "case_id" = $1 and "trigger" not in ('image_unconfirmed_match', 'video_unconfirmed_match', 'video_csam_match') and ($2::timestamp is null or "created_at" < $2::timestamp) group by "request_id", "source") per_source group by "request_id") per_request"#
+priv const REQUESTS: str = r#"select coalesce(sum("project_hourly_stats"."request_count"), 0)::float8 from "project_hourly_stats" inner join "project" on "project"."id" = "project_hourly_stats"."project_id" where "project"."organization_id" = $1 and "project_hourly_stats"."hour_timestamp" >= $2 and "project_hourly_stats"."hour_timestamp" < $3"#
+/// How long after an hour its requests are counted.
+priv const COUNTED_MS: i64 = 300_000
+priv const HOUR_MS: i64 = 3_600_000
+/// One that is deleted or blocked already stays as it is.
+priv const SUSPEND: str = r#"update "organization" set "updated_at" = $2, "status" = 'inactive', "block_reason" = 'child_safety_review' where "id" = $1 and "status" in ('active')"#
+priv const STAMP: str = r#"update "child_safety_review_case" set "updated_at" = $2, "auto_suspended" = true, "suspended_at" = $2 where "id" = $1"#
+
+priv fn text(value: Option<str>) -> gateway.queries.Param { if value is .Some(found) { .Text(found.clone()) } else { .Null } }
+
+priv fn number(value: Option<f64>) -> gateway.queries.Param {
+    let .Some(x) = value else { return .Null }
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_number(mut out, x)
+    .Text(out.into_str_lossy())
+}
+
+/// `openChildSafetyReviewCase`.
+pub fn open(mut d: gateway.desk.Desk, e: Evidence) -> Opened needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    gateway.desk.begin(mut d)?
+    let opened = {
+        errdefer gateway.desk.roll_back(mut d)
+        write(mut d, e)?
+    }
+    gateway.desk.commit(mut d)?
+    if opened.is_suspended { forget_organization(mut d, e.organization_id) }
+    opened
+}
+
+priv fn write(mut d: gateway.desk.Desk, e: Evidence) -> Opened needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let now_ms = gateway.desk.now_ms(d)
+    let now = gateway.queries.iso_time(now_ms, "Z")
+    let is_match = !e.alert_keys.is_empty()
+    if is_match || e.pattern is .Some(_) { let _ = gateway.desk.sql(mut d, LOCK, [.Text(e.organization_id.clone())])? }
+    let again: Option<Again> = if is_match { heard_before(mut d, e, now_ms)? } else { .None }
+    let details: Option<str> = if is_match { .Some(with_keys(e, again)) } else { e.details.clone() }
+    let (case_id, is_new, since_ms) = upsert(mut d, e, now, again is .Some(_))?
+    let hit = gateway.desk.short_id(mut d)
+    let _ = gateway.desk.execute(mut d, HIT, [
+        .Text(hit), .Text(now.clone()), .Text(case_id.clone()), .Text(e.organization_id.clone()), .Text(e.source.clone()), .Text(e.trigger.clone()),
+        .Text(e.request_id.clone()), text(e.project_id), text(e.api_key_id), text(e.endpoint), text(e.provider), text(e.model), number(e.score), text(details),
+    ])?
+    if is_new { audit(mut d, e, case_id, "child_safety_review.case_opened")? }
+    let opened = Opened { case_id: case_id.clone(), is_new }
+    let .Some(pattern) = e.pattern else { return opened }
+    if was_cleared(mut d, e.organization_id, now_ms)? || !shows_pattern(mut d, e.organization_id, case_id, since_ms, pattern, now_ms)? { return opened }
+    if gateway.desk.execute(mut d, SUSPEND, [.Text(e.organization_id.clone()), .Text(now.clone())])? == 0 { return opened }
+    let _ = gateway.desk.execute(mut d, STAMP, [.Text(case_id.clone()), .Text(now)])?
+    audit(mut d, e, case_id, "child_safety_review.auto_suspended")?
+    opened.is_suspended = true
+    opened
+}
+
+/// The reviewers of an open case are to be alerted again, and when they were last, if ever.
+priv struct Again { last_ms: Option<f64> }
+
+priv fn heard_before(mut d: gateway.desk.Desk, e: Evidence, now_ms: i64) -> Option<Again> needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let found = gateway.desk.sql(mut d, OPEN, [.Text(e.organization_id.clone())])?
+    let .Some(row) = found.root().at(0) else { return .None }
+    let case_id: str = if row.at(0) is .Some(cell) { cell.as_str() ?? "" } else { "" }
+    let last_ms = number_at(row, 1)
+    let known: Vec<str> = []
+    let rows = gateway.desk.sql(mut d, KEYS, [.Text(case_id.clone())])?
+    let items = rows.root().elems()
+    while items.next(rows.root()) is .Some(item) { if item.at(0) is .Some(cell) && cell.as_str() is .Some(key) { known.push(key) } }
+    if gateway.desk.sql(mut d, KEYLESS, [.Text(case_id)])?.root().len() > 0 { known.push("unconfirmed:legacy:legacy") }
+    if alerts_again(e.alert_keys, known, last_ms, now_ms) { .Some(Again { last_ms }) } else { .None }
+}
+
+/// The details of a match, with its keys.
+priv fn with_keys(e: Evidence, again: Option<Again>) -> str {
+    let known: str = e.details ?? "{}"
+    let out = std.bytes.Bytes.with_capacity(known.len() + 128)
+    out.push_str(known[..(known.len() - 1)])
+    out.push_str(if known.len() > 2 { ",\"alertKeys\":[" } else { "\"alertKeys\":[" })
+    let told: Vec<str> = []
+    for key in e.alert_keys {
+        if told.contains(key) { continue }
+        if !told.is_empty() { out.push_byte(',') }
+        gateway.js.push_str(mut out, key)
+        told.push(key.clone())
+    }
+    out.push_byte(']')
+    if again is .Some(before) {
+        out.push_str(",\"realert\":true")
+        if before.last_ms is .Some(ms) { out.push_str(",\"previousAlertAt\":\"${gateway.queries.iso_time(ms.to_i64(), "Z")}\"") }
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn was_cleared(mut d: gateway.desk.Desk, organization_id: str, now_ms: i64) -> bool needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    gateway.desk.sql(mut d, CLEARED, [.Text(organization_id.clone()), .Text(gateway.queries.iso_time(now_ms - CLEARED_MS, "Z"))])?.root().len() > 0
+}
+
+/// `isHitPattern`.
+priv fn shows_pattern(mut d: gateway.desk.Desk, organization_id: str, case_id: str, since_ms: i64, pattern: Pattern, now_ms: i64) -> bool needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let until_ms = hour_of(now_ms - COUNTED_MS)
+    let until = gateway.queries.iso_time(until_ms, "Z")
+    let hits = amount(gateway.desk.sql(mut d, COUNT, [.Text(case_id.clone()), .Null])?)
+    let settled = amount(gateway.desk.sql(mut d, COUNT, [.Text(case_id.clone()), .Text(until.clone())])?)
+    let requests: f64 = 0.0
+    if settled >= 2.0 {
+        // Without the number of requests nobody is suspended for their share, and the hit is still written down.
+        let _ = gateway.desk.execute(mut d, "savepoint requests", [])?
+        let counted: Option<std.json.Doc> = (try gateway.desk.sql(mut d, REQUESTS, [.Text(organization_id.clone()), .Text(gateway.queries.iso_time(hour_of(since_ms), "Z")), .Text(until)])).ok()
+        if counted is .Some(found) {
+            requests = amount(found)
+        } else {
+            let _ = gateway.desk.execute(mut d, "rollback to savepoint requests", [])?
+            gateway.desk.tell(d, gateway.journal.warn("Child-safety hit rate skipped: request count failed").text("organizationId", organization_id).fault("error", "the database does not answer"))
+        }
+    }
+    pattern.shows(hits, settled, requests)
+}
+
+priv fn hour_of(ms: i64) -> i64 { ms - ms % HOUR_MS }
+
+priv fn amount(rows: std.json.Doc) -> f64 {
+    if rows.root().at(0) is .Some(row) && row.at(0) is .Some(cell) { if cell.as_str() is .Some(written) { std.num.parse_f64(written) ?? 0.0 } else { cell.as_f64() ?? 0.0 } } else { 0.0 }
+}
+
+/// `invalidateOrganizationsCache`: every key of a suspended organization stops now.
+priv fn forget_organization(mut d: gateway.desk.Desk, organization_id: str) needs { gateway.desk.Host } {
+    let tag = "drizzle:tags:org:$organization_id"
+    let done: Option<()> = try {
+        let command: Vec<str> = ["unlink"]
+        if gateway.desk.redis(mut d, ["smembers", tag.clone()])? is .List(members) {
+            for member in members { if member.text() is .Some(key) { command.push(key.clone()) } }
+        }
+        if command.len() > 1 { let _ = gateway.desk.redis_batch(mut d, [command, ["del", tag]])? }
+    }
+    if done is .None {
+        let ids = gateway.value.to_json(.List([.Text(organization_id.clone())]))
+        gateway.desk.tell(d, gateway.journal.error("Error invalidating organization cache tags").cause(gateway.desk.REDIS_AWAY).json("organizationIds", ids))
+    }
+}
+
+priv fn audit(mut d: gateway.desk.Desk, e: Evidence, case_id: str, action: str) needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let about = std.bytes.Bytes.new()
+    about.push_str("{\"organizationId\":")
+    gateway.js.push_str(mut about, e.organization_id)
+    about.push_str(",\"trigger\":")
+    gateway.js.push_str(mut about, e.trigger)
+    about.push_str(",\"requestId\":")
+    gateway.js.push_str(mut about, e.request_id)
+    about.push_str(",\"score\":")
+    if e.score is .Some(score) { gateway.js.push_number(mut about, score) } else { about.push_str("null") }
+    about.push_byte('}')
+    let entry = gateway.desk.short_id(mut d)
+    let _ = gateway.desk.execute(mut d, AUDIT, [.Text(entry), .Text(action.clone()), .Text(case_id.clone()), .Text(about.into_str_lossy())])?
+}
+
+/// The id of the organization's open case, whether it was opened just now, and since when it is open.
+priv fn upsert(mut d: gateway.desk.Desk, e: Evidence, now: str, alerts: bool) -> (str, bool, i64) needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let id = gateway.desk.short_id(mut d)
+    let made = gateway.desk.sql(mut d, UPSERT, [.Text(id), .Text(e.organization_id.clone()), .Text(now.clone()), .Text(e.request_id.clone()), number(e.score), .Bool(alerts)])?
+    let .Some(row) = made.root().at(0) else { fail no_row() }
+    let .Some(found) = row.at(0) else { fail no_row() }
+    let .Some(case_id) = found.as_str() else { fail no_row() }
+    let since_ms = number_at(row, 2) ?? 0.0
+    (case_id, if row.at(1) is .Some(created) { created.as_bool() ?? false } else { false }, since_ms.to_i64())
+}
+
+/// A number as Postgres writes it, or as text.
+priv fn number_at(row: std.json.DocNode, at: u64) -> Option<f64> {
+    let cell = row.at(at)?
+    if cell.as_str() is .Some(written) { (try std.num.parse_f64(written)).ok() } else { cell.as_f64() }
+}
+
+priv fn no_row() -> gateway.desk.Rejected { gateway.desk.Rejected { code: "", message: "Child-safety review case upsert returned no row" } }

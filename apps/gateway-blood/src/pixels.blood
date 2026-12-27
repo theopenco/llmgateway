@@ -1,0 +1,211 @@
+/// The pixels of a picture as `sharp` gives them to `lib/image-pdq.ts`, and their hash.
+namespace gateway.pixels
+
+/// A larger picture is sampled down to this square before it is hashed, as the reference does.
+priv const REFERENCE_SIDE: u64 = 512
+priv const MOST_PIXELS: u64 = 50_000_000
+priv const MOST_PROFILE: u64 = 16_777_216
+
+pub struct NotReadable {}
+
+/// What `sharp` calls the space of a picture. Grey ones are hashed by their value.
+@derive(Copy, Eq)
+priv enum Kind { Grey, WideGrey, Wide, Colour }
+
+/// `computeImagePdq` without its queue. `inks` is the profile for CMYK without one of its own, as the catalogue has it.
+pub fn hash(bytes: [u8], inks: str = "") -> gateway.pdq.Hash fails { NotReadable } {
+    if std.bytes.starts_with(bytes, b"\xff\xd8") { return hash_of_jpeg(bytes, inks)? }
+    let picture = try { image.decode(bytes, caps())? } catch { _ => without_end(bytes)? }
+    let (w, h) = (picture.w.to_u64(), picture.h.to_u64())
+    // From here on only what is hashed counts, so a picture is made small before its colours are looked at.
+    let is_large = w > REFERENCE_SIDE || h > REFERENCE_SIDE
+    let pixels = if is_large { sampled(picture.pixels, w, h) } else { move picture.pixels }
+    if std.bytes.starts_with(bytes, b"GIF8") { blacken(mut pixels) }
+    let kind = kind_of(bytes)
+    if kind != .WideGrey && profile_of(bytes) is .Some(profile) {
+        if kind == .Wide && gateway.png_wide.read(bytes, REFERENCE_SIDE) is .Some(wide) { return hash_of_wide(wide, profile) }
+        gateway.icc.apply(gateway.icc.way(profile, if kind == .Grey { .Grey } else { .Rgb }), mut pixels, 4)
+    }
+    let luma = if kind == .Grey { first_of(pixels) } else { gateway.pdq.luma_of_rgb(pixels, 4) }
+    if is_large { gateway.pdq.of_luma(move luma, REFERENCE_SIDE, REFERENCE_SIDE) } else { gateway.pdq.of_luma(move luma, h, w) }
+}
+
+/// `sharp` turns 16 bits into Display P3 and then takes the upper eight as they are.
+priv fn hash_of_wide(wide: gateway.png_wide.Picture, profile: [u8]) -> gateway.pdq.Hash {
+    let samples: Vec<u16> = wide.samples.clone()
+    gateway.icc.apply_wide(gateway.icc.wide_way(profile), mut samples)
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(samples.len())
+    for sample in samples { pixels.push((sample >> 8).to_u8()) }
+    gateway.pdq.of_luma(gateway.pdq.luma_of_rgb(pixels, 3), wide.h, wide.w)
+}
+
+priv fn hash_of_jpeg(bytes: [u8], inks: str) -> gateway.pdq.Hash fails { NotReadable } {
+    let picture = try { gateway.jpeg.decode(bytes, MOST_PIXELS, REFERENCE_SIDE)? } catch { gateway.jpeg.Damaged {} => fail NotReadable {} }
+    let space: gateway.icc.Space = match picture.space {
+        .Grey => .Grey,
+        .Rgb => .Rgb,
+        .Cmyk => .Cmyk,
+    }
+    let profile = profile_of_jpeg(bytes)
+    if space is .Cmyk && !(if profile is .Some(own) { gateway.icc.fits(own, space) } else { false }) { profile = .Some(unpacked(inks)?) }
+    if profile is .Some(known) { gateway.icc.apply(gateway.icc.way(known, space), mut picture.pixels, 4) }
+    let luma = if space is .Grey { first_of(picture.pixels) } else { gateway.pdq.luma_of_rgb(picture.pixels, 4) }
+    gateway.pdq.of_luma(move luma, picture.h, picture.w)
+}
+
+priv fn unpacked(inks: str) -> Vec<u8> fails { NotReadable } {
+    let packed = gateway.picture.decode_base64(inks)
+    try { std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: MOST_PROFILE })? } catch { _ => fail NotReadable {} }
+}
+
+priv fn caps() -> image.Caps { image.Caps { max_pixels: MOST_PIXELS, max_chunks: std.u32.MAX.to_u64() } }
+
+/// `sharp` stops reading once it has the pixels. Whatever is wrong behind them does not matter to it.
+priv fn without_end(bytes: [u8]) -> image.Image fails { NotReadable } {
+    let is_gif = std.bytes.starts_with(bytes, b"GIF8")
+    let end = if is_gif { end_of_gif(bytes) } else if std.bytes.starts_with(bytes, b"\x89PNG") { end_of_png(bytes) } else { 0 }
+    if end == 0 { fail NotReadable {} }
+    let whole: Vec<u8> = bytes[..end].to_vec()
+    if is_gif { whole.push(';') } else { whole.push_bytes(b"\0\0\0\0IEND\xae\x42\x60\x82") }
+    try { image.decode(whole, caps())? } catch { _ => fail NotReadable {} }
+}
+
+/// Where the last chunk with pixels ends, 0 without one.
+priv fn end_of_png(bytes: [u8]) -> u64 {
+    let at: u64 = 8
+    let is_past = false
+    while at + 12 <= bytes.len() {
+        let end = at + 12 + be32(bytes, at)
+        let is_data = bytes[at + 4..at + 8].eq(b"IDAT")
+        if end > bytes.len() || is_past && !is_data { break }
+        is_past = is_data
+        at = end
+    }
+    if is_past { at } else { 0 }
+}
+
+/// Where the first picture ends, 0 without one.
+priv fn end_of_gif(bytes: [u8]) -> u64 {
+    if bytes.len() < 13 { return 0 }
+    let at = 13 + colours_of_gif(bytes[10])
+    while at + 10 < bytes.len() {
+        let is_picture = bytes[at] == ','
+        if !is_picture && bytes[at] != '!' { return 0 }
+        at += if is_picture { 11 + colours_of_gif(bytes[at + 9]) } else { 2 }
+        // Blocks with their length in front, until an empty one.
+        while at < bytes.len() && bytes[at] != 0 { at += 1 + bytes[at].to_u64() }
+        at += 1
+        if is_picture { return if at <= bytes.len() { at } else { 0 } }
+    }
+    0
+}
+
+priv fn colours_of_gif(flags: u8) -> u64 { if flags & 0x80 == 0 { 0 } else { 3 * (2u64 << (flags & 7).to_u64()) } }
+
+priv fn sampled(pixels: [u8], w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(REFERENCE_SIDE * REFERENCE_SIDE * 4)
+    for y in 0u64..REFERENCE_SIDE {
+        let row = y * h / REFERENCE_SIDE * w
+        for x in 0u64..REFERENCE_SIDE {
+            let at = (row + x * w / REFERENCE_SIDE) * 4
+            out.push_bytes(pixels[at..at + 4])
+        }
+    }
+    out
+}
+
+/// What shows through in a GIF is black for `sharp`, whatever colour the file gives it.
+priv fn blacken(mut pixels: [u8]) {
+    for i in 0u64..pixels.len() / 4 {
+        if pixels[i * 4 + 3] != 0 { continue }
+        for c in 0u64..3 { pixels[i * 4 + c] = 0 }
+    }
+}
+
+priv fn first_of(pixels: [u8]) -> Vec<f32> {
+    let luma: Vec<f32> = Vec.with_capacity<f32>(pixels.len() / 4)
+    for i in 0u64..pixels.len() / 4 { luma.push(pixels[i * 4].to_f32()) }
+    luma
+}
+
+priv fn kind_of(bytes: [u8]) -> Kind {
+    if std.bytes.starts_with(bytes, b"\x89PNG") {
+        if bytes.len() < 26 { return .Colour }
+        let is_grey = bytes[25] == 0 || bytes[25] == 4
+        return if bytes[24] == 16 { if is_grey { .WideGrey } else { .Wide } } else if is_grey { .Grey } else { .Colour }
+    }
+    .Colour
+}
+
+priv fn be32(bytes: [u8], at: u64) -> u64 { if at + 4 <= bytes.len() { std.bytes.load_u32_be(bytes, at).to_u64() } else { 0 } }
+
+/// The colour profile in a picture.
+priv fn profile_of(bytes: [u8]) -> Option<Vec<u8>> {
+    if std.bytes.starts_with(bytes, b"\x89PNG") { return profile_of_png(bytes) }
+    if std.bytes.starts_with(bytes, b"RIFF") { return profile_of_webp(bytes) }
+    .None
+}
+
+/// Its parts are numbered from 1. What follows a gap is lost.
+priv fn profile_of_jpeg(bytes: [u8]) -> Option<Vec<u8>> {
+    let parts: Vec<Vec<u8>> = Vec.filled<Vec<u8>>(100, [])
+    let at: u64 = 2
+    while at + 4 <= bytes.len() {
+        if bytes[at] != 0xff { break }
+        let marker = bytes[at + 1]
+        if marker == 0xff {
+            at += 1
+            continue
+        }
+        if marker == 0xda || marker == 0xd9 { break }
+        let size = bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64()
+        let end = at + 2 + size
+        if size < 2 || end > bytes.len() { break }
+        let data: [u8] = bytes[at + 4..end]
+        if marker == 0xe2 && data.len() > 14 && std.bytes.starts_with(data, b"ICC_PROFILE\0") && data[12] >= 1 && data[12] <= 100 {
+            parts[data[12].to_u64() - 1] = data[14..].to_vec()
+        }
+        at = end
+    }
+    let whole: Vec<u8> = []
+    for part in parts {
+        if part.len() == 0 { break }
+        whole.push_bytes(part)
+    }
+    if whole.len() > 0 { .Some(whole) } else { .None }
+}
+
+priv fn profile_of_png(bytes: [u8]) -> Option<Vec<u8>> {
+    let at: u64 = 8
+    while at + 12 <= bytes.len() {
+        let size = be32(bytes, at)
+        let end = at + 8 + size
+        if end + 4 > bytes.len() { return .None }
+        let name: [u8] = bytes[at + 4..at + 8]
+        if name.eq(b"IDAT") || name.eq(b"IEND") { return .None }
+        if name.eq(b"iCCP") {
+            let data: [u8] = bytes[at + 8..end]
+            let from = std.bytes.find_byte(data, 0, data.len(), 0)
+            if from + 2 > data.len() || data[from + 1] != 0 { return .None }
+            let profile = try { std.compress.deflate.inflate_zlib(data[from + 2..], std.compress.deflate.Options { max_out: MOST_PROFILE })? } catch { _ => return .None }
+            // A profile for other colours than the file has does not count for libpng.
+            let is_grey = bytes[25] == 0 || bytes[25] == 4
+            if profile.len() < 132 || !profile.view_of()[16..20].eq(if is_grey { b"GRAY" } else { b"RGB " }) { return .None }
+            return .Some(profile)
+        }
+        at = end + 4
+    }
+    .None
+}
+
+priv fn profile_of_webp(bytes: [u8]) -> Option<Vec<u8>> {
+    let at: u64 = 12
+    while at + 8 <= bytes.len() {
+        let size = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        let end = at + 8 + size
+        if end > bytes.len() { return .None }
+        if bytes[at..at + 4].eq(b"ICCP") { return .Some(bytes[at + 8..end].to_vec()) }
+        at = end + size % 2
+    }
+    .None
+}

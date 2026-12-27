@@ -1,0 +1,86 @@
+/// The events of a carrier's stream, cut out of its bytes as `internal/airside-inference.ts` does it: decoded, with line feeds
+/// only, one frame up to each blank line.
+namespace gateway.airside_frames
+
+pub struct Frames {
+    /// Bytes of a character that has not arrived whole.
+    cut: std.bytes.Bytes = std.bytes.Bytes.new(),
+    is_begun: bool = false,
+    /// The last character was a carriage return, which may be half of a line break.
+    after_return: bool = false,
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// How far it was searched for a blank line.
+    searched: u64 = 0,
+}
+
+/// The most bytes of one frame.
+priv const MOST: u64 = 1_048_576
+
+pub struct TooLong {}
+
+pub fn Frames.add(mut f: Frames, bytes: [u8]) {
+    let text = f.decoded(bytes, false)
+    for b in std.bytes.of_str(text) {
+        if b == '\n' && f.after_return {
+            f.after_return = false
+            continue
+        }
+        f.after_return = b == '\r'
+        f.pending.push_byte(if b == '\r' { '\n' } else { b })
+    }
+}
+
+/// `TextDecoder.decode`
+priv fn Frames.decoded(mut f: Frames, bytes: [u8], is_last: bool) -> str {
+    let raw = std.mem.replace(mut f.cut, std.bytes.Bytes.new())
+    raw.push_bytes(bytes)
+    let end = if is_last { raw.len() } else { gateway.speech_payload.whole_characters(raw) }
+    f.cut.push_bytes(raw.view_of()[end..])
+    let from: u64 = 0
+    if !f.is_begun && end > 0 {
+        f.is_begun = true
+        if std.bytes.starts_with(raw, b"\xef\xbb\xbf") { from = 3 }
+    }
+    std.text.from_utf8_lossy(raw.view_of()[from..end])
+}
+
+/// The next frame that is whole.
+pub fn Frames.next(mut f: Frames) -> Option<str> fails { TooLong } {
+    let held: [u8] = f.pending
+    let end = std.bytes.find(held, std.num.min(f.searched, held.len()), held.len(), b"\n\n")
+    if std.num.min(end, held.len()) > MOST { fail TooLong {} }
+    if end >= held.len() {
+        f.searched = held.len().saturating_sub(1)
+        return .None
+    }
+    let frame = std.text.from_utf8_lossy(held[..end])
+    f.pending.consume(end + 2)
+    f.searched = 0
+    .Some(frame)
+}
+
+/// What is left when the stream is over, if it says anything.
+pub fn Frames.rest(mut f: Frames) -> Option<str> {
+    let last = f.decoded([], true)
+    f.pending.push_str(last)
+    if gateway.completion.trimmed(f.pending).len() == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(f.pending))
+}
+
+/// `sseFrameData`
+pub fn data_of(frame: str) -> str {
+    let bytes: [u8] = frame
+    let said = std.bytes.Bytes.new()
+    let is_first = true
+    let at: u64 = 0
+    while at <= bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        if std.bytes.starts_with(bytes[at..end], b"data:") {
+            if !is_first { said.push_byte('\n') }
+            is_first = false
+            said.push_bytes(gateway.completion.trimmed_start(bytes[(at + 5)..end]))
+        }
+        at = end + 1
+    }
+    std.text.from_utf8_lossy(gateway.completion.trimmed(said))
+}

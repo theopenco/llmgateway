@@ -1,0 +1,319 @@
+/// Responses that go to a bucket. One is a bundle there: its record with all of its items inside, packed. Redis holds it under one
+/// key, so that its time there can end early without touching items that other responses share.
+namespace gateway.respond_state
+
+pub struct Bundle {
+    stored_ms: f64,
+    /// The fields of a record that are no references.
+    meta: gateway.value.Value,
+    input: Vec<gateway.value.Value>,
+    output: Vec<gateway.value.Value>,
+    /// Which items of the output the gateway made.
+    made: Vec<bool>,
+    tools: Vec<gateway.value.Value>,
+}
+
+priv fn Bundle.read(data: [u8]) -> Bundle fails { gateway.respond_storage.Lost } {
+    let found = gateway.respond_archive.unpacked(data) catch { gateway.respond_archive.Lost { why } => fail gateway.respond_storage.Lost { what: why } }
+    let .Some(.Number(stored_ms)) = gateway.value.get(found, "stored_at") else { fail gateway.respond_storage.Lost { what: "a stored response has no time" } }
+    let made: Vec<bool> = []
+    for one in list_at(found, "generated") { made.push(gateway.value.is_truthy(one)) }
+    Bundle {
+        stored_ms,
+        meta: gateway.value.or_undefined(gateway.value.get(found, "meta")),
+        input: list_at(found, "input"),
+        output: list_at(found, "output"),
+        made,
+        tools: list_at(found, "tools"),
+    }
+}
+
+priv fn unbundled(mut d: gateway.desk.Desk, project_id: str, response_id: str, b: Bundle) -> Stored needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let ids: Vec<str> = Vec.with_capacity(b.input.len())
+    for item in b.input { ids.push(own_id(item) ?? "h_${content_hash(json(item))}") }
+    described(mut d, project_id, response_id, b.meta, b.input.clone(), move ids, b.output.clone(), .List(b.tools.clone()))?
+}
+
+/// The items the gateway made, by their ids. Of two with one id the last counts, in the place of the first.
+priv fn made_items(output: Vec<gateway.value.Value>, made: Vec<bool>) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    let places = gateway.places.Places {}
+    for at in 0..output.len() {
+        if !(made.get(at) ?? false) { continue }
+        let .Some(id) = own_id(output[at]) else { continue }
+        if places.find(id) is .Some(place) {
+            found[place].1 = json(output[at])
+        } else {
+            places.put(id.clone(), found.len())
+            found.push((id, json(output[at])))
+        }
+    }
+    found
+}
+
+/// Makes the items of a bundle that the gateway made known under their ids. An id that means another item already goes on to mean it.
+/// What says so must not outlive the bundle, or it would keep the id from a later response.
+priv fn index(mut d: gateway.desk.Desk, project_id: str, response_id: str, output: Vec<gateway.value.Value>, made: Vec<bool>, seconds: u64)
+    needs { gateway.desk.Host }
+    fails { gateway.respond_storage.Lost }
+{
+    let items = made_items(output, made)
+    let keys: Vec<str> = Vec.with_capacity(items.len())
+    for item in items { keys.push(item_key(project_id, "$GENERATED${item.0}")) }
+    let own = gateway.respond_storage.read_many(mut d, keys)?
+    let entries: Vec<gateway.respond_storage.Entry> = []
+    for at in 0..items.len() {
+        if own[at] is .Some(text) && text != items[at].1 { continue }
+        entries.push(gateway.respond_storage.Entry { key: bundled_item_key(project_id, items[at].0), value: response_id.clone() })
+    }
+    let _ = gateway.respond_storage.put_unless_different(mut d, move entries, seconds)?
+}
+
+/// Whether a DELETE hides the response, whatever else there is of it.
+priv fn is_deleted(mut d: gateway.desk.Desk, project_id: str, response_id: str) -> bool needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let marks = gateway.respond_storage.read_many(mut d, [record_key(project_id, response_id), background_key("deleted", project_id, response_id)])?
+    if is_there(marks, 1) { return true }
+    says_deleted(mark_at(marks, 0))?
+}
+
+/// Whether what stands in the place of a record says that it was deleted.
+priv fn says_deleted(raw: str) -> bool fails { gateway.respond_storage.Lost } {
+    if raw.is_empty() { return false }
+    let record = gateway.value.parse(raw) catch { std.json.Bad { .. } => fail gateway.respond_storage.Lost { what: "its record is no JSON" } }
+    gateway.value.get(record, "deleted").is_some()
+}
+
+/// A bundle from Redis, else from the bucket, which puts it back into Redis for a while, since a conversation usually goes on. None
+/// when there is none, when it was deleted, and when its time is over.
+priv fn read_bundle(mut d: gateway.desk.Desk, project_id: str, response_id: str) -> Option<Bundle>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.respond_storage.Lost }
+{
+    let near = gateway.respond_storage.read_bytes(mut d, bundle_key(project_id, response_id))?
+    if is_deleted(mut d, project_id, response_id)? { return .None }
+    let is_near = near.is_some()
+    if !is_near && gateway.respond_archive.may_hold(mut d) { near = gateway.respond_archive.read(mut d, project_id, response_id)? }
+    let .Some(data) = near else { return .None }
+    let bundle = Bundle.read(data)?
+    let left_ms = bundle.stored_ms + TTL_SECONDS.to_f64() * 1000.0 - gateway.desk.now_ms(d).to_f64()
+    if left_ms <= 0.0 { return .None }
+    if !is_near {
+        let is_kept = warm(mut d, project_id, response_id, bundle, data, (left_ms / 1000.0).ceil().to_u64()) catch {
+            gateway.respond_storage.Lost { what } => {
+                gateway.desk.tell(d, about("Failed to cache an archived response", project_id, response_id).fault("error", what))
+                true
+            },
+        }
+        if !is_kept { return .None }
+    }
+    .Some(bundle)
+}
+
+/// What came of [[read_bundle]] on another thread.
+pub enum Fetched {
+    Here(Option<Bundle>),
+    /// The bucket cannot tell.
+    Unsure,
+    Lost(str),
+}
+
+pub fn fetched(mut d: gateway.desk.Desk, project_id: str, response_id: str) -> Fetched needs { gateway.desk.Host } {
+    .Here(read_bundle(mut d, project_id, response_id) catch {
+        gateway.auth.Refusal { .. } => return .Unsure,
+        gateway.respond_storage.Lost { what } => return .Lost(what),
+    })
+}
+
+/// Bundles that are read at the same time.
+priv const AT_ONCE: u64 = 8
+
+/// [[read_bundle]] for a few at the same time, in their order.
+priv fn read_bundles(mut d: gateway.desk.Desk, project_id: str, ids: [str]) -> Vec<Fetched> needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    if ids.len() == 1 { return [fetched(mut d, project_id, ids[0])] }
+    let tasks: Vec<gateway.tasks.Task> = Vec.with_capacity(ids.len())
+    for id in ids { tasks.push(.Bundle { project_id: project_id.clone(), response_id: id.clone() }) }
+    let out: Vec<Fetched> = Vec.with_capacity(ids.len())
+    for answer in move gateway.desk.all_of(mut d, move tasks)? {
+        match move answer {
+            .Bundled(found) => out.push(found),
+            _ => out.push(.Lost("a thread broke off")),
+        }
+    }
+    out
+}
+
+/// Puts what the bucket had into Redis, and answers whether the response still exists.
+priv fn warm(mut d: gateway.desk.Desk, project_id: str, response_id: str, bundle: Bundle, data: [u8], seconds: u64) -> bool
+    needs { gateway.desk.Host }
+    fails { gateway.respond_storage.Lost }
+{
+    // Redis may have dropped this as well. It goes first: once the bundle is back, no read gets here to try again.
+    index(mut d, project_id, response_id, bundle.output, bundle.made, seconds)?
+    gateway.respond_storage.put_bytes_if_absent(mut d, bundle_key(project_id, response_id), data, gateway.respond_archive.HOT_SECONDS)?
+    // A DELETE that ran meanwhile must not leave this copy behind.
+    if !is_deleted(mut d, project_id, response_id)? { return true }
+    gateway.respond_storage.drop_keys(mut d, [bundle_key(project_id, response_id)])?
+    false
+}
+
+/// [[store]] for a response that goes to the bucket once it has ended.
+priv fn store_bundle(mut d: gateway.desk.Desk, project_id: str, stored: Stored, move meta: gateway.value.Value, move made: Vec<bool>, move tools: gateway.value.Value)
+    needs { gateway.desk.Host }
+    fails { gateway.respond_storage.Lost }
+{
+    let flags: Vec<gateway.value.Value> = Vec.with_capacity(made.len())
+    for one in made { flags.push(.Bool(one)) }
+    let data = gateway.respond_archive.packed(.Object([
+        gateway.value.named("stored_at", .Number(gateway.desk.now_ms(d).to_f64())),
+        gateway.value.named("meta", move meta),
+        gateway.value.named("input", .List(stored.input.clone())),
+        gateway.value.named("output", .List(stored.output.clone())),
+        gateway.value.named("generated", .List(move flags)),
+        gateway.value.named("tools", move tools),
+    ]))
+    // First, so that the items of a response that can be read can be found.
+    index(mut d, project_id, stored.id, stored.output, made, TTL_SECONDS)?
+    gateway.respond_storage.put_bytes(mut d, bundle_key(project_id, stored.id), data, TTL_SECONDS)?
+    if is_pending(stored.status) { return }
+    // A record from before the switch was turned on would outlive the bundle in Redis, and read as a run that never ended. This can
+    // take a tombstone along: the mark still hides the response, and the run writes it back, see [[delete_again]].
+    if stored.is_background() { gateway.respond_storage.drop_keys(mut d, [record_key(project_id, stored.id)])? }
+    gateway.respond_archive.archive(d, project_id, stored.id, move data)
+}
+
+/// The bucket has the response, so Redis needs it for a while only.
+pub fn archived(mut d: gateway.desk.Desk, project_id: str, response_id: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.respond_storage.Lost } {
+    if is_deleted(mut d, project_id, response_id)? { remove_copies(mut d, project_id, response_id)? }
+    gateway.respond_storage.renew(mut d, [bundle_key(project_id, response_id)], gateway.respond_archive.HOT_SECONDS)?
+}
+
+/// Deletes what Redis and the bucket have of a response, unless its organization is on legal hold.
+priv fn remove_copies(mut d: gateway.desk.Desk, project_id: str, response_id: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.respond_storage.Lost } {
+    let now = gateway.queries.iso_time(gateway.desk.now_ms(d), "Z")
+    let held = gateway.desk.sql(mut d, gateway.queries.LEGAL_HOLD_SQL, [.Text(project_id.clone()), .Text(now), .Int(1)]) catch {
+        _ => {
+            let line = gateway.journal.error("Failed to check for a legal hold before deleting").text("responseId", response_id).text("projectId", project_id)
+            gateway.desk.tell(d, line.fault("error", "the database does not answer"))
+            fail gateway.respond_archive.refusal()
+        },
+    }
+    if held.root().len() > 0 { return }
+    gateway.respond_storage.drop_keys(mut d, [bundle_key(project_id, response_id)])?
+    gateway.respond_archive.delete(mut d, project_id, response_id)?
+}
+
+/// The items references mean that are in bundles, by id. Fails when nobody can tell: without one of them the model would get a
+/// conversation with a hole, and nobody would know.
+priv fn bundled_items(mut d: gateway.desk.Desk, project_id: str, items: Vec<gateway.value.Value>) -> Map<str, gateway.value.Value>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Left, gateway.respond_storage.Lost }
+{
+    let found = Map.new<str, gateway.value.Value>()
+    let known = gateway.places.Places {}
+    let ids: Vec<str> = []
+    let keys: Vec<str> = []
+    for item in items {
+        if !is_reference(item) { continue }
+        let .Some(id) = gateway.value.text_at(item, "id") else { continue }
+        if !known.adds(id.to_owned()) { continue }
+        ids.push(id.to_owned())
+        keys.push(bundled_item_key(project_id, id.to_owned()))
+    }
+    let owners = gateway.respond_storage.read_many(mut d, keys) catch {
+        gateway.respond_storage.Lost { what } => {
+            gateway.desk.tell(d, gateway.journal.warn("Failed to look up bundled items").text("projectId", project_id).fault("error", what))
+            if !gateway.respond_archive.may_hold(mut d) { return found }
+            fail gateway.respond_archive.refusal()
+        },
+    }
+    // Which items are wanted of which bundle, in the order of the references.
+    let places = gateway.places.Places {}
+    let bundles: Vec<str> = []
+    let wanted: Vec<Vec<str>> = []
+    for at in 0..ids.len() {
+        let owner = mark_at(owners, at)
+        if owner.is_empty() { continue }
+        if places.find(owner) is .Some(place) {
+            wanted[place].push(ids[at].clone())
+        } else {
+            places.put(owner.clone(), wanted.len())
+            bundles.push(owner)
+            wanted.push([ids[at].clone()])
+        }
+    }
+    let place: u64 = 0
+    while place < bundles.len() {
+        for got in move read_bundles(mut d, project_id, bundles.view_of()[place..std.num.min(place + AT_ONCE, bundles.len())])? {
+            let names = wanted[place].clone()
+            place += 1
+            if got is .Here(.Some(whole)) {
+                for at in 0..whole.output.len() {
+                    if !(whole.made.get(at) ?? false) { continue }
+                    if own_id(whole.output[at]) is .Some(id) && names.contains(id) { found.insert(id, whole.output[at].clone()) }
+                }
+            }
+            if got is .Here(_) { continue }
+            // A conversation may have a copy of its own of the same items.
+            let .Some(copies) = standalone(mut d, project_id, names) else {
+                if got is .Lost(what) { fail gateway.respond_storage.Lost { what: what.clone() } }
+                fail gateway.respond_archive.refusal()
+            }
+            for at in 0..names.len() { found.insert(names[at].clone(), copies[at].clone()) }
+        }
+    }
+    found
+}
+
+/// Items that are stored by themselves, or none unless all of them are.
+priv fn standalone(mut d: gateway.desk.Desk, project_id: str, ids: Vec<str>) -> Option<Vec<gateway.value.Value>> needs { gateway.desk.Host } {
+    let keys: Vec<str> = Vec.with_capacity(ids.len())
+    for id in ids { keys.push(item_key(project_id, "$GENERATED$id")) }
+    let texts = gateway.respond_storage.read_many(mut d, keys) catch {
+        gateway.respond_storage.Lost { what } => {
+            gateway.desk.tell(d, gateway.journal.warn("Failed to read items stored on their own").text("projectId", project_id).fault("error", what))
+            return .None
+        },
+    }
+    let out: Vec<gateway.value.Value> = []
+    for text in texts {
+        let raw = text ?? ""
+        if raw.is_empty() { return .None }
+        out.push(gateway.value.parse(raw) catch { std.json.Bad { .. } => return .None })
+    }
+    .Some(out)
+}
+
+/// Deletes a response and says whether there was one. A bundle goes with its items, unless its organization is on legal hold. Items
+/// that are stored by themselves stay, because later turns of the conversation refer to them.
+pub fn delete(mut d: gateway.desk.Desk, project_id: str, response_id: str) -> bool needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.respond_storage.Lost } {
+    let raw = gateway.respond_storage.read(mut d, record_key(project_id, response_id))?
+    // What has a record was never archived, because a bundle takes its place. The switch is known for a minute, so a bundle in Redis
+    // counts even when it says that nothing was ever archived.
+    let is_record = raw is .Some(text) && !says_deleted(text)?
+    let is_archived = !is_record && (gateway.respond_archive.may_hold(mut d) || gateway.respond_archive.is_configured(d) && gateway.respond_storage.read_bytes(mut d, bundle_key(project_id, response_id))?.is_some())
+    let found = get(mut d, project_id, response_id) catch {
+        gateway.auth.Refusal { .. } => {
+            // It is hidden now, unread. It may be a response in the background whose run still goes on, so that ends too. The deletion
+            // fails while the bucket is away.
+            stop_run(mut d, project_id, response_id)?
+            bury(mut d, project_id, response_id)?
+            remove_copies(mut d, project_id, response_id)?
+            return true
+        },
+    }
+    let .Some(stored) = found else {
+        // Deleted before, but maybe not from the bucket.
+        if is_archived && is_deleted(mut d, project_id, response_id)? { remove_copies(mut d, project_id, response_id)? }
+        return false
+    }
+    // First, so that a DELETE that fails on the way can be sent again: the mark hides the response.
+    if stored.is_background() { stop_run(mut d, project_id, response_id)? }
+    bury(mut d, project_id, response_id)?
+    if is_archived { remove_copies(mut d, project_id, response_id)? }
+    true
+}
+
+priv fn stop_run(mut d: gateway.desk.Desk, project_id: str, response_id: str) needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let _ = gateway.respond_background.cancel(mut d, project_id, response_id)?
+    gateway.respond_storage.put(mut d, background_key("deleted", project_id, response_id), "1", TTL_SECONDS)?
+}

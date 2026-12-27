@@ -1,0 +1,616 @@
+/// The client's JSON for a whole answer, and the parts it shares with streams: costs, token details,
+/// citations and metadata. Mirrors `transformResponseToOpenai` and `applyExtendedUsageFields`.
+namespace gateway.completion
+
+/// Appends the client's JSON response. `costs` comes from `gateway.costs` for `reply.usage`.
+pub fn push(mut out: std.bytes.Bytes, reply: Reply, meta: Meta, costs: gateway.types.Costs) {
+    // Whoever made the reply has parsed these bytes before.
+    let doc = std.json.Doc.parse_bytes_with(reply.body, STRICT) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    let from = out.len()
+    out.push_byte('{')
+    let first = true
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        push_key(mut out, field.key(), mut first)
+        if field.key_eq("model") {
+            gateway.js.push_str(mut out, meta.label)
+        } else if field.key_eq("choices") {
+            push_choices(mut out, field.value, reply)
+        } else if field.key_eq("usage") {
+            push_usage(mut out, .Some(field.value), reply, costs)
+        } else if field.key_eq("metadata") {
+            push_metadata(mut out, meta, costs.discount, reply.served_tier, true)
+        } else if meta.shown_tier is .Some(tier) && field.key_eq("service_tier") {
+            gateway.js.push_str(mut out, tier)
+        } else {
+            push_value(mut out, field.value)
+        }
+    }
+    if root.get("model") is .None {
+        push_key(mut out, "model", mut first)
+        gateway.js.push_str(mut out, meta.label)
+    }
+    if reply.built && root.get("usage") is .None {
+        push_key(mut out, "usage", mut first)
+        push_usage(mut out, .None, reply, costs)
+    }
+    if root.get("metadata") is .None {
+        push_key(mut out, "metadata", mut first)
+        push_metadata(mut out, meta, costs.discount, reply.served_tier, true)
+    }
+    if meta.shown_tier is .Some(tier) && root.get("service_tier") is .None {
+        push_key(mut out, "service_tier", mut first)
+        gateway.js.push_str(mut out, tier)
+    }
+    out.push_byte('}')
+    if reply.has_halves { gateway.halves.unmark(mut out, from) }
+}
+
+/// The same reply with the mark that says where a refusal stood, as the gateway itself keeps it.
+pub fn Reply.ordered(r: Reply) -> Reply {
+    let whole = r.clone()
+    whole.shows_order = true
+    whole
+}
+
+priv fn push_choices(mut out: std.bytes.Bytes, choices: std.json.DocNode, reply: Reply) {
+    if !choices.is_array() {
+        push_value(mut out, choices)
+        return
+    }
+    let alone = choices.len() == 1
+    let position: u64 = 0
+    let items = choices.elems()
+    out.push_byte('[')
+    while items.next(choices) is .Some(choice) {
+        if position > 0 { out.push_byte(',') }
+        if choice.is_object() { push_choice(mut out, choice, reply, position == 0, alone) } else { push_value(mut out, choice) }
+        position += 1
+    }
+    out.push_byte(']')
+}
+
+/// `alone`: with several choices TypeScript leaves the text and the thinking of each as they came.
+priv fn push_choice(mut out: std.bytes.Bytes, choice: std.json.DocNode, reply: Reply, is_first: bool, alone: bool) {
+    out.push_byte('{')
+    let first = true
+    let fields = choice.fields()
+    while fields.next(choice) is .Some(field) {
+        push_key(mut out, field.key(), mut first)
+        if field.key_eq("message") && field.value.is_object() {
+            push_message(mut out, field.value, reply, is_first, alone)
+        } else if field.key_eq("finish_reason") && is_first && reply.client_reason is .Some(reason) {
+            gateway.js.push_str(mut out, reason)
+        } else {
+            push_value(mut out, field.value)
+        }
+    }
+    if is_first && reply.client_reason is .Some(reason) && choice.get("finish_reason") is .None {
+        push_key(mut out, "finish_reason", mut first)
+        gateway.js.push_str(mut out, reason)
+    }
+    out.push_byte('}')
+}
+
+/// The message with its reasoning under `reasoning`, whatever the provider calls it
+/// (`patchPassthrough`).
+priv fn push_message(mut out: std.bytes.Bytes, message: std.json.DocNode, reply: Reply, is_first: bool, alone: bool) {
+    let renames = alone && !reply.built && reply.reasoning is .Some(_)
+    let replaces = alone && reply.new_content is .Some(_)
+    let cites = is_first && reply.writes_annotations
+    let has_own = if message.get("annotations") is .Some(own) { own.len() > 0 } else { false }
+    let adds = alone && reply.added_annotations is .Some(_) && !has_own
+    let leads = reply.found_annotations is .Some(_) && (if reply.built || !reply.keeps_annotations { is_first } else { alone && !has_own })
+    // An answer written here has its citations before what is added to it last.
+    let leads_early = leads && reply.built && message.get("annotations") is .None
+    let is_cited = false
+    out.push_byte('{')
+    let first = true
+    let fields = message.fields()
+    while fields.next(message) is .Some(field) {
+        if leads && !is_cited && (field.key_eq("annotations") || (leads_early && (field.key_eq("reasoning_details") || field.key_eq("anthropic_native_blocks") || field.key_eq("refusal_before_content")))) {
+            push_key(mut out, "annotations", mut first)
+            push_found(mut out, message, reply)
+            is_cited = true
+        }
+        if leads && field.key_eq("annotations") { continue }
+        if renames && field.key_eq("reasoning_content") { continue }
+        // It went to the client as the text.
+        if reply.built && reply.reasoning is .None && field.key_eq("reasoning") { continue }
+        if (field.key_eq("refusal_before_content") && !reply.shows_order) || (is_first && reply.drops_calls && field.key_eq("tool_calls")) { continue }
+        push_key(mut out, field.key(), mut first)
+        if replaces && field.key_eq("content") {
+            gateway.js.push_str(mut out, reply.new_content ?? "")
+        } else if renames && field.key_eq("reasoning") {
+            gateway.js.push_str(mut out, reply.halved_reasoning ?? reply.reasoning ?? "")
+        } else if adds && field.key_eq("annotations") {
+            out.push_str(reply.added_annotations ?? "[]")
+        } else if cites && field.key_eq("annotations") {
+            push_citations(mut out, field.value)
+        } else if is_first && !reply.built && field.key_eq("images") && is_truthy(.Some(field.value)) {
+            push_images(mut out, field.value)
+        } else {
+            push_value(mut out, field.value)
+        }
+    }
+    let has_content = message.get("content") is .Some(_)
+    if replaces && !has_content {
+        push_key(mut out, "content", mut first)
+        gateway.js.push_str(mut out, reply.new_content ?? "")
+    }
+    if renames && message.get("reasoning") is .None {
+        push_key(mut out, "reasoning", mut first)
+        gateway.js.push_str(mut out, reply.halved_reasoning ?? reply.reasoning ?? "")
+    }
+    if leads && !is_cited {
+        push_key(mut out, "annotations", mut first)
+        push_found(mut out, message, reply)
+    } else if !leads && adds && message.get("annotations") is .None {
+        push_key(mut out, "annotations", mut first)
+        out.push_str(reply.added_annotations ?? "[]")
+    }
+    if !has_content && !replaces {
+        push_key(mut out, "content", mut first)
+        out.push_str("null")
+    }
+    out.push_byte('}')
+}
+
+/// The images of the provider's list that count, each with its type.
+priv fn push_images(mut out: std.bytes.Bytes, list: std.json.DocNode) {
+    out.push_byte('[')
+    let first = true
+    for image in usable_images(list) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_byte('{')
+        let opens = true
+        let fields = image.fields()
+        while fields.next(image) is .Some(field) {
+            push_key(mut out, field.key(), mut opens)
+            if field.key_eq("type") { out.push_str("\"image_url\"") } else { push_value(mut out, field.value) }
+        }
+        if image.get("type") is .None {
+            push_key(mut out, "type", mut opens)
+            out.push_str("\"image_url\"")
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// What the gateway found, then what the answer cites itself. An answer written here has that in OpenAI's form already.
+priv fn push_found(mut out: std.bytes.Bytes, message: std.json.DocNode, reply: Reply) {
+    let found: str = reply.found_annotations ?? "[]"
+    out.push_str(found[..(found.len() - 1)])
+    let own = std.bytes.Bytes.new()
+    if message.get("annotations") is .Some(list) && list.is_array() { if reply.built { push_value(mut own, list) } else { push_citations(mut own, list) } }
+    if own.len() > 2 {
+        out.push_byte(',')
+        out.push_bytes(own.view_of()[1..(own.len() - 1)])
+    }
+    if reply.added_annotations is .Some(more) && more.len() > 2 {
+        out.push_byte(',')
+        out.push_str(more[1..(more.len() - 1)])
+    }
+    out.push_byte(']')
+}
+
+/// The citations of a whole answer in OpenAI's form.
+priv fn push_citations(mut out: std.bytes.Bytes, list: std.json.DocNode) {
+    out.push_byte('[')
+    let first = true
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        if !is_citation(item) { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"type\":\"url_citation\",\"url_citation\":{\"url\":")
+        let inner = item.get("url_citation") ?? item
+        if either(inner, item, "url") is .Some(url) { push_value(mut out, url) } else { out.push_str("\"\"") }
+        out.push_str(",\"title\":")
+        if either(inner, item, "title") is .Some(title) {
+            push_value(mut out, title)
+        } else if either(inner, item, "url") is .Some(url) {
+            push_value(mut out, url)
+        } else {
+            out.push_str("\"\"")
+        }
+        for key in ["start_index", "end_index"] {
+            out.push_str(",\"$key\":")
+            if either(inner, item, key) is .Some(index) { push_value(mut out, index) } else { out.push_byte('0') }
+        }
+        out.push_str("}}")
+    }
+    out.push_byte(']')
+}
+
+/// `inner.key ?? outer.key`.
+priv fn either(inner: std.json.DocNode, outer: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { inner, outer } {
+    let found = present(inner, key)
+    if found is .Some(_) { return found }
+    present(outer, key)
+}
+
+/// The annotations of a stream's delta, citations completed (`toOpenAiAnnotations`).
+pub fn push_annotations(mut out: std.bytes.Bytes, list: std.json.DocNode) {
+    out.push_byte('[')
+    let first_item = true
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        if !first_item { out.push_byte(',') }
+        first_item = false
+        if !is_citation(item) {
+            push_value(mut out, item)
+            continue
+        }
+        out.push_byte('{')
+        let first = true
+        let fields = item.fields()
+        while fields.next(item) is .Some(field) {
+            push_key(mut out, field.key(), mut first)
+            if field.key_eq("url_citation") { push_citation(mut out, field.value) } else { push_value(mut out, field.value) }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn push_citation(mut out: std.bytes.Bytes, citation: std.json.DocNode) {
+    out.push_byte('{')
+    let first = true
+    let fields = citation.fields()
+    while fields.next(citation) is .Some(field) {
+        if field.value.is_null() && (field.key_eq("title") || field.key_eq("start_index") || field.key_eq("end_index")) {
+            if field.key_eq("title") && citation.get("url") is .None { continue }
+            push_key(mut out, field.key(), mut first)
+            push_missing(mut out, citation, field.key_eq("title"))
+            continue
+        }
+        push_key(mut out, field.key(), mut first)
+        push_value(mut out, field.value)
+    }
+    for key in ["title", "start_index", "end_index"] {
+        if citation.get(key) is .Some(_) || (key == "title" && citation.get("url") is .None) { continue }
+        push_key(mut out, key, mut first)
+        push_missing(mut out, citation, key == "title")
+    }
+    out.push_byte('}')
+}
+
+priv fn push_missing(mut out: std.bytes.Bytes, citation: std.json.DocNode, is_title: bool) {
+    if is_title && citation.get("url") is .Some(url) { push_value(mut out, url) } else { out.push_byte('0') }
+}
+
+// ---------------------------------------------------------------------------
+// Usage
+// ---------------------------------------------------------------------------
+
+/// The `usage` with the billed counts, the costs and the details every response carries.
+priv fn push_usage(mut out: std.bytes.Bytes, usage: Option<std.json.DocNode>, reply: Reply, costs: gateway.types.Costs) {
+    let prompt = costs.prompt_tokens ?? reply.usage.prompt_tokens ?? 0
+    let completion = if costs.completion_tokens is .Some(_) { costs.completion_tokens } else { output_tokens(reply) }
+    if reply.built {
+        push_built_usage(mut out, reply, prompt, completion ?? 0, costs)
+        return
+    }
+    let .Some(given) = usage else { return }
+    // An answer without counts goes out without them.
+    if !given.is_object() {
+        push_value(mut out, given)
+        return
+    }
+    let billed = completion ?? 0
+    out.push_byte('{')
+    let first = true
+    let fields = given.fields()
+    while fields.next(given) is .Some(field) {
+        push_key(mut out, field.key(), mut first)
+        if field.key_eq("prompt_tokens") {
+            out.push_u64(prompt)
+        } else if field.key_eq("completion_tokens") && completion is .Some(n) {
+            out.push_u64(n)
+        } else if field.key_eq("total_tokens") {
+            out.push_u64(prompt + billed)
+        } else if field.key_eq("cost") && costs.total is .Some(total) {
+            gateway.js.push_number(mut out, total)
+        } else if field.key_eq("cost_details") && has_cost_details(costs) {
+            push_cost_details(mut out, costs, true)
+        } else if field.key_eq("prompt_tokens_details") {
+            push_known_prompt_details(mut out, field.value, reply.usage)
+        } else if field.key_eq("completion_tokens_details") {
+            push_completion_details(mut out, .Some(field.value), shown_reasoning(given, reply))
+        } else {
+            push_value(mut out, field.value)
+        }
+    }
+    if given.get("cost") is .None && costs.total is .Some(total) {
+        push_key(mut out, "cost", mut first)
+        gateway.js.push_number(mut out, total)
+    }
+    if given.get("cost_details") is .None && has_cost_details(costs) {
+        push_key(mut out, "cost_details", mut first)
+        push_cost_details(mut out, costs, true)
+    }
+    if given.get("prompt_tokens_details") is .None {
+        push_key(mut out, "prompt_tokens_details", mut first)
+        push_counted_details(mut out, reply.usage, false, false, costs.image_input_tokens)
+    }
+    if given.get("completion_tokens_details") is .None {
+        push_key(mut out, "completion_tokens_details", mut first)
+        push_completion_details(mut out, .None, shown_reasoning(given, reply))
+    }
+    if given.get("prompt_tokens") is .None {
+        push_key(mut out, "prompt_tokens", mut first)
+        out.push_u64(prompt)
+    }
+    if given.get("completion_tokens") is .None && completion is .Some(n) {
+        push_key(mut out, "completion_tokens", mut first)
+        out.push_u64(n)
+    }
+    if given.get("total_tokens") is .None {
+        push_key(mut out, "total_tokens", mut first)
+        out.push_u64(prompt + billed)
+    }
+    out.push_byte('}')
+}
+
+/// The reported completion tokens, else an estimate, else what was reported after all.
+priv fn output_tokens(reply: Reply) -> Option<u64> {
+    if (reply.usage.completion_tokens ?? 0) == 0 && reply.content is .Some(text) { return .Some(estimate_tokens(gateway.js.utf16_len(text))) }
+    reply.usage.completion_tokens
+}
+
+/// `usage.reasoning_tokens` counts before the estimate, even when it is zero.
+priv fn shown_reasoning(usage: std.json.DocNode, reply: Reply) -> Option<u64> {
+    if usage.get("reasoning_tokens") is .Some(node) && node.is_number() { return reply.usage.reasoning_tokens }
+    reply.reasoning_tokens
+}
+
+/// `buildUsageObject`.
+priv fn push_built_usage(mut out: std.bytes.Bytes, reply: Reply, prompt: u64, completion: u64, costs: gateway.types.Costs) {
+    out.push_str("{\"prompt_tokens\":")
+    out.push_u64(prompt)
+    out.push_str(",\"completion_tokens\":")
+    out.push_u64(completion)
+    out.push_str(",\"total_tokens\":")
+    out.push_u64(prompt + completion)
+    if reply.reasoning_tokens is .Some(n) {
+        out.push_str(",\"reasoning_tokens\":")
+        out.push_u64(n)
+    }
+    if costs.total is .Some(total) {
+        out.push_str(",\"cost\":")
+        gateway.js.push_number(mut out, total)
+    }
+    if has_cost_details(costs) {
+        out.push_str(",\"cost_details\":")
+        push_cost_details(mut out, costs, true)
+    }
+    out.push_str(",\"prompt_tokens_details\":")
+    push_counted_details(mut out, reply.usage, true, false, costs.image_input_tokens)
+    out.push_str(",\"completion_tokens_details\":")
+    push_completion_details(mut out, .None, reply.reasoning_tokens, reply.usage.image_output_tokens ?? 0)
+    out.push_byte('}')
+}
+
+/// Whether `usage.cost_details` is written at all.
+pub fn has_cost_details(costs: gateway.types.Costs) -> bool {
+    costs.input is .Some(_) || costs.cached_input is .Some(_) || costs.output is .Some(_) || (costs.content_filter ?? 0.0) > 0.0
+}
+
+/// Appends the `cost_details` object. The usage chunk after `[DONE]` leaves the content filter fee out.
+pub fn push_cost_details(mut out: std.bytes.Bytes, costs: gateway.types.Costs, with_content_filter: bool) {
+    let prompt = (costs.input ?? 0.0) + (costs.cached_input ?? 0.0) + (costs.cache_write_input ?? 0.0)
+    let completion = costs.output ?? 0.0
+    out.push_str("{\"upstream_inference_cost\":")
+    gateway.js.push_number(mut out, prompt + completion)
+    out.push_str(",\"upstream_inference_prompt_cost\":")
+    gateway.js.push_number(mut out, prompt)
+    out.push_str(",\"upstream_inference_completions_cost\":")
+    gateway.js.push_number(mut out, completion)
+    push_cost(mut out, "total_cost", costs.total)
+    push_cost(mut out, "input_cost", costs.input)
+    push_cost(mut out, "output_cost", costs.output)
+    push_cost(mut out, "cached_input_cost", costs.cached_input)
+    push_cost(mut out, "cache_write_input_cost", costs.cache_write_input)
+    push_cost(mut out, "request_cost", costs.request)
+    push_cost(mut out, "web_search_cost", costs.web_search)
+    // What costs nothing here is zero once the costs are waived.
+    let nothing: Option<f64> = if costs.waived { .Some(0.0) } else { .None }
+    push_cost(mut out, "image_input_cost", if costs.image_input is .None { nothing } else { costs.image_input })
+    push_cost(mut out, "image_output_cost", if costs.image_output is .None { nothing } else { costs.image_output })
+    push_cost(mut out, "audio_input_cost", if costs.audio_input is .None { nothing } else { costs.audio_input })
+    if with_content_filter && (costs.content_filter ?? 0.0) > 0.0 { push_cost(mut out, "content_filter_cost", costs.content_filter) }
+    // "0" is what a project that stores nothing gets; a stored request always costs something.
+    if costs.data_storage != "0" {
+        push_cost(mut out, "data_storage_cost", .Some(std.num.parse_f64(costs.data_storage) ?? 0.0))
+    }
+    out.push_byte('}')
+}
+
+priv fn push_cost(mut out: std.bytes.Bytes, name: str, cost: Option<f64>) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":")
+    if cost is .Some(x) { gateway.js.push_number(mut out, x) } else { out.push_str("null") }
+}
+
+/// `prompt_tokens_details` from the counts alone. `with_ages` tells how long the tokens written to the
+/// cache are kept, if known. A stream's last event has its own order: what was reported comes first. `images` are the
+/// tokens of the images that are billed, for a provider that does not say.
+pub fn push_counted_details(mut out: std.bytes.Bytes, usage: gateway.types.Usage, with_ages: bool, reported_first: bool, images: Option<u64> = .None) {
+    let written = usage.cache_write_tokens ?? 0
+    let ages = with_ages && (usage.cache_write_5m_tokens is .Some(_) || usage.cache_write_1h_tokens is .Some(_))
+    out.push_str("{\"cached_tokens\":")
+    out.push_u64(usage.cached_tokens ?? 0)
+    if reported_first { push_written(mut out, written, ages, usage) }
+    out.push_str(",\"cache_write_tokens\":")
+    out.push_u64(written)
+    out.push_str(",\"audio_tokens\":")
+    out.push_u64(usage.audio_tokens ?? 0)
+    out.push_str(",\"video_tokens\":0,\"image_tokens\":")
+    out.push_u64(usage.image_input_tokens ?? images ?? 0)
+    if !reported_first { push_written(mut out, written, ages, usage) }
+    out.push_byte('}')
+}
+
+priv fn push_written(mut out: std.bytes.Bytes, written: u64, ages: bool, usage: gateway.types.Usage) {
+    if written == 0 { return }
+    out.push_str(",\"cache_creation_tokens\":")
+    out.push_u64(written)
+    if !ages { return }
+    out.push_str(",\"cache_creation\":")
+    push_ages(mut out, written, usage.cache_write_5m_tokens, usage.cache_write_1h_tokens)
+}
+
+priv fn push_ages(mut out: std.bytes.Bytes, written: u64, five_minutes: Option<u64>, one_hour: Option<u64>) {
+    let hour = one_hour ?? 0
+    out.push_str("{\"ephemeral_5m_input_tokens\":")
+    out.push_u64(five_minutes ?? if written > hour { written - hour } else { 0 })
+    out.push_str(",\"ephemeral_1h_input_tokens\":")
+    out.push_u64(hour)
+    out.push_byte('}')
+}
+
+priv const PROMPT_DETAILS: [str; 5] = ["cached_tokens", "cache_write_tokens", "audio_tokens", "video_tokens", "image_tokens"]
+priv const COMPLETION_DETAILS: [str; 3] = ["reasoning_tokens", "image_tokens", "audio_tokens"]
+
+/// `prompt_tokens_details` with every count filled in, `cached` standing in for a missing one.
+pub fn push_prompt_details(mut out: std.bytes.Bytes, existing: Option<std.json.DocNode>, cached: Option<u64>) {
+    let usage = gateway.types.Usage { cached_tokens: cached }
+    if existing is .Some(node) { push_known_prompt_details(mut out, node, usage) } else { push_counted_details(mut out, usage, false, false) }
+}
+
+/// The provider's `prompt_tokens_details` with every count filled in.
+priv fn push_known_prompt_details(mut out: std.bytes.Bytes, node: std.json.DocNode, usage: gateway.types.Usage) {
+    if !node.is_object() {
+        push_counted_details(mut out, usage, false, false)
+        return
+    }
+    let written = (try count(node, "cache_write_tokens")).ok() ?? .None
+    if written is .None { written = (try count(node, "cache_creation_tokens")).ok() ?? .None }
+    let total = written ?? usage.cache_write_tokens ?? 0
+    let five_minutes: Option<u64> = .None
+    let one_hour: Option<u64> = .None
+    if node.get("cache_creation") is .Some(ages) {
+        five_minutes = (try count(ages, "ephemeral_5m_input_tokens")).ok() ?? .None
+        one_hour = (try count(ages, "ephemeral_1h_input_tokens")).ok() ?? .None
+    }
+    let has_ages = total > 0 && (five_minutes is .Some(_) || one_hour is .Some(_))
+    out.push_byte('{')
+    let first = true
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        push_key(mut out, field.key(), mut first)
+        if field.key_eq("cache_creation_tokens") && total > 0 {
+            out.push_u64(total)
+        } else if field.key_eq("cache_creation") && has_ages {
+            push_ages(mut out, total, five_minutes, one_hour)
+        } else if field.value.is_null() && PROMPT_DETAILS.any({ name => field.key_eq(name) }) {
+            out.push_u64(if field.key_eq("cached_tokens") { usage.cached_tokens ?? 0 } else if field.key_eq("cache_write_tokens") { total } else { 0 })
+        } else {
+            push_value(mut out, field.value)
+        }
+    }
+    for name in PROMPT_DETAILS {
+        if node.get(name) is .Some(_) { continue }
+        push_key(mut out, name, mut first)
+        out.push_u64(if name == "cached_tokens" { usage.cached_tokens ?? 0 } else if name == "cache_write_tokens" { total } else { 0 })
+    }
+    if total > 0 && node.get("cache_creation_tokens") is .None {
+        push_key(mut out, "cache_creation_tokens", mut first)
+        out.push_u64(total)
+    }
+    out.push_byte('}')
+}
+
+/// `completion_tokens_details` with every count filled in: `{ ...existing, [name]: existing[name] ?? fallback }`.
+/// `images` are the tokens of images in an answer that did not come with details of its own.
+pub fn push_completion_details(mut out: std.bytes.Bytes, existing: Option<std.json.DocNode>, reasoning: Option<u64>, images: u64 = 0) {
+    out.push_byte('{')
+    let first = true
+    if existing is .Some(node) && node.is_object() {
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            push_key(mut out, field.key(), mut first)
+            if field.value.is_null() && COMPLETION_DETAILS.any({ name => field.key_eq(name) }) {
+                out.push_u64(if field.key_eq("reasoning_tokens") { reasoning ?? 0 } else { 0 })
+            } else {
+                push_value(mut out, field.value)
+            }
+        }
+        for name in COMPLETION_DETAILS {
+            if node.get(name) is .None { push_count(mut out, name, if name == "reasoning_tokens" { reasoning ?? 0 } else { 0 }, mut first) }
+        }
+    } else {
+        push_count(mut out, "reasoning_tokens", reasoning ?? 0, mut first)
+        push_count(mut out, "image_tokens", images, mut first)
+        push_count(mut out, "audio_tokens", 0, mut first)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_count(mut out: std.bytes.Bytes, name: str, value: u64, mut first: bool) {
+    push_key(mut out, name, mut first)
+    out.push_u64(value)
+}
+
+/// Appends the `metadata` object. A stream's last chunk leaves `request_id` out. `served_tier` is what
+/// the provider named, if it did.
+pub fn push_metadata(mut out: std.bytes.Bytes, meta: Meta, discount: Option<f64>, served_tier: Option<str>, with_request_id: bool) {
+    out.push_byte('{')
+    if with_request_id && !meta.is_bare {
+        out.push_str("\"request_id\":")
+        gateway.js.push_str(mut out, meta.request_id)
+        out.push_byte(',')
+    }
+    out.push_str("\"requested_model\":")
+    gateway.js.push_str(mut out, meta.requested_model)
+    out.push_str(",\"requested_provider\":")
+    push_text_or_null(mut out, meta.requested_provider)
+    out.push_str(",\"used_model\":")
+    gateway.js.push_str(mut out, meta.used_model)
+    out.push_str(",\"used_provider\":")
+    gateway.js.push_str(mut out, meta.used_provider)
+    if meta.used_region is .Some(place) {
+        out.push_str(",\"used_region\":")
+        gateway.js.push_str(mut out, place)
+    }
+    out.push_str(",\"underlying_used_model\":")
+    gateway.js.push_str(mut out, meta.used_model)
+    out.push_str(",\"routing\":")
+    out.push_str(meta.routing)
+    if !meta.is_bare {
+        out.push_str(",\"log_id\":")
+        gateway.js.push_str(mut out, meta.log_id)
+        out.push_str(",\"organization_id\":")
+        gateway.js.push_str(mut out, meta.organization_id)
+        out.push_str(",\"project_id\":")
+        gateway.js.push_str(mut out, meta.project_id)
+        out.push_str(",\"discount\":")
+        if discount is .Some(x) { gateway.js.push_number(mut out, x) } else { out.push_str("null") }
+    }
+    if meta.requested_tier is .Some(tier) {
+        out.push_str(",\"requested_service_tier\":")
+        gateway.js.push_str(mut out, tier)
+    }
+    if served_tier is .Some(name) && tier_named(name).name() is .Some(tier) {
+        out.push_str(",\"used_service_tier\":")
+        gateway.js.push_str(mut out, tier)
+    } else if meta.requested_tier is .Some(_) {
+        out.push_str(",\"used_service_tier\":null")
+    }
+    if meta.requested_effort is .Some(effort) {
+        out.push_str(",\"requested_reasoning_effort\":")
+        gateway.js.push_str(mut out, effort)
+        out.push_str(",\"used_reasoning_effort\":")
+        push_text_or_null(mut out, meta.used_effort)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_text_or_null(mut out: std.bytes.Bytes, value: Option<str>) {
+    if value is .Some(text) { gateway.js.push_str(mut out, text) } else { out.push_str("null") }
+}

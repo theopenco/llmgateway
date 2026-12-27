@@ -1,0 +1,285 @@
+/// Streams of chat completions as stream parts of the AI SDK (`convert-streaming-to-parts.ts`). A part is one JSON object, which the
+/// handler sends as an event of its own.
+namespace gateway.aisdk_stream
+
+priv struct Call {
+    id: str,
+    /// The id the provider gave, which may come after the call was opened under another.
+    upstream_id: str = "",
+    name: str,
+    arguments: std.bytes.Bytes,
+    is_started: bool = false,
+}
+
+pub struct State {
+    priv version: u64,
+    priv search: Option<str>,
+    priv repeats_raw: bool,
+    priv is_described: bool = false,
+    priv text_id: Option<str> = .None,
+    priv reasoning_id: Option<str> = .None,
+    /// In the order they were opened.
+    priv calls: Vec<Call> = [],
+    /// Which call an upstream index stands for now.
+    priv places: gateway.places.Places = gateway.places.Places {},
+    priv seen: gateway.places.Places = gateway.places.Places {},
+    priv sources: Vec<gateway.aisdk.Source> = [],
+    priv search_id: Option<str> = .None,
+    priv reason: Option<str> = .None,
+    priv usage: gateway.value.Value = .Undefined,
+    priv about: gateway.aisdk.About = gateway.aisdk.About {},
+    priv is_finished: bool = false,
+}
+
+/// `search` is the name the caller gave the web search, `repeats_raw` its wish to see the chunks as they came.
+pub fn State.new(version: u64, move search: Option<str>, repeats_raw: bool) -> State { State { version, search: move search, repeats_raw } }
+
+/// The parts of one step, each with where it ends.
+pub struct Parts {
+    pub bytes: std.bytes.Bytes,
+    pub ends: Vec<u64> = [],
+}
+
+pub fn Parts.new() -> Parts { Parts { bytes: std.bytes.Bytes.new() } }
+
+pub fn Parts.clear(mut p: Parts) {
+    p.bytes.clear()
+    p.ends.clear()
+}
+
+pub fn Parts.len(p: Parts) -> u64 { p.ends.len() }
+
+/// The JSON of a part.
+pub fn Parts.at(p: Parts, at: u64) -> [u8] from { p } {
+    let from: u64 = if at == 0 { 0 } else { p.ends[at - 1] }
+    p.bytes.view_of()[from..p.ends[at]]
+}
+
+priv fn Parts.done(mut p: Parts) {
+    let from: u64 = if p.ends.is_empty() { 0 } else { p.ends[p.ends.len() - 1] }
+    gateway.value.settle(mut p.bytes, from)
+    p.ends.push(p.bytes.len())
+}
+
+/// A part that is only a type and an id.
+priv fn Parts.mark(mut p: Parts, kind: str, id: str) {
+    p.bytes.push_str("{\"type\":\"$kind\",\"id\":")
+    gateway.js.push_str(mut p.bytes, id)
+    p.bytes.push_byte('}')
+    p.done()
+}
+
+priv fn Parts.delta(mut p: Parts, kind: str, id: str, delta: gateway.value.Value) {
+    p.bytes.push_str("{\"type\":\"$kind\",\"id\":")
+    gateway.js.push_str(mut p.bytes, id)
+    p.bytes.push_str(",\"delta\":")
+    gateway.value.push(mut p.bytes, delta)
+    p.bytes.push_byte('}')
+    p.done()
+}
+
+/// The first part of every stream. `warnings` is the JSON list of [[gateway.aisdk.build]].
+pub fn push_start(mut p: Parts, warnings: [u8]) {
+    p.bytes.push_str("{\"type\":\"stream-start\",\"warnings\":")
+    p.bytes.push_bytes(warnings)
+    p.bytes.push_byte('}')
+    p.ends.push(p.bytes.len())
+}
+
+/// A part for an error in the middle of a stream.
+pub fn push_error(mut p: Parts, error: gateway.value.Value) {
+    p.bytes.push_str("{\"type\":\"error\",\"error\":")
+    gateway.value.push(mut p.bytes, error)
+    p.bytes.push_byte('}')
+    p.done()
+}
+
+priv fn State.close_reasoning(mut s: State, mut p: Parts) {
+    if s.reasoning_id is .Some(id) { p.mark("reasoning-end", id) }
+    s.reasoning_id = .None
+}
+
+/// Takes one line of the inner stream. Lines that are no data, and data that is no JSON, say nothing.
+pub fn State.on_line(mut s: State, line: [u8], mut p: Parts, mut e: gateway.ids.Entropy) needs { std.sys.Random } {
+    let text = gateway.retry.trimmed(line)
+    if !std.bytes.starts_with(text, b"data:") { return }
+    let data = gateway.retry.trimmed(text[5..])
+    if data.len() == 0 || std.bytes.eq(data, b"[DONE]") { return }
+    let chunk = gateway.value.parse(data) catch { std.json.Bad { .. } => return }
+    // The chat endpoint reports a failure in the middle as an envelope, not as a chunk.
+    if gateway.value.get(chunk, "error") is .Some(error) && gateway.value.is_truthy(error) {
+        push_error(mut p, error)
+        return
+    }
+    s.on_chunk(chunk, mut p, mut e)
+}
+
+/// `processChatChunk`.
+pub fn State.on_chunk(mut s: State, chunk: gateway.value.Value, mut p: Parts, mut e: gateway.ids.Entropy) needs { std.sys.Random } {
+    if s.repeats_raw {
+        p.bytes.push_str("{\"type\":\"raw\",\"rawValue\":")
+        gateway.value.push(mut p.bytes, chunk)
+        p.bytes.push_byte('}')
+        p.done()
+    }
+    let id = gateway.value.get(chunk, "id")
+    let model = gateway.value.get(chunk, "model")
+    if !s.is_described && (is_set(id) || is_set(model)) {
+        s.is_described = true
+        let first = false
+        p.bytes.push_str("{\"type\":\"response-metadata\"")
+        gateway.aisdk.push_if_set(mut p.bytes, "id", id, mut first)
+        gateway.aisdk.push_if_set(mut p.bytes, "modelId", model, mut first)
+        if gateway.value.get(chunk, "created") is .Some(created) && created is .Number(seconds) && seconds != 0.0 {
+            let time = gateway.queries.iso_time((seconds * 1_000.0).to_i64(), "Z")
+            p.bytes.push_str(",\"timestamp\":\"$time\"")
+        }
+        p.bytes.push_byte('}')
+        p.done()
+    }
+    if gateway.value.get(chunk, "usage") is .Some(usage) && gateway.value.is_truthy(usage) {
+        s.usage = usage.to_owned()
+        if gateway.value.get(usage, "cost") is .Some(cost) { s.about.cost = cost.to_owned() }
+    }
+    if gateway.value.get(chunk, "cached") is .Some(cached) { s.about.cached = cached.to_owned() }
+    if gateway.value.get(chunk, "metadata") is .Some(metadata) && gateway.value.is_truthy(metadata) {
+        if known(metadata, "used_model") is .Some(found) { s.about.used_model = found.to_owned() }
+        if known(metadata, "used_provider") is .Some(found) { s.about.used_provider = found.to_owned() }
+        if known(metadata, "request_id") is .Some(found) { s.about.request_id = found.to_owned() }
+    }
+    let choice = gateway.aisdk.first_choice(chunk)
+    if gateway.aisdk.inside(choice, "finish_reason") is .Some(reason) && reason is .Text(text) && text.len() > 0 { s.reason = .Some(text.clone()) }
+    let .Some(delta) = gateway.aisdk.inside(choice, "delta") else { return }
+    if !gateway.value.is_truthy(delta) { return }
+    s.on_delta(delta, mut p, mut e)
+}
+
+priv fn is_set(value: Option<view gateway.value.Value>) -> bool { if value is .Some(found) { gateway.value.is_truthy(found) } else { false } }
+
+/// `value[key]` unless it is null.
+priv fn known(value: gateway.value.Value, key: str) -> Option<view gateway.value.Value> from { value } {
+    let .Some(found) = gateway.value.get(value, key) else { return .None }
+    if found is .Null { .None } else { .Some(found) }
+}
+
+priv fn State.on_delta(mut s: State, delta: gateway.value.Value, mut p: Parts, mut e: gateway.ids.Entropy) needs { std.sys.Random } {
+    if gateway.aisdk.reasoning_of(delta) is .Some(thought) && gateway.value.is_truthy(thought) {
+        if s.reasoning_id is .None {
+            let id = "reasoning-${gateway.ids.short_id(mut e, 8)}"
+            p.mark("reasoning-start", id)
+            s.reasoning_id = .Some(move id)
+        }
+        if s.reasoning_id is .Some(id) { p.delta("reasoning-delta", id, thought) }
+    }
+    s.on_annotations(gateway.value.get(delta, "annotations"), mut p, mut e)
+    if gateway.value.get(delta, "content") is .Some(text) && gateway.value.is_truthy(text) {
+        // Closed here so that the two blocks do not interleave in clients that show them apart.
+        s.close_reasoning(mut p)
+        if s.text_id is .None {
+            let id = "text-${gateway.ids.short_id(mut e, 8)}"
+            p.mark("text-start", id)
+            s.text_id = .Some(move id)
+        }
+        if s.text_id is .Some(id) { p.delta("text-delta", id, text) }
+    }
+    if gateway.value.get(delta, "tool_calls") is .Some(calls) && calls is .List(items) {
+        for at in 0..items.len() { s.on_call(items[at], at, mut p, mut e) }
+    }
+}
+
+priv fn State.on_annotations(mut s: State, annotations: Option<view gateway.value.Value>, mut p: Parts, mut e: gateway.ids.Entropy) needs { std.sys.Random } {
+    let sources = gateway.aisdk.sources_of(annotations, mut s.seen, mut e)
+    if sources.is_empty() { return }
+    // The provider searched before it wrote the text, so the search is told at the first page it cites.
+    if s.search is .Some(name) && s.search_id is .None {
+        let id = gateway.ids.short_id(mut e, 24)
+        p.bytes.push_str("{\"type\":\"tool-input-start\",\"id\":\"$id\",\"toolName\":")
+        gateway.js.push_str(mut p.bytes, name)
+        p.bytes.push_str(",\"providerExecuted\":true}")
+        p.done()
+        p.mark("tool-input-end", id)
+        gateway.aisdk.push_search_call(mut p.bytes, name, id)
+        p.done()
+        s.search_id = .Some(move id)
+    }
+    for source in sources {
+        gateway.aisdk.push_source(mut p.bytes, source)
+        p.done()
+        s.sources.push(source.clone())
+    }
+}
+
+priv fn text_of(value: Option<view gateway.value.Value>) -> str { if value is .Some(found) && found is .Text(text) { text.clone() } else { "" } }
+
+priv fn State.on_call(mut s: State, call: gateway.value.Value, position: u64, mut p: Parts, mut e: gateway.ids.Entropy) needs { std.sys.Random } {
+    let index = if gateway.value.get(call, "index") is .Some(found) && found is .Number(x) { x } else { position.to_f64() }
+    let id = text_of(gateway.value.get(call, "id"))
+    let function = gateway.value.get(call, "function")
+    let name = text_of(gateway.aisdk.inside(function, "name"))
+    let place = s.places.find(gateway.places.of_number(index))
+    // Some providers use an index again for another call, which a new id with a name tells.
+    let is_other = if place is .Some(at) { id.len() > 0 && name.len() > 0 && s.calls[at].upstream_id.len() > 0 && s.calls[at].upstream_id != id } else { true }
+    if is_other {
+        let has_id = if known(call, "id") is .Some(_) { true } else { false }
+        let new_id = if has_id { id.clone() } else { gateway.ids.short_id(mut e, 24) }
+        s.calls.push(Call { id: move new_id, name: name.clone(), arguments: std.bytes.Bytes.new() })
+        let last = s.calls.len() - 1
+        s.places.put(gateway.places.of_number(index), last)
+        place = .Some(last)
+    }
+    let .Some(at) = place else { return }
+    if id.len() > 0 {
+        // The client has seen the current id once the call was started.
+        if !s.calls[at].is_started { s.calls[at].id = id.clone() }
+        if s.calls[at].upstream_id.is_empty() { s.calls[at].upstream_id = id.clone() }
+    }
+    if name.len() > 0 { s.calls[at].name = name.clone() }
+    // The name may come later than the id, and the start has to carry it.
+    if !s.calls[at].is_started && s.calls[at].name.len() > 0 {
+        s.calls[at].is_started = true
+        s.close_reasoning(mut p)
+        p.bytes.push_str("{\"type\":\"tool-input-start\",\"id\":")
+        gateway.js.push_str(mut p.bytes, s.calls[at].id)
+        p.bytes.push_str(",\"toolName\":")
+        gateway.js.push_str(mut p.bytes, s.calls[at].name)
+        p.bytes.push_byte('}')
+        p.done()
+    }
+    if gateway.aisdk.inside(function, "arguments") is .Some(more) && more is .Text(text) && text.len() > 0 {
+        s.calls[at].arguments.push_str(text)
+        if s.calls[at].is_started { p.delta("tool-input-delta", s.calls[at].id, more) }
+    }
+}
+
+/// `finalizeStream`: closes what is open and says how it ended. Only the first call does something.
+pub fn State.finish(mut s: State, mut p: Parts) {
+    if s.is_finished { return }
+    s.is_finished = true
+    s.close_reasoning(mut p)
+    if s.text_id is .Some(id) { p.mark("text-end", id) }
+    s.text_id = .None
+    for call in s.calls {
+        // Without a name there is nothing the client could run.
+        if !call.is_started { continue }
+        p.mark("tool-input-end", call.id)
+        p.bytes.push_str("{\"type\":\"tool-call\",\"toolCallId\":")
+        gateway.js.push_str(mut p.bytes, call.id)
+        p.bytes.push_str(",\"toolName\":")
+        gateway.js.push_str(mut p.bytes, call.name)
+        p.bytes.push_str(",\"input\":")
+        if call.arguments.is_empty() { p.bytes.push_str("\"{}\"") } else { gateway.js.push_bytes(mut p.bytes, call.arguments) }
+        p.bytes.push_byte('}')
+        p.done()
+    }
+    if s.search is .Some(name) && s.search_id is .Some(id) {
+        gateway.aisdk.push_search_result(mut p.bytes, name, id, s.sources)
+        p.done()
+    }
+    p.bytes.push_str("{\"type\":\"finish\",\"finishReason\":")
+    gateway.aisdk.push_finish_reason(mut p.bytes, s.version, if s.reason is .Some(text) { .Some(text) } else { .None })
+    p.bytes.push_str(",\"usage\":")
+    gateway.aisdk.push_usage(mut p.bytes, s.version, s.usage)
+    gateway.aisdk.push_metadata(mut p.bytes, s.about)
+    p.bytes.push_byte('}')
+    p.done()
+}

@@ -39,7 +39,8 @@ declare module "hono" {
 	}
 }
 
-export async function endUserSessionAuth(c: Context, next: Next) {
+/** The caller's session. Throws the answer for a token that may not act. */
+async function signIn(c: Context): Promise<AuthenticatedSession> {
 	const authHeader = c.req.header("Authorization");
 	const token = authHeader?.startsWith("Bearer ")
 		? authHeader.slice("Bearer ".length).trim()
@@ -140,7 +141,7 @@ export async function endUserSessionAuth(c: Context, next: Next) {
 			"0",
 	);
 
-	c.set("endUserSession", {
+	return {
 		sessionId: session.id,
 		tokenHash: session.tokenHash,
 		walletId: session.wallet.id,
@@ -157,7 +158,15 @@ export async function endUserSessionAuth(c: Context, next: Next) {
 			"LLM Gateway",
 		statementDescriptorSuffix:
 			session.wallet.project?.endUserStatementDescriptorSuffix ?? null,
-	});
+	};
+}
 
+export async function endUserSessionAuth(c: Context, next: Next) {
+	c.set("endUserSession", await signIn(c));
+	c.set("recheckSignIn", async () => {
+		// The route reads it after the body, so it sees the current top-up settings.
+		c.set("endUserSession", await signIn(c));
+		return {};
+	});
 	await next();
 }

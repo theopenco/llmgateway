@@ -109,6 +109,9 @@ export const user = snakeCase.table(
 		image: text(),
 		onboardingCompleted: boolean().notNull().default(false),
 		newsletterSubscribed: boolean().notNull().default(false),
+		// The address a sign-up ticked the newsletter box for. Its confirmation
+		// email waits until this address is confirmed and clears the field.
+		newsletterRequestedFor: text(),
 		status: text({
 			enum: ["active", "deactivated"],
 		})
@@ -520,6 +523,9 @@ export const organization = snakeCase.table(
 		// it reads the `log` table on a schedule, so each org is sized first.
 		dataStreamsEnabled: boolean().notNull().default(false),
 		requestLogExportEnabled: boolean().notNull().default(false),
+		// Set by a platform admin: the gateway forwards this organization's requests
+		// to the one at BLOOD_GATEWAY_URL.
+		bloodGatewayEnabled: boolean().notNull().default(false),
 		paymentFailureCount: integer().notNull().default(0),
 		lastPaymentFailureAt: timestamp(),
 		paymentFailureStartedAt: timestamp(),
@@ -5728,6 +5734,7 @@ export const auditLogActions = [
 	"organization.sso_auto_join.update",
 	"organization.provider_access_update",
 	"organization.api_key_lifetime.update",
+	"organization.blood_gateway.update",
 	// Project
 	"project.create",
 	"project.update",
@@ -6056,6 +6063,8 @@ export const platformAuditLogActions = [
 	// Block lifted, or its customer-visible reason changed, by a platform admin.
 	"organization.unblock",
 	"organization.block_reason.update",
+	// Master switch for forwarding organizations to the Blood gateway.
+	"blood_gateway_settings.update",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -6065,7 +6074,7 @@ export interface ProviderKeyModelSyncMetadata {
 	provider: string;
 	/** Models the run probed, i.e. live-testable ones not yet allowed. */
 	probed: number;
-	/** Models with no live probe (e.g. video); these are never enabled. */
+	/** Models the sync leaves to an admin (e.g. video, rerank). */
 	skipped: number;
 	/** Models that passed and were appended to `allowedModels`. */
 	added: string[];
@@ -6152,6 +6161,12 @@ export interface ContentFilterSettingsAuditMetadata {
 	>;
 }
 
+/** Metadata of a `blood_gateway_settings.update` entry. */
+export interface BloodGatewaySettingsAuditMetadata {
+	actorEmail: string;
+	enabled: boolean;
+}
+
 /**
  * Platform-wide counterpart of `audit_log` for resources no organization owns,
  * such as managed provider credentials.
@@ -6175,6 +6190,7 @@ export const platformAuditLog = snakeCase.table(
 			| ChildSafetyReviewAuditMetadata
 			| AbuseReportAuditMetadata
 			| ContentFilterSettingsAuditMetadata
+			| BloodGatewaySettingsAuditMetadata
 		>(),
 	},
 	(table) => [

@@ -54,6 +54,7 @@ import {
 	useUploadProjectFile,
 } from "@/hooks/useChatProjects";
 import { useOrganization } from "@/hooks/useOrganization";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { cn, withOrgParam } from "@/lib/utils";
 
 import {
@@ -277,6 +278,7 @@ function ProjectPanel({ project, onDelete, withOrg }: ProjectPanelProps) {
 	const updateProject = useUpdateChatProject();
 	const uploadFile = useUploadProjectFile();
 	const deleteFile = useDeleteProjectFile();
+	const refusalText = useRefusalText();
 
 	const fileInputRef = useRef<HTMLInputElement | null>(null);
 	const [uploadingNames, setUploadingNames] = useState<string[]>([]);
@@ -609,7 +611,7 @@ function ProjectPanel({ project, onDelete, withOrg }: ProjectPanelProps) {
 										</div>
 										<div className="text-xs text-muted-foreground">
 											{file.status === "error"
-												? (file.error ?? "Indexing failed")
+												? refusalText(file.error ?? "Indexing failed")
 												: `${formatBytes(file.size)} · ${file.chunkCount} ${
 														file.chunkCount === 1 ? "chunk" : "chunks"
 													}`}

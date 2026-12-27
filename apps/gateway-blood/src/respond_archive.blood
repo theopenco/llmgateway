@@ -1,0 +1,268 @@
+/// Stored responses in Google Cloud Storage: one object for each, with all of its items. Redis keeps the last hour of them. Off
+/// unless the gateway has a bucket and an admin has switched it on. Mirrors `responses/tools/response-archive.ts`.
+namespace gateway.respond_archive
+
+/// How long Redis keeps a response once the bucket has it.
+pub const HOT_SECONDS: u64 = 3_600
+
+/// Nobody waits longer for the setting.
+priv const SETTING_MS: u64 = 100
+priv const WARNING_MS: i64 = 60_000
+priv const WRITE_MS: u64 = 10_000
+/// A read and its second try share this, because a client is waiting.
+priv const READ_MS: i64 = 5_000
+priv const FIRST_READ_MS: i64 = 3_000
+priv const DELETE_MS: u64 = 5_000
+priv const TRIES: u64 = 2
+
+/// Responses that wait for their upload hold their bytes. Past either of these one is not uploaded and stays in Redis.
+priv const MOST_UPLOADS: u64 = 64
+priv const MOST_BYTES: u64 = 67_108_864
+
+/// Threads that upload at the same time. The others go on with whatever else comes after answers when the storage is slow.
+priv const UPLOADERS: u64 = 4
+
+/// The most a stored response may be once it is unpacked.
+priv const MOST_UNPACKED: u64 = 1_073_741_824
+
+priv struct Upload {
+    project_id: str,
+    response_id: str,
+    data: Vec<u8>,
+}
+
+/// The uploads of this process.
+pub struct Uploads {
+    waiting: std.VecDeque<Upload> = std.VecDeque.new(),
+    /// Those that wait and those under way, and their bytes.
+    count: u64 = 0,
+    bytes: u64 = 0,
+    threads: u64 = 0,
+    warned_ms: i64 = 0,
+}
+
+/// The storage did not do what it was asked.
+pub struct Lost {
+    pub why: str,
+}
+
+priv enum Switch {
+    /// It was never used, so nothing was ever archived.
+    Never,
+    Off,
+    On,
+    /// Nobody could say in time.
+    Unknown,
+}
+
+pub fn is_configured(d: gateway.desk.Desk) -> bool { !d.cfg.responses_bucket.is_empty() }
+
+priv fn switch(mut d: gateway.desk.Desk) -> Switch needs { gateway.desk.Host } {
+    gateway.desk.hurry(mut d, SETTING_MS)
+    let read: Option<str> = (try gateway.desk.rows_text(mut d, gateway.queries.responses_archive())).ok()
+    if !gateway.desk.in_time(mut d) { read = .None }
+    let .Some(text) = read else {
+        let now = gateway.desk.now_ms(d)
+        let is_due = d.world.uploads.with { mut u =>
+            let is_due = now - u.warned_ms >= WARNING_MS
+            if is_due { u.warned_ms = now }
+            is_due
+        }
+        if is_due { gateway.desk.tell(d, gateway.journal.warn("Responses archive setting unavailable").fault("error", "the database did not answer in time")) }
+        return .Unknown
+    }
+    let rows = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .Unknown }
+    let .Some(row) = rows.root().at(0) else { return .Never }
+    if row.at(0) is .Some(cell) && cell.as_bool() == .Some(true) { .On } else { .Off }
+}
+
+/// Whether new responses go to the storage. Not when nobody can say.
+pub fn is_on(mut d: gateway.desk.Desk) -> bool needs { gateway.desk.Host } { is_configured(d) && switch(mut d) is .On }
+
+/// Whether there can be responses in the storage: not as long as the switch was never used, so that its faults cannot touch a
+/// gateway that archives nothing.
+pub fn may_hold(mut d: gateway.desk.Desk) -> bool needs { gateway.desk.Host } { is_configured(d) && !(switch(mut d) is .Never) }
+
+pub fn packed(bundle: gateway.value.Value) -> Vec<u8> { std.compress.zstd.compress(gateway.value.to_json(bundle)) }
+
+pub fn unpacked(data: [u8]) -> gateway.value.Value fails { Lost } {
+    let json = std.compress.zstd.decompress(data, MOST_UNPACKED) catch { _ => fail Lost { why: "a stored response cannot be unpacked" } }
+    gateway.value.parse(json) catch { std.json.Bad { .. } => fail Lost { why: "a stored response is no JSON" } }
+}
+
+/// The name of a response's object. An id comes from the caller, and only one like ours names an object.
+priv fn object_of(project_id: str, response_id: str) -> Option<str> {
+    let id: [u8] = response_id
+    if id.len() == 0 || id.len() > 128 || !id.all({ b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' }) { return .None }
+    .Some("responses/v1/$project_id/$response_id")
+}
+
+priv fn escaped(text: str) -> str { gateway.gcs_sign.percent_encoded(text, "-_.~") }
+
+priv fn address(d: gateway.desk.Desk, object: str) -> str { "${d.cfg.videos.storage_url}/storage/v1/b/${escaped(d.cfg.responses_bucket)}/o/${escaped(object)}" }
+
+/// One request to the storage, all of it within `ms`. None when it has no such object.
+priv fn ask(mut d: gateway.desk.Desk, method: str, url: str, body: [u8], ms: u64) -> Option<Vec<u8>> needs { gateway.desk.Host } fails { Lost } {
+    let until = gateway.desk.now_ms(d) + ms.to_i64()
+    try {
+        let token = gateway.gcs_sign.storage_token(mut d, ms)?
+        let left = until - gateway.desk.now_ms(d)
+        if left <= 0 { fail Lost { why: "Cloud Storage request timed out" } }
+        let request = gateway.desk.Request { method: method.clone(), url: url.clone(), headers: [gateway.desk.Header { name: "authorization", value: "Bearer $token" }], total_ms: .Some(left.to_u64()), is_unseen: true, heeds_client: false }
+        if method == "POST" {
+            request.headers.push(gateway.desk.Header { name: "content-type", value: "application/octet-stream" })
+            let bytes = std.bytes.Bytes.with_capacity(body.len())
+            bytes.push_bytes(body)
+            request.body = .Bytes(move bytes)
+        }
+        let res = gateway.desk.fetch(mut d, move request)?
+        let status = res.status
+        let answer = gateway.desk.bytes(mut d, mut res)?
+        if res.ok() { return .Some(std.bytes.Bytes.into_vec(move answer)) }
+        if status == 404 && method != "POST" { return .None }
+        fail Lost { why: "Cloud Storage request failed ($status)" }
+    } catch {
+        Lost { why } => fail Lost { why },
+        gateway.gcs_sign.Unsigned { why } => fail Lost { why: "Cloud Storage request failed ($why)" },
+        gateway.desk.Left {} => fail Lost { why: "Cloud Storage request failed (no response)" },
+        gateway.desk.Failed { cause, .. } => fail Lost { why: if cause is .TimedOut { "Cloud Storage request timed out" } else { "Cloud Storage request failed (no response)" } },
+    }
+}
+
+priv fn count(d: gateway.desk.Desk, operation: str, result: str) { 
+    gateway.desk.count(d, .More { name: .ResponsesArchive, values: gateway.metrics.all_of([operation, result]), by: 1.0 })
+}
+
+priv fn line(move line: gateway.journal.Line, project_id: str, response_id: str, why: str) -> gateway.journal.Line {
+    line.text("projectId", project_id).text("responseId", response_id).fault("error", why)
+}
+
+priv fn unavailable() -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status: 503, code: .Some("storage_unavailable"), message: "Stored responses are temporarily unavailable. Please retry." }
+}
+
+/// The refusal of a request that needs a response nobody can read now.
+pub fn refusal() -> gateway.auth.Refusal { unavailable() }
+
+// ---------------------------------------------------------------------------
+// Uploads
+// ---------------------------------------------------------------------------
+
+/// Leaves a response to the threads that upload. It never fails: without its upload it stays in Redis.
+pub fn archive(d: gateway.desk.Desk, project_id: str, response_id: str, move data: Vec<u8>) {
+    if !is_configured(d) || object_of(project_id, response_id) is .None { return }
+    let size = data.len()
+    let upload = Upload { project_id: project_id.clone(), response_id: response_id.clone(), data: move data }
+    let (is_taken, is_first) = d.world.uploads.with { mut u => u.takes(move upload, size) }
+    if !is_taken { count(d, "write", "skipped") }
+    if is_first { gateway.desk.later(d, .Uploads) }
+}
+
+/// Whether there is room for one more, and whether it needs a thread of its own.
+priv fn Uploads.takes(mut u: Uploads, move upload: Upload, size: u64) -> (bool, bool) {
+    if u.count >= MOST_UPLOADS || u.bytes + size > MOST_BYTES { return (false, false) }
+    u.count += 1
+    u.bytes += size
+    u.waiting.push_back(upload)
+    if u.threads >= UPLOADERS { return (true, false) }
+    u.threads += 1
+    (true, true)
+}
+
+/// An upload is over, one way or another.
+pub fn Uploads.settle(mut u: Uploads, size: u64) {
+    u.count -= 1
+    u.bytes -= size
+}
+
+/// Uploads until nothing waits. A trap ends one upload: see `World.recover`, which has another thread go on.
+pub fn work(mut d: gateway.desk.Desk) needs { gateway.desk.Host } {
+    loop {
+        let next: Option<Upload> = d.world.uploads.with { mut u =>
+            let next = u.waiting.pop_front()
+            if next is .None { u.threads -= 1 }
+            next
+        }
+        let .Some(upload) = next else { return }
+        let size = upload.data.len()
+        gateway.desk.uploads_now(d, .Some(size))
+        send(mut d, upload)
+        gateway.desk.uploads_now(d, .None)
+        d.world.uploads.with { mut u => u.settle(size) }
+    }
+}
+
+priv fn send(mut d: gateway.desk.Desk, upload: Upload) needs { gateway.desk.Host } {
+    let .Some(object) = object_of(upload.project_id, upload.response_id) else { return }
+    let url = "${d.cfg.videos.storage_url}/upload/storage/v1/b/${escaped(d.cfg.responses_bucket)}/o?uploadType=media&name=${escaped(object)}"
+    let trouble: Option<str> = .None
+    for _turn in 0..TRIES {
+        trouble = .None
+        let _ = ask(mut d, "POST", url, upload.data, WRITE_MS) catch {
+            Lost { why } => {
+                trouble = .Some(why)
+                .None
+            },
+        }
+        if trouble is .None { break }
+    }
+    count(d, "write", if trouble is .None { "ok" } else { "error" })
+    if trouble is .Some(why) {
+        gateway.desk.tell(d, line(gateway.journal.warn("Failed to archive a stored response"), upload.project_id, upload.response_id, why))
+        return
+    }
+    gateway.respond_state.archived(mut d, upload.project_id, upload.response_id) catch {
+        gateway.respond_storage.Lost { what } => {
+            gateway.desk.tell(d, line(gateway.journal.warn("Failed to finish archiving a stored response"), upload.project_id, upload.response_id, what))
+        },
+        refused => gateway.desk.tell(d, line(gateway.journal.warn("Failed to finish archiving a stored response"), upload.project_id, upload.response_id, refused.message)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading and deleting
+// ---------------------------------------------------------------------------
+
+/// A response of the storage, or none when it has none. Fails when that cannot be told, so that an outage never reads as "not
+/// found".
+pub fn read(mut d: gateway.desk.Desk, project_id: str, response_id: str) -> Option<Vec<u8>> needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let .Some(object) = object_of(project_id, response_id) else { return .None }
+    let url = "${address(d, object)}?alt=media"
+    let until = gateway.desk.now_ms(d) + READ_MS
+    let trouble: str = ""
+    for turn in 0..TRIES {
+        let ms = if turn == 0 { FIRST_READ_MS } else { std.num.max(until - gateway.desk.now_ms(d), 1) }
+        let found = ask(mut d, "GET", url, "", ms.to_u64()) catch {
+            Lost { why } => {
+                trouble = why
+                continue
+            },
+        }
+        count(d, "read", if found is .Some(_) { "ok" } else { "missing" })
+        return found
+    }
+    count(d, "read", "error")
+    gateway.desk.tell(d, line(gateway.journal.warn("Failed to read an archived response"), project_id, response_id, trouble))
+    fail unavailable()
+}
+
+/// Deletes a response of the storage. Fails while it may still be there, so that nobody hears of a deletion that has not happened.
+pub fn delete(mut d: gateway.desk.Desk, project_id: str, response_id: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    if !is_configured(d) { return }
+    let .Some(object) = object_of(project_id, response_id) else { return }
+    let url = address(d, object)
+    let trouble: str = ""
+    for _turn in 0..TRIES {
+        let _ = ask(mut d, "DELETE", url, "", DELETE_MS) catch {
+            Lost { why } => {
+                trouble = why
+                continue
+            },
+        }
+        count(d, "delete", "ok")
+        return
+    }
+    count(d, "delete", "error")
+    gateway.desk.tell(d, line(gateway.journal.error("Failed to delete an archived response"), project_id, response_id, trouble))
+    fail unavailable()
+}

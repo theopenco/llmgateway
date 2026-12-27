@@ -1,0 +1,333 @@
+/// Answers in shapes their APIs never have: a number where a text belongs, a list where an object belongs. TypeScript
+/// checks nothing and makes of them what JavaScript makes of them. The readers of the APIs know proper shapes and say
+/// `Unsupported` for everything else. These functions then put into the proper shape what TypeScript reads as such, so
+/// that a second reading finds nothing odd any more, or tell where TypeScript throws.
+///
+/// Where TypeScript hands a wrong type on as it is, this makes a text of it, and token counts are whole numbers.
+namespace gateway.odd
+
+/// `message` is what V8 says.
+pub struct Thrown {
+    pub message: str,
+}
+
+/// The body of a whole 2xx answer, put straight. `body` is valid JSON.
+pub fn answer(body: [u8], wire: gateway.types.Wire) -> std.bytes.Bytes from {} fails { Thrown } {
+    let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch { std.json.Bad { .. } => fail thrown("Unexpected token") }
+    let root = gateway.value.from_node(doc.root())
+    let .Object(fields) = move root else { fail thrown("Provider response body must be a JSON object") }
+    match wire {
+        .Converse => converse(mut fields)?,
+        .Anthropic => anthropic(mut fields)?,
+        .Google => google(mut fields)?,
+        .Responses => responses(mut fields)?,
+        .Agent => agent(mut fields)?,
+        .OpenAi | .Image => {
+            // Only the counts matter: the rest goes to the client as it came.
+            if gateway.value.get_in(fields, "usage") is .Some(usage) && usage is .Object(_) { put(mut fields, "usage", counts(take(mut fields, "usage"))) }
+        },
+    }
+    printed(move fields)
+}
+
+/// Halves of characters stay the stand-ins they are.
+priv fn printed(move fields: Vec<gateway.value.Field>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    gateway.value.push(mut out, .Object(move fields))
+    out
+}
+
+priv fn thrown(message: str) -> Thrown { Thrown { message: message.clone() } }
+
+/// `null.name`.
+priv fn of_null(name: str) -> Thrown { Thrown { message: "Cannot read properties of null (reading '$name')" } }
+
+// ---------------------------------------------------------------------------
+// Taking objects apart
+// ---------------------------------------------------------------------------
+
+/// Takes the value under `key` out. [[gateway.value.set]] puts it back where it was.
+priv fn take(mut fields: Vec<gateway.value.Field>, key: str) -> gateway.value.Value {
+    let .Some(at) = gateway.value.find(fields, key) else { return .Undefined }
+    std.mem.replace(mut fields[at].value, .Undefined)
+}
+
+priv fn put(mut fields: Vec<gateway.value.Field>, key: str, move value: gateway.value.Value) {
+    if value is .Undefined && gateway.value.find(fields, key) is .None { return }
+    gateway.value.set(mut fields, key.clone(), move value)
+}
+
+/// `value?.[key]`: whatever is no object has nothing under any name.
+priv fn fields_of(move value: gateway.value.Value) -> Vec<gateway.value.Field> { if move value is .Object(fields) { fields } else { [] } }
+
+/// An entry of a list TypeScript asks for `name` without looking what it is.
+priv fn entry(move value: gateway.value.Value, name: str) -> Vec<gateway.value.Field> fails { Thrown } {
+    if value is .Null { fail of_null(name) }
+    fields_of(move value)
+}
+
+/// `(value ?? []).filter(…)`.
+priv fn list_of(move value: gateway.value.Value, name: str) -> Vec<gateway.value.Value> fails { Thrown } {
+    match move value {
+        .List(items) => items,
+        .Undefined | .Null => [],
+        _ => fail Thrown { message: "$name.filter is not a function" },
+    }
+}
+
+/// `for (const item of value ?? [])`, where the characters of a text have nothing TypeScript asks for.
+priv fn check_iterable(value: gateway.value.Value, name: str) fails { Thrown } {
+    if value is .Bool(_) | .Number(_) | .Object(_) { fail Thrown { message: "$name is not iterable" } }
+}
+
+priv fn check_entries(value: gateway.value.Value, name: str) fails { Thrown } {
+    if value is .List(items) && items.any({ item => item is .Null }) { fail of_null(name) }
+}
+
+/// What `[value].join("")` makes of a value.
+priv fn joined(move value: gateway.value.Value) -> gateway.value.Value {
+    match value {
+        .Undefined | .Null | .Text(_) => move value,
+        _ => .Text(gateway.aisdk.js_text(value)),
+    }
+}
+
+/// The same for a value that is left out when it is falsy.
+priv fn shown(move value: gateway.value.Value) -> gateway.value.Value { if gateway.value.is_truthy(value) { joined(move value) } else { .Undefined } }
+
+// ---------------------------------------------------------------------------
+// Counts
+// ---------------------------------------------------------------------------
+
+/// A `usage` object with nothing in it but whole counts and the objects and lists that hold more of them.
+priv fn counts(move value: gateway.value.Value) -> gateway.value.Value {
+    if !gateway.value.is_truthy(value) { return .Undefined }
+    .Object(counted(fields_of(move value)))
+}
+
+priv fn counted(move fields: Vec<gateway.value.Field>) -> Vec<gateway.value.Field> {
+    for at in 0..fields.len() {
+        let is_part = fields[at].key.ends_with("etails") || fields[at].key == "cache_creation"
+        let is_count = fields[at].key.contains("oken")
+        // OpenAI's and Anthropic's details are objects, those of Google and Bedrock lists.
+        let is_list = !fields[at].key.contains("_")
+        let value = std.mem.replace(mut fields[at].value, .Undefined)
+        fields[at].value = if is_part { details(move value, is_list) } else if is_count { whole(value) } else { move value }
+    }
+    fields
+}
+
+priv fn details(move value: gateway.value.Value, is_list: bool) -> gateway.value.Value {
+    match move value {
+        .Object(fields) => if is_list { .Undefined } else { .Object(counted(move fields)) },
+        .List(items) => {
+            if !is_list { return .Undefined }
+            let kept: Vec<gateway.value.Value> = []
+            for item in move items { kept.push(.Object(counted(fields_of(move item)))) }
+            .List(move kept)
+        },
+        _ => .Undefined,
+    }
+}
+
+/// [[gateway.completion.count_in]] of a stream.
+priv fn whole(value: gateway.value.Value) -> gateway.value.Value {
+    match value {
+        .Number(x) => .Number(if x > 0.0 { std.num.min((x + 0.5).floor(), 9_007_199_254_740_991.0) } else { 0.0 }),
+        .Text(text) => if gateway.completion.digits_in(text) is .Some(n) { .Number(n.to_f64()) } else { .Undefined },
+        _ => .Undefined,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bedrock
+// ---------------------------------------------------------------------------
+
+priv fn converse(mut root: Vec<gateway.value.Field>) fails { Thrown } {
+    put(mut root, "choices", .Undefined)
+    let output = fields_of(take(mut root, "output"))
+    let message = fields_of(take(mut output, "message"))
+    let blocks: Vec<gateway.value.Value> = []
+    let found = list_of(take(mut message, "content"), "contentBlocks")?
+    for block in move found {
+        let fields = entry(move block, "text")?
+        put(mut fields, "text", shown(take(mut fields, "text")))
+        put(mut fields, "reasoningContent", converse_thought(take(mut fields, "reasoningContent")))
+        blocks.push(.Object(move fields))
+    }
+    put(mut message, "content", .List(move blocks))
+    put(mut output, "message", .Object(move message))
+    put(mut root, "output", .Object(move output))
+    put(mut root, "usage", counts(take(mut root, "usage")))
+}
+
+/// Only a text counts as thinking.
+priv fn converse_thought(move value: gateway.value.Value) -> gateway.value.Value {
+    match move value {
+        .Text(text) => if text.is_empty() { .Undefined } else { .Text(move text) },
+        .Object(fields) => {
+            if take(mut fields, "reasoningText") is .Object(named) {
+                let own = named.clone()
+                if gateway.value.text_in(own, "text") is .None { put(mut own, "text", .Undefined) }
+                put(mut fields, "reasoningText", .Object(move own))
+            }
+            .Object(move fields)
+        },
+        _ => .Undefined,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic
+// ---------------------------------------------------------------------------
+
+priv fn anthropic(mut root: Vec<gateway.value.Field>) fails { Thrown } {
+    for key in ["choices", "usageMetadata"] { put(mut root, key, .Undefined) }
+    let blocks: Vec<gateway.value.Value> = []
+    let found = list_of(take(mut root, "content"), "contentBlocks")?
+    for block in move found {
+        let fields = entry(move block, "type")?
+        anthropic_block(mut fields)?
+        blocks.push(.Object(move fields))
+    }
+    put(mut root, "content", .List(move blocks))
+    put(mut root, "stop_reason", shown(take(mut root, "stop_reason")))
+    put(mut root, "usage", counts(take(mut root, "usage")))
+}
+
+priv fn anthropic_block(mut fields: Vec<gateway.value.Field>) fails { Thrown } {
+    match gateway.value.text_in(fields, "type") ?? "" {
+        "text" => {
+            put(mut fields, "text", joined(take(mut fields, "text")))
+            if gateway.value.get_in(fields, "citations") is .Some(list) { check_entries(list, "url")? }
+        },
+        "thinking" => put(mut fields, "thinking", joined(take(mut fields, "thinking"))),
+        "web_search_tool_result" => if gateway.value.get_in(fields, "content") is .Some(list) { check_entries(list, "type")? },
+        _ => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Google
+// ---------------------------------------------------------------------------
+
+priv fn google(mut root: Vec<gateway.value.Field>) fails { Thrown } {
+    let candidates: Vec<gateway.value.Value> = []
+    let is_only = if gateway.value.get_in(root, "candidates") is .Some(list) && list is .List(items) { items.len() < 2 } else { true }
+    let found = list_of(take(mut root, "candidates"), "candidates")?
+    for candidate in move found {
+        // An only candidate is never asked for its place.
+        let fields = if is_only { fields_of(move candidate) } else { entry(move candidate, "index")? }
+        google_candidate(mut fields)?
+        candidates.push(.Object(move fields))
+    }
+    put(mut root, "candidates", .List(move candidates))
+    let feedback = fields_of(take(mut root, "promptFeedback"))
+    put(mut feedback, "blockReason", shown(take(mut feedback, "blockReason")))
+    put(mut root, "promptFeedback", .Object(move feedback))
+    put(mut root, "usageMetadata", counts(take(mut root, "usageMetadata")))
+}
+
+priv fn google_candidate(mut fields: Vec<gateway.value.Field>) fails { Thrown } {
+    let content = fields_of(take(mut fields, "content"))
+    let parts: Vec<gateway.value.Value> = []
+    let found = list_of(take(mut content, "parts"), "parts")?
+    for part in move found {
+        let own = entry(move part, "thought")?
+        google_part(mut own)
+        parts.push(.Object(move own))
+    }
+    put(mut content, "parts", .List(move parts))
+    put(mut fields, "content", .Object(move content))
+    put(mut fields, "finishReason", shown(take(mut fields, "finishReason")))
+    let index = take(mut fields, "index")
+    if index is .Number(_) { put(mut fields, "index", whole(index)) }
+    if gateway.value.get_in(fields, "groundingMetadata") is .Some(grounding) && gateway.value.get(grounding, "groundingChunks") is .Some(chunks) { check_entries(chunks, "web")? }
+}
+
+priv fn google_part(mut part: Vec<gateway.value.Field>) {
+    put(mut part, "text", joined(take(mut part, "text")))
+    for key in ["thoughtSignature", "thought_signature"] { put(mut part, key, joined(take(mut part, key))) }
+    let file = take(mut part, "inlineData")
+    if gateway.value.is_truthy(file) {
+        let own = fields_of(move file)
+        for key in ["mimeType", "data"] { put(mut own, key, joined(take(mut own, key))) }
+        put(mut part, "inlineData", .Object(move own))
+    }
+    let call = take(mut part, "functionCall")
+    if gateway.value.is_truthy(call) {
+        let own = fields_of(move call)
+        put(mut own, "name", joined(take(mut own, "name")))
+        put(mut part, "functionCall", .Object(move own))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI's Responses API and Perplexity's, which is like it
+// ---------------------------------------------------------------------------
+
+priv fn responses(mut root: Vec<gateway.value.Field>) fails { Thrown } {
+    if !(gateway.value.get_in(root, "output") is .Some(.List(_))) {
+        // Read like chat completions.
+        put(mut root, "usage", counts(take(mut root, "usage")))
+        return
+    }
+    let items: Vec<gateway.value.Value> = []
+    let is_first = true
+    let found = list_of(take(mut root, "output"), "json.output")?
+    for item in move found {
+        let fields = entry(move item, "type")?
+        match gateway.value.text_in(fields, "type") ?? "" {
+            "message" => {
+                if is_first { check_message(fields)? }
+                is_first = false
+            },
+            "reasoning" => for key in ["summary", "content"] { put(mut fields, key, paragraphs(take(mut fields, key))) },
+            "web_search_call" => {
+                let action = gateway.value.or_undefined(gateway.value.get_in(fields, "action"))
+                check_iterable(gateway.value.or_undefined(gateway.value.get(action, "sources")), "(intermediate value)")?
+            },
+            _ => {},
+        }
+        items.push(.Object(move fields))
+    }
+    put(mut root, "output", .List(move items))
+    put(mut root, "status", joined(take(mut root, "status")))
+    put(mut root, "usage", counts(take(mut root, "usage")))
+}
+
+/// Only the first message is asked for what it cites.
+priv fn check_message(message: Vec<gateway.value.Field>) fails { Thrown } {
+    let .Some(content) = gateway.value.get_in(message, "content") else { return }
+    if !gateway.value.is_truthy(content) { return }
+    check_iterable(content, "messageOutput.content")?
+    check_entries(content, "annotations")?
+    let .List(parts) = content else { return }
+    for part in parts { if gateway.value.get(part, "annotations") is .Some(notes) { check_entries(notes, "type")? } }
+}
+
+/// The parts of a thought. What is no text in them is joined to the others as JavaScript writes it.
+priv fn paragraphs(move value: gateway.value.Value) -> gateway.value.Value {
+    let .List(parts) = move value else { return .Undefined }
+    let kept: Vec<gateway.value.Value> = []
+    for part in move parts {
+        let fields = fields_of(move part)
+        put(mut fields, "text", shown(take(mut fields, "text")))
+        kept.push(.Object(move fields))
+    }
+    .List(move kept)
+}
+
+priv fn agent(mut root: Vec<gateway.value.Field>) fails { Thrown } {
+    if gateway.value.get_in(root, "output") is .Some(output) && output is .List(items) {
+        for item in items {
+            let key = match gateway.value.text_at(item, "type") ?? "" {
+                "message" => "content",
+                "search_results" => "results",
+                _ => continue,
+            }
+            if gateway.value.get(item, key) is .Some(list) { check_iterable(list, "(intermediate value)")? }
+        }
+    }
+    put(mut root, "usage", counts(take(mut root, "usage")))
+}
