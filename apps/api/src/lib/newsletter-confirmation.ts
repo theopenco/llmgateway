@@ -33,24 +33,31 @@ function confirmationCapKey(window: string, email: string): string {
 	return `newsletter_confirmation:${window}:${normalizeEmailForComparison(email)}`;
 }
 
+async function releaseAll(keys: string[]): Promise<void> {
+	for (const key of keys) {
+		await releaseRateLimit(key);
+	}
+}
+
 async function reserveConfirmation(email: string): Promise<RateLimitState> {
+	const reserved: string[] = [];
 	for (const cap of CONFIRMATION_CAPS) {
-		const state = await tryConsumeRateLimit(
-			confirmationCapKey(cap.window, email),
-			cap.max,
-			cap.seconds,
-		);
+		const key = confirmationCapKey(cap.window, email);
+		const state = await tryConsumeRateLimit(key, cap.max, cap.seconds);
 		if (state !== "allowed") {
+			// Nothing is mailed, so the caps before this one get their slot back.
+			await releaseAll(reserved);
 			return state;
 		}
+		reserved.push(key);
 	}
 	return "allowed";
 }
 
 async function releaseConfirmation(email: string): Promise<void> {
-	for (const cap of CONFIRMATION_CAPS) {
-		await releaseRateLimit(confirmationCapKey(cap.window, email));
-	}
+	await releaseAll(
+		CONFIRMATION_CAPS.map(({ window }) => confirmationCapKey(window, email)),
+	);
 }
 
 /**

@@ -72,6 +72,7 @@ async function sendRequested(userId: string): Promise<void> {
 	}
 	if (!process.env.RESEND_API_KEY || !process.env.RESEND_NEWSLETTER_TOPIC_ID) {
 		logger.error("Newsletter is not configured", { flow: "sign-up" });
+		await returnRequest(userId, email);
 		return;
 	}
 	try {

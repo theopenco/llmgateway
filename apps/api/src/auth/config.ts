@@ -1875,13 +1875,6 @@ The LLM Gateway Team`.trim();
 						return ssoRequiredResponse();
 					}
 
-					// Self-hosted sign-ups, which confirm no address, and what an
-					// earlier confirmation could not send. An unconfirmed address of a
-					// hosted account gets nothing.
-					if (dbUser?.newsletterRequestedFor) {
-						sendRequestedNewsletter(userId);
-					}
-
 					// Runs before the early returns below so returning users are covered
 					// too. Enterprise SSO logins arrive on the plugin's `/sso/...` callback
 					// paths. When the asserted email is on the connection's verified
@@ -1906,6 +1899,13 @@ The LLM Gateway Team`.trim();
 						logger.info("Automatically verified email for SSO user", {
 							userId,
 						});
+					}
+
+					// Self-hosted sign-ups, which confirm no address, an address
+					// confirmed just above, and what an earlier confirmation could not
+					// send. An unconfirmed address of a hosted account gets nothing.
+					if (dbUser?.newsletterRequestedFor) {
+						sendRequestedNewsletter(userId);
 					}
 
 					// Auto-accept pending team invites once the email is trustworthy:

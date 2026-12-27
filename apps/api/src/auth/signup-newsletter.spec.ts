@@ -19,7 +19,7 @@ import { deleteAll } from "@/testing.js";
 import { EmailTimeoutError } from "@/utils/email.js";
 import * as rateLimit from "@/utils/public-rate-limit.js";
 
-import { db, sql } from "@llmgateway/db";
+import { db, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 // Ways the newsletter box of the sign-up can go wrong: its mail arrives next to
@@ -44,6 +44,13 @@ vi.mock("@llmgateway/shared/email", async (importOriginal) => ({
 	getResendClient: () => ({ emails: provider }),
 }));
 
+// Production asks for a license before it offers SSO.
+vi.mock("@llmgateway/shared/enterprise-license", async (importOriginal) => ({
+	...(await importOriginal<object>()),
+	hasDeploymentEnterpriseAccess: () => true,
+	hasOrganizationEnterpriseFeature: () => true,
+}));
+
 const isNewsletter = ({ html }: { html?: string }) => html !== undefined;
 const delivered = { data: { id: "mail" } };
 
@@ -55,6 +62,7 @@ function failNewsletter(outcome: () => Promise<unknown>) {
 }
 
 const dashboard = "http://localhost:3002/dashboard";
+const IDP = "https://idp.mail-test.dev";
 let address: string;
 const logs: ReturnType<typeof vi.spyOn>[] = [];
 
@@ -83,8 +91,37 @@ const signIn = async (email = address) =>
 const account = async (email = address) =>
 	await db.query.user.findFirst({ where: { email: { eq: email } } });
 
+/** An organization's own SSO for the domain of the test addresses. */
+async function connectSso(): Promise<void> {
+	await db.insert(tables.organization).values({
+		id: "newsletter-org",
+		name: "Newsletter Org",
+		billingEmail: "owner@mail-test.dev",
+		plan: "enterprise",
+	});
+	await db.insert(tables.ssoProvider).values({
+		issuer: IDP,
+		domain: "mail-test.dev",
+		providerId: "sso",
+		organizationId: "newsletter-org",
+		domainVerified: true,
+		oidcConfig: JSON.stringify({
+			issuer: IDP,
+			clientId: "client-id",
+			clientSecret: "client-secret",
+			authorizationEndpoint: `${IDP}/authorize`,
+			tokenEndpoint: `${IDP}/token`,
+			userInfoEndpoint: `${IDP}/userinfo`,
+			jwksEndpoint: `${IDP}/jwks`,
+			tokenEndpointAuthentication: "client_secret_post",
+			discoveryEndpoint: `${IDP}/.well-known/openid-configuration`,
+			pkce: false,
+		}),
+	});
+}
+
 /** Signs up or in at the provider, whose answers are ours here. */
-async function returnFrom(name: "github" | "google", email: string) {
+async function returnFrom(name: "github" | "google" | "sso", email: string) {
 	const profile = { sub: email, email, email_verified: true, name: "Member" };
 	const answers: Record<string, unknown> = {
 		"https://github.com/login/oauth/access_token": {
@@ -95,6 +132,8 @@ async function returnFrom(name: "github" | "google", email: string) {
 		"https://api.github.com/user/emails": [
 			{ email, primary: true, verified: true },
 		],
+		[`${IDP}/token`]: { access_token: "test", token_type: "bearer" },
+		[`${IDP}/userinfo`]: profile,
 		"https://oauth2.googleapis.com/token": {
 			access_token: "test",
 			token_type: "bearer",
@@ -113,17 +152,24 @@ async function returnFrom(name: "github" | "google", email: string) {
 			return Response.json(answers[url]);
 		});
 	try {
-		const started = await send("POST", "/auth/sign-in/social", {
-			provider: name,
-			requestSignUp: true,
-			callbackURL: dashboard,
-			// The form's box is no part of these sign-ups.
-			newsletter: true,
-		});
+		const sso = name === "sso";
+		const started = await send(
+			"POST",
+			`/auth/sign-in/${sso ? "sso" : "social"}`,
+			{
+				...(sso
+					? { providerId: name }
+					: { provider: name, requestSignUp: true }),
+				callbackURL: dashboard,
+				// The form's box is no part of these sign-ups.
+				newsletter: true,
+			},
+		);
+		expect(started.status, await started.clone().text()).toBe(200);
 		const { url } = (await started.json()) as { url: string };
 		const state = new URL(url).searchParams.get("state");
 		const response = await app.request(
-			`/auth/callback/${name}?code=test&state=${state}`,
+			`/auth/${sso ? "sso/" : ""}callback/${name}?code=test&state=${encodeURIComponent(state ?? "")}`,
 			{
 				headers: {
 					Cookie: started.headers
@@ -224,6 +270,27 @@ describe("the box is ticked", () => {
 
 		await open((await links())[0]);
 		expect(await returnFrom("google", address)).toBe(dashboard);
+		expect(await newsletters()).toEqual([address]);
+	});
+
+	test("an SSO sign-in that confirms the address sends it, once", async () => {
+		await connectSso();
+		await signUp(address, { newsletter: true });
+		// Refused unless this login already belongs to the account.
+		expect(await returnFrom("sso", address)).toContain("account+not+linked");
+		expect(await newsletters()).toEqual([]);
+
+		await db.insert(tables.account).values({
+			accountId: address,
+			providerId: "sso",
+			userId: (await account())!.id,
+		});
+		expect(await returnFrom("sso", address)).toBe(dashboard);
+		expect((await account())?.emailVerified).toBe(true);
+		expect(await newsletters()).toEqual([address]);
+
+		expect(await returnFrom("sso", address)).toBe(dashboard);
+		await open((await links())[0]);
 		expect(await newsletters()).toEqual([address]);
 	});
 
@@ -339,6 +406,36 @@ describe("the newsletter's mail cannot go out", () => {
 		expect(await newsletters()).toEqual([]);
 
 		limit.mockRestore();
+		await signIn();
+		expect(await newsletters()).toEqual([address]);
+	});
+
+	test("a mail that a later limit stopped takes no slot of the others", async () => {
+		await signUp(address, { newsletter: true });
+		const [link] = await links();
+		const consume = rateLimit.tryConsumeRateLimit;
+		const limit = vi
+			.spyOn(rateLimit, "tryConsumeRateLimit")
+			.mockImplementation(async (key, ...rest) =>
+				key.includes(":day:") ? "unavailable" : await consume(key, ...rest),
+			);
+		await open(link);
+		await sentMails(provider.send);
+		await signIn();
+		expect(await newsletters()).toEqual([]);
+
+		limit.mockRestore();
+		await signIn();
+		expect(await newsletters()).toEqual([address]);
+	});
+
+	test("the wish waits while the newsletter is not configured", async () => {
+		await signUp(address, { newsletter: true });
+		vi.stubEnv("RESEND_NEWSLETTER_TOPIC_ID", "");
+		await open((await links())[0]);
+		expect(await newsletters()).toEqual([]);
+
+		vi.stubEnv("RESEND_NEWSLETTER_TOPIC_ID", "topic-newsletter");
 		await signIn();
 		expect(await newsletters()).toEqual([address]);
 	});
