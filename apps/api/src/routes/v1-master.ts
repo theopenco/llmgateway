@@ -224,7 +224,8 @@ v1Master.use("*", async (c, next) => {
 	const masterKey = await signIn(c);
 	c.set("masterKey", masterKey);
 	c.set("recheckSignIn", async () => {
-		await signIn(c);
+		// The route reads it after the body, so it sees the issuer's current role.
+		c.set("masterKey", await signIn(c));
 		return {};
 	});
 
