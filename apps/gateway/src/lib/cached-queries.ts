@@ -81,6 +81,7 @@ import {
 	isProviderBaseUrlOverrideAllowed,
 	parseContentFilterSettings,
 	parseEuContentFilterSettings,
+	RESPONSES_ARCHIVE_SETTING_ID,
 	toEuContentFilterSettings,
 } from "@llmgateway/shared";
 import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
@@ -542,6 +543,34 @@ export async function getContentFilterSettings(): Promise<ContentFilterSettings>
 	);
 	// Normalized on every read, whatever the cache holds.
 	return eu ? toEuContentFilterSettings(settings) : settings;
+}
+
+const RESPONSES_ARCHIVE_SETTING_TTL_SECONDS = 60;
+
+/** "never": the switch has not been used, so nothing was ever archived. */
+export type ResponsesArchiveSetting = "never" | "off" | "on";
+
+/**
+ * Whether stored responses move to object storage. Pinned to a fixed TTL like
+ * the content filter settings above, but without their stale fallback: a value
+ * hours old could hide archived responses or upload after a switch-off, so
+ * without the database this throws and the caller picks the safe side.
+ */
+export async function getResponsesArchiveSetting(): Promise<ResponsesArchiveSetting> {
+	const rows = await db
+		.select({ enabled: systemSettingTable.enabled })
+		.from(systemSettingTable)
+		.where(eq(systemSettingTable.id, RESPONSES_ARCHIVE_SETTING_ID))
+		.limit(1)
+		.$withCache({
+			tag: `system-setting:${RESPONSES_ARCHIVE_SETTING_ID}`,
+			autoInvalidate: false,
+			config: { ex: RESPONSES_ARCHIVE_SETTING_TTL_SECONDS },
+		});
+	if (!rows[0]) {
+		return "never";
+	}
+	return rows[0].enabled ? "on" : "off";
 }
 
 const UNVERIFIED_ACCOUNT_SETTINGS_TTL_SECONDS = 60;
