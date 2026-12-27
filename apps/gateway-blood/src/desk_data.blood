@@ -69,8 +69,6 @@ pub fn storage_batch_within(mut d: Desk, commands: [Vec<str>], ms: u64) -> Vec<R
 
 priv fn only(move replies: Vec<Reply>) -> Reply { (try replies.pop()).ok() ?? Reply.Nil }
 
-/// Sends the commands on a connection nobody uses and reads their replies. One that turns out to be lost is replaced, and
-/// everything is sent again, as ioredis does.
 /// What is asked from now on has to be there within `ms`, or it counts as lost. Ends with [[in_time]].
 pub fn hurry(mut d: Desk, ms: u64) needs { Host } { d.due_ns = std.sys.Clock.now() + ms * 1_000_000 }
 
@@ -98,6 +96,8 @@ pub fn lpush(mut d: Desk, list: str, move item: str) -> Reply needs { Host } fai
 
 priv fn push_command(mut tx: std.bytes.Bytes, move command: Vec<str>) { redis.encode_cmd_strs(mut tx, command) }
 
+/// Sends the commands on a connection nobody uses and reads their replies. One that turns out to be lost is replaced, and
+/// everything is sent again, unless some of it was answered, as ioredis does.
 priv fn send_redis(mut d: Desk, is_storage: bool, tx: std.bytes.Bytes, count: u64, ms: u64) -> Vec<Reply> needs { Host } fails { Unavailable } {
     let until = no_later_than(d, std.sys.Clock.now() + ms * 1_000_000)
     let tries: u64 = 0
@@ -111,12 +111,17 @@ priv fn send_redis(mut d: Desk, is_storage: bool, tx: std.bytes.Bytes, count: u6
             hold(d) { mut h => h.sockets.push(fd) }
             let replies = exchange(mut d, fd, tx, count, until)
             hold(d) { mut h => h.sockets.retain { known => known != fd } }
-            if replies is .Some(all) {
+            if replies.len() == count {
                 let back = Spare { fd, until_ns: std.u64.MAX }
                 d.world.common.with { mut c => if is_storage { c.storage.push(back) } else { c.cache.push(back) } }
-                return all
+                return replies
             }
             gateway.net.close(fd)
+            if !replies.is_empty() {
+                // Redis has begun with them, and a count must not go up twice.
+                while replies.len() < count { replies.push(.Error("Command aborted due to connection close")) }
+                return replies
+            }
         }
         if std.sys.Clock.now() >= until {
             d.trouble = .Other
@@ -145,7 +150,8 @@ priv fn dial_redis(mut d: Desk, is_storage: bool, until_ns: u64) -> Option<i32> 
         due += 1
     }
     if due == 0 { return .Some(fd) }
-    if exchange(mut d, fd, hello, due, until_ns) is .Some(replies) {
+    let replies = exchange(mut d, fd, hello, due, until_ns)
+    if replies.len() == due {
         let is_welcome = true
         for reply in replies {
             // A password that is not needed is no reason to do without Redis.
@@ -160,17 +166,17 @@ priv fn dial_redis(mut d: Desk, is_storage: bool, until_ns: u64) -> Option<i32> 
     .None
 }
 
-/// Writes `tx` and reads `due` replies. None when the connection was lost or the time is up.
-priv fn exchange(mut d: Desk, fd: i32, tx: std.bytes.Bytes, due: u64, until_ns: u64) -> Option<Vec<Reply>> needs { Host } {
+/// Writes `tx` and reads `due` replies. There are fewer when the connection was lost or the time is up.
+priv fn exchange(mut d: Desk, fd: i32, tx: std.bytes.Bytes, due: u64, until_ns: u64) -> Vec<Reply> needs { Host } {
+    let replies: Vec<Reply> = Vec.with_capacity(due)
     let sent: u64 = 0
     while sent < tx.len() {
         match gateway.net.write(fd, tx, sent) {
             .Moved(n) => sent += n,
-            .Blocked => if !(wait_for(mut d, fd, true, until_ns, false) is .Ready) { return .None },
-            _ => return .None,
+            .Blocked => if !(wait_for(mut d, fd, true, until_ns, false) is .Ready) { return replies },
+            _ => return replies,
         }
     }
-    let replies: Vec<Reply> = Vec.with_capacity(due)
     let rx = std.bytes.Bytes.new()
     let decoder = redis.Decoder.new()
     let tape = redis.RespTape.new()
@@ -178,10 +184,10 @@ priv fn exchange(mut d: Desk, fd: i32, tx: std.bytes.Bytes, due: u64, until_ns: 
         match gateway.net.read(fd, mut rx, 262_144) {
             .Moved(_) => {},
             .Blocked => {
-                if !(wait_for(mut d, fd, false, until_ns, false) is .Ready) { return .None }
+                if !(wait_for(mut d, fd, false, until_ns, false) is .Ready) { return replies }
                 continue
             },
-            _ => return .None,
+            _ => return replies,
         }
         let at: u64 = 0
         while replies.len() < due {
@@ -191,11 +197,11 @@ priv fn exchange(mut d: Desk, fd: i32, tx: std.bytes.Bytes, due: u64, until_ns: 
                     tape.clear()
                 },
                 .Ok(.NeedMore) => break,
-                .Err(_) => return .None,
+                .Err(_) => return replies,
             }
         }
         rx.consume(at)
-        if replies.len() == due { return .Some(replies) }
+        if replies.len() == due { return replies }
     }
 }
 

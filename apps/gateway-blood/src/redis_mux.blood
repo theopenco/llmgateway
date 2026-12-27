@@ -13,6 +13,9 @@ pub struct Waiter {
     pub part: u16 = 0,
     /// The command has to run even when nobody waits for its reply any more: a log row, a count, a release.
     pub lasts: bool = false,
+    /// It counts something together with the command before it. Once that one was answered it is not sent again: Redis may have
+    /// done it, and ioredis fails the rest of such a pipeline too.
+    pub follows: bool = false,
     /// Where the command begins among all bytes ever queued.
     pub at: u64 = 0,
 }
@@ -230,6 +233,10 @@ pub fn Mux.hang_up(mut m: Mux, now_ns: u64) {
     m.rx.clear()
     m.decoder.reset()
     m.tape.clear()
+    while m.done < m.sent && (if m.waiting.front() is .Some(rest) { rest.follows } else { false }) {
+        if m.waiting.pop_front() is .Some(rest) && rest.kind != gateway.reads.IGNORE { m.turned_away.push(rest) }
+        m.done = m.start_of_front()
+    }
     m.sent = m.done
 }
 
@@ -274,6 +281,25 @@ test "commands without a reply are sent again, in order" {
     m.sent = m.tx.len()
     assert m.next_waiter() is .Some(w) && w.kind == gateway.reads.IGNORE
     assert m.is_settled() && m.tx.len() == 0
+}
+
+test "the rest of a pipeline that was being answered is not sent again" {
+    let m = Mux.new()
+    let who = Waiter { kind: 7, lasts: true }
+    m.push(["one"], who)
+    m.push(["two"], Waiter { kind: 7, lasts: true, follows: true })
+    m.push(["three"], Waiter { kind: 7, lasts: true, follows: true })
+    m.push(["four"], who)
+    m.sent = m.tx.len()
+    m.hang_up(5)
+    assert m.waiting.len() == 4 && m.sent == 0
+    m.sent = m.tx.len()
+    assert m.next_waiter() is .Some(_)
+    m.hang_up(6)
+    assert m.take_turned_away().len() == 2
+    assert std.bytes.eq(m.tx.view_of()[m.sent..], b"*1\r\n$4\r\nfour\r\n")
+    m.sent = m.tx.len()
+    assert m.next_waiter() is .Some(_) && m.is_settled()
 }
 
 test "a command Redis turns down halfway is not sent again, but those behind it are" {

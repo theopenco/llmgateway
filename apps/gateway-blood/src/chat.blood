@@ -956,6 +956,15 @@ pub fn command(mut r: gateway.server.Reactor, f: u64, args: Vec<str>, part: u16)
     r.redis.push(args, waiter)
 }
 
+/// Sends commands that count something together, see [[gateway.redis_mux.Waiter]].
+pub fn count(mut r: gateway.server.Reactor, f: u64, commands: Vec<Vec<str>>, part: u16) {
+    for i in 0..commands.len() {
+        let waiter = waiter_of(mut r, f, part)
+        waiter.follows = i > 0
+        r.redis.push(commands[i], waiter)
+    }
+}
+
 /// Sends a command that reserves something, see [[ran_twice]].
 pub fn reserve(mut r: gateway.server.Reactor, mut c: Chat, f: u64, args: Vec<str>, part: u16) {
     c.line = r.redis.gen
@@ -1317,7 +1326,7 @@ priv fn turn_away(mut c: Chat, move refusal: gateway.auth.Refusal) {
 
 // Moving on
 
-priv fn is_gate(step: Step) -> bool {
+pub fn is_gate(step: Step) -> bool {
     match step {
         .GateKey | .GateProject | .GateOrganization | .GateSpend | .GateRate | .GateSlot | .GateTier | .Vouched | .BodyKey | .BodyProject | .Body | .Unpacking => true,
         _ => false,
@@ -1941,9 +1950,26 @@ pub fn rows_failed(mut r: gateway.server.Reactor, f: u64, part: u16, trouble: ga
         on_rows(mut r, f, part, none.root())
     } else if part == MEMBER || part == GRANT {
         access_unknown(mut r, f)
+    } else if part is POLICIES | POLICY_KEYS | POLICY_SPEND | PROJECT_SPEND | PROJECT_PERIOD {
+        spending_unknown(mut r, f)
     } else {
         read_failed(mut r, f, trouble)
     }
+}
+
+/// Nobody knows what a member or a project has spent. A budget does not stand in the way of a request then, and the rest of
+/// it is not looked at.
+priv fn spending_unknown(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.flights[f].pending -= 1
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    let is_project = held[0].step is .ProjectSpend | .ProjectPeriod
+    let whose: str = if is_project { "project" } else { "member" }
+    let line = gateway.journal.error("$whose budget check unavailable, allowing request").cause("the database does not answer")
+    line = if is_project { line.text("projectId", held[0].project_id) } else { line.text("userId", held[0].creator_id).text("organizationId", held[0].organization_id) }
+    gateway.chat_journal.tell(mut r, held[0], line)
+    if is_project { after_budgets(mut r, mut held[0], f) } else { check_key(mut r, mut held[0], f) }
+    leave(mut r, f, held)
 }
 
 /// Nothing, not even an old copy, says whether the key's creator may use the project. Unlike a budget that decides who may

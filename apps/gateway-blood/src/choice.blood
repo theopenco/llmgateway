@@ -1003,7 +1003,7 @@ pub fn access(
         mappings,
         requested_provider: borrowed(named),
         custom_name: borrowed(own),
-        aliases: r.catalogue.aliases_of(model.id),
+        catalogue: r.catalogue,
         requested_alias: borrowed(alias),
         client_ip: borrowed(ip),
     }

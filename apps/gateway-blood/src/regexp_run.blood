@@ -7,7 +7,7 @@ namespace gateway.regexp
 @derive(Copy)
 pub struct Exhausted {}
 
-/// How many of them may wait. V8 has 64 MB.
+/// How many of them may wait. V8 has 64 MB for them as well.
 priv const MOST_WAITING: u64 = 4_000_000
 
 /// How many steps and units one machine may take in all, about a minute. A pattern that passes for harmless can still need the
@@ -23,15 +23,20 @@ priv const UNSET: u64 = std.u64.MAX
 @derive(Copy)
 priv enum Way {
     /// Go on elsewhere.
-    Other { op: u32, at: u64 },
+    Other { op: u32, at: u32 },
     /// A register was changed on that way.
-    Old { register: u32, value: u64 },
+    Old { register: u32, value: u32 },
     /// A run gives back some of what it took, or a lazy one takes more.
-    Shorter { op: u32, least: u64, at: u64 },
-    Longer { op: u32, most: u64, at: u64 },
+    Shorter { op: u32, least: u32, at: u32 },
+    Longer { op: u32, most: u32, at: u32 },
     /// A lazy loop goes another round.
-    Round { op: u32, at: u64 },
+    Round { op: u32, at: u32 },
 }
+
+/// A place in the text, a count or [[UNSET]] in half the room, since there can be millions of ways.
+priv fn small(x: u64) -> u32 { if x >= std.u32.MAX.to_u64() { std.u32.MAX } else { x.to_u32() } }
+
+priv fn wide(x: u32) -> u64 { if x == std.u32.MAX { UNSET } else { x.to_u64() } }
 
 /// What a run needs, kept for the next one.
 pub struct Machine {
@@ -59,7 +64,7 @@ pub fn Machine.span(m: Machine, group: u64 = 0) -> Option<(u64, u64)> {
 
 priv fn Machine.set(mut m: Machine, register: u32, value: u64) {
     let index = register.to_u64()
-    m.ways.push(.Old { register, value: m.registers[index] })
+    m.ways.push(.Old { register, value: small(m.registers[index]) })
     m.registers[index] = value
 }
 
@@ -136,7 +141,7 @@ priv fn Regexp.matches_at(re: Regexp, text: [u16], start: u64, mut m: Machine) -
             .Choice { other, first } => if first != NOTHING && (at == text.len() || !re.masks[first.to_u64()].has(text[at])) {
                 next = other
             } else {
-                m.ways.push(.Other { op: other, at })
+                m.ways.push(.Other { op: other, at: small(at) })
             },
             .Run { set, min, max, next: mask, is_firm } => {
                 let end = run_end(re.sets[set.to_u64()], text, at, max)
@@ -144,14 +149,14 @@ priv fn Regexp.matches_at(re: Regexp, text: [u16], start: u64, mut m: Machine) -
                 if end - at < min {
                     holds = false
                 } else if mask == NOTHING {
-                    if end - at > min { m.ways.push(.Shorter { op: pc, least: at + min, at: end - 1 }) }
+                    if end - at > min { m.ways.push(.Shorter { op: pc, least: small(at + min), at: small(end - 1) }) }
                     at = end
                 } else {
                     let least = at + min
                     let follows = re.masks[mask.to_u64()]
                     at = end
                     while holds && (at == text.len() || !follows.has(text[at])) { if is_firm || at == least { holds = false } else { at -= 1 } }
-                    if holds && at > least && !is_firm { m.ways.push(.Shorter { op: pc, least, at: at - 1 }) }
+                    if holds && at > least && !is_firm { m.ways.push(.Shorter { op: pc, least: small(least), at: small(at - 1) }) }
                 }
                 if !holds && pc == re.leading { m.not_before = end }
             },
@@ -160,7 +165,7 @@ priv fn Regexp.matches_at(re: Regexp, text: [u16], start: u64, mut m: Machine) -
                 if end - at < min {
                     holds = false
                 } else {
-                    if max > min { m.ways.push(.Longer { op: pc, most: if max == FOREVER { UNSET } else { at + max }, at: end }) }
+                    if max > min { m.ways.push(.Longer { op: pc, most: small(if max == FOREVER { UNSET } else { at + max }), at: small(end) }) }
                     at = end
                 }
             },
@@ -181,10 +186,10 @@ priv fn Regexp.matches_at(re: Regexp, text: [u16], start: u64, mut m: Machine) -
                 } else if rounds >= about.max && about.max != FOREVER {
                     next = about.after
                 } else if about.is_greedy {
-                    m.ways.push(.Other { op: about.after, at })
+                    m.ways.push(.Other { op: about.after, at: small(at) })
                     re.begin_round(index, at, mut m)
                 } else {
-                    m.ways.push(.Round { op: pc, at })
+                    m.ways.push(.Round { op: pc, at: small(at) })
                     next = about.after
                 }
             },
@@ -192,7 +197,7 @@ priv fn Regexp.matches_at(re: Regexp, text: [u16], start: u64, mut m: Machine) -
                 // Where it began, and how many ways there were then.
                 m.set(register + 1, at)
                 m.set(register, m.ways.len() + 1)
-                if is_negative { m.ways.push(.Other { op: after, at }) }
+                if is_negative { m.ways.push(.Other { op: after, at: small(at) }) }
             },
             .Seen { at: register, is_negative } => {
                 let height = m.registers[register.to_u64()]
@@ -236,35 +241,37 @@ priv fn Regexp.matches_at(re: Regexp, text: [u16], start: u64, mut m: Machine) -
             let .Some(way) = m.ways.try_pop() else { return false }
             match way {
                 .Old { register, value } => {
-                    m.registers[register.to_u64()] = value
+                    m.registers[register.to_u64()] = wide(value)
                     continue
                 },
                 .Other { op, at: from } => {
                     pc = op
-                    at = from
+                    at = wide(from)
                 },
-                .Shorter { op, least, at: from } => {
+                .Shorter { op, least: end, at: from } => {
+                    let least = wide(end)
                     pc = op + 1
-                    at = from
+                    at = wide(from)
                     if re.ops[op.to_u64()] is .Run { next: mask, .. } && mask != NOTHING {
                         let follows = re.masks[mask.to_u64()]
                         while at > least && !follows.has(text[at]) { at -= 1 }
                         if !follows.has(text[at]) { continue }
                     }
-                    if at > least { m.ways.push(.Shorter { op, least, at: at - 1 }) }
+                    if at > least { m.ways.push(.Shorter { op, least: end, at: small(at - 1) }) }
                 },
-                .Longer { op, most, at: from } => {
-                    if re.ops[op.to_u64()] is .LazyRun { set, .. } && from < text.len() && from < most && re.sets[set.to_u64()].has(text[from]) {
+                .Longer { op, most, at: place } => {
+                    let from = wide(place)
+                    if re.ops[op.to_u64()] is .LazyRun { set, .. } && from < text.len() && from < wide(most) && re.sets[set.to_u64()].has(text[from]) {
                         pc = op + 1
                         at = from + 1
-                        m.ways.push(.Longer { op, most, at })
+                        m.ways.push(.Longer { op, most, at: small(at) })
                     } else {
                         continue
                     }
                 },
                 .Round { op, at: from } => {
                     pc = op + 1
-                    at = from
+                    at = wide(from)
                     if re.ops[op.to_u64()] is .Round(index) { re.begin_round(index, at, mut m) }
                 },
             }
@@ -289,7 +296,7 @@ priv fn Regexp.begin_round(re: Regexp, index: u32, at: u64, mut m: Machine) {
 /// Undoes everything since there were `height` ways.
 priv fn Machine.go_back_to(mut m: Machine, height: u64) {
     while m.ways.len() > height {
-        if m.ways.try_pop() is .Some(way) && way is .Old { register, value } { m.registers[register.to_u64()] = value }
+        if m.ways.try_pop() is .Some(way) && way is .Old { register, value } { m.registers[register.to_u64()] = wide(value) }
     }
 }
 

@@ -32,6 +32,7 @@ system. As there, realtime sessions need `REALTIME_INLINE=true`. `node scripts/c
 | `GATEWAY_REACTORS`       | 1                  | Event loops, one thread each                                                                             |
 | `GATEWAY_DESK_THREADS`   | 1000               | The most threads for requests that are no plain chats; a lower `GATEWAY_MAX_INFLIGHT_REQUESTS` lowers it |
 | `GATEWAY_ERRAND_THREADS` | 1000               | The same for what chats ask of the desk                                                                  |
+| `GATEWAY_PROVIDER_PROXY` |                    | For tests: a proxy on the same machine that gets every request to a provider, with keys and prompts      |
 | `GATEWAY_TRACE_URL`      | Google Cloud Trace | Where spans go; one that is not `https` gets no credentials, for a collector on the same machine         |
 
 ## How it is built

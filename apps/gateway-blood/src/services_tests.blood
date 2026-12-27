@@ -125,7 +125,7 @@ test "access to models is granted and refused as in TypeScript" {
             }
             let names: Vec<gateway.catalogue.Alias> = []
             for name in list_of(field(case, "aliases")?) { names.push(gateway.catalogue.Alias { name: name.clone(), model: model.id.clone(), virtual: false }) }
-            let catalogue = gateway.catalogue.Catalogue.of([], [], names)
+            let catalogue = gateway.catalogue.Catalogue.of([model.clone()], [], names)
             let early = gateway.account.access_without_rules(catalogue, key, organization, wish)
             let verdict = early ?? gateway.account.access(catalogue, organization, rules, wish)
             let ours = match verdict {

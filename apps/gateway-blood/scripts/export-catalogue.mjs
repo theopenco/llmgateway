@@ -9,7 +9,7 @@
  *
  * Usage: node scripts/export-catalogue.mjs [output path]
  */
-import { writeFileSync } from "node:fs";
+import { renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -787,7 +787,10 @@ if (import.meta.main !== false) {
 		process.argv[2] ??
 		fileURLToPath(new URL("../catalogue.json", import.meta.url));
 	writeFileSync(output, `${JSON.stringify(catalogue)}\n`);
-	writeFileSync(join(dirname(output), "tokens.bin"), tokensFile());
+	// Whole at any moment: a gateway may be starting in that folder.
+	const tokens = join(dirname(output), "tokens.bin");
+	writeFileSync(`${tokens}.${process.pid}`, tokensFile());
+	renameSync(`${tokens}.${process.pid}`, tokens);
 
 	/**
 	 * Active chat mappings that are served whether streamed or not, and all of them, by `key`. The regions of

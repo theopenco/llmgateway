@@ -561,9 +561,12 @@ priv fn break_off(mut r: Reactor, c: u64, head: gateway.heads.Head, body_at: u64
     let gen = r.conns[c].gen
     gateway.flight.begin(mut r, c, head, body_at)
     if !r.conns[c].live || r.conns[c].gen != gen { return }
-    let last = std.bytes.Bytes.new()
-    last.push_str(gateway.heads.refusal(status))
-    let _ = gateway.net.write(r.conns[c].fd, last, 0)
+    // Not into the middle of the answer before.
+    if r.conns[c].tx.len() == 0 {
+        let last = std.bytes.Bytes.new()
+        last.push_str(gateway.heads.refusal(status))
+        let _ = gateway.net.write(r.conns[c].fd, last, 0)
+    }
     close_conn(mut r, c)
 }
 

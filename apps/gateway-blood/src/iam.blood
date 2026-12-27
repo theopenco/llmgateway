@@ -26,8 +26,9 @@ pub struct Subject {
     /// The mappings that could serve it, as positions in `model.providers`.
     pub mappings: view Vec<u64>,
     pub requested_provider: Option<view str>,
-    /// Every alias of the model, and the one the caller used.
-    pub aliases: Vec<str>,
+    /// Knows the other names of the model.
+    pub catalogue: view gateway.catalogue.Catalogue,
+    /// The alias the caller used.
     pub requested_alias: Option<view str>,
     pub client_ip: Option<view str>,
     /// The name of the organization's own provider that is asked, when `requested_provider` is `custom`. Rules can name
@@ -223,13 +224,13 @@ priv fn check_rule(subject: Subject, kind: str, value: std.json.DocNode, allowed
     match kind {
         "allow_models" => {
             if lists(value, "models", id) { return .Pass }
-            if subject.requested_alias is .Some(alias) && subject.aliases.contains(alias) && lists(value, "models", alias) { return .Pass }
+            if subject.requested_alias is .Some(alias) && subject.catalogue.is_alias_of(alias, id) && lists(value, "models", alias) { return .Pass }
             if subject.custom_name is .Some(name) && lists(value, "models", "$name/$id") { return .Pass }
             .Deny("Model $id is not in the allowed models list")
         },
         "deny_models" => {
             let is_own = if subject.custom_name is .Some(name) { lists(value, "models", "$name/$id") } else { false }
-            if is_own || names_model(value, id, subject.aliases) { return .Deny("Model $id is in the denied models list") }
+            if is_own || names_model(subject.catalogue, value, id) { return .Deny("Model $id is in the denied models list") }
             .Pass
         },
         "allow_providers" => {
@@ -264,9 +265,8 @@ priv fn check_rule(subject: Subject, kind: str, value: std.json.DocNode, allowed
 }
 
 /// Whether the rule names the model or any of its aliases, whichever the caller used.
-priv fn names_model(value: std.json.DocNode, model: str, aliases: [str]) -> bool {
-    if lists(value, "models", model) { return true }
-    for alias in aliases { if lists(value, "models", alias) { return true } }
+priv fn names_model(catalogue: gateway.catalogue.Catalogue, value: std.json.DocNode, model: str) -> bool {
+    for name in gateway.compliance.deny_refs(catalogue, model) { if lists(value, "models", name) { return true } }
     false
 }
 

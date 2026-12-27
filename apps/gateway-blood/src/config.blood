@@ -76,7 +76,7 @@ pub struct Config {
     pub wants_coding_agents: bool = false,
     /// Credits a coding plan grants for each dollar of its price, where the organization has no limit stored.
     pub plan_multiplier: f64 = 2.0,
-    /// A forward proxy every provider is called through, with the whole URL in the request line.
+    /// A forward proxy on this machine that every provider is called through in tests, with the whole URL in the request line.
     pub provider_proxy: Option<http.Url> = .None,
     pub plain_timeout_ms: u64,
     pub streaming_timeout_ms: u64,
@@ -366,9 +366,12 @@ pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Startup } {
         if raw.is_empty() {
             .None
         } else {
-            .Some(http.parse_url(raw) catch {
-                _ => fail Startup { message: "GATEWAY_PROVIDER_PROXY is not an http URL: $raw" },
-            })
+            let url = http.parse_url(raw) catch { _ => fail Startup { message: "GATEWAY_PROVIDER_PROXY is not an http URL: $raw" } }
+            // It is sent keys and prompts as they are.
+            if !(url.host == "127.0.0.1" || url.host == "localhost" || url.host == "::1" || url.host == "[::1]") {
+                fail Startup { message: "GATEWAY_PROVIDER_PROXY is for tests and has to be on this machine: $raw" }
+            }
+            .Some(url)
         }
     }
     let extra_path = text("NODE_EXTRA_CA_CERTS")

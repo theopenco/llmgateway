@@ -12,6 +12,8 @@ pub struct Bill {
     priv text: Option<str> = .None,
     /// The caps of the stored key that was used, read when the request is logged.
     pub key_caps: str = "[]",
+    /// When the discounts were asked for. The hour of the prices is that one, however long they take.
+    priv priced_ms: i64 = 0,
 }
 
 pub fn Bill.new() -> Bill { Bill {} }
@@ -19,7 +21,10 @@ pub fn Bill.new() -> Bill { Bill {} }
 // Discounts
 
 pub fn ask_discounts(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, step: gateway.chat.Step) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.bill.priced_ms = r.now_ms
     if r.unbilled[c.attempt.route] {
+        c.bill.rows = "[]"
+        c.bill.carrier_rows = "[]"
         gateway.chat.go(mut r, mut c, f, match step {
             .BillDiscounts => .BillCarrier,
             .LogDiscounts => .LogCarrier,
@@ -47,6 +52,8 @@ pub fn ask_margins(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
         return
     }
     gateway.chat.to(r, mut c, step)
+    // Not those of the attempt before, should Postgres not answer.
+    c.bill.carrier = gateway.discounts.Snapshot {}
     gateway.chat.read(mut r, f, gateway.queries.carrier_margins(gateway.attempt.provider_of(r, c), logged_model(r, c)), gateway.chat.BILL_MARGINS)
 }
 
@@ -179,7 +186,7 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat, tells: bool =
     if c.attempt.canceled { tier = gateway.canceled.tier_of(r, c, move tier) }
     let size: Option<str> = if early { .None } else { gateway.drawing.setting(c.request, "image_size") }
     let terms = gateway.costs.Terms {
-        now_ms: r.now_ms,
+        now_ms: c.bill.priced_ms,
         image_size: opt(size),
         service_tier: opt(tier),
         explicit_cache: c.request.has_cache_markers,
@@ -451,7 +458,7 @@ priv fn record(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, 
     let pays_wallet = if c.key is .Some(key) { key.wallet_id is .Some(_) } else { false }
     let cost = if c.bill.settled is .Some(s) { gateway.costs.organization_cost(s.costs, gateway.purse.is_own(c.purse) || pays_wallet) } else { 0.0 }
     gateway.chat.to(r, mut c, .Record)
-    for args in gateway.spend.record_commands(r.cfg.limits, c.organization_id, cost, r.now_ms) { gateway.chat.command(mut r, f, args, gateway.chat.QUIET) }
+    gateway.chat.count(mut r, f, gateway.spend.record_commands(r.cfg.limits, c.organization_id, cost, r.now_ms), gateway.chat.QUIET)
     if unbilled(c, id) is .Some(args) { gateway.chat.command(mut r, f, args, gateway.chat.QUIET) }
     gateway.chat.goes_on(mut r, mut c, f)
 }
@@ -481,6 +488,7 @@ priv fn count_tokens(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
 priv fn ask_key_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if c.safety.message is .None && c.purse.key is .Some(key) && key.credential.row_id is .Some(id) {
         gateway.chat.to(r, mut c, .LogKeyCaps)
+        c.bill.key_caps = "[]"
         gateway.chat.read(mut r, f, gateway.queries.provider_key_caps(id), gateway.chat.KEY_CAPS)
         return
     }
@@ -814,7 +822,7 @@ priv fn settle_failure(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     if c.attempt.failed is .Some(failed) && failed.reason is .ContentFilter && failed.stage is .Status {
         let size = gateway.drawing.setting(c.request, "image_size")
         settled = refusal(r, c, c.request.prompt_tokens_estimate, gateway.costs.Terms {
-            now_ms: r.now_ms,
+            now_ms: c.bill.priced_ms,
             image_size: opt(size),
             explicit_cache: c.request.has_cache_markers,
             content_filtered: true,
@@ -1570,7 +1578,10 @@ pub fn read_failed(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
     } else if c.attempt.called {
         gateway.chat.advance(mut r, mut c, f)
     } else {
-        c.refusal = .Some(outage(mut r, c, trouble))
+        let refusal = outage(mut r, c, trouble)
+        // The limits ask before the handler does.
+        refusal.early = gateway.chat.is_gate(c.step)
+        c.refusal = .Some(refusal)
         begin_refusal(mut r, mut c, f)
     }
 }

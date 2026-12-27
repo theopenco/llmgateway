@@ -302,11 +302,13 @@ test "packed bodies of any shape are opened or refused, and never become longer 
             if got is .Ok(text) { assert text.len() <= most }
             let coders = gateway.desk.coders_of(std.text.join(names, ","))
             let from: u64 = 0
+            let total: u64 = 0
             while from < bytes.len() {
                 let to = m.piece(bytes, from)
-                let piece = try gateway.desk.decode_piece(mut coders, bytes.view_of()[from..to], to == bytes.len(), most)
+                let piece = try gateway.desk.decode_whole(mut coders, bytes.view_of()[from..to], to == bytes.len(), most)
                 let .Ok(plain) = piece else { break }
-                assert plain.len() <= most
+                total += plain.len()
+                assert total <= most
                 from = to
             }
         }

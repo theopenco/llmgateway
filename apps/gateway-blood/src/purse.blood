@@ -72,7 +72,9 @@ pub fn take_rows(r: gateway.server.Reactor, mut c: gateway.chat.Chat, kind: u16,
                 gateway.chat.refuse(mut c, gateway.refuse.unexpected())
                 return
             }
-            let found = gateway.choice.near(r, parsed)
+            // The platform's keys outside the EU keep the environment out of play all the same, see [[wanted_of]].
+            let is_platform = c.step is .PlatformKeys | .PlatformKeysAgain | .RetryPlatform | .RetryPlatformAgain
+            let found = if is_platform { parsed } else { gateway.choice.near(r, parsed) }
             // The key of an organization's own provider serves whatever that provider is asked for.
             if gateway.custom.serves(c) && gateway.attempt.provider_of(r, c) == "custom" {
                 for key in mut found {
@@ -80,7 +82,7 @@ pub fn take_rows(r: gateway.server.Reactor, mut c: gateway.chat.Chat, kind: u16,
                     key.model_caps = []
                 }
             }
-            if c.step is .PlatformKeys | .PlatformKeysAgain | .RetryPlatform | .RetryPlatformAgain {
+            if is_platform {
                 c.purse.managed = found
                 return
             }
@@ -779,9 +781,12 @@ priv fn access_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<gat
 
 priv fn wanted_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.credentials.Wanted {
     let barred: Vec<str> = []
-    if c.options.tier is .Some(_) {
+    if c.options.tier is .Some(_) || r.cfg.is_eu {
         let access = access_of(r, c)
-        for key in c.purse.managed { if !gateway.credentials.carries_tier(key, access) { barred.push(key.id.clone()) } }
+        for key in c.purse.managed {
+            let carries = c.options.tier is .None || gateway.credentials.carries_tier(key, access)
+            if !carries || r.cfg.is_eu && !gateway.eu.admits_key(r.catalogue, key) { barred.push(key.id.clone()) }
+        }
     }
     gateway.credentials.Wanted {
         barred,

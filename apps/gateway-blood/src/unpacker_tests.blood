@@ -1,18 +1,24 @@
 namespace gateway.websocket_inflate
 
-/// What comes out of `packed` in pieces, up to its end or its fault.
+/// What comes out of `packed` in pieces and steps, up to its end or its fault.
 priv fn opened(mut m: gateway.robust.Maker, mut u: Unpacker, packed: [u8], mut into: Vec<u8>) -> Option<str> {
     let from: u64 = 0
     let is_slow = m.below(3) == 0
+    let step = if m.flips() { 1_000_000 } else { 1 + m.below(300) }
     while from < packed.len() {
-        let to = if is_slow { from + 1 } else { m.piece(packed, from) }
-        match try u.take(packed[from..to], 1_000_000, mut into) {
+        let to = if u.is_paused { from } else if is_slow { from + 1 } else { m.piece(packed, from) }
+        let before = into.len()
+        match try u.take(packed[from..to], step, mut into) {
             .Err(.Invalid(what)) => return .Some(what.clone()),
             .Err(.TooLarge) => return .Some("too large"),
             .Ok(_) => {},
         }
-        assert u.input.count < 8
+        assert u.input.count < 8 && into.len() - before < step + LONGEST_COPY
+        assert !u.is_paused || into.len() - before >= step
         from = to
+    }
+    while u.is_paused {
+        if (try u.take([], step, mut into)) is .Err(.Invalid(what)) { return .Some(what.clone()) }
     }
     .None
 }
@@ -76,9 +82,10 @@ test "packed bodies in pieces come to what Node.js makes of them" {
                 let out: Vec<u8> = []
                 let words = ""
                 let from: u64 = 0
-                while from < packed.len() {
-                    let to = if round == 0 { packed.len() } else { std.num.min(from + if round == 1 { 1 } else { 1 + m.below(9 * round) }, packed.len()) }
-                    let got = gateway.desk.decode_piece(mut coders, packed.view_of()[from..to], to == packed.len(), 1_000_000) catch {
+                let step = if round < 4 { 1_000_000 } else { 1 + m.below(40) }
+                while from < packed.len() || gateway.desk.is_behind(coders) {
+                    let to = if gateway.desk.is_behind(coders) { from } else if round == 0 { packed.len() } else { std.num.min(from + if round == 1 { 1 } else { 1 + m.below(9 * round) }, packed.len()) }
+                    let got = gateway.desk.decode_piece(mut coders, packed.view_of()[from..to], to == packed.len(), step, 1_000_000) catch {
                         gateway.desk.Undecodable { words: said, .. } => {
                             words = said.clone()
                             break
@@ -134,7 +141,7 @@ test "what a server has flushed is there at once" {
     assert std.bytes.eq(out, b"data: 2\n\n")
 }
 
-test "damage is called what zlib calls it, and nothing becomes longer than it may" {
+test "damage is called what zlib calls it" {
     let packed = std.compress.gzip.compress("hello hello hello hello")
     let last = packed.len() - 1
     for (at, change, words) in [(0u64, 1u8, "incorrect header check"), (last, 1, "incorrect length check"), (last - 5, 1, "incorrect data check"), (10, 6, "invalid block type")] {
@@ -147,12 +154,6 @@ test "damage is called what zlib calls it, and nothing becomes longer than it ma
         assert got is .Err(.Invalid(what)) && what == words
     }
     let out: Vec<u8> = []
-    let short = Unpacker.gzip()
-    assert (try short.take(packed, 22, mut out)) is .Err(.TooLarge)
-    assert out.is_empty()
-    let enough = Unpacker.gzip()
-    enough.take(packed, 23, mut out)?
-    assert out.len() == 23
     // A head without an end.
     let head: Vec<u8> = [0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 3]
     let u = Unpacker.gzip()

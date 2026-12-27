@@ -87,8 +87,8 @@ priv const MAX_REQUEST_ID: u64 = 128
 priv const MEGABYTE: u64 = 1_048_576
 /// The largest stream from a host an organization named.
 priv const MOST_STREAM_MB: u64 = 128
-/// The most a piece of anybody else's may hold once it is unpacked.
-priv const MOST_UNPACKED: u64 = 1_073_741_825
+/// The most anybody else's answer may hold once it is unpacked.
+priv const MOST_UNPACKED: u64 = 1_073_741_824
 
 pub fn provider_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> str { r.routes[c.attempt.route].provider_id.clone() }
 
@@ -900,7 +900,7 @@ priv fn unpack(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, 
     let mb = if is_stream { MOST_STREAM_MB.to_f64() } else { r.cfg.stream_buffer_mb }
     let most = if is_stream { MOST_STREAM_MB * MEGABYTE } else { r.cfg.stream_buffer() }
     let is_bounded = c.step is .Upstream && is_tenants(c)
-    let plain = gateway.desk.decode_piece(mut c.attempt.coders, r.body, is_last, if is_bounded { most + 1 } else { MOST_UNPACKED }) catch {
+    let plain = gateway.desk.decode_whole(mut c.attempt.coders, r.body, is_last, if is_bounded { most } else { MOST_UNPACKED }) catch {
         gateway.desk.Undecodable { words, is_too_large } => {
             gateway.server.drop_link(mut r, l)
             c.attempt.stream.undecodable = words
