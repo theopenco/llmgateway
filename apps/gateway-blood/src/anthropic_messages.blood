@@ -81,7 +81,7 @@ priv struct Plan {
 }
 
 /// Whether the provider is told of the tool where it is added.
-priv fn Plan.adds(plan: Plan, name: str) -> bool { plan.additions.any { one => one.names.contains(name) } }
+priv fn is_added(plan: Plan, name: str) -> bool { plan.additions.any { one => one.names.contains(name) } }
 
 priv fn marker_on(node: std.json.DocNode, key: str = "cache_control") -> Marker {
     let .Some(marker) = node.get(key) else { return .None }
@@ -212,7 +212,7 @@ priv fn place_additions(mut plan: Plan, names: Vec<str>) {
         while next < plan.loads.len() && plan.loads[next].turn == at {
             let name: str = plan.loads[next].name.clone()
             next += 1
-            if names.contains(name) && !plan.adds(name) && !pending.contains(name) { pending.push(name) }
+            if names.contains(name) && !is_added(plan, name) && !pending.contains(name) { pending.push(name) }
         }
     }
     if follows_user && !pending.is_empty() { plan.additions.push(Addition { at: plan.turns.len(), names: pending }) }
@@ -466,7 +466,7 @@ priv fn plan_turns(mut plan: Plan, talk: Vec<Message>, traits: Traits, with: gat
             if said_from > from { plan.replays_thinking = true }
             plan.turns.push(Turn { role: message.role, from, to: plan.blocks.len() })
         }
-        if traits.adds_tools && plan.turns.len() > 0 { for name in gateway.tool_loads.names_in(message.node) { plan.loads.push(Load { turn: plan.turns.len() - 1, name }) } }
+        if traits.adds_tools && plan.turns.len() > 0 { for name in gateway.tool_loads.names_in(message.node) { plan.loads.push(Load { turn: plan.turns.len() - 1, name: name.clone() }) } }
     }
 }
 

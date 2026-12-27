@@ -215,15 +215,17 @@ priv fn drawn_effort(req: gateway.types.ChatRequest, traits: Traits) -> Option<s
 /// Appends the request body.
 pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {
     let .Some(traits) = route.mapping.responses else { return }
+    let in_place = gateway.tool_loads.goes_in_place(req, route)
+    let placed: Option<str> = if in_place { .Some(gateway.tool_loads.placed(req, .Responses, with)) } else { .None }
     // `parse` wrote these messages, so they are JSON.
-    let doc = std.json.Doc.parse_with(sent_messages(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let doc = std.json.Doc.parse_with(gateway.tool_loads.either(placed, sent_messages(req)), gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
     let messages = doc.root()
     out.push_str("{\"model\":\"")
     // Neither part of the name holds anything to escape.
     out.push_str(traits.model_prefix)
     out.push_str(if with.model == "" { route.mapping.external_id } else { with.model })
     out.push_str("\",\"input\":")
-    let added = if req.has_loads && traits.adds_tools { added_in(req, traits, messages) } else { Added {} }
+    let added = if in_place { added_in(req, traits, messages) } else { Added {} }
     let _ = push_input(mut out, messages, if traits.draws_in_text { drawing_of(req, messages) } else { Drawing { replays_text: traits.replays_text } }, mut added)
     push_reasoning(mut out, req, route, traits, with.is_rewritten)
     if traits.stores_nothing { out.push_str(",\"store\":false") }
@@ -379,7 +381,7 @@ priv struct Added {
 priv fn added_in(req: gateway.types.ChatRequest, traits: Traits, messages: std.json.DocNode) -> Added {
     let added = Added {}
     let items = messages.elems()
-    while items.next(messages) is .Some(message) { for name in gateway.tool_loads.names_in(message) { if !added.names.contains(name) { added.names.push(name) } } }
+    while items.next(messages) is .Some(message) { for name in gateway.tool_loads.names_in(message) { if !added.names.contains(name) { added.names.push(name.clone()) } } }
     let .Some(tools) = req.tools else { return added }
     let doc = std.json.Doc.parse_with(tools.completed_json ?? tools.json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return added }
     let each = doc.root().elems()
@@ -408,7 +410,7 @@ priv fn push_added(mut out: std.bytes.Bytes, message: std.json.DocNode, mut adde
         }
         is_open = true
         out.push_str(json)
-        added.told.push(name)
+        added.told.push(name.clone())
     }
     if is_open { out.push_str("]}") }
 }
