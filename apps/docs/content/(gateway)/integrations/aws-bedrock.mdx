@@ -130,6 +130,7 @@ The key is missing the web search permissions above. Attach the policy in the IA
 - Verify you've enabled model access in AWS Bedrock console
 - Check that the region where you created your key has access to the model
 - Some models are only available in specific regions
+- A [rerank](/features/rerank) model that Bedrock serves from one region is called there, even when your key's base URL is Amazon's address for another region. Proxies and private endpoints are used as configured. For a model outside the EU, a key set to a European region or Amazon address is refused with `400` and `code: "model_not_available_in_region"`, and hybrid mode does not fall back to credits
 
 ### Rate limiting
 

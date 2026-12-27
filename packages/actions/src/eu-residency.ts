@@ -39,6 +39,11 @@ const EU_AWS_REGIONS = new Set([
 	"eu-south-2",
 ]);
 
+/** An AWS region in an EU member state (not London or Zurich). */
+export function isEuAwsRegion(region: string): boolean {
+	return EU_AWS_REGIONS.has(region);
+}
+
 // Google Cloud regions in EU member states. London (europe-west2) and Zurich
 // (europe-west6) are not EU.
 const EU_GCP_REGIONS = new Set([
@@ -92,7 +97,7 @@ function isEuHost(host: string): boolean {
 		/^bedrock-runtime\.([a-z0-9-]+)\.amazonaws\.com$/.exec(host) ??
 		/^bedrock-mantle\.([a-z0-9-]+)\.api\.aws$/.exec(host);
 	if (aws) {
-		return EU_AWS_REGIONS.has(aws[1]);
+		return isEuAwsRegion(aws[1]);
 	}
 	// Alibaba Frankfurt workspace-dedicated host. The shared trial host has no
 	// SLA and is never used in EU mode.
@@ -176,7 +181,7 @@ export function isEuBedrockModelId(modelId: string): boolean {
 		return isEuBedrockModelPrefix(BEDROCK_PROFILE_PREFIX.exec(id)?.[0]);
 	}
 	const arn = BEDROCK_ARN.exec(id);
-	if (!arn || !EU_AWS_REGIONS.has(arn[1])) {
+	if (!arn || !isEuAwsRegion(arn[1])) {
 		return false;
 	}
 	const [, , resource, resourceId] = arn;

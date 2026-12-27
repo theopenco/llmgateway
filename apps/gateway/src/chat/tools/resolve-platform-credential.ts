@@ -25,6 +25,7 @@ import { logger } from "@llmgateway/logger";
 import { getProviderEnvValue, providers } from "@llmgateway/models";
 
 import {
+	getEnvCredentialCount,
 	getProviderEnv,
 	getServiceTierIneligibleEnvIndices,
 	hasServiceTierEligibleEnvCredential,
@@ -134,6 +135,8 @@ export interface ResolvePlatformCredentialOptions {
 	 * the output bucket's).
 	 */
 	filter?: (key: ProviderKeyRow) => boolean;
+	/** The same constraint for the env vars, by credential index. */
+	envFilter?: (configIndex: number) => boolean;
 	/** Lets a soft/lax-capped managed credential serve this request. */
 	rateLimitExemption?: ProviderKeyRateLimitExemption;
 	/** False for credential availability checks without an upstream attempt. */
@@ -374,12 +377,30 @@ function resolveEnvCredential(
 	provider: Provider,
 	options: ResolvePlatformCredentialOptions,
 ): PlatformCredential {
-	const excludedIndices = options.requiresServiceTier
-		? new Set([
-				...(options.excludedEnvIndices ?? []),
-				...getServiceTierIneligibleEnvIndices(provider, options.variant),
-			])
-		: options.excludedEnvIndices;
+	const { envFilter } = options;
+	const ineligibleIndices = envFilter
+		? Array.from(
+				{ length: getEnvCredentialCount(provider, options.variant) },
+				(_, index) => index,
+			).filter((index) => !envFilter(index))
+		: [];
+	const excludedIndices = new Set([
+		...(options.excludedEnvIndices ?? []),
+		...(options.requiresServiceTier
+			? getServiceTierIneligibleEnvIndices(provider, options.variant)
+			: []),
+		...ineligibleIndices,
+	]);
+	if (
+		ineligibleIndices.length > 0 &&
+		excludedIndices.size >= getEnvCredentialCount(provider, options.variant)
+	) {
+		throw noCredentialError(
+			500,
+			`No env credential fits this request for provider: ${provider} (region: ${options.region ?? "default"})`,
+			options.organizationId,
+		);
+	}
 
 	const envResult = getProviderEnv(provider, {
 		selectionScope: options.selectionScope,
