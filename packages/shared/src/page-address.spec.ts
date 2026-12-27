@@ -4,6 +4,7 @@ import {
 	cleanAddressesInText,
 	cleanAddressReference,
 	cleanPageAddress,
+	cleanParameterValue,
 } from "./page-address.js";
 
 const PAGE = "https://app.example/path/page";
@@ -186,6 +187,34 @@ describe("cleanAddressReference", () => {
 		["file:///a/b.js?x=MARKER", "file:///a/b.js"],
 	])("cleans %s", (reference, expected) => {
 		expect(cleanAddressReference(reference)).toBe(expected);
+	});
+});
+
+describe("a login with an encoded query", () => {
+	const query = "%3Fx=MARKER";
+	const logins = [
+		`MARKER${query}@`,
+		`MARKER${query}:MARKER@`,
+		`MARKER:MARKER${query}@`,
+		`MARKER:MARKER%3Fx%3DMARKER@`,
+		`MARKER${query}:MARKER${query}@`,
+	];
+	const cases = ["https://", "HTTPS://", "//"].flatMap((scheme) =>
+		logins.flatMap((login) =>
+			["", query].map((end) => [`${scheme}${login}app.example/a${end}`]),
+		),
+	);
+
+	it.each(cases)("goes from %s", (address) => {
+		const expected = address.startsWith("//")
+			? "//app.example/a"
+			: "https://app.example/a";
+		expect(cleanAddressesInText(address)).toBe(expected);
+		expect(cleanAddressesInText(`GET ${address} 200`)).toBe(
+			`GET ${expected} 200`,
+		);
+		expect(cleanAddressReference(address)).toBe(expected);
+		expect(cleanParameterValue(address).toLowerCase()).toBe(expected);
 	});
 });
 

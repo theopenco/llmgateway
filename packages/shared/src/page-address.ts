@@ -111,11 +111,10 @@ const BARE_HOST =
 	/(?:^|[^\w./-])(?:[\w.-]+:\d+|localhost|(?:[\w-]+\.)+[a-z]{2,}|\d+(?:\.\d+){3})(?:\/|[?#].)/i;
 
 function cleanWord(text: string): string {
-	const path = cleanPath(text);
-	if (!/[?#@]/.test(path)) {
-		return path;
+	if (!/[?#@]/.test(text)) {
+		return cleanPath(text);
 	}
-	const word = path.replace(CREDENTIALS, "$1$2");
+	const word = cleanPath(text.replace(CREDENTIALS, "$1$2"));
 	// The scheme is bounded so a long run of letters stays linear.
 	const start = word.search(/[a-z][a-z\d+.-]{0,30}:\/\//i);
 	const cut = word.search(/[?#]/);
