@@ -136,6 +136,7 @@ import { maskToken } from "@llmgateway/shared/mask-token";
 
 import type { ServerTypes } from "@/vars.js";
 import type { ProviderCompliancePolicy } from "@llmgateway/models";
+import type { Context } from "hono";
 
 export const v1Master = new OpenAPIHono<ServerTypes>();
 
@@ -152,7 +153,8 @@ declare module "hono" {
 	}
 }
 
-v1Master.use("*", async (c, next) => {
+/** The caller's master key. Throws the answer for a key that may not act. */
+async function signIn(c: Context): Promise<AuthenticatedMasterKey> {
 	const authHeader = c.req.header("Authorization");
 	if (!authHeader || !authHeader.startsWith("Bearer ")) {
 		throw new HTTPException(401, {
@@ -210,17 +212,26 @@ v1Master.use("*", async (c, next) => {
 
 	await assertKeyCreatorMayAct(c, row);
 
-	c.set("masterKey", {
+	return {
 		id: row.id,
 		organizationId: row.organizationId,
 		createdBy: row.createdBy,
 		issuerRole: issuer.role,
+	};
+}
+
+v1Master.use("*", async (c, next) => {
+	const masterKey = await signIn(c);
+	c.set("masterKey", masterKey);
+	c.set("recheckSignIn", async () => {
+		await signIn(c);
+		return {};
 	});
 
 	void db
 		.update(tables.masterKey)
 		.set({ lastUsedAt: new Date() })
-		.where(eq(tables.masterKey.id, row.id))
+		.where(eq(tables.masterKey.id, masterKey.id))
 		.catch(() => {
 			// best-effort; don't fail the request if the touch fails
 		});

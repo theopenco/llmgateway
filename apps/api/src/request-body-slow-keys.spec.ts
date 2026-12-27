@@ -42,7 +42,9 @@ const PLACES = {
 		path: "/v1/master/projects",
 		body: { name: "Slow" },
 		done: 201,
-		written: async () => (await db.query.project.findMany()).length > 1,
+		written: async () =>
+			(await db.query.project.findMany({ where: { name: { eq: "Slow" } } }))
+				.length > 0,
 	},
 	"platform key, sessions": {
 		token: "slow-platform-sessions",
