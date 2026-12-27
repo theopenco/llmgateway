@@ -498,7 +498,7 @@ export default function AudioPageClient({
 										isInsufficientCreditsError(response.status, rawMessage)
 										? chatPlanCreditErrorMessage(chatPlanSubscribed, "audio")
 										: organizationCreditErrorMessage(
-												refusalText(rawMessage),
+												rawMessage,
 												selectedOrganization?.role,
 												response.status,
 											),
@@ -523,7 +523,7 @@ export default function AudioPageClient({
 									? error.message
 									: "Audio generation failed";
 							if (focusedClip.current === itemId) {
-								toast.error(result.error);
+								toast.error(refusalText(result.error));
 							}
 						}
 						received[slot] = result;

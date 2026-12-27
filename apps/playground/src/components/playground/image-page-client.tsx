@@ -702,7 +702,7 @@ export default function ImagePageClient({
 										isInsufficientCreditsError(error.status, error.message)
 										? chatPlanCreditErrorMessage(chatPlanSubscribed, "images")
 										: organizationCreditErrorMessage(
-												refusalText(error.message),
+												error.message,
 												selectedOrganization?.role,
 												error.status,
 											),
@@ -723,7 +723,7 @@ export default function ImagePageClient({
 								? error.message
 								: "Image generation failed";
 						if (generationIdRef.current === generationId) {
-							toast.error(result.error);
+							toast.error(refusalText(result.error));
 						}
 					}
 					setActiveItems((current) =>

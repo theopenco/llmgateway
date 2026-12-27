@@ -10,15 +10,16 @@ import {
 /**
  * Words the gateway's refusal of an unverified member's key for the Lounge,
  * where nobody creates one. A verified account keeps the gateway's words, as in
- * `EmailVerificationDialog`: verifying its own address would not help.
+ * `EmailVerificationDialog`: verifying its own address would not help. So does
+ * an account that is not known yet.
  */
 export function useRefusalText(): (message: string) => string {
-	const verified = !!useUser().user?.emailVerified;
+	const unverified = useUser().user?.emailVerified === false;
 	return useCallback(
 		(message) =>
-			message === KEY_EMAIL_NOT_VERIFIED_MESSAGE && !verified
+			message === KEY_EMAIL_NOT_VERIFIED_MESSAGE && unverified
 				? EMAIL_NOT_VERIFIED_MESSAGE
 				: message,
-		[verified],
+		[unverified],
 	);
 }

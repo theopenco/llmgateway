@@ -27,7 +27,6 @@ import {
 	useDecisionHistoryItem,
 	useSaveDecisionHistory,
 } from "@/hooks/usePlaygroundHistory";
-import { useRefusalText } from "@/hooks/useRefusalText";
 import { useUser } from "@/hooks/useUser";
 import { playgroundProjectHeaders } from "@/lib/constants";
 import {
@@ -99,7 +98,6 @@ export default function DecisionsPageClient({
 	initialModelPreference,
 }: DecisionsPageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
-	const refusalText = useRefusalText();
 
 	const posthog = usePostHog();
 	const pathname = usePathname();
@@ -633,7 +631,7 @@ export default function DecisionsPageClient({
 								isInsufficientCreditsError(response.status, rawMessage)
 								? chatPlanCreditErrorMessage(chatPlanSubscribed, "decisions")
 								: organizationCreditErrorMessage(
-										refusalText(rawMessage),
+										rawMessage,
 										selectedOrganization?.role,
 										response.status,
 									),
@@ -709,7 +707,6 @@ export default function DecisionsPageClient({
 		selectedOrganization,
 		selectedProject?.id,
 		getModelName,
-		refusalText,
 		isChatPlanContext,
 		chatPlanSubscribed,
 	]);

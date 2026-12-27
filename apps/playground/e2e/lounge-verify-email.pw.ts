@@ -425,9 +425,9 @@ test("a refused project file opens the dialog", async ({ page }) => {
 	await expectOwnWording(page);
 });
 
-test("the file list names the member's own address too", async ({ page }) => {
-	// The API keeps the reason with the file it could not index.
-	await page.route(/\/chat-projects\/[^/?]+(\?|$)/, async (route) => {
+/** The API keeps the reason with the file it could not index. */
+const listRefusedFile = (page: Page) =>
+	page.route(/\/chat-projects\/[^/?]+(\?|$)/, async (route) => {
 		if (route.request().method() !== "GET") {
 			await route.fallback();
 			return;
@@ -448,9 +448,27 @@ test("the file list names the member's own address too", async ({ page }) => {
 			json: { ...(await response.json()), files: [file] },
 		});
 	});
+
+test("the file list names the member's own address too", async ({ page }) => {
+	await listRefusedFile(page);
 	await createProject(page);
 	await expect(page.getByText("beds.txt")).toBeVisible();
 	await expectOwnWording(page);
+});
+
+test("the file list keeps the gateway's words for an unknown account", async ({
+	page,
+}) => {
+	await listRefusedFile(page);
+	await createProject(page);
+	await expect(page.getByText("beds.txt")).toBeVisible();
+	const looked = page.waitForRequest("**/user/me");
+	await page.route("**/user/me", (route) => route.fulfill({ status: 500 }));
+	await page.reload();
+	await looked;
+	await expect(page.getByText("beds.txt")).toBeVisible();
+	await expect(page.getByText(KEY_EMAIL_NOT_VERIFIED_MESSAGE)).toBeVisible();
+	await expect(page.getByText(EMAIL_NOT_VERIFIED_MESSAGE)).toHaveCount(0);
 });
 
 test("a refused image keeps the prompt and the attached picture", async ({
@@ -535,6 +553,7 @@ test("a refused Escape turn opens the dialog", async ({ page }) => {
 test("a refused video keeps the prompt and the frame", async ({ page }) => {
 	await page.route("**/api/video", refuseFromRoute);
 	await page.goto(`/video?${context}&model=kling-v4-5-preview`);
+	await accountLoaded(page);
 	const button = (name: string) =>
 		page.getByRole("button", { name, exact: true });
 	await button("Use with first frame").click();
@@ -548,6 +567,85 @@ test("a refused video keeps the prompt and the frame", async ({ page }) => {
 	await expect(prompt).toHaveValue("The beans climb the pole");
 	await expect(button("Replace first")).toBeVisible();
 });
+
+for (const [studio, refusedModel, answeringModel, answer] of [
+	[
+		"image",
+		"cogview-4",
+		"gemini-3-pro-image-preview",
+		{ images: [{ base64: png.toString("base64"), mediaType: "image/png" }] },
+	],
+	[
+		"audio",
+		"groq/orpheus-v1-english",
+		"deepinfra/qwen3-tts-1.7b",
+		{ audio: { base64: "AAAA", mediaType: "audio/mpeg" } },
+	],
+	[
+		"decisions",
+		"jev-1.13.0",
+		"jev-1.14.0",
+		{ answers: [{ type: "predicate", name: "urgent", probability: 0.9 }] },
+	],
+	[
+		"video",
+		"veo-3.1-fast-generate-preview",
+		"muse-video-2.0",
+		{ id: "beans", status: "completed", progress: 100, expires_at: 1 },
+	],
+] as const) {
+	test(`the ${studio} history keeps the gateway's own words`, async ({
+		page,
+	}) => {
+		await page.route(`**/api/${studio}`, (route) =>
+			route.request().postDataJSON().model === refusedModel
+				? refuseFromRoute(route)
+				: route.fulfill({ json: answer }),
+		);
+		await page.route("**/video/beans", (route) =>
+			route.fulfill({ json: answer }),
+		);
+		const saved = page.waitForResponse(
+			(response) =>
+				/\/playground\/\w+-history/.test(response.url()) &&
+				["POST", "PATCH"].includes(response.request().method()) &&
+				!!response.request().postData()?.includes('"error":"'),
+		);
+		await page.goto(
+			`/${studio}?${context}&model=${refusedModel},${answeringModel}&compare=1`,
+		);
+		await accountLoaded(page);
+		if (studio === "decisions") {
+			await page
+				.getByRole("button", { name: /Triage a support ticket/ })
+				.click();
+			await page.getByRole("button", { name: "Decide", exact: true }).click();
+		} else {
+			await page.getByRole("textbox").first().fill("The beans climb the pole");
+			await page.getByRole("button", { name: "Generate", exact: true }).click();
+		}
+		await expect(dialogOf(page)).toBeVisible();
+		await expectOwnWording(page);
+
+		const response = await saved;
+		expect(response.ok()).toBe(true);
+		expect(
+			response
+				.request()
+				.postDataJSON()
+				.models.map(({ error }: { error?: string }) => error)
+				.filter(Boolean),
+		).toEqual([KEY_EMAIL_NOT_VERIFIED_MESSAGE]);
+
+		await expect(page).toHaveURL(/[?&]id=/);
+		await setVerified(page, true);
+		await page.reload();
+		await expect(
+			page.getByText(KEY_EMAIL_NOT_VERIFIED_MESSAGE).first(),
+		).toBeVisible();
+		await expect(page.getByText(EMAIL_NOT_VERIFIED_MESSAGE)).toHaveCount(0);
+	});
+}
 
 test("a late image refusal keeps pictures from a model without them", async ({
 	page,

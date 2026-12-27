@@ -1143,7 +1143,7 @@ export default function VideoPageClient({
 								isInsufficientCreditsError(response.status, rawMessage)
 								? chatPlanCreditErrorMessage(chatPlanSubscribed, "videos")
 								: organizationCreditErrorMessage(
-										refusalText(rawMessage),
+										rawMessage,
 										selectedOrganization?.role,
 										response.status,
 									),
@@ -1163,7 +1163,7 @@ export default function VideoPageClient({
 					}
 					const errorMessage =
 						error instanceof Error ? error.message : "Video generation failed";
-					toast.error(errorMessage);
+					toast.error(refusalText(errorMessage));
 					updateGalleryModel(itemId, slot, {
 						isLoading: false,
 						error: errorMessage,
