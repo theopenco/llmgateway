@@ -117,4 +117,36 @@ describe("pending-work registry", () => {
 			});
 		}
 	});
+
+	test.each<[string, () => Promise<void>, string[]]>([
+		["returns", async () => {}, []],
+		["throws", async () => await Promise.reject(new Error("boom")), ["boom"]],
+	])(
+		"streamSSE runs its cleanups when the callback %s",
+		async (_, end, expected) => {
+			const ended: string[] = [];
+			const errors: string[] = [];
+			const app = new Hono();
+			app.get("/stream", (c) =>
+				streamSSE(
+					c,
+					async (stream, onEnd) => {
+						onEnd(() => ended.push("timer"));
+						onEnd(() => ended.push("listener"));
+						await stream.writeSSE({ data: `${ended.length}` });
+						await end();
+					},
+					async (error) => {
+						errors.push(error.message);
+					},
+				),
+			);
+
+			const text = await (await app.request("/stream")).text();
+			expect(text).toContain("data: 0");
+			expect(await waitForPendingWork(1000)).toBe(0);
+			expect(ended).toEqual(["timer", "listener"]);
+			expect(errors).toEqual(expected);
+		},
+	);
 });

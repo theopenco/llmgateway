@@ -1,5 +1,7 @@
 import { streamSSE as honoStreamSSE } from "hono/streaming";
 
+import type { SSEStreamingApi } from "hono/streaming";
+
 /**
  * Registry of request work that must finish before shutdown closes the
  * database pool and Redis connections.
@@ -63,11 +65,45 @@ export async function drainPendingWork(
 	}
 }
 
+type HonoStreamSSE = typeof honoStreamSSE;
+
+/** Registers a cleanup that runs when the stream callback ends, however it ends. */
+type OnStreamEnd = (cleanup: () => void) => void;
+
+type StreamCallback = (
+	stream: SSEStreamingApi,
+	onEnd: OnStreamEnd,
+) => Promise<void>;
+
+async function runStream(
+	cb: StreamCallback,
+	stream: SSEStreamingApi,
+): Promise<void> {
+	const cleanups: Array<() => void> = [];
+	try {
+		await cb(stream, (cleanup) => cleanups.push(cleanup));
+	} finally {
+		for (const cleanup of cleanups) {
+			cleanup();
+		}
+	}
+}
+
 /**
- * Drop-in replacement for hono/streaming's streamSSE that tracks the stream
- * callback in the pending-work registry for its full duration. Gateway routes
- * must use this instead of importing from hono/streaming directly, or their
- * post-stream billing/logging tail races graceful shutdown.
+ * Replacement for hono/streaming's streamSSE that tracks the stream callback in
+ * the pending-work registry for its full duration. Gateway routes must use this
+ * instead of importing from hono/streaming directly, or their post-stream
+ * billing/logging tail races graceful shutdown. A timer, or a listener on the
+ * request's signal, belongs in `onEnd`: one that is left behind keeps the whole
+ * request, body included, for the life of the process.
  */
-export const streamSSE: typeof honoStreamSSE = (c, cb, onError) =>
-	honoStreamSSE(c, (stream) => trackPendingWork(cb(stream)), onError);
+export const streamSSE = (
+	c: Parameters<HonoStreamSSE>[0],
+	cb: StreamCallback,
+	onError?: Parameters<HonoStreamSSE>[2],
+): ReturnType<HonoStreamSSE> =>
+	honoStreamSSE(
+		c,
+		(stream) => trackPendingWork(runStream(cb, stream)),
+		onError,
+	);
