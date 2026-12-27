@@ -26,6 +26,8 @@ interface KeySeed {
 	region?: string;
 	options?: ProviderKeyOptions;
 	maxRpm?: number;
+	/** Dedicated to the test organization, with the shared fleet as fallback. */
+	dedicated?: boolean;
 	sortOrder?: number;
 }
 
@@ -101,6 +103,10 @@ describe("rerank on a model that is tied to a region", () => {
 			region: seed.region,
 			options: seed.options,
 			maxRpm: seed.maxRpm,
+			...(seed.dedicated && {
+				dedicatedOrganizationIds: ["org-id"],
+				dedicatedFallback: true,
+			}),
 			...(seed.own
 				? { baseUrl: seed.baseUrl }
 				: { config: seed.baseUrl ? { baseUrl: seed.baseUrl } : {} }),
@@ -178,6 +184,42 @@ describe("rerank on a model that is tied to a region", () => {
 			await seedKey({ id: "pinned", region: "us-west-2", sortOrder: 2 });
 			refusedTokens.add("pinned-token");
 
+			expect((await request()).status).toBe(200);
+			expect(calls.map(({ token }) => token)).toEqual([
+				"pinned-token",
+				"unpinned-token",
+			]);
+		});
+
+		test("tries an unpinned credential when the pinned one is at its limit", async () => {
+			await seedKey({ id: "unpinned", sortOrder: 1 });
+			await seedKey({
+				id: "pinned",
+				region: "us-west-2",
+				maxRpm: 1,
+				sortOrder: 2,
+			});
+
+			expect((await request()).status).toBe(200);
+			expect((await request()).status).toBe(200);
+			expect(calls.map(({ token }) => token)).toEqual([
+				"pinned-token",
+				"unpinned-token",
+			]);
+		});
+
+		test("uses every dedicated credential before the shared ones", async () => {
+			await seedKey({ id: "shared", region: "us-west-2", sortOrder: 1 });
+			await seedKey({ id: "unpinned", dedicated: true, sortOrder: 2 });
+			await seedKey({
+				id: "pinned",
+				dedicated: true,
+				region: "us-west-2",
+				maxRpm: 1,
+				sortOrder: 3,
+			});
+
+			expect((await request()).status).toBe(200);
 			expect((await request()).status).toBe(200);
 			expect(calls.map(({ token }) => token)).toEqual([
 				"pinned-token",
@@ -360,6 +402,28 @@ describe("rerank on a model that is tied to a region", () => {
 			expect((await request()).status).toBe(400);
 			expect(calls).toEqual([{ url: invokeUrl(baseUrl), token: "own-token" }]);
 		});
+
+		test.each(["api-keys", "hybrid"] as const)(
+			"an EU address that may no longer be used is refused in %s mode",
+			async (mode) => {
+				vi.stubEnv("ALLOW_PROVIDER_BASE_URL_OVERRIDE", "false");
+				await harness.setProjectMode(mode);
+				await seedKey({
+					id: "own",
+					own: true,
+					baseUrl: amazon("eu-central-1"),
+				});
+				await seedKey({ id: "managed" });
+
+				const res = await request();
+
+				expect(res.status).toBe(400);
+				expect((await res.json()).error.code).toBe(
+					"model_not_available_in_region",
+				);
+				expect(calls).toEqual([]);
+			},
+		);
 
 		test("a failing EU private endpoint does not fall back to credits", async () => {
 			await harness.setProjectMode("hybrid");

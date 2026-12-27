@@ -38,7 +38,7 @@ import {
 	findOrganizationById,
 	findProjectById,
 	findProviderKey,
-	listEligibleProviderKeys,
+	listOrganizationProviderKeys,
 } from "@/lib/cached-queries.js";
 import {
 	assertProviderCompliant,
@@ -588,14 +588,18 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 			if (key || !bedrockRegion) {
 				return key;
 			}
-			// Counts failed and rate-limited keys too: hybrid mode must not send
-			// their requests out of Europe with our credential.
-			const ownKeys = await listEligibleProviderKeys(
+			// Counts failed, rate-limited and disallowed keys too: hybrid mode must
+			// not send their requests out of Europe with our credential.
+			const ownKeys = await listOrganizationProviderKeys(
 				project.organizationId,
 				providerId,
-				byokFilter,
 			);
-			if (ownKeys.some((row) => bedrockKeyStaysInEurope(row, bedrockRegion))) {
+			if (
+				ownKeys.some(
+					(row) =>
+						byokFilter(row) && bedrockKeyStaysInEurope(row, bedrockRegion),
+				)
+			) {
 				throw new CodedHTTPException(400, {
 					message: `Model "${modelDefId}" runs in ${bedrockRegion}. Your ${providerId} key is set to a European region or address, so the request was not sent there. Use another key or another model.`,
 					code: "model_not_available_in_region",
@@ -605,13 +609,15 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 		};
 
 		const resolveCredits = async () => {
-			const resolveInRegion = async (region: string | undefined) =>
-				await resolvePlatformCredential(providerId as Provider, {
+			const platformCredential = await resolvePlatformCredential(
+				providerId as Provider,
+				{
 					selectionScope: upstreamModel,
 					model: modelDefId,
 					variant: envVariant,
 					organizationId: project.organizationId,
-					region,
+					region: rerankMapping.region,
+					includeUnpinned: true,
 					requiresServiceTier: false,
 					excludedEnvIndices: excludedEnvKeyIndices,
 					excludedProviderKeyIds,
@@ -630,17 +636,8 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 							bedrockRegion,
 						);
 					},
-				});
-			const platformCredential = await resolveInRegion(
-				rerankMapping.region,
-			).catch(async (error: unknown) => {
-				// Credentials pinned to the region hide the unpinned ones, which are
-				// next once the pinned ones have failed.
-				if (!rerankMapping.region || !excludedProviderKeyIds?.size) {
-					throw error;
-				}
-				return await resolveInRegion(undefined);
-			});
+				},
+			);
 			managedKeyInner = platformCredential.managedKey;
 			usedToken = platformCredential.token;
 			configIndex = platformCredential.configIndex;

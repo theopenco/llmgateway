@@ -124,6 +124,8 @@ export interface ResolvePlatformCredentialOptions {
 	 */
 	organizationId: string | undefined;
 	region: string | undefined;
+	/** See `FindManagedProviderKeyOptions.includeUnpinned`. */
+	includeUnpinned?: boolean;
 	/** True when the request asked for a premium (flex/priority) service tier. */
 	requiresServiceTier: boolean;
 	excludedEnvIndices?: ReadonlySet<number>;
@@ -184,6 +186,7 @@ export async function resolvePlatformCredential(
 		organizationId: options.organizationId,
 		variant: options.variant,
 		region: options.region,
+		includeUnpinned: options.includeUnpinned,
 		selectionScope: options.selectionScope,
 		excludedKeyIds: options.excludedProviderKeyIds,
 		filter,
@@ -236,6 +239,7 @@ export async function resolvePlatformCredential(
 				organizationId: options.organizationId,
 				variant: options.variant,
 				region: options.region,
+				includeUnpinned: options.includeUnpinned,
 				filter,
 			})
 		).filter((key) => !options.excludedProviderKeyIds?.has(key.id));
