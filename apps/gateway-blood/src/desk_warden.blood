@@ -149,7 +149,7 @@ priv fn answer_reader(mut d: Desk, door: i32) needs { Host } {
                 c.root = .None
                 c.lines = ""
                 if c.path == "/metrics" && c.method is "GET" | "HEAD" {
-                    send(mut d, mut c, 200, gateway.metrics.CONTENT_TYPE, d.world.metrics_page())
+                    send(mut d, mut c, 200, gateway.metrics.CONTENT_TYPE, d.world.metrics_page(resident()))
                 } else {
                     send(mut d, mut c, 404, "text/plain; charset=UTF-8", b"404 Not Found")
                 }
@@ -161,13 +161,33 @@ priv fn answer_reader(mut d: Desk, door: i32) needs { Host } {
     clean_up(mut d)
 }
 
+/// How many bytes of memory the process occupies. Only Linux tells that in a file.
+priv fn resident() -> Option<f64> needs { std.sys.Fs } { resident_in(std.sys.Fs.read_text("/proc/self/status") ?? "") }
+
+/// `VmRSS` in `/proc/self/status`, which counts in kilobytes.
+fn resident_in(status: str) -> Option<f64> {
+    let name = "\nVmRSS:"
+    let at = std.bytes.find(status, 0, status.len(), name)
+    if at == status.len() { return .None }
+    let kilobytes: u64 = 0
+    for b in std.bytes.of_str(status[(at + name.len())..]) {
+        match b {
+            _ if b >= '0' && b <= '9' => kilobytes = kilobytes * 10 + (b - '0').to_u64(),
+            ' ' | '\t' => {},
+            _ => break,
+        }
+    }
+    .Some((kilobytes * 1024).to_f64())
+}
+
 /// The metrics as they are now.
-priv fn World.metrics_page(w: World) -> std.bytes.Bytes {
+priv fn World.metrics_page(w: World, resident: Option<f64>) -> std.bytes.Bytes {
     let pool = gateway.metrics.Pool { open: w.lanes.open.load(.Acquire), busy: w.lanes.busy.load(.Acquire), waiting: w.queries.len(), most: w.cfg.database.most }
     let running = w.running.load(.Acquire)
     w.metrics.with { mut m =>
         gateway.metrics.note_pool(mut m, pool)
         m.set(.Inflight, running.to_f64())
+        if resident is .Some(bytes) { m.set(.Resident, bytes) }
         m.text()
     }
 }

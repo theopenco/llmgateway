@@ -9,6 +9,8 @@ pub enum Event {
     Chat(Chat),
     /// `by` more of a counter. Of a metric with several labels the values are put together by [[all_of]].
     More { name: Name, values: str, by: f64 },
+    /// One more value of a histogram.
+    Value { name: Name, values: str, value: f64 },
 }
 
 priv const BETWEEN: str = "\u{1f}"
@@ -42,15 +44,15 @@ pub struct Chat {
 /// The metrics in the order TypeScript registers them.
 @derive(Copy, Eq)
 pub enum Name {
-    Chats, Duration, FirstToken, Errors, FinishReasons, Tokens, Inflight, KeySelections, DegradedSelections, ResponsesArchive, ModerationCache, SkippedChecks,
+    Chats, Duration, FirstToken, Errors, FinishReasons, Tokens, Inflight, Bodies, BodiesInflight, KeySelections, DegradedSelections, ResponsesArchive, ModerationCache, SkippedChecks,
     Shed, Holds, HoldReleases, HoldsExpired, HoldsActive, NoClientIp, Images, Videos, ImageRows, ImageQueue, Connections, WaitingQueries, MostConnections,
-    ConnectionShare,
+    ConnectionShare, Resident,
 }
 
-priv const ALL: [Name; 26] = [
-    Name.Chats, Name.Duration, Name.FirstToken, Name.Errors, Name.FinishReasons, Name.Tokens, Name.Inflight, Name.KeySelections, Name.DegradedSelections,
+priv const ALL: [Name; 29] = [
+    Name.Chats, Name.Duration, Name.FirstToken, Name.Errors, Name.FinishReasons, Name.Tokens, Name.Inflight, Name.Bodies, Name.BodiesInflight, Name.KeySelections, Name.DegradedSelections,
     Name.ResponsesArchive, Name.ModerationCache, Name.SkippedChecks, Name.Shed, Name.Holds, Name.HoldReleases, Name.HoldsExpired, Name.HoldsActive, Name.NoClientIp, Name.Images, Name.Videos, Name.ImageRows, Name.ImageQueue,
-    Name.Connections, Name.WaitingQueries, Name.MostConnections, Name.ConnectionShare,
+    Name.Connections, Name.WaitingQueries, Name.MostConnections, Name.ConnectionShare, Name.Resident,
 ]
 
 @derive(Copy, Eq)
@@ -81,6 +83,7 @@ pub struct Registry { priv families: Vec<Family> }
 priv const SECONDS: [f64; 11] = [0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0]
 priv const FIRST_MS: [f64; 8] = [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0]
 priv const TOKENS: [f64; 9] = [10.0, 50.0, 100.0, 500.0, 1000.0, 5000.0, 10000.0, 50000.0, 100000.0]
+priv const BYTES: [f64; 7] = [65536.0, 1048576.0, 5242880.0, 10485760.0, 20971520.0, 52428800.0, 104857600.0]
 
 priv fn family(name: Name) -> Family {
     match name {
@@ -91,6 +94,8 @@ priv fn family(name: Name) -> Family {
         .FinishReasons => counter("chat_completion_finish_reason_total", "Total number of chat completions by finish reason", ["model", "provider", "finish_reason"]),
         .Tokens => histogram("chat_completion_tokens", "Token usage for chat completion requests", ["model", "provider", "token_type"], TOKENS),
         .Inflight => gauge("gateway_inflight_requests", "Number of inference requests currently in flight on this gateway pod"),
+        .Bodies => histogram("gateway_request_body_bytes", "Size of request bodies in bytes, by endpoint and result", ["endpoint", "result"], BYTES),
+        .BodiesInflight => gauge("gateway_request_body_inflight_bytes", "Bytes of request bodies this gateway pod is working on"),
         .KeySelections => counter("managed_key_selections_total", "Managed credential selections by strategy and initial or retry attempt", ["strategy", "attempt"]),
         .DegradedSelections => counter("managed_key_selection_degraded_total", "Round-robin selections degraded to ordered keys after cursor errors", []),
         .ResponsesArchive => counter("responses_archive_total", "Stored-response object storage operations by result", ["operation", "result"]),
@@ -110,6 +115,8 @@ priv fn family(name: Name) -> Family {
         .WaitingQueries => gauge("db_pool_waiting_clients", "Queries waiting for a free database pool connection"),
         .MostConnections => gauge("db_pool_max_connections", "Configured database pool size"),
         .ConnectionShare => gauge("db_pool_utilization_ratio", "Active database pool connections divided by the pool size"),
+        // Without a number until one is known: a 0 would read as an empty process.
+        .Resident => Family { name: "process_resident_memory_bytes", help: "Resident memory size in bytes", kind: .Gauge, labels: [], bounds: [] },
     }
 }
 
@@ -174,6 +181,7 @@ pub fn Registry.take(mut m: Registry, event: Event) {
     match event {
         .Chat(chat) => m.chat(chat),
         .More { name, values, by } => m.add(name, values, by),
+        .Value { name, values, value } => m.observe(name, values, value),
     }
 }
 

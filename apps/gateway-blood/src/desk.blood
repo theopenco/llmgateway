@@ -108,6 +108,8 @@ priv struct Held {
     is_counted: bool = false,
     /// The commands that give its organization back the slots it has, see [[take_slot]].
     slots: Vec<Vec<str>> = [],
+    /// How large the body of its request is, for as long as that counts.
+    size: Option<gateway.body_count.Size> = .None,
     /// Commands for what a handler gives back itself, unless a trap stops it, see [[owe]].
     owed: Vec<Vec<str>> = [],
     /// Sockets of its own, to providers and to Redis, and the TLS sessions that own such sockets.
@@ -776,6 +778,7 @@ priv fn recover(w: World, seat: u64) needs { Host } {
     let_go(w, held)
     gateway.respond_background.take_over(w, seat)
     if held.is_counted { w.count_out() }
+    if held.size is .Some(size) { w.metrics.with { mut m => for event in size.over(true) { m.take(event) } } }
     // Each by itself: a group is sent again as a whole when Redis breaks off, and some of these take from a count.
     for commands in [held.slots, held.owed] {
         for command in commands {

@@ -831,8 +831,9 @@ pub fn Leaving.failed(mut l: Leaving) {
 /// Whether chat.ts itself turned the body away for its shape. It logs that in the form of the middleware.
 pub fn is_of_schema(refusal: gateway.auth.Refusal) -> bool { refusal.code is .Some(code) && code == "invalid_parameters" }
 
-/// Whether `app.onError` hears of it. chat.ts answers a body that is no chat by itself, with a line of its own.
-pub fn Leaving.is_thrown(l: Leaving) -> bool { !is_of_schema(l.refusal) && !(l.refusal == malformed_json()) }
+/// Whether `app.onError` hears of it. chat.ts answers a body that is no chat by itself, with a line of its own. One that is no
+/// JSON never gets that far.
+pub fn Leaving.is_thrown(l: Leaving) -> bool { !is_of_schema(l.refusal) }
 
 priv fn Leaving.is_noted(l: Leaving, about: Request) -> bool { about.logs_access && !about.rides && (l.refusal.status == 401 || l.refusal.status == 403) }
 

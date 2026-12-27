@@ -13,18 +13,20 @@ pub struct Handed {
     /// [[World.count_out]], and slots of its organization, given back with these commands.
     pub is_counted: bool = false,
     pub slots: Vec<Vec<str>> = [],
+    /// How large its body is, which counts until then.
+    pub size: Option<gateway.body_count.Size> = .None,
 }
 
 /// Takes the client away from this thread, which then does not answer, listen or close any more. The process counts it
 /// as busy until whoever has it calls [[World.end]].
 pub fn take(mut d: Desk) -> Handed {
-    let (is_counted, slots) = d.world.seats[d.seat].held.with { mut h => {
+    let (is_counted, slots, size) = d.world.seats[d.seat].held.with { mut h => {
         h.client = -1
-        (std.mem.replace(mut h.is_counted, false), std.mem.replace(mut h.slots, []))
+        (std.mem.replace(mut h.is_counted, false), std.mem.replace(mut h.slots, []), std.mem.take(mut h.size))
     } }
     d.world.begin()
     let Client { fd, reactor, rx, .. } = std.mem.replace(mut d.client, Client {})
-    Handed { fd, reactor, rx, is_counted, slots }
+    Handed { fd, reactor, rx, is_counted, slots, size }
 }
 
 /// What the ferry does for a client.
@@ -45,6 +47,7 @@ priv struct Passage {
     /// See [[Handed]].
     is_counted: bool = false,
     slots: Vec<Vec<str>> = [],
+    size: Option<gateway.body_count.Size> = .None,
     /// The client may ask for more afterwards.
     is_kept: bool = false,
     is_chunked: bool = false,
@@ -93,8 +96,8 @@ pub fn pass_on(mut d: Desk, mut c: Call, move res: Response, status: u16, lines:
         return
     }
     disown(d, answer.link)
-    let Handed { fd, reactor, rx, is_counted, slots } = take(mut d)
-    let p = Passage { client: Client { fd, reactor, rx }, is_counted, slots, is_kept: c.is_kept, is_chunked: length is .None && !c.is_bare, is_plain: length is .Some(_), res: answer, moved_ns: std.sys.Clock.now() }
+    let Handed { fd, reactor, rx, is_counted, slots, size } = take(mut d)
+    let p = Passage { client: Client { fd, reactor, rx }, is_counted, slots, size, is_kept: c.is_kept, is_chunked: length is .None && !c.is_bare, is_plain: length is .Some(_), res: answer, moved_ns: std.sys.Clock.now() }
     let _ = d.world.passages.send(move p)
     d.world.boxes[d.world.cfg.reactors + d.world.threads.all() - 1].ring()
 }
@@ -308,6 +311,7 @@ priv fn arrive(mut d: Desk, mut poll: std.sys.Poller, mut p: Passage) needs { Ho
     p.client.tx = std.bytes.Bytes.new()
     let reactor = p.client.reactor
     if p.is_counted { d.world.count_out() }
+    if std.mem.take(mut p.size) is .Some(size) { for event in size.over(is_whole) { count(d, event) } }
     if !p.slots.is_empty() { later(d, .Redis(std.mem.replace(mut p.slots, []))) }
     if !is_whole || !p.is_kept || (d.world.is_closing() && rx.len() == 0) || d.world.boxes[reactor].done.send(.Client { fd, rx }).is_err() {
         gateway.net.close(fd)

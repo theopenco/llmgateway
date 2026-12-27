@@ -8,22 +8,30 @@ const {
 	metricsRegistry,
 	recordChatCompletionMetrics,
 	registerDbPoolMetrics,
+	registerMemoryMetrics,
 	getMetrics,
 	getMetricsContentType,
 } = await importPackage("instrumentation/dist/index.js");
 
 const pool = { total: 0, idle: 0, waiting: 0, max: 8 };
 registerDbPoolMetrics(() => pool);
+registerMemoryMetrics();
 
 const events = [];
 const texts = [];
 const look = async () => {
 	const families = (await getMetrics()).split("\n\n");
-	// Only the gateway in front of this one counts what it passes on.
+	// Only the gateway in front of this one counts what it passes on, and only Node.js has a heap and a garbage collector.
 	const own = families.filter(
-		(family) => !family.startsWith("# HELP gateway_blood_forwards_total "),
+		(family) =>
+			!/^# HELP (?:gateway_blood_forwards_total|gateway_request_body_uncollected_bytes|nodejs_\w+) /.test(
+				family,
+			),
 	);
-	texts.push({ after: events.length, text: own.join("\n\n") });
+	const text = own
+		.join("\n\n")
+		.replace(/\nprocess_resident_memory_bytes\{.*/, "");
+	texts.push({ after: events.length, text: `${text.trimEnd()}\n` });
 };
 const chat = (metrics) => {
 	recordChatCompletionMetrics(metrics);
@@ -32,6 +40,10 @@ const chat = (metrics) => {
 const add = (name, labels = {}, by = 1) => {
 	metricsRegistry.getSingleMetric(name).inc(labels, by);
 	events.push({ kind: "add", name, values: Object.values(labels), by });
+};
+const observe = (name, labels, value) => {
+	metricsRegistry.getSingleMetric(name).observe(labels, value);
+	events.push({ kind: "observe", name, values: Object.values(labels), value });
 };
 const set = (name, value) => {
 	metricsRegistry.getSingleMetric(name).set(value);
@@ -89,6 +101,21 @@ for (let i = 0; i < 160; i++) {
 		await look();
 	}
 }
+for (const [result, sizes] of Object.entries({
+	answered: [1, 65_536, 65_537, 1_048_576, 104_857_600],
+	canceled: [77_000_000],
+	refused: [104_857_601, 0],
+})) {
+	for (const size of sizes) {
+		add("gateway_request_body_inflight_bytes", {}, size);
+		observe(
+			"gateway_request_body_bytes",
+			{ endpoint: pick(["messages", "other"]), result },
+			size,
+		);
+	}
+}
+add("gateway_request_body_inflight_bytes", {}, -65_537);
 add("managed_key_selections_total", {
 	strategy: "ordered",
 	attempt: "initial",

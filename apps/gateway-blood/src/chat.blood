@@ -215,6 +215,8 @@ pub struct Chat {
     priv is_bulky: bool = false,
     /// Nobody has read the body yet, because it is compressed or not all there.
     priv is_unseen: bool = false,
+    /// It counts how large the body is, see [[gateway.body_count]].
+    priv is_weighed: bool = false,
     /// Whether Hono takes the content type for JSON.
     priv is_json: bool = true,
     pub token: str = "",
@@ -776,6 +778,7 @@ priv fn take_upload(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { 
     let conn = r.flights[f].conn
     let came = gateway.server.arrival(mut r, conn)
     if came is .Whole(end) { gateway.server.claim(mut r, conn, end) }
+    if c.chunked { gateway.body_count.note(mut r, f, r.conns[conn].decoded.len()) }
     match came {
         .Padded => gateway.server.refuse(mut r, conn, 413),
         .Broken(status) => gateway.server.refuse(mut r, conn, status),
@@ -845,7 +848,9 @@ pub fn begin(mut r: gateway.server.Reactor, f: u64, head: gateway.heads.Head, bo
     // What the gateway sends itself it has read before, whoever asked for it.
     c.is_bulky = c.inner is .None && (head.chunked || !c.codings.is_empty() || c.body_len > gateway.refuse.MOST_WITHOUT_KEY)
     c.is_unseen = !c.codings.is_empty() || r.conns[conn].is_due
-    let refusal: Option<gateway.auth.Refusal> = if told.content_type.contains("application/json") { gateway.bodies.unknown_codings(c.codings) } else { .Some(gateway.refuse.wrong_content_type()) }
+    let is_welcome = told.content_type.contains("application/json")
+    c.is_weighed = is_welcome && c.inner is .None && (head.chunked || head.content_length > 0)
+    let refusal: Option<gateway.auth.Refusal> = if is_welcome { gateway.bodies.unknown_codings(c.codings) } else { .Some(gateway.refuse.wrong_content_type()) }
     let address = r.conns[conn].rx.view_of()[head.target.off.to_u64()..(head.target.off.to_u64() + head.target.len.to_u64())]
     if refusal is .None && std.bytes.find(address, 0, address.len(), "%00") < address.len() { refusal = .Some(gateway.refuse.nul_character()) }
     if refusal is .Some(_) {
@@ -1500,11 +1505,16 @@ priv fn identify(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std
         gateway.errands.send(mut r, f, .Vouch(gateway.unverified.Job { token: c.token.clone(), path: "/v1/chat/completions" }))
         return
     }
+    if c.is_weighed && r.flights[f].conn != gateway.server.NONE {
+        let sent = if c.chunked { r.conns[r.flights[f].conn].decoded.len() } else { std.num.min(c.body_len, gateway.refuse.MOST_BODY + 1) }
+        gateway.body_count.begin(mut r, f, sent)
+    }
     if asks_for_key(c) {
         to(r, mut c, .BodyKey)
         read(mut r, f, gateway.queries.api_key(c.token_hashes), KEY)
         return
     }
+    if c.is_weighed { weigh(mut r, mut c, f) }
     to(r, mut c, .Key)
     if c.refusal is .Some(_) {
         gateway.ending.begin_refusal(mut r, mut c, f)
@@ -1515,6 +1525,16 @@ priv fn identify(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std
         return
     }
     read(mut r, f, gateway.queries.api_key(c.token_hashes), KEY)
+}
+
+/// All of the body is read, or nobody wants the rest of it.
+priv fn weigh(mut r: gateway.server.Reactor, mut c: Chat, f: u64) {
+    c.is_weighed = false
+    let .Some(size) = r.flights[f].size else { return }
+    let bytes = if c.is_unpacked { c.unpacked.len() } else { size.bytes }
+    // An address with a NUL is refused after its body.
+    let is_refused = c.unread && if c.refusal is .Some(why) { why.message != gateway.refuse.nul_character().message } else { false }
+    gateway.body_count.note(mut r, f, bytes, is_refused)
 }
 
 /// Finds out what a body stands for that names several models or a managed prompt.

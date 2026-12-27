@@ -108,8 +108,8 @@ pub fn ride(mut d: Desk, mut c: Call, move headers: Vec<Header>, move body: std.
     let told = inner
     told.belong(d.trace)
     let is_gone = d.client.is_gone
-    let Handed { fd, reactor, rx, is_counted, slots } = take(mut d)
-    let ride = gateway.ride.Ride { fd, rx, is_kept, is_gone, is_counted, slots, lines: c.lines.clone(), request, inner: told, surface, trace: d.trace.clone(), root: std.mem.take(mut c.root), behind: left_behind(mut c) }
+    let Handed { fd, reactor, rx, is_counted, slots, size } = take(mut d)
+    let ride = gateway.ride.Ride { fd, rx, is_kept, is_gone, is_counted, slots, size, lines: c.lines.clone(), request, inner: told, surface, trace: d.trace.clone(), root: std.mem.take(mut c.root), behind: left_behind(mut c) }
     let _ = d.world.boxes[reactor].done.send(.Ride(std.Box.new(ride)))
     d.world.boxes[reactor].ring()
 }

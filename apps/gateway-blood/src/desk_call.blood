@@ -120,8 +120,8 @@ priv fn give_to_reactor(mut d: Desk) needs { Host } {
 /// Leaves what the client has not taken of its answer to the ferry, so that one who does not read keeps no thread.
 priv fn leave_rest(mut d: Desk, is_kept: bool) needs { Host } {
     let tx = std.mem.replace(mut d.client.tx, std.bytes.Bytes.new())
-    let Handed { fd, reactor, rx, is_counted, slots } = take(mut d)
-    let _ = d.world.passages.send(Passage { client: Client { fd, reactor, rx, tx }, is_counted, slots, is_kept, is_over: true, res: nowhere() })
+    let Handed { fd, reactor, rx, is_counted, slots, size } = take(mut d)
+    let _ = d.world.passages.send(Passage { client: Client { fd, reactor, rx, tx }, is_counted, slots, size, is_kept, is_over: true, res: nowhere() })
     ring_ferry(d)
 }
 
@@ -308,6 +308,7 @@ priv fn receive(mut d: Desk, mut c: Call) -> std.bytes.Bytes needs { Host } fail
     let until = (if d.client.since_ns > 0 { d.client.since_ns } else { std.sys.Clock.now() }) + d.cfg.request_ns()
     while c.has_body {
         take_piece(mut d, mut c, mut all)?
+        if c.head.chunked { reweigh(d, all.len()) }
         if all.len() > c.most { fail beyond_limit(c) }
         if !c.has_body { break }
         if !hear_more(mut d, until) {

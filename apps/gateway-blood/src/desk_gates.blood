@@ -20,7 +20,16 @@ priv fn enter(mut d: Desk, mut c: Call) needs { Host } fails { gateway.auth.Refu
         gateway.unverified.assert_verified(mut d, token, c.path, mut was_noted)?
     }
     if is_post && gateway.gates.needs_json(c.path) && !(gateway.svc_account.header(c, "content-type") ?? "").contains("application/json") { fail gateway.refuse.wrong_content_type() }
-    judge_body(mut d, mut c)?
+    weigh(d, c, if gate is .Some(known) { known.key.clone() } else { "other" })
+    judge_body(mut d, mut c) catch {
+        Left {} => fail Left {},
+        Unavailable {} => fail Unavailable {},
+        refusal => {
+            hold(d) { mut h => if std.mem.take(mut h.size) is .Some(size) { h.size = .Some(gateway.body_count.Size { endpoint: size.endpoint, bytes: size.bytes, is_refused: true }) } }
+            fail refusal
+        },
+    }
+    if c.asked is .Some(all) { reweigh(d, all.len()) }
     if c.has_nul { fail gateway.refuse.nul_character() }
     let checked = gateway.gates.checked_as(c.method, gateway.svc_account.header(c, "content-type"))
     if checked is .Nothing || LIMITED_ELSEWHERE.any({ path => path == c.path }) { return }
@@ -281,6 +290,25 @@ priv fn running_videos(mut d: Desk, organization_id: str) -> f64 needs { Host } 
 
 // The body
 
+/// Begins to count how large the body is, see [[gateway.body_count]].
+priv fn weigh(d: Desk, c: Call, endpoint: str) {
+    if !c.has_body || c.method == "GET" || c.method == "HEAD" { return }
+    let bytes: u64 = if c.head.chunked { 0 } else { std.num.min(c.head.content_length, MOST_BODY + 1) }
+    count(d, gateway.body_count.underway(bytes.to_f64()))
+    hold(d) { mut h => h.size = .Some(gateway.body_count.Size { endpoint: endpoint.clone(), bytes }) }
+}
+
+/// So much of it has come, or it is that large without its compression.
+priv fn reweigh(d: Desk, bytes: u64) {
+    let event: Option<gateway.metrics.Event> = d.world.seats[d.seat].held.with { mut h =>
+        let .Some(size) = std.mem.take(mut h.size) else { return .None }
+        let event = size.becomes(bytes)
+        h.size = .Some(size)
+        .Some(event)
+    }
+    if event is .Some(more) { count(d, more) }
+}
+
 /// `requestBodyMiddleware`: how much of a body is worth reading depends on who sends it. A small one that is not compressed
 /// is read for anybody.
 priv fn judge_body(mut d: Desk, mut c: Call) needs { Host } fails { gateway.auth.Refusal, Unavailable, Left } {
@@ -400,13 +428,14 @@ priv fn write_access(mut d: Desk, c: Call, status: u16) needs { Host } {
     let _ = try std.sys.Stdio.write_out(line)
 }
 
-/// What a request gives back when its answer is out or its client is gone: its place among the running ones, and the slots
-/// of its organization. That happens by itself after the handler; one that still has work to do then does it earlier, as
+/// What a request gives back when its answer is out or its client is gone: its place among the running ones, the slots
+/// of its organization, and its body among those that count. That happens by itself after the handler; one that still has work to do then does it earlier, as
 /// TypeScript waits only for the end of the answer.
 pub fn give_back(mut d: Desk, waits: bool) needs { Host } {
     let world = d.world
-    let (was_counted, slots) = d.world.seats[d.seat].held.with { mut h => (std.mem.replace(mut h.is_counted, false), std.mem.replace(mut h.slots, [])) }
+    let (was_counted, slots, size) = d.world.seats[d.seat].held.with { mut h => (std.mem.replace(mut h.is_counted, false), std.mem.replace(mut h.slots, []), std.mem.take(mut h.size)) }
     if was_counted { world.count_out() }
+    if size is .Some(known) { for event in known.over(!d.client.is_gone) { count(d, event) } }
     if slots.is_empty() { return }
     // A place nobody gives back is taken for half an hour, so a Redis that is away for a moment is asked again.
     if !waits || (try redis_batch_within(mut d, slots, 1_000)).is_err() { later(d, .Redis(slots)) }

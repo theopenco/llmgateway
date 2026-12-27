@@ -24,10 +24,18 @@ priv fn name_of(text: str) -> gateway.metrics.Name fails { Unreadable } {
         "video_hash_videos_total" => .Videos,
         "image_hash_rows_total" => .ImageRows,
         "gateway_inflight_requests" => .Inflight,
+        "gateway_request_body_bytes" => .Bodies,
+        "gateway_request_body_inflight_bytes" => .BodiesInflight,
         "gateway_spend_holds_active" => .HoldsActive,
         "image_hash_queue_depth" => .ImageQueue,
         _ => fail Unreadable {},
     }
+}
+
+priv fn values_of(event: std.json.DocNode) -> str {
+    let values: str = ""
+    if event.get("values") is .Some(list) { for i in 0..list.len() { if list.at(i) is .Some(value) { values = if i == 0 { value.as_str() ?? "" } else { gateway.metrics.all_of([values, value.as_str() ?? ""]) } } } }
+    values
 }
 
 priv fn replay(mut m: gateway.metrics.Registry, event: std.json.DocNode) fails { Unreadable } {
@@ -45,11 +53,8 @@ priv fn replay(mut m: gateway.metrics.Registry, event: std.json.DocNode) fails {
             reasoning: number(event, "reasoningTokens") ?? 0.0
             cached: number(event, "cachedTokens") ?? 0.0
         }),
-        "add" => {
-            let values: str = ""
-            if event.get("values") is .Some(list) { for i in 0..list.len() { if list.at(i) is .Some(value) { values = if i == 0 { value.as_str() ?? "" } else { gateway.metrics.all_of([values, value.as_str() ?? ""]) } } } }
-            m.add(name_of(text(event, "name"))?, values, number(event, "by") ?? 0.0)
-        },
+        "add" => m.add(name_of(text(event, "name"))?, values_of(event), number(event, "by") ?? 0.0),
+        "observe" => m.observe(name_of(text(event, "name"))?, values_of(event), number(event, "value") ?? 0.0),
         "set" => m.set(name_of(text(event, "name"))?, number(event, "value") ?? 0.0),
         _ => gateway.metrics.note_pool(mut m, gateway.metrics.Pool {
             open: (number(event, "total") ?? 0.0).to_u64()

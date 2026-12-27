@@ -51,9 +51,9 @@ pub fn park(mut d: Desk, mut c: Call, session: str, api_key: str, bearer: str, l
         h.streams.insert(session.clone(), Parked { api_key: api_key.clone(), bearer: bearer.clone(), serial: h.serial, is_bare: c.is_bare })
         h.serial
     }
-    let Handed { fd, reactor, rx, is_counted, slots } = take(mut d)
+    let Handed { fd, reactor, rx, is_counted, slots, size } = take(mut d)
     let role = Role.Parked { serial, session: session.clone() }
-    let _ = d.world.passages.send(Passage { role, client: Client { fd, reactor, rx }, is_counted, slots, is_kept: c.is_kept, is_chunked: true, res: nowhere() })
+    let _ = d.world.passages.send(Passage { role, client: Client { fd, reactor, rx }, is_counted, slots, size, is_kept: c.is_kept, is_chunked: true, res: nowhere() })
     ring_ferry(d)
 }
 

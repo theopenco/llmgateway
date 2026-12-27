@@ -20,6 +20,8 @@ pub struct Ride {
     pub is_counted: bool,
     /// The commands that give its organization back the slots it has.
     pub slots: Vec<Vec<str>> = [],
+    /// How large its body is, see [[gateway.body_count]].
+    pub size: Option<gateway.body_count.Size> = .None,
     /// Header lines the answer gets whatever it is.
     pub lines: str,
     /// The chat as an HTTP request.
@@ -75,7 +77,7 @@ pub struct Again {
 
 /// Takes the client in and asks for its chat.
 pub fn begin(mut r: gateway.server.Reactor, move ride: Ride) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
-    let Ride { fd, rx, is_kept, is_gone, is_counted, slots, lines, request, inner, surface, trace, root, behind } = move ride
+    let Ride { fd, rx, is_kept, is_gone, is_counted, slots, size, lines, request, inner, surface, trace, root, behind } = move ride
     if is_counted {
         // The other reactors have been told of it by the thread.
         r.running += 1
@@ -84,6 +86,7 @@ pub fn begin(mut r: gateway.server.Reactor, move ride: Ride) needs { std.sys.Net
     let .Some(c) = gateway.server.adopt(mut r, fd) else {
         if is_counted { r.running -= 1 }
         for command in slots { gateway.chat.send(mut r, command.clone()) }
+        if size is .Some(known) { for event in move known.over(false) { r.counted.push(event) } }
         return
     }
     r.conns[c].rx = rx
@@ -93,6 +96,7 @@ pub fn begin(mut r: gateway.server.Reactor, move ride: Ride) needs { std.sys.Net
     r.flights[o].mode = .Ride
     r.flights[o].is_counted = is_counted
     r.flights[o].slots = slots
+    r.flights[o].size = size
     r.flights[o].trace = trace
     r.flights[o].root = root
     let is_detached = inner.is_detached

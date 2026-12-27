@@ -39,6 +39,8 @@ pub struct Flight {
     pub is_hop_lost: bool = false,
     /// The commands that give an organization back the slots a request had at the desk, see [[gateway.ride]].
     pub slots: Vec<Vec<str>> = [],
+    /// How large its body is, for as long as that counts.
+    pub size: Option<gateway.body_count.Size> = .None,
     /// What its answer says to browsers.
     pub marks: gateway.gates.Marks = gateway.gates.Marks {},
     /// What the content filter calls the request while it is at it, and whether the request waits for the verdict.
@@ -270,6 +272,7 @@ pub fn leave_behind(mut r: gateway.server.Reactor, f: u64) {
 
 priv fn retire(mut r: gateway.server.Reactor, f: u64) {
     if !r.flights[f].live { return }
+    gateway.body_count.end(mut r, f, true)
     leave_behind(mut r, f)
     r.flights[f].live = false
     for command in std.mem.take(mut r.flights[f].slots) { gateway.chat.send(mut r, command.clone()) }
@@ -349,6 +352,7 @@ pub fn upstream_failed(mut r: gateway.server.Reactor, f: u64, cause: gateway.fai
 pub fn client_gone(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     r.flights[f].conn = gateway.server.NONE
     uncount(mut r, f)
+    gateway.body_count.end(mut r, f, false)
     if r.flights[f].is_over {
         end(mut r, f)
         return

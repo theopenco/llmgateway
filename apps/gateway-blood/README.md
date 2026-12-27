@@ -222,7 +222,8 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
   same moment in different ones.
 - Budget periods are those of UTC, not of the process's time zone. So is the day a plan renews on in a refusal, which
   is always written the American way.
-- `chat_completion_*` and the other metrics are those of TypeScript, without what Node.js says about itself.
+- `chat_completion_*` and the other metrics are those of TypeScript, without what Node.js says about its heap and its garbage
+  collector (`nodejs_*`, `gateway_request_body_uncollected_bytes`). `process_resident_memory_bytes` has a number on Linux only.
 - Every `/health/deep` asks Redis and Postgres itself. In TypeScript those that run at the same time share one ping.
 - A process that is stopping says `Connection: close`. Its realtime sessions end as in TypeScript.
 - Messages of a realtime session to its provider are never compressed. A provider may agree to compression, and what it sends

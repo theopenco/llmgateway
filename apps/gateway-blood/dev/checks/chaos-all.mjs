@@ -56,8 +56,9 @@ const gateway = await startGateway(values.gateway, db.url);
 /** What each port of a rude client asked, for when its connection is left over. */
 const callers = new Map();
 const told = (requests) =>
-	requests?.map(({ kind, names }) => `${kind} ${names}`).join(", ") ??
-	"somebody";
+	requests
+		? `${requests.map(({ kind, names }) => `${kind} ${names}`).join(", ")} (${requests.left ?? "stayed"})`
+		: "somebody";
 
 /** Everything that was asked, to find out who left a slot behind. */
 const history = [];
@@ -179,10 +180,12 @@ async function rudeClient() {
 		if (chance.chance(0.2)) {
 			await sleep(int(80));
 			count("clients that left early");
-			// macOS loses some resets, and like Node.js the gateway waits for the rest of a request for minutes.
-			isInside || chance.chance(0.5)
-				? socket.destroy()
-				: socket.resetAndDestroy();
+			// macOS loses some resets that come in the middle of a body, and like Node.js the gateway waits for the rest for minutes.
+			const isSent =
+				!isInside && requests.every(({ body }) => (body?.length ?? 0) < 65_536);
+			const resets = isSent && chance.chance(0.5);
+			requests.left = `${resets ? "reset" : "closed"} with ${socket.writableLength} bytes unsent`;
+			resets ? socket.resetAndDestroy() : socket.destroy();
 		} else if (chance.chance(0.05)) {
 			socket.end();
 			await Promise.race([sleep(2000), closed]);

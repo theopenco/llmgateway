@@ -6,7 +6,7 @@ import { writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 import { connectDatabase, SECRET, seed, token } from "./lib/seed.mjs";
 import {
@@ -107,6 +107,9 @@ function standIns() {
 				return;
 			}
 			const said = String(body.messages?.at(-1).content ?? "");
+			if (said.startsWith("wait")) {
+				await pause(800);
+			}
 			if (said.startsWith("fail")) {
 				json(Number(said.split(" ")[1]), {
 					error: { message: "no", type: "t" },
@@ -149,17 +152,26 @@ function standIns() {
 
 const ask = (
 	target,
-	{ body, port = PORTS.gateway, method, tenant = "t01", headers = {} } = {},
+	{
+		body,
+		raw,
+		port = PORTS.gateway,
+		method,
+		tenant = "t01",
+		headers = {},
+		leavesAfter,
+		isUnsent = false,
+	} = {},
 ) =>
 	new Promise((resolve) => {
 		const request = http.request(
 			{
 				...{ host: "127.0.0.1", port, path: target, agent: false },
-				method: method ?? (body ? "POST" : "GET"),
+				method: method ?? (body || raw ? "POST" : "GET"),
 				headers: {
 					"x-forwarded-for": "203.0.113.7",
 					"user-agent": "observer/1",
-					...(body && {
+					...((body || raw) && {
 						"content-type": "application/json",
 						authorization: `Bearer ${token(tenant)}`,
 					}),
@@ -178,7 +190,16 @@ const ask = (
 			},
 		);
 		request.on("error", () => resolve({ status: 0, headers: {}, text: "" }));
-		request.end(body && JSON.stringify(body));
+		if (leavesAfter !== undefined) {
+			setTimeout(() => request.destroy(), leavesAfter);
+		}
+		if (isUnsent) {
+			// The head says how much would come, and that is all.
+			request.on("response", (res) => res.on("end", () => request.destroy()));
+			request.flushHeaders();
+			return;
+		}
+		request.end(raw ?? (body && JSON.stringify(body)));
 	});
 
 const chat = (content, more = {}) => ({
@@ -284,8 +305,159 @@ const ASKED = {
 	],
 };
 
+const MANY_WORDS = "word ".repeat(30_000);
+const NOBODY = { authorization: "Bearer nobody" };
+const packed = (body) => gzipSync(JSON.stringify(body));
+const form = (name) =>
+	[
+		"--b",
+		`content-disposition: form-data; name="${name}"`,
+		"",
+		"batch",
+		"--b",
+		'content-disposition: form-data; name="file"; filename="a.jsonl"',
+		"content-type: application/jsonl",
+		"",
+		"{}",
+		"--b--",
+		"",
+	].join("\r\n");
+/** Requests whose bodies count, or do not: by what, and how large they are. */
+const BODIES = Object.fromEntries(
+	[
+		["chat", "/v1/chat/completions", chat],
+		[
+			"message",
+			"/v1/messages",
+			(content) => ({ ...chat(content), max_tokens: 20 }),
+		],
+		[
+			"response",
+			"/v1/responses",
+			(input) => ({ model: "openai/gpt-4o-mini", input }),
+		],
+		[
+			"embedding",
+			"/v1/embeddings",
+			(input) => ({ model: "openai/text-embedding-3-small", input }),
+		],
+	].flatMap(([kind, target, of]) =>
+		Object.entries({
+			short: { body: of("hi") },
+			long: { body: of(MANY_WORDS) },
+			"long without a key": { body: of(MANY_WORDS), headers: NOBODY },
+			"short without a key": { body: of("hi"), headers: NOBODY },
+			packed: {
+				raw: packed(of(MANY_WORDS)),
+				headers: { "content-encoding": "gzip" },
+			},
+			"packed very tightly": {
+				raw: packed(of(MANY_WORDS.repeat(12))),
+				headers: { "content-encoding": "gzip" },
+			},
+			"packed without a key": {
+				raw: packed(of("hi")),
+				headers: { "content-encoding": "gzip", ...NOBODY },
+			},
+			"not packed at all": {
+				raw: "nonsense",
+				headers: { "content-encoding": "gzip" },
+			},
+			"packed strangely": {
+				raw: "nonsense",
+				headers: { "content-encoding": "lzma" },
+			},
+			"in chunks": {
+				body: of("hi"),
+				headers: { "transfer-encoding": "chunked" },
+			},
+			"long and in chunks": {
+				body: of(MANY_WORDS),
+				headers: { "transfer-encoding": "chunked" },
+			},
+			"packed and in chunks": {
+				raw: packed(of("hi")),
+				headers: { "content-encoding": "gzip", "transfer-encoding": "chunked" },
+			},
+			"too long": {
+				raw: "x",
+				isUnsent: true,
+				headers: { "content-length": String(100 * 1024 * 1024 + 1) },
+			},
+			"of another type": {
+				raw: "hi",
+				headers: { "content-type": "text/plain" },
+			},
+			"no JSON": { raw: "{" },
+			empty: {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"content-length": "0",
+					authorization: `Bearer ${token("t01")}`,
+				},
+			},
+			"given up": { body: of("wait"), leavesAfter: 300 },
+		}).map(([how, options]) => [`${kind} ${how}`, [target, options]]),
+	),
+);
+/** What there is to work on while a request waits for its answer. */
+const meanwhile = (target, options) => async () => {
+	const waiting = ask(target, options);
+	await pause(400);
+	const { text } = await ask("/metrics", { port: PORTS.metrics });
+	await waiting;
+	await pause(100);
+	return {
+		status: 200,
+		headers: {},
+		text: text
+			.split("\n")
+			.filter((line) => line.startsWith("gateway_request_body_inflight_bytes"))
+			.join("\n"),
+	};
+};
+const COUNTED = {
+	...BODIES,
+	"a file": [
+		"/v1/files",
+		{
+			raw: form("purpose"),
+			headers: { "content-type": "multipart/form-data; boundary=b" },
+		},
+	],
+	"a form without a file": [
+		"/v1/audio/transcriptions",
+		{
+			raw: form("model"),
+			headers: { "content-type": "multipart/form-data; boundary=b" },
+		},
+	],
+	"nothing there": ["/v1/nothing", { body: { a: 1 } }],
+	"a body to delete with": [
+		"/v1/conversations/conv_1",
+		{ method: "DELETE", body: { a: 1 } },
+	],
+	"a body to look with": ["/v1/models", { method: "GET", raw: "{}" }],
+	"a NUL in the address": ["/v1/chat/completions%00", { body: chat("hi") }],
+	"while a chat waits": meanwhile("/v1/chat/completions", {
+		body: chat("wait"),
+	}),
+	"while a stream waits": meanwhile("/v1/chat/completions", {
+		body: chat("wait", { stream: true }),
+	}),
+	"while a message waits": meanwhile("/v1/messages", {
+		body: { ...chat("wait"), max_tokens: 20 },
+	}),
+	"while a packed chat waits": meanwhile("/v1/chat/completions", {
+		raw: packed(chat(`wait ${MANY_WORDS}`)),
+		headers: { "content-encoding": "gzip" },
+	}),
+};
+
 const CASES = {
 	"every trace": { asked: ASKED },
+	"bodies of requests": { env: { OTEL_SAMPLE_RATE: "0" }, asked: COUNTED },
 	"only errors": {
 		env: { OTEL_SAMPLE_RATE: "0", OTEL_ERROR_SAMPLE_RATE: "1" },
 		asked: ASKED,
@@ -413,15 +585,21 @@ function told({ answers, seen, written }, refuses) {
 	// TypeScript gives a hold back a few times, and says so when its process ends before that.
 	refused.delete("50 Giving up releasing spend hold; its lease will expire");
 	lines.push(...refused);
+	// What Node.js says about itself, among it which bodies wait for its garbage collector.
 	const metrics = (answers.metrics?.text ?? "")
 		.split("\n")
 		.filter(
 			(line) =>
 				line !== "" &&
-				!/_seconds_(?:sum|bucket)|_ttft_ms_(?:sum|bucket)|db_pool|gateway_blood_forwards/.test(
+				!/_seconds_(?:sum|bucket)|_ttft_ms_(?:sum|bucket)|db_pool|gateway_blood_forwards|nodejs_|process_resident|body_uncollected/.test(
 					line,
 				),
 		);
+	for (const [name, answer] of Object.entries(answers)) {
+		if (name.startsWith("while ")) {
+			metrics.push(`${name}: ${answer.text}`);
+		}
+	}
 	const spans = seen.batches.flatMap(({ body }) => body.spans);
 	const names = new Map(
 		spans.map((span) => [span.spanId, span.displayName.value]),
@@ -541,8 +719,10 @@ async function play({ env = {}, asked, refuses, rest = 0 }, side, url, redis) {
 		if (refuses) {
 			await redis.acl("SETUSER", "default", ...refuses);
 		}
-		for (const [name, [target, options]] of Object.entries(asked)) {
-			answers[name] = await ask(target, options);
+		for (const [name, what] of Object.entries(asked)) {
+			answers[name] = await (typeof what === "function"
+				? what()
+				: ask(...what));
 			await pause(50);
 		}
 		await pause(300 + rest);

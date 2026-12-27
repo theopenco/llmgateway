@@ -74,8 +74,9 @@ pub fn broken_stream(mut r: gateway.server.Reactor, c: gateway.chat.Chat, messag
     tell(mut r, c, line.text("unifiedFinishReason", gateway.log_entry.unified_finish_reason("upstream_error", provider)))
 }
 
-/// The body is no chat. `issues` is what is wrong with its shape as JSON, empty when it is no JSON.
+/// The body is no chat. `issues` is what is wrong with its shape as JSON.
 pub fn malformed(mut r: gateway.server.Reactor, c: gateway.chat.Chat, issues: str) {
-    let line = if issues.is_empty() { gateway.journal.warn("Invalid chat completions JSON") } else { gateway.journal.warn("Invalid chat completions request").json("issues", issues) }
+    let line = gateway.journal.warn("Invalid chat completions request")
+    if !issues.is_empty() { line = line.json("issues", issues) }
     tell(mut r, c, line.text("path", "/v1/chat/completions").text("method", "POST"))
 }
