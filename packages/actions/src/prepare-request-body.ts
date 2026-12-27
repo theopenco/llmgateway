@@ -5768,6 +5768,7 @@ export async function prepareRequestBody(
 				userPlan,
 				undefined,
 				usedProvider,
+				usesGoogleInteractions,
 			);
 
 			// Transform tools from OpenAI format to Google format

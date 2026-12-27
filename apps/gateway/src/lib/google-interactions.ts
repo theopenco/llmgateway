@@ -76,9 +76,31 @@ export async function fetchChatProvider(
 			init,
 		);
 	}
+	// Read only when the caller reads, so a broken body fails there and not as a
+	// failed request, which would be sent again.
+	const body = response.body;
 	return new Response(
-		JSON.stringify(
-			fromGoogleInteraction((await response.json()) as Record<string, unknown>),
+		new ReadableStream<Uint8Array>(
+			{
+				async pull(controller) {
+					const interaction = (await response.json()) as Record<
+						string,
+						unknown
+					>;
+					controller.enqueue(
+						new TextEncoder().encode(
+							JSON.stringify(fromGoogleInteraction(interaction)),
+						),
+					);
+					controller.close();
+				},
+				async cancel(reason) {
+					if (!body.locked) {
+						await body.cancel(reason);
+					}
+				},
+			},
+			{ highWaterMark: 0 },
 		),
 		init,
 	);

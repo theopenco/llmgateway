@@ -245,6 +245,8 @@ interface GooglePart {
 			result: unknown;
 		};
 	};
+	/** Only set for the Interactions API, which pairs results with calls by id. */
+	callId?: string;
 	/** Only set for the Interactions API, see `loads_tools`. */
 	loadsTools?: string[];
 }
@@ -300,6 +302,7 @@ export async function transformGoogleMessages(
 	// Map of tool_call IDs to their thought signatures (retrieved from cache at gateway level)
 	thoughtSignatureCache?: Map<string, string>,
 	providerId?: ProviderId | string,
+	forInteractions = false,
 ): Promise<GoogleMessageExtended[]> {
 	const result: GoogleMessageExtended[] = [];
 	// Gemini matches a functionResponse to its functionCall by name, while an
@@ -335,6 +338,7 @@ export async function transformGoogleMessages(
 				? m.content.filter(isImageUrlContent)
 				: [];
 			const functionResponsePart: GooglePart = {
+				...(forInteractions && { callId: m.tool_call_id }),
 				functionResponse: {
 					name:
 						(m.tool_call_id && toolCallNames.get(m.tool_call_id)) ||
@@ -412,6 +416,7 @@ export async function transformGoogleMessages(
 						args = {};
 					}
 					const functionCallPart: GooglePart = {
+						...(forInteractions && { callId: toolCall.id }),
 						functionCall: {
 							name: toolCall.function.name,
 							args,

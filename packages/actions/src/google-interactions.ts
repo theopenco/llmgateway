@@ -25,6 +25,8 @@ interface GeneratePart {
 	inline_data?: { mime_type: string; data: string };
 	functionCall?: { name: string; args: Record<string, unknown> };
 	functionResponse?: { name: string; response: { result: unknown } };
+	/** The client's id of a call, or of the call a result answers. */
+	callId?: string;
 	/** Tools that become available after this part. */
 	loadsTools?: string[];
 }
@@ -99,10 +101,12 @@ function toResultContent(result: unknown): Record<string, unknown>[] {
 	return [{ type: "text", text: JSON.stringify(result ?? "") }];
 }
 
+const TURN_INPUT_STEPS = new Set(["user_input", "system_input"]);
+
 /**
  * Builds the `input` steps. A tool added after a tool result is declared inside
- * that result, and one added between turns in a `system_input` step, which
- * Google accepts only right before a user step and never next to a tool result.
+ * that result, any other one in a `system_input` step: Google accepts one per
+ * turn, right before a user step, and none in a turn with a tool result.
  * Tools with no such place are left out of `placed`.
  */
 function toSteps(
@@ -111,20 +115,40 @@ function toSteps(
 ): { steps: InteractionStep[]; placed: Set<string> } {
 	const steps: InteractionStep[] = [];
 	const placed = new Set<string>();
+	// Tools added after a model turn, for the user step that follows.
 	let pending: string[] = [];
-	// Google pairs results with calls by id; the parts only carry the name.
-	const openCalls: Array<{ id: string; name: string }> = [];
+	const openCalls: Array<{ id: string; callId?: string; name: string }> = [];
 	let callCount = 0;
 
-	const declare = (into: Record<string, unknown>[]) => {
-		for (const name of pending) {
+	const declare = (names: string[], into: Record<string, unknown>[]) => {
+		for (const name of names) {
 			const declaration = declarations.get(name);
 			if (declaration && !placed.has(name)) {
 				into.push(declaration);
 				placed.add(name);
 			}
 		}
-		pending = [];
+	};
+	/** Declares tools for the turn whose last step so far is a user step. */
+	const declareInTurn = (names: string[]) => {
+		const userIndex = steps.length - 1;
+		let index = userIndex;
+		while (index >= 0 && TURN_INPUT_STEPS.has(steps[index]!.type)) {
+			if (steps[index]!.type === "system_input") {
+				declare(names, steps[index]!.added_tools);
+				return;
+			}
+			index--;
+		}
+		if (steps[index]?.type === "function_result") {
+			declare(names, steps[index]!.result);
+			return;
+		}
+		const added: Record<string, unknown>[] = [];
+		declare(names, added);
+		if (added.length > 0) {
+			steps.splice(userIndex, 0, { type: "system_input", added_tools: added });
+		}
 	};
 
 	for (const { role, parts } of contents) {
@@ -132,7 +156,13 @@ function toSteps(
 		for (const part of parts) {
 			if (part.functionResponse) {
 				const { name, response } = part.functionResponse;
-				const index = openCalls.findIndex((call) => call.name === name);
+				const byId = openCalls.findIndex(
+					(call) => part.callId !== undefined && call.callId === part.callId,
+				);
+				const index =
+					byId === -1
+						? openCalls.findIndex((call) => call.name === name)
+						: byId;
 				const [call] = index === -1 ? [] : openCalls.splice(index, 1);
 				current = {
 					type: "function_result",
@@ -148,7 +178,11 @@ function toSteps(
 				}
 				if (part.functionCall) {
 					const id = `call_${callCount++}`;
-					openCalls.push({ id, name: part.functionCall.name });
+					openCalls.push({
+						id,
+						callId: part.callId,
+						name: part.functionCall.name,
+					});
 					steps.push({
 						type: "function_call",
 						id,
@@ -168,26 +202,22 @@ function toSteps(
 				current.result.push(toContent(part));
 			} else if (part.inline_data || part.text) {
 				if (current?.type !== "user_input") {
-					const previous = steps.at(-1);
-					if (pending.length > 0 && previous?.type === "function_result") {
-						declare(previous.result);
-					} else if (pending.length > 0) {
-						const added: Record<string, unknown>[] = [];
-						declare(added);
-						if (added.length > 0) {
-							steps.push({ type: "system_input", added_tools: added });
-						}
-					}
 					current = { type: "user_input", content: [] };
 					steps.push(current);
+					declareInTurn(pending);
+					pending = [];
 				}
 				current.content.push(toContent(part));
 			}
-			if (part.loadsTools) {
+			if (!part.loadsTools) {
+				continue;
+			}
+			if (current?.type === "function_result") {
+				declare(part.loadsTools, current.result);
+			} else if (current?.type === "user_input") {
+				declareInTurn(part.loadsTools);
+			} else if (role === "model") {
 				pending.push(...part.loadsTools);
-				if (current?.type === "function_result") {
-					declare(current.result);
-				}
 			}
 		}
 	}
@@ -290,19 +320,16 @@ function toUsageMetadata(
 	};
 }
 
-/** Calls and finished answers are both `STOP` in `generateContent`. */
-function toFinishReason(status: string | undefined): string {
-	switch (status) {
-		case "completed":
-		case "requires_action":
-			return "STOP";
-		case "incomplete":
-		case "requires_continuation":
-			return "MAX_TOKENS";
-		default:
-			return "OTHER";
-	}
-}
+/**
+ * Calls and finished answers are both `STOP` in `generateContent`. Every status
+ * without a finish reason here is a failure.
+ */
+const FINISH_REASONS: Record<string, string | undefined> = {
+	completed: "STOP",
+	requires_action: "STOP",
+	incomplete: "MAX_TOKENS",
+	requires_continuation: "MAX_TOKENS",
+};
 
 /** Puts a thought's signature on the part it led to, as `generateContent` does. */
 function createPartBuilder() {
@@ -326,6 +353,11 @@ function createPartBuilder() {
 
 /** Translates a finished interaction into a `generateContent` answer. */
 export function fromGoogleInteraction(interaction: Record<string, any>) {
+	const finishReason = FINISH_REASONS[interaction.status];
+	if (!finishReason) {
+		// An empty answer is handled as an upstream failure and not billed.
+		return { candidates: [], modelVersion: interaction.model };
+	}
 	const builder = createPartBuilder();
 	const parts = (interaction.steps ?? []).flatMap((step: InteractionStep) => {
 		switch (step.type) {
@@ -358,7 +390,7 @@ export function fromGoogleInteraction(interaction: Record<string, any>) {
 			{
 				index: 0,
 				content: { role: "model", parts: [...parts, ...builder.flush()] },
-				finishReason: toFinishReason(interaction.status),
+				finishReason,
 			},
 		],
 		usageMetadata: toUsageMetadata(interaction.usage, interaction.service_tier),
@@ -432,9 +464,21 @@ export function createGoogleInteractionStreamConverter(responseId: string) {
 					service_tier: tier,
 					model,
 				} = event.interaction ?? {};
+				const finishReason = FINISH_REASONS[status];
+				if (!finishReason) {
+					const { message, code } = event.interaction?.errors?.[0] ?? {};
+					return [
+						{
+							error: {
+								message: message ?? `The interaction ended as ${status}`,
+								code: code ?? "upstream_error",
+							},
+						},
+					];
+				}
 				return [
 					{
-						...chunk(builder.flush(), { finishReason: toFinishReason(status) }),
+						...chunk(builder.flush(), { finishReason }),
 						usageMetadata: toUsageMetadata(usage, tier),
 						modelVersion: model,
 					},

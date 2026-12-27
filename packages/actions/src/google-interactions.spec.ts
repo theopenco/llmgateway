@@ -137,11 +137,72 @@ describe("Google Interactions requests", () => {
 		expect(body.input[2].added_tools).toEqual([declaration("lookup")]);
 	});
 
+	it("adds every tool of a turn in one step", async () => {
+		const body = await prepare([
+			{ role: "assistant", content: "Hello", loads_tools: ["lookup"] },
+			{ role: "user", content: "a", loads_tools: ["load_skill"] },
+			{ role: "user", content: "b" },
+		]);
+		expect(body.input.map((step: any) => step.type)).toEqual([
+			"model_output",
+			"system_input",
+			"user_input",
+			"user_input",
+		]);
+		expect(body.input[1].added_tools).toEqual([
+			declaration("lookup"),
+			declaration("load_skill"),
+		]);
+		expect(body.tools).toBeUndefined();
+	});
+
+	it("uses the tool result of a turn that has one", async () => {
+		const body = await prepare([
+			{ role: "user", content: "Load it." },
+			{
+				role: "assistant",
+				content: null,
+				tool_calls: [call("a", "load_skill")],
+			},
+			{ role: "tool", tool_call_id: "a", content: "ok" },
+			{ role: "user", content: "a" },
+			{ role: "user", content: "b", loads_tools: ["lookup"] },
+		]);
+		expect(body.input.some((step: any) => step.type === "system_input")).toBe(
+			false,
+		);
+		expect(
+			body.input.find((step: any) => step.type === "function_result").result,
+		).toEqual([{ type: "text", text: "ok" }, declaration("lookup")]);
+	});
+
+	it("pairs results with calls of the same tool by id", async () => {
+		const body = await prepare([
+			{ role: "user", content: "Go" },
+			{
+				role: "assistant",
+				content: null,
+				tool_calls: [call("a", "lookup"), call("b", "lookup")],
+			},
+			{ role: "tool", tool_call_id: "b", content: "B" },
+			{ role: "tool", tool_call_id: "a", content: "A" },
+		]);
+		expect(
+			body.input
+				.filter((step: any) => step.type === "function_result")
+				.map((step: any) => [step.call_id, step.result[0].text]),
+		).toEqual([
+			["call_1", "B"],
+			["call_0", "A"],
+		]);
+	});
+
 	it("declares a tool up front when it has no place", async () => {
 		const body = await prepare([
-			{ role: "user", content: "Hi", loads_tools: ["lookup"] },
+			{ role: "user", content: "Hi" },
+			{ role: "assistant", content: "Hello", loads_tools: ["lookup"] },
 		]);
-		expect(body.input).toHaveLength(1);
+		expect(body.input).toHaveLength(2);
 		expect(body.tools).toEqual([
 			declaration("load_skill"),
 			declaration("lookup"),
@@ -245,6 +306,28 @@ describe("Google Interactions answers", () => {
 		expect(fromGoogleInteraction({ status: "incomplete" })).toMatchObject({
 			candidates: [{ content: { parts: [] }, finishReason: "MAX_TOKENS" }],
 		});
+	});
+
+	it("does not report a failed interaction as an answer", () => {
+		expect(
+			fromGoogleInteraction({
+				status: "failed",
+				steps: [{ type: "model_output", content: [{ text: "par" }] }],
+			}),
+		).toEqual({ candidates: [] });
+		expect(
+			createGoogleInteractionStreamConverter("resp")({
+				event_type: "interaction.completed",
+				interaction: { status: "failed" },
+			}),
+		).toEqual([
+			{
+				error: {
+					message: "The interaction ended as failed",
+					code: "upstream_error",
+				},
+			},
+		]);
 	});
 
 	it("translates a stream", () => {
