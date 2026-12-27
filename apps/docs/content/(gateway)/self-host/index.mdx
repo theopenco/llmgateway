@@ -334,10 +334,10 @@ them on: an older worker fails batch requests that should wait.
   every unverified account. Monitoring refuses nothing and logs
   `Action of an unverified account` with the user ID, organization ID, method
   and route.
-- **Requests on their existing API keys**: refuses model requests on keys an
-  unverified account created, or only logs them with the key's organization ID,
-  once per realtime session.
-  A key keeps working when an owner of its organization is verified.
+- **Requests on their existing API keys and in the Lounge**: refuses model
+  requests on keys an unverified account created, and its requests in the Lounge,
+  or only logs them with the key's organization ID, once per realtime session.
+  This measure lets both through when an owner of the organization is verified.
   The gateway picks up a changed setting within a minute. From then on an open
   realtime session ends at its next response, a GPT-Live one within about five
   seconds.

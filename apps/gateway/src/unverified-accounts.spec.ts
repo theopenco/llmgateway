@@ -348,6 +348,54 @@ describe("model requests on keys of an unverified account", () => {
 		}
 	});
 
+	test("the key measure alone covers the Lounge key until its member verifies", async () => {
+		const setting = { unverifiedActions: "off", unverifiedKeys: "enforce" };
+		await setSetting(setting);
+		await expectRefused(await complete("playground"));
+
+		await db
+			.update(tables.user)
+			.set({ emailVerified: true })
+			.where(eq(tables.user.id, "user-id"));
+		await vi.waitFor(
+			async () => expect((await complete("playground")).status).toBe(200),
+			{ timeout: 10_000, interval: 500 },
+		);
+	});
+
+	test("the key measure alone leaves the Lounge key to a verified owner", async () => {
+		await db.insert(tables.user).values({
+			id: "owner",
+			name: "Owner",
+			email: "owner@example.com",
+			emailVerified: true,
+		});
+		const setting = { unverifiedActions: "off", unverifiedKeys: "enforce" };
+		await setSetting(setting);
+		await expectRefused(await complete("playground"));
+
+		await db.insert(tables.userOrganization).values({
+			id: "owner-membership",
+			userId: "owner",
+			organizationId: "org-id",
+			role: "owner",
+		});
+		await setSetting(setting);
+		expect((await complete("playground")).status).toBe(200);
+	});
+
+	test("monitoring keys alone lets the Lounge key through and logs it", async () => {
+		await setSetting({ unverifiedActions: "off", unverifiedKeys: "monitor" });
+		const warn = vi.spyOn(logger, "warn");
+		expect((await complete("playground")).status).toBe(200);
+		expect(warn).toHaveBeenCalledWith("API key of an unverified account used", {
+			apiKeyId: "playground-key",
+			organizationId: "org-id",
+			refused: false,
+			path: "/v1/chat/completions",
+		});
+	});
+
 	test("monitoring keys names the organization that owns them", async () => {
 		await setSetting({ unverifiedKeys: "monitor" });
 		const warn = vi.spyOn(logger, "warn");
