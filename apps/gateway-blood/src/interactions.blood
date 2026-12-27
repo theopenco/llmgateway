@@ -18,10 +18,10 @@ pub fn takes(req: gateway.types.ChatRequest, route: gateway.types.Route) -> bool
 pub fn path_of(path: str) -> str {
     let mark = path.find("?") catch { std.NotFound { .. } => path.len() }
     let out = std.bytes.Bytes.with_capacity(path.len())
-    out.push_str(place_of(path[..mark]))
+    out.push_str(place_of(path[..mark].clone()))
     if mark == path.len() { return out.into_str_lossy() }
     let first = true
-    for pair in path[(mark + 1)..].split("&") {
+    for pair in path[(mark + 1)..].clone().split("&") {
         if pair.is_empty() { continue }
         let middle = pair.find("=") catch { std.NotFound { .. } => pair.len() }
         let name = decoded(pair[..middle])
@@ -39,7 +39,7 @@ pub fn path_of(path: str) -> str {
 priv fn place_of(path: str) -> str {
     let slash = path.len()
     while slash > 0 && path.byte(slash - 1) != '/' { slash -= 1 }
-    if slash == 0 || slash == path.len() || !path[..slash].ends_with("/models/") { return path.to_owned() }
+    if slash == 0 || slash == path.len() || !path[..slash].ends_with("/models/") { return path.clone() }
     "${path[..(slash - "/models/".len())]}/interactions"
 }
 
@@ -333,7 +333,7 @@ priv fn result_step(response: std.json.DocNode, part: std.json.DocNode, mut open
         step.json.push_str("\"call_")
         step.json.push_u64(open[at].id)
         step.json.push_byte('"')
-        let _ = open.remove(at)
+        let _ = try open.remove(at)
     } else {
         gateway.js.push_str(mut step.json, name)
     }
@@ -431,8 +431,7 @@ priv fn push_safety(mut out: std.bytes.Bytes, settings: std.json.DocNode) {
         out.push_str(if first { "{\"type\":" } else { ",{\"type\":" })
         first = false
         let category = text_under(setting, "category")
-        let prefix = "HARM_CATEGORY_"
-        gateway.js.push_str(mut out, std.text.lower(if category.starts_with(prefix) { category[prefix.len()..] } else { category }))
+        gateway.js.push_str(mut out, std.text.lower(category.replace("HARM_CATEGORY_", "")))
         out.push_str(",\"threshold\":")
         gateway.js.push_str(mut out, std.text.lower(text_under(setting, "threshold")))
         out.push_byte('}')

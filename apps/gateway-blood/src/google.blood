@@ -230,8 +230,7 @@ priv const UNSIGNED: str = "skip_thought_signature_validator"
 
 /// Appends the request body.
 pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {
-    let interacts = gateway.interactions.takes(req, route)
-    if !interacts { return push_generation(mut out, req, route, with, false) }
+    if !gateway.interactions.takes(req, route) { return push_generation(mut out, req, route, with, false) }
     let body = std.bytes.Bytes.with_capacity(req.messages_json.len() + 1024)
     push_generation(mut body, req, route, with, true)
     gateway.interactions.push_body(mut out, body, if with.model == "" { route.mapping.external_id } else { with.model }, req.stream)
@@ -250,7 +249,9 @@ priv fn push_generation(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest
         has_config = push_tool_config(mut out, tools, traits, searches)
     }
     out.push_str("\"contents\":[")
-    push_contents(mut out, history(req), with.signatures, route.provider_id, is_marked)
+    let in_place = is_marked && gateway.tool_loads.goes_in_place(req, route)
+    let placed: Option<str> = if in_place { .Some(gateway.tool_loads.placed(req, .Google, with)) } else { .None }
+    push_contents(mut out, gateway.tool_loads.either(placed, history(req)), with.signatures, route.provider_id, is_marked, in_place)
     out.push_str("],")
     if searches && !has_functions { out.push_str("\"tools\":[{\"google_search\":{}}],") }
     // Gemini takes its own tools next to functions only when told so.
@@ -428,7 +429,7 @@ pub fn applied_effort(req: gateway.types.ChatRequest, route: gateway.types.Route
 @derive(Copy, Eq)
 priv enum Turn { None, User, Model }
 
-priv fn push_contents(mut out: std.bytes.Bytes, messages_json: str, signatures: Vec<Signature>, provider: str, is_marked: bool) {
+priv fn push_contents(mut out: std.bytes.Bytes, messages_json: str, signatures: Vec<Signature>, provider: str, is_marked: bool, has_loads: bool) {
     let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
     let root = doc.root()
     let open: Turn = .None
@@ -448,7 +449,7 @@ priv fn push_contents(mut out: std.bytes.Bytes, messages_json: str, signatures: 
             open_turn(mut out, mut open, .User)
             push_plain_parts(mut out, message.get("content"), provider, false)
         }
-        if is_marked { mark_loads(mut out, message, open, mut mark) }
+        if has_loads { mark_loads(mut out, message, open, mut mark) }
     }
     if open != .None { out.push_str("]}") }
 }
