@@ -403,7 +403,7 @@ app.get("/health/deep", async (c) => {
 const root = createRoute({
 	summary: "Health check",
 	description:
-		"Health check endpoint. Returns 503 after boot until Postgres and Redis have answered once, then touches no dependencies; `/health/deep` checks them on every call.",
+		"Health check endpoint. Returns 503 after boot until Postgres and Redis have answered once, and when the process is about to restart. Otherwise it touches no dependencies; `/health/deep` checks them on every call.",
 	operationId: "health",
 	method: "get",
 	path: "/",

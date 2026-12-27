@@ -235,7 +235,11 @@ const closeServer = (
 	});
 };
 
-const gracefulShutdown = async (signal: string, server: ServerType) => {
+const gracefulShutdown = async (
+	signal: string,
+	server: ServerType,
+	graceMs = shutdownGracePeriodMs,
+) => {
 	if (isShuttingDown) {
 		logger.warn("Shutdown already in progress, ignoring signal", { signal });
 		return;
@@ -247,7 +251,7 @@ const gracefulShutdown = async (signal: string, server: ServerType) => {
 	});
 	// HTTP requests keep running while realtime sessions drain, so both share
 	// one deadline instead of stacking their grace periods.
-	const drainDeadline = Date.now() + shutdownGracePeriodMs;
+	const drainDeadline = Date.now() + graceMs;
 	const remainingDrainMs = () => Math.max(0, drainDeadline - Date.now());
 
 	// Stop refreshing before the Redis connection closes below; the snapshot
@@ -383,7 +387,9 @@ startServer()
 			running: pendingWorkCount,
 			stopBeingReady: () => healthChecker.leave(),
 			isShuttingDown: () => isShuttingDown,
-			shutdown: async () => await gracefulShutdown("memory", server),
+			shutdown: async (graceMs) =>
+				await gracefulShutdown("memory", server, graceMs),
+			realtimeGraceMs: realtime ? realtimeShutdownGracePeriodMs : 0,
 		});
 
 		// Log and continue on process-level errors instead of shutting down. In an

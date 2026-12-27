@@ -9,6 +9,7 @@ import {
 	MemoryDrain,
 	memoryPercent,
 	readMemory,
+	startMemoryDrain,
 } from "./memory-drain.js";
 
 import type { MemoryDrainDependencies, MemoryReading } from "./memory-drain.js";
@@ -35,6 +36,8 @@ function processNamed(id: string, over: Partial<MemoryDrainDependencies> = {}) {
 		stopBeingReady: () => void events.push("not ready"),
 		isShuttingDown: () => false,
 		shutdown: async () => void events.push("shutdown"),
+		realtimeGraceMs: 0,
+		exit: () => void events.push("exit"),
 		wait: async (ms: number) => {
 			vi.setSystemTime(Date.now() + ms);
 		},
@@ -51,18 +54,18 @@ function processNamed(id: string, over: Partial<MemoryDrainDependencies> = {}) {
 }
 
 const LEFT = ["not ready", "shutdown"];
+const READY = "memory_drain:gateway:ready";
+const LEASE = "memory_drain:gateway:lease";
 
 describe("memory drain", () => {
 	beforeEach(async () => {
-		vi.useFakeTimers({ toFake: ["Date", "setInterval"] });
-		await redisClient.del(
-			"memory_drain:gateway:ready",
-			"memory_drain:gateway:lease",
-		);
+		vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+		await redisClient.del(READY, LEASE);
 	});
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
 		vi.useRealTimers();
 	});
 
@@ -74,15 +77,34 @@ describe("memory drain", () => {
 
 	it("is off unless a usable share is set", () => {
 		expect(getMemoryDrainConfig({})).toBeNull();
-		for (const value of ["", "0", "5", "100", "abc"]) {
+		for (const value of ["", "0", "5", "95", "100", "abc", "85%"]) {
 			expect(getMemoryDrainConfig({ MEMORY_DRAIN_PERCENT: value })).toBeNull();
 		}
 		expect(config).toMatchObject({ percent: 85, minOthersReady: 2 });
 	});
 
+	it("takes 0 as a number and ignores what is none", () => {
+		const read = (value: string) =>
+			getMemoryDrainConfig({
+				MEMORY_DRAIN_PERCENT: "85",
+				MEMORY_DRAIN_MIN_OTHERS_READY: value,
+				MEMORY_DRAIN_MIN_UPTIME_MS: value,
+				MEMORY_DRAIN_GROUP: "",
+			});
+		expect(read("0")).toMatchObject({ minOthersReady: 0, minUptimeMs: 0 });
+		for (const value of ["", "two", "-1"]) {
+			expect(read(value)).toMatchObject({
+				minOthersReady: 2,
+				minUptimeMs: 1_800_000,
+				group: "gateway",
+			});
+		}
+	});
+
 	test.each([
 		["the heap", at(90), 90],
 		["the container", at(10, 95), 95],
+		["a limit that does not hold it", at(40, 400), 40],
 		["no container limit", { ...at(40), memoryLimit: 0 }, 40],
 		["no reading", at(NaN), null],
 		["an empty heap", at(0), null],
@@ -153,29 +175,126 @@ describe("memory drain", () => {
 	it("stays without Redis", async () => {
 		await othersReady(2);
 		const full = processNamed("full");
-		vi.spyOn(redisClient, "set").mockRejectedValue(new Error("down"));
+		vi.spyOn(redisClient, "multi").mockImplementation(() => {
+			throw new Error("down");
+		});
 		await full.checks(3);
 		await expect(full.checks(1)).rejects.toThrow("down");
 		expect(full.events).toEqual([]);
 	});
 
 	test.each([
-		["until its requests are done", 50_000, 50_000],
-		["until load balancers noticed", 0, 30_000],
+		["until its requests are done", 90_000, 90_000],
+		["until load balancers noticed", 0, 60_000],
 		["no longer than allowed", Infinity, 120_000],
 	])("keeps serving %s", async (_name, busyMs, expected) => {
 		await othersReady(2);
 		const start = Date.now();
 		let end = 0;
+		let grace = 0;
 		const full = processNamed("full", {
 			running: () => (Date.now() - start < busyMs ? 1 : 0),
-			shutdown: async () => {
+			shutdown: async (graceMs) => {
 				end = Date.now();
+				grace = graceMs;
 			},
 		});
 		await full.checks(4);
+		// One time limit for both parts, not one each.
+		expect(end - start + grace).toBe(120_000);
 		expect(end - start).toBeGreaterThanOrEqual(expected);
 		expect(end - start).toBeLessThan(expected + 2000);
+	});
+
+	it("ends a shutdown that is stuck", async () => {
+		await othersReady(2);
+		const start = Date.now();
+		const full = processNamed("full", {
+			shutdown: async () => await new Promise<void>(() => {}),
+			realtimeGraceMs: 300_000,
+		});
+		await full.checks(4);
+		expect(full.events).toEqual(["not ready", "exit"]);
+		// A minute not ready, the realtime sessions, then two minutes.
+		expect(Date.now() - start).toBe(480_000);
+	});
+
+	it("leaves although Redis went silent", async () => {
+		await othersReady(2);
+		const full = processNamed("full", {
+			stopBeingReady: () => {
+				const silent = redisClient.pipeline();
+				vi.spyOn(silent, "exec").mockReturnValue(new Promise(() => {}));
+				vi.spyOn(redisClient, "pipeline").mockReturnValue(silent);
+			},
+		});
+		await full.checks(4);
+		expect(full.events).toEqual(["shutdown"]);
+	});
+
+	it("holds the lease until it ends and for a while after", async () => {
+		await othersReady(2);
+		const full = processNamed("full");
+		await full.checks(4);
+		expect(await redisClient.zscore(READY, "full")).toBeNull();
+		expect(await redisClient.pttl(LEASE)).toBeGreaterThan(4 * 60_000);
+
+		// Leaves once, even if Redis loses the lease meanwhile.
+		await redisClient.del(LEASE);
+		await othersReady(2);
+		await full.checks(8);
+		expect(full.events).toEqual(LEFT);
+		vi.advanceTimersByTime(15_000);
+		await vi.waitFor(async () => {
+			expect(await redisClient.get(LEASE)).toBe("full");
+		});
+	});
+
+	it("keeps no lease when it may not leave", async () => {
+		const full = processNamed("full");
+		await full.checks(4);
+		expect(await redisClient.exists(LEASE)).toBe(0);
+	});
+
+	it("reports a command that Redis refused", async () => {
+		await redisClient.set(READY, "not a set");
+		await expect(processNamed("full").checks(1)).rejects.toThrow("WRONGTYPE");
+	});
+
+	describe("started", () => {
+		const start = () =>
+			startMemoryDrain({
+				isReady: () => true,
+				running: () => 0,
+				stopBeingReady: () => {},
+				isShuttingDown: () => false,
+				shutdown: async () => {},
+				realtimeGraceMs: 0,
+			});
+
+		it("does nothing while off", async () => {
+			vi.stubEnv("MEMORY_DRAIN_PERCENT", "");
+			const before = vi.getTimerCount();
+			start()();
+			expect(vi.getTimerCount()).toBe(before);
+			expect(await redisClient.exists(READY)).toBe(0);
+		});
+
+		it("reports ready until it is stopped", async () => {
+			vi.stubEnv("MEMORY_DRAIN_PERCENT", "90");
+			const stop = start();
+			vi.advanceTimersByTime(15_000);
+			await vi.waitFor(async () => {
+				expect(await redisClient.zcard(READY)).toBe(1);
+			});
+			stop();
+			await vi.waitFor(async () => {
+				expect(await redisClient.zcard(READY)).toBe(0);
+			});
+			vi.advanceTimersByTime(60_000);
+			await redisClient.ping();
+			expect(await redisClient.zcard(READY)).toBe(0);
+		});
 	});
 
 	it("leaves the rest to a normal stop", async () => {

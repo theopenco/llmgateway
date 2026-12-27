@@ -104,20 +104,27 @@ For external monitoring, `/health/deep` checks Postgres and Redis and returns
 
 ### Leaving before memory runs out
 
-With `MEMORY_DRAIN_PERCENT` set, a gateway process whose V8 heap or container
-memory stays at or above that share for a minute leaves on its own: `/` answers
-503, and running and arriving requests are served until none is left or
-`SHUTDOWN_GRACE_PERIOD_MS` has passed. Then the process shuts down as on
-`SIGTERM` and exits, and the orchestrator restarts it. `/livez` answers 200
-until then. It is off by default.
+With `MEMORY_DRAIN_PERCENT` set, a gateway process leaves on its own when its V8
+heap, or its resident memory against the container limit, is at or above that
+share in four checks in a row, 15 seconds apart. `/` then answers 503, and
+running and arriving requests are served for at least a minute, until none is
+left or `SHUTDOWN_GRACE_PERIOD_MS` has passed. After that the process shuts down
+as on `SIGTERM` and exits, normally with code 0, so it needs an orchestrator that
+restarts it whatever the code. `/livez` answers 200 while requests are served. A
+shutdown that gets stuck ends with code 1 after two more minutes, or after
+`REALTIME_SHUTDOWN_GRACE_PERIOD_MS` and two minutes with realtime sessions. The
+feature is off by default.
 
 A process stays, and logs why, when it started too recently, when too few others
 are ready, or when another one is leaving or left in the last five minutes. The
 processes coordinate through Redis; without Redis none leaves.
 
+V8 ends a process before its heap reaches the limit, and on a small heap well
+before: with a limit of 500 MB at about 80%. Choose a lower share there.
+
 | Variable                        | Default   | Purpose                                                                           |
 | ------------------------------- | --------- | --------------------------------------------------------------------------------- |
-| `MEMORY_DRAIN_PERCENT`          | off       | Share of the heap limit or container memory, 50 to 99                             |
+| `MEMORY_DRAIN_PERCENT`          | off       | Share of the heap limit or container memory, 50 to 90                             |
 | `MEMORY_DRAIN_MIN_OTHERS_READY` | `2`       | Other processes that must be ready                                                |
 | `MEMORY_DRAIN_MIN_UPTIME_MS`    | `1800000` | Time a process runs before it may leave, so that it cannot restart in a loop      |
 | `MEMORY_DRAIN_GROUP`            | `gateway` | Processes that can replace each other; set one per deployment that shares a Redis |

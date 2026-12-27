@@ -23,8 +23,10 @@ const READINGS = 4;
 const READY_TTL_MS = 3 * CHECK_INTERVAL_MS;
 /** Kept through the drain and this long after it, for the replacement. */
 const LEASE_MS = 5 * 60_000;
-/** Requests keep arriving until load balancers notice. */
-const MIN_NOT_READY_MS = 30_000;
+/** Requests keep arriving until load balancers notice: three failed probes. */
+const MIN_NOT_READY_MS = 60_000;
+/** For the billing and logging tail once the server has closed. */
+const SHUTDOWN_TAIL_MS = 120_000;
 
 export interface MemoryReading {
 	heapUsed: number;
@@ -61,9 +63,10 @@ export function memoryPercent(reading: MemoryReading): number | null {
 		return null;
 	}
 	const heap = heapUsed / heapLimit;
-	// An absent limit reads as 0 or as a number far beyond any machine.
-	const container = memoryLimit > 0 ? resident / memoryLimit : 0;
-	return Math.max(heap, container) * 100;
+	// An absent limit reads as 0 or as a number far beyond any machine. One that
+	// the process is well past does not hold it, such as a reservation.
+	const held = memoryLimit > 0 && resident <= memoryLimit * 1.1;
+	return Math.max(heap, held ? resident / memoryLimit : 0) * 100;
 }
 
 export interface MemoryDrainConfig {
@@ -77,9 +80,21 @@ export interface MemoryDrainConfig {
 	group: string;
 }
 
-function positive(value: string | undefined, fallback: number): number {
+function atLeastZero(
+	env: NodeJS.ProcessEnv,
+	name: string,
+	fallback: number,
+): number {
+	const value = env[name];
+	if (!value) {
+		return fallback;
+	}
 	const parsed = Number(value);
-	return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+	if (Number.isFinite(parsed) && parsed >= 0) {
+		return parsed;
+	}
+	logger.warn(`${name} must be a number from 0, using ${fallback}`);
+	return fallback;
 }
 
 /** Null when the feature is off, which is the default. */
@@ -87,18 +102,19 @@ export function getMemoryDrainConfig(
 	env: NodeJS.ProcessEnv = process.env,
 ): MemoryDrainConfig | null {
 	const percent = Number(env.MEMORY_DRAIN_PERCENT);
-	if (!(percent >= 50 && percent <= 99)) {
+	// V8 gives up before its heap reaches the limit, so more would never happen.
+	if (!(percent >= 50 && percent <= 90)) {
 		if (env.MEMORY_DRAIN_PERCENT) {
-			logger.warn("MEMORY_DRAIN_PERCENT must be 50 to 99, not draining");
+			logger.warn("MEMORY_DRAIN_PERCENT must be 50 to 90, not draining");
 		}
 		return null;
 	}
 	return {
 		percent,
-		minOthersReady: positive(env.MEMORY_DRAIN_MIN_OTHERS_READY, 2),
-		minUptimeMs: positive(env.MEMORY_DRAIN_MIN_UPTIME_MS, 30 * 60_000),
-		maxDrainMs: positive(env.SHUTDOWN_GRACE_PERIOD_MS, 480_000),
-		group: env.MEMORY_DRAIN_GROUP ?? "gateway",
+		minOthersReady: atLeastZero(env, "MEMORY_DRAIN_MIN_OTHERS_READY", 2),
+		minUptimeMs: atLeastZero(env, "MEMORY_DRAIN_MIN_UPTIME_MS", 30 * 60_000),
+		maxDrainMs: Number(env.SHUTDOWN_GRACE_PERIOD_MS) || 480_000,
+		group: env.MEMORY_DRAIN_GROUP?.trim() ? env.MEMORY_DRAIN_GROUP : "gateway",
 	};
 }
 
@@ -106,14 +122,35 @@ export interface MemoryDrainDependencies {
 	read: () => MemoryReading;
 	uptimeMs: () => number;
 	isReady: () => boolean;
-	/** Requests and streams still running, their billing tail included. */
+	/** Inference requests still running, their billing tail included. */
 	running: () => number;
 	/** From here on the readiness probe fails; requests are still served. */
 	stopBeingReady: () => void;
 	isShuttingDown: () => boolean;
-	shutdown: () => Promise<void>;
+	/** Closes the server within `graceMs`, then everything else, and exits. */
+	shutdown: (graceMs: number) => Promise<void>;
+	/** How long a shutdown lets realtime sessions go on. */
+	realtimeGraceMs: number;
+	/** Ends the process at once. */
+	exit: () => void;
 	wait: (ms: number) => Promise<void>;
 	id: string;
+}
+
+/** ioredis puts a failed command into the result instead of throwing it. */
+async function run(
+	commands: Pick<ReturnType<typeof redisClient.pipeline>, "exec">,
+): Promise<unknown[]> {
+	const results = await commands.exec();
+	if (!results) {
+		throw new Error("Redis dropped the transaction");
+	}
+	return results.map(([error, value]) => {
+		if (error) {
+			throw error;
+		}
+		return value;
+	});
 }
 
 export class MemoryDrain {
@@ -136,12 +173,13 @@ export class MemoryDrain {
 			return;
 		}
 		if (this.deps.isReady()) {
-			await redisClient
-				.pipeline()
-				.zadd(this.readyKey, Date.now(), this.deps.id)
-				.zremrangebyscore(this.readyKey, 0, Date.now() - READY_TTL_MS)
-				.pexpire(this.readyKey, READY_TTL_MS)
-				.exec();
+			await run(
+				redisClient
+					.pipeline()
+					.zadd(this.readyKey, Date.now(), this.deps.id)
+					.zremrangebyscore(this.readyKey, 0, Date.now() - READY_TTL_MS)
+					.pexpire(this.readyKey, READY_TTL_MS),
+			);
 		}
 		const percent = memoryPercent(this.deps.read());
 		this.over =
@@ -163,23 +201,20 @@ export class MemoryDrain {
 		if (this.deps.uptimeMs() < this.config.minUptimeMs) {
 			return "started too recently";
 		}
-		const taken = await redisClient.set(
-			this.leaseKey,
-			this.deps.id,
-			"PX",
-			LEASE_MS,
-			"NX",
+		// Together, so that a lost answer cannot leave a lease without a count, and
+		// counted under the lease, so two processes cannot count on each other.
+		const [taken, ready] = await run(
+			redisClient
+				.multi()
+				.set(this.leaseKey, this.deps.id, "PX", LEASE_MS, "NX")
+				.zrangebyscore(this.readyKey, Date.now() - READY_TTL_MS, "+inf"),
 		);
 		if (taken !== "OK") {
 			return "another process is leaving or left recently";
 		}
-		// Counted under the lease, so two processes cannot count on each other.
-		const ready = await redisClient.zrangebyscore(
-			this.readyKey,
-			Date.now() - READY_TTL_MS,
-			"+inf",
-		);
-		const others = ready.filter((id) => id !== this.deps.id).length;
+		const others = (ready as string[]).filter(
+			(id) => id !== this.deps.id,
+		).length;
 		if (others >= this.config.minOthersReady) {
 			return null;
 		}
@@ -189,40 +224,65 @@ export class MemoryDrain {
 
 	/**
 	 * Keeps serving while not ready: the server closes only once nothing runs
-	 * or the time is up, so that no request meets a closed port.
+	 * or the time is up, so that no request meets a closed port. Nobody else
+	 * ends a process that leaves by itself, so it also ends a stuck shutdown.
 	 */
 	private async leave(): Promise<void> {
 		this.leaving = true;
 		this.deps.stopBeingReady();
-		await this.keepLease();
+		const start = Date.now();
+		// Not awaited: a silent Redis must not hold up the exit.
+		void this.keepLease();
 		// Until the process ends, however long the rest of the shutdown takes.
 		setInterval(() => void this.keepLease(), CHECK_INTERVAL_MS).unref();
-		const start = Date.now();
-		for (;;) {
+		const maxDrainMs = Math.max(this.config.maxDrainMs, MIN_NOT_READY_MS);
+		let waited = 0;
+		do {
 			await this.deps.wait(1000);
 			// A normal stop took over and does the rest.
 			if (this.deps.isShuttingDown()) {
 				return;
 			}
-			const waited = Date.now() - start;
-			const idle = waited >= MIN_NOT_READY_MS && this.deps.running() === 0;
-			if (idle || waited >= this.config.maxDrainMs) {
-				await this.deps.shutdown();
-				return;
-			}
+			waited = Date.now() - start;
+		} while (
+			waited < maxDrainMs &&
+			(waited < MIN_NOT_READY_MS || this.deps.running() > 0)
+		);
+		const graceMs = Math.max(0, maxDrainMs - waited);
+		const limitMs =
+			Math.max(graceMs, this.deps.realtimeGraceMs) + SHUTDOWN_TAIL_MS;
+		const finished = await Promise.race([
+			this.deps.shutdown(graceMs).then(() => true),
+			this.deps.wait(limitMs).then(() => false),
+		]);
+		if (!finished) {
+			logger.error("Shutdown is stuck, exiting", { limitMs });
+			this.deps.exit();
 		}
 	}
 
 	private async keepLease(): Promise<void> {
 		try {
-			await redisClient
-				.pipeline()
-				.zrem(this.readyKey, this.deps.id)
-				.set(this.leaseKey, this.deps.id, "PX", LEASE_MS)
-				.exec();
+			await run(
+				redisClient
+					.pipeline()
+					.zrem(this.readyKey, this.deps.id)
+					.set(this.leaseKey, this.deps.id, "PX", LEASE_MS),
+			);
 		} catch (error) {
 			// Already not ready: turning back would not be safer.
 			logger.warn("Could not keep the memory drain lease", {
+				error: String(error),
+			});
+		}
+	}
+
+	/** This process stops for another reason: others must not count on it. */
+	public async stop(): Promise<void> {
+		try {
+			await redisClient.zrem(this.readyKey, this.deps.id);
+		} catch (error) {
+			logger.warn("Could not withdraw from the memory drain group", {
 				error: String(error),
 			});
 		}
@@ -233,7 +293,12 @@ export class MemoryDrain {
 export function startMemoryDrain(
 	deps: Pick<
 		MemoryDrainDependencies,
-		"isReady" | "running" | "stopBeingReady" | "isShuttingDown" | "shutdown"
+		| "isReady"
+		| "running"
+		| "stopBeingReady"
+		| "isShuttingDown"
+		| "shutdown"
+		| "realtimeGraceMs"
 	>,
 ): () => void {
 	const config = getMemoryDrainConfig();
@@ -245,6 +310,7 @@ export function startMemoryDrain(
 		read: readMemory,
 		uptimeMs: () => process.uptime() * 1000,
 		wait: async (ms) => await new Promise((resolve) => setTimeout(resolve, ms)),
+		exit: () => process.exit(1),
 		id: `${hostname()}:${process.pid}`,
 	});
 	logger.info("Leaving when memory is nearly full", { ...config });
@@ -264,5 +330,8 @@ export function startMemoryDrain(
 			});
 	}, CHECK_INTERVAL_MS);
 	timer.unref();
-	return () => clearInterval(timer);
+	return () => {
+		clearInterval(timer);
+		void drain.stop();
+	};
 }
