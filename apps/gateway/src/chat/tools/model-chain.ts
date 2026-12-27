@@ -124,9 +124,9 @@ export async function streamModelAttempt(
 	});
 	const response = streamSSE(
 		c,
-		async (stream) => {
+		async (stream, onEnd) => {
 			try {
-				await write(stream);
+				await write(stream, onEnd);
 			} finally {
 				hop.commitStream?.();
 			}

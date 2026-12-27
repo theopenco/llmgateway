@@ -315,4 +315,5 @@ and moderates again.
 - Pass `{ retentionLevel }` to every `insertLog` call; the one-argument form drops payloads for retaining orgs.
 - Log a pre-provider rejection in `chat.ts` with `logGatewayRejection` before throwing; `app.onError` writes no log.
 - Import `streamSSE` from `apps/gateway/src/lib/pending-work.ts`, not `hono/streaming`, so graceful shutdown waits for the billing tail.
+- Remove every listener on the request's signal, and every timer, on each way out: in a stream callback with `onEnd`, elsewhere in a `finally` whose `try` starts right after. One left behind keeps the request and its body for the life of the process (`request-memory.spec.ts`).
 - From response-lifecycle callbacks (`close` handlers, middleware `finally`), send Redis commands through `redisClient.pipeline().<cmd>().exec()`. An auto-pipelined bare command there can wedge the shared client.

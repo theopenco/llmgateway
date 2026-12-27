@@ -11411,7 +11411,7 @@ chat.openapi(completions, async (c) => {
 		return await streamModelAttempt(
 			modelChain,
 			c,
-			async (stream) => {
+			async (stream, onEnd) => {
 				let eventId = 0;
 				let canceled = false;
 				let streamingError: unknown = null;
@@ -11444,6 +11444,7 @@ chat.openapi(completions, async (c) => {
 					});
 				}, KEEPALIVE_INTERVAL_MS);
 				const clearKeepalive = () => clearInterval(keepaliveInterval);
+				onEnd(clearKeepalive);
 
 				// Timing tracking variables
 				let timeToFirstToken: number | null = null;
@@ -11649,6 +11650,7 @@ chat.openapi(completions, async (c) => {
 						controller.abort();
 					}
 				};
+				onEnd(() => c.req.raw.signal.removeEventListener("abort", onAbort));
 
 				// Hands an uncommitted stream to the next model of a chain.
 				function handOffStream(advance: boolean) {
@@ -16382,15 +16384,11 @@ chat.openapi(completions, async (c) => {
 
 	// Handle non-streaming response
 	const controller = new AbortController();
-	// Set up a listener for the request being aborted
 	const onAbort = () => {
 		if (requestCanBeCanceled) {
 			controller.abort();
 		}
 	};
-
-	// Add event listener for the 'close' event on the connection
-	c.req.raw.signal.addEventListener("abort", onAbort);
 
 	// Build and persist the canceled-request log, then return the 400 "request
 	// canceled" response. Shared by the in-loop fetch-cancellation path and the
@@ -16546,13 +16544,6 @@ chat.openapi(completions, async (c) => {
 			throw new Error("Provider context not initialized");
 		}
 
-		// Re-add abort listener every attempt (finally block removes it); re-run
-		// onAbort if the client left between attempts.
-		c.req.raw.signal.addEventListener("abort", onAbort);
-		if (c.req.raw.signal.aborted) {
-			onAbort();
-		}
-
 		if (retryAttempt > 0) {
 			const nextProvider = selectNextProvider(
 				retryProviderScores(),
@@ -16645,6 +16636,12 @@ chat.openapi(completions, async (c) => {
 		});
 
 		perAttemptStartTime = Date.now();
+		// Only from here, where the finally block below removes it on every way
+		// out. Runs onAbort if the client left before or between attempts.
+		c.req.raw.signal.addEventListener("abort", onAbort);
+		if (c.req.raw.signal.aborted) {
+			onAbort();
+		}
 		try {
 			const headers = getProviderHeaders(transportProvider, usedToken, {
 				requestId,
