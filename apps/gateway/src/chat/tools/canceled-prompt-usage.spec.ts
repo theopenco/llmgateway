@@ -1,4 +1,5 @@
 import { createHash, createHmac } from "node:crypto";
+import { Worker } from "node:worker_threads";
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -31,7 +32,7 @@ const openai: PromptUsageScope = {
 	...base,
 	provider: "openai",
 	transport: "openai",
-	model: "gpt-6.1-sol",
+	model: "gpt-5.6-sol",
 	mapping: mapping({ cacheWriteInputPrice: "2.5e-6" }),
 };
 const anthropic: PromptUsageScope = {
@@ -53,10 +54,12 @@ const implicit: PromptUsageScope = {
 	mapping: mapping({ cacheWriteInputPrice: "1e-6" }),
 };
 
-const user = (tokens: number, letter = "a"): Messages[number] => ({
+const user = (tokens: number, word = "a"): Messages[number] => ({
 	role: "user",
-	content: letter.repeat(tokens * 4),
+	content: ` ${word}`.repeat(tokens),
 });
+/** What a model without a published tokenizer is charged for. */
+const least = (tokens: number) => Math.floor((tokens * 85) / 100);
 const usage = (
 	promptTokens: number,
 	cachedTokens = 0,
@@ -120,30 +123,34 @@ describe("canceled prompt usage", () => {
 	const ttl = async () =>
 		await redisClient.ttl((await redisClient.keys("prompt_usage:*"))[0]);
 
-	test("a turn's ratio of counted to estimated tokens corrects the addition", async () => {
-		// Estimated at 2,000 each; limited to a quarter and double.
-		for (const [letter, counted, added] of [
-			["b", 3000, 3000],
-			["c", 1600, 1600],
-			["d", 9000, 4000],
-			["e", 400, 500],
+	test("an addition is lowered where the provider counted less than expected", async () => {
+		// Expected are 1,700 for each turn; limited to a quarter.
+		for (const [word, counted, added] of [
+			["b", 3000, 1700],
+			["c", 1700, 1700],
+			["d", 850, 850],
+			["e", 100, 425],
 		] as const) {
-			const opening = [user(2000, letter)];
-			await remember(openai, opening, usage(counted));
-			const later = await estimate(openai, [...opening, user(2000)]);
+			const opening = [user(2000, word)];
+			await remember(implicit, opening, usage(counted));
+			const later = await estimate(implicit, [...opening, user(2000)]);
 			expect(later.promptTokens).toBe(counted + added);
 		}
 		// Too short to tell.
-		await remember(openai, [user(500)], usage(1000));
-		const later = await estimate(openai, [user(500), user(2000)]);
-		expect(later.promptTokens).toBe(3000);
+		await remember(implicit, [user(500)], usage(100));
+		const later = await estimate(implicit, [user(500), user(2000)]);
+		expect(later.promptTokens).toBe(1800);
+		// Counted with the model's own tokenizer.
+		await remember(openai, [user(2000)], usage(1000));
+		const exact = await estimate(openai, [user(2000), user(2000)]);
+		expect(exact.promptTokens).toBe(3000);
 	});
 
 	test("a provider that caches on its own has the whole turn cached", async () => {
 		const opening = [user(2000)];
 		await remember(implicit, opening, usage(2000));
 		expect(await estimate(implicit, [...opening, user(3000)])).toMatchObject({
-			promptTokens: 5000,
+			promptTokens: 2000 + least(3000),
 			cachedTokens: 2000,
 			cacheWriteTokens: 0,
 		});
@@ -158,7 +165,7 @@ describe("canceled prompt usage", () => {
 		const short = [user(500, "b")];
 		await remember(implicit, short, usage(500));
 		expect(await estimate(implicit, [...short, user(10)])).toMatchObject({
-			promptTokens: 510,
+			promptTokens: 508,
 			cachedTokens: 0,
 		});
 	});
@@ -168,7 +175,7 @@ describe("canceled prompt usage", () => {
 		const opening = [user(2000)];
 		await remember(scope, opening, usage(2000, 500));
 		expect(await estimate(scope, [...opening, user(10)])).toMatchObject({
-			promptTokens: 2010,
+			promptTokens: 2008,
 			cachedTokens: 2000,
 		});
 		expect(await ttl()).toBeGreaterThan(1790);
@@ -181,22 +188,111 @@ describe("canceled prompt usage", () => {
 		};
 		const short = [user(1500)];
 		await remember(anthropic, short, usage(1500));
-		// 3,500 tokens are below the model's 4,096.
+		// 3,200 tokens are below the model's 4,096.
 		expect(
 			await estimate(anthropic, [...short, user(2000)], body),
-		).toMatchObject({ promptTokens: 3500, cacheWriteTokens: 0 });
+		).toMatchObject({ promptTokens: 3200, cacheWriteTokens: 0 });
 		const long = [user(5000)];
 		await remember(anthropic, long, usage(5000, 0, 5000));
 		expect(await estimate(anthropic, [...long, user(600)], body)).toMatchObject(
-			{ cachedTokens: 5000, cacheWriteTokens: 600 },
+			{ cachedTokens: 5000, cacheWriteTokens: least(600) },
 		);
+	});
+
+	describe("canceled again near the cache minimum", () => {
+		// 4,500 tokens, of which only 3,825 are sure to be read.
+		const prompt = [user(4500)];
+		const body = {
+			messages: [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "a", cache_control: { type: "ephemeral" } },
+					],
+				},
+			],
+		};
+		const again = async (
+			scope: PromptUsageScope,
+			messages: Messages,
+			sent: unknown = {},
+		) => {
+			const first = await estimate(scope, messages, sent);
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			return { first, second: await estimate(scope, messages, sent) };
+		};
+
+		test.each([
+			["marked", anthropic, body],
+			[
+				"cached on its own",
+				{ ...implicit, mapping: mapping({ minCacheableTokens: 4096 }) },
+				{},
+			],
+		])("a prompt that is %s may be in the cache", async (_, scope, sent) => {
+			const { first, second } = await again(scope, prompt, sent);
+			expect(first).toMatchObject({
+				promptTokens: least(4500),
+				cachedTokens: 0,
+				cacheWriteTokens: 0,
+			});
+			expect(second).toMatchObject({
+				promptTokens: least(4500),
+				cachedTokens: least(4500),
+			});
+			// Not where it is too short for any tokenizer.
+			const short = await again(scope, [user(2000)], sent);
+			expect(short.second).toMatchObject({
+				promptTokens: least(2000),
+				cachedTokens: 0,
+			});
+		});
+
+		test("a turn that passes it with an earlier one is cached whole", async () => {
+			const opening = [user(1500, "b")];
+			await remember(anthropic, opening, usage(1500));
+			const messages = [...opening, user(3000)];
+			const { second } = await again(anthropic, messages, body);
+			expect(second).toMatchObject({
+				promptTokens: 1500 + least(3000),
+				cachedTokens: 1500 + least(3000),
+			});
+		});
+
+		test("what an earlier turn left uncached is cached before a later marker", async () => {
+			const opening = [user(8000, "d")];
+			await remember(anthropic, opening, usage(8000, 0, 5000));
+			const messages = [...opening, user(1000)];
+			const { first, second } = await again(anthropic, messages, body);
+			expect(first).toMatchObject({
+				cachedTokens: 5000,
+				cacheWriteTokens: least(1000),
+			});
+			expect(second).toMatchObject({
+				promptTokens: 8000 + least(1000),
+				cachedTokens: 8000 + least(1000),
+			});
+		});
+
+		test("text after the last marker is not cached", async () => {
+			const opening = [user(5000, "c")];
+			await remember(anthropic, opening, usage(5000, 0, 100));
+			const messages = [...opening, user(9000)];
+			const { second } = await again(anthropic, messages, {
+				system: [
+					{ type: "text", text: "a", cache_control: { type: "ephemeral" } },
+				],
+				messages,
+			});
+			expect(second.cachedTokens).toBe(100);
+		});
 	});
 
 	test("a provider that caches what is marked has only that cached", async () => {
 		const opening = [user(5000)];
 		await remember(anthropic, opening, usage(5000));
 		expect(await estimate(anthropic, [...opening, user(10)])).toMatchObject({
-			promptTokens: 5010,
+			promptTokens: 5008,
 			cachedTokens: 0,
 		});
 	});
@@ -220,29 +316,28 @@ describe("canceled prompt usage", () => {
 		const hour = { cache_control: { type: "ephemeral", ttl: "1h" } };
 
 		test("is written up to the last marker", async () => {
-			const tail = text("b".repeat(4000));
-			const unmarked = JSON.stringify(tail).length / 4;
+			const tail = text(" b".repeat(1000));
 			const body = { messages: [text("a", marker), tail] };
-			expect(
-				await estimate(anthropic, [user(6000), user(1000)], body),
-			).toMatchObject({
-				promptTokens: 7000,
-				cacheWriteTokens: Math.round(7000 - unmarked),
-				cacheWrite1hTokens: 0,
-			});
+			const { promptTokens, cacheWriteTokens, cacheWrite1hTokens } =
+				await estimate(anthropic, [user(6000), user(1000)], body);
+			expect(promptTokens).toBe(least(7000));
+			// Counted with the JSON around it.
+			expect(cacheWriteTokens).toBeLessThan(least(6000));
+			expect(cacheWriteTokens).toBeGreaterThan(least(6000) - 20);
+			expect(cacheWrite1hTokens).toBe(0);
 		});
 
 		describe("ends at the marked block", () => {
 			const block = (tokens: number, extra?: object) => ({
 				type: "text",
-				text: "a".repeat(tokens * 4),
+				text: " a".repeat(tokens),
 				...extra,
 			});
 			const message = (...content: object[]) => ({ role: "user", content });
 			const point = { cachePoint: { type: "default" } };
 			const tool = (tokens: number, extra?: object) => ({
 				name: "read",
-				description: "a".repeat(tokens * 4),
+				description: " a".repeat(tokens),
 				...extra,
 			});
 			const image = {
@@ -342,7 +437,7 @@ describe("canceled prompt usage", () => {
 							{
 								role: "assistant",
 								content: [block(9000, marker)],
-								tool_calls: [{ function: { arguments: "a".repeat(4000) } }],
+								tool_calls: [{ function: { arguments: " a".repeat(1000) } }],
 							},
 						],
 					},
@@ -350,13 +445,53 @@ describe("canceled prompt usage", () => {
 			])("of %s", async (_, unmarked, body) => {
 				const scope = { ...anthropic, sessionId: crypto.randomUUID() };
 				const first = await estimate(scope, [user(10_000)], body);
-				expect(first.promptTokens).toBe(10_000);
+				expect(first.promptTokens).toBe(least(10_000));
 				// The JSON around the unmarked blocks counts with them.
-				expect(first.cacheWriteTokens).toBeLessThanOrEqual(10_000 - unmarked);
-				expect(first.cacheWriteTokens).toBeGreaterThan(10_000 - unmarked - 60);
+				expect(first.cacheWriteTokens).toBeLessThanOrEqual(
+					least(10_000 - unmarked),
+				);
+				expect(first.cacheWriteTokens).toBeGreaterThan(
+					least(10_000 - unmarked) - 60,
+				);
 				// A repeat pays the cached price for the marked part only.
 				expect(await estimate(scope, [user(10_000)], body)).toMatchObject({
-					promptTokens: 10_000,
+					promptTokens: least(10_000),
+					cachedTokens: first.cacheWriteTokens,
+					cacheWriteTokens: 0,
+				});
+			});
+
+			test("of a tool result with an image for OpenAI", async () => {
+				const prompt: Messages = [
+					{
+						role: "tool",
+						tool_call_id: "call_1",
+						content: [
+							{ type: "text", text: " a".repeat(10_000) },
+							{ type: "image_url", image_url: { url: "https://a/b.png" } },
+						],
+					},
+				];
+				const marked = { prompt_cache_breakpoint: { mode: "explicit" } };
+				const body = {
+					prompt_cache_options: { mode: "explicit" },
+					input: [
+						{ type: "function_call_output", output: "listed" },
+						{
+							type: "function_call_output",
+							output: [
+								{ type: "input_text", text: " a".repeat(9000), ...marked },
+								{ type: "input_text", text: " a".repeat(1000) },
+								{ type: "input_image", image_url: "https://a/b.png" },
+							],
+						},
+					],
+				};
+				const first = await estimate(openai, prompt, body);
+				expect(first.promptTokens).toBeGreaterThan(10_000);
+				expect(first.cacheWriteTokens).toBeLessThanOrEqual(9000);
+				expect(first.cacheWriteTokens).toBeGreaterThan(9000 - 60);
+				expect(await estimate(openai, prompt, body)).toMatchObject({
 					cachedTokens: first.cacheWriteTokens,
 					cacheWriteTokens: 0,
 				});
@@ -370,12 +505,48 @@ describe("canceled prompt usage", () => {
 				).toMatchObject({ cacheWriteTokens: 0 });
 			});
 
+			test.each([
+				["Anthropic", (input: object) => ({ type: "tool_use", input })],
+				["Bedrock", (input: object) => ({ toolUse: { input } })],
+			])(
+				"and encoded data in an argument for %s is after it",
+				async (_, call) => {
+					const args = {
+						data: Array.from({ length: 6000 }, (__, i) => i.toString(36)).join(
+							"",
+						),
+					};
+					const prompt: Messages = [
+						user(5000),
+						{
+							role: "assistant",
+							content: null,
+							tool_calls: [
+								{
+									id: "a",
+									type: "function",
+									function: { name: "a", arguments: JSON.stringify(args) },
+								},
+							],
+						},
+					];
+					const messages = [message(block(5000, marker)), message(call(args))];
+					const first = await estimate(anthropic, prompt, { messages });
+					expect(first.promptTokens).toBeGreaterThan(least(10_000));
+					expect(first.cacheWriteTokens).toBeLessThanOrEqual(least(5000));
+					expect(first.cacheWriteTokens).toBeGreaterThan(least(5000) - 100);
+					await new Promise((resolve) => setTimeout(resolve, 30));
+					const second = await estimate(anthropic, prompt, { messages });
+					expect(second.cachedTokens).toBe(first.cacheWriteTokens);
+				},
+			);
+
 			test("and an image after it is not measured by its data", async () => {
 				const prompt: Messages = [
 					{
 						role: "user",
 						content: [
-							{ type: "text", text: "a".repeat(40_000) },
+							{ type: "text", text: " a".repeat(10_000) },
 							{ type: "image_url", image_url: { url: "https://a/b.png" } },
 						],
 					},
@@ -386,9 +557,9 @@ describe("canceled prompt usage", () => {
 				]) {
 					const scope = { ...anthropic, sessionId: crypto.randomUUID() };
 					const first = await estimate(scope, prompt, { messages });
-					expect(first.promptTokens).toBeGreaterThan(10_000);
-					expect(first.cacheWriteTokens).toBeLessThanOrEqual(10_000);
-					expect(first.cacheWriteTokens).toBeGreaterThan(9900);
+					expect(first.promptTokens).toBeGreaterThan(least(10_000));
+					expect(first.cacheWriteTokens).toBeLessThanOrEqual(least(10_000));
+					expect(first.cacheWriteTokens).toBeGreaterThan(least(10_000) - 100);
 				}
 			});
 		});
@@ -403,15 +574,15 @@ describe("canceled prompt usage", () => {
 					messages: [lookalike],
 					tools,
 				}),
-			).toMatchObject({ promptTokens: 6000, cacheWriteTokens: 0 });
+			).toMatchObject({ promptTokens: least(6000), cacheWriteTokens: 0 });
 		});
 
 		test("is written for an hour when every marker says so", async () => {
 			const messages = [text("a", hour)];
 			const prompt = [user(6000)];
 			expect(await estimate(anthropic, prompt, { messages })).toMatchObject({
-				cacheWriteTokens: 6000,
-				cacheWrite1hTokens: 6000,
+				cacheWriteTokens: least(6000),
+				cacheWrite1hTokens: least(6000),
 			});
 			const system = [{ type: "text", text: "a", ...marker }];
 			expect(
@@ -419,13 +590,16 @@ describe("canceled prompt usage", () => {
 					system,
 					messages,
 				}),
-			).toMatchObject({ cacheWriteTokens: 6000, cacheWrite1hTokens: 0 });
+			).toMatchObject({
+				cacheWriteTokens: least(6000),
+				cacheWrite1hTokens: 0,
+			});
 		});
 
 		test("is not written below the model's minimum", async () => {
 			const body = { messages: [text("a", marker)] };
 			expect(await estimate(anthropic, [user(4000)], body)).toMatchObject({
-				promptTokens: 4000,
+				promptTokens: least(4000),
 				cacheWriteTokens: 0,
 			});
 		});
@@ -448,14 +622,30 @@ describe("canceled prompt usage", () => {
 		});
 
 		test("counts tools, tool calls and images, and is never empty", async () => {
-			const tools = [{ type: "function", function: { name: "x" } }];
+			const tools = [
+				{
+					type: "function",
+					function: {
+						name: "search",
+						description: " a".repeat(50),
+						parameters: {
+							type: "object",
+							properties: {
+								name: { type: "string", enum: ["one", "two"] },
+								list: { items: { description: " b".repeat(40) } },
+							},
+						},
+					},
+				},
+			];
 			const tokens = async (
 				messages: Messages,
 				scope = openai,
 				t?: unknown[],
 			) => (await estimate(scope, messages, {}, t)).promptTokens;
+			// The names, descriptions and allowed values, each a token or more.
 			expect(await tokens([user(100)], openai, tools)).toBe(
-				100 + Math.round(JSON.stringify(tools).length / 4),
+				100 + 1 + 50 + 1 + 2 + 1 + 40,
 			);
 			const call: Messages[number] = {
 				role: "assistant",
@@ -464,7 +654,7 @@ describe("canceled prompt usage", () => {
 					{
 						id: "1",
 						type: "function",
-						function: { name: "read", arguments: "x".repeat(396) },
+						function: { name: "read", arguments: " x".repeat(99) },
 					},
 				],
 			};
@@ -487,16 +677,18 @@ describe("canceled prompt usage", () => {
 
 	test("a prompt canceled twice is new input only once", async () => {
 		const prompt = [user(5000)];
-		const first = { promptTokens: 5000, cachedTokens: 0 };
-		const repeat = { promptTokens: 5000, cachedTokens: 5000 };
 		expect(await estimate(openai, prompt)).toMatchObject({
-			...first,
+			promptTokens: 5000,
+			cachedTokens: 0,
 			cacheWriteTokens: 5000,
 		});
 		expect(await estimate(openai, prompt)).toMatchObject({
-			...repeat,
+			promptTokens: 5000,
+			cachedTokens: 5000,
 			cacheWriteTokens: 0,
 		});
+		const first = { promptTokens: least(5000), cachedTokens: 0 };
+		const repeat = { ...first, cachedTokens: least(5000) };
 		expect(await estimate(implicit, prompt)).toMatchObject(first);
 		expect(await estimate(implicit, prompt)).toMatchObject(repeat);
 		// Nothing was marked for the cache.
@@ -573,10 +765,10 @@ describe("canceled prompt usage", () => {
 			cachedTokens: 5900,
 		});
 		// Less than expected without the search: that is a count.
-		await searched(usage(4000, 0, 3900));
+		await searched(usage(2000, 0, 1900));
 		expect(await estimate(openai, prompt)).toMatchObject({
-			promptTokens: 4000,
-			cachedTokens: 3900,
+			promptTokens: 2000,
+			cachedTokens: 1900,
 		});
 	});
 
@@ -584,9 +776,9 @@ describe("canceled prompt usage", () => {
 		const marked = { messages: [{ content: [markedText] }] };
 		for (const [scope, prompt, body] of [
 			[anthropic, [user(5000)], {}],
-			[anthropic, [user(4000)], marked],
-			[openai, [user(1000)], {}],
-			[implicit, [user(1000)], {}],
+			[anthropic, [user(2000)], marked],
+			[openai, [user(500)], {}],
+			[implicit, [user(500)], {}],
 		] as const) {
 			const first = await estimate(scope, [...prompt], body);
 			expect(first).toMatchObject({ cachedTokens: 0, cacheWriteTokens: 0 });
@@ -705,6 +897,33 @@ describe("canceled prompt usage", () => {
 			expect(turns).toBeGreaterThan(5);
 		});
 
+		test("hands the event loop back while it measures what is not cached", async () => {
+			let turns = 0;
+			let running = true;
+			const count = () => {
+				turns++;
+				if (running) {
+					setImmediate(count);
+				}
+			};
+			const messages = [
+				{ role: "user", content: [markedText] },
+				{ role: "user", content: "word ".repeat(4e6) },
+			];
+			setImmediate(count);
+			await estimate(anthropic, [user(10)], { messages });
+			running = false;
+			expect(turns).toBeGreaterThan(5);
+		});
+
+		test("counts no tokens after a completed request", async () => {
+			const counting = vi.spyOn(Worker.prototype, "postMessage");
+			await remember(openai, [user(5000)], usage(5000));
+			expect(counting).not.toHaveBeenCalled();
+			await estimate(openai, [user(10)]);
+			expect(counting).toHaveBeenCalled();
+		});
+
 		test("calculates one key", async () => {
 			const digest = vi.spyOn(hmac, "digest");
 			await remember(
@@ -819,7 +1038,7 @@ describe("canceled prompt usage", () => {
 				{
 					role: "user",
 					content: [
-						{ type: "text", text: "a".repeat(8000) },
+						{ type: "text", text: " a".repeat(2000) },
 						{ type: "image_url", image_url: { url: "https://a/b.png" } },
 					],
 				},
@@ -828,6 +1047,25 @@ describe("canceled prompt usage", () => {
 			expect(await estimate(openai, [...image, user(1000)])).toMatchObject({
 				promptTokens: 4000,
 			});
+		});
+	});
+
+	test.each([
+		["tools", (deep: unknown) => ({ tools: [{ parameters: deep }] })],
+		["marked blocks", (deep: unknown) => ({ body: { messages: [deep] } })],
+	])("very deeply nested %s are still priced", async (_, request) => {
+		let deep: unknown = "end";
+		for (let depth = 0; depth < 20_000; depth++) {
+			deep = { content: deep };
+		}
+		const { tools, body } = request(deep) as {
+			tools?: unknown[];
+			body?: unknown;
+		};
+		expect(await estimate(anthropic, [user(2000)], body, tools)).toMatchObject({
+			promptTokens: 1700,
+			cachedTokens: 0,
+			cacheWriteTokens: 0,
 		});
 	});
 });
