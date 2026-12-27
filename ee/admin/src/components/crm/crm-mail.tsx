@@ -15,6 +15,10 @@ import Link from "next/link";
 import { useState } from "react";
 import { toast } from "sonner";
 
+import {
+	SendGuardOverride,
+	sendBlockedReason,
+} from "@/components/send-guard-override";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -110,12 +114,16 @@ function ComposeForm({
 	people,
 	mailboxes,
 	reply,
+	draftToken,
 	onDone,
 	onCancel,
 }: {
 	accountId: string;
 	people: Person[];
 	mailboxes: Mailbox[];
+	// From the view the draft was started in: vouches for the newest mail it
+	// showed, so the API refuses the send if there is newer mail.
+	draftToken?: string | null;
 	reply?: {
 		integrationId: string;
 		threadId: string;
@@ -124,6 +132,7 @@ function ComposeForm({
 		cc: string[];
 		inReplyTo: string;
 		references: string;
+		draftToken: string | null;
 	};
 	onDone: (threadId: string) => void;
 	onCancel?: () => void;
@@ -144,6 +153,10 @@ function ComposeForm({
 	);
 	const [text, setText] = useState("");
 	const [error, setError] = useState<string | null>(null);
+	const [blocked, setBlocked] = useState<string | null>(null);
+	// What the admin had seen when the draft was started; a refresh while
+	// drafting must not move it past mail the draft never answered.
+	const [draftedIn] = useState(reply?.draftToken ?? draftToken);
 
 	if (!usable.length) {
 		return (
@@ -173,41 +186,56 @@ function ComposeForm({
 		.map((e) => e.trim().toLowerCase())
 		.filter((e) => e.includes("@"));
 
+	const submit = (override?: string) => {
+		setError(null);
+		setBlocked(null);
+		if (!to.length || !subject.trim() || !text.trim()) {
+			return;
+		}
+		m.send.mutate(
+			{
+				params: { path: { id: accountId } },
+				body: {
+					integrationId: mailbox,
+					to,
+					cc: ccList.length ? ccList : undefined,
+					subject: subject.trim(),
+					text,
+					threadId: reply?.threadId,
+					inReplyTo: reply?.inReplyTo || undefined,
+					references: reply?.references || undefined,
+					draftToken: draftedIn ?? undefined,
+					override: override ? { reason: override } : undefined,
+				},
+			},
+			{
+				onSuccess: (res) => {
+					if (res.warning) {
+						toast.warning(res.warning);
+					} else {
+						toast.success(reply ? "Reply sent" : "Email sent");
+					}
+					m.refresh();
+					onDone(res.threadId);
+				},
+				onError: (err) => {
+					const reason = sendBlockedReason(err);
+					if (reason) {
+						setBlocked(reason);
+						return;
+					}
+					setError((err as { message?: string })?.message ?? "Sending failed");
+				},
+			},
+		);
+	};
+
 	return (
 		<form
 			className="flex flex-col gap-2 rounded-xl border border-border/70 bg-card p-3"
 			onSubmit={(e) => {
 				e.preventDefault();
-				setError(null);
-				if (!to.length || !subject.trim() || !text.trim()) {
-					return;
-				}
-				m.send.mutate(
-					{
-						params: { path: { id: accountId } },
-						body: {
-							integrationId: mailbox,
-							to,
-							cc: ccList.length ? ccList : undefined,
-							subject: subject.trim(),
-							text,
-							threadId: reply?.threadId,
-							inReplyTo: reply?.inReplyTo || undefined,
-							references: reply?.references || undefined,
-						},
-					},
-					{
-						onSuccess: (res) => {
-							toast.success(reply ? "Reply sent" : "Email sent");
-							m.refresh();
-							onDone(res.threadId);
-						},
-						onError: (err) =>
-							setError(
-								(err as { message?: string })?.message ?? "Sending failed",
-							),
-					},
-				);
+				submit();
 			}}
 		>
 			<div className="flex flex-wrap items-center gap-2">
@@ -256,6 +284,13 @@ function ComposeForm({
 				required
 			/>
 			{error ? <p className="text-xs text-rose-600">{error}</p> : null}
+			{blocked ? (
+				<SendGuardOverride
+					reason={blocked}
+					pending={m.send.isPending}
+					onOverride={submit}
+				/>
+			) : null}
 			<div className="flex items-center justify-between gap-2">
 				<p className="text-[11px] text-muted-foreground">
 					Plain text, sent through Gmail and logged on this account.
@@ -431,7 +466,7 @@ function ThreadView({
 			{data?.messages.map((msg) => (
 				<MessageCard key={msg.id} message={msg} mailbox={data.mailbox} />
 			))}
-			{replying && last ? (
+			{replying && last && data ? (
 				<ComposeForm
 					accountId={accountId}
 					people={people}
@@ -446,6 +481,7 @@ function ThreadView({
 						cc: last.cc.filter(external).map((a) => a.email),
 						inReplyTo: last.messageId,
 						references: references ?? "",
+						draftToken: data.draftToken,
 					}}
 					onDone={() => setReplying(false)}
 					onCancel={() => setReplying(false)}
@@ -543,6 +579,7 @@ export function MailPanel({
 					accountId={accountId}
 					people={people}
 					mailboxes={data.mailboxes}
+					draftToken={data.draftToken}
 					onDone={() => setComposing(false)}
 					onCancel={() => setComposing(false)}
 				/>

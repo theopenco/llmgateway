@@ -3,12 +3,17 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { AdminOnlyHTTPException, errorClass } from "@/lib/log-safe.js";
+
+import { corporateDomain } from "@llmgateway/actions/crm";
 import { db, eq, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
+import { mailboxKey } from "@llmgateway/shared/email-address";
 import { getGatewayApiBaseUrl } from "@llmgateway/shared/gateway-url";
 
 import { openConnector, sealConnector } from "./connectors/crypto.js";
+import { growthFromAddress } from "./growth-mail.js";
 
 export type CrmIntegrationRow = typeof tables.crmIntegration.$inferSelect;
 
@@ -276,6 +281,12 @@ async function gmailAccessToken(row: CrmIntegrationRow): Promise<string> {
 	return next.accessToken;
 }
 
+/** Gmail answered with a 4xx, so it did not do what was asked. */
+class GmailRefusedError extends HTTPException {}
+
+/** Gmail no longer has the message or thread asked for. */
+export class GmailNotFoundError extends GmailRefusedError {}
+
 async function gmailRequest(
 	token: string,
 	path: string,
@@ -295,7 +306,7 @@ async function gmailRequest(
 		body: init?.body,
 	});
 	if (response.status === 401 || response.status === 403) {
-		throw new HTTPException(409, {
+		throw new GmailRefusedError(409, {
 			message: "Gmail access was revoked. Reconnect the mailbox.",
 		});
 	}
@@ -304,9 +315,13 @@ async function gmailRequest(
 			path,
 			status: response.status,
 		});
-		throw new HTTPException(502, {
-			message: `Gmail request failed (${response.status})`,
-		});
+		const message = `Gmail request failed (${response.status})`;
+		if (response.status === 404) {
+			throw new GmailNotFoundError(502, { message });
+		}
+		throw response.status >= 400 && response.status < 500
+			? new GmailRefusedError(502, { message })
+			: new HTTPException(502, { message });
 	}
 	return await response.json();
 }
@@ -495,9 +510,12 @@ export interface CrmMailMessage {
 	text: string;
 	unread: boolean;
 	attachments: string[];
+	// An auto-reply or bounce (see machineMail): not a person writing.
+	automated: boolean;
 }
 
 function serializeMessage(message: GmailMessage): CrmMailMessage {
+	const machine = machineMail(message);
 	return {
 		id: message.id,
 		messageId: header(message, "Message-ID"),
@@ -510,6 +528,7 @@ function serializeMessage(message: GmailMessage): CrmMailMessage {
 		text: partText(message.payload) ?? "",
 		unread: message.labelIds?.includes("UNREAD") ?? false,
 		attachments: attachments(message.payload),
+		automated: machine.automatic || machine.bounce,
 	};
 }
 
@@ -521,12 +540,29 @@ export interface CrmMailThreadSummary {
 	snippet: string;
 	lastAt: string;
 	lastFrom: MailAddress | null;
+	// The last message is an auto-reply or bounce.
+	lastAutomated: boolean;
 	participants: MailAddress[];
 	messageCount: number;
 	unread: boolean;
 }
 
-const METADATA_HEADERS = ["Subject", "From", "To", "Cc", "Date", "Message-ID"];
+const METADATA_HEADERS = [
+	"Subject",
+	"From",
+	"To",
+	"Cc",
+	"Bcc",
+	"Date",
+	"Message-ID",
+	"Auto-Submitted",
+	"X-Autoreply",
+	"X-Autorespond",
+	"Precedence",
+	"Content-Type",
+	"Return-Path",
+	"X-Failed-Recipients",
+];
 
 /**
  * Gmail search for everything exchanged with an account: every known address
@@ -539,18 +575,35 @@ export function gmailQueryFor(
 ): string {
 	const addresses = emails.slice(0, 25);
 	const scopes = domain ? [...addresses, `@${domain}`] : addresses;
-	const terms = scopes.flatMap((e) => [`from:${e}`, `to:${e}`, `cc:${e}`]);
+	const terms = scopes.flatMap((e) => [
+		`from:${e}`,
+		`to:${e}`,
+		`cc:${e}`,
+		`bcc:${e}`,
+	]);
 	return `{${terms.join(" ")}} -in:spam -in:trash`;
 }
 
-export async function listGmailThreads(
+export interface CrmThreadMessage extends CrmMailMessage {
+	bcc: MailAddress[];
+}
+
+/**
+ * One page of the threads with an account, latest first, each with its
+ * messages, oldest first.
+ */
+export async function searchGmailThreads(
 	row: CrmIntegrationRow,
 	emails: string[],
 	domain?: string | null,
 	max = 20,
-): Promise<CrmMailThreadSummary[]> {
+	pageToken?: string,
+): Promise<{
+	threads: { threadId: string; messages: CrmThreadMessage[] }[];
+	nextPageToken: string | null;
+}> {
 	if (!emails.length && !domain) {
-		return [];
+		return { threads: [], nextPageToken: null };
 	}
 	const mailboxDomain = row.accountEmail.split("@")[1];
 	const searchDomain = domain && domain !== mailboxDomain ? domain : null;
@@ -558,12 +611,14 @@ export async function listGmailThreads(
 	const list = z
 		.object({
 			threads: z.array(z.object({ id: z.string() })).optional(),
+			nextPageToken: z.string().optional(),
 		})
 		.parse(
 			await gmailRequest(token, "/threads", {
 				query: new URLSearchParams({
 					q: gmailQueryFor(emails, searchDomain),
 					maxResults: String(max),
+					...(pageToken ? { pageToken } : {}),
 				}),
 			}),
 		);
@@ -578,8 +633,25 @@ export async function listGmailThreads(
 			})) as GmailThread;
 		}),
 	);
-	return threads.flatMap((thread) => {
-		const messages = (thread.messages ?? []).map(serializeMessage);
+	return {
+		threads: threads.map((thread) => ({
+			threadId: thread.id,
+			messages: (thread.messages ?? []).map((message) => ({
+				...serializeMessage(message),
+				bcc: parseAddresses(header(message, "Bcc")),
+			})),
+		})),
+		nextPageToken: list.nextPageToken ?? null,
+	};
+}
+
+export async function listGmailThreads(
+	row: CrmIntegrationRow,
+	emails: string[],
+	domain?: string | null,
+): Promise<CrmMailThreadSummary[]> {
+	const { threads } = await searchGmailThreads(row, emails, domain);
+	return threads.flatMap(({ threadId, messages }) => {
 		const last = messages.at(-1);
 		if (!last) {
 			return [];
@@ -596,11 +668,12 @@ export async function listGmailThreads(
 			{
 				integrationId: row.id,
 				mailbox: row.accountEmail,
-				threadId: thread.id,
+				threadId,
 				subject: messages.find((m) => m.subject)?.subject ?? "(no subject)",
 				snippet: last.snippet,
 				lastAt: last.date,
 				lastFrom: last.from,
+				lastAutomated: last.automated,
 				participants: [...participants.values()],
 				messageCount: messages.length,
 				unread: messages.some((m) => m.unread),
@@ -621,6 +694,197 @@ export async function getGmailThread(
 	)) as GmailThread;
 	return (thread.messages ?? []).map(serializeMessage);
 }
+
+export interface CrmMailHeaders {
+	id: string;
+	threadId: string;
+	from: MailAddress | null;
+	// Everyone it was sent to: To, Cc and, on our own mail, Bcc.
+	recipients: string[];
+	subject: string;
+	date: string;
+	// A delivery failure report (mailer-daemon, postmaster, DSN).
+	bounce: boolean;
+	// The addresses a bounce names as failed; empty when it names none.
+	failedRecipients: string[];
+	// Sent by a machine on the person's behalf: out-of-office, auto-reply.
+	automatic: boolean;
+	// Either of the two: not a person writing.
+	automated: boolean;
+}
+
+const BOUNCE_SENDERS = /^(mailer-daemon|postmaster|mail-daemon)@/i;
+
+/**
+ * Whether a machine sent a message: the one test for auto-replies and
+ * bounces everywhere (reply matching, draft tokens, the send guard). It reads
+ * headers only; a subject like "Out of office" proves nothing, and anything
+ * unsure counts as a person writing.
+ */
+function machineMail(message: GmailMessage): {
+	automatic: boolean;
+	bounce: boolean;
+} {
+	const from = parseAddresses(header(message, "From"))[0] ?? null;
+	// The keyword only: RFC 3834 allows a comment after it ("no (manual)").
+	const autoSubmitted =
+		header(message, "Auto-Submitted")
+			.trim()
+			.toLowerCase()
+			.split(/[\s(;]/)[0] ?? "";
+	// "list", "bulk" and "junk" also mark mail sent through a group address
+	// (sales@, team@), which a person may well reply from; only auto_reply
+	// says a machine answered.
+	const precedence = header(message, "Precedence").trim().toLowerCase();
+	return {
+		bounce:
+			(!!from && BOUNCE_SENDERS.test(from.email)) ||
+			/report-type="?delivery-status/i.test(header(message, "Content-Type")),
+		automatic:
+			(autoSubmitted !== "" && autoSubmitted !== "no") ||
+			header(message, "X-Autoreply") !== "" ||
+			header(message, "X-Autorespond") !== "" ||
+			precedence === "auto_reply" ||
+			// A null return path marks auto-responses and delivery reports.
+			header(message, "Return-Path").trim() === "<>",
+	};
+}
+
+function mailHeaders(message: GmailMessage): CrmMailHeaders {
+	const machine = machineMail(message);
+	return {
+		id: message.id,
+		threadId: message.threadId,
+		from: parseAddresses(header(message, "From"))[0] ?? null,
+		recipients: ["To", "Cc", "Bcc"].flatMap((name) =>
+			parseAddresses(header(message, name)).map((a) => a.email),
+		),
+		subject: header(message, "Subject"),
+		date: new Date(Number(message.internalDate ?? 0)).toISOString(),
+		...machine,
+		failedRecipients: parseAddresses(
+			header(message, "X-Failed-Recipients"),
+		).map((a) => a.email),
+		automated: machine.automatic || machine.bounce,
+	};
+}
+
+function metadataQuery(): URLSearchParams {
+	const query = new URLSearchParams({ format: "metadata" });
+	for (const name of METADATA_HEADERS) {
+		query.append("metadataHeaders", name);
+	}
+	return query;
+}
+
+const SEARCH_PAGE_SIZE = 100;
+const SEARCH_PAGES = 10;
+
+/**
+ * Headers of the messages a Gmail search matches, newest first. `complete` is
+ * false when older matches were left unread past the page limit.
+ */
+export async function searchGmailMessages(
+	row: CrmIntegrationRow,
+	q: string,
+): Promise<{ messages: CrmMailHeaders[]; complete: boolean }> {
+	const messages: CrmMailHeaders[] = [];
+	let pageToken: string | undefined;
+	for (let page = 0; page < SEARCH_PAGES; page++) {
+		const result = await searchGmailMessagePage(
+			row,
+			q,
+			SEARCH_PAGE_SIZE,
+			pageToken,
+		);
+		messages.push(...result.messages);
+		if (!result.nextPageToken) {
+			return { messages, complete: true };
+		}
+		pageToken = result.nextPageToken;
+	}
+	return { messages, complete: false };
+}
+
+/** One page of a Gmail search, newest first, and the next page's token. */
+export async function searchGmailMessagePage(
+	row: CrmIntegrationRow,
+	q: string,
+	max: number,
+	pageToken?: string,
+): Promise<{ messages: CrmMailHeaders[]; nextPageToken: string | null }> {
+	const token = await gmailAccessToken(row);
+	const query = new URLSearchParams({ q, maxResults: String(max) });
+	if (pageToken) {
+		query.set("pageToken", pageToken);
+	}
+	const list = z
+		.object({
+			messages: z.array(z.object({ id: z.string() })).optional(),
+			nextPageToken: z.string().optional(),
+		})
+		.parse(await gmailRequest(token, "/messages", { query }));
+	const messages = await Promise.all(
+		(list.messages ?? []).map(
+			async (m) =>
+				(await gmailRequest(token, `/messages/${encodeURIComponent(m.id)}`, {
+					query: metadataQuery(),
+				})) as GmailMessage,
+		),
+	);
+	return {
+		messages: messages.map(mailHeaders),
+		nextPageToken: list.nextPageToken ?? null,
+	};
+}
+
+/** Headers of every message in a thread. */
+export async function getGmailThreadHeaders(
+	row: CrmIntegrationRow,
+	threadId: string,
+): Promise<CrmMailHeaders[]> {
+	const token = await gmailAccessToken(row);
+	const thread = (await gmailRequest(
+		token,
+		`/threads/${encodeURIComponent(threadId)}`,
+		{ query: metadataQuery() },
+	)) as GmailThread;
+	return (thread.messages ?? []).map(mailHeaders);
+}
+
+// Mail from these domains is ours, whichever mailbox sent it, and so is mail
+// from the outreach domain (GROWTH_FROM_EMAIL).
+const OWN_MAIL_DOMAINS = ["llmgateway.io", "usellmgateway.com"];
+
+function ownMailDomains(): string[] {
+	// corporateDomain: a free mail provider's domain is never ours alone.
+	const outreach = corporateDomain(growthFromAddress());
+	return outreach ? [...OWN_MAIL_DOMAINS, outreach] : OWN_MAIL_DOMAINS;
+}
+
+/**
+ * Whether an address is one of our mailboxes (or another address for the
+ * same mailbox, see mailboxKey) or on one of our domains.
+ */
+export function isOwnAddress(email: string, mailboxes: Set<string>): boolean {
+	const lower = email.trim().toLowerCase();
+	const key = mailboxKey(lower);
+	if ([...mailboxes].some((m) => mailboxKey(m) === key)) {
+		return true;
+	}
+	const domain = lower.split("@")[1] ?? "";
+	return ownMailDomains().some(
+		(own) => domain === own || domain.endsWith(`.${own}`),
+	);
+}
+
+// externalRef prefixes of CRM email activities: mail we sent through Gmail,
+// mail received there, and transactional mail sent through Resend.
+export const GMAIL_SENT_REF = "gmail:";
+export const GMAIL_INBOUND_REF = "gmail-in:";
+export const RESEND_SENT_REF = "resend:";
+// A send that got no clear answer: it may have gone out.
+export const UNCONFIRMED_SENT_REF = "unconfirmed:";
 
 function encodeHeaderValue(value: string): string {
 	return /^[\x20-\x7e]*$/.test(value)
@@ -645,6 +909,8 @@ export interface OutgoingMail {
 	threadId?: string;
 	inReplyTo?: string;
 	references?: string;
+	// Extra headers, such as List-Unsubscribe on outreach.
+	headers?: Record<string, string>;
 }
 
 export function buildRawMessage(mail: OutgoingMail): string {
@@ -655,6 +921,9 @@ export function buildRawMessage(mail: OutgoingMail): string {
 		`Subject: ${encodeHeaderValue(mail.subject)}`,
 		...(mail.inReplyTo ? [`In-Reply-To: ${singleLine(mail.inReplyTo)}`] : []),
 		...(mail.references ? [`References: ${singleLine(mail.references)}`] : []),
+		...Object.entries(mail.headers ?? {}).map(
+			([name, value]) => `${singleLine(name)}: ${singleLine(value)}`,
+		),
 		"MIME-Version: 1.0",
 		"Content-Type: text/plain; charset=UTF-8",
 		"Content-Transfer-Encoding: base64",
@@ -664,19 +933,44 @@ export function buildRawMessage(mail: OutgoingMail): string {
 	return Buffer.from(lines.join("\r\n"), "utf8").toString("base64url");
 }
 
+/** Gmail got the email but gave no clear answer, so it may have gone out. */
+export class GmailSendUnconfirmedError extends AdminOnlyHTTPException {
+	public constructor(mailbox: string, addition = "") {
+		super(502, {
+			message: `Gmail did not confirm this email, so it may have gone out. Check the Sent folder of ${mailbox} before sending it again.${addition}`,
+		});
+	}
+}
+
+/**
+ * Throws GmailSendUnconfirmedError when the email may have gone out: a server
+ * error, a timeout or an unreadable answer. After any other error it did not.
+ */
 export async function sendGmail(
 	row: CrmIntegrationRow,
 	mail: OutgoingMail,
 ): Promise<{ id: string; threadId: string }> {
 	const token = await gmailAccessToken(row);
-	const sent = await gmailRequest(token, "/messages/send", {
-		method: "POST",
-		body: JSON.stringify({
-			raw: buildRawMessage(mail),
-			...(mail.threadId ? { threadId: mail.threadId } : {}),
-		}),
+	const body = JSON.stringify({
+		raw: buildRawMessage(mail),
+		...(mail.threadId ? { threadId: mail.threadId } : {}),
 	});
-	return z.object({ id: z.string(), threadId: z.string() }).parse(sent);
+	try {
+		return z
+			.object({ id: z.string(), threadId: z.string() })
+			.parse(
+				await gmailRequest(token, "/messages/send", { method: "POST", body }),
+			);
+	} catch (error) {
+		if (error instanceof GmailRefusedError) {
+			throw error;
+		}
+		logger.warn("Gmail did not confirm a send", {
+			integrationId: row.id,
+			error: errorClass(error),
+		});
+		throw new GmailSendUnconfirmedError(row.accountEmail);
+	}
 }
 
 // --- Google Calendar --------------------------------------------------------
@@ -955,11 +1249,7 @@ export async function runWebResearch(input: {
 		signal: AbortSignal.timeout(120_000),
 	});
 	if (!response.ok) {
-		const detail = await response.text().catch(() => "");
-		logger.warn("CRM research request failed", {
-			status: response.status,
-			detail: detail.slice(0, 300),
-		});
+		logger.warn("CRM research request failed", { status: response.status });
 		throw new HTTPException(502, {
 			message: `Research model request failed (${response.status})`,
 		});

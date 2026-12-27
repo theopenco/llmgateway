@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/table";
 
 import { SendEmailDialog } from "./send-email-dialog";
+import { UserOrganizationLimitDialog } from "./user-organization-limit-dialog";
 
 import type { paths } from "@/lib/api/v1";
 
@@ -179,6 +180,7 @@ export function MemberAccessTab({
 								<TableHead>Organization role</TableHead>
 								<TableHead>Team</TableHead>
 								<TableHead className="min-w-64">Direct IAM rules</TableHead>
+								<TableHead>Organizations</TableHead>
 								<TableHead>Joined</TableHead>
 								<TableHead className="w-10">
 									<span className="sr-only">Actions</span>
@@ -189,7 +191,7 @@ export function MemberAccessTab({
 							{data.members.length === 0 ? (
 								<TableRow>
 									<TableCell
-										colSpan={8}
+										colSpan={9}
 										className="h-24 text-center text-muted-foreground"
 									>
 										No members found
@@ -246,6 +248,13 @@ export function MemberAccessTab({
 											<IamRules
 												rules={member.iamRules}
 												emptyLabel="No direct rules"
+											/>
+										</TableCell>
+										<TableCell>
+											<UserOrganizationLimitDialog
+												userId={member.user.id}
+												userEmail={member.user.email}
+												organizations={member.user.organizations}
 											/>
 										</TableCell>
 										<TableCell className="text-muted-foreground">

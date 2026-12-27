@@ -17,6 +17,18 @@ import { db, eq, tables } from "@llmgateway/db";
 
 import { nextFollowUp } from "./admin-growth.js";
 
+import type * as crmIntegrations from "@/lib/crm-integrations.js";
+
+// The connected mailbox is empty; these tests are about Resend.
+vi.mock("@/lib/crm-integrations.js", async (importOriginal) => ({
+	...(await importOriginal<typeof crmIntegrations>()),
+	searchGmailThreads: async () => ({ threads: [], nextPageToken: undefined }),
+	searchGmailMessagePage: async () => ({
+		messages: [],
+		nextPageToken: undefined,
+	}),
+}));
+
 const DAY = 86_400_000;
 const originalAdmins = process.env.ADMIN_FULL_ACCESS_EMAILS;
 const originalSupport = process.env.ADMIN_SUPPORT_EMAILS;
@@ -329,6 +341,19 @@ describe("admin growth routes", () => {
 				method: "POST",
 				body: { subject, body: "Hi Ada,\n\nShort note.\n\nIsmail", step },
 			});
+
+		beforeEach(async () => {
+			const admin = await db.query.user.findFirst({
+				where: { email: "admin@example.com" },
+			});
+			await db.insert(tables.crmIntegration).values({
+				provider: "gmail",
+				userId: admin!.id,
+				accountEmail: "contact@llmgateway.io",
+				credentials: "unused",
+				shared: true,
+			});
+		});
 
 		afterEach(() => {
 			vi.unstubAllEnvs();
@@ -696,7 +721,9 @@ describe("admin growth routes", () => {
 			expect((await send(created.id)).status).toBe(200);
 			// A panel opened before that send still shows step 1.
 			expect((await send(created.id)).status).toBe(409);
-			// Step 1 is on the ledger even if the prospect's step is set back.
+			// Step 1 is on the ledger even if the prospect's step is set back
+			// (the send guard's wait between emails is off to reach that check).
+			vi.stubEnv("OUTREACH_RECENT_CONTACT_DAYS", "0");
 			await db
 				.update(tables.growthProspect)
 				.set({ sequenceStep: 0 })
@@ -730,13 +757,19 @@ describe("admin growth routes", () => {
 			});
 			const refused = await send(created.id);
 			expect(refused.status).toBe(428);
+			const { attemptId } = (await refused.json()) as { attemptId: string };
 			expect(fetchMock).not.toHaveBeenCalled();
 			const forced = await call(
 				cookie,
 				`/growth/prospects/${created.id}/send`,
 				{
 					method: "POST",
-					body: { subject: "hello", body: "Hi Ada", step: 1, force: true },
+					body: {
+						subject: "hello",
+						body: "Hi Ada",
+						step: 1,
+						replacesAttempt: attemptId,
+					},
 				},
 			);
 			expect(forced.status).toBe(200);
@@ -814,7 +847,9 @@ describe("admin growth routes", () => {
 				expect.objectContaining({ kind: "sent", messageId: "email_moved" }),
 			);
 			expect(await outreachSent()).toBe(1);
-			// The new campaign's first step is its own email, not a duplicate.
+			// The new campaign's first step is its own email, not a duplicate
+			// (the send guard's wait between emails is off for this check).
+			vi.stubEnv("OUTREACH_RECENT_CONTACT_DAYS", "0");
 			const keys: (string | null)[] = [];
 			vi.stubGlobal(
 				"fetch",

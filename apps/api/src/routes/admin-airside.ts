@@ -33,6 +33,8 @@ import {
 	errorScopeSchema,
 	listIgnoredErrorMatchers,
 } from "@/lib/error-filters.js";
+import { lockCheckCoverage } from "@/lib/internal-check-coverage.js";
+import { defaultAudience, picksNoKinds } from "@/lib/managed-key-kinds.js";
 import {
 	incidentErrorTypesSchema,
 	incidentsResponseSchema,
@@ -89,6 +91,7 @@ import {
 	inArray,
 	isNotNull,
 	isNull,
+	isRemovedProviderKeyStatus,
 	ne,
 	REMOVED_PROVIDER_KEY_STATUSES,
 	sql,
@@ -644,6 +647,8 @@ adminAirside.openapi(approveFiling, async (c) => {
 				.where(eq(tables.providerDraftModel.id, filing.draftModelId))
 				.$withCache(false);
 			if (draft) {
+				// Before the claim, the order adding a credential takes.
+				await lockCheckCoverage(tx, draft.providerId);
 				await tx
 					.select({ id: tables.providerClaim.id })
 					.from(tables.providerClaim)
@@ -1151,6 +1156,7 @@ async function promotePendingProviderKey(
 	claim: typeof tables.providerClaim.$inferSelect,
 	pendingId: string,
 ) {
+	await lockCheckCoverage(tx, claim.providerId);
 	const updated = await tx
 		.update(tables.providerClaim)
 		.set({ providerKeyId: pendingId, pendingProviderKeyId: null })
@@ -1158,6 +1164,9 @@ async function promotePendingProviderKey(
 			and(
 				eq(tables.providerClaim.id, claim.id),
 				eq(tables.providerClaim.pendingProviderKeyId, pendingId),
+				claim.providerKeyId
+					? eq(tables.providerClaim.providerKeyId, claim.providerKeyId)
+					: isNull(tables.providerClaim.providerKeyId),
 			),
 		)
 		.returning({ id: tables.providerClaim.id });
@@ -1166,16 +1175,35 @@ async function promotePendingProviderKey(
 			message: "The provider key changed in the meantime — reload.",
 		});
 	}
-	await tx
-		.update(tables.providerKey)
-		.set({ status: "active" })
-		.where(eq(tables.providerKey.id, pendingId));
+	// Retired first, so the kinds below are judged without it.
 	if (claim.providerKeyId) {
 		await tx
 			.update(tables.providerKey)
 			.set({ status: "deleted" })
 			.where(eq(tables.providerKey.id, claim.providerKeyId));
 	}
+	const [pending] = await tx
+		.select()
+		.from(tables.providerKey)
+		.where(eq(tables.providerKey.id, pendingId))
+		.for("update")
+		.$withCache(false);
+	if (!pending || isRemovedProviderKeyStatus(pending.status)) {
+		throw new HTTPException(409, {
+			message: "The provider key was deleted in the meantime — reload.",
+		});
+	}
+	// A carrier picks no kinds, so its key gets the default of the provider as
+	// it is now. Kinds an admin picked meanwhile stay.
+	await tx
+		.update(tables.providerKey)
+		.set({
+			status: "active",
+			...(picksNoKinds(pending)
+				? { audience: await defaultAudience(tx, claim.providerId, pendingId) }
+				: {}),
+		})
+		.where(eq(tables.providerKey.id, pendingId));
 }
 
 const approveClaim = createRoute({

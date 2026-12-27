@@ -191,16 +191,32 @@ Managed credentials cover the same axes as the environment variables they replac
 
 - Several credentials per provider, selected with the same health-aware routing
   as the comma-separated env lists.
-- A per-credential audience (all organizations / enterprise plans / DevPass and
-  Chat plans), mirroring the `__ENTERPRISE` and `__PLANS` suffixes below. An
-  "all organizations" credential also serves a plan that has no credential of
-  its own. To rule that out, choose **Selected kinds** and tick any of pay
-  as you go, enterprise plans and DevPass and Chat plans: the credential then
+- The kinds of organizations a credential **applies to**: pay as you go,
+  enterprise plans, DevPass and Chat plans; all of them unless you pick. It
   serves exactly those, next to their other credentials, and is never a fallback
   for the rest. A kind left without a credential cannot use the provider, and its
-  environment variables stay unused. Set it once every gateway runs a release
-  that has the setting; older releases ignore it, so deactivate such a credential
-  before rolling back to one.
+  environment variables stay unused. This differs from the `__ENTERPRISE` and
+  `__PLANS` suffixes below, which fall back to the base variable.
+- Credentials for all organizations from before this list get all kinds when you
+  upgrade. Not converted are providers that also have a credential for a single
+  kind, or an active one with a list that names enterprise or DevPass and Chat
+  plans. They keep the old rule: another credential stands in where that one is
+  switched off or does not allow the model, but not while it is at a rate limit.
+  Admin marks them **Not converted**: edit each, tick **Convert to exactly these
+  kinds** and save. A new credential there follows the old rule too until you
+  convert it, unless active lists without allowed models already name both
+  enterprise and DevPass and Chat plans: then it gets all kinds. A list does not
+  count while an unconverted credential serves something the listed one cannot:
+  the EU gateway, which skips a base URL outside the EU, or flex and priority
+  requests, which skip a Google Vertex region.
+- From the start of that upgrade until it is live, neither add nor edit
+  credentials. Then reload the admin page and check which credentials it marks
+  **Not converted**. The previous version saves a credential for all
+  organizations without its kinds; next to converted ones it then serves pay as
+  you go only, so enterprise, DevPass and Chat plans can lose its region. If admin
+  shows one as **Not converted**, convert it as above. After a rollback, add
+  credentials with **Selected kinds** and tick all three. Next to credentials
+  you left unconverted, pick **All organizations** instead.
 - A region, mirroring the `{ENV_VAR}__{REGION}` overrides. Required for
   providers with no global region, optional otherwise.
 - An optional list of allowed models, for accounts that only have part of the
@@ -222,7 +238,7 @@ Managed credentials cover the same axes as the environment variables they replac
   dedicated credentials for a provider is locked, the provider stays locked for
   it. No other organization uses a dedicated credential, and a dedicated
   credential does not supersede the provider's environment variables for them.
-  Dedicated credentials apply to all plans, so they take no audience.
+  Dedicated credentials apply to all plans, so they take no kinds.
 - What it is **used for**. **Everything** is the default. **Customer traffic
   only** keeps it out of the gateway's own calls (content filter, request
   classifier, gateway web search). **Internal checks only** keeps customers off

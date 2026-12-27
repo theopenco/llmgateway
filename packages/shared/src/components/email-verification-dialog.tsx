@@ -26,6 +26,7 @@ interface VerificationAuthClient {
 
 interface Account {
 	email: string;
+	emailVerified: boolean;
 	hasPassword: boolean;
 }
 
@@ -52,10 +53,15 @@ async function loadAccount(apiUrl: string): Promise<Account | null> {
 		throw new Error(`Loading the account failed with ${response.status}`);
 	}
 	const { user } = (await response.json()) as {
-		user: { email: string; accounts: { providerId: string }[] };
+		user: {
+			email: string;
+			emailVerified: boolean;
+			accounts: { providerId: string }[];
+		};
 	};
 	return {
 		email: user.email,
+		emailVerified: user.emailVerified,
 		hasPassword: user.accounts.some(
 			({ providerId }) => providerId === "credential",
 		),
@@ -78,7 +84,8 @@ async function refusalMessage(response: Response): Promise<string> {
 /**
  * Opens whenever the API refuses an action because the account's email is not
  * verified, and offers the ways on: another verification link, or a different
- * address when this one is wrong.
+ * address when this one is wrong. Verifying would not help a verified account
+ * whose key somebody else created, so for that one the page's own error stands.
  */
 export function EmailVerificationDialog({
 	authClient,
@@ -106,24 +113,55 @@ export function EmailVerificationDialog({
 		setProgress({ status: "idle" });
 	};
 
-	useEffect(
-		() =>
-			onEmailNotVerified(() => {
+	/** Refs, because refusals arrive together, before the state has rendered. */
+	const isOpen = useRef(false);
+	const wasOpened = useRef(false);
+	const checkingAccount = useRef(false);
+	const changeOpen = (next: boolean) => {
+		isOpen.current = next;
+		setOpen(next);
+	};
+
+	useEffect(() => {
+		const start = () => {
+			generation.current++;
+			isOpen.current = true;
+			wasOpened.current = true;
+			setView("resend");
+			setNewEmail("");
+			setPassword("");
+			setProgress({ status: "idle" });
+			setOpen(true);
+		};
+		return onEmailNotVerified(({ byKey, background }) => {
+			if (
 				// A further refusal must not clear what is being typed.
-				if (open) {
-					return;
-				}
-				generation.current++;
-				setView("resend");
-				setNewEmail("");
-				setPassword("");
-				setProgress({ status: "idle" });
-				setOpen(true);
-				// Both actions load it again when this fails.
+				isOpen.current ||
+				(byKey && checkingAccount.current) ||
+				(background && wasOpened.current)
+			) {
+				return;
+			}
+			// Both actions load the account again when this fails.
+			if (!byKey) {
+				start();
 				loadAccount(apiUrl).then(setAccount, () => setAccount(null));
-			}),
-		[apiUrl, open],
-	);
+				return;
+			}
+			checkingAccount.current = true;
+			const asked = generation.current;
+			const openUnlessVerified = (current: Account | null) => {
+				checkingAccount.current = false;
+				if (generation.current === asked && !current?.emailVerified) {
+					start();
+					setAccount(current);
+				}
+			};
+			loadAccount(apiUrl).then(openUnlessVerified, () =>
+				openUnlessVerified(null),
+			);
+		});
+	}, [apiUrl]);
 
 	/** An edit makes the last answer obsolete, but not one still to come. */
 	const clearAnswer = () =>
@@ -240,7 +278,7 @@ export function EmailVerificationDialog({
 	);
 
 	return (
-		<Dialog open={open} onOpenChange={setOpen}>
+		<Dialog open={open} onOpenChange={changeOpen}>
 			<DialogContent>
 				{view === "resend" ? (
 					<>

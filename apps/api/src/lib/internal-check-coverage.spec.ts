@@ -90,6 +90,35 @@ describe("judgeCoverageChange", () => {
 		]);
 	});
 
+	test("judges a converted credential as the one for all organizations", () => {
+		const listed = key({
+			id: "everyone",
+			audience: [...PROVIDER_KEY_VARIANTS],
+		});
+		const others = [
+			payg,
+			notEnterprise,
+			key({ id: "ent", audience: ["enterprise"] }),
+			key({ id: "customer", trafficScope: "customer" }),
+			key({ id: "internal", trafficScope: "internal" }),
+		];
+		for (const hasEnvKey of [false, true]) {
+			for (const other of others) {
+				for (const [before, after] of [
+					[[everyone], [other]],
+					[[everyone, other], [other]],
+					[[other], [everyone, other]],
+				]) {
+					const convert = (keys: CoverageKey[]) =>
+						keys.map((entry) => (entry === everyone ? listed : entry));
+					expect(
+						judgeCoverageChange(convert(before), convert(after), hasEnvKey),
+					).toEqual(judgeCoverageChange(before, after, hasEnvKey));
+				}
+			}
+		}
+	});
+
 	test("counts an internal-only credential for every kind", () => {
 		const internal = key({ id: "internal", trafficScope: "internal" });
 		expect(

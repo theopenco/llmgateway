@@ -2,6 +2,10 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { signInAddresses } from "@/lib/sign-in-addresses.js";
+import { adminMiddleware, getAdminRole } from "@/middleware/admin.js";
+import { createRoute } from "@/utils/create-route.js";
+
 import {
 	type CrmAccountSummary,
 	type CrmBookEntry,
@@ -10,11 +14,7 @@ import {
 	loadCrmBook,
 	loadSummaries,
 	parseUserAgent,
-} from "@/lib/crm.js";
-import { signInAddresses } from "@/lib/sign-in-addresses.js";
-import { adminMiddleware, getAdminRole } from "@/middleware/admin.js";
-import { createRoute } from "@/utils/create-route.js";
-
+} from "@llmgateway/actions/crm";
 import {
 	and,
 	asc,

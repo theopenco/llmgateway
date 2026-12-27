@@ -52,6 +52,11 @@ describe("an unverified account without a password", () => {
 			?.text?.match(/#([a-f0-9]{64})/)?.[1];
 	const confirm = async (value: string) =>
 		await send("POST", "/user/email/confirm", { token: value });
+	const stubProduction = () => {
+		vi.stubEnv("NODE_ENV", "production");
+		vi.stubEnv("RESEND_API_KEY", "test");
+		vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", "test-hash-value");
+	};
 	const removePending = async () =>
 		await redisClient.del(
 			...getEmailChangeRateLimitKeys(userId, right),
@@ -182,15 +187,29 @@ describe("an unverified account without a password", () => {
 	});
 
 	test("is told when mail to the new address is skipped", async () => {
-		// What a reserved domain gets in production.
 		vi.mocked(sendTransactionalEmail).mockResolvedValue(false);
-		vi.stubEnv("NODE_ENV", "production");
-		vi.stubEnv("RESEND_API_KEY", "test");
-		vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", "test-hash-value");
-		const response = await correct();
+		stubProduction();
+		// Mail quotas in Redis outlive a test.
+		const response = await correct(`${crypto.randomUUID()}@llmgateway.io`);
 		expect(response.status).toBe(503);
 		expect((await response.json()).message).toContain("could not send");
 		expect(await db.query.verification.findMany()).toEqual([]);
+	});
+
+	test("cannot move to a domain that never gets mail, taken or not", async () => {
+		await createUnverifiedUser("other", right);
+		stubProduction();
+		const answers = [];
+		for (const address of [right, free, "someone@mail.invalid"]) {
+			const response = await correct(address);
+			answers.push([response.status, (await response.json()).message]);
+		}
+		expect(answers).toEqual(
+			Array(3).fill([400, expect.stringContaining("cannot receive mail")]),
+		);
+		expect(mails()).toEqual([]);
+		expect(await db.query.verification.findMany()).toEqual([]);
+		expect((await user()).email).toBe(wrong);
 	});
 
 	test("cannot confirm an address somebody registered meanwhile", async () => {

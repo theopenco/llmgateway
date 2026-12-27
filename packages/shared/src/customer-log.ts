@@ -9,6 +9,7 @@ import {
 interface CustomerLogRow {
 	id: string;
 	usedMode: string;
+	providerKeyId: string | null;
 	usedProvider: string;
 	finishReason: string | null;
 	unifiedFinishReason: string | null;
@@ -252,11 +253,16 @@ function toVideoLogWithoutError<T extends CustomerLogRow>(log: T): T {
  * 402, 403 or 429 reads as 502, also on failed attempts: the problem is on our
  * side, and a customer would take the code for their own key, balance or limit.
  * Other codes stay. A refused request keeps its code, and its reason unless it
- * names our account. A completed video job shows no error. Only `api-keys` marks
- * the customer's own key; any other value counts as a platform credential.
+ * names our account. A completed video job shows no error. `providerKeyId` is
+ * null: it names a key only we can look up. Only `api-keys` marks the customer's
+ * own key; any other value counts as a platform credential.
  */
 export function toCustomerLog<T extends CustomerLogRow>(row: T): T {
-	const log = toCustomerRouting(row);
+	const routed = toCustomerRouting(row);
+	const log =
+		routed.usedMode === "api-keys"
+			? routed
+			: { ...routed, providerKeyId: null };
 	const { errorDetails } = log;
 	if (log.usedMode === "api-keys" || log.usedProvider === "llmgateway") {
 		return log;

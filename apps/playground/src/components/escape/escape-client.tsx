@@ -175,7 +175,9 @@ export function EscapeClient({
 		}
 		const ensureKey = async () => {
 			try {
-				const response = await requestEnsuredKey(projectId);
+				const response = await requestEnsuredKey(projectId, {
+					background: true,
+				});
 				if (response.ok) {
 					ensuredProjectRef.current = projectId;
 				}

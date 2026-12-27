@@ -10,6 +10,7 @@ import {
 	decryptDataStreamSecret,
 	deliverDataStreamBatch,
 	encryptDataStreamSecret,
+	setRefusedUrlOrganization,
 	validateDataStreamConfig,
 	type DataStreamSecret,
 } from "@llmgateway/actions";
@@ -142,6 +143,7 @@ async function requireStreamAdmin(
 	) {
 		throw new HTTPException(404, { message: "Organization not found" });
 	}
+	setRefusedUrlOrganization(organizationId);
 	if (!isOrganizationAdmin(membership.role)) {
 		throw new HTTPException(403, {
 			message: "Only organization owners and admins can manage data streams",

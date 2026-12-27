@@ -185,6 +185,11 @@
 			"import": "./dist/provider-issue-alerts.js",
 			"default": "./dist/provider-issue-alerts.js"
 		},
+		"./email-address": {
+			"types": "./dist/email-address.d.ts",
+			"import": "./dist/email-address.js",
+			"default": "./dist/email-address.js"
+		},
 		"./email-unsubscribe": {
 			"types": "./dist/email-unsubscribe.d.ts",
 			"import": "./dist/email-unsubscribe.js",
@@ -308,6 +313,11 @@
 			"types": "./dist/url-safety-node.d.ts",
 			"import": "./dist/url-safety-node.js",
 			"default": "./dist/url-safety-node.js"
+		},
+		"./fake-network": {
+			"types": "./dist/fake-network.d.ts",
+			"import": "./dist/fake-network.js",
+			"default": "./dist/fake-network.js"
 		},
 		"./limit-response": {
 			"types": "./dist/limit-response.d.ts",

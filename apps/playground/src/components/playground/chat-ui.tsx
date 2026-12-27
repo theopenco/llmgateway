@@ -203,6 +203,10 @@ function getCaretCoordinates(
 
 type ToolApprovalHandler = (id: string, approved: boolean) => Promise<void>;
 
+export type OcrDocument =
+	| { type: "document_url"; document_url: string; document_name?: string }
+	| { type: "image_url"; image_url: string };
+
 interface ChatUIProps {
 	onToolApproval?: ToolApprovalHandler;
 	messages: UIMessage[];
@@ -306,11 +310,11 @@ interface ChatUIProps {
 	onEditUserMessage?: (message: UIMessage, content: string) => Promise<boolean>;
 	isOcr?: boolean;
 	onOcrMessage?: (
-		document:
-			| { type: "document_url"; document_url: string; document_name?: string }
-			| { type: "image_url"; image_url: string },
+		document: OcrDocument,
 		userMessage: { id: string; parts: UIMessage["parts"] },
 	) => Promise<void>;
+	/** Set while the last OCR request can be sent again. */
+	onOcrRetry?: () => void;
 	ocrPending?: boolean;
 	isLoading?: boolean;
 	turnPending: boolean;
@@ -1410,6 +1414,7 @@ export const ChatUI = ({
 	onEditUserMessage,
 	isOcr = false,
 	onOcrMessage,
+	onOcrRetry,
 	ocrPending = false,
 	isLoading = false,
 	turnPending,
@@ -2121,12 +2126,14 @@ export const ChatUI = ({
 						</span>
 						{/* Regenerate resends through chat completions, which an OCR
 						    request never went through. */}
-						{(interrupted || !isOcr) && (
+						{(interrupted || !isOcr || onOcrRetry) && (
 							<button
 								type="button"
 								className="ml-auto shrink-0 font-medium underline"
 								disabled={isBusy}
-								onClick={() => regenerate()}
+								onClick={() =>
+									isOcr && onOcrRetry ? onOcrRetry() : regenerate()
+								}
 							>
 								Retry
 							</button>

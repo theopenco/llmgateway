@@ -1148,8 +1148,8 @@ const getSourceActivity = createRoute({
 		query: z.object({
 			projectId: z.string(),
 			timeRange: z.enum(["1h", "4h", "24h", "7d", "30d"]).optional(),
-			from: z.string().optional(),
-			to: z.string().optional(),
+			from: activityDayField.optional(),
+			to: activityDayField.optional(),
 		}),
 	},
 	responses: {
@@ -1341,8 +1341,8 @@ const getRoutingSavingsActivity = createRoute({
 	request: {
 		query: z.object({
 			projectId: z.string(),
-			from: z.string().optional(),
-			to: z.string().optional(),
+			from: activityDayField.optional(),
+			to: activityDayField.optional(),
 			timezone: timezoneQueryField,
 		}),
 	},
@@ -1405,8 +1405,8 @@ const getPromptCacheActivity = createRoute({
 	request: {
 		query: z.object({
 			projectId: z.string(),
-			from: z.string().optional(),
-			to: z.string().optional(),
+			from: activityDayField.optional(),
+			to: activityDayField.optional(),
 			timeRange: z.enum(["1h", "4h", "24h", "7d", "30d", "365d"]).optional(),
 			groupBy: z.enum(["model", "apiKey", "user"]).optional(),
 			modelView: z.enum(["canonical", "mapping"]).optional(),

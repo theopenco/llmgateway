@@ -31,6 +31,7 @@ function preflight(baseUrl: string): RealtimePreflightResult {
 			modelDef: { id: "gpt-realtime" },
 			mapping: { providerId: "azure", externalId: "gpt-realtime" },
 		},
+		organization: { id: "org-id" },
 		providerKey: { baseUrl, options: {} },
 		upstreamToken: "local-fixture",
 		configIndex: 0,
@@ -77,7 +78,7 @@ function resolveToLoopback(defer = false) {
 			family?: number,
 		) => void,
 	) => {
-		if (hostname !== "fixture-public.example.com") {
+		if (hostname !== "fixture-public.example.com.") {
 			return Reflect.apply(original, dns, [hostname, options, callback]);
 		}
 		const resolve = () =>
@@ -192,7 +193,7 @@ async function stalledTenantDns() {
 		await attempt("https://fixture-public.example.com:" + target.port),
 	).toMatchObject({ status: 504, code: "upstream_connect_timeout" });
 	expect(dns.lookup).toHaveBeenCalledWith(
-		"fixture-public.example.com",
+		"fixture-public.example.com.",
 		expect.anything(),
 		expect.any(Function),
 	);

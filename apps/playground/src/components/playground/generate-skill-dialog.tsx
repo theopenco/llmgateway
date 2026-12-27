@@ -19,6 +19,8 @@ import { useCreateSkill } from "@/hooks/useSkills";
 import { useApi } from "@/lib/fetch-client";
 import { getErrorMessage } from "@/lib/utils";
 
+import { reportRefusalMessage } from "@llmgateway/shared/unverified-accounts-client";
+
 import type { Skill } from "@/hooks/useSkills";
 
 interface GenerateSkillDialogProps {
@@ -70,6 +72,7 @@ export function GenerateSkillDialog({
 				handleOpenChange(false);
 			}
 		} catch (error) {
+			reportRefusalMessage(getErrorMessage(error));
 			toast.error(getErrorMessage(error));
 		}
 	};

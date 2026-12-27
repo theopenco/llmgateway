@@ -79,8 +79,7 @@ export function NewOrganizationDialog({
 				error.message?.includes("limit")
 			) {
 				toast("Organization limit reached", {
-					description:
-						"You've reached the maximum number of organizations for your plan. Please contact us to upgrade to Enterprise.",
+					description: error.message,
 					style: {
 						backgroundColor: "var(--destructive)",
 						color: "var(--destructive-foreground)",

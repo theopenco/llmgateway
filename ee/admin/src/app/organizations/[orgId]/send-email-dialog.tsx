@@ -4,6 +4,10 @@ import { Loader2, Mail, Send, Sparkles } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 
+import {
+	SendGuardOverride,
+	sendBlockedReason,
+} from "@/components/send-guard-override";
 import { Button } from "@/components/ui/button";
 import {
 	Dialog,
@@ -23,6 +27,7 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { apiErrorMessage } from "@/lib/api-error";
 import { useFetchClient } from "@/lib/fetch-client";
 
 interface SendEmailDialogProps {
@@ -46,6 +51,9 @@ export function SendEmailDialog({
 		"transactional",
 	);
 	const [sending, setSending] = useState(false);
+	const [blocked, setBlocked] = useState<string | null>(null);
+	// Stays in place: a toast is gone before an unclear send is read.
+	const [sendError, setSendError] = useState<string | null>(null);
 	const [generating, setGenerating] = useState(false);
 	const fetchClient = useFetchClient();
 
@@ -83,28 +91,47 @@ export function SendEmailDialog({
 		}
 	};
 
-	const handleSend = async () => {
+	const handleSend = async (override?: string) => {
 		if (!subject.trim() || !body.trim()) {
 			toast.error("Subject and body are required");
 			return;
 		}
 
 		setSending(true);
+		setBlocked(null);
+		setSendError(null);
 		try {
-			const { data } = await fetchClient.POST("/admin/send-email", {
-				body: { to: userEmail, subject, body, category },
+			const { data, error } = await fetchClient.POST("/admin/send-email", {
+				body: {
+					to: userEmail,
+					subject,
+					body,
+					category,
+					override: override ? { reason: override } : undefined,
+				},
 			});
 
-			if (data?.success) {
-				toast.success("Email sent successfully");
+			if (error) {
+				const reason = sendBlockedReason(error);
+				if (reason) {
+					setBlocked(reason);
+				} else {
+					setSendError(apiErrorMessage(error, "Failed to send email"));
+				}
+			} else if (data?.success) {
+				if (data.warning) {
+					toast.warning(data.warning);
+				} else {
+					toast.success("Email sent successfully");
+				}
 				setOpen(false);
 				setSubject("");
 				setBody("");
 			} else {
-				toast.error(data?.message ?? "Failed to send email");
+				setSendError(data?.message ?? "Failed to send email");
 			}
 		} catch {
-			toast.error("Failed to send email");
+			setSendError("Failed to send email");
 		} finally {
 			setSending(false);
 		}
@@ -196,8 +223,22 @@ export function SendEmailDialog({
 						/>
 					</div>
 
+					{sendError ? (
+						<p role="alert" className="text-sm text-destructive">
+							{sendError}
+						</p>
+					) : null}
+
+					{blocked ? (
+						<SendGuardOverride
+							reason={blocked}
+							pending={sending}
+							onOverride={(reason) => void handleSend(reason)}
+						/>
+					) : null}
+
 					<Button
-						onClick={handleSend}
+						onClick={() => void handleSend()}
 						disabled={sending || !subject.trim() || !body.trim()}
 					>
 						{sending ? (

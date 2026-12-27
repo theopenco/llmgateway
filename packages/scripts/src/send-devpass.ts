@@ -36,8 +36,6 @@ import { readFileSync } from "fs";
 
 import { Resend } from "resend";
 
-import { isEmailSuppressed } from "@llmgateway/db";
-
 import {
 	parseSendArgs,
 	selectDevPassAudience,
@@ -46,7 +44,7 @@ import {
 	type SendArgs,
 } from "./devpass-audiences.js";
 import { loadDevPassMemberships } from "./devpass-memberships.js";
-import { sendMarketingEmail, sleep } from "./marketing-email.js";
+import { sendMarketingBatch } from "./marketing-email.js";
 
 const RATE_LIMIT_DELAY_MS = 600;
 
@@ -88,7 +86,7 @@ async function main() {
 	}
 
 	if (!subject) {
-		console.error("Missing --subject. Pass --subject=\"...\" to send.");
+		console.error('Missing --subject. Pass --subject="..." to send.');
 		process.exit(1);
 	}
 	if (!bodyPath) {
@@ -103,30 +101,17 @@ async function main() {
 	const body = readFileSync(bodyPath, "utf-8");
 	const resend = new Resend(process.env.RESEND_API_KEY);
 
-	let sent = 0;
-	let failed = 0;
-	let skipped = 0;
-	for (const recipient of recipients) {
-		if (await isEmailSuppressed(recipient.email, "marketing")) {
-			skipped++;
-			console.log(`Skipped ${recipient.email}: unsubscribed from marketing`);
-			continue;
-		}
-
-		const result = await sendMarketingEmail(resend, {
+	// Skips unsubscribed addresses and anyone sales is talking to: those go
+	// through the CRM or Growth, where the send guard runs.
+	const { sent, failed, skipped } = await sendMarketingBatch(
+		resend,
+		recipients.map((recipient) => ({
 			to: recipient.email,
 			subject,
 			text: body,
-		});
-		if (result.success) {
-			sent++;
-			console.log(`Sent to ${recipient.email}:`, result.id);
-		} else {
-			failed++;
-			console.error(`Failed to send to ${recipient.email}:`, result.error);
-		}
-		await sleep(RATE_LIMIT_DELAY_MS);
-	}
+		})),
+		RATE_LIMIT_DELAY_MS,
+	);
 
 	console.log(`\nDone. Sent: ${sent}, Failed: ${failed}, Skipped: ${skipped}.`);
 }

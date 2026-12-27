@@ -275,7 +275,9 @@ export default function AudioPageClient({
 				return;
 			}
 			try {
-				const response = await requestEnsuredKey(projectId);
+				const response = await requestEnsuredKey(projectId, {
+					background: true,
+				});
 				if (response.ok && selectedProject.id === projectId) {
 					ensuredProjectRef.current = projectId;
 				}

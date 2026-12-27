@@ -20,7 +20,8 @@ import {
  */
 export const OUTREACH_EMAIL_CATEGORY = "marketing" as const;
 
-const DEFAULT_DAILY_LIMIT = 50;
+// Low on purpose: a new outreach domain builds its reputation over weeks.
+const DEFAULT_DAILY_LIMIT = 20;
 const SEND_TIMEOUT_MS = 15_000;
 const WEBHOOK_TOLERANCE_SECONDS = 5 * 60;
 
@@ -34,8 +35,17 @@ export interface GrowthMailConfig {
 	problem: string | null;
 }
 
+export function bareAddress(address: string): string {
+	return (/<([^>]+)>/.exec(address)?.[1] ?? address).trim();
+}
+
+/** The address in GROWTH_FROM_EMAIL, without its display name. */
+export function growthFromAddress(): string | null {
+	return bareAddress(process.env.GROWTH_FROM_EMAIL ?? "") || null;
+}
+
 function domainOf(address: string): string | null {
-	const match = /<([^>]+)>/.exec(address)?.[1] ?? address;
+	const match = bareAddress(address);
 	const at = match.lastIndexOf("@");
 	return at === -1
 		? null
@@ -70,6 +80,26 @@ export function growthMailConfig(): GrowthMailConfig {
 /** Plain-text footer every outreach email carries: opt-out and postal address. */
 export function outreachFooter(unsubscribeUrl: string): string {
 	return `\n\n--\nNot the right person or not interested? Reply and I will not follow up, or unsubscribe here: ${unsubscribeUrl}\nLLM Gateway, ${POSTAL_ADDRESS}`;
+}
+
+/**
+ * The opt-out every outreach email carries, whichever route sends it: a
+ * footer with the unsubscribe link and postal address, and the matching
+ * List-Unsubscribe headers. Unsubscribing fills the marketing suppression
+ * list that every outreach route checks.
+ */
+export function outreachOptOut(to: string): {
+	footer: string;
+	headers: Record<string, string>;
+} {
+	const token = signUnsubscribeToken({
+		email: to,
+		category: OUTREACH_EMAIL_CATEGORY,
+	});
+	return {
+		footer: outreachFooter(buildUnsubscribeUrl(token)),
+		headers: buildUnsubscribeHeaders(token),
+	};
 }
 
 export interface OutreachSend {
@@ -121,6 +151,10 @@ export function isDefiniteRejection(
 	);
 }
 
+export function reservedAddressMessage(address: string): string {
+	return `${address} is a reserved test address and cannot receive email.`;
+}
+
 export async function sendOutreachEmail(
 	send: OutreachSend,
 ): Promise<{ mode: GrowthMailConfig["mode"]; messageId: string | null }> {
@@ -129,16 +163,10 @@ export async function sendOutreachEmail(
 		throw new OutreachSendError(config.problem, 503);
 	}
 	if (isReservedEmailAddress(send.to)) {
-		throw new OutreachSendError(
-			`${send.to} is a reserved test address and cannot receive email.`,
-			400,
-		);
+		throw new OutreachSendError(reservedAddressMessage(send.to), 400);
 	}
-	const token = signUnsubscribeToken({
-		email: send.to,
-		category: OUTREACH_EMAIL_CATEGORY,
-	});
-	const text = `${send.text.trimEnd()}${outreachFooter(buildUnsubscribeUrl(token))}`;
+	const optOut = outreachOptOut(send.to);
+	const text = `${send.text.trimEnd()}${optOut.footer}`;
 	if (config.mode === "dry_run") {
 		logger.info("Outreach email recorded without sending (dry run)", {
 			prospectId: send.prospectId,
@@ -154,7 +182,7 @@ export async function sendOutreachEmail(
 				replyTo: config.replyTo ?? send.replyTo,
 				subject: send.subject,
 				text,
-				headers: buildUnsubscribeHeaders(token),
+				headers: optOut.headers,
 				tags: [
 					{ name: "source", value: "growth" },
 					{ name: "prospect", value: send.prospectId },
@@ -179,7 +207,7 @@ export async function sendOutreachEmail(
 	if (error || !data) {
 		const rejected = isDefiniteRejection(error);
 		throw new OutreachSendError(
-			`Resend rejected the email: ${error?.message ?? "no message id returned"}`,
+			`${rejected ? "Resend rejected the email" : "Resend did not confirm the email, so it may have gone out"}: ${error?.message ?? "no message id returned"}`,
 			502,
 			rejected ? "no" : "unknown",
 		);

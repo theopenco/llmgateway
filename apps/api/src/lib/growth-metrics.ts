@@ -335,7 +335,7 @@ export async function loadDailySeries(
 			sql`
 			SELECT ${dayExpr("attempted_at")} AS day, count(*) AS value
 			FROM growth_send
-			WHERE (mode = 'manual' OR (mode = 'live' AND message_id IS NOT NULL))
+			WHERE (mode = 'manual' OR (mode IN ('live', 'gmail') AND message_id IS NOT NULL))
 				AND attempted_at >= ${since}
 			GROUP BY 1`,
 		),

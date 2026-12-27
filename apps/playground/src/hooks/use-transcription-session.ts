@@ -12,7 +12,10 @@ import {
 	type MicrophoneCaptureHandles,
 } from "@/lib/realtime-audio";
 
-import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
+import {
+	reportEmailNotVerified,
+	reportRefusalMessage,
+} from "@llmgateway/shared/unverified-accounts-client";
 
 import type { RealtimeCallStatus } from "@/hooks/use-realtime-call";
 
@@ -406,6 +409,7 @@ export function useTranscriptionSession({
 				}
 				case "error": {
 					const message = asObject(event.error)?.message;
+					reportRefusalMessage(message);
 					onErrorRef.current?.(
 						typeof message === "string"
 							? message

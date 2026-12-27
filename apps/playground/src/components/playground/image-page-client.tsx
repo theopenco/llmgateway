@@ -368,6 +368,19 @@ export default function ImagePageClient({
 	// Ensure playground key
 
 	const generationIdRef = useRef(0);
+	const formSelection = [
+		selectedProject?.id,
+		imageFormat,
+		...selectedModels,
+	].join();
+	/** The media as shown, which a late refusal must not mix with older ones. */
+	const mediaRef = useRef({ selection: formSelection, empty: true });
+	useEffect(() => {
+		mediaRef.current = {
+			selection: formSelection,
+			empty: inputImages.length === 0,
+		};
+	}, [formSelection, inputImages]);
 	const ensuredProjectRef = useRef<string | null>(null);
 	useEffect(() => {
 		if (!isAuthenticated || !selectedProject) {
@@ -383,7 +396,9 @@ export default function ImagePageClient({
 				return;
 			}
 			try {
-				const response = await requestEnsuredKey(projectId);
+				const response = await requestEnsuredKey(projectId, {
+					background: true,
+				});
 				if (response.ok && selectedProject.id === projectId) {
 					ensuredProjectRef.current = projectId;
 				}
@@ -625,6 +640,7 @@ export default function ImagePageClient({
 			};
 
 			const generationId = ++generationIdRef.current;
+			let refused = false;
 			const models = await Promise.all(
 				modelsToGenerate.map(async (modelId, slot) => {
 					const result = { ...placeholderItem.models[slot], isLoading: false };
@@ -678,7 +694,7 @@ export default function ImagePageClient({
 							generatedImages = await readImageGenerationResponse(response);
 						} catch (error) {
 							if (error instanceof ImageGenerationError) {
-								reportRefusalMessage(error.message);
+								refused = reportRefusalMessage(error.message) || refused;
 								throw new Error(
 									isChatPlanContext &&
 										isInsufficientCreditsError(error.status, error.message)
@@ -728,6 +744,10 @@ export default function ImagePageClient({
 				setIsGenerating(false);
 				if (!delivered) {
 					setPrompt((current) => current || currentPrompt);
+					const media = mediaRef.current;
+					if (refused && media.empty && media.selection === formSelection) {
+						setInputImages(inputImages);
+					}
 				}
 			}
 			if (!delivered) {
@@ -799,6 +819,7 @@ export default function ImagePageClient({
 			selectedOrganization?.id,
 			selectedOrganization?.role,
 			selectedProject?.id,
+			formSelection,
 			isChatPlanContext,
 			chatPlanSubscribed,
 		],
