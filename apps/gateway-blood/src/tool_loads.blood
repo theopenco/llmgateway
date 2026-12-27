@@ -99,6 +99,12 @@ pub fn placed(req: gateway.types.ChatRequest, wire: gateway.types.Wire, with: ga
     out.into_str_lossy()
 }
 
+/// The messages that are [[placed]], or the usual ones.
+pub fn either(placed: Option<str>, usual: str) -> view str from { placed, usual } {
+    if placed is .Some(json) { return json }
+    usual
+}
+
 /// Appends the messages that stay, those that are left of them without Anthropic's own fields unless `keeps_native`.
 pub fn push(mut out: std.bytes.Bytes, messages: std.json.DocNode, fates: [Fate], keeps_native: bool, filter: Option<Filter>) {
     // The names each message adds in the end.

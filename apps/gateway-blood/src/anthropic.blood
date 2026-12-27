@@ -198,9 +198,11 @@ priv fn thinking_for(req: gateway.types.ChatRequest, mapping: gateway.types.Mapp
 /// Appends the request body.
 pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {
     let .Some(traits) = route.mapping.anthropic else { return }
-    let doc = std.json.Doc.parse_bytes_with(req.messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let in_place = gateway.tool_loads.goes_in_place(req, route)
+    let placed: Option<str> = if in_place { .Some(gateway.tool_loads.placed(req, .Anthropic, with)) } else { .None }
+    let doc = std.json.Doc.parse_with(gateway.tool_loads.either(placed, req.messages_json), gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
     let tools_doc = std.json.Doc.parse_with(tools_text(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
-    let plan = plan_messages(doc.root(), own_markers(tools_doc.root(), with), if req.has_loads && traits.adds_tools { names_of(tools_doc.root()) } else { [] }, traits, with)
+    let plan = plan_messages(doc.root(), own_markers(tools_doc.root(), with), if in_place { names_of(tools_doc.root()) } else { [] }, traits, with)
     let mapping = route.mapping
     out.push_byte('{')
     if !traits.model_in_url {
@@ -213,7 +215,7 @@ pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route
     out.push_str(if req.stream { ",\"stream\":true" } else { ",\"stream\":false" })
     let search = gateway.search.sent(req, mapping)
     // Those that are added on the way are not among the others.
-    let has_functions = if req.tools is .Some(tools) { tools.has_functions && (plan.additions.is_empty() || names_of(tools_doc.root()).any({ name => !plan.adds(name) })) } else { false }
+    let has_functions = if req.tools is .Some(tools) { tools.has_functions && (plan.additions.is_empty() || names_of(tools_doc.root()).any({ name => !is_added(plan, name) })) } else { false }
     let has_tools = has_functions && push_tools(mut out, tools_doc.root(), plan, traits, search)
     if traits.sends_user && with.safety_identifier is .Some(id) {
         out.push_str(",\"metadata\":{\"user_id\":")
@@ -337,7 +339,7 @@ pub fn push_headers(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, ro
     }
     // The first version of the tool that fetches pages is a beta of its own.
     if traits.sends_web_fetch && req.tools is .Some(tools) && tools.has_server_tools && fetches_as(req, "web_fetch_20250910") { push_beta(mut out, "web-fetch-2025-09-10", mut first) }
-    if with.adds_tools { push_beta(mut out, "inline-tools-2026-09-15", mut first) }
+    if gateway.tool_loads.goes_in_place(req, route) && adds_tools(req, traits, with) { push_beta(mut out, "inline-tools-2026-09-15", mut first) }
     if traits.binds_thinking && req.has_reasoning_details && thinking.depth is .Budget | .Adaptive && replays_thinking(req, traits, with) {
         push_beta(mut out, "thinking-binding-controls-2026-08-01", mut first)
     }
@@ -355,17 +357,11 @@ priv fn replays_thinking(req: gateway.types.ChatRequest, traits: Traits, with: g
     plan_messages(doc.root(), [], [], traits, with).replays_thinking
 }
 
-/// Whether a body tells of tools in the middle of its conversation.
-pub fn adds_tools(body: [u8]) -> bool {
-    let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
-    let .Some(turns) = doc.root().get("messages") else { return false }
-    let items = turns.elems()
-    while items.next(turns) is .Some(turn) {
-        if !is_text(turn.get("role"), "system") { continue }
-        let .Some(blocks) = turn.get("content") else { continue }
-        if blocks.at(0) is .Some(block) && is_text(block.get("type"), "tool_addition") { return true }
-    }
-    false
+/// Whether the body tells of tools in the middle of the conversation.
+priv fn adds_tools(req: gateway.types.ChatRequest, traits: Traits, with: gateway.types.Outgoing) -> bool {
+    let doc = std.json.Doc.parse_with(gateway.tool_loads.placed(req, .Anthropic, with), gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+    let tools = std.json.Doc.parse_with(tools_text(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+    !plan_messages(doc.root(), [], names_of(tools.root()), traits, with).additions.is_empty()
 }
 
 // ---------------------------------------------------------------------------
@@ -488,7 +484,7 @@ priv fn push_functions(mut out: std.bytes.Bytes, from: u64, tools: std.json.DocN
     while items.next(tools) is .Some(tool) {
         let .Some(function) = tool.get("function") else { continue }
         index += 1
-        if !plan.additions.is_empty() && plan.adds(text_at(function, "name")) { continue }
+        if !plan.additions.is_empty() && is_added(plan, text_at(function, "name")) { continue }
         if out.len() > from { out.push_byte(',') }
         push_definition(mut out, tool, traits)
         if tool.get("defer_loading") is .Some(late) && (late.as_bool() ?? false) { out.push_str(",\"defer_loading\":true") }

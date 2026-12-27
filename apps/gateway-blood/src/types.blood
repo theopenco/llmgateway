@@ -451,8 +451,6 @@ pub struct Outgoing {
     pub tier: Option<str> = .None,
     /// Whether it is for a retry with another key or provider, which goes without `reasoning.context` and `reasoning.mode`.
     pub is_rewritten: bool = false,
-    /// Whether the body tells Anthropic of tools in the middle of the conversation, which a header has to allow.
-    pub adds_tools: bool = false,
 }
 
 /// The function tools of a request.
