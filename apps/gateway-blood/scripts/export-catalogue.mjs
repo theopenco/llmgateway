@@ -146,6 +146,8 @@ const KNOWN_MAPPING = new Set([
 	"usesPerplexityAgentApi",
 	// Read by anthropic.mjs.
 	"midConversationSystem",
+	// Read by nobody: see "What differs" in the README.
+	"midConversationTools",
 	// Read by images.mjs, and by nobody where another API is asked.
 	"imageGenerations",
 ]);
