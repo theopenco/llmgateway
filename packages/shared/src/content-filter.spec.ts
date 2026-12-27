@@ -366,6 +366,26 @@ describe("isContentFilterErrorText", () => {
 		expect(isContentFilterErrorText(text)).toBe(false);
 	});
 
+	const imageSafetyBlock =
+		'{"error":{"message":"prompt or image unsafe: ended generation for content policy: IMAGE_SAFETY: Unable to show the generated image. The image was filtered out because it violated the provider\\u0027s Generative AI Prohibited Use policy.","type":"upstream_error","code":451}}';
+
+	test.each([
+		imageSafetyBlock,
+		imageSafetyBlock.toUpperCase(),
+		imageSafetyBlock.replace("IMAGE_SAFETY", "PROHIBITED_CONTENT"),
+		"prompt or image unsafe: ended generation for content policy",
+	])("detects an image-safety refusal: %s", (text) => {
+		expect(isContentFilterErrorText(text)).toBe(true);
+	});
+
+	test.each([
+		"the task ended the run early.",
+		"prompt or image unsafe: image generation failed: NO_MEDIA_AFTER_STOP (finishReason=STOP)",
+		'{"error":{"message":"aspect_ratio not supported","type":"upstream_error","code":400}}',
+	])("does not read a similar text as an image-safety refusal: %s", (text) => {
+		expect(isContentFilterErrorText(text)).toBe(false);
+	});
+
 	test("returns false for generic upstream errors and empty input", () => {
 		expect(isContentFilterErrorText("Internal server error")).toBe(false);
 		expect(isContentFilterErrorText("the task id was not found")).toBe(false);

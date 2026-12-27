@@ -616,6 +616,8 @@ export function getGatewayContentFilterMessage(
  *   job's error code): `content_policy_violation`
  * - Google video generation (a failed job's error): `prompt contains sensitive
  *   words that violate`
+ * - Gemini image generation (an image-safety refusal reported as a 451):
+ *   `ended generation for content policy`
  */
 const CONTENT_FILTER_ERROR_SIGNALS = [
 	"ResponsibleAIPolicyViolation",
@@ -634,6 +636,7 @@ const CONTENT_FILTER_ERROR_SIGNALS = [
 	"failed content safety check",
 	"content_policy_violation",
 	"prompt contains sensitive words that violate",
+	"ended generation for content policy",
 ];
 
 /**
