@@ -18,6 +18,7 @@ import { getEnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-licens
 
 import { app, healthChecker } from "./app.js";
 import { assertEuGatewayInfraConfig } from "./lib/eu-mode.js";
+import { startMemoryDrain } from "./lib/memory-drain.js";
 import { drainPendingWork, pendingWorkCount } from "./lib/pending-work.js";
 import {
 	closeUpstreamDispatcher,
@@ -66,6 +67,7 @@ let metricsServer: ServerType | null = null;
 let realtime: RealtimeServer | null = null;
 let stopEnvInventoryPublisher: (() => void) | null = null;
 let stopReadinessGate: (() => void) | null = null;
+let stopMemoryDrain: (() => void) | null = null;
 
 async function startServer() {
 	// IAM IP allow-lists fail closed without a client IP, so refuse to serve
@@ -253,6 +255,7 @@ const gracefulShutdown = async (signal: string, server: ServerType) => {
 	stopEnvInventoryPublisher?.();
 	stopEnvInventoryPublisher = null;
 	stopReadinessGate?.();
+	stopMemoryDrain?.();
 
 	try {
 		// Stop accepting new realtime sessions, then let the live calls hang up
@@ -374,6 +377,14 @@ startServer()
 
 		process.on("SIGTERM", () => gracefulShutdown("SIGTERM", server));
 		process.on("SIGINT", () => gracefulShutdown("SIGINT", server));
+
+		stopMemoryDrain = startMemoryDrain({
+			isReady: () => healthChecker.isReady(),
+			running: pendingWorkCount,
+			stopBeingReady: () => healthChecker.leave(),
+			isShuttingDown: () => isShuttingDown,
+			shutdown: async () => await gracefulShutdown("memory", server),
+		});
 
 		// Log and continue on process-level errors instead of shutting down. In an
 		// async proxy these are common and usually benign (aborted streams, stray

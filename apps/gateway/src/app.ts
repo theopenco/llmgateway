@@ -430,14 +430,22 @@ const root = createRoute({
 					schema: z.object({ message: z.string() }).openapi({}),
 				},
 			},
-			description: "Starting: Postgres and Redis have not answered since boot.",
+			description:
+				"Starting: Postgres and Redis have not answered since boot. Leaving: the process is about to restart.",
 		},
 	},
 });
 
 app.openapi(root, (c) => {
 	if (!healthChecker.isReady()) {
-		return c.json({ message: "Starting: waiting for Postgres and Redis" }, 503);
+		return c.json(
+			{
+				message: healthChecker.isLeaving()
+					? "Leaving: about to restart"
+					: "Starting: waiting for Postgres and Redis",
+			},
+			503,
+		);
 	}
 	// Echo the address this service resolves for the caller so a deployment can
 	// be checked against a known client IP before any per-IP limit is relied on.

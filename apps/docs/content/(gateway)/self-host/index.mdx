@@ -102,6 +102,26 @@ incident neither restarts healthy pods nor removes them from the load balancer.
 For external monitoring, `/health/deep` checks Postgres and Redis and returns
 503 when either is unreachable.
 
+### Leaving before memory runs out
+
+With `MEMORY_DRAIN_PERCENT` set, a gateway process whose V8 heap or container
+memory stays at or above that share for a minute leaves on its own: `/` answers
+503, and running and arriving requests are served until none is left or
+`SHUTDOWN_GRACE_PERIOD_MS` has passed. Then the process shuts down as on
+`SIGTERM` and exits, and the orchestrator restarts it. `/livez` answers 200
+until then. It is off by default.
+
+A process stays, and logs why, when it started too recently, when too few others
+are ready, or when another one is leaving or left in the last five minutes. The
+processes coordinate through Redis; without Redis none leaves.
+
+| Variable                        | Default   | Purpose                                                                           |
+| ------------------------------- | --------- | --------------------------------------------------------------------------------- |
+| `MEMORY_DRAIN_PERCENT`          | off       | Share of the heap limit or container memory, 50 to 99                             |
+| `MEMORY_DRAIN_MIN_OTHERS_READY` | `2`       | Other processes that must be ready                                                |
+| `MEMORY_DRAIN_MIN_UPTIME_MS`    | `1800000` | Time a process runs before it may leave, so that it cannot restart in a loop      |
+| `MEMORY_DRAIN_GROUP`            | `gateway` | Processes that can replace each other; set one per deployment that shares a Redis |
+
 ## Admin dashboard access
 
 Grant admin dashboard access with comma-separated email lists on the API service.

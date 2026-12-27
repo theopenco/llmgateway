@@ -59,6 +59,7 @@ export interface HealthResponse {
 
 export class HealthChecker {
 	private ready = true;
+	private leaving = false;
 	private pending: Partial<Record<Dependency, PendingCall>> = {};
 
 	public constructor(
@@ -66,16 +67,25 @@ export class HealthChecker {
 		private defaults: HealthCheckOptions = {},
 	) {}
 
-	/** False only between `gateReadiness` and its first passing check. */
+	/** False between `gateReadiness` and its first passing check, and once leaving. */
 	public isReady(): boolean {
-		return this.ready;
+		return this.ready && !this.leaving;
+	}
+
+	public isLeaving(): boolean {
+		return this.leaving;
+	}
+
+	/** Closes readiness for good: this process is about to exit. */
+	public leave(): void {
+		this.leaving = true;
 	}
 
 	/**
 	 * Closes readiness until Postgres and Redis answer once, then leaves it open
-	 * for the life of the process: a release that cannot reach them never goes
-	 * Ready, and a later outage never pulls a running pod. Returns a function
-	 * that stops the retries.
+	 * until `leave`: a release that cannot reach them never goes Ready, and a
+	 * later outage never pulls a running pod. Returns a function that stops the
+	 * retries.
 	 */
 	public gateReadiness(options: ReadinessGateOptions = {}): () => void {
 		const { retryMs = 5000, ...checkOptions } = options;
