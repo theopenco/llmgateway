@@ -57,8 +57,10 @@ jobs:
 
       - name: Start it
         run: |
-          docker run -d --name gateway-blood -p 4001:80 -e GATEWAY_API_KEY_HASH_SECRET=test gateway-blood
+          docker run -d --name gateway-blood -p 4001:80 -p 9090:9090 -e GATEWAY_API_KEY_HASH_SECRET=test gateway-blood
           curl -fsS --retry 10 --retry-delay 1 --retry-all-errors http://localhost:4001/livez || { docker logs gateway-blood; exit 1; }
+          # Only Linux tells how much memory a process takes, so no test on another system sees this number.
+          curl -fsS http://localhost:9090/metrics | grep -E '^process_resident_memory_bytes[^ ]* [1-9]'
 
   build:
     if: github.event_name == 'push'
