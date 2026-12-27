@@ -145,7 +145,7 @@ The answer is a `function_call` to `get_customer`. On `/v1/chat/completions`, se
 
 With `generateContent`, or a `tool_choice` other than `auto`, the tools go up front.
 
-**Routing.** With the header, a model ID without a provider goes to Google AI Studio from the first turn. A conversation that started on Vertex AI stays there, because Gemini's thought signatures cannot move. To stop, leave the header out; nothing else changes.
+**Routing.** With the header, a model ID without a provider goes to Google AI Studio from the first turn. A conversation that started on Vertex AI stays there, because Gemini's thought signatures cannot move. To stop, leave the header out: the conversation goes on, with one cache miss if it already added a tool.
 
 ## Chat completions
 
