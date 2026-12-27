@@ -199,7 +199,7 @@ priv fn limit_rate(mut d: Desk, mut c: Call, mut s: Standing, gate: gateway.gate
 
 priv fn count_hit(mut d: Desk, s: Standing, kind: str) needs { Host } {
     let commands = gateway.org_limits.hit_commands(s.organization_id, kind, s.key, now_ms(d))
-    let _: Option<Vec<Reply>> = try redis_batch(mut d, commands)
+    let _: Option<Vec<Reply>> = try redis_count(mut d, commands)
 }
 
 /// `acquireOrgInflightSlot`: one place among the requests the organization may have running at once.

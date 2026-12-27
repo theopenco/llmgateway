@@ -49,7 +49,7 @@ priv fn check_spend_limit(mut d: gateway.desk.Desk, o: gateway.account.Organizat
     let .Some(period) = gateway.spend.reached_cap(tier, bytes_at(counters, 0), bytes_at(counters, 1)) else { return .None }
     if counts {
         gateway.desk.tell(d, gateway.spend.cap_line(period, tier, o.id, bytes_at(counters, if period is .Daily { 0 } else { 1 })))
-        let _: Option<Vec<gateway.desk.Reply>> = try gateway.desk.redis_batch(mut d, gateway.limits.limit_hit_commands(o.id, period.hit(), now_ms))
+        let _: Option<Vec<gateway.desk.Reply>> = try gateway.desk.redis_count(mut d, gateway.limits.limit_hit_commands(o.id, period.hit(), now_ms))
     }
     .Some(Reached { period, tier, now_ms })
 }

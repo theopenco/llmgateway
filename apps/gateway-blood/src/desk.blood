@@ -850,12 +850,14 @@ priv fn wait_with(mut d: Desk, mut poll: std.sys.Poller, fd: i32, writes: bool, 
     }
     if heard { let _ = gateway.net.watch(mut poll, d.client.fd, theirs, gateway.net.reads(), false) }
     let events: Vec<std.sys.PollEvent> = []
+    let looks_ns: u64 = if is_rung { std.sys.Clock.now() + UNRUNG_NS } else { std.u64.MAX }
     let woken: Woken = loop {
         if heeds_client && is_unwanted(d) { break .Unwanted }
         let now = std.sys.Clock.now()
         if now >= until_ns { break .Late }
         events.clear()
-        let rest = std.num.min(until_ns - now, if is_rung { UNRUNG_NS } else { LONGEST_NS })
+        if now >= looks_ns { break .Ready }
+        let rest = std.num.min(std.num.min(until_ns, looks_ns) - now, LONGEST_NS)
         if heeds_client && d.leaves_ns > 0 { rest = std.num.min(rest, std.num.max(d.leaves_ns, now) - now) }
         let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rest)) catch { std.sys.IoError { .. } => 0 }
         let is_ready = false
@@ -869,7 +871,7 @@ priv fn wait_with(mut d: Desk, mut poll: std.sys.Poller, fd: i32, writes: bool, 
             gateway.net.unwatch(mut poll, d.client.fd)
             heard = false
         }
-        if is_ready || is_rung && std.sys.Clock.now() - now >= UNRUNG_NS { break .Ready }
+        if is_ready { break .Ready }
     }
     if fd >= 0 { gateway.net.unwatch(mut poll, fd) }
     if heard { gateway.net.unwatch(mut poll, d.client.fd) }

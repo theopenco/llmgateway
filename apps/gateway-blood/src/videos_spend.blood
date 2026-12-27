@@ -16,7 +16,7 @@ priv fn counter(payer_id: str) -> str { "video:submitting:$payer_id" }
 pub fn reserve_submission(mut d: gateway.desk.Desk, payer_id: str, usd: f64) -> f64 needs { gateway.desk.Host } {
     if !(usd > 0.0) { return 0.0 }
     let key = counter(payer_id)
-    let answered: Option<Vec<gateway.desk.Reply>> = (try gateway.desk.redis_batch(mut d, [
+    let answered: Option<Vec<gateway.desk.Reply>> = (try gateway.desk.redis_count(mut d, [
         ["multi"], ["incrbyfloat", key.clone(), number(usd)], ["expire", key, "$SUBMISSION_SECONDS"], ["exec"],
     ])).ok()
     if answered is .Some(replies) && replies.get_view(3) is .Some(last) && total_in(last) is .Some(total) { return total }

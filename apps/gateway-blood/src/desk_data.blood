@@ -50,6 +50,10 @@ pub fn redis_within(mut d: Desk, args: [str], ms: u64) -> Reply needs { Host } f
 /// Asks several things in one pipeline. Every command has its reply, an error is one as well.
 pub fn redis_batch(mut d: Desk, commands: [Vec<str>]) -> Vec<Reply> needs { Host } fails { Unavailable } { ask_redis(mut d, false, commands, REDIS_MS)? }
 
+/// The same for what counts something. When the connection breaks after the first reply, the rest may have been done or not. It
+/// is not asked for again, as with ioredis, so nothing counts twice, and its replies are errors.
+pub fn redis_count(mut d: Desk, commands: [Vec<str>]) -> Vec<Reply> needs { Host } fails { Unavailable } { ask_redis(mut d, false, commands, REDIS_MS, true)? }
+
 pub fn redis_batch_within(mut d: Desk, commands: [Vec<str>], ms: u64) -> Vec<Reply> needs { Host } fails { Unavailable } { ask_redis(mut d, false, commands, ms)? }
 
 /// Runs a script. TypeScript sends the text every time, so this does too.
@@ -80,11 +84,11 @@ pub fn in_time(mut d: Desk) -> bool needs { Host } {
 
 priv fn no_later_than(d: Desk, until_ns: u64) -> u64 { if d.due_ns > 0 { std.num.min(d.due_ns, until_ns) } else { until_ns } }
 
-priv fn ask_redis(mut d: Desk, is_storage: bool, commands: [Vec<str>], ms: u64) -> Vec<Reply> needs { Host } fails { Unavailable } {
+priv fn ask_redis(mut d: Desk, is_storage: bool, commands: [Vec<str>], ms: u64, counts: bool = false) -> Vec<Reply> needs { Host } fails { Unavailable } {
     if commands.is_empty() { return [] }
     let tx = std.bytes.Bytes.new()
     for command in commands { redis.encode_cmd_strs(mut tx, command) }
-    send_redis(mut d, is_storage, tx, commands.len(), ms)?
+    send_redis(mut d, is_storage, tx, commands.len(), ms, counts)?
 }
 
 /// Puts something that can be many megabytes long into a list, without another copy of it than the one that is sent.
@@ -97,8 +101,8 @@ pub fn lpush(mut d: Desk, list: str, move item: str) -> Reply needs { Host } fai
 priv fn push_command(mut tx: std.bytes.Bytes, move command: Vec<str>) { redis.encode_cmd_strs(mut tx, command) }
 
 /// Sends the commands on a connection nobody uses and reads their replies. One that turns out to be lost is replaced, and
-/// everything is sent again, unless some of it was answered, as ioredis does.
-priv fn send_redis(mut d: Desk, is_storage: bool, tx: std.bytes.Bytes, count: u64, ms: u64) -> Vec<Reply> needs { Host } fails { Unavailable } {
+/// everything is sent again, as ioredis does, but not what `counts` once some of it was answered.
+priv fn send_redis(mut d: Desk, is_storage: bool, tx: std.bytes.Bytes, count: u64, ms: u64, counts: bool = false) -> Vec<Reply> needs { Host } fails { Unavailable } {
     let until = no_later_than(d, std.sys.Clock.now() + ms * 1_000_000)
     let tries: u64 = 0
     loop {
@@ -117,8 +121,7 @@ priv fn send_redis(mut d: Desk, is_storage: bool, tx: std.bytes.Bytes, count: u6
                 return replies
             }
             gateway.net.close(fd)
-            if !replies.is_empty() {
-                // Redis has begun with them, and a count must not go up twice.
+            if counts && !replies.is_empty() {
                 while replies.len() < count { replies.push(.Error("Command aborted due to connection close")) }
                 return replies
             }

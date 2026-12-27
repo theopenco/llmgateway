@@ -13,7 +13,7 @@ pub struct Bill {
     /// The caps of the stored key that was used, read when the request is logged.
     pub key_caps: str = "[]",
     /// When the discounts were asked for. The hour of the prices is that one, however long they take.
-    priv priced_ms: i64 = 0,
+    pub priced_ms: i64 = 0,
 }
 
 pub fn Bill.new() -> Bill { Bill {} }

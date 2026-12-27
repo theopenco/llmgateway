@@ -252,7 +252,7 @@ pub fn Mux.give_up(mut m: Mux, now_ns: u64) -> Vec<Waiter> {
         lost.push(w)
         if !w.lasts || too_much { continue }
         let to = if owners.front() is .Some(next) { next.at - m.dropped } else { m.tx.len() }
-        m.waiting.push_back(Waiter { kind: gateway.reads.IGNORE, lasts: true, at: kept.len() })
+        m.waiting.push_back(Waiter { kind: gateway.reads.IGNORE, lasts: true, follows: w.follows, at: kept.len() })
         kept.push_bytes(m.tx.view_of()[(w.at - m.dropped)..to])
     }
     m.tx = kept
@@ -300,6 +300,14 @@ test "the rest of a pipeline that was being answered is not sent again" {
     assert std.bytes.eq(m.tx.view_of()[m.sent..], b"*1\r\n$4\r\nfour\r\n")
     m.sent = m.tx.len()
     assert m.next_waiter() is .Some(_) && m.is_settled()
+    // Nor when Redis was away in between for longer than anybody waits.
+    m.push(["one"], who)
+    m.push(["two"], Waiter { kind: 7, lasts: true, follows: true })
+    assert m.give_up(7).len() == 2
+    m.sent = m.tx.len()
+    assert m.next_waiter() is .Some(_)
+    m.hang_up(8)
+    assert m.is_settled()
 }
 
 test "a command Redis turns down halfway is not sent again, but those behind it are" {
