@@ -308,6 +308,11 @@ function bloodCopy(shard) {
 		copyFileSync(BLOOD_BINARY, copies.GATEWAY_BLOOD_BIN);
 		chmodSync(copies.GATEWAY_BLOOD_BIN, 0o755);
 		copyFileSync(BLOOD_CATALOGUE, copies.GATEWAY_CATALOGUE);
+		// The gateway looks for it beside the catalogue, which can be there already.
+		const tokens = path.join(path.dirname(BLOOD_CATALOGUE), "tokens.bin");
+		if (path.dirname(tokens) !== path.resolve(SCRATCH)) {
+			copyFileSync(tokens, path.join(SCRATCH, "tokens.bin"));
+		}
 	}
 	return copies;
 }

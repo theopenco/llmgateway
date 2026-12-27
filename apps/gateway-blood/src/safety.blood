@@ -386,7 +386,7 @@ pub fn tell(w: gateway.desk.World, case: gateway.safety_cases.Number, asker: Ask
     match asker {
         .Nobody => {},
         .Flight(slip) => {
-            let _ = w.boxes[slip.reactor].done.send(.Errand { slip, outcome: .Verdict(verdict) })
+            let _ = w.boxes[slip.reactor].done.send(.Errand { slip, outcome: std.Box.new<gateway.errands.Outcome>(.Verdict(verdict)) })
             w.boxes[slip.reactor].ring()
         },
         .Seat(seat) => {

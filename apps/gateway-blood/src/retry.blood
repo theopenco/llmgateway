@@ -173,7 +173,7 @@ priv fn is_model_missing(t: Text) -> bool {
 
 priv fn begins_missing(low: [u8], start: u64) -> bool {
     let at = past_space(low, start)
-    if past(low, at, "no such model") is .Some(end) { return is_edge(low, end) }
+    for words in ["no such model", "the provided model identifier is invalid"] { if past(low, at, words) is .Some(end) { return is_edge(low, end) } }
     for word in ["the", "requested"] {
         if past(low, at, word) is .Some(end) && past_gap(low, end) is .Some(next) { at = next }
     }
@@ -351,7 +351,7 @@ pub fn reason_of(status: u64, text: [u8]) -> Reason {
         404 | 408 | 409 | 424 | 429 => return .UpstreamError,
         _ => {},
     }
-    if t.contains("access to anthropic models is not allowed for this account") { return .UpstreamError }
+    if t.contains("access to anthropic models is not allowed for this account") || t.contains("access to bedrock models is not allowed for this account") { return .UpstreamError }
     if status == 402 || status == 405 { return .GatewayError }
     if is_content_filtered(t) { return .ContentFilter }
     if status == 403 && t.contains_exact("Content violates usage guidelines") { return .ContentFilter }

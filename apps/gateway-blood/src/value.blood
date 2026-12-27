@@ -156,6 +156,19 @@ priv fn in_order(move fields: Vec<Field>) -> Vec<Field> {
     indexes
 }
 
+/// Where the fields are, in the order JavaScript goes through them.
+pub fn order_of(fields: Vec<Field>) -> Vec<u64> {
+    let indexes: Vec<(u64, u64)> = []
+    let others: Vec<u64> = Vec.with_capacity(fields.len())
+    for at in 0..fields.len() { if array_index(fields[at].key) is .Some(index) { indexes.push((index, at)) } else { others.push(at) } }
+    if indexes.is_empty() { return others }
+    indexes.sort_by { a, b => a.0.cmp(b.0) }
+    let order: Vec<u64> = Vec.with_capacity(fields.len())
+    for entry in indexes { order.push(entry.1) }
+    order.append_move(move others)
+    order
+}
+
 /// The value of a key JavaScript sorts to the front.
 pub fn array_index(key: [u8]) -> Option<u64> {
     if key.len() == 0 || key.len() > 10 || (key[0] == '0' && key.len() > 1) { return .None }

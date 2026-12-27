@@ -132,6 +132,7 @@ priv fn scope_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.pro
         },
         keeps_more: r.catalogue.keep_more.contains(model),
         is_marked: c.request.has_cache_markers,
+        tokenizer: r.catalogue.tokenizers.of(model),
         model,
     }
 }

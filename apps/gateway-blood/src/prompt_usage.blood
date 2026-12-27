@@ -46,6 +46,8 @@ pub struct Scope {
     pub keeps_more: bool = false,
     /// The request marks a part of a message with `cache_control`.
     pub is_marked: bool = false,
+    /// What the model cuts text with.
+    pub tokenizer: gateway.prompt_count.Tokenizer = .Other,
 }
 
 /// What a provider reads. Everything is JSON, or empty when the request has none.
@@ -85,9 +87,10 @@ priv fn Scope.keeps_only_marked(s: Scope) -> bool { (s.caching.keeps_marked && s
 /// Whether the provider says what it adds to its cache.
 priv fn Scope.counts_writes(s: Scope) -> bool { s.keeps_more || s.keeps_only_marked() }
 
-/// What a provider that keeps everything by itself holds of a prompt it has read.
-priv fn Scope.kept(s: Scope, prompt: u64) -> u64 { if s.caching.is_read_priced && prompt >= s.caching.least { prompt } else { 0 } }
+/// What a provider that keeps everything by itself holds of a prompt it has read, which it may have read as up to `most`.
+priv fn Scope.kept(s: Scope, prompt: u64, most: u64) -> u64 { if s.caching.is_read_priced && most >= s.caching.least { prompt } else { 0 } }
 
+/// Only for what is not worth counting.
 priv fn tokens_of(chars: u64) -> u64 { (chars + 2) / 4 }
 
 // ---------------------------------------------------------------------------
@@ -203,7 +206,7 @@ priv fn holds_base64(bytes: [u8], from: u64) -> bool {
 }
 
 /// The UTF-16 units of a text, a stand-in as the half it means.
-priv fn units_of(text: [u8]) -> Vec<u16> {
+pub fn units_of(text: [u8]) -> Vec<u16> {
     let units: Vec<u16> = Vec.with_capacity(text.len())
     let at: u64 = 0
     while at < text.len() {
@@ -353,11 +356,10 @@ priv fn read(json: str) -> gateway.value.Value {
     gateway.value.parse_again(json) catch { std.json.Bad { .. } => .Undefined }
 }
 
-/// One boundary for every message.
-priv fn boundaries(prompt: Prompt) -> Vec<Boundary> {
+/// One boundary for every message. `offered` and `messages` are those of the prompt.
+priv fn boundaries(prompt: Prompt, offered: gateway.value.Value, messages: gateway.value.Value) -> Vec<Boundary> {
     let no_long: Option<Vec<Long>> = .None
     let tools: str = ""
-    let offered = read(prompt.tools)
     if offered is .List(items) && items.len() > 0 { tools = gateway.value.to_json(stripped(offered, mut no_long, false)).into_str_lossy() }
     // Plain text is what a provider answers in anyway.
     let format = read(prompt.format)
@@ -370,7 +372,6 @@ priv fn boundaries(prompt: Prompt) -> Vec<Boundary> {
     let chars = gateway.halves.len(tools)
     let is_text = true
     let found: Vec<Boundary> = []
-    let messages = read(prompt.messages)
     if messages is .List(items) {
         for message in items {
             digest = digest_of(digest, message)
@@ -411,10 +412,10 @@ priv fn keep(s: Scope, at: Boundary, prompt: u64, covered: u64, is_hour: bool, i
 /// text that the next turn does not send.
 pub fn remembered(s: Scope, prompt: Prompt, usage: Usage, searched: bool) -> Option<Vec<str>> {
     if usage.prompt == 0 { return .None }
-    let turns = boundaries(prompt)
+    let turns = boundaries(prompt, read(prompt.tools), read(prompt.messages))
     let .Some(end) = turns.get_view(turns.len().saturating_sub(1)) else { return .None }
     let counted = if searched { std.num.min(usage.prompt, tokens_of(end.chars)) } else { usage.prompt }
-    let covered = if s.counts_writes() { usage.cached.saturating_add(usage.written) } else { s.kept(counted) }
+    let covered = if s.counts_writes() { usage.cached.saturating_add(usage.written) } else { s.kept(counted, counted) }
     let is_hour = usage.written_1h > 0 && usage.written_1h >= usage.written
     .Some(keep(s, end, counted, std.num.min(counted, covered), is_hour, counted < usage.prompt))
 }
@@ -425,7 +426,7 @@ pub fn remembered(s: Scope, prompt: Prompt, usage: Usage, searched: bool) -> Opt
 
 /// What follows the last mark, and whether all marks ask for an hour.
 priv struct Written {
-    chars_after: u64 = 0,
+    after: gateway.prompt_count.Group = gateway.prompt_count.Group {},
     has_pictures_after: bool = false,
     is_hour: bool = false,
 }
@@ -441,10 +442,18 @@ priv fn mark_of(item: gateway.value.Value) -> Option<str> {
     .None
 }
 
+/// The blocks in an item, or its text. A tool result of the Responses API has them in `output`.
+priv fn blocks_of(item: gateway.value.Value) -> Vec<gateway.value.Value> {
+    let blocks: Vec<gateway.value.Value> = []
+    let has_content = if gateway.value.get(item, "content") is .Some(found) { !gateway.value.is_nullish(found) } else { false }
+    push_all(mut blocks, gateway.value.get(item, if has_content { "content" } else { "output" }))
+    blocks
+}
+
 /// The marks of an item and of the blocks in it.
 priv fn marks_in(item: gateway.value.Value, mut marks: Vec<str>, depth: u64) {
     if depth > DEEPEST { return }
-    if gateway.value.get(item, "content") is .Some(.List(blocks)) { for block in blocks { marks_in(block, mut marks, depth + 1) } }
+    for block in blocks_of(item) { marks_in(block, mut marks, depth + 1) }
     if mark_of(item) is .Some(ttl) { marks.push(ttl) }
 }
 
@@ -469,9 +478,7 @@ priv fn after_last(items: Vec<gateway.value.Value>, depth: u64) -> Vec<gateway.v
     if last is .Some(at) {
         from = at + 1
         if mark_of(items[at]) is .None && depth < DEEPEST {
-            let blocks: Vec<gateway.value.Value> = []
-            push_all(mut blocks, gateway.value.get(items[at], "content"))
-            after = after_last(blocks, depth + 1)
+            after = after_last(blocks_of(items[at]), depth + 1)
             push_all(mut after, gateway.value.get(items[at], "tool_calls"))
         }
     }
@@ -479,22 +486,40 @@ priv fn after_last(items: Vec<gateway.value.Value>, depth: u64) -> Vec<gateway.v
     after
 }
 
-/// A copy without the data of pictures and files.
-priv fn without_data(value: gateway.value.Value, key: str) -> gateway.value.Value {
+/// A copy without long texts, which go to `texts` as they are, without the escapes of JSON. The data of pictures and files
+/// goes nowhere.
+priv fn outlined(value: gateway.value.Value, key: str, mut texts: gateway.prompt_count.Group) -> gateway.value.Value {
+    // Arguments of a tool call are text, and so is encoded data in them.
+    if key == "input" && value is .List(_) | .Object(_) {
+        texts.add(json_text(value))
+        return .Text("")
+    }
     match value {
-        .Text(text) => .Text(if key is "data" | "bytes" | "url" | "image_url" | "file_data" && is_base64(text) { "" } else { text.clone() }),
+        .Text(text) => {
+            if gateway.halves.len(text) <= MOST_INLINE { return .Text(text.clone()) }
+            let is_data = key is "data" | "bytes" | "url" | "image_url" | "file_data" && is_base64(text)
+            if !is_data { texts.add(text.clone()) }
+            .Text("")
+        },
         .List(items) => {
             let copy: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
-            for item in items { copy.push(without_data(item, "")) }
+            for item in items { copy.push(outlined(item, "", mut texts)) }
             .List(move copy)
         },
         .Object(fields) => {
             let copy: Vec<gateway.value.Field> = Vec.with_capacity(fields.len())
-            for field in fields { copy.push(gateway.value.Field { key: field.key.clone(), value: without_data(field.value, field.key) }) }
+            for at in gateway.value.order_of(fields) { copy.push(gateway.value.Field { key: fields[at].key.clone(), value: outlined(fields[at].value, fields[at].key, mut texts) }) }
             .Object(move copy)
         },
         _ => value.clone(),
     }
+}
+
+/// `JSON.stringify(value)` as a text whose halves can be read again.
+priv fn json_text(value: gateway.value.Value) -> str {
+    let json = gateway.value.to_json(value)
+    gateway.halves.protect(mut json)
+    json.into_str_lossy()
 }
 
 /// `/"type":"(?:image|image_url|input_image)"|"image":\{/`
@@ -520,15 +545,58 @@ priv fn written_by(s: Scope, body: [u8]) -> Option<Written> {
     if marks.is_empty() { return .None }
     let written = Written { is_hour: marks.all({ ttl => ttl == "1h" }) }
     for item in after_last(items, 0) {
-        let json = gateway.value.to_json(without_data(item, ""))
-        written.chars_after += gateway.js.utf16_len(json)
+        let json = json_text(outlined(item, "", mut written.after))
         written.has_pictures_after = written.has_pictures_after || names_picture(json)
+        written.after.add(json)
     }
     .Some(written)
 }
 
 /// Whether the body matters at all.
 pub fn Scope.wants_body(s: Scope) -> bool { s.caching.is_write_priced && s.counts_writes() }
+
+// ---------------------------------------------------------------------------
+// The texts a provider reads
+// ---------------------------------------------------------------------------
+
+/// Texts of messages, with the arguments of the tools they call.
+priv fn add_messages(messages: [gateway.value.Value], mut texts: gateway.prompt_count.Group) {
+    for message in messages {
+        match gateway.value.get(message, "content") {
+            .Some(.Text(text)) => texts.add(text.clone()),
+            .Some(.List(items)) => for item in items { if gateway.value.text_at(item, "text") is .Some(text) { texts.add(text.to_owned()) } },
+            _ => {},
+        }
+        if gateway.value.get(message, "tool_calls") is .Some(.List(calls)) {
+            for call in calls {
+                let .Some(function) = gateway.value.get(call, "function") else { continue }
+                for key in ["name", "arguments"] { if gateway.value.text_at(function, key) is .Some(text) { texts.add(text.to_owned()) } }
+            }
+        }
+    }
+}
+
+/// Names, descriptions and allowed values of tools, and the names of their parameters. Each provider writes a schema in its
+/// own way, with less around these than JSON has. `key`: where the value is, unless that is a list or the name of a parameter.
+pub fn add_tools(value: gateway.value.Value, key: str, mut texts: gateway.prompt_count.Group) {
+    match value {
+        .List(items) => for item in items { if key == "enum" { texts.add(allowed(item)) } else { add_tools(item, "", mut texts) } },
+        .Object(fields) => for at in gateway.value.order_of(fields) {
+            let name = fields[at].key.clone()
+            let is_parameter = key == "properties"
+            if is_parameter { texts.add(name.clone()) }
+            if fields[at].value is .Text(text) {
+                if !is_parameter && name is "name" | "description" { texts.add(text.clone()) }
+            } else {
+                add_tools(fields[at].value, if is_parameter { "" } else { name }, mut texts)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// A value of an enumeration: JSON for an object, and what `String()` makes of the others.
+priv fn allowed(value: gateway.value.Value) -> str { if value is .Text(text) { text.clone() } else { json_text(value) } }
 
 // ---------------------------------------------------------------------------
 // The estimate
@@ -554,6 +622,8 @@ pub struct Estimate {
     pub command: Option<Vec<str>> = .None,
 }
 
+priv fn count_at(counts: Vec<gateway.prompt_count.Count>, index: u64) -> gateway.prompt_count.Count { if counts.get_view(index) is .Some(found) { found.to_owned() } else { gateway.prompt_count.Count {} } }
+
 /// What an earlier turn left: all of its prompt, and the part of it in the provider's cache.
 @derive(Copy)
 priv struct Turn {
@@ -572,15 +642,18 @@ priv fn turn_of(text: str) -> Option<Turn> {
     .Some(Turn { prompt: count_of(text[..colon])?, covered: count_of(text[(colon + 1)..])? })
 }
 
-/// Asks Redis for the longest earlier turn, but not for long.
+/// Asks Redis for the longest earlier turn, but not for long, and counts what it does not say.
 pub fn run(mut d: gateway.desk.Desk, ask: Ask) -> Estimate needs { gateway.desk.Host } {
-    let turns = boundaries(ask.prompt)
-    let keys = keys_of(ask.scope, turns)
-    if keys.len() < 2 { return estimate(ask, turns, .None) }
-    let replies: Option<Vec<gateway.desk.Reply>> = try gateway.desk.redis_batch_within(mut d, [keys], RECALL_MS)
-    let values: Vec<Option<str>> = []
-    if replies is .Some(all) && all.get_view(0) is .Some(.List(items)) { for item in items { values.push(item.text()) } }
-    estimate(ask, turns, found_in(values))
+    let seen = look_at(ask)
+    let keys = keys_of(ask.scope, seen.turns)
+    if keys.len() > 1 {
+        let replies: Option<Vec<gateway.desk.Reply>> = try gateway.desk.redis_batch_within(mut d, [keys], RECALL_MS)
+        let values: Vec<Option<str>> = []
+        if replies is .Some(all) && all.get_view(0) is .Some(.List(items)) { for item in items { values.push(item.text()) } }
+        seen.earlier = found_in(values)
+    }
+    let counts = gateway.prompt_count.run(d, seen.groups(ask), ask.scope.tokenizer)
+    estimate(ask, seen, counts)
 }
 
 /// `mget` for the last turns, the longest first.
@@ -599,49 +672,99 @@ priv fn found_in(values: Vec<Option<str>>) -> Option<(Turn, u64)> {
 }
 
 /// For tests: the estimate with these replies from Redis, and the command that asks for them.
-pub fn estimated(ask: Ask, replies: Vec<Option<str>>) -> (Vec<str>, Estimate) {
-    let turns = boundaries(ask.prompt)
-    (keys_of(ask.scope, turns), estimate(ask, turns, found_in(replies)))
+pub fn estimated(ask: Ask, replies: Vec<Option<str>>, table: gateway.tokens.Table) -> (Vec<str>, Estimate) needs { std.sys.Clock } fails { gateway.prompt_count.Late } {
+    let seen = look_at(ask)
+    if !seen.turns.is_empty() { seen.earlier = found_in(replies) }
+    let counts = gateway.prompt_count.count(table, seen.groups(ask), ask.scope.tokenizer, std.u64.MAX)?
+    (keys_of(ask.scope, seen.turns), estimate(ask, seen, counts))
 }
 
-/// As much of a stretch of text as the conversation's own ratio makes of it.
-priv fn scaled(chars: u64, ratio: f64) -> u64 { (chars.to_f64() / 4.0 * ratio + 0.5).floor().to_u64() }
+/// What there is to know of a canceled request before anything is counted.
+priv struct Seen {
+    tools: gateway.value.Value,
+    messages: Vec<gateway.value.Value>,
+    turns: Vec<Boundary>,
+    written: Option<Written>,
+    /// An earlier turn, and how many are behind it.
+    earlier: Option<(Turn, u64)> = .None,
+}
 
-priv fn estimate(ask: Ask, turns: Vec<Boundary>, recalled: Option<(Turn, u64)>) -> Estimate {
+priv fn look_at(ask: Ask) -> Seen {
+    let tools = read(ask.prompt.tools)
+    let messages = read(ask.prompt.messages)
+    let turns = boundaries(ask.prompt, tools, messages)
+    Seen { tools, messages: if move messages is .List(items) { items } else { [] }, turns, written: written_by(ask.scope, ask.body) }
+}
+
+/// What is counted: the text that is new, what is not written of it, and what was there before if its count is of use.
+priv fn Seen.groups(s: Seen, ask: Ask) -> Vec<gateway.prompt_count.Group> {
+    let added = gateway.prompt_count.Group {}
+    let before = gateway.prompt_count.Group {}
+    if s.earlier is .Some((_, back)) {
+        let next = s.messages.len().saturating_sub(back)
+        add_messages(s.messages.view_of()[next..], mut added)
+        let is_text = if s.turns.get_view(next.saturating_sub(1)) is .Some(at) { at.is_text } else { false }
+        if is_text && back > 0 && !(ask.scope.tokenizer is .Published) {
+            add_tools(s.tools, "", mut before)
+            add_messages(s.messages.view_of()[..next], mut before)
+        }
+    } else {
+        add_tools(s.tools, "", mut added)
+        add_messages(s.messages, mut added)
+    }
+    [added, if s.written is .Some(w) { w.after.clone() } else { gateway.prompt_count.Group {} }, before]
+}
+
+/// `counts` are those of [[Seen.groups]].
+priv fn estimate(ask: Ask, seen: Seen, counts: Vec<gateway.prompt_count.Count>) -> Estimate {
     let s: view Scope = ask.scope
-    let written = written_by(s, ask.body)
-    let is_hour = written is .Some(w) && w.is_hour
-    let .Some(end) = turns.get_view(turns.len().saturating_sub(1)) else { return Estimate { usage: Usage { prompt: 1 } } }
-    let .Some((turn, back)) = recalled else {
+    let text = count_at(counts, 0)
+    let after = count_at(counts, 1)
+    let before = count_at(counts, 2)
+    let is_written = seen.written is .Some(_)
+    let is_hour = seen.written is .Some(w) && w.is_hour
+    let end = seen.turns.get_view(seen.turns.len().saturating_sub(1))
+    let .Some((turn, _)) = seen.earlier else {
         // Pictures are a part of the prompt unless the model prices them apart.
         let pictures = if s.caching.prices_pictures { 0 } else { ask.picture_tokens }
-        let prompt = std.num.max(1u64, tokens_of(end.chars).saturating_add(pictures))
+        let prompt = std.num.max(1u64, text.least.saturating_add(pictures))
+        let most = text.most.saturating_add(pictures)
         let kept: u64 = 0
-        if written is .Some(w) {
-            let writable = prompt.saturating_sub(tokens_of(w.chars_after)).saturating_sub(if w.has_pictures_after { pictures } else { 0 })
+        let covered = s.kept(prompt, most)
+        if is_written {
+            let left_out = if seen.written is .Some(w) && w.has_pictures_after { pictures } else { 0 }
+            let writable = prompt.saturating_sub(after.least).saturating_sub(left_out)
             if writable >= s.caching.least { kept = writable }
+            covered = if most.saturating_sub(after.most).saturating_sub(left_out) >= s.caching.least { writable } else { 0 }
+        } else if s.counts_writes() {
+            covered = 0
         }
         let command: Option<Vec<str>> = .None
         // A repeat finds the prompt in the cache and does not pay for all of it.
-        if !ask.searches { command = .Some(keep(s, end, prompt, if s.counts_writes() { kept } else { s.kept(prompt) }, is_hour, true)) }
+        if !ask.searches && end is .Some(last) { command = .Some(keep(s, last, prompt, covered, is_hour, true)) }
         return Estimate { usage: Usage { prompt, written: kept, written_1h: if is_hour { kept } else { 0 } }, command }
     }
-    let .Some(at) = turns.get_view(turns.len().saturating_sub(back + 1)) else { return Estimate { usage: Usage { prompt: 1 } } }
-    let before = tokens_of(at.chars)
-    // How the text of this conversation becomes tokens, as far as that is known.
+    // Lowered where the provider has counted less than this for the earlier turn.
     let ratio: f64 = 1.0
-    if at.is_text && before >= LEAST_FOR_RATIO {
-        ratio = turn.prompt.to_f64() / before.to_f64()
+    if before.least >= LEAST_FOR_RATIO {
+        ratio = turn.prompt.to_f64() / before.least.to_f64()
         if ratio < 0.25 { ratio = 0.25 }
-        if ratio > 2.0 { ratio = 2.0 }
+        if ratio > 1.0 { ratio = 1.0 }
     }
     // Pictures that were added are left out: a canceled request must not cost more than one that was not.
-    let added = scaled(end.chars - at.chars, ratio)
-    let marked = if written is .Some(w) { added.saturating_sub(scaled(w.chars_after, ratio)) } else { 0 }
+    let added = (text.least.to_f64() * ratio).floor().to_u64()
+    let marked = if is_written { added.saturating_sub((after.least.to_f64() * ratio).ceil().to_u64()) } else { 0 }
+    // The least counts from the start of the prompt.
     let writable = if turn.covered.saturating_add(marked) >= s.caching.least { marked } else { 0 }
     let billed = if s.keeps_more && writable < STEP { 0 } else { writable }
     let prompt = turn.prompt.saturating_add(added)
+    let covered = s.kept(prompt, turn.prompt.saturating_add(text.most))
+    if s.counts_writes() {
+        // A cache holds everything before its mark.
+        let may_be_kept = marked > 0 && turn.prompt.saturating_add(text.most).saturating_sub(after.most) >= s.caching.least
+        covered = if may_be_kept { turn.prompt.saturating_add(marked) } else { turn.covered }
+    }
     let command: Option<Vec<str>> = .None
-    if added > 0 { command = .Some(keep(s, end, prompt, if s.counts_writes() { turn.covered.saturating_add(writable) } else { s.kept(prompt) }, is_hour, true)) }
+    if added > 0 && end is .Some(last) { command = .Some(keep(s, last, prompt, covered, is_hour, true)) }
     Estimate { usage: Usage { prompt, cached: turn.covered, written: billed, written_1h: if is_hour { billed } else { 0 } }, continues: true, command }
 }

@@ -283,6 +283,7 @@ pub struct World {
     /// Sessions over WebSockets.
     pub realtime: gateway.realtime_loop.Hall,
     authorities: Option<std.sync.Shared<tls.TrustStore>>,
+    pub counter: gateway.prompt_count.Counter,
     common: std.sync.Mutex<Common>,
     /// The rules of guardrails everybody has, compiled. The tests show that all of them can be.
     pub guard: Option<gateway.guard.Rules>,
@@ -359,6 +360,7 @@ pub fn World.new(cfg: gateway.config.Config, video: gateway.video_source.Setting
         state: gateway.svc_state.State.new(),
         realtime: gateway.realtime_loop.Hall.new(threads.loops),
         authorities,
+        counter: gateway.prompt_count.Counter.new(),
         common: std.sync.Mutex.new<Common>(Common {}),
         guard: (try gateway.guard.Rules.new()).ok(),
         session_text: (try gateway.session_text.Patterns.new()).ok(),
@@ -374,7 +376,7 @@ pub fn World.trusted(w: World) -> Option<std.sync.Shared<tls.TrustStore>> { if w
 priv fn part_from(move world: std.sync.Shared<World>) { std.sync.Shared.release_with(move world) { move w => w.close() } }
 
 pub fn World.close(move w: World) {
-    let World { stocks, visits, errands, wanted, later, passages, letters, harbour, queries, names, strange_names, boxes, seats, state, realtime, authorities, common, metrics, spans, events, teller, steps, runs, hops, .. } = move w
+    let World { stocks, visits, errands, wanted, later, passages, letters, harbour, queries, names, strange_names, boxes, seats, state, realtime, authorities, counter, common, metrics, spans, events, teller, steps, runs, hops, .. } = move w
     let _ = std.sync.Mutex.into_inner(move stocks)
     visits.release()
     errands.release()
@@ -394,6 +396,7 @@ pub fn World.close(move w: World) {
         let _ = std.sync.Mutex.into_inner(move poll)
     }
     if move authorities is .Some(store) { store.release() }
+    counter.close()
     let _ = std.sync.Mutex.into_inner(move common)
     let _ = std.sync.Mutex.into_inner(move runs)
     let _ = std.sync.Mutex.into_inner(move hops)
@@ -930,7 +933,7 @@ priv fn run_errand(mut d: Desk, move errand: gateway.errands.Errand) needs { Hos
 
 priv fn end_errand(w: World, slip: gateway.errands.Slip, move outcome: gateway.errands.Outcome) {
     w.common.with { mut c => c.errands.retain { at => at.0 != slip } }
-    let _ = w.boxes[slip.reactor].done.send(.Errand { slip, outcome })
+    let _ = w.boxes[slip.reactor].done.send(.Errand { slip, outcome: std.Box.new(outcome) })
     w.boxes[slip.reactor].ring()
 }
 

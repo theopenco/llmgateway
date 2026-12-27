@@ -53,6 +53,7 @@ import "./corpus/safety.mjs";
 import "./corpus/main-sync.mjs";
 import "./corpus/canceled.mjs";
 import "./corpus/canceled-mix.mjs";
+import "./corpus/canceled-count.mjs";
 import "./corpus/free.mjs";
 import "./corpus/custom.mjs";
 import "./corpus/rivals.mjs";

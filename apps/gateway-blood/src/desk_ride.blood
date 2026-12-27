@@ -60,7 +60,7 @@ priv fn line_to_chat(mut d: Desk, inner: Inner) -> Option<gateway.upstream.Link>
     let link = gateway.upstream.Link { fd: ends.mine }
     own(d, link)
     let reactor = d.seat % d.cfg.reactors
-    let _ = d.world.boxes[reactor].done.send(.Inner { fd: ends.theirs, inner: inner.clone() })
+    let _ = d.world.boxes[reactor].done.send(.Inner { fd: ends.theirs, inner: std.Box.new(inner.clone()) })
     d.world.boxes[reactor].ring()
     .Some(link)
 }
@@ -110,7 +110,7 @@ pub fn ride(mut d: Desk, mut c: Call, move headers: Vec<Header>, move body: std.
     let is_gone = d.client.is_gone
     let Handed { fd, reactor, rx, is_counted, slots } = take(mut d)
     let ride = gateway.ride.Ride { fd, rx, is_kept, is_gone, is_counted, slots, lines: c.lines.clone(), request, inner: told, surface, trace: d.trace.clone(), root: std.mem.take(mut c.root), behind: left_behind(mut c) }
-    let _ = d.world.boxes[reactor].done.send(.Ride(ride))
+    let _ = d.world.boxes[reactor].done.send(.Ride(std.Box.new(ride)))
     d.world.boxes[reactor].ring()
 }
 

@@ -278,9 +278,22 @@ pub fn utf16_len(s: [u8]) -> u64 {
     // Megabytes of base64 are looked at sixteen at a time.
     if std.bytes.is_ascii(s) { return s.len() }
     let n: u64 = 0
-    for b in s {
-        if b < 128 || b >= 192 { n += 1 }
-        if b >= 240 { n += 1 }
+    let at: u64 = 0
+    while at < s.len() {
+        let end = std.num.min(at + UNITS_AT_ONCE, s.len())
+        n += units_in(s[at..end]).to_u64()
+        at = end
     }
+    n
+}
+
+/// Two for each byte still fit into 32 bits.
+priv const UNITS_AT_ONCE: u64 = 65_536
+
+/// Without checks and branches, so that many bytes are looked at together here as well.
+@overflow(wrap)
+priv fn units_in(s: [u8]) -> u32 {
+    let n: u32 = 0
+    for b in s { n += (if b & 0xc0 == 0x80 { 0u32 } else { 1u32 }) + (if b >= 240 { 1u32 } else { 0u32 }) }
     n
 }

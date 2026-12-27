@@ -235,8 +235,8 @@ test "an errand comes back to its flight, and one that is recalled ends early" {
             }
         }
         std.sync.Shared.release_with(move shared) { move w => w.close() }
-        assert first is .Some(.Errand { slip, outcome }) && slip.part == 2 && outcome is .Waited
-        assert second is .Some(.Errand { outcome, .. }) && outcome is .Unwanted
+        assert first is .Some(.Errand { slip, outcome }) && slip.part == 2 && outcome.view() is .Waited
+        assert second is .Some(.Errand { outcome, .. }) && outcome.view() is .Unwanted
         assert took_ms < 10_000
     }
 }

@@ -18,7 +18,7 @@ Needs macOS or Linux (there with Clang 16 or newer), Blood 0.0.23, and `apps/gat
 `gateway-blood` of `infra/split.dockerfile` builds an image.
 
 ```sh
-node scripts/export-catalogue.mjs              # writes catalogue.json from packages/models
+node scripts/export-catalogue.mjs              # writes catalogue.json from packages/models, and tokens.bin
 ./build.sh                                     # writes bin/gateway
 GATEWAY_PORT=4011 METRICS_PORT=9091 bin/gateway
 ```
@@ -28,7 +28,7 @@ system. As there, realtime sessions need `REALTIME_INLINE=true`. `node scripts/c
 
 | Variable                 | Default            | Meaning                                                                                                  |
 | ------------------------ | ------------------ | -------------------------------------------------------------------------------------------------------- |
-| `GATEWAY_CATALOGUE`      | `catalogue.json`   | The exported catalogue                                                                                   |
+| `GATEWAY_CATALOGUE`      | `catalogue.json`   | The exported catalogue. `tokens.bin` is read from the same folder                                        |
 | `GATEWAY_REACTORS`       | 1                  | Event loops, one thread each                                                                             |
 | `GATEWAY_DESK_THREADS`   | 1000               | The most threads for requests that are no plain chats; a lower `GATEWAY_MAX_INFLIGHT_REQUESTS` lowers it |
 | `GATEWAY_ERRAND_THREADS` | 1000               | The same for what chats ask of the desk                                                                  |
@@ -92,6 +92,8 @@ The rest is pure and tested on its own:
   and `responses`, `anthropic`, `google` and `converse` for the other APIs, behind `wire`.
 - Decisions: `names`, `iam`, `caps`, `scores`, `choose`, `credentials`, `endpoint`, `retry`, `limits`,
   `budget`, `spend`, `costs`, `discounts`, `source`.
+- What a prompt costs whose client left before it was counted: `prompt_usage`, with `prompt_count` and `tokens`, which cuts text into
+  the tokens of `o200k_base` as `tiktoken` does. Its tables come from `tokens.bin` when the first prompt is counted, 4.5 MB in memory.
 - The shared query cache: `queries` and `rows`. The log: `log_entry`, `refuse` and `failure`.
 
 `response_cache` keeps whole answers and the events of streams for projects that want that, in entries both gateways read. `raw_log` gathers
@@ -131,6 +133,8 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
 
 - Whether accounts without a verified address are held back is looked up every 20 seconds while the setting is off, not with every
   request, so switching it on takes that long to work. Once it is on, changes are seen as fast as in TypeScript.
+- The prompts of up to eight canceled requests are counted at the same time. In TypeScript one waits for the other, in both a ninth is guessed
+  from its length, so under load a few more are counted here.
 - A video that its provider sends compressed goes out in chunks. TypeScript announces the packed length for the unpacked bytes.
 - Buckets are signed for with a service account's file or the machine's own account, not with `external_account` or
   `impersonated_service_account` files. The machine is asked for an access token every time, not once an hour.

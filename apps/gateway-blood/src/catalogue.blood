@@ -36,6 +36,8 @@ pub struct Catalogue {
     pub strays: Map<str, Vec<(str, str)>> = Map.new(),
     /// Models that take marks for a cache but keep the rest of a prompt as well.
     pub keep_more: Vec<str> = [],
+    /// What they cut text with.
+    pub tokenizers: gateway.prompt_count.Tokenizers = gateway.prompt_count.Tokenizers {},
     /// What binds a request because of its path.
     pub gates: Vec<gateway.gates.Gate> = [],
     /// The sizes a video may have, in the order the refusals name them.
@@ -111,6 +113,7 @@ pub fn parse(json: [u8]) -> Catalogue fails { std.json.Bad, Invalid } {
     catalogue.schema_cache_version = text(root, "schemaCacheVersion")?
     if root.get("agents") is .Some(node) { catalogue.agents = gateway.source.parse(node)? }
     if root.get("keepMore") is .Some(_) { catalogue.keep_more = texts(root, "keepMore")? }
+    if root.get("tokenizers") is .Some(node) { catalogue.tokenizers = gateway.prompt_count.Tokenizers { published: texts(node, "published")?, dense: texts(node, "dense")? } }
     if root.get("strays") is .Some(_) { catalogue.strays = gateway.strays.parse(array(root, "strays")?) }
     if root.get("custom") is .Some(node) { catalogue.custom = .Some(gateway.custom.parse_kind(node)?) }
     if root.get("wording") is .Some(node) { catalogue.wording = gateway.wording.parse(node)? }
