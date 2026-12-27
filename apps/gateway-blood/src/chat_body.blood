@@ -416,7 +416,7 @@ pub fn history(req: gateway.types.ChatRequest) -> view str from { req } {
 /// Whether the messages go out as the caller sent them, but for `reasoning_content` in turns with
 /// tool calls.
 priv fn is_copied(req: gateway.types.ChatRequest, traits: Traits) -> bool {
-    if req.has_cache_markers || req.has_extra_content || req.has_reasoning_details || req.has_item_markers || req.has_result_markers { return false }
+    if req.has_cache_markers || req.has_extra_content || req.has_reasoning_details || req.has_item_markers || req.has_result_markers || req.has_loads { return false }
     if req.has_result_images || (traits.wraps_audio && !req.audio_formats.is_empty()) { return false }
     if traits.drops_empty_parts || traits.system_role != "system" || (req.has_developer_turn && traits.developer_role != "developer") { return false }
     if (traits.fills_answers && !req.call_ends.is_empty()) || (traits.joins_result_parts && req.has_result_parts) { return false }

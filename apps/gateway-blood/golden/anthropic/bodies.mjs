@@ -86,7 +86,11 @@ function betas(transport, request, body) {
 
 const exported = catalogue.models.flatMap((model) =>
 	model.providers
-		.filter((mapping) => mapping.native && mapping.wireTraits?.signer)
+		// A retired one is described too, but the gateway refuses it.
+		.filter(
+			({ native, wireTraits, deactivatedAtMs }) =>
+				native && wireTraits?.signer && !(deactivatedAtMs <= Date.now()),
+		)
 		.map((mapping) => ({ model, mapping })),
 );
 const kinds = new Map();

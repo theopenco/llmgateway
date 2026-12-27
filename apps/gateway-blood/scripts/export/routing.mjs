@@ -19,6 +19,12 @@ const { getProviderSelectionPrice, providerSupportsCaching } =
 const { mappingSupportsToolChoice } = await importPackage(
 	"actions/dist/tool-choice-support.js",
 );
+const { mappingAddsToolsInPlace } = await importPackage(
+	"actions/dist/mid-conversation-tools.js",
+);
+const { mappingTakesGoogleInteractions } = await importPackage(
+	"actions/dist/google-interactions.js",
+);
 const { DEFAULT_SMART_ROUTING_MODELS } = await importPackage(
 	"shared/dist/smart-routing.js",
 );
@@ -154,6 +160,8 @@ export function describe(model, mapping) {
 		toolChoices: toolChoices(mapping, false),
 		toolChoicesWithoutThinking: toolChoices(mapping, true),
 		assistantPrefill: mapping.supportsAssistantPrefill !== false,
+		addsTools: mappingAddsToolsInPlace(mapping) || undefined,
+		takesInteractions: mappingTakesGoogleInteractions(mapping) || undefined,
 		deprecatedAtMs: mapping.deprecatedAt?.getTime(),
 		defaultRegion: regionConfig?.defaultRegion,
 		pinsDefaultRegion: regionConfig?.pinDefaultRegion === true,

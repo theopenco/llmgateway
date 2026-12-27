@@ -45,7 +45,7 @@ const KNOWN = new Set([
 	// Of listings, and without any meaning here.
 	...["apiFormat", "supportsDeveloperRole", "webSearchFormat"],
 	...["webSearchForcedOnly", "reasoningOutput", "quantization"],
-	// Only for the Interactions API, see "What differs" in the README.
+	// Whether the Interactions API can be asked instead.
 	"midConversationTools",
 	// Read by answers.mjs.
 	"healStreamingJsonOutput",
@@ -174,6 +174,7 @@ export async function requestBody(model, mapping, messages, options = {}) {
 		...[undefined, undefined, undefined], // web search format, forwardCacheControl, keepUnsetToolStrict
 		options.stop,
 		options.seed,
+		options.googleInteractions,
 	);
 }
 
@@ -275,7 +276,9 @@ export async function describe(model, mapping) {
 			image_config: { background: "opaque", output_format: "svg" },
 		})
 	).generationConfig;
+	const asked = await send({ googleInteractions: true });
 	return {
+		takesInteractions: "input" in asked || undefined,
 		takesBackground: imageConfig?.background === "OPAQUE" || undefined,
 		layersSvg: imageConfig?.task === "SVG_LAYERING" || undefined,
 		standardSchemas: isDeepStrictEqual(formatted.responseJsonSchema, schema),
