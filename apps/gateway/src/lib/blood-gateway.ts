@@ -212,31 +212,31 @@ export class BloodGateway {
 			return null;
 		}
 		this.#forwarding++;
-		return await new Promise((resolve) => {
-			this.#connector(
-				{
-					hostname: this.#hostname,
-					host: this.#url.host,
-					protocol: this.#url.protocol,
-					port: this.#url.port,
-				},
-				(error, socket) => {
-					if (error) {
-						this.#forwarding--;
-						this.#onUnreachable(error);
-						gatewayBloodForwardsTotal.inc({
-							transport: "websocket",
-							outcome: "unreachable",
-						});
-						resolve(null);
-						return;
-					}
-					socket.once("close", () => this.#forwarding--);
-					this.#onConnected();
-					resolve(socket);
-				},
-			);
-		});
+		try {
+			const socket = await new Promise<Socket>((resolve, reject) => {
+				this.#connector(
+					{
+						hostname: this.#hostname,
+						host: this.#url.host,
+						protocol: this.#url.protocol,
+						port: this.#url.port,
+					},
+					(error, connected) =>
+						error ? reject(error) : resolve(connected as Socket),
+				);
+			});
+			socket.once("close", () => this.#forwarding--);
+			this.#onConnected();
+			return socket;
+		} catch (error) {
+			this.#forwarding--;
+			this.#onUnreachable(toError(error));
+			gatewayBloodForwardsTotal.inc({
+				transport: "websocket",
+				outcome: "unreachable",
+			});
+			return null;
+		}
 	}
 
 	#has(organizationId: string | null): boolean {
