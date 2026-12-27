@@ -2,6 +2,7 @@ import {
 	googleProviderSupportsAudioFormat,
 	mappingAddsToolsInPlace,
 	mappingSupportsToolChoice,
+	mappingTakesGoogleInteractions,
 } from "@llmgateway/actions";
 import { supportsWebSearch } from "@llmgateway/models";
 import {
@@ -38,6 +39,8 @@ export interface ProviderFilterOptions {
 	hasTools?: boolean;
 	/** The conversation adds tools after its start (`loads_tools`). */
 	loadsTools?: boolean;
+	/** The request opted in to Google's Interactions API and can use it. */
+	googleInteractions?: boolean;
 	toolChoice?: ToolChoiceType;
 	/** Drop mappings that would downgrade tool_choice instead of preferring them. */
 	strictToolChoice?: boolean;
@@ -171,17 +174,32 @@ export function preferToolChoiceCapableProviders(
  * Narrow a candidate list to the mappings that can add a tool mid-conversation
  * without changing the cached prefix, but only when at least one can: the
  * others declare the tool up front, which works and only costs the cache.
+ *
+ * A request opted in to Google's Interactions API keeps to it from its first
+ * turn: Gemini's signatures hold a conversation on the provider it started on.
  */
 export function preferInPlaceToolProviders(
 	providers: ProviderModelMapping[],
 	options: ProviderFilterOptions,
 	filteredOut?: FilteredProvider[],
 ): ProviderModelMapping[] {
-	if (!options.loadsTools) {
+	const { loadsTools, googleInteractions, reasoningPinnedProvider } = options;
+	if (!loadsTools && !googleInteractions) {
 		return providers;
 	}
 
-	const capable = providers.filter(mappingAddsToolsInPlace);
+	const capable = providers.filter((provider) =>
+		loadsTools
+			? mappingAddsToolsInPlace(provider, googleInteractions)
+			: mappingTakesGoogleInteractions(provider),
+	);
+	if (
+		reasoningPinnedProvider?.startsWith("google-") &&
+		providers.some((p) => p.providerId === reasoningPinnedProvider) &&
+		!capable.some((p) => p.providerId === reasoningPinnedProvider)
+	) {
+		return providers;
+	}
 	if (capable.length === 0 || capable.length === providers.length) {
 		return providers;
 	}

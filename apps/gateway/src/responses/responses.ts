@@ -118,6 +118,7 @@ function forwardedHeaders(c: Context<ServerTypes>): Record<string, string> {
 	const optional = [
 		"x-no-fallback",
 		"x-no-cache",
+		"x-google-interactions",
 		"x-session-id",
 		"x-session-affinity",
 		"session_id",

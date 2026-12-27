@@ -110,11 +110,12 @@ import {
 } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
-import { fetchProvider, getMaxBufferedBytes } from "@/lib/fetch-provider.js";
+import { getMaxBufferedBytes } from "@/lib/fetch-provider.js";
 import {
 	getVertexAnthropicProjectId,
 	usesServiceAccountAccessToken,
 } from "@/lib/gcp-token.js";
+import { fetchChatProvider } from "@/lib/google-interactions.js";
 import { trackHopLogWrite } from "@/lib/hop-log.js";
 import {
 	evaluateProviderAccessRestriction,
@@ -283,6 +284,7 @@ import {
 	ProviderConfigError,
 	reportedWebSearchCount,
 	billedServerToolUseCount,
+	googleInteractionsCover,
 	mappingAddsToolsInPlace,
 	mappingSupportsToolChoice,
 	EuResidencyError,
@@ -1087,6 +1089,7 @@ function filterEligibleModelProviders(
 		hasDocuments: boolean;
 		hasAssistantPrefill?: boolean;
 		loadsTools?: boolean;
+		googleInteractions?: boolean;
 		toolChoice?: ToolChoiceType;
 		maxTokens?: number;
 		reasoningEffort?: string;
@@ -3091,6 +3094,16 @@ chat.openapi(completions, async (c) => {
 	const noFallback =
 		c.req.raw.headers.get("x-no-fallback") === "true" ||
 		c.req.raw.headers.get("X-No-Fallback") === "true";
+	const googleInteractions =
+		c.req.raw.headers.get("x-google-interactions") === "true";
+	const routesGoogleInteractions =
+		googleInteractions &&
+		googleInteractionsCover({
+			webSearchTool,
+			image_config,
+			n,
+			reasoning_max_tokens,
+		});
 
 	// Store the original llmgateway model ID for logging purposes
 	const initialRequestedModel = modelInput;
@@ -5418,6 +5431,7 @@ chat.openapi(completions, async (c) => {
 			hasDocuments,
 			hasAssistantPrefill,
 			loadsTools,
+			googleInteractions: routesGoogleInteractions,
 			// web_search is extracted from tools above and can leave an empty
 			// array; an empty tools list must not require function-tool support.
 			hasTools:
@@ -5903,9 +5917,13 @@ chat.openapi(completions, async (c) => {
 			if (inPlaceToolProviders !== rateLimitEligibleProviders) {
 				effortDemotedByModel.set(
 					modelDef.id,
-					(effortDemotedByModel.get(modelDef.id) ?? []).filter(
-						mappingAddsToolsInPlace,
-					),
+					preferInPlaceToolProviders(
+						[
+							...inPlaceToolProviders,
+							...(effortDemotedByModel.get(modelDef.id) ?? []),
+						],
+						autoFilterOpts,
+					).filter((provider) => !inPlaceToolProviders.includes(provider)),
 				);
 			}
 			const preferredSuitableProviders = preferProvidersWithKeys(
@@ -5987,7 +6005,9 @@ chat.openapi(completions, async (c) => {
 		// Among the models too, one that adds tools in place wins over the others.
 		const inPlaceToolCandidates = loadsTools
 			? smartRoutingCandidates.filter((candidate) =>
-					candidate.providers.every(mappingAddsToolsInPlace),
+					candidate.providers.every((provider) =>
+						mappingAddsToolsInPlace(provider, routesGoogleInteractions),
+					),
 				)
 			: [];
 		const smartRoutingSelection = await selectSmartRoutingModel({
@@ -6507,6 +6527,7 @@ chat.openapi(completions, async (c) => {
 					hasDocuments,
 					hasAssistantPrefill,
 					loadsTools,
+					googleInteractions: routesGoogleInteractions,
 					toolChoice: tool_choice,
 					maxTokens: max_tokens,
 					reasoningEffort: reasoning_effort,
@@ -6917,7 +6938,11 @@ chat.openapi(completions, async (c) => {
 					baseModelId,
 					preferInPlaceToolProviders(
 						availableModelProviders,
-						{ loadsTools },
+						{
+							loadsTools,
+							googleInteractions: routesGoogleInteractions,
+							reasoningPinnedProvider: reasoningPin?.provider,
+						},
 						preRoutingFilteredProviders,
 					),
 				);
@@ -7115,6 +7140,7 @@ chat.openapi(completions, async (c) => {
 						hasDocuments,
 						hasAssistantPrefill,
 						loadsTools,
+						googleInteractions: routesGoogleInteractions,
 						toolChoice: tool_choice,
 						maxTokens: max_tokens,
 						reasoningEffort: reasoning_effort,
@@ -7591,9 +7617,14 @@ chat.openapi(completions, async (c) => {
 			);
 			// After the caps, so a capped in-place provider does not fail a request
 			// that another provider can serve.
+			const inPlaceToolOptions = {
+				loadsTools,
+				googleInteractions: routesGoogleInteractions,
+				reasoningPinnedProvider: reasoningPin?.provider,
+			};
 			const inPlaceToolProviders = preferInPlaceToolProviders(
 				uncappedProviders,
-				{ loadsTools },
+				inPlaceToolOptions,
 				filteredOutProvidersDirect,
 			);
 			const narrowedToInPlaceTools = inPlaceToolProviders !== uncappedProviders;
@@ -7859,8 +7890,11 @@ chat.openapi(completions, async (c) => {
 						await appendDemotedProviderScores(
 							routingMetadata,
 							narrowedToInPlaceTools
-								? effortDemotedProviders.filter((candidate) =>
-										mappingAddsToolsInPlace(candidate),
+								? preferInPlaceToolProviders(
+										[...inPlaceToolProviders, ...effortDemotedProviders],
+										inPlaceToolOptions,
+									).filter(
+										(candidate) => !inPlaceToolProviders.includes(candidate),
 									)
 								: effortDemotedProviders,
 							modelWithPricing.id,
@@ -7978,6 +8012,7 @@ chat.openapi(completions, async (c) => {
 					hasDocuments,
 					hasAssistantPrefill,
 					loadsTools,
+					googleInteractions: routesGoogleInteractions,
 					toolChoice: tool_choice,
 					maxTokens: max_tokens,
 					reasoningEffort: reasoning_effort,
@@ -10838,6 +10873,7 @@ chat.openapi(completions, async (c) => {
 			apiOrigin === "responses",
 			stop,
 			seed,
+			googleInteractions,
 		);
 	} catch (e) {
 		// Surface typed pre-upstream input errors in the activity feed as a
@@ -11113,6 +11149,7 @@ chat.openapi(completions, async (c) => {
 				keepUnsetToolStrict: apiOrigin === "responses",
 				stop,
 				seed,
+				googleInteractions,
 			},
 		);
 		if (replay.stripped) {
@@ -12065,7 +12102,9 @@ chat.openapi(completions, async (c) => {
 							modelChain.deadline.throwIfAborted();
 						}
 						providerCalled = !fetchSignal.aborted;
-						res = await fetchProvider(
+						res = await fetchChatProvider(
+							transportProvider,
+							requestBody,
 							url,
 							{
 								method: "POST",
@@ -16775,7 +16814,9 @@ chat.openapi(completions, async (c) => {
 				modelChain.deadline.throwIfAborted();
 			}
 			providerCalled = !fetchSignal.aborted;
-			res = await fetchProvider(
+			res = await fetchChatProvider(
+				transportProvider,
+				requestBody,
 				url,
 				{
 					method: "POST",

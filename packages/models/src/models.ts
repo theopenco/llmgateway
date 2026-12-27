@@ -880,9 +880,10 @@ export interface ProviderModelMapping {
 	 */
 	midConversationSystem?: boolean;
 	/**
-	 * Whether this Claude mapping's upstream accepts a `tool_addition` block that
-	 * carries the tool definition. When unset, tools added mid-conversation are
-	 * declared up front instead, which changes the cached prefix.
+	 * Whether this mapping's upstream accepts a new tool definition inside the
+	 * conversation: a `tool_addition` block on Claude, the Interactions API (which
+	 * the caller opts in to) on Gemini. When unset, tools added mid-conversation
+	 * are declared up front instead, which changes the cached prefix.
 	 */
 	midConversationTools?: boolean;
 	/**

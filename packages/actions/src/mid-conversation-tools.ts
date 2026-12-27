@@ -1,3 +1,5 @@
+import { mappingTakesGoogleInteractions } from "./google-interactions.js";
+
 import type {
 	AnthropicMessage,
 	BaseMessage,
@@ -38,14 +40,22 @@ export function addsToolsInPlace(
 	);
 }
 
-/** `addsToolsInPlace` for a routing candidate. */
+/**
+ * `addsToolsInPlace` for a routing candidate.
+ *
+ * @param googleInteractions - The request can use Google's Interactions API.
+ */
 export function mappingAddsToolsInPlace(
 	mapping: ProviderModelMapping,
+	googleInteractions = false,
 ): boolean {
-	return addsToolsInPlace(
-		mapping.providerId as ProviderId,
-		mapping,
-		mapping.supportsResponsesApi === true,
+	return (
+		(googleInteractions && mappingTakesGoogleInteractions(mapping)) ||
+		addsToolsInPlace(
+			mapping.providerId as ProviderId,
+			mapping,
+			mapping.supportsResponsesApi === true,
+		)
 	);
 }
 
