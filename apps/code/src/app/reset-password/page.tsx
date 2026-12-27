@@ -191,6 +191,10 @@ function ResetPasswordForm() {
 								<p className="text-sm text-muted-foreground">
 									Choose a strong password — at least 12 characters.
 								</p>
+								<p className="text-sm text-muted-foreground">
+									If this confirms your email address, passkeys and linked
+									logins are removed. Add them again afterwards.
+								</p>
 							</div>
 
 							<div className="mt-8">
