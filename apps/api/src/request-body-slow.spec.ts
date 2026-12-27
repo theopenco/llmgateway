@@ -325,8 +325,9 @@ describe("a slow body on a real connection", () => {
 		await closed;
 	});
 
-	/** Sends the first half of a chat and waits for the server to read it. */
+	/** Sends the start of a chat and waits until the caller is signed in. */
 	async function startChat(headers: Record<string, string | number> = {}) {
+		const signIn = vi.spyOn(apiAuth.api, "getSession");
 		const request = httpRequest({
 			port,
 			method: "POST",
@@ -335,7 +336,17 @@ describe("a slow body on a real connection", () => {
 			headers: { ...sessionHeaders(), ...headers },
 		});
 		request.write(CHAT.slice(0, 10));
-		await vi.waitFor(() => expect(answers).toHaveLength(1));
+		// The auth routes and the session routes each read the session.
+		await vi.waitFor(
+			() => {
+				const { settledResults } = signIn.mock;
+				expect(settledResults.map(({ type }) => type)).toEqual([
+					"fulfilled",
+					"fulfilled",
+				]);
+			},
+			{ timeout: 5_000 },
+		);
 		return request;
 	}
 
@@ -345,7 +356,7 @@ describe("a slow body on a real connection", () => {
 	])("%s is checked at its end", async (_, headers) => {
 		const request = await startChat(headers);
 		const answered = once(request, "response");
-		await delay(HOLD_MS + 300);
+		await delay(HOLD_MS + 500);
 		request.write(CHAT.slice(10, 20));
 		await endSessions();
 		request.end(CHAT.slice(20));
@@ -358,7 +369,7 @@ describe("a slow body on a real connection", () => {
 	test("a client that goes away leaves nothing behind", async () => {
 		const request = await startChat();
 		request.on("error", () => {});
-		await delay(HOLD_MS + 300);
+		await delay(HOLD_MS + 500);
 		request.destroy();
 		// The handler ends instead of waiting for the rest.
 		await answers[0];

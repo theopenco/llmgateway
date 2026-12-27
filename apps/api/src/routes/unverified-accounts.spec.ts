@@ -243,6 +243,15 @@ describe("account actions before the email is verified", () => {
 			} as RequestInit);
 		const enforce = () => setSignInProtection({ unverifiedActions: "all" });
 
+		await setSignInProtection({ unverifiedActions: "monitor" });
+		const warn = vi.spyOn(logger, "warn");
+		await sendSlowly("POST", "/projects", { name: "New project" });
+		const logged = warn.mock.calls.filter(
+			([message]) => message === "Action of an unverified account",
+		);
+		expect(logged).toHaveLength(1);
+		warn.mockRestore();
+
 		await expectRefused(
 			await sendSlowly("POST", "/projects", { name: "New project" }, enforce),
 		);

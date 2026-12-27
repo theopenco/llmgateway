@@ -78,18 +78,25 @@ async function isHeldBack(
  * Refuses an account action (403) while the admin setting holds this account
  * back, or only logs it while the setting monitors. The log names who, where
  * and which route, never an address or the request body. `keyOrganizationId`
- * marks a write through a key of that organization.
+ * marks a write through a key of that organization; `atBodyEnd` a repeated
+ * check, whose action is logged already unless it is refused now.
  */
 export async function assertMayAct(
 	c: Context,
 	user: AccountVerification,
-	{ keyOrganizationId }: { keyOrganizationId?: string } = {},
+	{
+		keyOrganizationId,
+		atBodyEnd = false,
+	}: { keyOrganizationId?: string; atBodyEnd?: boolean } = {},
 ): Promise<void> {
 	if (user.emailVerified || !canVerifyEmails()) {
 		return;
 	}
 	const verdict = unverifiedActionVerdict(await getSignInProtection(), user);
 	if (verdict === "allow" || !(await isHeldBack(user.id, keyOrganizationId))) {
+		return;
+	}
+	if (atBodyEnd && verdict !== "refuse") {
 		return;
 	}
 	const route = routePattern(c);
@@ -345,8 +352,8 @@ async function isExempt(
 	if (!route?.when) {
 		return route !== undefined;
 	}
-	// Reading the body from its own end would wait forever. The check at the
-	// start of the request is waiting for this body and decides with it.
+	// Reading the body from its own end would wait forever. No account loses its
+	// verification, so the check at the start waits for this body and decides.
 	return atBodyEnd || route.when(await readJsonObject(c));
 }
 
@@ -360,7 +367,7 @@ export async function assertMayCallRoute(
 	{ atBodyEnd = false } = {},
 ): Promise<void> {
 	if (!user.emailVerified && !(await isExempt(c, exemptRoutes, atBodyEnd))) {
-		await assertMayAct(c, user);
+		await assertMayAct(c, user, { atBodyEnd });
 	}
 }
 
