@@ -111,7 +111,11 @@ import {
 	zdrProviderCachingConflictMessage,
 } from "@/utils/zdr-settings.js";
 
-import { encryptProviderKey, readProviderKey } from "@llmgateway/actions";
+import {
+	encryptProviderKey,
+	readProviderKey,
+	setRefusedUrlOrganization,
+} from "@llmgateway/actions";
 import { logAuditEvent } from "@llmgateway/audit";
 import {
 	and,
@@ -2234,6 +2238,7 @@ v1Master.openapi(createCustomProvider, async (c) => {
 		complianceAttestation,
 	} = c.req.valid("json");
 
+	setRefusedUrlOrganization(masterKey.organizationId);
 	await assertProviderBaseUrlAllowed(baseUrl);
 	await assertCustomProviderNameAvailable(masterKey.organizationId, name);
 
@@ -2402,6 +2407,7 @@ v1Master.openapi(updateCustomProvider, async (c) => {
 	);
 
 	if (baseUrl !== undefined) {
+		setRefusedUrlOrganization(masterKey.organizationId);
 		await assertProviderBaseUrlAllowed(baseUrl);
 	}
 

@@ -4,6 +4,8 @@ import { promisify } from "node:util";
 
 import { expect, it } from "vitest";
 
+import { REFUSED_URL_MESSAGE } from "@llmgateway/shared";
+
 const runNode = promisify(execFile);
 
 it("cancels native guarded HTTPS under GC, including late public DNS", async () => {
@@ -77,7 +79,7 @@ it("cancels native guarded HTTPS under GC, including late public DNS", async () 
 			for (socketAnswers of [[{ address: "127.0.0.1", family: 4 }], [publicAddress, { address: "10.0.0.1", family: 4 }], [{ address: "::ffff:127.0.0.1", family: 6 }]]) {
 				const error = await processImageUrl(url).catch(error => error);
 				assert.equal(error.statusCode, 400);
-				assert.equal(error.message, "Image URL is invalid or points to a disallowed host");
+				assert.equal(error.message, ${JSON.stringify(REFUSED_URL_MESSAGE)});
 				assert.equal(acceptedLookups, 0, "Policy rejection must precede fixture routing");
 				assert.equal(requests, 0);
 			}
@@ -94,7 +96,7 @@ it("cancels native guarded HTTPS under GC, including late public DNS", async () 
 			phase = "redirect";
 			const redirect = await processImageUrl(url).catch(error => error);
 			assert.equal(redirect.statusCode, 400);
-			assert.match(redirect.message, /redirect/i);
+			assert.equal(redirect.message, ${JSON.stringify(REFUSED_URL_MESSAGE)});
 			assert.equal(requests, 7);
 			server.closeAllConnections();
 			await delay(20);

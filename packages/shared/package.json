@@ -314,6 +314,11 @@
 			"import": "./dist/url-safety-node.js",
 			"default": "./dist/url-safety-node.js"
 		},
+		"./fake-network": {
+			"types": "./dist/fake-network.d.ts",
+			"import": "./dist/fake-network.js",
+			"default": "./dist/fake-network.js"
+		},
 		"./limit-response": {
 			"types": "./dist/limit-response.d.ts",
 			"import": "./dist/limit-response.js",
@@ -468,6 +473,21 @@
 			"types": "./dist/provider-cache-settings.d.ts",
 			"import": "./dist/provider-cache-settings.js",
 			"default": "./dist/provider-cache-settings.js"
+		},
+		"./analytics-proxy": {
+			"types": "./dist/analytics-proxy.d.ts",
+			"import": "./dist/analytics-proxy.js",
+			"default": "./dist/analytics-proxy.js"
+		},
+		"./page-address": {
+			"types": "./dist/page-address.d.ts",
+			"import": "./dist/page-address.js",
+			"default": "./dist/page-address.js"
+		},
+		"./posthog-page-address": {
+			"types": "./dist/posthog-page-address.d.ts",
+			"import": "./dist/posthog-page-address.js",
+			"default": "./dist/posthog-page-address.js"
 		},
 		"./posthog-lazy": {
 			"types": "./dist/posthog-lazy.d.ts",

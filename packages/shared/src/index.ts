@@ -493,12 +493,13 @@ export {
 } from "./routing-telemetry.js";
 
 export {
-	assertSafeContentUrl,
-	assertSafeProviderBaseUrl,
 	assertSafeUserUrl,
-	assertSafeWebhookUrl,
+	hasOtherUrlScheme,
 	isPrivateOrReservedIp,
 	isProviderUrlGuardEnabled,
+	isRefusedUrlError,
+	REFUSED_URL_MESSAGE,
+	RefusedUrlError,
 } from "./url-safety.js";
 
 export { parseUsedModel, regionFromUsedModel } from "./used-model.js";

@@ -22,6 +22,7 @@ import {
 	STREAM_MODES,
 } from "@/components/unstable-mappings-table";
 import { useApi } from "@/lib/fetch-client";
+import { mappingIncidentsHref } from "@/lib/mapping-incidents-href";
 import { cn } from "@/lib/utils";
 
 import { ErrorResponseText } from "@llmgateway/shared/components";
@@ -54,12 +55,15 @@ export function errorTypeKey(error: ErrorType) {
 export function ErrorTypeItem({
 	error,
 	timeline,
-	includeByok = false,
+	includeByok,
+	errorScope,
 }: {
 	error: ErrorType;
 	timeline: ErrorTimeline;
-	/** Keeps the incidents page's BYOK switch on when following a model link. */
-	includeByok?: boolean;
+	/** Whether model links show customer-key traffic on the incidents page. */
+	includeByok: boolean;
+	/** Error classes listed, kept when following a model link. */
+	errorScope: UnstableErrorScope;
 }) {
 	const [showAll, setShowAll] = useState(false);
 	const [showGraph, setShowGraph] = useState(false);
@@ -144,7 +148,10 @@ export function ErrorTypeItem({
 						<TableRow key={`${model.providerId}:${model.usedModel}`}>
 							<TableCell className="font-mono text-xs">
 								<Link
-									href={`/providers/${encodeURIComponent(model.providerId)}/incidents?mapping=${encodeURIComponent(model.usedModel)}${includeByok ? "&includeByok=true" : ""}`}
+									href={mappingIncidentsHref(model, {
+										includeByok,
+										errorScope,
+									})}
 									className="hover:underline"
 									title="Open this mapping's incidents"
 								>
@@ -301,6 +308,7 @@ export function ProviderIncidentErrorTypes({
 						error={error}
 						timeline={data.timeline}
 						includeByok={includeByok}
+						errorScope={errorScope}
 					/>
 				))}
 			</ul>

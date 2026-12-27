@@ -22,7 +22,7 @@ Google Workspace works differently from the SAML providers: employees already si
 3. LLM Gateway matches the verified email domain and adds them to the organization with the **developer** role.
 4. The user receives an email letting them know they've been added.
 
-This applies to **new signups and existing users** alike — an existing LLM Gateway user on your domain joins the organization on their next Google sign-in. Both the Google account and the email address of the LLM Gateway account have to be on the domain; other ways to sign in do not join. Members are never added twice, and members you've already invited are unaffected. Someone who was removed from the organization does not join again by signing in; [invite them](/learn/team#remove-a-member) instead.
+This applies to **new signups and existing users** alike — an existing LLM Gateway user on your domain joins the organization on their next Google sign-in, unless they are at their [organization limit](/learn/team#organizations-per-user). Both the Google account and the email address of the LLM Gateway account have to be on the domain; other ways to sign in do not join. Members are never added twice, and members you've already invited are unaffected. Someone who was removed from the organization does not join again by signing in; [invite them](/learn/team#remove-a-member) instead.
 
 <Callout type="info">
 	Auto-join is **just-in-time provisioning**: users join when they sign in.

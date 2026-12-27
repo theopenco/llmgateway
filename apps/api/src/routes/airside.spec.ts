@@ -37,6 +37,7 @@ import {
 	type ToolChoiceMode,
 	type WebSearchFormat,
 } from "@llmgateway/models";
+import { REFUSED_URL_MESSAGE } from "@llmgateway/shared";
 
 import type { ProviderModelVerificationCheck } from "@llmgateway/db";
 
@@ -45,7 +46,7 @@ import type { ProviderModelVerificationCheck } from "@llmgateway/db";
 // unpublished record looks like to the resolver.
 const txtRecords = new Map<string, string[][]>();
 // getaddrinfo code every A/AAAA lookup fails with; tests swap it to exercise
-// the guard's "missing record" vs "resolver outage" paths.
+// the guard's "missing record" and "resolver outage" paths.
 let lookupErrorCode = "ENOTFOUND";
 
 vi.mock("node:dns/promises", () => ({
@@ -7624,21 +7625,21 @@ describe("airside provider portal", () => {
 		try {
 			const res = await registerCarrier(cookie, company.id);
 			expect(res.status).toBe(400);
-			expect((await res.json()).message).toContain("could not be resolved");
+			expect((await res.json()).message).toBe(REFUSED_URL_MESSAGE);
 		} finally {
 			vi.unstubAllEnvs();
 		}
 	});
 
-	it("reports a resolver outage as 503, not as the registrant's mistake", async () => {
+	it("answers a resolver outage like any other refused base URL", async () => {
 		await setUserEmail("ops@acme-sky.ai");
 		const company = await createCompany(cookie, "Acme Sky");
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "false");
 		lookupErrorCode = "EAI_AGAIN";
 		try {
 			const res = await registerCarrier(cookie, company.id);
-			expect(res.status).toBe(503);
-			expect((await res.json()).message).toContain("Try again shortly");
+			expect(res.status).toBe(400);
+			expect((await res.json()).message).toBe(REFUSED_URL_MESSAGE);
 		} finally {
 			lookupErrorCode = "ENOTFOUND";
 			vi.unstubAllEnvs();
@@ -7888,7 +7889,7 @@ describe("airside provider portal", () => {
 			expect.objectContaining({
 				to: "pilot@mistral.ai",
 				text: expect.stringMatching(
-					/Sign in and verify your email[^]*\/login[^]*Reset its password first[^]*\/forgot-password/,
+					/Sign in and verify your email[^]*\/login[^]*Reset its password, which also verifies your email[^]*\/forgot-password/,
 				),
 			}),
 		);
@@ -7902,6 +7903,30 @@ describe("airside provider portal", () => {
 		const confirmed = await app.request(`/auth/verify-email?token=${token}`);
 		expect(confirmed.status).toBe(200);
 		expect(await teammateCompanies()).toHaveLength(1);
+	});
+
+	it("does not promise a blocked account that a reset verifies it", async () => {
+		vi.stubEnv("HOSTED", "true");
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await createSecondUser("pilot@mistral.ai");
+		await db
+			.update(tables.user)
+			.set({ emailVerified: false, status: "deactivated" })
+			.where(eq(tables.user.email, "pilot@mistral.ai"));
+
+		const invited = await app.request(
+			`/airside/companies/${company.id}/members`,
+			json(cookie, { email: "pilot@mistral.ai" }),
+		);
+
+		expect(invited.status).toBe(201);
+		expect(emailUtils.sendTransactionalEmail).toHaveBeenCalledWith(
+			expect.objectContaining({
+				to: "pilot@mistral.ai",
+				text: expect.stringContaining("Reset its password, then sign in:"),
+			}),
+		);
 	});
 
 	describe("crew invites on a self-hosted install", () => {
@@ -7936,6 +7961,10 @@ describe("airside provider portal", () => {
 			const { member, invite } = await invited.json();
 			expect(member?.email).toBe(joins ? email : undefined);
 			expect(invite?.email).toBe(joins ? undefined : email);
+			const mail = vi.mocked(emailUtils.sendTransactionalEmail).mock
+				.lastCall?.[0].text;
+			expect(mail?.includes("Reset its password, then sign in")).toBe(!joins);
+			expect(mail).not.toContain("also verifies");
 		});
 
 		it.each([

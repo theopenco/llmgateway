@@ -16,6 +16,10 @@ import { assertProviderCompliant } from "@/lib/compliance.js";
 import { validateRequestModelAccess } from "@/lib/iam.js";
 import { checkProviderRateLimit } from "@/lib/provider-rate-limit.js";
 
+import { logRefusedUrl } from "@llmgateway/actions";
+import { logger } from "@llmgateway/logger";
+import { REFUSED_URL_MESSAGE, RefusedUrlError } from "@llmgateway/shared";
+
 import {
 	closeRealtimeSessionRecord,
 	recordRealtimeResponse,
@@ -2449,9 +2453,10 @@ async function testNativeMcpMetering(providerId: string) {
 async function testMcpValidationBeforeEgress() {
 	const harness = await openSession(createSession());
 	try {
-		vi.mocked(validateRealtimeTools).mockResolvedValueOnce({
-			code: "invalid_mcp_url",
-			message: "MCP server URL must use public HTTPS",
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		vi.mocked(validateRealtimeTools).mockImplementationOnce(async () => {
+			logRefusedUrl(new RefusedUrlError({ reason: "disallowed address" }));
+			return { code: "invalid_mcp_url", message: REFUSED_URL_MESSAGE };
 		});
 		const before = harness.upstream.sent.length;
 		harness.clientSends({
@@ -2473,6 +2478,11 @@ async function testMcpValidationBeforeEgress() {
 				(raw) => JSON.parse(raw).error?.code === "invalid_mcp_url",
 			),
 		).toBe(true);
+		expect(warn).toHaveBeenCalledWith("Refused a URL", {
+			reason: "disallowed address",
+			organizationId: "org_1",
+			route: "/v1/realtime",
+		});
 	} finally {
 		harness.session.close(1000, "test_complete");
 	}

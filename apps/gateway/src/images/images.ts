@@ -38,12 +38,18 @@ import { validateModelOutput } from "@/lib/validate-model-output.js";
 
 import {
 	imageFormatFromBase64,
+	logRefusedUrl,
 	parseDataUrl,
 	processImageUrl,
+	setRefusedUrlOrganization,
 } from "@llmgateway/actions";
 import { logger, toError } from "@llmgateway/logger";
 import { models, providers } from "@llmgateway/models";
-import { GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
+import {
+	assertSafeUserUrl,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+	hasOtherUrlScheme,
+} from "@llmgateway/shared";
 import { parseDynamicRouteModel } from "@llmgateway/shared/dynamic-route";
 
 import { isValidBase64ImageDataUrl } from "./data-url.js";
@@ -630,6 +636,7 @@ async function resolveImageClientErrorLogContext(
 
 	const organization = await findOrganizationById(project.organizationId);
 
+	setRefusedUrlOrganization(project.organizationId);
 	const requestId = resolveRequestId(c);
 
 	return {
@@ -1648,7 +1655,10 @@ async function processImageEdit(
 		try {
 			const imageUrls: string[] = [];
 			for (const [index, image] of request.images.entries()) {
-				if (!isSupportedInputImageUrl(image.image_url)) {
+				if (
+					!isSupportedInputImageUrl(image.image_url) &&
+					!hasOtherUrlScheme(image.image_url)
+				) {
 					throw new HTTPException(400, {
 						message: `images[${index}].image_url must be an https URL or a base64 data URL`,
 					});
@@ -1660,8 +1670,12 @@ async function processImageEdit(
 			const imageResults = await Promise.all(
 				imageUrls.map(async (url, index) => {
 					try {
+						if (hasOtherUrlScheme(url)) {
+							assertSafeUserUrl(url);
+						}
 						return await processImageUrl(url, isProd);
 					} catch (error) {
+						logRefusedUrl(error);
 						const errorMessage =
 							error instanceof Error
 								? error.message

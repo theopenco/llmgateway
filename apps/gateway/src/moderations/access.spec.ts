@@ -98,6 +98,7 @@ vi.mock("@llmgateway/actions", () => ({
 	getUpstreamRequestId: vi.fn(() => null),
 	isEuGatewayMode: vi.fn(() => false),
 	readProviderKey: vi.fn(),
+	setRefusedUrlOrganization: vi.fn(),
 }));
 vi.mock("@llmgateway/db", () => ({ shortid: () => "request-id" }));
 vi.mock("@llmgateway/shared/client-ip", async (original) => ({

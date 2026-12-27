@@ -26,6 +26,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 
+import { CopyableId } from "@/components/copyable-id";
 import {
 	DedicatedOrganizationsField,
 	type DedicatedOrganization,
@@ -598,8 +599,23 @@ function ManagedCredentialCells({
 				<ProviderCell provider={credential.provider} />
 			</TableCell>
 			<TableCell className="font-mono text-xs">
-				<div className="flex items-center gap-1.5">
-					{credential.maskedToken}
+				<div>{credential.maskedToken}</div>
+				<div className="flex items-center gap-1 text-[11px] text-muted-foreground">
+					<span className="font-sans">ID</span>
+					<CopyableId
+						id={credential.id}
+						className="text-[11px] [&>span]:max-w-none"
+					/>
+				</div>
+				{credential.tokenHash ? (
+					<div
+						className="text-[11px] text-muted-foreground"
+						title={`Matches usedApiKeyHash on logs served by this credential: ${credential.tokenHash}`}
+					>
+						{credential.tokenHash.slice(0, 12)}
+					</div>
+				) : null}
+				<div className="mt-1 flex max-w-44 flex-wrap gap-1">
 					<Badge variant="outline" className="font-sans text-[11px]">
 						{credential.selectionStrategy === "round_robin"
 							? "Round robin"
@@ -633,14 +649,6 @@ function ManagedCredentialCells({
 						</Badge>
 					)}
 				</div>
-				{credential.tokenHash ? (
-					<div
-						className="text-[11px] text-muted-foreground"
-						title={`Matches usedApiKeyHash on logs served by this credential: ${credential.tokenHash}`}
-					>
-						{credential.tokenHash.slice(0, 12)}
-					</div>
-				) : null}
 			</TableCell>
 			<TableCell className="max-w-[260px] text-sm text-muted-foreground">
 				{credential.comment || "—"}
@@ -1081,11 +1089,16 @@ export function ProviderCredentialsManager({
 	// Only providers that actually have credentials — filtering to an empty
 	// provider is a dead end, and the create dialog is where you go to add one.
 	const filterOptions = useMemo(() => {
+		const idsByProvider = new Map<string, string[]>();
+		for (const { provider, id } of credentials) {
+			idsByProvider.set(provider, [...(idsByProvider.get(provider) ?? []), id]);
+		}
 		const options = Array.from(providerCounts.entries()).map(
 			([provider, count]) => ({
 				value: provider,
 				label: catalogById.get(provider)?.name ?? provider,
 				keywords: provider,
+				ids: idsByProvider.get(provider),
 				icon: <ProviderIcon provider={provider} />,
 				annotation: (
 					<Badge variant="secondary" className="text-[11px]">
@@ -1350,7 +1363,7 @@ export function ProviderCredentialsManager({
 							onValueChange={setProviderFilter}
 							options={filterOptions}
 							placeholder="All providers"
-							searchPlaceholder="Filter by provider..."
+							searchPlaceholder="Provider or key ID..."
 							emptyMessage="No providers found."
 							aria-label="Filter by provider"
 						/>

@@ -86,9 +86,12 @@ It does not cover clients that open their own connections instead of using
   videos, and the Google Cloud Trace exporter
 - the [Redis and Postgres](#redis-and-postgres) connections
 
-Check the hosts you depend on before turning it on. The API service does not
-send prompts to providers and keeps the default behavior for its own requests,
-except for the URLs it fetches on a user's behalf.
+Check the hosts you depend on before turning it on. The API service keeps the
+default behavior for its own requests. Where the setting is on for it, as with
+the Helm chart, it applies to the URLs the API fetches on a user's behalf and to
+tests of provider keys with their own base URL. With
+`ALLOW_INSECURE_PROVIDER_URLS=true` those key tests are exempt from it, but URLs
+fetched for a user's connectors are not.
 
 ## Check your hosts
 

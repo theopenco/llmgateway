@@ -121,6 +121,7 @@ export default function ForgotPassword() {
 					<div className="mt-8">
 						<Form {...form}>
 							<form
+								method="post"
 								onSubmit={form.handleSubmit(onSubmit)}
 								className="space-y-4"
 							>

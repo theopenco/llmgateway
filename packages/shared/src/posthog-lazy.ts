@@ -2,6 +2,8 @@
 
 import { createContext, use } from "react";
 
+import { withCleanAddresses } from "./posthog-page-address.js";
+
 import type { PostHog, PostHogConfig } from "posthog-js";
 
 type PendingCall = (client: PostHog) => void;
@@ -78,7 +80,7 @@ export async function initPostHog(
 	// Evaluating the module and initialising it are each a sizeable chunk of
 	// work; yielding between them keeps either from blocking input for long.
 	await new Promise((resolve) => setTimeout(resolve, 0));
-	posthog.init(apiKey, config);
+	posthog.init(apiKey, withCleanAddresses(config));
 	setup?.(posthog);
 	client = posthog;
 	for (const call of pending.splice(0)) {
