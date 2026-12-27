@@ -3,16 +3,19 @@ import { request as httpRequest } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { serve } from "@hono/node-server";
+import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { apiAuth } from "@/auth/config.js";
 import { app } from "@/index.js";
+import { requestBodyMiddleware } from "@/middleware/request-body.js";
 import { heldBackBody, HOLD_MS } from "@/testing-slow-body.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db, eq, tables } from "@llmgateway/db";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
 
+import type { ServerTypes } from "@/vars.js";
 import type { ServerType } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
 
@@ -225,6 +228,19 @@ describe("a body that arrives slowly", () => {
 			expect(lookups()).toBe(atStart + 1);
 		},
 	);
+
+	test("the time before a route reads the body counts", async () => {
+		const route = new Hono<ServerTypes>();
+		route.use("*", requestBodyMiddleware);
+		route.post("/", async (c) => {
+			c.set("recheckSignIn", async () => ({ refusal: c.text("ended", 401) }));
+			await delay(HOLD_MS);
+			return c.text(await c.req.text());
+		});
+		const response = await route.request("/", { method: "POST", body: "a" });
+		expect(response.status).toBe(401);
+		expect(await response.text()).toBe("ended");
+	});
 
 	test("a body refused for its content costs no second lookup", async () => {
 		const lookups = countLookups();

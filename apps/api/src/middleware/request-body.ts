@@ -24,9 +24,9 @@ export const MAX_BODY_BYTES = 100 * 1024 * 1024;
 export const MAX_BODY_BYTES_SIGNED_OUT = 1024 * 1024;
 
 /**
- * A body that takes longer to arrive has its sender signed in again at its end.
- * One second is more than an ordinary request needs, so it costs no second
- * lookup, and little enough that the first one is still current.
+ * A body that ends later than this after its request has its sender signed in
+ * again. One second is more than an ordinary request needs, so it costs no
+ * second lookup, and little enough that the first one is still current.
  */
 const SLOW_BODY_MS = 1000;
 
@@ -138,7 +138,7 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 	const completesNul = type && createNulScanner(type);
 	const reader = raw.body.getReader();
 	let bytes = 0;
-	let startedAt: number | undefined;
+	const startedAt = performance.now();
 	let failure: Error | undefined;
 
 	/** Why the sender of a slow body may no longer act, or undefined. */
@@ -160,7 +160,6 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 	const body = new ReadableStream<Uint8Array>(
 		{
 			async pull(controller) {
-				startedAt ??= performance.now();
 				const chunk = await readChunk(reader);
 				if (!chunk) {
 					if (performance.now() - startedAt > SLOW_BODY_MS) {

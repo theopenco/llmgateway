@@ -74,20 +74,19 @@ async function isHeldBack(
 	);
 }
 
+/** A slow request is checked twice, but its action is logged once. */
+const loggedRequests = new WeakSet<Context>();
+
 /**
  * Refuses an account action (403) while the admin setting holds this account
  * back, or only logs it while the setting monitors. The log names who, where
  * and which route, never an address or the request body. `keyOrganizationId`
- * marks a write through a key of that organization; `atBodyEnd` a repeated
- * check, whose action is logged already unless it is refused now.
+ * marks a write through a key of that organization.
  */
 export async function assertMayAct(
 	c: Context,
 	user: AccountVerification,
-	{
-		keyOrganizationId,
-		atBodyEnd = false,
-	}: { keyOrganizationId?: string; atBodyEnd?: boolean } = {},
+	{ keyOrganizationId }: { keyOrganizationId?: string } = {},
 ): Promise<void> {
 	if (user.emailVerified || !canVerifyEmails()) {
 		return;
@@ -96,9 +95,10 @@ export async function assertMayAct(
 	if (verdict === "allow" || !(await isHeldBack(user.id, keyOrganizationId))) {
 		return;
 	}
-	if (atBodyEnd && verdict !== "refuse") {
+	if (verdict === "monitor" && loggedRequests.has(c)) {
 		return;
 	}
+	loggedRequests.add(c);
 	const route = routePattern(c);
 	logger.warn("Action of an unverified account", {
 		userId: user.id,
@@ -367,7 +367,7 @@ export async function assertMayCallRoute(
 	{ atBodyEnd = false } = {},
 ): Promise<void> {
 	if (!user.emailVerified && !(await isExempt(c, exemptRoutes, atBodyEnd))) {
-		await assertMayAct(c, user, { atBodyEnd });
+		await assertMayAct(c, user);
 	}
 }
 
