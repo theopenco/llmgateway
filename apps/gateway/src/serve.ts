@@ -10,6 +10,7 @@ import { closeDatabase, getPoolStats, setQueryTags } from "@llmgateway/db";
 import {
 	initializeInstrumentation,
 	registerDbPoolMetrics,
+	registerMemoryMetrics,
 	shutdownInstrumentation,
 } from "@llmgateway/instrumentation";
 import { logger, toError } from "@llmgateway/logger";
@@ -85,6 +86,7 @@ async function startServer() {
 	// Tag every DB query with the originating service for Cloud SQL Query Insights
 	setQueryTags({ application: "gateway" });
 	registerDbPoolMetrics(getPoolStats);
+	registerMemoryMetrics();
 
 	installUpstreamDispatcher();
 

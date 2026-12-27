@@ -72,6 +72,35 @@ export const gatewayInflightRequests = new Gauge({
 	registers: [metricsRegistry],
 });
 
+const MIB = 1024 * 1024;
+
+// Request bodies the gateway started to read, by decoded size, once each when
+// both the response closed and its handler returned. result is answered,
+// canceled (the connection closed before the whole answer was sent) or refused
+// (too large, or not valid in its content encoding; its size is the one sent).
+export const gatewayRequestBodyBytes = new Histogram({
+	name: "gateway_request_body_bytes",
+	help: "Size of request bodies in bytes, by endpoint and result",
+	labelNames: ["endpoint", "result"] as const,
+	buckets: [64 * 1024, ...[1, 5, 10, 20, 50, 100].map((mib) => mib * MIB)],
+	registers: [metricsRegistry],
+});
+
+export const gatewayRequestBodyInflightBytes = new Gauge({
+	name: "gateway_request_body_inflight_bytes",
+	help: "Bytes of request bodies this gateway pod is working on",
+	registers: [metricsRegistry],
+});
+
+// Bodies of 1 MiB and more whose handler returned while the request object that
+// holds them is still in the heap: garbage until the next major collection, or
+// kept by a reference when it stays high after one.
+export const gatewayRequestBodyUncollectedBytes = new Gauge({
+	name: "gateway_request_body_uncollected_bytes",
+	help: "Bytes of handled request bodies (1 MiB and more) not garbage collected yet",
+	registers: [metricsRegistry],
+});
+
 // Counter for requests shed by a concurrency limit. scope="pod" is the
 export const managedKeySelectionsTotal = new Counter({
 	name: "managed_key_selections_total",
