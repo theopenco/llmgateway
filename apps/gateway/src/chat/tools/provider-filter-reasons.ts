@@ -1,5 +1,6 @@
 import {
 	googleProviderSupportsAudioFormat,
+	mappingAddsToolsInPlace,
 	mappingSupportsToolChoice,
 } from "@llmgateway/actions";
 import { supportsWebSearch } from "@llmgateway/models";
@@ -35,6 +36,8 @@ export interface ProviderFilterOptions {
 	hasDocuments?: boolean;
 	hasAssistantPrefill?: boolean;
 	hasTools?: boolean;
+	/** The conversation adds tools after its start (`loads_tools`). */
+	loadsTools?: boolean;
 	toolChoice?: ToolChoiceType;
 	/** Drop mappings that would downgrade tool_choice instead of preferring them. */
 	strictToolChoice?: boolean;
@@ -157,6 +160,40 @@ export function preferToolChoiceCapableProviders(
 			if (!capableProviderIds.has(provider.providerId)) {
 				recordFilteredProvider(filteredOut, provider.providerId, [
 					exclusionReason("tool_choice"),
+				]);
+			}
+		}
+	}
+	return capable;
+}
+
+/**
+ * Narrow a candidate list to the mappings that can add a tool mid-conversation
+ * without changing the cached prefix, but only when at least one can: the
+ * others declare the tool up front, which works and only costs the cache.
+ */
+export function preferInPlaceToolProviders(
+	providers: ProviderModelMapping[],
+	options: ProviderFilterOptions,
+	filteredOut?: FilteredProvider[],
+): ProviderModelMapping[] {
+	if (!options.loadsTools) {
+		return providers;
+	}
+
+	const capable = providers.filter(mappingAddsToolsInPlace);
+	if (capable.length === 0 || capable.length === providers.length) {
+		return providers;
+	}
+
+	if (filteredOut) {
+		// Record a provider only when none of its mappings survived, as for
+		// tool_choice above.
+		const capableProviderIds = new Set(capable.map((p) => p.providerId));
+		for (const provider of providers) {
+			if (!capableProviderIds.has(provider.providerId)) {
+				recordFilteredProvider(filteredOut, provider.providerId, [
+					exclusionReason("mid_conversation_tools"),
 				]);
 			}
 		}

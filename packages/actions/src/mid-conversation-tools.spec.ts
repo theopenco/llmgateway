@@ -4,6 +4,7 @@ import { dropEmptyAssistantTurns } from "./drop-empty-assistant-turns.js";
 import {
 	filterToolLoads,
 	placeAnthropicToolAdditions,
+	requestLoadsTools,
 } from "./mid-conversation-tools.js";
 import { prepareRequestBody } from "./prepare-request-body.js";
 
@@ -212,6 +213,23 @@ describe("tool load markers", () => {
 		expect(filterToolLoads(messages, () => true).at(-1)?.loads_tools).toEqual([
 			"other",
 		]);
+	});
+
+	it("constrain routing only when a tool can be added", () => {
+		const tools = [tool("load_skill"), tool("lookup")];
+		expect(requestLoadsTools(conversation, tools, undefined)).toBe(true);
+		expect(requestLoadsTools(conversation, [tool("other")], undefined)).toBe(
+			false,
+		);
+		expect(
+			requestLoadsTools(conversation, tools, {
+				type: "function",
+				function: { name: "lookup" },
+			}),
+		).toBe(false);
+		expect(requestLoadsTools(conversation.slice(0, 3), tools, "auto")).toBe(
+			false,
+		);
 	});
 
 	it("move off a dropped empty turn", () => {

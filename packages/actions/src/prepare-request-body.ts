@@ -65,6 +65,7 @@ import { liftToolResultImages } from "./lift-tool-result-images.js";
 import {
 	addsToolsInPlace,
 	filterToolLoads,
+	getForcedToolName,
 	placeAnthropicToolAdditions,
 } from "./mid-conversation-tools.js";
 import { orderToolResultReminders } from "./order-tool-result-reminders.js";
@@ -2328,11 +2329,7 @@ export async function prepareRequestBody(
 		resolvedProviderMapping ?? providerMappingForOptions,
 		useResponsesApi ?? providerMappingForOptions?.supportsResponsesApi === true,
 	);
-	// Some models only take a forced tool from the top-level `tools`.
-	const forcedToolName =
-		typeof tool_choice === "object" && "function" in tool_choice
-			? tool_choice.function.name
-			: undefined;
+	const forcedToolName = getForcedToolName(tool_choice);
 	messages = filterToolLoads(
 		messages,
 		(name) => toolsLoadInPlace && name !== forcedToolName,
