@@ -435,9 +435,12 @@ export function fromGoogleInteraction(interaction: Record<string, any>) {
  * Translates the events of a streamed interaction into `generateContent`
  * chunks. A tool call becomes one chunk once its arguments are complete.
  */
-export function createGoogleInteractionStreamConverter(responseId: string) {
+export function createGoogleInteractionStreamConverter(
+	responseId: string,
+	maxArgumentBytes = Infinity,
+) {
 	const builder = createPartBuilder();
-	let call: { name: string; args: string } | undefined;
+	let call: { name: string; args: string; bytes: number } | undefined;
 	const chunk = (parts: Record<string, unknown>[], extra = {}) => ({
 		candidates: [{ index: 0, content: { role: "model", parts }, ...extra }],
 		responseId,
@@ -453,7 +456,7 @@ export function createGoogleInteractionStreamConverter(responseId: string) {
 			case "step.start":
 				call =
 					event.step?.type === "function_call"
-						? { name: event.step.name, args: "" }
+						? { name: event.step.name, args: "", bytes: 0 }
 						: undefined;
 				return [];
 			case "step.delta": {
@@ -471,7 +474,12 @@ export function createGoogleInteractionStreamConverter(responseId: string) {
 							: [];
 					case "arguments_delta":
 						if (call) {
-							call.args += delta.arguments ?? "";
+							const text = delta.arguments ?? "";
+							call.args += text;
+							call.bytes += Buffer.byteLength(text);
+							if (call.bytes > maxArgumentBytes) {
+								throw new Error("Streamed tool call arguments are too large");
+							}
 						}
 						return [];
 					default:

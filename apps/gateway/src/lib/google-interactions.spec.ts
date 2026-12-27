@@ -80,6 +80,70 @@ describe("fetchChatProvider", () => {
 		await expect(response.text()).rejects.toThrow("too large");
 	});
 
+	it("fails a stream whose tool call arguments never end", async () => {
+		vi.stubEnv("MAX_STREAMING_BUFFER_MB", "1");
+		const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
+		const delta = event({
+			event_type: "step.delta",
+			delta: { type: "arguments_delta", arguments: "x".repeat(512 * 1024) },
+		});
+		mockFetch(
+			new Response(
+				event({
+					event_type: "step.start",
+					step: { type: "function_call", name: "f" },
+				}) + delta.repeat(3),
+				{ headers: { "content-type": "text/event-stream" } },
+			),
+		);
+		const response = await fetchChatProvider(
+			"google-ai-studio",
+			body,
+			URL_STREAM,
+		);
+		await expect(response.text()).rejects.toThrow("too large");
+	});
+
+	it("translates a JSON answer", async () => {
+		mockFetch(Response.json({ status: "completed", steps: [] }));
+		const response = await fetchChatProvider(
+			"google-ai-studio",
+			body,
+			URL_STREAM,
+		);
+		expect(await response.json()).toMatchObject({
+			candidates: [{ finishReason: "STOP" }],
+		});
+	});
+
+	it("shows that a broken JSON answer had started", async () => {
+		const answer = (chunks: string[]) => {
+			mockFetch(
+				new Response(
+					new ReadableStream<Uint8Array>({
+						pull(controller) {
+							const chunk = chunks.shift();
+							if (chunk === undefined) {
+								controller.error(new Error("reset"));
+							} else {
+								controller.enqueue(new TextEncoder().encode(chunk));
+							}
+						},
+					}),
+					{ headers: { "content-type": "application/json" } },
+				),
+			);
+			return fetchChatProvider("google-ai-studio", body, URL_STREAM);
+		};
+
+		const started = (await answer(['{"status":'])).body!.getReader();
+		expect((await started.read()).value).toHaveLength(1);
+		await expect(started.read()).rejects.toThrow("reset");
+
+		const unstarted = (await answer([])).body!.getReader();
+		await expect(unstarted.read()).rejects.toThrow("reset");
+	});
+
 	it("passes an error through unchanged", async () => {
 		mockFetch(Response.json({ error: { message: "nope" } }, { status: 400 }));
 		const response = await fetchChatProvider(

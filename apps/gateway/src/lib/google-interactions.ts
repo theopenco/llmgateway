@@ -18,8 +18,11 @@ export function interactionStreamToGenerateContent(): TransformStream<
 > {
 	const decoder = new TextDecoder();
 	const encoder = new TextEncoder();
-	const convert = createGoogleInteractionStreamConverter(randomUUID());
 	const maxLineBytes = getMaxBufferedBytes();
+	const convert = createGoogleInteractionStreamConverter(
+		randomUUID(),
+		maxLineBytes,
+	);
 	// The line still being received, in parts, so that a long one is scanned and
 	// joined once.
 	let lineParts: string[] = [];
@@ -61,6 +64,37 @@ export function interactionStreamToGenerateContent(): TransformStream<
 }
 
 /**
+ * Translates a non-streamed interaction. A space, which JSON allows, goes out
+ * with the first upstream byte: a model chain must not retry an answer that
+ * breaks off after that, as the provider may already have charged for it.
+ */
+function interactionToGenerateContent(): TransformStream<
+	Uint8Array,
+	Uint8Array
+> {
+	const decoder = new TextDecoder();
+	const encoder = new TextEncoder();
+	const parts: string[] = [];
+
+	return new TransformStream({
+		transform(bytes, controller) {
+			if (parts.length === 0) {
+				controller.enqueue(encoder.encode(" "));
+			}
+			parts.push(decoder.decode(bytes, { stream: true }));
+		},
+		flush(controller) {
+			const interaction = JSON.parse(
+				parts.join("") + decoder.decode(),
+			) as Record<string, unknown>;
+			controller.enqueue(
+				encoder.encode(JSON.stringify(fromGoogleInteraction(interaction))),
+			);
+		},
+	});
+}
+
+/**
  * `fetchProvider` for a chat request. One prepared for Google's Interactions
  * API goes there, and its answer comes back in the `generateContent` shape.
  */
@@ -89,32 +123,8 @@ export async function fetchChatProvider(
 			init,
 		);
 	}
-	// Read only when the caller reads, so a broken body fails there and not as a
-	// failed request, which would be sent again.
-	const body = response.body;
 	return new Response(
-		new ReadableStream<Uint8Array>(
-			{
-				async pull(controller) {
-					const interaction = (await response.json()) as Record<
-						string,
-						unknown
-					>;
-					controller.enqueue(
-						new TextEncoder().encode(
-							JSON.stringify(fromGoogleInteraction(interaction)),
-						),
-					);
-					controller.close();
-				},
-				async cancel(reason) {
-					if (!body.locked) {
-						await body.cancel(reason);
-					}
-				},
-			},
-			{ highWaterMark: 0 },
-		),
+		response.body.pipeThrough(interactionToGenerateContent()),
 		init,
 	);
 }
