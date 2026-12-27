@@ -109,6 +109,9 @@ export const user = snakeCase.table(
 		image: text(),
 		onboardingCompleted: boolean().notNull().default(false),
 		newsletterSubscribed: boolean().notNull().default(false),
+		// The address a sign-up ticked the newsletter box for. Its confirmation
+		// email waits until this address is confirmed and clears the field.
+		newsletterRequestedFor: text(),
 		status: text({
 			enum: ["active", "deactivated"],
 		})
@@ -6071,7 +6074,7 @@ export interface ProviderKeyModelSyncMetadata {
 	provider: string;
 	/** Models the run probed, i.e. live-testable ones not yet allowed. */
 	probed: number;
-	/** Models with no live probe (e.g. video); these are never enabled. */
+	/** Models the sync leaves to an admin (e.g. video, rerank). */
 	skipped: number;
 	/** Models that passed and were appended to `allowedModels`. */
 	added: string[];

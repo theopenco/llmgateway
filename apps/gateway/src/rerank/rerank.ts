@@ -74,6 +74,7 @@ import { usageWithCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 import { validateModelOutput } from "@/lib/validate-model-output.js";
 
 import {
+	buildRerankRequest,
 	getProviderDefaultBaseUrl,
 	getProviderHeaders,
 	providerKeyLabel,
@@ -661,40 +662,12 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 			});
 		}
 
-		let upstreamUrl: string;
-		let requestBody: Record<string, unknown>;
-
-		if (isDeepInfra) {
-			// DeepInfra rerank uses the inference endpoint
-			// (https://api.deepinfra.com/v1/inference/{externalId}), which is a
-			// sibling of the OpenAI-compatible surface the base URL points at
-			// (https://api.deepinfra.com/v1/openai). Drop that suffix so the path
-			// doesn't double up to /v1/openai/v1/inference and 404.
-			const inferenceBaseUrl = resolvedBaseUrl.replace(/\/v1\/openai\/?$/, "");
-			upstreamUrl = `${inferenceBaseUrl}/v1/inference/${upstreamModel}`;
-			requestBody = {
-				queries: [query],
-				documents,
-			};
-		} else if (isBedrock) {
-			// Bedrock InvokeModel takes only query, documents and top_n; any other
-			// key is a 400. The gateway attaches the documents to the results.
-			upstreamUrl = `${resolvedBaseUrl}/model/${upstreamModel}/invoke`;
-			requestBody = {
-				query,
-				documents,
-				...(top_n !== undefined ? { top_n } : {}),
-			};
-		} else {
-			// Generic provider: assume a Cohere-compatible rerank endpoint
-			upstreamUrl = `${resolvedBaseUrl}/v1/rerank`;
-			requestBody = {
-				model: upstreamModel,
-				query,
-				documents,
-				...(top_n !== undefined ? { top_n } : {}),
-			};
-		}
+		const { url: upstreamUrl, body: requestBody } = buildRerankRequest(
+			providerId,
+			resolvedBaseUrl,
+			upstreamModel,
+			{ query, documents, top_n },
+		);
 
 		if (!isBedrock) {
 			if (return_documents !== undefined) {

@@ -73,6 +73,10 @@ import {
 } from "./middleware/key-checks.js";
 import { orgRateLimitMiddleware } from "./middleware/org-rate-limit.js";
 import { rejectionLogMiddleware } from "./middleware/rejection-log.js";
+import {
+	requestBodyAcceptedMiddleware,
+	requestBodyMetricsMiddleware,
+} from "./middleware/request-body-metrics.js";
 import { requestBodyMiddleware } from "./middleware/request-body.js";
 import { requestIdMiddleware } from "./middleware/request-id.js";
 import { storableTextMiddleware } from "./middleware/storable-text.js";
@@ -222,7 +226,10 @@ app.use("*", async (c, next) => {
 
 // After the content-type check, which rejects without reading the body. Cap
 // request bodies and decode gzip/deflate/br/zstd before any route reads them.
+// The metrics on both sides of it only count: neither reads the body.
+app.use("*", requestBodyMetricsMiddleware);
 app.use("*", requestBodyMiddleware);
+app.use("*", requestBodyAcceptedMiddleware);
 app.use("*", storableTextMiddleware);
 
 app.onError((error, c) => {
