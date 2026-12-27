@@ -9,6 +9,9 @@ import type {
 /** In-memory Responses storage for unit tests (TTLs are ignored). */
 export class MemoryResponsesStorage implements ResponsesStorage {
 	public store = new Map<string, string>();
+	public buffers = new Map<string, Buffer>();
+	/** Last TTL written per buffer, touches included. */
+	public bufferTtls = new Map<string, number>();
 	public lists = new Map<string, string[]>();
 	/** Reservation sets: member to expiry ms. */
 	public reservations = new Map<string, Map<string, number>>();
@@ -48,6 +51,29 @@ export class MemoryResponsesStorage implements ResponsesStorage {
 		return this.store.get(key) ?? null;
 	}
 
+	public async setBuffer(
+		key: string,
+		value: Buffer,
+		ttlSeconds: number,
+	): Promise<void> {
+		this.buffers.set(key, value);
+		this.bufferTtls.set(key, ttlSeconds);
+	}
+
+	public async setBufferIfAbsent(
+		key: string,
+		value: Buffer,
+		ttlSeconds: number,
+	): Promise<void> {
+		if (!this.buffers.has(key)) {
+			await this.setBuffer(key, value, ttlSeconds);
+		}
+	}
+
+	public async getBuffer(key: string): Promise<Buffer | null> {
+		return this.buffers.get(key) ?? null;
+	}
+
 	public async getMany(keys: string[]): Promise<(string | null)[]> {
 		return keys.map((key) => this.store.get(key) ?? null);
 	}
@@ -55,14 +81,18 @@ export class MemoryResponsesStorage implements ResponsesStorage {
 	public async delete(keys: string[]): Promise<void> {
 		for (const key of keys) {
 			this.store.delete(key);
+			this.buffers.delete(key);
 			this.lists.delete(key);
 			this.reservations.delete(key);
 		}
 	}
 
-	public async touch(keys: string[]): Promise<void> {
+	public async touch(keys: string[], ttlSeconds: number): Promise<void> {
 		for (const key of keys) {
 			this.touched.add(key);
+			if (this.buffers.has(key)) {
+				this.bufferTtls.set(key, ttlSeconds);
+			}
 		}
 	}
 

@@ -75,6 +75,32 @@ async function expectNoDialog(page: Page) {
 	await expect(dialogOf(page)).toHaveCount(0);
 }
 
+/** A member reads about their own address, not about an API key. */
+async function expectOwnWording(page: Page) {
+	await expect(
+		page.getByText(EMAIL_NOT_VERIFIED_MESSAGE).first(),
+	).toBeVisible();
+	await expect(page.getByText(KEY_EMAIL_NOT_VERIFIED_MESSAGE)).toHaveCount(0);
+}
+
+async function chatIdOf(page: Page) {
+	await expect(page).toHaveURL(/[?&]id=/);
+	return new URL(page.url()).searchParams.get("id");
+}
+
+async function storedRoles(page: Page, chatId: string | null) {
+	const stored = await page.request.get(`${api}/chats/${chatId}`);
+	const { messages } = await stored.json();
+	return messages.map(({ role }: { role: string }) => role);
+}
+
+/** How the Lounge's own routes pass on that the gateway refused the key. */
+const refuseFromRoute = (route: Route) =>
+	route.fulfill({
+		status: 403,
+		json: { error: KEY_EMAIL_NOT_VERIFIED_MESSAGE },
+	});
+
 for (const [when, refuse] of [
 	[
 		"in the reply stream",
@@ -112,15 +138,10 @@ for (const [when, refuse] of [
 
 		const log = page.getByRole("log");
 		await expect(log.getByRole("alert")).toContainText(
-			/email address .*verif|verify your email address/i,
+			EMAIL_NOT_VERIFIED_MESSAGE,
 		);
 		await expect(log.getByText(prompt)).toBeVisible();
-		const chatId = new URL(page.url()).searchParams.get("id");
-		const stored = await page.request.get(`${api}/chats/${chatId}`);
-		const { messages } = await stored.json();
-		expect(messages.map(({ role }: { role: string }) => role)).toEqual([
-			"user",
-		]);
+		expect(await storedRoles(page, await chatIdOf(page))).toEqual(["user"]);
 
 		refused = false;
 		await log.getByRole("button", { name: "Retry", exact: true }).click();
@@ -128,6 +149,32 @@ for (const [when, refuse] of [
 		await expectNoDialog(page);
 	});
 }
+
+test("a refusal in a chat that is off screen opens the dialog once", async ({
+	page,
+}) => {
+	const held: Route[] = [];
+	await page.route("**/api/chat", (route) => {
+		held.push(route);
+	});
+	await page.goto(`/?${context}`);
+	await send(page, "Plan the pond");
+	await expect.poll(() => held.length).toBe(1);
+	const chatId = await chatIdOf(page);
+	await page
+		.getByRole("navigation", { name: "Studios" })
+		.getByRole("link", { name: "Image Studio", exact: true })
+		.click();
+	await expect(page).toHaveURL(/\/image/);
+	await expect(page.getByRole("log")).toHaveCount(0);
+
+	await refuseInStream(held[0], KEY_EMAIL_NOT_VERIFIED_MESSAGE);
+	await expect(dialogOf(page)).toBeVisible();
+	await expectOwnWording(page);
+	await page.keyboard.press("Escape");
+	await expectNoDialog(page);
+	expect(await storedRoles(page, chatId)).toEqual(["user"]);
+});
 
 test("refused comparison panels open one dialog and keep the typed address", async ({
 	page,
@@ -154,7 +201,7 @@ test("refused comparison panels open one dialog and keep the typed address", asy
 		),
 	);
 	await expect(page.getByRole("alert", { includeHidden: true })).toContainText(
-		Array(3).fill(KEY_EMAIL_NOT_VERIFIED_MESSAGE),
+		Array(3).fill(EMAIL_NOT_VERIFIED_MESSAGE),
 	);
 	await Promise.race([loaded, page.waitForTimeout(500)]);
 	await expect(address).toHaveValue("right@example.com");
@@ -254,9 +301,7 @@ for (const [when, refuse] of [
 		await expect(dialogOf(page)).toBeVisible();
 		await page.keyboard.press("Escape");
 		await expect(
-			page
-				.getByRole("alert")
-				.filter({ hasText: KEY_EMAIL_NOT_VERIFIED_MESSAGE }),
+			page.getByRole("alert").filter({ hasText: EMAIL_NOT_VERIFIED_MESSAGE }),
 		).toBeVisible();
 		const log = page.getByRole("log");
 		await expect(log).toContainText("Debate whether to launch early.");
@@ -302,6 +347,7 @@ test("a refused document can be sent again until it is read", async ({
 	await accountLoaded(page);
 	await page.locator('form button[type="submit"]').click();
 	await expect(dialogOf(page)).toBeVisible();
+	await expectOwnWording(page);
 	await page.keyboard.press("Escape");
 
 	const log = page.getByRole("log");
@@ -347,13 +393,13 @@ test("a refused skill generation keeps the description", async ({ page }) => {
 	await description.fill("Plan a vegetable garden");
 	await page.getByRole("button", { name: "Generate & save" }).click();
 	await expect(dialogOf(page)).toBeVisible();
+	await expectOwnWording(page);
 	await page.keyboard.press("Escape");
 	await expect(dialogOf(page)).toHaveCount(0);
 	await expect(description).toHaveValue("Plan a vegetable garden");
 });
 
-test("a refused project file opens the dialog", async ({ page }) => {
-	await page.route("**/chat-projects/*/files", refuseFromApi);
+async function createProject(page: Page) {
 	await page.goto(`/projects?${context}`);
 	await page
 		.getByRole("button", { name: /new project|create your first project/i })
@@ -362,6 +408,11 @@ test("a refused project file opens the dialog", async ({ page }) => {
 	const create = page.getByRole("dialog");
 	await create.getByLabel("Name").fill(`Garden ${Date.now()}`);
 	await create.getByRole("button", { name: /create/i }).click();
+}
+
+test("a refused project file opens the dialog", async ({ page }) => {
+	await page.route("**/chat-projects/*/files", refuseFromApi);
+	await createProject(page);
 	await expect(
 		page.getByText("Upload PDF, CSV, text, or markdown files"),
 	).toBeVisible();
@@ -371,6 +422,53 @@ test("a refused project file opens the dialog", async ({ page }) => {
 		buffer: Buffer.from("Beans"),
 	});
 	await expect(dialogOf(page)).toBeVisible();
+	await expectOwnWording(page);
+});
+
+/** The API keeps the reason with the file it could not index. */
+const listRefusedFile = (page: Page) =>
+	page.route(/\/chat-projects\/[^/?]+(\?|$)/, async (route) => {
+		if (route.request().method() !== "GET") {
+			await route.fallback();
+			return;
+		}
+		const response = await route.fetch();
+		const file = {
+			id: "refused-file",
+			name: "beds.txt",
+			mimeType: "text/plain",
+			size: 5,
+			status: "error",
+			error: KEY_EMAIL_NOT_VERIFIED_MESSAGE,
+			chunkCount: 0,
+			createdAt: new Date().toISOString(),
+		};
+		await route.fulfill({
+			response,
+			json: { ...(await response.json()), files: [file] },
+		});
+	});
+
+test("the file list names the member's own address too", async ({ page }) => {
+	await listRefusedFile(page);
+	await createProject(page);
+	await expect(page.getByText("beds.txt")).toBeVisible();
+	await expectOwnWording(page);
+});
+
+test("the file list keeps the gateway's words for an unknown account", async ({
+	page,
+}) => {
+	await listRefusedFile(page);
+	await createProject(page);
+	await expect(page.getByText("beds.txt")).toBeVisible();
+	const looked = page.waitForRequest("**/user/me");
+	await page.route("**/user/me", (route) => route.fulfill({ status: 500 }));
+	await page.reload();
+	await looked;
+	await expect(page.getByText("beds.txt")).toBeVisible();
+	await expect(page.getByText(KEY_EMAIL_NOT_VERIFIED_MESSAGE)).toBeVisible();
+	await expect(page.getByText(EMAIL_NOT_VERIFIED_MESSAGE)).toHaveCount(0);
 });
 
 test("a refused image keeps the prompt and the attached picture", async ({
@@ -392,19 +490,70 @@ test("a refused image keeps the prompt and the attached picture", async ({
 	await prompt.fill("Add a scarecrow");
 	await prompt.press("Enter");
 	await expect(dialogOf(page)).toBeVisible();
+	await expectOwnWording(page);
 	await page.keyboard.press("Escape");
 	await expect(prompt).toHaveValue("Add a scarecrow");
 	await expect(attached).toHaveCount(1);
 });
 
+test("a refused clip keeps the text", async ({ page }) => {
+	await page.route("**/api/audio", refuseFromRoute);
+	await page.goto(`/audio?${context}`);
+	await accountLoaded(page);
+	const text = page.getByRole("textbox", { name: "Speech text" });
+	await text.fill("Water the beans");
+	await text.press("Enter");
+	await expect(dialogOf(page)).toBeVisible();
+	await expectOwnWording(page);
+	await page.keyboard.press("Escape");
+	await expect(text).toHaveValue("Water the beans");
+});
+
+test("a refused decision keeps the input", async ({ page }) => {
+	await page.route("**/api/decisions", refuseFromRoute);
+	await page.goto(`/decisions?${context}`);
+	await accountLoaded(page);
+	await page.getByRole("button", { name: /Triage a support ticket/ }).click();
+	const input = page.getByLabel("Input to decide on");
+	await input.fill("The beans have not sprouted");
+	await page.getByRole("button", { name: "Decide", exact: true }).click();
+	await expect(dialogOf(page)).toBeVisible();
+	await expectOwnWording(page);
+	await page.keyboard.press("Escape");
+	await expect(input).toHaveValue("The beans have not sprouted");
+});
+
+test("a refused canvas can be generated again", async ({ page }) => {
+	const prompts: string[] = [];
+	await page.route("**/api/canvas/generate", (route) => {
+		prompts.push(route.request().postDataJSON().prompt);
+		return refuseFromRoute(route);
+	});
+	await page.goto(`/canvas?${context}`);
+	const prompt = page.getByPlaceholder("Describe the UI you want to build...");
+	await prompt.fill("A seed packet");
+	await expect(page.getByRole("button", { name: "Submit" })).toBeEnabled();
+	await prompt.press("Enter");
+	await expect(dialogOf(page)).toBeVisible();
+	await expectOwnWording(page);
+	await page.keyboard.press("Escape");
+	await page.getByRole("button", { name: "Retry", exact: true }).click();
+	await expect(dialogOf(page)).toBeVisible();
+	expect(prompts).toEqual(["A seed packet", "A seed packet"]);
+});
+
+test("a refused Escape turn opens the dialog", async ({ page }) => {
+	await page.route("**/api/escape/move", refuseFromRoute);
+	await page.goto(`/escape?${context}`);
+	await page.getByRole("button", { name: "One step", exact: true }).click();
+	await expect(dialogOf(page)).toBeVisible();
+	await expectOwnWording(page);
+});
+
 test("a refused video keeps the prompt and the frame", async ({ page }) => {
-	await page.route("**/api/video", (route) =>
-		route.fulfill({
-			status: 403,
-			json: { error: KEY_EMAIL_NOT_VERIFIED_MESSAGE },
-		}),
-	);
+	await page.route("**/api/video", refuseFromRoute);
 	await page.goto(`/video?${context}&model=kling-v4-5-preview`);
+	await accountLoaded(page);
 	const button = (name: string) =>
 		page.getByRole("button", { name, exact: true });
 	await button("Use with first frame").click();
@@ -413,9 +562,120 @@ test("a refused video keeps the prompt and the frame", async ({ page }) => {
 	await prompt.fill("The beans climb the pole");
 	await page.getByRole("button", { name: /^Generate/ }).click();
 	await expect(dialogOf(page)).toBeVisible();
+	await expectOwnWording(page);
 	await page.keyboard.press("Escape");
 	await expect(prompt).toHaveValue("The beans climb the pole");
 	await expect(button("Replace first")).toBeVisible();
+});
+
+for (const [studio, refusedModel, answeringModel, answer] of [
+	[
+		"image",
+		"cogview-4",
+		"gemini-3-pro-image-preview",
+		{ images: [{ base64: png.toString("base64"), mediaType: "image/png" }] },
+	],
+	[
+		"audio",
+		"groq/orpheus-v1-english",
+		"deepinfra/qwen3-tts-1.7b",
+		{ audio: { base64: "AAAA", mediaType: "audio/mpeg" } },
+	],
+	[
+		"decisions",
+		"jev-1.13.0",
+		"jev-1.14.0",
+		{ answers: [{ type: "predicate", name: "urgent", probability: 0.9 }] },
+	],
+	[
+		"video",
+		"veo-3.1-fast-generate-preview",
+		"muse-video-2.0",
+		{ id: "beans", status: "completed", progress: 100, expires_at: 1 },
+	],
+] as const) {
+	test(`the ${studio} history keeps the gateway's own words`, async ({
+		page,
+	}) => {
+		await page.route(`**/api/${studio}`, (route) =>
+			route.request().postDataJSON().model === refusedModel
+				? refuseFromRoute(route)
+				: route.fulfill({ json: answer }),
+		);
+		await page.route("**/video/beans", (route) =>
+			route.fulfill({ json: answer }),
+		);
+		const saved = page.waitForResponse(
+			(response) =>
+				/\/playground\/\w+-history/.test(response.url()) &&
+				["POST", "PATCH"].includes(response.request().method()) &&
+				!!response.request().postData()?.includes('"error":"'),
+		);
+		await page.goto(
+			`/${studio}?${context}&model=${refusedModel},${answeringModel}&compare=1`,
+		);
+		await accountLoaded(page);
+		if (studio === "decisions") {
+			await page
+				.getByRole("button", { name: /Triage a support ticket/ })
+				.click();
+			await page.getByRole("button", { name: "Decide", exact: true }).click();
+		} else {
+			await page.getByRole("textbox").first().fill("The beans climb the pole");
+			await page.getByRole("button", { name: "Generate", exact: true }).click();
+		}
+		await expect(dialogOf(page)).toBeVisible();
+		await expectOwnWording(page);
+
+		const response = await saved;
+		expect(response.ok()).toBe(true);
+		expect(
+			response
+				.request()
+				.postDataJSON()
+				.models.map(({ error }: { error?: string }) => error)
+				.filter(Boolean),
+		).toEqual([KEY_EMAIL_NOT_VERIFIED_MESSAGE]);
+
+		await expect(page).toHaveURL(/[?&]id=/);
+		await setVerified(page, true);
+		await page.reload();
+		await expect(
+			page.getByText(KEY_EMAIL_NOT_VERIFIED_MESSAGE).first(),
+		).toBeVisible();
+		await expect(page.getByText(EMAIL_NOT_VERIFIED_MESSAGE)).toHaveCount(0);
+	});
+}
+
+test("a refusal reads the account that loaded meanwhile", async ({ page }) => {
+	const account = Promise.withResolvers<null>();
+	await page.route("**/user/me", async (route) => {
+		await account.promise;
+		await route.fallback();
+	});
+	const held: Route[] = [];
+	await page.route("**/api/video", (route) => {
+		held.push(route);
+	});
+	await page.goto(`/video?${context}&model=muse-video-2.0`);
+	const generate = page.getByRole("button", { name: "Generate", exact: true });
+	await expect(async () => {
+		await page
+			.getByRole("textbox", { name: "Video prompt" })
+			.fill("The beans climb the pole");
+		await expect(generate).toBeEnabled({ timeout: 500 });
+	}).toPass();
+	await generate.click();
+	await expect.poll(() => held.length).toBe(1);
+
+	account.resolve(null);
+	await accountLoaded(page);
+	await refuseFromRoute(held[0]);
+	await expect(dialogOf(page)).toBeVisible();
+	await expect(page.locator("[data-sonner-toast]")).toContainText(
+		EMAIL_NOT_VERIFIED_MESSAGE,
+	);
+	await expectOwnWording(page);
 });
 
 test("a late image refusal keeps pictures from a model without them", async ({
@@ -482,15 +742,27 @@ test("a late video refusal keeps the frame dropped meanwhile", async ({
 	}, Array.from(png));
 	const frame = page.getByRole("button", { name: /^Remove .* frame$/ });
 	await expect(frame).toHaveCount(1);
-	await held[0].fulfill({
-		status: 403,
-		json: { error: KEY_EMAIL_NOT_VERIFIED_MESSAGE },
-	});
+	await refuseFromRoute(held[0]);
 	await expect(dialogOf(page)).toBeVisible();
 	await page.keyboard.press("Escape");
 	await expect(prompt).toHaveValue("The beans climb the pole");
 	await expect(frame).toHaveCount(1);
 	await expect(reference).toHaveCount(0);
+});
+
+const silenceMicrophone = (page: Page) =>
+	page.addInitScript(() => {
+		navigator.mediaDevices.getUserMedia = async () =>
+			new AudioContext().createMediaStreamDestination().stream;
+	});
+
+test("a call refused before it starts opens the dialog", async ({ page }) => {
+	await page.route("**/api/realtime/session", refuseFromRoute);
+	await silenceMicrophone(page);
+	await page.goto(`/realtime?${context}`);
+	await page.getByRole("button", { name: "Start call" }).click();
+	await expect(dialogOf(page)).toBeVisible();
+	await expectOwnWording(page);
 });
 
 test("a call refused while it runs opens the dialog", async ({ page }) => {
@@ -510,14 +782,11 @@ test("a call refused while it runs opens the dialog", async ({ page }) => {
 			}),
 		);
 	});
-	// A silent microphone.
-	await page.addInitScript(() => {
-		navigator.mediaDevices.getUserMedia = async () =>
-			new AudioContext().createMediaStreamDestination().stream;
-	});
+	await silenceMicrophone(page);
 	await page.goto(`/realtime?${context}`);
 	await page.getByRole("button", { name: "Start call" }).click();
 	await expect(dialogOf(page)).toBeVisible();
+	await expectOwnWording(page);
 });
 
 test("preparing the next page does not open the dialog again", async ({

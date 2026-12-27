@@ -140,6 +140,15 @@ export interface ResponsesStorage {
 		ttlSeconds: number,
 	) => Promise<boolean[]>;
 	get: (key: string) => Promise<string | null>;
+	/** Binary values, for compressed content. */
+	setBuffer: (key: string, value: Buffer, ttlSeconds: number) => Promise<void>;
+	/** `setBuffer` that keeps a value the key already holds. */
+	setBufferIfAbsent: (
+		key: string,
+		value: Buffer,
+		ttlSeconds: number,
+	) => Promise<void>;
+	getBuffer: (key: string) => Promise<Buffer | null>;
 	getMany: (keys: string[]) => Promise<(string | null)[]>;
 	delete: (keys: string[]) => Promise<void>;
 	/** Refreshes the TTL of the keys that exist. */
@@ -202,6 +211,26 @@ class RedisResponsesStorage implements ResponsesStorage {
 
 	public async get(key: string): Promise<string | null> {
 		return await storageRedisClient.get(key);
+	}
+
+	public async setBuffer(
+		key: string,
+		value: Buffer,
+		ttlSeconds: number,
+	): Promise<void> {
+		await storageRedisClient.set(key, value, "EX", ttlSeconds);
+	}
+
+	public async setBufferIfAbsent(
+		key: string,
+		value: Buffer,
+		ttlSeconds: number,
+	): Promise<void> {
+		await storageRedisClient.set(key, value, "EX", ttlSeconds, "NX");
+	}
+
+	public async getBuffer(key: string): Promise<Buffer | null> {
+		return await storageRedisClient.getBuffer(key);
 	}
 
 	public async getMany(keys: string[]): Promise<(string | null)[]> {

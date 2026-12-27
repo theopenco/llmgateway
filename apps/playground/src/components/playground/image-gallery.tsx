@@ -1,7 +1,6 @@
 "use client";
 
 import {
-	AlertCircle,
 	CornerDownLeft,
 	Download,
 	FolderDown,
@@ -15,6 +14,7 @@ import { memo, useEffect, useState } from "react";
 import { toast } from "sonner";
 
 import { Actions, Action } from "@/components/ai-elements/actions";
+import { ModelError } from "@/components/playground/model-error";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ImageZoom } from "@/components/ui/image-zoom";
@@ -262,15 +262,6 @@ function ItemHeader({ item }: { item: GalleryItem }) {
 			<span className="text-xs text-muted-foreground shrink-0">
 				{new Date(item.timestamp).toLocaleTimeString()}
 			</span>
-		</div>
-	);
-}
-
-function ModelError({ message }: { message: string }) {
-	return (
-		<div className="flex items-center gap-2 p-4 rounded-lg border border-destructive/50 bg-destructive/5">
-			<AlertCircle className="h-4 w-4 text-destructive shrink-0" />
-			<p className="text-sm text-destructive">{message}</p>
 		</div>
 	);
 }

@@ -17,6 +17,7 @@ import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
 import { useLiveOrganization } from "@/hooks/useOrganization";
 import { usePendingAudio, withAudioLock } from "@/hooks/usePendingAudio";
 import { useAudioHistory } from "@/hooks/usePlaygroundHistory";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import {
 	useStudioSelection,
 	replaceStudioItem,
@@ -84,6 +85,7 @@ export default function AudioPageClient({
 	initialModelPreference,
 }: AudioPageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 
 	const posthog = usePostHog();
 	const pathname = usePathname();
@@ -521,7 +523,7 @@ export default function AudioPageClient({
 									? error.message
 									: "Audio generation failed";
 							if (focusedClip.current === itemId) {
-								toast.error(result.error);
+								toast.error(refusalText(result.error));
 							}
 						}
 						received[slot] = result;
@@ -583,6 +585,7 @@ export default function AudioPageClient({
 			posthog,
 			selectedOrganization,
 			selectedProject?.id,
+			refusalText,
 			isChatPlanContext,
 			chatPlanSubscribed,
 		],

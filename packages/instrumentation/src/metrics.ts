@@ -86,6 +86,15 @@ export const managedKeySelectionDegradedTotal = new Counter({
 	registers: [metricsRegistry],
 });
 
+// Stored responses in Cloud Storage. result is ok, missing (reads), error, or
+// skipped: an upload not started because too many were running.
+export const responsesArchiveTotal = new Counter({
+	name: "responses_archive_total",
+	help: "Stored-response object storage operations by result",
+	labelNames: ["operation", "result"] as const,
+	registers: [metricsRegistry],
+});
+
 export const contentFilterModerationCacheTotal = new Counter({
 	name: "content_filter_moderation_cache_total",
 	help: "Moderation text chunks by cache result (hit, miss, error)",
