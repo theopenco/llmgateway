@@ -71,17 +71,81 @@ A tool goes up front everywhere when `tool_choice` names it, when it is also in 
 
 ## Gemini
 
-Gemini takes new tools mid-conversation only on Google's [Interactions API](https://ai.google.dev/gemini-api/docs/interactions-overview). The gateway uses `generateContent` unless you opt in with a header, on every request of the conversation:
+<Callout type="info">
+	This is an experimental opt-in, open to everyone. Google's side of it is in
+	preview and can change.
+</Callout>
+
+Gemini takes new tools mid-conversation only on Google's [Interactions API](https://aistudio.google.com/docs/interactions-overview), while the gateway uses `generateContent` by default. To try it, send `x-google-interactions: true` on every request of the conversation:
 
 ```bash
 curl https://api.llmgateway.io/v1/responses \
   -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
   -H "Content-Type: application/json" \
   -H "x-google-interactions: true" \
-  -d '{ "model": "google-ai-studio/gemini-4-neon", "input": "Look up customer Bob." }'
+  -d '{
+    "model": "google-ai-studio/gemini-4-neon",
+    "tools": [
+      {
+        "type": "function",
+        "name": "load_skill",
+        "description": "Load a skill and its tools.",
+        "parameters": {
+          "type": "object",
+          "properties": { "name": { "type": "string" } },
+          "required": ["name"]
+        }
+      }
+    ],
+    "input": [
+      { "role": "user", "content": "Load the crm skill, then look up customer Bob." },
+      {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "load_skill",
+        "arguments": "{\"name\":\"crm\"}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "CRM skill loaded."
+      },
+      {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [
+          {
+            "type": "function",
+            "name": "get_customer",
+            "description": "Look up a customer by name.",
+            "parameters": {
+              "type": "object",
+              "properties": { "name": { "type": "string" } },
+              "required": ["name"]
+            }
+          }
+        ]
+      }
+    ]
+  }'
 ```
 
-This is experimental. It covers text, image, audio and document input, function calls, structured output and streaming, on Gemini models that accept new tools mid-conversation. Google stores nothing: the gateway sends the whole conversation with `store: false`. A request with web search, image output, `n` above 1 or a reasoning token budget still uses `generateContent`, as does Google Vertex AI. A model ID without a provider routes to Google AI Studio from the first turn; if the conversation started on Vertex AI, it stays there, because Gemini's thought signatures cannot move. With a `tool_choice` other than `auto`, the tools go up front.
+The answer is a `function_call` to `get_customer`. On `/v1/chat/completions`, send the same header with [`loads_tools`](#chat-completions). Responses keep their usual shape.
+
+**Check that it works.** In a conversation of several thousand tokens, compare `usage.input_tokens_details.cached_tokens` on the turn that adds the tool. Without the header it is `0`. With it, most of the earlier conversation is read from the cache. Google's caching is best effort, so a single miss can happen.
+
+**What it covers.** Text, image, audio and document input, function calls, structured output and streaming, on Google AI Studio from Gemini 3.8 Flash on. The header is read on `/v1/responses`, `/v1/chat/completions` and `/v1/messages`; `/v4/ai` ignores it. Video input and the flex [service tier](/features/service-tiers) are not tested yet.
+
+**What still uses `generateContent`:**
+
+- Google Vertex AI, and older Gemini models
+- requests with web search, image output, `n` above 1 or a reasoning token budget
+
+**Data.** The gateway sends the whole conversation with `store: false`, so Google keeps no conversation state. Its [abuse monitoring](https://aistudio.google.com/docs/usage-policies) still applies.
+
+With `generateContent`, or a `tool_choice` other than `auto`, the tools go up front.
+
+**Routing.** With the header, a model ID without a provider goes to Google AI Studio from the first turn. A conversation that started on Vertex AI stays there, because Gemini's thought signatures cannot move. To stop, leave the header out; nothing else changes.
 
 ## Chat completions
 
