@@ -4658,6 +4658,37 @@ describe("managed credential allowed models", () => {
 		expect(validateProviderKeyMock).toHaveBeenCalledTimes(2);
 	});
 
+	// The claimed-carrier validator sends chat requests only.
+	test("verify-models probes rerank directly on a claimed provider", async () => {
+		vi.stubEnv("E2E_TEST", "true");
+		validateProviderKeyMock.mockResolvedValueOnce({ valid: true });
+		const [company] = await db
+			.insert(tables.providerCompany)
+			.values({ name: "Test Catalogue Carrier" })
+			.returning();
+		await db.insert(tables.providerClaim).values({
+			providerCompanyId: company.id,
+			providerId: "cohere",
+			kind: "catalogue",
+			matchedDomain: "example.com",
+			status: "active",
+		});
+		const [model] = (await catalogModelsByKind("cohere"))?.rerank ?? [];
+
+		const res = await post("/admin/provider-credentials/verify-models", {
+			provider: "cohere",
+			token: "cohere-claimed-verify",
+			models: [model],
+		});
+
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({
+			results: [{ model, inCatalog: true, valid: true }],
+		});
+		expect(validateProviderKeyMock).toHaveBeenCalledTimes(1);
+		expect(runProviderKeySmokeTestMock).not.toHaveBeenCalled();
+	});
+
 	test("saving a rerank-only credential sends no live request", async () => {
 		vi.stubEnv("E2E_TEST", "true");
 		const allowedModels = (await catalogModelsByKind("cohere"))?.rerank ?? [];

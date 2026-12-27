@@ -870,6 +870,18 @@ describe("rerank model probe", () => {
 			JSON.stringify({ results: [ranking.results[0], ranking.results[0]] }),
 		],
 		[
+			"every document plus a repeated one",
+			"aws-bedrock",
+			"rerank-v1",
+			JSON.stringify({ results: [...ranking.results, ranking.results[0]] }),
+		],
+		[
+			"a score that is no number",
+			"deepinfra",
+			"qwen3-reranker-8b",
+			JSON.stringify({ scores: [null, 1] }),
+		],
+		[
 			"a missing score",
 			"aws-bedrock",
 			"rerank-v1",
