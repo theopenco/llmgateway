@@ -1106,8 +1106,8 @@ pub fn release_link(mut r: Reactor, l: u64) needs { std.sys.Net, std.sys.Poll } 
 priv fn shake(mut r: Reactor, l: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let state = gateway.secure.advance(r.links[l].tls)
     if state is .Open {
+        // `writing` stays as it is: it says what the socket is watched for, and [[send_link]] goes by that.
         r.links[l].phase = .Busy
-        r.links[l].writing = true
         if !send_link(mut r, l) { link_failed(mut r, l, .Closed) }
     } else if state is .Failed { cause, words } {
         r.links[l].tls = gateway.secure.PLAIN

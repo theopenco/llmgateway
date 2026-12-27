@@ -80,6 +80,8 @@ const usage = (text) => ({
 });
 const contentFor = (ask) =>
 	ask.includes("big") ? "blood ".repeat(120_000) : "TLS works.";
+/** How long the provider lets a request wait before it reads on, so that the sockets on the way fill up. */
+let readsAfter = 0;
 let connections = 0;
 let requests = 0;
 const server = https.createServer(
@@ -92,10 +94,27 @@ const server = https.createServer(
 	(req, res) => {
 		const chunks = [];
 		req.on("data", (chunk) => chunks.push(chunk));
+		if (readsAfter) {
+			req.pause();
+			setTimeout(() => req.resume(), readsAfter);
+		}
 		req.on("end", async () => {
 			requests++;
 			const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-			const ask = body.messages.at(-1).content;
+			if (!body.messages) {
+				// The content filter asks about pictures.
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						id: "m1",
+						model: "m",
+						results: [{ flagged: false, categories: {}, category_scores: {} }],
+					}),
+				);
+				return;
+			}
+			const said = body.messages.at(-1).content;
+			const ask = typeof said === "string" ? said : said[0].text;
 			const text = contentFor(ask);
 			if (ask.includes("close")) {
 				res.setHeader("connection", "close");
@@ -304,6 +323,37 @@ const all = await Promise.all(
 	),
 );
 console.log(`5 at once: ${all.map((r) => r.status).join(" ")}`);
+// More than a socket takes at once, on connections that are new.
+const picture = `data:image/png;base64,${Buffer.alloc(700_000, 7).toString("base64")}`;
+const long = [
+	{ type: "text", text: "hello long" },
+	{ type: "image_url", image_url: { url: picture } },
+];
+const five = (port, content) =>
+	Promise.all(
+		Array.from({ length: 5 }, () =>
+			Promise.race([
+				ask(port, content, false),
+				sleep(8000, { status: "none" }),
+			]),
+		),
+	);
+for (const [name, port] of [
+	["TypeScript", PORT + 1],
+	["Blood", PORT + 2],
+]) {
+	readsAfter = 0;
+	await five(port, "close");
+	readsAfter = 400;
+	const [begun, before] = [Date.now(), connections];
+	const answers = await five(port, long);
+	const fine = answers.filter(({ status }) => status === 200).length;
+	console.log(
+		`5 requests of a megabyte at once through ${name}: ${fine} answered in ${Date.now() - begun} ms, on ${connections - before} new connections`,
+	);
+	failed += fine === 5 ? 0 : 1;
+}
+readsAfter = 0;
 const untrusted = await ask(PORT + 3, "hello", false);
 console.log(
 	`without the private authority: ${untrusted.status} (the certificate must be refused, and that is an error of the provider: 502)`,
