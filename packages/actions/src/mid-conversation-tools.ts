@@ -1,8 +1,12 @@
+import { mappingTakesGoogleInteractions } from "./google-interactions.js";
+
 import type {
 	AnthropicMessage,
 	BaseMessage,
+	OpenAIToolInput,
 	ProviderId,
 	ProviderModelMapping,
+	ToolChoiceType,
 } from "@llmgateway/models";
 
 /** Lets a `tool_addition` block carry the whole tool definition. */
@@ -33,6 +37,53 @@ export function addsToolsInPlace(
 	return (
 		(usedProvider === "anthropic" || usedProvider === "azure-anthropic") &&
 		mapping.midConversationTools === true
+	);
+}
+
+/**
+ * `addsToolsInPlace` for a routing candidate.
+ *
+ * @param googleInteractions - The request can use Google's Interactions API.
+ */
+export function mappingAddsToolsInPlace(
+	mapping: ProviderModelMapping,
+	googleInteractions = false,
+): boolean {
+	return (
+		(googleInteractions && mappingTakesGoogleInteractions(mapping)) ||
+		addsToolsInPlace(
+			mapping.providerId as ProviderId,
+			mapping,
+			mapping.supportsResponsesApi === true,
+		)
+	);
+}
+
+/** Some models only take a forced tool from the top-level `tools`. */
+export function getForcedToolName(
+	toolChoice: ToolChoiceType | undefined,
+): string | undefined {
+	return typeof toolChoice === "object" && "function" in toolChoice
+		? toolChoice.function.name
+		: undefined;
+}
+
+/** Whether the request adds a tool that some upstreams can take in place. */
+export function requestLoadsTools(
+	messages: BaseMessage[],
+	tools: OpenAIToolInput[] | undefined,
+	toolChoice: ToolChoiceType | undefined,
+): boolean {
+	const forced = getForcedToolName(toolChoice);
+	const loadable = new Set(
+		(tools ?? []).flatMap((tool) =>
+			tool.type === "function" && tool.function.name !== forced
+				? [tool.function.name]
+				: [],
+		),
+	);
+	return filterToolLoads(messages, (name) => loadable.has(name)).some(
+		(message) => message.loads_tools !== undefined,
 	);
 }
 

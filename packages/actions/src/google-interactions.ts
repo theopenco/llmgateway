@@ -1,4 +1,8 @@
-import type { ProviderId, ProviderRequestBody } from "@llmgateway/models";
+import type {
+	ProviderId,
+	ProviderModelMapping,
+	ProviderRequestBody,
+} from "@llmgateway/models";
 
 /**
  * A complete call from a stream. Arguments cut off by the token limit become
@@ -59,6 +63,35 @@ export interface GoogleInteractionsRequestBody {
 	response_format?: Record<string, unknown>;
 	safety_settings?: Array<{ type: string; threshold: string }>;
 	service_tier?: string;
+}
+
+export function mappingTakesGoogleInteractions(
+	mapping: ProviderModelMapping,
+): boolean {
+	return (
+		mapping.providerId === "google-ai-studio" &&
+		mapping.midConversationTools === true
+	);
+}
+
+/**
+ * Whether the translation covers what a request uses. Others stay on
+ * `generateContent`.
+ */
+export function googleInteractionsCover(request: {
+	webSearchTool?: unknown;
+	imageGenerations?: boolean;
+	image_config?: unknown;
+	n?: number;
+	reasoning_max_tokens?: number;
+}): boolean {
+	return (
+		!request.webSearchTool &&
+		!request.imageGenerations &&
+		request.image_config === undefined &&
+		(request.n ?? 1) === 1 &&
+		request.reasoning_max_tokens === undefined
+	);
 }
 
 /** Whether a prepared Google request goes to the Interactions API. */

@@ -261,6 +261,7 @@ import {
 	routeProjectlessVertexEndpoint,
 	usesAwsBedrockConverse as isAwsBedrockConverse,
 	isPremiumServiceTier,
+	requestLoadsTools,
 	resolveServedServiceTier,
 	googleProviderSupportsAudioFormat,
 	InvalidFileContentError,
@@ -283,6 +284,8 @@ import {
 	ProviderConfigError,
 	reportedWebSearchCount,
 	billedServerToolUseCount,
+	googleInteractionsCover,
+	mappingAddsToolsInPlace,
 	mappingSupportsToolChoice,
 	EuResidencyError,
 } from "@llmgateway/actions";
@@ -539,6 +542,7 @@ import {
 import {
 	exclusionReason,
 	getProviderFilterReasons,
+	preferInPlaceToolProviders,
 	mergeFilteredProvider,
 	preferDeclaredReasoningEffortProviders,
 	preferToolChoiceCapableProviders,
@@ -1084,6 +1088,8 @@ function filterEligibleModelProviders(
 		audioFormats?: string[];
 		hasDocuments: boolean;
 		hasAssistantPrefill?: boolean;
+		loadsTools?: boolean;
+		googleInteractions?: boolean;
 		toolChoice?: ToolChoiceType;
 		maxTokens?: number;
 		reasoningEffort?: string;
@@ -1097,7 +1103,7 @@ function filterEligibleModelProviders(
 	/** Collects mappings the reasoning-effort ranking demoted (retry targets). */
 	effortDemoted?: ProviderModelMapping[],
 ): ProviderModelMapping[] {
-	const eligible = availableModelProviders.filter((provider) => {
+	const suitable = availableModelProviders.filter((provider) => {
 		if (!isEuResidentCandidate(provider)) {
 			if (filteredOut) {
 				recordFilteredProvider(filteredOut, provider.providerId, [
@@ -1185,6 +1191,8 @@ function filterEligibleModelProviders(
 
 		return true;
 	});
+
+	const eligible = preferInPlaceToolProviders(suitable, options, filteredOut);
 
 	// The model is pinned here, so an unsupported tool_choice only narrows the
 	// candidates when another mapping of the same model can honour it — dropping
@@ -2797,6 +2805,11 @@ chat.openapi(completions, async (c) => {
 	const hasAssistantPrefill = messagesEndWithAssistant(
 		messages as BaseMessage[],
 	);
+	const loadsTools = requestLoadsTools(
+		messages as BaseMessage[],
+		tools,
+		tool_choice,
+	);
 
 	// Extract web_search tool from tools array if present
 	// The web_search tool is a special tool that enables native web search for providers that support it
@@ -3083,6 +3096,14 @@ chat.openapi(completions, async (c) => {
 		c.req.raw.headers.get("X-No-Fallback") === "true";
 	const googleInteractions =
 		c.req.raw.headers.get("x-google-interactions") === "true";
+	const routesGoogleInteractions =
+		googleInteractions &&
+		googleInteractionsCover({
+			webSearchTool,
+			image_config,
+			n,
+			reasoning_max_tokens,
+		});
 
 	// Store the original llmgateway model ID for logging purposes
 	const initialRequestedModel = modelInput;
@@ -5409,6 +5430,8 @@ chat.openapi(completions, async (c) => {
 			audioFormats,
 			hasDocuments,
 			hasAssistantPrefill,
+			loadsTools,
+			googleInteractions: routesGoogleInteractions,
 			// web_search is extracted from tools above and can leave an empty
 			// array; an empty tools list must not require function-tool support.
 			hasTools:
@@ -5886,9 +5909,26 @@ chat.openapi(completions, async (c) => {
 					},
 				);
 			}
+			const inPlaceToolProviders = preferInPlaceToolProviders(
+				rateLimitEligibleProviders,
+				autoFilterOpts,
+				filteredOutForModel,
+			);
+			if (inPlaceToolProviders !== rateLimitEligibleProviders) {
+				effortDemotedByModel.set(
+					modelDef.id,
+					preferInPlaceToolProviders(
+						[
+							...inPlaceToolProviders,
+							...(effortDemotedByModel.get(modelDef.id) ?? []),
+						],
+						autoFilterOpts,
+					).filter((provider) => !inPlaceToolProviders.includes(provider)),
+				);
+			}
 			const preferredSuitableProviders = preferProvidersWithKeys(
 				project.mode,
-				rateLimitEligibleProviders,
+				inPlaceToolProviders,
 				providersWithKeys,
 			);
 
@@ -5962,8 +6002,19 @@ chat.openapi(completions, async (c) => {
 						routingCfg.session.ttlSeconds,
 					)
 				: undefined;
+		// Among the models too, one that adds tools in place wins over the others.
+		const inPlaceToolCandidates = loadsTools
+			? smartRoutingCandidates.filter((candidate) =>
+					candidate.providers.every((provider) =>
+						mappingAddsToolsInPlace(provider, routesGoogleInteractions),
+					),
+				)
+			: [];
 		const smartRoutingSelection = await selectSmartRoutingModel({
-			candidates: smartRoutingCandidates,
+			candidates:
+				inPlaceToolCandidates.length > 0
+					? inPlaceToolCandidates
+					: smartRoutingCandidates,
 			configuredModels: configuredSmartModels,
 			classifier: smartRoutingClassifier,
 			fallbackModel: configuredSmartModels
@@ -6475,6 +6526,8 @@ chat.openapi(completions, async (c) => {
 					audioFormats,
 					hasDocuments,
 					hasAssistantPrefill,
+					loadsTools,
+					googleInteractions: routesGoogleInteractions,
 					toolChoice: tool_choice,
 					maxTokens: max_tokens,
 					reasoningEffort: reasoning_effort,
@@ -6883,7 +6936,15 @@ chat.openapi(completions, async (c) => {
 				const candidatesForRouting = await pickNonRateLimitedCandidates(
 					project.organizationId,
 					baseModelId,
-					availableModelProviders,
+					preferInPlaceToolProviders(
+						availableModelProviders,
+						{
+							loadsTools,
+							googleInteractions: routesGoogleInteractions,
+							reasoningPinnedProvider: reasoningPin?.provider,
+						},
+						preRoutingFilteredProviders,
+					),
 				);
 				const preferredCandidatesForRouting = preferProvidersWithKeys(
 					project.mode,
@@ -7078,6 +7139,8 @@ chat.openapi(completions, async (c) => {
 						audioFormats,
 						hasDocuments,
 						hasAssistantPrefill,
+						loadsTools,
+						googleInteractions: routesGoogleInteractions,
 						toolChoice: tool_choice,
 						maxTokens: max_tokens,
 						reasoningEffort: reasoning_effort,
@@ -7367,6 +7430,8 @@ chat.openapi(completions, async (c) => {
 				audioFormats,
 				hasDocuments,
 				hasAssistantPrefill,
+				loadsTools,
+				googleInteractions: routesGoogleInteractions,
 				toolChoice: tool_choice,
 				maxTokens: max_tokens,
 				reasoningEffort: reasoning_effort,
@@ -7925,6 +7990,8 @@ chat.openapi(completions, async (c) => {
 					audioFormats,
 					hasDocuments,
 					hasAssistantPrefill,
+					loadsTools,
+					googleInteractions: routesGoogleInteractions,
 					toolChoice: tool_choice,
 					maxTokens: max_tokens,
 					reasoningEffort: reasoning_effort,

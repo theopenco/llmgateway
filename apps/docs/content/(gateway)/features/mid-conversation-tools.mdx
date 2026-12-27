@@ -58,10 +58,14 @@ The model can call `get_customer` from that point on. Keep the item at the same 
 
 In place, the earlier turns stay exactly as the model saw them. Keep at least one tool in the top-level `tools`: on Claude, the first tool added to a conversation without any costs one full cache miss. Claude accepts tool additions from Claude Opus 4.8 on, with [some exceptions](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#mid-conversation-tool-changes); some deployments on Microsoft Foundry take them too. AWS Bedrock and Google Cloud cannot take a new definition mid-conversation.
 
-<Callout type="info">
-	Pin the provider (`anthropic/claude-opus-4-8`) when the cache matters. A model
-	ID without a provider can route to an upstream that needs the tools up front.
-</Callout>
+## Routing
+
+Once a conversation adds a tool, a request without a provider, `auto` and `smart` included, only goes to providers that take it in place. The [log's routing metadata](/features/routing#routing-transparency) lists the others as filtered.
+
+- **Moving providers:** if an earlier turn ran elsewhere, the conversation moves once and pays the full input price on that turn. `auto` and `smart` can also change the model.
+- **Fallback:** a retry stays among these providers too.
+- **Your own keys:** in hybrid mode, a provider that takes the tool in place on credits wins over your own key for one that does not.
+- **No such provider:** the tools go up front, as in the table above. The same happens when none of the models `auto` or `smart` chooses from has one; list one that does in your [smart routing](/features/routing#smart-routing) models. A request that names its provider also stays there.
 
 A tool goes up front everywhere when `tool_choice` names it, when it is also in `tools`, or when the conversation calls it before the item that adds it.
 
@@ -77,7 +81,7 @@ curl https://api.llmgateway.io/v1/responses \
   -d '{ "model": "google-ai-studio/gemini-4-neon", "input": "Look up customer Bob." }'
 ```
 
-This is experimental. It covers text, image, audio and document input, function calls, structured output and streaming, on Gemini models that accept new tools mid-conversation. Google stores nothing: the gateway sends the whole conversation with `store: false`. A request with web search, image output, `n` above 1 or a reasoning token budget still uses `generateContent`, as does Google Vertex AI. With a `tool_choice` other than `auto`, the tools go up front.
+This is experimental. It covers text, image, audio and document input, function calls, structured output and streaming, on Gemini models that accept new tools mid-conversation. Google stores nothing: the gateway sends the whole conversation with `store: false`. A request with web search, image output, `n` above 1 or a reasoning token budget still uses `generateContent`, as does Google Vertex AI. A model ID without a provider routes to Google AI Studio from the first turn; if the conversation started on Vertex AI, it stays there, because Gemini's thought signatures cannot move. With a `tool_choice` other than `auto`, the tools go up front.
 
 ## Chat completions
 

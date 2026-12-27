@@ -61,11 +61,16 @@ import {
 } from "./drop-empty-assistant-turns.js";
 import { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
 import { toGoogleImageSize } from "./google-image-size.js";
-import { toGoogleInteractionsBody } from "./google-interactions.js";
+import {
+	googleInteractionsCover,
+	mappingTakesGoogleInteractions,
+	toGoogleInteractionsBody,
+} from "./google-interactions.js";
 import { liftToolResultImages } from "./lift-tool-result-images.js";
 import {
 	addsToolsInPlace,
 	filterToolLoads,
+	getForcedToolName,
 	placeAnthropicToolAdditions,
 } from "./mid-conversation-tools.js";
 import { orderToolResultReminders } from "./order-tool-result-reminders.js";
@@ -2327,18 +2332,18 @@ export async function prepareRequestBody(
 		usedRegion,
 	);
 	const toolLoadMapping = resolvedProviderMapping ?? providerMappingForOptions;
-	// Requests that use what the translation does not cover stay on
-	// `generateContent`.
 	const usesGoogleInteractions =
 		googleInteractions &&
 		usedProvider === "google-ai-studio" &&
-		toolLoadMapping?.providerId === "google-ai-studio" &&
-		toolLoadMapping.midConversationTools === true &&
-		!webSearchTool &&
-		!imageGenerations &&
-		image_config === undefined &&
-		(n ?? 1) === 1 &&
-		reasoning_max_tokens === undefined;
+		toolLoadMapping !== undefined &&
+		mappingTakesGoogleInteractions(toolLoadMapping) &&
+		googleInteractionsCover({
+			webSearchTool,
+			imageGenerations,
+			image_config,
+			n,
+			reasoning_max_tokens,
+		});
 	const toolsLoadInPlace = usesGoogleInteractions
 		? // Google offers added tools only while the choice is `auto`.
 			tool_choice === undefined || tool_choice === "auto"
@@ -2348,11 +2353,7 @@ export async function prepareRequestBody(
 				useResponsesApi ??
 					providerMappingForOptions?.supportsResponsesApi === true,
 			);
-	// Some models only take a forced tool from the top-level `tools`.
-	const forcedToolName =
-		typeof tool_choice === "object" && "function" in tool_choice
-			? tool_choice.function.name
-			: undefined;
+	const forcedToolName = getForcedToolName(tool_choice);
 	messages = filterToolLoads(
 		messages,
 		(name) => toolsLoadInPlace && name !== forcedToolName,
