@@ -7430,8 +7430,6 @@ chat.openapi(completions, async (c) => {
 				audioFormats,
 				hasDocuments,
 				hasAssistantPrefill,
-				loadsTools,
-				googleInteractions: routesGoogleInteractions,
 				toolChoice: tool_choice,
 				maxTokens: max_tokens,
 				reasoningEffort: reasoning_effort,
@@ -7612,13 +7610,27 @@ chat.openapi(completions, async (c) => {
 				sessionExemptible.has(existingSessionProvider)
 					? existingSessionProvider
 					: undefined;
+			const uncappedProviders = contentFilterPreferredProviders.filter(
+				(candidate) =>
+					!enforcedLimits.has(candidate.providerId) ||
+					candidate.providerId === sessionExemptProvider,
+			);
+			// After the caps, so a capped in-place provider does not fail a request
+			// that another provider can serve.
+			const inPlaceToolOptions = {
+				loadsTools,
+				googleInteractions: routesGoogleInteractions,
+				reasoningPinnedProvider: reasoningPin?.provider,
+			};
+			const inPlaceToolProviders = preferInPlaceToolProviders(
+				uncappedProviders,
+				inPlaceToolOptions,
+				filteredOutProvidersDirect,
+			);
+			const narrowedToInPlaceTools = inPlaceToolProviders !== uncappedProviders;
 			const routingCandidates = getRoutingCandidatesForProjectMode(
 				project.mode,
-				contentFilterPreferredProviders.filter(
-					(candidate) =>
-						!enforcedLimits.has(candidate.providerId) ||
-						candidate.providerId === sessionExemptProvider,
-				),
+				inPlaceToolProviders,
 				new Set(
 					[...rateLimitedProviderIds].filter(
 						(providerId) => providerId !== sessionExemptProvider,
@@ -7869,13 +7881,22 @@ chat.openapi(completions, async (c) => {
 							contentFilterPreferredProviders.filter(
 								(candidate) =>
 									!routingCandidateProviderIds.has(candidate.providerId) &&
-									!rateLimitedProviderIds.has(candidate.providerId),
+									!rateLimitedProviderIds.has(candidate.providerId) &&
+									(!narrowedToInPlaceTools ||
+										inPlaceToolProviders.includes(candidate)),
 							),
 							modelWithPricing.id,
 						);
 						await appendDemotedProviderScores(
 							routingMetadata,
-							effortDemotedProviders,
+							narrowedToInPlaceTools
+								? preferInPlaceToolProviders(
+										[...inPlaceToolProviders, ...effortDemotedProviders],
+										inPlaceToolOptions,
+									).filter(
+										(candidate) => !inPlaceToolProviders.includes(candidate),
+									)
+								: effortDemotedProviders,
 							modelWithPricing.id,
 							false,
 						);

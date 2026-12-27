@@ -16,6 +16,7 @@ function mockFetch(response: Response) {
 
 afterEach(() => {
 	vi.unstubAllGlobals();
+	vi.unstubAllEnvs();
 });
 
 describe("fetchChatProvider", () => {
@@ -62,6 +63,21 @@ describe("fetchChatProvider", () => {
 		expect(chunks[0].candidates[0].content.parts).toEqual([{ text: "Grüße" }]);
 		expect(chunks[1].candidates[0].finishReason).toBe("STOP");
 		expect(chunks).toHaveLength(2);
+	});
+
+	it("fails a stream whose event never ends", async () => {
+		vi.stubEnv("MAX_STREAMING_BUFFER_MB", "1");
+		mockFetch(
+			new Response(`data: {"${"x".repeat(1024 * 1024)}`, {
+				headers: { "content-type": "text/event-stream" },
+			}),
+		);
+		const response = await fetchChatProvider(
+			"google-ai-studio",
+			body,
+			URL_STREAM,
+		);
+		await expect(response.text()).rejects.toThrow("too large");
 	});
 
 	it("passes an error through unchanged", async () => {

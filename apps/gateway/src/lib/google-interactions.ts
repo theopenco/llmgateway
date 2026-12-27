@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { fetchProvider } from "@/lib/fetch-provider.js";
+import { fetchProvider, getMaxBufferedBytes } from "@/lib/fetch-provider.js";
 
 import {
 	createGoogleInteractionStreamConverter,
@@ -19,7 +19,11 @@ export function interactionStreamToGenerateContent(): TransformStream<
 	const decoder = new TextDecoder();
 	const encoder = new TextEncoder();
 	const convert = createGoogleInteractionStreamConverter(randomUUID());
-	let buffer = "";
+	const maxLineBytes = getMaxBufferedBytes();
+	// The line still being received, in parts, so that a long one is scanned and
+	// joined once.
+	let lineParts: string[] = [];
+	let lineBytes = 0;
 
 	const handleLine = (
 		line: string,
@@ -36,13 +40,22 @@ export function interactionStreamToGenerateContent(): TransformStream<
 
 	return new TransformStream({
 		transform(bytes, controller) {
-			buffer += decoder.decode(bytes, { stream: true });
-			const lines = buffer.split("\n");
-			buffer = lines.pop() ?? "";
-			lines.forEach((line) => handleLine(line, controller));
+			const lines = decoder.decode(bytes, { stream: true }).split("\n");
+			const rest = lines.pop() ?? "";
+			if (lines.length > 0) {
+				lines[0] = lineParts.join("") + lines[0];
+				lineParts = [];
+				lineBytes = 0;
+				lines.forEach((line) => handleLine(line, controller));
+			}
+			lineParts.push(rest);
+			lineBytes += Buffer.byteLength(rest);
+			if (lineBytes > maxLineBytes) {
+				throw new Error("A streamed interaction event is too large");
+			}
 		},
 		flush(controller) {
-			handleLine(buffer + decoder.decode(), controller);
+			handleLine(lineParts.join("") + decoder.decode(), controller);
 		},
 	});
 }
