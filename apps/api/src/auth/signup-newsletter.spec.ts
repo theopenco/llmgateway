@@ -280,7 +280,11 @@ describe("the newsletter's mail cannot go out", () => {
 		// The provider's refusal quotes the address.
 		failNewsletter(async () => ({
 			data: null,
-			error: { name: "invalid_to", message: `bad address ${address}` },
+			error: {
+				name: "invalid_to_address",
+				statusCode: 422,
+				message: `bad address ${address}`,
+			},
 		}));
 		await signUp(address, { newsletter: true });
 		await open((await links())[0]);
@@ -295,10 +299,30 @@ describe("the newsletter's mail cannot go out", () => {
 		expect(await newsletters()).toEqual([address]);
 	});
 
-	test("a mail that may still arrive is not sent again", async () => {
-		failNewsletter(async () => {
-			throw new EmailTimeoutError("no answer in time");
-		});
+	// The provider may have taken the mail before its answer got lost.
+	test.each([
+		[
+			"no answer in time",
+			async () => {
+				throw new EmailTimeoutError("no answer in time");
+			},
+		],
+		[
+			"a dropped connection",
+			async () => ({
+				data: null,
+				error: { name: "application_error", statusCode: null },
+			}),
+		],
+		[
+			"a server error",
+			async () => ({
+				data: null,
+				error: { name: "internal_server_error", statusCode: 500 },
+			}),
+		],
+	])("a mail that may still arrive is not sent again: %s", async (_, fail) => {
+		failNewsletter(fail);
 		await signUp(address, { newsletter: true });
 		await open((await links())[0]);
 		await signIn();
@@ -346,8 +370,13 @@ describe("the newsletter's mail cannot go out", () => {
 		});
 		failNewsletter(async () => await slow);
 		await signUp(address, { newsletter: true });
-		await open((await links())[0]);
+		const [link] = await links();
+		const answered = await Promise.race([
+			open(link).then(() => true),
+			new Promise((resolve) => setTimeout(() => resolve(false), 5000)),
+		]);
 		release();
+		expect(answered).toBe(true);
 		expect(await newsletters()).toEqual([address]);
 	});
 
@@ -410,8 +439,9 @@ describe("a stranger learns nothing and asks for nothing", () => {
 		expect(shown.join()).not.toMatch(/newsletterRequestedFor/i);
 
 		const other = newAddress();
-		await signUp(other, { newsletterRequestedFor: other });
-		expect((await account(other))?.newsletterRequestedFor ?? null).toBeNull();
+		const refused = await signUp(other, { newsletterRequestedFor: other });
+		expect(refused.status).toBe(400);
+		expect(await account(other)).toBeUndefined();
 		await send(
 			"POST",
 			"/auth/update-user",

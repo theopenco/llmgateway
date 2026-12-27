@@ -1,6 +1,6 @@
 import { runInBackground } from "@/lib/background-tasks.js";
 import { sendNewsletterConfirmation } from "@/lib/newsletter-confirmation.js";
-import { EmailTimeoutError } from "@/utils/email.js";
+import { EmailRejectedError } from "@/utils/email.js";
 import { errorForLog } from "@/utils/error-for-log.js";
 
 import { and, db, eq, isNull, tables } from "@llmgateway/db";
@@ -53,6 +53,18 @@ async function returnRequest(userId: string, email: string): Promise<void> {
 		);
 }
 
+/**
+ * Whether the mail provider refused the email. After a timeout, a dropped
+ * connection (no status) or a server error it may still arrive.
+ */
+function neverLeft(error: unknown): boolean {
+	return (
+		error instanceof EmailRejectedError &&
+		error.status !== null &&
+		error.status < 500
+	);
+}
+
 async function sendRequested(userId: string): Promise<void> {
 	const email = await takeRequest(userId);
 	if (!email) {
@@ -71,8 +83,8 @@ async function sendRequested(userId: string): Promise<void> {
 			await returnRequest(userId, email);
 		}
 	} catch (error) {
-		// After a timeout it may still arrive; a second one must not follow.
-		if (!(error instanceof EmailTimeoutError)) {
+		// A second one must not follow an email that may still arrive.
+		if (neverLeft(error)) {
 			await returnRequest(userId, email);
 		}
 		throw error;
