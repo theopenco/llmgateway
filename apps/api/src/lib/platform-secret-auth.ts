@@ -104,12 +104,15 @@ async function signIn(c: Context): Promise<AuthenticatedPlatformKey> {
 export function platformSecretAuth(
 	assertMayUse?: (c: Context, key: AuthenticatedPlatformKey) => Promise<void>,
 ): MiddlewareHandler {
-	return async (c, next) => {
+	const signInForRouter = async (c: Context) => {
 		const platformKey = await signIn(c);
 		await assertMayUse?.(c, platformKey);
-		c.set("platformKey", platformKey);
+		return platformKey;
+	};
+	return async (c, next) => {
+		c.set("platformKey", await signInForRouter(c));
 		c.set("recheckSignIn", async () => {
-			await assertMayUse?.(c, await signIn(c));
+			await signInForRouter(c);
 			return {};
 		});
 		await next();

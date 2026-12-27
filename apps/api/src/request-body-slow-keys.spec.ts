@@ -1,12 +1,15 @@
 import { once } from "node:events";
-import { request as httpRequest } from "node:http";
+import { request as httpRequest, type Server } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { serve } from "@hono/node-server";
+import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { setSignInProtection } from "@/auth/sign-in-protection-settings.js";
 import { app } from "@/index.js";
+import { platformSecretAuth } from "@/lib/platform-secret-auth.js";
+import { requestBodyMiddleware } from "@/middleware/request-body.js";
 import { heldBackBody, HOLD_MS } from "@/testing-slow-body.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
@@ -19,6 +22,7 @@ import {
 } from "@llmgateway/shared/api-key-hash";
 import { ENTERPRISE_FEATURES } from "@llmgateway/shared/enterprise-features";
 
+import type { ServerTypes } from "@/vars.js";
 import type { AddressInfo } from "node:net";
 
 const stripe = vi.hoisted(() => ({
@@ -299,6 +303,20 @@ describe("a slow body sent with a key", () => {
 		}
 	});
 
+	test("is checked on a router that asks for a valid key alone", async () => {
+		const route = new Hono<ServerTypes>();
+		route.use("*", requestBodyMiddleware);
+		route.use("*", platformSecretAuth());
+		route.post("/", async (c) => c.text(await c.req.text()));
+		const response = await route.request("/", {
+			method: "POST",
+			headers: headersOf("platform key, sessions"),
+			body: heldBackBody("{}", { meanwhile: () => updateKeys("deleted") }),
+			duplex: "half",
+		} as RequestInit);
+		expect(response.status).toBe(401);
+	});
+
 	test("is carried out while the key may still act", async () => {
 		const meanwhile = async () => {
 			// Changed, but still allowed.
@@ -406,11 +424,10 @@ describe("a slow body sent with a key", () => {
 					headers: { ...headersOf(name), "Content-Length": text.length },
 				});
 				request.write(text.slice(0, 5));
-				return {
-					request,
-					rest: text.slice(5),
-					answered: once(request, "response"),
-				};
+				const answered = once(request, "response");
+				// Awaited below, unless the test has failed before.
+				answered.catch(() => {});
+				return { request, rest: text.slice(5), answered };
 			});
 			await vi.waitFor(() => {
 				for (const { mock } of signIns) {
@@ -431,6 +448,8 @@ describe("a slow body sent with a key", () => {
 		} finally {
 			const closed = once(server, "close");
 			server.close();
+			// A body that never ended would keep its connection open.
+			(server as Server).closeAllConnections();
 			await closed;
 		}
 		for (const name of names) {
