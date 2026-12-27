@@ -38,7 +38,8 @@ async function listen(server: Server, port = 0): Promise<number> {
 /** Everything in Redis that is no cached query: counters, slots, queues. */
 async function countersInRedis(): Promise<string[]> {
 	const keys = await redisClient.keys("*");
-	return keys.filter((key) => !/^(drizzle|swr):/.test(key));
+	// Redis lists them in no order that lasts.
+	return keys.filter((key) => !/^(drizzle|swr):/.test(key)).sort();
 }
 
 describe("the whole gateway with a Blood gateway", () => {
