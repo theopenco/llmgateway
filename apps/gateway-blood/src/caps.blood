@@ -70,6 +70,9 @@ pub struct Caps {
     priv caps: Vec<Cap>,
 }
 
+/// None at all.
+pub fn Caps.none() -> Caps { Caps { caps: [Cap {}, Cap {}, Cap {}, Cap {}] } }
+
 /// Columns of `queries.rate_limits`.
 priv const ORGANIZATION: u64 = 1
 priv const PROVIDER: u64 = 2
@@ -229,7 +232,7 @@ pub fn Peek.read_requests(mut p: Peek, window: Window, count: u64, frees_at: Opt
     let wait = window.seconds()
     if frees_at is .Some(text) {
         let at = std.num.parse_f64(text) ?? std.f64.NAN
-        if !at.is_nan() { wait = seconds_until(at.to_i64() + window.seconds() * 1000, now_ms) }
+        if !at.is_nan() { wait = seconds_until(at.to_i64().saturating_add(window.seconds() * 1000), now_ms) }
     }
     p.states[window.index()] = State { limited: true, retry_after: .Some(wait), ..state }
 }
@@ -245,14 +248,14 @@ pub fn Peek.read_tokens(mut p: Peek, window: Window, buckets: [(str, str)], now_
     for entry in buckets {
         let start = std.num.parse_i64(entry.0) catch { _ => { stale.push(entry.0.clone())
             continue } }
-        if start + bucket <= now_ms - length {
+        if start.saturating_add(bucket) <= now_ms - length {
             stale.push(entry.0.clone())
             continue
         }
         let tokens = std.num.parse_u64(entry.1) ?? 0
         if tokens == 0 { continue }
         live.push((start, tokens))
-        count += tokens
+        count = count.saturating_add(tokens)
     }
     let state = p.states[window.index()]
     if count >= state.limit {
@@ -260,9 +263,9 @@ pub fn Peek.read_tokens(mut p: Peek, window: Window, buckets: [(str, str)], now_
         let left = count
         let frees_at = now_ms + length
         for (start, tokens) in live {
-            left -= tokens
+            left = left.saturating_sub(tokens)
             if left < state.limit {
-                frees_at = start + bucket + length
+                frees_at = start.saturating_add(bucket + length)
                 break
             }
         }
@@ -273,8 +276,7 @@ pub fn Peek.read_tokens(mut p: Peek, window: Window, buckets: [(str, str)], now_
 
 /// Whole seconds until `at`, at least one.
 priv fn seconds_until(at: i64, now_ms: i64) -> i64 {
-    let gap = at - now_ms
-    if gap <= 1000 { 1 } else { (gap + 999) / 1000 }
+    if at <= now_ms { 1 } else { ((at - now_ms).to_u64() + 999).to_i64() / 1000 }
 }
 
 pub fn Peek.is_limited(p: Peek) -> bool {
@@ -334,6 +336,32 @@ pub fn usage_commands(caps: Caps, organization_id: str, provider: str, model: st
         list.push(["expire", key, "${window.seconds() * 2}"])
     }
     list
+}
+
+/// The windows that are full, as TypeScript names them.
+priv fn Peek.full(p: Peek) -> Vec<str> {
+    let names: Vec<str> = []
+    for window in WINDOWS { if p.states[window.index()].limited { names.push(window.name().to_owned()) } }
+    names
+}
+
+/// The line of the process log about full caps, whatever becomes of the request.
+pub fn Peek.full_line(p: Peek, organization_id: str, model: str) -> gateway.journal.Line {
+    let names: Vec<gateway.value.Value> = []
+    for name in p.full() { names.push(.Text(name.clone())) }
+    let line = gateway.journal.info("Provider rate limit exceeded").text("organizationId", organization_id).text("provider", p.provider).text("model", model)
+    line = line.json("blockedBy", gateway.value.to_json(.List(move names)))
+    if p.rejection(.None, model, false).retry_after is .Some(seconds) { line.number("retryAfter", seconds.to_f64()) } else { line }
+}
+
+/// The same when the request goes on although a cap is full: because its session is with the provider, because the caller has
+/// named the provider, or because nobody else can serve it (`why` is empty).
+pub fn Peek.passed_line(p: Peek, organization_id: str, model: str, why: str) -> gateway.journal.Line {
+    if !why.is_empty() {
+        return gateway.journal.info("Provider rate limit bypassed for pinned request").text("organizationId", organization_id).text("provider", p.provider).text("model", model).text("reason", why)
+    }
+    let line = gateway.journal.warn("Provider rate limit exceeded after routing (race condition), proceeding anyway").text("organizationId", organization_id)
+    line.text("provider", p.provider).text("model", model).text("blockedBy", std.text.ascii_upper_str(std.text.join(p.full(), " & ")).replace("&", "and"))
 }
 
 /// How a request at a full cap is turned away (`rejectProviderRateLimit`).

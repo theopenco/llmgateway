@@ -169,13 +169,25 @@ export async function connect({ host, port }) {
 	}
 }
 
+const LONGEST_TO_ASK_MS = 5000;
+
 /**
  * Runs a list of steps over one connection and returns the responses.
- * Steps: { write: Buffer }, { sleep: ms }, { expect: n } (wait until n responses arrived),
- * { hangUpAfter: { events | ms } } (destroy the socket mid-response), { end: true } (half close),
- * { stall: ms } (read nothing for that long).
+ * Steps: { write: Buffer, or a function that makes it of the responses so far }, { sleep: ms }, { expect: n } (wait until n responses arrived),
+ * { hangUpAfter: { events | ms, early } } (destroy the socket mid-response), { end: true } (half close),
+ * { stall: ms } (read nothing for that long), { beside: Buffer, method } (one request on a connection of its own).
+ * What is written may be a function of the responses that have come, those beside at the end.
+ * A client that leaves after so many ms stays longer on a busy machine: until the provider was asked, unless it is `early`.
+ * `asked` tells how many requests the provider has had.
  */
-export async function exchange({ socket, steps, methods, timeoutMs = 20_000 }) {
+export async function exchange({
+	socket,
+	steps,
+	methods,
+	timeoutMs = 20_000,
+	open,
+	asked = () => 0,
+}) {
 	const parser = new ResponseParser(methods);
 	const startedAt = Date.now();
 	let closed = false;
@@ -208,15 +220,31 @@ export async function exchange({ socket, steps, methods, timeoutMs = 20_000 }) {
 	const settled = () => parser.responses.filter((r) => !r.interim).length;
 	let timedOut = false;
 	let hungUp = false;
+	const others = [];
+	let sentAt = startedAt;
+	let askedBefore = 0;
+	const written = (bytes) =>
+		typeof bytes === "function"
+			? bytes([...parser.responses, ...others])
+			: bytes;
 	for (const step of steps) {
 		if (step.write) {
-			socket.write(step.write);
+			sentAt = Date.now();
+			askedBefore = asked();
+			socket.write(written(step.write));
+		} else if (step.beside) {
+			const other = await exchange({
+				socket: await open(),
+				steps: [{ write: written(step.beside) }, { expect: 1 }],
+				methods: [step.method ?? "POST"],
+				timeoutMs,
+			});
+			others.push(...other.responses);
+			timedOut ||= other.timedOut;
+		} else if (step.run) {
+			await step.run();
 		} else if (step.sleep) {
 			await sleep(step.sleep);
-		} else if (step.stall) {
-			socket.pause();
-			await sleep(step.stall);
-			socket.resume();
 		} else if (step.stall) {
 			socket.pause();
 			await sleep(step.stall);
@@ -226,7 +254,10 @@ export async function exchange({ socket, steps, methods, timeoutMs = 20_000 }) {
 		} else if (step.expect !== undefined) {
 			timedOut ||= !(await until(() => settled() >= step.expect)) && !closed;
 		} else if (step.hangUpAfter) {
-			const { events, ms } = step.hangUpAfter;
+			const { events, ms, early = ms === 0 } = step.hangUpAfter;
+			if (events === undefined && ms === undefined) {
+				throw new Error("hangUpAfter wants { events } or { ms }");
+			}
 			if (events !== undefined) {
 				await until(
 					() =>
@@ -234,7 +265,17 @@ export async function exchange({ socket, steps, methods, timeoutMs = 20_000 }) {
 						parser.partialBody().toString("utf8").split("\n\n").length > events,
 				);
 			}
-			if (ms !== undefined) {
+			if (events === undefined && !early) {
+				while (
+					asked() === askedBefore &&
+					settled() === 0 &&
+					!closed &&
+					Date.now() - sentAt < LONGEST_TO_ASK_MS
+				) {
+					await sleep(10);
+				}
+				await sleep(Math.max(ms - (Date.now() - sentAt), 50));
+			} else if (ms) {
 				await sleep(ms);
 			}
 			hungUp = true;
@@ -246,7 +287,7 @@ export async function exchange({ socket, steps, methods, timeoutMs = 20_000 }) {
 	socket.destroy();
 	parser.end();
 	return {
-		responses: parser.responses,
+		responses: [...parser.responses, ...others],
 		extraBytes: parser.buffer.length,
 		serverClosed,
 		timedOut,

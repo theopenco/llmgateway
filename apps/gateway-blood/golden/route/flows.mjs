@@ -93,7 +93,9 @@ const featuresOf = (model) => {
 		new Set(roots.map((m) => m.reasoning)).size > 1 && "mixed thinking",
 	].filter(Boolean);
 };
-const routable = models.filter(
+/** All but those the catalogue names without anybody who serves them. */
+const served = models.filter((model) => model.providers.length > 0);
+const routable = served.filter(
 	(model) =>
 		describe(model, model.providers[0]) && model.providers.some(isActive),
 );
@@ -105,14 +107,14 @@ const chosen = routable.filter((model) => {
 	}
 	return fresh.length > 0 || describe(model, model.providers[0]).auto;
 });
-const retired = models.filter(
+const retired = served.filter(
 	(model) =>
 		describe(model, model.providers[0]) &&
 		!model.providers.some(isActive) &&
 		(models.some(({ aliases }) => aliases?.includes(`${model.id}-latest`)) ||
 			chance(0.02)),
 );
-const virtual = models.filter(
+const virtual = served.filter(
 	(model) => model.aliasesAreVirtual && describe(model, model.providers[0]),
 );
 const listed = [
@@ -368,7 +370,7 @@ async function flow(index) {
 	let target = [model];
 	if (kind > 0.9) {
 		name = "auto";
-		target = models.filter((m) => describe(m, m.providers[0])?.auto);
+		target = served.filter((m) => describe(m, m.providers[0])?.auto);
 	} else if (kind > 0.55) {
 		const mapping = pick(expanded.get(model.id));
 		name = `${mapping.providerId}/${model.id}${mapping.region && chance(0.5) ? `:${mapping.region}` : ""}`;

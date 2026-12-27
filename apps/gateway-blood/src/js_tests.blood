@@ -33,6 +33,14 @@ test "numbers print like String(x)" {
     assert round_trip("[1e999,1.50]") == "[null,1.5]"
 }
 
+test "amounts have two decimals like toFixed" {
+    let amounts: Vec<(f64, str)> = [
+        (0.125, "0.13"), (0.375, "0.38"), (0.625, "0.63"), (10.875, "10.88"), (1.005, "1.00"), (12.345, "12.35"), (0.5, "0.50"),
+        (0.0, "0.00"), (-0.0, "0.00"), (-0.125, "-0.13"), (-2.5, "-2.50"), (-0.001, "-0.00"), (158.0, "158.00"),
+    ]
+    for (x, text) in amounts { std.test.assert_eq("$x", gateway.js.cents(x), text) }
+}
+
 test "strings escape like JSON.stringify" {
     let out = std.bytes.Bytes.new()
     gateway.js.push_str(mut out, "a\"b\\c\nd\te\u{1}é😀/")

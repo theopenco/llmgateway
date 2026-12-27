@@ -1,0 +1,478 @@
+/// OAuth 2.0 for MCP clients (`mcp/oauth.ts`), without the network and Redis: the names and contents of what is stored, the checks and the
+/// answers.
+///
+/// A client registers with an API key and gets an id and a secret. Codes and tokens are random. Redis holds them under names made with
+/// the gateway's secret, and the API key only sealed with a key made from the credential that opens it, so that reading Redis does not
+/// give it away. New state uses the current secret, reads try every secret of the keyring.
+namespace gateway.mcp_oauth
+
+pub const CODE_SECONDS: u64 = 600
+pub const ACCESS_SECONDS: u64 = 3_600
+pub const REFRESH_SECONDS: u64 = 2_592_000
+pub const CLIENT_SECONDS: u64 = 2_592_000
+
+pub const ACCESS_PREFIX: str = "mcp_at_"
+pub const REFRESH_PREFIX: str = "mcp_rt_"
+pub const CLIENT_PREFIX: str = "mcp_client_"
+pub const SECRET_PREFIX: str = "mcp_cs_"
+
+priv const SCOPE: str = "mcp:tools mcp:resources mcp:prompts"
+priv const SCOPES: str = "[\"mcp:tools\",\"mcp:resources\",\"mcp:prompts\"]"
+priv const SEAL_INFO: str = "llmgateway-mcp-oauth-seal-v1"
+
+@derive(Copy, Eq)
+pub enum Kind { Client, Code, Access, Refresh }
+
+priv fn Kind.name(kind: Kind) -> str {
+    match kind {
+        .Client => "client",
+        .Code => "code",
+        .Access => "access",
+        .Refresh => "refresh",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What is stored
+// ---------------------------------------------------------------------------
+
+/// The names in Redis for a credential, one per secret, the current one first. New state goes under the first.
+pub fn state_keys(kind: Kind, value: str, secrets: Vec<str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for secret in secrets { keys.push("mcp-oauth:${kind.name()}:${gateway.auth.fingerprint("mcp-oauth:${kind.name()}:$value", secret)}") }
+    keys
+}
+
+/// A new credential: `prefix` and 32 random bytes.
+pub fn new_credential(prefix: str, mut e: gateway.ids.Entropy) -> str needs { std.sys.Random } {
+    let bytes = e.seed()
+    "$prefix${encoded(bytes)}"
+}
+
+/// base64url without padding.
+priv fn encoded(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+priv fn sealing_key(credential: str, secret: str) -> Option<Vec<u8>> {
+    let prk = std.crypto.hkdf_sha256_extract(secret, credential)
+    let key = std.crypto.hkdf_sha256_expand(prk, SEAL_INFO, 32) catch { _ => return .None }
+    .Some(move key)
+}
+
+/// The API key, sealed so that only `credential` opens it: nonce, tag and text of AES-256-GCM.
+pub fn seal(api_key: str, credential: str, secret: str, nonce: [u8; 12]) -> Option<str> {
+    let .Some(key) = sealing_key(credential, secret) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(api_key.len() + 16)
+    std.crypto.aes_gcm_seal(key, nonce, b"", api_key, mut out) catch { _ => return .None }
+    if out.len() < 16 { return .None }
+    let text = out.view_of()[..(out.len() - 16)]
+    let tag = out.view_of()[(out.len() - 16)..]
+    .Some("${encoded(nonce)}.${encoded(tag)}.${encoded(text)}")
+}
+
+pub fn new_nonce(mut e: gateway.ids.Entropy) -> [u8; 12] needs { std.sys.Random } {
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0u64..12 { nonce[i] = e.byte() }
+    nonce
+}
+
+/// The API key, if the credential opens it with any of the secrets.
+pub fn unseal(sealed: str, credential: str, secrets: Vec<str>) -> Option<str> {
+    let parts: Vec<str> = std.text.split(sealed, ".")
+    if parts.len() < 3 { return .None }
+    let nonce = std.enc.base64_decode_vec(parts[0], .UrlNoPad) catch { _ => return .None }
+    let tag = std.enc.base64_decode_vec(parts[1], .UrlNoPad) catch { _ => return .None }
+    let text = std.enc.base64_decode_vec(parts[2], .UrlNoPad) catch { _ => return .None }
+    if nonce.len() != 12 || tag.len() != 16 { return .None }
+    text.append_copy(tag)
+    for secret in secrets {
+        let .Some(key) = sealing_key(credential, secret) else { continue }
+        let out = std.bytes.Bytes.with_capacity(text.len())
+        let opened = try std.crypto.aes_gcm_open(key, nonce, b"", text, mut out)
+        if opened.is_ok() { return .Some(std.text.from_utf8_lossy(out)) }
+    }
+    .None
+}
+
+pub struct Client {
+    pub name: str,
+    pub redirect_uris: Vec<str>,
+    pub sealed: str,
+}
+
+pub struct Code {
+    pub client_id: str,
+    pub challenge: str,
+    pub redirect_uri: str,
+}
+
+/// An access or a refresh token.
+pub struct Grant {
+    pub client_id: str,
+    pub sealed: str,
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, key: str, value: str, mut first: bool) {
+    gateway.value.push_key(mut out, key, mut first)
+    gateway.js.push_str(mut out, value)
+}
+
+priv fn push_texts(mut out: std.bytes.Bytes, key: str, values: Vec<str>, mut first: bool) {
+    gateway.value.push_key(mut out, key, mut first)
+    out.push_byte('[')
+    for at in 0..values.len() {
+        if at > 0 { out.push_byte(',') }
+        gateway.js.push_str(mut out, values[at])
+    }
+    out.push_byte(']')
+}
+
+/// An object of texts.
+priv fn object(members: [(str, str)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_byte('{')
+    for member in members { push_text(mut out, member.0, member.1, mut first) }
+    out.push_byte('}')
+    gateway.value.settle(mut out, 0)
+    out
+}
+
+pub fn Client.json(client: Client) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let first = true
+    out.push_byte('{')
+    push_text(mut out, "clientName", client.name, mut first)
+    push_texts(mut out, "redirectUris", client.redirect_uris, mut first)
+    push_text(mut out, "sealedApiKey", client.sealed, mut first)
+    out.push_byte('}')
+    gateway.value.settle(mut out, 0)
+    out
+}
+
+pub fn Code.json(code: Code) -> std.bytes.Bytes { object([("clientId", code.client_id.clone()), ("codeChallenge", code.challenge.clone()), ("redirectUri", code.redirect_uri.clone())]) }
+
+pub fn Grant.json(grant: Grant) -> std.bytes.Bytes { object([("clientId", grant.client_id.clone()), ("sealedApiKey", grant.sealed.clone())]) }
+
+priv fn own_text(value: gateway.value.Value, key: str) -> Option<str> { if gateway.value.text_at(value, key) is .Some(text) { .Some(text.to_owned()) } else { .None } }
+
+priv fn texts(value: Option<view gateway.value.Value>) -> Vec<str> {
+    let list: Vec<str> = []
+    let .Some(found) = value else { return list }
+    let .List(items) = found else { return list }
+    for item in items { if item is .Text(text) { list.push(text.clone()) } }
+    list
+}
+
+pub fn read_client(json: [u8]) -> Option<Client> {
+    let value = gateway.value.parse(json) catch { std.json.Bad { .. } => return .None }
+    let .Some(name) = own_text(value, "clientName") else { return .None }
+    let .Some(sealed) = own_text(value, "sealedApiKey") else { return .None }
+    .Some(Client { name: move name, redirect_uris: texts(gateway.value.get(value, "redirectUris")), sealed: move sealed })
+}
+
+pub fn read_code(json: [u8]) -> Option<Code> {
+    let value = gateway.value.parse(json) catch { std.json.Bad { .. } => return .None }
+    let .Some(client_id) = own_text(value, "clientId") else { return .None }
+    let .Some(challenge) = own_text(value, "codeChallenge") else { return .None }
+    let .Some(redirect_uri) = own_text(value, "redirectUri") else { return .None }
+    .Some(Code { client_id: move client_id, challenge: move challenge, redirect_uri: move redirect_uri })
+}
+
+pub fn read_grant(json: [u8]) -> Option<Grant> {
+    let value = gateway.value.parse(json) catch { std.json.Bad { .. } => return .None }
+    let .Some(client_id) = own_text(value, "clientId") else { return .None }
+    let .Some(sealed) = own_text(value, "sealedApiKey") else { return .None }
+    .Some(Grant { client_id: move client_id, sealed: move sealed })
+}
+
+// ---------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------
+
+/// What a handler sends. Everything but the metadata goes out with `Cache-Control: no-store`.
+pub struct Answer {
+    pub status: u64,
+    pub body: std.bytes.Bytes,
+}
+
+priv fn refuse(status: u64, error: str, description: str) -> Answer { Answer { status, body: object([("error", error.clone()), ("error_description", description.clone())]) } }
+
+pub fn unknown_client() -> Answer { refuse(401, "invalid_client", "Invalid client credentials") }
+
+pub fn invalid_code() -> Answer { refuse(400, "invalid_grant", "Invalid or expired authorization code") }
+
+pub fn invalid_refresh() -> Answer { refuse(400, "invalid_grant", "Invalid or expired refresh token") }
+
+pub fn inactive_grant() -> Answer { refuse(400, "invalid_grant", "The API key behind this client is no longer active") }
+
+pub fn missing_token() -> Answer { refuse(400, "invalid_request", "Missing token") }
+
+pub fn invalid_registration() -> Answer { refuse(400, "invalid_request", "Invalid request body") }
+
+pub fn missing_key() -> Answer {
+    refuse(400, "invalid_request", "API key required. Provide your LLM Gateway API key in the request body as 'api_key' or in Authorization header.")
+}
+
+pub fn inactive_key() -> Answer { refuse(401, "invalid_client_metadata", "Invalid or inactive LLM Gateway API key") }
+
+pub fn missing_redirect() -> Answer { refuse(400, "invalid_request", "Missing client_id or redirect_uri") }
+
+pub fn unregistered() -> Answer { refuse(401, "invalid_client", "Client not registered. Please register the client first via /oauth/register") }
+
+pub fn wrong_redirect() -> Answer { refuse(400, "invalid_redirect_uri", "The redirect_uri does not match any registered redirect URI for this client") }
+
+/// The address of this deployment as the client sees it (`resolveRequestBaseUrl`). TLS ends before the gateway, so the first value of
+/// `x-forwarded-proto` tells the scheme.
+pub fn base_url(host: str, forwarded: str) -> str {
+    let first: [u8] = forwarded
+    let end = std.bytes.find_byte(first, 0, first.len(), ',')
+    let proto = std.text.ascii_lower_str(std.text.from_utf8_lossy(gateway.retry.trimmed(first[..end])))
+    let scheme: str = if proto == "https" { "https" } else { "http" }
+    let place = if gateway.url.parse("http://$host/") is .Some(u) { u.host_and_port() } else { host.clone() }
+    "$scheme://$place"
+}
+
+/// Authorization server metadata, RFC 8414.
+pub fn server_metadata(base: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(640)
+    let first = true
+    out.push_byte('{')
+    push_text(mut out, "issuer", base, mut first)
+    push_text(mut out, "authorization_endpoint", "$base/oauth/authorize", mut first)
+    push_text(mut out, "token_endpoint", "$base/oauth/token", mut first)
+    push_text(mut out, "registration_endpoint", "$base/oauth/register", mut first)
+    push_text(mut out, "revocation_endpoint", "$base/oauth/revoke", mut first)
+    out.push_str(",\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"client_credentials\",\"refresh_token\"]")
+    out.push_str(",\"code_challenge_methods_supported\":[\"S256\"],\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\",\"client_secret_post\"]")
+    out.push_str(",\"scopes_supported\":$SCOPES}")
+    out
+}
+
+/// Protected resource metadata, RFC 9728.
+pub fn resource_metadata(base: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(384)
+    let first = true
+    out.push_byte('{')
+    push_text(mut out, "resource", "$base/mcp", mut first)
+    push_texts(mut out, "authorization_servers", [base.clone()], mut first)
+    out.push_str(",\"scopes_supported\":$SCOPES,\"bearer_methods_supported\":[\"header\"],\"resource_name\":\"LLM Gateway MCP server\"")
+    out.push_str(",\"resource_documentation\":\"https://llmgateway.io/mcp\"}")
+    out
+}
+
+/// The answer to a grant.
+pub fn tokens(access: str, refresh: Option<str>) -> Answer {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_byte('{')
+    push_text(mut out, "access_token", access, mut first)
+    out.push_str(",\"token_type\":\"Bearer\",\"expires_in\":$ACCESS_SECONDS")
+    push_text(mut out, "scope", SCOPE, mut first)
+    if refresh is .Some(token) { push_text(mut out, "refresh_token", token, mut first) }
+    out.push_byte('}')
+    Answer { status: 200, body: move out }
+}
+
+/// The answer to a registration.
+pub fn registered(id: str, secret: str, client: Client, now_ms: i64) -> Answer {
+    let issued = now_ms / 1_000
+    let out = std.bytes.Bytes.with_capacity(640)
+    let first = true
+    out.push_byte('{')
+    push_text(mut out, "client_id", id, mut first)
+    push_text(mut out, "client_secret", secret, mut first)
+    out.push_str(",\"client_id_issued_at\":$issued,\"client_secret_expires_at\":${issued + CLIENT_SECONDS.to_i64()}")
+    push_text(mut out, "client_name", client.name, mut first)
+    push_texts(mut out, "redirect_uris", client.redirect_uris, mut first)
+    out.push_str(",\"grant_types\":[\"authorization_code\",\"refresh_token\",\"client_credentials\"],\"response_types\":[\"code\"]")
+    out.push_str(",\"token_endpoint_auth_method\":\"client_secret_basic\"}")
+    gateway.value.settle(mut out, 0)
+    Answer { status: 201, body: move out }
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+/// The body of a registration.
+pub struct Registration {
+    pub name: str,
+    pub redirect_uris: Vec<str>,
+    /// Without a key in the body the bearer header counts. An empty one is none.
+    pub api_key: Option<str>,
+}
+
+/// None when the body is refused. zod wants `redirect_uris` to be there, whatever it is.
+pub fn read_registration(body: [u8]) -> Option<Registration> {
+    let value = gateway.value.parse(body) catch { std.json.Bad { .. } => return .None }
+    let .Object(fields) = value else { return .None }
+    if gateway.value.find(fields, "redirect_uris") is .None { return .None }
+    for key in ["client_name", "api_key"] {
+        if gateway.value.get(value, key) is .Some(found) && !(found is .Text(_) | .Null) { return .None }
+    }
+    .Some(Registration {
+        name: own_text(value, "client_name") ?? "mcp-client", redirect_uris: kept_redirects(texts(gateway.value.get(value, "redirect_uris"))), api_key: own_text(value, "api_key"),
+    })
+}
+
+/// `http` only for this machine, `https` for everything else.
+priv fn kept_redirects(uris: Vec<str>) -> Vec<str> {
+    let kept: Vec<str> = []
+    for uri in uris {
+        let .Some(u) = gateway.url.parse(uri) else { continue }
+        if u.scheme == "https" || (u.scheme == "http" && is_loopback(u)) { kept.push(uri.clone()) }
+    }
+    kept
+}
+
+priv fn is_loopback(u: gateway.url.Url) -> bool { u.host is .Some(host) && (host == "127.0.0.1" || host == "[::1]" || host == "localhost") }
+
+/// Whether a client may be sent there. On this machine any port will do (RFC 8252, 7.3), anything else has to be registered as it is.
+pub fn is_registered(uri: str, client: Client) -> bool {
+    let .Some(u) = gateway.url.parse(uri) else { return false }
+    if u.scheme == "http" && is_loopback(u) {
+        for known in client.redirect_uris {
+            if gateway.url.parse(known) is .Some(other) && is_loopback(other) && other.scheme == u.scheme && other.path == u.path { return true }
+        }
+    }
+    client.redirect_uris.contains(uri)
+}
+
+/// Where an authorization request is sent: back with a code, or with the error when it does not prove itself (PKCE).
+pub fn redirect(uri: str, state: Option<str>, code: Option<str>) -> str {
+    let .Some(u) = gateway.url.parse(uri) else { return uri.clone() }
+    if state is .Some(text) && text.len() > 0 { u.set_search_param("state", text) }
+    if code is .Some(text) {
+        u.set_search_param("code", text)
+    } else {
+        u.set_search_param("error", "invalid_request")
+        u.set_search_param("error_description", "PKCE with code_challenge_method S256 is required")
+    }
+    u.href()
+}
+
+pub fn is_proven(challenge: Option<str>, method: Option<str>) -> bool { challenge is .Some(text) && text.len() > 0 && method is .Some("S256") }
+
+/// Whether the verifier is the one the challenge was made from.
+pub fn is_verified(verifier: str, challenge: str) -> bool {
+    encoded(std.crypto.sha256(verifier)) == challenge
+}
+
+/// The parameters of a form or of a JSON object, only texts (`readParams`).
+pub fn read_params(content_type: str, body: [u8]) -> Vec<(str, str)> {
+    if content_type.contains("application/x-www-form-urlencoded") {
+        if !content_type.starts_with("application/x-www-form-urlencoded") { return [] }
+        return gateway.url.form_pairs(std.text.from_utf8_lossy(body))
+    }
+    let params: Vec<(str, str)> = []
+    if !content_type.contains("application/json") { return params }
+    let value = gateway.value.parse(body) catch { std.json.Bad { .. } => return params }
+    let .Object(fields) = value else { return params }
+    for field in fields { if field.value is .Text(text) { params.push((field.key.clone(), text.clone())) } }
+    params
+}
+
+/// The last value of a parameter.
+pub fn param(params: Vec<(str, str)>, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for pair in params { if pair.0 == name { found = .Some(pair.1.clone()) } }
+    found
+}
+
+/// A parameter that is there and not empty.
+pub fn filled(params: Vec<(str, str)>, name: str) -> Option<str> {
+    let found = param(params, name)
+    if found is .Some(text) && text.is_empty() { return .None }
+    found
+}
+
+@derive(Copy, Eq)
+pub enum GrantType { Code, Refresh, Client }
+
+/// What a token request asks for, or why it is refused before anybody looks at the client.
+pub enum Asked {
+    Fine(GrantType),
+    Wrong(Answer),
+}
+
+pub fn read_grant_type(params: Vec<(str, str)>) -> Asked {
+    let .Some(name) = filled(params, "grant_type") else { return .Wrong(refuse(400, "invalid_request", "Missing grant_type")) }
+    match name {
+        "authorization_code" => {
+            if filled(params, "code") is .None { return .Wrong(refuse(400, "invalid_request", "Missing authorization code")) }
+            if filled(params, "code_verifier") is .None { return .Wrong(refuse(400, "invalid_request", "Missing code_verifier")) }
+            .Fine(.Code)
+        },
+        "refresh_token" => if filled(params, "refresh_token") is .None { .Wrong(refuse(400, "invalid_request", "Missing refresh_token")) } else { .Fine(.Refresh) },
+        "client_credentials" => .Fine(.Client),
+        _ => .Wrong(refuse(400, "unsupported_grant_type", "Grant type '$name' is not supported")),
+    }
+}
+
+/// Whether a code may be exchanged by this client with these parameters.
+pub fn may_exchange(code: Code, client_id: str, params: Vec<(str, str)>) -> bool {
+    if code.client_id != client_id { return false }
+    if param(params, "redirect_uri") is .Some(uri) && uri != code.redirect_uri { return false }
+    param(params, "code_verifier") is .Some(verifier) && is_verified(verifier, code.challenge)
+}
+
+/// The id and the secret of a client, from HTTP Basic (RFC 6749, 2.3.1) or the parameters. None when either is missing.
+pub fn read_credentials(authorization: str, params: Vec<(str, str)>) -> Option<(str, str)> {
+    if authorization.starts_with("Basic ") {
+        let text = std.text.from_utf8_lossy(lenient_base64(authorization[6..]))
+        let bytes: [u8] = text
+        let colon = std.bytes.find_byte(bytes, 0, bytes.len(), ':')
+        if colon > 0 && colon < bytes.len() {
+            let .Some(id) = component(bytes[..colon]) else { return .None }
+            let .Some(secret) = component(bytes[(colon + 1)..]) else { return .None }
+            if id.is_empty() || secret.is_empty() { return .None }
+            return .Some((move id, move secret))
+        }
+    }
+    let .Some(id) = filled(params, "client_id") else { return .None }
+    let .Some(secret) = filled(params, "client_secret") else { return .None }
+    .Some((move id, move secret))
+}
+
+/// `decodeURIComponent`, none where it throws.
+priv fn component(text: [u8]) -> Option<str> {
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] == '%' {
+            if at + 2 >= text.len() || !std.text.is_ascii_hexdigit(text[at + 1]) || !std.text.is_ascii_hexdigit(text[at + 2]) { return .None }
+        }
+        at += 1
+    }
+    let whole = std.bytes.to_str(gateway.url.percent_decoded(text)) catch { std.Malformed { .. } => return .None }
+    .Some(move whole)
+}
+
+/// `Buffer.from(text, "base64")`: both alphabets, and what belongs to neither is passed over.
+priv fn lenient_base64(text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bits: u64 = 0
+    let have: u64 = 0
+    for c in text {
+        if c == '=' { break }
+        let value: u64 = if c >= 'A' && c <= 'Z' {
+            (c - 'A').to_u64()
+        } else if c >= 'a' && c <= 'z' {
+            (c - 'a').to_u64() + 26
+        } else if c >= '0' && c <= '9' {
+            (c - '0').to_u64() + 52
+        } else if c == '+' || c == '-' {
+            62
+        } else if c == '/' || c == '_' {
+            63
+        } else {
+            continue
+        }
+        bits = ((bits << 6) | value) & 0xffff
+        have += 6
+        if have >= 8 {
+            have -= 8
+            out.push_byte(((bits >> have) & 255).to_u8())
+        }
+    }
+    out
+}

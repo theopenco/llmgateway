@@ -1,16 +1,30 @@
 /** What `src/google.blood` has to know about a mapping, found by calling the TypeScript. */
 import { isDeepStrictEqual } from "node:util";
 
+import { resolved } from "./uncovered.mjs";
+
 const { prepareRequestBody } = await import(
 	new URL(
 		"../../../../packages/actions/dist/prepare-request-body.js",
 		import.meta.url,
 	).href
 );
+const { extractTokenUsage } = await import(
+	new URL(
+		"../../../gateway/dist/chat/tools/extract-token-usage.js",
+		import.meta.url,
+	).href
+);
+const { getProviderApiTransport } = await import(
+	new URL(
+		"../../../../packages/actions/dist/provider-api-format.js",
+		import.meta.url,
+	).href
+);
 
 /**
  * What the module, or another part of the gateway, knows how to handle. A property that is not listed
- * leaves the mapping to TypeScript.
+ * leaves the mapping undescribed, and the export fails.
  */
 const KNOWN = new Set([
 	...["test", "providerId", "externalId", "region", "regions"],
@@ -28,6 +42,17 @@ const KNOWN = new Set([
 	...["serviceTiers", "serviceTierRegions", "serviceTierMultipliers"],
 	...["supportedParameters", "supportedToolChoices"],
 	...["supportsAssistantPrefill", "maxTemperature"],
+	// Of listings, and without any meaning here.
+	...["apiFormat", "supportsDeveloperRole", "webSearchFormat"],
+	...["webSearchForcedOnly", "reasoningOutput", "quantization"],
+	// Read by answers.mjs.
+	"healStreamingJsonOutput",
+	// Judged by options.mjs.
+	...["supportsN", "supportsNStreaming", "maxN"],
+	// Read by the exporter itself and by abilities.mjs.
+	...["requiresBase64Images", "maxChatInputImages"],
+	// Judged by prices.mjs.
+	...["cacheReadInputPrice", "cacheWriteInputPrice1h"],
 	...["deprecatedAt", "deactivatedAt", "stability", "dataPolicy"],
 ]);
 
@@ -109,7 +134,7 @@ const SAFETY = [
 /** The body TypeScript sends to a mapping for the parameters `src/google.blood` handles. */
 export async function requestBody(model, mapping, messages, options = {}) {
 	return await prepareRequestBody(
-		mapping.providerId,
+		getProviderApiTransport(mapping.providerId, mapping.apiFormat),
 		model.id,
 		mapping.region ?? null,
 		mapping.externalId,
@@ -126,7 +151,8 @@ export async function requestBody(model, mapping, messages, options = {}) {
 		options.reasoning_effort,
 		mapping.reasoning === true, // supportsReasoning
 		true, // isProd
-		...[undefined, undefined, undefined, undefined], // image size, plan, word check, image_config
+		...[undefined, undefined, undefined], // image size, plan, word check
+		options.image_config,
 		undefined, // effort
 		false, // imageGenerations
 		undefined, // webSearchTool
@@ -139,7 +165,7 @@ export async function requestBody(model, mapping, messages, options = {}) {
 		undefined, // verbosity
 		...[undefined, undefined, undefined], // prompt cache options, session, reasoning context
 		undefined, // safety_identifier
-		mapping,
+		resolved(mapping),
 		undefined, // reasoning_mode
 		options.providerCacheAutoTtl,
 		options.parallel_tool_calls,
@@ -152,6 +178,9 @@ export async function requestBody(model, mapping, messages, options = {}) {
 /** `wireTraits` of a mapping, or `undefined` when TypeScript does something the module does not. */
 export async function describe(model, mapping) {
 	if (
+		// Over the API of another provider TypeScript does not even look at the rest.
+		getProviderApiTransport(mapping.providerId, mapping.apiFormat) ===
+			mapping.providerId &&
 		Object.keys(mapping).some(
 			(key) => mapping[key] !== undefined && !KNOWN.has(key),
 		)
@@ -213,11 +242,14 @@ export async function describe(model, mapping) {
 		reasoning_max_tokens: 1000,
 	});
 	const { stopSequences, seed } = everything.generationConfig;
+	const fixed = plain.generationConfig?.temperature;
+	const { maxOutputTokens: least } = (await send({ max_tokens: 1 }))
+		.generationConfig;
 	const expected = {
 		tools: SENT_TOOLS,
 		contents: CONTENTS,
 		generationConfig: {
-			temperature: 0.5,
+			temperature: fixed ?? 0.5,
 			maxOutputTokens: 100,
 			topP: 0.9,
 			...(stopSequences && { stopSequences: ["x"] }),
@@ -236,13 +268,27 @@ export async function describe(model, mapping) {
 	) {
 		return undefined;
 	}
+	const { imageConfig } = (
+		await send({
+			image_config: { background: "opaque", output_format: "svg" },
+		})
+	).generationConfig;
 	return {
+		takesBackground: imageConfig?.background === "OPAQUE" || undefined,
+		layersSvg: imageConfig?.task === "SVG_LAYERING" || undefined,
 		standardSchemas: isDeepStrictEqual(formatted.responseJsonSchema, schema),
 		thinking: JSON.stringify(thinking) ?? "",
 		efforts,
-		takesBudget: mapping.reasoningMaxTokens === true,
 		choices,
 		takesStop: stopSequences !== undefined,
 		takesSeed: seed !== undefined,
+		// chat.ts puts Google's own counts into the chunks of Google's providers alone.
+		showsCounts:
+			extractTokenUsage(
+				{ usageMetadata: { promptTokenCount: 3 } },
+				mapping.providerId,
+			).promptTokens !== 3 || undefined,
+		fixedTemperature: fixed,
+		leastOutput: least > 1 ? least : undefined,
 	};
 }

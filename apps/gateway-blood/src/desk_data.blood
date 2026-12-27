@@ -1,0 +1,523 @@
+/// Redis and Postgres for handlers: every call here waits for its answer.
+namespace gateway.desk
+
+// Redis
+
+/// One reply of Redis.
+pub enum Reply {
+    Nil,
+    Int(i64),
+    Text(Vec<u8>),
+    List(Vec<Reply>),
+    Error(str),
+}
+
+/// The text of a reply that is one, or of a number.
+pub fn Reply.text(r: Reply) -> Option<str> {
+    match r {
+        .Text(bytes) => .Some(std.text.from_utf8_lossy(bytes)),
+        .Int(n) => .Some("$n"),
+        _ => .None,
+    }
+}
+
+/// The number a reply is, or holds as text.
+pub fn Reply.int(r: Reply) -> Option<i64> {
+    match r {
+        .Int(n) => .Some(n),
+        .Text(bytes) => (try std.num.parse_i64(std.text.from_utf8_lossy(bytes))).ok(),
+        _ => .None,
+    }
+}
+
+/// The replies in a list, none if it is no list.
+pub fn Reply.items(r: Reply) -> Vec<Reply> {
+    match r {
+        .List(items) => items.clone(),
+        _ => [],
+    }
+}
+
+/// How long a command waits for a Redis that is away: about as long as the 20 attempts of ioredis take.
+priv const REDIS_MS: u64 = 10_500
+
+/// Asks Redis one thing.
+pub fn redis(mut d: Desk, args: [str]) -> Reply needs { Host } fails { Unavailable } { redis_within(mut d, args, REDIS_MS)? }
+
+/// The same, but fails when there is no answer after `ms`. The command may run all the same.
+pub fn redis_within(mut d: Desk, args: [str], ms: u64) -> Reply needs { Host } fails { Unavailable } { only(ask_redis(mut d, false, [args.to_vec()], ms)?) }
+
+/// Asks several things in one pipeline. Every command has its reply, an error is one as well.
+pub fn redis_batch(mut d: Desk, commands: [Vec<str>]) -> Vec<Reply> needs { Host } fails { Unavailable } { ask_redis(mut d, false, commands, REDIS_MS)? }
+
+pub fn redis_batch_within(mut d: Desk, commands: [Vec<str>], ms: u64) -> Vec<Reply> needs { Host } fails { Unavailable } { ask_redis(mut d, false, commands, ms)? }
+
+/// Runs a script. TypeScript sends the text every time, so this does too.
+pub fn eval(mut d: Desk, script: str, keys: [str], args: [str]) -> Reply needs { Host } fails { Unavailable } {
+    let command: Vec<str> = ["eval", script.clone(), "${keys.len()}"]
+    for key in keys { command.push(key.clone()) }
+    for arg in args { command.push(arg.clone()) }
+    redis(mut d, command)?
+}
+
+/// The Redis for bulk data: answers kept for later and cached ones.
+pub fn storage(mut d: Desk, args: [str]) -> Reply needs { Host } fails { Unavailable } { only(ask_redis(mut d, true, [args.to_vec()], REDIS_MS)?) }
+
+pub fn storage_batch(mut d: Desk, commands: [Vec<str>]) -> Vec<Reply> needs { Host } fails { Unavailable } { ask_redis(mut d, true, commands, REDIS_MS)? }
+
+pub fn storage_batch_within(mut d: Desk, commands: [Vec<str>], ms: u64) -> Vec<Reply> needs { Host } fails { Unavailable } { ask_redis(mut d, true, commands, ms)? }
+
+priv fn only(move replies: Vec<Reply>) -> Reply { (try replies.pop()).ok() ?? Reply.Nil }
+
+/// Sends the commands on a connection nobody uses and reads their replies. One that turns out to be lost is replaced, and
+/// everything is sent again, as ioredis does.
+/// What is asked from now on has to be there within `ms`, or it counts as lost. Ends with [[in_time]].
+pub fn hurry(mut d: Desk, ms: u64) needs { Host } { d.due_ns = std.sys.Clock.now() + ms * 1_000_000 }
+
+/// Ends the [[hurry]] and tells whether everything was there in time.
+pub fn in_time(mut d: Desk) -> bool needs { Host } {
+    let due = std.mem.replace(mut d.due_ns, 0)
+    std.sys.Clock.now() < due
+}
+
+priv fn no_later_than(d: Desk, until_ns: u64) -> u64 { if d.due_ns > 0 { std.num.min(d.due_ns, until_ns) } else { until_ns } }
+
+priv fn ask_redis(mut d: Desk, is_storage: bool, commands: [Vec<str>], ms: u64) -> Vec<Reply> needs { Host } fails { Unavailable } {
+    if commands.is_empty() { return [] }
+    let tx = std.bytes.Bytes.new()
+    for command in commands { redis.encode_cmd_strs(mut tx, command) }
+    send_redis(mut d, is_storage, tx, commands.len(), ms)?
+}
+
+/// Puts something that can be many megabytes long into a list, without another copy of it than the one that is sent.
+pub fn lpush(mut d: Desk, list: str, move item: str) -> Reply needs { Host } fails { Unavailable } {
+    let tx = std.bytes.Bytes.new()
+    push_command(mut tx, ["lpush", list.clone(), item])
+    only(send_redis(mut d, false, tx, 1, REDIS_MS)?)
+}
+
+priv fn push_command(mut tx: std.bytes.Bytes, move command: Vec<str>) { redis.encode_cmd_strs(mut tx, command) }
+
+priv fn send_redis(mut d: Desk, is_storage: bool, tx: std.bytes.Bytes, count: u64, ms: u64) -> Vec<Reply> needs { Host } fails { Unavailable } {
+    let until = no_later_than(d, std.sys.Clock.now() + ms * 1_000_000)
+    let tries: u64 = 0
+    loop {
+        let spare: Option<Spare> = d.world.common.with { mut c =>
+            if is_storage { (try c.storage.pop()).ok() } else { (try c.cache.pop()).ok() }
+        }
+        let is_new = spare is .None
+        let opened: Option<i32> = if spare is .Some(known) { .Some(known.fd) } else { dial_redis(mut d, is_storage, until) }
+        if opened is .Some(fd) {
+            hold(d) { mut h => h.sockets.push(fd) }
+            let replies = exchange(mut d, fd, tx, count, until)
+            hold(d) { mut h => h.sockets.retain { known => known != fd } }
+            if replies is .Some(all) {
+                let back = Spare { fd, until_ns: std.u64.MAX }
+                d.world.common.with { mut c => if is_storage { c.storage.push(back) } else { c.cache.push(back) } }
+                return all
+            }
+            gateway.net.close(fd)
+        }
+        if std.sys.Clock.now() >= until {
+            d.trouble = .Other
+            fail Unavailable {}
+        }
+        // A connection that was lost while nobody used it says nothing about the next one.
+        if is_new {
+            tries += 1
+            let _ = wait_for(mut d, -1, false, std.num.min(until, std.sys.Clock.now() + std.num.min(tries * 50, 2_000u64) * 1_000_000), false)
+        }
+    }
+}
+
+priv fn dial_redis(mut d: Desk, is_storage: bool, until_ns: u64) -> Option<i32> needs { Host } {
+    let to = if is_storage { d.cfg.storage_redis.clone() } else { d.cfg.redis.clone() }
+    let addrs: Vec<std.sys.SocketAddr> = if addresses(mut d, to.host, to.port, until_ns, false) is .Some(found) { found.addrs.clone() } else { [] }
+    let fd: i32 = open_socket(mut d, addrs, until_ns, false) catch { _ => return .None }
+    let hello = std.bytes.Bytes.new()
+    let due: u64 = 0
+    if to.password.len() > 0 {
+        redis.encode_cmd_strs(mut hello, ["AUTH", to.password.clone()])
+        due += 1
+    }
+    if to.db > 0 {
+        redis.encode_cmd_strs(mut hello, ["SELECT", "${to.db}"])
+        due += 1
+    }
+    if due == 0 { return .Some(fd) }
+    if exchange(mut d, fd, hello, due, until_ns) is .Some(replies) {
+        let is_welcome = true
+        for reply in replies {
+            // A password that is not needed is no reason to do without Redis.
+            if reply is .Error(text) && !text.contains("no password is set") && !text.contains("without any password configured") {
+                tell(d, gateway.journal.error(if is_storage { "Storage Redis Client Error" } else { "Redis Client Error" }).cause(text))
+                is_welcome = false
+            }
+        }
+        if is_welcome { return .Some(fd) }
+    }
+    gateway.net.close(fd)
+    .None
+}
+
+/// Writes `tx` and reads `due` replies. None when the connection was lost or the time is up.
+priv fn exchange(mut d: Desk, fd: i32, tx: std.bytes.Bytes, due: u64, until_ns: u64) -> Option<Vec<Reply>> needs { Host } {
+    let sent: u64 = 0
+    while sent < tx.len() {
+        match gateway.net.write(fd, tx, sent) {
+            .Moved(n) => sent += n,
+            .Blocked => if !(wait_for(mut d, fd, true, until_ns, false) is .Ready) { return .None },
+            _ => return .None,
+        }
+    }
+    let replies: Vec<Reply> = Vec.with_capacity(due)
+    let rx = std.bytes.Bytes.new()
+    let decoder = redis.Decoder.new()
+    let tape = redis.RespTape.new()
+    loop {
+        match gateway.net.read(fd, mut rx, 262_144) {
+            .Moved(_) => {},
+            .Blocked => {
+                if !(wait_for(mut d, fd, false, until_ns, false) is .Ready) { return .None }
+                continue
+            },
+            _ => return .None,
+        }
+        let at: u64 = 0
+        while replies.len() < due {
+            match try decoder.decode_tape(rx, mut at, mut tape) {
+                .Ok(.Complete(root)) => {
+                    replies.push(reply_of(tape, root, 0))
+                    tape.clear()
+                },
+                .Ok(.NeedMore) => break,
+                .Err(_) => return .None,
+            }
+        }
+        rx.consume(at)
+        if replies.len() == due { return .Some(replies) }
+    }
+}
+
+priv fn reply_of(tape: redis.RespTape, node: u64, depth: u64) -> Reply {
+    match tape.node(node).kind() {
+        .Bulk | .SimpleString | .Verbatim | .BigNumber => .Text(tape.bytes_of(node).to_vec()),
+        .Int => .Int(tape.int_of(node)),
+        .SimpleError | .BulkError => .Error(std.text.from_utf8_lossy(tape.bytes_of(node))),
+        .Bool => .Int(if tape.bool_of(node) { 1 } else { 0 }),
+        .Array | .Set | .Push if depth < 16 => {
+            let items: Vec<Reply> = []
+            let child = node + 1
+            for _i in 0..tape.node(node).a() {
+                items.push(reply_of(tape, child, depth + 1))
+                child = tape.next_sibling(child)
+            }
+            .List(items)
+        },
+        _ => .Nil,
+    }
+}
+
+// Cached reads
+
+/// How long a thread waits for another one that reads the same. That one always answers, sooner or later.
+priv const SHARED_NS: u64 = 180_000_000_000
+
+/// The rows of a cached query, an array of arrays in the order of its columns: from Redis, else from Postgres, else the
+/// last copy of them. It shares entries and copies with the reactors, see [[gateway.reads]], and requests that ask the
+/// same thing at the same time share one answer.
+pub fn rows(mut d: Desk, query: gateway.queries.Query) -> std.json.Doc from {} needs { Host } fails { Unavailable } {
+    let text = rows_text(mut d, query)?
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into(text) catch { std.json.Bad { .. } => fail Unavailable {} }
+    doc
+}
+
+/// [[rows]] as JSON, for a handler that asks for more before it reads them: a parsed document cannot wait that long.
+pub fn rows_text(mut d: Desk, query: gateway.queries.Query) -> str needs { Host } fails { Unavailable } {
+    // Who is in a hurry gives up before others would.
+    let found = if d.due_ns > 0 { look_up(mut d, query) } else { look_up_once(mut d, query) }
+    let .Some(text) = found else { fail Unavailable {} }
+    text
+}
+
+/// [[look_up]] for all who ask the same at the same time.
+priv fn look_up_once(mut d: Desk, query: gateway.queries.Query) -> Option<str> needs { Host } {
+    let key = gateway.reads.shared_by(query)
+    let me = Waiting { seat: d.seat, ask: next_ask(mut d) }
+    let place = shared_read(mut d, key)
+    let known: Option<str> = .None
+    let leads = d.world.common.with { mut c =>
+        known = read_before(mut c, place)
+        if known is .Some(_) { return false }
+        if c.open.contains(key) {
+            c.open.push_entry(key.clone(), me)
+            false
+        } else {
+            c.open.insert(key.clone(), [])
+            true
+        }
+    }
+    let found: Option<str> = .None
+    if known is .Some(_) {
+        found = known
+    } else if leads {
+        hold(d) { mut h => h.asking = .Some(key.clone()) }
+        found = look_up(mut d, query)
+        hold(d) { mut h => h.asking = .None }
+        if place is .Some(at) && found is .Some(text) { keep_read(d.world, at, text) }
+        answer_waiting(d.world, key, found, d.trouble)
+    } else if hear(mut d, me.ask, std.sys.Clock.now() + SHARED_NS) is .Some(.Rows { rows, trouble, .. }) {
+        found = rows
+        d.trouble = trouble
+    } else {
+        d.trouble = .Other
+    }
+    found
+}
+
+/// Hands the rows of a read to the threads that wait for it too.
+priv fn answer_waiting(w: World, key: str, rows: Option<str>, trouble: Trouble = .Other) {
+    let waiting: Vec<Waiting> = w.common.with { mut c => c.open.remove(key) ?? [] }
+    for one in waiting {
+        let _ = w.boxes[w.cfg.reactors + one.seat].done.send(.Rows { fetch: one.ask, gen: 0, rows: rows.clone(), reached: true, trouble })
+    }
+}
+
+/// Without rows [[Desk.trouble]] says what is wrong with Postgres, whatever Redis did then.
+priv fn look_up(mut d: Desk, query: gateway.queries.Query) -> Option<str> needs { Host } {
+    let version = d.catalogue.schema_cache_version.clone()
+    let cached = try ask_redis(mut d, false, [gateway.queries.read_command(query, version)], REDIS_MS)
+    if cached is .Ok(replies) && replies.get_view(0) is .Some(reply) {
+        let entry: Vec<u8> = []
+        let newest: i64 = 0
+        if reply is .Text(bytes) { entry = bytes.clone() }
+        if reply is .List(items) {
+            for i in 0..items.len() {
+                if items[i] is .Text(bytes) {
+                    if i == 0 { entry = bytes.clone() } else { newest = std.num.max(newest, gateway.queries.write_time(bytes)) }
+                }
+            }
+        }
+        if !entry.is_empty() {
+            let doc = std.json.Doc.new()
+            match gateway.queries.read_entry(mut doc, entry, newest) {
+                .Hit => {
+                    let rows = std.text.from_utf8_lossy(gateway.queries.rows(doc.root()).raw_bytes())
+                    keep_copy(mut d, query, rows)
+                    return .Some(rows)
+                },
+                .Stale => { let _ = try ask_redis(mut d, false, [["del", gateway.queries.cache_key(query, version)]], REDIS_MS) },
+                .Miss => {},
+            }
+        }
+    }
+    let trouble: Trouble = .Resting
+    if may_ask(d) {
+        trouble = .Other
+        let ask = next_ask(mut d)
+        let trace = trace_of_step(mut d)
+        let _ = d.world.queries.send(gateway.pg_lane.Query { reactor: d.cfg.reactors + d.seat, fetch: ask, gen: 0, sql: query.sql.clone(), params: query.sent(), asked_ns: std.sys.Clock.now(), trace })
+        let found: Option<str> = .None
+        let reached = false
+        if hear_lane(mut d, ask, STATEMENT_MS, false) is .Some(.Rows { rows, reached: is_there, trouble: why, .. }) {
+            found = rows
+            reached = is_there
+            trouble = why
+        }
+        if reached || d.due_ns == 0 { note_postgres(d, reached) }
+        if found is .Some(rows) {
+            let _ = try ask_redis(mut d, false, gateway.queries.write_commands(query, version, rows, now_ms(d)), REDIS_MS)
+            keep_copy(mut d, query, rows)
+            return .Some(rows)
+        }
+    }
+    d.trouble = trouble
+    if !query.has_copy { return .None }
+    let copy = try ask_redis(mut d, false, [["GET", gateway.reads.mirror_key(version, query.key)]], REDIS_MS)
+    d.trouble = trouble
+    if copy is .Ok(replies) && replies.get_view(0) is .Some(reply) { reply.text() } else { .None }
+}
+
+/// Whether Postgres is asked, or left alone after too many failures. After a rest one query may try.
+priv fn may_ask(d: Desk) -> bool needs { Host } {
+    let now = std.sys.Clock.now()
+    let rest = d.cfg.database.open_ms * 1_000_000
+    d.world.common.with { mut c =>
+        let may = now >= c.rests_until_ns
+        if may && c.rests_until_ns > 0 { c.rests_until_ns = now + rest }
+        may
+    }
+}
+
+priv fn note_postgres(d: Desk, reached: bool) needs { Host } {
+    let until = std.sys.Clock.now() + d.cfg.database.open_ms * 1_000_000
+    let most = d.cfg.database.failures
+    d.world.common.with { mut c =>
+        if reached {
+            c.failures = 0
+            c.rests_until_ns = 0
+        } else {
+            c.failures += 1
+            if c.failures >= most { c.rests_until_ns = until }
+        }
+    }
+}
+
+/// Keeps a copy of the rows for when Postgres is down.
+priv fn keep_copy(mut d: Desk, query: gateway.queries.Query, rows: str) needs { Host } {
+    if !query.has_copy { return }
+    let now = std.sys.Clock.now()
+    let is_due = d.world.common.with { mut c => c.mirrored.is_due(query.key, now) }
+    if !is_due { return }
+    let version = d.catalogue.schema_cache_version.clone()
+    let claim = try redis(mut d, gateway.reads.claim_command(version, query.key))
+    if claim is .Ok(reply) && reply.text() is .Some(text) && text == "OK" {
+        let _ = try redis_batch(mut d, gateway.reads.copy_commands(version, query.key, query.copy_tables, rows, d.cfg.mirror_seconds))
+    }
+}
+
+// Statements
+
+/// How long a statement may take before its request goes on without an answer. Postgres has limits of its own.
+priv const STATEMENT_MS: u64 = 120_000
+
+/// Runs a statement and answers its rows, an array of arrays in the order of the columns.
+pub fn sql(mut d: Desk, statement: str, params: [gateway.queries.Param]) -> std.json.Doc from {} needs { Host } fails { Unavailable, Rejected } {
+    sql_within(mut d, statement, params, STATEMENT_MS)?
+}
+
+/// [[sql]] as JSON, see [[rows_text]].
+pub fn sql_text(mut d: Desk, statement: str, params: [gateway.queries.Param]) -> str needs { Host } fails { Unavailable, Rejected } {
+    let question = ask_sql(mut d, statement, params)
+    hear_sql(mut d, question, STATEMENT_MS)?.rows
+}
+
+/// [[sql]], but fails when there is no answer after `ms`.
+pub fn sql_within(mut d: Desk, statement: str, params: [gateway.queries.Param], ms: u64) -> std.json.Doc from {} needs { Host } fails { Unavailable, Rejected } {
+    let question = ask_sql(mut d, statement, params)
+    answer_to(mut d, question, ms)?
+}
+
+/// Asks for the rows of a statement without waiting for them, one at a time. The answer is taken with [[answer_to]].
+pub fn ask_sql(mut d: Desk, statement: str, params: [gateway.queries.Param]) -> u64 needs { Host } {
+    let ask = send_sql(mut d, statement, params)
+    d.open_question = ask
+    d.early = .None
+    ask
+}
+
+pub fn answer_to(mut d: Desk, question: u64, ms: u64) -> std.json.Doc from {} needs { Host } fails { Unavailable, Rejected } {
+    let ran = hear_sql(mut d, question, ms)?
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into(ran.rows) catch { std.json.Bad { .. } => fail Unavailable {} }
+    doc
+}
+
+/// Runs a statement and answers how many rows it changed.
+pub fn execute(mut d: Desk, statement: str, params: [gateway.queries.Param]) -> u64 needs { Host } fails { Unavailable, Rejected } {
+    let ran = run_sql(mut d, statement, params)?
+    ran.changed
+}
+
+/// Opens a transaction: every [[sql]] and [[execute]] until [[commit]] or [[roll_back]] is part of it. In between there must
+/// be no [[rows]], which need a connection of their own. The caller sees to the end of it:
+///
+///     gateway.desk.begin(mut d)?
+///     {
+///         errdefer gateway.desk.roll_back(mut d)
+///         write(mut d, …)?
+///     }
+///     gateway.desk.commit(mut d)?
+pub fn begin(mut d: Desk) needs { Host } fails { Unavailable, Rejected } {
+    let id = d.world.next_transaction()
+    let ask = next_ask(mut d)
+    let step = gateway.pg_lane.Query { reactor: d.cfg.reactors + d.seat, fetch: ask, gen: 0, sql: "begin".clone(), params: [], kind: .Begin, asked_ns: std.sys.Clock.now(), transaction: id }
+    let _ = d.world.queries.send(move step)
+    let ran = hear_sql(mut d, ask, STATEMENT_MS)?
+    let lane = ran.lane
+    d.transaction = .Some(Transaction { id, lane })
+    hold(d) { mut h => h.transaction = .Some(Transaction { id, lane }) }
+}
+
+/// Keeps what the transaction did. When that fails, everything is taken back.
+pub fn commit(mut d: Desk) needs { Host } fails { Unavailable, Rejected } {
+    let _ = run_sql(mut d, "commit", []) catch {
+        e => {
+            roll_back(mut d)
+            fail e
+        },
+    }
+    end_transaction(mut d)
+}
+
+priv fn end_transaction(mut d: Desk) {
+    d.transaction = .None
+    hold(d) { mut h => h.transaction = .None }
+}
+
+/// Takes back what the transaction did.
+pub fn roll_back(mut d: Desk) needs { Host } {
+    if d.transaction is .Some(open) { d.world.take_back(open) }
+    end_transaction(mut d)
+}
+
+priv fn World.next_transaction(w: World) -> u64 { w.transactions.fetch_add(1, .AcqRel) + 1 }
+
+pub fn World.take_back(w: World, open: Transaction) { if open.lane < w.steps.len() { let _ = w.steps[open.lane].send(gateway.pg_lane.Query.ending(open.id)) } }
+
+/// What came of a statement.
+priv struct Outcome {
+    rows: str,
+    changed: u64,
+    lane: u64,
+}
+
+priv fn run_sql(mut d: Desk, statement: str, params: [gateway.queries.Param]) -> Outcome needs { Host } fails { Unavailable, Rejected } {
+    let ask = send_sql(mut d, statement, params)
+    hear_sql(mut d, ask, STATEMENT_MS)?
+}
+
+priv fn send_sql(mut d: Desk, statement: str, params: [gateway.queries.Param]) -> u64 needs { Host } {
+    let ask = next_ask(mut d)
+    let trace = trace_of_step(mut d)
+    let step = gateway.pg_lane.Query {
+        reactor: d.cfg.reactors + d.seat, fetch: ask, gen: 0, sql: statement.clone(), params: params.to_vec(),
+        kind: .Statement, trace,
+    }
+    if d.transaction is .Some(open) {
+        step.transaction = open.id
+        if open.lane < d.world.steps.len() { let _ = d.world.steps[open.lane].send(move step) }
+    } else {
+        step.asked_ns = std.sys.Clock.now()
+        let _ = d.world.queries.send(move step)
+    }
+    ask
+}
+
+priv fn hear_sql(mut d: Desk, ask: u64, ms: u64) -> Outcome needs { Host } fails { Unavailable, Rejected } {
+    match hear_lane(mut d, ask, ms, d.transaction is .Some(_)) {
+        .Some(.Ran { rows, changed, lane, .. }) => Outcome { rows: rows.clone(), changed, lane },
+        .Some(.Refused { code, message, .. }) => fail Rejected { code, message },
+        .Some(.Rows { trouble, .. }) => {
+            d.trouble = trouble
+            fail Unavailable {}
+        },
+        _ => {
+            d.trouble = .Other
+            fail Unavailable {}
+        },
+    }
+}
+
+/// Waits up to `ms` for what a lane makes of a statement. As with node-postgres it has to begin within
+/// `DATABASE_CONNECTION_TIMEOUT_MS`; `has_begun` for one whose lane is taken already.
+priv fn hear_lane(mut d: Desk, ask: u64, ms: u64, has_begun: bool) -> Option<gateway.pg_lane.Done> needs { Host } {
+    let now = std.sys.Clock.now()
+    let until = no_later_than(d, now + ms * 1_000_000)
+    let next = if has_begun { until } else { std.num.min(until, now + d.cfg.database.connect_timeout_ms * 1_000_000) }
+    loop {
+        let heard = hear(mut d, ask, next)
+        if heard is .Some(.Begun { .. }) { next = until } else { return heard }
+    }
+}

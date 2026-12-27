@@ -1,0 +1,153 @@
+/// Requests against what the HTTP server of Node.js made of the same bytes, written by golden/http/heads.mjs.
+namespace gateway.heads_tests
+
+/// Undoes the packing of the golden data: `text*n` between U+E000 and U+E001 is n times that text.
+priv fn unpacked(text: str) -> str {
+    let out: str = ""
+    let rest = text.clone()
+    loop {
+        let from = rest.find("\u{E000}") ?? rest.len()
+        out.push(rest[..from])
+        if from == rest.len() { return out }
+        let to = rest.find("\u{E001}") ?? rest.len()
+        let inside: str = rest[(from + 3)..to].clone()
+        let star = inside.len()
+        while star > 0 && inside.byte(star - 1) != '*' { star -= 1 }
+        for _ in 0..(std.num.parse_u64(inside[star..]) ?? 0) { out.push(inside[..(star - 1)]) }
+        rest = rest[(to + 3)..].clone()
+    }
+}
+
+/// One byte for each character, as Node.js was sent them.
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    gateway.auth.push_latin1(mut out, text)
+    out
+}
+
+/// What the reader makes of `rx`, which comes in pieces of `step` bytes, in the words of the golden data.
+priv fn told(rx: [u8], step: u64) -> str {
+    let reader = gateway.heads.Reader {}
+    let here = std.num.min(step, rx.len())
+    loop {
+        match reader.next(rx[..here]) {
+            .Whole { head, end } => return "${line_of(rx, head)} ${rest_of(rx, head, end, here, step)}",
+            .Refused(status) => return "refused $status",
+            .More => if here == rx.len() { return "more" },
+        }
+        here = std.num.min(here + step, rx.len())
+    }
+}
+
+priv fn line_of(rx: [u8], head: gateway.heads.Head) -> str {
+    let headers: Vec<str> = []
+    let lines = head.lines(rx)
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = http.line_end_of(lines, at, lines.len())
+        let colon = std.bytes.find_byte(lines, at, end, ':')
+        headers.push("${gateway.auth.latin1(lines[at..colon])}=${gateway.auth.latin1(std.bytes.trim_ascii(lines[(colon + 1)..end]))}")
+        at = end + 2
+    }
+    let shown = if headers.len() > 40 { "${headers.len()} headers" } else { std.text.join(headers, "|") }
+    let target = gateway.auth.latin1(gateway.heads.text_at(rx, head.target))
+    let waits = !head.is_old && head.expects == .Continue
+    "${gateway.auth.latin1(gateway.heads.text_at(rx, head.method))} $target${if head.is_old { " old" } else { "" }}${if head.keep_alive { " keeps" } else { "" }}${if waits { " waits" } else { "" }} [$shown]"
+}
+
+priv fn rest_of(rx: [u8], head: gateway.heads.Head, end: u64, here: u64, step: u64) -> str {
+    match head.verdict(rx) {
+        .HangUp => return "hung up",
+        .Nameless => return "refused 400 by the server",
+        .Unexpected => return "refused 417 by the server",
+        .Fine => {},
+    }
+    if head.is_endless { return "broken 400 " }
+    let body = std.bytes.Bytes.new()
+    let at = end
+    if head.chunked {
+        let chunks = gateway.heads.Chunks {}
+        let there = here
+        loop {
+            let used: u64 = 0
+            let fed = chunks.feed(rx[at..there], mut body, mut used)
+            at += used
+            match fed {
+                .Done => break,
+                .Broken(status) => return "broken $status ${shown_body(body)}",
+                .More => if there == rx.len() { return "more ${shown_body(body)}" },
+            }
+            there = std.num.min(there + step, rx.len())
+        }
+    } else {
+        let n = std.num.min(head.content_length, rx.len() - end)
+        body.push_bytes(rx[end..(end + n)])
+        if n < head.content_length { return "more ${shown_body(body)}" }
+        at = end + n
+    }
+    // An upgrade nobody takes swallows what came with it.
+    if head.upgrades { return "whole ${shown_body(body)}" }
+    let after = rx[at..]
+    let blank: u64 = 0
+    while blank < after.len() && (after[blank] == '\r' || after[blank] == '\n') { blank += 1 }
+    if blank == after.len() { return "whole ${shown_body(body)}" }
+    if !head.keep_alive { return "broken 400 ${shown_body(body)}" }
+    match gateway.heads.read(after) {
+        .Whole { .. } => "whole ${shown_body(body)} and another",
+        .More => "whole ${shown_body(body)}",
+        .Refused(status) => "broken $status ${shown_body(body)}",
+    }
+}
+
+priv fn shown_body(body: std.bytes.Bytes) -> str { if body.len() > 100 { "${body.len()}" } else { gateway.auth.latin1(body) } }
+
+/// The golden line without what the reader leaves to others: which of the old versions it is.
+priv fn wanted(text: str) -> str {
+    // The third word.
+    let words = text.split(" ")
+    if words.len() < 4 { return text.clone() }
+    "${words[0]} ${words[1]}${if words[2] == "1.1" { "" } else { " old" }} ${std.text.join(words.slice(3, words.len()), " ")}"
+}
+
+priv fn differs(input: str, want: str, step: u64) -> bool {
+    let rx = bytes_of(input)
+    let got = told(rx, step)
+    // Of a request that is refused by the server, the golden data say nothing else.
+    if want.starts_with("refused 4") || want == "hung up" { return !got.ends_with(want) }
+    got != wanted(want)
+}
+
+priv fn text(pair: std.json.DocNode, at: u64) -> str {
+    if pair.at(at) is .Some(node) { unpacked(node.as_str() ?? "") } else { "" }
+}
+
+priv fn short(line: str) -> str {
+    let cut: str = line[..line.floor_char_boundary(std.num.min(line.len(), 160))].clone()
+    cut.replace("\r\n", "~")
+}
+
+priv fn compare(step: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_into(std.sys.Fs.read_text("testdata/http-heads.json")?)?
+    let wrong: Vec<str> = []
+    let all = doc.root()
+    for i in 0..all.len() {
+        let .Some(pair) = all.at(i) else { continue }
+        let input = text(pair, 0)
+        let want = text(pair, 1)
+        // Byte by byte a long one takes long.
+        if step == 1 && input.len() > 2_000 { continue }
+        if differs(input, want, step) && wrong.len() < 20 { wrong.push("${short(input)}\n  want ${short(want)}\n  got  ${short(told(bytes_of(input), step))}") }
+    }
+    assert all.len() > 1_000
+    for one in wrong { std.sys.Stdio.eprintln(one) }
+    assert wrong.is_empty()
+}
+
+test "Node.js reads every request the same way" {
+    provide { std.sys.Host } { compare(std.u64.MAX / 2)? }
+}
+
+test "it does not matter in how many pieces one comes" {
+    provide { std.sys.Host } { compare(1)? }
+}

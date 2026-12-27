@@ -1,0 +1,665 @@
+/// Answers of the image APIs: the image branches of `parseProviderResponse`, the streams that OpenAI, Azure and
+/// Tencent send for a single picture, and the chat completion a client gets for them.
+namespace gateway.image_answer
+
+/// The tokens of the model that wrote an SVG for OpenAI's image model, billed at that model's prices.
+pub struct SvgAuthor {
+    pub model: Option<str>,
+    pub input_tokens: f64,
+    pub output_tokens: f64,
+    pub reasoning_tokens: f64,
+}
+
+/// What an answer says. The caller downloads the pictures that are plain URLs and screens them all before it
+/// writes the [[completion]].
+pub struct Answer {
+    /// Data URLs, and URLs of the provider.
+    pub pictures: Vec<str> = [],
+    pub content: Option<str> = .None,
+    /// `None` for an answer without what it should hold.
+    pub finish_reason: Option<str> = .None,
+    pub usage: gateway.types.Usage = gateway.types.Usage {},
+    pub svg_author: Option<SvgAuthor> = .None,
+    /// The tier Alibaba drew in, such as `2K`, by which it is billed.
+    pub served_size: Option<str> = .None,
+    /// The id and `created` as JSON where the client gets the provider's.
+    pub id: Option<str> = .None,
+    pub created: Option<str> = .None,
+    /// The provider's body is what the client gets, because nothing in it could be read.
+    pub is_passed_on: bool = false,
+    /// UTF-16 length of what is logged as the size of the answer.
+    pub length: u64 = 0,
+}
+
+// ---------------------------------------------------------------------------
+// Whole answers
+// ---------------------------------------------------------------------------
+
+/// Reads a whole 2xx answer. `is_edit` tells whether the conversation has pictures.
+pub fn read(body: str, api: gateway.image_body.Api, is_edit: bool) -> Answer fails { gateway.completion.Fault } {
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => fail .Malformed }
+    let answer = read_node(doc.root(), api, is_edit)?
+    limit_links(mut answer.pictures)
+    answer.length = gateway.js.utf16_len(body)
+    answer
+}
+
+/// The image API whose answers `parseProviderResponse` knows by the provider alone, whatever was asked for.
+priv fn api_of(provider: str) -> Option<gateway.image_body.Api> {
+    match provider {
+        "openai" | "azure" => .Some(.OpenAi),
+        "meta" => .Some(.Meta),
+        "minimax" => .Some(.MiniMax),
+        "xai" => .Some(.Xai),
+        "zai" => .Some(.Zai),
+        "bytedance" => .Some(.ByteDance),
+        "tencent" => .Some(.Tencent),
+        _ => .None,
+    }
+}
+
+/// Whether the answer to a chat is one of the provider's image API.
+pub fn is_drawn(body: [u8], provider: str) -> bool {
+    let .Some(api) = api_of(provider) else { return false }
+    let doc = gateway.chat.rows_of(std.text.from_utf8_lossy(body))
+    let root = doc.root()
+    let data = list_of(root, "data")
+    match api {
+        .Tencent => says(root, "object", "image.chat.completion.chunk"),
+        .MiniMax => data is .Some(_) && !is_set(root, "choices"),
+        .OpenAi | .Meta => if data is .Some(items) && items.at(0) is .Some(first) { is_set(first, "b64_json") || is_set(first, "url") } else { false },
+        _ => data is .Some(_),
+    }
+}
+
+/// What `transformResponseToOpenai` does with an answer in a shape its provider does not use.
+@derive(Copy, Eq)
+pub enum Words {
+    /// It knows the Responses API from this provider.
+    Own,
+    /// It passes the answer on.
+    Theirs,
+    /// It has none for the provider, and writes a completion with the text and the pictures.
+    None,
+}
+
+pub fn words_for(provider: str) -> Words {
+    match provider {
+        "openai" | "azure" | "mistral" | "novita" | "sakana" | "meta" | "meta-contributor" | "aws-mantle" | "quiver" => .Own,
+        "inference.net" | "together-ai" | "groq" | "alibaba" | "bytedance" | "xai" | "zai" => .Theirs,
+        _ => .None,
+    }
+}
+
+/// Whether an answer is written anew because it calls itself a frame of Tencent's.
+pub fn is_stray_frame(body: [u8], provider: str) -> bool {
+    if words_for(provider) != Words.None { return false }
+    let doc = gateway.chat.rows_of(std.text.from_utf8_lossy(body))
+    says(doc.root(), "object", "image.chat.completion.chunk")
+}
+
+/// Reads an answer of which [[is_drawn]] is true.
+pub fn read_stray(body: [u8], provider: str, is_edit: bool) -> Answer fails { gateway.completion.Fault } {
+    let .Some(api) = api_of(provider) else { fail .Thrown }
+    read(std.text.from_utf8_lossy(body), api, is_edit)?
+}
+
+priv fn read_node(root: std.json.DocNode, api: gateway.image_body.Api, is_edit: bool) -> Answer fails { gateway.completion.Fault } {
+    if !(root.kind() is .Object) { fail .Malformed }
+    let label = if is_edit { "Image edited" } else { "Image generated" }
+    let data = list_of(root, "data")
+    match api {
+        .MiniMax => if data is .Some(items) && !gateway.completion.is_truthy(root.get("choices")) { return minimax(root, items, label)? },
+        .OpenAi | .Meta | .Responses => if data is .Some(items) && items.at(0) is .Some(first) && (is_set(first, "b64_json") || is_set(first, "url")) {
+            return openai(root, items, label)?
+        },
+        .Xai | .Zai | .ByteDance => if data is .Some(items) { return linked(root, items, label)? },
+        .Alibaba => if root.get("output") is .Some(output) && list_of(output, "choices") is .Some(choices) { return alibaba(root, choices, label)? },
+        .Fal => if list_of(root, "images") is .Some(items) { return fal(root, items, label)? },
+        .Tencent => if says(root, "object", "image.chat.completion.chunk") { return tencent(root, .None, label)? },
+    }
+    without_pictures(root, api, data.is_some())?
+}
+
+/// Drops the links past those of a chat completion ([[gateway.completion.usable_images]]).
+priv fn limit_links(mut pictures: Vec<str>) {
+    let linked: u64 = 0
+    let kept: Vec<str> = []
+    for url in pictures {
+        if !url.starts_with("data:") {
+            linked += 1
+            if linked > gateway.completion.MOST_LINKED_IMAGES { continue }
+        }
+        kept.push(url.clone())
+    }
+    if kept.len() < pictures.len() { pictures = kept }
+}
+
+/// An answer that has none of what the API promises, read as a chat completion without choices.
+priv fn without_pictures(root: std.json.DocNode, api: gateway.image_body.Api, has_data: bool) -> Answer fails { gateway.completion.Fault } {
+    if gateway.completion.is_truthy(root.get("choices")) || list_of(root, "output").is_some() { fail .Unsupported }
+    // fal's answers are always written anew.
+    let answer = Answer { is_passed_on: !(api is .Fal) }
+    // Of Alibaba's answers TypeScript reads the counts only next to choices.
+    if !(api is .Alibaba) && gateway.completion.present(root, "usage") is .Some(usage) {
+        answer.usage.prompt_tokens = count(usage, "prompt_tokens")?
+        answer.usage.completion_tokens = count(usage, "completion_tokens")?
+        answer.usage.total_tokens = count(usage, "total_tokens")?
+    }
+    if has_data && api is .OpenAi | .Meta {
+        answer.is_passed_on = false
+        answer.created = created_in(root)
+    }
+    answer
+}
+
+priv fn list_of(node: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { node } {
+    let .Some(found) = node.get(key) else { return .None }
+    if found.kind() is .Array { .Some(found) } else { .None }
+}
+
+priv fn is_set(node: std.json.DocNode, key: str) -> bool { gateway.completion.is_truthy(node.get(key)) }
+
+priv fn says(node: std.json.DocNode, key: str, wanted: str) -> bool { if node.get(key) is .Some(found) && found.as_str_bytes() is .Some(text) { std.bytes.eq(text, wanted) } else { false } }
+
+priv fn text(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(found) = node.get(key) else { return .None }
+    found.as_str()
+}
+
+priv fn created_in(root: std.json.DocNode) -> Option<str> {
+    let .Some(created) = gateway.completion.present(root, "created") else { return .None }
+    .Some(gateway.completion.printed(created))
+}
+
+/// A picture whose URL is no text is none. TypeScript fails for one that is null.
+priv fn push_url(mut pictures: Vec<str>, item: std.json.DocNode, key: str) fails { gateway.completion.Fault } {
+    if item.is_null() { fail .Thrown }
+    if text(item, key) is .Some(url) { pictures.push(url) }
+}
+
+/// No count of an image API is worth a refusal: an odd one is read as in a stream.
+priv fn count(usage: std.json.DocNode, key: str) -> Option<u64> fails { gateway.completion.Fault } { gateway.completion.count_in(usage, key, true)? }
+
+priv fn zero_usage() -> gateway.types.Usage { gateway.types.Usage { prompt_tokens: .Some(0), completion_tokens: .Some(0), total_tokens: .Some(0) } }
+
+/// The counts of OpenAI's image API.
+priv fn image_usage(root: std.json.DocNode, reads_cached: bool) -> gateway.types.Usage fails { gateway.completion.Fault } {
+    let .Some(usage) = gateway.completion.present(root, "usage") else { return zero_usage() }
+    let prompt = count(usage, "input_tokens")? ?? 0
+    let completion = count(usage, "output_tokens")? ?? 0
+    let found = gateway.types.Usage {
+        prompt_tokens: .Some(prompt)
+        completion_tokens: .Some(completion)
+        total_tokens: .Some(count(usage, "total_tokens")? ?? prompt.saturating_add(completion))
+    }
+    if gateway.completion.present(usage, "input_tokens_details") is .Some(details) {
+        if reads_cached { found.cached_tokens = count(details, "cached_tokens")? }
+        found.image_input_tokens = count(details, "image_tokens")?
+    }
+    if gateway.completion.present(usage, "output_tokens_details") is .Some(details) {
+        found.image_output_tokens = count(details, "image_tokens")?
+    }
+    found
+}
+
+/// The counts in an answer, if it has any, as those of a text, which knows no pictures.
+pub fn usual_usage(body: str) -> Option<gateway.types.Usage> fails { gateway.completion.Fault } {
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => fail .Malformed }
+    if gateway.completion.present(doc.root(), "usage") is .None { return .None }
+    .Some(gateway.types.Usage { image_input_tokens: .None, image_output_tokens: .None, ..image_usage(doc.root(), true)? })
+}
+
+priv fn openai(root: std.json.DocNode, data: std.json.DocNode, label: str) -> Answer fails { gateway.completion.Fault } {
+    let answer = Answer {
+        content: .Some(label.clone())
+        finish_reason: .Some("stop")
+        usage: image_usage(root, true)?
+        svg_author: if root.get("svg_usage") is .Some(usage) { svg_author(usage) } else { .None }
+        created: created_in(root)
+    }
+    let items = data.elems()
+    while items.next(data) is .Some(item) {
+        if !is_set(item, "b64_json") {
+            push_url(mut answer.pictures, item, "url")?
+            continue
+        }
+        let .Some(b64) = text(item, "b64_json") else { fail .Thrown }
+        answer.pictures.push(data_url(b64))
+    }
+    answer
+}
+
+/// The picture as a data URL of the type its bytes show.
+priv fn data_url(b64: str) -> str {
+    let mime = gateway.picture.mime_of(gateway.picture.format_of_base64(b64) ?? .Png)
+    let out = std.bytes.Bytes.with_capacity(b64.len() + 40)
+    out.push_str("data:")
+    out.push_str(mime)
+    out.push_str(";base64,")
+    out.push_str(b64)
+    out.into_str_lossy()
+}
+
+/// `parseSvgAuthorUsage`.
+priv fn svg_author(usage: std.json.DocNode) -> Option<SvgAuthor> {
+    let input_tokens = amount(usage, "input_tokens")
+    let output_tokens = amount(usage, "output_tokens")
+    if input_tokens == 0.0 && output_tokens == 0.0 { return .None }
+    .Some(SvgAuthor { model: text(usage, "model"), input_tokens, output_tokens, reasoning_tokens: amount(usage, "reasoning_tokens") })
+}
+
+priv fn amount(node: std.json.DocNode, key: str) -> f64 {
+    let .Some(found) = node.get(key) else { return 0.0 }
+    let x = found.as_f64() ?? 0.0
+    if x > 0.0 && x < std.f64.INFINITY { x } else { 0.0 }
+}
+
+/// xAI, Z.ai and ByteDance: a list of URLs and no counts.
+priv fn linked(root: std.json.DocNode, data: std.json.DocNode, label: str) -> Answer fails { gateway.completion.Fault } {
+    let answer = Answer { created: created_in(root) }
+    if data.len() == 0 { return answer }
+    let items = data.elems()
+    while items.next(data) is .Some(item) { push_url(mut answer.pictures, item, "url")? }
+    answer.content = .Some(label.clone())
+    answer.finish_reason = .Some("stop")
+    answer.usage = zero_usage()
+    answer
+}
+
+/// Pictures that failed carry only an `error`.
+priv fn minimax(root: std.json.DocNode, data: std.json.DocNode, label: str) -> Answer fails { gateway.completion.Fault } {
+    let answer = Answer { usage: image_usage(root, false)? }
+    let is_blocked = false
+    let items = data.elems()
+    while items.next(data) is .Some(item) {
+        if text(item, "url") is .Some(url) && url.len() > 0 { answer.pictures.push(url) }
+        if gateway.completion.present(item, "error") is .Some(error) && error.get("code") is .Some(code) {
+            let shown = code.as_str() ?? gateway.completion.printed(code)
+            if shown == "1026" || shown == "1027" { is_blocked = true }
+        }
+    }
+    finish(mut answer, is_blocked, label)
+    answer.is_passed_on = answer.pictures.is_empty()
+    answer
+}
+
+/// The safety checker leaves black frames in place of what it blocks.
+priv fn fal(root: std.json.DocNode, images: std.json.DocNode, label: str) -> Answer fails { gateway.completion.Fault } {
+    let answer = Answer { usage: zero_usage() }
+    let flags = list_of(root, "has_nsfw_concepts")
+    let is_blocked = false
+    if flags is .Some(list) {
+        let each = list.elems()
+        while each.next(list) is .Some(flag) { if flag.as_bool() ?? false { is_blocked = true } }
+    }
+    for at in 0..images.len() {
+        let .Some(item) = images.at(at) else { continue }
+        let .Some(url) = text(item, "url") else { continue }
+        if flags is .Some(list) && list.at(at) is .Some(flag) && (flag.as_bool() ?? false) { continue }
+        answer.pictures.push(url)
+    }
+    finish(mut answer, is_blocked, label)
+    answer
+}
+
+priv fn finish(mut answer: Answer, is_blocked: bool, label: str) {
+    if answer.pictures.is_empty() {
+        answer.finish_reason = .Some(if is_blocked { "content_filter" } else { "upstream_error" })
+        return
+    }
+    answer.content = .Some(label.clone())
+    answer.finish_reason = .Some("stop")
+}
+
+priv fn alibaba(root: std.json.DocNode, choices: std.json.DocNode, label: str) -> Answer fails { gateway.completion.Fault } {
+    let answer = Answer {
+        served_size: if root.get("usage") is .Some(usage) && text(usage, "output_image_type") is .Some(kind) { size_in(kind) } else { .None }
+        id: if gateway.completion.present(root, "request_id") is .Some(id) { .Some(gateway.completion.printed(id)) } else { .None }
+    }
+    let .Some(first) = choices.at(0) else { return answer }
+    let .Some(message) = first.get("message") else { return answer }
+    let .Some(parts) = list_of(message, "content") else { return answer }
+    let said: str = ""
+    let has_picture = false
+    let items = parts.elems()
+    while items.next(parts) is .Some(item) {
+        if is_set(item, "image") {
+            push_url(mut answer.pictures, item, "image")?
+            has_picture = true
+        }
+        if text(item, "text") is .Some(line) { said.push(line) }
+    }
+    if first.get("finish_reason") is .Some(reason) { answer.finish_reason = reason.as_str() }
+    if !has_picture {
+        if said.len() > 0 { answer.content = .Some(said) }
+        return answer
+    }
+    if answer.finish_reason is .None { answer.finish_reason = .Some("stop") }
+    answer.content = .Some(label.clone())
+    answer.usage = zero_usage()
+    answer
+}
+
+/// `/_(\d+k)$/i` of `qima_output_2k`, in capitals.
+priv fn size_in(kind: str) -> Option<str> {
+    let bytes: [u8] = kind
+    let end = bytes.len()
+    if end < 3 || !(bytes[end - 1] == 'k' || bytes[end - 1] == 'K') { return .None }
+    let from = end - 1
+    while from > 0 && bytes[from - 1] >= '0' && bytes[from - 1] <= '9' { from -= 1 }
+    if from == end - 1 || from == 0 || bytes[from - 1] != '_' { return .None }
+    .Some("${kind[from..(end - 1)]}K")
+}
+
+/// `total` is the count of an earlier or later frame, which goes before the frame's own.
+priv fn tencent(frame: std.json.DocNode, total: Option<u64>, label: str) -> Answer fails { gateway.completion.Fault } {
+    let billed = total ?? (total_in(frame, "tokenhub_usage")? ?? (total_in(frame, "usage")? ?? 0))
+    let answer = Answer {
+        usage: gateway.types.Usage {
+            prompt_tokens: .Some(0)
+            completion_tokens: .Some(billed)
+            total_tokens: .Some(billed)
+            image_output_tokens: if billed > 0 { .Some(billed) } else { .None }
+        }
+    }
+    if picture_in(frame) is .Some(url) && url.len() > 0 {
+        answer.pictures.push(url)
+        answer.content = .Some(label.clone())
+        answer.finish_reason = .Some("stop")
+        return answer
+    }
+    let is_blocked = if frame.get("error") is .Some(error) { says(error, "code", "content_filter") } else { false }
+    answer.finish_reason = .Some(if is_blocked { "content_filter" } else { "upstream_error" })
+    answer
+}
+
+priv fn total_in(frame: std.json.DocNode, key: str) -> Option<u64> fails { gateway.completion.Fault } {
+    let .Some(usage) = gateway.completion.present(frame, key) else { return .None }
+    count(usage, "total_tokens")?
+}
+
+/// `choices[0].delta.image.url`.
+priv fn picture_in(frame: std.json.DocNode) -> Option<str> {
+    let .Some(choices) = list_of(frame, "choices") else { return .None }
+    let .Some(first) = choices.at(0) else { return .None }
+    let .Some(delta) = first.get("delta") else { return .None }
+    let .Some(image) = delta.get("image") else { return .None }
+    text(image, "url")
+}
+
+// ---------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------
+
+/// The JSON texts in a whole stream of server-sent events, `bufferedSseData`: an event that spans several `data`
+/// lines is one of them if that makes JSON, else each line is.
+pub fn payloads(stream: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let fields: Vec<view str> = []
+    let bytes: [u8] = stream
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte2(bytes, at, bytes.len(), '\r', '\n')
+        let is_empty = end == at
+        if is_empty || std.bytes.starts_with(bytes[at..end], b"data:") {
+            let whole = if is_empty { bytes[at..at] } else { bytes[(at + 5)..end] }
+            let start = end - gateway.completion.trimmed_start(whole).len()
+            let stop = start + gateway.completion.trimmed(whole).len()
+            let value: view str = stream[start..stop]
+            let is_done = value == "[DONE]"
+            let opens = starts_with_any(value, '{', '[') && !(fields.len() > 0 && is_open(fields[fields.len() - 1]))
+            if fields.len() > 0 && (is_empty || is_done || opens) {
+                flush(mut found, fields)
+                fields.clear()
+            }
+            if value.len() > 0 && !is_done { fields.push(value) }
+        }
+        if end >= bytes.len() { break }
+        at = if bytes[end] == '\r' && end + 1 < bytes.len() && bytes[end + 1] == '\n' { end + 2 } else { end + 1 }
+    }
+    flush(mut found, fields)
+    found
+}
+
+priv fn starts_with_any(s: [u8], a: u8, b: u8) -> bool { s.len() > 0 && (s[0] == a || s[0] == b) }
+
+/// Whether the line breaks off inside a JSON value.
+priv fn is_open(s: [u8]) -> bool { s.len() > 0 && (s[s.len() - 1] == ':' || s[s.len() - 1] == '[' || s[s.len() - 1] == ',') }
+
+priv fn is_whole(s: [u8]) -> bool {
+    if s.len() == 0 { return false }
+    let last = s[s.len() - 1]
+    (s[0] == '{' && last == '}') || (s[0] == '[' && last == ']')
+}
+
+priv fn flush(mut found: Vec<str>, fields: Vec<view str>) {
+    if fields.len() == 1 { found.push(fields[0].to_owned()) }
+    if fields.len() < 2 { return }
+    let joined: str = ""
+    let has_whole = false
+    for field in fields {
+        if joined.len() > 0 { joined.push("\n") }
+        joined.push(field)
+        if is_whole(field) { has_whole = true }
+    }
+    if has_whole && !is_json(joined) {
+        for field in fields { found.push(field.to_owned()) }
+    } else {
+        found.push(joined)
+    }
+}
+
+priv fn is_json(text: str) -> bool {
+    let _doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return false }
+    true
+}
+
+/// What a stream for a single picture comes to.
+pub enum Collapsed {
+    Answer(Answer),
+    /// The error as JSON, which is logged and judged like the body of a failed request.
+    Failed(str),
+}
+
+/// Reads the stream OpenAI and Azure send for one picture (`collapseImageGenSse`). The unfinished pictures in it
+/// are passed over without parsing them.
+pub fn collapse(stream: str, api: gateway.image_body.Api, is_edit: bool) -> Collapsed fails { gateway.completion.Fault } {
+    match move last_of(stream) {
+        .Err(trouble) => .Failed(trouble),
+        .Ok(payload) => {
+            let doc = std.json.Doc.parse(payload) catch { std.json.Bad { .. } => fail .Malformed }
+            let root = doc.root()
+            let answer = Answer {
+                pictures: [data_url(text(root, "b64_json") ?? "")]
+                content: .Some(if is_edit { "Image edited" } else { "Image generated" })
+                finish_reason: .Some("stop")
+                usage: image_usage(root, true)?
+                length: gateway.js.utf16_len(payload)
+            }
+            if root.get("created_at") is .Some(created) && created.is_number() { answer.created = .Some(gateway.completion.printed(created)) }
+            .Answer(move answer)
+        },
+    }
+}
+
+/// The same as the whole answer it stands for with the length of the event it was in, or what went wrong, both as JSON.
+pub fn whole(stream: str, now_ms: i64) -> Result<(std.bytes.Bytes, u64), str> {
+    let payload = match move last_of(stream) {
+        .Err(trouble) => return .Err(trouble),
+        .Ok(found) => found,
+    }
+    let doc = gateway.chat.rows_of(payload)
+    let root = doc.root()
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 64)
+    out.push_str("{\"created\":")
+    if root.get("created_at") is .Some(created) && created.is_number() { gateway.completion.push_value(mut out, created) } else { out.push_i64(now_ms / 1000) }
+    out.push_str(",\"data\":[{\"b64_json\":")
+    gateway.js.push_str(mut out, text(root, "b64_json") ?? "")
+    if text(root, "revised_prompt") is .Some(prompt) {
+        out.push_str(",\"revised_prompt\":")
+        gateway.js.push_str(mut out, prompt)
+    }
+    out.push_str("}]")
+    if gateway.completion.present(root, "usage") is .Some(usage) {
+        out.push_str(",\"usage\":")
+        gateway.completion.push_value(mut out, usage)
+    }
+    out.push_byte('}')
+    .Ok((out, gateway.js.utf16_len(payload)))
+}
+
+/// The event that brings the picture.
+priv fn last_of(stream: str) -> Result<str, str> {
+    let failure: Option<str> = .None
+    for payload in payloads(stream) {
+        if is_partial(payload) { continue }
+        let doc = std.json.Doc.parse(payload) catch { std.json.Bad { .. } => continue }
+        let root = doc.root()
+        if says(root, "type", "image_generation.completed") || says(root, "type", "image_edit.completed") {
+            if (text(root, "b64_json") ?? "").is_empty() { return .Err(trouble("Upstream completed event missing b64_json field", .Some("missing_image"), .Some("upstream_error"))) }
+            return .Ok(payload.clone())
+        }
+        if says(root, "type", "error") || is_set(root, "error") { failure = .Some(failure_in(root)) }
+    }
+    .Err(failure ?? trouble("Upstream image stream ended without a completed event", .Some("incomplete_stream"), .Some("upstream_error")))
+}
+
+/// The answer such a stream stands for, as the raw log has it.
+pub fn collapsed_json(stream: str, now_ms: i64) -> Option<str> {
+    for payload in payloads(stream) {
+        if is_partial(payload) { continue }
+        let event = gateway.value.parse(payload) catch { std.json.Bad { .. } => continue }
+        if !gateway.value.says(event, "type", "image_generation.completed") && !gateway.value.says(event, "type", "image_edit.completed") { continue }
+        let picture: Vec<gateway.value.Field> = []
+        for key in ["b64_json", "revised_prompt"] { if gateway.value.get(event, key) is .Some(.Text(text)) { picture.push(gateway.value.named(key, .Text(text.clone()))) } }
+        let created: f64 = if gateway.value.get(event, "created_at") is .Some(.Number(at)) { at } else { now_ms.div_floor(1_000).to_f64() }
+        let fields: Vec<gateway.value.Field> = [gateway.value.named("created", .Number(created)), gateway.value.named("data", .List([.Object(picture)]))]
+        if gateway.value.get(event, "usage") is .Some(usage) && usage is .Object(_) | .List(_) { fields.push(gateway.value.named("usage", usage.to_owned())) }
+        for key in ["size", "quality", "output_format", "background"] { if gateway.value.get(event, key) is .Some(.Text(text)) { fields.push(gateway.value.named(key, .Text(text.clone()))) } }
+        return .Some(gateway.value.to_json(.Object(fields)).into_str_lossy())
+    }
+    .None
+}
+
+priv fn failure_in(event: std.json.DocNode) -> str {
+    let error = gateway.completion.present(event, "error") ?? event
+    trouble(text(error, "message") ?? "Upstream image generation stream error", text(error, "code"), text(error, "type"))
+}
+
+priv fn trouble(message: str, code: Option<str>, kind: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"message\":")
+    gateway.js.push_str(mut out, message)
+    if code is .Some(found) {
+        out.push_str(",\"code\":")
+        gateway.js.push_str(mut out, found)
+    }
+    if kind is .Some(found) {
+        out.push_str(",\"type\":")
+        gateway.js.push_str(mut out, found)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn is_partial(payload: str) -> bool {
+    let rest = after(payload, b"{")
+    rest = after(rest, b"\"type\"")
+    rest = after(rest, b":")
+    let made = after(rest, b"\"image_generation.partial_image\"")
+    let edited = after(rest, b"\"image_edit.partial_image\"")
+    (std.bytes.starts_with(made, b",") || std.bytes.starts_with(edited, b",")) && !payload.contains("\"error\"")
+}
+
+/// What follows `token` and whitespace, or nothing.
+priv fn after(s: [u8], token: [u8]) -> [u8] from { s } { if std.bytes.starts_with(s, token) { gateway.completion.trimmed_start(s[token.len()..]) } else { s[..0] } }
+
+/// Reads Tencent's answer.
+pub fn read_tencent(body: str, is_edit: bool) -> Answer fails { gateway.completion.Fault } {
+    let (json, total) = frame_of(body)?
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => fail .Malformed }
+    let frame = doc.root()
+    let label = if is_edit { "Image edited" } else { "Image generated" }
+    let answer = if says(frame, "object", "image.chat.completion.chunk") { tencent(frame, total, label)? } else { read_node(frame, .Tencent, is_edit)? }
+    answer.length = gateway.js.utf16_len(body)
+    answer
+}
+
+/// What counts of Tencent's answer: its one JSON body, or of a stream the frame with the picture or the error and
+/// the last count of all (`readTencentImageBody`).
+pub fn frame_of(body: str) -> (str, Option<u64>) fails { gateway.completion.Fault } {
+    let bytes: [u8] = body
+    let start = bytes.len() - gateway.completion.trimmed_start(bytes).len()
+    let trimmed: view str = body[start..(start + gateway.completion.trimmed(bytes).len())]
+    if trimmed.starts_with("{") { return (trimmed.to_owned(), .None) }
+    let chosen: Option<str> = .None
+    let is_result = false
+    let hub: Option<u64> = .None
+    let plain: Option<u64> = .None
+    for payload in payloads(trimmed) {
+        let doc = std.json.Doc.parse(payload) catch { std.json.Bad { .. } => fail .Malformed }
+        let frame = doc.root()
+        if frame.is_null() { fail .Malformed }
+        if has_total(frame, "usage") { plain = total_in(frame, "usage")? }
+        if has_total(frame, "tokenhub_usage") { hub = total_in(frame, "tokenhub_usage")? }
+        let counts = is_set(frame, "error") || (picture_in(frame) ?? "").len() > 0
+        if counts || !is_result { chosen = .Some(payload.clone()) }
+        if counts { is_result = true }
+    }
+    let .Some(json) = chosen else { fail .Malformed }
+    (json, if hub.is_some() { hub } else { plain })
+}
+
+/// All of what [[frame_of]] finds, with the last counts in it, as the raw log has it.
+pub fn framed_json(body: str) -> Option<str> {
+    let (json, _) = frame_of(body) catch { _ => return .None }
+    let value = gateway.value.parse(json) catch { std.json.Bad { .. } => return .None }
+    let .Object(given) = value else { return .None }
+    let fields = given.clone()
+    for key in ["usage", "tokenhub_usage"] {
+        for payload in payloads(body) {
+            let frame = gateway.value.parse(payload) catch { std.json.Bad { .. } => continue }
+            let .Some(usage) = gateway.value.get(frame, key) else { continue }
+            if gateway.value.get(usage, "total_tokens") is .Some(.Number(_)) { gateway.value.set(mut fields, key.clone(), usage.to_owned()) }
+        }
+    }
+    .Some(gateway.value.to_json(.Object(fields)).into_str_lossy())
+}
+
+priv fn has_total(frame: std.json.DocNode, key: str) -> bool {
+    let .Some(usage) = gateway.completion.present(frame, key) else { return false }
+    if usage.get("total_tokens") is .Some(total) { total.is_number() } else { false }
+}
+
+// ---------------------------------------------------------------------------
+// The client's answer
+// ---------------------------------------------------------------------------
+
+/// The chat completion for `answer`, ready for [[gateway.completion.Reply.translated]]. `answer.pictures` are the
+/// ones to deliver, `answer.content` what to say with them.
+pub fn completion(answer: Answer, now_ms: i64) -> std.bytes.Bytes {
+    let size: u64 = 512
+    for url in answer.pictures { size += url.len() + 64 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("{\"id\":")
+    if answer.id is .Some(id) { out.push_str(id) } else { gateway.completion.push_generated_id(mut out, now_ms) }
+    out.push_str(",\"object\":\"chat.completion\",\"created\":")
+    if answer.created is .Some(created) { out.push_str(created) } else { out.push_i64(now_ms / 1000) }
+    out.push_str(",\"model\":null,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+    if answer.content is .Some(said) { gateway.js.push_str(mut out, said) } else { out.push_str("null") }
+    if !answer.pictures.is_empty() {
+        out.push_str(",\"images\":[")
+        for at in 0..answer.pictures.len() {
+            if at > 0 { out.push_byte(',') }
+            out.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":")
+            gateway.js.push_str(mut out, answer.pictures[at])
+            out.push_str("}}")
+        }
+        out.push_byte(']')
+    }
+    out.push_str("},\"finish_reason\":")
+    gateway.js.push_str(mut out, answer.finish_reason ?? "stop")
+    out.push_str("}],\"usage\":null,\"metadata\":null}")
+    out
+}

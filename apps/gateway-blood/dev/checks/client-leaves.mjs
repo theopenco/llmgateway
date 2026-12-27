@@ -268,9 +268,9 @@ run("node", [`${WT}/apps/gateway/dist/serve.js`], {
 });
 run(BLOOD_BIN, [], {
 	GATEWAY_PORT: "14272",
-	GATEWAY_CATALOGUE: `${WT}/apps/gateway-blood/catalogue.json`,
-	GATEWAY_FALLBACK_URL: "http://127.0.0.1:1",
-	GATEWAY_DEBUG_PATH: "1",
+	GATEWAY_CATALOGUE:
+		process.env.GATEWAY_CATALOGUE ?? `${WT}/apps/gateway-blood/catalogue.json`,
+	METRICS_PORT: "19272",
 });
 const redis = (...args) =>
 	execFileSync("redis-cli", ["-p", REDIS_PORT, "--raw", ...args], {

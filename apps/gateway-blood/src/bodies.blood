@@ -1,0 +1,238 @@
+/// Request bodies JavaScript reads otherwise than Blood's strict reader: with a byte order mark, bytes that are no
+/// UTF-8, halves of characters, keys given twice or that are numbers.
+namespace gateway.bodies
+
+/// The body written so that both read it alike, or as it is if they do already. Halves of characters are in it as the
+/// stand-ins of [[gateway.halves]].
+pub fn tidy(body: [u8], max_depth: u64) -> std.bytes.Bytes fails { std.json.Bad } {
+    let text = decoded(body)
+    if gateway.value.may_hold_halves(text) { text = gateway.halves.mark(text) }
+    let options = std.json.ParseOptions { max_depth, surrogates: .Replace }
+    let doc = std.json.Doc.parse_bytes_with(text, options)?
+    if gateway.completion.is_tidy(doc.root()) { return text }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    push(mut out, doc.root())
+    out
+}
+
+/// `Response.text()`: without a byte order mark, and with U+FFFD for what is no UTF-8.
+pub fn decoded(body: [u8]) -> std.bytes.Bytes {
+    let mark: [u8; 3] = b"\xef\xbb\xbf"
+    let text = if std.bytes.starts_with(body, mark) { body[3..] } else { body }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    if std.bytes.is_valid_utf8(text) { out.push_bytes(text) } else { out.push_str(std.text.from_utf8_lossy(text)) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Headers
+// ---------------------------------------------------------------------------
+
+/// The header lines of a request as `Headers` gives them out: what comes twice joined by commas, and bytes outside
+/// ASCII read as Latin-1.
+pub fn folded(lines: [u8]) -> std.bytes.Bytes {
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = std.bytes.find_byte(lines, at, lines.len(), '\n')
+        let line = std.bytes.trim_ascii(lines[at..end])
+        at = end + 1
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() || colon == 0 { continue }
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(line[..colon]))
+        let value = latin(std.bytes.trim_ascii(line[(colon + 1)..]))
+        let place: u64 = 0
+        while place < names.len() && names[place] != name { place += 1 }
+        if place == names.len() {
+            names.push(move name)
+            values.push(move value)
+        } else if name != "content-length" {
+            values[place].push(if name == "cookie" { "; " } else { ", " })
+            values[place].push(value)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(lines.len() * 2)
+    for place in 0..names.len() {
+        out.push_str(names[place])
+        out.push_str(": ")
+        out.push_str(values[place])
+        out.push_str("\r\n")
+    }
+    out
+}
+
+priv fn latin(value: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for c in value {
+        if c < 0x80 {
+            out.push_byte(c)
+        } else {
+            out.push_byte(0xc0 | (c >> 6))
+            out.push_byte(0x80 | (c & 0x3f))
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' }
+
+/// Whether Hono takes the content type for JSON:
+/// `/^application\/([a-z-\.]+\+)?json(;\s*[a-zA-Z0-9\-]+\=([^;]+))*$/`.
+pub fn is_json_type(value: [u8]) -> bool {
+    if !std.bytes.starts_with(value, b"application/") { return false }
+    let at: u64 = 12
+    if !std.bytes.starts_with(value[at..], b"json") {
+        while at < value.len() && ((value[at] >= 'a' && value[at] <= 'z') || value[at] == '-' || value[at] == '.') { at += 1 }
+        if at == 12 || !std.bytes.starts_with(value[at..], b"+json") { return false }
+        at += 1
+    }
+    at += 4
+    while at < value.len() {
+        if value[at] != ';' { return false }
+        at += 1
+        while at < value.len() && gateway.completion.space_at(value[at..]) > 0 { at += gateway.completion.space_at(value[at..]) }
+        let name = at
+        while at < value.len() && is_word(value[at]) { at += 1 }
+        if at == name || at >= value.len() || value[at] != '=' { return false }
+        at += 1
+        let from = at
+        while at < value.len() && value[at] != ';' { at += 1 }
+        if at == from { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Compression
+// ---------------------------------------------------------------------------
+
+/// `parseContentEncoding`: how the body was compressed, in the order that was done.
+pub fn codings(header: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for part in header.split(",") {
+        let name = std.text.ascii_lower_str(trimmed(part))
+        if !name.is_empty() && name != "identity" { names.push(move name) }
+    }
+    names
+}
+
+/// Refuses codings TypeScript cannot undo.
+pub fn unknown_codings(names: Vec<str>) -> Option<gateway.auth.Refusal> {
+    let unknown: str = ""
+    for name in names {
+        if ["gzip", "x-gzip", "deflate", "br", "zstd"].any({ known => known == name }) { continue }
+        if !unknown.is_empty() { unknown.push(", ") }
+        unknown.push(name)
+    }
+    if unknown.is_empty() { .None } else { .Some(gateway.refuse.unknown_codings(unknown)) }
+}
+
+/// What came of a compressed body.
+pub enum Opened {
+    Text(std.bytes.Bytes),
+    Refused(gateway.auth.Refusal),
+}
+
+/// [[unpacked]] for one that may turn out short. None when it, or a layer of it, has more than `most` bytes.
+pub fn opened(body: [u8], names: Vec<str>, most: u64) -> Option<Opened> {
+    let text = unpacked(body, names, most) catch { why => return if why.status == 413 { .None } else { .Some(.Refused(why)) } }
+    .Some(.Text(text))
+}
+
+/// A header has room for thousands of codings, and each can make 100 MB of the one before. Nobody packs a body more than once.
+priv const MOST_CODINGS: u64 = 5
+
+/// The body before it was compressed.
+pub fn unpacked(body: [u8], names: Vec<str>, most: u64 = gateway.refuse.MOST_BODY) -> std.bytes.Bytes fails { gateway.auth.Refusal } {
+    if names.len() > MOST_CODINGS { fail gateway.refuse.undecodable(names[names.len() - 1]) }
+    let text: Vec<u8> = []
+    for i in 0..names.len() {
+        let name = names[names.len() - 1 - i]
+        text = if i == 0 { unpack(body, name, most)? } else { unpack(text, name, most)? }
+    }
+    std.bytes.Bytes.from_vec(move text)
+}
+
+priv fn unpack(packed: [u8], coding: str, most: u64) -> Vec<u8> fails { gateway.auth.Refusal } {
+    match coding {
+        "gzip" | "x-gzip" => std.compress.gzip.decompress(packed, most) catch {
+            std.compress.gzip.Error.OutputTooLarge => fail gateway.refuse.body_too_large(),
+            _ => fail gateway.refuse.undecodable(coding),
+        },
+        "zstd" => std.compress.zstd.decompress(packed, most) catch {
+            std.compress.zstd.Error.OutputTooLarge => fail gateway.refuse.body_too_large(),
+            _ => fail gateway.refuse.undecodable(coding),
+        },
+        "br" => brotli.decompress(packed, most) catch {
+            brotli.Error.OutputTooLarge => fail gateway.refuse.body_too_large(),
+            _ => fail gateway.refuse.undecodable(coding),
+        },
+        // It should come in the frame of zlib, but many clients leave that out.
+        _ => std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: most }) catch {
+            std.compress.deflate.Error.OutputTooLarge => fail gateway.refuse.body_too_large(),
+            _ => std.compress.deflate.inflate_raw(packed, most) catch {
+                std.compress.deflate.Error.OutputTooLarge => fail gateway.refuse.body_too_large(),
+                _ => fail gateway.refuse.undecodable(coding),
+            },
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+/// `text.trim()`.
+pub fn trimmed(text: str) -> str { std.bytes.to_str(gateway.completion.trimmed(text)) ?? "" }
+
+/// Appends the value with every key once, where it came first and with its last value, and array indexes in front.
+/// Numbers and texts stay as they were written.
+priv fn push(mut out: std.bytes.Bytes, node: std.json.DocNode) {
+    match node.kind() {
+        .Array => {
+            out.push_byte('[')
+            let items = node.elems()
+            let index: u64 = 0
+            while items.next(node) is .Some(item) {
+                if index > 0 { out.push_byte(',') }
+                index += 1
+                push(mut out, item)
+            }
+            out.push_byte(']')
+        },
+        .Object => push_object(mut out, node),
+        .Str => gateway.js.push_bytes(mut out, node.as_str_bytes() ?? b""),
+        _ => out.push_bytes(node.raw_bytes()),
+    }
+}
+
+priv fn push_object(mut out: std.bytes.Bytes, node: std.json.DocNode) {
+    let places = gateway.places.Places {}
+    let names: Vec<str> = []
+    let values: Vec<std.json.DocNode> = []
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let name = field.key_str()
+        if places.find(name) is .Some(place) {
+            values[place] = field.value
+            continue
+        }
+        places.put(name.clone(), names.len())
+        names.push(move name)
+        values.push(field.value)
+    }
+    let indexes: Vec<(u64, u64)> = []
+    let order: Vec<u64> = []
+    for place in 0..names.len() { if gateway.value.array_index(names[place]) is .Some(index) { indexes.push((index, place)) } }
+    indexes.sort_by_key { entry => entry.0 }
+    for (_, place) in indexes { order.push(place) }
+    for place in 0..names.len() { if gateway.value.array_index(names[place]) is .None { order.push(place) } }
+    out.push_byte('{')
+    let first = true
+    for place in order {
+        gateway.completion.push_key(mut out, names[place], mut first)
+        push(mut out, values[place])
+    }
+    out.push_byte('}')
+}

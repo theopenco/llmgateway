@@ -1,11 +1,12 @@
 /** What `src/converse.blood` has to know about a mapping, found by calling the TypeScript. */
 import { isDeepStrictEqual } from "node:util";
 
+import { thoughtBy } from "./anthropic.mjs";
 import { requestBody } from "./google.mjs";
 
 /**
  * What the module, or another part of the gateway, knows how to handle. A property that is not listed
- * leaves the mapping to TypeScript.
+ * leaves the mapping undescribed, and the export fails.
  */
 const KNOWN = new Set([
 	...["test", "providerId", "externalId", "region", "regions"],
@@ -17,6 +18,16 @@ const KNOWN = new Set([
 	...["supportedParameters", "supportedToolChoices", "maxTemperature"],
 	...["supportsAssistantPrefill", "deprecatedAt", "deactivatedAt"],
 	...["stability", "dataPolicy", "crossRegionProfiles"],
+	// Found by roles.mjs.
+	"supportsDeveloperRole",
+	// Of listings and of what they are made of, and without any meaning here.
+	...["webSearchFormat", "webSearchForcedOnly", "webSearchPrice"],
+	...["reasoningOutput", "quantization", "document", "serviceTiers"],
+	...["serviceTierMultipliers", "serviceTierRegions", "verbosity"],
+	// It decides whether thinking can be switched off, which the efforts show.
+	"reasoningMode",
+	// Read by the exporter itself, by abilities.mjs and by search.mjs.
+	...["requiresBase64Images", "maxChatInputImages", "webSearch", "audio"],
 ]);
 const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const TOOLS = [
@@ -81,6 +92,16 @@ export async function describe(model, mapping) {
 		}
 	}
 
+	const [, replayed] = (
+		await requestBody(model, mapping, [
+			{ role: "user", content: "u" },
+			thoughtBy(mapping.providerId),
+			{ role: "user", content: "u" },
+		])
+	).messages;
+	const dropsThinking =
+		replayed.content[0].reasoningContent === undefined || undefined;
+
 	const efforts = [];
 	for (const name of EFFORTS) {
 		const { thinking } =
@@ -109,7 +130,7 @@ export async function describe(model, mapping) {
 	}
 
 	const claude = model.family === "anthropic";
-	const takesBudget = mapping.reasoningMaxTokens === true;
+	const thinks = mapping.reasoning === true;
 	const everything = await send({
 		stream: true,
 		tools: TOOLS,
@@ -120,9 +141,12 @@ export async function describe(model, mapping) {
 		top_p: 0.99,
 		stop: claude ? ["x", " "] : "x",
 		seed: 7,
-		...(takesBudget && { reasoning_max_tokens: 1500 }),
+		reasoning_max_tokens: 1500,
 	});
 	const { temperature, stopSequences } = everything.inferenceConfig;
+	// `claudeThinkingBudget`, which leaves the answer some room.
+	const { maxOutput: most = Infinity } = mapping;
+	const budget = Math.max(Math.min(1500, most - 1000), 1024);
 	const expected = {
 		messages: [{ role: "user", content: [{ text: "u" }] }],
 		toolConfig: {
@@ -138,13 +162,13 @@ export async function describe(model, mapping) {
 		},
 		inferenceConfig: {
 			temperature,
-			maxTokens: takesBudget ? 2500 : 100,
+			maxTokens: thinks ? Math.max(100, Math.min(budget + 1000, most)) : 100,
 			topP: 0.99,
 			...(stopSequences && { stopSequences: ["x"] }),
 		},
-		...(takesBudget && {
+		...(thinks && {
 			additionalModelRequestFields: {
-				thinking: { type: "enabled", budget_tokens: 1500 },
+				thinking: { type: "enabled", budget_tokens: budget },
 			},
 		}),
 	};
@@ -155,13 +179,25 @@ export async function describe(model, mapping) {
 	) {
 		return undefined;
 	}
+	// Without a word about thinking nothing else sets the two.
+	const { temperature: fixed, maxTokens: least } = (
+		await send({ max_tokens: 1 })
+	).inferenceConfig;
+	// One that is sent anyway hides whether it would be for thinking.
+	const { supportedParameters: takes } = mapping;
 	return {
+		fixedTemperature: fixed,
+		leastOutput: least > 1 ? least : undefined,
 		claude,
+		dropsThinking,
 		cacheableLength,
 		cachesForAnHour,
 		efforts,
-		takesBudget,
-		takesTemperature: !takesBudget || temperature === 1,
+		takesTemperature:
+			!thinks ||
+			(fixed === undefined
+				? temperature === 1
+				: !takes || takes.includes("temperature")),
 		takesStop: stopSequences !== undefined,
 		choices,
 	};

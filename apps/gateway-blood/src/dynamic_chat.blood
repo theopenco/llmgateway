@@ -1,0 +1,295 @@
+/// A dynamic route in a chat, `dynamic/<name>`: the graph the project has published is read and walked
+/// ([[gateway.dynamic]]). The model it ends at is found and ranked as those of `auto` are, or belongs to a provider of the
+/// organization's own.
+namespace gateway.dynamic_chat
+
+/// A model the graph can end at, and what tells its price, for the log's comparison of what the request could have cost.
+priv struct Costed {
+    model: u64,
+    at: u64,
+    discounts: str = "[]",
+    carrier: str = "[]",
+}
+
+pub struct State {
+    /// The name of the route the caller asked for.
+    pub name: Option<str> = .None,
+    /// The head of the request, for conditions.
+    priv headers: Vec<(str, str)> = [],
+    priv version: str = "",
+    priv graph: Option<gateway.value.Value> = .None,
+    priv verdict: Option<Vec<gateway.value.Field>> = .None,
+    /// Where the walk ended.
+    priv model: str = "",
+    /// The providers the model may come from, the most wanted first.
+    pub providers: Option<Vec<str>> = .None,
+    priv path: Vec<str> = [],
+    priv costed: Vec<Costed> = [],
+}
+
+pub fn State.new() -> State { State {} }
+
+/// Whether a route may have to be walked for the request.
+pub fn may_walk(req: gateway.types.ChatRequest) -> bool {
+    if req.model.starts_with(gateway.dynamic.PREFIX) { return true }
+    for name in req.models { if name.starts_with(gateway.dynamic.PREFIX) { return true } }
+    false
+}
+
+/// Keeps the header lines of the request, which are gone once its client is.
+pub fn keep_head(mut s: State, lines: [u8]) {
+    let all = gateway.bodies.folded(lines)
+    let at: u64 = 0
+    while at < all.len() {
+        let end = http.line_end_of(all.view_of(), at, all.len())
+        let colon = std.bytes.find_byte(all.view_of(), at, end, ':')
+        if colon + 2 <= end { s.headers.push((std.text.from_utf8_lossy(all.view_of()[at..colon]), std.text.from_utf8_lossy(all.view_of()[(colon + 2)..end]))) }
+        at = end + 2
+    }
+}
+
+/// What TypeScript passes on when it asks itself for a model of a chain (`PASSED_HEADERS` and what `runModelChain` adds).
+/// `x-llmgateway-*` goes along as well.
+priv const PASSED: [str; 16] = [
+    "x-onboarding-sponsor", "authorization", "x-api-key", "user-agent", "x-source", "http-referer", "x-debug", "x-session-id", "x-session-affinity",
+    "session_id", "session-id", "x-no-fallback", "x-no-cache", "x-title", "x-openrouter-title", "origin",
+]
+
+/// The state for the next model of a chain, whose route sees no more of the caller's head than that.
+pub fn State.again(mut s: State, request_id: str, ip_header: str) -> State {
+    let next = State {}
+    if s.headers.is_empty() { return next }
+    for (name, value) in std.mem.replace(mut s.headers, []) {
+        let is_custom = name.starts_with("x-llmgateway-") && name != "x-llmgateway-thinking-type"
+        if is_custom || (name == ip_header && !value.is_empty()) || PASSED.any({ passed => passed == name }) { next.headers.push((name.clone(), value.clone())) }
+    }
+    next.headers.push(("content-type", "application/json"))
+    next.headers.push(("x-request-id", request_id.clone()))
+    next
+}
+
+/// Reads the route before anybody asks for the rules. False when the caller named none.
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(name) = c.dynamic.name.clone() else { return false }
+    if gateway.features.has(r, c, "advanced_routing") {
+        gateway.chat.to(r, mut c, .RouteGraph)
+        gateway.chat.read(mut r, f, gateway.queries.published_route(c.project_id, name), gateway.chat.ROUTE_GRAPH)
+        return true
+    }
+    gateway.chat.refuse(mut c, gateway.dynamic.not_included())
+    gateway.chat.advance(mut r, mut c, f)
+    true
+}
+
+pub fn take_rows(mut c: gateway.chat.Chat, kind: u16, at: u64, rows: std.json.DocNode) {
+    if kind == gateway.chat.ROUTE_GRAPH {
+        let .Some(row) = rows.at(0) else { return }
+        if row.at(2) is .Some(cell) {
+            let version = std.bytes.Bytes.new()
+            gateway.js.push_node(mut version, cell)
+            c.dynamic.version = version.into_str_lossy()
+        }
+        if row.at(3) is .Some(cell) { c.dynamic.graph = .Some(gateway.value.from_node(cell)) }
+        return
+    }
+    if at >= c.dynamic.costed.len() { return }
+    let text = gateway.chat.text_of_rows(rows)
+    if kind == gateway.chat.ROUTE_DISCOUNTS { c.dynamic.costed[at].discounts = text } else { c.dynamic.costed[at].carrier = text }
+}
+
+/// The graph is there, or nobody has published one.
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let asks = if c.dynamic.graph is .Some(graph) { gateway.dynamic.asks_classifier(graph) } else { false }
+    // The classifier is paid with credits whoever pays for the request. In the EU the session is still read.
+    if !asks || !gateway.smart_chat.has_credit(c) || !gateway.smart_chat.may_rate(r, c, false) {
+        settle(mut r, mut c, f)
+        return
+    }
+    let session: Option<gateway.smart_run.Session> = if gateway.routing.session_of(c) is .Some(id) {
+        .Some(gateway.smart_run.Session.of_route(c.organization_id, c.project_id, id, gateway.choice.session_seconds(c)))
+    } else {
+        .None
+    }
+    let request = gateway.smart_chat.request_of(c, 0.0, "auto")
+    gateway.chat.to(r, mut c, .RouteVerdict)
+    gateway.errands.send(mut r, f, .Rate(gateway.smart_run.RouteJob { session, request }))
+}
+
+pub fn take_rating(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move rating: gateway.smart.Rating) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.dynamic.verdict = rating.verdict.clone()
+    settle(mut r, mut c, f)
+    // What the walk itself refuses comes before the classifier's row is written, so it still gets one of its own.
+    if !(c.step is .Refused) { c.smart.is_logged = rating.is_logged }
+}
+
+/// Walks the graph and turns the request into one for the model at its end.
+priv fn settle(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    walk(r, mut c, f)
+    let own: Option<(str, str)> = if r.catalogue.smart is .Some(kind) { gateway.dynamic.custom_target(r.catalogue, kind.reserved_names, c.dynamic.model) } else { .None }
+    if c.refusal is .None && own is .Some(_) {
+        if r.cfg.is_eu {
+            gateway.chat.refuse(mut c, gateway.eu.no_deployment(c.dynamic.model))
+        } else if gateway.options.is_free_only(c) {
+            gateway.chat.refuse(mut c, not_free(c))
+        }
+    }
+    if c.refusal is .Some(_) {
+        gateway.chat.advance(mut r, mut c, f)
+        return
+    }
+    ask_costs(mut r, mut c, f)
+    if own is .Some(pair) {
+        let (provider, model) = pair.clone()
+        c.choice.auto = false
+        gateway.custom.turn_to(mut r, mut c, f, provider, model)
+    }
+    gateway.chat.ask_rules(mut r, mut c, f)
+}
+
+priv fn walk(r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+    let name: str = c.dynamic.name.clone() ?? ""
+    let .Some(graph) = c.dynamic.graph.clone() else {
+        refuse(mut c, 404, "Dynamic route \"$name\" not found, disabled, or has no published version")
+        return
+    }
+    let most: u64 = if r.catalogue.smart is .Some(kind) { kind.most_hops } else { 0 }
+    match gateway.dynamic.walk(graph, facts_of(r, c, f), most) {
+        .Broken(why) => refuse(mut c, 400, "Dynamic route \"$name\" evaluation failed: $why"),
+        .End => refuse(mut c, 400, "Dynamic route \"$name\" ended without resolving to a model"),
+        .Model { model, providers, path } => {
+            c.dynamic.model = model.clone()
+            c.dynamic.providers = providers.clone()
+            c.dynamic.path = path.clone()
+        },
+    }
+}
+
+priv fn refuse(mut c: gateway.chat.Chat, status: u16, message: str) { gateway.chat.refuse(mut c, gateway.auth.Refusal { status, message: message.clone() }) }
+
+priv fn facts_of(r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) -> gateway.dynamic.Facts {
+    let conn = r.flights[f].conn
+    let body: gateway.value.Value = if conn != gateway.server.NONE {
+        (try gateway.value.parse(gateway.chat.body_of(r.conns[conn], c))).ok() ?? .Null
+    } else {
+        (try gateway.value.parse(gateway.chat.body_in(r.flights[f].asked, c))).ok() ?? .Null
+    }
+    gateway.dynamic.Facts {
+        body,
+        headers: c.dynamic.headers.clone(),
+        organization_id: c.organization_id.clone(),
+        project_id: c.project_id.clone(),
+        api_key_id: c.key_id.clone(),
+        plan: if c.organization is .Some(o) { o.plan.clone() } else { "" },
+        split_key: c.session_id.clone() ?? c.request_id.clone(),
+        verdict: c.dynamic.verdict.clone(),
+    }
+}
+
+/// Asks what each model the graph can end at costs the organization (`getDynamicRouteBaselineCandidates`): the cheapest
+/// deployment that is alive, by its list price.
+priv fn ask_costs(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+    let .Some(graph) = c.dynamic.graph.clone() else { return }
+    let reserved: Vec<str> = if r.catalogue.smart is .Some(kind) { kind.reserved_names.clone() } else { [] }
+    for target in gateway.dynamic.targets(graph) {
+        let (id, providers) = target.clone()
+        if gateway.dynamic.custom_target(r.catalogue, reserved, id) is .Some(_) { continue }
+        let .Some(model) = r.catalogue.position(id) else { continue }
+        if r.catalogue.models[model].is_guest { continue }
+        let .Some(at) = cheapest(r.catalogue.models[model], providers, r.now_ms) else { continue }
+        c.dynamic.costed.push(Costed { model, at })
+        let place = c.dynamic.costed.len() - 1
+        let provider: str = r.catalogue.models[model].providers[at].provider_id.clone()
+        gateway.chat.read(mut r, f, gateway.queries.discounts(c.organization_id, provider, id), gateway.chat.about(gateway.chat.ROUTE_DISCOUNTS, place))
+        gateway.chat.read(mut r, f, gateway.queries.carrier_discounts(c.organization_id, provider, id), gateway.chat.about(gateway.chat.ROUTE_CARRIER, place))
+    }
+}
+
+priv fn cheapest(model: gateway.types.Model, providers: Option<Vec<str>>, now_ms: i64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = 0.0
+    for at in 0..model.providers.len() {
+        let mapping = model.providers[at]
+        if mapping.location is .Some(_) || gateway.choose.is_retired(mapping, now_ms) { continue }
+        if providers is .Some(wanted) && !wanted.contains(mapping.provider_id) { continue }
+        let price = gateway.js.number_of(mapping.input_price ?? "0") + gateway.js.number_of(mapping.output_price ?? "0")
+        if best is .None || price < least {
+            best = .Some(at)
+            least = price
+        }
+    }
+    best
+}
+
+/// Hands what was asked over to the log's comparison.
+pub fn settle_costs(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    for one in std.mem.take(mut c.dynamic.costed) {
+        let provider: str = r.catalogue.models[one.model].providers[one.at].provider_id.clone()
+        let discounts = gateway.chat.rows_of(one.discounts)
+        let carrier = gateway.chat.rows_of(one.carrier)
+        let discount = gateway.discounts.resolve(discounts.root(), carrier.root(), c.organization_id, provider, r.catalogue.models[one.model].id, r.now_ms)
+        c.choice.considered.push(gateway.choice.Considered { model: one.model, at: one.at, discount })
+    }
+}
+
+/// The model the route ended at, as its position in the catalogue, unless it cannot serve a chat of this organization.
+pub fn models(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Vec<u64> {
+    let .Some(at) = r.catalogue.position(c.dynamic.model) else { return [] }
+    let model = r.catalogue.models[at]
+    if model.is_guest || is_stand_in(model.id) || !model.outputs.contains("text") { return [] }
+    if model.plans.enterprise_only && !gateway.features.has(r, c, "enterprise_models") { return [] }
+    if gateway.options.is_free_only(c) && !model.free { return [] }
+    [at]
+}
+
+/// The names that stand for other models.
+priv fn is_stand_in(id: str) -> bool { id == "auto" || id == "smart" || id == "custom" }
+
+/// Why nobody serves the model the route ended at, once it is known that not all of its deployments are retired.
+pub fn nobody(c: gateway.chat.Chat) -> gateway.auth.Refusal {
+    if gateway.options.is_free_only(c) { return not_free(c) }
+    gateway.auth.Refusal { status: 400, message: "${resolved(c)} but no matching provider is currently available for this request" }
+}
+
+priv fn not_free(c: gateway.chat.Chat) -> gateway.auth.Refusal { gateway.auth.Refusal { status: 400, message: "${resolved(c)} which is not available with free_models_only" } }
+
+priv fn resolved(c: gateway.chat.Chat) -> str { "Dynamic route \"${c.dynamic.name ?? ""}\" resolved to model \"${c.dynamic.model}\"" }
+
+/// The refusal of a model whose deployments are all retired.
+pub fn gone(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<gateway.auth.Refusal> {
+    if is_stand_in(c.dynamic.model) { return .None }
+    let at = r.catalogue.position(c.dynamic.model)?
+    let model = r.catalogue.models[at]
+    if !gateway.carriers.is_given_up(r, c, at) || gateway.rivals.prices(c, model.id) { return .None }
+    .Some(gateway.names.logged_retired(r.catalogue, model.id))
+}
+
+/// Notes the way through the graph with what is known of the choice, `routingMetadata.dynamicRoute`.
+pub fn mark(mut c: gateway.chat.Chat) {
+    let .Some(name) = c.dynamic.name.clone() else { return }
+    let json = described(c, name)
+    if std.mem.take(mut c.choice.trace) is .Some(trace) {
+        let marked = trace
+        marked.dynamic_json = .Some(json)
+        c.choice.trace = .Some(marked)
+    }
+}
+
+priv fn described(c: gateway.chat.Chat, name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"name\":")
+    gateway.js.push_str(mut out, name)
+    out.push_str(",\"version\":${c.dynamic.version},\"path\":[")
+    for i in 0..c.dynamic.path.len() {
+        if i > 0 { out.push_byte(',') }
+        gateway.js.push_str(mut out, c.dynamic.path[i])
+    }
+    out.push_byte(']')
+    if c.dynamic.verdict is .Some(verdict) {
+        let said: Vec<gateway.value.Field> = [gateway.value.named("kind", .Text("jev"))]
+        for key in ["difficulty", "difficultyScore", "task", "outputType"] { said.push(gateway.value.named(key, gateway.value.or_undefined(gateway.value.get_in(verdict, key)))) }
+        out.push_str(",\"classifier\":")
+        gateway.value.append_json(mut out, .Object(said))
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}

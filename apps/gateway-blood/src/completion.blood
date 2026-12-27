@@ -19,8 +19,12 @@ pub enum Fault {
     Truncated,
     /// One event of a stream is larger than TypeScript keeps in memory.
     Overflow,
-    /// Valid JSON in a shape no provider is known to send, such as a token count that is a text.
+    /// Valid JSON in a shape its API never has, such as a token count that is a text. [[gateway.odd]] puts it straight.
     Unsupported,
+    /// The answer of an image API to a chat. [[gateway.image_answer.read_stray]] reads it.
+    Drawn,
+    /// TypeScript throws over it: the caller is told that something went wrong, and nothing is logged.
+    Thrown,
 }
 
 /// An upstream completion, ready for [[push]]. It keeps the bytes rather than the parsed document,
@@ -53,8 +57,16 @@ pub struct Reply {
     priv has_halves: bool = false,
     priv halved_reasoning: Option<str> = .None,
     priv drops_calls: bool = false,
+    /// Whether the answer says that a refusal came before the text, for an endpoint of the gateway that keeps the order.
+    priv shows_order: bool = false,
     /// Whether the citations are written in OpenAI's form instead of the provider's.
     priv writes_annotations: bool = false,
+    /// Whether citations of the provider's go to the client as they came.
+    priv keeps_annotations: bool = false,
+    /// Citations, as a JSON list, for the message of an answer that has none of its own.
+    pub added_annotations: Option<str> = .None,
+    /// Those of a search the gateway ran, before all others.
+    priv found_annotations: Option<str> = .None,
     /// Counts as reported. What is missing is estimated where the costs are computed.
     pub usage: gateway.types.Usage,
     /// Reasoning tokens as shown and logged: the reported count, else an estimate.
@@ -68,10 +80,16 @@ pub struct Reply {
     /// Images in the answer, and what the log row keeps in place of the text when there are some.
     pub images: u64 = 0,
     pub logged_images: Option<str> = .None,
+    /// Their URLs, until [[gateway.drawing.take_reply]] has brought in those that are links.
+    pub pictures: Vec<str> = [],
     /// What [[heal]] did, for the log.
     pub healing: Option<gateway.heal.Healing> = .None,
     /// Encrypted reasoning that only the credential used can replay, to be pinned to it.
     pub bound_reasoning: Vec<str> = [],
+    /// The signatures of Google's tool calls, to be kept for the next turn.
+    pub signatures: Vec<gateway.google.Signature> = [],
+    /// Those of other answers than the first, kept once the costs are known.
+    pub late_signatures: Vec<gateway.google.Signature> = [],
 }
 
 /// The identifiers a response carries in `metadata`.
@@ -94,6 +112,12 @@ pub struct Meta {
     /// The reasoning effort the caller asked for, and the one sent, if any was.
     pub requested_effort: Option<str> = .None,
     pub used_effort: Option<str> = .None,
+    /// The processing tier the request, or its organization's plan, asked for.
+    pub requested_tier: Option<str> = .None,
+    /// `service_tier` of a whole answer whose provider does not say which tier it served.
+    pub shown_tier: Option<str> = .None,
+    /// Leaves out which request and whose it was.
+    pub is_bare: bool = false,
 }
 
 // ---------------------------------------------------------------------------
@@ -150,7 +174,7 @@ priv fn push_reordered(mut out: std.bytes.Bytes, node: std.json.DocNode) {
     let names: Vec<str> = []
     let values = std.bytes.Bytes.with_capacity(256)
     let spans: Vec<(u64, u64)> = []
-    let places = Map.new<str, u64>()
+    let places = gateway.places.Places {}
     let numbered: Vec<(u64, u64)> = []
     let named: Vec<u64> = []
     let fields = node.fields()
@@ -158,13 +182,13 @@ priv fn push_reordered(mut out: std.bytes.Bytes, node: std.json.DocNode) {
         let from = values.len()
         push_value(mut values, field.value)
         let name = field.key_str()
-        if places.lookup_str(name) is .Some(place) {
+        if places.find(name) is .Some(place) {
             spans[place] = (from, values.len())
             continue
         }
         let place = names.len()
         if array_index(field.key()) is .Some(index) { numbered.push((index, place)) } else { named.push(place) }
-        places.insert(name.clone(), place)
+        places.put(name.clone(), place)
         names.push(move name)
         spans.push((from, values.len()))
     }
@@ -210,14 +234,12 @@ priv const MANY_KEYS: u64 = 32
 
 priv fn repeats_keys(node: std.json.DocNode) -> bool {
     let is_wide = node.len() > MANY_KEYS
-    let known = Map.new<str, bool>()
+    let known = gateway.places.Places {}
     let outer = node.fields()
     let seen: u64 = 0
     while outer.next(node) is .Some(field) {
         if is_wide {
-            let name = field.key_str()
-            if known.contains_str(name) { return true }
-            known.insert(move name, true)
+            if !known.adds(field.key_str()) { return true }
             continue
         }
         let inner = node.fields()
@@ -307,7 +329,7 @@ pub fn count_in(node: std.json.DocNode, key: str, streamed: bool) -> Option<u64>
     .Some(if x < 9_007_199_254_740_991.0 { (x + 0.5).to_u64() } else { 9_007_199_254_740_991 })
 }
 
-priv fn digits_in(text: [u8]) -> Option<u64> {
+pub fn digits_in(text: [u8]) -> Option<u64> {
     if text.len() == 0 || text.len() > 15 { return .None }
     let n: u64 = 0
     for c in text {
@@ -378,7 +400,8 @@ pub fn is_upstream_failure(reason: str) -> bool {
 
 /// The provider whose finish reasons a route's answers carry (`getProviderApiTransport`).
 pub fn transport_of(route: gateway.types.Route) -> view str from { route } {
-    transport(route.mapping.wire, route.provider_id)
+    if route.mapping.is_stray { return route.provider_id }
+    transport(route.mapping.heard(), route.provider_id)
 }
 
 /// [[transport_of]] for what a stream knows of its route.
@@ -388,6 +411,7 @@ pub fn transport(wire: gateway.types.Wire, provider: str) -> view str from { pro
         .Google => "google-vertex",
         .Converse => "aws-bedrock",
         .Responses => "openai",
+        .Agent | .Image => provider,
         // Amazon's plain chat completions are read as OpenAI's.
         .OpenAi => if provider == "aws-bedrock" { "openai" } else { provider },
     }
@@ -464,7 +488,9 @@ pub fn tier_named(name: str) -> Tier {
 }
 
 pub fn tier_in(node: std.json.DocNode) -> Tier {
-    let .Some(tier) = node.get("service_tier") else { return .Silent }
+    if node.get("service_tier") is .Some(tier) && tier.as_str() is .Some(name) { return tier_named(name) }
+    let .Some(response) = node.get("response") else { return .Silent }
+    let .Some(tier) = response.get("service_tier") else { return .Silent }
     let .Some(name) = tier.as_str() else { return .Silent }
     tier_named(name)
 }
@@ -683,7 +709,7 @@ priv fn unfenced(text: str, wants_json: bool) -> Option<str> {
 
 /// `JSON.stringify(JSON.parse(text))`, `None` when it is no JSON.
 priv fn reprinted(text: str) -> Option<str> {
-    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    let doc = std.json.Doc.parse_with(text, STRICT) catch { std.json.Bad { .. } => return .None }
     .Some(printed(doc.root()))
 }
 
@@ -691,8 +717,9 @@ priv fn reprinted(text: str) -> Option<str> {
 // Reading
 // ---------------------------------------------------------------------------
 
-/// Refuses half a surrogate pair, which JavaScript would keep and Blood text cannot hold.
-pub const STRICT: std.json.ParseOptions = std.json.ParseOptions { surrogates: .Reject }
+/// Refuses half a surrogate pair, which JavaScript would keep and Blood text cannot hold. A request may nest 256 levels
+/// deep, and what is made of it a few more.
+pub const STRICT: std.json.ParseOptions = std.json.ParseOptions { max_depth: 512, surrogates: .Reject }
 
 /// What reading depends on besides the provider.
 @derive(Copy)
@@ -701,6 +728,12 @@ priv struct Asked {
     /// The model whose calls right after a tool's answer are taken out again.
     takes_back_from: Option<view str> = .None,
     now_ms: i64 = 0,
+    /// Whether an `error` in the answer makes it one.
+    knows_errors: bool = true,
+    /// Whether pictures where an image API puts them count.
+    knows_drawings: bool = false,
+    /// Whether searches count that only the usage shows.
+    proves_searches: bool = false,
 }
 
 /// Reads the body of a 2xx answer to a request that asked for no stream, whatever API it comes from.
@@ -709,8 +742,9 @@ priv struct Asked {
 /// A fault means that it is no answer: [[rejection]] has TypeScript's words for it, and it is not tried
 /// again. An answer that is empty or that ended in failure is read like any other; [[judge]] tells.
 pub fn read_answer(body: [u8], req: gateway.types.ChatRequest, route: gateway.types.Route, now_ms: i64, seed: u64 = 0) -> Reply fails { Fault } {
-    if !(route.mapping.wire is .OpenAi) {
-        let reply = read_translated(body, route, now_ms, seed)?
+    if !(route.mapping.heard() is .OpenAi) {
+        let reply = read_translated(body, route, now_ms, seed, false, req.caller, req.has_images)?
+        reply.shows_order = req.caller != .Client
         if should_heal(req, route) { heal(mut reply) }
         return move reply
     }
@@ -719,14 +753,102 @@ pub fn read_answer(body: [u8], req: gateway.types.ChatRequest, route: gateway.ty
         wants_json: asks_for_json(req)
         takes_back_from: if traits.takes_back_calls && ends_with_tool(req.messages_json) { .Some(route.mapping.external_id) } else { .None }
         now_ms
+        knows_drawings: true
+        proves_searches: gateway.search.needs_proof(req, route.mapping.search)
     }
-    let reply = read_body(body, traits, asked)?
+    let reply = read_chat(body, traits, asked, route, req.has_images)?
     if should_heal(req, route) { heal(mut reply) }
     reply
 }
 
+priv fn read_chat(body: [u8], traits: gateway.types.Traits, asked: Asked, route: gateway.types.Route, is_edit: bool) -> Reply fails { Fault } {
+    read_body(body, traits, asked) catch {
+        fault => match fault {
+            .Unsupported => read_response(body, route, asked.now_ms, is_edit)?,
+            .Drawn => {
+                // Over another API only [[gateway.drawing.stray_of]] looks for pictures.
+                let is_own = route.mapping.blind is .No
+                if is_own && gateway.image_answer.is_drawn(body, route.provider_id) { fail .Drawn }
+                let reply = read_chat(body, traits, Asked { knows_drawings: false, ..asked }, route, is_edit)?
+                if is_own && gateway.image_answer.is_stray_frame(body, route.provider_id) {
+                    let doc = gateway.chat.rows_of(std.text.from_utf8_lossy(body))
+                    reply.rebuilt_content = reply.content.clone()
+                    reply.body = rebuilt(reply, doc.root(), asked.now_ms)
+                    reply.built = true
+                }
+                move reply
+            },
+            _ => fail fault,
+        },
+    }
+}
+
+/// An answer of the Responses API to a request of another one. Only for some providers TypeScript makes a chat
+/// completion of all that is in it: others get what they sent, or its text alone.
+pub fn read_response(body: [u8], route: gateway.types.Route, now_ms: i64, is_edit: bool) -> Reply fails { Fault } {
+    let reply = gateway.responses.read_stray(body, route, now_ms, is_edit)?
+    match gateway.image_answer.words_for(route.provider_id) {
+        .Own => return move reply,
+        .None if reply.content is .Some(_) || !reply.pictures.is_empty() => {
+            reply.body = gateway.image_answer.completion(gateway.image_answer.Answer { content: reply.content.clone(), pictures: reply.pictures.clone(), finish_reason: reply.client_reason.clone() }, now_ms)
+        },
+        _ => {
+            reply.body = std.bytes.Bytes.with_capacity(body.len())
+            reply.body.push_bytes(body)
+            reply.built = false
+        },
+    }
+    reply
+}
+
+/// Whether an answer is one of the Responses API, whatever was asked for.
+pub fn has_output(root: std.json.DocNode) -> bool { if root.get("output") is .Some(output) { output.is_array() } else { false } }
+
+
 /// [[read_answer]] without what depends on the request.
 pub fn read(body: [u8], traits: gateway.types.Traits, now_ms: i64 = 0) -> Reply fails { Fault } { read_body(body, traits, Asked { now_ms })? }
+
+/// A chat completion in place of the answer of an image API. TypeScript looks for no `error` in those.
+pub fn read_drawn(body: [u8], traits: gateway.types.Traits, now_ms: i64) -> Reply fails { Fault } { read_body(body, traits, Asked { now_ms, knows_errors: false })? }
+
+/// A chat completion in place of an answer of Bedrock's.
+pub fn read_choices(body: [u8], route: gateway.types.Route, now_ms: i64) -> Reply fails { Fault } {
+    let found = read(body, gateway.types.Traits {
+        reasoning: true
+        reads_first_choice: false
+        rebuilds_without_id: true
+        ignores_images: true
+        reads_sources: false
+        splits_thinking: false
+        ..route.mapping.answers ?? route.traits
+    }, now_ms)?
+    let said = found.rebuilt_content.clone() ?? ""
+    let json = std.bytes.Bytes.with_capacity(body.len() + 512)
+    json.push_str("{\"id\":")
+    push_generated_id(mut json, now_ms)
+    json.push_str(",\"object\":\"chat.completion\",\"created\":")
+    json.push_i64(now_ms / 1000)
+    json.push_str(",\"model\":null,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+    if found.rebuilt_content is .Some(text) { gateway.js.push_str(mut json, text) } else { json.push_str("null") }
+    if found.has_refusal && found.content is .Some(all) {
+        json.push_str(",\"refusal\":")
+        gateway.js.push_str(mut json, all[(if said.is_empty() { 0 } else { said.len() + 2 })..])
+    }
+    if found.reasoning is .Some(text) {
+        json.push_str(",\"reasoning\":")
+        gateway.js.push_str(mut json, text)
+    }
+    if found.tool_calls is .Some(list) {
+        json.push_str(",\"tool_calls\":")
+        json.push_str(list)
+    }
+    json.push_str("},\"finish_reason\":")
+    gateway.js.push_str(mut json, openai_finish_reason(found.finish_reason, "aws-bedrock", found.tool_calls is .Some(_)))
+    json.push_str("}],\"usage\":{}}")
+    let reply = Reply.translated(move json, found.content.clone(), found.reasoning.clone(), found.tool_calls.clone(), found.finish_reason.clone(), found.usage.clone(), gateway.js.utf16_len(body))
+    reply.has_refusal = found.has_refusal
+    reply
+}
 
 /// An answer in another API that has an `error`, which is one if a content filter's.
 pub fn read_blocked(body: [u8], root: std.json.DocNode, traits: gateway.types.Traits, now_ms: i64) -> Reply fails { Fault } {
@@ -737,22 +859,34 @@ pub fn read_blocked(body: [u8], root: std.json.DocNode, traits: gateway.types.Tr
 }
 
 /// An answer in another API than chat completions.
-priv fn read_translated(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_marked: bool = false) -> Reply fails { Fault } {
-    match try gateway.wire.read(body, route, now_ms, seed, is_marked) {
+priv fn read_translated(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_marked: bool, caller: gateway.types.Caller, is_edit: bool) -> Reply fails { Fault } {
+    match try gateway.wire.read(body, route, now_ms, seed, is_marked, caller, is_edit) {
         .Ok(reply) => {
             if !route.mapping.reasoning { answer_with_thought(mut reply) }
             return move reply
         },
-        .Err(fault) => if fault != .Malformed { fail fault },
+        .Err(fault) => {
+            if fault is .Unsupported { return read_odd(body, route, now_ms, seed, is_marked, caller, is_edit)? }
+            if fault != .Malformed { fail fault }
+        },
     }
     if is_marked { fail .Malformed }
-    if repaired(body) is .Some(text) { return read_translated(text, route, now_ms, seed)? }
+    if repaired(body) is .Some(text) { return read_translated(text, route, now_ms, seed, false, caller, is_edit)? }
     if !gateway.heal.is_json(body) || (try std.json.Doc.parse_bytes_with(body, STRICT)).is_ok() { fail .Malformed }
     // JSON that cannot be read has half a character in it, or it nests deeper than Blood reads.
     let marked = gateway.halves.mark(body)
     if (try std.json.Doc.parse_bytes_with(marked, STRICT)).is_err() { fail .Unsupported }
-    let reply = read_translated(marked, route, now_ms, seed, true)?
+    let reply = read_translated(marked, route, now_ms, seed, true, caller, is_edit)?
     join_halves(mut reply, body)
+    reply
+}
+
+/// [[read_translated]] for an answer that is not in the shape of its API.
+priv fn read_odd(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_marked: bool, caller: gateway.types.Caller, is_edit: bool) -> Reply fails { Fault } {
+    let straight = gateway.odd.answer(body, route.mapping.heard()) catch { gateway.odd.Thrown { .. } => fail .Thrown }
+    let reply = gateway.wire.read(straight, route, now_ms, seed, is_marked, caller, is_edit) catch { _ => fail .Thrown }
+    if !route.mapping.reasoning { answer_with_thought(mut reply) }
+    reply.body_length = gateway.js.utf16_len(body)
     reply
 }
 
@@ -775,6 +909,7 @@ priv fn join_halves(mut r: Reply, body: [u8]) {
         r.halved_reasoning = .Some(move text)
     }
     if r.tool_calls is .Some(text) { r.tool_calls = .Some(gateway.halves.joined(text)) }
+    for url in mut r.pictures { url = gateway.halves.joined(url) }
 }
 
 pub fn asks_for_json(req: gateway.types.ChatRequest) -> bool {
@@ -785,8 +920,9 @@ pub fn asks_for_json(req: gateway.types.ChatRequest) -> bool {
 /// `shouldBufferForHealing`).
 pub fn should_heal(req: gateway.types.ChatRequest, route: gateway.types.Route) -> bool {
     if !asks_for_json(req) { return false }
+    if req.plugins.contains("response-healing") { return true }
     if (route.mapping.answers ?? route.traits).heals_json { return true }
-    route.mapping.wire is .Anthropic | .Converse && req.response_format_type == "json_object"
+    route.mapping.heard() is .Anthropic | .Converse && req.response_format_type == "json_object"
 }
 
 /// Repairs the JSON of an answer whose [[should_heal]] says so.
@@ -820,7 +956,7 @@ priv fn repaired(body: [u8]) -> Option<std.bytes.Bytes> {
     .Some(move out)
 }
 
-priv fn read_body(body: [u8], traits: gateway.types.Traits, asked: Asked) -> Reply fails { Fault } {
+priv fn read_body(body: [u8], traits: gateway.types.Traits, asked: Asked, is_straight: bool = false) -> Reply fails { Fault } {
     let doc = std.json.Doc.parse_bytes_with(body, STRICT) catch {
         std.json.Bad { .. } => {
             if repaired(body) is .Some(text) { return read_body(text, traits, asked)? }
@@ -839,7 +975,7 @@ priv fn read_body(body: [u8], traits: gateway.types.Traits, asked: Asked) -> Rep
         reply.body_length = gateway.js.utf16_len(body)
         return move reply
     }
-    if blocked_answer(root, true, asked.now_ms)? is .Some(json) {
+    if asked.knows_errors && blocked_answer(root, true, asked.now_ms)? is .Some(json) {
         // TypeScript reads what it puts in place of the error as OpenAI's.
         let reply = read_body(json, gateway.types.Traits {
             sums_total_tokens: true
@@ -852,7 +988,15 @@ priv fn read_body(body: [u8], traits: gateway.types.Traits, asked: Asked) -> Rep
         reply.body_length = gateway.js.utf16_len(body)
         return move reply
     }
-    let reply = inspect(root, traits, asked)?
+    let reply = inspect(root, traits, asked) catch {
+        fault => {
+            if !(fault is .Unsupported) || is_straight || has_output(root) { fail fault }
+            let straight = gateway.odd.answer(body, .OpenAi) catch { gateway.odd.Thrown { .. } => fail .Thrown }
+            let reply = read_body(straight, traits, asked, true)?
+            reply.body_length = gateway.js.utf16_len(body)
+            return move reply
+        }
+    }
     if traits.rebuilds_without_id && !is_truthy(root.get("id")) {
         reply.body = rebuilt(reply, root, asked.now_ms)
         reply.built = true
@@ -949,6 +1093,60 @@ pub fn Reply.translated(
     }
 }
 
+/// A reply of which the client gets the provider's own `body`, since nothing in it could be read.
+pub fn Reply.passed_on(body: std.bytes.Bytes, move finish_reason: Option<str>, move usage: gateway.types.Usage, body_length: u64) -> Reply {
+    let bytes = std.bytes.Bytes.with_capacity(body.len())
+    bytes.push_bytes(body)
+    let reply = Reply.translated(move bytes, .None, .None, .None, move finish_reason, move usage, body_length)
+    reply.built = false
+    reply
+}
+
+/// The same reply with other bytes for the client.
+pub fn Reply.with_body(r: Reply, move json: std.bytes.Bytes) -> Reply {
+    let shown = r.clone()
+    shown.body = move json
+    shown
+}
+
+/// The same reply with `text` in place of what it says and of its images, as if a content filter had ended it. How many
+/// images there were still counts.
+pub fn Reply.withheld(r: Reply, text: str) -> Reply {
+    let shown = r.clone()
+    shown.content = .Some(text.clone())
+    shown.new_content = .None
+    shown.logged_images = .None
+    shown.client_reason = .Some("content_filter")
+    let .Object(fields) = gateway.value.parse(r.body) ?? .Null else {
+        // Nobody can take the images out of what cannot be read.
+        shown.body = std.bytes.Bytes.from_vec(std.bytes.of_str("{}"))
+        return shown
+    }
+    let .Some(.List(choices)) = gateway.value.get_in(fields, "choices") else { return shown }
+    let .Some(.Object(first)) = choices.get_view(0) else { return shown }
+    let choice = first.clone()
+    gateway.value.set(mut choice, "finish_reason", .Text("content_filter"))
+    if gateway.value.get_in(first, "message") is .Some(.Object(said)) {
+        let message = said.clone()
+        gateway.value.drop_key(mut message, "images")
+        gateway.value.set(mut message, "content", .Text(text.clone()))
+        gateway.value.set(mut choice, "message", .Object(message))
+    }
+    let list = choices.clone()
+    list[0] = .Object(choice)
+    let whole = fields.clone()
+    gateway.value.set(mut whole, "choices", .List(list))
+    shown.body = gateway.value.to_json(.Object(whole))
+    shown
+}
+
+/// The same reply with these citations, a JSON list that is not empty, before its own.
+pub fn Reply.with_citations(r: Reply, list: str) -> Reply {
+    let shown = r.clone()
+    shown.found_annotations = .Some(list.clone())
+    shown
+}
+
 /// The first choice that ended in failure (`failedChoiceReason`).
 priv fn failed_reason(choices: Option<std.json.DocNode>) -> Option<str> {
     let .Some(list) = choices else { return .None }
@@ -961,28 +1159,20 @@ priv fn failed_reason(choices: Option<std.json.DocNode>) -> Option<str> {
 
 /// Everything about an answer but its bytes.
 priv fn inspect(root: std.json.DocNode, traits: gateway.types.Traits, asked: Asked) -> Reply fails { Fault } {
-    // Images, the Responses API and Google's tiers.
-    if present(root, "data") is .Some(data) && data.is_array() { fail .Unsupported }
-    if is_truthy(root.get("output")) || is_truthy(root.get("usageMetadata")) { fail .Unsupported }
-    if root.get("object") is .Some(kind) && kind.as_str() is .Some("image.chat.completion.chunk") { fail .Unsupported }
-    if traits.reads_sources && is_truthy(root.get("web_search")) { fail .Unsupported }
+    if asked.knows_drawings {
+        if root.get("data") is .Some(data) && data.is_array() { fail .Drawn }
+        if root.get("object") is .Some(kind) && kind.as_str() is .Some("image.chat.completion.chunk") { fail .Drawn }
+    }
+    if !traits.reads_first_choice && has_output(root) { fail .Unsupported }
     let choices = present(root, "choices")
-    if choices is .Some(list) && !list.is_array() {
-        if is_truthy(.Some(list)) { fail .Unsupported }
-        choices = .None
-    }
+    // What is of the wrong type says nothing, and goes to the client as it came.
+    if choices is .Some(list) && !list.is_array() { choices = .None }
     let first: Option<std.json.DocNode> = if choices is .Some(list) { list.at(0) } else { .None }
-    if first is .Some(choice) && !choice.is_object() { fail .Unsupported }
     let message: Option<std.json.DocNode> = if first is .Some(choice) { present(choice, "message") } else { .None }
-    if message is .Some(found) && !found.is_object() {
-        if is_truthy(.Some(found)) { fail .Unsupported }
-        message = .None
-    }
+    if message is .Some(found) && !found.is_object() { message = .None }
     let r = Reply { body: std.bytes.Bytes.new(), content: .None, reasoning: .None, tool_calls: .None, finish_reason: .None, usage: gateway.types.Usage {}, reasoning_tokens: .None, body_length: 0 }
     if traits.reads_service_tier {
-        let tier = tier_in(root)
-        if tier is .Silent && is_truthy(root.get("response")) { fail .Unsupported }
-        r.served_tier = tier.name()
+        r.served_tier = tier_in(root).name()
     }
     if message is .Some(found) { read_calls(mut r, found)? }
     let refusal: Option<str> = .None
@@ -992,10 +1182,16 @@ priv fn inspect(root: std.json.DocNode, traits: gateway.types.Traits, asked: Ask
         refusal = read_all(mut r, list)?
     }
     if message is .Some(found) {
-        if is_truthy(found.get("images")) || (traits.reads_sources && is_truthy(found.get("web_search"))) { fail .Unsupported }
+        if !traits.ignores_images && found.get("images") is .Some(images) {
+            for image in usable_images(images) { r.pictures.push(url_of(image)) }
+            r.images = r.pictures.len()
+        }
         if !traits.reads_first_choice { r.web_searches = count_citations(found)? }
     }
+    if traits.reads_sources { read_sources(mut r, root, message)? }
+    r.keeps_annotations = traits.keeps_annotations
     r.writes_annotations = r.web_searches > 0 && !traits.keeps_annotations
+    if asked.proves_searches { r.web_searches = std.num.max(r.web_searches, gateway.search.reported(root)) }
     if traits.splits_thinking && r.content is .Some(text) && without_thinking(text) is .Some(split) {
         if r.reasoning is .None { r.reasoning = .Some(split.1.clone()) }
         r.new_content = split.0.clone()
@@ -1010,7 +1206,9 @@ priv fn inspect(root: std.json.DocNode, traits: gateway.types.Traits, asked: Ask
     }
     if r.content is .Some("") { r.content = .None }
     if root.get("usage") is .Some(node) && is_truthy(.Some(node)) && !(traits.needs_choices && choices is .None) {
-        r.usage = read_usage(node, traits, false)?
+        // The costs cannot be written into it.
+        if !node.is_object() && !node.is_array() { fail .Thrown }
+        r.usage = if node.is_array() { gateway.types.Usage {} } else { read_usage(node, traits, false)? }
         if traits.sums_total_tokens && r.usage.total_tokens is .None && count(node, "prompt_tokens")? is .Some(prompt) && count(node, "completion_tokens")? is .Some(completion) {
             r.usage.total_tokens = .Some(prompt + completion)
         }
@@ -1019,16 +1217,44 @@ priv fn inspect(root: std.json.DocNode, traits: gateway.types.Traits, asked: Ask
     r
 }
 
+/// More than any provider makes for one request.
+pub const MOST_LINKED_IMAGES: u64 = 16
+
+/// The images of a message that count (`readResponseImages`). A customer's own server writes the list, and each link in
+/// it is fetched, so there is a limit for those.
+pub fn usable_images(images: std.json.DocNode) -> Vec<std.json.DocNode> from { images } {
+    let kept: Vec<std.json.DocNode> = []
+    if !images.is_array() { return kept }
+    let linked: u64 = 0
+    let items = images.elems()
+    while items.next(images) is .Some(image) {
+        let .Some(holder) = image.get("image_url") else { continue }
+        let .Some(url) = holder.get("url") else { continue }
+        let .Some(text) = url.as_str_bytes() else { continue }
+        if !std.bytes.starts_with(text, b"data:") {
+            linked += 1
+            if linked > MOST_LINKED_IMAGES { continue }
+        }
+        kept.push(image)
+    }
+    kept
+}
+
+priv fn url_of(image: std.json.DocNode) -> str {
+    let .Some(holder) = image.get("image_url") else { return "" }
+    let .Some(url) = holder.get("url") else { return "" }
+    url.as_str() ?? ""
+}
+
 priv fn read_calls(mut r: Reply, message: std.json.DocNode) fails { Fault } {
     let .Some(calls) = present(message, "tool_calls") else { return }
-    if !calls.is_array() { fail .Unsupported }
     r.tool_calls = .Some(printed(calls))
-    r.calls_tools = calls.len() > 0
+    r.calls_tools = (calls.is_array() || calls.is_str()) && calls.len() > 0
 }
 
 /// Text and thinking of the first choice, as TypeScript reads them where it knows a provider's habits.
 priv fn read_first(mut r: Reply, message: std.json.DocNode, traits: gateway.types.Traits, asked: Asked) fails { Fault } {
-    r.reasoning = thought_in(message)?
+    r.reasoning = thought_in(message) catch { _ => fail .Thrown }
     let .Some(content) = present(message, "content") else { return }
     if traits.takes_typed_text && content.is_array() {
         let typed = typed_text(content)
@@ -1053,30 +1279,52 @@ priv fn read_first(mut r: Reply, message: std.json.DocNode, traits: gateway.type
 /// a provider may send more.
 priv fn read_all(mut r: Reply, choices: std.json.DocNode) -> Option<str> fails { Fault } {
     let refusal = std.bytes.Bytes.new()
+    // What choices after the first one add, joined once.
+    let more_content = std.bytes.Bytes.new()
+    let more_reasoning = std.bytes.Bytes.new()
     let items = choices.elems()
     while items.next(choices) is .Some(choice) {
-        if !choice.is_object() { fail .Unsupported }
         let .Some(message) = present(choice, "message") else { continue }
         if message.get("content") is .Some(node) && node.as_str() is .Some(text) {
-            if r.content is .Some(earlier) { r.content = .Some("$earlier$text") } else { r.content = .Some(move text) }
+            if r.content.is_some() { more_content.push_str(text) } else { r.content = .Some(move text) }
         }
         // Reasoning that is no text is passed over here.
         if (try thought_in(message)) is .Ok(.Some(text)) && text != "" {
-            if r.reasoning is .Some(earlier) { r.reasoning = .Some("$earlier$text") } else { r.reasoning = .Some(move text) }
+            if r.reasoning.is_some() { more_reasoning.push_str(text) } else { r.reasoning = .Some(move text) }
         }
         if message.get("refusal") is .Some(node) && node.as_str_bytes() is .Some(text) { refusal.push_bytes(text) }
     }
+    if !more_content.is_empty() { r.content = .Some("${r.content ?? ""}${more_content.into_str_lossy()}") }
+    if !more_reasoning.is_empty() { r.reasoning = .Some("${r.reasoning ?? ""}${more_reasoning.into_str_lossy()}") }
     if refusal.is_empty() { .None } else { .Some(refusal.into_str_lossy()) }
+}
+
+/// Reads the pages a search found, which the provider lists beside the answer. However many there are, it was one search.
+priv fn read_sources(mut r: Reply, root: std.json.DocNode, message: Option<std.json.DocNode>) fails { Fault } {
+    let sources = present(root, "web_search")
+    if sources is .None && message is .Some(found) { sources = present(found, "web_search") }
+    let .Some(list) = sources else { return }
+    if !list.is_array() { return }
+    r.web_searches = 1
+    let out = std.bytes.Bytes.new()
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        if item.is_null() { fail .Thrown }
+        gateway.search.push_source(mut out, if present(item, "link") is .Some(link) { .Some(link) } else { present(item, "url") }, item.get("title"))
+    }
+    if out.len() > 0 { r.added_annotations = .Some("[${out.into_str_lossy()}]") }
 }
 
 /// 1 when the message cites a page: TypeScript takes that for one billed search.
 priv fn count_citations(message: std.json.DocNode) -> u64 fails { Fault } {
     let .Some(list) = present(message, "annotations") else { return 0 }
-    if !list.is_array() { fail .Unsupported }
+    if list.is_str() { return 0 }
+    // TypeScript goes through it whatever it is.
+    if !list.is_array() { fail .Thrown }
     let found: u64 = 0
     let items = list.elems()
     while items.next(list) is .Some(item) {
-        if item.is_null() { fail .Unsupported }
+        if item.is_null() { fail .Thrown }
         if is_citation(item) { found = 1 }
     }
     found
@@ -1095,7 +1343,13 @@ priv fn read_reason(mut r: Reply, choices: Option<std.json.DocNode>, traits: gat
     let failed = failed_reason(choices)
     let written: Option<str> = .None
     if choices is .Some(list) && list.at(0) is .Some(first) && present(first, "finish_reason") is .Some(node) {
-        let .Some(text) = node.as_str() else { fail .Unsupported }
+        let .Some(text) = node.as_str() else {
+            // The client gets it as it came.
+            r.finish_reason = .Some(printed(node))
+            r.reason = r.finish_reason.clone()
+            r.raw_reason = r.finish_reason.clone()
+            return
+        }
         written = .Some(move text)
     }
     let reason = written.clone()

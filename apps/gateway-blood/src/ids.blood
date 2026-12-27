@@ -1,7 +1,7 @@
 /// Random identifiers and the `Date` header.
 namespace gateway.ids
 
-priv const ALPHABET: [u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+pub const ALPHABET: [u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 priv const HEX: [u8; 16] = b"0123456789abcdef"
 priv const REFILL: u64 = 4_096
 
@@ -114,6 +114,9 @@ pub fn word(mut e: Entropy) -> u64 needs { std.sys.Random } {
     for _i in 0u64..8 { n = (n << 8) | e.byte().to_u64() }
     n
 }
+
+/// A number from zero up to one, `Math.random`.
+pub fn fraction(mut e: Entropy) -> f64 needs { std.sys.Random } { (word(mut e) >> 11).to_f64() / 9_007_199_254_740_992.0 }
 
 /// The value of 16 hex digits.
 pub fn hex_value(s: str) -> u64 {

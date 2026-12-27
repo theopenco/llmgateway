@@ -1,0 +1,176 @@
+/// Tools that a caller declares inside the input of `/v1/responses`, as a tree of namespaces with freeform
+/// tools in it. Chat completions has neither, so names are flattened (`<namespace>__<tool>`), a freeform tool
+/// becomes a function with one text, and calls are translated back. Mirrors `responses/tools/tool-registry.ts`.
+namespace gateway.respond_tools
+
+/// The namespace of a tool in none. Its tools keep their names.
+priv const DEFAULT_NAMESPACE: str = "functions"
+
+priv const INPUT_HINT: str = "The raw text payload for this tool. Not JSON — pass the content verbatim."
+
+/// What is known about a flat name.
+pub struct Known {
+    pub flat: str,
+    /// Empty for a tool in none.
+    pub space: str,
+    pub is_freeform: bool,
+}
+
+/// The declared tools, sorted by flat name.
+pub struct Registry {
+    pub known: Vec<Known> = [],
+}
+
+pub fn Registry.find(r: Registry, flat: str) -> Option<view Known> from { r } {
+    let from: u64 = 0
+    let to = r.known.len()
+    while from < to {
+        let middle = from + (to - from) / 2
+        match r.known[middle].flat.cmp(flat) {
+            .Equal => return .Some(r.known[middle]),
+            .Less => from = middle + 1,
+            .Greater => to = middle,
+        }
+    }
+    .None
+}
+
+pub fn Registry.is_freeform(r: Registry, flat: str) -> bool { if r.find(flat) is .Some(known) { known.is_freeform } else { false } }
+
+/// Joins a tool's name and its namespace.
+pub fn flat_name(name: str, space: str) -> str { if space.is_empty() || space == DEFAULT_NAMESPACE { name.clone() } else { "${space}__$name" } }
+
+/// What [[lift]] finds in an input.
+pub struct Lifted {
+    pub items: Vec<gateway.value.Value>,
+    /// As function tools of the Responses API, one per name.
+    pub tools: Vec<gateway.value.Value>,
+    pub registry: Registry,
+}
+
+/// Takes the `additional_tools` items out of the input. Of a name declared twice the last one counts, at the
+/// place of the first.
+pub fn lift(move items: Vec<gateway.value.Value>) -> Lifted {
+    let rest: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+    let declared: Vec<(Known, gateway.value.Value)> = []
+    for item in move items {
+        if !is_declaration(item) {
+            rest.push(move item)
+            continue
+        }
+        if gateway.value.get(item, "tools") is .Some(tools) && tools is .List(nodes) { for node in nodes { flatten(node, "", mut declared) } }
+    }
+    let places: Vec<u64> = Vec.with_capacity(declared.len())
+    for at in 0..declared.len() { places.push(at) }
+    places.sort_by { a, b =>
+        let by_name = declared[a].0.flat.cmp(declared[b].0.flat)
+        if by_name == .Equal { a.cmp(b) } else { by_name }
+    }
+    let registry = Registry {}
+    // Where the last declaration of each name goes.
+    let order: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < places.len() {
+        let first = places[at]
+        let space: str = ""
+        let last = first
+        while at < places.len() && declared[places[at]].0.flat == declared[first].0.flat {
+            last = places[at]
+            if !declared[last].0.space.is_empty() { space = declared[last].0.space.clone() }
+            at += 1
+        }
+        registry.known.push(Known { flat: declared[first].0.flat.clone(), space: move space, is_freeform: declared[last].0.is_freeform })
+        order.push((first, last))
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let tools: Vec<gateway.value.Value> = Vec.with_capacity(order.len())
+    for entry in order { tools.push(std.mem.replace(mut declared[entry.1].1, .Undefined)) }
+    Lifted { items: move rest, tools: move tools, registry: move registry }
+}
+
+pub fn is_declaration(item: gateway.value.Value) -> bool {
+    if !gateway.value.says(item, "type", "additional_tools") { return false }
+    if gateway.value.get(item, "tools") is .Some(tools) { tools is .List(_) } else { false }
+}
+
+/// The input was checked, so a tree is never deeper than a request may nest.
+priv fn flatten(node: gateway.value.Value, space: str, mut declared: Vec<(Known, gateway.value.Value)>) {
+    let name: str = if gateway.value.text_at(node, "name") is .Some(text) { text.to_owned() } else { "" }
+    if gateway.value.says(node, "type", "namespace") {
+        let nested = flat_name(name, space)
+        if gateway.value.get(node, "tools") is .Some(tools) && tools is .List(nodes) { for child in nodes { flatten(child, nested, mut declared) } }
+        return
+    }
+    let flat = flat_name(name, space)
+    let is_freeform = gateway.value.says(node, "type", "custom")
+    let tool: Vec<gateway.value.Field> = [
+        gateway.value.named("type", .Text("function")),
+        gateway.value.named("name", .Text(flat.clone())),
+    ]
+    if gateway.value.text_at(node, "description") is .Some(text) && !text.is_empty() { tool.push(gateway.value.named("description", .Text(text.to_owned()))) }
+    if is_freeform {
+        tool.push(gateway.value.named("parameters", freeform_parameters()))
+    } else {
+        if gateway.value.get(node, "parameters") is .Some(schema) { tool.push(gateway.value.named("parameters", schema.to_owned())) }
+        if gateway.value.get(node, "strict") is .Some(strict) { tool.push(gateway.value.named("strict", strict.to_owned())) }
+    }
+    let kept: str = if space == DEFAULT_NAMESPACE { "" } else { space.clone() }
+    declared.push((Known { flat: move flat, space: move kept, is_freeform }, .Object(move tool)))
+}
+
+priv fn freeform_parameters() -> gateway.value.Value {
+    let input: Vec<gateway.value.Field> = [
+        gateway.value.named("type", .Text("string")),
+        gateway.value.named("description", .Text(INPUT_HINT)),
+    ]
+    .Object([
+        gateway.value.named("type", .Text("object")),
+        gateway.value.named("properties", .Object([gateway.value.named("input", .Object(move input))])),
+        gateway.value.named("required", .List([.Text("input")])),
+        gateway.value.named("additionalProperties", .Bool(false)),
+    ])
+}
+
+/// The text a freeform tool was called with. A model that did not write `{"input": "…"}` is taken at its word.
+pub fn freeform_input(arguments: str) -> str {
+    let value = gateway.value.parse_again(arguments) catch { std.json.Bad { .. } => return arguments.clone() }
+    if gateway.value.text_at(value, "input") is .Some(input) { input.to_owned() } else { arguments.clone() }
+}
+
+/// A call of a chat completion.
+pub struct Call {
+    pub id: str,
+    pub call_id: gateway.value.Value,
+    pub extra_content: gateway.value.Value = .Undefined,
+    pub name: gateway.value.Value,
+    pub arguments: gateway.value.Value,
+}
+
+/// The output item for a call, under the name and in the shape the caller declared (`toResponsesToolCallItem`).
+pub fn call_item(registry: Registry, call: Call, is_done: bool) -> gateway.value.Value {
+    let name = call.name.clone()
+    let space: str = ""
+    let is_freeform = false
+    if call.name is .Text(flat) && registry.find(flat) is .Some(known) {
+        is_freeform = known.is_freeform
+        if !known.space.is_empty() {
+            space = known.space.clone()
+            name = .Text(flat[(space.len() + 2)..].clone())
+        }
+    }
+    let item: Vec<gateway.value.Field> = [
+        gateway.value.named("type", .Text(if is_freeform { "custom_tool_call" } else { "function_call" })),
+        gateway.value.named("id", .Text(call.id.clone())),
+        gateway.value.named("call_id", call.call_id.clone()),
+    ]
+    if gateway.value.is_truthy(call.extra_content) { item.push(gateway.value.named("extra_content", call.extra_content.clone())) }
+    item.push(gateway.value.named("name", move name))
+    if !space.is_empty() { item.push(gateway.value.named("namespace", .Text(move space))) }
+    item.push(gateway.value.named("status", .Text(if is_done { "completed" } else { "in_progress" })))
+    if is_freeform {
+        item.push(gateway.value.named("input", if !is_done { .Text("") } else if call.arguments is .Text(text) { .Text(freeform_input(text)) } else { call.arguments.clone() }))
+    } else {
+        item.push(gateway.value.named("arguments", if is_done { call.arguments.clone() } else { .Text("") }))
+    }
+    .Object(move item)
+}

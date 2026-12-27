@@ -76,8 +76,10 @@ const pair = (port, env = {}) => ({
 		port: port + 1,
 		child: start(BLOOD_BIN, [], {
 			GATEWAY_PORT: String(port + 1),
-			GATEWAY_CATALOGUE: `${WT}/apps/gateway-blood/catalogue.json`,
-			GATEWAY_FALLBACK_URL: "http://127.0.0.1:1",
+			GATEWAY_CATALOGUE:
+				process.env.GATEWAY_CATALOGUE ??
+				`${WT}/apps/gateway-blood/catalogue.json`,
+			METRICS_PORT: String(port + 5001),
 			...env,
 		}),
 	},

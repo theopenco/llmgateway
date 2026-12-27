@@ -1,0 +1,83 @@
+/// The metrics page against what `prom-client` prints in the TypeScript gateway, recorded by `golden/process/metrics.mjs`.
+namespace gateway.metrics_tests
+
+@derive(Copy)
+priv struct Unreadable {}
+
+priv fn text(node: std.json.DocNode, key: str) -> str { if node.get(key) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn number(node: std.json.DocNode, key: str) -> Option<f64> { if node.get(key) is .Some(found) { found.as_f64() } else { .None } }
+
+priv fn name_of(text: str) -> gateway.metrics.Name fails { Unreadable } {
+    match text {
+        "managed_key_selections_total" => .KeySelections,
+        "managed_key_selection_degraded_total" => .DegradedSelections,
+        "content_filter_moderation_cache_total" => .ModerationCache,
+        "content_filter_checks_skipped_total" => .SkippedChecks,
+        "gateway_requests_shed_total" => .Shed,
+        "gateway_spend_holds_total" => .Holds,
+        "gateway_spend_hold_releases_total" => .HoldReleases,
+        "gateway_spend_holds_expired_total" => .HoldsExpired,
+        "client_ip_missing_total" => .NoClientIp,
+        "image_hash_images_total" => .Images,
+        "video_hash_videos_total" => .Videos,
+        "image_hash_rows_total" => .ImageRows,
+        "gateway_inflight_requests" => .Inflight,
+        "gateway_spend_holds_active" => .HoldsActive,
+        "image_hash_queue_depth" => .ImageQueue,
+        _ => fail Unreadable {},
+    }
+}
+
+priv fn replay(mut m: gateway.metrics.Registry, event: std.json.DocNode) fails { Unreadable } {
+    match text(event, "kind") {
+        "chat" => m.chat(gateway.metrics.Chat {
+            model: text(event, "model")
+            provider: text(event, "provider")
+            finish_reason: if event.get("finishReason") is .Some(reason) && reason.is_str() { .Some(text(event, "finishReason")) } else { .None }
+            unified: text(event, "unified")
+            streamed: if event.get("streaming") is .Some(flag) { flag.as_bool() ?? false } else { false }
+            duration_ms: number(event, "durationMs") ?? 0.0
+            first_token_ms: number(event, "ttftMs")
+            input: number(event, "inputTokens") ?? 0.0
+            output: number(event, "outputTokens") ?? 0.0
+            reasoning: number(event, "reasoningTokens") ?? 0.0
+            cached: number(event, "cachedTokens") ?? 0.0
+        }),
+        "add" => {
+            let values: str = ""
+            if event.get("values") is .Some(list) { for i in 0..list.len() { if list.at(i) is .Some(value) { values = if i == 0 { value.as_str() ?? "" } else { gateway.metrics.all_of([values, value.as_str() ?? ""]) } } } }
+            m.add(name_of(text(event, "name"))?, values, number(event, "by") ?? 0.0)
+        },
+        "set" => m.set(name_of(text(event, "name"))?, number(event, "value") ?? 0.0),
+        _ => gateway.metrics.note_pool(mut m, gateway.metrics.Pool {
+            open: (number(event, "total") ?? 0.0).to_u64()
+            busy: ((number(event, "total") ?? 0.0) - (number(event, "idle") ?? 0.0)).to_u64()
+            waiting: (number(event, "waiting") ?? 0.0).to_u64()
+            most: (number(event, "max") ?? 0.0).to_u64()
+        }),
+    }
+}
+
+test "the metrics page reads like that of prom-client" {
+    provide { std.sys.SystemFs } {
+        let doc = std.json.Doc.parse_bytes(std.sys.Fs.read("testdata/process-metrics.json")?)?
+        let root = doc.root()
+        assert text(root, "contentType") == gateway.metrics.CONTENT_TYPE
+        let .Some(events) = root.get("events") else { fail Unreadable {} }
+        let .Some(texts) = root.get("texts") else { fail Unreadable {} }
+        let m = gateway.metrics.Registry.new()
+        gateway.metrics.note_pool(mut m, gateway.metrics.Pool { open: 0, busy: 0, waiting: 0, most: 8 })
+        let at: u64 = 0
+        for i in 0..texts.len() {
+            let .Some(look) = texts.at(i) else { fail Unreadable {} }
+            while at < (number(look, "after") ?? 0.0).to_u64() {
+                let .Some(event) = events.at(at) else { fail Unreadable {} }
+                replay(mut m, event)?
+                at += 1
+            }
+            std.test.assert_eq("after $at events", m.text().to_str()?, text(look, "text"))
+        }
+        assert at > 160
+    }
+}

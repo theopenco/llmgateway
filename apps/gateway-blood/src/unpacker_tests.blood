@@ -1,0 +1,162 @@
+namespace gateway.websocket_inflate
+
+/// What comes out of `packed` in pieces, up to its end or its fault.
+priv fn opened(mut m: gateway.robust.Maker, mut u: Unpacker, packed: [u8], mut into: Vec<u8>) -> Option<str> {
+    let from: u64 = 0
+    let is_slow = m.below(3) == 0
+    while from < packed.len() {
+        let to = if is_slow { from + 1 } else { m.piece(packed, from) }
+        match try u.take(packed[from..to], 1_000_000, mut into) {
+            .Err(.Invalid(what)) => return .Some(what.clone()),
+            .Err(.TooLarge) => return .Some("too large"),
+            .Ok(_) => {},
+        }
+        assert u.input.count < 8
+        from = to
+    }
+    .None
+}
+
+priv fn plain_of(mut m: gateway.robust.Maker) -> std.bytes.Bytes {
+    // Far apart, so that it refers to what came long ago.
+    let all = m.bytes(if m.below(20) == 0 { 40_000 } else { 60 })
+    for _ in 0..m.below(6) {
+        all.push_bytes(m.sentence(60, ["data: {\"a\":", "hello ", "}\n\n", "\u{E9}", "0"]))
+        let old = all.clone()
+        if m.flips() { all.push_bytes(old.view_of()[m.below(old.len() + 1)..]) }
+    }
+    all
+}
+
+test "gzip and deflate in pieces come to what they hold" {
+    provide { std.sys.Host } {
+        let m = gateway.robust.maker(600)
+        while m.goes_on() {
+            let plain = plain_of(mut m)
+            let level = m.below(10).to_u8()
+            let out: Vec<u8> = []
+            let packed = std.compress.gzip.compress_level(plain, level)
+            let u = Unpacker.gzip()
+            if m.below(3) == 0 {
+                // A name, a comment and extra bytes in the head, and another member.
+                let named: Vec<u8> = [0x1f, 0x8b, 8, 28, 0, 0, 0, 0, 0, 3, 2, 0, 7, 7, 'a', 0, 'b', 'c', 0]
+                named.push_bytes(packed.view_of()[10..])
+                named.push_bytes(packed)
+                if m.flips() { named.push_bytes("\0stray") }
+                assert opened(mut m, mut u, named, mut out) is .None
+                assert std.bytes.eq(out.view_of()[..plain.len()], plain) && std.bytes.eq(out.view_of()[plain.len()..], plain)
+            } else {
+                assert opened(mut m, mut u, packed, mut out) is .None
+                assert std.bytes.eq(out, plain)
+            }
+            for is_bare in [true, false] {
+                let bytes = if is_bare { std.compress.deflate.deflate_level(plain, level) } else { std.compress.deflate.deflate_zlib(plain) }
+                if is_bare && bytes[0] & 15 == 8 { continue }
+                out.clear()
+                let other = Unpacker.deflate()
+                assert opened(mut m, mut other, bytes, mut out) is .None
+                assert std.bytes.eq(out, plain)
+            }
+        }
+    }
+}
+
+test "packed bodies in pieces come to what Node.js makes of them" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/unpacker.json")?)?
+        let root = doc.root()
+        let m = gateway.robust.maker(4)
+        let cases = root.elems()
+        let read: u64 = 0
+        while cases.next(root) is .Some(one) {
+            let coding = one.get("coding").get()?.as_str().get()?
+            let packed = gateway.js.from_base64(one.get("packed").get()?.as_str_bytes().get()?)
+            for round in 0u64..6 {
+                let coders = gateway.desk.coders_of(coding)
+                let out: Vec<u8> = []
+                let words = ""
+                let from: u64 = 0
+                while from < packed.len() {
+                    let to = if round == 0 { packed.len() } else { std.num.min(from + if round == 1 { 1 } else { 1 + m.below(9 * round) }, packed.len()) }
+                    let got = gateway.desk.decode_piece(mut coders, packed.view_of()[from..to], to == packed.len(), 1_000_000) catch {
+                        gateway.desk.Undecodable { words: said, .. } => {
+                            words = said.clone()
+                            break
+                        }
+                    }
+                    out.push_bytes(got)
+                    from = to
+                }
+                let wanted = if one.get("error") is .Some(why) { why.as_str() ?? "" } else { "" }
+                std.test.assert_eq("${std.text.from_utf8_lossy(one.raw_bytes())} in the way $round", words, wanted)
+                if one.get("plain") is .Some(plain) { assert std.bytes.eq(out, gateway.js.from_base64(plain.as_str_bytes().get()?)) }
+            }
+            read += 1
+        }
+        assert read > 500
+    }
+}
+
+test "damaged data in pieces of any size is what std makes of all of it" {
+    provide { std.sys.Host } {
+        let m = gateway.robust.maker(1_500)
+        let whole: u64 = 0
+        while m.goes_on() {
+            let plain = plain_of(mut m)
+            let packed: Vec<u8> = std.compress.deflate.deflate_level(plain, m.below(10).to_u8())
+            if m.below(4) > 0 { packed = m.torn(packed).view_of().to_vec() }
+            let known = try std.compress.deflate.inflate_consumed(packed, std.compress.deflate.Options { max_out: 1_000_000, max_blocks: std.u64.MAX }, WINDOW)
+            let out: Vec<u8> = []
+            let u = Unpacker { frame: .Bare, stage: .Block }
+            let fault = opened(mut m, mut u, packed, mut out)
+            let is_whole = fault is .None && u.stage is .Over
+            if known is .Ok(all) {
+                assert is_whole && std.bytes.eq(out, all.bytes)
+                whole += 1
+            } else {
+                assert !is_whole
+            }
+        }
+        assert whole > m.rounds / 10
+    }
+}
+
+test "what a server has flushed is there at once" {
+    // zlib of Node.js: "data: 1\n\n" and "data: 2\n\n", each with Z_SYNC_FLUSH behind it.
+    let first = gateway.js.from_base64(b"H4sIAAAAAAAAE0pJLEm0UjDk4gIAAAD//w==")
+    let second = gateway.js.from_base64(b"SgEzjLi4AAAAAP//")
+    let u = Unpacker.gzip()
+    let out: Vec<u8> = []
+    u.take(first, 100, mut out)?
+    assert std.bytes.eq(out, b"data: 1\n\n")
+    out.clear()
+    u.take(second, 100, mut out)?
+    assert std.bytes.eq(out, b"data: 2\n\n")
+}
+
+test "damage is called what zlib calls it, and nothing becomes longer than it may" {
+    let packed = std.compress.gzip.compress("hello hello hello hello")
+    let last = packed.len() - 1
+    for (at, change, words) in [(0u64, 1u8, "incorrect header check"), (last, 1, "incorrect length check"), (last - 5, 1, "incorrect data check"), (10, 6, "invalid block type")] {
+        let bytes = packed.clone()
+        bytes[at] = bytes[at] ^ change
+        if at == 10 { bytes[at] = bytes[at] | 6 }
+        let out: Vec<u8> = []
+        let u = Unpacker.gzip()
+        let got = try u.take(bytes, 100, mut out)
+        assert got is .Err(.Invalid(what)) && what == words
+    }
+    let out: Vec<u8> = []
+    let short = Unpacker.gzip()
+    assert (try short.take(packed, 22, mut out)) is .Err(.TooLarge)
+    assert out.is_empty()
+    let enough = Unpacker.gzip()
+    enough.take(packed, 23, mut out)?
+    assert out.len() == 23
+    // A head without an end.
+    let head: Vec<u8> = [0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 3]
+    let u = Unpacker.gzip()
+    u.take(head, 100, mut out)?
+    let name: Vec<u8> = Vec.filled(5_000, 'a')
+    assert (try u.take(name, 100, mut out)) is .Err(.Invalid(_))
+}

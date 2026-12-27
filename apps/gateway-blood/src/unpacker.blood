@@ -1,0 +1,249 @@
+/// Opens gzip and deflate that come in pieces. Whatever a piece makes known is handed out at once, since it may be an event
+/// somebody waits for, and nothing is read twice: `std.compress` either keeps the last bytes to itself or begins anew.
+/// Faults read as zlib's do. Data that ends too early is as long as it is, as undici has it.
+namespace gateway.websocket_inflate
+
+priv enum Frame {
+    Gzip,
+    /// With the frame of zlib, or bare as some servers have it: the first byte tells.
+    Deflate,
+    Bare,
+}
+
+priv enum Stage {
+    Head,
+    Block,
+    /// So many bytes come as they are.
+    Stored(u64),
+    Codes,
+    Tail,
+    Over,
+}
+
+/// Names and comments in the head of a file. Nobody sends more.
+priv const MOST_HEAD: u64 = 4_096
+
+/// What zlib says when the data was packed with a dictionary, which nobody has agreed on.
+pub const NO_DICTIONARY: str = "Missing dictionary"
+
+pub struct Unpacker {
+    frame: Frame,
+    stage: Stage = .Head,
+    input: Input = Input { data: std.bytes.Bytes.new() },
+    /// What came out last, which the next bytes may refer to.
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The codes of the block, and the usual ones once they were needed.
+    codes: Vec<(Codes, Codes)> = [],
+    usual: Vec<(Codes, Codes)> = [],
+    is_last: bool = false,
+    has_member: bool = false,
+    /// The checksum of what came out, up to `summed` in `out`, and how much that was.
+    sum: u32 = 0,
+    summed: u64 = 0,
+    length: u64 = 0,
+    /// Where the data begins that may be referred to.
+    base: u64 = 0,
+}
+
+pub fn Unpacker.gzip() -> Unpacker { Unpacker { frame: .Gzip } }
+
+pub fn Unpacker.deflate() -> Unpacker { Unpacker { frame: .Deflate } }
+
+/// Appends to `into` what `piece` makes known, `most` bytes at the most.
+pub fn Unpacker.take(mut u: Unpacker, piece: [u8], most: u64, mut into: Vec<u8>) fails { Fault } {
+    if u.stage is .Over { return }
+    u.input.data.push_bytes(piece)
+    let start = u.out.len()
+    let limit = start.saturating_add(most)
+    while u.step(limit)? {}
+    u.sum_up()
+    into.push_bytes(u.out.view_of()[start..])
+    unread(mut u.input)
+    let used = u.input.at
+    u.input.data.consume(used)
+    u.input.at = 0
+    if u.out.len() > 2 * WINDOW {
+        u.base = u.base.saturating_sub(u.out.len() - WINDOW)
+        u.out.consume(u.out.len() - WINDOW)
+        u.summed = WINDOW
+    }
+}
+
+/// Goes on to the next part. False when there are not enough bytes for it.
+priv fn Unpacker.step(mut u: Unpacker, limit: u64) -> bool fails { Fault } {
+    match u.stage {
+        .Head => u.head()?,
+        .Block => {
+            let mark = place_of(u.input)
+            let began = try u.block()
+            if began is .Err(why) {
+                if !is_short(why) { fail why }
+                go_back(mut u.input, mark)
+                return false
+            }
+            true
+        },
+        .Stored(left) => {
+            let n = std.num.min(left, u.input.data.len() - u.input.at)
+            if n > limit - u.out.len() { fail .TooLarge }
+            u.out.push_bytes(u.input.data.view_of()[u.input.at..(u.input.at + n)])
+            u.input.at += n
+            u.stage = if n < left { .Stored(left - n) } else if u.is_last { .Tail } else { .Block }
+            n == left
+        },
+        .Codes => {
+            // Nothing takes more than 48 bits, so that far from the end there is no need to remember where it began.
+            while u.input.data.len() - u.input.at >= 8 {
+                if !symbol(mut u.input, mut u.out, u.base, limit, u.codes[0].0, u.codes[0].1)? { continue }
+                u.stage = if u.is_last { .Tail } else { .Block }
+                return true
+            }
+            let mark = place_of(u.input)
+            match try symbol(mut u.input, mut u.out, u.base, limit, u.codes[0].0, u.codes[0].1) {
+                .Ok(is_end) => {
+                    if is_end { u.stage = if u.is_last { .Tail } else { .Block } }
+                    true
+                },
+                .Err(why) => {
+                    if !is_short(why) { fail why }
+                    go_back(mut u.input, mark)
+                    false
+                },
+            }
+        },
+        .Tail => u.tail()?,
+        .Over => {
+            u.input.at = u.input.data.len()
+            u.input.count = 0
+            u.input.bits = 0
+            false
+        },
+    }
+}
+
+priv fn bad_head() -> Fault { .Invalid("incorrect header check") }
+
+priv fn Unpacker.head(mut u: Unpacker) -> bool fails { Fault } {
+    let rest = u.input.data.view_of()[u.input.at..]
+    if rest.len() == 0 { return false }
+    if u.frame is .Deflate {
+        if rest[0] & 0x0f != 8 {
+            u.frame = .Bare
+        } else {
+            if rest.len() < 2 { return false }
+            if std.bytes.load_u16_be(rest, 0) % 31 != 0 { fail bad_head() }
+            if rest[0] >> 4 > 7 { fail .Invalid("invalid window size") }
+            if rest[1] & 0x20 != 0 { fail .Invalid(NO_DICTIONARY.clone()) }
+            u.input.at += 2
+        }
+        u.sum = 1
+        u.stage = .Block
+        return true
+    }
+    // Node.js takes zeros behind a member for padding, and anything else for the next one.
+    if u.has_member && rest[0] == 0 {
+        u.stage = .Over
+        return true
+    }
+    if rest.len() < 2 { return false }
+    if rest[0] != 0x1f || rest[1] != 0x8b { fail bad_head() }
+    if rest.len() < 4 { return false }
+    if rest[2] != 8 { fail .Invalid("unknown compression method") }
+    if rest[3] & 0xe0 != 0 { fail .Invalid("unknown header flags set") }
+    if rest.len() < 12 && (rest.len() < 10 || rest[3] & 4 != 0) { return false }
+    let extra: u64 = if rest[3] & 4 != 0 { 2 + std.bytes.load_u16_le(rest, 10).to_u64() } else { 0 }
+    let at = 10 + extra
+    // The name of a file and a comment, each up to a zero.
+    for flag in [8u8, 16] { if rest[3] & flag != 0 { at = std.bytes.find_byte(rest, std.num.min(at, rest.len()), rest.len(), 0) + 1 } }
+    if rest[3] & 2 != 0 { at += 2 }
+    if at > rest.len() {
+        if rest.len() > MOST_HEAD + extra { fail bad_head() }
+        return false
+    }
+    if rest[3] & 2 != 0 && std.bytes.load_u16_le(rest, at - 2).to_u32() != std.hash.crc32(rest[..(at - 2)]) & 0xffff { fail .Invalid("header crc mismatch") }
+    u.input.at += at
+    u.sum = 0
+    u.length = 0
+    u.base = u.out.len()
+    u.stage = .Block
+    true
+}
+
+/// The beginning of a block.
+priv fn Unpacker.block(mut u: Unpacker) fails { Fault } {
+    u.is_last = take(mut u.input, 1)? == 1
+    let kind = take(mut u.input, 2)?
+    if kind == 0 {
+        let odd = u.input.count & 7
+        let _ = take(mut u.input, odd)?
+        let length = take(mut u.input, 16)?
+        if length != (take(mut u.input, 16)? ^ 0xffff) { fail .Invalid("invalid stored block lengths") }
+        unread(mut u.input)
+        u.stage = .Stored(length)
+        return
+    }
+    if kind == 3 { fail .Invalid("invalid block type") }
+    if kind == 1 && u.usual.is_empty() { u.usual.push(usual_codes()) }
+    let codes = if kind == 1 { u.usual[0] } else { read_codes(mut u.input)? }
+    u.codes.clear()
+    u.codes.push(codes)
+    u.stage = .Codes
+}
+
+/// The checksum behind the data.
+priv fn Unpacker.tail(mut u: Unpacker) -> bool fails { Fault } {
+    let odd = u.input.count & 7
+    u.input.bits = u.input.bits >> odd
+    u.input.count -= odd
+    unread(mut u.input)
+    if u.frame is .Bare {
+        u.stage = .Over
+        return true
+    }
+    let size: u64 = if u.frame is .Gzip { 8 } else { 4 }
+    if u.input.data.len() - u.input.at < size { return false }
+    u.sum_up()
+    let given = u.input.data.view_of()[u.input.at..(u.input.at + size)]
+    let wanted = if size == 8 { std.bytes.load_u32_le(given, 0) } else { std.bytes.load_u32_be(given, 0) }
+    if wanted != u.sum { fail .Invalid("incorrect data check") }
+    if size == 8 && std.bytes.load_u32_le(given, 4) != u.length.to_u32() { fail .Invalid("incorrect length check") }
+    u.input.at += size
+    u.has_member = true
+    u.stage = if size == 8 { .Head } else { .Over }
+    true
+}
+
+priv fn Unpacker.sum_up(mut u: Unpacker) {
+    let news = u.out.view_of()[u.summed..]
+    match u.frame {
+        .Gzip => u.sum = std.hash.crc32_from(u.sum, news),
+        .Deflate => u.sum = std.compress.deflate.adler32_from(u.sum, news),
+        .Bare => {},
+    }
+    u.length += news.len()
+    u.summed = u.out.len()
+}
+
+/// Where reading stands.
+priv struct Place {
+    at: u64,
+    bits: u64,
+    count: u64,
+}
+
+priv fn place_of(input: Input) -> Place { Place { at: input.at, bits: input.bits, count: input.count } }
+
+priv fn go_back(mut input: Input, to: Place) {
+    input.at = to.at
+    input.bits = to.bits
+    input.count = to.count
+}
+
+/// Gives whole bytes back that were taken ahead.
+priv fn unread(mut input: Input) {
+    input.at -= input.count >> 3
+    input.count = input.count & 7
+    input.bits = input.bits & ((1u64 << input.count) - 1)
+}
+
+priv fn is_short(why: Fault) -> bool { if why is .Invalid(what) { what == TOO_SHORT } else { false } }

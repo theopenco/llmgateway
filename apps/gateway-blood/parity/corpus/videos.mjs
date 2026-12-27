@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { cut, dropBeforeHeaders, reply } from "../lib/answers.mjs";
 import { casesWith, fill, headersFor, nextTenant } from "../lib/cases.mjs";
 import { encodeRequest } from "../lib/client.mjs";
+import { takeViolations } from "../lib/policies-seed.mjs";
 import { orgId, upsert } from "../lib/seed.mjs";
 import { sleep, WORKTREE } from "../lib/stack.mjs";
 
@@ -25,7 +26,7 @@ const VALIDATORS = {
 };
 
 /** Answers like a file server: the whole file, a range of it, or 416. */
-function file(bytes = VIDEO, { type = "video/mp4" } = {}) {
+export function file(bytes = VIDEO, { type = "video/mp4" } = {}) {
 	return ({ req, res }) => {
 		const all = {
 			...(type && { "content-type": type }),
@@ -119,9 +120,9 @@ async function managedKey({ provider, config = {} }) {
 /**
  * One download. `job` are columns of its row in `video_job`, or null for a video that does not exist.
  * `managed` describes the platform's stored key that created it, given the port of the provider.
- * `prepare` changes Redis before every run.
+ * `prepare` changes Redis before every run. `filter` are the settings of the content filter while it lasts.
  */
-function video(
+export function video(
 	name,
 	{
 		tenant = nextTenant(),
@@ -130,10 +131,18 @@ function video(
 		logged = true,
 		headers,
 		query = "",
+		method = "GET",
+		/** Of the job and its log row. */
+		path = (id) => `/v1/videos/${id}/content`,
 		steps = [{ expect: 1 }],
 		upstream = file(),
 		env = "openai",
 		prepare,
+		filter,
+		/** What else the request has changed in the database. */
+		found = () => [],
+		/** Makes the database ready before that. */
+		ready = () => {},
 		...rest
 	} = {},
 ) {
@@ -146,25 +155,42 @@ function video(
 		api_key_id: `parity-key-${tenant}`,
 	};
 	const write = encodeRequest({
-		method: "GET",
-		path: `/v1/videos/${id}/content${query}`,
+		method,
+		path: `${path(id, logId)}${query}`,
 		headers: headersFor(tenant, undefined, headers),
 	});
 	const remove = async (database) => {
 		await database.query("delete from video_job where id = $1", [id]);
 		await database.query("delete from log where id = $1", [logId]);
 		await database.query("delete from provider_key where id = $1", [MANAGED]);
+		if (filter) {
+			await database.query(
+				"delete from system_setting where id = 'content_filter'",
+			);
+		}
 	};
 	add(`video/${name}`, {
 		tenant,
 		env,
 		upstream,
-		methods: ["GET", "GET"],
-		steps: [{ write }, ...steps.map((step) => (step.again ? { write } : step))],
+		methods: [method, method],
+		steps: [
+			{ write },
+			...steps.map((step) =>
+				step.again ? { write } : step.beside ? { beside: write, method } : step,
+			),
+		],
 		logsNothing: true,
 		before: async (redis, database, port) => {
-			await prepare?.(redis);
+			await prepare?.(redis, { id, logId });
+			await ready(database);
 			await remove(database);
+			if (filter) {
+				await database.query(
+					"insert into system_setting (id, enabled, value) values ('content_filter', true, $1)",
+					[JSON.stringify(filter)],
+				);
+			}
 			if (managed) {
 				await database.query(
 					upsert("provider_key", await managedKey(managed(port))),
@@ -226,8 +252,13 @@ function video(
 				from log where id = $1`,
 				[logId],
 			);
+			const more = await found(database);
 			await remove(database);
-			return rows;
+			return [
+				...rows,
+				...(await takeViolations(database, orgId(tenant))),
+				...more,
+			];
 		},
 		...rest,
 	});

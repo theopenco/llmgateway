@@ -1,8 +1,8 @@
 /// JSON Schemas rewritten for Google, which takes only part of the standard in each place a schema can
 /// stand. Mirrors the schema functions at the top and the end of `prepare-request-body.ts`.
 ///
-/// A result of `None` means that only TypeScript handles the schema: its references multiply beyond
-/// reason, or it holds something JavaScript turns into text in a way of its own.
+/// A result of `None` means that TypeScript comes to grief over the schema: its references multiply beyond reason, or
+/// one of them is no text.
 namespace gateway.schema
 
 /// A JSON value that can be changed, which a parsed document cannot.
@@ -21,26 +21,29 @@ pub struct Field {
     pub value: Value,
 }
 
-/// Values a rewritten schema may hold. References are written out in place, so a small schema can
+/// Values a rewritten schema may hold beside its own. References are written out in place, so a small schema can
 /// describe an enormous one.
-priv const MAX_VALUES: u64 = 200_000
+priv const MAX_VALUES: u64 = 1_000_000
 
 /// Levels of references and nesting followed.
-priv const MAX_LEVELS: u64 = 400
+priv const MAX_LEVELS: u64 = 1000
 
 /// One pass over a schema.
 priv struct Walk {
     /// The references being written out, outermost first.
     seen: Vec<str> = [],
-    left: u64 = MAX_VALUES,
+    left: u64,
     level: u64 = 0,
-    foreign: bool = false,
+    failed: bool = false,
 }
+
+/// No value is shorter than a byte.
+priv fn Walk.over(root: std.json.DocNode) -> Walk { Walk { left: MAX_VALUES + root.raw_bytes().len() } }
 
 /// Counts one more value. False when the walk has to stop.
 priv fn enter(mut w: Walk) -> bool {
-    if w.left == 0 || w.level > MAX_LEVELS { w.foreign = true }
-    if w.foreign { return false }
+    if w.left == 0 || w.level > MAX_LEVELS { w.failed = true }
+    if w.failed { return false }
     w.left -= 1
     true
 }
@@ -66,8 +69,40 @@ priv fn copy(node: std.json.DocNode, mut w: Walk) -> Value {
         .Object => {
             let fields: Vec<Field> = []
             let pairs = node.fields()
-            while pairs.next(node) is .Some(pair) { set(mut fields, pair.key_str(), copy(pair.value, mut w)) }
+            while pairs.next(node) is .Some(pair) { fields.push(Field { key: pair.key_str(), value: copy(pair.value, mut w) }) }
             .Object(move fields)
+        },
+    }
+}
+
+/// `object[key] = value` for a key the object does not have yet. This one sets no property in JavaScript, which keeps
+/// it only in an object that is copied as a whole.
+priv fn add(mut fields: Vec<Field>, move key: str, move value: Value) { if key != "__proto__" { fields.push(Field { key: move key, value: move value }) } }
+
+/// `Object.entries(text)`: its letters by their places.
+priv fn letters_of(text: str, mut w: Walk) -> Vec<Field> {
+    let fields: Vec<Field> = []
+    for unit in gateway.halves.units(text) { if enter(mut w) { fields.push(Field { key: "${fields.len()}", value: .Text(unit.clone()) }) } }
+    fields
+}
+
+/// `String(value)`.
+priv fn text_of(value: Value) -> str {
+    match value {
+        .Text(text) => text.clone(),
+        .List(items) => {
+            let out: str = ""
+            for at in 0..items.len() {
+                if at > 0 { out.push(",") }
+                if !(items[at] is .Null) { out.push(text_of(items[at])) }
+            }
+            out
+        },
+        .Object(_) => "[object Object]",
+        .Null | .Bool(_) | .Number(_) => {
+            let out = std.bytes.Bytes.with_capacity(24)
+            push(mut out, value)
+            out.into_str_lossy()
         },
     }
 }
@@ -115,7 +150,8 @@ pub fn push(mut out: std.bytes.Bytes, value: Value) {
         .Null => out.push_str("null"),
         .Bool(on) => out.push_str(if on { "true" } else { "false" }),
         .Number(x) => gateway.js.push_number(mut out, x),
-        .Text(text) => gateway.js.push_str(mut out, text),
+        // Half a character on its own, which may be one of [[letters_of]].
+        .Text(text) => if text.len() == 4 && gateway.halves.has_stand_ins(text) { gateway.value.append_json(mut out, .Text(text.clone())) } else { gateway.js.push_str(mut out, text) },
         .List(items) => {
             out.push_byte('[')
             for at in 0..items.len() {
@@ -230,10 +266,12 @@ priv fn expand(root: std.json.DocNode, ref: str, of: Use, mut w: Walk) -> Option
     let stop = segment_end(ref, 2)
     let first = segment(ref, 2, stop)
     if of == .Answer && gateway.completion.present(root, first) is .Some(node) { return expand_at(root, node, ref, stop, of, mut w) }
+    if of == .Answer && first == "__proto__" && stop >= ref.len() { return .Some([]) }
     if first != "$$defs" && first != "definitions" { return .None }
     let defs = gateway.completion.present(root, "$$defs")
     if defs is .None { defs = gateway.completion.present(root, "definitions") }
-    let .Some(node) = defs else { return .None }
+    // TypeScript has no definitions then, but an object for them.
+    let .Some(node) = defs else { return if stop >= ref.len() { .Some([]) } else { .None } }
     expand_at(root, node, ref, stop, of, mut w)
 }
 
@@ -243,7 +281,8 @@ priv fn expand_at(root: std.json.DocNode, node: std.json.DocNode, ref: str, at: 
     let stop = segment_end(ref, at + 1)
     let name = segment(ref, at + 1, stop)
     let next = if node.is_object() { node.get(name) } else { node.at(array_index(name) ?? node.len()) }
-    let .Some(found) = next else { return .None }
+    // Every object in JavaScript has a prototype, an empty object to a schema.
+    let .Some(found) = next else { return if name == "__proto__" && stop >= ref.len() && is_object_like(node) { .Some([]) } else { .None } }
     expand_at(root, found, ref, stop, of, mut w)
 }
 
@@ -279,9 +318,21 @@ priv const GOOGLE_KEYS: [str; 16] = [
 
 /// A tool's parameters with nothing in them Google's parser refuses (`stripUnsupportedSchemaProperties`).
 pub fn tool_parameters(root: std.json.DocNode) -> Option<Value> {
-    let w = Walk {}
+    let w = Walk.over(root)
     let value = strip(root, root, mut w)
-    if w.foreign { .None } else { .Some(move value) }
+    if w.failed { .None } else { .Some(move value) }
+}
+
+/// Whether `rewrite` fails for the parameters of one of the tools in `json`. Without references it never does.
+pub fn trips(json: str, rewrite: std.json.DocNode -> Option<Value>) -> bool {
+    if !json.contains("\"$$ref\"") { return false }
+    let doc = std.json.Doc.parse_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    let items = root.elems()
+    while items.next(root) is .Some(tool) {
+        if tool.get("function") is .Some(function) && function.get("parameters") is .Some(parameters) && rewrite(parameters) is .None { return true }
+    }
+    false
 }
 
 priv fn strip(root: std.json.DocNode, node: std.json.DocNode, mut w: Walk) -> Value {
@@ -304,8 +355,9 @@ priv fn strip_object(root: std.json.DocNode, node: std.json.DocNode, mut w: Walk
     let fields: Vec<Field> = []
     if !enter(mut w) || !node.is_object() { return fields }
     if gateway.completion.is_truthy(node.get("$$ref")) && node.get("$$ref") is .Some(pointer) {
+        // A `TypeError` in TypeScript.
         let .Some(ref) = pointer.as_str() else {
-            w.foreign = true
+            w.failed = true
             return fields
         }
         // Google knows no references, so a type that contains itself ends in an object of any kind.
@@ -367,7 +419,7 @@ priv fn strip_field(root: std.json.DocNode, pair: std.json.DocField, mut fields:
         // Their names are the caller's own.
         let properties: Vec<Field> = []
         let members = value.fields()
-        while members.next(value) is .Some(member) { set(mut properties, member.key_str(), strip(root, member.value, mut w)) }
+        while members.next(value) is .Some(member) { add(mut properties, member.key_str(), strip(root, member.value, mut w)) }
         set(mut fields, "properties", .Object(move properties))
     } else if pair.key_eq("items") && value.is_array() {
         // Google has one schema for all items.
@@ -407,18 +459,27 @@ priv fn pin(mut fields: Vec<Field>, pinned: std.json.DocNode) {
 priv fn keep_known_required(mut fields: Vec<Field>) {
     let .Some(at) = find(fields, "required") else { return }
     let .Some(declared) = find(fields, "properties") else { return }
-    if !(fields[at].value is .List(_)) { return }
+    let .List(names) = fields[at].value else { return }
+    let .Some(known) = keys_of(fields[declared].value) else { return }
     let kept: Vec<Value> = []
-    if fields[at].value is .List(names) && fields[declared].value is .Object(properties) {
-        for name in names {
-            if name is .Text(text) && find(properties, text) is .Some(_) { kept.push(.Text(text.clone())) }
-        }
-    }
+    for name in names { if name is .Text(text) && (try known.binary_search(text)).is_ok() { kept.push(.Text(text.clone())) } }
     if kept.len() == 0 {
         drop_key(mut fields, "required")
     } else {
         fields[at].value = .List(move kept)
     }
+}
+
+/// `Object.keys(value)` in the order of their bytes, or none for what is no object. Those of a list are its places.
+priv fn keys_of(value: Value) -> Option<Vec<str>> {
+    let keys: Vec<str> = []
+    match value {
+        .Object(fields) => for field in fields { keys.push(field.key.clone()) },
+        .List(items) => for at in 0..items.len() { keys.push("$at") },
+        _ => return .None,
+    }
+    keys.sort()
+    .Some(move keys)
 }
 
 // ---------------------------------------------------------------------------
@@ -430,9 +491,9 @@ priv const BEDROCK_KEYS: [str; 10] = ["type", "description", "properties", "item
 
 /// A tool's parameters as Bedrock's Converse API takes them (`sanitizeBedrockSchema`).
 pub fn bedrock_parameters(root: std.json.DocNode) -> Option<Value> {
-    let w = Walk {}
+    let w = Walk.over(root)
     let value = trim(root, root, mut w)
-    if w.foreign { .None } else { .Some(move value) }
+    if w.failed { .None } else { .Some(move value) }
 }
 
 priv fn trim(root: std.json.DocNode, node: std.json.DocNode, mut w: Walk) -> Value {
@@ -481,14 +542,12 @@ priv fn trim_object(root: std.json.DocNode, node: std.json.DocNode, mut w: Walk)
             // Their names are the caller's own.
             let properties: Vec<Field> = []
             let members = pair.value.fields()
-            while members.next(pair.value) is .Some(member) { set(mut properties, member.key_str(), trim(root, member.value, mut w)) }
+            while members.next(pair.value) is .Some(member) { properties.push(Field { key: member.key_str(), value: trim(root, member.value, mut w) }) }
             set(mut fields, "properties", .Object(move properties))
         } else {
             set(mut fields, pair.key_str(), trim(root, pair.value, mut w))
         }
     }
-    // JavaScript would take the places in a list of properties for their names.
-    if find(fields, "properties") is .Some(at) && fields[at].value is .List(_) { w.foreign = true }
     keep_known_required(mut fields)
     if text_at(fields, "type") is .Some("object") && !is_set(fields, "properties") { set(mut fields, "properties", .Object([])) }
     fields
@@ -500,9 +559,9 @@ priv fn trim_object(root: std.json.DocNode, node: std.json.DocNode, mut w: Walk)
 
 /// The schema of an answer in Google's own schema language (`convertOpenAISchemaToGoogle`).
 pub fn answer_schema(root: std.json.DocNode) -> Option<Value> {
-    let w = Walk {}
+    let w = Walk.over(root)
     let value = convert(root, root, mut w)
-    if w.foreign { .None } else { .Some(move value) }
+    if w.failed { .None } else { .Some(move value) }
 }
 
 priv fn convert(root: std.json.DocNode, node: std.json.DocNode, mut w: Walk) -> Value {
@@ -537,12 +596,13 @@ priv fn convert_object(root: std.json.DocNode, node: std.json.DocNode, mut w: Wa
         let properties: Vec<Field> = []
         if members.is_object() {
             let pairs = members.fields()
-            while pairs.next(members) is .Some(pair) { set(mut properties, pair.key_str(), convert(root, pair.value, mut w)) }
+            while pairs.next(members) is .Some(pair) { add(mut properties, pair.key_str(), convert(root, pair.value, mut w)) }
         } else if members.is_array() {
             // JavaScript names the entries of a list by their index.
-            for at in 0..members.len() { if members.at(at) is .Some(item) { set(mut properties, "$at", convert(root, item, mut w)) } }
-        } else if members.is_str() {
-            w.foreign = true
+            let items = members.elems()
+            while items.next(members) is .Some(item) { add(mut properties, "${properties.len()}", convert(root, item, mut w)) }
+        } else if members.as_str() is .Some(text) {
+            properties = letters_of(text, mut w)
         }
         set(mut fields, "properties", .Object(move properties))
     }
@@ -575,9 +635,7 @@ priv fn convert_type(named: std.json.DocNode, mut fields: Vec<Field>, mut w: Wal
         if name is .Some("") { return }
     }
     let .Some(text) = name else { return }
-    // Outside ASCII an upper case letter can become two.
-    if std.bytes.of_str(text).any({ c => c >= 128 }) { w.foreign = true }
-    set(mut fields, "type", .Text(std.text.ascii_upper_str(text)))
+    set(mut fields, "type", .Text(gateway.upper.upper(text)))
 }
 
 priv fn union_of(node: std.json.DocNode) -> Option<std.json.DocNode> from { node } {
@@ -607,11 +665,14 @@ priv fn convert_union(root: std.json.DocNode, members: std.json.DocNode, mut fie
         return
     }
     for only in converted {
-        // JavaScript would spread a text into its letters.
-        if only is .Text(_) { w.foreign = true }
-        if only is .Object(inner) {
-            for field in inner { if find(fields, field.key) is .None { fields.push(field.clone()) } }
+        // What a schema has itself goes before what the member says. A text is spread into its letters.
+        let more: Vec<Field> = match only {
+            .Object(inner) => inner.clone(),
+            .Text(text) => letters_of(text, mut w),
+            _ => [],
         }
+        let own = fields.len()
+        for field in more { if !(fields.view_of()[..own].any { known => known.key == field.key }) { fields.push(field.clone()) } }
     }
 }
 
@@ -632,8 +693,10 @@ priv fn convert_enum(node: std.json.DocNode, mut fields: Vec<Field>, mut w: Walk
         set(mut fields, "enum", into_list(move members))
         return
     }
-    if is_set(fields, "description") && text_at(fields, "description") is .None { w.foreign = true }
-    describe(mut fields, hint_for(members))
+    // Here even an empty list counts as a description.
+    let hint = hint_for(members)
+    if is_set(fields, "description") && find(fields, "description") is .Some(at) { hint = "${text_of(fields[at].value)} ($hint)" }
+    set(mut fields, "description", .Text(move hint))
 }
 
 // ---------------------------------------------------------------------------
@@ -647,9 +710,9 @@ priv const SCHEMA_MAPS: [str; 3] = ["properties", "$$defs", "definitions"]
 /// The schema of an answer for `responseJsonSchema`, which takes the standard but ignores `allOf` and
 /// `const` (`foldSingleMemberAllOf`, `pinJsonSchemaConst`).
 pub fn standard_schema(root: std.json.DocNode) -> Option<Value> {
-    let w = Walk {}
+    let w = Walk.over(root)
     let folded = fold(root, mut w)
-    if w.foreign { .None } else { .Some(pin_consts(move folded)) }
+    if w.failed { .None } else { .Some(pin_consts(move folded)) }
 }
 
 priv fn fold(node: std.json.DocNode, mut w: Walk) -> Value {
@@ -663,7 +726,7 @@ priv fn fold(node: std.json.DocNode, mut w: Walk) -> Value {
     }
     let fields: Vec<Field> = []
     let pairs = node.fields()
-    while pairs.next(node) is .Some(pair) { set(mut fields, pair.key_str(), fold(pair.value, mut w)) }
+    while pairs.next(node) is .Some(pair) { add(mut fields, pair.key_str(), fold(pair.value, mut w)) }
     let .Some(at) = find(fields, "allOf") else { return .Object(move fields) }
     let member: Vec<Field> = []
     if fields[at].value is .List(members) && members.len() == 1 && members[0] is .Object(only) {

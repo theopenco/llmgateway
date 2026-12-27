@@ -1,0 +1,311 @@
+/// A chat with a search its provider cannot do, so that the gateway searches (`chat.ts`, "The upstream has no native web
+/// search"). A model that calls functions is given one to search with, see [[gateway.search_loop]]. For any other the
+/// gateway searches first and puts what it finds behind the caller's words.
+namespace gateway.search_chat
+
+pub struct State {
+    /// The caller's header lines that the chats of a loop get as well.
+    lines: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The searches this chat pays for.
+    pub bill: Option<gateway.search_loop.Bill> = .None,
+    /// What was found before the model was asked. The client gets it as citations.
+    pub pages: Vec<gateway.web_search.Page> = [],
+    /// What the chats of a loop hold together: in each what the one before had, in the request what the last one has.
+    pub shared: Shared = Shared {},
+}
+
+pub fn State.new() -> State { State {} }
+
+/// Headers of the caller that a chat asked for on its behalf gets (`PASSED_HEADERS` and what goes with them).
+priv const PASSED: [str; 14] = [
+    "x-onboarding-sponsor", "authorization", "x-api-key", "user-agent", "x-source", "http-referer", "x-debug", "x-session-id", "x-session-affinity", "session_id",
+    "session-id", "x-no-fallback", "x-no-cache", "origin",
+]
+priv const THINKING: str = "x-llmgateway-thinking-type"
+
+/// Keeps the header lines a loop may need, because they are gone once the client is. `given` are all of them.
+pub fn keep_headers(mut c: gateway.chat.Chat, given: [u8], client_ip_header: str) {
+    let names: Vec<str> = []
+    let values: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    while at < given.len() {
+        let end = std.bytes.find_byte(given, at, given.len(), '\n')
+        let line = std.bytes.trim_ascii(given[at..end])
+        at = end + 1
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() || colon == 0 { continue }
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(line[..colon]))
+        let is_passed = PASSED.any({ known => known == name }) || name == client_ip_header || (name.starts_with("x-llmgateway-") && (name != THINKING || c.inner is .Some(_)))
+        if !is_passed { continue }
+        let value = std.bytes.trim_ascii(line[(colon + 1)..])
+        if names.find_index({ known => known == name }) is .Some(place) {
+            values[place].push_str(", ")
+            values[place].push_bytes(value)
+            continue
+        }
+        let first = std.bytes.Bytes.new()
+        first.push_bytes(value)
+        names.push(name)
+        values.push(first)
+    }
+    c.search.lines.clear()
+    for i in 0..names.len() {
+        c.search.lines.push_str("${names[i]}: ")
+        c.search.lines.push_bytes(values[i])
+        c.search.lines.push_str("\r\n")
+    }
+}
+
+/// Whether the deployment was named by the gateway and not by the caller, which spares it no limit.
+pub fn is_round(c: gateway.chat.Chat) -> bool { if c.inner is .Some(inner) { inner.round is .Some(_) } else { false } }
+
+/// Whether the messages were past every check on them before, in the chat this one goes on from.
+pub fn follows(c: gateway.chat.Chat) -> bool { if c.inner is .Some(inner) && inner.round is .Some(round) { round.follows } else { false } }
+
+/// The hold of a request several chats are made for, one after the other. The first of them takes it, and each later one may
+/// only raise it.
+pub struct Shared {
+    /// Empty before anything was held.
+    pub field: str = "",
+    pub is_written: bool = false,
+    pub is_judged: bool = false,
+}
+
+/// The flight of the request that has the chat of flight `f` made for it, or `NONE`.
+priv fn asker_of(r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) -> u64 {
+    let conn = r.flights[f].conn
+    if !is_round(c) || conn == gateway.server.NONE { return gateway.server.NONE }
+    let o = r.conns[conn].outer
+    if o == gateway.server.NONE || r.flights[o].chat.is_empty() { gateway.server.NONE } else { o }
+}
+
+/// Tells the request of the hold its chat has taken, for the chats that follow.
+pub fn share_hold(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64, is_written: bool = false) {
+    let o = asker_of(r, c, f)
+    if o == gateway.server.NONE { return }
+    r.flights[o].chat[0].search.shared = Shared {
+        field: c.hold_field.clone()
+        is_written: is_written || c.search.shared.is_written
+        is_judged: c.guest.is_judged
+    }
+}
+
+/// The same for the tier of the organization, which is looked up once.
+pub fn share_tier(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) {
+    let .Some(tier) = c.tier else { return }
+    let o = asker_of(r, c, f)
+    if o != gateway.server.NONE { gateway.chat.know_tier(mut r.flights[o].chat[0], tier) }
+}
+
+/// Begins a chat that others came before.
+pub fn take_round(mut c: gateway.chat.Chat, round: gateway.search_loop.Round) {
+    c.search.bill = round.bill.clone()
+    let .Some(inner) = c.inner else { return }
+    let tier = inner.tier
+    if inner.shared.clone() is .Some(shared) {
+        gateway.sessions.note_judged(mut c, shared.is_judged)
+        c.search.shared = shared
+    }
+    if tier is .Some(known) { gateway.chat.know_tier(mut c, known) }
+}
+
+/// Why there is to be no search of ours (`internalWebSearchSkipReason`).
+@derive(Copy, Eq)
+priv enum Skip {
+    No,
+    /// `tool_choice: "none"`.
+    Unwanted,
+    /// The policies of the organization or the key do not admit the engine.
+    Barred,
+    /// The caller's own key pays the provider, and nobody the search.
+    Unfunded,
+}
+
+priv fn skip_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Skip {
+    if gateway.chat_request.tool_choice_mode(c.request) == "none" { return .Unwanted }
+    if engine_of(r, c) is .Some(engine) && !gateway.policy_gate.admits_engine(r, c, engine) { return .Barred }
+    let credits = if c.organization is .Some(o) { gateway.spend.available_credits(o) } else { 1.0 }
+    if !gateway.attempt.on_platform(c) && !c.is_sponsored && credits <= 0.0 { .Unfunded } else { .No }
+}
+
+/// Searches for the request, in one way or the other.
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if r.cfg.is_eu {
+        give_up(mut r, mut c, f, gateway.eu.no_web_search())
+        return
+    }
+    let skip = skip_of(r, c)
+    let reason: str = match skip {
+        .No => "",
+        .Unwanted => "tool_choice_none",
+        .Barred => "compliance_policy",
+        .Unfunded => "unfunded_byok_search",
+    }
+    if !reason.is_empty() {
+        let engine: str = if engine_of(r, c) is .Some(engine) { engine.id.clone() } else { "" }
+        gateway.chat_journal.tell(mut r, c, gateway.journal.info("Internal web search skipped").text("requestId", c.request_id).text("engine", engine).text("reason", reason))
+    }
+    if skip is .No && may_loop(r, c) && loop_of(r, c, f) is .Some(state) {
+        gateway.chat.to(r, mut c, .Rounds)
+        begin_loop(mut r, c, f, state)
+        return
+    }
+    look_ahead(mut r, mut c, f)
+}
+
+priv fn give_up(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move refusal: gateway.auth.Refusal) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.chat.refuse(mut c, refusal)
+    gateway.chat.advance(mut r, mut c, f)
+}
+
+priv fn engine_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<gateway.web_search.Engine> {
+    let setting: Option<str> = if c.organization is .Some(o) { o.search_engine.clone() } else { .None }
+    if r.catalogue.engines.chosen(setting) is .Some(engine) { .Some(engine.to_owned()) } else { .None }
+}
+
+priv fn about_of(c: gateway.chat.Chat) -> gateway.web_search.About {
+    gateway.web_search.About { request_id: c.request_id.clone(), organization_id: c.organization_id.clone(), trace: gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: c.sampled } }
+}
+
+// A model that calls for searches
+
+/// Whether the model can do the searching with a function. The Responses API logs its one chat under the id of the
+/// response, and a function of the caller's may have the name already.
+priv fn may_loop(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    let mapping: view gateway.types.Mapping = r.routes[c.attempt.route].mapping
+    let is_forced = if c.request.search is .Some(tool) { tool.forced } else { false }
+    mapping.tools && (c.request.n ?? 1.0) <= 1.0 && !gateway.custom.serves(c) && r.catalogue.provider(mapping.provider_id) is .Some(_) && !(c.request.caller is .Responses) && (!is_forced || mapping.forces_function) && !names_function(c.request)
+}
+
+priv fn names_function(req: gateway.types.ChatRequest) -> bool {
+    let .Some(tools) = req.tools else { return false }
+    let doc = std.json.Doc.parse(tools.json) catch { std.json.Bad { .. } => return false }
+    let items = doc.root().elems()
+    while items.next(doc.root()) is .Some(item) {
+        if item.get("function") is .Some(function) && function.get("name") is .Some(name) && name.as_str() == .Some(gateway.search_loop.FUNCTION.clone()) { return true }
+    }
+    false
+}
+
+priv fn loop_of(r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) -> Option<gateway.search_loop.State> {
+    let .Some(tool) = c.request.search else { return .None }
+    let .Some(engine) = engine_of(r, c) else { return .None }
+    let route: view gateway.types.Route = r.routes[c.attempt.route]
+    let plan = gateway.search_loop.Plan {
+        provider: route.provider_id.clone(),
+        model: route.model.id.clone(),
+        location: c.choice.pool.location.clone(),
+        streamed: c.request.stream,
+        tool: tool.clone(),
+        can_force: route.mapping.forces_function,
+        engine,
+        about: about_of(c),
+    }
+    let conn = r.flights[f].conn
+    let body: [u8] = if conn != gateway.server.NONE { gateway.chat.body_of(r.conns[conn], c) } else { gateway.chat.body_in(r.flights[f].asked, c) }
+    gateway.search_loop.State.new(body, plan)
+}
+
+priv fn begin_loop(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64, state: gateway.search_loop.State) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let given: Option<gateway.desk.Inner> = c.inner.clone()
+    let inner = gateway.desk.Inner { origin: "chat-completions", trace_id: .Some(c.trace_id.clone()) }
+    if given is .Some(outer) {
+        inner.origin = outer.origin.clone()
+        inner.has_cache_markers = outer.has_cache_markers
+        inner.outlives_client = outer.outlives_client
+    }
+    let (lines, whole_lines) = gateway.ending.lines_of(r, c, f)
+    let again = gateway.ride.Again { lines: c.search.lines.clone(), request_id: c.request_id.clone(), inner, whole_lines }
+    gateway.ride.begin_rounds(mut r, f, state.clone(), lines, again)
+}
+
+/// The first chat of a loop failed on the provider's side, and the client has heard nothing: the request goes the other way.
+pub fn declined(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.step is .Rounds { look_ahead(mut r, mut c, f) }
+}
+
+// A search before the model is asked
+
+priv fn look_ahead(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let skip = skip_of(r, c)
+    let is_forced = if c.request.search is .Some(tool) { tool.forced } else { false }
+    if skip != .No {
+        if is_forced {
+            give_up(mut r, mut c, f, match skip {
+                .Unfunded => gateway.auth.Refusal { status: 402, message: "Web search is required by tool_choice, but the organization has no credits for the gateway-run search. Please add credits." },
+                .Barred => gateway.auth.Refusal { status: 403, message: "Web search is required by tool_choice, but the organization's web search engine (${if engine_of(r, c) is .Some(engine) { engine.name.clone() } else { "" }}) does not meet the compliance policy. Choose a model with native web search or a compliant engine." },
+                _ => unavailable(),
+            })
+            return
+        }
+        settle(mut r, mut c, f)
+        return
+    }
+    let .Some(engine) = engine_of(r, c) else {
+        give_up(mut r, mut c, f, gateway.refuse.unexpected())
+        return
+    }
+    let .Some(tool) = c.request.search.clone() else { return }
+    let job = gateway.search_plan.Job { messages_json: c.request.messages_json.clone(), engine, tool, may_plan: gateway.policy_gate.admits(r, c, r.catalogue.engines.planner_provider), about: about_of(c) }
+    gateway.chat.to(r, mut c, .SearchAhead)
+    gateway.errands.send(mut r, f, .SearchAhead(job))
+}
+
+priv fn unavailable() -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status: 503, message: "Web search is required by tool_choice, but the search engine is unavailable. Please retry." }
+}
+
+/// The search is over, or the thread that was at it is.
+pub fn take(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, outcome: gateway.search_plan.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !(c.step is .SearchAhead) { return }
+    let is_forced = if c.request.search is .Some(tool) { tool.forced } else { false }
+    if is_forced && outcome.was_needed && outcome.found is .None {
+        give_up(mut r, mut c, f, unavailable())
+        return
+    }
+    if outcome.found is .Some(found) && engine_of(r, c) is .Some(engine) {
+        c.search.bill = .Some(gateway.search_loop.Bill { engine: engine.id.clone(), price: engine.price.clone(), count: 1 })
+        c.search.pages = found.pages.clone()
+        if !found.pages.is_empty() { gateway.chat_request.place_at_end(mut c.request, outcome.words) }
+    }
+    settle(mut r, mut c, f)
+}
+
+/// From here on it is a plain chat, also for the providers it may move on to.
+priv fn settle(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.request.search = .None
+    if r.routes[c.attempt.route].searched is .Some(other) { c.attempt.route = other }
+    if c.request.tools is .None && c.request.empty_tools {
+        c.request.empty_tools = false
+        if gateway.chat_request.tool_choice_mode(c.request) == "required" { c.request.stray_choice_json = .None }
+    }
+    gateway.purse.after_search(mut r, mut c, f)
+}
+
+// The answer
+
+/// The pages found before the model was asked, as the citations clients get (`toOpenAiAnnotations`), or nothing.
+pub fn citations(c: gateway.chat.Chat) -> Option<str> {
+    if c.search.pages.is_empty() { return .None }
+    let list = std.bytes.Bytes.new()
+    list.push_byte('[')
+    let first = true
+    for page in c.search.pages { gateway.web_search.push_citation(mut list, page, mut first) }
+    list.push_byte(']')
+    let doc = std.json.Doc.parse_bytes(list) catch { std.json.Bad { .. } => return .None }
+    let out = std.bytes.Bytes.new()
+    gateway.completion.push_annotations(mut out, doc.root())
+    .Some(out.into_str_lossy())
+}
+
+/// The first event of a stream with such citations, before any of the provider's.
+pub fn push_event(mut out: std.bytes.Bytes, c: gateway.chat.Chat, model: str, now_ms: i64) {
+    let .Some(list) = citations(c) else { return }
+    out.push_str("data: ")
+    let from = out.len()
+    out.push_str("{\"id\":\"chatcmpl-$now_ms\",\"object\":\"chat.completion.chunk\",\"created\":${now_ms / 1000},\"model\":")
+    gateway.js.push_str(mut out, model)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"annotations\":$list},\"finish_reason\":null}]}")
+    gateway.value.settle(mut out, from)
+    out.push_str("\nid: 0\n\n")
+}

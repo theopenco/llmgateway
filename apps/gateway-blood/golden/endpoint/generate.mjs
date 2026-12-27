@@ -141,6 +141,7 @@ const WIRES = [
 	["anthropic", /\/v1\/messages$|:(raw|streamRaw)Predict$/],
 	["google", /:(generate|streamGenerate)Content$/],
 	["converse", /\/converse(-stream)?$/],
+	["agent", /\/v1\/agent$/],
 ];
 const wireOf = (url) =>
 	WIRES.find(([, end]) => end.test(new URL(url).pathname))?.[0] ?? "openai";
@@ -150,8 +151,11 @@ function reached(model, mapping, credential, stream) {
 	let answer;
 	try {
 		answer = exporter.ask(model, mapping, credential, stream);
-	} catch {
-		return null;
+	} catch (error) {
+		return {
+			error: error.message,
+			isSetting: error.name === "ProviderConfigError",
+		};
 	}
 	const url = new URL(answer.url);
 	return {

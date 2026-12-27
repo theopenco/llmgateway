@@ -1,0 +1,26 @@
+/// The reads behind `/v1/models` and `/v1/credits` that nobody else asks.
+namespace gateway.queries
+
+const PUBLIC_LISTED_DISCOUNTS_SQL: Statement = prepared(r#"select "id", "organization_id", "provider", "model", "discount_percent", "excluded_cost_types", "expires_at" from "discount" where ("discount"."organization_id" is null) order by "discount"."created_at" desc"#)
+const LISTED_DISCOUNTS_SQL: Statement = prepared(r#"select "id", "organization_id", "provider", "model", "discount_percent", "excluded_cost_types", "expires_at" from "discount" where ((("discount"."organization_id" is null)) or ("discount"."organization_id" = $1)) order by "discount"."created_at" desc"#)
+const LISTED_CARRIER_DISCOUNTS_SQL: Statement = prepared(r#"select "id", "provider_id", "model_id", "discount_percent" from "provider_routing_settings""#)
+const CREDITS_USED_SQL: str = r#"select coalesce(sum("project_hourly_stats"."credits_cost"::double precision), 0)::text from "project_hourly_stats" inner join "project" on "project"."id" = "project_hourly_stats"."project_id" where "project"."organization_id" = $1"#
+
+/// Every discount that can concern the organization, or everybody when it is empty (`loadDiscountResolver`).
+pub fn listed_discounts(organization_id: str) -> Query {
+    if organization_id.is_empty() { return hashed(PUBLIC_LISTED_DISCOUNTS_SQL, [], ["discount"], "discountResolver:global") }
+    hashed(LISTED_DISCOUNTS_SQL, [t(organization_id)], ["discount"], "discountResolver:$organization_id")
+}
+
+/// Every discount of a carrier, read right after [[listed_discounts]].
+pub fn listed_carrier_discounts(organization_id: str) -> Query {
+    let name = if organization_id.is_empty() { "global" } else { organization_id.clone() }
+    hashed(LISTED_CARRIER_DISCOUNTS_SQL, [], ["provider_routing_settings"], "discountResolver:$name")
+}
+
+/// What the organization has spent, for `GET /v1/credits`. The worker writes the table without telling the cache.
+pub fn credits_used(organization_id: str) -> Query {
+    let q = tagged(CREDITS_USED_SQL, [t(organization_id)], "aisdk-credits:$organization_id", 60, "aisdkCredits:$organization_id")
+    q.copy_tables = ["project_hourly_stats"]
+    q
+}

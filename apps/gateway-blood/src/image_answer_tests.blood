@@ -1,0 +1,173 @@
+/// Checks gateway.image_answer and gateway.svg against testdata/image-answers.json, which
+/// `golden/image/answers.mjs` records from the compiled TypeScript.
+namespace gateway.image_answer_tests
+
+priv const NOW_MS: i64 = 1_700_000_000_123
+
+priv struct Broken { what: str }
+
+priv fn golden() -> std.json.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let marked = gateway.halves.mark(std.sys.Fs.read_text("testdata/image-answers.json")?)
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into_with(marked, std.json.ParseOptions { surrogates: .Replace })?
+    doc
+}
+
+priv fn part(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(name) else { fail Broken { what: name.clone() } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, name: str) -> str { if node.get(name) is .Some(found) { found.as_str() ?? "null" } else { "null" } }
+
+priv fn number(x: Option<u64>) -> str { if x is .Some(n) { "$n" } else { "null" } }
+
+priv fn shown(x: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_number(mut out, x)
+    out.into_str_lossy()
+}
+
+priv fn listed(urls: Vec<str>) -> str {
+    let out: str = ""
+    for url in urls {
+        out.push(url)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn texts(list: std.json.DocNode) -> str {
+    let out: str = ""
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        out.push(item.as_str() ?? "null")
+        out.push("\n")
+    }
+    out
+}
+
+priv fn api_of(provider: str) -> gateway.image_body.Api {
+    match provider {
+        "minimax" => .MiniMax,
+        "alibaba" => .Alibaba,
+        "fal-ai" => .Fal,
+        "tencent" => .Tencent,
+        "xai" => .Xai,
+        "zai" => .Zai,
+        "bytedance" => .ByteDance,
+        "meta" => .Meta,
+        _ => .OpenAi,
+    }
+}
+
+priv fn check(name: str, got: gateway.image_answer.Answer, want: std.json.DocNode) needs { std.test.Asserts } fails { Broken } {
+    std.test.assert_eq("$name: pictures", listed(got.pictures), texts(part(want, "images")?))
+    std.test.assert_eq("$name: content", got.content ?? "null", text(want, "content"))
+    std.test.assert_eq("$name: finish reason", got.finish_reason ?? "null", text(want, "finish"))
+    let u = got.usage
+    let counts = "[${number(u.prompt_tokens)},${number(u.completion_tokens)},${number(u.total_tokens)},${number(u.cached_tokens)},${number(u.image_input_tokens)},${number(u.image_output_tokens)}]"
+    std.test.assert_eq("$name: counts", counts, std.bytes.to_str(part(want, "counts")?.raw_bytes()) ?? "")
+    std.test.assert_eq("$name: size", got.served_size ?? "null", text(want, "served"))
+    let author = "null"
+    if got.svg_author is .Some(found) {
+        let model = if found.model is .Some(id) { "\"$id\"" } else { "null" }
+        author = "{\"model\":$model,\"inputTokens\":${shown(found.input_tokens)},\"outputTokens\":${shown(found.output_tokens)},\"reasoningTokens\":${shown(found.reasoning_tokens)}}"
+    }
+    std.test.assert_eq("$name: author", author, std.bytes.to_str(part(want, "author")?.raw_bytes()) ?? "")
+    if got.is_passed_on {
+        std.test.assert_eq("$name: passed on", "null", text(want, "written"))
+    } else {
+        std.test.assert_eq("$name: written", std.text.from_utf8_lossy(gateway.image_answer.completion(got, NOW_MS).view_of()), text(want, "written"))
+    }
+}
+
+test "whole answers are read and written like in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let list = part(doc.root(), "answers")?
+        assert list.len() >= 90
+        let refused: u64 = 0
+        for at in 0..list.len() {
+            let .Some(case) = list.at(at) else { continue }
+            let body = text(case, "body")
+            let provider = text(case, "provider")
+            let is_edit = part(case, "edit")?.as_bool() ?? false
+            let got = gateway.image_answer.read(body, api_of(provider), is_edit) catch { _ => {
+                refused += 1
+                continue
+            } }
+            check("$provider $body", got, case)?
+        }
+        std.test.assert_eq("answers nobody can read", refused, 0)
+    }
+}
+
+test "streams of one picture come down to the picture or the error" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let list = part(doc.root(), "collapsed")?
+        for at in 0..list.len() {
+            let .Some(case) = list.at(at) else { continue }
+            let stream = text(case, "text")
+            let is_edit = if case.get("edit") is .Some(edit) { edit.as_bool() ?? false } else { false }
+            match move gateway.image_answer.collapse(stream, .OpenAi, is_edit)? {
+                .Failed(json) => std.test.assert_eq(stream, json, text(case, "failed")),
+                .Answer(answer) => {
+                    std.test.assert_eq("$stream: size", "${answer.length}", std.bytes.to_str(part(case, "size")?.raw_bytes()) ?? "")
+                    check(stream, answer, case)?
+                },
+            }
+        }
+    }
+}
+
+test "Tencent's answers come as one body or as frames" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let list = part(doc.root(), "tencent")?
+        for at in 0..list.len() {
+            let .Some(case) = list.at(at) else { continue }
+            let body = text(case, "text")
+            let answer = gateway.image_answer.read_tencent(body, false) catch { _ => {
+                assert case.get("fails").is_some()
+                continue
+            } }
+            check(body, answer, case)?
+        }
+    }
+}
+
+test "events, drawings and canvases are found like in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let streams = part(doc.root(), "streams")?
+        for at in 0..streams.len() {
+            let .Some(case) = streams.at(at) else { continue }
+            let (stream, want) = pair(case)?
+            std.test.assert_eq("events of $stream", listed(gateway.image_answer.payloads(stream)), want)
+        }
+        let drawings = part(doc.root(), "drawings")?
+        assert drawings.len() >= 200
+        for at in 0..drawings.len() {
+            let .Some(case) = drawings.at(at) else { continue }
+            let (answer, want) = pair(case)?
+            std.test.assert_eq("drawings in $answer", listed(gateway.svg.pictures_in(answer)), want)
+        }
+        let canvases = part(doc.root(), "canvases")?
+        for at in 0..canvases.len() {
+            let .Some(case) = canvases.at(at) else { continue }
+            let size: Option<str> = if case.at(0) is .Some(node) { node.as_str() } else { .None }
+            let ratio: Option<str> = if case.at(1) is .Some(node) { node.as_str() } else { .None }
+            let got = if gateway.svg.canvas(size, ratio) is .Some((w, h)) { "[${w.to_u64()},${h.to_u64()}]" } else { "null" }
+            let want: str = if case.at(2) is .Some(node) { std.bytes.to_str(node.raw_bytes()) ?? "" } else { "" }
+            std.test.assert_eq("canvas ${size ?? "-"} ${ratio ?? "-"}", got, want)
+        }
+    }
+}
+
+priv fn pair(case: std.json.DocNode) -> (str, str) fails { Broken } {
+    let .Some(first) = case.at(0) else { fail Broken { what: "input" } }
+    let .Some(second) = case.at(1) else { fail Broken { what: "output" } }
+    (first.as_str() ?? "", texts(second))
+}

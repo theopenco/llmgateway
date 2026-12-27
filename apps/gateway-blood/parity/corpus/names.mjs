@@ -14,6 +14,7 @@ import {
 	deadModels,
 	FOUR,
 	MANY,
+	models,
 	textModels,
 	textRoutes,
 } from "../lib/providers.mjs";
@@ -102,6 +103,34 @@ for (const { alias, model } of aliases) {
 }
 for (const { id } of textModels.filter((model) => /latest/.test(model.id))) {
 	chat(`name/latest/${id}`, { model: id }, { expect: 200 });
+}
+
+// Models that write neither text nor pictures ---------------------------------------------------
+
+const others = new Map();
+for (const model of models) {
+	const active = model.providers.filter(
+		({ deactivatedAt }) => !deactivatedAt || deactivatedAt > new Date(),
+	);
+	const [first] = active;
+	const isLive = first?.realtime || first?.realtimeTranscription;
+	const kind = isLive
+		? `live-${first.realtimeProtocol ?? "none"}`
+		: (model.output ?? ["text"]).join("-");
+	const writes = model.output?.some((each) => /^(text|image)$/.test(each));
+	if (first && (isLive || (model.output && !writes)) && !others.has(kind)) {
+		others.set(kind, `${first.providerId}/${model.id}`);
+	}
+}
+for (const [kind, name] of others) {
+	const bare = name.slice(name.indexOf("/") + 1);
+	for (const [how, model] of [
+		["named", name],
+		["bare", bare],
+	]) {
+		chat(`name/other-output/${kind}/${how}`, { model });
+		chat(`name/other-output/${kind}/${how}-stream`, { model, stream: true });
+	}
 }
 
 // Regions --------------------------------------------------------------------------------------

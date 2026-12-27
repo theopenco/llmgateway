@@ -1,0 +1,237 @@
+/// Models of an organization's own providers that have the name of one of the catalogue. Those with a price are weighed
+/// like any other deployment of it when the caller names no provider, or leaves the model to `auto`, `smart` or a
+/// dynamic route as well (`CustomAutoRoutingMapping` in chat.ts).
+namespace gateway.rivals
+
+/// One the caller may use.
+pub struct Rival {
+    /// Its position in `model.providers`.
+    at: u64 = 0,
+    /// The name the organization gave its provider.
+    pub name: str,
+    entry: gateway.custom.Entry,
+    /// What it says about itself for compliance policies.
+    pub attestation: Option<(gateway.compliance.DataPolicy, Option<str>)> = .None,
+    /// How often its key worked lately, once that is known.
+    uptime: Option<f64> = .None,
+}
+
+/// The key of an own provider.
+priv struct Owner {
+    id: str,
+    name: str,
+    attestation: Option<(gateway.compliance.DataPolicy, Option<str>)>,
+}
+
+/// What a request knows of them.
+pub struct State {
+    /// The keys of the organization's own providers.
+    keys: Vec<Owner> = [],
+    /// What it says about their models, with a price or without.
+    entries: Vec<gateway.custom.Entry> = [],
+    pub list: Vec<Rival> = [],
+}
+
+/// How many requests it takes before the uptime of an own provider counts (`CUSTOM_PROVIDER_MIN_SAMPLES`).
+priv const LEAST_REQUESTS: u64 = 5
+priv const PROVIDER: str = "custom"
+
+/// Asks what the organization says about its own providers. False when only the catalogue's count.
+pub fn ask(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    if c.choice.auto || c.choice.pool.provider.is_some() || c.mode is .Credits || gateway.plan_gate.is_coding(c) { return false }
+    if !gateway.features.has(r, c, "custom_providers") { return false }
+    gateway.chat.to(r, mut c, .OwnModels)
+    gateway.chat.read(mut r, f, gateway.queries.active_provider_keys(c.organization_id), gateway.chat.OWN_KEYS)
+    gateway.chat.read(mut r, f, gateway.queries.custom_models(c.organization_id), gateway.chat.OWN_MODELS)
+    true
+}
+
+pub fn take_rows(r: gateway.server.Reactor, mut c: gateway.chat.Chat, kind: u16, rows: std.json.DocNode) {
+    if kind == gateway.chat.OWN_KEYS {
+        take_keys(mut c, gateway.choice.near(r, gateway.credentials.parse_rows(rows) ?? []))
+        return
+    }
+    let list = rows.elems()
+    while list.next(rows) is .Some(row) { c.rivals.entries.push(gateway.custom.entry_of(row)) }
+}
+
+/// Remembers those of the organization's keys that belong to its own providers.
+pub fn take_keys(mut c: gateway.chat.Chat, keys: Vec<gateway.credentials.KeyRow>) {
+    for key in keys {
+        if key.provider == PROVIDER && key.name is .Some(name) && !name.is_empty() { c.rivals.keys.push(Owner { id: key.id.clone(), name: name.clone(), attestation: key.attestation.clone() }) }
+    }
+}
+
+/// Whether the organization has a model called `model` of its own.
+pub fn names(c: gateway.chat.Chat, model: str) -> bool { c.rivals.entries.any { entry => entry.model == model } }
+
+/// The same with a price, which keeps a model alive that all of the catalogue's providers have given up.
+pub fn prices(c: gateway.chat.Chat, model: str) -> bool { c.rivals.entries.any { entry => entry.model == model && entry.is_priced() } }
+
+/// Whether a dynamic route lets the request go to the own provider `name`.
+priv fn is_wanted(c: gateway.chat.Chat, name: str) -> bool {
+    let .Some(wanted) = c.dynamic.providers else { return true }
+    wanted.contains(PROVIDER) || wanted.contains(name) || wanted.contains("$PROVIDER:$name")
+}
+
+/// The deployments of `model` at the organization's own providers that the rules let the caller use.
+pub fn find(r: gateway.server.Reactor, mut c: gateway.chat.Chat, model: view gateway.types.Model, alias: Option<str>) {
+    let .Some(kind) = r.catalogue.custom else { return }
+    let list: Vec<Rival> = []
+    let is_free_only = c.choice.auto && gateway.options.is_free_only(c)
+    for entry in c.rivals.entries {
+        if entry.model != model.id || !entry.is_priced() || (is_free_only && !entry.is_free()) { continue }
+        for key in c.rivals.keys {
+            if key.id != entry.key_id || !is_wanted(c, key.name) { continue }
+            let alone = gateway.types.Model { id: model.id.clone(), name: "", family: "", free: model.free, providers: [shown(kind, model, entry)] }
+            let verdict = gateway.choice.access(r, c, alone, [0], .Some(PROVIDER.clone()), .Some(key.name.clone()), alias.clone(), true)
+            if verdict is .Allowed(_) { list.push(Rival { name: key.name.clone(), entry: entry.clone(), attestation: key.attestation.clone() }) }
+        }
+    }
+    c.rivals.list = list
+}
+
+/// Puts them among the deployments of the model, and says at which positions.
+pub fn join(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> Vec<u64> {
+    if c.rivals.list.is_empty() { return [] }
+    let .Some(kind) = r.catalogue.custom.clone() else { return [] }
+    let base = c.choice.model
+    let added: Vec<gateway.guests.Added> = []
+    let places: Vec<u64> = []
+    {
+        let model = r.catalogue.models[base]
+        for i in 0..c.rivals.list.len() {
+            let entry = c.rivals.list[i].entry.clone()
+            added.push(gateway.guests.Added {
+                shown: shown(kind, model, entry),
+                used: gateway.custom.mapping_of(kind, model.id, .Some(entry.clone())),
+                label: .Some("${c.rivals.list[i].name}/${model.id}"),
+            })
+            places.push(model.providers.len() + i)
+        }
+    }
+    for i in 0..places.len() { c.rivals.list[i].at = places[i] }
+    c.choice.model = gateway.guests.extend(mut r, f, base, added)
+    places
+}
+
+/// The deployment as the choice of a provider sees it: what the organization did not say it can do counts as missing.
+priv fn shown(kind: gateway.custom.Kind, model: gateway.types.Model, entry: gateway.custom.Entry) -> gateway.types.Mapping {
+    let mapping = gateway.custom.mapping_of(kind, model.id, .Some(entry.clone()))
+    mapping.tools = entry.tools ?? false
+    mapping.json_output = entry.json_output ?? false
+    mapping.json_output_schema = mapping.json_output
+    mapping.extras.vision = entry.vision ?? false
+    mapping.extras.audio = entry.audio ?? false
+    mapping.extras.documents = false
+    if mapping.routing.clone() is .Some(found) {
+        let facts = found
+        if !entry.may_choose_tools() {
+            facts.tool_choices = []
+            facts.tool_choices_without_thinking = []
+        }
+        for other in model.providers {
+            if other.routing is .Some(known) {
+                facts.scored = known.model_scored
+                facts.model_scored = known.model_scored
+                break
+            }
+        }
+        facts.auto_effort = .Some(kind.least_effort(model.id))
+        mapping.routing = .Some(facts)
+    }
+    mapping
+}
+
+/// Leaves out those that fail a lot, unless nobody else is left (`dropLowUptimeCustomProviders`).
+pub fn drop_failing(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, move fit: Vec<u64>, mut filtered: Vec<gateway.choose.Filtered>) -> Vec<u64> {
+    if c.rivals.list.is_empty() { return fit }
+    let rules = c.routing.ranking
+    let least = if gateway.routing.session_of(c) is .Some(_) && rules.session_uptime < rules.low_uptime { rules.session_uptime } else { rules.low_uptime }
+    let model: str = r.catalogue.models[c.choice.model].id.clone()
+    let now = r.now_ms
+    for rival in mut c.rivals.list {
+        if !fit.contains(rival.at) { continue }
+        let key = gateway.health.stored_key(rival.entry.key_id)
+        let known = r.state.health.with { mut h => h.metrics(key, model, now) }
+        rival.uptime = if known.blocked { .Some(0.0) } else if known.requests >= LEAST_REQUESTS { .Some(known.uptime) } else { .None }
+    }
+    let kept: Vec<u64> = []
+    let any_own = false
+    for at in fit {
+        if c.rivals.of(at) is .Some(rival) {
+            if rival.uptime is .Some(uptime) && uptime < least { continue }
+            any_own = true
+        }
+        kept.push(at)
+    }
+    if kept.is_empty() || kept.len() == fit.len() { return fit }
+    if !any_own { gateway.choose.record(mut filtered, PROVIDER, .LowUptime) }
+    kept
+}
+
+/// How many of `list` are the organization's own.
+pub fn count(c: gateway.chat.Chat, list: [u64]) -> u64 {
+    let n: u64 = 0
+    for at in list { if c.rivals.of(at) is .Some(_) { n += 1 } }
+    n
+}
+
+/// Leaves the cheapest of them (`keepCheapestCustomRoutingMapping`), the first among equals. In the ranking it stands
+/// with the price of the one that is listed first, because TypeScript finds a deployment's price by its provider. `auto`
+/// forgets the others before it ranks.
+pub fn keep_cheapest(mut r: gateway.server.Reactor, c: gateway.chat.Chat, move fit: Vec<u64>, terms: [gateway.scores.Terms]) -> Vec<u64> {
+    let best: Option<u64> = .None
+    let lowest = std.f64.INFINITY
+    let kept: Vec<u64> = []
+    for at in fit {
+        if c.rivals.of(at) is .None {
+            kept.push(at)
+            continue
+        }
+        let price = gateway.scores.list_price(r.catalogue.models[c.choice.model].providers[at], terms, r.now_ms).to_f64()
+        if price < lowest {
+            lowest = price
+            best = .Some(at)
+        }
+    }
+    let .Some(at) = best else { return kept }
+    kept.push(at)
+    if c.choice.auto { return kept }
+    let facts = r.catalogue.models[c.choice.model].providers[c.rivals.list[0].at].routing.clone()
+    r.catalogue.models[c.choice.model].providers[at].routing = facts
+    kept
+}
+
+/// The uptime of the one among `candidates` is that of its key (`applyCustomProviderUptime`).
+pub fn add_uptime(c: gateway.chat.Chat, candidates: [u64], mut metrics: Vec<gateway.scores.Metrics>) {
+    for at in candidates {
+        let .Some(rival) = c.rivals.of(at) else { continue }
+        if rival.uptime is .Some(uptime) { gateway.scores.set_uptime(mut metrics, PROVIDER, uptime) }
+    }
+}
+
+/// Whether the deployment that was chosen is one of them.
+pub fn is_chosen(c: gateway.chat.Chat) -> bool { c.rivals.of(c.choice.used) is .Some(_) }
+
+/// The choice is made: from here on the request is one for the organization's own provider, if that was chosen. If not,
+/// a retry can still go there, but then TypeScript has forgotten which provider it was and what it costs: any key of an
+/// own provider that may serve the model is taken, and nothing billed.
+pub fn settle(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    if c.rivals.list.is_empty() { return }
+    let chosen: Option<Rival> = if c.rivals.of(c.choice.used) is .Some(rival) { .Some(rival.to_owned()) } else { .None }
+    if chosen is .Some(rival) {
+        gateway.custom.take_over(mut c, rival.name, rival.entry)
+        gateway.policy_gate.attest(mut c, rival.attestation)
+        return
+    }
+    let .Some(kind) = r.catalogue.custom.clone() else { return }
+    let model: str = r.catalogue.models[c.choice.model].id.clone()
+    for rival in c.rivals.list { gateway.guests.recast(mut r, c.choice.model, rival.at, gateway.custom.mapping_of(kind, model, .None), "$PROVIDER/$model") }
+}
+
+/// The one at a position of the model's deployments.
+pub fn State.of(s: State, at: u64) -> Option<view Rival> from { s } {
+    for rival in s.list { if rival.at == at { return .Some(rival) } }
+    .None
+}

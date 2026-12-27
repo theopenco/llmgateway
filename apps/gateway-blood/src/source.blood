@@ -23,6 +23,8 @@ pub struct Agents {
     pub fork_name: str = "",
     /// The names the log keeps, and how it spells them.
     pub logged: Map<str, str> = Map.new<str, str>(),
+    /// The coding agents, as a refusal names them.
+    pub supported: str = "",
 }
 
 /// The headers that tell, as they were sent.
@@ -37,11 +39,13 @@ pub struct Found {
     /// What the log calls the tool, if it knows it.
     pub logged: Option<str> = .None,
     pub is_agent: bool = false,
+    /// The id of a coding agent, or what somebody calls a fork of one.
+    pub name: str = "",
 }
 
 /// Reads the `agents` of the catalogue, written by `scripts/export/agents.mjs`.
 pub fn parse(node: std.json.DocNode) -> Agents fails { gateway.catalogue.Invalid } {
-    let agents = Agents { forks: gateway.catalogue.text(node, "forks")?, fork_name: gateway.catalogue.text(node, "forkName")? }
+    let agents = Agents { forks: gateway.catalogue.text(node, "forks")?, fork_name: gateway.catalogue.text(node, "forkName")?, supported: gateway.catalogue.optional_text(node, "supported")? ?? "" }
     let list = gateway.catalogue.array(node, "list")?
     let items = list.elems()
     while items.next(list) is .Some(item) {
@@ -64,9 +68,9 @@ pub fn parse(node: std.json.DocNode) -> Agents fails { gateway.catalogue.Invalid
 pub fn find(agents: Agents, headers: Headers) -> Option<Found> {
     let name: str = ""
     if headers.source is .Some(given) && !given.is_empty() {
-        name = site_of(given)?
+        name = normalized(given)?
     } else if headers.referer is .Some(given) {
-        name = site_of(given) ?? ""
+        name = normalized(given) ?? ""
     }
     let product = by_product(agents, headers.user_agent ?? "")
     if name.is_empty() { name = product.clone() ?? "" }
@@ -79,7 +83,7 @@ pub fn find(agents: Agents, headers: Headers) -> Option<Found> {
     if !is_agent(agents, name) && by_title(agents, headers.title ?? "") is .Some(id) { name = id }
     if !is_agent(agents, name) && by_site(agents, headers.referer ?? "") is .Some(id) { name = id }
     if !is_agent(agents, name) && product is .Some(id) { name = id }
-    .Some(Found { logged: logged_as(agents, name), is_agent: is_agent(agents, name) })
+    .Some(Found { logged: logged_as(agents, name), is_agent: is_agent(agents, name), name })
 }
 
 /// `normalizeLogSource`: how the log spells a name, if it keeps it.
@@ -114,7 +118,7 @@ priv fn by_site(agents: Agents, referer: str) -> Option<str> {
 }
 
 /// `normalizeSource`: a name of letters, digits, `.`, `/` and `-`, without the scheme and `www.` in front.
-priv fn site_of(value: str) -> Option<str> {
+pub fn normalized(value: str) -> Option<str> {
     let plain = bare(value)
     for b in std.bytes.of_str(plain) {
         if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '/' || b == '-') { return .None }

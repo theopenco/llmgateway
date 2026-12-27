@@ -1,0 +1,81 @@
+/// What chats write to the process log, in the words of `chat.ts` and of the error handler in `app.ts`.
+namespace gateway.chat_journal
+
+/// The trace a chat belongs to, with its own span in it.
+pub fn trace_of(c: gateway.chat.Chat) -> gateway.trace.Trace { gateway.trace.Trace { id: c.trace_id.clone(), span: c.span_id.clone(), is_sampled: c.sampled || c.is_forced } }
+
+/// Writes a line about chat `c`. The reactor writes all lines of a turn at its end.
+pub fn tell(mut r: gateway.server.Reactor, c: gateway.chat.Chat, line: gateway.journal.Line) {
+    let notes = std.mem.replace(mut r.notes, std.bytes.Bytes.new())
+    line.push(mut notes, r.cfg.journal, .Some(trace_of(c)), r.now_ms)
+    r.notes = notes
+}
+
+/// Writes a line that belongs to no request.
+pub fn say(mut r: gateway.server.Reactor, line: gateway.journal.Line) {
+    let notes = std.mem.replace(mut r.notes, std.bytes.Bytes.new())
+    line.push(mut notes, r.cfg.journal, .None, r.now_ms)
+    r.notes = notes
+}
+
+/// An attempt has failed. A provider that found fault with the request is no news.
+pub fn failure(mut r: gateway.server.Reactor, c: gateway.chat.Chat, failed: gateway.retry.Failed) {
+    let is_expected = failed.reason is .ClientError | .ContentFilter
+    let text = failed.logged ?? failed.text
+    let line = match failed.stage {
+        .Connect => named(r, c, gateway.journal.warn(if failed.timed_out && c.request.stream { "Upstream request timeout" } else { "Fetch error" }).text("error", failed.text).maybe("cause", failed.why)),
+        .Status => {
+            if is_expected { return }
+            of_answer(r, c, gateway.journal.warn("Provider error"), failed, text)
+        },
+        .Opening => of_answer(r, c, gateway.journal.warn("Immediate streaming provider error"), failed, text),
+        .Body => {
+            // Of a drawing that came in events it is said what is wrong with those.
+            if c.drawing.is_broken { return }
+            let line = gateway.journal.warn(if failed.timed_out { "Timeout reading response body" } else { "Error reading response body" })
+            line = line.text("error", if failed.message.is_empty() { failed.text } else { failed.message })
+            let route = r.routes[c.attempt.route]
+            line.text("usedProvider", route.provider_id).text("usedInternalModel", route.model.id).text("initialRequestedModel", c.request.model).maybe("cause", failed.why)
+        },
+    }
+    let provider = r.routes[c.attempt.route].provider_id.clone()
+    tell(mut r, c, line.text("unifiedFinishReason", gateway.log_entry.unified_finish_reason(failed.reason.name(), provider)))
+}
+
+/// Which provider and model it is about.
+priv fn named(r: gateway.server.Reactor, c: gateway.chat.Chat, move line: gateway.journal.Line) -> gateway.journal.Line {
+    let route = r.routes[c.attempt.route]
+    let asked = c.choice.pool.provider
+    line.text("usedProvider", route.provider_id).maybe("requestedProvider", asked).text("usedInternalModel", route.model.id).text("initialRequestedModel", c.request.model)
+}
+
+/// The provider has said what is wrong, which only organizations that keep their data find in the log.
+priv fn of_answer(r: gateway.server.Reactor, c: gateway.chat.Chat, move line: gateway.journal.Line, failed: gateway.retry.Failed, text: str) -> gateway.journal.Line {
+    let line = line.count("status", failed.status)
+    if gateway.ending.retains(c) { line = line.text("errorText", text) }
+    named(r, c, line).text("organizationId", c.organization_id).text("projectId", c.project_id).text("apiKeyId", c.key_id)
+}
+
+/// The provider has sent the whole stream, and maybe not a good one.
+pub fn ended_stream(mut r: gateway.server.Reactor, c: gateway.chat.Chat) {
+    let route = r.routes[c.attempt.route]
+    let lines = gateway.stream.lines(c.attempt.stream, c.request_id, route.provider_id, route.model.id, gateway.ending.retains(c))
+    for line in lines { tell(mut r, c, line) }
+}
+
+/// The stream of an answer broke off, or was too late.
+pub fn broken_stream(mut r: gateway.server.Reactor, c: gateway.chat.Chat, message: str, is_late: bool) {
+    let line = if is_late { named(r, c, gateway.journal.warn("Stream reading timeout").text("error", message)) } else { named(r, c, gateway.journal.warn("Error reading upstream stream").cause(message).text("requestId", c.request_id)) }
+    let provider = r.routes[c.attempt.route].provider_id.clone()
+    if !is_late {
+        line = line.count("upstreamStatus", c.attempt.status.to_u64()).text("upstreamStatusText", c.attempt.status_text)
+        line = line.flag("firstTokenReceived", c.attempt.first_token_ms.is_some()).flag("firstReasoningTokenReceived", c.attempt.first_reasoning_ms.is_some())
+    }
+    tell(mut r, c, line.text("unifiedFinishReason", gateway.log_entry.unified_finish_reason("upstream_error", provider)))
+}
+
+/// The body is no chat. `issues` is what is wrong with its shape as JSON, empty when it is no JSON.
+pub fn malformed(mut r: gateway.server.Reactor, c: gateway.chat.Chat, issues: str) {
+    let line = if issues.is_empty() { gateway.journal.warn("Invalid chat completions JSON") } else { gateway.journal.warn("Invalid chat completions request").json("issues", issues) }
+    tell(mut r, c, line.text("path", "/v1/chat/completions").text("method", "POST"))
+}

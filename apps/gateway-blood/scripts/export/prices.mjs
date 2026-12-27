@@ -30,14 +30,15 @@ const PRICED = new Set([
 	"serviceTierRegions",
 	"imageOutputPrice",
 	"imageInputPrice",
-]);
-
-/** Billed only for images sent in and audio, which the Blood path defers. */
-const DEFERRED = new Set([
-	"cachedImageInputPrice",
 	"inputAudioPrice",
 	"cachedInputAudioPrice",
-	"outputAudioPrice",
+]);
+
+/** Billed only by models no chat goes to. */
+const BILLED_ELSEWHERE = new Set([
+	...["cachedImageInputPrice", "outputAudioPrice"],
+	// Sessions only.
+	...["inputAudioHourPrice", "standbyAudioHourPrice", "inputTextItemPrice"],
 ]);
 
 const TIER_FIELDS = new Set([
@@ -96,13 +97,16 @@ function billedEntry(model, mapping) {
 	);
 }
 
+const tokensBySize = (table) =>
+	table && Object.entries(table).map(([size, tokens]) => ({ size, tokens }));
+
 /**
- * What images cost of which a chat did not ask for a size: the price of a token, how many an image has
- * when the provider does not say and in every size, and the price of a token of the images the provider
- * says it read.
+ * What images cost: the price of a token, how many an image has when the provider does not say, in every
+ * size and by the size the caller asks for, and the same for the images the provider read.
  */
 function imagesOf(model, entry) {
-	if (!model.output?.includes("image")) {
+	// A drawing written as text costs what the text costs.
+	if (!model.output?.includes("image") || entry.svgOnly) {
 		return undefined;
 	}
 	return {
@@ -112,6 +116,10 @@ function imagesOf(model, entry) {
 			...new Set(Object.values(entry.imageOutputTokensByResolution ?? {})),
 		],
 		input: entry.imageInputPrice,
+		// `calculateCosts` has 560 for a mapping that does not say.
+		tokensPerInputImage: entry.imageInputTokensByResolution?.default,
+		tokensBySize: tokensBySize(entry.imageOutputTokensByResolution),
+		inputTokensBySize: tokensBySize(entry.imageInputTokensByResolution),
 	};
 }
 
@@ -148,7 +156,7 @@ function ratesOf(entry, tier, period) {
  * `bands` run from the shortest prompt to the longest; the last one has no `upTo`. `rates` apply at
  * every hour, or off-peak when there is a `schedule`, and `peakRates` during its hours.
  */
-export function describe(model, mapping) {
+export function describe(model, mapping, forWords = false) {
 	const entry = billedEntry(model, mapping);
 	const tiers = entry?.pricingTiers?.length ? entry.pricingTiers : [undefined];
 	if (
@@ -158,7 +166,8 @@ export function describe(model, mapping) {
 				value !== undefined &&
 				isPriceField(key) &&
 				!PRICED.has(key) &&
-				!DEFERRED.has(key),
+				!BILLED_ELSEWHERE.has(key) &&
+				!(forWords && /^per(?:Input)?Image/.test(key)),
 		) ||
 		tiers.some(
 			(tier) => tier && Object.keys(tier).some((key) => !TIER_FIELDS.has(key)),
@@ -192,7 +201,15 @@ export function describe(model, mapping) {
 	const request = String(entry.requestPrice ?? "0");
 	const contentFilter = String(entry.contentFilterPrice ?? "0");
 	const webSearch = entry.webSearchPrice && String(entry.webSearchPrice);
-	const images = imagesOf(model, entry);
+	const drawn = imagesOf(model, entry);
+	// Asked for words it draws nothing, so what a drawing costs does not matter.
+	const images =
+		forWords && !(Number(drawn?.output) > 0 && drawn.tokensPerImage)
+			? undefined
+			: drawn;
+	const audio = entry.inputAudioPrice && String(entry.inputAudioPrice);
+	const cachedAudio =
+		entry.cachedInputAudioPrice && String(entry.cachedInputAudioPrice);
 	if (
 		images &&
 		!(
@@ -207,6 +224,8 @@ export function describe(model, mapping) {
 		request,
 		images?.output ?? "0",
 		images?.input ?? "0",
+		audio ?? "0",
+		cachedAudio ?? "0",
 		webSearch ?? "0",
 		contentFilter,
 		...Object.values(tierMultipliers),
@@ -228,6 +247,8 @@ export function describe(model, mapping) {
 		contentFilter,
 		...tierMultipliers,
 		images,
+		audio,
+		cachedAudio,
 		maxOutput: entry.maxOutput,
 		contextSize: entry.contextSize,
 		schedule: peakPricing && {

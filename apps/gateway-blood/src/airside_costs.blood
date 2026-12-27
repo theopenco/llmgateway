@@ -1,0 +1,165 @@
+/// What an internal call to a carrier costs. It brings its prices along, so the catalogue is not asked: `calculateCosts` of
+/// `packages/actions` with `customPricing`.
+namespace gateway.airside_costs
+
+/// All `None` when there is nothing to bill.
+pub struct Costs {
+    pub input: Option<f64> = .None,
+    pub output: Option<f64> = .None,
+    pub cached: Option<f64> = .None,
+    pub written: Option<f64> = .None,
+    pub request: Option<f64> = .None,
+    pub web_search: Option<f64> = .None,
+    pub audio: Option<f64> = .None,
+    pub images: Option<f64> = .None,
+    pub total: Option<f64> = .None,
+    /// Tokens the pictures that were sent count for.
+    pub image_tokens: Option<f64> = .None,
+    pub discount: Option<f64> = .None,
+    pub tier: Option<str> = .None,
+}
+
+pub struct Counts {
+    pub input: f64 = 0.0,
+    pub output: f64 = 0.0,
+    pub cached: Option<f64> = .None,
+    pub written: Option<f64> = .None,
+    pub written_1h: Option<f64> = .None,
+    pub audio: Option<f64> = .None,
+    pub cached_audio: Option<f64> = .None,
+    /// Pictures that were sent.
+    pub pictures: u64 = 0,
+    pub searches: f64 = 0.0,
+    /// The request asked for the cache itself.
+    pub caches: bool = false,
+    /// The carrier answered with an error and no usage, which nobody pays for.
+    pub is_rejected: bool = false,
+}
+
+/// Tokens of a picture where the prices do not say.
+priv const PICTURE_TOKENS: f64 = 560.0
+
+priv struct Rates {
+    input: str,
+    output: str,
+    cached: Option<str>,
+}
+
+priv fn text(value: gateway.value.Value, key: str) -> Option<str> { if gateway.value.text_at(value, key) is .Some(found) { .Some(found.to_owned()) } else { .None } }
+
+priv fn rates(value: gateway.value.Value) -> Rates { Rates { input: text(value, "inputPrice") ?? "0", output: text(value, "outputPrice") ?? "0", cached: text(value, "cachedInputPrice") } }
+
+/// `new Decimal(price)`. Beyond what [[gateway.decimal]] reads, the nearest double is near enough.
+priv fn price(said: str) -> gateway.decimal.Decimal { gateway.decimal.parse(said) ?? gateway.decimal.of(gateway.js.number_of(said)) }
+
+/// `resolvePricingPeriod`, `None` when the hour does not matter.
+priv fn is_peak(pricing: gateway.value.Value, now_ms: i64) -> Option<bool> {
+    let peak = gateway.value.get(pricing, "peakPricing")?
+    let hours = now_ms / 3_600_000
+    let day = ((hours / 24 + 4) % 7).to_f64()
+    let hour = (hours % 24).to_f64()
+    for one in items(peak, "offPeakDaysUtc") { if one is .Number(n) && n == day { return .Some(false) } }
+    for window in items(peak, "hoursUtc") {
+        let .List(ends) = window else { continue }
+        if ends.get_view(0) is .Some(.Number(from)) && ends.get_view(1) is .Some(.Number(until)) && hour >= from && hour < until { return .Some(true) }
+    }
+    .Some(false)
+}
+
+priv fn items(value: gateway.value.Value, key: str) -> Vec<gateway.value.Value> {
+    let .Some(found) = gateway.value.get(value, key) else { return [] }
+    if found is .List(list) { list.clone() } else { [] }
+}
+
+/// The rates `of` has for that period, or its flat ones.
+priv fn timed(of: gateway.value.Value, peak: Option<bool>) -> Rates {
+    if peak is .Some(now) && gateway.value.get(of, "peakPricing") is .Some(both) {
+        if gateway.value.get(both, if now { "peak" } else { "offPeak" }) is .Some(found) { return rates(found) }
+    }
+    rates(of)
+}
+
+/// The tier a prompt of that length is in.
+priv fn tier_of(pricing: gateway.value.Value, tokens: f64) -> Option<gateway.value.Value> {
+    let tiers = items(pricing, "pricingTiers")
+    for tier in tiers { if gateway.value.get(tier, "upToTokens") is .Some(.Number(most)) && tokens <= most { return .Some(tier.clone()) } }
+    if tiers.is_empty() { .None } else { .Some(tiers[tiers.len() - 1].clone()) }
+}
+
+priv fn cost(tokens: f64, each: gateway.decimal.Decimal) -> gateway.decimal.Decimal { gateway.decimal.of(tokens).times(each) }
+
+/// Whether there is anything to bill. Only then the discount matters.
+pub fn is_billed(pricing: gateway.value.Value, input: f64) -> bool { input > 0.0 || gateway.js.number_of(text(pricing, "requestPrice") ?? "0") > 0.0 }
+
+pub fn calculate(pricing: gateway.value.Value, n: Counts, discount: gateway.types.Discount, now_ms: i64) -> Costs {
+    if !is_billed(pricing, n.input) { return Costs {} }
+    let peak = is_peak(pricing, now_ms)
+    let base = timed(pricing, peak)
+    let now = base
+    let read = text(pricing, "cacheReadInputPrice")
+    let write = text(pricing, "cacheWriteInputPrice")
+    let write_1h = text(pricing, "cacheWriteInputPrice1h")
+    let tier: Option<str> = .None
+    if tier_of(pricing, n.input) is .Some(found) {
+        let usual = now.cached.clone()
+        now = timed(found, peak)
+        if now.cached.is_none() { now.cached = usual }
+        if text(found, "cacheReadInputPrice") is .Some(own) { read = .Some(own) }
+        if text(found, "cacheWriteInputPrice") is .Some(own) { write = .Some(own) }
+        if text(found, "cacheWriteInputPrice1h") is .Some(own) { write_1h = .Some(own) }
+        tier = text(found, "name")
+    }
+    let cached_price = price(if n.caches && read is .Some(asked) { asked.clone() } else { now.cached.clone() ?? now.input.clone() })
+    let percent = price(discount.percent)
+    let left = gateway.decimal.of(1.0).minus(percent)
+
+    let picture_price = text(pricing, "imageInputPrice")
+    let picture_tokens: Option<f64> = .None
+    if picture_price.is_some() && n.pictures > 0 {
+        let each = PICTURE_TOKENS
+        if gateway.airside_usage.at(pricing, ["imageInputTokensByResolution", "default"]) is .Some(.Number(said)) { each = said }
+        picture_tokens = .Some(n.pictures.to_f64() * each)
+    }
+    let picture_cost: Option<gateway.decimal.Decimal> = .None
+    if picture_tokens is .Some(tokens) && tokens > 0.0 && picture_price is .Some(each) { picture_cost = .Some(cost(tokens, price(each)).times(left)) }
+
+    let cached = n.cached ?? 0.0
+    let written = n.written ?? 0.0
+    let uncached = std.num.max(0.0, n.input - cached - (if write.is_some() { written } else { 0.0 }))
+    let cached_audio = std.num.min(std.num.min(n.cached_audio ?? 0.0, n.audio ?? 0.0), cached)
+    let audio = std.num.max(0.0, (n.audio ?? 0.0) - cached_audio)
+    let audio_cost: Option<gateway.decimal.Decimal> = .None
+    if audio > 0.0 { audio_cost = .Some(cost(audio, price(text(pricing, "inputAudioPrice") ?? now.input.clone())).times(left)) }
+
+    let input = cost(std.num.max(0.0, uncached - audio), price(now.input)).times(left)
+    if picture_cost is .Some(more) { input = input.plus(more) }
+    if audio_cost is .Some(more) { input = input.plus(more) }
+    let output = cost(n.output, price(now.output)).times(left)
+    let cached_audio_price = if text(pricing, "cachedInputAudioPrice") is .Some(said) { price(said) } else { cached_price.clone() }
+    let from_cache = cost(cached - cached_audio, cached_price).plus(cost(cached_audio, cached_audio_price)).times(left)
+    let to_cache = gateway.decimal.zero()
+    if write is .Some(said) {
+        let hour = std.num.min(n.written_1h ?? 0.0, written)
+        to_cache = cost(std.num.max(0.0, written - hour), price(said)).plus(cost(hour, price(write_1h ?? said.clone()))).times(left)
+    }
+    let request = price(text(pricing, "requestPrice") ?? "0").times(left)
+    let search = gateway.decimal.zero()
+    if n.searches > 0.0 {
+        search = price(text(pricing, "webSearchPrice") ?? "0").times(gateway.decimal.of(n.searches))
+        if !discount.spares_search { search = search.times(left) }
+    }
+    let total = input.plus(output).plus(from_cache).plus(to_cache).plus(request).plus(search)
+    let known = Costs { image_tokens: picture_tokens, discount: if percent.is_zero() { .None } else { .Some(percent.to_f64()) }, tier }
+    if n.is_rejected {
+        return Costs {
+            input: .Some(0.0), output: .Some(0.0), cached: .Some(0.0), written: .Some(0.0), request: .Some(0.0), web_search: .Some(0.0), audio: .Some(0.0), images: .Some(0.0), total: .Some(0.0)
+            ..known
+        }
+    }
+    Costs {
+        input: .Some(input.to_f64()), output: .Some(output.to_f64()), cached: .Some(from_cache.to_f64()), written: .Some(to_cache.to_f64()), request: .Some(request.to_f64()),
+        web_search: .Some(search.to_f64()), audio: if audio_cost is .Some(found) { .Some(found.to_f64()) } else { .None }, images: if picture_cost is .Some(found) { .Some(found.to_f64()) } else { .None },
+        total: .Some(total.to_f64())
+        ..known
+    }
+}

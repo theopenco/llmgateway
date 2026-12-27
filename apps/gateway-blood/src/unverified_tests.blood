@@ -1,0 +1,67 @@
+/// Replays how the compiled TypeScript reads the setting about accounts without a verified address, recorded by
+/// `golden/canceled/unverified.mjs`, and checks what follows from it for keys.
+namespace gateway.unverified_tests
+
+fn text(node: std.json.DocNode, key: str) -> str { gateway.completion_tests.optional_text(node, key) ?? "" }
+
+fn mode(s: gateway.unverified.Settings) -> str {
+    let actions: str = match s.actions {
+        .Off => "off",
+        .Monitor => "monitor",
+        .New => "new",
+        .All => "all",
+    }
+    let keys: str = match s.keys {
+        .Off => "off",
+        .Monitor => "monitor",
+        .Enforce => "enforce",
+    }
+    "$actions $keys"
+}
+
+fn verdict(v: gateway.unverified.Verdict) -> str {
+    match v {
+        .Allowed => "allow",
+        .Noted { .. } => "monitor",
+        .Refused { .. } => "refuse",
+    }
+}
+
+test "the setting about unverified accounts is read like TypeScript reads it" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/unverified.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        assert root.len() >= 50
+        let items = root.elems()
+        while items.next(root) is .Some(item) {
+            let stored = text(item, "text")
+            let settings = gateway.unverified.read_settings(stored)
+            assert "$stored ${mode(settings)}" == "$stored ${text(item, "actions")} ${text(item, "keys")}"
+            let .Some(verdicts) = item.get("verdicts") else { fail std.NotFound {} }
+            for i in 0..verdicts.len() {
+                let .Some(pair) = verdicts.at(i) else { fail std.NotFound {} }
+                let .Some(created) = pair.at(0) else { fail std.NotFound {} }
+                let .Some(wanted) = pair.at(1) else { fail std.NotFound {} }
+                let of_actions = gateway.unverified.Settings { keys: .Off, ..settings }
+                assert "$stored $i ${verdict(gateway.unverified.judge(of_actions, created.as_i64() ?? 0, true, false))}" == "$stored $i ${wanted.as_str() ?? ""}"
+            }
+        }
+    }
+}
+
+test "an owner answers for keys but not for the Lounge" {
+    let both = gateway.unverified.Settings { actions: .All, keys: .Enforce }
+    assert gateway.unverified.judge(both, 0, false, false) == .Refused { as_action: false }
+    assert gateway.unverified.judge(both, 0, false, true) == .Allowed
+    assert gateway.unverified.judge(both, 0, true, true) == .Refused { as_action: true }
+    let watched = gateway.unverified.Settings { actions: .Monitor, keys: .Off }
+    assert gateway.unverified.judge(watched, 0, true, true) == .Noted { as_action: false }
+    assert gateway.unverified.judge(watched, 0, false, false) == .Allowed
+}
+
+test "only requests that start work are judged" {
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1/files"] { assert gateway.unverified.is_judged("POST", path) }
+    for path in ["/mcp", "/oauth/register", "/v1/batches/b/cancel"] { assert !gateway.unverified.is_judged("POST", path) }
+    assert !gateway.unverified.is_judged("GET", "/v1/models")
+}

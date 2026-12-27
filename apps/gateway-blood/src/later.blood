@@ -1,0 +1,133 @@
+/// Work that goes on after an answer, on threads of its own. The process does not end before it is done. To add a kind: a
+/// variant of [[Job]] that owns everything it needs, and a line in [[run]].
+namespace gateway.later
+
+pub enum Job {
+    /// Commands for Redis in one pipeline, whose replies nobody needs.
+    Redis(Vec<Vec<str>>),
+    /// The same for the storage Redis.
+    Storage(Vec<Vec<str>>),
+    /// The log row of a call the gateway made for itself, with all that is counted along with it.
+    OwnRow { row: Vec<gateway.value.Field>, retains: bool },
+    /// A response in the background: its beginning, its end once the chat has answered or it was stopped, the watch over
+    /// all that wait, and what a dead one was billed.
+    ResponseStart(gateway.respond_background.Run),
+    ResponseEnd { run: gateway.respond_background.Run, answer: Option<gateway.desk.Asked>, reason: Option<gateway.respond_background.Reason> },
+    ResponseWatch,
+    ResponseUsage { project_id: str, response_id: str },
+    /// Looks whether Postgres and Redis are there, see [[gateway.desk.World.is_ready]].
+    Readiness,
+    /// Looks whether accounts without a verified address are held back, see [[gateway.unverified.look]].
+    SignInProtection,
+    /// A provider has blocked an organization's safety identifier in a chat of a reactor.
+    Blocked(gateway.svc_errors.Block),
+    /// Such a block goes before a person.
+    Block { block: gateway.svc_errors.Block, claimed_ms: i64 },
+    /// A log row whose request the content filter could not judge after all.
+    Row { row: gateway.safety_cases.Row, notes: gateway.safety_cases.Notes },
+    /// Hashes of the pictures in these messages, and of videos.
+    Pictures { owner: gateway.media_hashes.Owner, messages_json: str },
+    Videos { owner: gateway.media_hashes.Owner, films: Vec<gateway.media_hashes.Film> },
+    /// The same for the video job `id` has made, once.
+    GeneratedVideo { id: str, owner: gateway.media_hashes.Owner, film: gateway.media_hashes.Film },
+    /// What a request adds to a coding session that is shared.
+    SessionTurn(gateway.shared_sessions.Record),
+    /// Of the videos in these messages.
+    Films { owner: gateway.media_hashes.Owner, messages_json: str },
+    /// Sends spans, or events, to those who collect them.
+    Spans { is_last: bool },
+    Events,
+    /// Sends the last of both.
+    Farewell,
+    /// A scan of pictures or videos has found something.
+    Finding(gateway.media_safety.Finding),
+    /// Keeps what a provider has counted for a long prompt.
+    RememberPrompt { scope: gateway.prompt_usage.Scope, prompt: gateway.prompt_usage.Prompt, usage: gateway.prompt_usage.Usage, searched: bool },
+}
+
+pub fn run(mut d: gateway.desk.Desk, move job: Job) needs { gateway.desk.Host } {
+    let failure = match job {
+        .OwnRow { .. } => gateway.journal.warn("Failed to persist request classifier usage"),
+        .RememberPrompt { .. } => gateway.journal.warn("Failed to store a turn's prompt usage"),
+        _ => gateway.journal.error("Work after an answer was lost"),
+    }
+    let lost = match move job {
+        .Spans { is_last } => {
+            gateway.desk.send_spans(mut d, is_last)
+            false
+        },
+        .Events => {
+            gateway.posthog.flush(mut d)
+            false
+        },
+        .Farewell => {
+            gateway.desk.farewell(mut d)
+            false
+        },
+        .Redis(commands) => (try gateway.desk.redis_batch(mut d, commands)).is_err(),
+        .Storage(commands) => (try gateway.desk.storage_batch(mut d, commands)).is_err(),
+        .OwnRow { row, retains } => (try gateway.svc_log.insert(mut d, row.clone(), retains)).is_err(),
+        .ResponseStart(run) => {
+            gateway.respond_background.begin(mut d, move run)
+            false
+        },
+        .ResponseEnd { run, answer, reason } => {
+            gateway.respond_background.end(mut d, move run, move answer, reason)
+            false
+        },
+        .ResponseWatch => {
+            gateway.respond_background.watch_left(mut d)
+            false
+        },
+        .ResponseUsage { project_id, response_id } => {
+            gateway.respond_state.recover_usage(mut d, project_id, response_id)
+            false
+        },
+        .SignInProtection => {
+            gateway.unverified.look(mut d)
+            false
+        },
+        .Readiness => {
+            gateway.desk.attempt(mut d)
+            false
+        },
+        .Blocked(block) => {
+            gateway.svc_errors.report_blocked_safety_identifier(mut d, block)
+            false
+        },
+        .Block { block, claimed_ms } => {
+            gateway.svc_errors.record_block(mut d, block, claimed_ms)
+            false
+        },
+        .Row { row, notes } => {
+            gateway.safety_cases.write(mut d, move row, notes)
+            false
+        },
+        .Pictures { owner, messages_json } => {
+            gateway.media_hashes.remember_pictures(mut d, owner, gateway.value.parse(messages_json) ?? .Null)
+            false
+        },
+        .SessionTurn(turn) => {
+            gateway.shared_sessions.record(mut d, turn)
+            false
+        },
+        .Films { owner, messages_json } => {
+            gateway.media_hashes.remember_videos(mut d, owner, gateway.media_hashes.films_in(gateway.value.parse(messages_json) ?? .Null))
+            false
+        },
+        .Finding(finding) => {
+            gateway.media_safety.record(mut d, finding)
+            false
+        },
+        .RememberPrompt { scope, prompt, usage, searched } => if gateway.prompt_usage.remembered(scope, prompt, usage, searched) is .Some(command) { (try gateway.desk.redis_batch(mut d, [command])).is_err() } else { false },
+        .Videos { owner, films } => {
+            gateway.media_hashes.remember_videos(mut d, owner, films)
+            false
+        },
+        .GeneratedVideo { id, owner, film } => {
+            gateway.videos_screen.remember(mut d, id, owner, film)
+            false
+        },
+    }
+    if lost { gateway.desk.tell(d, failure.cause(gateway.desk.REDIS_AWAY)) }
+}

@@ -1,0 +1,112 @@
+/// Holds gateway.listing against testdata/listing.json, which the compiled TypeScript produced over the same rows.
+namespace gateway.listing_tests
+
+priv struct Missing { what: str }
+
+priv fn part(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Missing } {
+    let .Some(found) = node.get(name) else { fail Missing { what: name.clone() } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, name: str) -> str { if node.get(name) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn is_true(node: std.json.DocNode, name: str) -> bool { if node.get(name) is .Some(found) { found.as_bool() ?? false } else { false } }
+
+/// The rows a query of this person got, or none.
+priv fn rows(sets: std.json.DocNode, person: std.json.DocNode, table: str) -> std.json.DocNode from { sets } fails { Missing } {
+    let places = part(person, "rows")?
+    // The first set is an empty one, see the generator.
+    let at = if places.get(table) is .Some(found) { found.as_u64() ?? 0 } else { 0 }
+    let .Some(found) = sets.at(at) else { fail Missing { what: "rowset $at" } }
+    found
+}
+
+priv fn json(sets: std.json.DocNode, person: std.json.DocNode, table: str) -> str fails { Missing } { std.text.from_utf8_lossy(rows(sets, person, table)?.raw_bytes()) }
+
+/// What `svc_account.get_models_access` makes of the rows.
+priv fn reader_of(sets: std.json.DocNode, person: std.json.DocNode) -> Option<gateway.svc_account.Reader> fails { Missing } {
+    let own = gateway.account.key(rows(sets, person, "api_key")?)
+    let key = if own.is_some() { own } else { gateway.account.session_key(rows(sets, person, "end_user_session+wallet")?) }
+    let .Some(found) = key else { return .None }
+    let .Some(project) = gateway.account.project(rows(sets, person, "project")?) else { return .None }
+    let .Some(organization) = gateway.account.organization(rows(sets, person, "organization")?) else { return .None }
+    .Some(gateway.svc_account.Reader {
+        wallet: if found.session.is_some() { gateway.account.wallet(rows(sets, person, "wallet")?) } else { .None },
+        key: found,
+        project,
+        organization,
+        rules: gateway.account.Rules { key: json(sets, person, "api_key_iam_rule")? },
+        client_ip: .Some("203.0.113.7"),
+    })
+}
+
+/// `providerKeyUsable`, for keys whose address the hosted gateway does not take and, in the EU, for all.
+priv fn usable(sets: std.json.DocNode, person: std.json.DocNode, is_eu: bool) -> Vec<gateway.credentials.KeyRow> fails { Missing } {
+    if is_eu { return [] }
+    let all = gateway.credentials.parse_rows(rows(sets, person, "provider_key")?) ?? []
+    all.filter { row => gateway.credentials.is_usable(row, false) }
+}
+
+test "everybody sees the models TypeScript lists for them" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.new()
+        doc.parse_into(std.sys.Fs.read_text("testdata/listing.json")?)?
+        let golden = doc.root()
+        let catalogue = gateway.catalogue.parse(part(golden, "catalogue")?.raw_bytes())?
+        let now = part(golden, "now")?.as_i64() ?? 0
+        let people = part(golden, "people")?
+        let cases = part(golden, "cases")?
+        let sets = part(golden, "rowsets")?
+        let checked: u64 = 0
+        let wrong: u64 = 0
+        for at in 0..cases.len() {
+            let .Some(case) = cases.at(at) else { continue }
+            if part(case, "status")?.as_u64() != .Some(200) { continue }
+            let .Some(person) = people.at(part(case, "who")?.as_u64() ?? 0) else { continue }
+            let is_eu = is_true(case, "eu")
+            let reader = reader_of(sets, person)?
+            let caller: Option<gateway.listing.Caller> = if reader is .Some(found) {
+                let customs = json(sets, person, "custom_model")?
+                .Some(gateway.listing.Caller { reader: found.clone(), claims: gateway.compliance.parse_claims(rows(sets, person, "provider_claim")?), keys: usable(sets, person, is_eu)?, customs })
+            } else { .None }
+            let organization = if caller is .Some(found) { found.reader.organization.id.clone() } else { "" }
+            let claims = gateway.compliance.parse_claims(rows(sets, person, "provider_claim")?)
+            let out = std.bytes.Bytes.new()
+            if text(case, "path") == "/v1/models" {
+                let wish = gateway.listing.Wish {}
+                let names = part(case, "wish")?
+                for i in 0..names.len() {
+                    let .Some(name) = names.at(i) else { continue }
+                    match name.as_str() ?? "" {
+                        "include_deactivated" => wish.deactivated = true,
+                        "exclude_deprecated" => wish.current = true,
+                        "no_training" => wish.no_training = true,
+                        "mapped" => wish.mapped = true,
+                        _ => wish.restricted = true,
+                    }
+                }
+                out = gateway.listing.models(gateway.listing.Sources {
+                    catalogue,
+                    caller: if caller is .Some(found) { .Some(found) } else { .None },
+                    organization_id: organization,
+                    claims,
+                    carriers: json(sets, person, "model_provider_mapping+model")?,
+                    discounts: json(sets, person, "discount")?,
+                    carrier_discounts: json(sets, person, "provider_routing_settings")?,
+                    is_eu,
+                    now_ms: now,
+                }, wish) ?? out
+            } else if caller is .Some(found) {
+                out = gateway.listing.config(catalogue, found, is_eu, now) ?? out
+            }
+            checked += 1
+            if std.enc.hex_str(std.crypto.sha256(out)[..]) != text(case, "digest") {
+                wrong += 1
+                std.sys.Stdio.eprintln("case $at, ${text(person, "name")}: ${out.len()} bytes are not what TypeScript answers")
+                if std.sys.Env.var("LISTING_OUT") is .Some(folder) { std.sys.Fs.write("$folder/$at.json", out.into_vec())? }
+            }
+        }
+        assert checked > 120
+        assert wrong == 0
+    }
+}

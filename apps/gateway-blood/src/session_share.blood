@@ -1,0 +1,121 @@
+/// Coding sessions that a project shares, in a chat (`apps/gateway/src/lib/shared-sessions.ts`): the first request of a session
+/// starts with what earlier ones of other agents were about, and every answer adds to its session. [[gateway.shared_sessions]]
+/// has what is stored.
+namespace gateway.session_share
+
+pub struct State {
+    /// The coding agent as it is stored, empty for any other caller.
+    pub agent: str = "",
+    /// Kept from the moment the messages are read until the answer is logged.
+    request: Option<gateway.shared_sessions.Request> = .None,
+    snapshot: Option<gateway.session_text.Snapshot> = .None,
+    /// `x-llmgateway-shared-sessions` with the number of earlier sessions the request starts with, for every answer from then on.
+    pub line: str = "",
+}
+
+pub fn State.new() -> State { State {} }
+
+pub fn State.is_kept(s: State) -> bool { s.snapshot is .Some(_) }
+
+/// Sources that count as coding agents but run workflows and scripts, which nobody goes on with elsewhere.
+priv const AUTOMATIONS: [str; 2] = ["n8n", "openai-sdk"]
+
+/// `resolveSharedSessionParticipation`: what the project has set, when the request belongs to a session that is shared: one of a
+/// coding agent with an id and with tools, since titles and summaries are asked for without any. Never where nothing may be kept.
+pub fn settings_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<gateway.shared_sessions.Settings> {
+    let json = if c.project is .Some(project) { project.sharing_json.clone()? } else { return .None }
+    if (c.session_id ?? "").is_empty() || c.sharing.agent.is_empty() || AUTOMATIONS.any({ name => c.sharing.agent == name }) { return .None }
+    if !(if c.request.tools is .Some(tools) { tools.has_functions } else { false }) { return .None }
+    if !(if c.key is .Some(key) { key.is_members && key.is_regular } else { false }) { return .None }
+    if gateway.policy_gate.keeps_nothing(c) || c.is_sponsored || r.cfg.is_eu { return .None }
+    let settings = gateway.shared_sessions.read_settings(json)?
+    if gateway.features.has(r, c, "shared_sessions") { .Some(settings) } else { .None }
+}
+
+/// Has a thread read the conversation and find what it starts with. False when the request takes no part.
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    let .Some(settings) = settings_of(r, c) else { return false }
+    let job = Job {
+        request: gateway.shared_sessions.Request {
+            organization_id: c.organization_id.clone(),
+            project_id: c.project_id.clone(),
+            owner_id: c.creator_id.clone(),
+            key_id: c.key_id.clone(),
+            session_id: c.session_id.clone() ?? "",
+            agent: c.sharing.agent.clone(),
+            settings,
+        },
+        messages_json: c.request.messages_json.clone(),
+        has_halves: c.request.has_halves,
+    }
+    gateway.chat.to(r, mut c, .Sharing)
+    gateway.errands.send(mut r, f, .Share(job))
+    true
+}
+
+pub fn take(mut c: gateway.chat.Chat, move outcome: Outcome) {
+    let Outcome { request, snapshot, messages_json, count } = outcome
+    if snapshot is .None { return }
+    c.sharing.request = .Some(request)
+    c.sharing.snapshot = snapshot
+    if messages_json is .Some(json) {
+        gateway.chat_request.put_messages(mut c.request, json)
+        let line = std.bytes.Bytes.new()
+        line.push_str("x-llmgateway-shared-sessions: ")
+        gateway.js.push_number(mut line, count)
+        line.push_str("\r\n")
+        c.sharing.line = line.into_str_lossy()
+    }
+}
+
+/// Stores what the request adds to its session, once the answer is logged. Only for the last row of a request, and for none that
+/// failed or was left.
+pub fn keep(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, content: str, calls_json: Option<str>, is_complete: bool) {
+    let .Some(snapshot) = std.mem.take(mut c.sharing.snapshot) else { return }
+    let .Some(request) = std.mem.take(mut c.sharing.request) else { return }
+    r.outbox.push(.Later(.SessionTurn(gateway.shared_sessions.Record {
+        request, snapshot, used_model: r.routes[c.attempt.route].label.clone(), content: content.clone(), calls_json: calls_json.clone(), is_complete,
+    })))
+}
+
+// On a thread of the desk
+
+pub struct Job {
+    pub request: gateway.shared_sessions.Request,
+    pub messages_json: str,
+    /// They hold stand-ins for halves of characters.
+    pub has_halves: bool,
+}
+
+pub struct Outcome {
+    pub request: gateway.shared_sessions.Request,
+    /// None when the developer has typed nothing in this conversation.
+    pub snapshot: Option<gateway.session_text.Snapshot> = .None,
+    /// The messages with what other sessions were about, and how many those are.
+    pub messages_json: Option<str> = .None,
+    pub count: f64 = 0.0,
+}
+
+/// `prepareSharedSession`. Without Redis, or when Postgres cannot say whether whoever made the key still reaches the project, the
+/// request is served without the other sessions.
+pub fn run(mut d: gateway.desk.Desk, move job: Job) -> Outcome needs { gateway.desk.Host } {
+    let Job { request, messages_json, has_halves } = job
+    let nothing = Outcome { request: request.clone() }
+    let read: Option<gateway.value.Value> = if has_halves { try gateway.value.parse_again(messages_json) } else { try gateway.value.parse(std.bytes.of_str(messages_json)) }
+    let .Some(messages) = read else { return nothing }
+    let analyzed: Option<Option<gateway.session_text.Snapshot>> = match d.world.session_text {
+        .Some(patterns) => try gateway.session_text.analyze(patterns, gateway.shared_sessions.secret_of(d), messages),
+        .None => .None,
+    }
+    let .Some(.Some(snapshot)) = analyzed else { return nothing }
+    let context: Option<gateway.session_context.Context> = .None
+    if request.settings.injects {
+        context = gateway.shared_sessions.context_for(mut d, request, snapshot.workspace) catch { gateway.desk.Unavailable {} | gateway.regexp.Exhausted {} => {
+            gateway.desk.tell(d, gateway.journal.error("Failed to load shared session context").cause(gateway.desk.REDIS_AWAY).text("projectId", request.project_id))
+            Option.None
+        } }
+    }
+    let .Some(found) = context else { return Outcome { request, snapshot: .Some(snapshot) } }
+    let json = gateway.value.to_json(gateway.session_context.injected(messages, found.text)).into_str_lossy()
+    Outcome { request, snapshot: .Some(snapshot), messages_json: .Some(json), count: found.count }
+}

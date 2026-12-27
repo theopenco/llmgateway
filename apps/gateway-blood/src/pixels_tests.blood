@@ -1,0 +1,45 @@
+/// Hashes of pictures against the compiled TypeScript, as golden/pictures/generate.mjs recorded them.
+namespace gateway.pixels_tests
+
+priv fn text(node: std.json.DocNode, key: str) -> str { if node.get(key) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+/// What the file has that hashes otherwise here.
+priv fn wrong_in(path: str) -> str needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_into(std.sys.Fs.read_text(path)?)?
+    let wrong: Vec<str> = []
+    let each = doc.root().elems()
+    let count: u64 = 0
+    while each.next(doc.root()) is .Some(case) {
+        let name = text(case, "name")
+        let bytes = gateway.picture.decode_base64(text(case, "bytes"))
+        let found = try {
+            let hash = gateway.pixels.hash(bytes)?
+            "${hash.hash} ${hash.quality}"
+        } catch { gateway.pixels.NotReadable {} => "nothing" }
+        let wanted = text(case, "found")
+        if found != wanted { wrong.push("$name: $found, not $wanted") }
+        count += 1
+    }
+    assert count > 10
+    std.text.join(wrong, "\n")
+}
+
+test "pictures of every kind hash as sharp and TypeScript hash them" {
+    provide { std.sys.Host } { assert wrong_in("testdata/pictures.json")? == "" }
+}
+
+test "so does JPEG of other programs, whole and damaged" {
+    provide { std.sys.Host } { assert wrong_in("testdata/jpegs.json")? == "" }
+}
+
+test "so does PNG with 16 bits and a profile" {
+    provide { std.sys.Host } { assert wrong_in("testdata/pngs-wide.json")? == "" }
+}
+
+test "a picture too small or too plain says so" {
+    let flat = gateway.pdq.of_luma(Vec.filled<f32>(64 * 64, 7.0), 64, 64)
+    assert flat.quality == 0
+    assert gateway.pdq.of_luma(Vec.filled<f32>(12, 7.0), 4, 3).hash == "0000000000000000000000000000000000000000000000000000000000000000"
+    assert gateway.pdq.of_luma([], 9, 9).quality == 0
+}

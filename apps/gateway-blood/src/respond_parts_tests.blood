@@ -1,0 +1,143 @@
+/// Replays what golden/respond/parts.mjs recorded for the small modules of `/v1/responses`.
+namespace gateway.respond_parts_tests
+
+const GOLDEN: str = "testdata/respond-parts.json"
+
+@derive(Copy)
+priv struct Broken {}
+
+/// The value under a key that holds JSON text, or undefined where TypeScript had none.
+priv fn value(case: std.json.DocNode, key: str) -> gateway.value.Value fails { std.json.Bad } {
+    let .Some(text) = gateway.completion_tests.optional_text(case, key) else { return .Undefined }
+    gateway.value.parse(text)?
+}
+
+priv fn items(case: std.json.DocNode, key: str) -> Vec<gateway.value.Value> fails { std.json.Bad, Broken } {
+    let found = value(case, key)?
+    if move found is .List(list) { list } else { fail Broken {} }
+}
+
+priv fn check(label: str, got: gateway.value.Value, case: std.json.DocNode, key: str) needs { std.test.Asserts } {
+    gateway.completion_tests.check_same(label, gateway.value.to_json(got), gateway.completion_tests.text(case, key))
+}
+
+test "declared tools are lifted out of the input, and their calls translated back" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let list = cases_in(doc.root(), "lifted")?
+        let each = list.elems()
+        while each.next(list) is .Some(case) {
+            let label = gateway.completion_tests.text(case, "input")
+            let lifted = gateway.respond_tools.lift(items(case, "input")?)
+            check(label, .List(lifted.items.clone()), case, "items")
+            check(label, .List(lifted.tools.clone()), case, "tools")
+            let calls = cases_in(case, "calls")?
+            let every = calls.elems()
+            while every.next(calls) is .Some(one) {
+                let call = value(one, "call")?
+                let asked = gateway.respond_tools.Call {
+                    id: "fc_1"
+                    call_id: gateway.value.or_undefined(gateway.value.get(call, "callId"))
+                    extra_content: gateway.value.or_undefined(gateway.value.get(call, "extraContent"))
+                    name: gateway.value.or_undefined(gateway.value.get(call, "name"))
+                    arguments: gateway.value.or_undefined(gateway.value.get(call, "arguments"))
+                }
+                check(gateway.completion_tests.text(one, "call"), gateway.respond_tools.call_item(lifted.registry, asked, gateway.value.says(call, "status", "completed")), one, "item")
+            }
+        }
+        assert list.len() == 60
+    }
+}
+
+priv fn cases_in(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(name) else { fail Broken {} }
+    found
+}
+
+test "usage is written as TypeScript writes it" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let list = cases_in(doc.root(), "usage")?
+        let each = list.elems()
+        while each.next(list) is .Some(case) { check(gateway.completion_tests.text(case, "input"), gateway.respond_usage.input_details(value(case, "input")?), case, "output") }
+        let rows = cases_in(doc.root(), "rows")?
+        let every = rows.elems()
+        while every.next(rows) is .Some(case) { check(gateway.completion_tests.text(case, "input"), gateway.respond_usage.from_log_row(value(case, "input")?), case, "output") }
+        check("zero", gateway.respond_usage.zero(), doc.root(), "zero")
+        let stored = cases_in(doc.root(), "stored")?
+        let one = stored.elems()
+        while one.next(stored) is .Some(case) {
+            let is_finished = if case.get("finished") is .Some(flag) { flag.as_bool() ?? false } else { false }
+            let usage = value(case, "input")?
+            let given: Option<view gateway.value.Value> = if usage is .Undefined { .None } else { .Some(usage) }
+            check("stored", gateway.respond_usage.of_stored(given, is_finished), case, "output")
+        }
+        assert list.len() > 60 && rows.len() >= 60 && stored.len() > 60
+    }
+}
+
+test "items are listed, paged and stored as TypeScript does it" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let list = cases_in(doc.root(), "entries")?
+        let each = list.elems()
+        while each.next(list) is .Some(case) {
+            let shows = if case.get("encrypted") is .Some(flag) { flag.as_bool() ?? false } else { false }
+            check(gateway.completion_tests.text(case, "item"), gateway.respond_items.entry(value(case, "item")?, "id_1", shows), case, "entry")
+        }
+        let inputs = cases_in(doc.root(), "inputs")?
+        let every = inputs.elems()
+        while every.next(inputs) is .Some(case) {
+            check("stored input", .List(gateway.respond_items.stored(items(case, "items")?, gateway.completion_tests.text(case, "reason"))), case, "stored")
+        }
+        let pages = cases_in(doc.root(), "pages")?
+        let one = pages.elems()
+        while one.next(pages) is .Some(case) {
+            let given: Vec<gateway.value.Value> = []
+            let count = if case.get("count") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+            for at in 0..count { given.push(.Object([gateway.value.named("id", .Text("i$at"))])) }
+            let asked = gateway.respond_items.Asked {
+                limit: gateway.completion_tests.optional_text(case, "limit")
+                order: gateway.completion_tests.optional_text(case, "order")
+                after: gateway.completion_tests.optional_text(case, "after")
+            }
+            let got: gateway.value.Value = match move gateway.respond_items.page(move given, asked, "item", "in this conversation") {
+                .Found(found) => found,
+                .Refused(message) => .Object([gateway.value.named("error", .Text(message))]),
+            }
+            check("page", got, case, "page")
+        }
+        assert pages.len() > 100
+    }
+}
+
+test "text becomes bytes and numbers as in JavaScript" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let bytes = cases_in(doc.root(), "bytes")?
+        let each = bytes.elems()
+        while each.next(bytes) is .Some(pair) {
+            let text = text_at(pair, 0)
+            std.test.assert_eq("bytes of $text", std.enc.hex_str(gateway.js.from_base64(text)), text_at(pair, 1))
+        }
+        let numbers = cases_in(doc.root(), "numbers")?
+        let every = numbers.elems()
+        while every.next(numbers) is .Some(pair) {
+            let text = text_at(pair, 0)
+            std.test.assert_eq("number in $text", shown(gateway.js.number_of(text)), text_at(pair, 1))
+        }
+        assert bytes.len() > 10 && numbers.len() > 30
+    }
+}
+
+priv fn text_at(pair: std.json.DocNode, at: u64) -> str { if pair.at(at) is .Some(node) { node.as_str() ?? "" } else { "" } }
+
+/// `String(x)`.
+priv fn shown(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x == std.f64.INFINITY { return "Infinity" }
+    if x == std.f64.NEG_INFINITY { return "-Infinity" }
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_number(mut out, x)
+    out.into_str_lossy()
+}

@@ -1,0 +1,217 @@
+/// Usage blocks, prices, URL parameters and audio of the realtime voices, held against the compiled TypeScript
+/// (golden/realtime-voices/pricing.mjs).
+namespace gateway.realtime_voices_pricing_tests
+
+priv const GOLDEN: str = "testdata/voices-pricing.json"
+
+priv struct Broken { what: str }
+
+priv fn child(node: std.json.DocNode, index: u64) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.at(index) else { fail Broken { what: "no element $index" } }
+    found
+}
+
+priv fn named(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: "no $key" } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, index: u64) -> Option<str> { if node.at(index) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn stored(prices: Vec<(str, str)>) -> str {
+    let fields: Vec<gateway.value.Field> = []
+    for price in prices { fields.push(gateway.value.Field { key: price.0.clone(), value: .Text(price.1.clone()) }) }
+    gateway.value.to_json(.Object(fields)).to_str() ?? ""
+}
+
+priv fn counted(counts: Vec<(str, f64)>) -> str {
+    let fields: Vec<gateway.value.Field> = []
+    for count in counts { fields.push(gateway.value.Field { key: count.0.clone(), value: .Number(count.1) }) }
+    gateway.value.to_json(.Object(fields)).to_str() ?? ""
+}
+
+/// `[toString(), toNumber()]` of every cost.
+priv fn costs(list: Vec<gateway.scores.Num>) -> str {
+    let out: Vec<gateway.value.Value> = []
+    for cost in list { out.push(.List([.Text(cost.to_text()), .Number(cost.to_f64())])) }
+    gateway.value.to_json(.List(out)).to_str() ?? ""
+}
+
+priv fn raw(node: std.json.DocNode) -> str { std.bytes.to_str(node.raw_bytes()) ?? "" }
+
+priv fn same(got: str, want: str, about: std.json.DocNode) needs { std.test.Asserts } { if got != want { std.test.assert_eq(raw(about), got, want) } }
+
+priv fn read_speech(item: std.json.DocNode) -> Result<gateway.realtime_transcription.Usage, str> {
+    let usage = gateway.realtime_transcription.normalize(item.get("usage")) catch { gateway.realtime_pricing.Unpriceable { reason } => return .Err(reason) }
+    .Ok(usage)
+}
+
+priv fn price_speech(usage: gateway.realtime_transcription.Usage, prices: gateway.realtime_transcription.Prices, discount: str) -> str {
+    let found = gateway.realtime_transcription.price(usage, prices) catch { gateway.realtime_pricing.Unpriceable { reason } => return "\"$reason\"" }
+    let left = found.after(gateway.realtime_voice.share(discount))
+    "{\"discount\":\"$discount\",\"costs\":${costs([left.input, left.audio_input, left.output, left.total])}}"
+}
+
+test "transcribed speech costs what TypeScript says" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let snapshots = named(doc.root(), "snapshots")?
+        let prices: Vec<gateway.realtime_transcription.Prices> = []
+        let each = snapshots.elems()
+        while each.next(snapshots) is .Some(entry) {
+            let m = named(entry, "mapping")?
+            let found = gateway.realtime_transcription.Prices.of(text(m, 0), text(m, 1), text(m, 2), text(m, 3), text(m, 4))
+            same(stored(found.list()), named(entry, "stored")?.as_str() ?? "", entry)
+            prices.push(found)
+        }
+        let cases = named(doc.root(), "transcription")?
+        let items = cases.elems()
+        let checked: u64 = 0
+        while items.next(cases) is .Some(item) {
+            match read_speech(item) {
+                .Err(reason) => same(reason, if item.get("refused") is .Some(node) { node.as_str() ?? "" } else { "taken" }, item),
+                .Ok(usage) => {
+                    same(counted(usage.counts()), named(item, "counts")?.as_str() ?? "", item)
+                    let priced = named(item, "priced")?
+                    for at in 0..prices.len() {
+                        let want = child(priced, at)?
+                        let discount: str = if want.get("discount") is .Some(node) { node.as_str() ?? "" } else { "0" }
+                        same(price_speech(usage, prices[at], discount), raw(want), item)
+                    }
+                },
+            }
+            checked += 1
+        }
+        assert checked > 100
+    }
+}
+
+priv fn read_live(item: std.json.DocNode) -> Result<gateway.realtime_live_pricing.Usage, str> {
+    let usage = gateway.realtime_live_pricing.normalize(item.get("usage")) catch { gateway.realtime_pricing.Unpriceable { reason } => return .Err(reason) }
+    .Ok(usage)
+}
+
+priv fn price_live(more: gateway.realtime_live_pricing.Increment, prices: gateway.realtime_live_pricing.Prices) -> str {
+    let total = gateway.realtime_live_pricing.price(more, prices) catch { gateway.realtime_pricing.Unpriceable { reason } => return reason }
+    total.to_text()
+}
+
+test "time in a Live session costs what TypeScript says" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let listed = named(doc.root(), "livePrices")?
+        let prices: Vec<gateway.realtime_live_pricing.Prices> = []
+        let each = listed.elems()
+        while each.next(listed) is .Some(entry) {
+            let m = named(entry, "mapping")?
+            let found = gateway.realtime_live_pricing.Prices { active_hour: text(m, 0), standby_hour: text(m, 1) }
+            same(stored(found.list()), named(entry, "stored")?.as_str() ?? "", entry)
+            prices.push(found)
+        }
+        let states = named(doc.root(), "states")?
+        let cases = named(doc.root(), "live")?
+        let items = cases.elems()
+        let checked: u64 = 0
+        while items.next(cases) is .Some(item) {
+            match read_live(item) {
+                .Err(reason) => same(reason, if item.get("refused") is .Some(node) { node.as_str() ?? "" } else { "taken" }, item),
+                .Ok(usage) => {
+                    same(gateway.value.to_json(.List([.Number(usage.seconds), .Number(usage.active), .Number(usage.paused)])).to_str() ?? "", raw(named(item, "counts")?), item)
+                    for at in 0..states.len() {
+                        let state = child(states, at)?
+                        let want = child(named(item, "priced")?, at)?
+                        let billed = gateway.realtime_live_pricing.Usage {
+                            seconds: child(state, 0)?.as_f64() ?? 0.0,
+                            active: child(state, 1)?.as_f64() ?? 0.0,
+                            paused: child(state, 2)?.as_f64() ?? 0.0,
+                        }
+                        let more = usage.beyond(billed)
+                        same(gateway.value.to_json(.List([.Number(more.active), .Number(more.paused)])).to_str() ?? "", raw(named(want, "more")?), item)
+                        for p in 0..prices.len() { same(price_live(more, prices[p]), child(named(want, "costs")?, p)?.as_str() ?? "", item) }
+                    }
+                },
+            }
+            checked += 1
+        }
+        assert checked > 50
+    }
+}
+
+priv fn read_gemini(item: std.json.DocNode) -> str fails { Broken } {
+    let usage: gateway.value.Value = if item.get("usage") is .Some(node) { gateway.value.from_node(node) } else { .Undefined }
+    let found = gateway.realtime_gemini_pricing.normalize(usage) catch { gateway.realtime_pricing.Unpriceable { reason } => return reason }
+    let .Some(counts) = found else { return "free" }
+    let snapshot = gateway.realtime_pricing.snapshot(gateway.realtime_catalog.Prices {
+        input: .Some("0.0000005"),
+        cached_input: .Some("0.000000125"),
+        input_audio: .Some("0.000003"),
+        output: .Some("0.000002"),
+        output_audio: .Some("0.000012"),
+    })
+    let priced = gateway.realtime_pricing.price(counts, snapshot) catch { gateway.realtime_pricing.Unpriceable { reason } => return reason }
+    let c = gateway.realtime_pricing.discounted(priced, gateway.realtime_voice.share("0.15"))
+    "${counted(counts.named())}${costs([c.input, c.cached_input, c.audio_input, c.image_input, c.output, c.audio_output, c.total])}"
+}
+
+test "turns of Gemini Live are counted as in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let cases = named(doc.root(), "gemini")?
+        let items = cases.elems()
+        let checked: u64 = 0
+        while items.next(cases) is .Some(item) {
+            let want: str = if item.get("refused") is .Some(node) {
+                node.as_str() ?? ""
+            } else if item.get("free").is_some() {
+                "free"
+            } else {
+                "${named(item, "counts")?.as_str() ?? ""}${raw(named(item, "costs")?)}"
+            }
+            same(read_gemini(item)?, want, item)
+            checked += 1
+        }
+        assert checked > 250
+    }
+}
+
+priv fn read_query(asked: str) -> str {
+    let query = gateway.realtime_elevenlabs.Query { pairs: gateway.url.form_pairs(asked) }
+    let found = gateway.realtime_elevenlabs.extensions(query) catch { gateway.realtime_elevenlabs.Refused { code, message } => return "$code $message" }
+    found.to_text()
+}
+
+test "parameters of ElevenLabs are taken and refused as in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let cases = named(doc.root(), "queries")?
+        let items = cases.elems()
+        let checked: u64 = 0
+        while items.next(cases) is .Some(item) {
+            let want: str = if item.get("refused") is .Some(refused) { "${text(refused, 0) ?? ""} ${text(refused, 1) ?? ""}" } else { named(item, "query")?.as_str() ?? "" }
+            same(read_query(named(item, "asked")?.as_str() ?? ""), want, item)
+            checked += 1
+        }
+        assert checked > 400
+    }
+}
+
+test "audio and lengths are read as Node.js does" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let sounds = named(doc.root(), "sounds")?
+        let items = sounds.elems()
+        while items.next(sounds) is .Some(item) {
+            // As a client's message is read, which keeps halves of characters.
+            let given = gateway.value.parse(child(item, 0)?.raw_bytes())?
+            let letters: str = if given is .Text(found) { found.clone() } else { "" }
+            let audio = gateway.realtime_elevenlabs.read_audio(letters)
+            same("${audio.base64.to_str() ?? ""} ${audio.len}", "${text(item, 1) ?? ""} ${child(item, 2)?.as_u64() ?? 0}", item)
+        }
+        let fixed = named(doc.root(), "fixed")?
+        let numbers = fixed.elems()
+        while numbers.next(fixed) is .Some(item) {
+            same(gateway.realtime_scribe.hundredths(child(item, 0)?.as_f64() ?? 0.0), text(item, 1) ?? "", item)
+        }
+        assert sounds.len() > 400 && fixed.len() > 200
+    }
+}

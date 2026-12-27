@@ -2,9 +2,10 @@
 import { readFileSync, writeFileSync } from "node:fs";
 
 /**
- * accepted.json is a list of { case, area, path, reason, a?, b?, served? }. `case` and `path` are
+ * accepted.json is a list of { case, area, path, reason, a?, b?, answered?, bodyOver? }. `case` and `path` are
  * regular expressions that must match completely; `a` and `b`, when given, must match the two values,
- * and `served` limits a rule to requests answered by "blood" or "deferred".
+ * `answered` limits a rule to requests whose client heard an answer, or to those whose client left before
+ * it did, and `bodyOver` to requests with more bytes than that.
  * Every rule needs a reason, and a rule that matched nothing is reported.
  */
 export function loadAccepted(file) {
@@ -18,9 +19,10 @@ export function loadAccepted(file) {
 		return {
 			...rule,
 			used: 0,
-			matches: (name, served, difference) =>
+			matches: (name, { answered = false, bytes = 0 }, difference) =>
 				whole(rule.case).test(name) &&
-				(rule.served === undefined || rule.served === served) &&
+				(rule.answered === undefined || rule.answered === answered) &&
+				(rule.bodyOver === undefined || bytes > rule.bodyOver) &&
 				rule.area === difference.area &&
 				whole(rule.path).test(difference.path) &&
 				(rule.a === undefined || whole(rule.a).test(difference.a)) &&
@@ -29,13 +31,13 @@ export function loadAccepted(file) {
 	});
 }
 
-/** Splits differences into those a rule accepts and those that fail the case. */
-export function judge(name, served, differences, accepted) {
+/** Splits differences into those a rule accepts and those that fail the case. `run` is { served, bytes }. */
+export function judge(name, run, differences, accepted) {
 	const failures = [];
 	const allowed = [];
 	for (const difference of differences) {
 		const rule = accepted.find((candidate) =>
-			candidate.matches(name, served, difference),
+			candidate.matches(name, run, difference),
 		);
 		if (rule) {
 			rule.used++;
@@ -51,7 +53,7 @@ const AREAS = ["response", "upstream", "log", "redis", "mirror", "state"];
 
 export function printHeader(width) {
 	console.log(
-		`${"case".padEnd(width)} ${"state".padEnd(7)} ${"path".padEnd(9)} ${AREAS.map((area) => area.padEnd(9)).join("")}${"trips A/B".padEnd(11)}verdict`,
+		`${"case".padEnd(width)} ${"state".padEnd(7)} ${AREAS.map((area) => area.padEnd(9)).join("")}${"trips A/B".padEnd(11)}verdict`,
 	);
 }
 
@@ -72,13 +74,13 @@ export function printResult(result, width) {
 		return allowed ? "accepted" : "ok";
 	};
 	console.log(
-		`${result.case.padEnd(width)} ${result.state.padEnd(7)} ${result.path.padEnd(9)} ${AREAS.map((area) => cell(area).padEnd(9)).join("")}${`${result.roundTrips.a}/${result.roundTrips.b}`.padEnd(11)}${result.error ? `ERROR ${result.error}` : result.verdict}${result.attempt ? ` (attempt ${result.attempt})` : ""}`,
+		`${result.case.padEnd(width)} ${result.state.padEnd(7)} ${AREAS.map((area) => cell(area).padEnd(9)).join("")}${`${result.roundTrips.a}/${result.roundTrips.b}`.padEnd(11)}${result.error ? `ERROR ${result.error}` : result.verdict}${result.attempt ? ` (attempt ${result.attempt})` : ""}`,
 	);
 }
 
 export function printFailures(results, limit = 12) {
 	for (const result of results.filter(({ verdict }) => verdict === "FAIL")) {
-		console.log(`\n--- ${result.case} (${result.state}, ${result.path})`);
+		console.log(`\n--- ${result.case} (${result.state})`);
 		for (const { area, path, a, b, detail } of result.failures.slice(
 			0,
 			limit,
@@ -97,9 +99,22 @@ export function printFailures(results, limit = 12) {
 	}
 }
 
+/** What was accepted in cases that passed is named but not shown: over all cases it is more than a string can hold. */
 export function writeReport(file, report) {
-	writeFileSync(file, `${JSON.stringify(report, null, "\t")}\n`);
+	const results = report.results.map((result) =>
+		result.verdict === "FAIL"
+			? result
+			: {
+					...result,
+					allowed: result.allowed?.map(({ area, path }) => ({ area, path })),
+				},
+	);
+	writeFileSync(
+		file,
+		`${JSON.stringify({ ...report, results }, null, "\t")}\n`,
+	);
 }
+
 /**
  * The same failure in many cases, once: grouped by area, path and values, with ids of tenants and
  * hashes of cache keys left out. The groups with the most cases come first.
@@ -135,23 +150,18 @@ export function groupFailures(results) {
 	return [...groups.values()].sort((x, y) => y.cases.length - x.cases.length);
 }
 
-/** Per group of cases ("route", "retry"): how many there are, who answered, and what went wrong. */
+/** Per group of cases ("route", "retry"): how many there are, how they were answered, and what went wrong. */
 export function summariseGroups(results) {
 	const summary = {};
-	for (const { case: name, path, status, verdict } of results) {
+	for (const { case: name, status, verdict } of results) {
 		const group = (summary[name.split("/")[0]] ??= {
 			cases: new Set(),
 			comparisons: 0,
-			blood: 0,
-			deferred: 0,
 			failed: 0,
 			statuses: {},
 		});
 		group.cases.add(name);
 		group.comparisons++;
-		if (path === "blood" || path === "deferred") {
-			group[path]++;
-		}
 		if (verdict === "FAIL") {
 			group.failed++;
 		}
@@ -169,26 +179,18 @@ export function printGroupSummary(summary) {
 	const row = (cells) =>
 		console.log(
 			`  ${cells[0].padEnd(12)}${cells
-				.slice(1, 6)
+				.slice(1, 4)
 				.map((cell) => String(cell).padStart(17))
-				.join("")}   ${cells[6]}`,
+				.join("")}   ${cells[4]}`,
 		);
 	console.log("\nGroups:");
-	row([
-		"group",
-		"cases",
-		"comparisons",
-		"served by Blood",
-		"deferred",
-		"failed",
-		"statuses",
-	]);
+	row(["group", "cases", "comparisons", "failed", "statuses"]);
 	for (const [name, group] of Object.entries(summary)) {
-		const { cases, comparisons, blood, deferred, failed, statuses } = group;
+		const { cases, comparisons, failed, statuses } = group;
 		const seen = Object.entries(statuses).map(
 			([status, times]) => `${status || "none"}: ${times}`,
 		);
-		row([name, cases, comparisons, blood, deferred, failed, seen.join(", ")]);
+		row([name, cases, comparisons, failed, seen.join(", ")]);
 	}
 }
 

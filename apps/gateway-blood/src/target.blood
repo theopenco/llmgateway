@@ -1,0 +1,177 @@
+/// What the first line of a request asks for, as `@hono/node-server` makes a URL of it and Hono takes the path from that.
+/// Nearly every request asks for a plain path, and then this is the path.
+namespace gateway.target
+
+@derive(Eq, Show)
+pub struct Target {
+    /// `c.req.path`: decoded, but for what would change its meaning.
+    pub path: str,
+    /// With its question mark, or empty.
+    pub query: str = "",
+    /// The address has `%00` somewhere.
+    pub has_nul: bool = false,
+    /// The host in the first line, which counts more than the header. Empty in the usual case, where there is none.
+    pub host: str = "",
+}
+
+/// None for a target or a host that is none, which Node.js answers with 400.
+pub fn read(target: [u8], host: str) -> Option<Target> {
+    if target.len() > 0 && target[0] != '/' && (std.bytes.starts_with(target, b"http://") || std.bytes.starts_with(target, b"https://")) {
+        if has_backslash(target) { return .None }
+        let found = of_url(target, .None)?
+        if gateway.url.parse(std.text.from_utf8_lossy(target)) is .Some(url) { found.host = url.host_and_port() }
+        return .Some(found)
+    }
+    if host.is_empty() { return .None }
+    if !is_plain_host(host) {
+        if has_backslash(target) { return .None }
+        let text = std.bytes.Bytes.with_capacity(target.len() + host.len() + 8)
+        text.push_str("http://$host")
+        text.push_bytes(target)
+        return of_url(text, .Some(host.clone()))
+    }
+    if target.len() == 0 || target[0] != '/' { return .None }
+    if is_plain(target) { return .Some(split(target)) }
+    if has_backslash(target) { return .None }
+    let text = std.bytes.Bytes.with_capacity(target.len() + 16)
+    text.push_str("http://localhost")
+    text.push_bytes(target)
+    of_url(text, .None)
+}
+
+/// `/^\/[!#$&-;=?-\[\]_a-z~]*$/` without `/\/\.\.?(?:[/?#]|$)/`.
+priv fn is_plain(target: [u8]) -> bool {
+    for i in 0..target.len() {
+        let c = target[i]
+        let is_kept = c == '!' || c == '#' || c == '$' || (c >= '&' && c <= ';') || c == '=' || (c >= '?' && c <= '[') || c == ']' || c == '_' || (c >= 'a' && c <= 'z') || c == '~'
+        if !is_kept { return false }
+        if c == '/' && is_dots(target[(i + 1)..]) { return false }
+    }
+    true
+}
+
+/// Whether `rest` begins with a part of one or two dots.
+priv fn is_dots(rest: [u8]) -> bool {
+    if rest.len() == 0 || rest[0] != '.' { return false }
+    let n: u64 = if rest.len() > 1 && rest[1] == '.' { 2 } else { 1 }
+    rest.len() == n || rest[n] == '/' || rest[n] == '?' || rest[n] == '#'
+}
+
+/// `validateRequestTarget`.
+priv fn has_backslash(target: [u8]) -> bool {
+    let end = std.bytes.find_byte(target, 0, target.len(), '?')
+    std.bytes.find_byte(target, 0, end, '\\') < end
+}
+
+/// `/^[a-z0-9._-]+(?::(?:[1-5]\d{3,4}|[6-9]\d{3}))?$/`
+priv fn is_plain_host(host: [u8]) -> bool {
+    let end = std.bytes.find_byte(host, 0, host.len(), ':')
+    if end == 0 { return false }
+    for c in host[..end] { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { return false } }
+    if end == host.len() { return true }
+    let port = host[(end + 1)..]
+    for c in port { if c < '0' || c > '9' { return false } }
+    if port.len() == 4 { port[0] != '0' } else { port.len() == 5 && port[0] >= '1' && port[0] <= '5' }
+}
+
+/// `host` is the header an address was made with, which has to be the name in it.
+priv fn of_url(text: [u8], host: Option<str>) -> Option<Target> {
+    let url = gateway.url.parse(std.text.from_utf8_lossy(text))?
+    if host is .Some(given) {
+        let name = url.hostname()
+        if gateway.js.utf16_len(name) != gateway.js.utf16_len(given) && name != std.text.ascii_lower_str(without_port(given)) { return .None }
+    }
+    let rest: str = url.path.clone()
+    if url.query is .Some(query) { rest.push("?$query") }
+    if url.fragment is .Some(fragment) { rest.push("#$fragment") }
+    .Some(split(rest))
+}
+
+/// `host.replace(/:\d+$/, "")`
+priv fn without_port(host: str) -> str {
+    let end = host.len()
+    while end > 0 && host.byte(end - 1) >= '0' && host.byte(end - 1) <= '9' { end -= 1 }
+    if end == host.len() || end == 0 || host.byte(end - 1) != ':' { host.clone() } else { host[..(end - 1)].clone() }
+}
+
+/// `getPath` of an address without its host.
+priv fn split(rest: [u8]) -> Target {
+    let hash = std.bytes.find_byte(rest, 0, rest.len(), '#')
+    let mark = std.bytes.find_byte(rest, 0, hash, '?')
+    let path = std.text.from_utf8_lossy(rest[..mark])
+    Target {
+        path: if path.contains("%") { decoded(path) } else { path },
+        query: if mark < hash { std.text.from_utf8_lossy(rest[mark..hash]) } else { "" },
+        has_nul: std.bytes.find(rest, 0, rest.len(), "%00") < rest.len(),
+    }
+}
+
+priv fn decoded(path: str) -> str {
+    let plain = decode(path)
+    if !has_stray(path) { return plain }
+    // A sign on its own is kept, unless it would be read as something else then.
+    let sent = "http://localhost${escaped(plain)}"
+    let again: str = if gateway.url.parse(sent) is .Some(url) { decode(url.path) } else { "" }
+    if again == plain { plain } else { decode(whole_signs(path)) }
+}
+
+/// `decoded.replace(/[\\\t\n\r]/g, encodeURIComponent)`
+priv fn escaped(text: str) -> str { text.replace("\\", "%5C").replace("\t", "%09").replace("\n", "%0A").replace("\r", "%0D") }
+
+priv fn hex_at(text: [u8], at: u64) -> Option<u8> {
+    if at + 2 >= text.len() { return .None }
+    let high = digit(text[at + 1])?
+    let low = digit(text[at + 2])?
+    .Some(high * 16 + low)
+}
+
+priv fn digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// `/%(?![0-9A-Fa-f]{2})/`
+priv fn has_stray(text: [u8]) -> bool {
+    for i in 0..text.len() { if text[i] == '%' && hex_at(text, i) is .None { return true } }
+    false
+}
+
+/// `path.replace(/%(?![0-9A-Fa-f]{2})/g, "%25")`
+priv fn whole_signs(text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    for i in 0..text.len() {
+        out.push_byte(text[i])
+        if text[i] == '%' && hex_at(text, i) is .None { out.push_str("25") }
+    }
+    out.into_str_lossy()
+}
+
+/// `decodeURI`, which keeps `%25` and the signs an address is made of. Escapes in a row that are no text stay as they are.
+priv fn decode(text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let from = at
+        let bytes: Vec<u8> = []
+        while at < text.len() && text[at] == '%' {
+            let .Some(b) = hex_at(text, at) else { break }
+            bytes.push(b)
+            at += 3
+        }
+        if at == from {
+            out.push_byte(text[at])
+            at += 1
+            continue
+        }
+        if (try std.bytes.validate_utf8(bytes)).is_err() {
+            out.push_bytes(text[from..at])
+            continue
+        }
+        for i in 0..bytes.len() { if is_reserved(bytes[i]) { out.push_bytes(text[(from + i * 3)..(from + i * 3 + 3)]) } else { out.push_byte(bytes[i]) } }
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_reserved(c: u8) -> bool { std.bytes.find_byte(b"%;/?:@&=+$,#", 0, 12, c) < 12 }

@@ -23,16 +23,10 @@ priv struct Cheapest {
     model: u64,
     pool: Deployments,
     candidates: Vec<u64>,
+    rivals: Vec<gateway.rivals.Rival>,
     left: gateway.choose.Leftovers,
     session: Option<gateway.scores.Pin>,
     price: f64,
-}
-
-/// A key in Redis under which the provider was noted for later requests, and what stood there before.
-priv struct Note {
-    key: str,
-    before: Option<gateway.scores.Pin>,
-    seconds: str,
 }
 
 /// A model `auto` weighed, and its cheapest deployment, for the log's comparison of what the request
@@ -53,6 +47,7 @@ pub struct Deployments {
     allowed: Vec<u64> = [],
     allowed_expanded: Vec<u64> = [],
     filtered: Vec<gateway.choose.Filtered> = [],
+    uncapped: Option<Vec<u64>> = .None,
 }
 
 pub struct Choice {
@@ -66,25 +61,26 @@ pub struct Choice {
     pub trace: Option<gateway.choose.Trace> = .None,
     /// Another provider than the named one is used, because that one is at its rate limit or fails a lot.
     pub rerouted: bool = false,
+    /// The deployment the caller insists on although no key is known to reach its region.
+    pub uncovered: Option<u64> = .None,
     pub about: Vec<About> = [],
     pub draws: gateway.scores.Draws = gateway.scores.Draws { seed: 0 },
     /// Where the caller's session went before, and whether it stays with the provider that was ranked first, or
     /// was the only one.
     pub session: Option<gateway.scores.Pin> = .None,
     pub pins: bool = false,
+    /// A later model of a chain has asked for its session, see [[ask_late]].
+    priv asked_late: bool = false,
     /// The conversation a request without a session belongs to.
     pub conversation: Option<str> = .None,
     /// Where the conversation, or else the organization, went before.
     priv saved: Option<gateway.scores.Pin> = .None,
-    /// Where the conversation went before.
-    priv earlier: Option<gateway.scores.Pin> = .None,
     /// Whether [[conversation]] was looked up, so that a fallback moves it as well.
     priv keeps_conversation: bool = false,
-    /// The reasoning effort `auto` picked.
+    /// The reasoning effort `auto` picked, and whether it picks one for every deployment, also after one that takes none.
     pub effort: Option<str> = .None,
+    priv picks_effort: bool = false,
     pub considered: Vec<Considered> = [],
-    /// Where it was written down to go, see [[unwrite]].
-    priv notes: Vec<Note> = [],
     priv now_ms: i64 = 0,
     /// How many names carriers' listings were looked up by.
     priv listing: u64 = 0,
@@ -95,6 +91,8 @@ pub struct Choice {
     priv times: Vec<u64> = [],
     /// Whose terms are read after those of [[Regions]].
     priv ranked: Vec<str> = [],
+    /// The best region of each provider, for a request that named a region.
+    priv regions: Vec<u64> = [],
     /// How many of `candidates` have been priced for `auto`.
     priv priced: u64 = 0,
     /// The windows asked for: whose, which, and their key.
@@ -123,6 +121,8 @@ pub struct Choice {
     /// What a request may go to, retries included, by which `auto` picks an effort.
     priv reach: Vec<u64> = [],
     priv fit: Vec<u64> = [],
+    /// How many of the organization's own deployments among them still wait for their discount.
+    priv own_left: u64 = 0,
     priv free: Vec<u64> = [],
     priv candidates: Vec<u64> = [],
     priv best: Vec<u64> = [],
@@ -133,6 +133,8 @@ pub struct Choice {
     priv models: Vec<u64> = [],
     priv next_model: u64 = 0,
     priv cheapest: Option<Cheapest> = .None,
+    /// All that can serve a request for `smart`.
+    priv found: Vec<Cheapest> = [],
     priv blocked: Option<gateway.caps.Rejection> = .None,
     /// Who may serve the model `auto` falls back to.
     priv fallbacks: Vec<str> = [],
@@ -144,29 +146,6 @@ pub fn Choice.new() -> Choice { Choice {} }
 priv const NOTHING: str = "[]"
 
 // Names
-
-/// Whether there is any chance to serve the request here, so that hopeless ones do not cost Redis twice.
-pub fn may_serve(r: gateway.server.Reactor, req: gateway.types.ChatRequest) -> bool {
-    if req.model.starts_with("@") { return false }
-    match gateway.names.resolve(r.catalogue, req.model, r.now_ms) {
-        .Defer(_) => false,
-        .Refuse(_) | .Auto(_) => true,
-        .Model(target) => {
-            if target.model.free { return false }
-            let any = false
-            let first = r.offsets[r.catalogue.position(target.model.id) ?? 0]
-            for i in 0..target.model.providers.len() {
-                let mapping = target.model.providers[i]
-                if gateway.choose.is_retired(mapping, r.now_ms) { continue }
-                let named = if target.provider is .Some(provider) { provider == mapping.provider_id } else { true }
-                // Some answer in one piece through another API than the one they stream through.
-                let speaks = if r.routes[first + i].mapping.openai is .Some(traits) { req.stream || !traits.streams_only } else { true }
-                any = any || (named && mapping.native && speaks)
-            }
-            any
-        },
-    }
-}
 
 /// The names `resolveAirsideModel` looks carriers' listings up by, one after the other while none is found.
 priv fn listing_names(r: gateway.server.Reactor, input: str) -> Vec<str> {
@@ -192,25 +171,130 @@ priv fn listing_names(r: gateway.server.Reactor, input: str) -> Vec<str> {
 
 /// Asks for the next name's listings, or answers false when all have been asked for.
 pub fn ask_listings(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
-    let names = listing_names(r, c.request.model)
     let at = c.choice.listing
-    if at >= names.len() { return false }
+    if at == 0 { c.carriers = gateway.carriers.State {} }
+    if !c.custom.is_carrier && gateway.custom.names_provider(r.catalogue, c.request.model) { return false }
+    let names = listing_names(r, c.request.model)
+    if at >= names.len() || gateway.carriers.is_settled(c) { return false }
     c.choice.listing += 1
     gateway.chat.read(mut r, f, gateway.queries.airside_listings(names[at]), gateway.chat.LISTINGS)
     true
 }
 
+/// Takes the listings of the name that was asked about last.
+pub fn take_listings(r: gateway.server.Reactor, mut c: gateway.chat.Chat, rows: std.json.DocNode) {
+    let names = listing_names(r, c.request.model)
+    if c.choice.listing == 0 || c.choice.listing > names.len() { return }
+    gateway.carriers.take_rows(r, mut c, names[c.choice.listing - 1], rows)
+}
+
+/// What the caller named, by way of a carrier's listing or of the catalogue alone.
+priv fn target_of(r: gateway.server.Reactor, asked: gateway.carriers.Asked) -> Option<gateway.names.Target> from { r, asked } {
+    if gateway.carriers.target(r, asked) is .Some(found) { return .Some(found) }
+    if gateway.names.resolve(r.catalogue, asked.input, r.now_ms) is .Model(found) { .Some(found) } else { .None }
+}
+
+/// The model `input` names, if nothing the caller may mean by it runs in the EU. No provider of customers' own does.
+priv fn outside_eu(r: gateway.server.Reactor, input: str) -> Option<str> {
+    if gateway.custom.names_provider(r.catalogue, input) {
+        let slash = input.find("/") ?? 0
+        let model: str = input[(slash + 1)..].clone()
+        // Those two are looked for among the models that run there, once the provider is found.
+        return if model == "auto" || model == "smart" { .None } else { .Some(model) }
+    }
+    match gateway.names.resolve(r.catalogue, input, r.now_ms) {
+        .NoRegion { model, .. } => .Some(model.clone()),
+        .Model(target) | .Astray(target) => if is_near(r, target) { .None } else { .Some(target.model.id.clone()) },
+        _ => .None,
+    }
+}
+
+/// Whether anything the caller may mean runs where this gateway may send requests.
+priv fn is_near(r: gateway.server.Reactor, target: gateway.names.Target) -> bool {
+    let pool = gateway.choose.Pool.of(target, r.now_ms)
+    let named = pool.provider.clone()
+    let is_served = pool.expanded.any { at => if named is .Some(id) { target.model.providers[at].provider_id == id } else { true } }
+    is_served && !pool.mappings.is_empty()
+}
+
+/// Takes the model a carrier's listing is part of. False when the request ends here.
+priv fn name_listed(r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> bool {
+    let asked = gateway.carriers.Asked.of(c)
+    let .Some(target) = gateway.carriers.target(r, asked) else { return false }
+    let id: str = target.model.id.clone()
+    if id == "auto" || id == "smart" {
+        // Whoever lists a model of that name, the gateway chooses.
+        c.carriers = gateway.carriers.State {}
+        c.choice.auto = true
+        c.smart.is_on = id == "smart"
+        c.choice.model = r.catalogue.position(id) ?? 0
+        return true
+    }
+    if r.cfg.is_eu && !is_near(r, target) {
+        gateway.chat.refuse(mut c, gateway.eu.no_deployment(id))
+        return false
+    }
+    if gateway.carriers.turned_away(r, c) is .Some(refusal) {
+        gateway.chat.refuse(mut c, refusal.clone())
+        return false
+    }
+    c.choice.model = asked.model ?? 0
+    c.choice.pool.provider = asked.provider.clone()
+    c.choice.pool.location = asked.location.clone()
+    true
+}
+
 /// Finds out what the caller named. False when the request ends here.
-pub fn name(r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> bool {
+pub fn name(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    match gateway.carriers.resolve(mut r, mut c, f) {
+        .Catalogue => {},
+        .Found => return name_listed(r, mut c),
+        .Refused(refusal) => {
+            gateway.chat.refuse(mut c, refusal)
+            return false
+        },
+    }
+    if r.cfg.is_eu && outside_eu(r, c.request.model) is .Some(model) {
+        gateway.chat.refuse(mut c, gateway.eu.no_deployment(model))
+        return false
+    }
     match gateway.names.resolve(r.catalogue, c.request.model, r.now_ms) {
         .Refuse(refusal) => gateway.chat.refuse(mut c, refusal),
-        .Defer(why) => gateway.chat.stop(mut c, "$why"),
+        .NoRegion { refusal, .. } => gateway.chat.refuse(mut c, refusal),
+        .Stranger => {
+            gateway.custom.enter(mut r, mut c, f)
+            gateway.carriers.join_own(mut r, mut c, f)
+            return true
+        },
+        .Astray(target) => {
+            let at = r.catalogue.position(target.model.id) ?? 0
+            let provider: str = if target.provider is .Some(found) { found.to_owned() } else { "" }
+            let location: str = if target.location is .Some(found) { found.to_owned() } else { "" }
+            gateway.carriers.go_astray(mut r, mut c, f, at, provider, location)
+            return name_listed(r, mut c)
+        },
         .Auto(model) => {
             c.choice.auto = true
             c.choice.model = r.catalogue.position(model.id) ?? 0
             return true
         },
+        .Route { model, name } => {
+            c.dynamic.name = .Some(name.clone())
+            c.choice.auto = true
+            c.choice.model = r.catalogue.position(model.id) ?? 0
+            return true
+        },
+        .Smart(model) => {
+            c.smart.is_on = true
+            c.choice.auto = true
+            c.choice.model = r.catalogue.position(model.id) ?? 0
+            return true
+        },
         .Model(target) => {
+            if target.model.needs_image && !c.request.has_images {
+                gateway.chat.refuse(mut c, gateway.names.no_picture(target.alias ?? target.model.id))
+                return false
+            }
             c.choice.model = r.catalogue.position(target.model.id) ?? 0
             c.choice.pool.provider = if target.provider is .Some(provider) { .Some(provider.to_owned()) } else { .None }
             c.choice.pool.location = if target.location is .Some(location) { .Some(location.to_owned()) } else { .None }
@@ -220,32 +304,58 @@ pub fn name(r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> bool {
     false
 }
 
-/// Whether the model that was named answers with images.
-pub fn emits_images(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool { !c.choice.auto && r.catalogue.models[c.choice.model].emits_images }
+/// Whether every deployment the caller could mean is free of any price. A search of the gateway never is.
+pub fn may_cost_nothing(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    if gateway.search.live(c.request) is .Some(_) { return false }
+    gateway.custom.is_named(c) || !c.choice.auto && gateway.free_models.costs_nothing(r.catalogue.models[c.choice.model], c.choice.pool.location, .None, r.now_ms)
+}
 
-/// Checks what the model can do at all, before its providers are weighed.
+/// Whether the caller asked for [[gateway.names.PLACEHOLDER]], which nobody serves.
+pub fn is_placeholder(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    !gateway.custom.serves(c) && r.catalogue.models[c.choice.model].id == gateway.names.PLACEHOLDER
+}
+
+/// Whether the model that was named answers with images, with whomever.
+pub fn emits_images(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    if c.choice.auto { return false }
+    let model = r.catalogue.models[c.choice.model]
+    if model.emits_images { return true }
+    if !gateway.custom.is_named(c) || model.providers.len() < 2 { return false }
+    own_pool(r, c).mappings.any { at => gateway.carriers.draws(c, model.providers[at].provider_id) }
+}
+
+/// Checks what the model can do at all, before its providers are weighed, and drops an offer to search that none takes up.
 pub fn refuses_abilities(r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> bool {
     let provider = c.choice.pool.provider.clone()
-    if c.request.routing is .Some(_) && provider.is_some() {
-        gateway.chat.refuse(mut c, gateway.refuse.routing_with_provider())
-        return true
-    }
+    // Nobody knows what a model of the organization's own provider can do.
+    if gateway.custom.serves(c) || is_placeholder(r, c) { return false }
     let able = gateway.refuse.Abilities {}
-    if gateway.names.resolve(r.catalogue, c.request.model, r.now_ms) is .Model(target) {
+    // Whether the model decides itself how long it thinks, on the provider the caller named or on any.
+    let is_adaptive = false
+    let asked = gateway.carriers.Asked.of(c)
+    if target_of(r, asked) is .Some(target) {
         let pool = reachable(r, c, target)
         for at in pool.mappings {
             let mapping = target.model.providers[at]
             if provider is .Some(id) && mapping.provider_id != id { continue }
             able = able.or(gateway.refuse.Abilities.of(mapping))
+            is_adaptive = is_adaptive || mapping.extras.adaptive
         }
     } else {
-        for mapping in r.catalogue.models[c.choice.model].providers { able = able.or(gateway.refuse.Abilities.of(mapping)) }
+        for mapping in r.catalogue.models[c.choice.model].providers {
+            able = able.or(gateway.refuse.Abilities.of(mapping))
+            is_adaptive = is_adaptive || mapping.extras.adaptive
+        }
     }
     let id = model_id(r, c.choice)
     if gateway.refuse.unsupported(asked_of(c.request), able, id, provider) is .Some(refusal) {
-        gateway.chat.refuse(mut c, refusal)
+        // Anthropic's words for a client of its format, who never sent the field the refusal names.
+        let is_budget = c.request.thinks_by_budget && c.request.reasoning_max_tokens is .Some(_) && refusal.message.contains("reasoning.max_tokens")
+        gateway.chat.refuse(mut c, if is_budget { gateway.refuse.no_thinking_budget(is_adaptive) } else { refusal })
         return true
     }
+    // Nobody could take up the offer, and to answer without a search is no failure.
+    if gateway.search.live(c.request) is .Some(tool) && !tool.forced && !able.elects_search { c.request.search = .None }
     false
 }
 
@@ -257,7 +367,14 @@ priv fn asked_of(req: gateway.types.ChatRequest) -> gateway.refuse.Asked {
         reasoning_effort: req.reasoning_effort is .Some(_),
         verbosity: req.verbosity is .Some(_),
         reasoning_budget: req.reasoning_max_tokens is .Some(_),
-        tools: req.tools is .Some(_) || req.empty_tools,
+        standard_mode: req.reasoning_mode is .Some("standard"),
+        pro_mode: req.reasoning_mode is .Some("pro"),
+        tools: req.tools is .Some(_) || req.empty_tools || req.stray_choice_json is .Some(_),
+        functions: req.tools is .Some(_),
+        search: gateway.search.live(req) is .Some(_),
+        vision: req.has_images,
+        images: req.images,
+        documents: req.has_documents,
     }
 }
 
@@ -285,21 +402,38 @@ pub fn take_rows(mut c: gateway.chat.Chat, kind: u16, at: u64, rows: std.json.Do
     }
 }
 
-/// A carrier that lists a model `auto` may go to competes with its other providers, and so does the
-/// organization that serves it itself, which only TypeScript can judge. `column` has the model.
-pub fn take_pairs(r: gateway.server.Reactor, mut c: gateway.chat.Chat, rows: std.json.DocNode, column: u64) {
-    let candidates = gateway.choose.auto_models(r.catalogue, gateway.chat_request.input_tokens_estimate(c.request))
-    if gateway.choose.auto_fallback(r.catalogue) is .Some((at, _)) { candidates.push(at) }
-    let list = rows.elems()
-    while list.next(rows) is .Some(row) {
-        let .Some(cell) = row.at(column) else { continue }
-        if r.catalogue.position(cell.as_str() ?? "") is .Some(model) && candidates.contains(model) { gateway.chat.stop(mut c, "listing for auto") }
+/// The models `auto` may go to, those of the organization's list for `smart`, or the one a dynamic route ended at.
+priv fn models_for(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Vec<u64> {
+    if c.smart.is_on { return gateway.smart_chat.models(r, c) }
+    if c.dynamic.name is .Some(_) { return gateway.dynamic_chat.models(r, c) }
+    let is_wide = c.request.has_documents || !c.request.audio_formats.is_empty()
+    gateway.choose.auto_models(r.catalogue, gateway.chat_request.context_tokens_estimate(c.request), gateway.options.is_free_only(c), is_wide)
+}
+
+/// A carrier that lists a model `auto` may go to competes with its other providers.
+pub fn take_pairs(r: gateway.server.Reactor, mut c: gateway.chat.Chat, rows: std.json.DocNode) {
+    let models = models_for(r, c)
+    if c.smart.is_on {
+        models.append_copy(gateway.smart_chat.listed(r, c))
+    } else if c.dynamic.name is .Some(_) {
+        if r.catalogue.position(c.dynamic.model) is .Some(at) { models.push(at) }
+    } else if gateway.choose.auto_fallback(r.catalogue) is .Some((at, _)) {
+        models.push(at)
     }
+    gateway.carriers.take_offers(r, mut c, rows, models)
+}
+
+/// Those of `rows` that may serve this gateway: in the EU no key that could leave it.
+pub fn near(r: gateway.server.Reactor, move rows: Vec<gateway.credentials.KeyRow>) -> Vec<gateway.credentials.KeyRow> {
+    if !r.cfg.is_eu { return rows }
+    let list: Vec<gateway.credentials.KeyRow> = []
+    for row in rows { if gateway.eu.admits_key(r.catalogue, row) { list.push(row.clone()) } }
+    list
 }
 
 /// Takes the rows of the organization's keys when a choice asked for them.
-pub fn take_keys(mut c: gateway.chat.Chat, rows: std.json.DocNode) {
-    if gateway.credentials.parse_rows(rows) is .Some(keys) { c.choice.keys = keys } else { gateway.chat.stop(mut c, "provider key row shape") }
+pub fn take_keys(r: gateway.server.Reactor, mut c: gateway.chat.Chat, rows: std.json.DocNode) {
+    if gateway.credentials.parse_rows(rows) is .Some(keys) { c.choice.keys = near(r, keys) } else { gateway.chat.refuse(mut c, gateway.refuse.unexpected()) }
 }
 
 pub fn take_reply(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, part: u16, tape: redis.RespTape, root: u64) {
@@ -308,7 +442,7 @@ pub fn take_reply(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, part:
         gateway.chat.WINDOW_REPLY => take_window(mut r, mut c, at, tape, root),
         gateway.chat.SESSION_REPLY => c.choice.session = pin_in(tape, root),
         gateway.chat.PREFERRED_REPLY => c.choice.saved = pin_in(tape, root),
-        gateway.chat.PINS_REPLY => take_pins(mut c, tape, root),
+        gateway.chat.PINS_REPLY => c.bond.pin = gateway.responses.conversation_pin(gateway.chat.texts(tape, root)),
         _ => {},
     }
 }
@@ -317,12 +451,17 @@ priv fn pin_in(tape: redis.RespTape, root: u64) -> Option<gateway.scores.Pin> {
     if gateway.reads.reply_bytes(tape, root) is .Some(value) { gateway.scores.Pin.parse(value) } else { .None }
 }
 
-/// A conversation whose encrypted reasoning is bound to a key goes to TypeScript, which serves it with that
-/// very key. Payloads that were refused bind nothing.
-priv fn take_pins(mut c: gateway.chat.Chat, tape: redis.RespTape, root: u64) {
-    for value in gateway.chat.texts(tape, root) {
-        if value is .Some(json) && gateway.responses.is_binding(json) { gateway.chat.stop(mut c, "reasoning bound to a key") }
-    }
+/// A conversation under way whose reasoning only its provider can read counts as a session there, whatever its session
+/// says, and nothing has to be asked.
+priv fn stays_bound(r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> bool {
+    let .Some(provider) = gateway.bond.provider_for(r, c, model_id(r, c.choice)) else { return false }
+    c.choice.session = .Some(gateway.scores.Pin { provider })
+    true
+}
+
+/// Whether the provider that was picked is the one the conversation is bound to.
+priv fn is_bound(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    gateway.bond.provider_for(r, c, model_id(r, c.choice)) == .Some(provider_at(r, c.choice, c.choice.used))
 }
 
 priv fn take_window(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, at: u64, tape: redis.RespTape, root: u64) {
@@ -446,29 +585,29 @@ priv fn caps_at(c: gateway.chat.Chat, at: u64, model: str) -> gateway.caps.Caps 
 }
 
 /// The caps of a provider, whose rules were read again to count the tokens of an answer.
-pub fn caps_of(r: gateway.server.Reactor, mut c: gateway.chat.Chat, provider: str) -> gateway.caps.Caps {
+pub fn caps_of(mut c: gateway.chat.Chat, provider: str, model: str) -> gateway.caps.Caps {
     let at = about_of(mut c.choice, provider)
-    caps_at(c, at, model_id(r, c.choice))
+    caps_at(c, at, model)
 }
 
 /// Whether the carrier's own caps have to be read as well. Forgets those read before.
-pub fn wants_draft(r: gateway.server.Reactor, mut c: gateway.chat.Chat, provider: str) -> bool {
+pub fn wants_draft(mut c: gateway.chat.Chat, provider: str, model: str) -> bool {
     let at = about_of(mut c.choice, provider)
     let rules = gateway.chat.rows_of(c.choice.about[at].rules)
     c.choice.about[at].draft = .None
-    gateway.caps.wants_carrier(rules.root(), c.organization_id, provider, model_id(r, c.choice))
+    gateway.caps.wants_carrier(rules.root(), c.organization_id, provider, model)
 }
 
 /// Whether the project's own use of provider caches counts for the ranking.
 priv fn weighs_usage(c: gateway.chat.Chat) -> bool {
-    c.session_id.is_some() || gateway.chat_request.input_tokens_estimate(c.request) >= gateway.scores.CACHE_PROMPT_TOKENS
+    gateway.routing.session_of(c).is_some() || c.routing.ranking.caches(gateway.chat_request.input_tokens_estimate(c.request))
 }
 
 /// Reads how the model's providers have been doing, then goes to `then`.
 priv fn read_traffic(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, then: gateway.chat.Step) {
     c.after = then
     gateway.chat.to(r, mut c, .Traffic)
-    gateway.chat.read(mut r, f, gateway.queries.provider_metrics(model_id(r, c.choice), r.now_ms), gateway.chat.METRICS)
+    gateway.chat.read(mut r, f, gateway.queries.provider_metrics(model_id(r, c.choice), r.now_ms, c.routing.history), gateway.chat.METRICS)
 }
 
 /// Reads discounts, and with `adjusted` what else weighs on the price of `providers`, then goes to `then`.
@@ -497,21 +636,37 @@ priv fn read_terms(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
 /// Whether the provider has a price to take a discount off: a ranking also covers providers the model is no
 /// longer offered by.
 priv fn has_price(r: gateway.server.Reactor, c: Choice, at: u64) -> bool {
+    if !c.adjusted { return true }
     let model = r.catalogue.models[c.model]
-    !c.adjusted || c.pool.mappings.any { i => model.providers[i].provider_id == c.about[at].provider }
+    for i in c.regions { if model.providers[i].provider_id == c.about[at].provider { return c.pool.mappings.contains(i) } }
+    c.pool.mappings.any { i => model.providers[i].provider_id == c.about[at].provider }
+}
+
+/// Notes which region of each provider the ranking of the regions chose. The caller named one, and TypeScript finds no price
+/// in any other.
+priv fn place_regions(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    let list = c.choice.free.clone()
+    let known = metrics_for(r, mut c, list, true)
+    let pool = pool_of(r, c.choice)
+    // The ranking itself draws the same once more.
+    let draws = c.choice.draws
+    c.choice.regions = gateway.choose.best_locations(pool.model, pool.priced(), list, known, terms_of(c.choice), ask_of(r, c), mut draws)
 }
 
 /// Reads the terms of the providers in `list`, deployments that will be ranked. TypeScript first ranks the regions
-/// of a provider with several among themselves, and looks everything up again to rank the providers.
-priv fn read_ranking(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, list: Vec<u64>, then: gateway.chat.Step)
+/// of a provider with several among themselves, and looks everything up again to rank the providers: those of `fit` alone,
+/// where some are left out in between.
+priv fn read_ranking(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, list: Vec<u64>, then: gateway.chat.Step, fit: Option<Vec<u64>> = .None)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random }
 {
-    let stable = scored(r, c.choice, list)
+    let stable = scored(r, c, list)
     let every = gateway.choose.providers_of(r.catalogue.models[c.choice.model], stable)
-    c.choice.ranked = gateway.choose.distinct_providers(r.catalogue.models[c.choice.model], stable)
+    let distinct = gateway.choose.distinct_providers(r.catalogue.models[c.choice.model], stable)
+    c.choice.ranked = if fit is .Some(left) { gateway.choose.distinct_providers(r.catalogue.models[c.choice.model], scored(r, c, left)) } else { distinct.clone() }
+    c.choice.regions = []
     c.after = then
     let several: Vec<str> = []
-    for provider in c.choice.ranked {
+    for provider in distinct {
         let n: u64 = 0
         for other in every { if other == provider { n += 1 } }
         if n > 1 { several.push(provider.clone()) }
@@ -521,14 +676,23 @@ priv fn read_ranking(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
         return
     }
     read_terms(mut r, mut c, f, several, true, .Regions)
+    if c.choice.pool.location is .None || r.flights[f].pending == 0 { return }
+    // A region without a price waits for no discount, so TypeScript asks at once what else weighs on it.
+    let model = model_id(r, c.choice)
+    for provider in several {
+        let unpriced = stable.any { at => r.catalogue.models[c.choice.model].providers[at].provider_id == provider && !c.choice.pool.mappings.contains(at) }
+        if !unpriced { continue }
+        gateway.chat.read(mut r, f, gateway.queries.score_multipliers(provider, model), gateway.chat.QUIET_ROWS)
+        gateway.chat.read(mut r, f, gateway.queries.carrier_margins(provider, model), gateway.chat.QUIET_ROWS)
+    }
 }
 
 /// The deployments of `list` a ranking considers.
-priv fn scored(r: gateway.server.Reactor, c: Choice, list: [u64]) -> Vec<u64> {
-    let pool = pool_of(r, c)
+priv fn scored(r: gateway.server.Reactor, c: gateway.chat.Chat, list: [u64]) -> Vec<u64> {
+    let pool = pool_of(r, c.choice)
     let priced = pool.priced()
     let kept: Vec<u64> = []
-    for at in list { if gateway.scores.is_scored(pool.model.providers[at], priced.any({ other => other == at })) { kept.push(at) } }
+    for at in list { if gateway.scores.takes_part(pool.model.providers[at], priced.any({ other => other == at }), c.routing.priorities) { kept.push(at) } }
     kept
 }
 
@@ -554,7 +718,9 @@ priv fn ask_adjustments(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat,
     if c.choice.adjusted {
         for at in c.choice.asked {
             gateway.chat.read(mut r, f, gateway.queries.score_multipliers(c.choice.about[at].provider, model), gateway.chat.about(gateway.chat.MULTIPLIERS, at))
-            gateway.chat.read(mut r, f, gateway.queries.carrier_margins(c.choice.about[at].provider, model), gateway.chat.about(gateway.chat.MARGINS, at))
+            let provider: str = c.choice.about[at].provider.clone()
+            let margins = if model.is_empty() { gateway.queries.carrier_margin(provider) } else { gateway.queries.carrier_margins(provider, model) }
+            gateway.chat.read(mut r, f, margins, gateway.chat.about(gateway.chat.MARGINS, at))
         }
         return
     }
@@ -591,6 +757,7 @@ priv fn save(mut c: Choice, pool: gateway.choose.Pool) {
         allowed: pool.allowed.clone(),
         allowed_expanded: pool.allowed_expanded.clone(),
         filtered: pool.filtered.clone(),
+        uncapped: pool.uncapped.clone(),
     }
 }
 
@@ -606,43 +773,75 @@ priv fn pool_of(r: gateway.server.Reactor, c: Choice) -> gateway.choose.Pool fro
         allowed: c.pool.allowed.clone(),
         allowed_expanded: c.pool.allowed_expanded.clone(),
         filtered: c.pool.filtered.clone(),
+        uncapped: c.pool.uncapped.clone(),
     }
 }
 
 priv fn needs_of(c: gateway.chat.Chat) -> gateway.choose.Needs {
-    gateway.choose.Needs.of(c.request)
+    let needs = gateway.choose.Needs.of(c.request)
+    needs.price = gateway.options.price_limit(c)
+    if c.bond.pin is .Some(pin) { needs.reasoning_provider = .Some(pin.provider.clone()) }
+    needs
 }
 
 priv fn ask_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.scores.Ask {
     let strategy: str = "auto"
     if c.choice.pool.provider is .None {
         strategy = if c.request.routing is .Some(wanted) { wanted.clone() } else if c.project is .Some(project) { project.routing_strategy.clone() } else { "auto" }
+        if gateway.plan_gate.is_coding(c) && !gateway.plans.may_route_by(strategy) { strategy = "auto" }
     }
+    let exploration = if r.cfg.forced_exploration { r.cfg.exploration } else { c.routing.exploration ?? r.cfg.exploration }
+    let usual = c.routing.ranking
+    usual.exploration = exploration
     gateway.scores.Ask {
-        config: gateway.scores.Config.for_strategy(strategy, r.cfg.exploration, r.cfg.forced_exploration) ?? gateway.scores.Config { exploration: r.cfg.exploration },
+        config: gateway.scores.Config.for_strategy(strategy, exploration, r.cfg.forced_exploration, usual) ?? usual,
+        priorities: c.routing.priorities.clone(),
         streaming: c.request.stream,
         now_ms: r.now_ms,
         prompt_tokens: gateway.chat_request.input_tokens_estimate(c.request),
         max_latency: c.request.preferred_max_latency,
         min_throughput: c.request.preferred_min_throughput,
-        session: c.session_id.is_some(),
+        session: gateway.routing.session_of(c).is_some(),
         mix: mix_of(c),
+        fixes_hit_rate: c.routing.fixes_hit_rate,
+        fixes_output_ratio: c.routing.fixes_output_ratio,
     }
 }
 
-priv fn mix_of(c: gateway.chat.Chat) -> gateway.scores.CacheMix { if c.is_agent { gateway.scores.AGENT_CACHE_MIX } else { gateway.scores.CACHE_MIX } }
+priv fn mix_of(c: gateway.chat.Chat) -> gateway.scores.CacheMix {
+    let usual = usual_mix(c)
+    gateway.scores.CacheMix { hit_rate: c.routing.hit_rate ?? usual.hit_rate, output_ratio: c.routing.output_ratio ?? usual.output_ratio }
+}
+
+priv fn usual_mix(c: gateway.chat.Chat) -> gateway.scores.CacheMix {
+    if c.is_agent { return gateway.scores.AGENT_CACHE_MIX }
+    let kind: gateway.plans.Kind = if c.organization is .Some(o) { o.plans.kind } else { .Default }
+    match kind {
+        .Default | .Other => gateway.scores.CACHE_MIX,
+        .Devpass => gateway.scores.AGENT_CACHE_MIX,
+        .Chat => gateway.scores.CHAT_CACHE_MIX,
+    }
+}
 
 priv fn store_of(c: gateway.chat.Chat) -> gateway.scores.Store {
-    if c.session_id is .None { return .None }
+    if !c.routing.session.is_on || (c.session_id is .None && c.choice.session is .None) { return .None }
     if c.choice.session is .Some(pin) { .Saved(pin.clone()) } else { .Empty }
+}
+
+/// How the deployments that will be ranked have been doing.
+priv fn candidate_metrics(r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> Vec<gateway.scores.Metrics> {
+    let list = c.choice.candidates.clone()
+    let found = metrics_for(r, mut c, list, true)
+    gateway.rivals.add_uptime(c, list, mut found)
+    found
 }
 
 priv fn metrics_for(r: gateway.server.Reactor, mut c: gateway.chat.Chat, list: [u64], with_usage: bool) -> Vec<gateway.scores.Metrics> {
     let model = r.catalogue.models[c.choice.model]
     let rows = gateway.chat.rows_of(c.choice.metrics)
-    let found: Vec<gateway.scores.Metrics> = gateway.scores.metrics(rows.root(), model, list) catch {
+    let found: Vec<gateway.scores.Metrics> = gateway.scores.metrics(rows.root(), model, list, c.options.tier) catch {
         std.Malformed { .. } => {
-            gateway.chat.stop(mut c, "provider metrics shape")
+            gateway.chat.refuse(mut c, gateway.refuse.unexpected())
             []
         },
     }
@@ -674,22 +873,14 @@ priv fn usable_keys(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Vec<gate
     list
 }
 
-/// Whether the organization has a key for the deployment at `route` that only TypeScript can use.
-pub fn has_foreign_key(r: gateway.server.Reactor, c: gateway.chat.Chat, route: u64) -> bool {
-    if c.mode is .Credits { return false }
-    let provider = r.routes[route].provider_id
-    let model = model_id(r, c.choice)
-    let keys = usable_keys(r, c)
-    for key in gateway.purse.own_keys(c) { keys.push(key.clone()) }
-    keys.any { key => key.provider == provider && gateway.credentials.allows(key, model) && gateway.purse.is_foreign_row(r, c, route, key) }
-}
-
-/// Whether the caller's rules let a retry go to this deployment.
+/// Whether the caller's rules let a retry go to this deployment. A search that a provider was asked for stays with
+/// those that search by themselves.
 pub fn may_use(r: gateway.server.Reactor, c: gateway.chat.Chat, provider: str, location: Option<str>) -> bool {
     let mappings = r.catalogue.models[c.choice.model].providers
-    let is_offered = mappings.any { mapping => mapping.provider_id == provider && mapping.location == location }
+    let searches = gateway.search.live(c.request) is .Some(_)
+    let is_offered = mappings.any { mapping => mapping.provider_id == provider && mapping.location == location && !(mapping.area is .Outside) }
     c.choice.pool.allowed.any { at =>
-        mappings[at].provider_id == provider && (mappings[at].location == location || (mappings[at].location is .None && is_offered))
+        mappings[at].provider_id == provider && (!searches || mappings[at].search.native) && is_offered && (mappings[at].location == location || mappings[at].location is .None)
     }
 }
 
@@ -697,20 +888,25 @@ pub fn may_use(r: gateway.server.Reactor, c: gateway.chat.Chat, provider: str, l
 priv fn owners(r: gateway.server.Reactor, c: gateway.chat.Chat, model: str) -> Vec<str> {
     let list: Vec<str> = []
     for key in usable_keys(r, c) { if gateway.credentials.allows(key, model) && !c.choice.full.contains(key.id) { list.push(key.provider.clone()) } }
+    if gateway.bond.owner_for(r, c, model) is .Some(provider) { list.push(provider) }
     list
 }
 
 /// Which of the platform's keys the organization gets. Its plan counts for nothing without a licence.
 pub fn variant_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.credentials.Variant {
-    if c.organization is .Some(o) && o.enterprise && r.cfg.licence is .Everything { .Enterprise } else { .Default }
+    let .Some(o) = c.organization else { return .Default }
+    if o.enterprise && r.cfg.licence.at(r.now_ms).covers(o.id, "enterprise") { return .Enterprise }
+    if o.plans.has_plan() { .Plans } else { .Default }
 }
 
 /// What the platform's stored keys can serve. The regions are looked at for the default variant, before there is a
 /// model.
 priv fn availability_of(r: gateway.server.Reactor, c: gateway.chat.Chat, model: Option<str>) -> gateway.credentials.Availability {
     let keys = scope_rows(c)
+    if r.cfg.is_eu { for key in mut keys { key.is_abroad = !gateway.eu.admits_managed_key(key.base_url, key.config, r.catalogue.eu_hosts) } }
     let states: Vec<gateway.credentials.Standing> = []
-    for key in keys { states.push(gateway.credentials.Standing { limited: c.choice.full_scopes.contains(key.id) }) }
+    let exempt = gateway.bond.exempt_for(r, c, model ?? "")
+    for key in keys { states.push(gateway.credentials.Standing { limited: key.id != exempt && c.choice.full_scopes.contains(key.id) }) }
     let kind = variant_of(r, c)
     let variant: gateway.credentials.Variant = if model is .None { .Default } else { kind }
     gateway.credentials.availability(keys, r.catalogue.providers, states, c.organization_id, model, variant, kind)
@@ -752,6 +948,13 @@ priv fn ask_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
     false
 }
 
+/// The platform's, which TypeScript lists once more when a conversation is bound to one of them (`managedAvailabilityFor`).
+priv fn ask_platform_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    if ask_caps(mut r, mut c, f, false) { return true }
+    if gateway.bond.exempt_for(r, c, model_id(r, c.choice)) != "" { gateway.chat.read(mut r, f, gateway.queries.managed_key_scopes(), gateway.chat.QUIET_ROWS) }
+    false
+}
+
 /// The same for the lock of a named provider.
 priv fn ask_lock_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
     let model = model_id(r, c.choice)
@@ -766,7 +969,7 @@ priv fn ask_lock_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f
 priv fn available_of(r: gateway.server.Reactor, c: gateway.chat.Chat, own: [str], ids: [str], model: str) -> Vec<str> {
     let found = availability_of(r, c, .Some(model.clone()))
     gateway.choose.available(c.mode, own, ids, { id =>
-        if r.catalogue.provider(id) is .Some(provider) { gateway.credentials.serves(provider, found, r.cfg.environment) } else { false }
+        if r.catalogue.provider(id) is .Some(provider) { gateway.credentials.serves(provider, found, r.cfg.environment) } else { found.usable.contains(id) }
     })
 }
 
@@ -778,9 +981,18 @@ priv fn restriction_of(c: gateway.chat.Chat) -> Option<std.json.Doc> {
 
 priv fn borrowed(value: Option<str>) -> Option<view str> from { value } { if value is .Some(text) { .Some(text) } else { .None } }
 
-/// Applies the rules of the organization, the team, the member and the key to the deployments of the
-/// request's model. False when the request ends here.
-priv fn allow(r: gateway.server.Reactor, mut c: gateway.chat.Chat, model: view gateway.types.Model, mappings: Vec<u64>, named: Option<str>, alias: Option<str>) -> Option<Vec<str>> {
+/// What the rules of the organization, the team, the member and the key say about `mappings` of `model`. `own` is the
+/// name of the organization's own provider that is asked for, and `is_smart` whether the gateway picked the deployment.
+pub fn access(
+    r: gateway.server.Reactor,
+    c: gateway.chat.Chat,
+    model: view gateway.types.Model,
+    mappings: Vec<u64>,
+    named: Option<str>,
+    own: Option<str>,
+    alias: Option<str>,
+    is_smart: bool,
+) -> gateway.iam.Access {
     let team = gateway.chat.rows_of(c.team_rules)
     let member = gateway.chat.rows_of(c.member_rules)
     let key = gateway.chat.rows_of(c.key_rules)
@@ -790,6 +1002,7 @@ priv fn allow(r: gateway.server.Reactor, mut c: gateway.chat.Chat, model: view g
         model,
         mappings,
         requested_provider: borrowed(named),
+        custom_name: borrowed(own),
         aliases: r.catalogue.aliases_of(model.id),
         requested_alias: borrowed(alias),
         client_ip: borrowed(ip),
@@ -799,14 +1012,17 @@ priv fn allow(r: gateway.server.Reactor, mut c: gateway.chat.Chat, model: view g
     } else {
         gateway.iam.evaluate(subject, .None, team.root(), member.root(), key.root())
     }
-    match verdict {
+    if verdict is .Allowed(ids) && gateway.sessions.denial(r, c, model.id, ids, named, alias, is_smart) is .Some(reason) { return .Denied(reason) }
+    verdict
+}
+
+/// Applies the rules to the deployments of the request's model. `None` when it may use none of them.
+priv fn allow(r: gateway.server.Reactor, mut c: gateway.chat.Chat, model: view gateway.types.Model, mappings: Vec<u64>, named: Option<str>, alias: Option<str>) -> Option<Vec<str>> {
+    let own: Option<str> = if named is .Some("custom") { c.custom.provider.clone() } else { .None }
+    match access(r, c, model, mappings, named, own, alias, c.choice.auto && named is .None) {
         .Allowed(ids) => .Some(ids.clone()),
         .Denied(reason) => {
             c.choice.denial = .Some(reason.clone())
-            .None
-        },
-        .Defer(why) => {
-            gateway.chat.stop(mut c, why)
             .None
         },
     }
@@ -815,29 +1031,186 @@ priv fn allow(r: gateway.server.Reactor, mut c: gateway.chat.Chat, model: view g
 /// The caller is known and so are the rules: finds the deployments the request may go to.
 pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     c.choice.now_ms = r.now_ms
+    gateway.dynamic_chat.settle_costs(r, mut c)
     if c.choice.auto {
         begin_auto(mut r, mut c, f)
         return
     }
-    open_pool(r, mut c)
-    if c.stop is .Some(_) || c.refusal is .Some(_) {
+    let is_custom = gateway.custom.serves(c)
+    if is_custom {
+        open_custom(r, mut c)
+    } else {
+        open_pool(r, mut c)
+        if c.refusal is .None { join_own(mut r, mut c, f) }
+    }
+    if c.refusal is .Some(_) {
+        gateway.chat.advance(mut r, mut c, f)
+    } else if is_custom {
+        gateway.custom.begin(mut r, mut c, f)
+    } else if !gateway.policy_gate.ask(mut r, mut c, f) {
+        settle_pool(mut r, mut c, f)
+    }
+}
+
+/// All that narrows the deployments is known.
+priv fn settle_pool(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let named = c.choice.pool.provider.clone()
+    if !enforce(mut r, mut c, f, named) { return }
+    if !gateway.options.ask_keys(mut r, mut c, f, keyed_providers(r, c)) { keep_reviewed(mut r, mut c, f) }
+}
+
+/// Leaves what review calls for Anthropic's safeguards, if the caller wants them, then goes on.
+priv fn keep_reviewed(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.request.wants_safeguards {
+        let is_left = {
+            let pool = pool_of(r, c.choice)
+            let found = pool.keep_reviewed()
+            save(mut c.choice, pool)
+            found
+        }
+        if !is_left {
+            gateway.chat.refuse(mut c, gateway.safeguards.refusal())
+            gateway.chat.advance(mut r, mut c, f)
+            return
+        }
+    }
+    keep_affordable(mut r, mut c, f)
+}
+
+/// Leaves out what costs more than the caller allows, then goes on.
+priv fn keep_affordable(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if gateway.options.price_limit(c) is .Some(limit) {
+        let is_left = {
+            let pool = pool_of(r, c.choice)
+            pool.keep_affordable(limit)
+            save(mut c.choice, pool)
+            pool.has_named()
+        }
+        if !is_left {
+            gateway.chat.refuse(mut c, gateway.options.too_dear())
+            gateway.chat.advance(mut r, mut c, f)
+            return
+        }
+    }
+    gateway.sessions.check_model(r, mut c)
+    if c.refusal is .Some(_) { gateway.chat.advance(mut r, mut c, f) } else { ask_session(mut r, mut c, f) }
+}
+
+/// Leaves what the compliance policies admit. False when that is nothing, or not the provider in use, and the request ends.
+priv fn enforce(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, used: Option<str>) -> bool {
+    if !gateway.policy_gate.is_policed(c) { return true }
+    let why = {
+        let pool = pool_of(r, c.choice)
+        let found = gateway.policy_gate.enforce(r, c, mut pool, used)
+        save(mut c.choice, pool)
+        found
+    }
+    let .Some(message) = why else { return true }
+    gateway.policy_gate.block(mut r, mut c, f, message)
+    false
+}
+
+/// The organization's own provider is known: goes on with the model unless something speaks against the provider.
+pub fn admit_custom(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !enforce(mut r, mut c, f, .Some("custom")) { return }
+    if c.request.wants_safeguards { gateway.chat.refuse(mut c, gateway.safeguards.refusal()) }
+    if c.refusal is .Some(_) { gateway.chat.advance(mut r, mut c, f) } else { gateway.custom.ask_entry(mut r, mut c, f) }
+}
+
+/// The organization has said what there is to say about its own model, which is the only one that still has a price then.
+pub fn leave_first(mut c: Choice) { c.pool.mappings = [0] }
+
+/// The providers whose credentials count for a processing tier.
+priv fn keyed_providers(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Vec<str> {
+    if c.options.tier is .None { return [] }
+    let model = r.catalogue.models[c.choice.model]
+    let list = gateway.choose.providers_of(model, c.choice.pool.allowed_expanded)
+    for id in gateway.choose.providers_of(model, c.choice.pool.allowed) { list.push(id.clone()) }
+    if c.choice.pool.provider is .Some(named) { list.push(named.clone()) }
+    list
+}
+
+/// Goes on with the providers that have a credential for the processing tier.
+pub fn keep_keyed(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, served: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let tier: str = c.options.tier.clone() ?? ""
+    {
+        let pool = pool_of(r, c.choice)
+        pool.keep_keyed(served, if tier == "priority" { .NoPriorityKey } else { .NoFlexKey })
+        save(mut c.choice, pool)
+    }
+    let named: Option<str> = if c.choice.pool.provider is .Some(id) && !served.contains(id) { .Some(id.clone()) } else { .None }
+    if named is .Some(_) || c.choice.pool.allowed.is_empty() {
+        gateway.chat.refuse(mut c, gateway.options.no_key(tier, named))
         gateway.chat.advance(mut r, mut c, f)
         return
     }
-    if c.session_id.clone() is .Some(session) {
+    keep_reviewed(mut r, mut c, f)
+}
+
+/// The providers among which the caller chose that serve `tier`.
+pub fn providers_with_tier(r: gateway.server.Reactor, c: gateway.chat.Chat, tier: str) -> Vec<str> {
+    if c.choice.auto || gateway.custom.serves(c) { return [] }
+    let asked = gateway.carriers.Asked.of(c)
+    let .Some(target) = target_of(r, asked) else { return [] }
+    let pool = reachable(r, c, target)
+    pool.keep_tier(.PlanFlex, { mapping => gateway.options.offers(r, c, target.model, mapping, tier) })
+    gateway.choose.providers_of(target.model, pool.mappings)
+}
+
+/// Whether anything is left that the caller could mean.
+pub fn has_deployments(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    if c.choice.auto || gateway.custom.serves(c) { return false }
+    let asked = gateway.carriers.Asked.of(c)
+    let .Some(target) = target_of(r, asked) else { return false }
+    let pool = reachable(r, c, target)
+    !pool.mappings.is_empty()
+}
+
+priv fn ask_session(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !c.chain.is_fallback() && !stays_bound(r, mut c) && gateway.routing.session_of(c) is .Some(session) {
         gateway.chat.to(r, mut c, .Session)
         gateway.chat.command(mut r, f, ["get", session_key(c.organization_id, model_id(r, c.choice), session)], gateway.chat.SESSION_REPLY)
         return
     }
-    weigh(mut r, mut c, f)
+    look_at_media(mut r, mut c, f)
 }
 
-priv fn open_pool(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
-    let input: str = c.request.model.clone()
-    let .Model(target) = gateway.names.resolve(r.catalogue, input, r.now_ms) else { return }
-    let pool = reachable(r, c, target)
-    let alias: Option<str> = if target.alias is .Some(text) { .Some(text.to_owned()) } else { .None }
-    let ids = allow(r, mut c, target.model, pool.mappings, pool.provider, alias)
+/// Asks for the session of a later model of a chain, which counts for the choice of a provider but gives no way around a
+/// limit. True while the answer is awaited; the step comes again then.
+priv fn ask_late(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    if !c.chain.is_fallback() || c.choice.asked_late || stays_bound(r, mut c) { return false }
+    let .Some(session) = gateway.routing.session_of(c) else { return false }
+    c.choice.asked_late = true
+    gateway.chat.command(mut r, f, ["get", session_key(c.organization_id, model_id(r, c.choice), session)], gateway.chat.SESSION_REPLY)
+    true
+}
+
+/// Finds out whether anybody screens what there is. A named provider is asked about its caps before.
+priv fn look_at_media(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if has_caps_first(r, c) || !screen(mut r, mut c, f) { weigh(mut r, mut c, f) }
+}
+
+/// Whether the named provider is asked about its caps before anybody looks at the request.
+priv fn has_caps_first(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    c.choice.pool.provider is .Some(_) && !gateway.custom.serves(c) && !is_placeholder(r, c)
+}
+
+/// Whoever looks at a request before its provider is chosen: at the pictures, then at the text. False once all have.
+priv fn screen(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool { gateway.media.ask_rules(mut r, mut c, f) || gateway.safety_chat.screen(mut r, mut c, f) }
+
+/// The deployment of the organization's own provider, and the listings beside it if there are any (`carriers.join_own`).
+/// TypeScript does not look at the regions of any of them.
+priv fn own_pool(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.choose.Pool from { r } {
+    let pool = gateway.choose.Pool.unnamed(r.catalogue.models[c.choice.model], r.now_ms)
+    pool.provider = .Some("custom")
+    keep_covered(r, c, mut pool)
+    pool
+}
+
+/// The deployment of the organization's own provider, unless the rules forbid it.
+priv fn open_custom(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    let pool = own_pool(r, c)
+    let ids = allow(r, mut c, pool.model, pool.mappings, pool.provider, .None)
     if ids is .Some(providers) {
         pool.allow(providers)
         if restriction_of(c) is .Some(doc) { pool.restrict(doc.root()) }
@@ -847,19 +1220,65 @@ priv fn open_pool(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     }
 }
 
-/// The deployments of what the caller named, without the regions no key reaches.
+/// Lets the organization's own deployments of the model compete with the others.
+priv fn join_own(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+    for at in gateway.rivals.join(mut r, mut c, f) {
+        c.choice.pool.mappings.push(at)
+        c.choice.pool.expanded.push(at)
+        c.choice.pool.everything.push(at)
+        c.choice.pool.allowed.push(at)
+        c.choice.pool.allowed_expanded.push(at)
+    }
+}
+
+priv fn open_pool(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    let asked = gateway.carriers.Asked.of(c)
+    let .Some(target) = target_of(r, asked) else { return }
+    let pool = reachable(r, c, target)
+    let alias: Option<str> = if target.alias is .Some(text) { .Some(text.to_owned()) } else { .None }
+    let ids = allow(r, mut c, target.model, pool.mappings, pool.provider, alias)
+    gateway.rivals.find(r, mut c, target.model, alias)
+    if ids is .Some(_) || !c.rivals.list.is_empty() {
+        pool.allow(ids ?? [])
+        if restriction_of(c) is .Some(doc) { pool.restrict(doc.root()) }
+        // Without the rules' consent nothing was left out for another reason.
+        if ids is .None { pool.filtered = [] }
+
+        if gateway.plan_gate.is_coding(c) {
+            pool.keep_cached()
+            if pool.allowed.is_empty() { gateway.chat.refuse(mut c, gateway.plans.caching_refusal(target.model.id)) }
+        }
+        save(mut c.choice, pool)
+    } else if c.choice.denial.clone() is .Some(reason) {
+        gateway.chat.refuse(mut c, gateway.iam.refusal(reason))
+    }
+}
+
+/// The deployments of what the caller named that serve the processing tier, without the regions no key reaches.
 priv fn reachable(r: gateway.server.Reactor, c: gateway.chat.Chat, target: view gateway.names.Target) -> gateway.choose.Pool from { target } {
+    let pool = covered_pool(r, c, target)
+    if c.options.tier is .Some(tier) {
+        pool.keep_tier(gateway.options.lacks_tier(c.options), { mapping => gateway.options.offers(r, c, target.model, mapping, tier) })
+    }
+    pool
+}
+
+priv fn covered_pool(r: gateway.server.Reactor, c: gateway.chat.Chat, target: view gateway.names.Target) -> gateway.choose.Pool from { target } {
     let pool = gateway.choose.Pool.of(target, r.now_ms)
-    let .Some(found) = c.choice.zones else { return pool }
+    keep_covered(r, c, mut pool)
+    pool
+}
+
+priv fn keep_covered(r: gateway.server.Reactor, c: gateway.chat.Chat, mut pool: gateway.choose.Pool) {
+    let .Some(found) = c.choice.zones else { return }
     let own: Vec<str> = []
     if c.mode is .Hybrid {
         let rows = gateway.chat.rows_of(c.active_keys)
         if gateway.credentials.parse_rows(rows.root()) is .Some(keys) {
-            for key in keys { if gateway.credentials.is_usable(key, r.cfg.base_urls) { own.push(key.provider.clone()) } }
+            for key in near(r, keys) { if gateway.credentials.is_usable(key, r.cfg.base_urls) { own.push(key.provider.clone()) } }
         }
     }
     pool.keep_covered(own, { mapping => covers(r, found, mapping) })
-    pool
 }
 
 priv fn covers(r: gateway.server.Reactor, found: gateway.credentials.Availability, mapping: gateway.types.Mapping) -> bool {
@@ -870,6 +1289,17 @@ priv fn covers(r: gateway.server.Reactor, found: gateway.credentials.Availabilit
 pub fn session_key(organization: str, model: str, session: str) -> str { "session_provider:$organization:$model:$session" }
 
 priv fn weigh(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if is_placeholder(r, c) {
+        settle_pair(mut r, mut c, f)
+        return
+    }
+    if gateway.custom.serves(c) {
+        // Nothing is known of how it has been doing, and nobody asks about the others.
+        c.choice.shown = c.choice.pool.everything.clone()
+        c.after = .ListedTraffic
+        gateway.chat.go(mut r, mut c, f, .ListedTraffic)
+        return
+    }
     if c.choice.pool.provider.clone() is .Some(provider) { read_caps(mut r, mut c, f, [provider], .NamedCap) } else { weigh_open(mut r, mut c, f) }
 }
 
@@ -877,8 +1307,43 @@ priv fn weigh(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
 
 pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     match c.step {
-        .Session => weigh(mut r, mut c, f),
-        .Regions => rank_all(mut r, mut c, f),
+        .Claims => if c.choice.auto { list_own_keys(mut r, mut c, f) } else if gateway.custom.serves(c) { admit_custom(mut r, mut c, f) } else { settle_pool(mut r, mut c, f) },
+        .Session => look_at_media(mut r, mut c, f),
+        .MediaRules | .MediaScans | .EnvFilter => if screen(mut r, mut c, f) {
+            return
+        } else if c.choice.auto {
+            settle_pair(mut r, mut c, f)
+        } else if has_caps_first(r, c) {
+            gateway.chat.go(mut r, mut c, f, .NamedCap)
+        } else {
+            weigh(mut r, mut c, f)
+        },
+        .CustomKeys | .CustomEntry => {
+            if gateway.custom.advance(mut r, mut c, f) { return }
+            if c.refusal is .Some(_) {
+                gateway.chat.advance(mut r, mut c, f)
+            } else if gateway.custom.leaves_choice(c) {
+                if c.custom.model == "smart" {
+                    c.smart.is_on = c.dynamic.name is .None
+                    c.smart.refused = gateway.smart_chat.refusal(mut c)
+                }
+                c.custom.provider = .None
+                c.choice.auto = true
+                list_own_keys(mut r, mut c, f)
+            } else if c.custom.model == gateway.names.PLACEHOLDER {
+                gateway.sessions.check_model(r, mut c)
+                c.custom.provider = .None
+                c.choice.model = r.catalogue.position(gateway.names.PLACEHOLDER) ?? 0
+                c.choice.pool.provider = .Some("llmgateway")
+                if c.refusal is .Some(_) { gateway.chat.advance(mut r, mut c, f) } else { ask_session(mut r, mut c, f) }
+            } else {
+                keep_affordable(mut r, mut c, f)
+            }
+        },
+        .Regions => {
+            if c.choice.pool.location is .Some(_) { place_regions(r, mut c) }
+            rank_all(mut r, mut c, f)
+        },
         .Pair => gateway.purse.begin(mut r, mut c, f),
         .CapRules => ask_drafts(mut r, mut c, f),
         .CapDrafts => ask_windows(mut r, mut c, f),
@@ -900,7 +1365,7 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
         },
         .NamedCap | .NamedKeys | .NamedRank | .CapFallbackKeys | .CapFallbackScopes | .CapFallbackCaps | .CapFallbackRank | .NamedHealth
             | .UptimeKeys | .UptimeScopes | .UptimeCaps | .UptimeTraffic | .UptimeRank | .UptimeLeft | .CapFallbackLeft | .ListedKeys | .ListedTraffic | .Listed => named(mut r, mut c, f),
-        .OpenKeys | .OpenScopes | .OpenCaps | .OpenTraffic | .OpenRank | .Conversation | .Preferred | .Demoted => open(mut r, mut c, f),
+        .OpenKeys | .OpenScopes | .OpenOwn | .OpenCaps | .OpenTraffic | .OpenRank | .Conversation | .Preferred | .Demoted => open(mut r, mut c, f),
         _ => auto(mut r, mut c, f),
     }
 }
@@ -913,7 +1378,7 @@ priv fn asks_for_lock(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
 
 priv fn read_own_keys(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, provider: str, then: gateway.chat.Step) {
     gateway.chat.to(r, mut c, then)
-    gateway.chat.read(mut r, f, gateway.queries.provider_keys(c.organization_id, provider), gateway.chat.CHOICE_KEYS)
+    gateway.chat.read(mut r, f, gateway.custom.keys_query(c, provider), gateway.chat.CHOICE_KEYS)
 }
 
 /// The region the organization's key for `provider` is bound to.
@@ -928,7 +1393,7 @@ priv fn lock_of(mut r: gateway.server.Reactor, c: gateway.chat.Chat, provider: s
     if zone is .Some("") { .None } else { zone }
 }
 
-priv fn provider_at(r: gateway.server.Reactor, c: Choice, at: u64) -> str {
+pub fn provider_at(r: gateway.server.Reactor, c: Choice, at: u64) -> str {
     if r.catalogue.models[c.model].providers.get_view(at) is .Some(mapping) { mapping.provider_id.clone() } else { "" }
 }
 
@@ -936,12 +1401,15 @@ priv fn named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
     let requested: str = c.choice.pool.provider.clone() ?? ""
     match c.step {
         .NamedCap => {
-            let several = {
-                let pool = pool_of(r, c.choice)
-                let count: u64 = 0
-                for at in pool.mappings { if pool.model.providers[at].provider_id == requested { count += 1 } }
-                count > 1
+            if c.request.has_media {
+                if gateway.choose.pinned_refusal(pool_of(r, c.choice), needs_of(c)) is .Some(why) {
+                    gateway.chat.refuse(mut c, why)
+                    gateway.chat.advance(mut r, mut c, f)
+                    return
+                }
             }
+            if screen(mut r, mut c, f) { return }
+            let several = gateway.choose.has_regions(pool_of(r, c.choice), needs_of(c))
             if several && asks_for_lock(r, c) { read_own_keys(mut r, mut c, f, requested, .NamedKeys) } else { rank_named(mut r, mut c, f) }
         },
         .NamedKeys => {
@@ -950,6 +1418,7 @@ priv fn named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
             rank_named(mut r, mut c, f)
         },
         .NamedRank => {
+            if ask_late(mut r, mut c, f) { return }
             let known = metrics_for(r, mut c, c.choice.candidates.clone(), true)
             let picked: Option<gateway.scores.Picked> = {
                 let pool = pool_of(r, c.choice)
@@ -967,7 +1436,7 @@ priv fn named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
             gateway.chat.read(mut r, f, gateway.queries.managed_key_scopes(), gateway.chat.SCOPES)
         },
         .CapFallbackScopes => {
-            if ask_caps(mut r, mut c, f, false) { return }
+            if ask_platform_caps(mut r, mut c, f) { return }
             let fit: Vec<u64> = {
                 let pool = pool_of(r, c.choice)
                 let limits = alternatives(r, c, pool)
@@ -1005,7 +1474,7 @@ priv fn named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
             let known = metrics_for(r, mut c, [c.choice.used], false)
             let others: Vec<str> = {
                 let pool = pool_of(r, c.choice)
-                if gateway.choose.leaves_pinned(pool, c.choice.used, known, c.no_fallback) { gateway.choose.other_providers(pool, c.choice.used) } else { [] }
+                if gateway.choose.leaves_pinned(pool, c.choice.used, known, c.no_fallback, c.routing.ranking) { gateway.choose.other_providers(pool, c.choice.used) } else { [] }
             }
             if others.is_empty() {
                 list_named(mut r, mut c, f)
@@ -1016,7 +1485,7 @@ priv fn named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
             gateway.chat.read(mut r, f, gateway.queries.provider_keys_of(c.organization_id, others), gateway.chat.CHOICE_KEYS)
         },
         .UptimeScopes => {
-            if ask_caps(mut r, mut c, f, false) { return }
+            if ask_platform_caps(mut r, mut c, f) { return }
             let left = gateway.choose.Leftovers {}
             let fit: Vec<u64> = {
                 let pool = pool_of(r, c.choice)
@@ -1038,7 +1507,10 @@ priv fn named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
         },
         .UptimeTraffic => {
             let list = c.choice.free.clone()
-            read_ranking(mut r, mut c, f, list, .UptimeRank)
+            let all = metrics_for(r, mut c, list, true)
+            let better = gateway.choose.healthier(r.catalogue.models[c.choice.model], list, all, left_uptime(c))
+            let preferred = gateway.choose.prefer_own(c.mode, r.catalogue.models[c.choice.model], better, owners(r, c, model_id(r, c.choice)))
+            read_ranking(mut r, mut c, f, list, .UptimeRank, .Some(preferred))
         },
         .UptimeRank => {
             if !replace_failing(r, mut c, requested) {
@@ -1046,7 +1518,7 @@ priv fn named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
                 return
             }
             // What the provider that is left would have cost is logged as well.
-            let ids: Vec<str> = [requested.clone()]
+            let ids: Vec<str> = if gateway.choose.first_of(pool_of(r, c.choice), requested) is .Some(_) { [requested.clone()] } else { [] }
             for id in unranked(r, c.choice, c.choice.passed, c.choice.free) { if id != requested { ids.push(id.clone()) } }
             read_terms(mut r, mut c, f, ids, false, .UptimeLeft)
         },
@@ -1066,7 +1538,7 @@ priv fn named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
             show(mut r, mut c, f)
         },
         .ListedTraffic => {
-            let stable = scored(r, c.choice, c.choice.shown)
+            let stable = scored(r, c, c.choice.shown)
             let ranked = !stable.is_empty() && (c.choice.pool.provider is .None || (c.choice.pool.location is .None && c.choice.lock is .None))
             let ids = gateway.choose.distinct_providers(r.catalogue.models[c.choice.model], if ranked { stable } else { c.choice.shown.clone() })
             read_terms(mut r, mut c, f, ids, ranked, .Listed)
@@ -1077,7 +1549,7 @@ priv fn named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
                 let pool = pool_of(r, c.choice)
                 gateway.choose.describe(pool, c.choice.used, c.choice.shown, known, terms_of(c.choice), ask_of(r, c), c.choice.lock, mut c.choice.draws)
             }
-            c.choice.trace = .Some(trace)
+            c.choice.trace = .Some(gateway.safety_chat.marked(c, trace))
             done(mut r, mut c, f)
         },
     }
@@ -1091,7 +1563,22 @@ priv fn show(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
     }
     let nothing = shown.is_empty()
     c.choice.shown = shown
-    if nothing { gateway.chat.go(mut r, mut c, f, .Listed) } else { read_traffic(mut r, mut c, f, .ListedTraffic) }
+    if nothing {
+        gateway.chat.go(mut r, mut c, f, .Listed)
+    } else if gateway.rivals.is_chosen(c) {
+        // Nobody looks how the others have been doing.
+        c.after = .ListedTraffic
+        gateway.chat.go(mut r, mut c, f, .ListedTraffic)
+    } else {
+        read_traffic(mut r, mut c, f, .ListedTraffic)
+    }
+}
+
+/// The deployment of the named provider without a region.
+priv fn root_of(r: gateway.server.Reactor, c: Choice) -> Option<u64> {
+    let mappings = r.catalogue.models[c.model].providers
+    for at in 0..mappings.len() { if mappings[at].location is .None && c.pool.provider == .Some(mappings[at].provider_id.clone()) { return .Some(at) } }
+    .None
 }
 
 priv fn rank_named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
@@ -1099,10 +1586,12 @@ priv fn rank_named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
         let pool = pool_of(r, c.choice)
         gateway.choose.pinned_candidates(pool, needs_of(c), c.choice.lock)
     }
+    // In the EU the provider without a region is left, which [[gateway.attempt.aim_first]] refuses once the caller can pay.
+    if r.cfg.is_eu && candidates.is_empty() && gateway.choose.stray_in(r.catalogue.models[c.choice.model]) is .None && root_of(r, c.choice) is .Some(at) { candidates.push(at) }
     if candidates.is_empty() {
-        gateway.chat.stop(mut c, "no credential reaches the provider")
-        gateway.chat.advance(mut r, mut c, f)
-        return
+        let at = gateway.choose.uncovered(pool_of(r, c.choice))
+        c.choice.uncovered = .Some(at)
+        candidates.push(at)
     }
     c.choice.used = candidates[0]
     c.choice.candidates = candidates
@@ -1124,8 +1613,9 @@ priv fn rank_named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
 priv fn check_named_cap(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let requested: str = c.choice.pool.provider.clone() ?? ""
     let peeks = peeks_of(c.choice, [requested.clone()])
-    let in_session = if c.choice.session is .Some(pin) { pin.provider == requested } else { false }
-    let limited = !peeks.is_empty() && peeks[0].is_limited() && !peeks[0].is_exempt(in_session, true)
+    let is_first = !c.chain.is_fallback()
+    let in_session = if c.choice.session is .Some(pin) { is_first && pin.provider == requested } else { false }
+    let limited = !peeks.is_empty() && peeks[0].is_limited() && !peeks[0].is_exempt(in_session, is_first && !gateway.search_chat.is_round(c))
     if !limited {
         check_uptime(mut r, mut c, f)
         return
@@ -1180,12 +1670,6 @@ priv fn replace_limited(r: gateway.server.Reactor, mut c: gateway.chat.Chat, req
     c.choice.rerouted = trace.selected != requested
     c.choice.pool.filtered = pool.filtered.clone()
     c.choice.trace = .Some(trace)
-    check_region(mut c)
-}
-
-/// For a request that named a region TypeScript looks for its next key there, wherever the request went.
-priv fn check_region(mut c: gateway.chat.Chat) {
-    if c.choice.rerouted && c.choice.pool.location is .Some(_) { gateway.chat.stop(mut c, "another provider for a named region") }
 }
 
 /// The providers of `list` that are not among those of `ranked`.
@@ -1206,6 +1690,9 @@ priv fn list_passed(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     c.choice.trace = .Some(t)
 }
 
+/// How often the provider was up that may be left for another.
+priv fn left_uptime(c: gateway.chat.Chat) -> f64 { if c.choice.before.get_view(0) is .Some(m) { m.uptime ?? 0.0 } else { 0.0 } }
+
 /// Whether another provider takes over.
 priv fn replace_failing(r: gateway.server.Reactor, mut c: gateway.chat.Chat, requested: str) -> bool {
     let all = metrics_for(r, mut c, c.choice.free.clone(), true)
@@ -1213,8 +1700,7 @@ priv fn replace_failing(r: gateway.server.Reactor, mut c: gateway.chat.Chat, req
     let pool = pool_of(r, c.choice)
     let ask = ask_of(r, c)
     let best = gateway.choose.best_locations(pool.model, pool.priced(), c.choice.free, all, terms, ask, mut c.choice.draws)
-    let uptime: f64 = if c.choice.before.get_view(0) is .Some(m) { m.uptime ?? 0.0 } else { 0.0 }
-    let better = gateway.choose.healthier(pool.model, best, all, uptime)
+    let better = gateway.choose.healthier(pool.model, best, all, left_uptime(c))
     let preferred = gateway.choose.prefer_own(c.mode, pool.model, better.clone(), owners(r, c, pool.model.id))
     if preferred.is_empty() { return false }
     let .Some(picked) = gateway.scores.select(pool.model, pool.priced(), preferred, all, terms, ask, store_of(c), mut c.choice.draws) else { return false }
@@ -1226,7 +1712,6 @@ priv fn replace_failing(r: gateway.server.Reactor, mut c: gateway.chat.Chat, req
     c.choice.free = preferred
     c.choice.rerouted = c.choice.rerouted || trace.selected != requested
     c.choice.trace = .Some(trace)
-    check_region(mut c)
     true
 }
 
@@ -1300,7 +1785,7 @@ priv fn weigh_open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
     {
         let pool = pool_of(r, c.choice)
         refusal = pool.empty_refusal()
-        sole = pool.sole()
+        sole = pool.sole(c.request.images)
         ids = gateway.choose.providers_of(pool.model, pool.allowed)
     }
     if refusal is .Some(why) {
@@ -1326,15 +1811,15 @@ priv fn open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
             gateway.chat.read(mut r, f, gateway.queries.managed_key_scopes(), gateway.chat.SCOPES)
         },
         .OpenScopes => {
-            if ask_caps(mut r, mut c, f, false) { return }
+            if ask_platform_caps(mut r, mut c, f) { return }
             find_open(r, mut c)
             if c.refusal is .Some(_) {
                 gateway.chat.advance(mut r, mut c, f)
                 return
             }
-            let ids = gateway.choose.providers_of(r.catalogue.models[c.choice.model], c.choice.fit)
-            read_caps(mut r, mut c, f, ids, .OpenCaps)
+            weigh_own(mut r, mut c, f)
         },
+        .OpenOwn => price_own(mut r, mut c, f, c.choice.own_left),
         .OpenCaps => {
             keep_below_caps(r, mut c)
             if c.refusal is .Some(_) {
@@ -1348,6 +1833,7 @@ priv fn open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
             read_ranking(mut r, mut c, f, list, .OpenRank)
         },
         .OpenRank => {
+            if ask_late(mut r, mut c, f) { return }
             rank_open(r, mut c)
             if c.choice.picked is .None {
                 c.choice.used = c.choice.candidates[0]
@@ -1355,7 +1841,7 @@ priv fn open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
                 return
             }
             let ask = ask_of(r, c)
-            if gateway.choose.uses_conversation(ask, false) && conversation_of(c, r.cfg.hash_secrets[0]) is .Some(key) {
+            if c.routing.sticky.is_on && c.session_id is .None && gateway.choose.uses_conversation(ask, is_bound(r, c)) && conversation_of(c, r.cfg.hash_secrets[0]) is .Some(key) {
                 c.choice.keeps_conversation = true
                 c.choice.conversation = .Some("conversation:$key")
                 gateway.chat.to(r, mut c, .Conversation)
@@ -1365,10 +1851,9 @@ priv fn open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
             ask_preferred(mut r, mut c, f)
         },
         .Conversation => {
-            c.choice.earlier = c.choice.saved.clone()
             if c.choice.saved.clone() is .Some(pin) {
-                let known = metrics_for(r, mut c, c.choice.candidates.clone(), true)
-                if gateway.choose.keep_conversation(r.catalogue.models[c.choice.model], c.choice.candidates, known, pin) is .Some(at) {
+                let known = candidate_metrics(r, mut c)
+                if gateway.choose.keep_conversation(r.catalogue.models[c.choice.model], c.choice.candidates, known, pin, c.routing.sticky) is .Some(at) {
                     c.choice.used = at
                     c.choice.reason = .ConversationSticky
                     trace_open(mut r, mut c, f)
@@ -1386,6 +1871,47 @@ priv fn open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
             done(mut r, mut c, f)
         },
     }
+}
+
+/// Leaves at most one of the organization's own deployments, and none that fails while others would do.
+priv fn weigh_own(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let filtered = std.mem.take(mut c.choice.left.filtered)
+    let fit = c.choice.fit.clone()
+    c.choice.fit = gateway.rivals.drop_failing(mut r, mut c, fit, mut filtered)
+    c.choice.left.filtered = filtered
+    price_own(mut r, mut c, f, gateway.rivals.count(c, c.choice.fit))
+}
+
+/// Reads the discount on the organization's own deployments, for each of the `left` ones as TypeScript does, and leaves
+/// the cheapest of them.
+priv fn price_own(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, left: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if left > 0 {
+        c.choice.own_left = left - 1
+        read_terms(mut r, mut c, f, ["custom"], false, .OpenOwn)
+        return
+    }
+    c.choice.fit = gateway.rivals.keep_cheapest(mut r, c, c.choice.fit.clone(), terms_of(c.choice))
+    if !c.choice.auto {
+        cap_open(mut r, mut c, f)
+        return
+    }
+    if !stays_bound(r, mut c) && gateway.routing.session_of(c) is .Some(session) && !c.choice.fit.is_empty() {
+        gateway.chat.to(r, mut c, .AutoSession)
+        gateway.chat.command(mut r, f, ["get", session_key(c.organization_id, model_id(r, c.choice), session)], gateway.chat.SESSION_REPLY)
+        return
+    }
+    cap_auto(mut r, mut c, f)
+}
+
+/// Reads how far the caps of the deployments that would do are used up.
+priv fn cap_open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if gateway.safety_chat.is_to_be_steered(r, c) {
+        let (kept, excluded) = gateway.choose.steer(r.catalogue.providers, r.catalogue.models[c.choice.model], c.choice.fit)
+        c.choice.fit = kept
+        c.safety.excluded = excluded
+    }
+    let ids = gateway.choose.providers_of(r.catalogue.models[c.choice.model], c.choice.fit)
+    read_caps(mut r, mut c, f, ids, .OpenCaps)
 }
 
 priv fn find_open(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
@@ -1409,7 +1935,7 @@ priv fn find_open(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
 priv fn keep_below_caps(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     let model = r.catalogue.models[c.choice.model]
     let peeks = peeks_of(c.choice, gateway.choose.distinct_providers(model, c.choice.fit))
-    let session: Option<str> = if c.choice.session is .Some(pin) { .Some(pin.provider.clone()) } else { .None }
+    let session: Option<str> = if c.choice.session is .Some(pin) && !c.chain.is_fallback() { .Some(pin.provider.clone()) } else { .None }
     c.choice.candidates = gateway.choose.below_caps(c.mode, model, c.choice.fit, peeks, session, owners(r, c, model.id))
     if c.choice.candidates.is_empty() {
         for peek in peeks {
@@ -1418,14 +1944,15 @@ priv fn keep_below_caps(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
                 return
             }
         }
-        gateway.chat.stop(mut c, "no candidate below its rate limit")
+        // Only an enforced limit leaves a deployment out.
+        gateway.chat.refuse(mut c, gateway.refuse.unexpected())
         return
     }
     gateway.choose.record_limited(mut c.choice.left.filtered, model, c.choice.fit, c.choice.candidates, peeks)
 }
 
 priv fn rank_open(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
-    let known = metrics_for(r, mut c, c.choice.candidates.clone(), true)
+    let known = candidate_metrics(r, mut c)
     let terms = terms_of(c.choice)
     let ask = ask_of(r, c)
     let pool = pool_of(r, c.choice)
@@ -1442,7 +1969,8 @@ priv fn preferred_key(r: gateway.server.Reactor, c: gateway.chat.Chat) -> str { 
 
 priv fn ask_preferred(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     c.choice.saved = .None
-    let asks = if c.choice.picked is .Some(picked) { gateway.choose.uses_preferred(picked, ask_of(r, c), false) } else { false }
+    let is_settled = !c.routing.sticky.is_on || is_bound(r, c) || gateway.options.price_limit(c) is .Some(_)
+    let asks = if c.choice.picked is .Some(picked) { gateway.choose.uses_preferred(picked, ask_of(r, c), is_settled) } else { false }
     if !asks {
         trace_open(mut r, mut c, f)
         return
@@ -1455,10 +1983,10 @@ pub fn pin_of(r: gateway.server.Reactor, c: Choice) -> str {
     if r.catalogue.models[c.model].providers.get_view(c.used) is .Some(mapping) { gateway.scores.pin_value(mapping.provider_id, mapping.location) } else { "" }
 }
 
-/// How long a preferred provider and a conversation's provider are kept, `DEFAULT_ROUTING_STICKY`, and
-/// a session's, `DEFAULT_ROUTING_SESSION`.
-priv const STICKY_SECONDS: str = "3600"
-priv const SESSION_SECONDS: str = "3600"
+/// How long a preferred provider and a conversation's provider are kept, and a session's.
+priv fn sticky_seconds(c: gateway.chat.Chat) -> str { "${c.routing.sticky.seconds}" }
+
+pub fn session_seconds(c: gateway.chat.Chat) -> str { "${c.routing.session.seconds}" }
 
 priv fn conversation_of(c: gateway.chat.Chat, secret: str) -> Option<str> {
     let messages = gateway.chat.rows_of(c.request.messages_json)
@@ -1474,17 +2002,18 @@ pub fn keep_fallback(mut r: gateway.server.Reactor, c: gateway.chat.Chat) {
     let model = model_id(r, c.choice)
     let route = r.routes[c.attempt.route]
     let pin = gateway.scores.pin_value(route.provider_id, route.location)
-    if c.session_id is .Some(session) {
+    if gateway.routing.session_of(c) is .Some(session) {
         for id in gateway.responses.replayed_ids(c.request.messages_json) { gateway.purse.reject(mut r, gateway.responses.pin_key(c.organization_id, id)) }
-        gateway.chat.send(mut r, ["set", session_key(c.organization_id, model, session), pin, "EX", SESSION_SECONDS])
+        gateway.chat.send(mut r, ["set", session_key(c.organization_id, model, session), pin, "EX", session_seconds(c)])
     } else if c.choice.keeps_conversation && c.choice.conversation is .Some(key) {
-        gateway.chat.send(mut r, ["set", session_key(c.organization_id, model, key), pin, "EX", STICKY_SECONDS])
+        gateway.chat.send(mut r, ["set", session_key(c.organization_id, model, key), pin, "EX", sticky_seconds(c)])
     }
 }
 
 /// The command by which `session` stays with the provider that was picked.
 pub fn keep_session(r: gateway.server.Reactor, mut c: gateway.chat.Chat, session: str) -> Vec<str> {
-    note(r, mut c, session_key(c.organization_id, model_id(r, c.choice), session), c.choice.session.clone(), SESSION_SECONDS)
+    let seconds = session_seconds(c)
+    note(r, c, session_key(c.organization_id, model_id(r, c.choice), session), seconds)
 }
 
 /// Notes that encrypted reasoning was left out of the messages.
@@ -1498,36 +2027,26 @@ pub fn drop_reasoning(mut c: gateway.chat.Chat) {
 priv fn keep_preferred(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     let kept: Option<u64> = .None
     if c.choice.saved is .Some(pin) && c.choice.picked is .Some(picked) {
-        kept = gateway.choose.keep_preferred(r.catalogue.models[c.choice.model], c.choice.best, picked.entries, pin)
+        kept = gateway.choose.keep_preferred(r.catalogue.models[c.choice.model], c.choice.best, picked.entries, pin, c.routing.sticky)
     }
     if kept is .Some(at) {
         c.choice.used = at
         c.choice.reason = .StablePreferred
         return
     }
-    let args = note(r, mut c, preferred_key(r, c), c.choice.saved.clone(), STICKY_SECONDS)
+    let seconds = sticky_seconds(c)
+    let args = note(r, c, preferred_key(r, c), seconds)
     gateway.chat.send(mut r, args)
 }
 
-/// The command that notes the provider that was picked under `key`, where `before` stood.
-priv fn note(r: gateway.server.Reactor, mut c: gateway.chat.Chat, key: str, before: Option<gateway.scores.Pin>, seconds: str) -> Vec<str> {
-    c.choice.notes.push(Note { key: key.clone(), before: before.clone(), seconds: seconds.clone() })
-    ["set", key.clone(), pin_of(r, c.choice), "EX", seconds.clone()]
-}
-
-/// Takes the notes back. TypeScript starts over with a request that is handed to it, and would take them for
-/// those of an earlier one.
-pub fn unwrite(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
-    for n in std.mem.take(mut c.choice.notes) {
-        let args: Vec<str> = if n.before is .Some(pin) { ["set", n.key.clone(), gateway.scores.pin_value(pin.provider, pin.location), "EX", n.seconds.clone()] } else { ["del", n.key.clone()] }
-        gateway.chat.send(mut r, args)
-    }
-}
+/// The command that notes the provider that was picked under `key` for later requests.
+priv fn note(r: gateway.server.Reactor, c: gateway.chat.Chat, key: str, seconds: str) -> Vec<str> { ["set", key.clone(), pin_of(r, c.choice), "EX", seconds.clone()] }
 
 /// Reads the prices of the deployments a retry can fall back to, which the log lists as well.
 priv fn trace_open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if c.choice.conversation.clone() is .Some(key) {
-        let args = note(r, mut c, session_key(c.organization_id, model_id(r, c.choice), key), c.choice.earlier.clone(), STICKY_SECONDS)
+        let seconds = sticky_seconds(c)
+        let args = note(r, c, session_key(c.organization_id, model_id(r, c.choice), key), seconds)
         gateway.chat.send(mut r, args)
     }
     let model = r.catalogue.models[c.choice.model]
@@ -1548,7 +2067,7 @@ priv fn finish_open(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     trace.flag_limited(peeks)
     trace.demote(pool.model, c.choice.passed, terms, r.now_ms, true)
     trace.demote(pool.model, c.choice.left.demoted, terms, r.now_ms, false)
-    c.choice.trace = .Some(trace)
+    c.choice.trace = .Some(gateway.safety_chat.marked(c, trace))
 }
 
 // auto
@@ -1560,6 +2079,11 @@ priv fn begin_auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
         gateway.chat.advance(mut r, mut c, f)
         return
     }
+    if c.smart.is_on { c.smart.refused = gateway.smart_chat.refusal(mut c) }
+    if !gateway.policy_gate.ask(mut r, mut c, f) { list_own_keys(mut r, mut c, f) }
+}
+
+priv fn list_own_keys(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
     gateway.chat.to(r, mut c, .AutoKeys)
     gateway.chat.read(mut r, f, gateway.queries.active_provider_keys(c.organization_id), gateway.chat.CHOICE_KEYS)
 }
@@ -1582,8 +2106,15 @@ priv fn auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
             ask_pairs(mut r, mut c, f)
         },
         .AutoPairs => {
-            let tokens = gateway.chat_request.input_tokens_estimate(c.request)
-            c.choice.models = gateway.choose.auto_models(r.catalogue, tokens)
+            let tokens = gateway.chat_request.context_tokens_estimate(c.request)
+            if std.mem.take(mut c.smart.refused) is .Some(refusal) {
+                c.choice.pool.provider = .Some("llmgateway")
+                gateway.chat.refuse(mut c, refusal.clone())
+                gateway.chat.advance(mut r, mut c, f)
+                return
+            }
+            gateway.rivals.take_keys(mut c, c.choice.keys.clone())
+            c.choice.models = gateway.plan_gate.within_plan(r, c, served(r, c))
             c.choice.context = gateway.choose.auto_context(tokens, c.request.max_tokens)
             next_auto(mut r, mut c, f)
         },
@@ -1605,17 +2136,8 @@ priv fn auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
             gateway.chat.read(mut r, f, gateway.queries.managed_key_scopes(), gateway.chat.SCOPES)
         },
         .AutoFind => {
-            find_auto(r, mut c)
-            if c.stop is .Some(_) {
-                gateway.chat.advance(mut r, mut c, f)
-                return
-            }
-            if c.session_id.clone() is .Some(session) && !c.choice.fit.is_empty() {
-                gateway.chat.to(r, mut c, .AutoSession)
-                gateway.chat.command(mut r, f, ["get", session_key(c.organization_id, model_id(r, c.choice), session)], gateway.chat.SESSION_REPLY)
-                return
-            }
-            cap_auto(mut r, mut c, f)
+            find_auto(mut r, mut c, f)
+            weigh_own(mut r, mut c, f)
         },
         .AutoSession => cap_auto(mut r, mut c, f),
         .AutoCaps => {
@@ -1642,25 +2164,35 @@ priv fn auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
         .AutoFallback => {
             // What `auto` itself is adjusted by. TypeScript looks although nothing is ranked.
             let model = model_id(r, c.choice)
+            let itself = provider_of_auto(c)
             gateway.chat.to(r, mut c, .AutoFallbackTerms)
-            gateway.chat.read(mut r, f, gateway.queries.score_multipliers("llmgateway", model), gateway.chat.QUIET_ROWS)
-            gateway.chat.read(mut r, f, gateway.queries.carrier_margins("llmgateway", model), gateway.chat.QUIET_ROWS)
+            if !gateway.choose.is_stable(r.catalogue.models[c.choice.model]) {
+                gateway.chat.read(mut r, f, gateway.queries.discounts(c.organization_id, itself, model), gateway.chat.QUIET_ROWS)
+                gateway.chat.read(mut r, f, gateway.queries.carrier_discounts(c.organization_id, itself, model), gateway.chat.QUIET_ROWS)
+                return
+            }
+            gateway.chat.read(mut r, f, gateway.queries.score_multipliers(itself, model), gateway.chat.QUIET_ROWS)
+            gateway.chat.read(mut r, f, gateway.queries.carrier_margins(itself, model), gateway.chat.QUIET_ROWS)
         },
         .AutoFallbackTerms => {
             describe_fallback(r, mut c)
             done(mut r, mut c, f)
         },
+        // Something nobody waited for is back. The errand still has to be.
+        .SmartPick => {},
         .AutoTraffic => {
             let list = c.choice.candidates.clone()
             read_ranking(mut r, mut c, f, list, .AutoRank)
         },
         _ => {
             rank_auto(r, mut c)
-            if c.stop is .Some(_) {
-                gateway.chat.advance(mut r, mut c, f)
+            let left = c.choice.candidates.clone()
+            for at in c.choice.left.demoted { left.push(at) }
+            if gateway.policy_gate.choice_refusal(r, c, left) is .Some(message) {
+                gateway.policy_gate.block(mut r, mut c, f, message)
                 return
             }
-            done(mut r, mut c, f)
+            if c.choice.trace is .None { read_traffic(mut r, mut c, f, .AutoFallback) } else { done(mut r, mut c, f) }
         },
     }
 }
@@ -1668,8 +2200,20 @@ priv fn auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
 /// Which carriers list a model, and which models of its own the organization has.
 priv fn ask_pairs(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
     gateway.chat.to(r, mut c, .AutoPairs)
-    if !(c.mode is .Credits) { gateway.chat.read(mut r, f, gateway.queries.custom_models(c.organization_id), gateway.chat.CUSTOM_MODELS) }
+    if !(c.mode is .Credits) && !gateway.plan_gate.is_coding(c) { gateway.chat.read(mut r, f, gateway.queries.custom_models(c.organization_id), gateway.chat.OWN_MODELS) }
     gateway.chat.read(mut r, f, gateway.queries.airside_pairs(), gateway.chat.PAIRS)
+}
+
+/// Those of [[models_for]] somebody serves: a provider of the catalogue, or the organization itself. A model that was
+/// asked for by name counts as retired when the organization knows no price for its own.
+priv fn served(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Vec<u64> {
+    let is_asked_for = c.smart.is_on || c.dynamic.name is .Some(_)
+    let kept: Vec<u64> = []
+    for at in models_for(r, c) {
+        let id: view str = r.catalogue.models[at].id
+        if gateway.carriers.is_living(r, c, at) || (if is_asked_for { gateway.rivals.prices(c, id) } else { gateway.rivals.names(c, id) }) { kept.push(at) }
+    }
+    kept
 }
 
 priv fn without_full(rows: Vec<gateway.credentials.KeyRow>, full: Vec<str>) -> Vec<gateway.credentials.KeyRow> {
@@ -1692,17 +2236,50 @@ priv fn ask_price(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
 /// TypeScript prepares the comparison for the log while it goes on, and looks the discounts up again for it.
 /// When the model is the one it goes on with, ranking its providers asks the same at the same time.
 priv fn reread_terms(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) {
-    let goes_on = if c.choice.cheapest is .Some(found) { found.model == c.choice.model } else { false }
-    if goes_on && c.choice.next_model >= c.choice.models.len() { return }
-    let .Some(last) = c.choice.considered.get_view(c.choice.considered.len() - 1) else { return }
+    // A route has looked at all it may lead to before.
+    if c.dynamic.name is .Some(_) { return }
+    let goes_on = if c.choice.found.get_view(0) is .Some(first) {
+        // Nobody is asked first which model it is.
+        first.model == c.choice.model && !gateway.smart_chat.waits(r, c, c.choice.found.len())
+    } else if c.choice.cheapest is .Some(found) {
+        found.model == c.choice.model
+    } else {
+        false
+    }
+    // Deployments that are all too unstable are not ranked.
+    let ranks = !scored(r, c, c.choice.candidates).is_empty()
+    if goes_on && ranks && c.choice.next_model >= c.choice.models.len() { return }
+    if c.choice.considered.is_empty() { return }
+    let last = c.choice.considered[c.choice.considered.len() - 1]
+    if last.model != c.choice.model { return }
     let model: str = r.catalogue.models[last.model].id.clone()
     let provider: str = r.catalogue.models[last.model].providers[last.at].provider_id.clone()
     gateway.chat.read(mut r, f, gateway.queries.discounts(c.organization_id, provider, model), gateway.chat.QUIET_ROWS)
     gateway.chat.read(mut r, f, gateway.queries.carrier_discounts(c.organization_id, provider, model), gateway.chat.QUIET_ROWS)
 }
 
+/// Ranks the providers of the model that was found.
+priv fn go_to(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, found: Cheapest) {
+    c.choice.model = found.model
+    c.choice.pool = found.pool.clone()
+    c.choice.candidates = found.candidates.clone()
+    c.rivals.list = found.rivals.clone()
+    c.choice.left = found.left.clone()
+    c.choice.session = found.session.clone()
+    c.choice.about = []
+    read_traffic(mut r, mut c, f, .AutoTraffic)
+}
+
+/// `smart` has made its choice.
+pub fn take_pick(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, outcome: gateway.smart.Outcome) {
+    gateway.smart_chat.take(mut c, outcome)
+    let found = std.mem.take(mut c.choice.found)
+    if found.get_view(outcome.at) is .Some(one) { go_to(mut r, mut c, f, one) }
+}
+
 /// Turns to the next model `auto` may choose, or ranks the providers of the cheapest one.
 priv fn next_auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.rivals.list = []
     if c.choice.models.get_cloned(c.choice.next_model) is .Some(at) {
         c.choice.next_model += 1
         c.choice.model = at
@@ -1711,54 +2288,93 @@ priv fn next_auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
         gateway.chat.go(mut r, mut c, f, .AutoScopes)
         return
     }
+    if !c.choice.found.is_empty() {
+        let candidates: Vec<gateway.smart.Candidate> = []
+        for one in c.choice.found { candidates.push(gateway.smart_chat.candidate(r.catalogue.models[one.model], one.candidates, one.price)) }
+        if gateway.smart_chat.pick(mut r, mut c, f, move candidates, .SmartPick) is .Some(outcome) { take_pick(mut r, mut c, f, outcome) }
+        return
+    }
     let best = std.mem.take(mut c.choice.cheapest)
     if best is .Some(found) {
-        c.choice.model = found.model
-        c.choice.pool = found.pool.clone()
-        c.choice.candidates = found.candidates.clone()
-        c.choice.left = found.left.clone()
-        c.choice.session = found.session.clone()
-        c.choice.about = []
-        read_traffic(mut r, mut c, f, .AutoTraffic)
+        go_to(mut r, mut c, f, found)
+        return
+    }
+    // The log names the provider `auto` belongs to as long as it has not chosen another.
+    c.choice.pool.provider = .Some("llmgateway")
+    let gone = if c.smart.is_on { gateway.smart_chat.gone(r, c) } else { gateway.dynamic_chat.gone(r, c) }
+    if c.choice.blocked.is_none() && gone is .None && gateway.policy_gate.left_nothing(c) is .Some(message) {
+        gateway.policy_gate.block(mut r, mut c, f, message)
         return
     }
     if c.choice.blocked.clone() is .Some(rejection) {
         reject(r, mut c, rejection)
-        // The log names the provider `auto` belongs to as long as it has not chosen another.
         c.choice.pool.provider = .Some("llmgateway")
+    } else if gone is .Some(refusal) {
+        gateway.chat.refuse(mut c, refusal.clone())
+    } else if c.request.wants_safeguards {
+        gateway.chat.refuse(mut c, gateway.safeguards.refusal())
+    } else if (c.dynamic.name is .None && !c.smart.is_on) || gateway.options.price_limit(c) is .Some(_) {
+        fall_back(mut r, mut c, f)
+        let used = provider_at(r, c.choice, c.choice.used)
+        if c.refusal is .None && !enforce(mut r, mut c, f, .Some(used)) { return }
     } else {
-        fall_back(r, mut c)
+        gateway.chat.refuse(mut c, if c.smart.is_on { gateway.smart_chat.nobody(c) } else { gateway.dynamic_chat.nobody(c) })
     }
-    if c.stop is .Some(_) || c.refusal is .Some(_) {
+    if c.refusal is .Some(_) {
         gateway.chat.advance(mut r, mut c, f)
         return
     }
     // A session that is with the provider already may pass its soft limits.
-    if c.session_id.clone() is .Some(session) {
+    if !stays_bound(r, mut c) && gateway.routing.session_of(c) is .Some(session) {
         gateway.chat.command(mut r, f, ["get", session_key(c.organization_id, model_id(r, c.choice), session)], gateway.chat.SESSION_REPLY)
     }
     read_traffic(mut r, mut c, f, .AutoFallback)
 }
 
-priv fn find_auto(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
-    let model = r.catalogue.models[c.choice.model]
+priv fn find_auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+    gateway.carriers.join(mut r, mut c, f)
+    let base = c.choice.model
+    gateway.rivals.find(r, mut c, r.catalogue.models[base], .None)
+    let own = gateway.rivals.join(mut r, mut c, f)
+    let model = r.catalogue.models[base]
     let id: str = model.id.clone()
     let pool = gateway.choose.Pool.unnamed(model, c.choice.now_ms)
     let listed = pool.everything.clone()
     if c.mode is .Credits && c.choice.zones is .Some(found) { pool.keep_covered([], { mapping => covers(r, found, mapping) }) }
     c.choice.denial = .None
-    if allow(r, mut c, model, listed, .None, .None) is .Some(providers) { pool.allow(providers) }
+    if allow(r, mut c, model, listed, .None, .None) is .Some(providers) {
+        if c.dynamic.providers.clone() is .Some(wanted) { providers.retain { provider => wanted.contains(provider) } }
+        pool.allow(providers)
+    }
     let ids = gateway.choose.providers_of(model, pool.expanded)
     let left = gateway.choose.Leftovers {}
     let rule = restriction_of(c)
     let available = available_of(r, c, owners(r, c, id), ids, id)
+    // Whether the organization's own have a key that works is only asked once one of them is taken.
+    if !own.is_empty() {
+        pool.model = r.catalogue.models[c.choice.model]
+        for at in own {
+            pool.mappings.push(at)
+            pool.expanded.push(at)
+            pool.everything.push(at)
+            pool.allowed.push(at)
+            pool.allowed_expanded.push(at)
+        }
+        available.push("custom")
+    }
     let locks = gateway.credentials.locked_zones(c.choice.keys, r.catalogue.providers)
     let needs = needs_of(c)
+    let barred = gateway.policy_gate.ruled_out(r, c, pool)
     c.choice.fit = if rule is .Some(doc) {
-        gateway.choose.auto_candidates(pool, needs, available, locks, c.choice.context, .Some(doc.root()), mut left)
+        gateway.choose.auto_candidates(pool, needs, available, locks, c.choice.context, .Some(doc.root()), barred, mut left, c.dynamic.name is .Some(_))
     } else {
-        gateway.choose.auto_candidates(pool, needs, available, locks, c.choice.context, .None, mut left)
+        gateway.choose.auto_candidates(pool, needs, available, locks, c.choice.context, .None, barred, mut left, c.dynamic.name is .Some(_))
     }
+    if barred is .Some(list) {
+        gateway.policy_gate.note_offer(r, mut c, pool, left.offered, list)
+        pool.bar(list)
+    }
+    if left.filtered.any({ entry => entry.why.contains(.Price) }) { c.options.was_too_dear = true }
     c.choice.left = left
     save(mut c.choice, pool)
 }
@@ -1777,7 +2393,7 @@ priv fn keep_auto(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
         let kept = gateway.choose.providers_of(model, below)
         for peek in peeks {
             if !peek.is_enforced() || kept.contains(peek.provider) { continue }
-            c.choice.blocked = .Some(peek.rejection(.Some("llmgateway"), "auto", c.no_fallback))
+            c.choice.blocked = .Some(peek.rejection(.Some("llmgateway"), if c.smart.is_on { "smart" } else { "auto" }, c.no_fallback))
             break
         }
     }
@@ -1799,26 +2415,36 @@ priv fn price_auto(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     }
     let provider: str = model.providers[cheapest].provider_id.clone()
     let place = about_of(mut c.choice, provider)
-    c.choice.considered.push(Considered { model: c.choice.model, at: cheapest, discount: c.choice.about[place].discount.clone() })
-    if c.choice.cheapest is .Some(found) && found.price <= price { return }
-    c.choice.cheapest = .Some(Cheapest {
+    if c.dynamic.name is .None && (c.smart.is_on || gateway.choose.is_auto(model)) { c.choice.considered.push(Considered { model: c.choice.model, at: cheapest, discount: c.choice.about[place].discount.clone() }) }
+    if !c.smart.is_on && c.choice.cheapest is .Some(found) && found.price <= price { return }
+    let one = Cheapest {
         model: c.choice.model,
         pool: c.choice.pool.clone(),
         candidates: c.choice.candidates.clone(),
+        rivals: c.rivals.list.clone(),
         left: c.choice.left.clone(),
         session: c.choice.session.clone(),
         price,
-    })
+    }
+    if !c.smart.is_on {
+        c.choice.cheapest = .Some(one)
+        return
+    }
+    // The cheapest first, and equals in the order of the catalogue.
+    let at = c.choice.found.len()
+    while at > 0 && c.choice.found[at - 1].price > price { at -= 1 }
+    c.choice.found.insert(at, one) ?? ()
 }
 
 priv fn rank_auto(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
-    let known = metrics_for(r, mut c, c.choice.candidates.clone(), true)
+    let known = candidate_metrics(r, mut c)
     let terms = terms_of(c.choice)
     let ask = ask_of(r, c)
     let pool = pool_of(r, c.choice)
-    let locations = gateway.choose.best_locations(pool.model, c.choice.candidates, c.choice.candidates, known, terms, ask, mut c.choice.draws)
-    let .Some(picked) = gateway.scores.select(pool.model, c.choice.candidates, locations, known, terms, ask, store_of(c), mut c.choice.draws) else {
-        gateway.chat.stop(mut c, "nothing auto can choose")
+    let order: Vec<str> = c.dynamic.providers.clone() ?? []
+    let locations = gateway.choose.best_locations(pool.model, c.choice.candidates, c.choice.candidates, known, terms, ask, mut c.choice.draws, order)
+    let .Some(picked) = gateway.scores.select(pool.model, c.choice.candidates, locations, known, terms, ask, store_of(c), mut c.choice.draws, order) else {
+        take_first(r, mut c, locations)
         return
     }
     c.choice.used = picked.at
@@ -1826,15 +2452,63 @@ priv fn rank_auto(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     let reason = picked.reason
     let trace = gateway.choose.Trace.of(pool, picked, c.choice.used, reason, c.choice.left.filtered)
     trace.demote(pool.model, c.choice.left.demoted, terms, r.now_ms, false)
+    trace.smart_json = c.smart.decision_json.clone()
     c.choice.trace = .Some(trace)
     for at in c.choice.left.demoted { locations.push(at) }
+    if gateway.rivals.is_chosen(c) {
+        // Of the model only this deployment is known from here on.
+        locations = [c.choice.used]
+    } else if !c.rivals.list.is_empty() {
+        // No retry goes to the organization's own.
+        locations.retain { at => c.rivals.of(at) is .None }
+        forget_own(mut c)
+    }
     pick_effort(r, mut c, locations)
+    c.smart.first_effort = c.request.reasoning_effort.clone()
+}
+
+/// Takes the first deployment of a model whose deployments are all too unstable, or ruled out by the project. TypeScript names no region then,
+/// keeps no session and describes the choice like that of [[fall_back]]. `list` has one deployment for each provider.
+priv fn take_first(r: gateway.server.Reactor, mut c: gateway.chat.Chat, move list: Vec<u64>) {
+    let model = r.catalogue.models[c.choice.model]
+    let first = c.choice.candidates[0]
+    let provider = provider_at(r, c.choice, first)
+    c.choice.used = first
+    for at in 0..model.providers.len() {
+        if model.providers[at].provider_id == provider && model.providers[at].location is .None {
+            c.choice.used = at
+            break
+        }
+    }
+    for at in c.choice.left.demoted { list.push(at) }
+    let is_own = gateway.rivals.is_chosen(c)
+    let others = list.filter { at => c.rivals.of(at) is .None }
+    if !is_own {
+        list = others.clone()
+        forget_own(mut c)
+    }
+    c.choice.pool.mappings = list.clone()
+    c.choice.pool.everything = list.clone()
+    c.choice.fallbacks = allow(r, mut c, model, others, .None, .None) ?? []
+    // The rules let it pass before.
+    if is_own { c.choice.fallbacks.push("custom") }
+}
+
+/// Takes the organization's own deployments out of what a retry may go to.
+priv fn forget_own(mut c: gateway.chat.Chat) {
+    c.choice.pool.allowed.retain { at => c.rivals.of(at) is .None }
+    c.choice.pool.allowed_expanded.retain { at => c.rivals.of(at) is .None }
+    c.rivals.list = []
 }
 
 /// Where `auto` goes when none of its models can serve the request.
-priv fn fall_back(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+priv fn fall_back(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+    if gateway.options.no_model(c) is .Some(refusal) {
+        gateway.chat.refuse(mut c, refusal)
+        return
+    }
     let .Some((at, used)) = gateway.choose.auto_fallback(r.catalogue) else {
-        gateway.chat.stop(mut c, "auto has no fallback")
+        gateway.chat.refuse(mut c, gateway.refuse.unexpected())
         return
     }
     c.choice.model = at
@@ -1857,7 +2531,11 @@ priv fn fall_back(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     }
     save(mut c.choice, pool)
     c.choice.fallbacks = allowed
+    c.choice.model = gateway.carriers.price(mut r, c, f, at)
 }
+
+/// Whose model `auto` is taken for: the gateway's, or that of the own provider the caller put before it.
+priv fn provider_of_auto(c: gateway.chat.Chat) -> str { if gateway.custom.leaves_choice(c) { "custom" } else { "llmgateway" } }
 
 /// Describes where `auto` went when it had no choice: TypeScript knows only its pseudo provider then.
 priv fn describe_fallback(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
@@ -1871,43 +2549,81 @@ priv fn describe_fallback(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     let sampled = weighs_usage(c) && gateway.scores.has_usage(usage.root(), model)
     let ask = ask_of(r, c)
     let fallback = pool_of(r, c.choice)
-    c.choice.trace = .Some(if restriction.is_empty() {
-        gateway.choose.describe_fallback(fallback, allowed, .None, used, sampled, ask, mut c.choice.draws)
+    let trace = if restriction.is_empty() {
+        gateway.choose.describe_fallback(fallback, provider_of_auto(c), allowed, .None, used, sampled, ask, mut c.choice.draws)
     } else {
-        gateway.choose.describe_fallback(fallback, allowed, .Some(rule.root()), used, sampled, ask, mut c.choice.draws)
-    })
-    pick_effort(r, mut c, list)
+        gateway.choose.describe_fallback(fallback, provider_of_auto(c), allowed, .Some(rule.root()), used, sampled, ask, mut c.choice.draws)
+    }
+    trace.smart_json = c.smart.decision_json.clone()
+    c.choice.trace = .Some(trace)
+    pick_effort(r, mut c, if gateway.rivals.is_chosen(c) { [used] } else { list })
+    c.smart.first_effort = c.request.reasoning_effort.clone()
 }
 
 priv fn pick_effort(r: gateway.server.Reactor, mut c: gateway.chat.Chat, list: Vec<u64>) {
-    if c.request.reasoning_effort is .Some(_) { return }
+    if c.request.reasoning_effort is .Some(_) || gateway.search.live(c.request) is .Some(_) { return }
     c.choice.reach = list.clone()
-    c.choice.effort = gateway.choose.auto_effort(r.catalogue.models[c.choice.model], c.choice.reach, c.choice.used)
+    c.choice.picks_effort = gateway.choose.thinks(r.catalogue.models[c.choice.model], list)
+    c.choice.effort = effort_of(r, c)
     if c.choice.effort.clone() is .Some(effort) { c.request.reasoning_effort = .Some(effort) }
+}
+
+priv fn effort_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<str> {
+    let model = r.catalogue.models[c.choice.model]
+    if gateway.choose.auto_effort(model, c.choice.reach, c.choice.used) is .Some(effort) && !c.smart.is_on { return .Some(effort) }
+    if !c.smart.is_on || !gateway.choose.thinks(model, c.choice.reach) { return .None }
+    let mapping = model.providers.get_view(c.choice.used)?
+    if mapping.routing is .Some(facts) { gateway.smart_chat.effort_of(r, c, facts) } else { .None }
 }
 
 /// The effort `auto` picked depends on the deployment, so a retry elsewhere picks again.
 pub fn pick_effort_again(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
-    if c.choice.effort is .None { return }
-    c.choice.effort = gateway.choose.auto_effort(r.catalogue.models[c.choice.model], c.choice.reach, c.choice.used)
+    if !c.choice.picks_effort { return }
+    c.choice.effort = effort_of(r, c)
     c.request.reasoning_effort = c.choice.effort.clone()
 }
 
 // The end
 
-/// The provider is found. TypeScript takes over if this gateway cannot speak to it the way the request
-/// wants.
+/// The provider is found.
 priv fn done(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    // `auto` knows only now where it goes, and the rest have asked before.
+    if c.choice.auto && screen(mut r, mut c, f) { return }
+    settle_pair(mut r, mut c, f)
+}
+
+priv fn settle_pair(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.rivals.settle(mut r, mut c)
+    if gateway.custom.is_named(c) { gateway.guests.leave_first(mut r, c.choice.model) }
+    // Deployments of the catalogue were left out for their price before.
+    if gateway.custom.serves(c) || is_placeholder(r, c) {
+        if gateway.options.price_limit(c) is .Some(limit) && !gateway.options.is_affordable(r.catalogue.models[c.choice.model].providers[c.choice.used].offer, limit) {
+            gateway.chat.refuse(mut c, gateway.options.too_dear())
+            gateway.chat.advance(mut r, mut c, f)
+            return
+        }
+    }
     if !ask_pair(mut r, mut c, f, .Pair) { gateway.purse.begin(mut r, mut c, f) }
 }
 
-/// Looks for a carrier's listing of the deployment in use, whose prices would count. False when the name
-/// the caller gave has already been checked for it.
+/// Looks for a carrier's listing of the deployment in use as TypeScript does, although it is one already if there is any.
+/// False when the name the caller gave has been checked for it.
 pub fn ask_pair(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, step: gateway.chat.Step) -> bool {
-    let provider = provider_at(r, c.choice, c.choice.used)
-    let checked = if c.choice.pool.provider is .Some(named) { named == provider } else { true }
-    if !c.choice.auto && checked { return false }
+    if !wants_pair(r, c) { return false }
     gateway.chat.to(r, mut c, step)
-    gateway.chat.read(mut r, f, gateway.queries.airside_pair(provider, model_id(r, c.choice)), gateway.chat.PAIR)
+    look_at_pair(mut r, c, f)
     true
+}
+
+priv fn wants_pair(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    let provider = provider_at(r, c.choice, c.choice.used)
+    if provider == "custom" { return false }
+    let checked = if c.choice.pool.provider is .Some(named) { named == provider } else { true }
+    // What was named already had the listings in it.
+    c.choice.auto || !(checked || gateway.carriers.lists(c, provider))
+}
+
+/// The same beside whatever comes next.
+pub fn look_at_pair(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) {
+    if wants_pair(r, c) { gateway.chat.read(mut r, f, gateway.queries.airside_pair(provider_at(r, c.choice, c.choice.used), model_id(r, c.choice)), gateway.chat.PAIR) }
 }

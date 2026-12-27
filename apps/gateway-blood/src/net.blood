@@ -102,13 +102,17 @@ pub fn connected(fd: i32) -> bool needs { std.sys.Net } {
 }
 
 /// Probes a connection that is quiet for a minute, like undici, so that a firewall on the way does not forget
-/// it while the provider thinks.
+/// it while the provider thinks, and a provider that is gone is noticed.
 pub fn probe(fd: i32) needs { std.os.Libc } {
-    let linux = std.os.linux()
     let socket = std.os.from_raw(fd)
-    let _ = try std.os.set_option(socket, std.os.SOL_SOCKET, if linux { 9 } else { 8 }, 1)
-    let _ = try std.os.set_option(socket, std.os.IPPROTO_TCP, if linux { 4 } else { 16 }, 60)
+    for (level, name, value) in probing() { let _ = try std.os.set_option(socket, level, name, value) }
     let _ = std.os.into_raw(move socket)
+}
+
+/// The options that ask for it: level, name and value.
+pub fn probing() -> [(i32, i32, i32); 2] {
+    let linux = std.os.linux()
+    [(std.os.SOL_SOCKET, if linux { 9 } else { 8 }, 1), (std.os.IPPROTO_TCP, if linux { 4 } else { 16 }, 60)]
 }
 
 pub fn reads() -> std.sys.Interest { std.sys.Interest.of(.Readable) }

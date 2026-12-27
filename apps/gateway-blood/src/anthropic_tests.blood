@@ -65,10 +65,7 @@ priv fn check_bodies(path: str) -> u64 needs { std.sys.Fs, std.test.Asserts } fa
         let name = "$label ${gateway.completion_tests.text(case, "name")}"
         let route = route_to(catalogue, label)?
         let req = request(name, filled(root, "clients", case, "client")?)?
-        if !gateway.anthropic.takes(req, route) {
-            std.test.fail_msg("$name: not taken")
-            continue
-        }
+        std.test.assert_eq("$name: refused", gateway.wire.refusal(req, route) is .Some(_), false)
         let with = gateway.types.Outgoing {
             safety_identifier: .Some(gateway.completion_tests.text(root, "safetyIdentifier"))
             cache_mode: gateway.completion_tests.optional_text(case, "cacheMode") ?? "auto"
@@ -92,23 +89,6 @@ priv fn check_bodies(path: str) -> u64 needs { std.sys.Fs, std.test.Asserts } fa
 
 test "bodies and beta headers match TypeScript's" {
     provide { std.sys.Host } { assert check_bodies(BODIES)? > 200 }
-}
-
-test "requests TypeScript refuses are handed over" {
-    provide { std.sys.Host } {
-        let catalogue = load_catalogue()?
-        let doc = std.json.Doc.parse(std.sys.Fs.read_text(BODIES)?)?
-        let .Some(cases) = doc.root().get("refused") else { fail Broken {} }
-        let items = cases.elems()
-        while items.next(cases) is .Some(case) {
-            let name = gateway.completion_tests.text(case, "name")
-            let body = gateway.completion_tests.text(case, "client")
-            let parsed = gateway.chat_request.parse(body)
-            let taken = if parsed is .Native(req) { gateway.anthropic.takes(req, route_to(catalogue, req.model)?) } else { false }
-            std.test.assert_eq(name, taken, false)
-        }
-        assert cases.len() >= 4
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -353,9 +333,9 @@ priv fn check_stream(c: Recorded, row: std.json.DocNode, cuts: [u64], now_ms: i6
     if last is .More | .FirstToken { last = gateway.stream.feed(mut s, bytes[from..], mut out) }
     if last is .More | .FirstToken { last = gateway.stream.end(mut s, mut out) }
     let verdict = gateway.stream.judge(s, 200, c.route.provider_id, c.route.model.id, now_ms, true)
-    if last is .Defer {
+    if last is .Rejected {
         // An error at the start may be tried elsewhere, so the caller words it.
-        if s.rejection is .None { std.test.fail_msg("${c.name}: deferred, ${s.fault}") }
+        if s.rejection is .None { std.test.fail_msg("${c.name}: rejected without a reason, ${s.fault}") }
         return
     }
     let settled = priced(c, row, s.usage, gateway.stream.logged_content(s), gateway.stream.tool_text(s), gateway.stream.ending(s), verdict.unbilled)
@@ -363,7 +343,7 @@ priv fn check_stream(c: Recorded, row: std.json.DocNode, cuts: [u64], now_ms: i6
     meta.label = c.route.label.clone()
     match last {
         .Done => gateway.stream.finish(mut s, meta, settled.costs, now_ms, mut out),
-        .Failed => gateway.stream.push_failure(mut s, mut out),
+        .Failed => gateway.stream.push_failure(mut s, mut out, false, true),
         _ => std.test.fail_msg("${c.name}: no end"),
     }
     gateway.completion_tests.check_same("${c.name}: client", without_metadata(out), without_metadata(c.client))

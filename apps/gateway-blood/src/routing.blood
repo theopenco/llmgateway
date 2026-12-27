@@ -1,0 +1,188 @@
+/// How a project wants its requests routed (`resolveRoutingConfig` in packages/shared/src/routing-config.ts): what an
+/// organization with the feature has set goes over what is usual, one by one, and nothing leaves the bounds it has.
+namespace gateway.routing
+
+pub struct Routing {
+    /// How deployments are ranked. How often one is picked at random is [[Routing.exploration]].
+    pub ranking: gateway.scores.Config = gateway.scores.Config {},
+    pub exploration: Option<f64> = .None,
+    /// How prompts are assumed to be cached, and whether that holds whatever the project's own use says.
+    pub hit_rate: Option<f64> = .None,
+    pub output_ratio: Option<f64> = .None,
+    pub fixes_hit_rate: bool = false,
+    pub fixes_output_ratio: bool = false,
+    /// How many other providers may be tried.
+    pub retries: Option<u64> = .None,
+    /// Milliseconds an answer in one piece, a stream and a request with all it does may take.
+    pub plain_ms: Option<u64> = .None,
+    pub streaming_ms: Option<u64> = .None,
+    pub whole_ms: Option<u64> = .None,
+    pub history: History = History {},
+    pub sticky: Sticky = Sticky {},
+    pub session: Session = Session {},
+    /// Providers that count for less than others. One with 0 is never ranked.
+    pub priorities: Vec<(str, f64)> = [],
+}
+
+/// Which traffic says how a provider is doing, and how much more the latest counts.
+@derive(Copy)
+pub struct History {
+    pub window_minutes: f64 = 60.0,
+    pub first_minutes: f64 = 1.0,
+    pub second_minutes: f64 = 5.0,
+    pub first_weight: f64 = 10.0,
+    pub second_weight: f64 = 3.0,
+    pub third_weight: f64 = 1.0,
+}
+
+/// How an organization's preferred provider and a conversation without a session stay where they were.
+@derive(Copy)
+pub struct Sticky {
+    pub is_on: bool = true,
+    pub seconds: i64 = 3_600,
+    /// Down to this uptime.
+    pub uptime: f64 = 85.0,
+    /// How much better another provider has to score before the preferred one is left.
+    pub margin: f64 = 0.15,
+}
+
+/// The same for sessions. Their least uptime is in [[gateway.scores.Config]].
+@derive(Copy)
+pub struct Session {
+    pub is_on: bool = true,
+    pub seconds: i64 = 3_600,
+}
+
+/// The most that may be set, `DEFAULT_ROUTING_TIMEOUTS` and `ROUTING_HISTORY_MAX_WINDOW_MINUTES`.
+priv const MOST_WHOLE_MS: f64 = 1_500_000.0
+priv const MOST_STREAMING_MS: f64 = 1_200_000.0
+priv const MOST_PLAIN_MS: f64 = 600_000.0
+priv const MOST_WINDOW: f64 = 120.0
+
+/// Where a stream has no time limit of its own it gets this share of the whole.
+pub fn share_of_streams(whole_ms: u64) -> u64 { std.num.min(MOST_STREAMING_MS.to_u64(), whole_ms * 4 / 5) }
+
+/// What Node.js says of that share when it is no whole number, which ends the attempt.
+pub fn odd_share(whole_ms: u64) -> Option<str> {
+    let share = whole_ms.to_f64() * 0.8
+    if share >= MOST_STREAMING_MS || share.floor() == share { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str("The value of \"delay\" is out of range. It must be an integer. Received ")
+    gateway.js.push_number(mut out, share)
+    .Some(out.into_str_lossy())
+}
+
+/// A row of `routing_config`, its cells in the order of `columns`.
+pub fn read(row: std.json.DocNode, columns: [str]) -> Routing {
+    let out = Routing {}
+    let is_on = if cell(row, columns, "enabled") is .Some(on) { on.as_bool() ?? true } else { true }
+    if !is_on { return out }
+    if cell(row, columns, "weights") is .Some(set) {
+        out.ranking.price = number(set, "price") ?? out.ranking.price
+        out.ranking.image_price = number(set, "imagePrice") ?? out.ranking.image_price
+        out.ranking.uptime = number(set, "uptime") ?? out.ranking.uptime
+        out.ranking.throughput = number(set, "throughput") ?? out.ranking.throughput
+        out.ranking.latency = number(set, "latency") ?? out.ranking.latency
+        out.ranking.cache = number(set, "cache") ?? out.ranking.cache
+    }
+    if cell(row, columns, "thresholds") is .Some(set) {
+        out.ranking.cache_tokens = number(set, "cachePromptTokens") ?? out.ranking.cache_tokens
+        out.ranking.uptime_penalty = number(set, "uptimePenalty") ?? out.ranking.uptime_penalty
+        out.ranking.default_uptime = number(set, "defaultUptime") ?? out.ranking.default_uptime
+        out.ranking.default_latency = number(set, "defaultLatency") ?? out.ranking.default_latency
+        out.ranking.default_throughput = number(set, "defaultThroughput") ?? out.ranking.default_throughput
+        out.exploration = number(set, "explorationRate")
+        out.hit_rate = number(set, "cacheHitRate")
+        out.output_ratio = number(set, "cacheOutputRatio")
+        out.fixes_hit_rate = set.get("cacheHitRate").is_some()
+        out.fixes_output_ratio = set.get("cacheOutputRatio").is_some()
+    }
+    if cell(row, columns, "retry") is .Some(set) {
+        if number(set, "maxRetries") is .Some(most) { out.retries = .Some(count(most)) }
+        out.ranking.low_uptime = number(set, "lowUptimeFallbackThreshold") ?? out.ranking.low_uptime
+    }
+    if cell(row, columns, "timeouts") is .Some(set) {
+        out.whole_ms = timeout(set, "gatewayMs", MOST_WHOLE_MS)
+        out.streaming_ms = timeout(set, "streamingMs", MOST_STREAMING_MS)
+        out.plain_ms = timeout(set, "plainMs", MOST_PLAIN_MS)
+    }
+    if cell(row, columns, "history") is .Some(set) {
+        let first = most(0.0, (number(set, "tier1Minutes") ?? out.history.first_minutes).floor())
+        out.history = History {
+            window_minutes: most(1.0, least(MOST_WINDOW, (number(set, "windowMinutes") ?? out.history.window_minutes).floor())),
+            first_minutes: first,
+            second_minutes: most(first, (number(set, "tier2Minutes") ?? out.history.second_minutes).floor()),
+            first_weight: most(0.0, number(set, "tier1Weight") ?? out.history.first_weight),
+            second_weight: most(0.0, number(set, "tier2Weight") ?? out.history.second_weight),
+            third_weight: most(0.0, number(set, "tier3Weight") ?? out.history.third_weight),
+        }
+    }
+    if cell(row, columns, "sticky") is .Some(set) {
+        out.sticky = Sticky {
+            is_on: flag(set, "enabled"),
+            seconds: seconds(set, out.sticky.seconds),
+            uptime: percent(number(set, "uptimeThreshold") ?? out.sticky.uptime),
+            margin: most(0.0, number(set, "scoreMargin") ?? out.sticky.margin),
+        }
+    }
+    if cell(row, columns, "session") is .Some(set) {
+        out.session = Session { is_on: flag(set, "enabled"), seconds: seconds(set, out.session.seconds) }
+        out.ranking.session_uptime = percent(number(set, "uptimeThreshold") ?? out.ranking.session_uptime)
+    }
+    if cell(row, columns, "provider_priorities") is .Some(set) {
+        let fields = set.fields()
+        while fields.next(set) is .Some(field) { if field.value.as_f64() is .Some(priority) { out.priorities.push((field.key_str(), priority)) } }
+    }
+    out
+}
+
+/// A group of settings that is there.
+priv fn cell(row: std.json.DocNode, columns: [str], name: str) -> Option<std.json.DocNode> from { row } {
+    for at in 0..columns.len() {
+        if columns[at] != name { continue }
+        let found = row.at(at)?
+        return if found.is_null() { .None } else { .Some(found) }
+    }
+    .None
+}
+
+priv fn number(set: std.json.DocNode, name: str) -> Option<f64> { if set.get(name) is .Some(found) { found.as_f64() } else { .None } }
+
+/// On unless it is switched off.
+priv fn flag(set: std.json.DocNode, name: str) -> bool { if set.get(name) is .Some(found) { found.as_bool() ?? true } else { true } }
+
+priv fn seconds(set: std.json.DocNode, usual: i64) -> i64 { least(1_000_000_000_000.0, most(1.0, (number(set, "ttlSeconds") ?? usual.to_f64()).floor())).to_i64() }
+
+priv fn percent(x: f64) -> f64 { most(0.0, least(100.0, x)) }
+
+priv fn count(x: f64) -> u64 { if x >= 1.0 { least(1_000_000.0, x).ceil().to_u64() } else if x > 0.0 { 1 } else { 0 } }
+
+priv fn timeout(set: std.json.DocNode, name: str, ceiling: f64) -> Option<u64> {
+    let ms = number(set, name)?
+    if ms > 0.0 { .Some(least(ms, ceiling).to_u64()) } else { .None }
+}
+
+priv fn least(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+
+priv fn most(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+/// `getEffectivePriority`.
+pub fn priority_of(priorities: [(str, f64)], provider: str) -> f64 {
+    for (name, priority) in priorities { if name == provider { return priority } }
+    1.0
+}
+
+/// What the cache of the metrics is called by (`routingHistoryCacheKey`).
+pub fn History.key(h: History) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    let first = true
+    for n in [h.window_minutes, h.first_minutes, h.second_minutes, h.first_weight, h.second_weight, h.third_weight] {
+        if !first { out.push_byte(':') }
+        first = false
+        gateway.js.push_number(mut out, n)
+    }
+    out.into_str_lossy()
+}
+
+/// Whether requests of a chat's session go where the ones before went.
+pub fn session_of(c: gateway.chat.Chat) -> Option<str> { if c.routing.session.is_on { c.session_id.clone() } else { .None } }

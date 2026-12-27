@@ -14,8 +14,6 @@ import { FOUR, MANY } from "./lib/providers.mjs";
  */
 export const FAULTS = {
 	none: { area: undefined },
-	// Not a fault: requests alternate between two processes, as they do between Blood and its fallback.
-	"two-processes": { area: undefined, processes: 2 },
 	"number-format": {
 		area: "response",
 		body: (text) => text.replace(/"cost":0\.0000(\d)(\d+)/, '"cost":$1.$2e-5'),
@@ -316,16 +314,10 @@ function redisProxy(listenPort, targetPort, { command: edit, swapsReads }) {
 }
 
 /** Holds each response back until it is complete, then sends the edited version. */
-function httpProxy(
-	listenPort,
-	targetPorts,
-	{ head: editHead, body: editBody },
-) {
-	let connections = 0;
+function httpProxy(listenPort, targetPort, { head: editHead, body: editBody }) {
 	net
 		.createServer((client) => {
-			const port = targetPorts[connections++ % targetPorts.length];
-			const server = net.connect({ host: "127.0.0.1", port });
+			const server = net.connect({ host: "127.0.0.1", port: targetPort });
 			link(client, server);
 			client.pipe(server);
 			if (!editHead && !editBody) {
@@ -434,7 +426,7 @@ if (
 	const [
 		name,
 		httpPort,
-		gatewayPorts,
+		gatewayPort,
 		redisPort,
 		redisTarget,
 		upstreamPort,
@@ -446,5 +438,5 @@ if (
 	for (const below of [0, 2]) {
 		upstreamProxy(upstreamPort - below, upstreamTarget - below, fault);
 	}
-	httpProxy(httpPort, gatewayPorts.split(","), fault);
+	httpProxy(httpPort, gatewayPort, fault);
 }

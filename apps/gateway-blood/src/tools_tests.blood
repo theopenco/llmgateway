@@ -23,12 +23,6 @@ priv fn request(name: str, body: str) -> gateway.types.ChatRequest needs { std.t
     }
 }
 
-/// Whether the gateway would serve the request itself.
-priv fn is_native(route: gateway.types.Route, body: str) -> bool {
-    let parsed = gateway.chat_request.parse(body)
-    if parsed is .Native(req) { gateway.chat_request.takes(req, route) } else { false }
-}
-
 test "tools go upstream and into the log like TypeScript's" {
     provide { std.sys.Host } {
         let routes = gateway.providers_tests.load_routes(CATALOGUE)?
@@ -42,7 +36,6 @@ test "tools go upstream and into the log like TypeScript's" {
             let body = gateway.completion_tests.text(case, "body")
             let .Some(at) = gateway.providers_tests.position(routes, label) else { fail Broken {} }
             let route = routes[at]
-            std.test.assert_eq(name, is_native(route, body), true)
             let req = request(name, body)?
             let upstream = gateway.completion_tests.text(case, "upstream")
             let sent = std.json.Doc.parse(upstream)?
@@ -64,21 +57,6 @@ test "tools go upstream and into the log like TypeScript's" {
     }
 }
 
-test "tools only TypeScript handles are handed over" {
-    provide { std.sys.Host } {
-        let routes = gateway.providers_tests.load_routes(CATALOGUE)?
-        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
-        let cases = list(doc.root(), "refused")?
-        let items = cases.elems()
-        while items.next(cases) is .Some(case) {
-            let .Some(at) = gateway.providers_tests.position(routes, gateway.completion_tests.text(case, "label")) else { fail Broken {} }
-            let native = is_native(routes[at], gateway.completion_tests.text(case, "body"))
-            std.test.assert_eq(gateway.completion_tests.text(case, "name"), native, false)
-        }
-        assert cases.len() >= 27
-    }
-}
-
 test "tool calls reach the client and the log like TypeScript's" {
     provide { std.sys.Host } {
         let routes = gateway.providers_tests.load_routes(CATALOGUE)?
@@ -86,7 +64,7 @@ test "tool calls reach the client and the log like TypeScript's" {
         let cases = list(doc.root(), "answers")?
         let completions: u64 = 0
         let streams: u64 = 0
-        let deferred: u64 = 0
+        let odd: u64 = 0
         let split: u64 = 0
         let items = cases.elems()
         while items.next(cases) is .Some(case) {
@@ -99,8 +77,9 @@ test "tool calls reach the client and the log like TypeScript's" {
             if gateway.providers_tests.is_set(case, "deferred") {
                 let client = std.bytes.Bytes.new()
                 let ended = gateway.providers_tests.feed(route, upstream, upstream.len(), upstream.len(), 1, 1, mut client)
-                std.test.assert_eq(name, ended.fault is .Some(_), true)
-                deferred += 1
+                // The others were odd once. `shape/` in the parity corpus compares what becomes of such.
+                if name.ends_with("then arguments") || name.ends_with("cut off") { std.test.assert_eq(name, ended.fault is .Some(_), true) }
+                odd += 1
             } else if streamed {
                 gateway.providers_tests.check_stream(route, case, 1 << 32, 1 << 32, req)?
                 gateway.providers_tests.check_stream(route, case, 1, 1, req)?
@@ -117,7 +96,7 @@ test "tool calls reach the client and the log like TypeScript's" {
         }
         assert completions >= 27
         assert streams >= 48
-        assert deferred >= 8
+        assert odd >= 8
         assert split >= 4
     }
 }

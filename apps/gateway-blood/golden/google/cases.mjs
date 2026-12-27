@@ -372,59 +372,6 @@ export const requests = [
 		},
 	],
 ];
-
-/** Requests only TypeScript can write. */
-export const refused = [
-	[
-		"half a character in the arguments",
-		{
-			messages: [
-				user("u"),
-				{
-					role: "assistant",
-					content: null,
-					tool_calls: [call("1", "clock", '{"a":"\\ud83d"}')],
-				},
-				{ role: "tool", tool_call_id: "1", content: "r" },
-			],
-		},
-	],
-	[
-		"a signature inside a character",
-		{
-			messages: [
-				user("u"),
-				{
-					role: "assistant",
-					content: "😀",
-					reasoning_details: [detail("s", 0, thoughtPart(1), { text: "t" })],
-				},
-				user("u"),
-			],
-		},
-	],
-	[
-		"reasoning of another provider",
-		{
-			messages: [
-				user("u"),
-				{
-					role: "assistant",
-					content: "a",
-					reasoning_details: [
-						{
-							type: "reasoning.encrypted",
-							format: "openai-responses-v1",
-							data: "x",
-						},
-					],
-				},
-				user("u"),
-			],
-		},
-	],
-];
-
 /** Schemas that meet every branch, besides the random ones. */
 export const schemas = [
 	{ type: ["string", "null"], pattern: "^a$" },

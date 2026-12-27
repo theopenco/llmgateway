@@ -41,8 +41,7 @@ test "bodies are refused with zod's complaints" {
         let doc = golden("validation")?
         let cases = doc.root()
         let each = cases.elems()
-        let judged: u64 = 0
-        let deferred: u64 = 0
+        assert cases.len() > 180
         while each.next(cases) is .Some(case) {
             let body = text(case, "body")?
             let want = field(case, "issues")?.as_str() ?? "accepted"
@@ -52,13 +51,14 @@ test "bodies are refused with zod's complaints" {
                     assert "$body $issues" == "$body $want"
                     assert refusal.message == "Invalid request parameters"
                 },
-                .Defer => deferred += 1,
             }
-            judged += 1
+            // What the request path reads for itself says the same.
+            match gateway.chat_request.parse(body) {
+                .Refused { issues, .. } => assert "$body $issues" == "$body $want",
+                _ => assert "$body accepted" == "$body $want",
+            }
             assert gateway.refuse.raw(body).safety_identifier == field(case, "params")?.as_str()
         }
-        // Most of the deferred ones hold images, files or features that stay in TypeScript anyway.
-        assert judged - deferred > 180
     }
 }
 
@@ -270,7 +270,7 @@ priv fn found_in(cached: std.json.DocNode, query: gateway.queries.Query) -> std.
 /// more than these rows are left out.
 priv fn by_rows(cached: std.json.DocNode, hashes: Vec<str>, now: i64) -> Option<gateway.auth.Refusal> {
     if hashes.is_empty() { return .Some(gateway.refuse.no_key()) }
-    let key = gateway.rows.api_key(found_in(cached, gateway.queries.api_key(hashes)), "")
+    let key = gateway.rows.api_key(found_in(cached, gateway.queries.api_key(hashes)))
     if key is .Refused(refusal) { return .Some(refusal.clone()) }
     let .Plain(caller) = key else { return .None }
     let project = gateway.rows.project(found_in(cached, gateway.queries.project(caller.project_id)))

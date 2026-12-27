@@ -1,4 +1,5 @@
 // What the scripted upstream can answer. Each helper returns a function the upstream calls per request.
+import { judge } from "./judges.mjs";
 import { sleep } from "./stack.mjs";
 
 const WORDS =
@@ -186,6 +187,13 @@ export function stream(
 	};
 }
 
+/**
+ * Sends so many bytes of a stream at once and the rest two seconds later. For a client that leaves in between: how much
+ * of a steady stream has come by then would be chance.
+ */
+export const pausing = (text, bytes) =>
+	stream(text, { at: [bytes], gapMs: 2000 });
+
 /** Accepts the request and never answers. */
 export const silence = () => async () => {};
 
@@ -283,6 +291,10 @@ function answerResponsesApi({ res, json }) {
 /** A well-behaved provider: chat completions, the Responses API and embeddings. */
 export function ordinary(call) {
 	const { req, res, json } = call;
+	const verdict = judge(call);
+	if (verdict) {
+		return verdict(call);
+	}
 	if (req.url.startsWith("/v1/responses")) {
 		return answerResponsesApi(call);
 	}
@@ -297,18 +309,6 @@ export function ordinary(call) {
 			})),
 			model: json.model,
 			usage: { prompt_tokens: 5, total_tokens: 5 },
-		})(call);
-	}
-	if (req.url.startsWith("/v1/moderations")) {
-		const inputs = Array.isArray(json.input) ? json.input : [json.input];
-		return reply({
-			id: "modr-parity0001",
-			model: json.model,
-			results: inputs.map(() => ({
-				flagged: false,
-				categories: { violence: false, sexual: false },
-				category_scores: { violence: 0.0001, sexual: 0.00002 },
-			})),
 		})(call);
 	}
 	if (!req.url.startsWith("/v1/chat/completions")) {

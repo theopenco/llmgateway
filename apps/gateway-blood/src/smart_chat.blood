@@ -1,0 +1,224 @@
+/// The model `smart` in a chat: which models it may stand for, the errand that picks one ([[gateway.smart_run]]), and what
+/// the log row, the headers and the session say of the choice. The candidates are found as those of `auto` are, see
+/// [[gateway.choice]].
+namespace gateway.smart_chat
+
+pub struct State {
+    /// The caller asked for `smart`, wherever the request goes since.
+    pub is_on: bool = false,
+    pub config: Option<gateway.smart.Config> = .None,
+    /// Why it cannot be used. TypeScript looks at the keys and models of the organization before it says so.
+    pub refused: Option<gateway.auth.Refusal> = .None,
+    /// Set when every response is noted for the next turn of the session.
+    priv session: Option<gateway.smart_run.Session> = .None,
+    priv chosen: Option<u64> = .None,
+    priv is_hard: bool = false,
+    /// The classifier's call has a row in the log. TypeScript then writes none for a refusal that has none of its own.
+    pub is_logged: bool = false,
+    /// `routingMetadata.smartRouting`, once the choice is made.
+    pub decision_json: Option<str> = .None,
+    priv change: Option<str> = .None,
+    /// From here on the answer names what was chosen, also when it is a refusal.
+    pub is_told: bool = false,
+    /// The effort the first attempt asked for, which is the one a stream's headers name.
+    pub first_effort: Option<str> = .None,
+}
+
+pub fn State.new() -> State { State {} }
+
+/// Why the organization cannot use `smart`, once its keys and models are known. Otherwise the list of its models is read.
+pub fn refusal(mut c: gateway.chat.Chat) -> Option<gateway.auth.Refusal> {
+    let .Some(o) = c.organization else { return .None }
+    if o.plans.kind is .Devpass {
+        return .Some(gateway.auth.Refusal { status: 403, message: "Smart routing is not available for this organization. Use \"auto\" or a specific model." })
+    }
+    let own: Option<str> = if c.project is .Some(p) { p.smart_json.clone() } else { .None }
+    let stored = own ?? o.smart_json.clone() ?? ""
+    c.smart.config = gateway.smart.Config.parse(stored)
+    if c.smart.config is .Some(_) { return .None }
+    .Some(gateway.auth.Refusal {
+        status: 400,
+        message: "Smart routing is not configured. Choose the models it may resolve to under Organization settings → Smart Routing, or use a specific model.",
+    })
+}
+
+/// Whether the choice among so many models takes a while: the session has to be read, or the classifier asked.
+pub fn waits(r: gateway.server.Reactor, c: gateway.chat.Chat, candidates: u64) -> bool {
+    let classifies = if c.smart.config is .Some(config) { config.classifies() } else { false }
+    classifies && (gateway.routing.session_of(c) is .Some(_) || (candidates > 1 && may_rate(r, c, r.cfg.is_eu) && has_credit(c)))
+}
+
+/// Whether the classifier's provider may read the request. It runs outside of the EU, and the policies of the organization
+/// and the key may rule it out.
+pub fn may_rate(r: gateway.server.Reactor, c: gateway.chat.Chat, is_eu: bool) -> bool {
+    if !is_eu && !gateway.policy_gate.is_policed(c) { return true }
+    !gateway.svc_safety.barred(r.catalogue, is_eu, gateway.policy_gate.active(c)).any({ one => one is .Jev })
+}
+
+/// The name the caller asked for when the gateway chooses the model.
+pub fn asked_name(c: gateway.chat.Chat) -> str { if c.smart.is_on { "smart" } else { "auto" } }
+
+/// The classifier is paid with credits whoever pays for the request.
+pub fn has_credit(c: gateway.chat.Chat) -> bool { if c.organization is .Some(o) { gateway.spend.available_credits(o) > 0.0 } else { false } }
+
+/// The models of the list that can answer with text, as positions in the catalogue and in its order.
+pub fn models(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let .Some(config) = c.smart.config else { return found }
+    for at in 0..r.catalogue.models.len() {
+        let model = r.catalogue.models[at]
+        if model.is_guest || !config.models.contains(model.id) || !model.outputs.contains("text") { continue }
+        if model.plans.enterprise_only && !gateway.features.has(r, c, "enterprise_models") { continue }
+        if gateway.options.is_free_only(c) && !model.free { continue }
+        found.push(at)
+    }
+    found
+}
+
+/// All models of the organization's list, whatever they can do.
+pub fn listed(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if c.smart.config is .Some(config) { for id in config.models { if r.catalogue.position(id) is .Some(at) { found.push(at) } } }
+    found
+}
+
+priv fn is_retired(r: gateway.server.Reactor, c: gateway.chat.Chat, id: str) -> bool { if r.catalogue.position(id) is .Some(at) { gateway.carriers.is_given_up(r, c, at) } else { false } }
+
+/// The refusal when all of the listed models are retired.
+pub fn gone(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<gateway.auth.Refusal> {
+    let .Some(config) = c.smart.config else { return .None }
+    if config.models.is_empty() || !config.models.all({ id => is_retired(r, c, id) && !gateway.rivals.prices(c, id) }) { return .None }
+    .Some(gateway.names.logged_retired(r.catalogue, config.models[0]))
+}
+
+/// Why none of the listed models serves the request.
+pub fn nobody(c: gateway.chat.Chat) -> gateway.auth.Refusal {
+    gateway.auth.Refusal {
+        status: 400,
+        message: if gateway.options.is_free_only(c) {
+            "None of the configured smart-routing models are free. Remove free_models_only or use a specific model."
+        } else {
+            "None of the configured smart-routing models are available for this request"
+        },
+    }
+}
+
+/// A model that can serve the request, with the deployments it was priced by.
+pub fn candidate(model: gateway.types.Model, deployments: [u64], price: f64) -> gateway.smart.Candidate {
+    let priced: Vec<gateway.smart.Priced> = []
+    for at in deployments {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        priced.push(gateway.smart.Priced {
+            provider: mapping.provider_id.clone(),
+            input: mapping.input_price.clone(),
+            output: mapping.output_price.clone(),
+            cached: mapping.cached_input_price.clone(),
+            cache_write: if mapping.routing is .Some(facts) { facts.cache_write_price.clone() } else { .None },
+        })
+    }
+    gateway.smart.Candidate { id: model.id.clone(), name: if model.name.is_empty() { model.id.clone() } else { model.name.clone() }, description: model.description.clone(), price, deployments: priced }
+}
+
+/// Picks one of the candidates, which are sorted by price. True when a thread has to be asked, which takes a while.
+pub fn pick(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move candidates: Vec<gateway.smart.Candidate>, step: gateway.chat.Step) -> Option<gateway.smart.Outcome> {
+    let config = c.smart.config.clone() ?? gateway.smart.Config { classifier: "none", models: [] }
+    let classifies = config.classifies()
+    if classifies && gateway.routing.session_of(c) is .Some(id) { c.smart.session = .Some(gateway.smart_run.Session.of_smart(c.organization_id, c.project_id, id, gateway.choice.session_seconds(c))) }
+    let must_wait = waits(r, c, candidates.len())
+    let ask = gateway.smart.Ask {
+        candidates,
+        config,
+        in_session: c.smart.session is .Some(_),
+        is_allowed: may_rate(r, c, r.cfg.is_eu),
+        is_billable: has_credit(c),
+        caller_effort: c.request.reasoning_effort is .Some(_),
+        now_ms: r.now_ms,
+        rubric: if r.catalogue.smart is .Some(kind) { kind.rubric } else { 0.0 },
+    }
+    if !must_wait {
+        let picks = gateway.smart.Selection.new(move ask)
+        let _ = picks.begin(.None, .None)
+        return .Some(picks.outcome())
+    }
+    for provider in r.catalogue.providers { if provider.cache.idle_seconds is .Some(_) || provider.cache.extended_idle_seconds is .Some(_) || provider.cache.survives_effort { ask.caches.push((provider.id.clone(), provider.cache)) } }
+    let request = request_of(c, gateway.chat_request.context_tokens_estimate(c.request).to_f64(), "smart")
+    gateway.chat.to(r, mut c, step)
+    gateway.errands.send(mut r, f, .Smart(gateway.smart_run.Job { ask, session: c.smart.session.clone(), request }))
+    .None
+}
+
+/// What the classifier is told of the request, and whose it is. `model` is the name the caller gave.
+pub fn request_of(c: gateway.chat.Chat, input_tokens: f64, model: str) -> gateway.smart_run.Request {
+    gateway.smart_run.Request {
+        messages_json: c.request.messages_json.clone(),
+        tools_json: if c.request.tools is .Some(tools) { .Some(tools.json.clone()) } else { .None },
+        has_images: c.request.has_images,
+        input_tokens,
+        options: options_of(c, model),
+        retains: gateway.ending.retains(c),
+        trace: gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: c.sampled },
+    }
+}
+
+/// Whose request it is, for the rows of what the gateway asks on its behalf. `model` is the name without a provider.
+pub fn options_of(c: gateway.chat.Chat, model: str) -> gateway.log_row.Options {
+    let who = gateway.sessions.extras(c)
+    gateway.log_row.Options {
+        end_user_session_id: if who.end_user_session_id is .Some(id) { .Some(id.to_owned()) } else { .None },
+        end_customer_wallet_id: if who.end_customer_wallet_id is .Some(id) { .Some(id.to_owned()) } else { .None },
+        request_id: c.request_id.clone(),
+        organization_id: c.organization_id.clone(),
+        project_id: c.project_id.clone(),
+        mode: gateway.ending.mode_name(c).to_owned(),
+        api_key_id: c.key_id.clone(),
+        used_model: "",
+        used_provider: "",
+        requested_model: model.clone(),
+        messages: .List([]),
+        source: c.source.clone(),
+        api_origin: .Some(c.request.caller.origin().to_owned()),
+        user_agent: c.user_agent.clone(),
+        trace_id: .Some(c.trace_id.clone()),
+    }
+}
+
+pub fn take(mut c: gateway.chat.Chat, outcome: gateway.smart.Outcome) {
+    c.smart.chosen = outcome.effort
+    c.smart.is_hard = outcome.is_hard
+    c.smart.is_logged = outcome.is_logged
+    c.smart.decision_json = .Some(outcome.decision_json.clone())
+    c.smart.change = outcome.change.clone()
+}
+
+/// The effort for a deployment when the caller named none.
+pub fn effort_of(r: gateway.server.Reactor, c: gateway.chat.Chat, facts: gateway.scores.Facts) -> Option<str> {
+    let .Some(kind) = r.catalogue.smart else { return facts.auto_effort.clone() }
+    match gateway.smart.effort_level(kind, c.smart.chosen, c.smart.is_hard, c.request.max_tokens) {
+        0 => facts.auto_effort.clone(),
+        1 => facts.medium_effort.clone(),
+        _ => facts.high_effort.clone(),
+    }
+}
+
+/// `x-llmgateway-smart-*`: the harness keeps `smart` selected, so it is told what that was this time.
+pub fn push_headers(mut tx: std.bytes.Bytes, c: gateway.chat.Chat, model: str) {
+    if !c.smart.is_told { return }
+    if c.smart.change is .Some(change) { tx.push_str("x-llmgateway-smart-change: $change\r\n") }
+    let effort: Option<str> = if c.request.stream { c.smart.first_effort.clone() } else { c.request.reasoning_effort.clone() }
+    if effort is .Some(name) { tx.push_str("x-llmgateway-smart-effort: $name\r\n") }
+    tx.push_str("x-llmgateway-smart-model: $model\r\n")
+}
+
+/// Notes a response for the next turn of the session. For every row but those of attempts that were tried again.
+pub fn note(mut r: gateway.server.Reactor, c: gateway.chat.Chat, finish_reason: str, provider: str, usage: gateway.types.Usage) {
+    let .Some(session) = c.smart.session else { return }
+    let served = gateway.smart_run.Served {
+        finish_reason: finish_reason.clone(),
+        provider: provider.clone(),
+        prompt_tokens: (usage.prompt_tokens ?? 0).to_i64(),
+        cached_tokens: (usage.cached_tokens ?? 0).to_i64(),
+        output_tokens: (usage.completion_tokens ?? 0).to_i64(),
+        extended: (usage.cache_write_1h_tokens ?? 0) > 0,
+    }
+    for args in session.after(served, r.now_ms) { gateway.chat.send(mut r, args) }
+}

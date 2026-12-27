@@ -1,0 +1,267 @@
+/// A whole answer of the inner chat as a message of Anthropic's. Mirrors the second half of `anthropic.ts`.
+namespace gateway.messages_answer
+
+/// The answer to a client that did not ask for a stream.
+pub fn read(body: [u8], mut entropy: gateway.ids.Entropy) -> std.bytes.Bytes needs { std.sys.Random } fails { gateway.messages.Fault } {
+    let is_marked = gateway.value.may_hold_halves(body)
+    let copy = if is_marked { gateway.halves.mark(body) } else { std.bytes.Bytes.new() }
+    let text: [u8] = if is_marked { copy } else { body }
+    let doc = std.json.Doc.parse_bytes_with(text, gateway.messages.JSON) catch {
+        std.json.Bad { .. } => fail gateway.messages.Fault { message: "Failed to parse OpenAI response: ${gateway.json_error.explain(body) ?? "Unexpected end of JSON input"}" },
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 512)
+    push(mut out, doc.root(), is_marked, mut entropy)?
+    gateway.messages.settle(mut out, 0, is_marked)
+    out
+}
+
+priv fn push(mut out: std.bytes.Bytes, answer: std.json.DocNode, is_marked: bool, mut entropy: gateway.ids.Entropy) needs { std.sys.Random } fails { gateway.messages.Fault } {
+    if answer.is_null() { fail gateway.messages.no_property("choices") }
+    let choice: Option<std.json.DocNode> = .None
+    if answer.get("choices") is .Some(choices) { choice = gateway.messages.first_of(choices) }
+    let message: Option<std.json.DocNode> = .None
+    let finish: Option<std.json.DocNode> = .None
+    if choice is .Some(node) {
+        message = node.get("message")
+        finish = node.get("finish_reason")
+    }
+    let searches = gateway.messages.Searches {}
+    let content = std.bytes.Bytes.new()
+    let refused = false
+    if message is .Some(said) {
+        refused = refusal_of(said) is .Some(_)
+        // The calls are read even when they are not needed: arguments that are no JSON end the request.
+        content = rebuilt(said, is_marked, mut searches, mut entropy)?
+        if said.get("anthropic_content") is .Some(native) && native.is_array() {
+            searches = gateway.messages.Searches {}
+            content = as_sent(native, mut searches)?
+        }
+    }
+    out.push_str("{\"id\":")
+    gateway.messages.push_message_id(mut out, answer.get("id"), mut entropy)
+    out.push_str(",\"type\":\"message\",\"role\":\"assistant\"")
+    if answer.get("model") is .Some(model) {
+        out.push_str(",\"model\":")
+        gateway.completion.push_value(mut out, model)
+    }
+    out.push_str(",\"content\":")
+    if content.is_empty() { out.push_str("[]") } else { out.push_bytes(content) }
+    out.push_str(",\"stop_reason\":\"")
+    out.push_str(gateway.messages.stop_reason(finish, refused))
+    out.push_str("\",\"stop_sequence\":null,\"usage\":")
+    let usage = answer.get("usage")
+    if usage is .Some(counts) { gateway.messages.push_usage(mut out, counts) } else { out.push_str(gateway.messages.NO_USAGE) }
+    searches.push(mut out)
+    if usage is .Some(counts) { gateway.messages.push_costs(mut out, counts) }
+    out.push_byte('}')
+    if answer.get("metadata") is .Some(metadata) && (metadata.is_object() || metadata.is_array()) {
+        out.push_str(",\"metadata\":")
+        gateway.completion.push_value(mut out, metadata)
+    }
+    if message is .Some(said) && said.get("anthropic_safeguard_results") is .Some(verdicts) && verdicts.is_array() {
+        out.push_str(",\"safeguard_results\":")
+        gateway.completion.push_value(mut out, verdicts)
+    }
+    out.push_byte('}')
+}
+
+/// The refusal, if it says anything.
+priv fn refusal_of(message: std.json.DocNode) -> Option<std.json.DocNode> from { message } {
+    let .Some(refusal) = gateway.messages.text_in(message, "refusal") else { return .None }
+    if gateway.completion.trimmed(refusal.as_str_bytes() ?? []).len() == 0 { return .None }
+    .Some(refusal)
+}
+
+/// Begins another block of the list in `content`.
+priv fn next(mut content: std.bytes.Bytes) { content.push_byte(if content.is_empty() { '[' } else { ',' }) }
+
+/// The blocks in the order they had at Anthropic, which a turn with searches or citations comes with.
+priv fn as_sent(blocks: std.json.DocNode, mut searches: gateway.messages.Searches) -> std.bytes.Bytes fails { gateway.messages.Fault } {
+    let content = std.bytes.Bytes.new()
+    let items = blocks.elems()
+    while items.next(blocks) is .Some(block) {
+        if block.is_null() { fail gateway.messages.no_property("type") }
+        next(mut content)
+        searches.add(block)
+        let sealed: view str = if gateway.messages.says(block, "type", "thinking") {
+            "signature"
+        } else if gateway.messages.says(block, "type", "redacted_thinking") {
+            "data"
+        } else {
+            ""
+        }
+        if sealed.len() > 0 && gateway.messages.text_in(block, sealed) is .Some(opaque) && is_native(opaque) {
+            let fields: Vec<gateway.value.Field> = match move gateway.value.from_node(block) {
+                .Object(found) => found,
+                _ => [],
+            }
+            gateway.value.set(mut fields, sealed.to_owned(), .Text(std.text.from_utf8_lossy(gateway.messages.exposed(opaque.as_str_bytes() ?? []))))
+            gateway.value.push(mut content, .Object(move fields))
+        } else {
+            gateway.completion.push_value(mut content, block)
+        }
+    }
+    if !content.is_empty() { content.push_byte(']') }
+    content
+}
+
+priv fn is_native(opaque: std.json.DocNode) -> bool {
+    let text: [u8] = opaque.as_str_bytes() ?? []
+    gateway.messages.exposed(text).len() < text.len()
+}
+
+/// The blocks put together from what chats tell: thinking, searches, text, calls.
+priv fn rebuilt(message: std.json.DocNode, is_marked: bool, mut searches: gateway.messages.Searches, mut entropy: gateway.ids.Entropy) -> std.bytes.Bytes needs { std.sys.Random } fails { gateway.messages.Fault } {
+    let content = std.bytes.Bytes.with_capacity(256)
+    push_thinking(mut content, message)?
+    let native = message.get("anthropic_native_blocks")
+    if native is .Some(blocks) && blocks.is_array() && blocks.len() > 0 {
+        let items = blocks.elems()
+        while items.next(blocks) is .Some(block) {
+            next(mut content)
+            searches.add(block)
+            gateway.completion.push_value(mut content, block)
+        }
+    } else if message.get("annotations") is .Some(annotations) {
+        push_searches(mut content, annotations, mut entropy)
+    }
+    let refusal = refusal_of(message)
+    let is_first = message.get("refusal_before_content") is .Some(flag) && (flag.as_bool() ?? false)
+    if is_first { push_text(mut content, refusal) }
+    if gateway.completion.is_truthy(message.get("content")) { push_text(mut content, message.get("content")) }
+    if !is_first { push_text(mut content, refusal) }
+    if message.get("tool_calls") is .Some(calls) && gateway.completion.is_truthy(.Some(calls)) { push_calls(mut content, calls, is_marked)? }
+    if !content.is_empty() { content.push_byte(']') }
+    content
+}
+
+priv fn push_text(mut content: std.bytes.Bytes, text: Option<std.json.DocNode>) {
+    let .Some(node) = text else { return }
+    next(mut content)
+    content.push_str("{\"type\":\"text\",\"text\":")
+    gateway.completion.push_value(mut content, node)
+    content.push_byte('}')
+}
+
+/// Signed blocks only when they opened the turn, as they would have to be sent back. Else the reasoning is one
+/// block without a signature (`leadingAnthropicThinking`).
+priv fn push_thinking(mut content: std.bytes.Bytes, message: std.json.DocNode) fails { gateway.messages.Fault } {
+    if gateway.completion.present(message, "reasoning_details") is .Some(details) {
+        if !details.is_array() { fail gateway.messages.Fault { message: "(details ?? []).flatMap is not a function", is_known: false } }
+        let place: u64 = 0
+        let is_leading = true
+        let items = details.elems()
+        while items.next(details) is .Some(detail) {
+            let .Some(signed) = gateway.messages.signed_of(detail)? else { continue }
+            let index: Option<f64> = if detail.get("block_index") is .Some(node) && node.is_number() { node.as_f64() } else { .None }
+            is_leading = is_leading && index is .Some(x) && x == place.to_f64()
+            place += 1
+            next(mut content)
+            match signed {
+                .Thinking { text, signature } => {
+                    content.push_str("{\"type\":\"thinking\",\"thinking\":")
+                    if text is .Some(thought) { gateway.completion.push_value(mut content, thought) } else { content.push_str("\"\"") }
+                    content.push_str(",\"signature\":")
+                    gateway.messages.push_exposed(mut content, signature)
+                },
+                .Redacted(data) => {
+                    content.push_str("{\"type\":\"redacted_thinking\",\"data\":")
+                    gateway.messages.push_exposed(mut content, data)
+                },
+            }
+            content.push_byte('}')
+        }
+        if place > 0 && is_leading { return }
+        content.clear()
+    }
+    let .Some(thought) = gateway.messages.either(message, "reasoning", "reasoning_content") else { return }
+    if !thought.is_str() || thought.len() == 0 { return }
+    next(mut content)
+    content.push_str("{\"type\":\"thinking\",\"thinking\":")
+    gateway.completion.push_value(mut content, thought)
+    content.push_byte('}')
+}
+
+priv fn push_searches(mut content: std.bytes.Bytes, annotations: std.json.DocNode, mut entropy: gateway.ids.Entropy) needs { std.sys.Random } {
+    let seen = gateway.messages.Names.new()
+    let results = gateway.messages.search_results(annotations, mut seen)
+    if results.is_empty() { return }
+    let id = gateway.messages.search_id(mut entropy)
+    next(mut content)
+    content.push_str("{\"type\":\"server_tool_use\",\"id\":\"")
+    content.push_str(id)
+    content.push_str("\",\"name\":\"web_search\",\"input\":{}},{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"")
+    content.push_str(id)
+    content.push_str("\",\"content\":")
+    content.push_bytes(results)
+    content.push_byte('}')
+}
+
+priv fn push_calls(mut content: std.bytes.Bytes, calls: std.json.DocNode, is_marked: bool) fails { gateway.messages.Fault } {
+    if !calls.is_array() { fail gateway.messages.Fault { message: "tool_calls is not iterable", is_known: false } }
+    let items = calls.elems()
+    while items.next(calls) is .Some(call) {
+        let .Some(function) = call.get("function") else { fail unreadable() }
+        if function.is_null() { fail unreadable() }
+        let input = std.bytes.Bytes.new()
+        if gateway.completion.present(function, "arguments") is .Some(given) {
+            gateway.messages.push_as_text(mut input, .Some(given))
+            if given.is_str() {
+                input.clear()
+                input.push_bytes(given.as_str_bytes() ?? [])
+                // A half that stood in the text itself is an escape in its JSON.
+                gateway.messages.settle(mut input, 0, is_marked)
+            }
+        } else {
+            input.push_str("{}")
+        }
+        next(mut content)
+        content.push_str("{\"type\":\"tool_use\"")
+        push_member(mut content, "id", call.get("id"))
+        push_member(mut content, "name", function.get("name"))
+        content.push_str(",\"input\":")
+        push_parsed(mut content, input, is_marked)?
+        content.push_byte('}')
+    }
+}
+
+priv fn unreadable() -> gateway.messages.Fault { gateway.messages.Fault { message: "Failed to parse tool call arguments" } }
+
+priv fn push_member(mut content: std.bytes.Bytes, key: str, value: Option<std.json.DocNode>) {
+    let .Some(node) = value else { return }
+    content.push_str(",\"")
+    content.push_str(key)
+    content.push_str("\":")
+    gateway.completion.push_value(mut content, node)
+}
+
+/// `JSON.stringify(JSON.parse(json))`, with halves marked as in the answer around it.
+priv fn push_parsed(mut content: std.bytes.Bytes, json: [u8], is_marked: bool) fails { gateway.messages.Fault } {
+    let has_halves = is_marked || gateway.value.may_hold_halves(json)
+    let copy = if has_halves { gateway.halves.mark(json) } else { std.bytes.Bytes.new() }
+    let text: [u8] = if has_halves { copy } else { json }
+    let doc = std.json.Doc.parse_bytes_with(text, gateway.messages.JSON) catch { std.json.Bad { .. } => fail unreadable() }
+    let from = content.len()
+    gateway.completion.push_value(mut content, doc.root())
+    if has_halves && !is_marked { gateway.value.settle(mut content, from) }
+}
+
+/// What the client gets when the inner chat refused or failed: `buildAnthropicErrorBody` with its words.
+pub fn refusal(status: u64, body: [u8]) -> std.bytes.Bytes {
+    let is_marked = gateway.value.may_hold_halves(body)
+    let copy = if is_marked { gateway.halves.mark(body) } else { std.bytes.Bytes.new() }
+    let text: [u8] = if is_marked { copy } else { body }
+    let message = std.bytes.Bytes.new()
+    let details = std.bytes.Bytes.new()
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse_bytes_with(text, gateway.messages.JSON)
+    if parsed is .Ok(doc) {
+        details = gateway.messages.details_of(doc.root())
+        if doc.root().get("error") is .Some(error) && gateway.messages.text_in(error, "message") is .Some(said) { gateway.completion.push_value(mut message, said) }
+    }
+    if message.is_empty() { gateway.js.push_str(mut message, std.text.from_utf8_lossy(body)) }
+    gateway.messages.settle(mut message, 0, is_marked)
+    gateway.messages.settle(mut details, 0, is_marked)
+    let out = std.bytes.Bytes.with_capacity(message.len() + details.len() + 100)
+    gateway.messages.push_error(mut out, gateway.messages.error_type(status), message, details)
+    out
+}

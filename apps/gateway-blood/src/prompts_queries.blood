@@ -1,0 +1,33 @@
+/// The three reads behind a managed prompt (`findPromptVersion`): the prompt, the version its label points at, and
+/// that version.
+namespace gateway.queries
+
+const PROMPT_COLUMNS: [str; 8] = ["id", "created_at", "updated_at", "organization_id", "project_id", "name", "description", "latest_version"]
+const PROMPT_VERSION_COLUMNS: [str; 10] = ["id", "created_at", "prompt_id", "version", "messages", "model", "parameters", "variables", "commit_message", "created_by"]
+
+/// Where a row of [[prompt]] has the id and the newest version.
+pub const PROMPT_ID: u64 = 0
+pub const PROMPT_LATEST: u64 = 7
+/// Where a row of [[prompt_version]] has what a request takes from it.
+pub const PROMPT_VERSION: u64 = 3
+pub const PROMPT_MESSAGES: u64 = 4
+pub const PROMPT_MODEL: u64 = 5
+pub const PROMPT_PARAMETERS: u64 = 6
+
+const PROMPT_SQL: Statement = prepared(select(PROMPT_COLUMNS, r#"from "prompt" where (("prompt"."project_id" = $1) and ((("prompt"."id" = $2) or ("prompt"."name" = $3)))) limit $4"#))
+const PROMPT_LABEL_SQL: Statement = prepared(r#"select "version" from "prompt_label" where (("prompt_label"."prompt_id" = $1) and ("prompt_label"."label" = $2)) limit $3"#)
+const PROMPT_VERSION_SQL: Statement = prepared(select(PROMPT_VERSION_COLUMNS, r#"from "prompt_version" where (("prompt_version"."prompt_id" = $1) and ("prompt_version"."version" = $2)) limit $3"#))
+
+/// A project's prompt by its id or name. `lookup` is the name TypeScript gives all three reads together, see
+/// [[gateway.prompts.lookup_of]].
+pub fn prompt(project_id: str, named: str, lookup: str) -> Query {
+    hashed(PROMPT_SQL, [t(project_id), t(named), t(named), .Int(1)], ["prompt"], lookup.clone())
+}
+
+pub fn prompt_label(prompt_id: str, label: str, lookup: str) -> Query {
+    hashed(PROMPT_LABEL_SQL, [t(prompt_id), t(label), .Int(1)], ["prompt_label"], lookup.clone())
+}
+
+pub fn prompt_version(prompt_id: str, version: i64, lookup: str) -> Query {
+    hashed(PROMPT_VERSION_SQL, [t(prompt_id), .Int(version), .Int(1)], ["prompt_version"], lookup.clone())
+}

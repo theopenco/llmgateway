@@ -1,0 +1,96 @@
+/// What the catalogue says of the models that speak, sing or write down what was said, as `scripts/export/audio.mjs`
+/// writes it, and which of their mappings serves a request. `/v1/audio/speech` and `/v1/audio/transcriptions` route
+/// nothing: the first mapping that fits is the one.
+namespace gateway.audio
+
+/// A voice of the mapping, and the provider's id for it where that is another one.
+pub struct Voice {
+    pub name: str,
+    pub id: Option<str> = .None,
+}
+
+/// Prices are as the catalogue writes them, in USD per unit.
+pub struct Facts {
+    pub speaks: bool = false,
+    pub transcribes: bool = false,
+    pub input_price: Option<str> = .None,
+    pub output_price: Option<str> = .None,
+    pub request_price: Option<str> = .None,
+    pub input_character_price: Option<str> = .None,
+    pub input_audio_price: Option<str> = .None,
+    pub output_audio_price: Option<str> = .None,
+    pub input_audio_hour_price: Option<str> = .None,
+    pub min_billed_seconds: Option<f64> = .None,
+    /// Whether it sings instead of speaking.
+    pub music: bool = false,
+    /// The voice is described in the prompt, there is none to choose.
+    pub text_prompt: bool = false,
+    /// How to speak travels beside the text and is not read out.
+    pub style_metadata: bool = false,
+    pub languages: Option<Vec<str>> = .None,
+    pub voices: Vec<Voice> = [],
+    /// Where transcriptions are asked for when nothing else is configured.
+    pub transcription_url: Option<str> = .None,
+}
+
+pub fn parse(node: std.json.DocNode) -> Facts fails { gateway.catalogue.Invalid } {
+    let voices: Vec<Voice> = []
+    let list = gateway.catalogue.array(node, "voices")?
+    for i in 0..list.len() {
+        if list.at(i) is .Some(voice) { voices.push(Voice { name: gateway.catalogue.text(voice, "name")?, id: gateway.catalogue.optional_text(voice, "id")? }) }
+    }
+    Facts {
+        speaks: gateway.catalogue.flag(node, "speaks")?,
+        transcribes: gateway.catalogue.flag(node, "transcribes")?,
+        input_price: gateway.catalogue.optional_text(node, "inputPrice")?,
+        output_price: gateway.catalogue.optional_text(node, "outputPrice")?,
+        request_price: gateway.catalogue.optional_text(node, "requestPrice")?,
+        input_character_price: gateway.catalogue.optional_text(node, "inputCharacterPrice")?,
+        input_audio_price: gateway.catalogue.optional_text(node, "inputAudioPrice")?,
+        output_audio_price: gateway.catalogue.optional_text(node, "outputAudioPrice")?,
+        input_audio_hour_price: gateway.catalogue.optional_text(node, "inputAudioHourPrice")?,
+        min_billed_seconds: gateway.catalogue.optional_number(node, "minBilledAudioSeconds")?,
+        music: gateway.catalogue.flag(node, "music")?,
+        text_prompt: gateway.catalogue.flag(node, "textPrompt")?,
+        style_metadata: gateway.catalogue.flag(node, "styleMetadata")?,
+        languages: if node.get("languages").is_some() { .Some(gateway.catalogue.texts(node, "languages")?) } else { .None },
+        voices,
+        transcription_url: gateway.catalogue.optional_text(node, "transcriptionUrl")?,
+    }
+}
+
+/// The mapping that serves a request, as positions in the catalogue.
+@derive(Copy, Eq, Show)
+pub struct Found {
+    pub model: u64,
+    pub mapping: u64,
+    /// The caller named the provider.
+    pub names_provider: bool,
+}
+
+/// `findSpeechMapping`, also one that is no longer active.
+pub fn find_speech(catalogue: gateway.catalogue.Catalogue, requested: str) -> Option<Found> {
+    find(catalogue, requested, { mapping => if mapping.audio is .Some(facts) { facts.speaks } else { false } })
+}
+
+/// `findTranscriptionMapping`, which leaves out those that are no longer active.
+pub fn find_transcription(catalogue: gateway.catalogue.Catalogue, requested: str, now_ms: i64) -> Option<Found> {
+    find(catalogue, requested, { mapping =>
+        let is_over = if mapping.deactivated_at_ms is .Some(at) { now_ms >= at } else { false }
+        if mapping.audio is .Some(facts) { facts.transcribes && !is_over } else { false }
+    })
+}
+
+priv fn find(catalogue: gateway.catalogue.Catalogue, requested: str, serves: gateway.types.Mapping -> bool) -> Option<Found> {
+    let slash = std.text.find_byte_in(requested, 0, requested.len(), '/')
+    // A slash in front names no provider and stays part of the model.
+    let names_provider = slash > 0 && slash < requested.len()
+    let provider: str = if names_provider { requested[..slash].clone() } else { "" }
+    let id: str = if names_provider { requested[(slash + 1)..].clone() } else { requested.clone() }
+    let .Some(model) = catalogue.position(id) else { return .None }
+    for i in 0..catalogue.models[model].providers.len() {
+        let mapping: view gateway.types.Mapping = catalogue.models[model].providers[i]
+        if (!names_provider || mapping.provider_id == provider) && serves(mapping) { return .Some(Found { model, mapping: i, names_provider }) }
+    }
+    .None
+}

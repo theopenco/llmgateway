@@ -1,0 +1,176 @@
+/// The thread that looks after the process itself: it opens the door once Postgres and Redis have answered, says which
+/// provider keys the process holds, and answers whoever reads the metrics.
+namespace gateway.desk
+
+/// How long whoever reads the metrics may take to ask and to listen.
+priv const READER_NS: u64 = 2_000_000_000
+/// Between two attempts to reach what the process needs, `retryMs` of `gateReadiness`.
+priv const RETRY_NS: u64 = 5_000_000_000
+/// An attempt that has not come back by then never will.
+priv const ATTEMPT_NS: u64 = 60_000_000_000
+priv const TURN_NS: u64 = 1_000_000_000
+
+/// Whether `GET /` says the process is ready: from the first time Postgres and both Redis have answered, whatever happens
+/// to them later.
+pub fn World.is_ready(w: World) -> bool { w.ready.load(.Acquire) }
+
+priv fn World.open_door(w: World) { w.ready.store(true, .Release) }
+
+priv fn World.next_attempt(w: World) -> u64 { w.attempt_ns.load(.Acquire) }
+
+priv fn World.put_off(w: World, until_ns: u64) { w.attempt_ns.store(until_ns, .Release) }
+
+/// Whether accounts without a verified address are held back, as far as the process knows.
+pub fn World.held_back(w: World) -> gateway.unverified.State {
+    match w.holding.load(.Acquire) {
+        0 => .Unknown,
+        1 => .Off,
+        _ => .On,
+    }
+}
+
+pub fn World.hold_back(w: World, state: gateway.unverified.State) {
+    w.holding.store(match state {
+        .Unknown => 0,
+        .Off => 1,
+        .On => 2,
+    }, .Release)
+}
+
+/// Whether the log has said of the realtime session `id` that nobody has verified the account behind its key.
+pub fn World.has_noted(w: World, id: str) -> bool { w.common.with { mut c => c.noted.contains(id) } }
+
+pub fn World.note_session(w: World, id: str) {
+    w.common.with { mut c =>
+        if c.noted.len() > 10_000 { c.noted = Map.new<str, u64>() }
+        c.noted.insert(id.clone(), 0)
+    }
+}
+
+/// A body of so many bytes is copied several times on its way, and the allocator keeps what was freed: Linux in the heap of
+/// each thread, macOS in a list.
+priv const BULK: u64 = 4_194_304
+/// As often the process gives that back while such bodies come.
+priv const TRIM_NS: u64 = 10_000_000_000
+/// By then the last answer to one is over.
+priv const TRIMS_FOR_NS: u64 = 3_600_000_000_000
+
+/// Hears of a body with so many bytes.
+pub fn World.weigh(w: World, bytes: u64, now: u64) { if bytes >= BULK { w.bulk_ns.store(now, .Release) } }
+
+/// Whether to give memory back again: the last large body came at `bulk`, and it was done at `trimmed`. Afterwards less and
+/// less often, because an answer can hold its question for long.
+fn is_trim_due(bulk: u64, trimmed: u64, now: u64) -> bool {
+    let since = now.saturating_sub(bulk)
+    bulk > 0 && since < TRIMS_FOR_NS && now.saturating_sub(trimmed) >= std.num.max(TRIM_NS, since / 2)
+}
+
+priv fn World.keeps_much(w: World, trimmed: u64, now: u64) -> bool { is_trim_due(w.bulk_ns.load(.Acquire), trimmed, now) }
+
+/// Works until the last reactor has ended. After a stop signal it only answers questions.
+priv fn watch_over(mut d: Desk) needs { Host } {
+    let door = d.world.metrics_door
+    let list_ns: u64 = 0
+    let trim_ns: u64 = 0
+    // Only the hosted gateway holds anybody back.
+    let look_ns: u64 = if d.cfg.hosted { 0 } else { std.u64.MAX }
+    loop {
+        let now = std.sys.Clock.now()
+        d.world.look_after_spans(now)
+        if d.world.keeps_much(trim_ns, now) {
+            trim_ns = now
+            let _ = std.mem.trim_heap()
+        }
+        gateway.posthog.look_after(d.world, now)
+        if !d.world.is_stopping() {
+            if now >= list_ns {
+                list_ns = now + gateway.key_inventory.EVERY_MS * 1_000_000
+                later(d, .Redis([gateway.key_inventory.command(d.cfg.environment, d.catalogue.providers, d.cfg.hash_secrets[0], d.cfg.node_env, now_ms(d))]))
+            }
+            if now >= look_ns {
+                look_ns = now + gateway.unverified.EVERY_NS
+                later(d, .SignInProtection)
+            }
+            if !d.world.is_ready() && now >= d.world.next_attempt() {
+                d.world.put_off(now + ATTEMPT_NS)
+                later(d, .Readiness)
+            }
+        }
+        match wait_for(mut d, door, false, now + TURN_NS, true) {
+            .Unwanted => break,
+            .Late => {},
+            .Ready => answer_reader(mut d, door),
+        }
+    }
+    gateway.net.close(door)
+}
+
+/// One attempt to open the door.
+pub fn attempt(mut d: Desk) needs { Host } {
+    let health = gateway.health_routes.look(mut d)
+    if d.world.is_stopping() { return }
+    if health.is_well() {
+        d.world.open_door()
+        tell(d, gateway.journal.info("Startup dependency check passed"))
+        return
+    }
+    tell(d, gateway.journal.warn("Startup dependency check failed").text("trouble", health.trouble()))
+    d.world.put_off(std.sys.Clock.now() + RETRY_NS)
+}
+
+/// Takes in one connection to the port of the metrics, answers it and hangs up.
+priv fn answer_reader(mut d: Desk, door: i32) needs { Host } {
+    let listener = std.os.from_raw(door)
+    let taken = try std.sys.Net.accept_nonblocking(listener)
+    let _ = std.os.into_raw(move listener)
+    let .Ok(socket) = move taken else { return }
+    let fd = std.os.into_raw(move socket)
+    hold(d) { mut h => h.sockets.push(fd) }
+    d.client = Client { fd }
+    let until = std.sys.Clock.now() + READER_NS
+    loop {
+        match gateway.net.read(fd, mut d.client.rx, gateway.net.READ_BYTES) {
+            .Moved(_) => {},
+            .Blocked => {
+                if wait_for(mut d, fd, false, until, false) is .Ready { continue }
+                break
+            },
+            _ => break,
+        }
+        match gateway.heads.read(d.client.rx) {
+            .More => {},
+            .Refused(status) => {
+                hang_up(mut d, status)
+                break
+            },
+            .Whole { head, .. } => {
+                let c = call_of(mut d, head)
+                c.is_kept = false
+                c.root = .None
+                c.lines = ""
+                if c.path == "/metrics" && c.method is "GET" | "HEAD" {
+                    send(mut d, mut c, 200, gateway.metrics.CONTENT_TYPE, d.world.metrics_page())
+                } else {
+                    send(mut d, mut c, 404, "text/plain; charset=UTF-8", b"404 Not Found")
+                }
+                push_out(mut d, READER_NS)
+                break
+            },
+        }
+    }
+    clean_up(mut d)
+}
+
+/// The metrics as they are now.
+priv fn World.metrics_page(w: World) -> std.bytes.Bytes {
+    let pool = gateway.metrics.Pool { open: w.lanes.open.load(.Acquire), busy: w.lanes.busy.load(.Acquire), waiting: w.queries.len(), most: w.cfg.database.most }
+    let running = w.running.load(.Acquire)
+    w.metrics.with { mut m =>
+        gateway.metrics.note_pool(mut m, pool)
+        m.set(.Inflight, running.to_f64())
+        m.text()
+    }
+}
+
+/// Counts what a thread has seen.
+pub fn count(d: Desk, event: gateway.metrics.Event) { d.world.metrics.with { mut m => m.take(event) } }

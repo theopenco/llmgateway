@@ -1,0 +1,149 @@
+/// PDQ, the hash of a picture that hardly changes when the picture does (`packages/shared/src/pdq.ts`): two box filters
+/// along each axis, 64 by 64 samples, a cosine transform of 16 by 16 and the median as threshold. Everything is
+/// rounded to 32 bits after each step, in the order of the reference, so that hashes equal those of hash lists.
+namespace gateway.pdq
+
+priv const SIDE: u64 = 64
+priv const WAVES: u64 = 16
+/// Pictures narrower or lower than this hash to zeros.
+priv const LEAST_SIDE: u64 = 5
+
+pub struct Hash {
+    /// 64 hex digits.
+    hash: str
+    /// 0 to 100. A picture below 50 has too little in it to be told from others.
+    quality: u32
+}
+
+/// The brightness of pixels of `step` bytes that begin with red, green and blue.
+pub fn luma_of_rgb(pixels: [u8], step: u64) -> Vec<f32> {
+    let luma: Vec<f32> = Vec.with_capacity<f32>(if step == 0 { 0 } else { pixels.len() / step })
+    if step < 3 { return luma }
+    let at: u64 = 0
+    while at + step <= pixels.len() {
+        luma.push((0.299f32 * pixels[at].to_f32() + 0.587f32 * pixels[at + 1].to_f32()) + 0.114f32 * pixels[at + 2].to_f32())
+        at += step
+    }
+    luma
+}
+
+/// `pdqHashFromLuma`: the hash of `rows` times `cols` values, row by row.
+pub fn of_luma(move luma: Vec<f32>, rows: u64, cols: u64) -> Hash {
+    if rows < LEAST_SIDE || cols < LEAST_SIDE || luma.len() / cols < rows {
+        return Hash { hash: "0000000000000000000000000000000000000000000000000000000000000000", quality: 0 }
+    }
+    let other = Vec.filled<f32>(luma.len(), 0.0)
+    for _ in 0u64..2 {
+        for row in 0u64..rows { smooth(luma, mut other, row * cols, cols, 1, window(cols)) }
+        for col in 0u64..cols { smooth(other, mut luma, col, rows, cols, window(rows)) }
+    }
+    let small: Vec<f32> = Vec.with_capacity<f32>(SIDE * SIDE)
+    for i in 0u64..SIDE {
+        let row = (2 * i + 1) * rows / (2 * SIDE) * cols
+        for j in 0u64..SIDE { small.push(luma[row + (2 * j + 1) * cols / (2 * SIDE)]) }
+    }
+    Hash { hash: digits(transform(small)), quality: quality_of(small) }
+}
+
+priv fn window(side: u64) -> u64 { (side + 2 * SIDE - 1) / (2 * SIDE) }
+
+/// A running mean over `width` values along one line. At both ends it covers only what is there.
+priv fn smooth(from: [f32], mut to: [f32], offset: u64, length: u64, stride: u64, width: u64) {
+    let half = (width + 2) / 2
+    let left = offset
+    let right = offset
+    let out = offset
+    let sum: f32 = 0.0
+    let held: u64 = 0
+    for _ in 1u64..half {
+        sum += from[right]
+        held += 1
+        right += stride
+    }
+    for _ in 0u64..width + 1 - half {
+        sum += from[right]
+        held += 1
+        to[out] = sum / held.to_f32()
+        right += stride
+        out += stride
+    }
+    let full = held.to_f32()
+    for _ in width..length {
+        sum += from[right]
+        sum -= from[left]
+        to[out] = sum / full
+        left += stride
+        right += stride
+        out += stride
+    }
+    for _ in 1u64..half {
+        sum -= from[left]
+        held -= 1
+        to[out] = sum / held.to_f32()
+        left += stride
+        out += stride
+    }
+}
+
+priv fn steepness(a: f32, b: f32) -> u64 { std.f32.abs(std.f32.trunc((a - b) * 100.0f32 / 255.0f32)).to_u64() }
+
+/// How much changes from one sample to the next.
+priv fn quality_of(small: [f32]) -> u32 {
+    let sum: u64 = 0
+    for i in 0u64..SIDE {
+        for j in 0u64..SIDE {
+            let at = i * SIDE + j
+            if i + 1 < SIDE { sum += steepness(small[at], small[at + SIDE]) }
+            if j + 1 < SIDE { sum += steepness(small[at], small[at + 1]) }
+        }
+    }
+    std.num.min(100, sum / 90).to_u32()
+}
+
+priv fn cosines() -> Vec<f32> {
+    // Rounded before it is used, as in the reference.
+    let scale = std.f64.sqrt(2.0f64 / SIDE.to_f64()).to_f32().to_f64()
+    let step = std.f64.PI / 2.0f64 / SIDE.to_f64()
+    let table: Vec<f32> = Vec.with_capacity<f32>(WAVES * SIDE)
+    for i in 0u64..WAVES {
+        let frequency = step * (i + 1).to_f64()
+        for j in 0u64..SIDE { table.push((scale * std.f64.cos(frequency * (2 * j + 1).to_f64())).to_f32()) }
+    }
+    table
+}
+
+priv fn transform(small: [f32]) -> Vec<f32> {
+    let table = cosines()
+    let half: Vec<f32> = Vec.with_capacity<f32>(WAVES * SIDE)
+    for i in 0u64..WAVES {
+        for j in 0u64..SIDE {
+            let sum: f32 = 0.0
+            for k in 0u64..SIDE { sum += table[i * SIDE + k] * small[k * SIDE + j] }
+            half.push(sum)
+        }
+    }
+    let waves: Vec<f32> = Vec.with_capacity<f32>(WAVES * WAVES)
+    for i in 0u64..WAVES {
+        for j in 0u64..WAVES {
+            let sum: f32 = 0.0
+            for k in 0u64..SIDE { sum += half[i * SIDE + k] * table[j * SIDE + k] }
+            waves.push(sum)
+        }
+    }
+    waves
+}
+
+/// One bit a wave, set above the 128th smallest, the last wave first.
+priv fn digits(waves: [f32]) -> str {
+    let sorted: Vec<f32> = waves.to_vec()
+    sorted.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    let median = sorted[127]
+    let bytes: [u8; 32] = [0; 32]
+    for k in 0u64..waves.len() {
+        if waves[k] > median {
+            let one: u8 = 1
+            bytes[31 - k / 8] |= one << (k % 8).to_u8()
+        }
+    }
+    std.enc.hex_32(bytes)
+}

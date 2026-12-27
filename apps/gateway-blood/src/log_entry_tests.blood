@@ -65,6 +65,8 @@ priv fn write(golden: std.json.DocNode, row: std.json.DocNode) -> str fails { Br
         }
         retain
     })
+    // The provider had counted nothing yet when the clients of these left.
+    if flag(golden, "canceled")? { settled.costs.estimated = true }
     let details = field(golden, "failure")?
     let status_text: str = ""
     let response_text: str = ""
@@ -368,6 +370,7 @@ priv fn price(golden: std.json.DocNode, row: std.json.DocNode, kind: str) -> gat
         sums_total: flag(golden, "sums")?
     })
     if failed || flag(golden, "free")? { gateway.costs.waive(mut settled.costs) }
+    if kind == "canceled" { settled.costs.estimated = true }
     settled
 }
 
@@ -614,6 +617,74 @@ test "optional fields print as null and carrier settings as numbers" {
     assert row.contains("\"upstreamRequestId\":\"req_1\"")
     assert row.contains("\"traceId\":null,\"userAgent\":null")
     assert row.ends_with("\"inferenceLocation\":null,\"errorCategory\":null,\"providerMarginPercent\":0.25,\"providerDiscountPercent\":0.05,\"enqueuedAt\":1798065577276}")
+}
+
+test "what only some rows have stands where createLogEntry puts it" {
+    let done = settled()
+    let entry = sample(done)
+    entry.tools_json = .Some("[1]")
+    entry.tool_choice_json = .Some("\"auto\"")
+    entry.safety_identifier = .Some("somebody")
+    entry.extras = gateway.log_entry.Extras {
+        api_origin: .Some("messages"),
+        end_user_session_id: .Some("session"),
+        end_customer_wallet_id: .Some("wallet"),
+        gateway_region: .Some("eu"),
+        image_config_json: .Some("{\"image_size\":\"0.5K\",\"markup\":true}"),
+        raw_request_json: .Some("{\"user\":\"somebody\"}"),
+        raw_response_json: .Some("{\"b\":2}"),
+        upstream_request_json: .Some("{\"c\":3}"),
+        upstream_response_json: .Some("{\"d\":4}"),
+        plugins_json: .Some("[\"response-healing\"]"),
+        filter_response_json: .Some("[{\"flagged\":true}]"),
+        filter_evaluation_json: .Some("{\"violation\":true}"),
+        is_filtered: true,
+    }
+    let out = std.bytes.Bytes.new()
+    gateway.log_entry.push(mut out, entry)
+    let row = out.to_str()?
+    // The rows of other endpoints are proven against TypeScript, so this one has to have the same middle.
+    let providers = gateway.log_row.Providers {}
+    providers.half_sizes.insert("openai/gpt-4o-mini")
+    let made = gateway.log_row.create(providers, gateway.source.Agents {}, gateway.log_row.Options {
+        request_id: entry.request_id.to_owned(),
+        organization_id: "test-org-id",
+        project_id: "test-project-id",
+        mode: "hybrid",
+        api_key_id: "test-api-key-id",
+        end_user_session_id: .Some("session"),
+        end_customer_wallet_id: .Some("wallet"),
+        used_model: "openai/gpt-4o-mini",
+        used_model_mapping: .Some("gpt-4o-mini"),
+        used_provider: "openai",
+        requested_model: "openai/gpt-4o-mini",
+        requested_provider: .Some("openai"),
+        messages: gateway.value.parse(entry.messages_json)?,
+        tools: gateway.value.parse(b"[1]")?,
+        tool_choice: .Text("auto"),
+        api_origin: .Some("messages"),
+        debug_mode: true,
+        user_agent: .Some("curl/8.7.1"),
+        image_config: gateway.value.parse(b"{\"markup\":{\"image_url\":\"x\"},\"image_size\":\"512\"}")?,
+        routing_metadata: gateway.value.parse(entry.routing_json)?,
+        raw_request: gateway.value.parse(b"{\"user\":\"somebody\"}")?,
+        raw_response: gateway.value.parse(b"{\"b\":2}")?,
+        upstream_request: gateway.value.parse(b"{\"c\":3}")?,
+        upstream_response: gateway.value.parse(b"{\"d\":4}")?,
+        plugins: ["response-healing"],
+        gateway_content_filter_response: gateway.value.parse(b"[{\"flagged\":true}]")?,
+        trace_id: .Some("308a2a59dd8456645f89cf65bf5a727a"),
+    })
+    let whole = gateway.value.to_json(.Object(move made)).to_str()?
+    let from = row.find("\"requestId\"")?
+    let until = row.find(",\"id\":")?
+    std.test.assert_eq("middle", row[from..until], whole[1..(whole.len() - 1)])
+    assert row.contains("\"promptLabel\":null,\"internalContentFilter\":true,\"gatewayContentFilterEvaluation\":{\"violation\":true}")
+    assert row.contains(",\"gatewayRegion\":\"eu\",\"inferenceLocation\"")
+    entry.retain = false
+    out.clear()
+    gateway.log_entry.push(mut out, entry)
+    assert out.to_str()?.contains("\"rawRequest\":null,\"rawResponse\":null,\"upstreamRequest\":null,\"upstreamResponse\":null,\"plugins\":[")
 }
 
 test "only printing fractions allocates" {

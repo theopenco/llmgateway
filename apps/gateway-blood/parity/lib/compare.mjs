@@ -2,6 +2,8 @@
 import { verify } from "node:crypto";
 
 import { diffJson } from "./json-tokens.mjs";
+import { apart, inOrder } from "./judges.mjs";
+import { openLinks } from "./links.mjs";
 import { Normaliser } from "./normalise.mjs";
 import { SERVICE_ACCOUNT_KEYS } from "./providers.mjs";
 import { isBackgroundKey } from "./state.mjs";
@@ -14,9 +16,9 @@ const THROTTLE = "swr:v2:throttle:";
 const MIRROR = "swr:v2:";
 const INDEX = "swr:v2:tables:";
 const TOKEN = "gcp:service-account:access_token:";
-const DEBUG_HEADER = "x-gateway-path";
 
-const clip = (text, length = 400) =>
+/** `PARITY_CLIP` shows more of long values. */
+const clip = (text, length = Number(process.env.PARITY_CLIP ?? 400)) =>
 	text === undefined
 		? "(absent)"
 		: text.length > length
@@ -214,12 +216,10 @@ function compareResponses(out, a, b) {
 		out.equal("response", `${at}framing`, x.framing, y.framing);
 		out.equal("response", `${at}complete`, x.complete, y.complete);
 		const visible = (side, response) =>
-			response.headers
-				.filter(([name]) => name.toLowerCase() !== DEBUG_HEADER)
-				.map((header) => side.normaliser.header(header));
+			response.headers.map((header) => side.normaliser.header(header));
 		out.headers("response", `${at}header`, visible(a, x), visible(b, y));
 		// A client that hangs up sees however much had arrived, so only the common part is fixed.
-		let [bodyA, bodyB] = [decode(x.body), decode(y.body)];
+		let [bodyA, bodyB] = [openLinks(decode(x.body)), openLinks(decode(y.body))];
 		if (left.hungUp) {
 			const events = Math.min(
 				bodyA.split("\n\n").length,
@@ -244,13 +244,16 @@ function compareResponses(out, a, b) {
 /**
  * An access token lives in process memory for an hour, so the first request that needs one fetches it
  * and the rest do not. Two sides that served different requests before may differ in who fetches it:
- * excused when the side that did less with tokens is one that already had one.
+ * excused when the side that did less with tokens is one that already had one. Tokens for requests are
+ * kept in Redis; one that is not was bought for the traces, which are sent when it suits each process.
  */
 function excusedToken(a, b) {
-	const effort = ({ tokens, commands }) =>
-		tokens.length +
+	const kept = ({ commands }) =>
 		commands.filter(({ args }) => args[1]?.startsWith(TOKEN)).length;
-	const [left, right] = [effort(a), effort(b)];
+	if (kept(a) + kept(b) === 0 && a.tokens.length * b.tokens.length === 0) {
+		return true;
+	}
+	const [left, right] = [a.tokens.length + kept(a), b.tokens.length + kept(b)];
 	return left !== right && (left < right ? a : b).hadToken;
 }
 
@@ -283,22 +286,43 @@ function signed(requests) {
 }
 
 function compareUpstream(out, a, b) {
-	compareRequests(out, "", a, b, a.upstream, b.upstream);
+	const [left, right] = [apart(a.upstream), apart(b.upstream)];
+	compareRequests(out, "", a, b, inOrder(left[0]), inOrder(right[0]));
+	compareRequests(out, "judge ", a, b, left[1], right[1]);
 	if (!excusedToken(a, b)) {
 		compareRequests(out, "token ", a, b, signed(a.tokens), signed(b.tokens));
 	}
 }
 
+const BOUNDARY =
+	/^multipart\/form-data; boundary=(----formdata-undici-0\d{11})$/;
+
+/** undici draws the boundary of a form. It has to look like one, and says nothing else. */
+function withoutBoundary(request) {
+	const [, type] =
+		request.headers.find(([name]) => /^content-type$/i.test(name)) ?? [];
+	const drawn = BOUNDARY.exec(type ?? "")?.[1];
+	if (!drawn) {
+		return request;
+	}
+	const plain = (text) => text.replaceAll(drawn, "<boundary>");
+	return {
+		...request,
+		headers: request.headers.map(([name, value]) => [name, plain(value)]),
+		body: Buffer.from(plain(request.body.toString("latin1")), "latin1"),
+	};
+}
+
 function compareRequests(out, name, a, b, left, right) {
 	out.equal("upstream", `${name}requests`, left.length, right.length);
 	for (let i = 0; i < Math.min(left.length, right.length); i++) {
-		const [x, y] = [left[i], right[i]];
+		const [x, y] = [left[i], right[i]].map(withoutBoundary);
 		const at = `${name}${left.length > 1 ? `#${i} ` : ""}`;
 		out.equal(
 			"upstream",
 			`${at}request line`,
-			`${x.method} ${x.url} HTTP/${x.httpVersion}`,
-			`${y.method} ${y.url} HTTP/${y.httpVersion}`,
+			openLinks(`${x.method} ${x.url} HTTP/${x.httpVersion}`),
+			openLinks(`${y.method} ${y.url} HTTP/${y.httpVersion}`),
 		);
 		out.headers(
 			"upstream",
@@ -451,6 +475,13 @@ const render = (side, { args, lua, store }) =>
 			if (args[1]?.startsWith(TOKEN) && /^299[89]$/.test(arg)) {
 				return "<token-life>";
 			}
+			// What is left of the five minutes an envelope is good for, which both gateways get one after the other.
+			if (
+				args[1]?.startsWith("airside-inference:") &&
+				/^2[5-9]\d{4}$/.test(arg)
+			) {
+				return "<envelope-life>";
+			}
 			return store === "storage"
 				? side.normaliser.stored(arg)
 				: inMain(side, args[1] ?? "", arg);
@@ -536,6 +567,59 @@ function onlyConcurrentCacheMoved(a, b) {
 	return histories(a) === histories(b);
 }
 
+/** What writing a log row does besides reading cached rows. */
+const ROW_WORK =
+	/^\s*(?:(?:incrbyfloat|expire) "?spend_cap:|set "?org_activity:|lpush "?log_queue|\w+ "?internal_credential_calls)/i;
+
+/**
+ * The row of a request classifier is written beside the request it rates, which goes on meanwhile, and so are the
+ * discounts looked up for the log's comparison while the session of `smart` is read. Where these commands end up among
+ * those of the request is chance on both sides; all of them have to be there. A lookup that is under way serves whoever
+ * asks for the same meanwhile, so how often a cached query is looked up is chance as well.
+ */
+function onlyRowBesideMoved(side, a, b) {
+	const sorted = (lines) =>
+		lines
+			.filter(
+				(line, at) =>
+					!/^\s*mget "?drizzle:cache:/.test(line) || lines.indexOf(line) === at,
+			)
+			.sort()
+			.join("\n");
+	const own = (lines) =>
+		lines
+			.filter((line) => !ROW_WORK.test(line) && !isConcurrent(line))
+			.join("\n");
+	return (
+		side.rows.some((row) =>
+			/"usedProvider":"typesafe"|"requestedModel":"(?:[^"/]+\/)?smart"/.test(
+				row,
+			),
+		) &&
+		sorted(a) === sorted(b) &&
+		own(a) === own(b)
+	);
+}
+
+/** Giving back the place of a request among those an organization may have at once, and with it what was held for its cost. */
+const SLOT = /^\s*(?:zrem "?rate_limit:org_inflight|hdel "?spend_hold:)/i;
+
+/** Whether nothing else came in another order. */
+function onlySlotMoved(a, b) {
+	const [slotA, slotB] = [a, b].map((lines) =>
+		lines.filter((line) => SLOT.test(line)).join("\n"),
+	);
+	const [restA, restB] = [a, b].map((lines) =>
+		sortReads(lines.filter((line) => !SLOT.test(line))),
+	);
+	return (
+		slotA !== "" &&
+		slotA === slotB &&
+		(restA.join("\n") === restB.join("\n") ||
+			onlyConcurrentCacheMoved(restA, restB))
+	);
+}
+
 function compareCommands(out, a, b, excused) {
 	const isMirror = ({ args }) => args[1]?.startsWith(MIRROR) ?? false;
 	const skipToken = excusedToken(a, b);
@@ -553,6 +637,7 @@ function compareCommands(out, a, b, excused) {
 			(command) => command.store === "main" && isMirror(command),
 		],
 	];
+	const inOrderSent = new Map();
 	const outcomes = lists.map(([area, name, belongs]) => {
 		const lines = (side) =>
 			withoutMirrors(side.commands, excused)
@@ -560,15 +645,33 @@ function compareCommands(out, a, b, excused) {
 				.filter(({ args }) => !skipToken || !args[1]?.startsWith(TOKEN))
 				.map((command) => render(side, command));
 		const sent = [lines(a), lines(b)];
+		// Without the traffic of the caches, which comes in a new order nearly every time.
+		inOrderSent.set(
+			name,
+			sent.map((all) => all.filter((line) => !isConcurrent(line))),
+		);
 		if (sent[0].join("\n") === sent[1].join("\n")) {
 			return "same";
 		}
 		const [left, right] = sent.map(sortReads);
 		if (
 			left.join("\n") === right.join("\n") ||
-			onlyConcurrentCacheMoved(left, right)
+			onlyConcurrentCacheMoved(left, right) ||
+			(area === "redis" && onlyRowBesideMoved(a, left, right))
 		) {
 			return "reordered";
+		}
+		if (area === "redis" && onlySlotMoved(...sent)) {
+			const after = (lines) =>
+				lines[lines.findIndex((line) => SLOT.test(line)) - 1];
+			out.add(
+				area,
+				`${name} place of the slot`,
+				`after ${after(sent[0])}`,
+				`after ${after(sent[1])}`,
+				renderDiff(left, right),
+			);
+			return "different";
 		}
 		const script = diffLists(left, right);
 		const marked = (wanted) =>
@@ -587,9 +690,12 @@ function compareCommands(out, a, b, excused) {
 		);
 		return "different";
 	});
-	return ["different", "reordered", "same"].find((outcome) =>
-		outcomes.includes(outcome),
-	);
+	return {
+		commandOrder: ["different", "reordered", "same"].find((outcome) =>
+			outcomes.includes(outcome),
+		),
+		sent: inOrderSent.get("main"),
+	};
 }
 
 /** Entries a case put there itself (`before`) carry the time it did; only their number counts. */
@@ -648,6 +754,8 @@ function compareMirrorShape(out, a, b) {
 	}
 }
 
+const HOLDS = /spend_hold:wallet:/;
+
 function compareState(out, a, b, excused) {
 	const skipToken = excusedToken(a, b);
 	const view = (side) => {
@@ -683,13 +791,26 @@ function compareState(out, a, b, excused) {
 				value = inOneBucket(side, value);
 			}
 			const text = typeof value === "string" ? value : JSON.stringify(value);
-			entries.set(side.normaliser.text(key), {
+			const shown = key.startsWith("storage ")
+				? side.normaliser.stored(text)
+				: inMain(side, key, text);
+			const name = side.normaliser.text(key);
+			const found = {
 				type: entry.type,
-				value: key.startsWith("storage ")
-					? side.normaliser.stored(text)
-					: inMain(side, key, text),
+				// The holds of a wallet go by the ids of log rows, whose order is chance.
+				value: HOLDS.test(key)
+					? JSON.stringify(JSON.parse(shown).sort())
+					: shown,
 				ttl: partial ? undefined : entry.ttl,
-			});
+			};
+			// Items with the same words and ids of their own have one name here, and Redis lists them in any order.
+			const twin = entries.get(name);
+			if (twin) {
+				found.value = [...twin.value.split("\n"), found.value]
+					.sort()
+					.join("\n");
+			}
+			entries.set(name, found);
 		}
 		return entries;
 	};
@@ -769,16 +890,17 @@ export function compare(a, b) {
 	compareResponses(out, a, b);
 	compareUpstream(out, a, b);
 	compareRows(out, a, b);
-	const [changedA, changedB] = [a, b].map(({ changed }) =>
-		JSON.stringify(changed),
+	const [changedA, changedB] = [a, b].map(({ changed, normaliser }) =>
+		normaliser.text(JSON.stringify(changed) ?? "none"),
 	);
-	out.equal("database", "changed rows", changedA, changedB);
+	out.text("database", "changed rows", changedA, changedB);
 	const excused = excusedMirrors(a, b);
-	const commands = compareCommands(out, a, b, excused);
+	const { commandOrder, sent } = compareCommands(out, a, b, excused);
 	compareState(out, a, b, excused);
 	return {
 		differences: out.list,
-		commandOrder: commands,
+		commandOrder,
+		sent,
 		excusedMirrors: excused.size,
 	};
 }

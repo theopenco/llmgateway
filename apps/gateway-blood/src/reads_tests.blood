@@ -1,0 +1,13 @@
+namespace gateway.reads
+
+test "copies are made every five seconds, and what was copied before is forgotten" {
+    let copied = Copied {}
+    let second: u64 = 1_000_000_000
+    assert copied.is_due("a", 10 * second)
+    assert !copied.is_due("a", 14 * second)
+    assert copied.is_due("a", 15 * second)
+    // Every request reads something nobody will read again.
+    for i in 0u64..50_000 { assert copied.is_due("key $i", 20 * second + i * second / 1_000) }
+    assert copied.at.len() < 20_000
+    assert !copied.is_due("key 49999", 70 * second)
+}

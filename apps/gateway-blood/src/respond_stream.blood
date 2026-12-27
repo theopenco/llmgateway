@@ -1,0 +1,1174 @@
+/// The stream of the inner chat as the events of `/v1/responses`, piece by piece as it arrives.
+///
+/// Mirrors `responses/tools/convert-streaming-to-responses.ts` and the reader of lines in `responses.ts`. A line that
+/// came whole is read where it lies. What the end of the stream repeats (texts, arguments) is kept escaped as it was
+/// written, so nothing is escaped twice.
+namespace gateway.respond_stream
+
+/// Between two comments that keep the connection to the client alive.
+pub const KEEP_ALIVE_MS: i64 = 15_000
+
+pub const KEEP_ALIVE: str = ": ping\n"
+
+/// `createFailedEvent` without an error of its own.
+priv const BROKEN: str = "{\"code\":\"server_error\",\"message\":\"An error occurred while streaming the response\"}"
+
+priv const CUT_OFF: str = "{\"code\":\"server_error\",\"message\":\"The response stream ended before completion\"}"
+
+/// Where a stream stands after a piece of it.
+@derive(Copy, Eq)
+pub enum Step {
+    More,
+    /// The inner stream is over. Every event but the last is written: [[push_last]] adds that one once the response is stored.
+    Completed,
+    /// `response.failed` is written, or nothing because the client has left: a part of an answer is not kept.
+    Failed,
+}
+
+/// A message of the output. Texts are JSON without its quotes, `phase` is JSON or empty.
+priv struct Message {
+    id: str,
+    index: u64,
+    phase: str,
+    text: std.bytes.Bytes,
+    has_begun: bool = false,
+    /// Whether it says no instead of something.
+    refuses: bool,
+    /// Signatures of Google and citations, as the inside of a JSON list.
+    details: std.bytes.Bytes,
+    citations: Citations,
+}
+
+priv struct Citations {
+    count: u64 = 0,
+    /// Where each one ends in `json`, which has commas between them.
+    ends: Vec<u64> = [],
+    json: std.bytes.Bytes,
+}
+
+priv struct Call {
+    id: str,
+    index: u64,
+    /// The id the provider gave it, as JSON. Empty when it gave none.
+    upstream_id: str,
+    /// JSON of what it is answered by.
+    call_id: str,
+    /// JSON, or empty.
+    extra: str,
+    /// `"name":…` and maybe `,"namespace":…`.
+    names: std.bytes.Bytes,
+    is_freeform: bool,
+    /// JSON without its quotes, or whole JSON as long as it is no text.
+    arguments: std.bytes.Bytes,
+    is_text: bool,
+}
+
+priv struct Reasoning {
+    /// JSON.
+    id: str,
+    index: u64,
+    /// JSON, or empty.
+    encrypted: str = "",
+}
+
+priv struct Search {
+    id: str,
+    index: u64,
+    /// JSON once it is closed.
+    item: std.bytes.Bytes,
+}
+
+priv struct Picture {
+    id: str,
+    index: u64,
+    /// JSON.
+    result: std.bytes.Bytes,
+}
+
+pub struct Stream {
+    priv id: str,
+    priv model: str,
+    priv created: i64,
+    priv registry: gateway.respond_tools.Registry,
+    priv shows_encrypted: bool,
+    priv shows_sources: bool,
+    /// What the request said, as JSON members.
+    priv front: std.bytes.Bytes,
+    priv middle: std.bytes.Bytes,
+    priv limits: std.bytes.Bytes,
+    priv ends: std.bytes.Bytes,
+    /// `,"summary":…` and maybe `,"mode":…`.
+    priv reasons: std.bytes.Bytes,
+    priv metadata: std.bytes.Bytes,
+
+    /// JSON.
+    priv effort: str,
+    priv tier: str,
+    priv context: str = "",
+    priv finish: str = "",
+    priv usage: Usage = Usage {},
+
+    /// The start of a line whose end has not arrived.
+    priv rest: std.bytes.Bytes,
+    priv is_error: bool = false,
+    /// The client has left and the chat has stopped the provider.
+    priv is_canceled: bool = false,
+    priv was_created: bool = false,
+    priv step: Step = .More,
+    /// Why the stream has failed, for the process log.
+    pub told: Option<gateway.journal.Line> = .None,
+    priv sequence: u64 = 0,
+    priv next_index: u64 = 0,
+
+    priv messages: Vec<Message> = [],
+    /// Set when another message was announced that has not said anything yet.
+    priv awaits_message: bool = false,
+    priv next_phase: str = "",
+    priv next_details: std.bytes.Bytes,
+    priv next_citations: Citations,
+
+    priv searches: Vec<Search> = [],
+    priv pages: gateway.messages.Names,
+    /// Pages no search has reported yet.
+    priv new_pages: Vec<str> = [],
+
+    priv thought: std.bytes.Bytes,
+    priv has_thought: bool = false,
+    priv reasonings: Vec<Reasoning> = [],
+
+    priv calls: Vec<Call> = [],
+    priv places: gateway.places.Places = gateway.places.Places {},
+    priv pictures: Vec<Picture> = [],
+
+    /// Whether halves of characters have come. All JSON kept here has their stand-ins.
+    priv is_marked: bool,
+    priv last: std.bytes.Bytes,
+}
+
+/// Counts as JSON.
+priv struct Usage {
+    input: str = "0",
+    output: str = "0",
+    total: str = "0",
+    details: str = "{\"cached_tokens\":0}",
+    reasoning: str = "0",
+    /// Empty when nobody told.
+    cost: str = "",
+    cost_details: str = "",
+}
+
+/// `req` is the request as it was understood, with the tools of its input. `model` is what it is called until a chunk names one.
+pub fn Stream.new(move id: str, move model: str, req: gateway.value.Value, move registry: gateway.respond_tools.Registry, now_s: i64) -> Stream {
+    let echo = gateway.respond_answer.Echo.of(req)
+    let front = members(echo.front)
+    let middle = members(echo.middle)
+    let limits = members(echo.limits)
+    let ends = members(echo.ends)
+    let reasons = members([gateway.value.named("summary", echo.summary.clone()), gateway.value.named("mode", echo.mode.clone())])
+    let metadata = json_of(echo.metadata)
+    let effort = json_of(echo.effort)
+    let tier = json_of(echo.tier)
+    let is_marked = gateway.halves.has_stand_ins(model)
+    for part in [front.view_of(), middle, limits, ends, reasons, metadata, effort, tier] { if gateway.halves.has_stand_ins(part) { is_marked = true } }
+    Stream {
+        id
+        model
+        created: now_s
+        registry
+        shows_encrypted: gateway.respond_answer.shows_encrypted(req)
+        shows_sources: gateway.respond_answer.shows_sources(req)
+        front
+        middle
+        limits
+        ends
+        reasons
+        metadata
+        effort: effort.into_str_lossy()
+        tier: tier.into_str_lossy()
+        rest: std.bytes.Bytes.new()
+        next_details: std.bytes.Bytes.new()
+        next_citations: no_citations()
+        pages: gateway.messages.Names.new()
+        thought: std.bytes.Bytes.new()
+        is_marked
+        last: std.bytes.Bytes.new()
+    }
+}
+
+priv fn no_citations() -> Citations { Citations { json: std.bytes.Bytes.new() } }
+
+priv fn json_of(value: gateway.value.Value) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    gateway.value.push(mut out, value)
+    out
+}
+
+/// `,"key":value` for each.
+priv fn members(fields: Vec<gateway.value.Field>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for field in fields {
+        if field.value is .Undefined { continue }
+        out.push_str(",\"")
+        out.push_str(field.key)
+        out.push_str("\":")
+        gateway.value.push(mut out, field.value)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Lines
+// ---------------------------------------------------------------------------
+
+/// Appends what a piece of the inner stream becomes. Once this is not `.More` nothing else may be fed.
+pub fn feed(mut s: Stream, piece: [u8], mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) -> Step needs { std.sys.Random } {
+    let at: u64 = 0
+    if !s.rest.is_empty() {
+        let stop = std.bytes.find_byte(piece, 0, piece.len(), '\n')
+        s.rest.push_bytes(piece[..stop])
+        if stop == piece.len() { return s.step }
+        at = stop + 1
+        let line = std.mem.replace(mut s.rest, std.bytes.Bytes.new())
+        take(mut s, line, mut entropy, mut out)
+        line.clear()
+        s.rest = move line
+    }
+    while at < piece.len() && s.step == .More {
+        let stop = std.bytes.find_byte(piece, at, piece.len(), '\n')
+        if stop == piece.len() {
+            s.rest.push_bytes(piece[at..])
+            break
+        }
+        take(mut s, piece[at..stop], mut entropy, mut out)
+        at = stop + 1
+    }
+    s.step
+}
+
+/// Appends what an inner stream leaves that ended by itself. One that never said it was done has failed.
+pub fn end(mut s: Stream, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) -> Step needs { std.sys.Random } {
+    if s.step != .More { return s.step }
+    let line = std.mem.replace(mut s.rest, std.bytes.Bytes.new())
+    if !gateway.completion.is_blank(line) { take(mut s, line, mut entropy, mut out) }
+    if s.step == .More {
+        s.told = .Some(gateway.journal.warn("Responses stream ended without a terminal event"))
+        fail_with(mut s, CUT_OFF, mut out)
+    }
+    s.step
+}
+
+/// Appends the failure of an inner stream that broke, unless its end is known already.
+pub fn break_off(mut s: Stream, why: str, mut out: std.bytes.Bytes) { if s.step == .More { broken(mut s, why, mut out) } }
+
+/// One line, without its end.
+priv fn take(mut s: Stream, raw: [u8], mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } {
+    let line = if raw.len() > 0 && raw[raw.len() - 1] == '\r' { raw[..(raw.len() - 1)] } else { raw }
+    if line.len() == 0 {
+        s.is_error = false
+        return
+    }
+    if std.bytes.starts_with(line, "event: ") {
+        let event = gateway.completion.trimmed(line[7..])
+        s.is_error = std.bytes.eq(event, "error")
+        s.is_canceled = s.is_canceled || std.bytes.eq(event, "canceled")
+        return
+    }
+    if !std.bytes.starts_with(line, "data: ") { return }
+    let data = gateway.completion.trimmed(line[6..])
+    if std.bytes.eq(data, "[DONE]") {
+        if s.is_canceled {
+            s.step = .Failed
+            return
+        }
+        create(mut s, mut out)
+        complete(mut s, mut entropy, mut out)
+        s.step = .Completed
+        return
+    }
+    if data.len() == 0 { return }
+    let holds_halves = gateway.value.may_hold_halves(data)
+    if holds_halves { s.is_marked = true }
+    let copy = if holds_halves { gateway.halves.mark(data) } else { std.bytes.Bytes.new() }
+    let text: [u8] = if holds_halves { copy } else { data }
+    let doc = std.json.Doc.parse_bytes_with(text, gateway.messages.JSON) catch { std.json.Bad { .. } => return }
+    read(mut s, doc.root(), mut entropy, mut out)
+}
+
+/// One chunk of the inner stream.
+priv fn read(mut s: Stream, chunk: std.json.DocNode, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } {
+    // TypeScript reads properties of it.
+    if chunk.is_null() { return broken(mut s, "a chunk is null", mut out) }
+    if s.is_error || is_error(chunk) {
+        let (code, error) = error_of(chunk)
+        s.told = .Some(gateway.journal.warn("Responses stream received an upstream error").text("code", code))
+        return fail_with(mut s, error, mut out)
+    }
+    if gateway.messages.text_in(chunk, "model") is .Some(model) && model.len() > 0 && !gateway.messages.says(chunk, "model", s.model) { s.model = model.as_str() ?? "" }
+    create(mut s, mut out)
+    let from = out.len()
+    let is_read = try convert(mut s, chunk, mut entropy, mut out)
+    if is_read is .Err(_) {
+        // None of the events of a chunk is sent when one cannot be made, though each has had its number.
+        out.truncate(from)
+        return broken(mut s, "a chunk has an unexpected form", mut out)
+    }
+    settle(s, mut out, from)
+}
+
+/// Puts the halves of characters behind `from` back.
+priv fn settle(s: Stream, mut out: std.bytes.Bytes, from: u64) { if s.is_marked { gateway.value.settle(mut out, from) } }
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Whether an event without that name is an error all the same.
+priv fn is_error(chunk: std.json.DocNode) -> bool {
+    if gateway.messages.says(chunk, "type", "error") { return true }
+    let .Some(error) = chunk.get("error") else { return false }
+    error.is_object() && !gateway.completion.is_truthy(chunk.get("choices"))
+}
+
+/// The error of the response for one of the inner stream (`getChatStreamError`), with its code.
+priv fn error_of(chunk: std.json.DocNode) -> (str, std.bytes.Bytes) {
+    let details = chunk
+    if chunk.get("error") is .Some(error) && error.is_object() { details = error }
+    let code = error_code(details)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"code\":")
+    gateway.js.push_str(mut out, code)
+    out.push_str(",\"message\":")
+    if gateway.messages.text_in(details, "message") is .Some(message) && message.len() > 0 {
+        gateway.completion.push_value(mut out, message)
+    } else {
+        out.push_str("\"Upstream request failed\"")
+    }
+    out.push_byte('}')
+    (code, out)
+}
+
+/// Codes that clients act on: some stop asking, others wait.
+priv fn error_code(details: std.json.DocNode) -> str {
+    for code in ["server_error", "rate_limit_exceeded", "invalid_prompt", "context_length_exceeded", "insufficient_quota"] { if gateway.messages.says(details, "code", code) { return code.clone() } }
+    let kinds = ["code", "type"]
+    for kind in kinds { if gateway.messages.says(details, kind, "rate_limit_error") { return "rate_limit_exceeded" } }
+    for kind in kinds {
+        for name in ["client_error", "content_filter", "invalid_request_error"] { if gateway.messages.says(details, kind, name) { return "invalid_prompt" } }
+    }
+    "server_error"
+}
+
+/// The stream cannot be read any further.
+priv fn broken(mut s: Stream, why: str, mut out: std.bytes.Bytes) {
+    s.told = .Some(gateway.journal.error("Error processing streaming response").fault("error", why))
+    fail_with(mut s, BROKEN, mut out)
+}
+
+/// Appends `response.failed`, the end of the stream. `error` is JSON.
+priv fn fail_with(mut s: Stream, error: [u8], mut out: std.bytes.Bytes) {
+    create(mut s, mut out)
+    let from = out.len()
+    open(mut out, "response.failed")
+    out.push_str(",\"response\":")
+    push_response(s, "failed", [], error, mut out)
+    close(mut s, mut out)
+    settle(s, mut out, from)
+    s.step = .Failed
+}
+
+// ---------------------------------------------------------------------------
+// The response object
+// ---------------------------------------------------------------------------
+
+priv fn create(mut s: Stream, mut out: std.bytes.Bytes) {
+    if s.was_created { return }
+    s.was_created = true
+    let from = out.len()
+    open(mut out, "response.created")
+    out.push_str(",\"response\":")
+    push_response(s, "in_progress", [], "null", mut out)
+    close(mut s, mut out)
+    settle(s, mut out, from)
+}
+
+/// The response a background request is answered with before it runs (`createQueuedResponse`).
+pub fn queued(s: Stream) -> gateway.value.Value {
+    let out = std.bytes.Bytes.new()
+    push_response(s, "in_progress", [], "null", mut out)
+    settle(s, mut out, 0)
+    // What was just written can be read.
+    let response = gateway.value.parse(out) catch { std.json.Bad { .. } => .Undefined }
+    let fields = gateway.respond_answer.take_fields(mut response)
+    gateway.value.set(mut fields, "status", .Text("queued"))
+    gateway.value.set(mut fields, "usage", .Null)
+    .Object(move fields)
+}
+
+/// `buildResponsePayload`. `output` is the inside of a list, `error` is JSON.
+priv fn push_response(s: Stream, status: str, output: [u8], error: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("{\"id\":")
+    gateway.js.push_str(mut out, s.id)
+    out.push_str(",\"object\":\"response\",\"created_at\":")
+    out.push_i64(s.created)
+    out.push_str(",\"completed_at\":")
+    if status == "completed" { out.push_i64(s.created) } else { out.push_str("null") }
+    out.push_str(",\"status\":\"")
+    out.push_str(status)
+    out.push_str("\",\"incomplete_details\":")
+    if status == "incomplete" {
+        out.push_str("{\"reason\":\"")
+        out.push_str(gateway.respond_answer.cut_reason(s.finish))
+        out.push_str("\"}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"model\":")
+    gateway.js.push_str(mut out, s.model)
+    out.push_bytes(s.front)
+    out.push_str(",\"output\":[")
+    out.push_bytes(output)
+    out.push_str("],\"error\":")
+    out.push_bytes(error)
+    out.push_bytes(s.middle)
+    out.push_str(",\"reasoning\":{\"effort\":")
+    out.push_str(s.effort)
+    out.push_bytes(s.reasons)
+    if gateway.respond_answer.is_context(s.context) {
+        out.push_str(",\"context\":\"")
+        out.push_str(s.context)
+        out.push_byte('"')
+    }
+    out.push_str("},\"usage\":{\"input_tokens\":")
+    out.push_str(s.usage.input)
+    out.push_str(",\"output_tokens\":")
+    out.push_str(s.usage.output)
+    out.push_str(",\"total_tokens\":")
+    out.push_str(s.usage.total)
+    out.push_str(",\"input_tokens_details\":")
+    out.push_str(s.usage.details)
+    out.push_str(",\"output_tokens_details\":{\"reasoning_tokens\":")
+    out.push_str(s.usage.reasoning)
+    out.push_byte('}')
+    push_json(mut out, ",\"cost\":", s.usage.cost)
+    push_json(mut out, ",\"cost_details\":", s.usage.cost_details)
+    out.push_byte('}')
+    out.push_bytes(s.limits)
+    out.push_str(",\"service_tier\":")
+    out.push_str(s.tier)
+    out.push_str(",\"metadata\":")
+    out.push_bytes(s.metadata)
+    out.push_bytes(s.ends)
+    out.push_byte('}')
+}
+
+/// Appends a member unless its value is empty. `key` has its comma and colon.
+priv fn push_json(mut out: std.bytes.Bytes, key: str, json: [u8]) {
+    if json.len() == 0 { return }
+    out.push_str(key)
+    out.push_bytes(json)
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+/// Begins an event, up to its type.
+priv fn open(mut out: std.bytes.Bytes, type: str) {
+    out.push_str("event: ")
+    out.push_str(type)
+    out.push_str("\ndata: {\"type\":\"")
+    out.push_str(type)
+    out.push_byte('"')
+}
+
+/// Ends an event with its number.
+priv fn close(mut s: Stream, mut out: std.bytes.Bytes) {
+    out.push_str(",\"sequence_number\":")
+    out.push_u64(s.sequence)
+    out.push_str("}\n\n")
+    s.sequence += 1
+}
+
+/// Begins an event about an output item, up to the item.
+priv fn open_item(mut out: std.bytes.Bytes, type: str, index: u64) {
+    open(mut out, type)
+    out.push_str(",\"output_index\":")
+    out.push_u64(index)
+    out.push_str(",\"item\":")
+}
+
+/// Begins an event about a part of an output item.
+priv fn open_part(mut out: std.bytes.Bytes, type: str, id: str, index: u64) {
+    open(mut out, type)
+    out.push_str(",\"item_id\":\"")
+    out.push_str(id)
+    out.push_str("\",\"output_index\":")
+    out.push_u64(index)
+}
+
+priv fn claim(mut s: Stream) -> u64 {
+    s.next_index += 1
+    s.next_index - 1
+}
+
+// ---------------------------------------------------------------------------
+// Chunks
+// ---------------------------------------------------------------------------
+
+/// `processStreamChunk`.
+priv fn convert(mut s: Stream, chunk: std.json.DocNode, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { gateway.respond_answer.Thrown } {
+    if gateway.messages.text_in(chunk, "reasoning_context") is .Some(context) { s.context = context.as_str() ?? "" }
+    let metadata = chunk.get("metadata")
+    if metadata is .Some(found) && found.get("used_reasoning_effort") is .Some(effort) { s.effort = if effort.is_str() { gateway.completion.printed(effort) } else { "null" } }
+    if gateway.messages.text_in(chunk, "service_tier") is .Some(tier) {
+        s.tier = gateway.completion.printed(tier)
+    } else if metadata is .Some(found) && gateway.messages.text_in(found, "requested_service_tier") is .Some(_) {
+        s.tier = if gateway.messages.text_in(found, "used_service_tier") is .Some(tier) { gateway.completion.printed(tier) } else { "\"default\"" }
+    }
+    if chunk.get("choices") is .Some(choices) && gateway.messages.first_of(choices) is .Some(choice) {
+        if choice.get("finish_reason") is .Some(reason) && gateway.completion.is_truthy(.Some(reason)) { s.finish = reason.as_str() ?? "" }
+        if choice.get("delta") is .Some(delta) && gateway.completion.is_truthy(.Some(delta)) { read_delta(mut s, delta, mut entropy, mut out)? }
+    }
+    if chunk.get("usage") is .Some(usage) && gateway.completion.is_truthy(.Some(usage)) { count(mut s.usage, usage) }
+}
+
+priv fn read_delta(mut s: Stream, delta: std.json.DocNode, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { gateway.respond_answer.Thrown } {
+    announce(mut s, delta)
+    if delta.get("reasoning") is .Some(thought) && gateway.completion.is_truthy(.Some(thought)) {
+        s.has_thought = true
+        gateway.messages.push_as_text(mut s.thought, .Some(thought))
+    }
+    let details = gateway.completion.present(delta, "reasoning_details")
+    if details is .Some(list) { take_encrypted(mut s, list, mut entropy, mut out)? }
+    if delta.get("tool_calls") is .Some(calls) && gateway.completion.is_truthy(.Some(calls)) { take_calls(mut s, calls, mut entropy, mut out)? }
+    if details is .Some(list) { take_signatures(mut s, list)? }
+    say(mut s, delta.get("content"), false, mut entropy, mut out)
+    say(mut s, delta.get("refusal"), true, mut entropy, mut out)
+    if delta.get("annotations") is .Some(annotations) { cite(mut s, annotations, mut entropy, mut out)? }
+    if delta.get("images") is .Some(images) { show(mut s, images, mut entropy, mut out)? }
+}
+
+/// Notes where a message begins and what phase it belongs to.
+priv fn announce(mut s: Stream, delta: std.json.DocNode) {
+    // One that begins after something was said is another message, even in the same phase.
+    if delta.get("message_start") is .Some(starts) && (starts.as_bool() ?? false) && s.messages.len() > 0 {
+        s.awaits_message = true
+        s.next_phase = ""
+    }
+    let .Some(phase) = gateway.messages.text_in(delta, "phase") else { return }
+    if phase.len() == 0 { return }
+    let given = gateway.completion.printed(phase)
+    if s.messages.is_empty() || s.awaits_message {
+        s.next_phase = given
+        return
+    }
+    let last = s.messages.len() - 1
+    if s.messages[last].phase.is_empty() {
+        s.messages[last].phase = given
+    } else if s.messages[last].phase != given {
+        s.awaits_message = true
+        s.next_phase = given
+    }
+}
+
+/// `applyChunkUsage`.
+priv fn count(mut into: Usage, usage: std.json.DocNode) {
+    if gateway.completion.present(usage, "prompt_tokens") is .Some(n) { into.input = gateway.completion.printed(n) }
+    if gateway.completion.present(usage, "completion_tokens") is .Some(n) { into.output = gateway.completion.printed(n) }
+    if gateway.completion.present(usage, "total_tokens") is .Some(n) { into.total = gateway.completion.printed(n) }
+    if usage.get("prompt_tokens_details") is .Some(details) {
+        into.details = json_of(gateway.respond_usage.input_details(gateway.value.from_node(details))).into_str_lossy()
+    }
+    if usage.get("completion_tokens_details") is .Some(details) && details.get("reasoning_tokens") is .Some(n) {
+        into.reasoning = if n.is_null() { "0" } else { gateway.completion.printed(n) }
+    }
+    if usage.get("cost") is .Some(cost) { into.cost = gateway.completion.printed(cost) }
+    if usage.get("cost_details") is .Some(details) { into.cost_details = gateway.completion.printed(details) }
+}
+
+/// Whether there is something in a list. Letters of a text count as nothing, and what only has a length cannot be walked through.
+priv fn is_filled(node: std.json.DocNode) -> bool fails { gateway.respond_answer.Thrown } {
+    if node.is_object() && gateway.completion.is_truthy(node.get("length")) { fail gateway.respond_answer.Thrown {} }
+    node.is_array() && node.len() > 0
+}
+
+// ---------------------------------------------------------------------------
+// Reasoning
+// ---------------------------------------------------------------------------
+
+/// Each encrypted payload is an item of its own, under the id it has upstream: it has to come back with that.
+priv fn take_encrypted(mut s: Stream, details: std.json.DocNode, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { gateway.respond_answer.Thrown } {
+    if !is_filled(details)? { return }
+    let items = details.elems()
+    while items.next(details) is .Some(detail) {
+        if detail.is_null() { fail gateway.respond_answer.Thrown {} }
+        if !gateway.messages.says(detail, "type", "reasoning.encrypted") || !gateway.messages.says(detail, "format", "openai-responses-v1") { continue }
+        let .Some(data) = gateway.messages.text_in(detail, "data") else { continue }
+        if data.len() == 0 { continue }
+        s.has_thought = true
+        let id: str = if gateway.messages.text_in(detail, "id") is .Some(own) && own.len() > 0 { gateway.completion.printed(own) } else { "\"${gateway.respond_answer.new_id("rs_", mut entropy)}\"" }
+        let index = claim(mut s)
+        s.reasonings.push(Reasoning { id: move id, index, encrypted: gateway.completion.printed(data) })
+        push_reasoning_added(mut s, mut out)
+    }
+}
+
+/// Tells of the last item of reasoning.
+priv fn push_reasoning_added(mut s: Stream, mut out: std.bytes.Bytes) {
+    let last = s.reasonings.len() - 1
+    open_item(mut out, "response.output_item.added", s.reasonings[last].index)
+    out.push_str("{\"type\":\"reasoning\",\"id\":")
+    out.push_str(s.reasonings[last].id)
+    out.push_str(",\"summary\":[]}")
+    close(mut s, mut out)
+}
+
+/// Tells of reasoning that came without a payload, once, before the next item takes its place.
+priv fn flush_reasoning(mut s: Stream, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } {
+    if !s.has_thought || s.reasonings.len() > 0 { return }
+    let index = claim(mut s)
+    s.reasonings.push(Reasoning { id: "\"${gateway.respond_answer.new_id("rs_", mut entropy)}\"", index })
+    push_reasoning_added(mut s, mut out)
+}
+
+priv fn push_reasoning(s: Stream, at: u64, with_encrypted: bool, mut out: std.bytes.Bytes) {
+    out.push_str("{\"type\":\"reasoning\",\"id\":")
+    out.push_str(s.reasonings[at].id)
+    out.push_str(",\"summary\":[")
+    if at == 0 {
+        out.push_str("{\"type\":\"summary_text\",\"text\":\"")
+        out.push_bytes(s.thought)
+        out.push_str("\"}")
+    }
+    out.push_byte(']')
+    if with_encrypted { push_json(mut out, ",\"encrypted_content\":", s.reasonings[at].encrypted) }
+    out.push_byte('}')
+}
+
+/// Google's signatures belong to the message with the text. Until there is one they wait, so that a signature never opens an empty message.
+priv fn take_signatures(mut s: Stream, details: std.json.DocNode) fails { gateway.respond_answer.Thrown } {
+    if !details.is_array() { fail gateway.respond_answer.Thrown {} }
+    let items = details.elems()
+    while items.next(details) is .Some(detail) {
+        if !gateway.messages.says(detail, "type", "reasoning.text") || !gateway.messages.says(detail, "format", "google-gemini-v1") { continue }
+        let .Some(signature) = gateway.messages.text_in(detail, "signature") else { continue }
+        if signature.len() == 0 { continue }
+        if s.messages.is_empty() || s.awaits_message {
+            push_listed(mut s.next_details, detail)
+        } else {
+            let last = s.messages.len() - 1
+            push_listed(mut s.messages[last].details, detail)
+        }
+    }
+}
+
+priv fn push_listed(mut list: std.bytes.Bytes, node: std.json.DocNode) {
+    if !list.is_empty() { list.push_byte(',') }
+    gateway.completion.push_value(mut list, node)
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+/// A piece of text or of a refusal, which never share a message.
+priv fn say(mut s: Stream, piece: Option<std.json.DocNode>, refuses: bool, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } {
+    let .Some(text) = piece else { return }
+    if !gateway.completion.is_truthy(piece) { return }
+    let is_open = !s.awaits_message && s.messages.len() > 0 && s.messages[s.messages.len() - 1].refuses == refuses
+    if !is_open {
+        flush_reasoning(mut s, mut entropy, mut out)
+        close_search(mut s, mut out)
+        add_message(mut s, refuses, mut entropy)
+        push_message_added(mut s, mut out)
+    }
+    let last = s.messages.len() - 1
+    if !s.messages[last].has_begun { begin_text(mut s, last, mut out) }
+    open_part(mut out, if refuses { "response.refusal.delta" } else { "response.output_text.delta" }, s.messages[last].id, s.messages[last].index)
+    out.push_str(",\"content_index\":0,\"delta\":")
+    let from = out.len()
+    gateway.completion.push_value(mut out, text)
+    if text.is_str() {
+        s.messages[last].text.push_bytes(out.view_of()[(from + 1)..(out.len() - 1)])
+    } else {
+        gateway.messages.push_as_text(mut s.messages[last].text, piece)
+    }
+    close(mut s, mut out)
+}
+
+priv fn add_message(mut s: Stream, refuses: bool, mut entropy: gateway.ids.Entropy) needs { std.sys.Random } {
+    let index = claim(mut s)
+    s.messages.push(Message {
+        id: gateway.respond_answer.new_id("msg_", mut entropy)
+        index
+        phase: std.mem.take(mut s.next_phase)
+        text: std.bytes.Bytes.new()
+        refuses
+        details: std.mem.replace(mut s.next_details, std.bytes.Bytes.new())
+        citations: std.mem.replace(mut s.next_citations, no_citations())
+    })
+    s.awaits_message = false
+}
+
+/// Tells of the last message.
+priv fn push_message_added(mut s: Stream, mut out: std.bytes.Bytes) {
+    let last = s.messages.len() - 1
+    open_item(mut out, "response.output_item.added", s.messages[last].index)
+    out.push_str("{\"type\":\"message\",\"id\":\"")
+    out.push_str(s.messages[last].id)
+    out.push_str("\",\"role\":\"assistant\",\"content\":[]")
+    push_json(mut out, ",\"phase\":", s.messages[last].phase)
+    out.push_str(",\"status\":\"in_progress\"}")
+    close(mut s, mut out)
+}
+
+priv fn begin_text(mut s: Stream, at: u64, mut out: std.bytes.Bytes) {
+    s.messages[at].has_begun = true
+    open_part(mut out, "response.content_part.added", s.messages[at].id, s.messages[at].index)
+    out.push_str(",\"content_index\":0,\"part\":")
+    out.push_str(if s.messages[at].refuses { "{\"type\":\"refusal\",\"refusal\":\"\"}" } else { "{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}" })
+    close(mut s, mut out)
+    if s.messages[at].refuses { return }
+    // Citations that came before the text go out now.
+    for which in 0..s.messages[at].citations.count { push_cited(mut s, at, which, mut out) }
+}
+
+/// The parts of a message.
+priv fn push_content(message: Message, mut out: std.bytes.Bytes) {
+    out.push_str(if message.refuses { "{\"type\":\"refusal\",\"refusal\":\"" } else { "{\"type\":\"output_text\",\"text\":\"" })
+    out.push_bytes(message.text)
+    out.push_byte('"')
+    if !message.refuses {
+        out.push_str(",\"annotations\":[")
+        out.push_bytes(message.citations.json)
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+priv fn push_message(message: Message, mut out: std.bytes.Bytes) {
+    out.push_str("{\"type\":\"message\",\"id\":\"")
+    out.push_str(message.id)
+    out.push_str("\",\"role\":\"assistant\",\"content\":[")
+    push_content(message, mut out)
+    out.push_byte(']')
+    push_json(mut out, ",\"phase\":", message.phase)
+    if !message.details.is_empty() {
+        out.push_str(",\"reasoning_details\":[")
+        out.push_bytes(message.details)
+        out.push_byte(']')
+    }
+    out.push_str(",\"status\":\"completed\"}")
+}
+
+// ---------------------------------------------------------------------------
+// Citations and searches
+// ---------------------------------------------------------------------------
+
+priv fn Citations.add(mut c: Citations, annotation: gateway.value.Value) {
+    if c.count > 0 { c.json.push_byte(',') }
+    gateway.value.push(mut c.json, annotation)
+    c.ends.push(c.json.len())
+    c.count += 1
+}
+
+/// JSON of the citation at `at`.
+priv fn Citations.at(c: Citations, at: u64) -> [u8] from { c } {
+    let from: u64 = if at == 0 { 0 } else { c.ends[at - 1] + 1 }
+    c.json.view_of()[from..c.ends[at]]
+}
+
+priv fn push_cited(mut s: Stream, at: u64, which: u64, mut out: std.bytes.Bytes) {
+    open_part(mut out, "response.output_text.annotation.added", s.messages[at].id, s.messages[at].index)
+    out.push_str(",\"content_index\":0,\"annotation_index\":")
+    out.push_u64(which)
+    out.push_str(",\"annotation\":")
+    out.push_bytes(s.messages[at].citations.at(which))
+    close(mut s, mut out)
+}
+
+/// Citations belong to the message that is being written, or wait for the first one.
+priv fn cite(mut s: Stream, node: std.json.DocNode, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { gateway.respond_answer.Thrown } {
+    let given = gateway.value.from_node(node)
+    if !gateway.respond_answer.has_length(given) { return }
+    let annotations = gateway.respond_answer.annotations_of(.Some(given))?
+    for page in gateway.respond_answer.source_urls(annotations) {
+        let known = s.pages.len()
+        if s.pages.add(page.clone()) == known { s.new_pages.push(page.clone()) }
+    }
+    if s.messages.is_empty() {
+        if s.calls.is_empty() { open_search(mut s, mut entropy, mut out) }
+        for annotation in annotations { s.next_citations.add(annotation) }
+        return
+    }
+    let at = s.messages.len() - 1
+    // A chunk with a text and a refusal opened both: its citations are about the text.
+    if at > 0 && s.messages[at].refuses && !s.messages[at - 1].refuses { at -= 1 }
+    for annotation in annotations {
+        s.messages[at].citations.add(annotation)
+        if s.messages[at].has_begun && !s.messages[at].refuses { push_cited(mut s, at, s.messages[at].citations.count - 1, mut out) }
+    }
+}
+
+/// Tells of a search that is running, as OpenAI does before its results come.
+priv fn open_search(mut s: Stream, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } {
+    if s.new_pages.is_empty() || (s.searches.len() > 0 && s.searches[s.searches.len() - 1].item.is_empty()) { return }
+    flush_reasoning(mut s, mut entropy, mut out)
+    let id = gateway.respond_answer.new_id("ws_", mut entropy)
+    let index = claim(mut s)
+    open_item(mut out, "response.output_item.added", index)
+    out.push_str("{\"type\":\"web_search_call\",\"id\":\"")
+    out.push_str(id)
+    out.push_str("\",\"status\":\"in_progress\"}")
+    close(mut s, mut out)
+    for type in ["response.web_search_call.in_progress", "response.web_search_call.searching"] {
+        open_part(mut out, type, id, index)
+        close(mut s, mut out)
+    }
+    s.searches.push(Search { id: move id, index, item: std.bytes.Bytes.new() })
+}
+
+/// Ends the running search with the pages nobody was told of.
+priv fn close_search(mut s: Stream, mut out: std.bytes.Bytes) {
+    if s.searches.is_empty() { return }
+    let last = s.searches.len() - 1
+    if !s.searches[last].item.is_empty() { return }
+    let pages = std.mem.take(mut s.new_pages)
+    s.searches[last].item = json_of(gateway.respond_answer.search_item(s.searches[last].id.clone(), pages, s.shows_sources))
+    open_part(mut out, "response.web_search_call.completed", s.searches[last].id, s.searches[last].index)
+    close(mut s, mut out)
+    open_item(mut out, "response.output_item.done", s.searches[last].index)
+    out.push_bytes(s.searches[last].item)
+    close(mut s, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Tool calls
+// ---------------------------------------------------------------------------
+
+priv fn take_calls(mut s: Stream, calls: std.json.DocNode, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { gateway.respond_answer.Thrown } {
+    flush_reasoning(mut s, mut entropy, mut out)
+    close_search(mut s, mut out)
+    // Each letter of a text is a piece of the same call, about which nothing is known.
+    if calls.is_str() { return take_call(mut s, calls, mut entropy, mut out) }
+    if !calls.is_array() { fail gateway.respond_answer.Thrown {} }
+    let items = calls.elems()
+    while items.next(calls) is .Some(call) {
+        if call.is_null() { fail gateway.respond_answer.Thrown {} }
+        take_call(mut s, call, mut entropy, mut out)
+    }
+}
+
+/// `index` as something to look a call up by. Two objects are never the same.
+priv fn place_of(index: Option<std.json.DocNode>) -> str {
+    let .Some(node) = index else { return "undefined" }
+    if node.is_object() || node.is_array() { return "" }
+    if node.is_number() && !(node.as_f64() ?? std.f64.INFINITY).is_finite() { return "infinite" }
+    gateway.completion.printed(node)
+}
+
+priv fn take_call(mut s: Stream, call: std.json.DocNode, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } {
+    let place = place_of(call.get("index"))
+    let known: Option<u64> = if place.is_empty() { .None } else { s.places.find(place) }
+    let id = call.get("id")
+    let has_id = gateway.completion.is_truthy(id)
+    let own: str = if has_id && id is .Some(node) { gateway.completion.printed(node) } else { "" }
+    let extra: str = if call.get("extra_content") is .Some(node) && gateway.completion.is_truthy(.Some(node)) { gateway.completion.printed(node) } else { "" }
+    let name: Option<std.json.DocNode> = .None
+    let arguments: Option<std.json.DocNode> = .None
+    if call.get("function") is .Some(function) {
+        name = gateway.completion.present(function, "name")
+        arguments = gateway.completion.present(function, "arguments")
+    }
+    let has_arguments = gateway.completion.is_truthy(arguments)
+    if known is .Some(at) {
+        // Some providers use an index again for another call, which has a new id and a name.
+        let is_same = own == s.calls[at].upstream_id && !own.starts_with("{") && !own.starts_with("[")
+        let is_reused = has_id && gateway.completion.is_truthy(name) && !s.calls[at].upstream_id.is_empty() && !is_same
+        if !is_reused {
+            if has_id && s.calls[at].upstream_id.is_empty() { s.calls[at].upstream_id = move own }
+            if !extra.is_empty() { s.calls[at].extra = move extra }
+            if arguments is .Some(piece) && has_arguments {
+                extend(mut s.calls[at], piece)
+                push_arguments(mut s, at, piece, mut out)
+            }
+            return
+        }
+    }
+    let made = Call {
+        id: gateway.respond_answer.new_id("fc_", mut entropy)
+        index: claim(mut s)
+        upstream_id: move own
+        call_id: ""
+        extra
+        names: std.bytes.Bytes.new()
+        is_freeform: false
+        arguments: std.bytes.Bytes.new()
+        is_text: true
+    }
+    made.call_id = if id is .Some(node) && !node.is_null() { gateway.completion.printed(node) } else { "\"${gateway.respond_answer.new_id("call_", mut entropy)}\"" }
+    name_call(mut made, name, s.registry)
+    if arguments is .Some(first) {
+        made.is_text = first.is_str()
+        if made.is_text { gateway.messages.push_as_text(mut made.arguments, arguments) } else { gateway.completion.push_value(mut made.arguments, first) }
+    }
+    let at = s.calls.len()
+    if !place.is_empty() { s.places.put(place, at) }
+    s.calls.push(move made)
+    open_item(mut out, "response.output_item.added", s.calls[at].index)
+    push_call(s.calls[at], false, mut out)
+    close(mut s, mut out)
+    if arguments is .Some(piece) && has_arguments { push_arguments(mut s, at, piece, mut out) }
+}
+
+/// The name the caller declared, and the namespace it did so in.
+priv fn name_call(mut call: Call, name: Option<std.json.DocNode>, registry: gateway.respond_tools.Registry) {
+    call.names.push_str("\"name\":")
+    let .Some(given) = name else { return call.names.push_str("\"\"") }
+    if given.is_str() {
+        let flat = given.as_str() ?? ""
+        if registry.find(flat) is .Some(known) {
+            call.is_freeform = known.is_freeform
+            if !known.space.is_empty() {
+                gateway.js.push_str(mut call.names, flat[(known.space.len() + 2)..])
+                call.names.push_str(",\"namespace\":")
+                gateway.js.push_str(mut call.names, known.space)
+                return
+            }
+        }
+    }
+    gateway.completion.push_value(mut call.names, given)
+}
+
+/// `call.arguments += piece`.
+priv fn extend(mut call: Call, piece: std.json.DocNode) {
+    if !call.is_text {
+        let before = std.mem.replace(mut call.arguments, std.bytes.Bytes.new())
+        let doc = std.json.Doc.parse_bytes_with(before, gateway.messages.JSON) catch { std.json.Bad { .. } => return }
+        let first = doc.root()
+        if (first.is_number() || first.is_bool()) && (piece.is_number() || piece.is_bool()) {
+            gateway.js.push_number(mut call.arguments, gateway.messages.number_of(.Some(first)) + gateway.messages.number_of(.Some(piece)))
+            return
+        }
+        call.is_text = true
+        gateway.messages.push_as_text(mut call.arguments, .Some(first))
+    }
+    gateway.messages.push_as_text(mut call.arguments, .Some(piece))
+}
+
+/// Passes a piece of the arguments on. The input of a freeform tool is inside of them and only known at the end.
+priv fn push_arguments(mut s: Stream, at: u64, piece: std.json.DocNode, mut out: std.bytes.Bytes) {
+    if s.calls[at].is_freeform { return }
+    open_part(mut out, "response.function_call_arguments.delta", s.calls[at].id, s.calls[at].index)
+    out.push_str(",\"delta\":")
+    gateway.completion.push_value(mut out, piece)
+    close(mut s, mut out)
+}
+
+/// `toResponsesToolCallItem`.
+priv fn push_call(call: Call, is_done: bool, mut out: std.bytes.Bytes) {
+    out.push_str(if call.is_freeform { "{\"type\":\"custom_tool_call\",\"id\":\"" } else { "{\"type\":\"function_call\",\"id\":\"" })
+    out.push_str(call.id)
+    out.push_str("\",\"call_id\":")
+    out.push_str(call.call_id)
+    push_json(mut out, ",\"extra_content\":", call.extra)
+    out.push_byte(',')
+    out.push_bytes(call.names)
+    out.push_str(if is_done { ",\"status\":\"completed\"" } else { ",\"status\":\"in_progress\"" })
+    out.push_str(if call.is_freeform { ",\"input\":" } else { ",\"arguments\":" })
+    if is_done { push_given(call, mut out) } else { out.push_str("\"\"") }
+    out.push_byte('}')
+}
+
+/// What a call was given, as JSON.
+priv fn push_given(call: Call, mut out: std.bytes.Bytes) {
+    if !call.is_text { return out.push_bytes(call.arguments) }
+    if call.is_freeform {
+        gateway.js.push_str(mut out, gateway.respond_tools.freeform_input(unescaped(call.arguments)))
+        return
+    }
+    out.push_byte('"')
+    out.push_bytes(call.arguments)
+    out.push_byte('"')
+}
+
+/// The text that was escaped.
+priv fn unescaped(escaped: [u8]) -> str {
+    let quoted = std.bytes.Bytes.with_capacity(escaped.len() + 2)
+    quoted.push_byte('"')
+    quoted.push_bytes(escaped)
+    quoted.push_byte('"')
+    let value: gateway.value.Value = gateway.value.parse_again(quoted.into_str_lossy()) catch { std.json.Bad { .. } => .Undefined }
+    if value is .Text(text) { text.clone() } else { "" }
+}
+
+// ---------------------------------------------------------------------------
+// Pictures
+// ---------------------------------------------------------------------------
+
+priv fn show(mut s: Stream, images: std.json.DocNode, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { gateway.respond_answer.Thrown } {
+    if !is_filled(images)? { return }
+    let items = images.elems()
+    while items.next(images) is .Some(image) {
+        if image.is_null() { fail gateway.respond_answer.Thrown {} }
+        let place = gateway.completion.present(image, "url")
+        if image.get("image_url") is .Some(nested) && gateway.completion.present(nested, "url") is .Some(found) { place = .Some(found) }
+        let .Some(node) = place else { continue }
+        let .Some(url) = node.as_str_bytes() else { continue }
+        let .Some(from) = gateway.respond_answer.payload_at(url) else { continue }
+        if gateway.respond_answer.is_svg(url) && was_said(s, gateway.respond_answer.drawing(url[from..])) { continue }
+        flush_reasoning(mut s, mut entropy, mut out)
+        close_search(mut s, mut out)
+        let result = std.bytes.Bytes.with_capacity(url.len() - from + 2)
+        gateway.js.push_bytes(mut result, url[from..])
+        let index = claim(mut s)
+        s.pictures.push(Picture { id: gateway.respond_answer.new_id("ig_", mut entropy), index, result })
+        let last = s.pictures.len() - 1
+        open_item(mut out, "response.output_item.added", index)
+        push_picture(s.pictures[last], false, mut out)
+        close(mut s, mut out)
+        open_item(mut out, "response.output_item.done", index)
+        push_picture(s.pictures[last], true, mut out)
+        close(mut s, mut out)
+    }
+}
+
+/// Whether the texts hold that already.
+priv fn was_said(s: Stream, words: str) -> bool {
+    let all = std.bytes.Bytes.new()
+    for message in s.messages { if !message.refuses { all.push_bytes(message.text) } }
+    unescaped(all).contains(words)
+}
+
+priv fn push_picture(picture: Picture, is_done: bool, mut out: std.bytes.Bytes) {
+    out.push_str("{\"type\":\"image_generation_call\",\"id\":\"")
+    out.push_str(picture.id)
+    out.push_str(if is_done { "\",\"status\":\"completed\",\"result\":" } else { "\",\"status\":\"in_progress\",\"result\":" })
+    if is_done { out.push_bytes(picture.result) } else { out.push_str("null") }
+    out.push_byte('}')
+}
+
+// ---------------------------------------------------------------------------
+// The end
+// ---------------------------------------------------------------------------
+
+/// `createCompletionEvents`: appends all but the last event, which is kept.
+priv fn complete(mut s: Stream, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } {
+    let from = out.len()
+    flush_reasoning(mut s, mut entropy, mut out)
+    // Citations that came with the answer or after it tell of their search here.
+    open_search(mut s, mut entropy, mut out)
+    close_search(mut s, mut out)
+    if !s.next_details.is_empty() {
+        // Signatures no text came for get an empty message, or the turn could not be replayed.
+        s.next_phase = ""
+        s.next_citations = no_citations()
+        add_message(mut s, false, mut entropy)
+        push_message_added(mut s, mut out)
+    }
+    for at in 0..s.reasonings.len() {
+        open_item(mut out, "response.output_item.done", s.reasonings[at].index)
+        push_reasoning(s, at, s.shows_encrypted, mut out)
+        close(mut s, mut out)
+    }
+    for at in 0..s.messages.len() { finish_message(mut s, at, mut out) }
+    for at in 0..s.calls.len() { finish_call(mut s, at, mut out) }
+    settle(s, mut out, from)
+
+    let status: str = if gateway.respond_answer.cut_reason(s.finish).is_empty() { "completed" } else { "incomplete" }
+    let output = output_of(s, s.shows_encrypted)
+    let last = std.bytes.Bytes.with_capacity(output.len() + 4096)
+    open(mut last, if status == "completed" { "response.completed" } else { "response.incomplete" })
+    last.push_str(",\"response\":")
+    push_response(s, status, output, "null", mut last)
+    close(mut s, mut last)
+    settle(s, mut last, 0)
+    s.last = move last
+}
+
+priv fn finish_message(mut s: Stream, at: u64, mut out: std.bytes.Bytes) {
+    if s.messages[at].has_begun {
+        let refuses = s.messages[at].refuses
+        open_part(mut out, if refuses { "response.refusal.done" } else { "response.output_text.done" }, s.messages[at].id, s.messages[at].index)
+        out.push_str(if refuses { ",\"content_index\":0,\"refusal\":\"" } else { ",\"content_index\":0,\"text\":\"" })
+        out.push_bytes(s.messages[at].text)
+        out.push_byte('"')
+        close(mut s, mut out)
+        open_part(mut out, "response.content_part.done", s.messages[at].id, s.messages[at].index)
+        out.push_str(",\"content_index\":0,\"part\":")
+        push_content(s.messages[at], mut out)
+        close(mut s, mut out)
+    }
+    open_item(mut out, "response.output_item.done", s.messages[at].index)
+    push_message(s.messages[at], mut out)
+    close(mut s, mut out)
+}
+
+priv fn finish_call(mut s: Stream, at: u64, mut out: std.bytes.Bytes) {
+    if s.calls[at].is_freeform {
+        let input = std.bytes.Bytes.new()
+        push_given(s.calls[at], mut input)
+        for (type, key) in [("response.custom_tool_call_input.delta", ",\"delta\":"), ("response.custom_tool_call_input.done", ",\"input\":")] {
+            open_part(mut out, type, s.calls[at].id, s.calls[at].index)
+            push_json(mut out, key, input)
+            close(mut s, mut out)
+        }
+    }
+    open_item(mut out, "response.output_item.done", s.calls[at].index)
+    push_call(s.calls[at], true, mut out)
+    close(mut s, mut out)
+}
+
+@derive(Copy)
+priv enum Kind { Thought, Searched, Called, Said, Drawn }
+
+/// Every output item in the order the client was told of them, as the inside of a list (`buildFinalOutputItems`).
+priv fn output_of(s: Stream, with_encrypted: bool) -> std.bytes.Bytes {
+    let order: Vec<(u64, Kind, u64)> = []
+    for at in 0..s.reasonings.len() { order.push((s.reasonings[at].index, .Thought, at)) }
+    for at in 0..s.searches.len() { order.push((s.searches[at].index, .Searched, at)) }
+    for at in 0..s.calls.len() { order.push((s.calls[at].index, .Called, at)) }
+    for at in 0..s.messages.len() { order.push((s.messages[at].index, .Said, at)) }
+    for at in 0..s.pictures.len() { order.push((s.pictures[at].index, .Drawn, at)) }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let out = std.bytes.Bytes.new()
+    for (_, kind, at) in order {
+        if !out.is_empty() { out.push_byte(',') }
+        match kind {
+            .Thought => push_reasoning(s, at, with_encrypted, mut out),
+            .Searched => out.push_bytes(s.searches[at].item),
+            .Called => push_call(s.calls[at], true, mut out),
+            .Said => push_message(s.messages[at], mut out),
+            .Drawn => push_picture(s.pictures[at], true, mut out),
+        }
+    }
+    out
+}
+
+/// What is stored of a finished stream.
+pub struct Turn {
+    /// The response as the client gets it.
+    pub response: gateway.value.Value,
+    /// Its output with encrypted reasoning, whether the client asked for that or not.
+    pub output: Vec<gateway.value.Value>,
+}
+
+/// Of a stream that is `.Completed`.
+pub fn turn(s: Stream) -> Turn {
+    let output = std.bytes.Bytes.new()
+    output.push_byte('[')
+    output.push_bytes(output_of(s, true))
+    output.push_byte(']')
+    settle(s, mut output, 0)
+    let from = std.bytes.find_byte(s.last, 0, s.last.len(), '{')
+    // Both were written here, so they can be read.
+    let event: gateway.value.Value = gateway.value.parse(s.last.view_of()[from..]) catch { std.json.Bad { .. } => .Undefined }
+    let list: gateway.value.Value = gateway.value.parse(output) catch { std.json.Bad { .. } => .Undefined }
+    Turn {
+        response: gateway.value.or_undefined(gateway.value.get(event, "response"))
+        output: if list is .List(items) { items.clone() } else { [] }
+    }
+}
+
+/// Appends the last event of a stream that is `.Completed`.
+pub fn push_last(s: Stream, mut out: std.bytes.Bytes) { out.push_bytes(s.last) }

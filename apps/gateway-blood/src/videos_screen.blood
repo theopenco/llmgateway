@@ -1,0 +1,196 @@
+/// Generated videos are screened once, when their content is first served (`videos/output-safety.ts`). What the moderation
+/// service decided is kept per job in Redis, so that switching blocking on later still applies it. Only with blocking on does
+/// a request wait. A scan runs on a thread of its own, goes on without the client that caused it, and serves everybody who
+/// asks for the same video meanwhile.
+namespace gateway.videos_screen
+
+/// The longest anybody waits for Redis to say what was decided, or to keep it.
+priv const REDIS_MS: u64 = 500
+/// How long a decision is kept. A scan that failed is tried again sooner.
+priv const KEPT_SECONDS: str = "2592000"
+priv const FAILED_SECONDS: str = "300"
+
+/// What a scan came to. The last one is never kept: the next request screens the video again.
+@derive(Copy, Eq, Show)
+pub enum Verdict { Block, Allow, FailedOpen, FailedClosed }
+
+/// `toResult`: what the service decided, whether or not that is acted on.
+pub fn verdict_of(o: gateway.media_safety.Outcome) -> Verdict {
+    match o.action {
+        .Blocked => .Block,
+        .Logged => if o.is_block { .Block } else { .Allow },
+        .Passed => .Allow,
+        .FailedOpen => .FailedOpen,
+        .FailedClosed => .FailedClosed,
+    }
+}
+
+/// How Redis keeps it.
+priv fn Verdict.word(v: Verdict) -> Option<str> {
+    match v {
+        .Block => .Some("block"),
+        .Allow => .Some("allow"),
+        .FailedOpen => .Some("failed_open"),
+        .FailedClosed => .None,
+    }
+}
+
+pub fn read(word: str) -> Option<Verdict> {
+    match word {
+        "block" => .Some(.Block),
+        "allow" => .Some(.Allow),
+        "failed_open" => .Some(.FailedOpen),
+        _ => .None,
+    }
+}
+
+/// What was kept, as far as it settles whether a request may go on. Where failures refuse, one that was kept is no decision.
+pub fn settled(mode: gateway.safety_plan.FailMode, kept: Option<Verdict>) -> Option<Verdict> { if kept is .Some(.FailedOpen) && !(mode is .Open) { .None } else { kept } }
+
+// Who looks at which video
+
+/// A video to be screened.
+pub struct Look {
+    /// The id of its job.
+    pub id: str,
+    pub ask: gateway.media_safety.Ask,
+}
+
+/// The scans that run in this process.
+pub struct Memory {
+    /// Those who wait, by the id of the job.
+    priv open: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
+    /// What they have not heard yet, by their seat.
+    priv given: Map<u64, Verdict> = Map.new<u64, Verdict>(),
+}
+
+pub fn Memory.new() -> Memory { Memory {} }
+
+/// Whether the caller is to screen the video, because nobody does. The thread at `seat` hears what comes of it either way.
+pub fn Memory.join(mut m: Memory, id: str, seat: Option<u64>) -> bool {
+    let leads = !m.open.contains(id)
+    if leads { m.open.insert(id.clone(), []) }
+    if seat is .Some(at) {
+        let _ = m.given.remove(at)
+        m.open.push_entry(id.clone(), at)
+    }
+    leads
+}
+
+/// Ends a scan, and says who has to be woken.
+pub fn Memory.settle(mut m: Memory, id: str, verdict: Verdict) -> Vec<u64> {
+    let waiting = m.open.remove(id) ?? []
+    for seat in waiting { m.given.insert(seat, verdict) }
+    waiting
+}
+
+pub fn Memory.take(mut m: Memory, seat: u64) -> Option<Verdict> { m.given.remove(seat) }
+
+// What is kept
+
+/// `readResult`.
+pub fn kept(mut d: gateway.desk.Desk, job_id: str) -> Option<Verdict> needs { gateway.desk.Host } {
+    let reply = try gateway.desk.redis_within(mut d, ["get", "video-safety:output:$job_id"], REDIS_MS)
+    if reply is .Ok(answer) { return if answer.text() is .Some(word) { read(word) } else { .None } }
+    // Unknown counts as not screened yet.
+    gateway.desk.tell(d, gateway.journal.warn("Failed to read a generated video's screening result").text("videoJobId", job_id).fault("error", gateway.desk.REDIS_AWAY))
+    .None
+}
+
+/// `storeResult`.
+pub fn keep(mut d: gateway.desk.Desk, job_id: str, verdict: Verdict) needs { gateway.desk.Host } {
+    let .Some(word) = verdict.word() else { return }
+    let seconds = if verdict is .FailedOpen { FAILED_SECONDS } else { KEPT_SECONDS }
+    let reply = try gateway.desk.redis_within(mut d, ["set", "video-safety:output:$job_id", word, "EX", seconds], REDIS_MS)
+    if reply.is_err() { gateway.desk.tell(d, gateway.journal.warn("Failed to store a generated video's screening result").text("videoJobId", job_id).fault("error", gateway.desk.REDIS_AWAY)) }
+}
+
+/// `recordGeneratedVideoHashes`, for a finished video and settings that want them: the first request has its hashes recorded.
+pub fn remember(mut d: gateway.desk.Desk, job_id: str, owner: gateway.media_hashes.Owner, film: gateway.media_hashes.Film) needs { gateway.desk.Host } {
+    let found: Option<gateway.account.Organization> = gateway.svc_account.find_organization_cached_by_id(mut d, owner.organization_id) catch {
+        gateway.desk.Unavailable {} => {
+            gateway.desk.tell(d, gateway.journal.error("Failed to record generated video hashes").cause("the database does not answer").text("videoJobId", job_id))
+            .None
+        },
+    }
+    let .Some(organization) = found else { return }
+    // Who wants nothing kept gets no videos made.
+    if !gateway.media_hashes.may_store(d.cfg.is_eu, false, organization.plan) { return }
+    let reply = try gateway.desk.redis_within(mut d, ["set", "video-hash:output:$job_id", "1", "EX", KEPT_SECONDS, "NX"], REDIS_MS)
+    match reply {
+        .Ok(.Nil) => return,
+        .Ok(_) => {},
+        // A second row does no harm.
+        .Err(_) => gateway.desk.tell(d, gateway.journal.warn("Failed to claim a generated video's hashing").text("videoJobId", job_id).fault("error", gateway.desk.REDIS_AWAY)),
+    }
+    gateway.media_hashes.remember_videos(mut d, owner, [film.clone()])
+}
+
+// Requests
+
+/// Whether videos are screened here at all.
+priv fn is_on(d: gateway.desk.Desk, settings: gateway.safety_plan.Settings) -> bool { settings.video_safety.is_on(d.cfg.is_eu) && d.cfg.filter.moderation_url is .Some(_) }
+
+/// `isGeneratedVideoBlocked`.
+pub fn is_blocked(mut d: gateway.desk.Desk, job: gateway.videos_job.Job) -> bool needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    if job.status != "completed" { return false }
+    let settings = gateway.svc_safety.get_content_filter_settings(mut d)?
+    if !is_on(d, settings) { return false }
+    let .Some(organization) = gateway.svc_account.find_organization_cached_by_id(mut d, job.organization_id)? else { return false }
+    !organization.content_filter_exempt && settings.video_safety.enforce && kept(mut d, job.id) == .Some(.Block)
+}
+
+/// `screenGeneratedVideo`. `rows` is the job as it was read, for whoever opens its video later.
+pub fn before_serving(mut d: gateway.desk.Desk, c: gateway.desk.Call, job: gateway.videos_job.Job, rows: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    // Whether hashes are stored is asked before anything is known about the job.
+    let read: Option<gateway.safety_plan.Settings> = (try gateway.svc_safety.get_content_filter_settings(mut d)).ok()
+    if job.status != "completed" { return }
+    let .Some(settings) = read else { fail gateway.desk.Unavailable {} }
+    let screens = is_on(d, settings)
+    if !screens && !settings.store_video_hashes { return }
+    let trace = gateway.door.trace_of(d, c)
+    if settings.store_video_hashes {
+        let owner = gateway.media_hashes.Owner {
+            request_id: job.request_id.clone(),
+            organization_id: job.organization_id.clone(),
+            project_id: job.project_id.clone(),
+            api_key_id: job.api_key_id.clone(),
+            endpoint: "videos",
+            is_output: true,
+        }
+        gateway.desk.later(d, .GeneratedVideo { id: job.id.clone(), owner, film: film_of(rows, trace) })
+    }
+    if !screens { return }
+    let .Some(organization) = gateway.svc_account.find_organization_cached_by_id(mut d, job.organization_id)? else { return }
+    if organization.content_filter_exempt { return }
+    let screen = settings.video_safety
+    if !screen.enforce {
+        gateway.desk.watch_video(d, look_of(job, settings, organization, rows, trace))
+        return
+    }
+    let known = settled(screen.fail_mode, kept(mut d, job.id))
+    let verdict = if known is .Some(before) { before } else { gateway.desk.verdict_on_video(mut d, look_of(job, settings, organization, rows, trace)) }
+    if verdict is .Block { fail gateway.auth.Refusal { status: 403, message: gateway.safety_verdict.CHILD_SAFETY_MESSAGE.clone() } }
+    if verdict is .FailedClosed { fail gateway.auth.Refusal { status: 503, message: "Video screening is temporarily unavailable. Please retry shortly." } }
+}
+
+priv fn film_of(rows: str, trace: gateway.trace.Trace) -> gateway.media_hashes.Film { gateway.media_hashes.Film { index: 0, video: .Generated { rows: rows.clone(), trace: trace.clone() } } }
+
+priv fn look_of(job: gateway.videos_job.Job, settings: gateway.safety_plan.Settings, organization: gateway.account.Organization, rows: str, trace: gateway.trace.Trace) -> Look {
+    let messages: gateway.value.Value = .List([.Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .Text(job.prompt.clone()))])])
+    let ask = gateway.media_safety.Ask {
+        is_video: true,
+        is_output: true,
+        screen: settings.video_safety,
+        messages_json: gateway.value.to_json(messages).into_str_lossy(),
+        films: [film_of(rows, trace)],
+        request_id: job.request_id.clone(),
+        organization_id: job.organization_id.clone(),
+        who: gateway.svc_safety.who_of(organization),
+        origin: gateway.safety.Origin { project_id: job.project_id.clone(), api_key_id: job.api_key_id.clone(), endpoint: "videos", model: job.model.clone() },
+        provider: .Some(job.used_provider.clone()),
+        after: gateway.media_safety.after_of(settings, organization.plan),
+        trace: trace.clone(),
+    }
+    Look { id: job.id.clone(), ask }
+}

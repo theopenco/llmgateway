@@ -1,0 +1,93 @@
+/// A program for dev/checks/transactions.mjs, which takes Postgres away from it: threads of the desk move money between
+/// accounts, each time in a transaction, and say of every transfer whether it was kept. The gateway does not contain it.
+namespace gateway.desk_probe
+
+priv const THREADS: u64 = 24
+priv const ACCOUNTS: u64 = 500
+/// Every so many transfers waits for a statement that takes longer than it has time for.
+priv const HURRIED: u64 = 9
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { gateway.desk.Host, std.tasks.PoolTasks } {
+        try {
+            run()?
+            0
+        } catch {
+            gateway.config.Startup { message } => complain(message),
+            gateway.catalogue.Invalid { field } => complain("the catalogue has no usable `$field`"),
+            std.json.Bad { at, .. } => complain("no JSON at byte $at"),
+            std.sys.IoError { .. } => complain("cannot read or write"),
+        }
+    }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("probe: $message")
+    1
+}
+
+priv fn run() needs { gateway.desk.Host, std.sys.Env, std.tasks.Tasks } fails { gateway.config.Startup, gateway.catalogue.Invalid, std.json.Bad, std.sys.IoError } {
+    let cfg = gateway.config.load()?
+    let catalogue = gateway.catalogue.parse(std.sys.Fs.read(cfg.catalogue_path)?)?
+    let table = gateway.route.Table.take(mut catalogue)
+    let until = std.sys.Clock.now() + (std.num.parse_u64(std.sys.Env.var("PROBE_SECONDS") ?? "") ?? 10) * 1_000_000_000
+    let w = gateway.desk.World.new(cfg, gateway.video_source.settings { _ => .None }, move catalogue, move table, gateway.desk.Threads { requests: THREADS, errands: 1, later: 1 }, -1)
+    let most = cfg.database.most
+    let said = std.sync.Mutex.new<std.bytes.Bytes>(std.bytes.Bytes.new())
+    scope {
+        let lanes = fork { std.tasks.parallel_for(most) { i => gateway.pg_lane.work(w, i) } }
+        std.tasks.parallel_for(THREADS) { seat =>
+            if gateway.desk.Desk.open(w, seat) is .Some(desk) {
+                let d = desk
+                let out = std.bytes.Bytes.new()
+                let n: u64 = 0
+                while std.sys.Clock.now() < until {
+                    n += 1
+                    let began = std.sys.Clock.now()
+                    let word = transfer(mut d, seat, n)
+                    out.push_str("$word $seat-$n ${(std.sys.Clock.now() - began) / 1_000_000}\n")
+                    // Whoever failed asks again in a moment, as a client would.
+                    if word != "kept" { let _ = try gateway.desk.pause(mut d, 20) }
+                }
+                said.with { mut all => all.push_bytes(out) }
+            }
+        }
+        w.queries.close()
+        lanes.join_ok()
+    }
+    w.close()
+    let all: std.bytes.Bytes = std.sync.Mutex.into_inner(move said)
+    let _ = std.sys.Stdio.write_out(all)?
+}
+
+/// Moves one unit and says `kept`, `lost`, or `unsure` when Postgres did not say whether it was kept.
+priv fn transfer(mut d: gateway.desk.Desk, seat: u64, n: u64) -> str needs { gateway.desk.Host } {
+    let one = (seat * 31 + n * 7) % ACCOUNTS
+    let other = (one + 1 + n % 11) % ACCOUNTS
+    let is_hurried = n % HURRIED == 0
+    try {
+        gateway.desk.begin(mut d)?
+        {
+            errdefer gateway.desk.roll_back(mut d)
+            write(mut d, one, other, "$seat-$n", is_hurried)?
+        }
+    } catch { _ => return if is_hurried { "hurried" } else { "lost" } }
+    let done: Option<()> = try gateway.desk.commit(mut d)
+    if done is .Some(_) { "kept" } else { "unsure" }
+}
+
+priv fn write(mut d: gateway.desk.Desk, one: u64, other: u64, id: str, is_hurried: bool) needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    // In the order of their numbers, so that no two transfers wait for each other.
+    for account in [std.num.min(one, other), std.num.max(one, other)] {
+        let change: i64 = if account == one { -1 } else { 1 }
+        let changed = gateway.desk.execute(mut d, "update probe_account set amount = amount + $$1::int where id = $$2::int", [.Int(change), .Int(account.to_i64())])?
+        if changed != 1 { fail gateway.desk.Rejected { code: "", message: "no such account" } }
+    }
+    let _ = gateway.desk.sql(mut d, "insert into probe_journal (id) values ($$1) returning id", [.Text(id.clone())])?
+    if is_hurried {
+        gateway.desk.hurry(mut d, 15)
+        let waited: Option<u64> = try gateway.desk.execute(mut d, "select pg_sleep(0.06)::text", [])
+        let _ = gateway.desk.in_time(mut d)
+        if waited is .None { fail gateway.desk.Unavailable {} }
+    }
+}

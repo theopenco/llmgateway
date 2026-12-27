@@ -1,15 +1,28 @@
 /// Sends a request to the module of the API its route speaks.
 namespace gateway.wire
 
-/// Whether the route's module sends `req` exactly as TypeScript does.
-pub fn takes(req: gateway.types.ChatRequest, route: gateway.types.Route) -> bool {
+/// Why TypeScript refuses the effort asked for, if it does. It looks at nothing else before.
+pub fn refused_effort(req: gateway.types.ChatRequest, route: gateway.types.Route) -> Option<str> {
     match route.mapping.wire {
-        .OpenAi => gateway.chat_request.takes(req, route),
-        .Responses => gateway.responses.takes(req, route),
-        .Anthropic => gateway.anthropic.takes(req, route),
-        .Google => gateway.google.takes(req, route),
-        .Converse => gateway.converse.takes(req, route),
+        .OpenAi => gateway.chat_request.refusal(req, route.mapping),
+        .Responses => gateway.responses.refused_effort(req, route.mapping),
+        _ => .None,
     }
+}
+
+/// Why TypeScript does not write a body for `route`, if it does not. What it says about pictures and documents is in
+/// [[gateway.contents.survey]], and about drawings in [[gateway.drawing.survey]].
+pub fn refusal(req: gateway.types.ChatRequest, route: gateway.types.Route) -> Option<gateway.contents.Refused> {
+    let said: Option<str> = match route.mapping.wire {
+        .OpenAi => gateway.chat_request.refusal(req, route.mapping),
+        .Responses => gateway.responses.refusal(req, route),
+        .Agent => gateway.responses.unmatched_result(req),
+        .Anthropic => return gateway.anthropic.refusal(req, route.mapping),
+        .Google => return if gateway.google.trips(req, route) { .Some(gateway.contents.unexpected()) } else { .None },
+        .Converse => return gateway.converse.refusal(req, route.mapping),
+        .Image => .None,
+    }
+    .Some(gateway.contents.Refused { message: said? })
 }
 
 /// Whether the deployment takes Anthropic's `effort`.
@@ -20,16 +33,19 @@ pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route
     match route.mapping.wire {
         .OpenAi => gateway.chat_request.push_body(mut out, req, route, with),
         .Responses => gateway.responses.push_body(mut out, req, route, with),
+        .Agent => gateway.responses.push_agent_body(mut out, req, route, with),
         .Anthropic => gateway.anthropic.push_body(mut out, req, route, with),
         .Google => gateway.google.push_body(mut out, req, route, with),
         .Converse => gateway.converse.push_body(mut out, req, route, with),
+        // Its body may be a form, see [[gateway.drawing.push]].
+        .Image => {},
     }
 }
 
 /// Appends the header lines that depend on the request.
 pub fn push_headers(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {
     match route.mapping.wire {
-        .OpenAi => {},
+        .OpenAi | .Agent | .Image => {},
         .Responses => gateway.responses.push_headers(mut out, req, route, with),
         .Anthropic => gateway.anthropic.push_headers(mut out, req, route, with),
         .Google => gateway.google.push_headers(mut out, req, route, with),
@@ -57,9 +73,14 @@ pub fn sent_max_tokens(req: gateway.types.ChatRequest, route: gateway.types.Rout
             limit
         },
         .Responses => gateway.responses.sent_max_tokens(req, route),
+        .Agent => gateway.chat_request.sampling(req, route.mapping).max_tokens,
         .Anthropic => .Some(gateway.anthropic.max_tokens(req, route.mapping)),
-        .Google => gateway.chat_request.sampling(req, route.mapping).max_tokens,
+        .Google => {
+            let limit = gateway.chat_request.sampling(req, route.mapping).max_tokens
+            if route.mapping.google is .Some(traits) { traits.forced.output(limit) } else { limit }
+        },
         .Converse => gateway.converse.max_tokens(req, route.mapping),
+        .Image => gateway.responses.sent_max_tokens(req, route),
     }
 }
 
@@ -81,20 +102,25 @@ pub fn applied_effort(req: gateway.types.ChatRequest, route: gateway.types.Route
     match route.mapping.wire {
         .OpenAi => gateway.chat_request.applied_effort(req, route.mapping),
         .Responses => gateway.responses.applied_effort(req, route),
+        .Agent => gateway.responses.agent_effort(req, route.mapping),
         .Anthropic => gateway.anthropic.applied_effort(req, route.mapping),
         .Google => gateway.google.applied_effort(req, route),
         .Converse => gateway.converse.applied_effort(req, route),
+        .Image => gateway.responses.applied_effort(req, route),
     }
 }
 
 /// Reads a whole 2xx answer. `seed` is random, for ids the provider leaves out. `is_marked` tells whether it went
 /// through [[gateway.halves.mark]].
-pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_marked: bool = false) -> gateway.completion.Reply fails { gateway.completion.Fault } {
-    match route.mapping.wire {
+pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_marked: bool = false, caller: gateway.types.Caller = .Client, is_edit: bool = false) -> gateway.completion.Reply fails { gateway.completion.Fault } {
+    match route.mapping.heard() {
         .OpenAi => gateway.completion.read(body, route.traits)?,
-        .Responses => gateway.responses.read(body, route, now_ms)?,
-        .Anthropic => gateway.anthropic.read(body, route, now_ms)?,
-        .Google => gateway.google.read(body, route, now_ms, seed, is_marked)?,
+        .Responses => gateway.responses.read(body, route, now_ms, is_edit)?,
+        .Agent => gateway.responses.read_agent(body, route, now_ms)?,
+        .Anthropic => gateway.anthropic.read(body, route, now_ms, caller)?,
+        .Google => gateway.google.read(body, route, now_ms, seed, is_marked, is_edit)?,
         .Converse => gateway.converse.read(body, route, now_ms)?,
+        // Fails for all but the Responses API. [[gateway.drawing.read]] reads the others, which has to know the request.
+        .Image => gateway.responses.read(body, route, now_ms, is_edit)?,
     }
 }

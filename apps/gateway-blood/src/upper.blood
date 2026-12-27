@@ -1,0 +1,43 @@
+/// `text.toUpperCase()`.
+namespace gateway.upper
+
+/// Letters that become several, each before what becomes of it. Those of Greek with an iota below are in [[push_greek]].
+priv const LONGER: str = "\u{df}SS \u{149}\u{2bc}N \u{1f0}J\u{30c} \u{390}\u{399}\u{308}\u{301} \u{3b0}\u{3a5}\u{308}\u{301} \u{587}\u{535}\u{552} \u{1e96}H\u{331} \u{1e97}T\u{308} \u{1e98}W\u{30a} \u{1e99}Y\u{30a} \u{1e9a}A\u{2be} \u{1f50}\u{3a5}\u{313} \u{1f52}\u{3a5}\u{313}\u{300} \u{1f54}\u{3a5}\u{313}\u{301} \u{1f56}\u{3a5}\u{313}\u{342} \u{1fb2}\u{1fba}\u{399} \u{1fb3}\u{391}\u{399} \u{1fb4}\u{386}\u{399} \u{1fb6}\u{391}\u{342} \u{1fb7}\u{391}\u{342}\u{399} \u{1fbc}\u{391}\u{399} \u{1fc2}\u{1fca}\u{399} \u{1fc3}\u{397}\u{399} \u{1fc4}\u{389}\u{399} \u{1fc6}\u{397}\u{342} \u{1fc7}\u{397}\u{342}\u{399} \u{1fcc}\u{397}\u{399} \u{1fd2}\u{399}\u{308}\u{300} \u{1fd3}\u{399}\u{308}\u{301} \u{1fd6}\u{399}\u{342} \u{1fd7}\u{399}\u{308}\u{342} \u{1fe2}\u{3a5}\u{308}\u{300} \u{1fe3}\u{3a5}\u{308}\u{301} \u{1fe4}\u{3a1}\u{313} \u{1fe6}\u{3a5}\u{342} \u{1fe7}\u{3a5}\u{308}\u{342} \u{1ff2}\u{1ffa}\u{399} \u{1ff3}\u{3a9}\u{399} \u{1ff4}\u{38f}\u{399} \u{1ff6}\u{3a9}\u{342} \u{1ff7}\u{3a9}\u{342}\u{399} \u{1ffc}\u{3a9}\u{399} \u{fb00}FF \u{fb01}FI \u{fb02}FL \u{fb03}FFI \u{fb04}FFL \u{fb05}ST \u{fb06}ST \u{fb13}\u{544}\u{546} \u{fb14}\u{544}\u{535} \u{fb15}\u{544}\u{53b} \u{fb16}\u{54e}\u{546} \u{fb17}\u{544}\u{53d}"
+
+pub fn upper(text: str) -> str {
+    if !std.bytes.of_str(text).any({ c => c >= 128 }) { return std.text.ascii_upper_str(text) }
+    let out: str = ""
+    for c in text.chars() {
+        if c < 128 {
+            std.text.push_char(mut out, std.text.upper_char(std.text.Char(c)))
+        } else if c >= 0x1f80 && c <= 0x1faf {
+            push_greek(mut out, c - 0x1f80)
+        } else if longer(c) is .Some(letters) {
+            out.push(letters)
+        } else if is_new(c) {
+            std.text.push_char(mut out, std.text.Char(c))
+        } else {
+            std.text.push_char(mut out, std.text.upper_char(std.text.Char(c)))
+        }
+    }
+    out
+}
+
+/// Whether Unicode 18 gave the letter its capital, of which Node.js 26 does not know.
+priv fn is_new(c: u32) -> bool { c == 0x277 || c == 0x27c || c == 0xab4b || c == 0xab4c || (c >= 0x1df40 && c <= 0x1df7f) }
+
+/// The letters from U+1F80 on, small ones and capitals, which put the iota beside a capital.
+priv fn push_greek(mut out: str, at: u32) {
+    let first: u32 = if at < 16 { 0x1f08 } else if at < 32 { 0x1f28 } else { 0x1f68 }
+    std.text.push_char(mut out, std.text.Char(first + at % 8))
+    out.push("\u{399}")
+}
+
+priv fn longer(c: u32) -> Option<str> {
+    if (c > 0x587 && c < 0x1e96) || (c > 0x1ffc && c < 0xfb00) || c > 0xfb17 { return .None }
+    for entry in LONGER.split(" ") {
+        let first = std.text.decode_char(entry, 0)
+        if first.c == c { return .Some(entry[first.len..].clone()) }
+    }
+    .None
+}

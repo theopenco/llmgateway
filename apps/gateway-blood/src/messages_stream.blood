@@ -1,0 +1,573 @@
+/// The stream of the inner chat as Anthropic's events, piece by piece as it arrives.
+///
+/// Mirrors the streaming half of `anthropic.ts` and `leading-stream-error.ts`. A line that came whole is read
+/// where it lies, so only what a piece of the stream leaves unfinished is copied.
+namespace gateway.messages_stream
+
+// ---------------------------------------------------------------------------
+// The first event
+// ---------------------------------------------------------------------------
+
+/// How long the first event is waited for before the answer begins. TypeScript's `LEADING_STREAM_ERROR_WAIT_MS`.
+pub const FIRST_EVENT_MS: i64 = 10_000
+
+/// Between two comments that keep the connection to the client alive.
+pub const KEEP_ALIVE_MS: i64 = 15_000
+
+pub const KEEP_ALIVE: str = ": ping\n"
+
+/// What the inner stream begins with.
+pub enum First {
+    /// Nothing complete yet.
+    Pending,
+    /// A stream to pass on, or an error only a stream can tell.
+    Stream,
+    /// The provider's refusal, which Anthropic answers with its status. `body` is the whole answer.
+    Refused { status: u64, body: std.bytes.Bytes },
+}
+
+/// Looks at everything that has arrived so far.
+pub fn first_event(text: [u8]) -> First {
+    let is_error = false
+    let at: u64 = 0
+    while at < text.len() {
+        let stop = std.bytes.find_byte(text, at, text.len(), '\n')
+        if stop == text.len() { return .Pending }
+        let line = without_return(text[at..stop])
+        at = stop + 1
+        if line.len() == 0 {
+            is_error = false
+        } else if std.bytes.starts_with(line, "event:") {
+            is_error = std.bytes.eq(gateway.completion.trimmed(line[6..]), "error")
+        } else if std.bytes.starts_with(line, "data:") {
+            if !is_error { return .Stream }
+            return refusal_in(gateway.completion.trimmed(line[5..]))
+        }
+    }
+    .Pending
+}
+
+priv fn refusal_in(json: [u8]) -> First {
+    let is_marked = gateway.value.may_hold_halves(json)
+    let copy = if is_marked { gateway.halves.mark(json) } else { std.bytes.Bytes.new() }
+    let text: [u8] = if is_marked { copy } else { json }
+    let doc = std.json.Doc.parse_bytes_with(text, gateway.messages.JSON) catch { std.json.Bad { .. } => return .Stream }
+    let event = doc.root()
+    let .Some(given) = event.get(gateway.messages.STATUS_FIELD) else { return .Stream }
+    let .Some(status) = given.as_f64() else { return .Stream }
+    if !(status >= 400.0 && status < 500.0) || status.floor() != status { return .Stream }
+    let words = gateway.messages.words_of(event, true, is_marked)
+    let body = std.bytes.Bytes.with_capacity(words.message.len() + 100)
+    gateway.messages.push_error(mut body, gateway.messages.error_type(status.to_u64()), words.message, words.details)
+    .Refused { status: status.to_u64(), body }
+}
+
+priv fn without_return(line: [u8]) -> [u8] from { line } { if line.len() > 0 && line[line.len() - 1] == '\r' { line[..(line.len() - 1)] } else { line } }
+
+// ---------------------------------------------------------------------------
+// The events
+// ---------------------------------------------------------------------------
+
+/// A content block the client has been told of.
+@derive(Copy)
+priv struct Block {
+    /// Whether text was written to it.
+    is_used: bool = false,
+    stopped: bool = false,
+}
+
+/// A tool call of the inner stream. Texts are JSON without its quotes.
+priv struct Call {
+    block: Option<u64> = .None,
+    /// The id the provider gave it, as JSON. Empty when it gave none.
+    upstream_id: str = "",
+    /// Set while the name is missing, without which no block can begin.
+    waits: bool = false,
+    /// What it will be called by, as JSON.
+    id: str = "",
+    name: std.bytes.Bytes,
+    input: std.bytes.Bytes,
+}
+
+pub struct Stream {
+    /// The model of the request, for chunks that name none.
+    priv model: str,
+    /// The start of a line whose end has not arrived.
+    priv rest: std.bytes.Bytes,
+    priv is_error: bool = false,
+    priv has_begun: bool = false,
+    priv blocks: Vec<Block> = [],
+    priv text: Option<u64> = .None,
+    priv thinking: Option<u64> = .None,
+    priv calls: Vec<Call> = [],
+    priv places: gateway.places.Places = gateway.places.Places {},
+    priv cited: gateway.messages.Names,
+    /// Whether the provider sent its own search blocks, which make rebuilt ones redundant.
+    priv has_searched: bool = false,
+    priv searches: gateway.messages.Searches = gateway.messages.Searches {},
+    priv refused: bool = false,
+    priv stop_reason: str = "",
+    priv has_closed: bool = false,
+    /// JSON of the last usage without its closing brace, of the routing metadata and of Anthropic's verdicts.
+    priv usage: std.bytes.Bytes,
+    priv metadata: std.bytes.Bytes,
+    priv safeguards: std.bytes.Bytes,
+    /// Whether halves of characters have come, so that all texts are marked.
+    priv is_marked: bool = false,
+}
+
+pub fn Stream.new(move model: str) -> Stream {
+    let usage = std.bytes.Bytes.new()
+    usage.push_str(gateway.messages.NO_USAGE)
+    Stream {
+        model
+        rest: std.bytes.Bytes.new()
+        usage
+        cited: gateway.messages.Names.new()
+        metadata: std.bytes.Bytes.new()
+        safeguards: std.bytes.Bytes.new()
+    }
+}
+
+/// Appends what a piece of the inner stream becomes. True once the client has been told of the end: what
+/// follows is only read, not passed on.
+pub fn feed(mut s: Stream, piece: [u8], mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) -> bool needs { std.sys.Random } {
+    let at: u64 = 0
+    if !s.rest.is_empty() {
+        let stop = std.bytes.find_byte(piece, 0, piece.len(), '\n')
+        s.rest.push_bytes(piece[..stop])
+        if stop == piece.len() { return false }
+        at = stop + 1
+        let line = std.mem.replace(mut s.rest, std.bytes.Bytes.new())
+        let is_over = take(mut s, line, mut entropy, mut out)
+        line.clear()
+        s.rest = move line
+        if is_over { return true }
+    }
+    while at < piece.len() {
+        let stop = std.bytes.find_byte(piece, at, piece.len(), '\n')
+        if stop == piece.len() {
+            s.rest.push_bytes(piece[at..])
+            break
+        }
+        if take(mut s, piece[at..stop], mut entropy, mut out) { return true }
+        at = stop + 1
+    }
+    false
+}
+
+/// Appends what ends a stream that stopped without saying so.
+pub fn end(mut s: Stream, mut out: std.bytes.Bytes) {
+    close_all(mut s, mut out)
+    push_closing(mut s, mut out)
+    if s.stop_reason.len() > 0 { push_stop(mut out) }
+}
+
+/// Appends an error of the gateway's own as the end, for a connection that broke. `message` is what
+/// JavaScript's error says.
+pub fn fail_with(mut out: std.bytes.Bytes, message: str) {
+    out.push_str("event: error\ndata: ")
+    let text = std.bytes.Bytes.new()
+    gateway.js.push_str(mut text, "Streaming error: $message")
+    gateway.messages.push_error(mut out, "api_error", text, [])
+    out.push_str("\n\n")
+    push_stop(mut out)
+}
+
+/// Appends an answer that failed on the server's side, which a client that asked for a stream gets as one.
+pub fn push_failed(mut out: std.bytes.Bytes, error: [u8]) {
+    out.push_str("event: error\ndata: ")
+    out.push_bytes(error)
+    out.push_str("\n\n")
+    push_stop(mut out)
+}
+
+/// One line. True when it was the last.
+priv fn take(mut s: Stream, raw: [u8], mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) -> bool needs { std.sys.Random } {
+    let line = without_return(raw)
+    if line.len() == 0 {
+        s.is_error = false
+        return false
+    }
+    if std.bytes.starts_with(line, "event: ") {
+        s.is_error = std.bytes.eq(gateway.completion.trimmed(line[7..]), "error")
+        return false
+    }
+    if !std.bytes.starts_with(line, "data: ") { return false }
+    let data = gateway.completion.trimmed(line[6..])
+    if std.bytes.eq(data, "[DONE]") {
+        close_all(mut s, mut out)
+        push_closing(mut s, mut out)
+        push_stop(mut out)
+        return true
+    }
+    if data.len() == 0 { return false }
+    if !s.is_marked && gateway.value.may_hold_halves(data) {
+        s.is_marked = true
+        for call in mut s.calls {
+            gateway.halves.protect(mut call.name)
+            gateway.halves.protect(mut call.input)
+        }
+    }
+    let copy = if s.is_marked { gateway.halves.mark(data) } else { std.bytes.Bytes.new() }
+    let text: [u8] = if s.is_marked { copy } else { data }
+    let doc = std.json.Doc.parse_bytes_with(text, gateway.messages.JSON) catch { std.json.Bad { .. } => return false }
+    let from = out.len()
+    let is_over = chunk(mut s, doc.root(), mut entropy, mut out) catch {
+        gateway.messages.Fault { message, .. } => {
+            fail_with(mut out, message)
+            true
+        },
+    }
+    gateway.messages.settle(mut out, from, s.is_marked)
+    is_over
+}
+
+priv fn chunk(mut s: Stream, event: std.json.DocNode, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) -> bool needs { std.sys.Random } fails { gateway.messages.Fault } {
+    if s.is_error || is_error(event) {
+        let words = gateway.messages.words_of(event, false, s.is_marked)
+        out.push_str("event: error\ndata: ")
+        gateway.messages.push_error(mut out, words.kind, words.message, words.details)
+        out.push_str("\n\n")
+        push_stop(mut out)
+        return true
+    }
+    if event.is_null() { fail gateway.messages.no_property("metadata") }
+    if event.get("metadata") is .Some(metadata) && (metadata.is_object() || metadata.is_array()) { store(mut s.metadata, metadata, s.is_marked) }
+    if !s.has_begun && gateway.completion.is_truthy(event.get("id")) {
+        s.has_begun = true
+        begin(s, event, mut entropy, mut out)
+    }
+    if event.get("usage") is .Some(usage) && gateway.completion.is_truthy(.Some(usage)) {
+        s.usage.clear()
+        gateway.messages.push_usage(mut s.usage, usage)
+        gateway.messages.push_costs(mut s.usage, usage)
+        gateway.messages.settle(mut s.usage, 0, s.is_marked)
+    }
+    let .Some(choices) = event.get("choices") else { return false }
+    let .Some(choice) = gateway.messages.first_of(choices) else { return false }
+    let .Some(delta) = choice.get("delta") else { return false }
+    if !gateway.completion.is_truthy(.Some(delta)) { return false }
+    if gateway.completion.present(delta, "anthropic_safeguard_results") is .Some(verdicts) { store(mut s.safeguards, verdicts, s.is_marked) }
+    think(mut s, delta, mut out)?
+    search(mut s, delta, mut entropy, mut out)?
+    write(mut s, delta, mut out)
+    if delta.get("tool_calls") is .Some(calls) && gateway.completion.is_truthy(.Some(calls)) { call_tools(mut s, calls, mut out)? }
+    let finish = choice.get("finish_reason")
+    if gateway.completion.is_truthy(finish) {
+        s.stop_reason = gateway.messages.stop_reason(finish, s.refused).to_owned()
+        close_all(mut s, mut out)
+    }
+    false
+}
+
+priv fn store(mut into: std.bytes.Bytes, node: std.json.DocNode, is_marked: bool) {
+    into.clear()
+    gateway.completion.push_value(mut into, node)
+    gateway.messages.settle(mut into, 0, is_marked)
+}
+
+/// Whether an event without that name is an error all the same.
+priv fn is_error(event: std.json.DocNode) -> bool {
+    if gateway.messages.says(event, "type", "error") { return true }
+    let .Some(error) = event.get("error") else { return false }
+    (error.is_object() || error.is_array()) && !gateway.completion.is_truthy(event.get("choices")) && !gateway.completion.is_truthy(event.get("id"))
+}
+
+priv fn begin(s: Stream, event: std.json.DocNode, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } {
+    out.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":")
+    gateway.messages.push_message_id(mut out, event.get("id"), mut entropy)
+    out.push_str(",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
+    if gateway.completion.present(event, "model") is .Some(model) {
+        gateway.completion.push_value(mut out, model)
+    } else {
+        gateway.js.push_str(mut out, s.model)
+    }
+    out.push_str(",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":")
+    out.push_str(gateway.messages.NO_USAGE)
+    out.push_str("}}}\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Blocks
+// ---------------------------------------------------------------------------
+
+/// Opens the event that starts block `index`, up to its content.
+priv fn open_start(mut out: std.bytes.Bytes, index: u64) {
+    out.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":")
+    out.push_u64(index)
+    out.push_str(",\"content_block\":")
+}
+
+/// Opens an event with a piece of block `index`, up to its delta.
+priv fn open_delta(mut out: std.bytes.Bytes, index: u64) {
+    out.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+    out.push_u64(index)
+    out.push_str(",\"delta\":")
+}
+
+priv fn close(mut s: Stream, index: u64, mut out: std.bytes.Bytes) {
+    if index < s.blocks.len() { s.blocks[index].stopped = true }
+    out.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":")
+    out.push_u64(index)
+    out.push_str("}\n\n")
+}
+
+/// Notes another block and answers its index.
+priv fn add(mut s: Stream, stopped: bool = false) -> u64 {
+    s.blocks.push(Block { stopped })
+    s.blocks.len() - 1
+}
+
+priv fn close_all(mut s: Stream, mut out: std.bytes.Bytes) { for index in 0..s.blocks.len() { if !s.blocks[index].stopped { close(mut s, index, mut out) } } }
+
+/// Anthropic's blocks follow one another, so an open text ends before a search is told of.
+priv fn close_text(mut s: Stream, mut out: std.bytes.Bytes) {
+    if s.text is .Some(index) { close(mut s, index, mut out) }
+    s.text = .None
+}
+
+/// The block new text goes to, a new one when none is open.
+priv fn text_block(mut s: Stream, mut out: std.bytes.Bytes) -> u64 {
+    if s.text is .Some(index) { return index }
+    let index = add(mut s)
+    s.text = .Some(index)
+    open_start(mut out, index)
+    out.push_str("{\"type\":\"text\",\"text\":\"\"}}\n\n")
+    index
+}
+
+/// `message_delta`, once, as soon as it is known why the turn ended.
+priv fn push_closing(mut s: Stream, mut out: std.bytes.Bytes) {
+    if s.has_closed || s.stop_reason.len() == 0 { return }
+    s.has_closed = true
+    out.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"")
+    out.push_str(s.stop_reason)
+    out.push_str("\",\"stop_sequence\":null")
+    if !s.safeguards.is_empty() {
+        out.push_str(",\"safeguard_results\":")
+        out.push_bytes(s.safeguards)
+    }
+    out.push_str("},\"usage\":")
+    out.push_bytes(s.usage)
+    s.searches.push(mut out)
+    out.push_byte('}')
+    if !s.metadata.is_empty() {
+        out.push_str(",\"metadata\":")
+        out.push_bytes(s.metadata)
+    }
+    out.push_str("}\n\n")
+}
+
+priv fn push_stop(mut out: std.bytes.Bytes) { out.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n") }
+
+// ---------------------------------------------------------------------------
+// Thinking
+// ---------------------------------------------------------------------------
+
+priv fn think(mut s: Stream, delta: std.json.DocNode, mut out: std.bytes.Bytes) fails { gateway.messages.Fault } {
+    if gateway.messages.either(delta, "reasoning", "reasoning_content") is .Some(thought) && thought.is_str() && thought.len() > 0 {
+        let index = thinking_block(mut s, mut out)
+        push_thought(mut out, index, thought)
+    }
+    let .Some(details) = gateway.completion.present(delta, "reasoning_details") else { return }
+    if !details.is_array() { fail gateway.messages.Fault { message: "(delta.reasoning_details ?? []).flatMap is not a function", is_known: false } }
+    // One that cannot be read spoils all of them before the first is written.
+    let check = details.elems()
+    while check.next(details) is .Some(detail) { if detail.is_null() { fail gateway.messages.no_property("format") } }
+    let items = details.elems()
+    while items.next(details) is .Some(detail) {
+        let .Some(signed) = gateway.messages.signed_of(detail)? else { continue }
+        match signed {
+            .Redacted(data) => {
+                let index = add(mut s, true)
+                open_start(mut out, index)
+                out.push_str("{\"type\":\"redacted_thinking\",\"data\":")
+                gateway.messages.push_exposed(mut out, data)
+                out.push_str("}}\n\n")
+                close(mut s, index, mut out)
+            },
+            .Thinking { text, signature } => {
+                // A signed block without streamed text still has to reach the client.
+                let is_new = s.thinking is .None
+                let index = thinking_block(mut s, mut out)
+                if is_new && text is .Some(thought) && gateway.completion.is_truthy(text) { push_thought(mut out, index, thought) }
+                open_delta(mut out, index)
+                out.push_str("{\"type\":\"signature_delta\",\"signature\":")
+                gateway.messages.push_exposed(mut out, signature)
+                out.push_str("}}\n\n")
+                close(mut s, index, mut out)
+                s.thinking = .None
+            },
+        }
+    }
+}
+
+priv fn thinking_block(mut s: Stream, mut out: std.bytes.Bytes) -> u64 {
+    if s.thinking is .Some(index) { return index }
+    let index = add(mut s)
+    s.thinking = .Some(index)
+    open_start(mut out, index)
+    out.push_str("{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n")
+    index
+}
+
+priv fn push_thought(mut out: std.bytes.Bytes, index: u64, thought: std.json.DocNode) {
+    open_delta(mut out, index)
+    out.push_str("{\"type\":\"thinking_delta\",\"thinking\":")
+    gateway.completion.push_value(mut out, thought)
+    out.push_str("}}\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Searches
+// ---------------------------------------------------------------------------
+
+priv fn search(mut s: Stream, delta: std.json.DocNode, mut entropy: gateway.ids.Entropy, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { gateway.messages.Fault } {
+    let native = delta.get("anthropic_native_blocks")
+    if native is .Some(blocks) && blocks.is_array() && blocks.len() > 0 {
+        close_text(mut s, mut out)
+        let items = blocks.elems()
+        while items.next(blocks) is .Some(block) {
+            s.has_searched = true
+            if block.is_null() { fail gateway.messages.no_property("type") }
+            s.searches.add(block)
+            let index = add(mut s, true)
+            open_start(mut out, index)
+            gateway.completion.push_value(mut out, block)
+            out.push_str("}\n\n")
+            close(mut s, index, mut out)
+        }
+        return
+    }
+    if s.has_searched { return }
+    let .Some(annotations) = delta.get("annotations") else { return }
+    let results = gateway.messages.search_results(annotations, mut s.cited)
+    if results.is_empty() { return }
+    close_text(mut s, mut out)
+    let id = gateway.messages.search_id(mut entropy)
+    let called = add(mut s, true)
+    open_start(mut out, called)
+    out.push_str("{\"type\":\"server_tool_use\",\"id\":\"")
+    out.push_str(id)
+    out.push_str("\",\"name\":\"web_search\",\"input\":{}}}\n\n")
+    close(mut s, called, mut out)
+    let answered = add(mut s, true)
+    open_start(mut out, answered)
+    out.push_str("{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"")
+    out.push_str(id)
+    out.push_str("\",\"content\":")
+    out.push_bytes(results)
+    out.push_str("}}\n\n")
+    close(mut s, answered, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+priv fn write(mut s: Stream, delta: std.json.DocNode, mut out: std.bytes.Bytes) {
+    // Each text block of the provider has its own citations.
+    if delta.get("anthropic_text_block_start") is .Some(starts) && (starts.as_bool() ?? false) && s.text is .Some(index) && s.blocks[index].is_used {
+        close(mut s, index, mut out)
+        s.text = .None
+    }
+    if delta.get("anthropic_citation") is .Some(citation) && (citation.is_object() || citation.is_array()) {
+        let index = text_block(mut s, mut out)
+        open_delta(mut out, index)
+        out.push_str("{\"type\":\"citations_delta\",\"citation\":")
+        gateway.completion.push_value(mut out, citation)
+        out.push_str("}}\n\n")
+    }
+    let refusal = delta.get("refusal")
+    if refusal is .Some(words) && words.is_str() && words.len() > 0 { s.refused = true }
+    push_text(mut s, delta.get("content"), mut out)
+    push_text(mut s, refusal, mut out)
+}
+
+priv fn push_text(mut s: Stream, text: Option<std.json.DocNode>, mut out: std.bytes.Bytes) {
+    let .Some(node) = text else { return }
+    if !node.is_str() || node.len() == 0 { return }
+    let index = text_block(mut s, mut out)
+    s.blocks[index].is_used = true
+    open_delta(mut out, index)
+    out.push_str("{\"type\":\"text_delta\",\"text\":")
+    gateway.js.push_bytes(mut out, node.as_str_bytes() ?? [])
+    out.push_str("}}\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Tool calls
+// ---------------------------------------------------------------------------
+
+priv fn call_tools(mut s: Stream, calls: std.json.DocNode, mut out: std.bytes.Bytes) fails { gateway.messages.Fault } {
+    // The characters of a text have no index either.
+    if calls.is_str() { return }
+    if !calls.is_array() { fail gateway.messages.Fault { message: "delta.tool_calls is not iterable", is_known: false } }
+    let items = calls.elems()
+    while items.next(calls) is .Some(call) {
+        if call.is_null() { fail gateway.messages.no_property("index") }
+        let .Some(index) = call.get("index") else { continue }
+        call_tool(mut s, call, index, mut out)
+    }
+}
+
+priv fn call_tool(mut s: Stream, call: std.json.DocNode, index: std.json.DocNode, mut out: std.bytes.Bytes) {
+    let place = gateway.completion.printed(index)
+    let at = s.places.find(place) ?? s.calls.len()
+    if at == s.calls.len() {
+        s.places.put(place, at)
+        s.calls.push(Call { name: std.bytes.Bytes.new(), input: std.bytes.Bytes.new() })
+    }
+    let id = call.get("id")
+    let id_json = if gateway.completion.is_truthy(id) && id is .Some(node) { gateway.completion.printed(node) } else { "" }
+    let name: Option<std.json.DocNode> = .None
+    let arguments: Option<std.json.DocNode> = .None
+    if call.get("function") is .Some(function) {
+        name = gateway.completion.present(function, "name")
+        arguments = gateway.completion.present(function, "arguments")
+    }
+    // Some providers use an index again for another call, which has a new id and a name.
+    let before = s.calls[at].block
+    let known = s.calls[at].upstream_id.len() > 0
+    let is_reused = before is .Some(_) && id_json.len() > 0 && gateway.completion.is_truthy(name) && known && id_json != s.calls[at].upstream_id
+    if id_json.len() > 0 && (is_reused || before is .None || !known) { s.calls[at].upstream_id = id_json.clone() }
+    if before is .Some(block) && !is_reused {
+        if arguments is .Some(piece) && gateway.completion.is_truthy(arguments) {
+            open_delta(mut out, block)
+            out.push_str("{\"type\":\"input_json_delta\",\"partial_json\":")
+            gateway.completion.push_value(mut out, piece)
+            out.push_str("}}\n\n")
+        }
+        return
+    }
+    if is_reused || !s.calls[at].waits {
+        s.calls[at].waits = true
+        s.calls[at].name.clear()
+        s.calls[at].input.clear()
+        let own = std.bytes.Bytes.new()
+        own.push_str("\"tool_")
+        gateway.messages.push_as_text(mut own, .Some(index))
+        own.push_byte('"')
+        s.calls[at].id = own.into_str_lossy()
+    }
+    if id is .Some(node) && !node.is_null() { s.calls[at].id = gateway.completion.printed(node) }
+    if name is .Some(_) { gateway.messages.push_as_text(mut s.calls[at].name, name) }
+    if arguments is .Some(_) { gateway.messages.push_as_text(mut s.calls[at].input, arguments) }
+    if s.calls[at].name.is_empty() { return }
+    s.calls[at].waits = false
+    if before is .Some(old) && !s.blocks[old].stopped { close(mut s, old, mut out) }
+    let block = add(mut s)
+    s.calls[at].block = .Some(block)
+    open_start(mut out, block)
+    out.push_str("{\"type\":\"tool_use\",\"id\":")
+    out.push_str(s.calls[at].id)
+    out.push_str(",\"name\":\"")
+    out.push_bytes(s.calls[at].name)
+    out.push_str("\",\"input\":{}}}\n\n")
+    if s.calls[at].input.is_empty() { return }
+    open_delta(mut out, block)
+    out.push_str("{\"type\":\"input_json_delta\",\"partial_json\":\"")
+    out.push_bytes(s.calls[at].input)
+    out.push_str("\"}}\n\n")
+}

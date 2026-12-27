@@ -121,6 +121,11 @@ export class Monitor {
 		}
 	}
 
+	/** A new process can get the address an old one had, and its commands would count as those of the old one. */
+	forgetOwners() {
+		this.owners.clear();
+	}
+
 	take() {
 		const taken = this.commands;
 		this.commands = [];

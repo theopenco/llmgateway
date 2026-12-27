@@ -156,6 +156,10 @@ export function answerTraits(providerId, apiFormat) {
 		readsSources:
 			parse({ content: "a" }, { web_search: [{ link: "u" }] })
 				.webSearchCount === 1,
+		// They go to the client, and nobody else hears of them.
+		ignoresImages:
+			parse({ content: "a", images: [{ image_url: { url: "data:" } }] }).images
+				.length === 0 || undefined,
 	};
 }
 

@@ -1,0 +1,302 @@
+/// Models that exist for one request: one of an organization's own provider, or a catalogue model with the
+/// listings of carriers in it. They stand behind the catalogue's models of a reactor, with deployments, prices
+/// and all, so that everything after the choice of a name goes by the same positions. Only what looks
+/// through the whole catalogue has to pass them over, see [[gateway.types.Model.is_guest]].
+namespace gateway.guests
+
+/// Room for a guest: its place among the models and how many deployments fit.
+pub struct Room {
+    model: u64,
+    size: u64,
+    is_free: bool = false,
+}
+
+/// Rooms are made for this many deployments at least, so that they fit the next guest as well.
+priv const LEAST: u64 = 4
+
+/// Gives `model` a place for as long as flight `f` lasts, and says where it is.
+pub fn admit(mut r: gateway.server.Reactor, f: u64, move model: gateway.types.Model) -> u64 {
+    let room = room_for(mut r, model.providers.len())
+    r.flights[f].guests.push(room)
+    let at = r.guests[room].model
+    furnish(mut r, at, model)
+    at
+}
+
+/// Puts `model` in the place of the guest at `at`, which has as many deployments.
+pub fn furnish(mut r: gateway.server.Reactor, at: u64, move model: gateway.types.Model) {
+    let guest = model
+    guest.is_guest = true
+    let mappings = std.mem.take(mut guest.providers)
+    for mapping in mappings { guest.providers.push(gateway.route.choosable(mapping)) }
+    let first = r.offsets[at]
+    for i in 0..mappings.len() {
+        // Whoever had the room before may have left ways to other routes.
+        put(mut r, first + i, gateway.route.settle(r.catalogue, guest, mappings[i].clone()))
+    }
+    r.catalogue.models[at] = guest
+}
+
+/// Takes all deployments but the first out of the guest at `at`: from now on nothing that is asked about the model means them.
+pub fn leave_first(mut r: gateway.server.Reactor, at: u64) { if r.catalogue.models[at].is_guest { r.catalogue.models[at].providers.truncate(1) } }
+
+/// Puts `mapping` in the place of the first deployment of the guest at `at` and leaves the others.
+pub fn refit(mut r: gateway.server.Reactor, at: u64, move mapping: gateway.types.Mapping) {
+    let guest = r.catalogue.models[at].clone()
+    if guest.providers.is_empty() { return }
+    guest.providers[0] = gateway.route.choosable(mapping)
+    let first = r.offsets[at]
+    put(mut r, first, gateway.route.settle(r.catalogue, guest, mapping))
+    r.catalogue.models[at] = guest
+}
+
+/// One more deployment of a catalogue model.
+pub struct Added {
+    /// The other ways to it, see [[gateway.types.Route]].
+    pub searching: Option<gateway.types.Mapping> = .None,
+    pub elsewhere: Option<gateway.types.Mapping> = .None,
+    pub uncovered: Option<gateway.types.Mapping> = .None,
+    pub stored: Option<gateway.types.Mapping> = .None,
+    pub searched: Option<gateway.types.Mapping> = .None,
+    /// What the choice of a provider goes by.
+    pub shown: gateway.types.Mapping,
+    /// How it is called and billed.
+    pub used: gateway.types.Mapping,
+    /// What the caller and the log see of an organization's own provider, whose prices nobody else has.
+    pub label: Option<str> = .None,
+}
+
+/// Gives the catalogue model at `base` a second place for as long as flight `f` lasts, with `added` behind the
+/// deployments it has, and says where that is. The others keep their positions.
+pub fn extend(mut r: gateway.server.Reactor, f: u64, base: u64, move added: Vec<Added>) -> u64 {
+    let all: Vec<u64> = []
+    for i in 0..r.catalogue.models[base].providers.len() { all.push(i) }
+    compose(mut r, f, base, all, added)
+}
+
+/// The same with those deployments only whose places are in `keep`.
+pub fn compose(mut r: gateway.server.Reactor, f: u64, base: u64, keep: [u64], move added: Vec<Added>) -> u64 {
+    let known = keep.len()
+    let from = r.offsets[base]
+    // Every way there is may have one more for retries, see [[gateway.types.Route.unplaced]].
+    let twins: u64 = known + added.len()
+    for i in keep {
+        if r.whole[from + i] != from + i { twins += 2 }
+        if r.routes[from + i].searching is .Some(_) { twins += 2 }
+        if r.routes[from + i].elsewhere is .Some(_) { twins += 2 }
+        if r.routes[from + i].uncovered is .Some(_) { twins += 2 }
+    }
+    for one in added {
+        if one.used.whole is .Some(_) { twins += 2 }
+        if one.searching is .Some(_) { twins += 2 }
+        if one.elsewhere is .Some(_) { twins += 2 }
+        if one.uncovered is .Some(_) { twins += 2 }
+        if one.stored is .Some(_) { twins += 2 }
+        if one.searched is .Some(_) { twins += 2 }
+    }
+    let room = room_for(mut r, known + added.len() + twins)
+    r.flights[f].guests.push(room)
+    let at = r.guests[room].model
+    let first = r.offsets[at]
+    let guest = r.catalogue.models[base].clone()
+    guest.is_guest = true
+    guest.providers = []
+    for i in keep { guest.providers.push(r.catalogue.models[base].providers[i].clone()) }
+    for one in added {
+        guest.providers.push(gateway.route.choosable(one.shown))
+        // A price per request makes it one that costs something.
+        if one.label is .None && (std.num.parse_f64(one.shown.request_price ?? "0") ?? 1.0) > 0.0 { guest.free_of_charge = false }
+    }
+    if guest.catalogued is .None {
+        let named: Vec<str> = []
+        for mapping in r.catalogue.models[base].providers { if !gateway.choose.is_retired(mapping, r.now_ms) && !named.contains(mapping.provider_id) { named.push(mapping.provider_id.clone()) } }
+        guest.catalogued = .Some(named.len())
+    }
+    // The price of a listing replaces everything else its provider has of the model, so its region is only told where its keys
+    // have one.
+    let alone = guest.clone()
+    alone.providers = []
+    let next = first + known + added.len()
+    for place in 0..known {
+        let i = keep[place]
+        next = bring(mut r, from + i, first + place, first + place, next)
+        if r.whole[from + i] != from + i {
+            let (twin, here) = (r.whole[from + i], next)
+            next = bring(mut r, twin, here, first + place, here + 1)
+            r.whole[first + place] = here
+        }
+        if r.routes[from + i].searching is .Some(other) {
+            let here = next
+            next = bring(mut r, other, here, first + place, here + 1)
+            r.routes[first + place].searching = .Some(here)
+        }
+        if r.routes[from + i].elsewhere is .Some(other) {
+            let here = next
+            next = bring(mut r, other, here, first + place, here + 1)
+            r.routes[first + place].elsewhere = .Some(here)
+            r.routes[here].elsewhere = .Some(first + place)
+        }
+        if r.routes[from + i].uncovered is .Some(other) {
+            let here = next
+            next = bring(mut r, other, here, first + place, here + 1)
+            r.routes[first + place].uncovered = .Some(here)
+        }
+        share_ways(mut r, first + place)
+    }
+    for i in 0..added.len() {
+        let here = first + known + i
+        if added[i].label.clone() is .Some(label) {
+            put_own(mut r, here, guest.id, added[i].used.clone(), label)
+            continue
+        }
+        next = put_listed(mut r, alone, here, here, added[i].used.clone(), next)
+        if added[i].used.whole.clone() is .Some(traits) {
+            let twin = added[i].used.clone()
+            twin.wire = .Responses
+            twin.responses = .Some(traits)
+            twin.openai = .None
+            twin.search = twin.whole_search.clone()
+            let way = next
+            next = put_listed(mut r, alone, way, here, twin, way + 1)
+            r.whole[here] = way
+        }
+        if added[i].searching.clone() is .Some(other) {
+            let way = next
+            next = put_listed(mut r, alone, way, here, other, way + 1)
+            r.routes[here].searching = .Some(way)
+            if added[i].searched.clone() is .Some(later) {
+                let then = next
+                next = put_listed(mut r, alone, then, here, later, then + 1)
+                r.routes[way].searched = .Some(then)
+            }
+        }
+        if added[i].stored.clone() is .Some(other) {
+            let way = next
+            next = put_listed(mut r, alone, way, here, other, way + 1)
+            r.routes[here].stored = .Some(way)
+        }
+        if added[i].elsewhere.clone() is .Some(other) {
+            let way = next
+            next = put_listed(mut r, alone, way, here, other, way + 1)
+            r.routes[here].elsewhere = .Some(way)
+            r.routes[way].elsewhere = .Some(here)
+        }
+        if added[i].uncovered.clone() is .Some(other) {
+            let way = next
+            next = put_listed(mut r, alone, way, here, other, way + 1)
+            r.routes[here].uncovered = .Some(way)
+        }
+        share_ways(mut r, here)
+    }
+    r.catalogue.models[at] = guest
+    at
+}
+
+/// All places of the ways to the deployment at `place` of the routes.
+pub fn ways(r: gateway.server.Reactor, place: u64) -> Vec<u64> {
+    let found: Vec<u64> = [place]
+    let next: u64 = 0
+    while next < found.len() {
+        let at = found[next]
+        next += 1
+        let route = r.routes[at]
+        let whole: Option<u64> = .Some(r.whole[at])
+        for other in [whole, route.searching, route.elsewhere, route.uncovered, route.stored, route.searched, route.unplaced] {
+            if other is .Some(way) && !found.contains(way) { found.push(way) }
+        }
+    }
+    found
+}
+
+/// A retry can search and change the API like a first attempt.
+priv fn share_ways(mut r: gateway.server.Reactor, at: u64) {
+    let .Some(other) = r.routes[at].unplaced else { return }
+    r.routes[other].searching = r.routes[at].searching
+    r.routes[other].elsewhere = r.routes[at].elsewhere
+    r.routes[other].stored = r.routes[at].stored
+}
+
+/// Copies a way to a deployment with the one for retries, which goes to `next`. Says which place is free then.
+priv fn bring(mut r: gateway.server.Reactor, from: u64, to: u64, whole: u64, next: u64) -> u64 {
+    copy(mut r, from, to, whole)
+    let .Some(other) = r.routes[from].unplaced else { return next }
+    copy(mut r, other, next, whole)
+    r.routes[to].unplaced = .Some(next)
+    next + 1
+}
+
+/// Puts in what a carrier lists, which is billed at its own price wherever it runs, and like [[bring]] the way for retries.
+priv fn put_listed(mut r: gateway.server.Reactor, alone: gateway.types.Model, at: u64, whole: u64, move used: gateway.types.Mapping, next: u64) -> u64 {
+    let has_place = used.location is .Some(_)
+    let is_unpriced = used.is_stray && used.prices is .None
+    put(mut r, at, gateway.route.settle(r.catalogue, alone, used))
+    r.unbilled[at] = is_unpriced
+    r.whole[at] = whole
+    if has_place || r.routes[at].location is .None { return next }
+    copy(mut r, at, next, whole)
+    r.routes[next].location = .None
+    r.routes[next].label = "${r.routes[next].provider_id}/${r.routes[next].model.id}"
+    r.routes[at].unplaced = .Some(next)
+    next + 1
+}
+
+/// Has the deployment at `place` of the guest `model` called as `used` says, shown as `label` and not billed.
+pub fn recast(mut r: gateway.server.Reactor, model: u64, place: u64, move used: gateway.types.Mapping, label: str) {
+    let at = r.offsets[model] + place
+    let id: str = r.catalogue.models[model].id.clone()
+    put_own(mut r, at, id, used, label)
+    r.unbilled[at] = true
+}
+
+priv fn put_own(mut r: gateway.server.Reactor, at: u64, id: str, move used: gateway.types.Mapping, label: str) {
+    let own = gateway.types.Model { id: id.clone(), name: id.clone(), family: "custom", native: true }
+    put(mut r, at, gateway.route.settle(r.catalogue, own, used))
+    r.routes[at].label = label.clone()
+}
+
+priv fn copy(mut r: gateway.server.Reactor, from: u64, to: u64, whole: u64) {
+    r.routes[to] = r.routes[from].clone()
+    // These would lead back to the catalogue. Whoever copies puts in those of the guest.
+    r.routes[to].searching = .None
+    r.routes[to].elsewhere = .None
+    r.routes[to].uncovered = .None
+    r.routes[to].stored = .None
+    r.routes[to].searched = .None
+    r.routes[to].unplaced = .None
+    r.prices[to] = r.prices[from].clone()
+    r.unbilled[to] = r.unbilled[from]
+    r.whole[to] = whole
+}
+
+priv fn put(mut r: gateway.server.Reactor, at: u64, move settled: gateway.route.Settled) {
+    r.unbilled[at] = settled.unbilled
+    r.prices[at] = settled.prices.clone() ?? gateway.costs.Prices.none()
+    r.routes[at] = settled.route.clone()
+    r.whole[at] = at
+}
+
+priv fn room_for(mut r: gateway.server.Reactor, size: u64) -> u64 {
+    for i in 0..r.guests.len() {
+        if r.guests[i].is_free && r.guests[i].size >= size {
+            r.guests[i].is_free = false
+            return i
+        }
+    }
+    let wide = std.num.max(size, LEAST)
+    let nobody = gateway.types.Model { id: "", name: "", family: "", is_guest: true }
+    let nothing = gateway.types.Mapping { provider_id: "", external_id: "" }
+    r.offsets.push(r.routes.len())
+    for _ in 0..wide {
+        let settled = gateway.route.settle(r.catalogue, nobody, nothing.clone())
+        r.routes.push(settled.route.clone())
+        r.prices.push(gateway.costs.Prices.none())
+        r.unbilled.push(true)
+        r.whole.push(r.whole.len())
+    }
+    r.catalogue.models.push(nobody)
+    r.guests.push(Room { model: r.catalogue.models.len() - 1, size: wide })
+    r.guests.len() - 1
+}
+
+/// The flight is over: its guests leave.
+pub fn release(mut r: gateway.server.Reactor, rooms: [u64]) { for room in rooms { r.guests[room].is_free = true } }

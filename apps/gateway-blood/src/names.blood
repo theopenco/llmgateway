@@ -2,21 +2,6 @@
 /// (apps/gateway/src/chat/tools) and of the region check in chat.ts.
 namespace gateway.names
 
-/// Why a request goes to the TypeScript gateway.
-@derive(Copy, Eq, Show)
-pub enum Why {
-    /// `dynamic/<name>`.
-    DynamicRoute
-    /// `smart` or `custom`.
-    GatewayModel
-    /// The prefix is not a catalogue provider.
-    CustomProvider
-    /// The region belongs to other providers of the model only.
-    OtherRegion
-    /// The model does more than text.
-    NotText
-}
-
 /// A model of the catalogue and what else the name says.
 pub struct Target {
     pub model: view gateway.types.Model,
@@ -27,19 +12,33 @@ pub struct Target {
     pub alias: Option<view str>,
 }
 
-/// Every answer but `Defer(CustomProvider)` is right only if the lookup for Airside listings
+/// Every answer but `Stranger` is right only if the lookup for Airside listings
 /// (`queries.airside_listings`) found none.
 pub enum Named {
     Model(Target)
+    /// The provider serves the model, but only others do in the region: it is asked all the same, see [[gateway.strays]].
+    Astray(Target)
     /// `auto`: the model is chosen by [[gateway.choose.auto_models]].
     Auto(view gateway.types.Model)
+    /// `smart`: the organization has a list of its own, see [[gateway.smart_chat]].
+    Smart(view gateway.types.Model)
+    /// `dynamic/<name>`: a graph of the project says where it goes. Until then it is a request for `auto`, whose model this is.
+    Route { model: view gateway.types.Model, name: str }
     Refuse(gateway.auth.Refusal)
-    Defer(Why)
+    /// No deployment of the model is in the region that was named.
+    NoRegion { model: str, refusal: gateway.auth.Refusal }
+    /// The catalogue has no provider of that name, so it is one of an organization's own, see [[gateway.custom]].
+    Stranger
 }
 
 pub fn resolve(catalogue: gateway.catalogue.Catalogue, input: str, now_ms: i64) -> Named from { catalogue, input } {
-    if input.starts_with("dynamic/") { return .Defer(.DynamicRoute) }
-    if input == "smart" || input == "custom" { return .Defer(.GatewayModel) }
+    if input.starts_with(gateway.dynamic.PREFIX) {
+        let name: view str = input[gateway.dynamic.PREFIX.len()..]
+        if !gateway.dynamic.is_route_name(name) { return refuse(400, "Invalid dynamic route name \"$name\"") }
+        let .Some(model) = catalogue.model("auto") else { return refuse(400, "Requested model auto not supported") }
+        return .Route { model, name: name.to_owned() }
+    }
+    if input == PLACEHOLDER && catalogue.model(input) is .Some(model) { return .Model(placeholder(model)) }
     let slash = input.find("/") catch { NotFound { .. } => return resolve_bare(catalogue, input, now_ms) }
     let provider: view str = input[..slash]
     let rest: view str = input[(slash + 1)..]
@@ -47,7 +46,7 @@ pub fn resolve(catalogue: gateway.catalogue.Catalogue, input: str, now_ms: i64) 
         let example: str = if rest.contains("/") { rest.to_owned() } else { "my-provider/model-name" }
         return refuse(400, "Invalid model \"$input\". Address a custom provider by its configured name, e.g. \"$example\".")
     }
-    if catalogue.provider(provider).is_none() { return .Defer(.CustomProvider) }
+    if catalogue.provider(provider).is_none() { return .Stranger }
     let colon = last_colon(rest)
     let name: view str = rest[..(colon ?? rest.len())]
     let location: view str = if colon is .Some(at) { rest[(at + 1)..] } else { "" }
@@ -64,45 +63,69 @@ pub fn resolve(catalogue: gateway.catalogue.Catalogue, input: str, now_ms: i64) 
         }
     }
     if !served { return refuse(400, "Provider $provider does not support model $name") }
-    if model.id == "smart" || model.id == "custom" { return .Defer(.GatewayModel) }
-    if !active { return retired(catalogue, model) }
-    if !served_now {
-        return refuse(410, "Provider $provider no longer serves model ${model.id}: the mapping has been deactivated. Request \"${model.id}\" without a provider prefix to route to an active provider.")
-    }
+    if !active { return refuse(410, retired(catalogue, model, .Some(provider.to_owned()))) }
+    if !served_now { return .Refuse(no_longer_served(catalogue, model.id, provider, true)) }
+    let own = location.is_empty()
     if !location.is_empty() {
-        let own = false
         let any = false
         for mapping in model.providers {
             if (mapping.location ?? "") != location || gateway.choose.is_retired(mapping, now_ms) { continue }
             any = true
             own = own || mapping.provider_id == provider
         }
-        if !any { return refuse(400, "Region '$location' is not available for model ${model.id}") }
-        if !own { return .Defer(.OtherRegion) }
+        if !any {
+            return .NoRegion { model: model.id.clone(), refusal: gateway.auth.Refusal { status: 400, message: "Region '$location' is not available for model ${model.id}" } }
+        }
     }
     if model.id == "auto" { return .Auto(model) }
+    if model.id == "smart" { return .Smart(model) }
+    if model.id == PLACEHOLDER { return .Model(placeholder(model)) }
     let target = Target {
         model,
         provider: .Some(provider),
         location: if location.is_empty() { .None } else { .Some(location) },
         alias: if name != model.id && catalogue.is_alias_of(name, model.id) { .Some(name) } else { .None },
     }
-    checked(target, now_ms)
+    if own { return checked(target, name) }
+    match checked(target, name) {
+        .Model(found) => .Astray(found),
+        other => other,
+    }
+}
+
+/// The catalogue's stand-in for the models of organizations' own providers. Whoever asks for it by this name goes all the
+/// way to the search for a key, where there is none.
+pub const PLACEHOLDER: str = "custom"
+
+priv fn placeholder(model: view gateway.types.Model) -> Target from { model } {
+    Target { model, provider: .Some("llmgateway"), location: .None, alias: .None }
 }
 
 priv fn resolve_bare(catalogue: gateway.catalogue.Catalogue, input: str, now_ms: i64) -> Named from { catalogue, input } {
     let .Some(model) = find_model(catalogue, input) else { return refuse(400, "Requested model $input not supported") }
     if model.id == "auto" { return .Auto(model) }
+    if model.id == "smart" { return .Smart(model) }
     let active = false
     for mapping in model.providers { active = active || !gateway.choose.is_retired(mapping, now_ms) }
-    if !active { return retired(catalogue, model) }
-    checked(Target { model, provider: .None, location: .None, alias: if input != model.id { .Some(input) } else { .None } }, now_ms)
+    if !active { return refuse(410, retired(catalogue, model, .None)) }
+    checked(Target { model, provider: .None, location: .None, alias: if input != model.id { .Some(input) } else { .None } }, input)
 }
 
-/// Routing has to know every active deployment of the model.
-priv fn checked(move target: Target, now_ms: i64) -> Named from { target } {
-    for mapping in target.model.providers { if mapping.routing.is_none() && !gateway.choose.is_retired(mapping, now_ms) { return .Defer(.NotText) } }
+/// A model that writes neither text nor pictures is told where it belongs, by the `name` the caller gave it.
+priv fn checked(move target: Target, name: str) -> Named from { target } {
+    if target.model.refuses_chat is .Some(words) { return refuse(400, words.replace("{model}", name)) }
     .Model(target)
+}
+
+/// The answer to a request without the picture the model works on.
+pub fn no_picture(name: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status: 400, message: "Model $name requires at least one image input. Please include an image in your request." } }
+
+/// The alias of the model `id` that a request for `input` used (`getRequestedModelAlias`).
+pub fn alias_in(catalogue: gateway.catalogue.Catalogue, input: str, id: str) -> Option<view str> from { input } {
+    let slash = input.find("/") catch { NotFound { .. } => return if input != id && catalogue.is_alias_of(input, id) { .Some(input) } else { .None } }
+    let rest: view str = input[(slash + 1)..]
+    let name: view str = rest[..(last_colon(rest) ?? rest.len())]
+    if name != id && catalogue.is_alias_of(name, id) { .Some(name) } else { .None }
 }
 
 /// The model with this id or, for names such as `<model>-latest`, the one the alias stands for now.
@@ -122,11 +145,48 @@ priv fn last_colon(text: str) -> Option<u64> {
 
 priv fn refuse(status: u16, move message: str) -> Named from {} { .Refuse(gateway.auth.Refusal { status, message }) }
 
-priv fn retired(catalogue: gateway.catalogue.Catalogue, model: gateway.types.Model) -> Named from {} {
-    let message = "Model ${model.id} has been deactivated and is no longer available"
-    let latest = "${model.id}-latest"
-    if catalogue.virtual_target(latest).is_some() {
-        message.push(". Use \"$latest\" instead, which always points to the newest version.")
+/// `replacementAdvice`: what to ask for instead of a retired mapping, in the form the caller used.
+priv fn replacement(model: gateway.types.Model, provider: Option<str>) -> Option<str> {
+    for mapping in model.providers {
+        let .Some(other) = mapping.replaced_by else { continue }
+        if other.is_empty() { continue }
+        let .Some(name) = provider else { return .Some(other.clone()) }
+        if name == mapping.provider_id { return .Some("$name/$other") }
     }
-    refuse(410, message)
+    .None
+}
+
+/// The refusal of a model nobody serves any more, for a request that did not name it itself. It leaves a log row.
+pub fn logged_retired(catalogue: gateway.catalogue.Catalogue, id: str) -> gateway.auth.Refusal {
+    let message: str = if catalogue.model(id) is .Some(model) { retired(catalogue, model, .None) } else { "" }
+    gateway.auth.Refusal { status: 410, message, logged: .Some(gateway.auth.Logged { status_text: "Gone", cause: "model_deactivated" }) }
+}
+
+/// The refusal of a provider that was named and does not serve the model any more (`deactivatedProviderPinError`).
+pub fn no_longer_served(catalogue: gateway.catalogue.Catalogue, id: str, provider: str, others: bool) -> gateway.auth.Refusal {
+    let advice = if catalogue.model(id) is .Some(model) && replacement(model, .Some(provider.clone())) is .Some(other) {
+        let older = if others { " The older model \"$id\" is still available from another provider when requested without a provider prefix." } else { "" }
+        " Use \"$other\" instead.$older"
+    } else if others {
+        " Request \"$id\" without a provider prefix to route to an active provider."
+    } else {
+        latest_advice(catalogue, id)
+    }
+    gateway.auth.Refusal { status: 410, message: "Provider $provider no longer serves model $id: the mapping has been deactivated.$advice" }
+}
+
+/// The words for a model nobody serves any more.
+priv fn retired(catalogue: gateway.catalogue.Catalogue, model: gateway.types.Model, provider: Option<str>) -> str { retired_as(catalogue, model.id, model, provider) }
+
+/// The same for a model asked for as `name` (`deactivatedModelError`).
+pub fn retired_as(catalogue: gateway.catalogue.Catalogue, name: str, model: gateway.types.Model, provider: Option<str>) -> str {
+    let advice = if replacement(model, provider) is .Some(other) { " Use \"$other\" instead." } else { latest_advice(catalogue, model.id) }
+    "Model $name has been deactivated and is no longer available${if advice.is_empty() { "" } else { ".$advice" }}"
+}
+
+/// `latestAliasAdvice`.
+priv fn latest_advice(catalogue: gateway.catalogue.Catalogue, id: str) -> str {
+    let latest = "$id-latest"
+    if catalogue.virtual_target(latest).is_none() { return "" }
+    " Use \"$latest\" instead, which always points to the newest version."
 }

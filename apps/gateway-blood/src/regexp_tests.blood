@@ -1,0 +1,48 @@
+/// Regular expressions against V8, as golden/safety/regexp.mjs recorded it in testdata/regexp.json.
+namespace gateway.regexp_tests
+
+priv fn flags_of(text: str) -> gateway.regexp.Flags {
+    gateway.regexp.Flags { ignores_case: text.contains("i"), by_line: text.contains("m"), dot_is_all: text.contains("s") }
+}
+
+priv fn item(value: gateway.value.Value, at: u64) -> str {
+    if value is .List(items) && items.get_view(at) is .Some(found) && found is .Text(text) { text.clone() } else { "" }
+}
+
+test "patterns match what they match in V8" {
+    provide { std.sys.Host } {
+        let folds = gateway.regexp.Folds.new()
+        let machine = gateway.regexp.Machine.new()
+        let .List(cases) = gateway.value.parse(std.sys.Fs.read("testdata/regexp.json")?)? else { fail std.Malformed { at: 0 } }
+        let wrong: Vec<str> = []
+        for one in cases {
+            let pattern = item(one, 0)
+            let flags = item(one, 1)
+            let subject = gateway.regexp.units(item(one, 2))
+            let want = if one is .List(items) { gateway.value.to_json(items[3]).into_str_lossy() } else { "" }
+            let got = "null"
+            let compiled = try gateway.regexp.compile(pattern, flags_of(flags), folds)
+            if compiled is .Ok(re) {
+                got = "["
+                let from: u64 = 0
+                let count: u64 = 0
+                while count < 6 && from <= subject.len() && re.find(subject, from, mut machine)? {
+                    if count > 0 { got.push(",") }
+                    got.push("[")
+                    for group in 0..re.group_count() {
+                        if group > 0 { got.push(",") }
+                        got.push(if machine.span(group) is .Some((start, end)) { "$start,$end" } else { "-1,-1" })
+                    }
+                    got.push("]")
+                    count += 1
+                    let (start, end) = machine.span() ?? (0, 0)
+                    from = if end == start { end + 1 } else { end }
+                }
+                got.push("]")
+            }
+            if got != want { wrong.push("/$pattern/$flags on ${item(one, 2)}: $got, not $want") }
+        }
+        assert cases.len() > 1000
+        std.test.assert_eq_str("${wrong.len()} differ", std.text.join(wrong, "\n"), "")
+    }
+}

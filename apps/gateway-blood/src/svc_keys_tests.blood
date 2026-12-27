@@ -1,0 +1,572 @@
+/// Checks gateway.svc_keys against testdata/services-keys.json: the scenarios of golden/services/keys.mjs, step by step. The
+/// test stands in for Redis: it hands out the recorded replies, and what it was asked has to be what TypeScript asked.
+namespace gateway.svc_keys_tests
+
+priv struct Broken {}
+
+priv fn field(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(name) else { fail Broken {} }
+    found
+}
+
+priv fn maybe(node: std.json.DocNode, name: str) -> Option<str> { if node.get(name) is .Some(value) { value.as_str() } else { .None } }
+
+priv fn text(node: std.json.DocNode, name: str) -> str { maybe(node, name) ?? "" }
+
+priv fn flag(node: std.json.DocNode, name: str) -> bool { if node.get(name) is .Some(value) { value.as_bool() ?? false } else { false } }
+
+priv fn count(node: std.json.DocNode, name: str) -> u64 { if node.get(name) is .Some(value) { value.as_u64() ?? 0 } else { 0 } }
+
+priv fn json(node: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_node(mut out, node)
+    out.into_str_lossy()
+}
+
+priv fn strings(node: Option<std.json.DocNode>) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(list) = node else { return found }
+    for i in 0..list.len() { if list.at(i) is .Some(item) { found.push(item.as_str() ?? json(item)) } }
+    found
+}
+
+// Redis
+
+/// Times in what is recorded are around this one.
+priv struct Epoch { recorded: i64, began: i64 }
+
+/// `text` with every time moved by what `change` makes of it.
+priv fn moved(text: str, change: i64 -> str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = at
+        while end < bytes.len() && bytes[end] >= '0' && bytes[end] <= '9' { end += 1 }
+        if end == at {
+            out.push_byte(bytes[at])
+            at += 1
+            continue
+        }
+        // Digits in the middle of a hash are none.
+        let stands_alone = (at == 0 || !is_letter(bytes[at - 1])) && (end == bytes.len() || !is_letter(bytes[end]))
+        if end - at == 13 && stands_alone { out.push_str(change(std.num.parse_i64(text[at..end]) ?? 0)) } else { out.push_bytes(bytes[at..end]) }
+        at = end
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' }
+
+/// A command as it is compared: times by their distance from `now`, no random ids, no order of the clock's.
+priv fn plain(args: Vec<str>, now: i64) -> str {
+    let out = ""
+    for i in 0..args.len() {
+        if i > 0 { out.push(" ") }
+        let arg = args[i].clone()
+        if args[0] == "hincrby" && i == 2 {
+            out.push("<bucket>")
+        } else if is_uuid(arg) || (args[0] == "zadd" && i == 3 && arg.len() == 50 && is_uuid(arg[14..].clone())) {
+            out.push("<id>")
+        } else {
+            out.push(moved(arg, { at =>
+                let steps = (at - now + (if at >= now { 10_000 } else { -10_000 })) / 20_000
+                "<now${steps * 20}s>"
+            }))
+        }
+    }
+    out
+}
+
+priv fn is_uuid(text: str) -> bool {
+    let bytes: [u8] = text
+    bytes.len() == 36 && bytes[8] == '-' && bytes[13] == '-' && bytes[18] == '-' && bytes[23] == '-'
+}
+
+/// What the stand-in knows: the rows of the cached queries by key, what they are called, and the replies in their order.
+priv struct Script {
+    keys: Vec<str>,
+    names: Vec<str>,
+    entries: Vec<str>,
+    replies: Vec<str>,
+    texts: Vec<str>,
+    now: i64,
+}
+
+/// A reply in the words of Redis.
+priv fn reply_of(node: std.json.DocNode, epoch: Epoch) -> str {
+    if node.is_null() { return "$$-1\r\n" }
+    if node.as_i64() is .Some(n) && node.is_number() { return ":$n\r\n" }
+    if node.is_array() {
+        let out = "*${node.len()}\r\n"
+        for i in 0..node.len() { if node.at(i) is .Some(item) { out.push(reply_of(item, epoch)) } }
+        return out
+    }
+    let said = node.as_str() ?? ""
+    if said == "error" { return "-ERR away\r\n" }
+    let shifted = moved(said, { at => "${at - epoch.recorded + epoch.began}" })
+    "$$${shifted.len()}\r\n$shifted\r\n"
+}
+
+/// Answers the desk until it says goodbye. Gives back what was asked, with a line of its own before each step.
+priv fn serve(listener: std.os.Fd, script: Script) -> Vec<str> needs { std.sys.Net } {
+    let log: Vec<str> = []
+    let taken = try std.sys.Net.accept(listener)
+    let .Ok(fd) = taken else { return ["nobody came"] }
+    let rx = std.bytes.Bytes.new()
+    let decoder = redis.Decoder.new()
+    let tape = redis.RespTape.new()
+    let next: u64 = 0
+    let is_over = false
+    while !is_over {
+        let got = std.sys.Net.recv(fd, mut rx) ?? 0
+        if got == 0 { break }
+        let at: u64 = 0
+        let tx = ""
+        while !is_over {
+            let decoded = try decoder.decode_tape(rx, mut at, mut tape)
+            let .Ok(.Complete(top)) = decoded else { break }
+            let args: Vec<str> = []
+            let child = top + 1
+            for _i in 0..tape.node(top).a() {
+                args.push(std.text.from_utf8_lossy(tape.bytes_of(child)))
+                child = tape.next_sibling(child)
+            }
+            tape.clear()
+            let command = args[0].clone()
+            let key: str = args.get_cloned(1) ?? ""
+            let known = script.keys.find_index { name => name == key }
+            if command == "quit" {
+                is_over = true
+                tx.push("+OK\r\n")
+            } else if command == "echo" {
+                log.push(key)
+                tx.push("+OK\r\n")
+            } else if (command == "mget" || command == "get") && known is .Some(i) {
+                // The caps of a provider take two queries, which TypeScript makes under one name.
+                let is_second = script.names[i].contains("rateLimit:") && log.get_cloned(std.num.max(log.len(), 1) - 1) == .Some(script.names[i].clone())
+                if !is_second { log.push(script.names[i].clone()) }
+                let entry = script.entries[i]
+                if command == "mget" { tx.push("*${args.len() - 1}\r\n") }
+                tx.push("$$${entry.len()}\r\n$entry\r\n")
+                if command == "mget" { for _i in 2..args.len() { tx.push("$$-1\r\n") } }
+            } else if key.contains("swr:") || key.starts_with("drizzle:") {
+                tx.push(if std.text.ascii_lower_str(command) == "get" { "$$-1\r\n" } else { "+OK\r\n" })
+            } else {
+                if command == "eval" { for i in 0..script.texts.len() { if script.texts[i] == key { args[1] = "script $i" } } }
+                log.push(plain(args, script.now))
+                tx.push(script.replies.get_cloned(next) ?? "$$-1\r\n")
+                next += 1
+            }
+        }
+        rx.consume(at)
+        std.sys.Net.send(fd, std.bytes.of_str(tx)) ?? ()
+    }
+    std.sys.Net.close_quiet(move fd)
+    log
+}
+
+// Scenarios
+
+/// Rows as the cache holds them: every column, those that are left out with their default.
+priv fn entry_of(rows: std.json.DocNode, epoch: Epoch) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"timestamp\":${epoch.began},\"data\":[")
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at(i) else { continue }
+        out.push_str(if i > 0 { ",[" } else { "[" })
+        let first = true
+        for column in gateway.queries.PROVIDER_KEY_COLUMNS {
+            if !first { out.push_byte(',') }
+            first = false
+            if row.get(column) is .Some(value) {
+                gateway.js.push_node(mut out, value)
+            } else {
+                out.push_str(match column {
+                    "managed" | "dedicated_fallback" | "forward_cache_control" => "false",
+                    "forward_safety_identifier" => "true",
+                    "variant" => "\"default\"",
+                    "traffic_scope" => "\"all\"",
+                    "rate_limit_mode" => "\"strict\"",
+                    "selection_strategy" => "\"ordered\"",
+                    _ => "null",
+                })
+            }
+        }
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn cap_of(rule: Option<std.json.DocNode>, name: str) -> str { if rule is .Some(caps) && caps.get(name) is .Some(value) { json(value) } else { "null" } }
+
+priv fn script_of(root: std.json.DocNode, scenario: std.json.DocNode, epoch: Epoch) -> Script fails { Broken } {
+    let provider = text(scenario, "provider")
+    let organization = text(root, "organization")
+    let model = text(root, "model")
+    let script = Script { keys: [], names: [], entries: [], replies: [], texts: strings(root.get("scripts")), now: epoch.began }
+    let rule = scenario.get("rule")
+    let limits = if rule is .Some(caps) {
+        "{\"timestamp\":${epoch.began},\"data\":[[\"r\",\"$organization\",\"$provider\",\"$model\",${cap_of(rule, "rpm")},${cap_of(rule, "rpd")},${cap_of(rule, "tpm")},${cap_of(rule, "tpd")},\"organization\",\"${text(caps, "mode")}\"]]}"
+    } else {
+        "{\"timestamp\":${epoch.began},\"data\":[]}"
+    }
+    let setting = "[]"
+    if scenario.get("setting") is .Some(value) {
+        // The column holds text.
+        let text = std.bytes.Bytes.new()
+        gateway.js.push_str(mut text, json(value))
+        setting = "[[${text.into_str_lossy()}]]"
+    }
+    let pairs = [
+        (gateway.queries.managed_provider_keys(provider), entry_of(field(scenario, "managed")?, epoch)),
+        (gateway.queries.provider_keys(organization, provider), entry_of(field(scenario, "own")?, epoch)),
+        (gateway.queries.custom_provider_keys(organization, "mine"), entry_of(field(scenario, "custom")?, epoch)),
+        (gateway.queries.rate_limits(organization, provider, model), limits),
+        (gateway.queries.provider_draft(organization, provider, model), "{\"timestamp\":${epoch.began},\"data\":[]}"),
+        (gateway.queries.content_filter_setting(), "{\"timestamp\":${epoch.began},\"data\":$setting}"),
+    ]
+    for (query, entry) in pairs {
+        script.keys.push(gateway.queries.cache_key(query, ""))
+        script.names.push("rows ${query.coalesce}")
+        script.entries.push(entry.clone())
+    }
+    let requests = field(scenario, "requests")?
+    for i in 0..requests.len() {
+        let .Some(steps) = requests.at(i) else { continue }
+        for j in 0..steps.len() {
+            let .Some(step) = steps.at(j) else { continue }
+            let log = field(step, "log")?
+            for k in 0..log.len() { if log.at(k) is .Some(exchange) && exchange.at(1) is .Some(reply) { script.replies.push(reply_of(reply, epoch)) } }
+        }
+    }
+    script
+}
+
+priv fn settings(root: std.json.DocNode, scenario: std.json.DocNode, port: u16) -> gateway.config.Config {
+    let environment = gateway.credentials.Environment.new()
+    if scenario.get("env") is .Some(env) { for (name, value) in gateway.credentials.entries(env) { environment.add(name, value) } }
+    gateway.config.Config {
+        log_queue: "log_queue_test",
+        catalogue_path: "",
+        plain_timeout_ms: 5_000,
+        streaming_timeout_ms: 5_000,
+        limits: gateway.limits.settings { _ => .None },
+        environment,
+        same_key_retries: 1,
+        redis: gateway.config.RedisConfig { host: "127.0.0.1", port },
+        hash_secrets: [text(root, "secret")],
+        base_urls: true,
+    }
+}
+
+priv fn catalogue(root: std.json.DocNode) -> gateway.catalogue.Catalogue fails { Broken, gateway.catalogue.Invalid } {
+    let providers: Vec<gateway.types.Provider> = []
+    let list = field(root, "providers")?
+    for i in 0..list.len() {
+        let .Some(item) = list.at(i) else { continue }
+        providers.push(gateway.types.Provider {
+            id: text(item, "id"),
+            name: "",
+            credentials: .Some(gateway.endpoint.parse_access(field(item, "credentials")?)?),
+            call: gateway.calls.Call { base_url: maybe(item, "baseUrl") },
+        })
+    }
+    gateway.catalogue.Catalogue.of([], move providers, [])
+}
+
+// Steps
+
+priv fn variant(step: std.json.DocNode) -> gateway.credentials.Variant { if text(step, "variant") == "enterprise" { .Enterprise } else { .Default } }
+
+priv fn exemption(step: std.json.DocNode) -> gateway.svc_keys.Exemption { gateway.svc_keys.Exemption { in_session: flag(step, "inSession"), named: flag(step, "named") } }
+
+priv fn numbers(node: Option<std.json.DocNode>) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let .Some(list) = node else { return found }
+    for i in 0..list.len() { if list.at(i) is .Some(item) { found.push(item.as_u64() ?? 0) } }
+    found
+}
+
+priv fn options(step: std.json.DocNode) -> gateway.svc_keys.Options {
+    gateway.svc_keys.Options {
+        scope: text(step, "scope"),
+        model: maybe(step, "model"),
+        variant: variant(step),
+        organization_id: maybe(step, "organization"),
+        zone: maybe(step, "zone"),
+        excluded_indexes: numbers(step.get("excludedIndexes")),
+        excluded_ids: strings(step.get("excludedIds")),
+        exemption: exemption(step),
+        advances: step.get("advances").is_none(),
+    }
+}
+
+priv fn search(step: std.json.DocNode, is_capped: bool) -> gateway.svc_keys.Search {
+    gateway.svc_keys.Search { scope: text(step, "scope"), excluded: strings(step.get("excludedIds")), model: if is_capped { maybe(step, "model") } else { .None }, exemption: exemption(step) }
+}
+
+/// The credential a step is about: a stored key or one of the environment.
+priv fn key_in(step: std.json.DocNode) -> gateway.credentials.Credential {
+    let .Some(key) = step.get("key") else { return gateway.credentials.Credential { key: "" } }
+    gateway.credentials.Credential { key: "", row_id: maybe(key, "id"), variable: text(key, "variable"), index: count(key, "index") }
+}
+
+priv fn row_in(scenario: std.json.DocNode, id: str) -> gateway.credentials.KeyRow fails { Broken, std.json.Bad } {
+    for list in ["managed", "own", "custom"] {
+        let rows = field(scenario, list)?
+        for i in 0..rows.len() {
+            let .Some(row) = rows.at(i) else { continue }
+            if text(row, "id") != id { continue }
+            let doc = std.json.Doc.parse(entry_of(rows, Epoch { recorded: 0, began: 0 }))?
+            let .Some(parsed) = gateway.credentials.parse_rows(field(doc.root(), "data")?) else { fail Broken {} }
+            return parsed[i].clone()
+        }
+    }
+    fail Broken {}
+}
+
+priv fn told_env(key: gateway.credentials.Credential) -> str { "${key.variable}#${key.index} ${key.key}" }
+
+priv fn told(found: gateway.svc_keys.Platform) -> str { if found.row is .Some(row) { "${row.id} ${found.credential.key}" } else { told_env(found.credential) } }
+
+priv fn id_of(row: Option<gateway.credentials.KeyRow>) -> str { if row is .Some(found) { found.id.clone() } else { "-" } }
+
+priv fn take(mut d: gateway.desk.Desk, root: std.json.DocNode, scenario: std.json.DocNode, step: std.json.DocNode) -> str
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, Broken, std.json.Bad }
+{
+    let provider = text(scenario, "provider")
+    let organization = text(root, "organization")
+    let model = text(root, "model")
+    let scope = text(step, "scope")
+    match text(step, "op") {
+        "find" => id_of(gateway.svc_keys.find_provider_key(mut d, organization, provider, search(step, flag(step, "capped")), { row => gateway.credentials.allows(row, model) })?),
+        "custom" => id_of(gateway.svc_keys.find_custom_provider_key(mut d, organization, "mine", search(step, false))?),
+        "full" => {
+            let custom = maybe(step, "custom")
+            let named: str = if custom is .Some(_) { "custom" } else { provider.clone() }
+            gateway.svc_keys.assert_provider_keys_not_rate_limited(mut d, organization, named, search(step, true), { row => gateway.credentials.allows(row, model) }, custom)?
+            "-"
+        },
+        "platform" => told(gateway.svc_keys.resolve_platform_credential(mut d, provider, options(step))?),
+        "has" => "${gateway.svc_keys.has_managed_provider_credential(mut d, provider, maybe(step, "organization"))?}",
+        "report" => {
+            for _i in 0..count(step, "times") { gateway.svc_keys.report_key_error(d, key_in(step), count(step, "status"), text(step, "text"), scope) }
+            "-"
+        },
+        "success" => {
+            gateway.svc_keys.report_key_success(d, key_in(step), scope)
+            "-"
+        },
+        "healthy" => "${gateway.svc_keys.is_key_healthy(d, key_in(step), scope)}",
+        "env" => {
+            if step.get("index").is_some() { return told_env(gateway.svc_keys.get_provider_env_at(d, provider, variant(step), count(step, "index"))?) }
+            told_env(gateway.svc_keys.get_provider_env(d, provider, variant(step), scope, numbers(step.get("excludedIndexes")))?)
+        },
+        "check" | "peek" => {
+            let found = if text(step, "op") == "peek" {
+                gateway.svc_keys.peek_provider_rate_limit(mut d, organization, provider, model)
+            } else {
+                gateway.svc_keys.check_provider_rate_limit(mut d, organization, provider, model, exemption(step))
+            }
+            if found.allowed { return "true" }
+            let refusal = found.refusal(.None, model, 5_000)
+            assert refusal.status == 429
+            let told = refusal.limited ?? gateway.limits.Limited {}
+            let lines = "ratelimit-remaining: ${told.remaining ?? -1.0}"
+            if told.reset is .Some(seconds) { lines.push(", ratelimit-reset: $seconds") }
+            if told.retry_after is .Some(seconds) { lines.push(", retry-after: $seconds") }
+            if told.x_reset_at is .Some(at) { lines.push(", x-ratelimit-reset: ${at - 5.0}") }
+            "false @${found.peek.rejection(.None, model, false).retry_after ?? 0} ${found.has_room(true)} ${refusal.message} $lines"
+        },
+        "usage" => {
+            let tokens = if step.get("tokens") is .Some(value) { value.as_f64() ?? 0.0 } else { 0.0 }
+            gateway.svc_keys.record_provider_key_usage(mut d, row_in(scenario, text(step, "id"))?, tokens, model)
+            "-"
+        },
+        "reserve" => {
+            let held = gateway.svc_keys.reserve_provider_key(mut d, row_in(scenario, text(step, "id"))?, model, exemption(step))?
+            if held is .Some(place) {
+                gateway.svc_keys.release_provider_key(mut d, place)
+                return "reserved"
+            }
+            "-"
+        },
+        "moderation" => told(gateway.svc_keys.resolve_moderation_credential(mut d, flag(step, "spreads"), options(step))?),
+        "passed" => {
+            let found = gateway.svc_keys.resolve_passed_over_moderation_key(mut d, flag(step, "spreads"), options(step))?
+            if found is .Some(platform) { told(platform) } else { "-" }
+        },
+        "untried" => {
+            let out = ""
+            for index in gateway.svc_keys.get_excluded_moderation_env_indices(d, flag(step, "spreads"), text(step, "variable"), scope, numbers(step.get("tried"))) {
+                if !out.is_empty() { out.push(",") }
+                out.push("$index")
+            }
+            out
+        },
+        "rests" => {
+            let wait: Option<i64> = if step.get("wait") is .Some(value) { value.as_i64() } else { .None }
+            gateway.svc_keys.mark_moderation_key_rate_limited(d, key_in(step), wait)
+            "-"
+        },
+        "spreads" => "${gateway.svc_keys.is_moderation_key_spread_enabled(mut d)}",
+        "own" => {
+            let limited: Option<Vec<str>> = if step.get("limited").is_some() { .Some(strings(step.get("limited"))) } else { .None }
+            let wanted = gateway.safety_keys.Wanted {
+                provider, path: "/v1/x", model: scope, organization_id: organization, avoid: strings(step.get("avoid")), spread_past: limited,
+            }
+            let own = gateway.safety_keys.resolve(mut d, wanted) catch {
+                // The one is a plain error in TypeScript, whose words no client sees, the others say theirs.
+                gateway.safety_keys.Missing { message } => fail if message.starts_with("No managed credential") { gateway.refuse.unexpected() } else { gateway.auth.Refusal { status: 500, message } },
+            }
+            "${own.id} ${own.credential.sent()} ${own.url} ${own.is_ours}"
+        },
+        "ownHas" => "${gateway.safety_keys.has_key(mut d, provider, organization)}",
+        "ownReport" => {
+            let key = key_in(step)
+            let id = key.row_id.clone() ?? ""
+            let own = gateway.safety_keys.Key { id: id.clone(), url: "", is_ours: flag(step, "internal"), credential: if id == "env:0" { gateway.credentials.Credential { key: "" } } else { key } }
+            for _i in 0..count(step, "times") { gateway.safety_keys.report(d, own, model, count(step, "status"), "") }
+            "-"
+        },
+        "ownRest" => {
+            let wait: Option<i64> = if step.get("wait") is .Some(value) { value.as_i64() } else { .None }
+            gateway.safety_keys.rest(d, key_in(step).row_id ?? "", wait)
+            "-"
+        },
+        _ => fail Broken {},
+    }
+}
+
+priv fn refused(why: gateway.auth.Refusal) -> str {
+    let wait: f64 = 0.0
+    if why.limited is .Some(limited) { wait = limited.retry_after ?? 0.0 }
+    "! ${why.status} ${why.message} @${wait.to_u64()}"
+}
+
+/// Whether two answers are the same, but for a wait that may be some seconds shorter by now.
+priv fn is_same(got: str, want: str) -> bool {
+    let (a, b) = (got.split("@"), want.split("@"))
+    if a.len() < 2 || a.len() != b.len() || a[0] != b[0] { return got == want }
+    let (x, y) = (std.num.parse_i64(a[a.len() - 1]) ?? -1, std.num.parse_i64(b[b.len() - 1]) ?? -1)
+    x <= y && y - x <= 20
+}
+
+/// What a step was asked for, in the words of the stand-in. Windows are written side by side, so there the order is free.
+priv fn asked_of(step: std.json.DocNode, epoch: Epoch) -> Vec<str> fails { Broken } {
+    let found: Vec<str> = []
+    let log = field(step, "log")?
+    for i in 0..log.len() {
+        let .Some(exchange) = log.at(i) else { continue }
+        let args = strings(exchange.at(0))
+        if args[0] == "rows" { found.push("rows ${args[1]}") } else { found.push(plain(args, epoch.recorded)) }
+    }
+    if text(step, "op") == "usage" || text(step, "op") == "check" { found.sort() }
+    found
+}
+
+priv fn answers_to(w: gateway.desk.World, root: std.json.DocNode, scenario: std.json.DocNode, requests: std.json.DocNode) -> Vec<str> needs { gateway.desk.Host } {
+    let answers: Vec<str> = []
+    let .Some(d) = gateway.desk.Desk.open(w, 0) else { return answers }
+    for i in 0..requests.len() {
+        let .Some(steps) = requests.at(i) else { continue }
+        d.turns = gateway.credentials.Turns {}
+        for j in 0..steps.len() {
+            let .Some(step) = steps.at(j) else { continue }
+            let _ = try gateway.desk.redis(mut d, ["echo", "step"])
+            answers.push(take(mut d, root, scenario, step) catch {
+                gateway.auth.Refusal { status, message, limited, .. } => refused(gateway.auth.Refusal { status, message: message.clone(), limited: limited.clone() }),
+                gateway.desk.Unavailable {} => "unavailable",
+                _ => "broken",
+            })
+        }
+    }
+    let _ = try gateway.desk.redis(mut d, ["quit"])
+    answers
+}
+
+/// Plays the scenario and says where it went another way than TypeScript, or nothing.
+priv fn play(root: std.json.DocNode, scenario: std.json.DocNode) -> str needs { gateway.desk.Host, std.tasks.Tasks } fails { Broken, gateway.catalogue.Invalid, std.json.Bad } {
+    let epoch = Epoch { recorded: if root.get("now") is .Some(now) { now.as_i64() ?? 0 } else { 0 }, began: std.sys.Clock.wall().ns / 1_000_000 }
+    let script = script_of(root, scenario, epoch)?
+    let requests = field(scenario, "requests")?
+    let known = catalogue(root)?
+    let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+    let .Ok(listener) = opened else { fail Broken {} }
+    let cfg = settings(root, scenario, std.sys.Net.local_port(listener) ?? 0)
+    let w = gateway.desk.World.new(cfg, gateway.video_source.settings { _ => .None }, move known, gateway.route.Table {}, gateway.desk.Threads { requests: 1, errands: 0, later: 0 }, -1)
+    let answers: Vec<str> = []
+    let log: Vec<str> = scope {
+        let stand_in = fork { serve(listener, script) }
+        answers = answers_to(w, root, scenario, requests)
+        stand_in.join_ok()
+    }
+    w.close()
+    std.sys.Net.close_quiet(move listener)
+    let n: u64 = 0
+    let line: u64 = 1
+    for i in 0..requests.len() {
+        let .Some(steps) = requests.at(i) else { continue }
+        for j in 0..steps.len() {
+            let .Some(step) = steps.at(j) else { continue }
+            let asked: Vec<str> = []
+            while line < log.len() && log[line] != "step" {
+                asked.push(log[line].clone())
+                line += 1
+            }
+            line += 1
+            if text(step, "op") == "usage" || text(step, "op") == "check" { asked.sort() }
+            let want = asked_of(step, epoch)?
+            let got: str = answers.get_cloned(n) ?? "nothing"
+            n += 1
+            let what = "request $i step $j ${text(step, "op")}"
+            if !is_same(got, text(step, "want")) { return "$what\n got: $got\nwant: ${text(step, "want")}\nstep: ${json(step)}" }
+            if asked != want { return "$what asked\n got: ${std.text.join(asked, "\n      ")}\nwant: ${std.text.join(want, "\n      ")}" }
+        }
+    }
+    ""
+}
+
+/// Every fourth scenario from `first` on, so that they run side by side.
+priv fn check_scenarios(first: u64, file: str = "keys") needs { gateway.desk.Host, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, Broken, gateway.catalogue.Invalid, std.json.Bad } {
+    let doc = std.json.Doc.parse_bytes(std.sys.Fs.read("testdata/services-$file.json")?)?
+    let scenarios = field(doc.root(), "scenarios")?
+    let seen: u64 = 0
+    let failed: u64 = 0
+    let wrong = ""
+    let at = first
+    while at < scenarios.len() {
+        let .Some(scenario) = scenarios.at(at) else { fail Broken {} }
+        let found = play(doc.root(), scenario)?
+        if !found.is_empty() {
+            // The message of an assertion is cut short.
+            std.sys.Stdio.eprintln("scenario $at, $found")
+            if failed == 0 { wrong = "scenario $at, $found" }
+            failed += 1
+        }
+        seen += 1
+        at += 4
+    }
+    assert wrong == ""
+    assert failed == 0
+    assert seen > 30
+}
+
+test "the gateway's own calls take the keys they take in TypeScript, part one" { provide { gateway.desk.Host, std.tasks.PoolTasks } { check_scenarios(0, "own-calls")? } }
+
+test "the gateway's own calls take the keys they take in TypeScript, part two" { provide { gateway.desk.Host, std.tasks.PoolTasks } { check_scenarios(1, "own-calls")? } }
+
+test "the gateway's own calls take the keys they take in TypeScript, part three" { provide { gateway.desk.Host, std.tasks.PoolTasks } { check_scenarios(2, "own-calls")? } }
+
+test "the gateway's own calls take the keys they take in TypeScript, part four" { provide { gateway.desk.Host, std.tasks.PoolTasks } { check_scenarios(3, "own-calls")? } }
+
+test "keys are chosen and asked about as in TypeScript, part one" { provide { gateway.desk.Host, std.tasks.PoolTasks } { check_scenarios(0)? } }
+
+test "keys are chosen and asked about as in TypeScript, part two" { provide { gateway.desk.Host, std.tasks.PoolTasks } { check_scenarios(1)? } }
+
+test "keys are chosen and asked about as in TypeScript, part three" { provide { gateway.desk.Host, std.tasks.PoolTasks } { check_scenarios(2)? } }
+
+test "keys are chosen and asked about as in TypeScript, part four" { provide { gateway.desk.Host, std.tasks.PoolTasks } { check_scenarios(3)? } }

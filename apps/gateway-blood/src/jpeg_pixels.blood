@@ -1,0 +1,142 @@
+/// From the coefficients of a JPEG to its pixels: the slow exact transform, the soft enlarging of planes with fewer samples
+/// and the turning of colours, each rounded as libjpeg rounds it.
+namespace gateway.jpeg_pixels
+
+/// How a plane becomes as large as the picture.
+priv enum Growth {
+    Same,
+    /// Mixed with the sample to the side.
+    Across,
+    /// Mixed with the sample above or below.
+    Down,
+    Both,
+    Repeat { h: u64, v: u64 },
+}
+
+/// The pixels of all planes, or of a square of `side` samples when the picture is larger.
+pub fn of(parts: [gateway.jpeg.Part], w: u64, h: u64, most_h: u64, most_v: u64, space: gateway.jpeg.Space, is_ycc: bool, side: u64) -> gateway.jpeg.Picture fails { gateway.jpeg.Damaged } {
+    if side == 0 || parts.len() == 0 { fail gateway.jpeg.Damaged {} }
+    let is_large = w > side || h > side
+    let (across, down) = if is_large { (side, side) } else { (w, h) }
+    let growths: Vec<Growth> = []
+    for part in parts { growths.push(growth_of(part, most_h, most_v)) }
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(across * down * 4)
+    let values: [i32; 4] = [0, 0, 0, 0]
+    for row in 0u64..down {
+        let y = if is_large { row * h / side } else { row }
+        for column in 0u64..across {
+            let x = if is_large { column * w / side } else { column }
+            for i in 0u64..std.num.min(parts.len(), 4) { values[i] = sample(parts[i], growths[i], x, y) }
+            if space == .Grey {
+                values[1] = values[0]
+                values[2] = values[0]
+            } else if is_ycc {
+                let (light, blue, red) = (values[0], values[1] - 128, values[2] - 128)
+                values[0] = limited(light + ((91_881 * red + 32_768) >> 16))
+                values[1] = limited(light + ((-22_554 * blue + 32_768 - 46_802 * red) >> 16))
+                values[2] = limited(light + ((116_130 * blue + 32_768) >> 16))
+            }
+            if space == .Cmyk {
+                // YCCK is turned into what is left of white, and libvips turns every plate over.
+                if !is_ycc { for i in 0u64..3 { values[i] = 255 - values[i] } }
+                values[3] = 255 - values[3]
+            }
+            for i in 0u64..4 { pixels.push(values[i].to_u8()) }
+        }
+    }
+    gateway.jpeg.Picture { w: across, h: down, space, pixels }
+}
+
+priv fn growth_of(part: gateway.jpeg.Part, most_h: u64, most_v: u64) -> Growth {
+    let is_half_across = part.h * 2 == most_h
+    let is_half_down = part.v * 2 == most_v
+    // Mixing takes a plane three samples wide.
+    let is_wide = part.wide > 2
+    if part.h == most_h && part.v == most_v { return .Same }
+    if is_half_across && part.v == most_v && is_wide { return .Across }
+    if part.h == most_h && is_half_down { return .Down }
+    if is_half_across && is_half_down && is_wide { return .Both }
+    .Repeat { h: most_h / part.h, v: most_v / part.v }
+}
+
+priv fn sample(part: gateway.jpeg.Part, growth: Growth, x: u64, y: u64) -> i32 {
+    let line = part.stride * 8
+    match growth {
+        .Same => part.plane[y * line + x].to_i32(),
+        .Repeat { h, v } => part.plane[y / v * line + x / h].to_i32(),
+        .Across => {
+            let from = y * line
+            let far = part.plane[from + next_to(x, part.wide)].to_i32()
+            (part.plane[from + x / 2].to_i32() * 3 + far + (if x & 1 == 0 { 1 } else { 2 })) >> 2
+        },
+        .Down => {
+            let far = part.plane[next_to(y, part.high) * line + x].to_i32()
+            (part.plane[y / 2 * line + x].to_i32() * 3 + far + (if y & 1 == 0 { 1 } else { 2 })) >> 2
+        },
+        .Both => {
+            let near_row = y / 2 * line
+            let far_row = next_to(y, part.high) * line
+            let far = next_to(x, part.wide)
+            let here = part.plane[near_row + x / 2].to_i32() * 3 + part.plane[far_row + x / 2].to_i32()
+            let there = part.plane[near_row + far].to_i32() * 3 + part.plane[far_row + far].to_i32()
+            (here * 3 + there + (if x & 1 == 0 { 8 } else { 7 })) >> 4
+        },
+    }
+}
+
+/// The second nearest sample of a plane half as long, itself at both ends.
+priv fn next_to(at: u64, length: u64) -> u64 {
+    if at & 1 == 0 { std.u64.saturating_sub(at / 2, 1) } else { std.num.min(at / 2 + 1, length - 1) }
+}
+
+priv fn limited(value: i32) -> i32 { std.num.clamp(value, 0, 255) }
+
+/// Draws eight by eight samples (`jpeg_idct_islow`) into a plane with lines of `line` samples. As the library does it with
+/// vectors, whatever is between two steps has 16 bits: only a damaged file needs more.
+@overflow(wrap)
+pub fn draw_block(coefficients: [i16], steps: [i32], mut plane: Vec<u8>, at: u64, line: u64) {
+    if coefficients.len() < 64 || steps.len() < 64 || at + 7 * line + 8 > plane.len() { return }
+    let is_flat = true
+    for i in 1u64..64 { if coefficients[i] != 0 { is_flat = false } }
+    if is_flat {
+        let value = limited(((short(short(coefficients[0].to_i32() * steps[0]) * 4) + 16) >> 5) + 128).to_u8()
+        for y in 0u64..8 { for x in 0u64..8 { plane[at + y * line + x] = value } }
+        return
+    }
+    let half: [i32; 64] = [0; 64]
+    for x in 0u64..8 {
+        let from: [i32; 8] = [0; 8]
+        for i in 0u64..8 { from[i] = short(coefficients[i * 8 + x].to_i32() * steps[i * 8 + x]) }
+        let to = turned(from)
+        for i in 0u64..8 { half[i * 8 + x] = short((to[i] + 1_024) >> 11) }
+    }
+    for y in 0u64..8 {
+        let from: [i32; 8] = [0; 8]
+        for i in 0u64..8 { from[i] = half[y * 8 + i] }
+        let to = turned(from)
+        for x in 0u64..8 { plane[at + y * line + x] = limited(((to[x] + 131_072) >> 18) + 128).to_u8() }
+    }
+}
+
+priv fn short(value: i32) -> i32 { value.to_i16().to_i32() }
+
+/// One line of the transform, 13 bits up.
+@overflow(wrap)
+priv fn turned(c: [i32; 8]) -> [i32; 8] {
+    let turn = (c[2] + c[6]) * 4_433
+    let low = turn - c[6] * 15_137
+    let high = turn + c[2] * 6_270
+    let sum = short(c[0] + c[4]) << 13
+    let rest = short(c[0] - c[4]) << 13
+    let even: [i32; 4] = [sum + high, rest + low, rest - low, sum - high]
+    let both = (short(c[7] + c[3]) + short(c[5] + c[1])) * 9_633
+    let z1 = -(c[7] + c[1]) * 7_373
+    let z2 = -(c[5] + c[3]) * 20_995
+    let z3 = both - short(c[7] + c[3]) * 16_069
+    let z4 = both - short(c[5] + c[1]) * 3_196
+    let a = c[7] * 2_446 + z1 + z3
+    let b = c[5] * 16_819 + z2 + z4
+    let d = c[3] * 25_172 + z2 + z3
+    let e = c[1] * 12_299 + z1 + z4
+    [even[0] + e, even[1] + d, even[2] + b, even[3] + a, even[3] - a, even[2] - b, even[1] - d, even[0] - e]
+}

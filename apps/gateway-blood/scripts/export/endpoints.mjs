@@ -6,6 +6,8 @@
  * placeholders are filled from. `evaluate` is the reference for `src/endpoint.blood`: a plan is only
  * exported when it agrees with the TypeScript for random credentials.
  */
+import { answersWithPictures } from "./images.mjs";
+
 const importPackage = async (path) =>
 	await import(new URL(`../../../../packages/${path}`, import.meta.url).href);
 
@@ -22,6 +24,9 @@ const { getProviderEndpoint } = await importPackage(
 );
 const { getProviderHeaders } = await importPackage(
 	"actions/dist/get-provider-headers.js",
+);
+const { providerCredentialSupportsServiceTier } = await importPackage(
+	"actions/dist/apply-service-tier.js",
 );
 const { getProviderApiTransport, getUpstreamModelId } = await importPackage(
 	"actions/dist/provider-api-format.js",
@@ -218,6 +223,40 @@ const SETTINGS = {
 	},
 };
 
+const VERTEX = "google-vertex";
+/** What another provider that speaks Vertex' API goes by: Vertex' own variables (`buildVertexCompatibleEndpoint`). */
+const VERTEX_GUEST = {
+	vertexProject: {
+		from: [
+			"config.project",
+			"option.google_vertex_project_id",
+			"env.vertexProject",
+		],
+	},
+	vertexLocation: {
+		from: [
+			"config.region",
+			"option.google_vertex_region",
+			"env.vertexRegion",
+			"=global",
+		],
+	},
+};
+
+/** Takes the place of `apiVersion` where Azure is asked for pictures. */
+const IMAGE_SETTINGS = {
+	azure: {
+		imageApiVersion: {
+			from: [
+				"option.azure_api_version",
+				"config.apiVersion",
+				"always.apiVersion",
+				"=2025-04-01-preview",
+			],
+		},
+	},
+};
+
 /** Whether the credential is a service account, for which Google hands out an access token. */
 const isServiceAccount = (providerId) =>
 	SETTINGS[providerId]?.project?.from.includes("token.project_id") ?? false;
@@ -230,6 +269,7 @@ const WIRES = [
 	["anthropic", /\/v1\/messages$|:(raw|streamRaw)Predict$/],
 	["google", /:(generate|streamGenerate)Content$/],
 	["converse", /\/converse(-stream)?$/],
+	["agent", /\/v1\/agent$/],
 ];
 
 const ACCOUNT = "0123456789abcdef0123456789abcdef";
@@ -237,7 +277,16 @@ const TOKEN = "m-key/m";
 
 const envKeys = (providerId) => {
 	const { required, optional } = getProviderDefinition(providerId).env;
-	return { ...required, ...optional };
+	if (providerId === VERTEX) {
+		return { ...required, ...optional };
+	}
+	const { project, region } = envKeys(VERTEX);
+	return {
+		...required,
+		...optional,
+		vertexProject: project,
+		vertexRegion: region,
+	};
 };
 
 /** Gives every setting a provider demands from the environment a harmless value, unless it has one. */
@@ -324,7 +373,7 @@ export function ask(model, mapping, credential, stream) {
 			false, // hasExistingToolCalls
 			options,
 			index,
-			false, // imageGenerations
+			mapping.imageGenerations === true,
 			region,
 			database,
 			model.id,
@@ -358,17 +407,56 @@ const attempt = (body) => {
 	}
 };
 
-const wireOf = (url) => {
+const FORMATS = new Set([
+	...[undefined, "provider-native", "openai-chat-completions"],
+	...["openai-responses", "google-vertex", "anthropic-messages"],
+]);
+/**
+ * What `chat.ts` does with an `apiFormat` it does not know: the request goes to the provider's own address in OpenAI's words, and
+ * the answer is read as OpenAI's.
+ */
+export const isUnknownFormat = (apiFormat) => !FORMATS.has(apiFormat);
+
+const wireOf = (url, draws, apiFormat) => {
+	if (draws) {
+		return "image";
+	}
+	if (isUnknownFormat(apiFormat)) {
+		return url.includes("/responses") ? "responses" : "openai";
+	}
 	const path = url.replace(/\?.*$/s, "");
 	return WIRES.find(([, end]) => end.test(path))?.[0] ?? "openai";
 };
 
-function settingsOf(providerId) {
+/** The settings of a provider, or of these the ones that matter to a mapping that `draws` or does not. */
+function settingsOf(providerId, draws, apiFormat) {
 	const base = ["own", "config.baseUrl"];
 	if (readsBaseUrl(providerId)) {
 		base.push("env.baseUrl");
 	}
-	return { base: { from: base }, ...SETTINGS[providerId] };
+	const { apiVersion, ...settings } = SETTINGS[providerId] ?? {};
+	const addresses = {
+		base: { from: base },
+		// The region of a mapping that fits into no host is found out before the variable is read.
+		...(settings.site && { ownBase: { from: ["own", "config.baseUrl"] } }),
+	};
+	if (apiFormat === VERTEX && providerId !== VERTEX) {
+		return {
+			...addresses,
+			...Object.fromEntries(
+				Object.entries(settings).filter(
+					([name]) => name !== "project" && name !== "location",
+				),
+			),
+			...VERTEX_GUEST,
+		};
+	}
+	return {
+		...addresses,
+		...settings,
+		...(apiVersion && draws !== true && { apiVersion }),
+		...(draws !== false && IMAGE_SETTINGS[providerId]),
+	};
 }
 
 const envBase = new Map();
@@ -468,8 +556,8 @@ function read(source, mapping, credential) {
 
 const SHAPES = { label: /^[a-zA-Z0-9-]{1,64}$/, account: /^[0-9a-f]{32}$/ };
 
-/** The first case whose tests hold, filled in; `undefined` when TypeScript throws. */
-function fill(cases, settings, lookup) {
+/** The first case whose tests hold, filled in; `{ error, isSetting }` when TypeScript throws. */
+function fill(cases, settings, lookup, misshapen = {}) {
 	const found = cases.find(({ when = [] }) =>
 		when.every((test) => {
 			const [, name, op, text] = /^(\w+)(?:([=~])(.*))?$/.exec(test);
@@ -481,18 +569,24 @@ function fill(cases, settings, lookup) {
 		}),
 	);
 	if (found?.text === undefined) {
-		return undefined;
+		return { error: found?.error, isSetting: found?.isSetting ?? false };
 	}
-	let whole = true;
+	let refused;
 	const text = found.text.replace(/\{(%?)(\w+)\}/g, (_, encoded, name) => {
 		const value = lookup(name);
 		const shape = SHAPES[settings[name]?.shape];
 		if (value === undefined || (shape && !shape.test(value))) {
-			whole = false;
+			refused ??= refusalOf(misshapen, name, value);
 		}
 		return encoded ? encodeURIComponent(value) : value;
 	});
-	return whole ? { ...found, text } : undefined;
+	return refused ?? { ...found, text };
+}
+
+/** What TypeScript says of a setting that has another shape than it must have. */
+function refusalOf(misshapen, name, value) {
+	const { error, isSetting = false } = misshapen[name] ?? {};
+	return { error: error?.replaceAll(`{${name}}`, value), isSetting };
 }
 
 export function evaluate(plan, settings, mapping, credential, stream) {
@@ -525,22 +619,26 @@ export function evaluate(plan, settings, mapping, credential, stream) {
 			!credential.config?.baseUrl &&
 			lookup(name);
 		if (value && !SHAPES[shape].test(value)) {
-			return undefined;
+			return refusalOf(plan.misshapen ?? {}, name, value);
 		}
 	}
-	const host = fill(plan.hosts, settings, lookup);
-	const url =
-		host &&
-		fill(stream ? (plan.streams ?? plan.urls) : plan.urls, settings, (name) =>
-			name === "host" ? host.text : lookup(name),
-		);
+	const host = fill(plan.hosts, settings, lookup, plan.misshapen);
+	if (host.text === undefined) {
+		return host;
+	}
+	const url = fill(
+		stream ? (plan.streams ?? plan.urls) : plan.urls,
+		settings,
+		(name) => (name === "host" ? host.text : lookup(name)),
+	);
+	if (url.text === undefined) {
+		return url;
+	}
 	const headers = fill(plan.headers, settings, lookup);
 	const model = plan.models
 		? fill(plan.models, settings, lookup)
 		: { text: mapping.externalId };
-	return url && headers && model
-		? { url: url.text, model: model.text, headers: headers.text }
-		: undefined;
+	return { url: url.text, model: model.text, headers: headers.text };
 }
 
 // Probing.
@@ -613,10 +711,18 @@ function shorten(rows) {
 					? values[name] !== undefined
 					: values[name] === value;
 			}),
-		)?.text;
+		);
 	const agrees = (cases) =>
-		rows.every(({ values, text }) => pick(cases, values) === text);
-	let cases = rows.map(({ when, text }) => ({ when, text }));
+		rows.every(({ values, text, error }) => {
+			const found = pick(cases, values);
+			return found && found.text === text && found.error === error;
+		});
+	let cases = rows.map(({ when, text, error, isSetting }) => ({
+		when,
+		text,
+		error,
+		isSetting,
+	}));
 	for (let at = 0; at < cases.length;) {
 		const without = cases.toSpliced(at, 1);
 		if (agrees(without)) {
@@ -638,34 +744,39 @@ function shorten(rows) {
 }
 
 const compact = (cases) =>
-	cases.map(({ when, text, wire }) => ({
+	cases.map(({ when, text, wire, error, isSetting }) => ({
 		...(when.length > 0 && { when }),
 		...(text !== undefined && { text }),
 		...(wire && { wire }),
+		...(error !== undefined && { error }),
+		...(isSetting && { isSetting }),
 	}));
 
 export function probe(model, mapping, settings) {
-	const own = Object.entries(settings).filter(([name]) => name !== "base");
+	const own = Object.entries(settings).filter(
+		([name]) => name !== "base" && name !== "ownBase",
+	);
 	const onPath = own.filter(([, setting]) => !setting.host);
 	const rows = product(onPath);
 	const answer = (values, baseUrl, stream) =>
-		attempt(() =>
+		outcome(() =>
 			ask(model, mapping, credentialWith(settings, values, baseUrl), stream),
 		);
 	const pathOf = (values, baseUrl, stream) => {
-		const url = answer(values, baseUrl, stream)?.url;
-		return url === undefined
-			? undefined
-			: template(
-					url.startsWith(baseUrl) ? `{host}${url.slice(baseUrl.length)}` : url,
-					settings,
-				);
+		const found = answer(values, baseUrl, stream);
+		if (found.url === undefined) {
+			return found;
+		}
+		const path = found.url.startsWith(baseUrl)
+			? `{host}${found.url.slice(baseUrl.length)}`
+			: found.url;
+		return { text: template(path, settings) };
 	};
 	const urls = (stream) => {
 		const usual = shorten(
 			rows.map((row) => ({
 				...row,
-				text: pathOf(row.values, "http://m-base", stream),
+				...pathOf(row.values, "http://m-base", stream),
 			})),
 		);
 		const odd = BASE_PARTS.flatMap((part) => {
@@ -673,18 +784,20 @@ export function probe(model, mapping, settings) {
 				? `http://m-base${part}`
 				: `http://${part}m-base`;
 			const cases = shorten(
-				rows.map((row) => ({ ...row, text: pathOf(row.values, base, stream) })),
+				rows.map((row) => ({ ...row, ...pathOf(row.values, base, stream) })),
 			);
 			return JSON.stringify(cases) === JSON.stringify(usual)
 				? []
-				: cases.map(({ when, text }) => ({
-						when: [`base~${part}`, ...when],
-						text,
+				: cases.map((found) => ({
+						...found,
+						when: [`base~${part}`, ...found.when],
 					}));
 		});
 		return [...odd, ...usual].map((found) => ({
 			...found,
-			wire: found.text && wireOf(found.text),
+			wire:
+				found.text &&
+				wireOf(found.text, answersWithPictures(mapping), mapping.apiFormat),
 		}));
 	};
 	const plain = urls(false);
@@ -692,7 +805,7 @@ export function probe(model, mapping, settings) {
 
 	// The host is what stands before the path that a base URL of one's own would get.
 	const base = "http://m-base";
-	const first = rows.find(({ values }) => answer(values, base, false));
+	const first = rows.find(({ values }) => answer(values, base, false).url);
 	if (!first) {
 		return undefined;
 	}
@@ -700,19 +813,35 @@ export function probe(model, mapping, settings) {
 		product(own.filter(([, setting]) => setting.host)).map((row) => {
 			const values = { ...first.values, ...row.values };
 			const path = answer(values, base, false).url.slice(base.length);
-			const url = answer(values, undefined, false)?.url;
-			return {
-				...row,
-				text: url?.endsWith(path)
-					? template(url.slice(0, -path.length), settings)
-					: undefined,
-			};
+			const found = answer(values, undefined, false);
+			if (!found.url?.endsWith(path)) {
+				return { ...row, ...found };
+			}
+			const host = found.url.slice(0, found.url.length - path.length);
+			return { ...row, text: template(host, settings) };
 		}),
 	);
 
 	const said = rows
 		.map((row) => ({ ...row, answer: answer(row.values, base, false) }))
-		.filter((row) => row.answer);
+		.filter((row) => row.answer.url);
+	// What it says of a setting whose shape it does not take.
+	const misshapen = Object.fromEntries(
+		own
+			.filter(([, { shape }]) => shape)
+			.map(([name]) => {
+				const values = { ...first.values, [name]: "m.odd" };
+				const { error, isSetting } = answer(values, undefined, false);
+				return [
+					name,
+					{
+						error: error?.replaceAll("m.odd", `{${name}}`),
+						...(isSetting && { isSetting }),
+					},
+				];
+			})
+			.filter(([, { error }]) => error !== undefined),
+	);
 	const models = shorten(
 		said.map((row) => ({
 			...row,
@@ -735,6 +864,7 @@ export function probe(model, mapping, settings) {
 			models: compact(models),
 		}),
 		headers: compact(headers),
+		...(Object.keys(misshapen).length > 0 && { misshapen }),
 	};
 }
 
@@ -843,7 +973,7 @@ function agrees(model, mapping, plan, settings, rounds = 80) {
 	for (let round = 0; round < rounds; round++) {
 		const credential = randomCredential(mapping, settings, roll);
 		const stream = round % 2 === 1;
-		const wanted = attempt(() => ask(model, mapping, credential, stream));
+		const wanted = outcome(() => ask(model, mapping, credential, stream));
 		const got = evaluate(plan, settings, mapping, credential, stream);
 		if (JSON.stringify(wanted) !== JSON.stringify(got)) {
 			if (process.env.DEBUG_ENDPOINTS) {
@@ -865,11 +995,33 @@ function agrees(model, mapping, plan, settings, rounds = 80) {
  * when the settings above do not explain what TypeScript does.
  */
 export function describe(model, mapping) {
+	// A carrier the catalogue does not know is called like an organization's own provider, at the address of its claim.
 	if (!getProviderDefinition(mapping.providerId)) {
-		return undefined;
+		return describe(model, { ...mapping, providerId: "custom" });
 	}
-	const settings = settingsOf(mapping.providerId);
+	const settings = settingsOf(
+		mapping.providerId,
+		mapping.imageGenerations === true,
+		mapping.apiFormat,
+	);
 	const plan = probe(model, mapping, settings);
+	if (
+		plan?.models &&
+		mapping.providerId === "aws-bedrock" &&
+		mapping.apiFormat === VERTEX
+	) {
+		// One setting is both the place in Vertex' address and what stands before the name, which no API changes.
+		const { models } = describe(model, {
+			...mapping,
+			apiFormat: "openai-responses",
+		});
+		return { ...plan, models, clientRequestIdHeader: undefined };
+	}
+	if (plan && settings.ownBase && !agrees(model, mapping, plan, settings)) {
+		plan.hosts = plan.hosts.map((one) =>
+			one.text === "{base}" ? { ...one, when: ["ownBase"] } : one,
+		);
+	}
 	if (!plan || !agrees(model, mapping, plan, settings)) {
 		return undefined;
 	}
@@ -878,19 +1030,45 @@ export function describe(model, mapping) {
 			source,
 		}),
 	);
+	const whole = "https://whole.example/x/chat/completions/";
 	return {
 		...plan,
+		takesWholeUrls:
+			attempt(() => ask(model, mapping, { key: TOKEN, baseUrl: whole }, false))
+				?.url === whole || undefined,
 		clientRequestIdHeader: clientRequestIdHeader(mapping),
-		...(own !== platform && { ownInferenceLocation: own }),
+		...(own !== platform &&
+			mapping.providerId !== "llmgateway" && { ownInferenceLocation: own }),
 	};
 }
+
+/** Whether a credential of another than the default region carries no processing tier. */
+export const bindsTiers = (providerId) =>
+	!providerCredentialSupportsServiceTier(providerId, { region: "elsewhere" });
 
 /** A provider's credentials: its variables, where its settings come from and how regions bind keys. */
 export function describeProvider(providerId) {
 	const { env, regionConfig } = getProviderDefinition(providerId);
 	const { apiKey, ...required } = env.required;
 	if (!apiKey) {
-		return undefined;
+		// Only an organization's own keys reach it.
+		return providerId === "custom"
+			? {
+					apiKey: "",
+					required: [],
+					settings: {
+						...settingsOf(providerId),
+						// Its keys never come out of a variable.
+						...Object.fromEntries(
+							Object.entries(VERTEX_GUEST).map(([name, { from }]) => [
+								name,
+								{ from: from.filter((source) => !source.startsWith("env.")) },
+							]),
+						),
+					},
+					serviceAccount: false,
+				}
+			: undefined;
 	}
 	const { apiKey: _, ...variables } = envKeys(providerId);
 	return {
@@ -900,8 +1078,12 @@ export function describeProvider(providerId) {
 		variables: Object.fromEntries(
 			Object.entries(variables).filter(([, name]) => name),
 		),
-		settings: settingsOf(providerId),
+		settings: {
+			...settingsOf(providerId),
+			...(providerId !== VERTEX && VERTEX_GUEST),
+		},
 		serviceAccount: isServiceAccount(providerId),
+		bindsTiers: bindsTiers(providerId) || undefined,
 		...(regionConfig && {
 			region: {
 				option: regionConfig.optionsKey,
@@ -916,4 +1098,29 @@ export function describeProvider(providerId) {
 	};
 }
 
+/** What TypeScript throws when it looks for the address of a mapping, whatever is set for its provider. */
+export function whyNowhere(model, mapping) {
+	const settings = settingsOf(mapping.providerId, false, mapping.apiFormat);
+	const values = Object.fromEntries(
+		Object.keys(settings).map((name) => [name, "p"]),
+	);
+	const credential = credentialWith(settings, values, "http://probe");
+	const { error } = outcome(() => ask(model, mapping, credential, true));
+	if (error === undefined) {
+		throw new Error(`${mapping.providerId} has an address after all`);
+	}
+	return error;
+}
+
 export { getProviderEnvVar, settingsOf };
+/** What `body` gives, or what it says when it throws and whether it blames a setting of the key. */
+function outcome(body) {
+	try {
+		return body();
+	} catch (error) {
+		return {
+			error: error.message,
+			isSetting: error.name === "ProviderConfigError",
+		};
+	}
+}

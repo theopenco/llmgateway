@@ -1,0 +1,192 @@
+/// Signed URLs for objects in Google's buckets, as `@google-cloud/storage` makes them (version 4 signatures): anybody
+/// who has one can read the object until it runs out. Who signs is found as Google's libraries do it: a file with a
+/// service account signs here, inside Google's cloud the service account of the machine is asked to.
+namespace gateway.gcs_sign
+
+/// Everything about a signed URL but the signature.
+pub struct Draft {
+    /// The bytes to sign.
+    pub to_sign: str,
+    priv url: str,
+}
+
+/// `percent_encoded(text, "-_.~")` is `encodeURIComponent` with `!'()*` encoded as well.
+pub fn percent_encoded(text: [u8], kept: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    for b in text {
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || kept.any({ other => other == b }) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// The longest a signed URL may last.
+priv const MOST_SECONDS: u64 = 604_800
+
+/// `storage_url` is where Google's storage answers. None when that is no URL.
+pub fn draft(storage_url: str, bucket: str, path: str, email: str, seconds: u64, now_ms: i64) -> Option<Draft> {
+    let host = gateway.url.parse(storage_url)?.hostname()
+    let time = gateway.queries.iso_time(now_ms, "Z")
+    let day = time[..10].clone().replace("-", "")
+    let stamp = "${day}T${time[11..19].clone().replace(":", "")}Z"
+    let scope = "$day/auto/storage/goog4_request"
+    let place = "/$bucket/${percent_encoded(path, "-_.~/")}"
+    // In the order of their names, as the signature wants them.
+    let query = "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=${percent_encoded("$email/$scope", "-_.~")}&X-Goog-Date=$stamp&X-Goog-Expires=$seconds&X-Goog-SignedHeaders=host"
+    let hash = std.crypto.Sha256.new()
+    hash.update("GET\n$place\n$query\nhost:$host\n\nhost\nUNSIGNED-PAYLOAD")
+    .Some(Draft { to_sign: "GOOG4-RSA-SHA256\n$stamp\n$scope\n${std.enc.hex_32(hash.finish())}", url: "$storage_url$place?$query" })
+}
+
+/// The URL with its signature.
+pub fn Draft.signed(d: Draft, signature: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(d.url.len() + signature.len() * 2 + 24)
+    out.push_str(d.url)
+    out.push_str("&X-Goog-Signature=")
+    for b in signature { out.push_hex(b.to_u64(), 2, .Lower) }
+    .Some(gateway.url.parse(out.into_str_lossy())?.href())
+}
+
+/// The URL `packages/shared/src/gcs.ts` makes up in tests.
+pub fn made_up(base: str, bucket: str, path: str, seconds: f64) -> str {
+    let end = if base.ends_with("/") { base.len() - 1 } else { base.len() }
+    let lasts = std.bytes.Bytes.new()
+    gateway.js.push_number(mut lasts, seconds)
+    "${base[..end]}/$bucket/${percent_encoded(path, "-_.!~*'()/")}?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Expires=${lasts.into_str_lossy()}&X-Goog-Signature=test"
+}
+
+/// Why there is no URL, in words for the process log.
+pub struct Unsigned { pub why: str }
+
+/// `createSignedGcsReadUrl` for an object that has a place.
+pub fn read_url(mut d: gateway.desk.Desk, bucket: str, path: str) -> str needs { gateway.desk.Host } fails { Unsigned, gateway.desk.Left } {
+    let s = d.cfg.videos.clone()
+    if s.made_up_base is .Some(base) { return made_up(base, bucket, path, s.signed_seconds) }
+    if s.signed_seconds > MOST_SECONDS.to_f64() { fail Unsigned { why: "Max allowed expiration is seven days ($MOST_SECONDS seconds)." } }
+    let seconds = s.signed_seconds.to_u64()
+    let account = account_of(s)?
+    let email: str = if account is .Some(known) { known.client_email.clone() } else { ask_machine(mut d, s, "email")?.trim() }
+    if email.is_empty() { fail Unsigned { why: "Cannot sign data without `client_email`." } }
+    let .Some(plan) = draft(s.storage_url, bucket, path, email, seconds, gateway.desk.now_ms(d)) else { fail Unsigned { why: "the address of the storage is no URL" } }
+    let signature: Vec<u8> = if account is .Some(known) {
+        let .Some(own) = gateway.gcp.sign_sha256(known.private_key, plan.to_sign) else { fail Unsigned { why: "the private key of the service account cannot sign" } }
+        own
+    } else {
+        ask_for_signature(mut d, s, email, plan.to_sign)?
+    }
+    let .Some(url) = plan.signed(signature) else { fail Unsigned { why: "the object has no URL" } }
+    url
+}
+
+/// The service account in the file with Google's credentials. None when there is no such file, so that the machine is asked.
+priv fn account_of(s: gateway.videos_settings.Settings) -> Option<gateway.gcp.ServiceAccount> needs { gateway.desk.Host } fails { Unsigned } {
+    let .Some(path) = s.credentials_path else { return .None }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        if s.is_path_named { fail Unsigned { why: "The file at $path does not exist, or it is not a file." } }
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Unsigned { why: "the file at $path cannot be read" } }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail Unsigned { why: "the file at $path is not JSON" } }
+    let kind = if doc.root().get("type") is .Some(node) { node.as_str() ?? "" } else { "" }
+    if kind == "authorized_user" { fail Unsigned { why: "Cannot sign data without `client_email`." } }
+    if kind == "external_account" || kind == "impersonated_service_account" || kind == "external_account_authorized_user" {
+        fail Unsigned { why: "credentials of type $kind cannot sign here" }
+    }
+    let account = gateway.gcp.parse_account(text) catch { gateway.gcp.Rejected { message, .. } => fail Unsigned { why: message } }
+    .Some(account)
+}
+
+/// The Google Cloud project of the credentials there are, or empty.
+pub fn project(mut d: gateway.desk.Desk) -> str needs { gateway.desk.Host } {
+    let s = d.cfg.videos.clone()
+    if s.credentials_path is .Some(path) {
+        let named = gateway.gcp.project_of(std.sys.Fs.read_text(path) ?? "")
+        if named is .Some(id) { return id }
+    }
+    let told: Option<str> = try ask_about(mut d, s, "project/project-id")
+    (told ?? "").trim().clone()
+}
+
+/// A token for Google's services in the name of the service account or of the machine.
+pub fn access_token(mut d: gateway.desk.Desk) -> gateway.gcp.Token needs { gateway.desk.Host } fails { Unsigned, gateway.desk.Left } {
+    let s = d.cfg.videos.clone()
+    let now = gateway.desk.now_ms(d)
+    let answer: str = if account_of(s)? is .Some(account) {
+        let form = gateway.gcp.token_request(account, now) catch { gateway.gcp.Rejected { message, .. } => fail Unsigned { why: message } }
+        ask(mut d, SIGNER_MS) { => gateway.desk.Request {
+            method: "POST",
+            url: "https://${gateway.gcp.TOKEN_HOST}${gateway.gcp.TOKEN_PATH}",
+            headers: [gateway.desk.Header { name: "content-type", value: "application/x-www-form-urlencoded" }],
+            body: .Bytes(std.bytes.Bytes.from_vec(std.bytes.of_str(form))),
+            total_ms: .Some(SIGNER_MS),
+        } }?
+    } else {
+        ask_machine(mut d, s, "token?scopes=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform")?
+    }
+    gateway.gcp.parse_token(200, answer, now) catch { gateway.gcp.Rejected { message, .. } => fail Unsigned { why: message } }
+}
+
+/// How long the machine and Google's signer may take, and how often they are asked again.
+priv const PATIENCE_MS: u64 = 3_000
+priv const SIGNER_MS: u64 = 60_000
+priv const MOST_TRIES: u64 = 4
+
+/// Asks the metadata server about the machine's service account.
+priv fn ask_machine(mut d: gateway.desk.Desk, s: gateway.videos_settings.Settings, what: str) -> str needs { gateway.desk.Host } fails { Unsigned, gateway.desk.Left } {
+    ask_about(mut d, s, "instance/service-accounts/default/$what")?
+}
+
+priv fn ask_about(mut d: gateway.desk.Desk, s: gateway.videos_settings.Settings, what: str) -> str needs { gateway.desk.Host } fails { Unsigned, gateway.desk.Left } {
+    ask(mut d, PATIENCE_MS) { => gateway.desk.Request {
+        url: "${s.metadata_url}/computeMetadata/v1/$what",
+        headers: [gateway.desk.Header { name: "Metadata-Flavor", value: "Google" }],
+        total_ms: .Some(PATIENCE_MS),
+    } }?
+}
+
+/// `signBlob` of Google's IAM: the service account of the machine signs, its key never leaves Google.
+priv fn ask_for_signature(mut d: gateway.desk.Desk, s: gateway.videos_settings.Settings, email: str, to_sign: str) -> Vec<u8> needs { gateway.desk.Host } fails { Unsigned, gateway.desk.Left } {
+    let scopes = "https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fiam%2Chttps%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform%2Chttps%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdevstorage.full_control"
+    let token = field(ask_machine(mut d, s, "token?scopes=$scopes")?, "access_token")
+    if token.is_empty() { fail Unsigned { why: "Could not refresh access token" } }
+    let payload = std.enc.base64_str(to_sign, .Standard)
+    let answer = ask(mut d, SIGNER_MS) { => gateway.desk.Request {
+        method: "POST",
+        url: "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/$email:signBlob",
+        headers: [gateway.desk.Header { name: "authorization", value: "Bearer $token" }, gateway.desk.Header { name: "content-type", value: "application/json" }],
+        body: .Bytes(std.bytes.Bytes.from_vec(std.bytes.of_str("{\"payload\":\"$payload\"}"))),
+        total_ms: .Some(SIGNER_MS),
+    } }?
+    let blob = field(answer, "signedBlob")
+    if blob.is_empty() { fail Unsigned { why: "Google's signer returned no signature" } }
+    gateway.js.from_base64(blob)
+}
+
+priv fn field(json: str, name: str) -> str {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return "" }
+    if doc.root().get(name) is .Some(node) { node.as_str() ?? "" } else { "" }
+}
+
+/// Sends the request until somebody answers it, a few times at most, and gives the answer's text.
+priv fn ask(mut d: gateway.desk.Desk, patience_ms: u64, request: () -> gateway.desk.Request from { request }) -> str needs { gateway.desk.Host } fails { Unsigned, gateway.desk.Left } {
+    let why = ""
+    for turn in 0..MOST_TRIES {
+        if turn > 0 { gateway.desk.pause(mut d, 100 << turn)? }
+        try {
+            let res = gateway.desk.fetch(mut d, request())?
+            let status = res.status
+            let text = gateway.desk.text(mut d, mut res)?
+            if res.ok() { return text }
+            why = "Google answered with status $status"
+            if status < 500 && status != 408 && status != 429 { break }
+        } catch {
+            gateway.desk.Left {} => fail gateway.desk.Left {},
+            gateway.desk.Failed { .. } => why = "Google did not answer within $patience_ms ms",
+        }
+    }
+    fail Unsigned { why }
+}

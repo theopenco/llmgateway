@@ -1,0 +1,187 @@
+/// Whether somebody can pay for a request, asked from the desk: spend caps, credits, and what the wallets of end users
+/// hold (`spend-limit.ts`, the credit gates of the endpoints, `wallet-holds.ts`). What is decided stands in
+/// [[gateway.credit_gates]] and [[gateway.spend]]. Like TypeScript, a Redis that does not answer refuses nobody.
+///
+/// No request on the desk takes a hold on its own worst case: only chats do, and they run in the reactor.
+namespace gateway.svc_purse
+
+/// `getAvailableCredits`.
+pub fn get_available_credits(o: gateway.account.Organization) -> gateway.credit_gates.Credits { gateway.credit_gates.available_credits(o) }
+
+/// `getOrganizationLifetimeSpend`, zero when it cannot be read.
+pub fn get_organization_lifetime_spend(mut d: gateway.desk.Desk, organization_id: str) -> f64 needs { gateway.desk.Host } {
+    load_lifetime_spend(mut d, organization_id) catch {
+        gateway.desk.Unavailable {} => {
+            gateway.desk.tell(d, gateway.journal.error("Error resolving organization lifetime spend for rate limiting:").cause("the database does not answer"))
+            0.0
+        },
+    }
+}
+
+/// `loadOrganizationLifetimeSpend`, for those who must not take a guess for the truth.
+pub fn load_lifetime_spend(mut d: gateway.desk.Desk, organization_id: str) -> f64 needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let ttl = d.cfg.limits.spend_cache_seconds
+    let spent = gateway.limits.first_amount(gateway.desk.rows(mut d, gateway.queries.credits_spent(organization_id, ttl))?.root())
+    let refunded = gateway.limits.first_amount(gateway.desk.rows(mut d, gateway.queries.credits_refunded(organization_id, ttl))?.root())
+    std.num.max(0.0, spent - refunded)
+}
+
+/// A cap that is used up.
+priv struct Reached {
+    period: gateway.spend.Period,
+    tier: gateway.limits.Tier,
+    now_ms: i64,
+}
+
+/// `checkSpendLimit`: the cap the organization has reached, if one binds it. `counts` notes that a request was refused.
+priv fn check_spend_limit(mut d: gateway.desk.Desk, o: gateway.account.Organization, counts: bool) -> Option<Reached> needs { gateway.desk.Host } {
+    if !d.cfg.limits.spend_caps || o.kind != "default" || o.plan == "enterprise" { return .None }
+    let now_ms = gateway.desk.now_ms(d)
+    let lifetime = get_organization_lifetime_spend(mut d, o.id)
+    let tier = gateway.limits.tier(d.cfg.limits, o.created_at_ms, o.trust_tier_override, lifetime, now_ms)
+    let .Some(ask) = gateway.spend.caps_command(d.cfg.limits, o.id, false, now_ms) else { return .None }
+    let counters = gateway.desk.redis(mut d, ask) catch {
+        gateway.desk.Unavailable {} => {
+            gateway.desk.tell(d, gateway.journal.error("Error checking org spend limit:").cause(gateway.desk.REDIS_AWAY))
+            return .None
+        },
+    }
+    let .Some(period) = gateway.spend.reached_cap(tier, bytes_at(counters, 0), bytes_at(counters, 1)) else { return .None }
+    if counts {
+        gateway.desk.tell(d, gateway.spend.cap_line(period, tier, o.id, bytes_at(counters, if period is .Daily { 0 } else { 1 })))
+        let _: Option<Vec<gateway.desk.Reply>> = try gateway.desk.redis_batch(mut d, gateway.limits.limit_hit_commands(o.id, period.hit(), now_ms))
+    }
+    .Some(Reached { period, tier, now_ms })
+}
+
+priv fn bytes_at(reply: gateway.desk.Reply, at: u64) -> Option<[u8]> from { reply } {
+    let .List(items) = reply else { return .None }
+    let .Some(item) = items.get_view(at) else { return .None }
+    if item is .Text(bytes) { .Some(bytes) } else { .None }
+}
+
+/// What an organization that has reached a cap would be told, without noting that it was refused.
+pub fn reached_cap(mut d: gateway.desk.Desk, o: gateway.account.Organization) -> Option<gateway.auth.Refusal> needs { gateway.desk.Host } {
+    let .Some(reached) = check_spend_limit(mut d, o, false) else { return .None }
+    .Some(gateway.spend.cap_refusal(reached.period, reached.tier, o.id, reached.now_ms))
+}
+
+/// `assertSpendLimit`: refuses an organization that has spent what its trust tier allows for the day or the month. An
+/// end user's wallet only needs a balance, which is read again once a cap is reached.
+pub fn assert_spend_limit(mut d: gateway.desk.Desk, o: gateway.account.Organization, is_free: bool) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    if is_free { return }
+    if o.end_user_wallet_id is .Some(id) {
+        let balance = gateway.js.number_of(o.credits)
+        if balance > 0.0 && check_spend_limit(mut d, o, false) is .Some(_) {
+            let wallet = gateway.account.wallet(gateway.desk.rows(mut d, gateway.queries.wallet_fresh(id))?.root())
+            balance = if wallet is .Some(w) { gateway.js.number_of(w.balance) } else { 0.0 }
+        }
+        if !(balance > 0.0) { fail gateway.spend.empty_wallet() }
+        return
+    }
+    let .Some(reached) = check_spend_limit(mut d, o, true) else { return }
+    let refusal = gateway.spend.cap_refusal(reached.period, reached.tier, o.id, reached.now_ms)
+    // It is counted already.
+    refusal.hit = .None
+    fail refusal
+}
+
+/// The function each endpoint has under a name like `assertCreditsAvailableForEmbedding`: spend caps, then credits. Ask
+/// it for a project that pays with credits, or `is_hybrid` and without a key of its own for the provider.
+pub fn assert_credits_available(mut d: gateway.desk.Desk, o: gateway.account.Organization, is_free: bool, gate: gateway.credit_gates.Gate, is_hybrid: bool) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    if gate is .ChatFirst && o.end_user_wallet_id.is_some() {
+        // Speech looks at the balance it has and at no caps.
+        if !is_free && !(gateway.js.number_of(o.credits) > 0.0) { fail gateway.spend.empty_wallet() }
+        return
+    }
+    assert_spend_limit(mut d, o, is_free)?
+    if !is_free { gateway.svc_account.raise(gateway.credit_gates.refusal(o, gate, is_hybrid))? }
+}
+
+/// The refusal of an organization that has nothing left to pay the storage of what it retains.
+pub fn assert_storage_credits(o: gateway.account.Organization, retains: bool) fails { gateway.auth.Refusal } {
+    gateway.svc_account.raise(gateway.credit_gates.retention_refusal(o, retains))?
+}
+
+/// `findEffectiveDiscount` and `getEffectiveDiscount`: what the organization pays less for a model, nothing when nobody can say.
+pub fn find_effective_discount(mut d: gateway.desk.Desk, organization_id: str, provider: str, model: str) -> gateway.types.Discount needs { gateway.desk.Host } {
+    try {
+        // The rows are kept as text: a second question to the desk ends what the first one lent.
+        let own = gateway.desk.rows(mut d, gateway.queries.discounts(organization_id, provider, model))?.root().raw_bytes().to_vec()
+        let carrier = gateway.desk.rows(mut d, gateway.queries.carrier_discounts(organization_id, provider, model))?
+        let rules = std.json.Doc.new()
+        rules.parse_bytes_into(own)?
+        gateway.discounts.resolve(rules.root(), carrier.root(), organization_id, provider, model, gateway.desk.now_ms(d))
+    } catch {
+        _ => {
+            gateway.desk.tell(d, gateway.journal.error("Error fetching effective discount:").cause("the database does not answer"))
+            gateway.types.Discount {}
+        },
+    }
+}
+
+/// `markOrgRequestActivity`: the organization asked for something just now. `svc_log.record_spend` does it as well.
+pub fn mark_org_request_activity(mut d: gateway.desk.Desk, organization_id: str) needs { gateway.desk.Host } {
+    let done: Option<gateway.desk.Reply> = try gateway.desk.redis(mut d, gateway.spend.activity_command(organization_id, gateway.desk.now_ms(d)))
+    if done.is_none() { gateway.desk.tell(d, gateway.journal.error("Error recording org request activity:").cause(gateway.desk.REDIS_AWAY)) }
+}
+
+/// `recordVideoJobSpend`: counts the estimate of a video against the spend caps, which the worker makes its cost later.
+pub fn record_video_job_spend(mut d: gateway.desk.Desk, organization_id: str, job_id: str, created_ms: i64, estimate_usd: f64) needs { gateway.desk.Host } {
+    let .Some((script, keys, args)) = gateway.spend.video_command(d.cfg.limits, organization_id, job_id, created_ms, estimate_usd) else { return }
+    let done: Option<gateway.desk.Reply> = try gateway.desk.eval(mut d, script, keys, args)
+    if done is .Some(reply) && !(reply is .Error(_)) { return }
+    gateway.desk.tell(d, gateway.journal.error("Error recording video job spend:").cause(gateway.desk.REDIS_AWAY))
+}
+
+// Wallets of end users
+
+/// What a wallet has, for the holds.
+pub fn balance_of(w: gateway.account.Wallet) -> gateway.spend.Balance { gateway.spend.Balance { usd: w.balance.clone(), version: w.updated_at_ms } }
+
+/// `changeWalletHolds`: whether Redis confirmed the change.
+priv fn change_wallet_holds(mut d: gateway.desk.Desk, owner: gateway.spend.Owner, change: gateway.spend.Change) -> bool needs { gateway.desk.Host } {
+    let done: Option<gateway.desk.Reply> = try gateway.desk.redis(mut d, gateway.spend.change_command(owner, change))
+    if done is .Some(reply) && !(reply is .Error(_)) { return true }
+    gateway.desk.tell(d, gateway.journal.error("Error changing wallet holds:").cause(gateway.desk.REDIS_AWAY))
+    false
+}
+
+/// `holdWalletVideo`: keeps the estimate of a video until it is billed or fails, for `keep_ms` at most.
+pub fn hold_wallet_video(mut d: gateway.desk.Desk, owner: gateway.spend.Owner, balance: gateway.spend.Balance, video_id: str, estimate_usd: f64, keep_ms: i64) needs { gateway.desk.Host } {
+    let _ = change_wallet_holds(mut d, owner, gateway.spend.Change {
+        balance: .Some(balance.clone()),
+        hold: .Some(gateway.spend.Amount { field: gateway.spend.video_field(video_id), usd: gateway.decimal.of(estimate_usd), keep_ms: .Some(keep_ms) }),
+    })
+}
+
+/// `finishWalletVideo`: a finished video holds its cost from now on, and nothing when it is free.
+pub fn finish_wallet_video(mut d: gateway.desk.Desk, owner: gateway.spend.Owner, video_id: str, cost_usd: f64) needs { gateway.desk.Host } {
+    let field = gateway.spend.video_field(video_id)
+    let change = if cost_usd > 0.0 {
+        gateway.spend.Change { hold: .Some(gateway.spend.Amount { field, usd: gateway.decimal.of(cost_usd) }) }
+    } else {
+        gateway.spend.Change { ends: [field] }
+    }
+    let _ = change_wallet_holds(mut d, owner, change)
+}
+
+/// `getWalletHeldUsd`: what running and not yet billed requests hold of a wallet, nothing when Redis does not say.
+pub fn get_wallet_held_usd(mut d: gateway.desk.Desk, wallet_id: str, with_videos: bool) -> gateway.decimal.Decimal needs { gateway.desk.Host } {
+    let reply: Option<gateway.desk.Reply> = try gateway.desk.redis(mut d, ["hgetall", gateway.spend.wallet_hold_key(wallet_id)])
+    if reply is .None { gateway.desk.tell(d, gateway.journal.error("Error reading wallet holds:").cause(gateway.desk.REDIS_AWAY)) }
+    let fields: Vec<(str, str)> = if reply is .Some(found) { pairs(found) } else { [] }
+    gateway.spend.holdings(fields, with_videos, gateway.desk.now_ms(d)).held
+}
+
+/// The fields of a hash with their values, as `HGETALL` lists them.
+pub fn pairs(reply: gateway.desk.Reply) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = []
+    let items = reply.items()
+    let at: u64 = 0
+    while at + 1 < items.len() {
+        fields.push((items[at].text() ?? "", items[at + 1].text() ?? ""))
+        at += 2
+    }
+    fields
+}

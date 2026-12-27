@@ -1,0 +1,341 @@
+/// Everything that reads what clients, providers, Redis and Postgres send gets made up and damaged input here: no trap, and
+/// no reading without end. What it answers is the matter of other tests.
+///
+/// `dev/fuzz.sh` runs the same with more rounds and other seeds: `ROBUST_ROUNDS` and `ROBUST_SEED`, with `ROBUST_TELL` each
+/// test writes its round before it begins, so that one knows where it trapped.
+namespace gateway.robust
+
+/// Makes the inputs of one test.
+struct Maker {
+    rng: std.rand.Rng,
+    seed: u64,
+    rounds: u64,
+    tells: bool,
+    at: u64 = 0,
+}
+
+/// `rounds` is how many are quick enough for every run of the tests.
+fn maker(rounds: u64) -> Maker needs { std.sys.Env } {
+    let seed = std.num.parse_u64(std.sys.Env.var("ROBUST_SEED") ?? "1") ?? 1
+    let wanted = std.num.parse_u64(std.sys.Env.var("ROBUST_ROUNDS") ?? "") ?? rounds
+    Maker { rng: std.rand.seeded(seed), seed, rounds: wanted, tells: std.sys.Env.var("ROBUST_TELL") is .Some(_) }
+}
+
+/// Whether there is another round. Each begins with a state of its own, so one can be run alone.
+fn Maker.goes_on(mut m: Maker) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    if m.at == 0 && std.sys.Env.var("ROBUST_ONLY") is .Some(only) { m.at = std.num.parse_u64(only) ?? 0 }
+    if m.at >= m.rounds { return false }
+    if m.tells { std.sys.Stdio.eprintln("round ${m.at}") }
+    m.rng = std.rand.seeded(m.seed.wrapping_mul(1_000_003).wrapping_add(m.at))
+    m.at += 1
+    true
+}
+
+fn Maker.below(mut m: Maker, most: u64) -> u64 { if most == 0 { 0 } else { m.rng.below(most) } }
+
+fn Maker.flips(mut m: Maker) -> bool { m.rng.below(2) == 0 }
+
+fn Maker.pick(mut m: Maker, words: [str]) -> str { words[m.rng.below(words.len())].clone() }
+
+/// Numbers at which things go wrong.
+priv const EDGES: [str; 26] = [
+    "0", "-0", "-1", "1", "0.5", "1e400", "-1e400", "1e-400", "255", "256", "65535", "65536", "2147483647", "2147483648", "4294967295",
+    "4294967296", "9007199254740991", "9007199254740993", "9223372036854775807", "9223372036854775808", "18446744073709551615",
+    "18446744073709551616", "1e19", "1.7976931348623157e308", "-9223372036854775808", "null",
+];
+
+fn Maker.number(mut m: Maker) -> str { m.pick(EDGES) }
+
+/// Bytes of any kind, or only of those in `letters`.
+fn Maker.bytes(mut m: Maker, most: u64, letters: str = "") -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..m.below(most + 1) { out.push_byte(if letters.is_empty() { m.below(256).to_u8() } else { letters.byte(m.below(letters.len())) }) }
+    out
+}
+
+/// What is made of `words`, with nothing between them.
+fn Maker.sentence(mut m: Maker, most: u64, words: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..m.below(most + 1) { out.push_str(m.pick(words)) }
+    out
+}
+
+/// `from` with some damage: bytes changed, dropped, doubled, words of `words` and edges put in, the end cut off.
+fn Maker.torn(mut m: Maker, from: [u8]) -> std.bytes.Bytes { m.damaged(from, [""]) }
+
+fn Maker.damaged(mut m: Maker, from: [u8], words: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(from)
+    for _ in 0..(1 + m.below(6)) {
+        let size = out.len()
+        let at = m.below(size + 1)
+        let to = std.num.min(at + m.below(1 + m.below(64)), size)
+        let next = std.bytes.Bytes.with_capacity(size + 64)
+        next.push_bytes(out.view_of()[..at])
+        match m.below(10) {
+            0 => {
+                next.push_byte(m.below(256).to_u8())
+                next.push_bytes(out.view_of()[std.num.min(at + 1, size)..])
+            },
+            1 => {
+                if at < size { next.push_byte(out.view_of()[at] ^ (1u8 << m.below(8).to_u8())) }
+                next.push_bytes(out.view_of()[std.num.min(at + 1, size)..])
+            },
+            2 => next.push_bytes(out.view_of()[to..]),
+            3 => next.push_bytes(out.view_of()[at.saturating_sub(m.below(200))..]),
+            4 => {
+                next.push_bytes(m.bytes(8))
+                next.push_bytes(out.view_of()[at..])
+            },
+            5 => {
+                next.push_str(m.number())
+                next.push_bytes(out.view_of()[to..])
+            },
+            6 => if m.flips() { next.push_bytes(out.view_of()[at..]) },
+            7 => {
+                for _ in 0..(1 + m.below(4)) { next.push_byte(if m.flips() { 0xff } else { 0 }) }
+                next.push_bytes(out.view_of()[to..])
+            },
+            _ => {
+                next.push_str(m.pick(words))
+                next.push_bytes(out.view_of()[if m.flips() { at } else { to }..])
+            },
+        }
+        out = next
+    }
+    out
+}
+
+/// The next piece of `all` from `at` on, of any size.
+fn Maker.piece(mut m: Maker, all: [u8], at: u64) -> u64 {
+    let most: u64 = if m.below(4) == 0 { 3 } else { 1 + all.len() }
+    std.num.min(at + 1 + m.below(most), all.len())
+}
+
+priv const HEAD_WORDS: [str; 34] = [
+    "\r\n", "\n", "\r", ":", " ", "\t", ",", ";", "=", "\"", "\\", "GET / HTTP/1.1\r\n", "POST /v1/chat/completions?a=b HTTP/1.1\r\n", "Host: a\r\n", "Content-Length: 5\r\n",
+    "Content-Length: 18446744073709551615\r\n", "Content-Length: 18446744073709551616\r\n", "Transfer-Encoding: chunked\r\n", "transfer-encoding: gzip, chunked\r\n", "Connection: close, ,upgrade\r\n", "Upgrade: x\r\n",
+    "Expect: 100-continue\r\n", "0\r\n\r\n", "5\r\nhello\r\n", "ffffffffffffffff\r\n", "FFFFFFFFFFFFFFFFF\r\n", "a;b=\"c\\\"\"\r\n", "\r\n\r\n", "HTTP/1.1 200 OK\r\n", "HTTP/1.1 100 \r\n\r\n", "HTTP/1.1 204\r\n", "\u{e9}", "\0", "HTTP/1.0",
+]
+
+test "requests of any shape are read or refused" {
+    provide { std.sys.Host } {
+        let m = maker(6_000)
+        let seen = 0u64
+        while m.goes_on() {
+            let whole = if m.flips() {
+                m.sentence(24, HEAD_WORDS)
+            } else {
+                m.damaged(b"POST /v1/chat/completions?a=b HTTP/1.1\r\nHost: a.test:80\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"b\"\r\nhello\r\n0\r\nx: y\r\n\r\nGET / HTTP/1.1\r\nHost: b\r\n\r\n", HEAD_WORDS)
+            }
+            let _ = gateway.heads.flaw(whole)
+            let once = gateway.heads.read(whole)
+            let reader = gateway.heads.reader(gateway.heads.MOST)
+            let at: u64 = 0
+            while at < whole.len() {
+                at = m.piece(whole, at)
+                let step = reader.next(whole.view_of()[..at])
+                if step is .Refused(_) { break }
+                if step is .Whole { head, end } {
+                    assert end <= at
+                    if once is .Whole { end: other, .. } { assert end == other }
+                    let _ = head.verdict(whole)
+                    let _ = head.address(whole)
+                    let _ = gateway.paths.of(head, whole, true)
+                    if head.chunked { body_in_pieces(mut m, whole.view_of()[end..]) }
+                    seen += 1
+                    break
+                }
+            }
+        }
+        assert seen > m.rounds / 50
+    }
+}
+
+/// Reads the same chunks at once and in pieces, which has to come to the same.
+priv fn body_in_pieces(mut m: Maker, all: [u8]) {
+    let whole = std.bytes.Bytes.new()
+    let used: u64 = 0
+    let once = gateway.heads.Chunks {}
+    let first = once.feed(all, mut whole, mut used)
+    let parts = std.bytes.Bytes.new()
+    let chunks = gateway.heads.Chunks {}
+    let from: u64 = 0
+    let to: u64 = 0
+    let last = gateway.heads.Fed.More
+    while to < all.len() && last is .More {
+        to = m.piece(all, to)
+        let taken: u64 = 0
+        last = chunks.feed(all[from..to], mut parts, mut taken)
+        from += taken
+    }
+    if all.len() > 0 {
+        assert last == first
+        assert std.bytes.eq(parts, whole)
+        if last is .Done { assert from == used }
+    }
+}
+
+test "answers of any shape are read or given up" {
+    provide { std.sys.Host } {
+        let m = maker(6_000)
+        while m.goes_on() {
+            let whole = if m.flips() {
+                m.sentence(24, HEAD_WORDS)
+            } else {
+                m.damaged(b"HTTP/1.1 103 Early\r\na: b\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nKeep-Alive: timeout=5, max=9\r\nTransfer-Encoding: chunked\r\n\r\n5;a=b\r\nhello\r\n0\r\n\r\n", HEAD_WORDS)
+            }
+            let link = gateway.upstream.Link {}
+            let out = std.bytes.Bytes.new()
+            let from: u64 = 0
+            while from < whole.len() {
+                let to = m.piece(whole, from)
+                link.rx.push_bytes(whole.view_of()[from..to])
+                from = to
+                if !link.answered {
+                    let scan = link.scan_head(m.below(8) == 0, m.flips())
+                    if scan is .Bad { break }
+                    let .Ready(head) = scan else { continue }
+                    let lines = link.rx.view_of()[head.head_start..head.head_end]
+                    let _ = gateway.upstream.reason_phrase(link.rx, head.head_start)
+                    let _ = gateway.upstream.only_header(lines, "content-type")
+                    link.rx.consume(head.body_start)
+                }
+                if !(link.take_body(mut out) is .More) { break }
+            }
+            assert out.len() <= whole.len()
+        }
+    }
+}
+
+test "frames of any shape are read or refused" {
+    provide { std.sys.Host } {
+        let m = maker(6_000)
+        while m.goes_on() {
+            let all = std.bytes.Bytes.new()
+            for _ in 0..(1 + m.below(5)) {
+                let op = m.below(16).to_u8()
+                let data = m.bytes(200)
+                let mask: Option<[u8; 4]> = if m.below(3) > 0 { .Some([1, 2, 3, 4]) } else { .None }
+                if m.below(4) == 0 {
+                    all.push_bytes(m.bytes(14))
+                } else {
+                    let start = all.len()
+                    gateway.websocket.push_frame(mut all, op, data, mask)
+                    // Compressed, or no last frame.
+                    let first = all.slice_mut(start, start + 1)
+                    first[0] = first[0] ^ (m.below(8) << 4).to_u8() & 0x70 ^ (m.below(2) << 7).to_u8()
+                }
+            }
+            let bytes = if m.flips() { all } else { m.torn(all) }
+            let most = m.below(400)
+            let rules = gateway.websocket.Rules { is_server: m.below(3) > 0, most_bytes: most, most_fragments: 1 + m.below(4), most_reads: m.below(40) }
+            let inflater: Option<gateway.websocket_inflate.Inflater> = if m.flips() { .Some(gateway.websocket_inflate.Inflater.new(m.flips())) } else { .None }
+            let reader = gateway.websocket.Reader.new(rules, inflater)
+            let from: u64 = 0
+            while from < bytes.len() {
+                let to = m.piece(bytes, from)
+                let at: u64 = 0
+                while reader.next(bytes.view_of()[from..to], mut at) is .Some(incoming) {
+                    if incoming is .Message { data, .. } { assert most == 0 || data.len() <= most }
+                }
+                from = to
+            }
+        }
+    }
+}
+
+test "messages that are packed badly end the session and nothing else" {
+    provide { std.sys.Host } {
+        let m = maker(3_000)
+        while m.goes_on() {
+            let plain = m.sentence(200, ["a", "bc", "hello ", "{\"type\":", "\u{e9}", "0000000000000000"])
+            let packed = std.compress.deflate.deflate_level(plain, 6)
+            let inflater = gateway.websocket_inflate.Inflater.new(m.flips())
+            for _ in 0..3 {
+                let bytes = if m.below(3) == 0 { m.bytes(120) } else { m.torn(packed) }
+                let most = m.below(3_000)
+                let got = try gateway.websocket_inflate.message(mut inflater, bytes, most)
+                if got is .Ok(text) { assert most == 0 || text.len() <= most }
+            }
+        }
+    }
+}
+
+test "forms of any shape are read or refused" {
+    provide { std.sys.Host } {
+        let m = maker(6_000)
+        let words: [str; 14] = [
+            "--b", "--b--", "\r\n", "\r\n\r\n", "\n", "Content-Disposition: form-data; name=\"a\"", "; filename=\"x.wav\"", "; filename*=UTF-8''%e2%82", "Content-Type: audio/wav", "Content-Transfer-Encoding: base64", "\"", "%22", "\\", "b",
+        ]
+        while m.goes_on() {
+            let whole = if m.flips() {
+                m.sentence(20, words)
+            } else {
+                m.damaged(b"--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\nContent-Transfer-Encoding: base64\r\n\r\nQUJD\r\n--b--\r\n", words)
+            }
+            let boundary = m.damaged(b"multipart/form-data; boundary=b", [";", "\"", "=", "boundary=", "\\"])
+            let _ = try gateway.multipart.read(whole, "multipart/form-data; boundary=b")
+            let _ = try gateway.multipart.read(whole, std.text.from_utf8_lossy(boundary))
+        }
+    }
+}
+
+test "packed bodies of any shape are opened or refused, and never become longer than allowed" {
+    provide { std.sys.Host } {
+        let m = maker(4_000)
+        let codings: [str; 5] = ["gzip", "deflate", "br", "zstd", "x-gzip"]
+        // {"model":"a","messages":[]} packed by zlib, brotli and zstd of Node.js.
+        let packed: Vec<Vec<u8>> = [
+            gateway.js.from_base64(b"H4sIAAAAAAAAE6tWys1PSc1RslJKVNJRyk0tLk5MTy1WsoqOrQUAiQqHRRsAAAA="),
+            gateway.js.from_base64(b"eJyrVsrNT0nNUbJSSlTSUcpNLS5OTE8tVrKKjq0FAI/ZCMk="),
+            gateway.js.from_base64(b"Cw2AeyJtb2RlbCI6ImEiLCJtZXNzYWdlcyI6W119Aw=="),
+            gateway.js.from_base64(b"KLUv/SQb2QAAeyJtb2RlbCI6ImEiLCJtZXNzYWdlcyI6W119n6wKUA=="),
+        ]
+        while m.goes_on() {
+            let kind = m.below(4)
+            let bytes = if m.below(8) == 0 { m.bytes(80) } else { m.torn(packed[kind]) }
+            let names: Vec<str> = [codings[if m.below(6) == 0 { m.below(5) } else { kind }].clone()]
+            if m.below(10) == 0 { names.push(m.pick(codings)) }
+            let most = m.below(4_000)
+            let got = try gateway.bodies.unpacked(bytes, names, most)
+            if got is .Ok(text) { assert text.len() <= most }
+            let coders = gateway.desk.coders_of(std.text.join(names, ","))
+            let from: u64 = 0
+            while from < bytes.len() {
+                let to = m.piece(bytes, from)
+                let piece = try gateway.desk.decode_piece(mut coders, bytes.view_of()[from..to], to == bytes.len(), most)
+                let .Ok(plain) = piece else { break }
+                assert plain.len() <= most
+                from = to
+            }
+        }
+    }
+}
+
+test "frames of Amazon's streams are read or end the stream" {
+    provide { std.sys.Host } {
+        let m = maker(6_000)
+        // One frame: two headers and {"a":1}.
+        let frame = b"\0\0\0\x3e\0\0\0\x27\0\0\0\0\x0b:event-type\x07\0\x05chunk\x0d:message-type\x07\0\x05event{\"a\":1}\0\0\0\0"
+        while m.goes_on() {
+            let all = std.bytes.Bytes.new()
+            for _ in 0..(1 + m.below(3)) { all.push_bytes(frame) }
+            let bytes = if m.below(8) == 0 { all } else { m.torn(all) }
+            let whole = std.bytes.Bytes.new()
+            let state = gateway.converse.State {}
+            let is_good = gateway.converse.unframe(mut state, bytes, mut whole)
+            let parts = std.bytes.Bytes.new()
+            let other = gateway.converse.State {}
+            let from: u64 = 0
+            let goes_on = true
+            while from < bytes.len() && goes_on {
+                let to = m.piece(bytes, from)
+                goes_on = gateway.converse.unframe(mut other, bytes.view_of()[from..to], mut parts)
+                from = to
+            }
+            assert goes_on == is_good
+            assert std.bytes.eq(whole, parts)
+        }
+    }
+}

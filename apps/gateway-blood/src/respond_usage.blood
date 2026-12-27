@@ -1,0 +1,145 @@
+/// The `usage` of `/v1/responses`: what it says about the tokens of a prompt, and what a background response
+/// was billed when only its log row knows. Mirrors `input-tokens-details.ts` and the pure half of `billed-usage.ts`.
+namespace gateway.respond_usage
+
+/// `value[key] ?? undefined`.
+priv fn given(value: gateway.value.Value, key: str) -> Option<view gateway.value.Value> from { value } {
+    let .Some(found) = gateway.value.get(value, key) else { return .None }
+    if found is .Null { .None } else { .Some(found) }
+}
+
+/// A count, or zero for anything that is none.
+priv fn positive(value: Option<view gateway.value.Value>) -> f64 {
+    if value is .Some(found) && found is .Number(x) && x.is_finite() && x > 0.0 { x } else { 0.0 }
+}
+
+/// `input_tokens_details` from a chat completion's `prompt_tokens_details`, or from the details of a stored response.
+pub fn input_details(details: gateway.value.Value) -> gateway.value.Value {
+    let written = given(details, "cache_write_tokens")
+    if written is .None { written = given(details, "cache_creation_tokens") }
+    let cache_writes = positive(written)
+    let audio = positive(gateway.value.get(details, "audio_tokens"))
+    let out: Vec<gateway.value.Field> = [gateway.value.named("cached_tokens", .Number(positive(gateway.value.get(details, "cached_tokens"))))]
+    if cache_writes > 0.0 {
+        out.push(gateway.value.named("cache_write_tokens", .Number(cache_writes)))
+        if given(details, "cache_creation") is .Some(creation) && (creation is .Object(_) || creation is .List(_)) {
+            let split: Vec<gateway.value.Field> = []
+            for name in ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] {
+                split.push(gateway.value.named(name, .Number(positive(gateway.value.get(creation, name)))))
+            }
+            out.push(gateway.value.named("cache_creation", .Object(move split)))
+        }
+    }
+    if audio > 0.0 { out.push(gateway.value.named("audio_tokens", .Number(audio))) }
+    .Object(move out)
+}
+
+/// `Number(value ?? 0)`, or zero where that is no finite number.
+priv fn amount(value: Option<view gateway.value.Value>) -> f64 {
+    let .Some(found) = value else { return 0.0 }
+    let x: f64 = match found {
+        .Number(n) => n,
+        .Text(text) => gateway.js.number_of(text),
+        .Bool(on) => if on { 1.0 } else { 0.0 },
+        _ => 0.0,
+    }
+    if x.is_finite() { x } else { 0.0 }
+}
+
+/// Usage of a logged chat request in the shape a completed response has. `row` has the names of the log row.
+pub fn from_log_row(row: gateway.value.Value) -> gateway.value.Value {
+    // An answer from the cache costs no inference.
+    let is_cached = if gateway.value.get(row, "cached") is .Some(cached) { gateway.value.is_truthy(cached) } else { false }
+    let input_tokens = amount(gateway.value.get(row, "promptTokens"))
+    let output_tokens = amount(gateway.value.get(row, "completionTokens"))
+    let total_tokens = if given(row, "totalTokens") is .Some(total) { amount(.Some(total)) } else { input_tokens + output_tokens }
+    let prompt_cost = charged(row, "inputCost", is_cached) + charged(row, "cachedInputCost", is_cached) + charged(row, "cacheWriteInputCost", is_cached)
+    let completions_cost = charged(row, "outputCost", is_cached)
+    let filter_cost = charged(row, "contentFilterCost", is_cached)
+    let cost = charged(row, "cost", is_cached)
+
+    let short = amount(gateway.value.get(row, "cacheWrite5mTokens"))
+    let long = amount(gateway.value.get(row, "cacheWrite1hTokens"))
+    let prompt: Vec<gateway.value.Field> = [
+        gateway.value.named("cached_tokens", .Number(amount(gateway.value.get(row, "cachedTokens")))),
+        gateway.value.named("cache_write_tokens", .Number(amount(gateway.value.get(row, "cacheWriteTokens")))),
+        gateway.value.named("audio_tokens", .Number(amount(gateway.value.get(row, "audioInputTokens")))),
+    ]
+    if short > 0.0 || long > 0.0 {
+        prompt.push(gateway.value.named("cache_creation", .Object([
+            gateway.value.named("ephemeral_5m_input_tokens", .Number(short)),
+            gateway.value.named("ephemeral_1h_input_tokens", .Number(long)),
+        ])))
+    }
+
+    let details: Vec<gateway.value.Field> = [
+        gateway.value.named("upstream_inference_cost", .Number(prompt_cost + completions_cost)),
+        gateway.value.named("upstream_inference_prompt_cost", .Number(prompt_cost)),
+        gateway.value.named("upstream_inference_completions_cost", .Number(completions_cost)),
+        gateway.value.named("total_cost", .Number(cost)),
+        gateway.value.named("input_cost", charged_or_null(row, "inputCost", is_cached)),
+        gateway.value.named("output_cost", charged_or_null(row, "outputCost", is_cached)),
+        gateway.value.named("cached_input_cost", charged_or_null(row, "cachedInputCost", is_cached)),
+        gateway.value.named("cache_write_input_cost", charged_or_null(row, "cacheWriteInputCost", is_cached)),
+        gateway.value.named("request_cost", charged_or_null(row, "requestCost", is_cached)),
+        gateway.value.named("web_search_cost", charged_or_null(row, "webSearchCost", is_cached)),
+        gateway.value.named("image_input_cost", charged_or_null(row, "imageInputCost", is_cached)),
+        gateway.value.named("image_output_cost", charged_or_null(row, "imageOutputCost", is_cached)),
+        gateway.value.named("audio_input_cost", charged_or_null(row, "audioInputCost", is_cached)),
+    ]
+    if filter_cost > 0.0 { details.push(gateway.value.named("content_filter_cost", .Number(filter_cost))) }
+    details.push(gateway.value.named("data_storage_cost", .Number(amount(gateway.value.get(row, "dataStorageCost")))))
+
+    .Object([
+        gateway.value.named("input_tokens", .Number(input_tokens)),
+        gateway.value.named("output_tokens", .Number(output_tokens)),
+        gateway.value.named("total_tokens", .Number(total_tokens)),
+        gateway.value.named("input_tokens_details", input_details(.Object(move prompt))),
+        gateway.value.named("output_tokens_details", .Object([gateway.value.named("reasoning_tokens", .Number(amount(gateway.value.get(row, "reasoningTokens"))))])),
+        gateway.value.named("cost", .Number(cost)),
+        gateway.value.named("cost_details", .Object(move details)),
+    ])
+}
+
+priv fn charged(row: gateway.value.Value, name: str, is_cached: bool) -> f64 { if is_cached { 0.0 } else { amount(gateway.value.get(row, name)) } }
+
+priv fn charged_or_null(row: gateway.value.Value, name: str, is_cached: bool) -> gateway.value.Value {
+    if given(row, name) is .Some(_) { .Number(charged(row, name, is_cached)) } else { .Null }
+}
+
+/// The columns of a request that never ran. They are zero and not null, so that a reader can tell nothing was
+/// billed from what is not known.
+priv const FREE_COLUMNS: [str; 10] = [
+    "inputCost", "outputCost", "cachedInputCost", "cacheWriteInputCost", "requestCost", "webSearchCost", "imageInputCost", "imageOutputCost",
+    "audioInputCost", "dataStorageCost",
+]
+
+/// `ZERO_BILLED_USAGE`.
+pub fn zero() -> gateway.value.Value {
+    let row: Vec<gateway.value.Field> = []
+    for name in FREE_COLUMNS { row.push(gateway.value.named(name, .Number(0.0))) }
+    from_log_row(.Object(move row))
+}
+
+/// The usage a stored response is read back with. Without any it is null, unless the response is finished.
+pub fn of_stored(usage: Option<view gateway.value.Value>, is_finished: bool) -> gateway.value.Value {
+    let .Some(stored) = usage else { return if is_finished { read_back(.Undefined) } else { .Null } }
+    read_back(stored)
+}
+
+priv fn read_back(stored: gateway.value.Value) -> gateway.value.Value {
+    let reasoning: gateway.value.Value = .Number(0.0)
+    if gateway.value.get(stored, "output_tokens_details") is .Some(details) { reasoning = or_zero(details, "reasoning_tokens") }
+    let out: Vec<gateway.value.Field> = [
+        gateway.value.named("input_tokens", or_zero(stored, "input_tokens")),
+        gateway.value.named("output_tokens", or_zero(stored, "output_tokens")),
+        gateway.value.named("total_tokens", or_zero(stored, "total_tokens")),
+        gateway.value.named("input_tokens_details", input_details(gateway.value.or_undefined(gateway.value.get(stored, "input_tokens_details")))),
+        gateway.value.named("output_tokens_details", .Object([gateway.value.named("reasoning_tokens", move reasoning)])),
+    ]
+    if gateway.value.get(stored, "cost") is .Some(cost) && cost is .Number(x) { out.push(gateway.value.named("cost", .Number(x))) }
+    if gateway.value.get(stored, "cost_details") is .Some(details) { out.push(gateway.value.named("cost_details", details.to_owned())) }
+    .Object(move out)
+}
+
+priv fn or_zero(value: gateway.value.Value, key: str) -> gateway.value.Value { if given(value, key) is .Some(found) { found.to_owned() } else { .Number(0.0) } }

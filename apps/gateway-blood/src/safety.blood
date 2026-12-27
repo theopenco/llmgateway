@@ -1,0 +1,498 @@
+/// The content filter at work, `run-tiered-content-filter.ts` and `content-filter-classifier.ts`: a thread of the desk asks
+/// the classifiers a plan names, tells whoever waits for the verdict, and lets the log rows go that say what came of it.
+/// The plan is [[gateway.safety_plan]], what the answers mean is [[gateway.safety_verdict]].
+namespace gateway.safety
+
+/// How long an organization's request waits for a shadow that stands in for the deciding classifier.
+priv const STAND_IN_MS: u64 = 2_000
+
+/// Who waits for the verdict.
+@derive(Copy)
+pub enum Asker {
+    Nobody,
+    /// A chat in a reactor.
+    Flight(gateway.errands.Slip),
+    /// A thread of the desk, see [[verdict_of]].
+    Seat(u64),
+}
+
+/// A request to be judged, with all that takes.
+pub struct Ask {
+    /// Its number, by which log rows find what came of it.
+    pub case: gateway.safety_cases.Number,
+    pub asker: Asker,
+    pub plan: gateway.safety_plan.Plan,
+    pub messages_json: str,
+    pub request_id: str,
+    pub trace: gateway.trace.Trace,
+    pub organization_id: str,
+    pub origin: Origin,
+    /// Classifiers the organization's compliance policy rules out.
+    pub barred: Vec<gateway.safety_plan.Classifier> = [],
+    /// What the operator's own filter made of the request before, and whether the row is marked for that alone.
+    pub screened: Option<Screened> = .None,
+    pub is_tagged: bool = false,
+    pub clearance: Clearance = .Free,
+    /// What the models of one chain have in common: each of them is judged, and the request is counted once.
+    pub chain: Option<str> = .None,
+}
+
+/// Whether OpenAI may see the pictures of a request.
+@derive(Copy)
+pub enum Clearance {
+    Free,
+    Withheld,
+    /// Only if the scan that goes on under this number has passed them by now.
+    OnceCleared(gateway.safety_cases.Number),
+}
+
+/// A request for the operator's own filter ([[gateway.safety_env]]), which asks one classifier about all of it.
+pub struct Screening {
+    pub classifier: gateway.safety_plan.Classifier,
+    pub messages_json: str,
+    pub request_id: str,
+    pub trace: gateway.trace.Trace,
+    pub organization_id: str,
+    pub barred: Vec<gateway.safety_plan.Classifier> = [],
+    pub clearance: Clearance = .Free,
+}
+
+/// What came of it, with the pictures OpenAI has scored, which nobody has to ask about again.
+pub struct Screened {
+    pub check: gateway.safety_verdict.Check,
+    pub pictures: Vec<(str, gateway.safety_openai.Said)> = [],
+}
+
+/// Whether the classifier says the request breaks its rules.
+pub fn Screened.is_flagged(s: Screened) -> bool { s.check.results.any { result => result.flagged } }
+
+/// Where a request came from, for what is kept of one that breaks the rules (`FlaggedPayloadOrigin`).
+pub struct Origin {
+    pub project_id: str,
+    pub api_key_id: str,
+    /// `chat`, `embeddings`, `speech` or `videos`.
+    pub endpoint: str,
+    pub model: str,
+    /// A policy of the organization or the key wants nothing to be kept.
+    pub keeps_nothing: bool = false,
+}
+
+/// The text of a request for one classifier.
+pub struct Reading {
+    pub classifier: gateway.safety_plan.Classifier,
+    pub prompts: Vec<str>,
+    pub about: gateway.safety_openai.About,
+}
+
+/// What a classifier made of it, how long that took, and when it was done.
+pub struct Read {
+    pub check: gateway.safety_verdict.Check,
+    /// What ends the check of all of the request, its pictures included.
+    pub ends: Option<gateway.safety_verdict.Failed> = .None,
+    pub took_ms: u64,
+    pub ended_ns: u64,
+}
+
+/// What OpenAI made of a picture.
+pub struct Seen {
+    pub said: gateway.safety_openai.Said,
+    pub ended_ns: u64,
+}
+
+/// Judges a request. Whoever asked hears of it, and so do its log rows.
+pub fn run(mut d: gateway.desk.Desk, ask: Ask) needs { gateway.desk.Host } {
+    let is_wanted = d.world.state.cases.with { mut cases => cases.begin(ask.case, d.seat) }
+    // Whoever dropped it does not wait for the verdict, but its log rows wait for word.
+    let outcome: Option<gateway.safety_verdict.Outcome> = if is_wanted { judge(mut d, ask) catch { gateway.desk.Left {} => .None } } else { .None }
+    let notes = if outcome is .Some(found) { notes_of(ask, found) } else if is_wanted { notes_without(ask.screened, ask.is_tagged) } else { gateway.safety_cases.Notes {} }
+    let rows = d.world.state.cases.with { mut cases => cases.settle(ask.case, notes) }
+    for (row, told) in move rows { gateway.safety_cases.write(mut d, move row, told) }
+    if outcome is .Some(found) && notes.evaluation is .Some(evaluation) {
+        let checks: Vec<gateway.safety_verdict.Check> = [found.check.clone()]
+        for (check, _) in found.shadows { checks.push(check.clone()) }
+        gateway.safety_after.run(mut d, ask, gateway.safety_after.Found { evaluation, checks })
+    }
+}
+
+/// Everybody who looks at a request, and what they said so far.
+priv struct Round {
+    batch: u64,
+    began_ns: u64,
+    shadows: Vec<gateway.safety_plan.Classifier>,
+    /// What the operator's filter had to say, which counts for its classifier.
+    known: Option<gateway.safety_verdict.Check>,
+    /// Which task reads for the deciding classifier and each shadow, and which looks at each picture that is sent.
+    read_by: Vec<u64>,
+    seen_by: Vec<u64>,
+    urls: Vec<str>,
+    /// For each picture of the request, which of those that were sent it is.
+    pictures: Vec<u64>,
+    /// Whether classifiers that read text alone have OpenAI look at the pictures, and whether it can.
+    wants_pictures: bool,
+    sees_pictures: bool,
+    /// What was given out already: of the shadows, and of the pictures.
+    reads: Vec<Option<gateway.tasks.Answer>>,
+    seen: Vec<Option<Seen>>,
+}
+
+/// Nothing when the deciding classifier cannot be asked.
+priv fn judge(mut d: gateway.desk.Desk, ask: Ask) -> Option<gateway.safety_verdict.Outcome> needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let plan = ask.plan
+    // Without a deciding classifier there is nothing to record what shadows say on.
+    if !has_read(ask, plan.classifier) && !is_available(mut d, ask, plan.classifier) {
+        if !ask.barred.contains(plan.classifier) { gateway.safety_keys.note_skipped(mut d, plan.classifier, "deciding", ask.organization_id) }
+        tell(d.world, ask.case, ask.asker, gateway.safety_cases.Verdict { notes: notes_without(ask.screened, ask.is_tagged) })
+        return .None
+    }
+    let round = begin(mut d, ask)
+    let outcome = gateway.safety_verdict.decide(plan, check_of(mut d, plan, mut round, 0)?)
+    let stands_in = plan.fallback is .Some(_) && gateway.safety_verdict.lacks_text_verdict(plan, outcome)
+    let enforces = plan.fallback == .Some(true)
+    if stands_in && enforces { outcome.stand_in = .Some(stand_in(mut d, plan, mut round)?) }
+    if plan.holds() {
+        let message: Option<str> = if outcome.is_blocked() { .Some(gateway.safety_verdict.message(plan, outcome)) } else { .None }
+        tell(d.world, ask.case, ask.asker, gateway.safety_cases.Verdict { message, notes: notes_of(ask, outcome), is_open: !plan.shadows.is_empty() })
+    }
+    if stands_in && !enforces { outcome.stand_in = .Some(stand_in(mut d, plan, mut round)?) }
+    for i in 0..round.shadows.len() {
+        let check = check_of(mut d, plan, mut round, i + 1)?
+        let evaluation = gateway.safety_verdict.evaluate(plan, check.results)
+        outcome.shadows.push((check, evaluation))
+    }
+    .Some(outcome)
+}
+
+/// Whether the operator's filter has asked this classifier.
+priv fn has_read(ask: Ask, classifier: gateway.safety_plan.Classifier) -> bool { if ask.screened is .Some(screened) { screened.check.classifier == classifier } else { false } }
+
+/// `runContentFilterClassifier` for the operator's filter. Unlike the deciding classifier of a plan it is asked whether it
+/// is set up or not, and then has nothing to say.
+pub fn screen(mut d: gateway.desk.Desk, it: Screening) -> Screened needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let ask = Ask {
+        case: gateway.safety_cases.Number { from: 0, n: 0 },
+        asker: .Nobody,
+        plan: gateway.safety_plan.Plan.screening(it.classifier),
+        messages_json: it.messages_json.clone(),
+        request_id: it.request_id.clone(),
+        trace: it.trace.clone(),
+        organization_id: it.organization_id.clone(),
+        origin: Origin { project_id: "", api_key_id: "", endpoint: "", model: "" },
+        barred: it.barred.clone(),
+        clearance: it.clearance,
+    }
+    let round = begin(mut d, ask)
+    let screened = Screened { check: check_of(mut d, ask.plan, mut round, 0)? }
+    for i in 0..round.urls.len() {
+        if round.seen[i] is .Some(seen) && seen.said.results.any({ result => !result.scored.scores.is_empty() }) { screened.pictures.push((round.urls[i].clone(), seen.said.clone())) }
+    }
+    screened
+}
+
+/// Whether the organization's policy allows a classifier and it is configured.
+priv fn is_available(mut d: gateway.desk.Desk, ask: Ask, classifier: gateway.safety_plan.Classifier) -> bool needs { gateway.desk.Host } {
+    if ask.barred.contains(classifier) { return false }
+    match classifier {
+        .Internal => d.cfg.filter.internal_url is .Some(_),
+        .OpenAi => gateway.safety_openai.is_available(mut d, ask.organization_id),
+        .Jev => gateway.safety_jev.is_available(mut d, ask.organization_id),
+    }
+}
+
+/// Has all of them begin at once: those who read the text first, then one for each picture.
+priv fn begin(mut d: gateway.desk.Desk, ask: Ask) -> Round needs { gateway.desk.Host } {
+    let plan = ask.plan
+    let doc = std.json.Doc.parse(ask.messages_json) catch { std.json.Bad { .. } => std.json.Doc.new() }
+    let may_look = match ask.clearance {
+        .Free => true,
+        .Withheld => false,
+        .OnceCleared(case) => d.world.state.cases.with { mut cases => cases.are_cleared(case) },
+    }
+    let urls = if may_look { gateway.safety_text.images(doc.root()) } else { [] }
+    let shadows: Vec<gateway.safety_plan.Classifier> = []
+    for shadow in plan.shadows { if has_read(ask, shadow) || is_available(mut d, ask, shadow) { shadows.push(shadow) } }
+    let known: Option<gateway.safety_verdict.Check> = if ask.screened is .Some(screened) { .Some(screened.check.clone()) } else { .None }
+    // Those who are asked now.
+    let readers: Vec<gateway.safety_plan.Classifier> = shadows.filter { shadow => !has_read(ask, shadow) }
+    if !has_read(ask, plan.classifier) { readers.insert(0, plan.classifier) ?? () }
+    let is_openai_in = readers.contains(gateway.safety_plan.Classifier.OpenAi)
+    let wants_pictures = plan.moderate_images && !urls.is_empty()
+    let sees_pictures = false
+    if wants_pictures && readers.any({ reader => !(reader is .OpenAi) }) && !ask.barred.contains(gateway.safety_plan.Classifier.OpenAi) && !d.cfg.is_eu {
+        // One that is among those who are asked was found there just now.
+        sees_pictures = is_openai_in || gateway.safety_openai.is_available(mut d, ask.organization_id)
+        if !sees_pictures { gateway.safety_keys.note_skipped(mut d, .OpenAi, "images", ask.organization_id) }
+    }
+    let about = gateway.safety_openai.About { request_id: ask.request_id.clone(), organization_id: ask.organization_id.clone(), trace: ask.trace.clone() }
+    let tasks: Vec<gateway.tasks.Task> = []
+    let read_by: Vec<u64> = [0]
+    if !has_read(ask, plan.classifier) { tasks.push(.Read(reading_of(plan, about, plan.classifier, doc.root()))) }
+    for shadow in shadows {
+        read_by.push(tasks.len())
+        if !has_read(ask, shadow) { tasks.push(.Read(reading_of(plan, about, shadow, doc.root()))) }
+    }
+    let began_ns = gateway.desk.now_ns(d)
+    // Each picture goes out once, whoever wants to know and however often the request has it.
+    let sent: Vec<str> = []
+    let pictures: Vec<u64> = []
+    let seen_by: Vec<u64> = []
+    let seen: Vec<Option<Seen>> = []
+    if is_openai_in || sees_pictures {
+        for url in urls {
+            let at = sent.find_index({ known => known == url }) ?? sent.len()
+            if at == sent.len() {
+                sent.push(url.clone())
+                seen_by.push(tasks.len())
+                let before: Option<gateway.safety_openai.Said> = if ask.screened is .Some(screened) { said_of(screened, url) } else { .None }
+                if before is .Some(said) {
+                    seen.push(.Some(Seen { said, ended_ns: began_ns }))
+                    pictures.push(at)
+                    continue
+                }
+                seen.push(.None)
+                tasks.push(.Look { url: url.clone(), about: about.clone(), until_ns: began_ns + gateway.safety_openai.TIMEOUT_MS * 1_000_000 })
+            }
+            pictures.push(at)
+        }
+    }
+    let reads: Vec<Option<gateway.tasks.Answer>> = Vec.filled<Option<gateway.tasks.Answer>>(shadows.len() + 1, .None)
+    let batch = gateway.desk.hand_out(mut d, move tasks)
+    Round { batch, began_ns, shadows, known, read_by, seen_by, urls: sent, pictures, wants_pictures, sees_pictures, reads, seen }
+}
+
+/// What the operator's filter heard about a picture.
+priv fn said_of(screened: Screened, url: str) -> Option<gateway.safety_openai.Said> {
+    for (known, said) in screened.pictures { if known == url { return .Some(said.clone()) } }
+    .None
+}
+
+priv fn reading_of(plan: gateway.safety_plan.Plan, about: gateway.safety_openai.About, classifier: gateway.safety_plan.Classifier, messages: std.json.DocNode) -> Reading {
+    let prompts: Vec<str> = match classifier {
+        .Internal => gateway.safety_text.internal_prompts(messages, plan.internal_scope),
+        .OpenAi => gateway.safety_text.openai_chunks(messages, plan.openai_scope),
+        .Jev => [gateway.safety_text.conversation(messages).into_str_lossy()],
+    }
+    Reading { classifier, prompts, about: about.clone() }
+}
+
+/// `runContentFilterClassifier` once its calls are over, for the deciding classifier or one of the shadows.
+priv fn check_of(mut d: gateway.desk.Desk, plan: gateway.safety_plan.Plan, mut round: Round, at: u64) -> gateway.safety_verdict.Check needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let classifier = if at == 0 { plan.classifier } else { round.shadows[at - 1] }
+    if round.known is .Some(known) && known.classifier == classifier { return known.clone() }
+    let answer = std.mem.take(mut round.reads[at]) ?? gateway.desk.answer_of(mut d, round.batch, round.read_by[at])? ?? .Lost
+    let .Read(read) = answer else { return gateway.safety_verdict.Check { classifier, errors: [gateway.safety_calls.thrown(classifier, .None, false, .None, "Internal Server Error")] } }
+    let ended_ns = read.ended_ns
+    let looks = classifier is .OpenAi || (round.wants_pictures && round.sees_pictures)
+    let said: Vec<gateway.safety_openai.Said> = []
+    let seen_ns: u64 = round.began_ns
+    if looks {
+        for i in 0..round.seen.len() {
+            if round.seen[i] is .None {
+                let look = gateway.desk.answer_of(mut d, round.batch, round.seen_by[i])? ?? .Lost
+                round.seen[i] = if look is .Seen(seen) { .Some(seen.clone()) } else { .Some(Seen { said: gateway.safety_openai.Said {}, ended_ns: gateway.desk.now_ns(d) }) }
+            }
+        }
+        for i in round.pictures {
+            if round.seen[i] is .Some(seen) {
+                seen_ns = std.num.max(seen_ns, seen.ended_ns)
+                said.push(seen.said.clone())
+            }
+        }
+    }
+    let check = if classifier is .OpenAi {
+        with_said(read, said)
+    } else {
+        let pictures: gateway.safety_calls.Pictures = if !round.wants_pictures {
+            .Unasked
+        } else if !round.sees_pictures {
+            .Unseen
+        } else {
+            let seen = with_said(Read { check: gateway.safety_verdict.Check { classifier: .OpenAi }, took_ms: 0, ended_ns: 0 }, said)
+            seen.duration_ms = milliseconds(round.began_ns, seen_ns)
+            .Seen(seen)
+        }
+        gateway.safety_calls.with_pictures(read.check.clone(), read.took_ms, pictures)
+    }
+    check.duration_ms = milliseconds(round.began_ns, std.num.max(ended_ns, seen_ns))
+    check
+}
+
+/// `checkOpenAIContentFilter` once all its calls are over: the text, then each picture.
+priv fn with_said(read: Read, said: Vec<gateway.safety_openai.Said>) -> gateway.safety_verdict.Check {
+    let ends = read.ends.clone()
+    for one in said { if ends is .None { ends = one.ends.clone() } }
+    let check = read.check.clone()
+    if ends is .Some(error) {
+        // Out of time all results are dropped. What the text scored is still told to who stands in.
+        check.results = []
+        check.responses = []
+        check.errors = [error]
+        return check
+    }
+    for one in said {
+        for error in one.errors { check.errors.push(error.clone()) }
+        if !one.is_ok { continue }
+        for result in one.results { check.results.push(result.scored.clone()) }
+        for response in one.responses { check.responses.push(response.clone()) }
+    }
+    check
+}
+
+/// The verdict on the text of the first shadow that has one. A shadow that is still at it is waited for a little, those behind
+/// it only count by what they have said by then.
+priv fn stand_in(mut d: gateway.desk.Desk, plan: gateway.safety_plan.Plan, mut round: Round) -> gateway.safety_verdict.StandIn needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let began = gateway.desk.now_ns(d)
+    let found: Option<(gateway.safety_plan.Classifier, gateway.safety_verdict.Evaluation)> = .None
+    for i in 0..round.shadows.len() {
+        if round.known is .Some(known) && known.classifier == round.shadows[i] {
+            if gateway.safety_verdict.text_verdict(plan, known.text) is .Some(evaluation) {
+                found = .Some((round.shadows[i], evaluation))
+                break
+            }
+            continue
+        }
+        let .Some(answer) = gateway.desk.answer_of(mut d, round.batch, round.read_by[i + 1], began + STAND_IN_MS * 1_000_000)? else { continue }
+        if answer is .Read(read) && gateway.safety_verdict.text_verdict(plan, read.check.text) is .Some(evaluation) { found = .Some((round.shadows[i], evaluation)) }
+        round.reads[i + 1] = .Some(answer)
+        if found is .Some(_) { break }
+    }
+    gateway.safety_verdict.stand_in(plan, plan.fallback == .Some(true), found, milliseconds(began, gateway.desk.now_ns(d)))
+}
+
+priv fn milliseconds(from_ns: u64, to_ns: u64) -> u64 { (std.num.max(to_ns, from_ns) - from_ns + 500_000) / 1_000_000 }
+
+/// What log rows say of it.
+priv fn notes_of(ask: Ask, outcome: gateway.safety_verdict.Outcome) -> gateway.safety_cases.Notes {
+    let evaluation = std.bytes.Bytes.new()
+    gateway.safety_verdict.push_evaluation(mut evaluation, ask.plan, outcome)
+    let checks: Vec<gateway.safety_verdict.Check> = []
+    if ask.screened is .Some(screened) { checks.push(screened.check.clone()) }
+    if !has_read(ask, outcome.check.classifier) { checks.push(outcome.check.clone()) }
+    for (check, _) in outcome.shadows { if !has_read(ask, check.classifier) { checks.push(check.clone()) } }
+    gateway.safety_cases.Notes {
+        is_filtered: ask.is_tagged || outcome.evaluation.violation,
+        evaluation: .Some(evaluation.into_str_lossy()),
+        response: .Some(gateway.safety_verdict.responses(checks)),
+    }
+}
+
+/// What they say when no plan came to anything.
+pub fn notes_without(screened: Option<Screened>, is_tagged: bool) -> gateway.safety_cases.Notes {
+    let .Some(found) = screened else { return gateway.safety_cases.Notes { is_filtered: is_tagged } }
+    gateway.safety_cases.Notes { is_filtered: is_tagged, response: .Some(gateway.safety_verdict.responses([found.check.clone()])) }
+}
+
+/// Says to whoever waits for it what the verdict is.
+pub fn tell(w: gateway.desk.World, case: gateway.safety_cases.Number, asker: Asker, move verdict: gateway.safety_cases.Verdict) {
+    match asker {
+        .Nobody => {},
+        .Flight(slip) => {
+            let _ = w.boxes[slip.reactor].done.send(.Errand { slip, outcome: .Verdict(verdict) })
+            w.boxes[slip.reactor].ring()
+        },
+        .Seat(seat) => {
+            w.state.cases.with { mut cases => cases.tell(case, verdict.clone()) }
+            w.boxes[w.cfg.reactors + seat].ring()
+        },
+    }
+}
+
+// The calls
+
+/// All a classifier has to say about the text.
+pub fn read(mut d: gateway.desk.Desk, reading: Reading) -> Read needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let began = gateway.desk.now_ns(d)
+    let done = Read { check: gateway.safety_verdict.Check { classifier: reading.classifier }, took_ms: 0, ended_ns: 0 }
+    match reading.classifier {
+        .Internal => done.check = read_internal(mut d, reading, began)?,
+        .Jev => done.check = gateway.safety_jev.read_text(mut d, reading.about, reading.prompts.get_cloned(0) ?? "", began + gateway.safety_jev.TIMEOUT_MS * 1_000_000)?,
+        .OpenAi => if !reading.prompts.is_empty() {
+            let said = gateway.safety_openai.read_text(mut d, reading.about, reading.prompts, began + gateway.safety_openai.TIMEOUT_MS * 1_000_000)?
+            let text = gateway.safety_verdict.TextCheck { expected: reading.prompts.len(), scored: 0 }
+            for result in said.results {
+                if !result.scored.scores.is_empty() { text.scored += 1 }
+                text.results.push(result.scored.clone())
+            }
+            done.check.results = text.results.clone()
+            done.check.responses = said.responses.clone()
+            done.check.errors = said.errors.clone()
+            done.check.text = .Some(text)
+            done.ends = said.ends.clone()
+        },
+    }
+    done.ended_ns = gateway.desk.now_ns(d)
+    done.took_ms = milliseconds(began, done.ended_ns)
+    for error in done.check.errors { note_error(d, reading.about, error) }
+    if done.ends is .Some(error) { note_error(d, reading.about, error) }
+    done
+}
+
+/// What OpenAI has to say about a picture.
+pub fn look(mut d: gateway.desk.Desk, url: str, about: gateway.safety_openai.About, until_ns: u64) -> Seen needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let said = gateway.safety_openai.moderate(mut d, about, .Picture(url.clone()), until_ns)?
+    for error in said.errors { note_error(d, about, error) }
+    Seen { said, ended_ns: gateway.desk.now_ns(d) }
+}
+
+/// `logContentFilterError`. What the classifier was asked and what it has answered stays out of it.
+priv fn note_error(d: gateway.desk.Desk, about: gateway.safety_openai.About, error: gateway.safety_verdict.Failed) needs { gateway.desk.Host } {
+    let is_theirs = error.kind == "upstream_4xx" && error.status != .Some(401) && error.status != .Some(403)
+    let line = if is_theirs { gateway.journal.warn("gateway_content_filter_error") } else { gateway.journal.error("gateway_content_filter_error") }
+    let mode: str = error.source.name().to_owned()
+    line = line.text("provider", if error.source is .Jev { "typesafe" } else { mode.clone() }).text("mode", mode)
+    line = line.text("requestId", about.request_id).text("organizationId", about.organization_id).maybe("inputType", error.input_type)
+    if error.status is .Some(status) { line = line.count("status", status) }
+    gateway.desk.tell(d, line.text("errorKind", error.kind).maybe("errorCode", error.code).text("error", error.message))
+}
+
+/// `checkInternalContentFilter`.
+priv fn read_internal(mut d: gateway.desk.Desk, reading: Reading, began: u64) -> gateway.safety_verdict.Check needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let until_ns = began + gateway.safety_calls.INTERNAL_TIMEOUT_MS * 1_000_000
+    // The operator's filter comes here without looking whether there is a classifier.
+    let prompts: Vec<str> = if d.cfg.filter.internal_url is .Some(_) { reading.prompts.clone() } else { [] }
+    let answers: Vec<gateway.safety_calls.Answer> = []
+    let url = d.cfg.filter.internal_url.clone() ?? ""
+    let from: u64 = 0
+    while from < prompts.len() && gateway.desk.now_ns(d) < until_ns {
+        let to = std.num.min(from + gateway.safety_calls.INTERNAL_AT_ONCE, prompts.len())
+        if to - from == 1 {
+            answers.push(classify(mut d, url, prompts[from], reading.about.trace, until_ns)?)
+        } else {
+            let tasks: Vec<gateway.tasks.Task> = []
+            for i in from..to { tasks.push(.Classify { url: url.clone(), prompt: prompts[i].clone(), trace: reading.about.trace.clone(), until_ns }) }
+            for answer in gateway.desk.all_of(mut d, move tasks)? {
+                answers.push(if answer is .Classified(said) { said.clone() } else { .Threw { is_network: false, code: .None, message: "Internal Server Error" } })
+            }
+        }
+        from = to
+    }
+    gateway.safety_calls.internal_check(prompts.len(), answers, gateway.desk.now_ns(d) >= until_ns, d.cfg.is_eu)
+}
+
+/// One call to the internal classifier. It keeps nothing, so it is not told whose prompt it reads.
+pub fn classify(mut d: gateway.desk.Desk, url: str, prompt: str, trace: gateway.trace.Trace, until_ns: u64) -> gateway.safety_calls.Answer needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let now = gateway.desk.now_ns(d)
+    if now >= until_ns { return .TimedOut }
+    let request = gateway.desk.Request {
+        method: "POST",
+        url: url.clone(),
+        headers: [gateway.desk.Header { name: "Content-Type", value: "application/json" }],
+        body: .Bytes(gateway.safety_calls.internal_body(prompt)),
+        redirects: .Shown,
+        is_direct: true,
+        trace: .Some(trace.clone()),
+        total_ms: .Some((until_ns - now) / 1_000_000 + 1),
+    }
+    let res = gateway.desk.fetch(mut d, move request) catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        failed => return gateway.safety_calls.broken(failed),
+    }
+    if res.status is 301 | 302 | 303 | 307 | 308 {
+        gateway.desk.abandon(mut d, mut res)
+        return gateway.safety_calls.redirected()
+    }
+    let body = gateway.desk.text(mut d, mut res) catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        failed => return gateway.safety_calls.broken(failed),
+    }
+    .Got { status: res.status.to_u64(), body }
+}

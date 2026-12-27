@@ -1,0 +1,275 @@
+/// `POST /v1/rerank`, `/v1/ocr` and `/v1/search` before the call: what is asked for, which mapping serves it and how its
+/// provider is asked. The pure half of `rerank.ts`, `ocr.ts` and `search.ts` in `apps/gateway/src`.
+namespace gateway.single_request
+
+@derive(Copy, Eq, Show)
+pub enum Api {
+    Rerank,
+    Ocr,
+    Search,
+}
+
+/// What these endpoints read of a mapping, as `scripts/export/single.mjs` writes it. Prices are in USD, as text.
+pub struct Facts {
+    pub api: Api,
+    /// The model's name at the provider. For a search it is the kind of search.
+    pub model: str,
+    pub input_price: Option<str> = .None,
+    pub request_price: Option<str> = .None,
+    pub page_price: Option<str> = .None,
+    /// The scores are logits, not probabilities.
+    pub is_logit: bool = false,
+    /// The price of a request is one for every search unit in it.
+    pub by_search_unit: bool = false,
+}
+
+pub fn parse(node: std.json.DocNode) -> Facts fails { gateway.catalogue.Invalid } {
+    let api = match gateway.catalogue.text(node, "api")? {
+        "rerank" => Api.Rerank,
+        "ocr" => Api.Ocr,
+        "search" => Api.Search,
+        _ => fail gateway.catalogue.Invalid { field: "single.api" },
+    }
+    Facts {
+        api,
+        model: gateway.catalogue.text(node, "model")?,
+        input_price: gateway.catalogue.optional_text(node, "inputPrice")?,
+        request_price: gateway.catalogue.optional_text(node, "requestPrice")?,
+        page_price: gateway.catalogue.optional_text(node, "pagePrice")?,
+        is_logit: node.get("isLogit") is .Some(_),
+        by_search_unit: node.get("bySearchUnit") is .Some(_),
+    }
+}
+
+/// The models a search goes to when the caller names none.
+pub struct Defaults {
+    pub model: str = "",
+    /// By `search_type`.
+    pub by_type: Vec<(str, str)> = [],
+}
+
+pub fn parse_defaults(node: std.json.DocNode) -> Defaults fails { gateway.catalogue.Invalid } {
+    let by_type: Vec<(str, str)> = []
+    if node.get("byType") is .Some(types) {
+        for kind in ["web", "fast", "people"] { if gateway.catalogue.optional_text(types, kind)? is .Some(model) { by_type.push((kind.clone(), model.clone())) } }
+    }
+    Defaults { model: gateway.catalogue.text(node, "model")?, by_type }
+}
+
+// The request
+
+/// A request as its schema leaves it.
+pub struct Ask {
+    pub api: Api,
+    /// The model as the caller named it, or the one a search goes to without a name.
+    pub model: str,
+    pub body: gateway.value.Value,
+}
+
+/// What zod found wrong with the body, or what it asks for.
+pub enum Reading {
+    Right(Ask),
+    Wrong(Vec<gateway.zod.Issue>),
+}
+
+/// Reads the body with the schema of the endpoint.
+pub fn read(api: Api, defaults: Defaults, body: gateway.value.Value) -> Reading fails { gateway.zod.Broken } {
+    let rules = match api {
+        .Rerank => gateway.single_rules.RERANK,
+        .Ocr => gateway.single_rules.OCR,
+        .Search => gateway.single_rules.SEARCH,
+    }
+    let schema = gateway.zod.Schema.load(rules)?
+    let found = gateway.zod.parse(schema, body, gateway.zod.no_hooks())
+    if !found.issues.is_empty() { return .Wrong(found.issues.clone()) }
+    let model: str = if gateway.value.text_at(found.value, "model") is .Some(name) {
+        name.to_owned()
+    } else if gateway.value.text_at(found.value, "search_type") is .Some(kind) {
+        gateway.credentials.entry(defaults.by_type, kind) ?? ""
+    } else {
+        defaults.model.clone()
+    }
+    .Right(Ask { api, model, body: found.value.clone() })
+}
+
+pub fn Ask.text(ask: Ask, key: str) -> Option<str> { if gateway.value.text_at(ask.body, key) is .Some(found) { .Some(found.to_owned()) } else { .None } }
+
+pub fn Ask.documents(ask: Ask) -> Vec<str> {
+    let found: Vec<str> = []
+    if gateway.value.get(ask.body, "documents") is .Some(.List(items)) { for item in items { if item is .Text(text) { found.push(text.clone()) } } }
+    found
+}
+
+pub fn Ask.top_n(ask: Ask) -> Option<f64> { if gateway.value.get(ask.body, "top_n") is .Some(.Number(x)) { .Some(x) } else { .None } }
+
+pub fn Ask.returns_documents(ask: Ask) -> bool { gateway.value.get(ask.body, "return_documents") is .Some(.Bool(true)) }
+
+/// What the log keeps as the messages of the request.
+pub fn Ask.messages(ask: Ask) -> gateway.value.Value {
+    let content = match ask.api {
+        .Rerank => {
+            let documents = ask.documents()
+            let shown: str = ""
+            for at in 0..std.num.min(documents.len(), 5) { shown.push(if at > 0 { ", ${documents[at]}" } else { documents[at].clone() }) }
+            if documents.len() > 5 { shown.push("... and ${documents.len() - 5} more") }
+            "query: ${ask.text("query") ?? ""}\ndocuments: $shown"
+        },
+        .Ocr => preview(gateway.value.or_null(gateway.value.get(ask.body, "document"))),
+        .Search => {
+            let shown: str = ask.text("query") ?? ""
+            if gateway.value.get(ask.body, "query") is .Some(.List(items)) {
+                for at in 0..items.len() {
+                    if at > 0 { shown.push("\n") }
+                    if items[at] is .Text(text) { shown.push(text) }
+                }
+            }
+            shown
+        },
+    }
+    .List([.Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .Text(content))])])
+}
+
+/// `previewDocument`: names the document without what is in it.
+priv fn preview(document: gateway.value.Value) -> str {
+    if gateway.value.says(document, "type", "document_url") { return "[document_url: ${gateway.value.text_at(document, "document_url") ?? ""}]" }
+    let url: str = if gateway.value.get(document, "image_url") is .Some(image) {
+        if image is .Text(text) { text.clone() } else { (gateway.value.text_at(image, "url") ?? "").to_owned() }
+    } else {
+        ""
+    }
+    if url.starts_with("data:") { "[image_url: [inline image]]" } else { "[image_url: $url]" }
+}
+
+// Which mapping
+
+/// The mapping that serves a request, as positions in the catalogue.
+pub struct Found {
+    pub model: u64,
+    pub mapping: u64,
+    /// The caller named the provider.
+    pub names_provider: bool,
+    /// The providers `auto` had to choose from, where it chose.
+    pub among: Vec<str> = [],
+}
+
+/// The first mapping that serves the model, also one that is no longer active. For a search with `auto`: the cheapest.
+pub fn find(catalogue: gateway.catalogue.Catalogue, ask: Ask, now_ms: i64) -> Option<Found> {
+    if ask.api is .Search && (ask.model == "auto" || ask.model == "llmgateway/auto") { return cheapest(catalogue, ask.text("search_type"), now_ms) }
+    let slash = std.text.find_byte_in(ask.model, 0, ask.model.len(), '/')
+    // A slash in front names no provider and stays part of the model.
+    let names_provider = slash > 0 && slash < ask.model.len()
+    let provider: str = if names_provider { ask.model[..slash].clone() } else { "" }
+    let named: str = if names_provider { ask.model[slash + 1..].clone() } else { ask.model.clone() }
+    for i in 0..catalogue.models.len() {
+        let model: view gateway.types.Model = catalogue.models[i]
+        if !named.starts_with(model.id) { continue }
+        for root in gateway.calls.roots(model) {
+            let mapping: view gateway.types.Mapping = model.providers[root]
+            if !serves(mapping, ask.api) || (names_provider && mapping.provider_id != provider) { continue }
+            // Only reranking knows deployments in regions.
+            let at: Option<u64> = if ask.api is .Rerank { gateway.calls.deployment(model, root, named) } else if named == model.id { .Some(root) } else { .None }
+            if at is .Some(mapping_at) { return .Some(Found { model: i, mapping: mapping_at, names_provider }) }
+        }
+    }
+    .None
+}
+
+priv fn serves(mapping: gateway.types.Mapping, api: Api) -> bool { if mapping.single is .Some(facts) { facts.api == api } else { false } }
+
+/// `findAutoSearchMapping`.
+priv fn cheapest(catalogue: gateway.catalogue.Catalogue, kind: Option<str>, now_ms: i64) -> Option<Found> {
+    let best: Option<(u64, u64)> = .None
+    let least = gateway.decimal.zero()
+    let among: Vec<str> = []
+    for i in 0..catalogue.models.len() {
+        let model: view gateway.types.Model = catalogue.models[i]
+        for root in gateway.calls.roots(model) {
+            let mapping: view gateway.types.Mapping = model.providers[root]
+            let .Some(facts) = mapping.single else { continue }
+            if !(facts.api is .Search) || mapping.deactivated_at_ms is .Some(end) && end <= now_ms { continue }
+            if kind is .Some(wanted) && facts.model != wanted { continue }
+            if !among.any({ name => name == mapping.provider_id }) { among.push(mapping.provider_id.clone()) }
+            let price = price_of(facts.request_price)
+            if best.is_none() || price.compare(least) is .Less {
+                best = .Some((i, root))
+                least = price
+            }
+        }
+    }
+    let .Some((model, mapping)) = best else { return .None }
+    .Some(Found { model, mapping, names_provider: false, among })
+}
+
+pub fn price_of(text: Option<str>) -> gateway.decimal.Decimal { gateway.decimal.parse(text ?? "0") ?? gateway.decimal.zero() }
+
+// Refusals
+
+/// The refusal of a search the endpoint does not do, before anybody is asked.
+pub fn unsupported(ask: Ask) -> Option<gateway.auth.Refusal> {
+    if !(ask.api is .Search) || !gateway.value.says(ask.body, "search_type", "people") { return .None }
+    .Some(bad("search_type \"people\" is not supported yet", .Some("search_type"), "unsupported_search_type"))
+}
+
+pub fn no_such_model(ask: Ask) -> gateway.auth.Refusal {
+    match ask.api {
+        .Rerank => bad("Model ${ask.model} not found or is not a rerank model", .None, "model_not_found"),
+        .Ocr => bad("OCR model not found: ${ask.model}", .Some("model"), "model_not_found"),
+        .Search => bad("Model ${ask.model} not found or is not a search model", .None, "model_not_found"),
+    }
+}
+
+/// The refusal of a kind of search that is not the one of the model.
+pub fn conflict(ask: Ask, facts: Facts) -> Option<gateway.auth.Refusal> {
+    if !(ask.api is .Search) { return .None }
+    let .Some(kind) = ask.text("search_type") else { return .None }
+    if kind == facts.model { return .None }
+    .Some(bad("search_type \"$kind\" conflicts with model ${ask.model}. Omit search_type or use the matching model.", .Some("search_type"), "invalid_parameters"))
+}
+
+priv fn bad(message: str, param: Option<str>, code: str) -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status: 400, message: message.clone(), kind: .Some("invalid_request_error"), param: param.clone(), code: .Some(code.clone()) }
+}
+
+// How the provider is asked
+
+pub fn url(ask: Ask, facts: Facts, provider: str, base: str) -> str {
+    match ask.api {
+        .Ocr => "$base/v1/ocr",
+        .Search => "$base/search",
+        .Rerank => match provider {
+            // Reranking lies beside the API the base URL names, not below it.
+            "deepinfra" => "${if base.ends_with("/v1/openai") { base[..base.len() - 10].clone() } else { base.clone() }}/v1/inference/${facts.model}",
+            "aws-bedrock" => "$base/model/${facts.model}/invoke",
+            _ => "$base/v1/rerank",
+        },
+    }
+}
+
+pub fn body(ask: Ask, facts: Facts, provider: str) -> gateway.value.Value {
+    if ask.api is .Rerank { return rerank_body(ask, facts, provider) }
+    let fields: Vec<gateway.value.Field> = if ask.body is .Object(found) { found.clone() } else { [] }
+    // The identifier of the end user is only logged.
+    for key in ["model", "safety_identifier", "user"] { gateway.value.drop_key(mut fields, key) }
+    if ask.api is .Search { gateway.value.drop_key(mut fields, "search_type") }
+    gateway.value.set(mut fields, if ask.api is .Search { "search_type" } else { "model" }, .Text(facts.model.clone()))
+    .Object(move fields)
+}
+
+priv fn rerank_body(ask: Ask, facts: Facts, provider: str) -> gateway.value.Value {
+    let fields: Vec<gateway.value.Field> = []
+    let query: gateway.value.Value = .Text(ask.text("query") ?? "")
+    let is_deepinfra = provider == "deepinfra"
+    let is_bedrock = provider == "aws-bedrock"
+    if is_deepinfra {
+        fields.push(gateway.value.named("queries", .List([query.clone()])))
+    } else {
+        if !is_bedrock { fields.push(gateway.value.named("model", .Text(facts.model.clone()))) }
+        fields.push(gateway.value.named("query", query.clone()))
+    }
+    let more: Vec<str> = ["documents"]
+    if !is_deepinfra { more.push("top_n") }
+    // Bedrock refuses any other key.
+    if !is_bedrock { for key in ["return_documents", "max_chunks_per_doc"] { more.push(key.clone()) } }
+    for key in more { if gateway.value.get(ask.body, key) is .Some(found) { fields.push(gateway.value.named(key, found.to_owned())) } }
+    .Object(move fields)
+}

@@ -241,6 +241,8 @@ for (const [name, token] of Object.entries({
 	granted: undefined,
 	rejected: reply({ error: "invalid_grant" }, { status: 400 }),
 	broken: reply("oops", { status: 503 }),
+	silent: dropBeforeHeaders(),
+	"cut-off": reply('{"access_token":"ya29', { cutAt: 9 }),
 })) {
 	// Each runs in processes that never had a token, and leaves none behind.
 	chat(

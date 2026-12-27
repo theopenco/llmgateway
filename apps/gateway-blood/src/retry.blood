@@ -26,6 +26,12 @@ pub fn Text.contains(t: Text, needle: str) -> bool { find(t.low, needle, 0) is .
 
 priv fn Text.contains_any(t: Text, needles: [str]) -> bool { needles.any({ needle => t.contains(needle) }) }
 
+/// Whether `key`, in lower case and with its quotes, stands before a colon.
+pub fn Text.names_key(t: Text, key: str) -> bool {
+    let low = t.low.view_of()
+    follows(low, key, { end => past(low, past_space(low, end), ":") is .Some(_) })
+}
+
 priv fn Text.contains_exact(t: Text, needle: str) -> bool { find(t.raw, needle, 0) is .Some(_) }
 
 priv fn find(text: [u8], needle: [u8], from: u64) -> Option<u64> {
@@ -79,7 +85,7 @@ pub fn trimmed(text: [u8]) -> [u8] from { text } {
 }
 
 /// Where the white space at `at` ends: `\s*`.
-priv fn past_space(text: [u8], at: u64) -> u64 {
+pub fn past_space(text: [u8], at: u64) -> u64 {
     let i = at
     while i < text.len() {
         let width = space_at(text[i..])
@@ -269,7 +275,8 @@ priv fn is_then_blocked(low: [u8], from: u64) -> bool {
     false
 }
 
-priv const CONTENT_FILTER_SIGNALS: [str; 15] = [
+priv const CONTENT_FILTER_SIGNALS: [str; 16] = [
+    "prompt contains sensitive words that violate",
     "responsibleaipolicyviolation",
     "sensitivecontentdetected",
     "data_inspection_failed",
@@ -437,6 +444,8 @@ pub struct Failed {
     pub status_text: str,
     /// The provider's answer, else the name of the network error.
     pub text: str,
+    /// What the log row says instead of `text`.
+    pub logged: Option<str> = .None,
     pub reason: Reason,
     /// Node's words for what is behind a network error.
     pub why: Option<str> = .None,
@@ -671,6 +680,10 @@ pub struct Situation {
     pub key_count: u64 = 0,
     /// The database key: the organization's own or a managed one.
     pub key_id: Option<str> = .None,
+    /// It is one model of a chain: another one takes the place of the pause and the same call again.
+    pub is_chained: bool = false,
+    /// No attempt is left for another provider.
+    pub is_last: bool = false,
     /// Whether the messages hold encrypted reasoning of OpenAI's, or signed thinking of Anthropic's.
     pub has_encrypted_reasoning: bool = false,
     pub has_thinking: bool = false,
@@ -686,21 +699,26 @@ pub enum Next {
     DropEncrypted,
     /// The same, without Anthropic's signed thinking.
     DropThinking,
+    /// The same provider at the usual tier, because the plan's default one is out of capacity. Tried before all others.
+    DropTier,
     /// [[select_next]] says which.
     OtherProvider,
     /// The very same call again after a pause.
     SameKey { after_ms: u64 },
+    /// The next model of a chain. Only [[gateway.chain.advances]] knows, not [[next]].
+    NextModel,
     GiveUp,
 }
 
 priv fn Next.rank(n: Next) -> u64 {
     match n {
+        .DropTier => 0,
         .OtherKey => 1,
         .DropEncrypted => 2,
         .DropThinking => 3,
         .OtherProvider => 4,
         .SameKey { .. } => 5,
-        .GiveUp => 6,
+        .NextModel | .GiveUp => 6,
     }
 }
 
@@ -729,8 +747,8 @@ pub fn next(mut run: Run, failed: Failed, at: Situation, ruled_out: Option<Next>
         return .DropThinking
     }
     if tried < 4 && retryable && !at.names_provider && !at.no_fallback && !at.pinned && at.provider != "llmgateway"
-        && run.fallbacks < run.max_retries && at.candidates > run.failed_routes.len() + 1 { return .OtherProvider }
-    if tried < 5 && may_repeat(run, failed, at) { return .SameKey { after_ms: 1000 << run.same_key_retries } }
+        && !at.is_last && run.fallbacks < run.max_retries && at.candidates > run.failed_routes.len() + 1 { return .OtherProvider }
+    if tried < 5 && !at.is_chained && may_repeat(run, failed, at) { return .SameKey { after_ms: 1000 << run.same_key_retries } }
     .GiveUp
 }
 
@@ -795,6 +813,8 @@ pub struct Candidate {
     pub location: Option<str> = .None,
     pub score: f64,
     pub meets_targets: bool = false,
+    /// See [[gateway.scores.place_in]].
+    pub place: u64 = 0,
 }
 
 /// `selectNextProvider`: the place of the best candidate that has not failed. `None` ends the request
@@ -806,7 +826,13 @@ pub fn select_next(run: Run, candidates: [Candidate]) -> Option<u64> {
         if run.failed_routes.any({ route => route == key }) { continue }
         if best is .Some(b) {
             let same = candidates[i].meets_targets == candidates[b].meets_targets
-            let better = if same { candidates[i].score < candidates[b].score } else { candidates[i].meets_targets }
+            let better = if candidates[i].place != candidates[b].place {
+                candidates[i].place < candidates[b].place
+            } else if same {
+                candidates[i].score < candidates[b].score
+            } else {
+                candidates[i].meets_targets
+            }
             if !better { continue }
         }
         best = .Some(i)

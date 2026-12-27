@@ -10,8 +10,6 @@ const CUSTOM_MODEL_COLUMNS: [str; 27] = [
     "request_price", "web_search_price", "image_input_price", "audio_input_price", "streaming", "vision", "tools", "reasoning",
     "json_output", "audio", "supported_parameters", "status",
 ]
-/// Where a row has the name of its model.
-pub const CUSTOM_MODEL_NAME: u64 = 5
 const PROJECT_USAGE_SQL: str = r#"select split_part(split_part("used_model", '/', 2), ':', 1) as "model_id", "used_provider", sum("request_count" - "error_count"), sum("input_tokens"), sum("cached_tokens"), sum("output_tokens") from "project_hourly_model_stats" where (("project_hourly_model_stats"."project_id" = $1) and ("project_hourly_model_stats"."hour_timestamp" >= $2) and (split_part(split_part("project_hourly_model_stats"."used_model", '/', 2), ':', 1) in ($3)) and ("project_hourly_model_stats"."cache_count" = $4)) group by split_part(split_part("project_hourly_model_stats"."used_model", '/', 2), ':', 1), "project_hourly_model_stats"."used_provider""#
 const DAY_MS: i64 = 86_400_000
 

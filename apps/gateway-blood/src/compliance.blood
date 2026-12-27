@@ -1,0 +1,439 @@
+/// Which providers and models an organization's and a key's compliance policy admit: the rules of
+/// packages/models/src/providers.ts and apps/gateway/src/lib/compliance.ts. Pure; [[gateway.svc_account]]
+/// reads what they need and records a block.
+namespace gateway.compliance
+
+/// What a provider says about the data it is sent. `None` is unknown, which satisfies nothing.
+@derive(Eq, Show)
+pub struct DataPolicy {
+    pub api_training: Option<bool> = .None,
+    pub prompt_logging: Option<bool> = .None,
+    pub retention_period: Option<str> = .None,
+    /// 1 or 2, the type of the report.
+    pub soc2: Option<i64> = .None,
+    pub iso27001: Option<bool> = .None,
+    pub gdpr: Option<bool> = .None,
+}
+
+/// What a mapping, or the customer's own key, says differently (`MappingDataPolicy`). A field that is not
+/// `set` stays as the provider has it.
+@derive(Eq, Show)
+pub struct Override {
+    pub sets_training: bool = false,
+    pub api_training: Option<bool> = .None,
+    pub sets_logging: bool = false,
+    pub prompt_logging: Option<bool> = .None,
+    pub sets_retention: bool = false,
+    pub retention_period: Option<str> = .None,
+}
+
+/// A provider as the policies see it, from the catalogue and what the provider declared itself.
+pub struct Facts {
+    pub id: str,
+    pub name: str = "",
+    /// Whether nobody may learn who it is (`isStealthProvider`).
+    pub is_stealth: bool = false,
+    pub headquarters: Option<str> = .None,
+    /// `None` when nothing is known at all; then no [[Override]] applies either.
+    pub data: Option<DataPolicy> = .None,
+    /// For requests on the customer's own key.
+    pub own_key: Option<Override> = .None,
+}
+
+/// A `ProviderCompliancePolicy` that is enabled.
+@derive(Eq, Show)
+pub struct Policy {
+    pub soc2: bool = false,
+    pub soc2_type2: bool = false,
+    pub iso27001: bool = false,
+    pub soc2_or_iso27001: bool = false,
+    pub gdpr: bool = false,
+    pub blocks_training: bool = false,
+    pub blocks_logging: bool = false,
+    /// Keeps nothing anywhere, here included.
+    pub zero_retention: bool = false,
+    pub blocks_stealth: bool = false,
+    pub countries: Vec<str> = [],
+    pub blocked_providers: Vec<str> = [],
+    pub allowed_providers: Vec<str> = [],
+    pub blocked_models: Vec<str> = [],
+    pub allowed_models: Vec<str> = [],
+}
+
+/// The policies a request is under, the organization's before the key's. Without any there is nothing to check.
+@derive(Eq, Show)
+pub struct Active {
+    pub all: Vec<Policy> = [],
+}
+
+/// Reads a stored policy. `None` when there is none or it is switched off.
+pub fn parse_policy(node: std.json.DocNode) -> Option<Policy> {
+    if !node.is_object() || !gateway.completion.is_truthy(node.get("enabled")) { return .None }
+    .Some(Policy {
+        soc2: holds(node, "requireSoc2"),
+        soc2_type2: holds(node, "requireSoc2Type2"),
+        iso27001: holds(node, "requireIso27001"),
+        soc2_or_iso27001: holds(node, "requireSoc2OrIso27001"),
+        gdpr: holds(node, "requireGdpr"),
+        blocks_training: holds(node, "blockApiTraining"),
+        blocks_logging: holds(node, "blockPromptLogging"),
+        zero_retention: holds(node, "zeroDataRetention"),
+        blocks_stealth: holds(node, "blockStealthProviders"),
+        countries: texts(node, "allowedCountries"),
+        blocked_providers: texts(node, "blockedProviders"),
+        allowed_providers: texts(node, "allowedProviders"),
+        blocked_models: texts(node, "blockedModels"),
+        allowed_models: texts(node, "allowedModels"),
+    })
+}
+
+priv fn holds(node: std.json.DocNode, key: str) -> bool { gateway.completion.is_truthy(node.get(key)) }
+
+priv fn texts(node: std.json.DocNode, key: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(list) = node.get(key) else { return found }
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        if item.as_str() is .Some(text) { found.push(text) }
+    }
+    found
+}
+
+/// Reads the `data` of a provider in the catalogue.
+pub fn parse_data(node: std.json.DocNode) -> DataPolicy {
+    DataPolicy {
+        api_training: flag(node, "apiTraining"),
+        prompt_logging: flag(node, "promptLogging"),
+        retention_period: if node.get("retentionPeriod") is .Some(value) { value.as_str() } else { .None },
+        soc2: if node.get("soc2") is .Some(value) { value.as_i64() } else { .None },
+        iso27001: flag(node, "iso27001"),
+        gdpr: flag(node, "gdpr"),
+    }
+}
+
+/// Reads a provider of the catalogue and its `rules`.
+pub fn parse_facts(provider: std.json.DocNode, rules: std.json.DocNode) -> Facts {
+    Facts {
+        id: string(provider, "id") ?? "",
+        name: string(provider, "name") ?? "",
+        is_stealth: holds(rules, "stealth"),
+        headquarters: string(rules, "headquarters"),
+        data: if rules.get("data") is .Some(data) { .Some(parse_data(data)) } else { .None },
+        own_key: if rules.get("ownKeyData") is .Some(data) { .Some(parse_override(data)) } else { .None },
+    }
+}
+
+/// What the organization says about a custom provider (`complianceAttestation`), and where that has its seat.
+pub fn parse_attestation(node: std.json.DocNode) -> Option<(DataPolicy, Option<str>)> {
+    if node.is_null() { return .None }
+    .Some((parse_data(node), string(node, "headquarters")))
+}
+
+priv fn string(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(value) { value.as_str() } else { .None }
+}
+
+/// What providers state about themselves in the database (`provider_claim`). The catalogue comes first and a statement
+/// changes certificates only; a carrier the catalogue does not know is described by its claim alone.
+pub struct Claims {
+    priv declared: Vec<Claim> = [],
+}
+
+priv struct Claim {
+    id: str,
+    is_catalogue: bool,
+    name: Option<str>,
+    has_base_url: bool,
+    headquarters: Option<str>,
+    data: DataPolicy,
+    /// SOC 2 as stated, where 0 says that there is none.
+    soc2: Option<i64>,
+    /// It changes nothing here, but with it the provider counts as one that states something.
+    says_hipaa: bool,
+}
+
+/// For questions the catalogue answers alone, whatever providers state themselves.
+pub fn Claims.none() -> Claims { Claims {} }
+
+/// Reads the rows of `queries.provider_claims`.
+pub fn parse_claims(rows: std.json.DocNode) -> Claims {
+    let found = Claims {}
+    let items = rows.elems()
+    while items.next(rows) is .Some(row) {
+        let soc2: Option<i64> = if row.at(CLAIM_SOC2) is .Some(cell) { cell.as_i64() } else { .None }
+        found.declared.push(Claim {
+            id: cell_text(row, CLAIM_ID) ?? "",
+            is_catalogue: cell_text(row, CLAIM_KIND) == .Some("catalogue"),
+            name: cell_text(row, CLAIM_NAME),
+            has_base_url: !(cell_text(row, CLAIM_BASE_URL) ?? "").is_empty(),
+            headquarters: cell_text(row, CLAIM_HEADQUARTERS),
+            data: DataPolicy {
+                api_training: cell_flag(row, CLAIM_TRAINING),
+                prompt_logging: cell_flag(row, CLAIM_LOGGING),
+                retention_period: cell_text(row, CLAIM_RETENTION),
+                soc2: if soc2 == .Some(1) || soc2 == .Some(2) { soc2 } else { .None },
+                iso27001: cell_flag(row, CLAIM_ISO27001),
+                gdpr: cell_flag(row, CLAIM_GDPR),
+            },
+            soc2,
+            says_hipaa: cell_flag(row, CLAIM_HIPAA).is_some(),
+        })
+    }
+    found
+}
+
+// Positions in the columns of `queries.provider_claims`.
+const CLAIM_ID: u64 = 0
+const CLAIM_KIND: u64 = 1
+const CLAIM_NAME: u64 = 2
+const CLAIM_BASE_URL: u64 = 3
+const CLAIM_HEADQUARTERS: u64 = 10
+const CLAIM_TRAINING: u64 = 11
+const CLAIM_LOGGING: u64 = 12
+const CLAIM_RETENTION: u64 = 13
+const CLAIM_GDPR: u64 = 14
+const CLAIM_SOC2: u64 = 15
+const CLAIM_ISO27001: u64 = 16
+const CLAIM_HIPAA: u64 = 17
+
+priv fn cell_text(row: std.json.DocNode, at: u64) -> Option<str> { if row.at(at) is .Some(cell) { cell.as_str() } else { .None } }
+
+priv fn cell_flag(row: std.json.DocNode, at: u64) -> Option<bool> { if row.at(at) is .Some(cell) { cell.as_bool() } else { .None } }
+
+/// The provider as `getEffectiveProviders` describes it, else as the catalogue does. `None` when nobody knows it.
+pub fn facts_of(catalogue: gateway.catalogue.Catalogue, claims: Claims, provider: str) -> Option<Facts> {
+    if catalogue.provider(provider) is .Some(known) {
+        let .Some(facts) = known.compliance.clone() else { return .None }
+        // The last claim counts, as in a `Map`.
+        let at = claims.declared.len()
+        while at > 0 {
+            at -= 1
+            let claim = claims.declared[at]
+            if !claim.is_catalogue || claim.id != provider { continue }
+            declare(mut facts, claim)
+            break
+        }
+        return .Some(facts)
+    }
+    for claim in claims.declared {
+        if claim.id == provider && claim.has_base_url {
+            return .Some(Facts { id: claim.id.clone(), name: claim.name.clone() ?? claim.id.clone(), headquarters: claim.headquarters.clone(), data: .Some(claim.data.clone()) })
+        }
+    }
+    .None
+}
+
+/// `applyDeclaredCompliance`.
+priv fn declare(mut facts: Facts, claim: Claim) {
+    let said = claim.data
+    if said.gdpr.is_none() && claim.soc2.is_none() && said.iso27001.is_none() && !claim.says_hipaa { return }
+    let data = facts.data.clone() ?? DataPolicy {}
+    if said.gdpr.is_some() { data.gdpr = said.gdpr }
+    if said.iso27001.is_some() { data.iso27001 = said.iso27001 }
+    if claim.soc2.is_some() { data.soc2 = said.soc2 }
+    facts.data = .Some(data)
+}
+
+/// Reads the overrides of a mapping or of customers' own keys.
+pub fn parse_override(node: std.json.DocNode) -> Override {
+    Override {
+        sets_training: node.get("apiTraining").is_some(),
+        api_training: flag(node, "apiTraining"),
+        sets_logging: node.get("promptLogging").is_some(),
+        prompt_logging: flag(node, "promptLogging"),
+        sets_retention: node.get("retentionPeriod").is_some(),
+        retention_period: if node.get("retentionPeriod") is .Some(value) { value.as_str() } else { .None },
+    }
+}
+
+priv fn flag(node: std.json.DocNode, key: str) -> Option<bool> {
+    let .Some(value) = node.get(key) else { return .None }
+    value.as_bool()
+}
+
+/// `getActiveCompliancePolicy`.
+pub fn active(organization: Option<Policy>, key: Option<Policy>) -> Active {
+    let found = Active {}
+    if organization is .Some(policy) { found.all.push(policy.clone()) }
+    if key is .Some(policy) { found.all.push(policy.clone()) }
+    found
+}
+
+/// Whether nothing is to be checked.
+pub fn Active.is_open(a: Active) -> bool { a.all.is_empty() }
+
+/// `isZeroDataRetentionEnabled`.
+pub fn Active.keeps_nothing(a: Active) -> bool { a.all.any { policy => policy.zero_retention } }
+
+/// `blocksApiTraining`.
+pub fn Active.blocks_training(a: Active) -> bool { a.all.any { policy => policy.blocks_training } }
+
+/// `getEffectiveRetentionLevel`: whether the payloads of a request are kept. `level` is the organization's own.
+pub fn retains(level: str, a: Active, is_eu: bool) -> bool { !is_eu && level == "retain" && !a.keeps_nothing() }
+
+/// What the policies need to know about a request.
+pub struct Question {
+    pub provider: str,
+    /// Canonical model id.
+    pub model: str,
+    /// Every name a deny list may block the model by (`getModelDenyRefs`), see [[deny_refs]].
+    pub deny_refs: Vec<str>,
+    /// The provider's facts; `None` for one nobody knows, which no policy admits.
+    pub facts: Option<Facts> = .None,
+    /// What the mapping says differently.
+    pub mapping: Option<Override> = .None,
+    /// Whether the organization's own key may serve it. Where TypeScript does not say, it counts as such.
+    pub own_key: bool = true,
+    /// For the provider `custom`: its name in the organization, and what the organization says about it.
+    pub custom_name: Option<str> = .None,
+    pub attestation: Option<DataPolicy> = .None,
+    pub attested_headquarters: Option<str> = .None,
+}
+
+/// The question about one provider and one model of the catalogue. `external_id` finds the mapping when `model` is no
+/// name of the catalogue (`getCatalogueMappingDataPolicy`).
+pub fn question(catalogue: gateway.catalogue.Catalogue, claims: Claims, provider: str, model: str, external_id: Option<str> = .None) -> Question {
+    Question {
+        provider: provider.clone(),
+        model: model.clone(),
+        deny_refs: deny_refs(catalogue, model),
+        facts: facts_of(catalogue, claims, provider),
+        mapping: mapping_policy(catalogue, provider, model, external_id),
+    }
+}
+
+priv fn mapping_policy(catalogue: gateway.catalogue.Catalogue, provider: str, model: str, external_id: Option<str>) -> Option<Override> {
+    let wanted = external_id.clone() ?? ""
+    if catalogue.model(model) is .Some(known) {
+        for mapping in known.providers {
+            if mapping.provider_id == provider && (wanted.is_empty() || mapping.external_id == wanted) { return mapping.data_policy.clone() }
+        }
+    }
+    if wanted.is_empty() { return .None }
+    for known in catalogue.models {
+        if known.is_guest { break }
+        for mapping in known.providers {
+            if mapping.provider_id == provider && mapping.external_id == wanted { return mapping.data_policy.clone() }
+        }
+    }
+    .None
+}
+
+/// `getModelDenyRefs`: the id, and the catalogue's model it names with all its aliases.
+pub fn deny_refs(catalogue: gateway.catalogue.Catalogue, model: str) -> Vec<str> {
+    let found: Vec<str> = [model.clone()]
+    let canonical: Option<str> = if catalogue.model(model) is .Some(_) { .Some(model.clone()) } else { catalogue.model_of_alias(model) }
+    let .Some(id) = canonical else { return found }
+    if !found.contains(id) { found.push(id.clone()) }
+    for alias in catalogue.aliases_of(id) { if !found.contains(alias) { found.push(alias.clone()) } }
+    found
+}
+
+/// `getProviderDefinition(provider)` with the overrides of the mapping and of the customer's own key.
+priv fn effective(q: Question) -> Option<Facts> {
+    let .Some(facts) = q.facts else { return .None }
+    let known = facts.clone()
+    if q.mapping is .Some(change) { apply(mut known, change) }
+    if q.own_key && facts.own_key.clone() is .Some(change) { apply(mut known, change) }
+    .Some(known)
+}
+
+priv fn apply(mut facts: Facts, change: Override) {
+    let .Some(data) = facts.data.clone() else { return }
+    let changed = data
+    if change.sets_training { changed.api_training = change.api_training }
+    if change.sets_logging { changed.prompt_logging = change.prompt_logging }
+    if change.sets_retention { changed.retention_period = change.retention_period.clone() }
+    facts.data = .Some(changed)
+}
+
+/// `getDataPolicyComplianceFailures`.
+priv fn data_failures(data: Option<DataPolicy>, headquarters: Option<str>, policy: Policy, mut out: Vec<str>) {
+    let known = data ?? DataPolicy {}
+    let soc2 = known.soc2 ?? 0
+    let keeps = known.prompt_logging != .Some(false)
+    if policy.soc2 && soc2 == 0 { out.push("requireSoc2") }
+    if policy.soc2_type2 && soc2 != 2 { out.push("requireSoc2Type2") }
+    if policy.iso27001 && known.iso27001 != .Some(true) { out.push("requireIso27001") }
+    if policy.soc2_or_iso27001 && soc2 != 2 && known.iso27001 != .Some(true) { out.push("requireSoc2OrIso27001") }
+    if policy.gdpr && known.gdpr != .Some(true) { out.push("requireGdpr") }
+    if policy.blocks_training && known.api_training != .Some(false) { out.push("blockApiTraining") }
+    if policy.blocks_logging && keeps { out.push("blockPromptLogging") }
+    if policy.zero_retention && (keeps || (known.retention_period ?? "") != "0 days") { out.push("zeroDataRetention") }
+    if !policy.countries.is_empty() {
+        let country = headquarters ?? ""
+        if country.is_empty() || !policy.countries.contains(country) { out.push("allowedCountries") }
+    }
+}
+
+/// `getProviderRefPolicyListFailures`.
+priv fn list_failures(name: str, policy: Policy, mut out: Vec<str>) {
+    if policy.blocked_providers.contains(name) { out.push("blockedProviders") }
+    if !policy.allowed_providers.is_empty() && !policy.allowed_providers.contains(name) { out.push("allowedProviders") }
+}
+
+priv fn provider_failures(q: Question, policy: Policy) -> Vec<str> {
+    let out: Vec<str> = []
+    if q.provider == "custom" {
+        list_failures(if q.custom_name is .Some(name) { "custom:$name" } else { q.provider.clone() }, policy, mut out)
+        // Without any word of the organization's it fails even a policy that asks for nothing.
+        if q.attestation is .None { out.push("noAttestation") } else { data_failures(q.attestation, q.attested_headquarters, policy, mut out) }
+        return out
+    }
+    let .Some(facts) = effective(q) else { return ["unknownProvider"] }
+    list_failures(facts.id, policy, mut out)
+    data_failures(facts.data, facts.headquarters, policy, mut out)
+    if policy.blocks_stealth && facts.is_stealth { out.push("blockStealthProviders") }
+    out
+}
+
+/// `modelListFailures`.
+priv fn model_failures(q: Question, policy: Policy) -> Vec<str> {
+    let out: Vec<str> = []
+    let names: Vec<str> = [q.model.clone()]
+    if q.custom_name is .Some(name) { names.push("$name/${q.model}") }
+    let blocked = policy.blocked_models.any { entry => names.contains(entry) || q.deny_refs.contains(entry) }
+    let listed = policy.allowed_models.any { entry => names.contains(entry) }
+    let by_name = policy.blocked_models.any { entry => names.contains(entry) }
+    if by_name { out.push("blockedModels") }
+    if !policy.allowed_models.is_empty() && !listed { out.push("allowedModels") }
+    if blocked && !by_name { out.push("blockedModels") }
+    out
+}
+
+/// `isProviderIdCompliant`.
+pub fn admits_provider(a: Active, q: Question) -> bool { a.all.all { policy => provider_failures(q, policy).is_empty() } }
+
+/// `isModelIdCompliant`.
+pub fn admits_model(a: Active, q: Question) -> bool { a.all.all { policy => model_failures(q, policy).is_empty() } }
+
+/// `getComplianceFailureReasons`: every rule the pair breaks, each once.
+pub fn failures(a: Active, q: Question) -> Vec<str> {
+    let found: Vec<str> = []
+    for policy in a.all {
+        let some = provider_failures(q, policy)
+        some.append_move(model_failures(q, policy))
+        for name in some { if !found.contains(name) { found.push(name.clone()) } }
+    }
+    found
+}
+
+/// `complianceBlockMessage`.
+pub fn block_message(model: str, reason: Option<str>) -> str {
+    let why = reason ?? "No available provider for $model meets the required certifications or provider/model restrictions."
+    "This request was blocked by your organization or API key provider compliance policy. $why Contact your LLMGateway admin to adjust the policy."
+}
+
+/// `ownKeyBlockReason`: why the policy refuses a provider it would admit on the platform's key, if one of the
+/// questions is about such a provider.
+pub fn own_key_reason(a: Active, questions: [Question]) -> Option<str> {
+    for q in questions {
+        if admits_provider(a, q) { continue }
+        let ours = q.clone()
+        ours.own_key = false
+        if !admits_provider(a, ours) { continue }
+        let name = if q.facts is .Some(facts) && !facts.name.is_empty() { facts.name.clone() } else { q.provider.clone() }
+        return .Some("It would use your own $name key, and whether $name trains on it depends on your $name account's setting, which LLMGateway cannot see. The policy blocks providers that may train on prompts.")
+    }
+    .None
+}

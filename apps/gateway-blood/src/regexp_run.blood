@@ -1,0 +1,330 @@
+/// Runs what `regexp.blood` has made of a pattern: tries one way after the other and goes back when one fails, in the
+/// order the standard says, so that it finds what V8 finds.
+namespace gateway.regexp
+
+/// The pattern has more ways to go back to than V8 has room for, which ends the request there too, or looking for it takes
+/// more than [[MOST_WORK]].
+@derive(Copy)
+pub struct Exhausted {}
+
+/// How many of them may wait. V8 has 64 MB.
+priv const MOST_WAITING: u64 = 4_000_000
+
+/// How many steps and units one machine may take in all, about a minute. A pattern that passes for harmless can still need the
+/// square of the length of a text somebody chose for it, and would keep its thread for hours.
+priv const MOST_WORK: u64 = 20_000_000_000
+
+/// How many rounds of a loop may take nothing one by one.
+priv const MOST_IDLE: u64 = 1_000
+
+priv const UNSET: u64 = std.u64.MAX
+
+/// Something to do when the way taken has failed.
+@derive(Copy)
+priv enum Way {
+    /// Go on elsewhere.
+    Other { op: u32, at: u64 },
+    /// A register was changed on that way.
+    Old { register: u32, value: u64 },
+    /// A run gives back some of what it took, or a lazy one takes more.
+    Shorter { op: u32, least: u64, at: u64 },
+    Longer { op: u32, most: u64, at: u64 },
+    /// A lazy loop goes another round.
+    Round { op: u32, at: u64 },
+}
+
+/// What a run needs, kept for the next one.
+pub struct Machine {
+    registers: Vec<u64> = [],
+    ways: Vec<Way> = [],
+    /// Before this place no match can begin.
+    not_before: u64 = 0,
+    work: u64 = 0,
+}
+
+pub fn Machine.new() -> Machine { Machine {} }
+
+/// Counts work that is done beside it.
+pub fn Machine.spend(mut m: Machine, work: u64) fails { Exhausted } {
+    m.work += work
+    if m.work > MOST_WORK { fail Exhausted {} }
+}
+
+/// From where to where the last match reached, or one of its groups. None for a group that took no part.
+pub fn Machine.span(m: Machine, group: u64 = 0) -> Option<(u64, u64)> {
+    let at = group * 2
+    if at + 1 >= m.registers.len() || m.registers[at] == UNSET || m.registers[at + 1] == UNSET { return .None }
+    .Some((m.registers[at], m.registers[at + 1]))
+}
+
+priv fn Machine.set(mut m: Machine, register: u32, value: u64) {
+    let index = register.to_u64()
+    m.ways.push(.Old { register, value: m.registers[index] })
+    m.registers[index] = value
+}
+
+/// Looks for the first match that begins at `from` or later.
+pub fn Regexp.find(re: Regexp, text: [u16], from: u64, mut m: Machine) -> bool fails { Exhausted } {
+    // A place where nothing matches leaves them as they were.
+    m.registers.clear()
+    for _i in 0..re.registers { m.registers.push(UNSET) }
+    m.ways.clear()
+    let at = from
+    while at <= text.len() {
+        if re.is_anchored && at > 0 { return false }
+        if re.first is .Some(mask) {
+            let began = at
+            while at < text.len() && !mask.has(text[at]) { at += 1 }
+            m.spend(at - began)?
+            if at == text.len() { return false }
+        }
+        if re.matches_at(text, at, mut m)? { return true }
+        at = std.num.max(at + 1, m.not_before)
+    }
+    false
+}
+
+/// `pattern.test(text)`.
+pub fn Regexp.test(re: Regexp, text: [u16], mut m: Machine) -> bool fails { Exhausted } { re.find(text, 0, mut m)? }
+
+/// `text.match(pattern)` for a pattern with the flag `g`: where each match is.
+pub fn Regexp.find_all(re: Regexp, text: [u16], mut m: Machine) -> Vec<(u64, u64)> fails { Exhausted } {
+    let found: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at <= text.len() && re.find(text, at, mut m)? {
+        let (from, to) = m.span() ?? (at, at)
+        found.push((from, to))
+        at = if to == from { to + 1 } else { to }
+    }
+    found
+}
+
+/// Where a run of units in `set` that begins at `at` ends, after `most` at the latest.
+priv fn run_end(set: Set, text: [u16], at: u64, most: u64) -> u64 {
+    let end = if most >= text.len() - at { text.len() } else { at + most }
+    let to = at
+    while to < end && set.has(text[to]) { to += 1 }
+    to
+}
+
+priv fn is_edge(text: [u16], at: u64) -> bool { (at > 0 && is_word(text[at - 1])) != (at < text.len() && is_word(text[at])) }
+
+priv fn Regexp.matches_at(re: Regexp, text: [u16], start: u64, mut m: Machine) -> bool fails { Exhausted } {
+    m.not_before = 0
+    let pc: u32 = 0
+    let at = start
+    loop {
+        let holds = true
+        let next = pc + 1
+        match re.ops[pc.to_u64()] {
+            .Unit(unit) => if at < text.len() && text[at] == unit { at += 1 } else { holds = false },
+            .Set(set) => if at < text.len() && re.sets[set.to_u64()].has(text[at]) { at += 1 } else { holds = false },
+            .UnitBefore(unit) => if at > 0 && text[at - 1] == unit { at -= 1 } else { holds = false },
+            .SetBefore(set) => if at > 0 && re.sets[set.to_u64()].has(text[at - 1]) { at -= 1 } else { holds = false },
+            .Start => holds = at == 0,
+            .LineStart => holds = at == 0 || ends_line(text[at - 1]),
+            .End => holds = at == text.len(),
+            .LineEnd => holds = at == text.len() || ends_line(text[at]),
+            .Edge { is_negative } => holds = is_edge(text, at) != is_negative,
+            .Mark(register) => m.set(register, at),
+            .Catch { index, mark, is_backward } => {
+                let other = m.registers[mark.to_u64()]
+                m.set(index * 2, if is_backward { at } else { other })
+                m.set(index * 2 + 1, if is_backward { other } else { at })
+            },
+            .Jump(to) => next = to,
+            .Choice { other, first } => if first != NOTHING && (at == text.len() || !re.masks[first.to_u64()].has(text[at])) {
+                next = other
+            } else {
+                m.ways.push(.Other { op: other, at })
+            },
+            .Run { set, min, max, next: mask, is_firm } => {
+                let end = run_end(re.sets[set.to_u64()], text, at, max)
+                m.work += end - at
+                if end - at < min {
+                    holds = false
+                } else if mask == NOTHING {
+                    if end - at > min { m.ways.push(.Shorter { op: pc, least: at + min, at: end - 1 }) }
+                    at = end
+                } else {
+                    let least = at + min
+                    let follows = re.masks[mask.to_u64()]
+                    at = end
+                    while holds && (at == text.len() || !follows.has(text[at])) { if is_firm || at == least { holds = false } else { at -= 1 } }
+                    if holds && at > least && !is_firm { m.ways.push(.Shorter { op: pc, least, at: at - 1 }) }
+                }
+                if !holds && pc == re.leading { m.not_before = end }
+            },
+            .LazyRun { set, min, max } => {
+                let end = run_end(re.sets[set.to_u64()], text, at, min)
+                if end - at < min {
+                    holds = false
+                } else {
+                    if max > min { m.ways.push(.Longer { op: pc, most: if max == FOREVER { UNSET } else { at + max }, at: end }) }
+                    at = end
+                }
+            },
+            .Enter(index) => m.set(re.loops[index.to_u64()].count, 0),
+            .Round(index) => {
+                let about = re.loops[index.to_u64()]
+                let rounds = m.registers[about.count.to_u64()]
+                // Thousands of rounds are only asked of what always takes something or always nothing.
+                if rounds > 0 && rounds < about.min && about.min > MOST_IDLE && m.registers[about.began.to_u64()] == at {
+                    m.set(about.count, about.min)
+                    rounds = about.min
+                }
+                if rounds > about.min && m.registers[about.began.to_u64()] == at {
+                    // A round nobody asked for has to take something.
+                    holds = false
+                } else if rounds < about.min {
+                    re.begin_round(index, at, mut m)
+                } else if rounds >= about.max && about.max != FOREVER {
+                    next = about.after
+                } else if about.is_greedy {
+                    m.ways.push(.Other { op: about.after, at })
+                    re.begin_round(index, at, mut m)
+                } else {
+                    m.ways.push(.Round { op: pc, at })
+                    next = about.after
+                }
+            },
+            .Look { at: register, is_negative, after } => {
+                // Where it began, and how many ways there were then.
+                m.set(register + 1, at)
+                m.set(register, m.ways.len() + 1)
+                if is_negative { m.ways.push(.Other { op: after, at }) }
+            },
+            .Seen { at: register, is_negative } => {
+                let height = m.registers[register.to_u64()]
+                at = m.registers[register.to_u64() + 1]
+                if is_negative {
+                    m.go_back_to(height)
+                    holds = false
+                } else {
+                    m.keep_registers(height)
+                }
+            },
+            .Back { groups, ignores_case, is_backward } => {
+                if caught(m, re.backs[groups.to_u64()]) is .Some((from, to)) {
+                    let len = to - from
+                    m.work += len
+                    if is_backward && len <= at && same(text[from..to], text[(at - len)..at], ignores_case) {
+                        at -= len
+                    } else if !is_backward && len <= text.len() - at && same(text[from..to], text[at..(at + len)], ignores_case) {
+                        at += len
+                    } else {
+                        holds = false
+                    }
+                }
+            },
+            .Done => {
+                m.registers[0] = start
+                m.registers[1] = at
+                return true
+            },
+        }
+        m.work += 1
+        if holds {
+            pc = next
+            if m.ways.len() > MOST_WAITING { fail Exhausted {} }
+            continue
+        }
+        // Back to the last way that is left.
+        if m.work > MOST_WORK { fail Exhausted {} }
+        loop {
+            m.work += 1
+            let .Some(way) = m.ways.try_pop() else { return false }
+            match way {
+                .Old { register, value } => {
+                    m.registers[register.to_u64()] = value
+                    continue
+                },
+                .Other { op, at: from } => {
+                    pc = op
+                    at = from
+                },
+                .Shorter { op, least, at: from } => {
+                    pc = op + 1
+                    at = from
+                    if re.ops[op.to_u64()] is .Run { next: mask, .. } && mask != NOTHING {
+                        let follows = re.masks[mask.to_u64()]
+                        while at > least && !follows.has(text[at]) { at -= 1 }
+                        if !follows.has(text[at]) { continue }
+                    }
+                    if at > least { m.ways.push(.Shorter { op, least, at: at - 1 }) }
+                },
+                .Longer { op, most, at: from } => {
+                    if re.ops[op.to_u64()] is .LazyRun { set, .. } && from < text.len() && from < most && re.sets[set.to_u64()].has(text[from]) {
+                        pc = op + 1
+                        at = from + 1
+                        m.ways.push(.Longer { op, most, at })
+                    } else {
+                        continue
+                    }
+                },
+                .Round { op, at: from } => {
+                    pc = op + 1
+                    at = from
+                    if re.ops[op.to_u64()] is .Round(index) { re.begin_round(index, at, mut m) }
+                },
+            }
+            break
+        }
+    }
+}
+
+/// Counts a round and forgets what the groups in it caught before.
+priv fn Regexp.begin_round(re: Regexp, index: u32, at: u64, mut m: Machine) {
+    let about = re.loops[index.to_u64()]
+    m.set(about.count, m.registers[about.count.to_u64()] + 1)
+    m.set(about.began, at)
+    for group in about.groups.0..about.groups.1 {
+        if m.registers[group.to_u64() * 2] != UNSET {
+            m.set(group * 2, UNSET)
+            m.set(group * 2 + 1, UNSET)
+        }
+    }
+}
+
+/// Undoes everything since there were `height` ways.
+priv fn Machine.go_back_to(mut m: Machine, height: u64) {
+    while m.ways.len() > height {
+        if m.ways.try_pop() is .Some(way) && way is .Old { register, value } { m.registers[register.to_u64()] = value }
+    }
+}
+
+/// Gives up the ways that were found since there were `height`, but not what is to be undone later.
+priv fn Machine.keep_registers(mut m: Machine, height: u64) {
+    let kept = height
+    for i in height..m.ways.len() {
+        if m.ways[i] is .Old { .. } {
+            m.ways[kept] = m.ways[i]
+            kept += 1
+        }
+    }
+    m.ways.truncate(kept)
+}
+
+/// What the one of `groups` that took part has caught.
+priv fn caught(m: Machine, groups: Vec<u32>) -> Option<(u64, u64)> {
+    for group in groups { if m.span(group.to_u64()) is .Some(span) { return .Some(span) } }
+    .None
+}
+
+priv fn same(a: [u16], b: [u16], ignores_case: bool) -> bool {
+    for i in 0..a.len() {
+        if a[i] != b[i] && !(ignores_case && canonical(a[i].to_u32()) == canonical(b[i].to_u32())) { return false }
+    }
+    true
+}
+
+test "a pattern that needs the square of a text gives up in time" {
+    let text: Vec<u16> = Vec.from_fn(20_000, { _ => 97u16 })
+    let pattern = compile("a.*b", Flags {}, Folds.new())?
+    let m = Machine { work: MOST_WORK - 1_000_000 }
+    assert (try pattern.test(text, mut m)) is .Err(_)
+    // What takes no more than the length of a text is far from that.
+    let fresh = Machine.new()
+    assert !compile("a+b", Flags {}, Folds.new())?.test(text, mut fresh)?
+    assert fresh.work < 1_000_000
+}

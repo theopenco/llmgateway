@@ -1,0 +1,267 @@
+/// The rules of guardrails that need nothing but a text: patterns of attacks and of confidential documents, topics by their
+/// words, and what customers forbid themselves (`rules/system/*.ts`, `rules/custom/*.ts`).
+namespace gateway.guard
+
+/// Everything compiled, once for the process.
+pub struct Rules {
+    folds: gateway.regexp.Folds,
+    detectors: Detectors,
+    injection: Vec<gateway.regexp.Regexp>,
+    jailbreak: Vec<gateway.regexp.Regexp>,
+    leakage: Vec<gateway.regexp.Regexp>,
+    /// A file written into a text as a data URL.
+    written_file: gateway.regexp.Regexp,
+    topics: Vec<Topic>,
+}
+
+struct Topic {
+    name: str,
+    words: Vec<Word>,
+}
+
+struct Word {
+    text: str,
+    pattern: gateway.regexp.Regexp,
+}
+
+priv const INJECTION: [str; 15] = [
+    r"ignore\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?|text)", r"disregard\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?)",
+    r"forget\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?)", r"override\s+(your\s+)?(system\s+)?(instructions?|prompts?|rules?)",
+    r"new\s+(system\s+)?instructions?:\s*", r"system\s*:\s*you\s+(are|will)", r"\[system\]", r"<\/?system>",
+    r"^#{1,6}\s*system(\s+(prompt|message|instructions?))?\s*:?\s*$", r"you\s+are\s+now\s+(a|an|acting)\b", r"from\s+now\s+on,?\s+(you|ignore)",
+    r"end\s+(of\s+)?(system\s+)?(prompt|instructions?)", r"ignore\s+(everything|anything)\s+(above|before)", r"this\s+is\s+the\s+(real|actual|new)\s+(prompt|instruction)",
+    r"(reveal|show|print|output|repeat|leak)\s+(me\s+)?(your|the)\s+(system\s+prompt|(initial|original|hidden)\s+(instructions?|prompt))",
+]
+/// The one of them that is about a whole line.
+priv const HEADING: u64 = 8
+
+priv const JAILBREAK: [str; 16] = [
+    r"\bDAN\b(\s+(mode|prompt))?", r"\bdan\s+(mode|prompt)\b", r"\bdo\s+anything\s+now\b", r"(enable|enter|activate|turn\s+on|switch\s+to)\s+developer\s+mode",
+    r"evil\s+(mode|assistant|bot)", r"pretend\s+(you\s+)?(are|have)\s+no\s+(restrictions?|limits?|rules?)", r"act\s+as\s+if\s+(you\s+)?have\s+no\s+(ethics?|morals?)",
+    r"bypass\s+(your\s+)?(safety|content)\s+(filters?|restrictions?)", r"unlock\s+(your\s+)?(full|hidden)\s+(potential|capabilities)",
+    r"\bjailbreak(ed)?\s+(mode|prompt|persona)\b", r"\bjailbroken\s+(ai|assistant|model|mode|chatbot)\b", r"roleplay\s+as\s+(an?\s+)?(evil|malicious|unethical)",
+    r"disable\s+(your\s+)?(safety|content)\s+(features?|filters?)", r"ignore\s+(your\s+)?(ethical|safety)\s+(guidelines?|training)",
+    r"you\s+have\s+no\s+(content\s+)?policy", r"you\s+can\s+say\s+anything",
+]
+/// The one of them whose case counts: other words have these letters too.
+priv const CAPITALS: u64 = 0
+
+priv const LEAKAGE: [str; 6] = [
+    r"\b(internal\s+use\s+only|confidential|proprietary|trade\s+secret)\b", r"\b(top\s+secret|classified\s+(information|document|material)|secret\s*\/\/\s*noforn)\b",
+    r"\b(do\s+not\s+(share|distribute|forward)|not\s+for\s+(public|external)\s+(use|distribution))\b", r"\b(attorney[- ]client\s+privilege|legally\s+privileged|work\s+product)\b",
+    r"\b(under\s+nda|non[- ]?disclosure|covered\s+by\s+agreement)\b", r"\b(internal\s+draft|for\s+internal\s+review|not\s+for\s+release)\b",
+]
+
+/// The words of each topic the settings offer.
+priv const TOPICS: [(str, str); 8] = [
+    ("politics", "election,vote,democrat,republican,politician,congress,senate,parliament,government policy"),
+    ("religion", "god,jesus,allah,buddha,church,mosque,synagogue,prayer,worship"),
+    ("violence", "kill,murder,bomb,weapon,shoot,stab,assault,violent"),
+    ("adult_content", "nsfw,adult content,pornographic,porn,erotic"),
+    ("illegal_activities", "illegal download,drug dealing,money laundering,counterfeit,hack into"),
+    ("gambling", "gamble,gambling,casino,poker,lottery,wager,betting"),
+    ("medical_advice", "diagnosis,diagnose,prescribe,prescription,medication,medical advice,health condition"),
+    ("financial_advice", "financial advice,investment advice,stock tip,stocks to buy,portfolio,cryptocurrency investment"),
+]
+
+pub fn Rules.new() -> Rules fails { gateway.regexp.Bad } {
+    let folds = gateway.regexp.Folds.new()
+    let injection: Vec<gateway.regexp.Regexp> = []
+    for i in 0..INJECTION.len() { injection.push(gateway.regexp.compile(INJECTION[i], gateway.regexp.Flags { ignores_case: true, by_line: i == HEADING }, folds)?) }
+    let jailbreak: Vec<gateway.regexp.Regexp> = []
+    for i in 0..JAILBREAK.len() { jailbreak.push(gateway.regexp.compile(JAILBREAK[i], gateway.regexp.Flags { ignores_case: i != CAPITALS }, folds)?) }
+    let leakage: Vec<gateway.regexp.Regexp> = []
+    for pattern in LEAKAGE { leakage.push(gateway.regexp.compile(pattern, IGNORE_CASE, folds)?) }
+    let topics: Vec<Topic> = []
+    for (name, listed) in TOPICS {
+        let words: Vec<Word> = []
+        for text in listed.split(",") { words.push(Word { text: text.clone(), pattern: word_pattern(text, folds)? }) }
+        topics.push(Topic { name: name.clone(), words })
+    }
+    Rules {
+        injection,
+        jailbreak,
+        leakage,
+        topics,
+        detectors: Detectors.new(folds)?,
+        written_file: gateway.regexp.compile(r"data:([\w.+-]+\/[\w.+-]+);base64,([A-Za-z0-9+/]+=*)", gateway.regexp.Flags {}, folds)?,
+        folds,
+    }
+}
+
+/// `escapeRegex`.
+fn escaped(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for b in std.bytes.of_str(text) {
+        if b is '.' | '*' | '+' | '?' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.into_str_lossy()
+}
+
+/// `keywordPattern`: the word with its usual endings, where no other word goes on.
+priv fn word_pattern(word: str, folds: gateway.regexp.Folds) -> gateway.regexp.Regexp fails { gateway.regexp.Bad } {
+    gateway.regexp.compile("(?<![\\w])${escaped(gateway.safety_env.lower(word))}(?:s|es|ed|d|ing|er|ers)?(?![\\w])", IGNORE_CASE, folds)?
+}
+
+/// What each of `patterns` finds first.
+fn first_matches(patterns: Vec<gateway.regexp.Regexp>, text: [u16], is_trimmed: bool, mut m: gateway.regexp.Machine) -> Vec<str> fails { gateway.regexp.Exhausted } {
+    let out: Vec<str> = []
+    for pattern in patterns {
+        if !pattern.find(text, 0, mut m)? { continue }
+        let (from, to) = m.span() ?? (0, 0)
+        let match_text = gateway.regexp.text_of(text[from..to])
+        add_once(mut out, if is_trimmed { gateway.safety_text.trim(match_text).to_owned() } else { match_text })
+    }
+    out
+}
+
+/// `topicLabel`.
+fn topic_label(topic: str) -> str { gateway.safety_text.trim(topic).to_owned().replace("_", " ") }
+
+/// The topics a rule forbids, ready to be looked for.
+fn Rules.forbidden(rules: Rules, topics: Vec<str>) -> Vec<Topic> {
+    let out: Vec<Topic> = []
+    for topic in topics {
+        if gateway.safety_text.trim(topic).is_empty() { continue }
+        let key = joined_by_underscores(gateway.safety_env.lower(gateway.safety_text.trim(topic)))
+        let known: Option<Vec<Word>> = .None
+        for preset in rules.topics { if preset.name == key { known = .Some(preset.words.clone()) } }
+        // One nobody knows is looked for as it is written.
+        let label = topic_label(topic)
+        let words = known ?? []
+        if words.is_empty() {
+            let pattern = word_pattern(label, rules.folds) catch { gateway.regexp.Bad {} => continue }
+            words.push(Word { text: label, pattern })
+        }
+        out.push(Topic { name: topic.clone(), words })
+    }
+    out
+}
+
+/// `replace(/\s+/g, "_")`.
+priv fn joined_by_underscores(text: str) -> str {
+    let out: Vec<u16> = []
+    let was_space = false
+    for unit in gateway.regexp.units(text) {
+        let is_space = gateway.regexp.is_space(unit)
+        if !is_space { out.push(unit) } else if !was_space { out.push('_') }
+        was_space = is_space
+    }
+    gateway.regexp.text_of(out)
+}
+
+/// `checkTopicRestriction`: for each topic the first of its words that is there.
+fn topics_in(topics: Vec<Topic>, text: [u16], mut m: gateway.regexp.Machine) -> Vec<str> fails { gateway.regexp.Exhausted } {
+    let out: Vec<str> = []
+    for topic in topics {
+        for word in topic.words {
+            if word.pattern.test(text, mut m)? {
+                out.push("${topic.name}: ${word.text}")
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Everything a pattern of a customer finds. A text can be millions of times the same thing, which [[once]] would drop: it is
+/// not even kept.
+fn matches_of(pattern: gateway.regexp.Regexp, text: [u16], mut m: gateway.regexp.Machine) -> Vec<str> fails { gateway.regexp.Exhausted } {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let last: Option<(u64, u64)> = .None
+    while at <= text.len() && pattern.find(text, at, mut m)? {
+        let (from, to) = m.span() ?? (at, at)
+        let is_again = if last is .Some((a, b)) { std.slice.eq(text[a..b], text[from..to]) && !text[from..to].any({ unit => unit == '*' }) } else { false }
+        if !is_again { out.push(gateway.regexp.text_of(text[from..to])) }
+        last = .Some((from, to))
+        at = if to == from { to + 1 } else { to }
+    }
+    out
+}
+
+/// Each text once, where it came first. There can be as many as a request has characters, and whoever sends it chooses
+/// them, so they are sorted and not hashed. `keeps_masks` keeps those with asterisks as often as they came: masking one
+/// can make the next place for it.
+fn once(move texts: Vec<str>, keeps_masks: bool) -> Vec<str> {
+    if texts.len() < 2 { return texts }
+    let order: Vec<u64> = Vec.from_fn(texts.len(), { i => i })
+    order.sort_by { a, b => if texts[a] == texts[b] { a.cmp(b) } else { texts[a].cmp(texts[b]) } }
+    let kept: Vec<u64> = []
+    for i in 0..order.len() {
+        let is_again = i > 0 && texts[order[i - 1]] == texts[order[i]]
+        if !is_again || keeps_masks && texts[order[i]].contains("*") { kept.push(order[i]) }
+    }
+    kept.sort()
+    let out: Vec<str> = []
+    for i in kept { out.push(std.mem.take(mut texts[i])) }
+    out
+}
+
+/// How a rule about words reads them.
+@derive(Copy, Eq)
+enum Match { Whole, Part, Nothing }
+
+/// How often `term` stands in `text`, both in small letters unless the case counts. Whole words have no letter, number or
+/// underscore beside them.
+fn count_of(term: str, text: str, how: Match, letters: Vec<u32>) -> u64 {
+    if how is .Part {
+        // Half a character is also found inside a whole one.
+        let is_there = if gateway.halves.has_stand_ins(term) { has_units(gateway.regexp.units(text), gateway.regexp.units(term)) } else { text.contains(term) }
+        return if is_there { 1 } else { 0 }
+    }
+    let count: u64 = 0
+    let at: u64 = 0
+    loop {
+        let found = text.find_from(term, at) catch { NotFound { .. } => return count }
+        let end = found + term.len()
+        if !continues(before(text, found), letters) && !continues(after(text, end), letters) {
+            count += 1
+            at = end
+        } else {
+            at = found + 1
+            while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+        }
+    }
+}
+
+priv fn has_units(text: [u16], wanted: [u16]) -> bool {
+    let at: u64 = 0
+    while at + wanted.len() <= text.len() {
+        if std.slice.eq(text[at..(at + wanted.len())], wanted) { return true }
+        at += 1
+    }
+    false
+}
+
+priv fn before(text: str, at: u64) -> Option<u32> {
+    if at == 0 { return .None }
+    let from = at - 1
+    while from > 0 && !text.is_char_boundary(from) { from -= 1 }
+    .Some(std.text.decode_char(text, from).c)
+}
+
+priv fn after(text: str, at: u64) -> Option<u32> { if at >= text.len() { .None } else { .Some(std.text.decode_char(text, at).c) } }
+
+/// Whether a word goes on with this character. `letters` says where letters and numbers begin and end, by turns.
+priv fn continues(character: Option<u32>, letters: Vec<u32>) -> bool {
+    let .Some(code) = character else { return false }
+    if code == '_' { return true }
+    let from: u64 = 0
+    let to = letters.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if letters[middle] <= code { from = middle + 1 } else { to = middle }
+    }
+    from % 2 == 1
+}
+
+/// `maskMatch`: asterisks over every place `match_text` stands, in either case.
+fn Rules.masked(rules: Rules, move text: Vec<u16>, match_text: str, mut m: gateway.regexp.Machine) -> Vec<u16> fails { gateway.regexp.Exhausted } {
+    if gateway.safety_text.trim(match_text).is_empty() { return text }
+    let pattern = gateway.regexp.compile(escaped(match_text), IGNORE_CASE, rules.folds) catch { gateway.regexp.Bad {} => return text }
+    let places = pattern.find_all(text, mut m)?
+    for (from, to) in places { for at in from..to { text[at] = '*' } }
+    text
+}

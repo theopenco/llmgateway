@@ -74,34 +74,13 @@ test "bodies are the ones TypeScript sends" {
                 let .Some(node) = routes.at(at) else { continue }
                 let route = route_for(node)?
                 let .Some(index) = indexes.at(at) else { continue }
-                let .Some(which) = index.as_u64() else {
-                    std.test.assert_eq("$name: ${route.label} refuses", takes(req, route), false)
-                    continue
-                }
-                std.test.assert_eq("$name: ${route.label} takes it", takes(req, route), true)
+                let .Some(which) = index.as_u64() else { continue }
+                std.test.assert_eq("$name: ${route.label} trips", trips(req, route), false)
                 let out = std.bytes.Bytes.new()
                 push_body(mut out, req, route, with)
                 let .Some(want) = sent.at(which) else { continue }
                 check_same("$name: ${route.label}", out, want.as_str() ?? "")
             }
-        }
-    }
-}
-
-test "requests only TypeScript can write are left to it" {
-    provide { std.sys.Host } {
-        let golden = std.sys.Fs.read_text(BODIES)?
-        let doc = std.json.Doc.parse(golden)?
-        let root = doc.root()
-        let routes = field(root, "routes")?
-        let .Some(first) = routes.at(0) else { fail std.NotFound {} }
-        let route = route_for(first)?
-        let refused = field(root, "refused")?
-        assert refused.len() == 3
-        let items = refused.elems()
-        while items.next(refused) is .Some(item) {
-            let taken = if request_in(item) is .Some(req) { takes(req, route) } else { false }
-            std.test.assert_eq(text_under(item, "name"), taken, false)
         }
     }
 }
@@ -119,7 +98,7 @@ priv fn wrapped(schema: std.json.DocNode, definitions: std.json.DocNode) -> str 
 
 priv fn written(value: Option<gateway.schema.Value>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    if value is .Some(found) { gateway.schema.push(mut out, found) } else { out.push_str("left to TypeScript") }
+    if value is .Some(found) { gateway.schema.push(mut out, found) } else { out.push_str("an error") }
     out
 }
 
@@ -142,7 +121,7 @@ test "schemas are rewritten the way TypeScript does it" {
     }
 }
 
-test "a schema that explodes when written out is left to TypeScript" {
+test "a schema that explodes when written out is an error" {
     let defs: str = ""
     for i in 0u64..40 { defs.push("\"d$i\":{\"properties\":{\"a\":{\"$$ref\":\"#/$$defs/d${i + 1}\"},\"b\":{\"$$ref\":\"#/$$defs/d${i + 1}\"}}},") }
     let doc = std.json.Doc.parse("{\"$$ref\":\"#/$$defs/d0\",\"$$defs\":{$defs\"d40\":{\"type\":\"string\"}}}")?
@@ -288,7 +267,7 @@ test "answers are read and rewritten like TypeScript does it" {
             check_images(name, reply.images, reply.usage, log)
             std.test.assert_eq("$name: reasoning", reply.reasoning ?? "null", logged_text(log, "reasoningContent"))
             check_same("$name: tool calls", without_ids(reply.tool_calls ?? "null"), without_ids(json_under(log, "toolResults")))
-            check_kept(name, signatures_in(reply.tool_calls ?? "[]"), item)?
+            check_kept(name, reply.signatures, item)?
             if route.provider_id != "quartz" { check_bound(name, reply.bound_reasoning, item)? }
         }
     }
@@ -346,7 +325,7 @@ priv fn check_stream(item: std.json.DocNode, cuts: [u64], prompt: u64) needs { s
     let failed = logged_text(log, "finishReason") == "upstream_error"
     std.test.assert_eq("$name: failed", s.fault is .Some(_), failed)
     if failed {
-        gateway.stream.push_failure(mut s, mut out)
+        gateway.stream.push_failure(mut s, mut out, false, true)
     } else {
         let meta = gateway.completion_tests.meta_of(log, text_under(item, "requestId"))
         meta.label = route.label.clone()

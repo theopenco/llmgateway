@@ -1,0 +1,66 @@
+/// `attachRealtimeServer` of `realtime/server.ts`: a request to switch to WebSockets. The caller is let in, the provider is
+/// connected and only then is the client answered, so that whoever is refused gets a proper answer. Then a loop takes both sockets over.
+namespace gateway.realtime_server
+
+pub fn upgrade(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let opening = gateway.realtime_door.open(mut d, c, !d.world.is_stopping()) catch {
+        closed => {
+            gateway.desk.hang_up_with(mut d, mut c, closed.answer())
+            return
+        },
+    }
+    let provider: Option<gateway.realtime_socket.Link> = .None
+    // Its session connects when the client has said how, see `Job.Connect`.
+    if opening.about.own.provider_id != "elevenlabs" {
+        let link = gateway.realtime_connect.open(mut d, opening.about, opening.access) catch {
+            refusal => {
+                let closed = opening.failed(mut d, .Some(refusal))
+                gateway.desk.hang_up_with(mut d, mut c, closed.answer())
+                return
+            },
+        }
+        gateway.realtime_door.report(d, opening.about, opening.access, true)
+        provider = .Some(link)
+    }
+    // The process may have been asked to stop since. This request keeps the loops alive until it has ended.
+    if d.world.is_stopping() {
+        if provider is .Some(link) { link.drop() }
+        let closed = opening.aborted(mut d, "server_shutdown")
+        gateway.desk.hang_up_with(mut d, mut c, closed.answer())
+        return
+    }
+    let declined: Option<str> = .None
+    let greeting: str = gateway.websocket_handshake.accept(c.method, c.headers) catch {
+        gateway.websocket_handshake.Declined { answer, .. } => {
+            declined = .Some(answer.clone())
+            ""
+        },
+    }
+    if declined is .Some(_) || gateway.desk.has_left(mut d) {
+        gateway.desk.tell(d, gateway.journal.warn("Realtime upgrade aborted before completion").text("sessionId", opening.about.id))
+        if provider is .Some(link) { link.drop() }
+        let _ = opening.aborted(mut d, "upgrade_aborted")
+        let .Some(answer) = declined else { fail gateway.desk.Left {} }
+        gateway.desk.hang_up_with(mut d, mut c, std.bytes.of_str(answer))
+        return
+    }
+    let line = gateway.journal.info("Realtime session opened").text("sessionId", opening.about.id).text("organizationId", opening.about.organization_id).text("model", opening.about.own.model)
+    let kind = match opening.about.kind {
+        .Realtime => "realtime",
+        .Transcription => "transcription",
+        .Live => "live",
+    }
+    gateway.desk.tell(d, line.text("sessionType", kind).text("usedMode", if opening.about.uses_credits { "credits" } else { "api-keys" }))
+    c.told = .Everything
+    c.has_body = false
+    let given = gateway.desk.take(mut d)
+    let first = std.bytes.Bytes.new()
+    first.push_str(greeting)
+    d.world.realtime.admit(gateway.realtime_loop.Arrival {
+        about: opening.about.clone(),
+        access: opening.access.clone(),
+        client: gateway.realtime_socket.Link { fd: given.fd, ahead: given.rx, greeting: first },
+        provider,
+    })
+    d.world.end()
+}

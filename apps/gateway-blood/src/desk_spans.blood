@@ -1,0 +1,161 @@
+/// Where threads leave their spans, see [[gateway.spans]], and what sends them on: to Google Cloud Trace over its REST
+/// interface, which takes what TypeScript sends over gRPC. No request ever waits for that.
+namespace gateway.desk
+
+/// How long Google may take to accept some spans, `exportTimeoutMillis`.
+priv const EXPORT_MS: u64 = 30_000
+
+/// What is known of the way to Google.
+pub struct Teller {
+    project: str = "",
+    token: Option<gateway.gcp.Token> = .None,
+}
+
+/// Leaves spans to be sent.
+pub fn World.keep_spans(w: World, spans: Vec<gateway.spans.Span>) needs { std.sys.Clock } {
+    if spans.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let is_enough = w.spans.with { mut tray => tray.take(spans, w.cfg.tracing, now) }
+    if is_enough { w.send_later(.Spans { is_last: false }) }
+}
+
+/// Has them sent when the first of them has waited long enough. The warden asks once a second.
+pub fn World.look_after_spans(w: World, now_ns: u64) {
+    let is_due = w.spans.with { mut tray => tray.is_due(now_ns) }
+    if is_due { w.send_later(.Spans { is_last: false }) }
+}
+
+pub fn World.send_later(w: World, move job: gateway.later.Job) {
+    w.begin()
+    let _ = w.later.send(move job)
+}
+
+/// The last work of the process: whatever still waits to be told to others.
+pub fn World.say_farewell(w: World) {
+    w.is_leaving.store(true, .Release)
+    w.send_later(.Farewell)
+}
+
+/// Whether that is still under way.
+pub fn World.is_saying_farewell(w: World) -> bool { w.is_leaving.load(.Acquire) }
+
+pub fn farewell(mut d: Desk) needs { Host } {
+    gateway.posthog.flush(mut d)
+    let _ = d.world.spans.with { mut tray => tray.claim() }
+    send_spans(mut d, true)
+    d.world.has_said_farewell()
+}
+
+priv fn World.has_said_farewell(w: World) { w.is_leaving.store(false, .Release) }
+
+/// Sends the spans that wait, in batches. Whoever calls it has claimed them.
+pub fn send_spans(mut d: Desk, is_last: bool) needs { Host } {
+    // The calls made here are nobody's.
+    d.is_unseen = true
+    defer d.is_unseen = false
+    let is_first = true
+    loop {
+        let now = std.sys.Clock.now()
+        let batch = d.world.spans.with { mut tray => tray.next(now, is_first, is_last) }
+        if batch.is_empty() { return }
+        is_first = false
+        if !send_batch(mut d, batch) {
+            tell(d, gateway.journal.info("No Google Cloud project takes traces, so no spans are kept").by("instrumentation"))
+            d.world.spans.with { mut tray => tray.shut() }
+            return
+        }
+    }
+}
+
+/// False when there is no project to send them to. Spans Google does not take are lost, as in TypeScript.
+priv fn send_batch(mut d: Desk, batch: Vec<gateway.spans.Span>) -> bool needs { Host } {
+    let project: str = d.world.teller.with { mut t => t.project.clone() }
+    if project.is_empty() {
+        project = if d.cfg.tracing.project.is_empty() { gateway.gcs_sign.project(mut d) } else { d.cfg.tracing.project.clone() }
+        if project.is_empty() { return false }
+        d.world.teller.with { mut t => t.project = project.clone() }
+    }
+    let headers: Vec<Header> = [Header { name: "content-type", value: "application/json" }]
+    // A stand-in on this machine needs nobody's word.
+    if d.cfg.tracing.url.starts_with("https://") {
+        let .Some(token) = token_for_spans(mut d) else { return true }
+        headers.push(Header { name: "authorization", value: "Bearer $token" })
+    }
+    let request = Request {
+        method: "POST",
+        url: "${d.cfg.tracing.url}/v2/projects/$project/traces:batchWrite",
+        headers,
+        body: .Bytes(gateway.spans.batch(batch, project, d.cfg.tracing)),
+        is_direct: true,
+        total_ms: .Some(EXPORT_MS),
+        heeds_client: false,
+    }
+    let sent: Option<Response> = try fetch(mut d, move request)
+    if move sent is .Some(res) {
+        let answer = res
+        let _read: Option<str> = try text(mut d, mut answer)
+    }
+    true
+}
+
+priv fn token_for_spans(mut d: Desk) -> Option<str> needs { Host } {
+    let now = now_ms(d)
+    let known: Option<str> = d.world.teller.with { mut t => if t.token is .Some(token) && token.is_fresh(now) { .Some(token.token.clone()) } else { .None } }
+    if known is .Some(_) { return known }
+    let bought: Option<gateway.gcp.Token> = try gateway.gcs_sign.access_token(mut d)
+    let .Some(token) = bought else { return .None }
+    d.world.teller.with { mut t => t.token = .Some(token.clone()) }
+    .Some(token.token.clone())
+}
+
+// A request
+
+/// Ends the spans of the request at hand with the head of its answer.
+priv fn end_root(mut d: Desk, mut c: Call, status: u16, lines: str) needs { Host } {
+    let .Some(root) = std.mem.take(mut c.root) else { return }
+    d.world.keep_spans(root.answered(std.sys.Clock.wall().ns, status, size_in(lines)))
+}
+
+/// The header `content-length` a handler has set itself.
+priv fn size_in(lines: str) -> str {
+    let found = ""
+    for line in lines.split("\r\n") {
+        let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+        if colon < line.len() && std.text.eq_ignore_ascii_case(line[..colon], "content-length") { found = line[(colon + 1)..].trim().clone() }
+    }
+    found
+}
+
+/// The trace a statement or call of this thread belongs to, if its span is wanted. One that belongs to no request begins
+/// a trace of its own.
+priv fn trace_of_step(mut d: Desk, given: Option<view gateway.trace.Trace> = .None) -> Option<gateway.trace.Trace> needs { Host } {
+    if d.is_unseen { return .None }
+    let trace = d.trace.clone()
+    if trace.id.is_empty() && given is .Some(told) { trace = gateway.trace.Trace { id: told.id.clone(), is_sampled: told.is_sampled, span: told.span.clone() } }
+    if trace.id.is_empty() { trace.id = gateway.ids.hex_id(mut d.entropy, 16) }
+    trace.is_sampled = d.cfg.tracing.records(trace.id)
+    .Some(trace)
+}
+
+// A call
+
+/// Begins the span of a call. Its id goes to whoever is called, wanted or not.
+priv fn open_call(mut d: Desk, request: Request) -> Option<gateway.spans.Open> needs { Host } {
+    let trace = trace_of_step(mut d, if request.trace is .Some(told) { .Some(told) } else { .None })?
+    let agent: str = "node"
+    for header in request.headers { if std.text.eq_ignore_ascii_case(header.name, "user-agent") { agent = header.value.clone() } }
+    .Some(gateway.spans.Open {
+        call: gateway.spans.Outward { method: request.method.clone(), url: request.url.clone(), agent },
+        trace,
+        own: gateway.ids.hex_id(mut d.entropy, 8),
+        began_ns: std.sys.Clock.wall().ns,
+    })
+}
+
+priv fn close_call(d: Desk, mut open: Option<gateway.spans.Open>, flaw: Option<(str, str)> = .None) needs { Host } {
+    let .Some(call) = std.mem.take(mut open) else { return }
+    if !call.trace.is_sampled { return }
+    let call = call
+    call.call.flaw = flaw.clone()
+    d.world.keep_spans([call.closed(std.sys.Clock.wall().ns)])
+}

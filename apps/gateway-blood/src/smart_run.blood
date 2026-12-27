@@ -1,0 +1,380 @@
+/// The errand of a chat for `smart` or for a dynamic route that asks a classifier: a thread of the desk reads what the
+/// session was served by, has the request rated and keeps the choice for the next turn. The port of
+/// `smart-routing-session.ts`, `classifyRequest`, `log-classifier-usage.ts` and `resolve-dynamic-route-classification.ts`.
+/// Nothing that goes wrong here fails a request.
+namespace gateway.smart_run
+
+/// `REPLACE_IF_VERSION_SCRIPT`.
+priv const REPLACE_SCRIPT: str = r#"
+local current = redis.call('GET', KEYS[1])
+if current then
+	local ok, decoded = pcall(cjson.decode, current)
+	local version = 0
+	if ok and type(decoded) == 'table' and decoded.version then
+		version = tonumber(decoded.version)
+	end
+	if version ~= tonumber(ARGV[2]) then
+		return current
+	end
+end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
+return false
+"#
+
+/// What a request says to the classifier.
+pub struct Request {
+    pub messages_json: str,
+    pub tools_json: Option<str> = .None,
+    pub has_images: bool = false,
+    pub input_tokens: f64 = 0.0,
+    /// Whose it is, for the log row of the classifier's call.
+    pub options: gateway.log_row.Options,
+    pub retains: bool,
+    pub trace: gateway.trace.Trace,
+}
+
+/// The keys of a session in Redis, and for how many seconds they stay.
+pub struct Session {
+    pub key: str,
+    pub activity_key: str,
+    pub seconds: str,
+}
+
+pub fn Session.of_smart(organization_id: str, project_id: str, session_id: str, seconds: str) -> Session {
+    Session {
+        key: "session_auto_routing:$organization_id:$project_id:$session_id",
+        activity_key: "session_auto_routing_activity:$organization_id:$project_id:$session_id",
+        seconds: seconds.clone(),
+    }
+}
+
+pub fn Session.of_route(organization_id: str, project_id: str, session_id: str, seconds: str) -> Session {
+    Session { key: "session_route_classifier:$organization_id:$project_id:$session_id", activity_key: "", seconds: seconds.clone() }
+}
+
+/// The commands after a response of the session (`recordActivity`), sent as one pipeline.
+pub struct Served {
+    pub finish_reason: str,
+    pub provider: str,
+    pub prompt_tokens: i64,
+    pub cached_tokens: i64,
+    pub output_tokens: i64,
+    /// It wrote to the cache that lasts an hour.
+    pub extended: bool,
+}
+
+pub fn Session.after(s: Session, served: Served, now_ms: i64) -> Vec<Vec<str>> {
+    let key = s.activity_key.clone()
+    let commands: Vec<Vec<str>> = [
+        [
+            "hset", key.clone(), "lastActivityAt", "$now_ms", "lastFinishReason", served.finish_reason.clone(), "lastProvider", served.provider.clone(),
+            "lastPromptTokens", "${served.prompt_tokens}",
+        ],
+        ["hincrby", key.clone(), "requests", "1"],
+        ["hincrby", key.clone(), "promptTokens", "${served.prompt_tokens}"],
+        ["hincrby", key.clone(), "cachedTokens", "${served.cached_tokens}"],
+        ["hincrby", key.clone(), "outputTokens", "${served.output_tokens}"],
+    ]
+    if served.extended { commands.push(["hset", key.clone(), "usedExtendedCache", "1"]) }
+    commands.push(["expire", key, s.seconds.clone()])
+    commands
+}
+
+pub struct Job {
+    pub ask: gateway.smart.Ask,
+    pub session: Option<Session>,
+    pub request: Request,
+}
+
+/// A dynamic route has a node that goes by what the classifier says.
+pub struct RouteJob {
+    pub session: Option<Session>,
+    pub request: Request,
+}
+
+priv fn fields_of(text: Option<str>) -> Option<Vec<gateway.value.Field>> {
+    let .Some(json) = text else { return .None }
+    let read: Option<gateway.value.Value> = (try gateway.value.parse(json)).ok()
+    if read is .Some(.Object(fields)) { .Some(fields.clone()) } else { .None }
+}
+
+/// `getActivity` from the reply to `hgetall`.
+priv fn activity_of(reply: gateway.desk.Reply) -> Option<gateway.smart.Activity> {
+    let activity = gateway.smart.Activity {}
+    let is_there = false
+    let items = reply.items()
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        let name: str = items[i].text() ?? ""
+        let text: str = items[i + 1].text() ?? ""
+        i += 2
+        let number = gateway.js.number_of(text)
+        if !number.is_finite() { number = 0.0 }
+        match name {
+            "lastActivityAt" => {
+                activity.last_at_ms = number
+                is_there = !text.is_empty()
+            },
+            "lastFinishReason" => activity.last_finish_reason = text,
+            "lastProvider" => activity.last_provider = text,
+            "lastPromptTokens" => activity.last_prompt_tokens = number,
+            "usedExtendedCache" => activity.used_extended_cache = text == "1",
+            "requests" => activity.requests = number,
+            "promptTokens" => activity.prompt_tokens = number,
+            "cachedTokens" => activity.cached_tokens = number,
+            "outputTokens" => activity.output_tokens = number,
+            _ => {},
+        }
+    }
+    if is_there { .Some(activity) } else { .None }
+}
+
+/// `selectSmartRoutingModel`.
+pub fn run(mut d: gateway.desk.Desk, job: Job) -> gateway.smart.Outcome needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let messages = gateway.value.parse_again(job.request.messages_json) catch { std.json.Bad { .. } => gateway.value.Value.Null }
+    let facts = facts_of(job.request, gateway.smart.choosable(job.ask.candidates))
+    let ask = job.ask.clone()
+    ask.ends_with_user = gateway.smart_ask.ends_with_user(messages)
+    let picks = gateway.smart.Selection.new(move ask)
+    let saved: Option<Vec<gateway.value.Field>> = .None
+    let activity: Option<gateway.smart.Activity> = .None
+    if job.session is .Some(session) {
+        let replies = gateway.desk.redis_batch(mut d, [["get", session.key.clone()], ["hgetall", session.activity_key.clone()]]) catch { gateway.desk.Unavailable {} => [] }
+        gateway.desk.go_on(mut d)?
+        if replies.get_view(0) is .Some(reply) { saved = fields_of(reply.text()) }
+        if replies.get_view(1) is .Some(reply) { activity = activity_of(reply) }
+    }
+    let next = picks.begin(move saved, move activity)
+    let is_logged = false
+    loop {
+        match next {
+            .Classify(recheck) => {
+                facts.recheck = recheck.clone()
+                let rating = rate(mut d, messages, facts, job.request)?
+                is_logged = is_logged || rating.is_logged
+                next = picks.rated(rating)
+            },
+            .Claim(entry) => {
+                if job.session is .Some(session) && claim(mut d, session, entry) is .Some(stored) { picks.claimed(stored) }
+                break
+            },
+            .Replace { version, entry } => {
+                if job.session is .Some(session) { picks.replaced(replace(mut d, session, version, entry)) }
+                break
+            },
+            .Touch => {
+                if job.session is .Some(session) {
+                    let _ = try gateway.desk.redis_batch(mut d, [
+                        ["expire", session.key.clone(), session.seconds.clone()], ["expire", session.activity_key.clone(), session.seconds.clone()],
+                    ])
+                }
+                break
+            },
+            .Done => break,
+        }
+    }
+    gateway.desk.go_on(mut d)?
+    let outcome = picks.outcome()
+    outcome.is_logged = is_logged
+    outcome
+}
+
+priv fn facts_of(request: Request, options: Vec<gateway.smart_ask.Choosable>) -> gateway.smart_ask.Facts {
+    gateway.smart_ask.Facts {
+        tools: if request.tools_json is .Some(json) { gateway.smart_ask.tool_names(json) } else { [] },
+        has_images: request.has_images,
+        input_tokens: request.input_tokens,
+        options: options.clone(),
+    }
+}
+
+/// `claim`: the entry of a turn that was faster, or nothing when this one's is stored or Redis is away.
+priv fn claim(mut d: gateway.desk.Desk, session: Session, entry: str) -> Option<Vec<gateway.value.Field>> needs { gateway.desk.Host } {
+    let reply = gateway.desk.redis(mut d, ["set", session.key.clone(), entry.clone(), "EX", session.seconds.clone(), "NX"]) catch { gateway.desk.Unavailable {} => return .None }
+    if !(reply is .Nil) { return .None }
+    let stored = gateway.desk.redis(mut d, ["get", session.key.clone()]) catch { gateway.desk.Unavailable {} => return .None }
+    fields_of(stored.text())
+}
+
+/// `replace`: what is stored afterwards.
+priv fn replace(mut d: gateway.desk.Desk, session: Session, version: f64, entry: str) -> Vec<gateway.value.Field> needs { gateway.desk.Host } {
+    let own = fields_of(.Some(entry.clone())) ?? []
+    let expected = std.bytes.Bytes.new()
+    gateway.js.push_number(mut expected, version)
+    let reply = gateway.desk.eval(mut d, REPLACE_SCRIPT, [session.key.clone()], [entry.clone(), expected.into_str_lossy(), session.seconds.clone()]) catch { gateway.desk.Unavailable {} => return own }
+    if reply is .Text(_) { fields_of(reply.text()) ?? own } else { own }
+}
+
+/// Asks the classifier, if a key for it can be found.
+priv fn rate(mut d: gateway.desk.Desk, messages: gateway.value.Value, facts: gateway.smart_ask.Facts, request: Request) -> gateway.smart.Rating needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let has_credential = false
+    if d.catalogue.smart.clone() is .Some(kind) { has_credential = gateway.safety_keys.has_key(mut d, kind.provider, request.options.organization_id) }
+    if !has_credential { return gateway.smart.Rating { skipped: .Some("no-credential") } }
+    let is_logged = false
+    let verdict = classify(mut d, messages, facts, request, mut is_logged)?
+    gateway.smart.Rating { attempted: true, verdict, is_logged }
+}
+
+/// `resolveDynamicRouteClassification`, once it is known that the classifier may read the request and is paid for.
+pub fn classify_route(mut d: gateway.desk.Desk, job: RouteJob) -> gateway.smart.Rating needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    if job.session is .Some(session) {
+        let reply = gateway.desk.redis(mut d, ["get", session.key.clone()]) catch { gateway.desk.Unavailable {} => gateway.desk.Reply.Nil }
+        gateway.desk.go_on(mut d)?
+        if fields_of(reply.text()) is .Some(saved) {
+            let entry = gateway.smart.json_of(saved)
+            let _ = try gateway.desk.redis(mut d, ["set", session.key.clone(), entry, "EX", session.seconds.clone()])
+            return gateway.smart.Rating { verdict: if gateway.value.get_in(saved, "classification") is .Some(.Object(verdict)) { .Some(verdict.clone()) } else { .None } }
+        }
+    }
+    let messages = gateway.value.parse_again(job.request.messages_json) catch { std.json.Bad { .. } => gateway.value.Value.Null }
+    let rating = rate(mut d, messages, facts_of(job.request, []), job.request)?
+    if rating.verdict is .Some(verdict) && job.session is .Some(session) {
+        let entry = gateway.smart.json_of([gateway.value.named("classification", .Object(gateway.smart.without_cost(verdict)))])
+        let _ = claim(mut d, session, entry)
+    }
+    rating
+}
+
+/// `classifyRequest`: None when nobody answers in time or the answer says nothing.
+priv fn classify(mut d: gateway.desk.Desk, messages: gateway.value.Value, facts: gateway.smart_ask.Facts, request: Request, mut is_logged: bool) -> Option<Vec<gateway.value.Field>>
+    needs { gateway.desk.Host }
+    fails { gateway.desk.Left }
+{
+    // The classifier runs outside the EU, where no prompt may go.
+    if d.cfg.is_eu { return .None }
+    let .Some(kind) = d.catalogue.smart.clone() else { return .None }
+    let began = gateway.desk.now_ms(d)
+    let state = gateway.smart_ask.state_of(messages, facts.recheck.is_some())
+    if state.conversation.is_empty() { return .None }
+    let organization_id: str = request.options.organization_id.clone()
+    let id: str = request.options.request_id.clone()
+    let wanted = gateway.safety_keys.Wanted { provider: kind.provider.clone(), path: kind.path.clone(), model: kind.model.clone(), organization_id }
+    let found: Option<gateway.safety_keys.Key> = (try gateway.safety_keys.resolve(mut d, wanted)).ok()
+    let .Some(own) = found else { return .None }
+    let headers: Vec<gateway.desk.Header> = [
+        gateway.desk.Header { name: "Content-Type", value: "application/json" }, gateway.desk.Header { name: "X-Client-Request-Id", value: id.clone() },
+    ]
+    if d.catalogue.provider(kind.provider) is .Some(provider) {
+        for (name, value) in provider.call.headers_for(own.credential.sent(), gateway.calls.About { request_id: id.clone() }) { headers.push(gateway.desk.Header { name: name.clone(), value: value.clone() }) }
+    }
+    let spent = std.num.max(gateway.desk.now_ms(d) - began, 0).to_u64()
+    if spent >= kind.timeout_ms { return failed(d, own, kind, request, "The operation was aborted due to timeout") }
+    let call = gateway.desk.Request {
+        method: "POST",
+        url: own.url.clone(),
+        headers,
+        body: .Bytes(gateway.smart_ask.body_of(kind, state, facts)),
+        total_ms: .Some(kind.timeout_ms - spent),
+        trace: .Some(request.trace.clone()),
+    }
+    let res = gateway.desk.fetch(mut d, move call) catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        why => return failed(d, own, kind, request, why.as_failure().text),
+    }
+    if res.status is 301 | 302 | 303 | 307 | 308 {
+        gateway.desk.abandon(mut d, mut res)
+        return failed(d, own, kind, request, "unexpected redirect")
+    }
+    let status = res.status.to_u64()
+    let body = gateway.desk.text(mut d, mut res) catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        why => return failed(d, own, kind, request, why.as_failure().text),
+    }
+    gateway.safety_keys.report(d, own, kind.model, status, body)
+    if status < 200 || status >= 300 {
+        gateway.desk.tell(d, unjudged(kind, request).count("status", status))
+        return .None
+    }
+    let answer: gateway.value.Value = (try gateway.value.parse(body)).ok() ?? .Null
+    let usage = gateway.smart_ask.usage_of(answer)
+    let (_, _, cost) = gateway.smart_ask.cost_of(kind, usage)
+    let prompt: str = if state.system.is_empty() { state.conversation.clone() } else { "${state.system}\n\n${state.conversation}" }
+    let row = row_of(d, kind, request, prompt, answer, usage, gateway.halves.len(body), gateway.desk.now_ms(d) - began)
+    gateway.desk.later(d, .OwnRow { row, retains: request.retains })
+    is_logged = true
+    let verdict = gateway.smart_ask.verdict_of(answer, facts, (gateway.desk.now_ms(d) - began).to_f64(), cost)
+    if verdict is .None { gateway.desk.tell(d, unjudged(kind, request).count("status", status)) }
+    verdict
+}
+
+/// `logClassifierError`, without the answer, which may repeat what the customer has written.
+priv fn unjudged(kind: gateway.smart.Kind, request: Request) -> gateway.journal.Line {
+    let o = request.options
+    let line = gateway.journal.error("gateway_request_classifier_error").text("provider", kind.provider).text("classifier", "jev").number("rubricVersion", kind.rubric)
+    line.text("requestId", o.request_id).text("organizationId", o.organization_id).text("projectId", o.project_id).text("apiKeyId", o.api_key_id)
+}
+
+priv fn failed(d: gateway.desk.Desk, own: gateway.safety_keys.Key, kind: gateway.smart.Kind, request: Request, why: str) -> Option<Vec<gateway.value.Field>> needs { gateway.desk.Host } {
+    gateway.safety_keys.count_call(d, own.id, kind.model, 0, "")
+    gateway.desk.tell(d, unjudged(kind, request).text("error", why))
+    .None
+}
+
+priv fn number_text(n: f64) -> gateway.value.Value {
+    let text = std.bytes.Bytes.new()
+    gateway.js.push_number(mut text, n)
+    .Text(text.into_str_lossy())
+}
+
+/// The log row of a call (`logClassifierUsage`). It is billed as credits whoever pays for the request itself.
+priv fn row_of(
+    d: gateway.desk.Desk, kind: gateway.smart.Kind, request: Request, prompt: str, answer: gateway.value.Value, usage: gateway.smart_ask.Usage, size: u64, took_ms: i64,
+) -> Vec<gateway.value.Field> {
+    let options = request.options.clone()
+    options.used_model = "${kind.provider}/${kind.model}"
+    options.used_model_mapping = .Some(kind.model.clone())
+    options.used_provider = kind.provider.clone()
+    options.requested_provider = .Some(kind.provider.clone())
+    options.messages = .List([.Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .Text(prompt.clone()))])])
+    let (input, call, total) = gateway.smart_ask.cost_of(kind, usage)
+    let row = gateway.svc_log.create_log_entry(d, options)
+    let read: gateway.value.Value = if usage.input is .Some(n) { number_text(n) } else { .Null }
+    let written: gateway.value.Value = if usage.output is .Some(n) { number_text(n) } else { .Null }
+    let sum: gateway.value.Value = if usage.input is .Some(n) { number_text(n + (usage.output ?? 0.0)) } else { .Null }
+    let storage = gateway.log_row.storage_cost(usage.input, usage.output, .Some(if request.retains { "retain" } else { "none" }))
+    let more: Vec<gateway.value.Field> = [
+        gateway.value.named("duration", .Number(took_ms.to_f64())),
+        gateway.value.named("timeToFirstToken", .Null),
+        gateway.value.named("timeToFirstReasoningToken", .Null),
+        gateway.value.named("responseSize", .Number(size.to_f64())),
+        gateway.value.named("content", .Text(gateway.smart_ask.content_of(answer))),
+        gateway.value.named("reasoningContent", .Null),
+        gateway.value.named("finishReason", .Text("stop")),
+        gateway.value.named("promptTokens", read),
+        gateway.value.named("completionTokens", written),
+        gateway.value.named("totalTokens", sum),
+        gateway.value.named("reasoningTokens", .Null),
+        gateway.value.named("cachedTokens", .Null),
+        gateway.value.named("cacheWriteTokens", .Null),
+        gateway.value.named("hasError", .Bool(false)),
+        gateway.value.named("streamed", .Bool(false)),
+        gateway.value.named("canceled", .Bool(false)),
+        gateway.value.named("errorDetails", .Null),
+        gateway.value.named("inputCost", .Number(input)),
+        gateway.value.named("outputCost", .Number(0.0)),
+        gateway.value.named("cachedInputCost", .Number(0.0)),
+        gateway.value.named("cacheWriteInputCost", .Number(0.0)),
+        gateway.value.named("requestCost", .Number(call)),
+        gateway.value.named("webSearchCost", .Number(0.0)),
+        gateway.value.named("contentFilterCost", .Null),
+        gateway.value.named("imageInputTokens", .Null),
+        gateway.value.named("imageOutputTokens", .Null),
+        gateway.value.named("imageInputCost", .Null),
+        gateway.value.named("imageOutputCost", .Null),
+        gateway.value.named("audioInputTokens", .Null),
+        gateway.value.named("audioInputCost", .Null),
+        gateway.value.named("cost", .Number(total)),
+        gateway.value.named("estimatedCost", .Bool(usage.input is .None)),
+        gateway.value.named("discount", .Null),
+        gateway.value.named("pricingTier", .Null),
+        gateway.value.named("requestedServiceTier", .Null),
+        gateway.value.named("usedServiceTier", .Null),
+        gateway.value.named("dataStorageCost", .Text(storage)),
+        gateway.value.named("cached", .Bool(false)),
+        gateway.value.named("tools", .Null),
+        gateway.value.named("toolResults", .Null),
+        gateway.value.named("toolChoice", .Null),
+    ]
+    gateway.value.spread(mut row, more)
+    row
+}

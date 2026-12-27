@@ -1,0 +1,78 @@
+/// The variables that set up realtime sessions, `REALTIME_*`.
+namespace gateway.realtime_settings
+
+pub struct Settings {
+    /// `REALTIME_INLINE`: this process takes the WebSockets itself.
+    pub inline: bool = false,
+    /// `REALTIME_DISABLED` and `REALTIME_ENABLED`, the latter empty when it is unset.
+    pub disabled: bool = false,
+    pub enabled: Option<str> = .None,
+    pub gemini_disabled: bool = false,
+    /// Sessions an organization and a key may have at once. JavaScript numbers, since refusals quote them.
+    pub most_per_organization: f64 = 20.0,
+    pub most_per_key: f64 = 10.0,
+    /// How long a provider may take to answer the handshake.
+    pub handshake_ms: i64 = 10_000,
+    /// Whether the addresses organizations bring themselves have to be public (`isProviderUrlGuardEnabled`).
+    pub guards_addresses: bool = true,
+    /// How long all pictures of one event may take to load (`IMAGE_FETCH_TIMEOUT_MS`).
+    pub image_ms: u64 = IMAGE_MS,
+    pub limits: gateway.realtime.Limits = gateway.realtime.Limits {},
+}
+
+/// `Number(value) || fallback`.
+priv fn number(raw: Option<str>, fallback: f64) -> f64 {
+    let .Some(text) = raw else { return fallback }
+    let n = gateway.js.number_of(text)
+    if n.is_nan() || n == 0.0 { fallback } else { n }
+}
+
+/// More than any of these is ever meant to be, and it leaves room to add times.
+priv const MOST: f64 = 1.0e15
+
+priv fn whole(raw: Option<str>, fallback: f64, scale: f64 = 1.0) -> i64 { std.num.clamp(number(raw, fallback) * scale, 0.0, MOST).to_i64() }
+
+priv const IMAGE_MS: u64 = 15_000
+/// The longest a timer of Node.js runs.
+priv const LONGEST_TIMER_MS: f64 = 2_147_483_647.0
+
+/// `resolveImageFetchTimeoutMs`.
+pub fn image_ms(raw: Option<str>) -> u64 {
+    let n = gateway.js.number_of(raw ?? "")
+    if n > 0.0 && n <= LONGEST_TIMER_MS && n.floor() == n { n.to_u64() } else { IMAGE_MS }
+}
+
+pub fn settings(get: str -> Option<str>) -> Settings {
+    let spend = get("REALTIME_MAX_SESSION_SPEND_USD") ?? ""
+    Settings {
+        inline: (get("REALTIME_INLINE") ?? "") == "true",
+        disabled: (get("REALTIME_DISABLED") ?? "") == "true",
+        enabled: get("REALTIME_ENABLED"),
+        gemini_disabled: (get("REALTIME_GEMINI_DISABLED") ?? "") == "true",
+        most_per_organization: number(get("REALTIME_MAX_SESSIONS_PER_ORG"), 20.0),
+        most_per_key: number(get("REALTIME_MAX_SESSIONS_PER_KEY"), 10.0),
+        handshake_ms: whole(get("REALTIME_UPSTREAM_HANDSHAKE_TIMEOUT_MS"), 10_000.0),
+        guards_addresses: (get("ALLOW_INSECURE_PROVIDER_URLS") ?? "") != "true",
+        image_ms: image_ms(get("IMAGE_FETCH_TIMEOUT_MS")),
+        limits: gateway.realtime.Limits {
+            max_session_ms: whole(get("REALTIME_MAX_SESSION_SECONDS"), 3_600.0, 1_000.0),
+            max_spend: if spend.is_empty() { "10" } else { spend },
+            drain_ms: whole(get("REALTIME_DRAIN_TIMEOUT_MS"), 10_000.0),
+            max_buffered: whole(get("REALTIME_MAX_BUFFERED_BYTES"), 4_194_304.0).to_u64(),
+            stuck_ms: whole(get("REALTIME_BACKPRESSURE_TIMEOUT_MS"), 30_000.0),
+            ping_ms: whole(get("REALTIME_PING_INTERVAL_MS"), 15_000.0),
+            live_close_ms: whole(get("REALTIME_LIVE_CLOSE_TIMEOUT_MS"), 15_000.0),
+            max_message: whole(get("REALTIME_MAX_MESSAGE_BYTES"), 8_388_608.0).to_u64(),
+        },
+    }
+}
+
+/// Whether the switches forbid new sessions (`realtime/server.ts`).
+pub fn Settings.refuses(s: Settings) -> bool { s.disabled || (s.enabled ?? "") == "false" }
+
+/// `isRealtimeEnabled`: whether client secrets are given out.
+pub fn Settings.mints(s: Settings) -> bool {
+    if s.disabled { return false }
+    if s.enabled is .Some(said) { return said != "false" }
+    s.inline
+}

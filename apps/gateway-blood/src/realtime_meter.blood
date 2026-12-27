@@ -1,0 +1,69 @@
+/// Counts the time of a session that is billed by the hour: the port of `realtime/duration-meter.ts`. The provider
+/// reports a running total with each answer, and each report is billed as its increase. What passes after the last
+/// report is never reported, so it is billed at the end from the gateway's clock and the audio it passed on.
+namespace gateway.realtime_meter
+
+pub struct Meter {
+    priv billed_seconds: f64 = 0.0,
+    priv started_at_ms: Option<i64> = .None,
+    priv last_report_ms: Option<i64> = .None,
+    priv unreported_seconds: f64 = 0.0,
+    /// Bytes in a second of input audio. `None` when the format does not say.
+    priv rate: Option<f64> = .Some(48_000.0),
+}
+
+pub fn Meter.new() -> Meter { Meter {} }
+
+pub fn Meter.start(mut m: Meter, now_ms: i64) { if m.started_at_ms is .None { m.started_at_ms = .Some(now_ms) } }
+
+/// `audio.input.format` or the older `input_audio_format` of a `session.update` that was passed on.
+pub fn Meter.set_input_format(mut m: Meter, format: Option<view gateway.value.Value>) {
+    let .Some(value) = format else { return }
+    if value is .Text(name) {
+        m.rate = match name {
+            "pcm16" => .Some(48_000.0),
+            "g711_ulaw" | "g711_alaw" => .Some(8_000.0),
+            _ => .None,
+        }
+        return
+    }
+    let .Some(kind) = gateway.value.get(value, "type") else { return }
+    m.rate = .None
+    if kind is .Text(name) {
+        if name == "audio/pcm" {
+            let hertz: f64 = 24_000.0
+            if gateway.value.get(value, "rate") is .Some(given) { if given is .Number(x) { if x > 0.0 { hertz = x } } }
+            m.rate = .Some(hertz * 2.0)
+        } else if name == "audio/pcmu" || name == "audio/pcma" {
+            m.rate = .Some(8_000.0)
+        }
+    }
+}
+
+/// Audio in base64 that was passed on.
+pub fn Meter.add_input_audio(mut m: Meter, base64: str, now_ms: i64) {
+    m.start(now_ms)
+    let .Some(rate) = m.rate else { return }
+    let padding: f64 = if base64.ends_with("==") { 2.0 } else if base64.ends_with("=") { 1.0 } else { 0.0 }
+    let units = gateway.js.utf16_len(base64).to_f64()
+    let bytes = (units * 3.0 / 4.0).floor() - padding
+    if bytes > 0.0 { m.unreported_seconds += bytes / rate }
+}
+
+/// What a reported total adds to the billed one.
+pub fn Meter.increase(m: Meter, total: f64) -> f64 { if total > m.billed_seconds { total - m.billed_seconds } else { 0.0 } }
+
+/// The total is billed: its row is written.
+pub fn Meter.commit(mut m: Meter, total: f64, now_ms: i64) {
+    if total > m.billed_seconds { m.billed_seconds = total }
+    m.last_report_ms = .Some(now_ms)
+    m.unreported_seconds = 0.0
+}
+
+/// Whole seconds since the last report, or since the start: by the clock or by the audio, whichever is more.
+pub fn Meter.unreported(m: Meter, now_ms: i64) -> f64 {
+    let since: i64 = if m.last_report_ms is .Some(at) { at } else if m.started_at_ms is .Some(at) { at } else { return 0.0 }
+    let passed = ((now_ms - since).to_f64() / 1000.0).floor()
+    let heard = m.unreported_seconds.floor()
+    if passed > heard { passed } else { heard }
+}

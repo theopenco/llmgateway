@@ -46,7 +46,7 @@ const opts = options({
 	a: "ts",
 	b: "blood",
 	quick: false,
-	only: "json,stream,paced,long,cpu,memory,cold,overhead,size,redis",
+	only: "json,endpoints,stream,paced,long,cpu,memory,cold,overhead,size,redis",
 	rounds: quick ? 3 : 5,
 	duration: quick ? 2 : 10,
 	reps: quick ? 3 : 10,
@@ -91,12 +91,10 @@ const bloodCatalogue = ["bin/catalogue.json", "catalogue.json"]
 
 // Identical for both sides, on top of gateway-env.sh.
 const sharedEnv = {
-	// The Blood port exports no traces, so TypeScript should not pay for sampled spans either.
+	// Neither should pay for spans nobody collects here.
 	OTEL_SAMPLE_RATE: "0",
 	// The default sheds the 1,001st request of a process; 1,000 held streams sit right on it.
 	GATEWAY_MAX_INFLIGHT_REQUESTS: "5000",
-	// A request the Blood port defers must fail here instead of being served by TypeScript.
-	GATEWAY_FALLBACK_URL: "http://127.0.0.1:9",
 	// The catalogue copied beside the binary, or else the exported one; TypeScript ignores this.
 	GATEWAY_CATALOGUE: bloodCatalogue,
 	// The same provider speaks Google's API for the images.
@@ -141,8 +139,60 @@ const pacedSeconds = (PACED.ttftMs + PACED.tokens * PACED.intervalMs) / 1000;
 const EXPECT =
 	"The quick brown fox jumps over the lazy dog while the gateway counts every single token";
 
+/** Requests to other endpoints. They run on a thread each in the Blood gateway, and chats do not. */
+const ENDPOINTS = {
+	messages: {
+		body: JSON.stringify({
+			model: "gpt-4o-mini",
+			max_tokens: 100,
+			system: SYSTEM.content,
+			messages: [{ role: "user", content: "Say hello in one sentence." }],
+		}),
+		tokens: 16,
+		args: ["-path", "/v1/messages", "-finish", '"stop_reason":"end_turn"'],
+	},
+	responses: {
+		body: JSON.stringify({
+			model: "openai/gpt-4o-mini",
+			instructions: SYSTEM.content,
+			input: "Say hello in one sentence.",
+			store: false,
+		}),
+		tokens: 16,
+		args: ["-path", "/v1/responses", "-finish", '"status":"completed"'],
+	},
+	embeddings: {
+		body: JSON.stringify({
+			model: "openai/text-embedding-3-small",
+			input: "Say hello in one sentence.",
+		}),
+		// Only prompts are counted.
+		tokens: "",
+		args: [
+			"-path",
+			"/v1/embeddings",
+			"-expect",
+			'"embedding"',
+			"-finish",
+			'"usage"',
+		],
+	},
+};
+
 const kinds = {
 	json: { body: jsonBody, tokens: 16, args: ["-expect", EXPECT] },
+	...Object.fromEntries(
+		Object.entries(ENDPOINTS).map(([name, kind]) => [
+			name,
+			{
+				...kind,
+				args: [
+					...(name === "embeddings" ? [] : ["-expect", EXPECT]),
+					...kind.args,
+				],
+			},
+		]),
+	),
 	stream: { body: burstBody, tokens: 100, args: ["-stream", "-tokens", "100"] },
 	paced: {
 		body: pacedBody,
@@ -560,7 +610,7 @@ async function prepare(side, spec) {
 	const tenants = spec.tenants ?? tenantsFor(spec);
 	await resetLimits();
 	await send(side, {
-		kind: "json",
+		kind: spec.kind in ENDPOINTS ? spec.kind : "json",
 		conns: 32,
 		requests: tenants,
 		tenants,
@@ -938,14 +988,25 @@ async function warmUp(side) {
 		requests: Math.ceil(opts.warmup / 10),
 	});
 	await send(side, { kind: "paced", conns: 32, requests: 64 });
+	if (selected.has("endpoints")) {
+		for (const kind of Object.keys(ENDPOINTS)) {
+			await resetLimits();
+			await send(side, {
+				kind,
+				conns: 32,
+				requests: Math.ceil(opts.warmup / 4),
+			});
+		}
+		await resetLimits();
+	}
 	(results.details.warmup_rps ??= {})[side.label] = slices;
 	log(`warmed ${side.label}: ${slices.join(", ")} requests/s per quarter`);
 }
 
-async function chatOnce(side, body, key) {
+async function chatOnce(side, body, key, path = "/v1/chat/completions") {
 	return await request(side.port, {
 		method: "POST",
-		path: "/v1/chat/completions",
+		path,
 		headers: {
 			"content-type": "application/json",
 			authorization: `Bearer ${key}`,
@@ -959,19 +1020,28 @@ const withoutIds = (text) =>
 	text
 		.replace(/"(request_id|log_id|logId)":"[^"]*"/g, '"$1":"*"')
 		.replace(/chatcmpl-\d{10,}/g, "chatcmpl-*")
-		.replace(/"created":\d+/g, '"created":0');
+		.replace(/"id":"(msg|resp)_[^"]*"/g, '"id":"$1_*"')
+		.replace(/"(created|created_at|completed_at)":\d+/g, '"$1":0');
 
 /** Same tenant, same request: apart from ids and clocks both gateways must answer the same bytes. */
 async function checkParity(key) {
 	const parity = {};
 	const queueBefore = await cache.call("LLEN", QUEUE);
-	for (const [name, body] of [
+	const questions = [
 		["json", jsonBody],
 		["stream", burstBody],
-	]) {
+		...(selected.has("endpoints")
+			? Object.entries(ENDPOINTS).map(([name, { body, args }]) => [
+					name,
+					body,
+					args[args.indexOf("-path") + 1],
+				])
+			: []),
+	];
+	for (const [name, body, path] of questions) {
 		const [left, right] = [
-			await chatOnce(sides[0], body, key),
-			await chatOnce(sides[1], body, key),
+			await chatOnce(sides[0], body, key, path),
+			await chatOnce(sides[1], body, key, path),
 		].map((reply) => `${reply.status}\n${withoutIds(reply.text)}`);
 		parity[name] = left === right;
 		if (left !== right) {
@@ -984,7 +1054,7 @@ async function checkParity(key) {
 			);
 		}
 	}
-	await collectRows(queueBefore, 4, 100);
+	await collectRows(queueBefore, questions.length * 2, 100);
 	results.details.same_response = parity;
 }
 
@@ -1278,6 +1348,15 @@ function cells() {
 				id: `json.c${conns}`,
 				targets: sides,
 				spec: { kind: "json", conns, seconds },
+			});
+		}
+	}
+	if (selected.has("endpoints")) {
+		for (const kind of Object.keys(ENDPOINTS)) {
+			list.push({
+				id: `endpoint.${kind}`,
+				targets: sides,
+				spec: { kind, conns: 64, seconds },
 			});
 		}
 	}

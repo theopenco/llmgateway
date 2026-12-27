@@ -1,0 +1,249 @@
+/// Dynamic routes, `dynamic/<name>`: a graph a project has published, walked from its entry to the model that serves a
+/// request. The port of `evaluate-dynamic-route.ts` and of what the gateway uses of `packages/shared/src/dynamic-route.ts`.
+namespace gateway.dynamic
+
+pub const PREFIX: str = "dynamic/"
+
+/// What nodes ask about a request.
+pub struct Facts {
+    /// The body as it was sent, with what no schema knows.
+    pub body: gateway.value.Value,
+    /// Names in lower case. A header sent twice stands here once.
+    pub headers: Vec<(str, str)>,
+    pub organization_id: str,
+    pub project_id: str,
+    pub api_key_id: str,
+    pub plan: str,
+    /// Decides how requests are split: that of a session, so that it stays on its side, or of the request.
+    pub split_key: str,
+    /// What the classifier said, if it was asked and said something.
+    pub verdict: Option<Vec<gateway.value.Field>> = .None,
+}
+
+pub enum Walk {
+    Model { model: str, providers: Option<Vec<str>>, path: Vec<str> }
+    /// The route says that nothing serves the request.
+    End
+    /// The graph is broken, in the words of `DynamicRouteEvaluationError`.
+    Broken(str)
+}
+
+/// The nodes of a graph.
+priv fn nodes_of(graph: gateway.value.Value) -> Vec<gateway.value.Value> { if gateway.value.get(graph, "nodes") is .Some(.List(nodes)) { nodes.clone() } else { [] } }
+
+/// `graphUsesClassifier`.
+pub fn asks_classifier(graph: gateway.value.Value) -> bool { nodes_of(graph).any { node => gateway.value.says(node, "type", "classifier") } }
+
+/// The nodes that end at a model: its name, and the providers it may go to.
+pub fn targets(graph: gateway.value.Value) -> Vec<(str, Option<Vec<str>>)> {
+    let found: Vec<(str, Option<Vec<str>>)> = []
+    for node in nodes_of(graph) { if gateway.value.says(node, "type", "model") { found.push((text(node, "model"), providers_of(node))) } }
+    found
+}
+
+priv fn providers_of(node: gateway.value.Value) -> Option<Vec<str>> {
+    let .Some(.List(list)) = gateway.value.get(node, "providers") else { return .None }
+    let names: Vec<str> = []
+    for item in list { if item is .Text(name) { names.push(name.clone()) } }
+    .Some(names)
+}
+
+priv fn text(node: gateway.value.Value, key: str) -> str { (gateway.value.text_at(node, key) ?? "").to_owned() }
+
+/// `evaluateDynamicRoute`.
+pub fn walk(graph: gateway.value.Value, facts: Facts, most_hops: u64) -> Walk {
+    let nodes = nodes_of(graph)
+    let path: Vec<str> = []
+    let current = text(graph, "entry")
+    for _hop in 0..most_hops {
+        // Of nodes with one name the last counts, as in a JavaScript map.
+        let at: Option<u64> = .None
+        for i in 0..nodes.len() { if gateway.value.says(nodes[i], "id", current) { at = .Some(i) } }
+        let .Some(found) = at else { return .Broken("references unknown node \"$current\"") }
+        path.push(current.clone())
+        let node = nodes[found].clone()
+        match gateway.value.text_at(node, "type") ?? "" {
+            "model" => return .Model { model: text(node, "model"), providers: providers_of(node), path },
+            "end" => return .End,
+            "conditional" => current = after_conditions(node, facts),
+            "classifier" => current = after_verdict(node, facts.verdict),
+            "percentage" => current = after_split(node, facts.split_key),
+            _ => {},
+        }
+    }
+    .Broken("exceeded the maximum of $most_hops nodes per evaluation")
+}
+
+priv fn after_conditions(node: gateway.value.Value, facts: Facts) -> str {
+    if gateway.value.get(node, "conditions") is .Some(.List(conditions)) { for condition in conditions { if holds(condition, facts) { return text(condition, "next") } } }
+    text(node, "else")
+}
+
+priv fn after_verdict(node: gateway.value.Value, verdict: Option<Vec<gateway.value.Field>>) -> str {
+    if verdict is .Some(said) && gateway.value.text_in(said, text(node, "on")) is .Some(answer) && !answer.is_empty() {
+        if gateway.value.get(node, "cases") is .Some(.List(cases)) { for one in cases { if gateway.value.says(one, "value", answer) { return text(one, "next") } } }
+    }
+    text(node, "else")
+}
+
+/// `pickPercentageBranch`.
+priv fn after_split(node: gateway.value.Value, split_key: str) -> str {
+    let .Some(.List(splits)) = gateway.value.get(node, "splits") else { return "" }
+    let total = 0.0
+    for split in splits { total += weight(split) }
+    let draw = hash("$split_key:${text(node, "id")}").to_f64() / 4_294_967_296.0 * total
+    let sum = 0.0
+    for split in splits {
+        sum += weight(split)
+        if draw < sum { return text(split, "next") }
+    }
+    if splits.get_view(splits.len() - std.num.min(1, splits.len())) is .Some(last) { text(last, "next") } else { "" }
+}
+
+priv fn weight(split: gateway.value.Value) -> f64 { if gateway.value.get(split, "weight") is .Some(.Number(n)) { n } else { 0.0 } }
+
+priv fn mix(h: u64, unit: u64) -> u64 { ((h ^ unit) * 0x01000193) & 0xffff_ffff }
+
+/// `fnv1a` of the UTF-16 units of a text.
+priv fn hash(input: str) -> u64 {
+    let h: u64 = 0x811c9dc5
+    for c in input.chars() {
+        let point = c.to_u64()
+        if point >= 0x10D800 && point <= 0x10DFFF {
+            // Half a character, see [[gateway.halves]].
+            h = mix(h, point - 0x100000)
+        } else if point >= 0x10000 {
+            h = mix(h, 0xd800 + ((point - 0x10000) >> 10))
+            h = mix(h, 0xdc00 + ((point - 0x10000) & 0x3ff))
+        } else {
+            h = mix(h, point)
+        }
+    }
+    h
+}
+
+/// `matchesCondition`.
+priv fn holds(condition: gateway.value.Value, facts: Facts) -> bool {
+    let actual = asked_about(condition, facts)
+    let op = gateway.value.text_at(condition, "op") ?? ""
+    let is_there = !gateway.value.is_nullish(actual)
+    if op == "exists" { return is_there }
+    if !is_there { return op == "neq" }
+    if actual is .List(_) | .Object(_) { return false }
+    let wanted = gateway.value.or_undefined(gateway.value.get(condition, "value"))
+    match op {
+        "eq" => printed(actual) == printed(wanted),
+        "neq" => printed(actual) != printed(wanted),
+        "in" => {
+            let .List(list) = wanted else { return false }
+            let said = printed(actual)
+            list.any { one => printed(one) == said }
+        },
+        "contains" => printed(actual).contains(printed(wanted)),
+        "gt" => number(actual).is_finite() && number(actual) > number(wanted),
+        "lt" => number(actual).is_finite() && number(actual) < number(wanted),
+        _ => false,
+    }
+}
+
+/// `String(value)`.
+priv fn printed(value: gateway.value.Value) -> str {
+    match value {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Text(text) => text.clone(),
+        .List(items) => {
+            let out = ""
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                if !gateway.value.is_nullish(items[i]) { out.push(printed_plainly(items[i])) }
+            }
+            out
+        },
+        _ => printed_plainly(value),
+    }
+}
+
+priv fn printed_plainly(value: gateway.value.Value) -> str { if value is .Text(text) { text.clone() } else { gateway.value.to_json(value).into_str_lossy() } }
+
+/// `Number(value)` of what is no object.
+priv fn number(value: gateway.value.Value) -> f64 {
+    match value {
+        .Number(n) => n,
+        .Bool(on) => if on { 1.0 } else { 0.0 },
+        .Null => 0.0,
+        .Text(text) => gateway.js.number_of(text),
+        _ => std.f64.NAN,
+    }
+}
+
+/// `resolveFieldValue`.
+priv fn asked_about(condition: gateway.value.Value, facts: Facts) -> gateway.value.Value {
+    let .Some(field) = gateway.value.get(condition, "field") else { return .Undefined }
+    let path = text(field, "path")
+    match gateway.value.text_at(field, "source") ?? "" {
+        "header" => {
+            let name = path.lower()
+            for (known, value) in facts.headers { if known == name { return .Text(value.clone()) } }
+            .Undefined
+        },
+        "metadata" => match path {
+            "orgId" => .Text(facts.organization_id.clone()),
+            "projectId" => .Text(facts.project_id.clone()),
+            "apiKeyId" => .Text(facts.api_key_id.clone()),
+            "plan" => .Text(facts.plan.clone()),
+            _ => .Undefined,
+        },
+        "body" => {
+            let current = facts.body.clone()
+            for segment in path.split(".") { current = own(current, segment) }
+            current
+        },
+        _ => .Undefined,
+    }
+}
+
+/// `object[name]` of an object's own.
+priv fn own(value: gateway.value.Value, name: str) -> gateway.value.Value {
+    if value is .List(items) {
+        if name == "length" { return .Number(items.len().to_f64()) }
+        let .Some(at) = gateway.value.array_index(name) else { return .Undefined }
+        return if items.get_view(at) is .Some(item) { item.to_owned() } else { .Undefined }
+    }
+    gateway.value.or_undefined(gateway.value.get(value, name))
+}
+
+/// `parseCustomDynamicRouteModelRef`: the organization's own provider and its model, if the target is one of those.
+pub fn custom_target(catalogue: gateway.catalogue.Catalogue, reserved: Vec<str>, model: str) -> Option<(str, str)> {
+    let slash = (try model.find("/")).ok()?
+    if slash == 0 || slash + 1 == model.len() { return .None }
+    let provider: str = model[..slash]
+    if !is_provider_name(provider) || reserved.contains(provider) || catalogue.provider(provider).is_some() { return .None }
+    let name: view str = model[(slash + 1)..]
+    .Some((provider.clone(), name.to_owned()))
+}
+
+/// `CUSTOM_PROVIDER_NAME_REGEX`: small letters, with single hyphens between them.
+priv fn is_provider_name(name: str) -> bool { is_name(name, false) }
+
+/// `DYNAMIC_ROUTE_NAME_REGEX`: the same with digits.
+pub fn is_route_name(name: str) -> bool { is_name(name, true) }
+
+priv fn is_name(name: str, takes_digits: bool) -> bool {
+    let after_letter = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' && !after_letter { return false }
+        if b != '-' && (b < 'a' || b > 'z') && !(takes_digits && b >= '0' && b <= '9') { return false }
+        after_letter = b != '-'
+    }
+    after_letter
+}
+
+/// Why an organization may not use dynamic routes.
+pub fn not_included() -> gateway.auth.Refusal {
+    gateway.auth.Refusal {
+        status: 403,
+        message: "Dynamic routes require an enterprise plan that includes advanced routing. Contact us at contact@llmgateway.io to upgrade.",
+    }
+}

@@ -251,7 +251,7 @@ priv fn check_rejection(mut r: Report, what: str, case: Case, client: str, row: 
         r.add("$what: accepted by TypeScript")
         return
     }
-    r.same("$what: message", "Failed to read response from provider: ${failed.message}", text(error, "message"))
+    r.same("$what: message", gateway.account_errors.failure_message("Failed to read response from provider", failed.message, true, false), text(error, "message"))
     r.same("$what: type", failed.reason.name(), text(error, "type"))
     check_row(mut r, what, row, Logged {
         finish_reason: failed.reason.name().to_owned()
@@ -292,6 +292,7 @@ priv fn check_whole(mut r: Report, what: str, case: Case, route: gateway.types.R
 
 priv fn check_stream(mut r: Report, what: str, case: Case, cuts: [u64], route: gateway.types.Route, outcome: std.json.DocNode, client: str, row: std.json.DocNode) {
     let s = gateway.stream.Stream.for_route(request_of(case), route)
+    s.hides = true
     s.now_ms = case.now_ms
     let out = std.bytes.Bytes.new()
     let last: gateway.stream.Progress = .More
@@ -306,7 +307,7 @@ priv fn check_stream(mut r: Report, what: str, case: Case, cuts: [u64], route: g
     if last is .More | .FirstToken { last = gateway.stream.end(mut s, mut out) }
     if s.rejection is .Some(failed) {
         // The caller may ask another provider now, so only the row can be compared.
-        if !(last is .Defer) || !out.is_empty() { r.add("$what: $last") }
+        if !(last is .Rejected) || !out.is_empty() { r.add("$what: $last") }
         r.same("$what: rejection", "${failed.status} ${failed.status_text}: ${failed.text}", details_of(row))
         r.same("$what: rejection", failed.reason.name(), text(row, "finishReason"))
         return
@@ -316,7 +317,7 @@ priv fn check_stream(mut r: Report, what: str, case: Case, cuts: [u64], route: g
     if last is .Done {
         gateway.stream.finish(mut s, meta_of(route), costs_of(outcome, settled), case.now_ms, mut out)
     } else if last is .Failed {
-        gateway.stream.push_failure(mut s, mut out)
+        gateway.stream.push_failure(mut s, mut out, false, true)
     } else {
         r.add("$what: $last")
         return

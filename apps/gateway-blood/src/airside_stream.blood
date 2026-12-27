@@ -1,0 +1,957 @@
+/// An event of any provider's stream as a chunk of Chat Completions, as an object. Chats write their chunks themselves, with much that
+/// clients get and others do not; this is only the translation, for the internal calls that ask for it. Mirrors
+/// `transformStreamingToOpenai` and `transformOpenaiStreaming`.
+namespace gateway.airside_stream
+
+/// The shape of an event is one that TypeScript trips over.
+pub struct Odd {}
+
+/// What the events before have left. Blocks and candidates go by the number the provider gave them, whatever that is.
+pub struct State {
+    /// Calls of tools the provider runs itself.
+    server_calls: Vec<str> = [],
+    searches: Vec<Search> = [],
+    /// Choices that have called a tool.
+    callers: Vec<str> = [],
+    /// How many calls a candidate has made.
+    calls: Vec<(str, f64)> = [],
+    signed: Vec<Signed> = [],
+    thoughts: Vec<(str, str)> = [],
+}
+
+priv struct Search {
+    index: str,
+    block: Vec<gateway.value.Field>,
+    input: str = "",
+    is_out: bool = false,
+}
+
+priv struct Signed {
+    candidate: str,
+    offset: u64 = 0,
+    count: u64 = 0,
+}
+
+pub struct About {
+    /// Whose API it is.
+    pub provider: str,
+    /// Whether the catalogue knows that provider. Others speak Chat Completions.
+    pub is_known: bool,
+    pub model: str,
+    pub reasons: bool,
+    pub now_ms: i64,
+}
+
+// Building
+
+priv fn named(key: str, move value: gateway.value.Value) -> gateway.value.Field { gateway.value.named(key, move value) }
+
+priv fn text(said: str) -> gateway.value.Value { .Text(said.clone()) }
+
+priv fn at(value: gateway.value.Value, path: [str]) -> Option<view gateway.value.Value> from { value } { gateway.airside_usage.at(value, path) }
+
+/// `value ?? otherwise`
+priv fn or(value: Option<view gateway.value.Value>, move otherwise: gateway.value.Value) -> gateway.value.Value {
+    if value is .Some(found) && !(found is .Null) { found.to_owned() } else { otherwise }
+}
+
+priv fn is_set(value: Option<view gateway.value.Value>) -> bool { if value is .Some(found) { gateway.value.is_truthy(found) } else { false } }
+
+priv fn is_list(value: Option<view gateway.value.Value>) -> bool { if value is .Some(found) { found is .List(_) } else { false } }
+
+priv fn items_of(value: Option<view gateway.value.Value>) -> Vec<gateway.value.Value> {
+    let .Some(found) = value else { return [] }
+    if found is .List(items) { items.clone() } else { [] }
+}
+
+priv fn fields_of(value: gateway.value.Value) -> Vec<gateway.value.Field> { if value is .Object(fields) { fields.clone() } else { [] } }
+
+priv fn amount(value: Option<view gateway.value.Value>) -> f64 { gateway.airside_usage.number(value) ?? 0.0 }
+
+/// The key a JavaScript `Map` would find a block's number under.
+priv fn key_of(index: Option<view gateway.value.Value>) -> str { if index is .Some(found) { gateway.value.to_json(found).into_str_lossy() } else { "undefined" } }
+
+priv fn made_up(a: About) -> gateway.value.Value { .Text("chatcmpl-${a.now_ms}") }
+
+priv fn seconds(a: About) -> gateway.value.Value { .Number((a.now_ms / 1000).to_f64()) }
+
+priv fn assistant() -> Vec<gateway.value.Field> { [named("role", .Text("assistant"))] }
+
+/// A chunk with one choice.
+priv fn chunk(a: About, move id: gateway.value.Value, move created: gateway.value.Value, move delta: Vec<gateway.value.Field>, move reason: gateway.value.Value = .Null) -> Vec<gateway.value.Field> {
+    [
+        named("id", id), named("object", .Text("chat.completion.chunk")), named("created", created), named("model", text(a.model)),
+        named("choices", .List([choice(.Number(0.0), delta, reason)])),
+    ]
+}
+
+priv fn choice(move index: gateway.value.Value, move delta: Vec<gateway.value.Field>, move reason: gateway.value.Value) -> gateway.value.Value {
+    .Object([named("index", index), named("delta", .Object(move delta)), named("finish_reason", reason)])
+}
+
+/// The chunk of an event, none for one that says nothing.
+pub fn transform(mut s: State, a: About, data: gateway.value.Value, mut ids: Vec<str>) -> Option<gateway.value.Value> fails { Odd } {
+    let provider: str = if a.is_known { a.provider.clone() } else { "custom" }
+    let made: Option<Vec<gateway.value.Field>> = if gateway.airside_usage.is_anthropic(provider) {
+        anthropic(mut s, a, data)?
+    } else if gateway.airside_usage.is_google(provider) {
+        .Some(google(mut s, a, data, mut ids)?)
+    } else if RESPONSES.any({ known => known == provider }) {
+        responses(a, data)?
+    } else if provider == "aws-bedrock" {
+        bedrock(mut s, a, data)
+    } else {
+        .Some(compatible(mut s, a, provider, data)?)
+    }
+    let .Some(fields) = made else { return .None }
+    gateway.value.set(mut fields, "model", text(a.model))
+    .Some(cited(.Object(move fields))?)
+}
+
+/// Providers whose streams can be those of the Responses API.
+priv const RESPONSES: [str; 8] = ["azure", "sakana", "meta", "meta-contributor", "aws-mantle", "quiver", "perplexity", "openai"]
+
+/// Those whose finish reasons are translated.
+priv const RENAMED: [str; 28] = [
+    "mistral", "novita", "zai", "groq", "cerebras", "xai", "deepseek", "alibaba", "moonshot", "nebius", "fireworks", "canopywave", "inference.net", "together-ai",
+    "deepinfra", "custom", "bytedance", "minimax", "baidu", "atria", "atlascloud", "cloudflare", "hetzner", "prime-intellect", "xiaomi", "tencent", "vertex-openai", "llmgateway",
+]
+
+/// `toOpenAiAnnotations` for every choice.
+priv fn cited(whole: gateway.value.Value) -> gateway.value.Value fails { Odd } {
+    let fields = fields_of(whole)
+    let choices = items_of(gateway.value.get(whole, "choices"))
+    let is_changed = false
+    for one in mut choices {
+        let annotations = items_of(at(one, ["delta", "annotations"]))
+        if annotations.is_empty() { continue }
+        let done: Vec<gateway.value.Value> = []
+        for annotation in annotations {
+            if !gateway.value.says(annotation, "type", "url_citation") {
+                done.push(annotation.clone())
+                continue
+            }
+            let citation = gateway.value.get(annotation, "url_citation") ?? fail Odd {}
+            let inner = fields_of(citation)
+            gateway.value.set(mut inner, "title", or(gateway.value.get(citation, "title"), gateway.value.or_undefined(gateway.value.get(citation, "url"))))
+            gateway.value.set(mut inner, "start_index", or(gateway.value.get(citation, "start_index"), .Number(0.0)))
+            gateway.value.set(mut inner, "end_index", or(gateway.value.get(citation, "end_index"), .Number(0.0)))
+            let outer = fields_of(annotation)
+            gateway.value.set(mut outer, "url_citation", .Object(move inner))
+            done.push(.Object(move outer))
+        }
+        let delta = fields_of(gateway.value.or_null(gateway.value.get(one, "delta")))
+        gateway.value.set(mut delta, "annotations", .List(move done))
+        let changed = fields_of(one)
+        gateway.value.set(mut changed, "delta", .Object(move delta))
+        one = .Object(move changed)
+        is_changed = true
+    }
+    if !is_changed { return whole.clone() }
+    gateway.value.set(mut fields, "choices", .List(move choices))
+    .Object(move fields)
+}
+
+/// `mapFinishReasonToOpenai`. `reason` is none for null as well.
+priv fn finish_reason(reason: Option<str>, provider: str, has_calls: bool, is_blocked: bool) -> str {
+    if is_blocked { return "content_filter" }
+    let said: str = if reason is .Some(given) { given.clone() } else { "" }
+    match said {
+        "refusal" | "sensitive" => return "content_filter",
+        "model_context_window_exceeded" | "schema_enforcement_failed" | "model_length" => return "length",
+        "stop" | "length" | "tool_calls" | "content_filter" => return said,
+        _ => {},
+    }
+    if said.is_empty() { return if has_calls { "tool_calls" } else { "stop" } }
+    if gateway.airside_usage.is_google(provider) {
+        return match said {
+            "STOP" => if has_calls { "tool_calls" } else { "stop" },
+            "MAX_TOKENS" => "length",
+            "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => "tool_calls",
+            "SAFETY" | "PROHIBITED_CONTENT" | "RECITATION" | "BLOCKLIST" | "SPII" | "LANGUAGE" | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" => "content_filter",
+            _ => "stop",
+        }
+    }
+    let native: str = match said {
+        "end_turn" | "stop_sequence" => "stop",
+        "max_tokens" => "length",
+        "tool_use" => "tool_calls",
+        _ => "",
+    }
+    if gateway.airside_usage.is_anthropic(provider) { return if native.is_empty() { "stop" } else { native } }
+    if provider == "aws-bedrock" && !native.is_empty() { native } else { said }
+}
+
+// Anthropic
+
+/// `normalizeAnthropicUsage`
+priv fn anthropic_usage(data: gateway.value.Value) -> gateway.value.Value {
+    let found = at(data, ["message", "usage"])
+    if found is .None || (found is .Some(it) && it is .Null) { found = gateway.value.get(data, "usage") }
+    let .Some(usage) = found else { return .Null }
+    if !(usage is .Object(_) || usage is .List(_)) { return .Null }
+    let has_input = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].any({ key => gateway.value.get(usage, key).is_some() })
+    let output = gateway.value.get(usage, "output_tokens")
+    if !has_input && output is .None { return .Null }
+    let written = amount(gateway.value.get(usage, "cache_creation_input_tokens"))
+    let read = amount(gateway.value.get(usage, "cache_read_input_tokens"))
+    let prompt = amount(gateway.value.get(usage, "input_tokens")) + written + read
+    let fields: Vec<gateway.value.Field> = []
+    if has_input { fields.push(named("prompt_tokens", .Number(prompt))) }
+    if output is .Some(tokens) {
+        fields.push(named("completion_tokens", tokens.to_owned()))
+        if has_input { fields.push(named("total_tokens", .Number(prompt + amount(output)))) }
+    }
+    if has_input && (read > 0.0 || written > 0.0) {
+        let details: Vec<gateway.value.Field> = [named("cached_tokens", .Number(read))]
+        if written > 0.0 {
+            details.push(named("cache_write_tokens", .Number(written)))
+            details.push(named("cache_creation_tokens", .Number(written)))
+        }
+        fields.push(named("prompt_tokens_details", .Object(move details)))
+    }
+    .Object(move fields)
+}
+
+/// `signedThinkingChunk`: a thought with the signature that lets a client send it back, sealed for the provider it is from.
+priv fn sealed_thought(a: About, move opaque: gateway.value.Field, said: Option<str>, move index: gateway.value.Value) -> Vec<gateway.value.Field> {
+    let detail: Vec<gateway.value.Field> = [named("type", .Text(if said.is_some() { "reasoning.text" } else { "reasoning.encrypted" }))]
+    if said is .Some(thought) { detail.push(named("text", text(thought))) }
+    let sealed = if opaque.value is .Text(given) { given.clone() } else { "" }
+    detail.push(named(opaque.key, .Text("${a.provider}:$sealed")))
+    detail.push(named("format", .Text("anthropic-claude-v1")))
+    detail.push(named("block_index", index))
+    chunk(a, made_up(a), seconds(a), [named("reasoning_details", .List([.Object(move detail)])), named("role", .Text("assistant"))])
+}
+
+priv fn take_thought(mut s: State, index: str) -> str {
+    let .Some(at) = s.thoughts.find_index({ known => known.0 == index }) else { return "" }
+    let said = s.thoughts[at].1.clone()
+    let _ = s.thoughts.remove(at) catch { std.NotFound { .. } => return "" }
+    said
+}
+
+priv fn add_thought(mut s: State, index: str, said: str) {
+    if s.thoughts.find_index({ known => known.0 == index }) is .Some(at) { s.thoughts[at].1.push(said) } else { s.thoughts.push((index.clone(), said.clone())) }
+}
+
+/// The call of a server tool with the input that came in pieces, marked as passed on.
+priv fn complete(mut call: Search) -> gateway.value.Value {
+    call.is_out = true
+    let input = or(gateway.value.get_in(call.block, "input"), .Object([]))
+    if !call.input.is_empty() { input = gateway.value.parse(call.input) catch { std.json.Bad { .. } => input } }
+    let block = call.block.clone()
+    gateway.value.set(mut block, "input", input)
+    .Object(move block)
+}
+
+priv fn is_passed_on(name: Option<view gateway.value.Value>) -> bool {
+    let .Some(found) = name else { return false }
+    if found is .Text(tool) { tool == "web_search" || tool == "web_fetch" || tool.starts_with("tool_search_tool") } else { false }
+}
+
+priv fn anthropic(mut s: State, a: About, data: gateway.value.Value) -> Option<Vec<gateway.value.Field>> fails { Odd } {
+    let kind = (gateway.value.text_at(data, "type") ?? "").to_owned()
+    let id = or(gateway.value.get(data, "id"), made_up(a))
+    let created = or(gateway.value.get(data, "created"), seconds(a))
+    let usage = named("usage", anthropic_usage(data))
+    let index = gateway.value.get(data, "index")
+    let place = key_of(index)
+    let delta = gateway.value.or_null(gateway.value.get(data, "delta"))
+    let block = gateway.value.or_null(gateway.value.get(data, "content_block"))
+    let is_delta = kind == "content_block_delta"
+    let is_start = kind == "content_block_start"
+    let block_kind = (gateway.value.text_at(block, "type") ?? "").to_owned()
+    let said: Vec<gateway.value.Field> = []
+    let reason: gateway.value.Value = .Null
+    if kind == "message_start" {
+        id = or(at(data, ["message", "id"]), id)
+        said = assistant()
+    } else if is_delta && is_set(gateway.value.get(delta, "text")) {
+        said = [named("content", gateway.value.or_null(gateway.value.get(delta, "text"))), named("role", .Text("assistant"))]
+    } else if is_delta && gateway.value.says(delta, "type", "thinking_delta") && is_set(gateway.value.get(delta, "thinking")) {
+        add_thought(mut s, place, (gateway.value.text_at(delta, "thinking") ?? "").to_owned())
+        said = [named("reasoning", gateway.value.or_null(gateway.value.get(delta, "thinking"))), named("role", .Text("assistant"))]
+    } else if is_delta && gateway.value.says(delta, "type", "signature_delta") && gateway.value.text_at(delta, "signature").is_some() {
+        let thought = take_thought(mut s, place)
+        return .Some(sealed_thought(a, named("signature", gateway.value.or_null(gateway.value.get(delta, "signature"))), .Some(thought), gateway.value.or_undefined(index)))
+    } else if is_start && block_kind == "redacted_thinking" && gateway.value.text_at(block, "data").is_some() {
+        return .Some(sealed_thought(a, named("data", gateway.value.or_null(gateway.value.get(block, "data"))), .None, gateway.value.or_undefined(index)))
+    } else if is_start && block_kind == "server_tool_use" {
+        if index.is_some() {
+            if !s.server_calls.contains(place) { s.server_calls.push(place.clone()) }
+            if is_passed_on(gateway.value.get(block, "name")) {
+                s.searches.retain { known => known.index != place }
+                s.searches.push(Search { index: place, block: fields_of(block) })
+            }
+        }
+        said = assistant()
+    } else if is_start && block_kind == "tool_use" {
+        let call: gateway.value.Value = .Object([
+            named("index", or(index, .Number(0.0))), named("id", gateway.value.or_undefined(gateway.value.get(block, "id"))), named("type", .Text("function")),
+            named("function", .Object([named("name", gateway.value.or_undefined(gateway.value.get(block, "name"))), named("arguments", .Text(""))])),
+        ])
+        said = [named("tool_calls", .List([call])), named("role", .Text("assistant"))]
+    } else if is_delta && (gateway.value.says(delta, "type", "input_json_delta") || gateway.value.get(delta, "partial_json").is_some()) {
+        let piece = or(gateway.value.get(delta, "partial_json"), .Text(""))
+        if index.is_some() && s.server_calls.contains(place) {
+            if s.searches.find_index({ known => known.index == place }) is .Some(at) && piece is .Text(json) { s.searches[at].input.push(json) }
+            said = assistant()
+        } else {
+            let call: gateway.value.Value = .Object([named("index", or(index, .Number(0.0))), named("function", .Object([named("arguments", piece)]))])
+            said = [named("tool_calls", .List([call])), named("role", .Text("assistant"))]
+        }
+    } else if is_start && block_kind.ends_with("_tool_result") && block_kind != "tool_result" {
+        said = result_of(mut s, block)?
+    } else if is_start && block_kind == "text" && !s.server_calls.is_empty() {
+        said = assistant()
+        said.push(named("anthropic_text_block_start", .Bool(true)))
+    } else if is_delta && gateway.value.says(delta, "type", "citations_delta") && is_set(gateway.value.get(delta, "citation")) {
+        said = assistant()
+        said.push(named("anthropic_citation", gateway.value.or_null(gateway.value.get(delta, "citation"))))
+    } else if kind == "content_block_stop" && s.searches.any({ known => known.index == place && !known.is_out }) {
+        let .Some(at) = s.searches.find_index({ known => known.index == place }) else { return .None }
+        let call = complete(mut s.searches[at])
+        said = assistant()
+        said.push(named("anthropic_native_blocks", .List([call])))
+        return .Some(chunk(a, id, created, said))
+    } else if is_start || kind == "content_block_stop" {
+        return .None
+    } else if kind == "message_delta" && (is_set(gateway.value.get(delta, "stop_reason")) || !items_of(gateway.value.get(delta, "safeguard_results")).is_empty()) {
+        said = assistant()
+        if !items_of(gateway.value.get(delta, "safeguard_results")).is_empty() { said.push(named("anthropic_safeguard_results", gateway.value.or_null(gateway.value.get(delta, "safeguard_results")))) }
+        reason = stop_of(a, gateway.value.get(delta, "stop_reason"))
+    } else if kind == "message_stop" || is_set(gateway.value.get(data, "stop_reason")) {
+        said = assistant()
+        reason = stop_of(a, gateway.value.get(data, "stop_reason"))
+    } else if is_set(gateway.value.get(delta, "text")) {
+        said = [named("content", gateway.value.or_null(gateway.value.get(delta, "text"))), named("role", .Text("assistant"))]
+    } else if kind == "ping" {
+        return .None
+    } else {
+        said = assistant()
+    }
+    let made = chunk(a, id, created, said, reason)
+    made.push(usage)
+    .Some(made)
+}
+
+priv fn stop_of(a: About, reason: Option<view gateway.value.Value>) -> gateway.value.Value {
+    if !is_set(reason) { return .Null }
+    .Text(finish_reason(if reason is .Some(found) && found is .Text(said) { .Some(said.clone()) } else { .Some("?") }, a.provider, false, false))
+}
+
+/// The result of a server tool goes on as it is, behind its call, for whoever speaks Anthropic's language. Pages that were found are
+/// citations as well.
+priv fn result_of(mut s: State, block: gateway.value.Value) -> Vec<gateway.value.Field> fails { Odd } {
+    let blocks: Vec<gateway.value.Value> = []
+    let wanted = key_of(gateway.value.get(block, "tool_use_id"))
+    if s.searches.find_index({ known => key_of(gateway.value.get_in(known.block, "id")) == wanted }) is .Some(at) {
+        if !s.searches[at].is_out { blocks.push(complete(mut s.searches[at])) }
+        blocks.push(block.clone())
+    }
+    let annotations: Vec<gateway.value.Value> = []
+    if gateway.value.says(block, "type", "web_search_tool_result") {
+        for found in items_of(gateway.value.get(block, "content")) {
+            if found is .Null { fail Odd {} }
+            if gateway.value.says(found, "type", "web_search_result") { annotations.push(citation(or(gateway.value.get(found, "url"), .Text("")), gateway.value.or_undefined(gateway.value.get(found, "title")))) }
+        }
+    }
+    let said = assistant()
+    if !annotations.is_empty() { said.push(named("annotations", .List(move annotations))) }
+    if !blocks.is_empty() { said.push(named("anthropic_native_blocks", .List(move blocks))) }
+    said
+}
+
+priv fn citation(move url: gateway.value.Value, move title: gateway.value.Value) -> gateway.value.Value { .Object([named("type", .Text("url_citation")), named("url_citation", .Object([named("url", url), named("title", title)]))]) }
+
+// Google
+
+/// How many calls of tools an event has, each of which needs an id of its own.
+pub fn calls_in(data: gateway.value.Value) -> u64 {
+    let n: u64 = 0
+    for candidate in items_of(gateway.value.get(data, "candidates")) { for part in items_of(at(candidate, ["content", "parts"])) { if is_set(gateway.value.get(part, "functionCall")) { n += 1 } } }
+    n
+}
+
+priv fn google_usage(data: gateway.value.Value) -> gateway.value.Value {
+    let .Some(meta) = gateway.value.get(data, "usageMetadata") else { return .Null }
+    if !gateway.value.is_truthy(meta) { return .Null }
+    let prompt = if gateway.value.get(meta, "promptTokenCount") is .Some(found) && found is .Number(n) && n > 0.0 { n } else { 0.0 }
+    let reasoning = amount(gateway.value.get(meta, "thoughtsTokenCount"))
+    let tool_use = amount(gateway.value.get(meta, "toolUsePromptTokenCount"))
+    let total: Option<f64> = if gateway.value.get(meta, "totalTokenCount") is .Some(found) && found is .Number(n) { .Some(n) } else { .None }
+    let completion = gateway.airside_usage.visible_tokens(amount(gateway.value.get(meta, "candidatesTokenCount")), .Some(reasoning), .Some(prompt), total, tool_use) + reasoning
+    let cached = amount(gateway.value.get(meta, "cachedContentTokenCount"))
+    let fields: Vec<gateway.value.Field> = [named("prompt_tokens", .Number(prompt)), named("completion_tokens", .Number(completion)), named("total_tokens", .Number(prompt + completion + tool_use))]
+    if reasoning != 0.0 { fields.push(named("reasoning_tokens", .Number(reasoning))) }
+    if cached > 0.0 { fields.push(named("prompt_tokens_details", .Object([named("cached_tokens", .Number(cached))]))) }
+    fields.push(named("_provider_google", .Object([named("tool_use_prompt_tokens", .Number(tool_use))])))
+    .Object(move fields)
+}
+
+priv fn is_thought(part: gateway.value.Value) -> bool { is_set(gateway.value.get(part, "thought")) }
+
+/// `part.thoughtSignature ?? part.thought_signature`
+priv fn signature_of(part: gateway.value.Value) -> Option<view gateway.value.Value> from { part } {
+    if gateway.value.get(part, "thoughtSignature") is .Some(found) && !(found is .Null) { return .Some(found) }
+    gateway.value.get(part, "thought_signature")
+}
+
+priv fn google(mut s: State, a: About, data: gateway.value.Value, mut ids: Vec<str>) -> Vec<gateway.value.Field> fails { Odd } {
+    let candidates = items_of(gateway.value.get(data, "candidates"))
+    let is_blocked = is_set(at(data, ["promptFeedback", "blockReason"]))
+    let id = or(gateway.value.get(data, "responseId"), made_up(a))
+    let choices: Vec<gateway.value.Value> = []
+    let says_something = false
+    for i in 0..candidates.len() {
+        if candidates[i] is .Null { fail Odd {} }
+        let (said, has_calls) = google_choice(mut s, a, data, candidates[i], i, mut ids)?
+        if said is .Some(delta) {
+            says_something = true
+            choices.push(choice(number_of(candidates[i], i), delta.clone(), google_reason(a, candidates[i], has_calls, is_blocked, false)))
+        } else {
+            choices.push(choice(number_of(candidates[i], i), assistant(), google_reason(a, candidates[i], has_calls, is_blocked, false)))
+        }
+    }
+    let made: Vec<gateway.value.Field> = [named("id", id), named("object", .Text("chat.completion.chunk")), named("created", seconds(a)), named("model", text(a.model))]
+    let first = gateway.airside_usage.first(gateway.value.get(data, "candidates"))
+    let is_over = if first is .Some(candidate) { is_set(gateway.value.get(candidate, "finishReason")) } else { false }
+    if says_something {
+        made.push(named("choices", .List(move choices)))
+    } else if is_blocked || is_over {
+        let ends: Vec<gateway.value.Value> = []
+        for i in 0..candidates.len() { ends.push(choice(number_of(candidates[i], i), assistant(), google_reason(a, candidates[i], false, is_blocked, true))) }
+        if candidates.is_empty() { ends.push(choice(.Number(0.0), assistant(), .Text(finish_reason(.None, a.provider, false, is_blocked)))) }
+        made.push(named("choices", .List(move ends)))
+    } else {
+        let index: gateway.value.Value = if first is .Some(candidate) { or(gateway.value.get(candidate, "index"), .Number(0.0)) } else { .Number(0.0) }
+        made.push(named("choices", .List([choice(index, assistant(), .Null)])))
+    }
+    made.push(named("usage", google_usage(data)))
+    made
+}
+
+priv fn number_of(candidate: gateway.value.Value, i: u64) -> gateway.value.Value { if gateway.value.get(candidate, "index") is .Some(found) && found is .Number(n) { .Number(n) } else { .Number(i.to_f64()) } }
+
+/// `is_last` is for an event in which nobody says anything, where a missing reason counts as one.
+priv fn google_reason(a: About, candidate: gateway.value.Value, has_calls: bool, is_blocked: bool, is_last: bool) -> gateway.value.Value {
+    let reason = gateway.value.get(candidate, "finishReason")
+    if reason is .None && !is_last { return .Null }
+    .Text(finish_reason(if reason is .Some(found) && found is .Text(said) { .Some(said.clone()) } else { .None }, a.provider, has_calls, is_blocked))
+}
+
+/// What a candidate says in this event, nothing if it has no content, and whether it calls a tool.
+priv fn google_choice(mut s: State, a: About, data: gateway.value.Value, candidate: gateway.value.Value, i: u64, mut ids: Vec<str>) -> (Option<Vec<gateway.value.Field>>, bool) fails { Odd } {
+    let given = at(candidate, ["content", "parts"])
+    if given is .Some(it) && !(it is .List(_) | .Null) { fail Odd {} }
+    let parts = items_of(given)
+    if parts.any({ part => part is .Null }) { fail Odd {} }
+    let place = key_of(.Some(or(gateway.value.get(candidate, "index"), .Number(i.to_f64()))))
+    let content: str = ""
+    let thoughts: str = ""
+    let has_text = false
+    let has_thoughts = false
+    let signatures: Vec<gateway.value.Value> = []
+    let has_images = false
+    let has_calls = false
+    for part in parts {
+        if gateway.value.text_at(part, "text") is .Some(said) {
+            if is_thought(part) {
+                thoughts.push(said)
+                has_thoughts = true
+            } else {
+                content.push(said)
+                has_text = true
+            }
+        }
+        if is_set(signature_of(part)) { signatures.push(gateway.value.or_null(signature_of(part))) }
+        if is_set(gateway.value.get(part, "inlineData")) && !is_thought(part) { has_images = true }
+        if is_set(gateway.value.get(part, "functionCall")) { has_calls = true }
+    }
+    let details = google_details(mut s, place, parts)
+    let delta = assistant()
+    if !details.is_empty() { delta.push(named("reasoning_details", .List(move details))) }
+    if has_text { delta.push(named("content", .Text(content))) }
+    if has_thoughts { delta.push(named("reasoning", .Text(thoughts))) }
+    if has_images { delta.push(named("images", google_images(data))) }
+    if has_calls { delta.push(named("tool_calls", google_calls(mut s, place, parts, mut ids))) }
+    let has_signature = !signatures.is_empty()
+    if has_signature { delta.push(named("provider_extra", .Object([named("google", .Object([named("thought_signatures", .List(move signatures))]))]))) }
+    let pages: Vec<gateway.value.Value> = []
+    for page in items_of(at(candidate, ["groundingMetadata", "groundingChunks"])) {
+        if gateway.value.get(page, "web") is .Some(web) && gateway.value.is_truthy(web) { pages.push(citation(or(gateway.value.get(web, "uri"), .Text("")), gateway.value.or_undefined(gateway.value.get(web, "title")))) }
+    }
+    if !pages.is_empty() { delta.push(named("annotations", .List(move pages))) }
+    if has_text || has_thoughts || has_images || has_calls || has_signature { return (.Some(delta), has_calls) }
+    // Another candidate may have content, and then this one is shown with all it has.
+    (if delta.len() > 1 { .Some(delta) } else { .None }, has_calls)
+}
+
+/// `buildGoogleReasoningDetails`: signed parts, so that a client can send them back.
+priv fn google_details(mut s: State, place: str, parts: Vec<gateway.value.Value>) -> Vec<gateway.value.Value> {
+    let details: Vec<gateway.value.Value> = []
+    if s.signed.find_index({ known => known.candidate == place }) is .None { s.signed.push(Signed { candidate: place.clone() }) }
+    let .Some(at) = s.signed.find_index({ known => known.candidate == place }) else { return details }
+    for part in parts {
+        let said = (gateway.value.text_at(part, "text") ?? "").to_owned()
+        if is_set(signature_of(part)) && !is_set(gateway.value.get(part, "functionCall")) && !is_set(gateway.value.get(part, "inlineData")) {
+            let detail: Vec<gateway.value.Field> = [
+                named("type", .Text("reasoning.text")), named("format", .Text("google-gemini-v1")), named("signature", gateway.value.or_null(signature_of(part))),
+                named("index", .Number(s.signed[at].count.to_f64())),
+            ]
+            s.signed[at].count += 1
+            let offset = named("text_offset", .Number(s.signed[at].offset.to_f64()))
+            if is_thought(part) {
+                if !said.is_empty() { detail.push(named("text", text(said))) }
+                detail.push(named("google_part", .Object([named("thought", .Bool(true)), offset])))
+            } else {
+                let hash = std.enc.hex_str(std.crypto.sha256(gateway.halves.joined(said)))
+                detail.push(named("google_part", .Object([named("thought", .Bool(false)), offset, named("text_length", .Number(gateway.halves.len(said).to_f64())), named("text_hash", .Text(hash))])))
+            }
+            details.push(.Object(move detail))
+        }
+        if !is_thought(part) { s.signed[at].offset += gateway.halves.len(said) }
+    }
+    details
+}
+
+/// `extractImages`: always those of the first candidate.
+priv fn google_images(data: gateway.value.Value) -> gateway.value.Value {
+    let images: Vec<gateway.value.Value> = []
+    let .Some(candidate) = gateway.airside_usage.first(gateway.value.get(data, "candidates")) else { return .List([]) }
+    for part in items_of(at(candidate, ["content", "parts"])) {
+        if is_thought(part) || !is_set(gateway.value.get(part, "inlineData")) { continue }
+        let mime = shown(at(part, ["inlineData", "mimeType"]))
+        images.push(picture("data:$mime;base64,${shown(at(part, ["inlineData", "data"]))}"))
+    }
+    .List(move images)
+}
+
+/// A value in a JavaScript template.
+priv fn shown(value: Option<view gateway.value.Value>) -> str {
+    let .Some(found) = value else { return "undefined" }
+    if found is .Text(said) { said.clone() } else { gateway.value.to_json(found).into_str_lossy() }
+}
+
+priv fn picture(url: str) -> gateway.value.Value { .Object([named("type", .Text("image_url")), named("image_url", .Object([named("url", text(url))]))]) }
+
+priv fn google_calls(mut s: State, place: str, parts: Vec<gateway.value.Value>, mut ids: Vec<str>) -> gateway.value.Value {
+    let calls: Vec<gateway.value.Value> = []
+    if s.calls.find_index({ known => known.0 == place }) is .None { s.calls.push((place.clone(), 0.0)) }
+    let .Some(seat) = s.calls.find_index({ known => known.0 == place }) else { return .List([]) }
+    for part in parts {
+        let .Some(call) = gateway.value.get(part, "functionCall") else { continue }
+        if !gateway.value.is_truthy(call) { continue }
+        let id: Option<str> = (try ids.pop()).ok()
+        let fields: Vec<gateway.value.Field> = [
+            named("id", .Text("${shown(gateway.value.get(call, "name"))}_${id ?? ""}")), named("type", .Text("function")), named("index", .Number(s.calls[seat].1)),
+            named("function", .Object([named("name", gateway.value.or_undefined(gateway.value.get(call, "name"))), named("arguments", .Text(gateway.airside_usage.arguments_of(gateway.value.get(call, "args"))))])),
+        ]
+        s.calls[seat].1 += 1.0
+        if is_set(signature_of(part)) {
+            for key in ["extra_content", "provider_extra"] { fields.push(named(key, .Object([named("google", .Object([named("thought_signature", gateway.value.or_null(signature_of(part)))]))]))) }
+        }
+        calls.push(.Object(move fields))
+    }
+    .List(move calls)
+}
+
+// The Responses API
+
+priv fn responses(a: About, data: gateway.value.Value) -> Option<Vec<gateway.value.Field>> fails { Odd } {
+    let has_choices = if gateway.value.get(data, "choices") is .Some(found) { gateway.value.is_truthy(found) && !(found is .List(items) && items.is_empty()) } else { false }
+    if a.provider == "azure" && !has_choices && !["type", "id", "object", "usage"].any({ key => is_set(gateway.value.get(data, key)) }) { return .None }
+    if !is_set(gateway.value.get(data, "type")) { return .Some(openai(a, data)?) }
+    let kind = (gateway.value.text_at(data, "type") ?? "").to_owned()
+    let id = or(at(data, ["response", "id"]), made_up(a))
+    let created = or(at(data, ["response", "created_at"]), seconds(a))
+    let output_index = or(gateway.value.get(data, "output_index"), .Number(0.0))
+    let item = gateway.value.or_null(gateway.value.get(data, "item"))
+    let said = assistant()
+    let more: Vec<gateway.value.Field> = []
+    match kind {
+        "keepalive" | "response.reasoning.search_queries" | "response.reasoning.search_results" => return .None,
+        "response.output_item.added" => {
+            if gateway.value.says(item, "type", "function_call") {
+                let call: gateway.value.Value = .Object([
+                    named("index", output_index), named("id", or(gateway.value.get(item, "call_id"), .Text("call_${a.now_ms}"))), named("type", .Text("function")),
+                    named("function", .Object([named("name", or(gateway.value.get(item, "name"), .Text(""))), named("arguments", .Text(""))])),
+                ])
+                said = [named("tool_calls", .List([call])), named("role", .Text("assistant"))]
+            } else if gateway.value.says(item, "type", "message") {
+                said.push(named("message_start", .Bool(true)))
+                if gateway.value.text_at(item, "phase") is .Some(phase) { said.push(named("phase", .Text(phase.to_owned()))) }
+            }
+        },
+        "response.output_item.done" => more = item_done(a, item, output_index, mut said),
+        "response.reasoning_summary_part.added" | "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => said.push(named("reasoning", piece_of(data))),
+        "response.refusal.delta" => said.push(named("refusal", .Text((gateway.value.text_at(data, "delta") ?? "").to_owned()))),
+        "response.content_part.added" | "response.output_text.delta" | "response.text.delta" => {
+            let part = gateway.value.or_null(gateway.value.get(data, "part"))
+            if kind == "response.content_part.added" && gateway.value.says(part, "type", "refusal") {
+                if gateway.value.text_at(part, "refusal") is .Some(refusal) && refusal.len() > 0 { said.push(named("refusal", .Text(refusal.to_owned()))) }
+            } else {
+                said.push(named("content", piece_of(data)))
+            }
+        },
+        "response.function_call_arguments.delta" => {
+            let call: gateway.value.Value = .Object([named("index", output_index), named("function", .Object([named("arguments", or(gateway.value.get(data, "delta"), .Text("")))]))])
+            said = [named("tool_calls", .List([call])), named("role", .Text("assistant"))]
+        },
+        "response.output_text.annotation.added" | "response.output_item.annotations.added" | "response.content_part.annotations.added" => {
+            let annotations = annotations_in(data)?
+            if !annotations.is_empty() { said.push(named("annotations", .List(move annotations))) }
+        },
+        "response.completed" | "response.incomplete" => return .Some(ended(a, data, kind == "response.completed", id, created)?),
+        _ => {},
+    }
+    let made = chunk(a, id, created, said)
+    for field in more { made.push(field.clone()) }
+    made.push(named("usage", .Null))
+    .Some(made)
+}
+
+/// `data.delta ?? data.part?.text ?? ""`
+priv fn piece_of(data: gateway.value.Value) -> gateway.value.Value { or(gateway.value.get(data, "delta"), or(at(data, ["part", "text"]), .Text(""))) }
+
+/// A finished item can bring pages that were found, a thought to send back, or a drawing. The fields of the chunk it adds.
+priv fn item_done(a: About, item: gateway.value.Value, output_index: gateway.value.Value, mut said: Vec<gateway.value.Field>) -> Vec<gateway.value.Field> {
+    let more: Vec<gateway.value.Field> = []
+    let annotations: Vec<gateway.value.Value> = []
+    if gateway.value.says(item, "type", "search_results") {
+        let results: Vec<gateway.value.Value> = []
+        let addresses: Vec<gateway.value.Value> = []
+        for result in items_of(gateway.value.get(item, "results")) {
+            let .Some(url) = gateway.value.text_at(result, "url") else { continue }
+            addresses.push(.Text(url.to_owned()))
+            let kept: Vec<gateway.value.Field> = [named("url", .Text(url.to_owned()))]
+            let shown: Vec<gateway.value.Field> = [named("url", .Text(url.to_owned()))]
+            for key in ["title", "snippet", "date", "last_updated", "source"] {
+                let found = gateway.value.get(result, key)
+                if is_set(found) { kept.push(named(key, gateway.value.or_null(found))) }
+                if key != "snippet" && key != "source" { shown.push(named(key, if is_set(found) { gateway.value.or_null(found) } else { .Undefined })) }
+            }
+            results.push(.Object(move kept))
+            annotations.push(.Object([named("type", .Text("url_citation")), named("url_citation", .Object(move shown))]))
+        }
+        if !results.is_empty() { more = [named("search_results", .List(move results)), named("citations", .List(move addresses))] }
+    }
+    if gateway.value.says(item, "type", "web_search_call") {
+        for source in items_of(at(item, ["action", "sources"])) {
+            if gateway.value.says(source, "type", "url") && gateway.value.text_at(source, "url") is .Some(url) { annotations.push(.Object([named("type", .Text("url_citation")), named("url_citation", .Object([named("url", .Text(url.to_owned()))]))])) }
+        }
+    }
+    if !annotations.is_empty() { said.push(named("annotations", .List(move annotations))) }
+    if gateway.value.says(item, "type", "reasoning") && gateway.value.text_at(item, "encrypted_content") is .Some(sealed) && sealed.len() > 0 {
+        let detail: Vec<gateway.value.Field> = [named("type", .Text("reasoning.encrypted")), named("data", .Text(sealed.to_owned()))]
+        if gateway.value.text_at(item, "id") is .Some(id) { detail.push(named("id", .Text(id.to_owned()))) }
+        detail.push(named("format", .Text("openai-responses-v1")))
+        detail.push(named("index", output_index.clone()))
+        said.push(named("reasoning_details", .List([.Object(move detail)])))
+    }
+    if gateway.value.says(item, "type", "message") {
+        if a.provider == "quiver" {
+            if gateway.value.says(item, "phase", "commentary") { said.push(named("content", .Text("\n\n"))) }
+            let whole: str = ""
+            for part in items_of(gateway.value.get(item, "content")) { whole.push((gateway.value.text_at(part, "text") ?? "").to_owned()) }
+            let images: Vec<gateway.value.Value> = []
+            for url in gateway.svg.pictures_in(whole) { images.push(picture(url)) }
+            if !images.is_empty() { said.push(named("images", .List(move images))) }
+        }
+        if gateway.value.text_at(item, "phase") is .Some(phase) { said.push(named("phase", .Text(phase.to_owned()))) }
+    }
+    more
+}
+
+priv fn annotations_in(data: gateway.value.Value) -> Vec<gateway.value.Value> fails { Odd } {
+    let raw: Vec<gateway.value.Value> = if is_set(gateway.value.get(data, "annotation")) {
+        [gateway.value.or_null(gateway.value.get(data, "annotation"))]
+    } else {
+        let list = or(gateway.value.get(data, "annotations"), or(at(data, ["part", "annotations"]), .List([])))
+        if !(list is .List(_)) { fail Odd {} }
+        items_of(.Some(list))
+    }
+    let found: Vec<gateway.value.Value> = []
+    for annotation in raw {
+        if !gateway.value.says(annotation, "type", "url_citation") { continue }
+        let fields: Vec<gateway.value.Field> = [named("url", or(gateway.value.get(annotation, "url"), or(at(annotation, ["url_citation", "url"]), .Text(""))))]
+        let nested = gateway.value.or_null(gateway.value.get(annotation, "url_citation"))
+        for key in ["title", "start_index", "end_index"] { fields.push(named(key, or(gateway.value.get(annotation, key), gateway.value.or_undefined(gateway.value.get(nested, key))))) }
+        found.push(.Object([named("type", .Text("url_citation")), named("url_citation", .Object(move fields))]))
+    }
+    found
+}
+
+/// `response.completed` and `response.incomplete`.
+priv fn ended(a: About, data: gateway.value.Value, is_whole: bool, move id: gateway.value.Value, move created: gateway.value.Value) -> Vec<gateway.value.Field> fails { Odd } {
+    let output = items_of(at(data, ["response", "output"]))
+    if is_whole && output.any({ item => item is .Null }) { fail Odd {} }
+    let is_filtered = at(data, ["response", "incomplete_details", "reason"]) is .Some(why) && why is .Text(reason) && reason == "content_filter"
+    let reason: str = if is_whole {
+        if output.any({ item => gateway.value.says(item, "type", "function_call") }) { "tool_calls" } else { "stop" }
+    } else if is_filtered {
+        "content_filter"
+    } else {
+        "incomplete"
+    }
+    let made = chunk(a, id, created, [], .Text(reason))
+    let usage: gateway.value.Value = .Null
+    if at(data, ["response", "usage"]) is .Some(found) && gateway.value.is_truthy(found) {
+        let fields: Vec<gateway.value.Field> = [
+            named("prompt_tokens", or(gateway.value.get(found, "input_tokens"), .Number(0.0))), named("completion_tokens", or(gateway.value.get(found, "output_tokens"), .Number(0.0))),
+            named("total_tokens", or(gateway.value.get(found, "total_tokens"), .Number(0.0))),
+        ]
+        let reasoning = at(found, ["output_tokens_details", "reasoning_tokens"])
+        if is_set(reasoning) { fields.push(named("reasoning_tokens", gateway.value.or_null(reasoning))) }
+        let cached = at(found, ["input_tokens_details", "cached_tokens"])
+        if is_set(cached) { fields.push(named("prompt_tokens_details", .Object([named("cached_tokens", gateway.value.or_null(cached))]))) }
+        usage = .Object(move fields)
+    }
+    made.push(named("usage", usage))
+    let response = gateway.value.or_null(gateway.value.get(data, "response"))
+    if gateway.value.text_at(response, "service_tier") is .Some(name) { made.push(named("service_tier", .Text(name.to_owned()))) }
+    let reasoning = gateway.value.or_null(gateway.value.get(response, "reasoning"))
+    if gateway.value.text_at(reasoning, "context") is .Some(name) { made.push(named("reasoning_context", .Text(name.to_owned()))) }
+    made
+}
+
+// Bedrock's Converse
+
+priv fn bedrock(mut s: State, a: About, data: gateway.value.Value) -> Option<Vec<gateway.value.Field>> {
+    let kind = (gateway.value.text_at(data, "__aws_event_type") ?? "").to_owned()
+    let delta = gateway.value.or_null(gateway.value.get(data, "delta"))
+    let index = or(gateway.value.get(data, "contentBlockIndex"), .Number(0.0))
+    let place = key_of(.Some(index))
+    let role = named("role", .Text("assistant"))
+    let is_delta = kind == "contentBlockDelta"
+    let thought = gateway.value.or_null(gateway.value.get(delta, "reasoningContent"))
+    if is_delta && is_set(gateway.value.get(delta, "text")) { return .Some(chunk(a, made_up(a), seconds(a), [named("content", gateway.value.or_null(gateway.value.get(delta, "text"))), role])) }
+    if is_delta && is_set(gateway.value.get(thought, "text")) {
+        add_thought(mut s, place, (gateway.value.text_at(thought, "text") ?? "").to_owned())
+        return .Some(chunk(a, made_up(a), seconds(a), [named("reasoning", gateway.value.or_null(gateway.value.get(thought, "text"))), role]))
+    }
+    if kind == "contentBlockStart" && at(data, ["start", "toolUse"]) is .Some(tool) && gateway.value.is_truthy(tool) {
+        let call: gateway.value.Value = .Object([
+            named("index", index), named("id", gateway.value.or_undefined(gateway.value.get(tool, "toolUseId"))), named("type", .Text("function")),
+            named("function", .Object([named("name", gateway.value.or_undefined(gateway.value.get(tool, "name"))), named("arguments", .Text(""))])),
+        ])
+        return .Some(chunk(a, made_up(a), seconds(a), [named("tool_calls", .List([call])), role]))
+    }
+    if is_delta && gateway.value.get(delta, "toolUse") is .Some(tool) && gateway.value.is_truthy(tool) {
+        let input = if gateway.value.text_at(tool, "input") is .Some(json) { json.to_owned() } else { gateway.airside_usage.arguments_of(gateway.value.get(tool, "input")) }
+        let call: gateway.value.Value = .Object([named("index", index), named("function", .Object([named("arguments", .Text(input))]))])
+        return .Some(chunk(a, made_up(a), seconds(a), [named("tool_calls", .List([call])), role]))
+    }
+    if is_delta && gateway.value.text_at(thought, "signature").is_some() {
+        let said = take_thought(mut s, place)
+        return .Some(sealed_thought(a, named("signature", gateway.value.or_null(gateway.value.get(thought, "signature"))), .Some(said), index))
+    }
+    if is_delta && gateway.value.text_at(thought, "redactedContent").is_some() { return .Some(sealed_thought(a, named("data", gateway.value.or_null(gateway.value.get(thought, "redactedContent"))), .None, index)) }
+    if kind == "messageStart" { return .Some(chunk(a, made_up(a), seconds(a), [role])) }
+    if kind == "messageStop" {
+        let reason: str = match (gateway.value.text_at(data, "stopReason") ?? "").to_owned() {
+            "max_tokens" | "model_context_window_exceeded" => "length",
+            "tool_use" => "tool_calls",
+            "content_filtered" | "refusal" => "content_filter",
+            _ => "stop",
+        }
+        let results = gateway.value.or_null(at(data, ["additionalModelResponseFields", "safeguard_results"]))
+        if results is .Null { results = gateway.value.or_null(at(data, ["additionalModelResponseFields", "delta", "safeguard_results"])) }
+        let said: Vec<gateway.value.Field> = if items_of(.Some(results)).is_empty() { [] } else { [named("anthropic_safeguard_results", results)] }
+        return .Some(chunk(a, made_up(a), seconds(a), said, .Text(reason)))
+    }
+    if kind == "metadata" && gateway.value.get(data, "usage") is .Some(usage) && gateway.value.is_truthy(usage) {
+        let made = chunk(a, made_up(a), seconds(a), [])
+        made.push(named("usage", bedrock_usage(usage)))
+        return .Some(made)
+    }
+    .None
+}
+
+priv fn bedrock_usage(usage: gateway.value.Value) -> gateway.value.Value {
+    let read = amount(gateway.value.get(usage, "cacheReadInputTokens"))
+    let written = amount(gateway.value.get(usage, "cacheWriteInputTokens"))
+    let fields: Vec<gateway.value.Field> = [
+        named("prompt_tokens", .Number(amount(gateway.value.get(usage, "inputTokens")) + read + written)), named("completion_tokens", or(gateway.value.get(usage, "outputTokens"), .Number(0.0))),
+        named("total_tokens", or(gateway.value.get(usage, "totalTokens"), .Number(0.0))),
+    ]
+    if read > 0.0 || written > 0.0 {
+        let details: Vec<gateway.value.Field> = [named("cached_tokens", .Number(read))]
+        if written > 0.0 {
+            details.push(named("cache_write_tokens", .Number(written)))
+            details.push(named("cache_creation_tokens", .Number(written)))
+            let short = gateway.airside_usage.details(usage, "cacheDetails", "ttl", "5m", "inputTokens") ?? 0.0
+            let long = gateway.airside_usage.details(usage, "cacheDetails", "ttl", "1h", "inputTokens") ?? 0.0
+            if short > 0.0 || long > 0.0 {
+                let shorter = if short > 0.0 { short } else { std.num.max(0.0, written - std.num.max(long, 0.0)) }
+                details.push(named("cache_creation", .Object([named("ephemeral_5m_input_tokens", .Number(shorter)), named("ephemeral_1h_input_tokens", .Number(std.num.max(long, 0.0)))])))
+            }
+        }
+        fields.push(named("prompt_tokens_details", .Object(move details)))
+    }
+    .Object(move fields)
+}
+
+// Chat Completions, with the habits of some
+
+priv fn compatible(mut s: State, a: About, provider: str, data: gateway.value.Value) -> Vec<gateway.value.Field> fails { Odd } {
+    let made = if provider == "mistral" { openai(a, flattened(data))? } else { openai(a, data)? }
+    if provider == "zai" { add_pages(data, mut made) }
+    let choices = items_of(gateway.value.get_in(made, "choices"))
+    if choices.is_empty() || !RENAMED.any({ known => known == provider }) { return made }
+    for i in 0..choices.len() {
+        let fields = fields_of(choices[i])
+        let reason: str = (gateway.value.text_in(fields, "finish_reason") ?? "").to_owned()
+        let after = reason.clone()
+        if provider == "novita" {
+            let place = if gateway.value.get_in(fields, "index") is .Some(index) && index is .Number(n) { "$n" } else { "${i.to_f64()}" }
+            let calls = !items_of(at(choices[i], ["delta", "tool_calls"])).is_empty()
+            if calls && !s.callers.contains(place) { s.callers.push(place.clone()) }
+            if reason == "stop" && s.callers.contains(place) { after = "tool_calls" }
+        }
+        if i == 0 && gateway.completion.renamed(after) is .Some(proper) { after = proper }
+        if after == reason { continue }
+        gateway.value.set(mut fields, "finish_reason", .Text(after))
+        choices[i] = .Object(move fields)
+    }
+    gateway.value.set(mut made, "choices", .List(move choices))
+    made
+}
+
+/// `normalizeMistralContent` for every choice: models that think send lists of typed pieces.
+priv fn flattened(data: gateway.value.Value) -> gateway.value.Value {
+    if !is_list(gateway.value.get(data, "choices")) { return data.clone() }
+    let choices = items_of(gateway.value.get(data, "choices"))
+    for one in mut choices {
+        if !is_list(at(one, ["delta", "content"])) { continue }
+        let content: str = ""
+        let thoughts: str = ""
+        for piece in items_of(at(one, ["delta", "content"])) {
+            if gateway.value.says(piece, "type", "thinking") {
+                thoughts.push(gateway.airside_usage.details_text(gateway.value.get(piece, "thinking")))
+            } else if gateway.value.text_at(piece, "text") is .Some(said) {
+                content.push(said)
+            }
+        }
+        let delta = fields_of(gateway.value.or_null(gateway.value.get(one, "delta")))
+        gateway.value.set(mut delta, "content", .Text(content))
+        if !thoughts.is_empty() { gateway.value.set(mut delta, "reasoning_content", .Text(thoughts)) }
+        let changed = fields_of(one)
+        gateway.value.set(mut changed, "delta", .Object(move delta))
+        one = .Object(move changed)
+    }
+    let whole = fields_of(data)
+    gateway.value.set(mut whole, "choices", .List(move choices))
+    .Object(move whole)
+}
+
+/// Z.ai names the pages it found beside the choices.
+priv fn add_pages(data: gateway.value.Value, mut made: Vec<gateway.value.Field>) {
+    let pages: Vec<gateway.value.Value> = []
+    for result in items_of(gateway.value.get(data, "web_search")) {
+        if gateway.value.text_at(result, "link") is .Some(link) { pages.push(citation(.Text(link.to_owned()), gateway.value.or_undefined(gateway.value.get(result, "title")))) }
+    }
+    if pages.is_empty() { return }
+    let choices = items_of(gateway.value.get_in(made, "choices"))
+    if choices.is_empty() { choices = [choice(.Number(0.0), assistant(), .Null)] }
+    let delta = fields_of(gateway.value.or_null(gateway.value.get(choices[0], "delta")))
+    let all = items_of(gateway.value.get_in(delta, "annotations"))
+    for page in pages { all.push(page.clone()) }
+    gateway.value.set(mut delta, "annotations", .List(move all))
+    let changed = fields_of(choices[0])
+    gateway.value.set(mut changed, "delta", .Object(move delta))
+    choices[0] = .Object(move changed)
+    gateway.value.set(mut made, "choices", .List(move choices))
+}
+
+/// `transformOpenaiStreaming`
+priv fn openai(a: About, data: gateway.value.Value) -> Vec<gateway.value.Field> fails { Odd } {
+    let usage = openai_usage(gateway.value.get(data, "usage"))
+    let id = or(gateway.value.get(data, "id"), made_up(a))
+    let created = or(gateway.value.get(data, "created"), seconds(a))
+    let model = or(gateway.value.get(data, "model"), text(a.model))
+    let has_list = is_list(gateway.value.get(data, "choices"))
+    let choices: Vec<gateway.value.Value> = []
+    for one in items_of(gateway.value.get(data, "choices")) {
+        if one is .Null { fail Odd {} }
+        let fields = fields_of(one)
+        gateway.value.set(mut fields, "delta", openai_delta(a, gateway.value.or_undefined(gateway.value.get(one, "delta")))?)
+        choices.push(.Object(move fields))
+    }
+    let is_flat = ["finish_reason", "delta", "content", "tool_calls"].any({ key => is_set(gateway.value.get(data, key)) })
+    if (!has_list && !gateway.value.is_truthy(usage)) || (choices.is_empty() && is_flat) {
+        let said: gateway.value.Value = if is_set(gateway.value.get(data, "delta")) {
+            gateway.value.or_null(gateway.value.get(data, "delta"))
+        } else {
+            .Object([named("content", or(gateway.value.get(data, "content"), .Text(""))), named("tool_calls", or(gateway.value.get(data, "tool_calls"), .Null))])
+        }
+        let only: gateway.value.Value = .Object([named("index", or(gateway.value.get(data, "index"), .Number(0.0))), named("delta", openai_delta(a, said)?), named("finish_reason", or(gateway.value.get(data, "finish_reason"), .Null))])
+        return [named("id", id), named("object", .Text("chat.completion.chunk")), named("created", created), named("model", model), named("choices", .List([only])), named("usage", usage)]
+    }
+    let whole = fields_of(data)
+    gateway.value.set(mut whole, "id", id)
+    gateway.value.set(mut whole, "created", created)
+    gateway.value.set(mut whole, "model", model)
+    gateway.value.set(mut whole, "object", .Text("chat.completion.chunk"))
+    gateway.value.set(mut whole, "choices", .List(move choices))
+    gateway.value.set(mut whole, "usage", usage)
+    whole
+}
+
+/// `normalizeUsage`
+priv fn openai_usage(usage: Option<view gateway.value.Value>) -> gateway.value.Value {
+    let .Some(found) = usage else { return .Undefined }
+    if !gateway.value.is_truthy(found) { return found.to_owned() }
+    let prompt = if gateway.value.get(found, "prompt_tokens") is .Some(it) && it is .Number(n) { n } else { return .Null }
+    let completion = if gateway.value.get(found, "completion_tokens") is .Some(it) && it is .Number(n) { n } else { return .Null }
+    let total = if gateway.value.get(found, "total_tokens") is .Some(it) && it is .Number(n) { n } else { prompt + completion }
+    let fields: Vec<gateway.value.Field> = [named("prompt_tokens", .Number(prompt)), named("completion_tokens", .Number(completion)), named("total_tokens", .Number(total))]
+    let reasoning = at(found, ["completion_tokens_details", "reasoning_tokens"])
+    if gateway.value.get(found, "reasoning_tokens").is_some() { reasoning = gateway.value.get(found, "reasoning_tokens") }
+    if reasoning is .Some(tokens) { fields.push(named("reasoning_tokens", tokens.to_owned())) }
+    if gateway.value.get(found, "prompt_tokens_details") is .Some(details) && gateway.value.is_truthy(details) {
+        let kept = fields_of(details)
+        if gateway.value.get(details, "cache_creation_input_tokens") is .Some(written) && written is .Number(n) && n > 0.0 {
+            gateway.value.set(mut kept, "cache_write_tokens", .Number(n))
+            gateway.value.set(mut kept, "cache_creation_tokens", .Number(n))
+        }
+        fields.push(named("prompt_tokens_details", .Object(move kept)))
+    }
+    .Object(move fields)
+}
+
+/// `transformDelta`
+priv fn openai_delta(a: About, delta: gateway.value.Value) -> gateway.value.Value fails { Odd } {
+    if !gateway.value.is_truthy(delta) { return delta.clone() }
+    let fields = fields_of(delta)
+    gateway.value.set(mut fields, "role", or(gateway.value.get(delta, "role"), .Text("assistant")))
+    if is_list(gateway.value.get(delta, "tool_calls")) {
+        let calls = items_of(gateway.value.get(delta, "tool_calls"))
+        if calls.is_empty() {
+            gateway.value.drop_key(mut fields, "tool_calls")
+        } else {
+            for call in mut calls {
+                if call is .Null { fail Odd {} }
+                let one = fields_of(call)
+                gateway.value.set(mut one, "type", or(gateway.value.get(call, "type"), .Text("function")))
+                gateway.value.set(mut one, "function", or(gateway.value.get(call, "function"), .Object([])))
+                call = .Object(move one)
+            }
+            gateway.value.set(mut fields, "tool_calls", .List(move calls))
+        }
+    }
+    let thought = or(gateway.value.get(delta, "reasoning"), or(gateway.value.get(delta, "reasoning_content"), .Text(gateway.airside_usage.details_text(gateway.value.get(delta, "reasoning_details")))))
+    if !gateway.value.is_truthy(thought) { return .Object(move fields) }
+    let opaque: Vec<gateway.value.Value> = []
+    for detail in items_of(gateway.value.get(delta, "reasoning_details")) { if (detail is .Object(_) || detail is .List(_)) && gateway.value.text_at(detail, "text").is_none() { opaque.push(detail.clone()) } }
+    gateway.value.drop_key(mut fields, "reasoning_content")
+    gateway.value.drop_key(mut fields, "reasoning_details")
+    if !opaque.is_empty() { fields.push(named("reasoning_details", .List(move opaque))) }
+    if a.reasons {
+        gateway.value.set(mut fields, "reasoning", thought)
+    } else if !is_set(gateway.value.get(delta, "content")) {
+        gateway.value.set(mut fields, "content", thought)
+    }
+    .Object(move fields)
+}

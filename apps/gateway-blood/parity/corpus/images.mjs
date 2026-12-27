@@ -202,7 +202,7 @@ both(
 	{ upstream: drawn(), ...spending("t04", 250) },
 );
 
-// What only TypeScript does --------------------------------------------------------------------
+// The filter's settings, and what is asked beside the picture ------------------------------------
 
 const setting = (value) => ({
 	before: async (_, database) => {
@@ -218,7 +218,7 @@ const setting = (value) => ({
 		);
 	},
 });
-const left = {
+const asked = {
 	"to-a-new-organization": [{}, { tenant: "t01" }],
 	"to-one-that-spent-little": [{}, { tenant: "t04" }],
 	"with-a-size": [{ image_config: { image_size: "2K", aspect_ratio: "16:9" } }],
@@ -253,9 +253,9 @@ both(
 		...setting({ lowTrustSexualImages: { enabled: false } }),
 	},
 );
-for (const [name, [body, options = {}]] of Object.entries(left)) {
+for (const [name, [body, options = {}]] of Object.entries(asked)) {
 	both(
-		`images-deferred/${name}`,
+		`images/asked/${name}`,
 		{ model: SHARED, ...body },
 		{ upstream: drawn(), ...options },
 	);

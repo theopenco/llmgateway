@@ -126,7 +126,7 @@ pub fn parse_token(status: u16, body: str, now_ms: i64) -> Token fails { Rejecte
     let lasts: f64 = 3600.0
     if doc.root().get("expires_in") is .Some(node) && node.as_f64() is .Some(seconds) && seconds > 0.0 { lasts = seconds }
     let kept = std.num.max(lasts - 600.0, 60.0)
-    Token { token, expires_at_ms: now_ms + (kept * 1000.0).to_i64() }
+    Token { token, expires_at_ms: now_ms.saturating_add((kept * 1000.0).to_i64()) }
 }
 
 /// An error code of RFC 6749. Anything else from the body is not repeated.

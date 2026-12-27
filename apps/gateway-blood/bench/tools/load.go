@@ -31,10 +31,12 @@ type options struct {
 	rate      float64
 	stagger   time.Duration
 	discard   time.Duration
+	path      string
 	stream    bool
 	paced     bool
 	tokens    int
 	expect    string
+	finish    string
 	timeout   time.Duration
 	tenantOff int64
 }
@@ -244,7 +246,7 @@ func (w *worker) verify(status int) error {
 		return fmt.Errorf("HTTP %d: %.300s", status, append(w.body, w.line...))
 	}
 	if !w.opts.stream {
-		if !bytes.Contains(w.body, []byte(w.opts.expect)) || !bytes.Contains(w.body, []byte(`"finish_reason":"stop"`)) || !json.Valid(w.body) {
+		if !bytes.Contains(w.body, []byte(w.opts.expect)) || !bytes.Contains(w.body, []byte(w.opts.finish)) || !json.Valid(w.body) {
 			return fmt.Errorf("wrong body: %.300s", w.body)
 		}
 		return nil
@@ -343,6 +345,7 @@ func runLoad(args []string) {
 	opts := &options{}
 	flags := flag.NewFlagSet("load", flag.ExitOnError)
 	flags.StringVar(&opts.addr, "addr", "127.0.0.1:14001", "host:port")
+	flags.StringVar(&opts.path, "path", "/v1/chat/completions", "endpoint")
 	flags.IntVar(&opts.conns, "c", 1, "connections")
 	flags.Int64Var(&opts.requests, "n", 0, "stop after this many requests (0: use -d)")
 	flags.DurationVar(&opts.duration, "d", time.Second, "duration")
@@ -353,6 +356,7 @@ func runLoad(args []string) {
 	flags.BoolVar(&opts.paced, "paced", false, "tokens carry provider timestamps")
 	flags.IntVar(&opts.tokens, "tokens", 0, "tokens expected in a stream")
 	flags.StringVar(&opts.expect, "expect", responseSentence, "text a JSON body must contain")
+	flags.StringVar(&opts.finish, "finish", `"finish_reason":"stop"`, "what else it must contain")
 	flags.DurationVar(&opts.timeout, "timeout", 30*time.Second, "per request")
 	flags.Int64Var(&opts.tenantOff, "tenant-offset", 0, "first tenant index")
 	tokensFile := flags.String("keys", "", "file with one API key per line")
@@ -376,7 +380,7 @@ func runLoad(args []string) {
 	}
 	requests := make([][]byte, len(keys))
 	for i, key := range keys {
-		requests[i] = fmt.Appendf(nil, "POST /v1/chat/completions HTTP/1.1\r\nHost: %s\r\nUser-Agent: llmgateway-bench/1\r\nAccept: */*\r\nContent-Type: application/json\r\nAuthorization: Bearer %s\r\nX-Forwarded-For: 203.0.113.7\r\nContent-Length: %d\r\n\r\n%s", opts.addr, key, len(*payload), *payload)
+		requests[i] = fmt.Appendf(nil, "POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: llmgateway-bench/1\r\nAccept: */*\r\nContent-Type: application/json\r\nAuthorization: Bearer %s\r\nX-Forwarded-For: 203.0.113.7\r\nContent-Length: %d\r\n\r\n%s", opts.path, opts.addr, key, len(*payload), *payload)
 	}
 
 	workers := make([]*worker, opts.conns)

@@ -71,6 +71,8 @@ const start = (command, args, env) => {
 		env: {
 			...process.env,
 			LLM_OPENAI_BASE_URL: "http://127.0.0.1:14270",
+			// Only then somebody listens to upgrades.
+			REALTIME_INLINE: "true",
 			...env,
 		},
 		stdio: "ignore",
@@ -87,8 +89,10 @@ const gateways = {
 	blood: () =>
 		start(BLOOD_BIN, [], {
 			GATEWAY_PORT: "14271",
-			GATEWAY_CATALOGUE: `${WT}/apps/gateway-blood/catalogue.json`,
-			GATEWAY_FALLBACK_URL: "http://127.0.0.1:1",
+			GATEWAY_CATALOGUE:
+				process.env.GATEWAY_CATALOGUE ??
+				`${WT}/apps/gateway-blood/catalogue.json`,
+			METRICS_PORT: "19271",
 		}),
 };
 

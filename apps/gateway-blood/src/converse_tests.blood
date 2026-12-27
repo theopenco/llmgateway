@@ -80,7 +80,7 @@ test "bodies are the ones TypeScript sends" {
                 // TypeScript refuses it before it comes to a body.
                 let .Some(which) = index.as_u64() else { continue }
                 let route = route_for(node)?
-                std.test.assert_eq("$name: ${route.label} takes it", takes(req, route), true)
+                std.test.assert_eq("$name: ${route.label} refuses", refusal(req, route.mapping) is .Some(_), false)
                 let out = std.bytes.Bytes.new()
                 push_body(mut out, req, route, gateway.types.Outgoing {})
                 let .Some(want) = sent.at(which) else { continue }
@@ -150,23 +150,6 @@ test "thinking the provider refused before stays out" {
             push_body(mut out, req, route, with)
             let has_thinking = std.bytes.find(out, 0, out.len(), b"reasoningContent") != out.len()
             std.test.assert_eq("thinking", has_thinking, stays)
-        }
-    }
-}
-
-test "requests only TypeScript can write are left to it" {
-    provide { std.sys.Host } {
-        let golden = std.sys.Fs.read_text(BODIES)?
-        let doc = std.json.Doc.parse(golden)?
-        let routes = field(doc.root(), "routes")?
-        let .Some(first) = routes.at(0) else { fail std.NotFound {} }
-        let route = route_for(first)?
-        let refused = field(doc.root(), "refused")?
-        assert refused.len() == 2
-        let items = refused.elems()
-        while items.next(refused) is .Some(item) {
-            let taken = if request_in(item) is .Some(req) { takes(req, route) } else { false }
-            std.test.assert_eq(text_under(item, "name"), taken, false)
         }
     }
 }
@@ -357,15 +340,15 @@ priv fn check_stream(item: std.json.DocNode, step: u64, prompt: u64) needs { std
     while from < bytes.len() {
         let to = std.num.min(bytes.len(), from + step)
         last = gateway.stream.feed(mut s, bytes.view_of()[from..to], mut out)
-        if last is .Failed | .Defer { break }
+        if last is .Failed | .Rejected { break }
         from = to
     }
-    if !(last is .Failed | .Defer) { last = gateway.stream.end(mut s, mut out) }
+    if !(last is .Failed | .Rejected) { last = gateway.stream.end(mut s, mut out) }
     let failed = logged_text(log, "finishReason") == "upstream_error"
     let why: str = if s.fault is .Some(_) { gateway.stream.failure_message(s) } else { "" }
     std.test.assert_eq("$name: progress $last $why", "$last", if failed { "Progress.Failed" } else { "Progress.Done" })
     if failed {
-        gateway.stream.push_failure(mut s, mut out)
+        gateway.stream.push_failure(mut s, mut out, false, true)
     } else {
         let meta = gateway.completion_tests.meta_of(log, text_under(item, "requestId"))
         meta.label = route.label.clone()

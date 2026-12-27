@@ -373,10 +373,6 @@ write("bodies", {
 		tools: mapping.tools === true,
 	})),
 	requests,
-	refused: cases.refused.map(([name, body]) => ({
-		name,
-		body: JSON.stringify({ model: "m", ...body }),
-	})),
 });
 write("schemas", { definitions: cases.definitions, schemas });
 write("answers", {

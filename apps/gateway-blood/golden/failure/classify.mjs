@@ -16,15 +16,11 @@ const { extractAwsBedrockHttpError, extractAwsBedrockStreamError } = await load(
 const retry = await load("chat/tools/retry-with-fallback.js");
 const { isInvalidEncryptedContentError, isInvalidThinkingSignatureError } =
 	await load("chat/tools/reasoning-credential-pin.js");
-const { hasBlockedSafetyIdentifierError } = await load(
-	"lib/safety-identifier-errors.js",
-);
-const { hasInvalidProviderCredentialError } = await load(
-	"lib/provider-auth-errors.js",
-);
-const { hasExhaustedProviderAccountError } = await load(
-	"lib/provider-funding-errors.js",
-);
+const {
+	hasBlockedSafetyIdentifierError,
+	hasExhaustedProviderAccountError,
+	hasInvalidProviderCredentialError,
+} = await import(`${WT}/packages/shared/dist/provider-errors/index.js`);
 const { createFailedKeyTracker } = await load("lib/failed-key-tracker.js");
 const { inspectImmediateStreamingProviderError } = await load("chat/chat.js");
 const health = await load("lib/api-key-health.js");

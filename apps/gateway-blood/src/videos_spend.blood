@@ -1,0 +1,121 @@
+/// Whether the payer of a video can pay for it beside the ones that are still being made. A job's row holds its estimate until the
+/// worker bills it; a counter in Redis holds that of a request whose row is not there yet, so that two requests cannot both
+/// pass on the same money. `lib/video-submission-reservation.ts` and the queries of `videos.ts` that go with it.
+namespace gateway.videos_spend
+
+/// How long a request counts at most, should nobody take it back.
+pub const SUBMISSION_SECONDS: i64 = 300
+
+/// How long a job without a bill still counts.
+pub const PENDING_MS: i64 = 7_200_000
+
+priv fn counter(payer_id: str) -> str { "video:submitting:$payer_id" }
+
+/// `reserveVideoSubmission`: adds the estimate to what the payer has under way, and answers with all of it. Without Redis the
+/// request counts as the only one.
+pub fn reserve_submission(mut d: gateway.desk.Desk, payer_id: str, usd: f64) -> f64 needs { gateway.desk.Host } {
+    if !(usd > 0.0) { return 0.0 }
+    let key = counter(payer_id)
+    let answered: Option<Vec<gateway.desk.Reply>> = (try gateway.desk.redis_batch(mut d, [
+        ["multi"], ["incrbyfloat", key.clone(), number(usd)], ["expire", key, "$SUBMISSION_SECONDS"], ["exec"],
+    ])).ok()
+    if answered is .Some(replies) && replies.get_view(3) is .Some(last) && total_in(last) is .Some(total) { return total }
+    let is_answered = answered is .Some(_)
+    gateway.desk.tell(d, if is_answered { gateway.journal.warn("In-flight video reservation returned no total").text("payerId", payer_id) } else { gateway.journal.error("Error reserving in-flight video submission:").cause(gateway.desk.REDIS_AWAY) })
+    usd
+}
+
+priv fn total_in(reply: gateway.desk.Reply) -> Option<f64> {
+    let .List(items) = reply else { return .None }
+    let .Some(first) = items.get_view(0) else { return .None }
+    if first is .Error(_) { return .None }
+    let total = gateway.js.number_of(first.text()?)
+    if total.is_nan() || total.abs() == std.f64.INFINITY { .None } else { .Some(total) }
+}
+
+/// Only a counter that is still there goes down, and never below nothing.
+priv const RELEASE: str = "\nif redis.call('EXISTS', KEYS[1]) == 1 then\n  local r = tonumber(redis.call('INCRBYFLOAT', KEYS[1], ARGV[1]))\n  if r < 0 then\n    redis.call('SET', KEYS[1], '0', 'KEEPTTL')\n  end\nend\nreturn 1\n"
+
+/// `releaseVideoSubmission`.
+pub fn release_submission(mut d: gateway.desk.Desk, payer_id: str, usd: f64) needs { gateway.desk.Host } {
+    if !(usd > 0.0) { return }
+    if (try gateway.desk.eval(mut d, RELEASE, [counter(payer_id)], ["-${number(usd)}"])).is_err() {
+        gateway.desk.tell(d, gateway.journal.error("Error releasing in-flight video submission:").cause(gateway.desk.REDIS_AWAY))
+    }
+}
+
+priv fn number(x: f64) -> str {
+    let out = std.bytes.Bytes.with_capacity(24)
+    gateway.js.push_number(mut out, x)
+    out.into_str_lossy()
+}
+
+/// What jobs without a bill hold: those of the wallet `$2`, or without one those nobody else pays for.
+priv const PENDING: str = r#"select coalesce(sum(("video_job"."upstream_create_response" ->> 'llmgateway_reserved_spend_usd')::numeric), 0)::text from "video_job" where ("video_job"."organization_id" = $1 and "video_job"."used_mode" = 'credits' and "video_job"."log_id" is null and "video_job"."end_customer_wallet_id" is not distinct from $2::text and ("video_job"."created_at" > $3::timestamp or ("video_job"."used_provider" = 'bytedance' and ("video_job"."upstream_status_response" ->> 'llmgateway_billing_pending' = 'true' or "video_job"."upstream_status_response" ->> 'llmgateway_billing_quarantined' = 'true' or "video_job"."upstream_status_response" ->> 'llmgateway_billing_fallback' = 'true'))))"#
+/// What finished videos cost the wallet that the worker has not taken off its balance yet.
+priv const FINISHED: str = r#"select coalesce(sum(("video_job"."upstream_create_response" ->> 'llmgateway_wallet_debit_pending_usd')::numeric), 0)::text from "video_job" where ("video_job"."project_id" = $4 and "video_job"."created_at" > $3::timestamp and "video_job"."end_customer_wallet_id" = $2 and "video_job"."upstream_create_response" ->> 'llmgateway_wallet_debit_pending_usd' is not null)"#
+priv const BALANCE: str = r#"select "wallet"."balance"::text from "wallet" where "wallet"."id" = $2 limit 1"#
+
+/// `getPendingVideoReservationUsd` for an organization that pays itself.
+pub fn pending_usd(mut d: gateway.desk.Desk, organization_id: str) -> f64 needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let since = gateway.queries.iso_time(gateway.desk.now_ms(d) - PENDING_MS, "Z")
+    let rows = gateway.desk.sql(mut d, PENDING, [.Text(organization_id.clone()), .Null, .Text(since)])?
+    sum(cell(rows.root(), 0))
+}
+
+/// `getPendingVideoReservationUsd` and `getAvailableWalletUsd` for a wallet: what its running videos hold, and its balance without
+/// what finished ones cost and what its other requests hold. TypeScript asks one after the other in a transaction with one
+/// snapshot; one statement has that by itself, so that a video that is billed meanwhile counts once.
+pub fn wallet_and_pending(mut d: gateway.desk.Desk, organization_id: str, wallet_id: str, project_id: str, others: gateway.decimal.Decimal) -> (f64, str)
+    needs { gateway.desk.Host }
+    fails { gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    let since = gateway.queries.iso_time(gateway.desk.now_ms(d) - PENDING_MS, "Z")
+    let params: Vec<gateway.queries.Param> = [.Text(organization_id.clone()), .Text(wallet_id.clone()), .Text(since), .Text(project_id.clone())]
+    let rows = gateway.desk.sql(mut d, "select ($PENDING), ($FINISHED), ($BALANCE)", params)?
+    let root = rows.root()
+    (sum(cell(root, 0)), amount(cell(root, 2)).minus(amount(cell(root, 1))).minus(others).to_text())
+}
+
+/// A cell of the only row.
+priv fn cell(rows: std.json.DocNode, at: u64) -> str {
+    let .Some(row) = rows.at(0) else { return "0" }
+    let .Some(found) = row.at(at) else { return "0" }
+    found.as_str() ?? "0"
+}
+
+priv fn sum(text: str) -> f64 {
+    let total = gateway.js.number_of(text)
+    if total.is_nan() { 0.0 } else { total }
+}
+
+priv fn amount(text: str) -> gateway.decimal.Decimal { gateway.decimal.parse(text) ?? gateway.decimal.zero() }
+
+/// `VideoCreditShortfall`: what is missing.
+pub struct Shortfall {
+    pub required: f64,
+    pub available: f64,
+    pub pending: f64,
+}
+
+/// The least a payer has to have, however short the video.
+priv const LEAST_USD: f64 = 1.0
+
+/// `getVideoCreditShortfall`. `credits` is all the payer can spend.
+pub fn shortfall(credits: f64, estimate: f64, pending: f64) -> Option<Shortfall> {
+    let required = if estimate > LEAST_USD { estimate } else { LEAST_USD }
+    let available = credits - pending
+    if available < required { .Some(Shortfall { required, available, pending }) } else { .None }
+}
+
+/// `getInsufficientVideoGenerationBalanceError`.
+pub fn Shortfall.refusal(s: Shortfall, is_wallet: bool) -> gateway.auth.Refusal {
+    let reserved: str = if s.pending > 0.0 { " after ${usd(s.pending)} reserved for videos still in progress" } else { "" }
+    let payer: str = if is_wallet { "wallet" } else { "organization" }
+    gateway.auth.Refusal {
+        status: 402,
+        message: "Video generation requires an estimated ${usd(s.required)} in available credits for this request (minimum ${usd(LEAST_USD)}), but your $payer has ${usd(s.available)} available$reserved. Please add credits and try again.",
+    }
+}
+
+priv fn usd(x: f64) -> str { "$$${gateway.js.cents(if x > 0.0 { x } else { 0.0 })}" }

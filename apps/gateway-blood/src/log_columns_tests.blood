@@ -1,0 +1,42 @@
+/// Rows for the table itself, and rows too long for the queue, against `golden/services/log-columns.mjs`.
+namespace gateway.log_columns_tests
+
+priv fn text(node: std.json.DocNode, at: u64) -> str {
+    if node.at(at) is .Some(found) { gateway.log_row_tests.unpacked(found.as_str() ?? "") } else { "" }
+}
+
+priv fn json(row: Vec<gateway.value.Field>) -> str { gateway.value.to_json(.Object(row.clone())).into_str_lossy() }
+
+test "rows fit their columns, and lose their payload, as in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/services-log-columns.json")?)?
+        let wrong: str = ""
+        let number: u64 = 0
+        let cases = doc.root().elems()
+        while cases.next(doc.root()) is .Some(golden) {
+            let .Object(row) = gateway.value.parse(text(golden, 0))? else { continue }
+            let fitted = row.clone()
+            gateway.log_row.fit(mut fitted)
+            let got = json(fitted)
+            if got != text(golden, 1) { wrong.push("fitted $number: ${gateway.log_row_tests.difference(got, text(golden, 1))}") }
+            let small = gateway.log_row.without_payload(text(golden, 0)).into_str_lossy()
+            if small != text(golden, 2) { wrong.push("small $number: ${gateway.log_row_tests.difference(small, text(golden, 2))}") }
+            number += 1
+        }
+        std.test.assert_eq("rows", wrong, "")
+        assert number > 90
+    }
+}
+
+test "a row is stored in the columns of its fields" {
+    let (statement, params) = gateway.log_row.insertion([
+        gateway.value.named("id", .Text("a")),
+        gateway.value.named("cacheWrite5mTokens", .Number(1.5)),
+        gateway.value.named("traceId", .Undefined),
+        gateway.value.named("toolChoice", .Text("auto")),
+        gateway.value.named("cached", .Bool(false)),
+        gateway.value.named("params", .Null),
+    ])
+    std.test.assert_eq("statement", statement, "insert into \"log\" (\"id\", \"cache_write5m_tokens\", \"tool_choice\", \"cached\", \"params\") values ($$1, $$2, $$3, $$4, $$5)")
+    assert params == [.Text("a"), .Text("1.5"), .Text("\"auto\""), .Bool(false), .Null]
+}

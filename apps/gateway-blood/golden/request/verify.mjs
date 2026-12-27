@@ -71,7 +71,7 @@ for (const { id, providers: exported } of catalogue.models) {
 			}
 			const data = read(body);
 			// Routing wishes are refused for a pinned provider, and a session moves to where it was.
-			if (data.routing || (found.wireTraits.streamsOnly && !data.stream)) {
+			if (data.routing || (found.whole && !data.stream)) {
 				continue;
 			}
 			await redis.flushall();

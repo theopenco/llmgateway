@@ -1,0 +1,705 @@
+/// Chats with a model that draws and is asked over an image API: what chat.ts does apart for `isImageGeneration`. What
+/// goes to each API is in [[gateway.image_body]], what comes back in [[gateway.image_answer]], and what it costs in
+/// `image_costs.blood`.
+///
+/// Such an answer comes whole. A client that asked for a stream gets it as one, once it is there.
+namespace gateway.drawing
+
+pub struct State {
+    /// The client asked for a stream. From the choice of the provider on the request is one without.
+    pub pretends: bool = false,
+    /// `image_config` as the rows of the deployment in use keep it.
+    pub settings: Option<str> = .None,
+    /// The answer whose pictures are on their way, of an image API or of a chat.
+    answer: Option<gateway.image_answer.Answer> = .None,
+    reply: Vec<gateway.completion.Reply> = [],
+    pictures: Vec<str> = [],
+    /// The first of the pictures that nobody has gone for yet, and how many are awaited.
+    next: u64 = 0,
+    waiting: u64 = 0,
+    /// The stream of the one picture ended in an error, which is logged as a failure of a provider that answered.
+    pub is_broken: bool = false,
+    /// How many bytes the pictures may still have, for a host the customer named.
+    room: Option<u64> = .None,
+    /// What the answer is billed by besides its counts.
+    served_size: Option<str> = .None,
+    author: Option<gateway.image_answer.SvgAuthor> = .None,
+    pub author_discount: gateway.types.Discount = gateway.types.Discount {},
+}
+
+/// How many pictures are fetched side by side.
+priv const AT_ONCE: u64 = 8
+
+// ---------------------------------------------------------------------------
+// The request
+// ---------------------------------------------------------------------------
+
+/// Whether a chat with it counts as a drawing (`isImageGeneration`).
+pub fn draws(mapping: gateway.types.Mapping) -> bool { mapping.wire is .Image || !(mapping.blind is .No) }
+
+/// Whether its body is that of an image API.
+pub fn is_ordered(mapping: gateway.types.Mapping) -> bool { mapping.images is .Some(_) }
+
+/// Notes that a deployment was chosen.
+pub fn settle(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    let mapping = r.routes[c.attempt.route].mapping
+    if draws(mapping) && c.request.stream {
+        c.request.stream = false
+        c.drawing.pretends = true
+    }
+    let .Some(json) = c.request.image_config_json else { return }
+    c.drawing.settings = r.catalogue.logging.image_settings((try gateway.value.parse_again(json)).ok() ?? .Undefined, mapping.provider_id, mapping.external_id)
+}
+
+/// Notes what the row of a refused request keeps of the wishes for a picture. A refusal that names the provider keeps nothing of them.
+pub fn settle_refused(r: gateway.server.Reactor, mut c: gateway.chat.Chat, names_provider: bool) {
+    c.drawing.settings = .None
+    if names_provider { return }
+    let .Some(json) = c.request.image_config_json else { return }
+    c.drawing.settings = r.catalogue.logging.image_settings((try gateway.value.parse_again(json)).ok() ?? .Undefined, "llmgateway", "")
+}
+
+/// Whether the client waits for a stream, whatever the provider was asked for.
+pub fn wants_stream(c: gateway.chat.Chat) -> bool { c.request.stream || c.drawing.pretends }
+
+pub fn ask_of(req: gateway.types.ChatRequest) -> gateway.image_body.Ask {
+    let messages = gateway.chat.rows_of(req.messages_json)
+    let ask = gateway.image_body.Ask { parts: gateway.image_body.parts_of(messages.root()) }
+    if req.image_config_json is .Some(json) {
+        let config = gateway.chat.rows_of(json)
+        ask.config = gateway.image_body.parse_config(config.root())
+    }
+    ask
+}
+
+/// Whether the provider has to send its one picture as a stream.
+pub fn forces_stream(req: gateway.types.ChatRequest, route: gateway.types.Route) -> bool {
+    let streams = route.mapping.blind is .Streams || (if route.mapping.images is .Some(traits) { traits.streams } else { false })
+    let .Some(json) = req.image_config_json else { return streams }
+    let config = gateway.chat.rows_of(json)
+    streams && gateway.image_body.streams_one(gateway.image_body.parse_config(config.root()))
+}
+
+/// Has the provider stream the answer to a body of another API (`injectImageStreamParams`).
+pub fn have_streamed(mut body: std.bytes.Bytes) {
+    let .Ok(root) = try gateway.value.parse_again(std.text.from_utf8_lossy(body)) else { return }
+    let .Object(all) = root else { return }
+    let fields = all
+    gateway.value.set(mut fields, "stream", .Bool(true))
+    gateway.value.set(mut fields, "partial_images", .Number(1.0))
+    body.clear()
+    gateway.value.push(mut body, .Object(fields))
+}
+
+/// The picture that shows what to change stands before those of the message.
+priv const MARKUP: u64 = 0
+
+/// What has to be fetched before the body can be written, and what TypeScript refuses while it writes it.
+pub fn survey(req: gateway.types.ChatRequest, route: gateway.types.Route, limits: gateway.contents.Limits) -> gateway.contents.Survey {
+    let found = gateway.contents.Survey {}
+    let .Some(traits) = route.mapping.images else { return found }
+    if gateway.responses.refusal(req, route) is .Some(message) {
+        found.refusal = .Some(gateway.contents.Refused { message })
+        return found
+    }
+    let ask = ask_of(req)
+    if gateway.image_body.refusal(traits, ask, gateway.image_body.Terms { model: "", model_id: route.model.id.clone() }) is .Some(message) {
+        found.refusal = .Some(gateway.contents.Refused { message })
+        return found
+    }
+    look(traits, ask, limits, mut found) catch { refused => found.refusal = .Some(refused) }
+    found
+}
+
+priv fn look(traits: gateway.image_body.Traits, ask: gateway.image_body.Ask, limits: gateway.contents.Limits, mut found: gateway.contents.Survey) fails { gateway.contents.Refused } {
+    let is_form = gateway.image_body.is_multipart(traits, ask)
+    if !is_form && !(traits.api is .Meta) { return }
+    if is_form && ask.config.markup is .Some(url) {
+        if gateway.contents.is_data_url(url) {
+            let image = gateway.contents.read_image(url, limits)?
+            if image.mime != "image/png" { fail gateway.contents.Refused { message: NOT_A_PNG } }
+        }
+        found.remotes.push(gateway.contents.Remote { url: url.clone(), step: 0, part: MARKUP })
+        found.refused_in = 1
+    }
+    let part = MARKUP
+    for each in ask.parts {
+        let .Picture(url) = each else { continue }
+        part += 1
+        if traits.api is .Meta {
+            if gateway.contents.is_data_url(url) { let _ = gateway.contents.read_image(url, limits)? }
+        } else {
+            let file = gateway.image_body.file_of(url) catch { gateway.image_body.BadEscape {} => fail gateway.contents.Refused { message: "", cause: BAD_ESCAPE } }
+            if file is .Some(_) { continue }
+        }
+        found.remotes.push(gateway.contents.Remote { url: url.clone(), step: found.refused_in, part })
+    }
+}
+
+priv const NOT_A_PNG: str = "markup must be a PNG image."
+/// What JavaScript throws for escapes that make no text. Nobody expects it, so the client hears nothing of it.
+pub const BAD_ESCAPE: str = "URIError"
+
+/// What is wrong with a picture that was fetched.
+pub fn refuses(req: gateway.types.ChatRequest, route: gateway.types.Route, one: gateway.contents.Fetched) -> Option<gateway.contents.Refused> {
+    if !(route.mapping.wire is .Image) || one.part != MARKUP || req.image_config_json is .None { return .None }
+    if (one.mime ?? "") == "image/png" { .None } else { .Some(gateway.contents.Refused { message: NOT_A_PNG }) }
+}
+
+/// Appends the body. `fetched` has what [[survey]] wanted. Answers the content type for a form.
+pub fn push(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing, fetched: Vec<gateway.contents.Fetched>, draw: u64) -> Option<str> {
+    let .Some(traits) = route.mapping.images else { return .None }
+    if traits.api is .Responses {
+        gateway.responses.push_body(mut out, req, route, with)
+        return .None
+    }
+    let ask = ask_of(req)
+    let terms = gateway.image_body.Terms {
+        model: with.model.clone(),
+        model_id: route.model.id.clone(),
+        safety_identifier: with.safety_identifier.clone(),
+        streams: gateway.image_body.forces_stream(traits, ask.config),
+    }
+    if !gateway.image_body.is_multipart(traits, ask) {
+        if traits.api is .Meta { ask.parts = with_fetched(move ask.parts, fetched) }
+        gateway.image_body.push_json(mut out, traits, ask, terms)
+        return .None
+    }
+    let files: Vec<gateway.image_body.File> = []
+    let part = MARKUP
+    for each in ask.parts {
+        let .Picture(url) = each else { continue }
+        part += 1
+        if file_at(fetched, part) is .Some(file) {
+            files.push(file)
+        } else if (try gateway.image_body.file_of(url)).ok() is .Some(.Some(file)) {
+            files.push(file)
+        }
+    }
+    let boundary = gateway.image_body.boundary(draw)
+    gateway.image_body.push_form(mut out, ask, terms, files, file_at(fetched, MARKUP), boundary)
+    .Some("multipart/form-data; boundary=$boundary")
+}
+
+priv fn file_at(fetched: Vec<gateway.contents.Fetched>, part: u64) -> Option<gateway.image_body.File> {
+    for one in fetched {
+        if one.part == part { return .Some(gateway.image_body.File { mime: one.mime.clone() ?? "image/png", bytes: gateway.picture.decode_base64(one.base64) }) }
+    }
+    .None
+}
+
+priv fn with_fetched(move parts: Vec<gateway.image_body.Part>, fetched: Vec<gateway.contents.Fetched>) -> Vec<gateway.image_body.Part> {
+    let list: Vec<gateway.image_body.Part> = []
+    let part = MARKUP
+    for each in move parts {
+        if each is .Picture(_) {
+            part += 1
+            if inlined(fetched, part) is .Some(url) {
+                list.push(.Picture(url))
+                continue
+            }
+        }
+        list.push(each)
+    }
+    list
+}
+
+priv fn inlined(fetched: Vec<gateway.contents.Fetched>, part: u64) -> Option<str> {
+    for one in fetched { if one.part == part { return .Some("data:${one.mime ?? "image/png"};base64,${one.base64}") } }
+    .None
+}
+
+/// Where the request goes: pictures to change have an address of their own.
+pub fn path_of(path: str, req: gateway.types.ChatRequest, route: gateway.types.Route) -> str {
+    let .Some(traits) = route.mapping.images else { return path.clone() }
+    // A form only goes there at OpenAI and Azure (`resolveImageEditUrl`).
+    if !(route.mapping.blind is .No) { return path.clone() }
+    if req.has_images && gateway.image_body.edits(traits, ask_of(req)) { gateway.image_body.edit_url(path) } else { path.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// The answer
+// ---------------------------------------------------------------------------
+
+/// What a whole 2xx body comes to.
+pub enum Read {
+    Answer(gateway.image_answer.Answer),
+    /// The answer of a model that draws with a tool of the Responses API.
+    Reply(gateway.completion.Reply),
+    /// The stream of one picture ended in this error, as JSON.
+    Broken(str),
+    Failed(gateway.retry.Failed),
+    /// TypeScript throws over it.
+    Thrown,
+}
+
+pub fn read(body: [u8], req: gateway.types.ChatRequest, route: gateway.types.Route, status: u64, now_ms: i64) -> Read {
+    let .Some(traits) = route.mapping.images else { return .Thrown }
+    if traits.api is .Responses {
+        match move try gateway.completion.read_answer(body, req, route, now_ms) {
+            .Ok(reply) => return .Reply(move reply),
+            // Without a list of what was put out it is read like an answer of the image API.
+            .Err(fault) => if fault is .Malformed { return .Failed(gateway.completion.rejection(body, status)) },
+        }
+    }
+    let bytes = if std.bytes.starts_with(body, b"\xef\xbb\xbf") { body[3..] } else { body }
+    let text = std.text.from_utf8_lossy(bytes)
+    if forces_stream(req, route) {
+        let found = gateway.image_answer.collapse(text, traits.api, req.has_images) catch { _ => return .Thrown }
+        return match move found {
+            .Answer(answer) => .Answer(move answer),
+            .Failed(json) => .Broken(move json),
+        }
+    }
+    let answer = try { if traits.api is .Tencent { gateway.image_answer.read_tencent(text, req.has_images)? } else { gateway.image_answer.read(text, traits.api, req.has_images)? } }
+    match move answer {
+        .Ok(found) => .Answer(move found),
+        .Err(fault) => match fault {
+            .Malformed => .Failed(if traits.api is .Tencent { bad_frames(text, status) } else { gateway.completion.rejection(bytes, status) }),
+            .Unsupported => if (try read_chat(text, route, now_ms, req.has_images)).ok() is .Some(reply) { .Reply(move reply) } else { .Thrown },
+            _ => .Thrown,
+        },
+    }
+}
+
+/// The answer of a deployment that is [[gateway.types.Blind]], as the other API would have given it.
+pub enum Unwrapped {
+    Same,
+    /// `length` is what the log has for its size.
+    Whole { json: std.bytes.Bytes, length: u64 },
+    Broken(str),
+    Failed(gateway.retry.Failed),
+}
+
+/// Two providers send their pictures in events whatever they are asked over, and those are read by the provider's rules.
+pub fn unwrap(body: [u8], req: gateway.types.ChatRequest, route: gateway.types.Route, status: u64, now_ms: i64) -> Unwrapped {
+    let bytes = if std.bytes.starts_with(body, b"\xef\xbb\xbf") { body[3..] } else { body }
+    if route.mapping.blind is .Frames {
+        let text = std.text.from_utf8_lossy(bytes)
+        let found = gateway.image_answer.frame_of(text) catch { _ => return .Failed(bad_frames(text, status)) }
+        let json = std.bytes.Bytes.with_capacity(found.0.len())
+        json.push_str(found.0)
+        return .Whole { json, length: gateway.js.utf16_len(text) }
+    }
+    if !forces_stream(req, route) || !(route.mapping.blind is .Streams) { return .Same }
+    match move gateway.image_answer.whole(std.text.from_utf8_lossy(bytes), now_ms) {
+        .Ok(found) => .Whole { json: found.0.clone(), length: found.1 },
+        .Err(trouble) => .Broken(trouble),
+    }
+}
+
+/// Pictures from a provider that was asked over one of OpenAI's APIs and not its own. They are found, billed and logged, but the
+/// client mostly gets the answer as it came: `transformResponseToOpenai` goes by the API.
+pub fn stray_of(body: [u8], route: gateway.types.Route, is_edit: bool) -> Option<gateway.image_answer.Answer> {
+    if !(route.mapping.blind is .Yes) || route.mapping.images is .None || !gateway.image_answer.is_drawn(body, route.provider_id) { return .None }
+    let .Ok(found) = try gateway.image_answer.read_stray(body, route.provider_id, is_edit) else { return .None }
+    let answer = found
+    if route.provider_id == META { return .Some(answer) }
+    answer.is_passed_on = true
+    if (try gateway.image_answer.usual_usage(std.text.from_utf8_lossy(body))).ok() is .Some(.Some(usage)) { answer.usage = usage }
+    .Some(answer)
+}
+
+/// Whose pictures become a chat completion all the same, like OpenAI's.
+priv const META: str = "meta"
+
+/// The one JSON TypeScript makes of an answer that came as a stream, for the raw log. None for any other.
+pub fn joined(body: [u8], req: gateway.types.ChatRequest, route: gateway.types.Route, now_ms: i64) -> Option<str> {
+    let traits = route.mapping.images?
+    if forces_stream(req, route) { return gateway.image_answer.collapsed_json(std.text.from_utf8_lossy(body), now_ms) }
+    if traits.api is .Tencent { gateway.image_answer.framed_json(std.text.from_utf8_lossy(body)) } else { .None }
+}
+
+/// An answer of an image API that calls itself a chat completion, or one of the Responses API.
+priv fn read_chat(text: str, route: gateway.types.Route, now_ms: i64, is_edit: bool) -> gateway.completion.Reply fails { gateway.completion.Fault } {
+    let is_tencents = if route.mapping.images is .Some(traits) { traits.api is .Tencent } else { false }
+    let json = if is_tencents { gateway.image_answer.frame_of(text)?.0.clone() } else { text.clone() }
+    gateway.completion.read_drawn(json, route.mapping.answers ?? route.traits, now_ms) catch {
+        fault => if fault is .Unsupported { gateway.completion.read_response(json, route, now_ms, is_edit)? } else { fail fault },
+    }
+}
+
+/// Why Tencent's answer cannot be read, in the words of `readTencentImageBody`.
+priv fn bad_frames(text: str, status: u64) -> gateway.retry.Failed {
+    let trimmed = gateway.completion.trimmed(gateway.completion.trimmed_start(text))
+    if std.bytes.starts_with(trimmed, b"{") { return gateway.completion.rejection(trimmed, status) }
+    let why = "Tencent image response contained no JSON frames"
+    let name = "SyntaxError"
+    for payload in gateway.image_answer.payloads(text) {
+        if gateway.json_error.explain(payload) is .Some(message) {
+            why = message
+            break
+        }
+        if payload == "null" {
+            why = "Cannot read properties of null (reading 'usage')"
+            name = "TypeError"
+            break
+        }
+    }
+    gateway.retry.Failed { stage: .Body, status, status_text: name, text: why.clone(), reason: .UpstreamError, message: why }
+}
+
+/// The failure an error in the stream of one picture is logged and answered as. Nothing is tried again for it.
+pub fn broken(json: str, status: u64, status_text: str) -> gateway.retry.Failed {
+    let reason: gateway.retry.Reason = if gateway.retry.reason_of(status, json) is .ContentFilter { .ContentFilter } else { .UpstreamError }
+    gateway.retry.Failed { stage: .Body, status, status_text: status_text.clone(), text: json.clone(), reason, message: "" }
+}
+
+/// Appends what the client is told of a [[broken]] stream, and answers its status.
+pub fn push_broken(mut out: std.bytes.Bytes, failed: gateway.retry.Failed, who: gateway.failure.Who, label: str, location: Option<str>, request_id: str, now_ms: i64) -> u16 {
+    if failed.reason is .ContentFilter {
+        push_blocked(mut out, who, label, location, request_id, now_ms)
+        return 200
+    }
+    let doc = gateway.chat.rows_of(failed.text)
+    let error = doc.root()
+    let said = text_at(error, "message") ?? ""
+    let excused: Vec<str> = if who.stealth { [] } else { who.excused.clone() }
+    let hidden: gateway.account_errors.Hidden = if gateway.account_errors.is_own_message(502, said) { .Nothing } else { gateway.account_errors.embedded_message(error, failed.text, who.platform, who.stealth, excused) }
+    let kind = text_at(error, "type") ?? "upstream_error"
+    let code = text_at(error, "code") ?? "upstream_error"
+    if hidden.message() is .Some(message) {
+        let kept = gateway.account_errors.fields_of(hidden, error, .None, who.stealth, excused)
+        said = message
+        kind = "upstream_error"
+        code = kept.code ?? "upstream_error"
+    }
+    out.push_str("{\"error\":{\"message\":")
+    gateway.js.push_str(mut out, said)
+    out.push_str(",\"type\":")
+    gateway.js.push_str(mut out, kind)
+    out.push_str(",\"param\":null,\"code\":")
+    gateway.js.push_str(mut out, code)
+    if who.requested_provider is .Some(provider) {
+        out.push_str(",\"requestedProvider\":")
+        gateway.js.push_str(mut out, provider)
+    }
+    out.push_str(",\"usedProvider\":")
+    gateway.js.push_str(mut out, who.provider)
+    out.push_str(",\"requestedModel\":")
+    gateway.js.push_str(mut out, who.requested_model)
+    out.push_str(",\"usedInternalModel\":")
+    gateway.js.push_str(mut out, who.model)
+    out.push_str("}}")
+    502
+}
+
+priv fn push_blocked(mut out: std.bytes.Bytes, who: gateway.failure.Who, label: str, location: Option<str>, request_id: str, now_ms: i64) {
+    out.push_str("{\"id\":")
+    gateway.completion.push_generated_id(mut out, now_ms)
+    out.push_str(",\"object\":\"chat.completion\",\"created\":")
+    out.push_i64(now_ms / 1000)
+    out.push_str(",\"model\":")
+    gateway.js.push_str(mut out, label)
+    out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":\"content_filter\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0},\"metadata\":{\"request_id\":")
+    gateway.js.push_str(mut out, request_id)
+    out.push_str(",\"requested_model\":")
+    gateway.js.push_str(mut out, who.requested_model)
+    if who.requested_provider is .Some(provider) {
+        out.push_str(",\"requested_provider\":")
+        gateway.js.push_str(mut out, provider)
+    }
+    out.push_str(",\"used_model\":")
+    gateway.js.push_str(mut out, who.model)
+    out.push_str(",\"used_provider\":")
+    gateway.js.push_str(mut out, who.provider)
+    if location is .Some(place) {
+        out.push_str(",\"used_region\":")
+        gateway.js.push_str(mut out, place)
+    }
+    out.push_str(",\"underlying_used_model\":")
+    gateway.js.push_str(mut out, who.model)
+    out.push_str("}}")
+}
+
+priv fn text_at(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(found) = node.get(key) else { return .None }
+    found.as_str()
+}
+
+/// The errands came to nothing. What is not there keeps its URL.
+pub fn give_up(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.drawing.waiting = 0
+    done(mut r, mut c, f)
+}
+
+/// Takes the answer, and goes for the pictures it only points to.
+pub fn take_answer(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move answer: gateway.image_answer.Answer) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.drawing.served_size = answer.served_size.clone()
+    c.drawing.author = answer.svg_author.clone()
+    c.drawing.pictures = answer.pictures.clone()
+    c.drawing.answer = .Some(answer)
+    start(mut r, mut c, f)
+}
+
+/// The same for the answer of a chat, which says itself what it is.
+pub fn take_reply(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move reply: gateway.completion.Reply) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.drawing.pictures = reply.pictures.clone()
+    c.drawing.reply = [reply]
+    start(mut r, mut c, f)
+}
+
+priv fn start(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.drawing.next = 0
+    c.drawing.waiting = 0
+    c.drawing.room = if gateway.attempt.is_tenants(c) { .Some(r.cfg.stream_buffer()) } else { .None }
+    gateway.chat.to(r, mut c, .Drawing)
+    go_on(mut r, mut c, f)
+}
+
+priv fn go_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    // Side by side they would count against each other's room in any order.
+    let most = if c.drawing.room is .Some(_) { 1 } else { AT_ONCE }
+    loop {
+        let has_room = if c.drawing.room is .Some(left) { left > 0 } else { true }
+        if c.drawing.waiting >= most || !has_room { break }
+        let .Some(url) = next_url(mut c) else { break }
+        let job = gateway.drawing_fetch.Job {
+            url,
+            at: c.drawing.next - 1,
+            timeout_ms: r.cfg.pictures.fetch_timeout_ms,
+            guards: r.cfg.pictures.guards,
+            most_bytes: c.drawing.room,
+            trace: .Some(gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: c.sampled }),
+            whose: gateway.refused_url.whose_at("chat", c.organization_id),
+        }
+        c.drawing.waiting += 1
+        gateway.errands.send(mut r, f, .Download(job))
+    }
+    if c.drawing.waiting == 0 { done(mut r, mut c, f) }
+}
+
+/// The next picture that is no data URL.
+priv fn next_url(mut c: gateway.chat.Chat) -> Option<str> {
+    let at = c.drawing.next
+    while at < c.drawing.pictures.len() && c.drawing.pictures[at].starts_with("data:") { at += 1 }
+    let url = c.drawing.pictures.get_cloned(at)
+    c.drawing.next = if url is .Some(_) { at + 1 } else { at }
+    url
+}
+
+/// A picture is there, or keeps its URL.
+pub fn take(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move outcome: gateway.drawing_fetch.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !(c.step is .Drawing) || c.drawing.waiting == 0 { return }
+    c.drawing.waiting -= 1
+    if c.drawing.room is .Some(left) { c.drawing.room = .Some(left.saturating_sub(outcome.size)) }
+    if outcome.at < c.drawing.pictures.len() && outcome.url is .Some(url) { c.drawing.pictures[outcome.at] = url.clone() }
+    go_on(mut r, mut c, f)
+}
+
+/// All pictures are there. The answer is billed and logged like any other.
+priv fn done(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let pictures = std.mem.take(mut c.drawing.pictures)
+    let lines: str = ""
+    for url in pictures {
+        if !url.starts_with("data:") { continue }
+        if !lines.is_empty() { lines.push("\n") }
+        lines.push(url)
+    }
+    let kept = std.mem.take(mut c.drawing.reply)
+    if (try kept.pop()).ok() is .Some(known) {
+        let reply = known
+        reply.pictures = []
+        if !lines.is_empty() { reply.logged_images = .Some(lines) }
+        c.attempt.reply = .Some(reply)
+        gateway.media.look_at_drawn(mut r, mut c, f, move pictures)
+        return
+    }
+    let .Some(found) = std.mem.take(mut c.drawing.answer) else { return }
+    let answer = found
+    answer.pictures = move pictures
+    let route = r.routes[c.attempt.route]
+    let reply = if answer.is_passed_on {
+        let raw = gateway.completion.Reply.passed_on(c.attempt.body, answer.finish_reason.clone(), answer.usage.clone(), answer.length)
+        if !(route.mapping.blind is .No) { raw.content = answer.content.clone() }
+        move raw
+    } else {
+        gateway.completion.Reply.translated(gateway.image_answer.completion(answer, r.now_ms), answer.content.clone(), .None, .None, answer.finish_reason.clone(), answer.usage.clone(), answer.length)
+    }
+    reply.images = answer.pictures.len()
+    if !lines.is_empty() { reply.logged_images = .Some(lines) }
+    c.attempt.verdict = .Some(gateway.completion.judge(reply, gateway.completion.transport_of(route), c.attempt.status.to_u64()))
+    c.attempt.reply = .Some(reply)
+    gateway.media.look_at_drawn(mut r, mut c, f, answer.pictures.clone())
+}
+
+// ---------------------------------------------------------------------------
+// What it costs
+// ---------------------------------------------------------------------------
+
+/// How many of the caller's pictures are billed one by one: those of the last user turn (`inputImageCountFor`).
+priv fn sent_in(prices: gateway.costs.ImagePrices, req: gateway.types.ChatRequest) -> u64 { if prices.bills_each_read() { req.last_user_images } else { 0 } }
+
+/// Whose the models are that write drawings as SVG.
+pub const AUTHORS: str = "openai"
+
+/// A model that wrote an SVG, and its prices.
+pub struct Author {
+    pub model: str,
+    input_price: str,
+    output_price: str,
+}
+
+/// The author the provider names, also by the date of a version (`resolveSvgAuthorPrices`). Work of one that nobody has a
+/// price for is not billed.
+pub fn author_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<Author> {
+    let found = c.drawing.author?
+    let name = found.model?
+    if priced_author(r, name) is .Some(author) { return .Some(author) }
+    let version = without_date(name)
+    if version.len() == name.len() { .None } else { priced_author(r, version) }
+}
+
+priv fn priced_author(r: gateway.server.Reactor, name: str) -> Option<Author> {
+    for model in r.catalogue.models {
+        if model.id != name { continue }
+        for mapping in model.providers {
+            if mapping.provider_id != AUTHORS { continue }
+            if mapping.input_price is .Some(input) && mapping.output_price is .Some(output) { return .Some(Author { model: name.clone(), input_price: input.clone(), output_price: output.clone() }) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// The name without `-2026-01-31` at its end.
+priv fn without_date(name: str) -> str {
+    let bytes: [u8] = name
+    if bytes.len() < 11 { return name.clone() }
+    let end = bytes[(bytes.len() - 11)..]
+    for i in 0..11 {
+        let is_dash = i == 0 || i == 5 || i == 8
+        if is_dash != (end[i] == '-') || (!is_dash && (end[i] < '0' || end[i] > '9')) { return name.clone() }
+    }
+    name[..(name.len() - 11)].clone()
+}
+
+/// What the pictures of a request are billed by. `None` for a model that is billed by tokens alone. `is_early` holds for
+/// one whose client left before there was an answer.
+pub fn drawn_of(r: gateway.server.Reactor, c: gateway.chat.Chat, is_early: bool, blocked: bool) -> Option<gateway.costs.Drawing> {
+    let .Some(prices) = r.routes[c.attempt.route].mapping.image_prices.clone() else { return .None }
+    let pictures: u64 = if c.attempt.reply is .Some(reply) { reply.images } else { 0 }
+    let drawn = gateway.costs.Drawn { pictures, sent_in: sent_in(prices, c.request), content_filtered: blocked }
+    .Some(gateway.costs.Drawing { prices, drawn, size: if is_early { .None } else { size_of(c) }, quality: if is_early { .None } else { setting(c.request, "image_quality") }, author: authored(r, c) })
+}
+
+priv fn authored(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<gateway.costs.Author> {
+    let usage = c.drawing.author?
+    let author = author_of(r, c)?
+    .Some(gateway.costs.Author {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        input_price: author.input_price.clone(),
+        output_price: author.output_price.clone(),
+        left: gateway.costs.Multiplier.from_discount(c.drawing.author_discount) ?? gateway.costs.Multiplier.full(),
+    })
+}
+
+priv fn size_of(c: gateway.chat.Chat) -> Option<str> { if c.drawing.served_size is .Some(size) { .Some(size.clone()) } else { setting(c.request, "image_size") } }
+
+/// A setting of `image_config`.
+pub fn setting(req: gateway.types.ChatRequest, name: str) -> Option<str> {
+    let json = req.image_config_json?
+    let config = gateway.chat.rows_of(json)
+    let .Some(found) = config.root().get(name) else { return .None }
+    found.as_str()
+}
+
+/// Whether an edit comes with a picture of its own that says what to change.
+pub fn has_markup(req: gateway.types.ChatRequest) -> bool {
+    let .Some(json) = req.image_config_json else { return false }
+    let config = gateway.chat.rows_of(json)
+    gateway.completion.is_truthy(config.root().get("markup"))
+}
+
+/// The conversation as the content filter reads it. The markup is sent beside the messages and judged with them.
+pub fn judged_messages(req: gateway.types.ChatRequest) -> str {
+    let .Some(json) = req.image_config_json else { return req.messages_json.clone() }
+    let config = gateway.chat.rows_of(json)
+    let .Some(markup) = config.root().get("markup") else { return req.messages_json.clone() }
+    let .Some(url) = markup.get("image_url") else { return req.messages_json.clone() }
+    let messages: [u8] = req.messages_json
+    if !std.bytes.ends_with(messages, b"]") { return req.messages_json.clone() }
+    let out = std.bytes.Bytes.with_capacity(messages.len() + url.raw_bytes().len() + 96)
+    out.push_bytes(messages[..(messages.len() - 1)])
+    if messages.len() > 2 { out.push_byte(',') }
+    out.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":")
+    out.push_bytes(url.raw_bytes())
+    out.push_str("}}]}]")
+    out.into_str_lossy()
+}
+
+/// The most pictures a request to a model that draws can bring, with their prices.
+pub struct Order {
+    prices: gateway.costs.ImagePrices,
+    pictures: u64,
+    sent_in: u64,
+    size: Option<str>,
+    quality: Option<str>,
+}
+
+pub fn Order.of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<Order> {
+    let .Some(prices) = r.routes[c.attempt.route].mapping.image_prices.clone() else { return .None }
+    let count = sent_in(prices, c.request)
+    .Some(Order { prices, pictures: most_pictures(c.request), sent_in: count, size: setting(c.request, "image_size"), quality: setting(c.request, "image_quality") })
+}
+
+/// What is held for a request to a model that draws: [[gateway.costs.estimate_max_cost]] with the most pictures it can
+/// bring.
+pub fn Order.most(o: Order, prompt_tokens: u64, max_output: f64, discount: gateway.costs.Multiplier) -> Option<f64> {
+    let drawing = gateway.costs.Drawing { prices: o.prices.clone(), drawn: gateway.costs.Drawn { pictures: o.pictures, sent_in: o.sent_in }, size: o.size.clone(), quality: o.quality.clone() }
+    drawing.most(prompt_tokens, max_output, discount)
+}
+
+/// The most pictures the request can bring (`outputImageCount` of the hold).
+priv fn most_pictures(req: gateway.types.ChatRequest) -> u64 {
+    let count = req.n ?? 1.0
+    if req.image_config_json is .Some(json) {
+        let config = gateway.chat.rows_of(json)
+        if config.root().get("n") is .Some(n) && n.as_f64() is .Some(asked) { count = asked }
+    }
+    if count >= 1.0 && count < 1_000_000.0 { count.to_u64() } else { 1 }
+}
+
+// ---------------------------------------------------------------------------
+// The client
+// ---------------------------------------------------------------------------
+
+/// Appends the events of the answer in `json`, for a client that asked for a stream (`fakeStreamingForImageGen`).
+pub fn push_events(mut out: std.bytes.Bytes, json: [u8], now_ms: i64) {
+    let doc = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    let choice: Option<std.json.DocNode> = if root.get("choices") is .Some(list) { list.at(0) } else { .None }
+    let message: Option<std.json.DocNode> = if choice is .Some(first) { gateway.completion.present(first, "message") } else { .None }
+    push_opening(mut out, root, now_ms)
+    out.push_str("{\"role\":\"assistant\",\"content\":")
+    if message is .Some(said) && gateway.completion.present(said, "content") is .Some(content) { out.push_bytes(content.raw_bytes()) } else { out.push_str("\"\"") }
+    if message is .Some(said) && said.get("images") is .Some(images) && gateway.completion.is_truthy(.Some(images)) {
+        out.push_str(",\"images\":")
+        out.push_bytes(images.raw_bytes())
+    }
+    out.push_str("},\"finish_reason\":null}]}\n\n")
+    push_opening(mut out, root, now_ms)
+    out.push_str("{},\"finish_reason\":")
+    if choice is .Some(first) && gateway.completion.present(first, "finish_reason") is .Some(reason) { out.push_bytes(reason.raw_bytes()) } else { out.push_str("\"stop\"") }
+    out.push_str("}]")
+    for name in ["usage", "metadata"] {
+        let .Some(found) = root.get(name) else { continue }
+        if !gateway.completion.is_truthy(.Some(found)) { continue }
+        out.push_str(",\"$name\":")
+        out.push_bytes(found.raw_bytes())
+    }
+    out.push_str("}\n\ndata: [DONE]\n\n")
+}
+
+priv fn push_opening(mut out: std.bytes.Bytes, root: std.json.DocNode, now_ms: i64) {
+    out.push_str("data: {\"id\":")
+    if gateway.completion.present(root, "id") is .Some(id) { out.push_bytes(id.raw_bytes()) } else { gateway.completion.push_generated_id(mut out, now_ms) }
+    out.push_str(",\"object\":\"chat.completion.chunk\",\"created\":")
+    if gateway.completion.present(root, "created") is .Some(created) { out.push_bytes(created.raw_bytes()) } else { out.push_i64(now_ms / 1000) }
+    if root.get("model") is .Some(model) {
+        out.push_str(",\"model\":")
+        out.push_bytes(model.raw_bytes())
+    }
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":")
+}

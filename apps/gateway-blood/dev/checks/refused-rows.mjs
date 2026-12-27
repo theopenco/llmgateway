@@ -67,8 +67,9 @@ start("node", [`${WT}/apps/gateway/dist/serve.js`], {
 });
 start(BLOOD_BIN, [], {
 	GATEWAY_PORT: "14272",
-	GATEWAY_CATALOGUE: `${WT}/apps/gateway-blood/catalogue.json`,
-	GATEWAY_FALLBACK_URL: "http://127.0.0.1:1",
+	GATEWAY_CATALOGUE:
+		process.env.GATEWAY_CATALOGUE ?? `${WT}/apps/gateway-blood/catalogue.json`,
+	METRICS_PORT: "19272",
 });
 const PORTS = { ts: 14271, blood: 14272 };
 

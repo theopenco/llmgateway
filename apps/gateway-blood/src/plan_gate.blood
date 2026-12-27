@@ -1,0 +1,142 @@
+/// Where a chat meets the plan of its organization: what the plan leaves out, and whether it still pays. The rules
+/// themselves are in [[gateway.plans]].
+namespace gateway.plan_gate
+
+/// What is known of the model's public prices, by which a coding plan tells premium models from others.
+pub struct State {
+    /// The model's providers with their discount rules and those of their carriers, as JSON.
+    priv offers: Vec<Offer> = [],
+    priv is_premium: bool = false,
+    /// The step that goes on once the prices are known.
+    priv then: gateway.chat.Step = .GateKey,
+}
+
+pub fn State.new() -> State { State {} }
+
+priv struct Offer {
+    provider: str,
+    discounts: str = "[]",
+    carrier: str = "[]",
+}
+
+/// Whether some models are out of reach for the organization because of its plan.
+priv fn has_rules(c: gateway.chat.Chat) -> bool { if c.organization is .Some(o) { o.plans.is_coding() || o.plans.is_starter() } else { false } }
+
+pub fn is_coding(c: gateway.chat.Chat) -> bool { if c.organization is .Some(o) { o.plans.is_coding() } else { false } }
+
+/// Refuses the processing tier no coding plan includes.
+pub fn check_tier(mut c: gateway.chat.Chat) { if is_coding(c) && c.options.tier is .Some("priority") { gateway.chat.refuse(mut c, gateway.plans.priority_refusal()) } }
+
+/// Refuses what else no coding plan includes, whatever the model.
+pub fn check_request(mut c: gateway.chat.Chat) {
+    if c.choice.pool.provider.is_some() && c.request.routing is .Some(_) { gateway.chat.refuse(mut c, gateway.refuse.routing_with_provider()) }
+    if !is_coding(c) { return }
+    if c.request.preferred_max_latency is .Some(_) || c.request.preferred_min_throughput is .Some(_) { gateway.chat.refuse(mut c, gateway.plans.targets_refusal()) }
+    if c.request.routing is .Some(strategy) && !gateway.plans.may_route_by(strategy) { gateway.chat.refuse(mut c, gateway.plans.strategy_refusal(strategy)) }
+}
+
+/// Refuses images before they take a slot.
+pub fn check_images(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    if is_coding(c) && gateway.choice.emits_images(r, c) { gateway.chat.refuse(mut c, gateway.plans.images_refusal()) }
+}
+
+/// Refuses a model or a provider the plan leaves out.
+pub fn check_model(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    check_coding(r, mut c)
+    if c.refusal is .None { gateway.features.check_model(r, mut c) }
+    let starts = if c.organization is .Some(o) { o.plans.is_starter() } else { false }
+    let model = r.catalogue.models[c.choice.model]
+    if starts && model.plans.beyond_starter { gateway.chat.refuse(mut c, gateway.plans.starter_refusal(model.id)) }
+}
+
+priv fn check_coding(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    let model = r.catalogue.models[c.choice.model]
+    if is_coding(c) {
+        if r.cfg.wants_coding_agents && !c.is_agent { gateway.chat.refuse(mut c, gateway.plans.source_refusal(r.catalogue.agents.supported)) }
+        if c.choice.pool.provider is .Some(provider) && provider != "llmgateway" { gateway.chat.refuse(mut c, gateway.plans.provider_refusal(model.id, provider == "custom")) }
+        if !model.plans.coding { gateway.chat.refuse(mut c, gateway.plans.coding_refusal(model.id)) }
+    }
+}
+
+/// The models `auto` may choose from for the organization.
+pub fn within_plan(r: gateway.server.Reactor, c: gateway.chat.Chat, move models: Vec<u64>) -> Vec<u64> {
+    let starts = if c.organization is .Some(o) { o.plans.is_starter() } else { false }
+    let has_all = if c.organization is .Some(o) { o.enterprise && r.cfg.licence.at(r.now_ms).covers(o.id, "enterprise_models") } else { false }
+    let kept: Vec<u64> = []
+    for at in models {
+        let access = r.catalogue.models[at].plans
+        if !(starts && access.beyond_starter) && (has_all || !access.enterprise_only) { kept.push(at) }
+    }
+    kept
+}
+
+// Whether the plan pays
+
+/// Asks for what tells whether the model is a premium one, if that matters. False when nothing has to be asked;
+/// `then` is where the request goes on otherwise.
+pub fn ask(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, then: gateway.chat.Step) -> bool {
+    c.plan.is_premium = false
+    let has_plan = if c.organization is .Some(o) { o.plans.dev != "none" } else { false }
+    let model = catalogued(r, c)
+    if !has_plan || r.catalogue.models[model].plans.dear.is_empty() { return false }
+    let id: str = r.catalogue.models[model].id.clone()
+    c.plan.then = then
+    c.plan.offers = []
+    gateway.chat.to(r, mut c, .PlanDiscounts)
+    for i in 0..r.catalogue.models[model].providers.len() {
+        let provider: str = r.catalogue.models[model].providers[i].provider_id.clone()
+        if c.plan.offers.any({ known => known.provider == provider }) { continue }
+        gateway.chat.read(mut r, f, gateway.queries.public_discounts(provider, id), gateway.chat.about(gateway.chat.PLAN_DISCOUNTS, c.plan.offers.len()))
+        c.plan.offers.push(Offer { provider })
+    }
+    true
+}
+
+/// The model as the catalogue has it, whatever carriers list: that alone says whether it is a premium one.
+priv fn catalogued(r: gateway.server.Reactor, c: gateway.chat.Chat) -> u64 { r.catalogue.position(r.catalogue.models[c.choice.model].id) ?? c.choice.model }
+
+pub fn take_rows(mut c: gateway.chat.Chat, kind: u16, at: u64, rows: std.json.DocNode) {
+    if at >= c.plan.offers.len() { return }
+    let json = gateway.chat.text_of_rows(rows)
+    if kind == gateway.chat.PLAN_DISCOUNTS { c.plan.offers[at].discounts = json } else { c.plan.offers[at].carrier = json }
+}
+
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let id: str = r.catalogue.models[c.choice.model].id.clone()
+    if c.step is .PlanDiscounts {
+        gateway.chat.to(r, mut c, .PlanCarriers)
+        for i in 0..c.plan.offers.len() {
+            gateway.chat.read(mut r, f, gateway.queries.public_carrier_discounts(c.plan.offers[i].provider, id), gateway.chat.about(gateway.chat.PLAN_CARRIERS, i))
+        }
+        return
+    }
+    let is_premium = false
+    for offer in c.plan.offers {
+        let discounts = gateway.chat.rows_of(offer.discounts)
+        let carrier = gateway.chat.rows_of(offer.carrier)
+        let percent = gateway.discounts.resolve(discounts.root(), carrier.root(), "", offer.provider, id, r.now_ms).percent
+        is_premium = is_premium || r.catalogue.models[catalogued(r, c)].plans.dear.any { d => d.provider == offer.provider && d.stays(r.catalogue.plans, percent) }
+    }
+    c.plan.is_premium = is_premium
+    let then = c.plan.then
+    gateway.chat.go(mut r, mut c, f, then)
+}
+
+/// Tells PostHog that a share has turned the request away, as the first gate of TypeScript does.
+pub fn track(mut r: gateway.server.Reactor, c: gateway.chat.Chat) needs { std.sys.Random } {
+    if r.cfg.posthog.key.is_empty() { return }
+    let .Some(o) = c.organization else { return }
+    let is_weekly = c.plan.is_premium && o.plans.weekly_refusal(o.credits, r.catalogue.plans, r.cfg.plan_multiplier, r.now_ms) is .Some(_)
+    let model: Option<str> = if is_weekly { .Some(r.catalogue.models[c.choice.model].id.clone()) } else { .None }
+    let id = gateway.ids.uuid(mut r.entropy)
+    let event = gateway.posthog.event(c.organization_id, o.plans.dev, model, o.plans.ms_until_reset(is_weekly, r.now_ms), id, r.now_ms)
+    r.tracked.push(gateway.posthog.Happening { event, trace: gateway.chat_journal.trace_of(c) })
+}
+
+/// The refusal of a request the plan's weekly or daily share no longer covers.
+pub fn refusal(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<gateway.auth.Refusal> {
+    let .Some(o) = c.organization else { return .None }
+    if o.plans.dev == "none" { return .None }
+    if c.plan.is_premium && o.plans.weekly_refusal(o.credits, r.catalogue.plans, r.cfg.plan_multiplier, r.now_ms) is .Some(why) { return .Some(why) }
+    o.plans.daily_refusal(o.credits, r.catalogue.plans, r.cfg.plan_multiplier, r.now_ms)
+}

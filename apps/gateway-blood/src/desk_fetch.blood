@@ -1,0 +1,1119 @@
+/// One HTTP request to somebody else, as `fetch` of Node.js makes it: the same headers, limits and errors.
+namespace gateway.desk
+
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+/// What may be called.
+@derive(Copy, Eq)
+pub enum Guard {
+    /// A provider of the platform's, as `fetchProvider` calls it.
+    Provider,
+    /// A place an organization has named: `https` only, no login, no address of an internal network, and no redirects. Every
+    /// address its host has is checked before it is used. What is refused fails with [[Failed.refused]].
+    Tenant,
+    /// Something a user or a provider points to, under the same rules.
+    Content,
+}
+
+@derive(Copy, Eq)
+pub enum Redirects {
+    /// `fetchNoRedirect`: a redirect is answered with a 400 of our own.
+    Refused,
+    /// They are followed, at most that many.
+    Followed(u64),
+    /// The caller gets the 3xx.
+    Shown,
+}
+
+pub enum Body {
+    Empty,
+    Bytes(std.bytes.Bytes),
+    /// `multipart/form-data`. The header that says so is added.
+    Parts(Vec<Part>),
+    /// A file, sent as it is read.
+    File { path: str, len: u64 },
+}
+
+pub struct Part {
+    pub name: str,
+    pub value: std.bytes.Bytes,
+    /// With one the part is a file.
+    pub filename: Option<str> = .None,
+    pub content_type: Option<str> = .None,
+}
+
+pub struct Request {
+    pub method: str = "GET",
+    pub url: str,
+    /// In this order, before the ones `fetch` adds: `accept`, `accept-language`, `sec-fetch-mode`, `user-agent`,
+    /// `accept-encoding`, each unless it is here.
+    pub headers: Vec<Header> = [],
+    pub body: Body = .Empty,
+    pub guard: Guard = .Provider,
+    /// The caller says himself in the process log what was refused.
+    pub is_quiet: bool = false,
+    /// It goes to a service of our own, so not through the proxy for providers.
+    pub is_direct: bool = false,
+    pub redirects: Redirects = .Refused,
+    /// The trace of the request this call is made for. Node's `fetch` names it to whoever is called.
+    pub trace: Option<gateway.trace.Trace> = .None,
+    /// The time for all of it, answer included, as with `AbortSignal.timeout`.
+    pub total_ms: Option<u64> = .None,
+    /// The time until the head of the answer, and between two pieces of its body. By default the longest any request may
+    /// take, as in `upstream-dispatcher.ts`.
+    pub head_ms: Option<u64> = .None,
+    pub idle_ms: Option<u64> = .None,
+    /// Ends the call when the client leaves.
+    pub heeds_client: bool = true,
+    /// When `head_ms` is over the caller goes on without the answer, but the call is not broken off: whoever is called finishes it.
+    pub goes_on: bool = false,
+    /// The most bytes the body may have once it is decoded. Past it reading fails as [[Failed.is_too_large]].
+    pub most_bytes: Option<u64> = .None,
+    /// `limitResponseBody`: the body of an answer that is no 2xx ends after 1 MB instead, so that what it says still arrives.
+    pub cuts_errors: bool = false,
+    /// It goes to this process, as `app.request` does it: `fetch` adds nothing.
+    is_inner: bool = false,
+}
+
+/// Why there is no answer, or no more of it.
+pub struct Failed {
+    pub cause: gateway.failure.Cause,
+    pub peer: gateway.failure.Peer = gateway.failure.Peer {},
+    /// The head of the answer was there.
+    pub in_body: bool = false,
+    pub is_too_large: bool = false,
+    /// The time was over before DNS had answered.
+    pub in_lookup: bool = false,
+    /// The guard turned the URL away.
+    pub refused: Option<gateway.refused_url.Why> = .None,
+}
+
+/// The failure as attempts log it: `fetch failed` or `terminated` with Node's words for the cause, or the timeout.
+pub fn Failed.as_failure(f: Failed, status: u64 = 0) -> gateway.retry.Failed {
+    if !f.in_body { return gateway.failure.unconnected(f.cause, f.peer) }
+    let failed = gateway.failure.unfinished(f.cause, status)
+    if f.cause is .Said { failed.why = .Some(f.peer.words.clone()) }
+    failed
+}
+
+pub fn Failed.is_late(f: Failed) -> bool { f.cause is .TimedOut }
+
+@derive(Copy, Eq)
+priv enum Coding {
+    Gzip,
+    Zstd,
+    /// With the frame of zlib, or bare as some servers have it.
+    Deflate,
+    Brotli,
+}
+
+/// Takes one coding off a body, piece by piece.
+pub struct Coder {
+    coding: Coding,
+    zstd: std.compress.zstd.Decoder = std.compress.zstd.Decoder.new(),
+    unpacker: gateway.websocket_inflate.Unpacker = gateway.websocket_inflate.Unpacker.gzip(),
+    /// All there is of brotli, whose decoder knows no pieces.
+    held: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// How much of `held` was decoded last, how many bytes have come out, and how many were read and written for that.
+    tried: u64 = 0,
+    given: u64 = 0,
+    spent: u64 = 0,
+}
+
+/// An answer whose head is there. Its body is read with [[read_some]], [[bytes]], [[text]] or [[next_event]]. A
+/// connection that is not read to the end is closed when the request of the client is over.
+pub struct Response {
+    pub status: u16,
+    pub reason: str,
+    /// Names in lower case, in the order they came.
+    pub headers: Vec<Header>,
+    /// Where the answer came from after redirects.
+    pub url: str,
+    link: gateway.upstream.Link = gateway.upstream.Link {},
+    /// Whose spare connection it becomes.
+    place: str = "",
+    until_ns: u64 = std.u64.MAX,
+    idle_ns: u64 = 0,
+    heeds_client: bool = true,
+    left: u64 = std.u64.MAX,
+    /// It ends where `left` does, without a fault.
+    is_cut: bool = false,
+    /// It says of itself that it is longer than it may be.
+    is_refused: bool = false,
+    is_done: bool = false,
+    /// What is to be taken off the body, in this order.
+    coders: Vec<Coder> = [],
+    /// Bytes [[next_event]] has read, and how many of them it has given out.
+    ahead: std.bytes.Bytes = std.bytes.Bytes.new(),
+    passed: u64 = 0,
+    /// Its span, until the body has been read.
+    open: Option<gateway.spans.Open> = .None,
+}
+
+/// The first header of that name, given in lower case.
+pub fn Response.header(res: Response, name: str) -> Option<view str> from { res } {
+    for header in res.headers { if header.name == name { return .Some(header.value) } }
+    .None
+}
+
+pub fn Response.ok(res: Response) -> bool { res.status >= 200 && res.status < 300 }
+
+/// Where a call goes.
+priv struct Target {
+    is_secure: bool,
+    host: str,
+    port: u16,
+    /// The `Host` header: without the port if it is the usual one.
+    authority: str,
+    path: str,
+}
+
+priv fn target_of(url: str) -> Option<Target> {
+    let u = gateway.url.parse(url)?
+    let is_secure = u.scheme == "https"
+    if !is_secure && u.scheme != "http" { return .None }
+    let usual: u64 = if is_secure { 443 } else { 80 }
+    let path = u.path.clone()
+    if u.query is .Some(query) { path.push("?$query") }
+    .Some(Target {
+        is_secure,
+        host: u.hostname().replace("[", "").replace("]", ""),
+        port: (u.port ?? usual).to_u16(),
+        authority: u.host_and_port(),
+        path,
+    })
+}
+
+priv fn refused(why: gateway.refused_url.Why) -> Failed { Failed { cause: .Blocked, refused: .Some(why.clone()) } }
+
+/// Says in the process log why a URL was refused.
+pub fn tell_refusal(d: Desk, why: gateway.refused_url.Why) needs { Host } { tell(d, why.line(d.whose)) }
+
+/// A failure that has only words.
+priv fn said(words: str) -> Failed { Failed { cause: .Said, peer: gateway.failure.Peer { words: words.clone() } } }
+
+/// Sends a request and waits for the head of the answer.
+pub fn fetch(mut d: Desk, move request: Request) -> Response needs { Host } fails { Failed, Left } {
+    let is_quiet = request.is_quiet
+    ask_for(mut d, move request) catch {
+        Left {} => fail Left {},
+        failed => {
+            if !is_quiet && failed.refused is .Some(why) { tell_refusal(d, why) }
+            fail failed
+        },
+    }
+}
+
+priv fn ask_for(mut d: Desk, move request: Request) -> Response needs { Host } fails { Failed, Left } {
+    let until_ns = if request.total_ms is .Some(ms) { std.sys.Clock.now() + ms * 1_000_000 } else { std.u64.MAX }
+    if gateway.url.parse(request.url) is .Some(given) {
+        let u = given.clone()
+        u.fragment = .None
+        request.url = u.href()
+    }
+    if request.body is .Parts(parts) {
+        // Nobody can guess the boundary, so what a client puts into a field stays in it.
+        let boundary = gateway.image_body.boundary(gateway.ids.word(mut d.entropy))
+        let form = std.bytes.Bytes.new()
+        push_parts(mut form, parts, boundary)
+        request.headers.push(Header { name: "content-type", value: "multipart/form-data; boundary=$boundary" })
+        request.body = .Bytes(form)
+    }
+    let is_guarded = !(request.guard is .Provider)
+    // Before DNS is asked: names of the inside are none of its business, and `.local` ones take it many seconds.
+    if is_guarded && gateway.refused_url.of_request(request.url) is .Some(why) { fail refused(why) }
+    let hops: u64 = 0
+    loop {
+        let res = call(mut d, request, until_ns)?
+        if !(res.status is 301 | 302 | 303 | 307 | 308) { return res }
+        if is_guarded {
+            abandon(mut d, mut res)
+            fail refused(gateway.refused_url.redirected(request.url))
+        }
+        if request.redirects is .Shown { return res }
+        if request.redirects is .Refused {
+            abandon(mut d, mut res)
+            return redirect_refused(request.url)
+        }
+        let place: str = if res.header("location") is .Some(value) { value.to_owned() } else { return res }
+        abandon(mut d, mut res)
+        follow(mut request, res.status, place, mut hops)?
+    }
+}
+
+/// Turns a request into the one a redirect asks for (`httpRedirectFetch` in undici).
+priv fn follow(mut request: Request, status: u16, place: str, mut hops: u64) fails { Failed } {
+    let .Some(next) = gateway.url.parse(joined(request.url, place)) else { fail said("TypeError: Invalid URL (code: ERR_INVALID_URL)") }
+    if next.scheme != "http" && next.scheme != "https" { fail said("Error: URL scheme must be a HTTP(S) scheme") }
+    if request.redirects is .Followed(most) && hops >= most { fail said("Error: redirect count exceeded") }
+    hops += 1
+    let is_elsewhere = gateway.url.parse(request.url) is .Some(old) && old.origin() != next.origin()
+    if is_elsewhere && !(next.username.is_empty() && next.password.is_empty()) { fail said("Error: cross origin not allowed for request mode \"cors\"") }
+    let becomes_get = if status == 303 { !(request.method is "GET" | "HEAD") } else { status is 301 | 302 && request.method == "POST" }
+    if becomes_get {
+        request.method = "GET"
+        request.body = .Empty
+    }
+    request.headers.retain { header =>
+        let name = std.text.ascii_lower_str(header.name)
+        let is_of_body = name is "content-encoding" | "content-language" | "content-location" | "content-type" | "content-length"
+        let is_of_origin = name is "authorization" | "proxy-authorization" | "cookie" | "host"
+        !(becomes_get && is_of_body) && !(is_elsewhere && is_of_origin)
+    }
+    let u = next.clone()
+    u.fragment = .None
+    request.url = u.href()
+}
+
+/// `new URL(place, base)` before it is parsed. What is no URL of its own is put behind the part of `base` it leaves out.
+priv fn joined(base: str, place: str) -> str {
+    let given = place.trim()
+    let .Some(from) = gateway.url.parse(base) else { return given }
+    if gateway.url.parse(given) is .Some(_) { return given }
+    if given.starts_with("//") { return "${from.scheme}:$given" }
+    if given.starts_with("/") { return "${from.origin()}$given" }
+    if given.starts_with("?") { return "${from.origin()}${from.path}$given" }
+    if given.is_empty() || given.starts_with("#") { return "$base$given" }
+    let path = from.path.clone()
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    "${from.origin()}${path[..end]}$given"
+}
+
+/// What `fetchProvider` makes of a redirect.
+priv fn redirect_refused(url: str) -> Response {
+    let ahead = std.bytes.Bytes.new()
+    ahead.push_str("{\"error\":{\"message\":\"URL redirects are not allowed for security reasons. Use the final URL directly.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"unexpected_redirect\"}}")
+    Response { status: 400, reason: "Bad Request", headers: [Header { name: "content-type", value: "application/json" }], url: url.clone(), is_done: true, ahead }
+}
+
+/// One request and the head of its answer, with its span, which ends with the body.
+priv fn call(mut d: Desk, request: Request, until_ns: u64) -> Response needs { Host } fails { Failed, Left } {
+    let open = open_call(mut d, request)
+    let res = reach(mut d, request, until_ns, open) catch {
+        Left {} => {
+            close_call(d, mut open)
+            fail Left {}
+        },
+        failed => {
+            close_call(d, mut open, .Some(gateway.spans.flaw_of(failed.as_failure())))
+            fail failed
+        },
+    }
+    if open is .Some(known) {
+        let now = known.clone()
+        now.call.status = res.status
+        if now.trace.is_sampled {
+            let (peer, port) = peer_named(now.call.url)
+            now.call.peer = peer
+            now.call.peer_port = port
+        }
+        open = .Some(now)
+    }
+    res.open = open
+    if res.is_done { close_call(d, mut res.open) }
+    res
+}
+
+/// Where an answer came from, when the address was in the URL.
+priv fn peer_named(url: str) -> (str, u16) {
+    let .Some(target) = target_of(url) else { return ("", 0) }
+    if gateway.config.literal(target.host, target.port) is .Some(addr) { (addr.ip().text(), target.port) } else { ("", 0) }
+}
+
+priv fn reach(mut d: Desk, request: Request, until_ns: u64, open: Option<gateway.spans.Open>) -> Response needs { Host } fails { Failed, Left } {
+    let .Some(target) = target_of(request.url) else { fail Failed { cause: .Unresolved, peer: gateway.failure.Peer { host: request.url.clone() } } }
+
+    if gateway.failure.is_bad_port(target.port) { fail said("Error: bad port") }
+    let is_guarded = !(request.guard is .Provider)
+    // A guarded address is checked here, so it is called without a proxy, as TypeScript does.
+    let proxy: Option<http.Url> = if is_guarded || request.is_direct { .None } else { d.cfg.provider_proxy.clone() }
+    let (host, port, is_secure): (str, u16, bool) = if proxy is .Some(p) { (p.host.clone(), p.port, p.scheme is http.Scheme.Https) } else { (target.host.clone(), target.port, target.is_secure) }
+    let place = "${if is_secure { "https" } else { "http" }}://$host:$port${if is_guarded { " guarded" } else { "" }}"
+    let peer = gateway.failure.Peer { host: host.clone(), port: port.to_u64(), connect_timeout_ms: d.cfg.connect_timeout_ms }
+    let link = gateway.upstream.Link {}
+    if take_spare(mut d, place) is .Some(spare) {
+        link.fd = spare.fd
+        link.tls = spare.session
+    } else {
+        let connect_by = std.num.min(until_ns, std.sys.Clock.now() + d.cfg.connect_timeout_ms * 1_000_000)
+        let (fd, session) = connect(mut d, host, port, is_secure, is_guarded, connect_by, request.heeds_client) catch {
+            Failed { cause, peer: at, refused, in_lookup, .. } => {
+                let late = if cause is .Unanswered && std.sys.Clock.now() >= until_ns { gateway.failure.Cause.TimedOut } else { cause }
+                fail Failed { cause: late, peer: if at.address.is_empty() && at.words.is_empty() { peer } else { at }, refused, in_lookup }
+            },
+            Left {} => fail Left {},
+        }
+        link.fd = fd
+        link.tls = session
+    }
+    own(d, link)
+    let trace: str = if open is .Some(own) { own.trace.lines(own.own) } else { "" }
+    let res = ask_over(mut d, link, request, place, until_ns, peer, trace)?
+    if res.status == 407 {
+        abandon(mut d, mut res)
+        fail Failed { cause: .Proxied, peer: peer.clone() }
+    }
+    res
+}
+
+/// Sends the request over `link`, which this thread owns, and waits for the head of the answer. Then the connection
+/// becomes a spare one of `place`, unless that is empty.
+priv fn ask_over(mut d: Desk, move link: gateway.upstream.Link, request: Request, place: str, until_ns: u64, peer: gateway.failure.Peer = gateway.failure.Peer {}, trace: str = "") -> Response needs { Host } fails { Failed, Left } {
+    let target = target_of(request.url) ?? Target { is_secure: false, host: "", port: 80, authority: "localhost", path: "/" }
+    link.reset()
+    push_head(mut link.tx, request, trace, target, !place.is_empty() && !request.is_direct && !place.ends_with(" guarded") && d.cfg.provider_proxy is .Some(_))
+    if request.body is .Bytes(body) { link.tx.push_bytes(body) }
+    let head_by = std.num.min(until_ns, std.sys.Clock.now() + (request.head_ms ?? longest_ms(d)) * 1_000_000)
+    let why = send_all(mut d, mut link, request, head_by)
+    hear_over(mut d, link, request, place, until_ns, head_by, why, peer)?
+}
+
+priv fn longest_ms(d: Desk) -> u64 { std.num.max(std.num.max(d.cfg.plain_timeout_ms, d.cfg.streaming_timeout_ms), LONGEST_MS) }
+
+/// The second half of [[ask_over]]: waits for the answer to a request that is sent, or was as far as `sent` says.
+priv fn hear_over(mut d: Desk, move link: gateway.upstream.Link, request: Request, place: str, until_ns: u64, head_by: u64, sent: Option<Stop>, peer: gateway.failure.Peer) -> Response needs { Host } fails { Failed, Left } {
+    let why = sent
+    // A server that refuses a large request answers before it has all of it.
+    if why is .None | .Some(.Broken) { why = read_head(mut d, mut link, request, head_by) }
+    if why is .Some(stop) {
+        if stop is .Late && request.goes_on {
+            let_drift(d, link, std.sys.Clock.now() + longest_ms(d) * 1_000_000)
+            fail Failed { cause: .TimedOut, peer: peer.clone() }
+        }
+        close_link(d, link)
+        if stop is .Unwanted { fail Left {} }
+        fail Failed { cause: if stop is .Late { .TimedOut } else if stop is .Garbled { link.flaw } else if stop is .Reset { .Reset } else { .Closed }, peer: peer.clone() }
+    }
+    let head = (try http.parse_reply_head_span(link.rx, request.method == "HEAD")).ok() ?? http.ReplyHeadSpan { status: 502, head_start: 0, head_end: 0, framing: .Empty, body_start: 0 }
+    let res = Response {
+        status: head.status,
+        reason: std.text.from_utf8_lossy(gateway.upstream.reason_phrase(link.rx, head.head_start)),
+        headers: headers_of(link.rx.view_of()[head.head_start..head.head_end]),
+        url: request.url.clone(),
+        place: place.clone(),
+        until_ns,
+        idle_ns: (request.idle_ms ?? longest_ms(d)) * 1_000_000,
+        heeds_client: request.heeds_client,
+        left: request.most_bytes ?? std.u64.MAX,
+    }
+    link.rx.consume(head.body_start)
+    if request.cuts_errors && !res.ok() {
+        res.left = std.num.min(res.left, MOST_ERROR)
+        res.is_cut = true
+    }
+    res.is_refused = res.ok() && request.most_bytes.is_some() && link.framing is .Sized && link.left > res.left
+    if request.method != "HEAD" && !(res.status is 204 | 205 | 304) {
+        let codings = res.header("content-encoding") ?? ""
+        if too_many_codings(codings) is .Some(words) {
+            close_link(d, link)
+            fail said(words)
+        }
+        res.coders = coders_of(codings)
+    }
+    res.is_done = link.framing is .Empty
+    if request.method == "HEAD" { link.keep = false }
+    res.link = link
+    if res.is_done { let_link_go(mut d, mut res) }
+    res
+}
+
+/// `MAX_ERROR_BODY_BYTES`.
+priv const MOST_ERROR: u64 = 1_048_576
+
+/// The least the timers of the shared connections allow, `DEFAULT_ROUTING_TIMEOUTS` in TypeScript.
+priv const LONGEST_MS: u64 = 1_200_000
+
+priv enum Stop {
+    Late,
+    Unwanted,
+    Broken,
+    Reset,
+    Garbled,
+}
+
+priv fn has_header(headers: [Header], name: str) -> bool { headers.any({ header => std.text.ascii_lower_str(header.name) == name }) }
+
+priv fn push_head(mut tx: std.bytes.Bytes, request: Request, trace: str, target: Target, through_proxy: bool) {
+    tx.push_str("${request.method} ")
+    if through_proxy { tx.push_str("${if target.is_secure { "https" } else { "http" }}://${target.authority}") }
+    // undici trusts no server with another request after HEAD.
+    tx.push_str("${target.path} HTTP/1.1\r\nhost: ${target.authority}\r\nconnection: ${if request.method == "HEAD" { "close" } else { "keep-alive" }}\r\n")
+    for header in request.headers { push_line(mut tx, header.name, header.value) }
+    if !request.is_inner {
+        push_unless(mut tx, request.headers, "accept", "*/*")
+        push_unless(mut tx, request.headers, "accept-language", "*")
+        if gateway.url.is_trustworthy(target.is_secure, target.host) { push_unless(mut tx, request.headers, "sec-fetch-mode", "cors") }
+        push_unless(mut tx, request.headers, "user-agent", "node")
+        // Caches on the way stay out of it once there is a condition, and a part of something is not compressed.
+        if ["if-range", "if-none-match", "if-modified-since", "if-match", "if-unmodified-since"].any({ name => has_header(request.headers, name) }) {
+            push_unless(mut tx, request.headers, "pragma", "no-cache")
+            push_unless(mut tx, request.headers, "cache-control", "no-cache")
+        }
+        let taken = if has_header(request.headers, "range") { "identity" } else if !target.is_secure { "gzip, deflate" } else { "br, gzip, deflate, zstd" }
+        push_unless(mut tx, request.headers, "accept-encoding", taken)
+    }
+    tx.push_str(trace)
+    let length: Option<u64> = match request.body {
+        .Empty => if request.method is "POST" | "PUT" | "PATCH" { .Some(0) } else { .None },
+        .Bytes(body) => .Some(body.len()),
+        // [[fetch]] has made bytes of a form.
+        .Parts(_) => .None,
+        .File { len, .. } => .Some(len),
+    }
+    if length is .Some(n) { push_line(mut tx, "content-length", "$n") }
+    tx.push_str("\r\n")
+}
+
+/// A line break in a value would start a header of the caller's choice, so it is left out. Values are Latin-1 on the wire, one byte
+/// for each character, as Node.js sends them.
+priv fn push_line(mut tx: std.bytes.Bytes, name: str, value: str) {
+    for b in std.bytes.of_str(name) { if b != '\r' && b != '\n' && b != 0 { tx.push_byte(b) } }
+    tx.push_str(": ")
+    for c in value.chars() {
+        if c == '\r' || c == '\n' || c == 0 { continue }
+        if c < 256 { tx.push_byte(c.to_u8()) } else { let _ = tx.push_scalar(c.to_u64().to_u32()) }
+    }
+    tx.push_str("\r\n")
+}
+
+priv fn push_unless(mut tx: std.bytes.Bytes, headers: [Header], name: str, value: str) {
+    for header in headers { if std.text.ascii_lower_str(header.name) == name { return } }
+    push_line(mut tx, name, value)
+}
+
+/// A form as undici writes it.
+priv fn push_parts(mut out: std.bytes.Bytes, parts: [Part], boundary: str) {
+    for part in parts {
+        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"${quoted(part.name)}\"")
+        if part.filename is .Some(name) {
+            out.push_str("; filename=\"${quoted(name)}\"\r\nContent-Type: ${part.content_type ?? "application/octet-stream"}")
+        }
+        out.push_str("\r\n\r\n")
+        if part.filename.is_some() { out.push_bytes(part.value) } else { push_lines(mut out, part.value) }
+        out.push_str("\r\n")
+    }
+    out.push_str("--$boundary--\r\n")
+}
+
+/// Text of a form, in which every line ends with both characters.
+priv fn push_lines(mut out: std.bytes.Bytes, text: [u8]) {
+    let from: u64 = 0
+    while from < text.len() {
+        let at = std.bytes.find_byte2(text, from, text.len(), '\r', '\n')
+        out.push_bytes(text[from..at])
+        if at == text.len() { return }
+        out.push_str("\r\n")
+        from = if text[at] == '\r' && at + 1 < text.len() && text[at + 1] == '\n' { at + 2 } else { at + 1 }
+    }
+}
+
+/// Names in a multipart head are escaped as browsers do it.
+priv fn quoted(name: str) -> str { name.replace("\n", "%0A").replace("\r", "%0D").replace("\"", "%22") }
+
+// Connections
+
+/// Notes a connection as this thread's, to be closed with its request.
+priv fn own(d: Desk, link: gateway.upstream.Link) {
+    let fd = link.fd
+    let session = link.tls
+    hold(d) { mut h => if session == gateway.secure.PLAIN { h.sockets.push(fd) } else { h.sessions.push(session) } }
+}
+
+priv fn disown(d: Desk, link: gateway.upstream.Link) {
+    let fd = link.fd
+    let session = link.tls
+    hold(d) { mut h => if session == gateway.secure.PLAIN { h.sockets.retain { known => known != fd } } else { h.sessions.retain { known => known != session } } }
+}
+
+priv fn close_link(d: Desk, link: gateway.upstream.Link) needs { Host } {
+    if link.fd < 0 && link.tls == gateway.secure.PLAIN { return }
+    disown(d, link)
+    if link.tls == gateway.secure.PLAIN { gateway.net.close(link.fd) } else { gateway.secure.close(link.tls) }
+}
+
+/// A connection to `place` that nobody uses and that still stands.
+priv fn take_spare(mut d: Desk, place: str) -> Option<Spare> needs { Host } {
+    loop {
+        let next: Option<Spare> = d.world.common.with { mut c =>
+            let spares = c.links.remove(place) ?? []
+            let last = (try spares.pop()).ok()
+            if !spares.is_empty() { c.links.insert(place.clone(), spares) }
+            last
+        }
+        let .Some(spare) = next else { return .None }
+        // Bytes that wait there would count as the answer to this request, and a close would fail it.
+        let rx = std.bytes.Bytes.new()
+        let got = if spare.session == gateway.secure.PLAIN { gateway.net.read(spare.fd, mut rx, 1) } else { gateway.secure.read(spare.session, mut rx) }
+        if got is .Blocked && std.sys.Clock.now() < spare.until_ns { return .Some(spare) }
+        if spare.session == gateway.secure.PLAIN { gateway.net.close(spare.fd) } else { gateway.secure.close(spare.session) }
+    }
+}
+
+/// Keeps the connection of a response that is over, or closes it.
+priv fn let_link_go(mut d: Desk, mut res: Response) needs { Host } {
+    let link = std.mem.replace(mut res.link, gateway.upstream.Link {})
+    if link.fd < 0 && link.tls == gateway.secure.PLAIN { return }
+    if res.place.is_empty() || !link.keep || link.rx.len() > 0 || link.sent < link.tx.len() || d.world.is_closing() {
+        close_link(d, link)
+        return
+    }
+    disown(d, link)
+    let spare = Spare { fd: link.fd, session: link.tls, until_ns: std.sys.Clock.now() + (link.keep_ms ?? d.cfg.link_idle_ms) * 1_000_000 }
+    d.world.common.with { mut c => c.links.push_entry(res.place.clone(), spare) }
+    sweep_spares(d.world, std.sys.Clock.now())
+}
+
+/// Closes the connections nobody has used for too long.
+priv fn sweep_spares(w: World, now_ns: u64) needs { Host } {
+    let old: Vec<Spare> = w.common.with { mut c =>
+        let old: Vec<Spare> = []
+        c.links.for_each_mut { _, mut spares =>
+            for spare in spares { if spare.until_ns <= now_ns { old.push(spare) } }
+            spares.retain { spare => spare.until_ns > now_ns }
+        }
+        // Callers can name any number of hosts.
+        c.links.retain { _, spares => !spares.is_empty() }
+        old
+    }
+    for spare in old { if spare.session == gateway.secure.PLAIN { gateway.net.close(spare.fd) } else { gateway.secure.close(spare.session) } }
+}
+
+/// An answer nobody was asked for, as `new Response(bytes)` makes one.
+pub fn made_of(move bytes: std.bytes.Bytes, content_type: str) -> Response {
+    Response { status: 200, reason: "", headers: [Header { name: "content-type", value: content_type.clone() }], url: "", ahead: move bytes, is_done: true }
+}
+
+/// Gives up a response before its end.
+pub fn abandon(mut d: Desk, mut res: Response) needs { Host } {
+    close_call(d, mut res.open)
+    let link = std.mem.replace(mut res.link, gateway.upstream.Link {})
+    close_link(d, link)
+    res.is_done = true
+    res.ahead.clear()
+    res.passed = 0
+}
+
+/// Opens a connection and secures it if asked to. Whoever calls it owns both the socket and the session, which may go to
+/// another thread. Nothing is said about the protocol above TLS.
+pub fn connect(mut d: Desk, host: str, port: u16, is_secure: bool, is_guarded: bool, until_ns: u64, heeds_client: bool = true) -> (i32, u64) needs { Host } fails { Failed, Left } {
+    let peer = gateway.failure.Peer { host: host.clone(), port: port.to_u64(), connect_timeout_ms: d.cfg.connect_timeout_ms }
+    let found = if is_guarded { strange_addresses(mut d, host, port, until_ns, heeds_client) } else { addresses(mut d, host, port, until_ns, heeds_client) }
+    if heeds_client && is_unwanted(d) { fail Left {} }
+    let is_over = std.sys.Clock.now() >= until_ns
+    if is_guarded && !(is_over && found is .None) {
+        let why: Option<gateway.refused_url.Why> = if found is .Some(answer) { gateway.refused_url.of_lookup(host, answer.addrs, answer.fault) } else { .Some(gateway.refused_url.late(host)) }
+        if why is .Some(wrong) { fail refused(wrong) }
+    }
+    let addrs: Vec<std.sys.SocketAddr> = if found is .Some(answer) { answer.addrs.clone() } else { [] }
+    if addrs.is_empty() { fail Failed { cause: if is_over { .Unanswered } else { .Unresolved }, peer, in_lookup: is_over } }
+    // Only the dispatcher of the platform's providers prefers one family.
+    let fd = open_socket(mut d, if is_guarded { addrs } else { gateway.config.v4_first(addrs) }, until_ns, heeds_client)?
+    if !is_secure { return (fd, gateway.secure.PLAIN) }
+    hold(d) { mut h => h.sockets.push(fd) }
+    let started = gateway.secure.start_shared(d.world.trusted(), host, fd, gateway.secure.Start { seed: d.entropy.seed(), now: std.sys.Clock.wall(), only_hybrids: d.cfg.only_hybrids })
+    hold(d) { mut h => h.sockets.retain { known => known != fd } }
+    let .Some(session) = started else { fail Failed { cause: .Unsecured, peer } }
+    hold(d) { mut h => h.sessions.push(session) }
+    let fault: Option<Failed> = .None
+    loop {
+        let state = gateway.secure.advance(session)
+        if state is .Open { break }
+        if state is .Failed { cause, words } {
+            peer.words = words.clone()
+            fault = .Some(Failed { cause, peer: peer.clone() })
+            break
+        }
+        match wait_for(mut d, fd, state is .Sending, until_ns, heeds_client) {
+            .Ready => {},
+            .Late => {
+                gateway.secure.close(session)
+                fault = .Some(Failed { cause: .Unanswered, peer: peer.clone() })
+                break
+            },
+            .Unwanted => {
+                gateway.secure.close(session)
+                hold(d) { mut h => h.sessions.retain { known => known != session } }
+                fail Left {}
+            },
+        }
+    }
+    hold(d) { mut h => h.sessions.retain { known => known != session } }
+    if fault is .Some(failed) { fail failed }
+    (fd, session)
+}
+
+/// The addresses of a host if they are younger than `life`. Another thread may have noted them since this one looked at the
+/// clock, and a trap would leave the lock shut for everybody.
+priv fn known_address(c: Common, name: str, now_ns: u64, life: u64) -> Option<Vec<std.sys.SocketAddr>> {
+    if c.addresses.get_view(name) is .Some(at) && now_ns.saturating_sub(at.since_ns) < life { .Some(at.addrs.clone()) } else { .None }
+}
+
+/// Clients name hosts for pictures, and there is no end of names.
+priv fn note_address(mut c: Common, name: str, move at: Known) {
+    if c.addresses.len() >= 10_000 { c.addresses = Map.new<str, Known>() }
+    c.addresses.insert(name.clone(), at)
+}
+
+/// How often somebody who waits for DNS looks whether the client is still there.
+priv const GLANCE_NS: u64 = 100_000_000
+
+/// What DNS has said of a host: its addresses, or the code of what went wrong.
+priv struct Looked {
+    addrs: Vec<std.sys.SocketAddr>,
+    fault: Option<str> = .None,
+}
+
+/// Asks DNS for a host. None when it is late, or when the client has left and that matters.
+priv fn ask_dns(mut d: Desk, host: str, port: u16, until_ns: u64, heeds_client: bool, is_strange: bool) -> Option<Looked> needs { Host } {
+    let ask = next_ask(mut d)
+    d.world.ask_address(gateway.pg_lane.Lookup { reactor: d.cfg.reactors + d.seat, origin: ask, host: host.clone(), port, is_strange })
+    loop {
+        let next = if heeds_client { std.num.min(until_ns, std.sys.Clock.now() + GLANCE_NS) } else { until_ns }
+        if hear(mut d, ask, next) is .Some(.Address { addrs, fault, .. }) { return .Some(Looked { addrs: addrs.clone(), fault: fault.clone() }) }
+        if std.sys.Clock.now() < next || next == until_ns || has_left(mut d) { return .None }
+    }
+}
+
+/// The addresses of a host, asked of DNS at most as often as `UPSTREAM_DNS_CACHE_TTL_MS` says.
+priv fn addresses(mut d: Desk, host: str, port: u16, until_ns: u64, heeds_client: bool) -> Option<Looked> needs { Host } {
+    if gateway.config.literal(host, port) is .Some(addr) {
+        if host == "localhost" && gateway.config.literal("::1", port) is .Some(other) { return .Some(Looked { addrs: [addr, other] }) }
+        return .Some(Looked { addrs: [addr] })
+    }
+    let name = "$host:$port"
+    let now_ns = std.sys.Clock.now()
+    let life = d.cfg.address_ms * 1_000_000
+    let known: Option<Vec<std.sys.SocketAddr>> = d.world.common.with { mut c => known_address(c, name, now_ns, life) }
+    if known is .Some(addrs) { return .Some(Looked { addrs: addrs.clone() }) }
+    let found = ask_dns(mut d, host, port, until_ns, heeds_client, false)?
+    if !found.addrs.is_empty() {
+        let at = Known { addrs: found.addrs.clone(), since_ns: std.sys.Clock.now() }
+        d.world.common.with { mut c => note_address(mut c, name, at) }
+    }
+    .Some(found)
+}
+
+/// The addresses of a host somebody else has chosen, asked of DNS every time and not for long (`resolvePublicAddresses`).
+priv fn strange_addresses(mut d: Desk, host: str, port: u16, until_ns: u64, heeds_client: bool) -> Option<Looked> needs { Host } {
+    if gateway.config.literal(host, port) is .Some(addr) { return .Some(Looked { addrs: [addr] }) }
+    let name = if d.world.video.guards { gateway.refused_url.absolute(host) } else { host.clone() }
+    let ends_ns = std.num.min(until_ns, std.sys.Clock.now() + gateway.refused_url.LOOKUP_MS * 1_000_000)
+    ask_dns(mut d, name, port, ends_ns, heeds_client, true)
+}
+
+/// `assertSafeProviderUrl`, and `assertSafeUserContentUrl` but for the `data:` URLs that lets through: why nobody may be sent to
+/// this URL, if any are turned away at all.
+pub fn why_unsafe(mut d: Desk, url: str) -> Option<gateway.refused_url.Why> needs { Host } {
+    if !d.world.video.guards { return .None }
+    if gateway.refused_url.of_text(url) is .Some(why) { return .Some(why) }
+    let host = if gateway.url.parse(url) is .Some(parsed) { parsed.hostname() } else { "" }
+    (try assert_resolved_host_safe(mut d, host)).err()
+}
+
+/// `assertResolvedHostSafe`: whether every address `host` has now is one for everybody. It is written as in a URL.
+pub fn assert_resolved_host_safe(mut d: Desk, host: str, until_ns: u64 = std.u64.MAX) needs { Host } fails { gateway.refused_url.Why } {
+    // An address of IPv6 is looked up with its brackets on, and nobody has such a name.
+    let found: Option<Looked> = if host.starts_with("[") { .Some(Looked { addrs: [], fault: .Some("ENOTFOUND") }) } else { strange_addresses(mut d, host, 443, no_later_than(d, until_ns), false) }
+    let .Some(answer) = found else { fail gateway.refused_url.late(host) }
+    if gateway.refused_url.of_lookup(host, answer.addrs, answer.fault) is .Some(why) { fail why }
+}
+
+/// Connects to the first of `addrs` that answers.
+priv fn open_socket(mut d: Desk, addrs: [std.sys.SocketAddr], until_ns: u64, heeds_client: bool) -> i32 needs { Host } fails { Failed, Left } {
+    let last = gateway.failure.Peer { connect_timeout_ms: d.cfg.connect_timeout_ms }
+    for addr in addrs {
+        last.address = addr.ip().text()
+        last.host = last.address.clone()
+        last.port = addr.port().to_u64()
+        let (fd, is_up): (i32, bool) = match move (try std.sys.Net.connect_start(addr)) {
+            .Ok(.Connected { fd }) => (std.os.into_raw(move fd), true),
+            .Ok(.InProgress { fd }) => (std.os.into_raw(move fd), false),
+            .Err(_) => continue,
+        }
+        probe(fd)
+        if is_up { return fd }
+        hold(d) { mut h => h.sockets.push(fd) }
+        let woken = wait_for(mut d, fd, true, until_ns, heeds_client)
+        hold(d) { mut h => h.sockets.retain { known => known != fd } }
+        if woken is .Ready && gateway.net.connected(fd) { return fd }
+        gateway.net.close(fd)
+        if woken is .Unwanted { fail Left {} }
+        if woken is .Late { fail Failed { cause: .Unanswered, peer: last } }
+    }
+    fail Failed { cause: .Refused, peer: last }
+}
+
+// Reading and writing
+
+priv fn read_link(mut link: gateway.upstream.Link) -> gateway.net.Io needs { Host } {
+    if link.tls == gateway.secure.PLAIN { gateway.net.read(link.fd, mut link.rx, gateway.net.READ_BYTES) } else { gateway.secure.read(link.tls, mut link.rx) }
+}
+
+/// Sends what is in `tx`.
+priv fn send_link(mut d: Desk, mut link: gateway.upstream.Link, until_ns: u64, heeds_client: bool) -> Option<Stop> needs { Host } {
+    loop {
+        let wrote = if link.tls == gateway.secure.PLAIN { gateway.net.drain(link.fd, mut link.tx, mut link.sent) } else { gateway.secure.drain(link.tls, mut link.tx) }
+        match wrote {
+            .Moved(_) => return .None,
+            .Blocked => match wait_for(mut d, link.fd, true, until_ns, heeds_client) {
+                .Ready => {},
+                .Late => return .Some(.Late),
+                .Unwanted => return .Some(.Unwanted),
+            },
+            _ => return .Some(.Broken),
+        }
+    }
+}
+
+priv fn send_all(mut d: Desk, mut link: gateway.upstream.Link, request: Request, until_ns: u64) -> Option<Stop> needs { Host } {
+    if send_link(mut d, mut link, until_ns, request.heeds_client) is .Some(stop) { return .Some(stop) }
+    let .File { path, len } = request.body else { return .None }
+    let opened = try std.sys.Fs.open(path, .Read)
+    match move opened {
+        .Err(_) => .Some(.Broken),
+        .Ok(file) => {
+            let at: u64 = 0
+            let why: Option<Stop> = .None
+            while at < len && why is .None {
+                let n = std.sys.Fs.read_at(file, at, std.num.min(len - at, 262_144u64), mut link.tx) ?? 0
+                if n == 0 {
+                    why = .Some(.Broken)
+                    break
+                }
+                at += n
+                why = send_link(mut d, mut link, until_ns, request.heeds_client)
+            }
+            std.sys.Fs.close_quiet(move file)
+            why
+        },
+    }
+}
+
+/// Reads until the head of the answer is there, without taking it out of `rx`.
+priv fn read_head(mut d: Desk, mut link: gateway.upstream.Link, request: Request, until_ns: u64) -> Option<Stop> needs { Host } {
+    loop {
+        if link.rx.len() > 0 && (!request.is_inner || take_lent(d, mut link.rx)) && link.rx.len() > 0 {
+            match link.scan_head(request.method == "HEAD", true) {
+                .Ready(_) => return .None,
+                .Bad => return .Some(.Garbled),
+                .More => {},
+            }
+        }
+        match read_link(mut link) {
+            .Moved(_) => {},
+            .Blocked => match wait_for(mut d, link.fd, false, until_ns, request.heeds_client) {
+                .Ready => {},
+                .Late => return .Some(.Late),
+                .Unwanted => return .Some(.Unwanted),
+            },
+            .Ended => return .Some(.Broken),
+            .Failed => return .Some(.Reset),
+        }
+    }
+}
+
+/// The headers in the lines of a head, names in lower case.
+pub fn headers_of(lines: [u8]) -> Vec<Header> {
+    let headers: Vec<Header> = []
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = http.line_end_of(lines, at, lines.len())
+        let colon = std.bytes.find_byte(lines, at, end, ':')
+        if colon < end {
+            headers.push(Header {
+                name: std.text.ascii_lower_str(std.text.from_utf8_lossy(lines[at..colon])),
+                value: std.text.from_utf8_lossy(std.bytes.trim_ascii(lines[(colon + 1)..end])),
+            })
+        }
+        at = end + 2
+    }
+    headers
+}
+
+/// The codings of a body, the one put on last first. None if one of them is unknown: then the body is passed on as it is.
+pub fn coders_of(value: str) -> Vec<Coder> {
+    let coders: Vec<Coder> = []
+    for name in std.text.ascii_lower_str(value).split(",") {
+        let coding: Coding = match name.trim() {
+            "gzip" | "x-gzip" => .Gzip,
+            "zstd" => .Zstd,
+            "deflate" => .Deflate,
+            "br" => .Brotli,
+            _ => return [],
+        }
+        coders.push(if coding is .Deflate { Coder { coding, unpacker: gateway.websocket_inflate.Unpacker.deflate() } } else { Coder { coding } })
+    }
+    coders.reverse()
+    coders
+}
+
+/// What undici says of a body with more codings than it takes off.
+pub fn too_many_codings(value: str) -> Option<str> {
+    let count = value.split(",").len()
+    if count <= MOST_CODINGS { return .None }
+    .Some("Error: too many content-encodings in response: $count, maximum allowed is $MOST_CODINGS")
+}
+
+priv const MOST_CODINGS: u64 = 5
+
+/// What reading a body came to.
+@derive(Copy, Eq)
+pub enum Piece {
+    /// More bytes are there.
+    More,
+    /// That was all of it.
+    End,
+    /// Nothing came in the time given. The next call goes on.
+    Late,
+}
+
+/// Appends the next bytes of the body to `into`, as soon as there are any. With `within_ms` it waits no longer than that.
+pub fn read_some(mut d: Desk, mut res: Response, mut into: std.bytes.Bytes, within_ms: Option<u64> = .None) -> Piece needs { Host } fails { Failed, Left } {
+    if res.ahead.len() > res.passed {
+        into.push_bytes(res.ahead.view_of()[res.passed..])
+        res.ahead.clear()
+        res.passed = 0
+        return .More
+    }
+    if res.is_done { return .End }
+    if res.is_refused { spend(mut d, mut res, std.u64.MAX)? }
+    let began = std.sys.Clock.now()
+    let idle_by = began + res.idle_ns
+    let asked_by = if within_ms is .Some(ms) { began + ms * 1_000_000 } else { std.u64.MAX }
+    let until = std.num.min(std.num.min(idle_by, res.until_ns), asked_by)
+    let before = into.len()
+    loop {
+        if res.link.rx.len() > 0 || res.link.framing is .Empty {
+            let raw = std.bytes.Bytes.new()
+            let state = res.link.take_body(mut raw)
+            if state is .Bad { broken(mut d, mut res, .Garbled)? }
+            decode(mut res, raw, state is .Done, mut into) catch { Undecodable { words, is_too_large } => undecodable(mut d, mut res, words, is_too_large)? }
+            if res.is_cut && into.len() - before >= res.left {
+                into.truncate(before + res.left)
+                abandon(mut d, mut res)
+                return .More
+            }
+            spend(mut d, mut res, into.len() - before)?
+            if state is .Done {
+                res.is_done = true
+                close_call(d, mut res.open)
+                let_link_go(mut d, mut res)
+                return if into.len() > before { .More } else { .End }
+            }
+            if into.len() > before { return .More }
+        }
+        match read_link(mut res.link) {
+            .Moved(_) => {},
+            .Blocked => match wait_for(mut d, res.link.fd, false, until, res.heeds_client) {
+                .Ready => {},
+                .Late => {
+                    let now = std.sys.Clock.now()
+                    if now < res.until_ns && now < idle_by { return .Late }
+                    broken(mut d, mut res, .TimedOut)?
+                },
+                .Unwanted => {
+                    abandon(mut d, mut res)
+                    fail Left {}
+                },
+            },
+            .Ended => {
+                if !(res.link.framing is .UntilClose) { broken(mut d, mut res, .Closed)? }
+                decode(mut res, [], true, mut into) catch { Undecodable { words, is_too_large } => undecodable(mut d, mut res, words, is_too_large)? }
+                abandon(mut d, mut res)
+                return if into.len() > before { .More } else { .End }
+            },
+            .Failed => broken(mut d, mut res, .Reset)?,
+        }
+    }
+}
+
+priv fn broken(mut d: Desk, mut res: Response, cause: gateway.failure.Cause) needs { Host } fails { Failed } {
+    close_call(d, mut res.open, .Some(gateway.spans.flaw_of(Failed { cause, in_body: true }.as_failure(res.status.to_u64()))))
+    abandon(mut d, mut res)
+    fail Failed { cause, in_body: true }
+}
+
+priv fn undecodable(mut d: Desk, mut res: Response, words: str, is_too_large: bool) needs { Host } fails { Failed } {
+    abandon(mut d, mut res)
+    fail Failed { cause: .Said, peer: gateway.failure.Peer { words: words.clone() }, in_body: true, is_too_large }
+}
+
+/// Counts what was read against the limit.
+priv fn spend(mut d: Desk, mut res: Response, n: u64) needs { Host } fails { Failed } {
+    if n > res.left {
+        abandon(mut d, mut res)
+        fail Failed { cause: .Content, in_body: true, is_too_large: true }
+    }
+    if res.left != std.u64.MAX { res.left -= n }
+}
+
+/// `words` is what zlib and its like say in Node.js.
+pub struct Undecodable {
+    pub words: str,
+    pub is_too_large: bool = false,
+}
+
+/// The most one piece of a body may hold once it is decoded.
+priv const MOST_DECODED: u64 = 1_073_741_824
+/// Brotli is decoded anew with every piece, so that events arrive as they are sent, until so many bytes were read and written
+/// for it. From then on a body waits until it has doubled.
+priv const EAGER_BYTES: u64 = 67_108_864
+
+priv fn decode(mut res: Response, raw: [u8], is_last: bool, mut into: std.bytes.Bytes) fails { Undecodable } {
+    if res.coders.is_empty() {
+        into.push_bytes(raw)
+        return
+    }
+    // One byte more than it may have, and [[spend]] notices.
+    into.push_bytes(decode_piece(mut res.coders, raw, is_last, std.num.min(res.left, MOST_DECODED) + 1)?)
+}
+
+/// Takes all codings off the next piece of a body. After the last one nothing is held back.
+pub fn decode_piece(mut coders: Vec<Coder>, raw: [u8], is_last: bool, most: u64) -> Vec<u8> fails { Undecodable } {
+    let piece: Vec<u8> = raw.to_vec()
+    for i in 0..coders.len() { piece = coders[i].take(piece, is_last, most)? }
+    if piece.len() > MOST_DECODED { fail Undecodable { words: TOO_LARGE, is_too_large: true } }
+    piece
+}
+
+priv fn Coder.take(mut c: Coder, piece: [u8], is_last: bool, most: u64) -> Vec<u8> fails { Undecodable } {
+    let out: Vec<u8> = []
+    match c.coding {
+        .Zstd => {
+            let at: u64 = 0
+            while piece.len() > 0 && out.len() < most {
+                let (used, made) = c.zstd.push_bounded(piece[at..], std.num.min(most - out.len(), 1_048_576u64), mut out) catch {
+                    _ => fail Undecodable { words: if c.zstd.bytes_out() == 0 { "Error: Unknown frame descriptor (code: ZSTD_error_prefix_unknown)" } else { "Error: Data corruption detected (code: ZSTD_error_corruption_detected)" } },
+                }
+                at += used
+                if used == 0 && made == 0 { break }
+            }
+        },
+        .Gzip | .Deflate => c.unpacker.take(piece, most, mut out) catch {
+            gateway.websocket_inflate.Fault.TooLarge => fail Undecodable { words: TOO_LARGE, is_too_large: true },
+            gateway.websocket_inflate.Fault.Invalid(what) => fail Undecodable { words: "Error: $what (code: ${if what == gateway.websocket_inflate.NO_DICTIONARY { "Z_NEED_DICT" } else { "Z_DATA_ERROR" }})" },
+        },
+        .Brotli => {
+            c.held.push_bytes(piece)
+            let n = c.held.len()
+            if n == 0 || (n == c.tried && !is_last) || !(is_last || c.spent < EAGER_BYTES || n >= 2 * c.tried) { return out }
+            c.tried = n
+            let all = unbrotli(c.held, c.given.saturating_add(most), is_last)?
+            c.spent += n + all.len()
+            if all.len() > c.given {
+                out.push_bytes(all.view_of()[c.given..])
+                c.given = all.len()
+            }
+        },
+    }
+    out
+}
+
+priv const TOO_LARGE: str = "RangeError: Array buffer allocation failed"
+
+/// A server that has flushed what it has leaves the stream where an empty last block would end it.
+priv fn unbrotli(input: [u8], most: u64, is_last: bool) -> Vec<u8> fails { Undecodable } {
+    let out: Vec<u8> = []
+    let is_whole = true
+    let _n: u64 = brotli.decompress_into(input, most, mut out) catch {
+        brotli.Error.OutputTooLarge => fail Undecodable { words: TOO_LARGE, is_too_large: true },
+        why => {
+            if is_last && !(why is brotli.Error.Truncated) { fail Undecodable { words: "Error: Decompression failed" } }
+            is_whole = false
+            0
+        },
+    }
+    if is_whole { return out }
+    out = []
+    let ended = std.bytes.Bytes.with_capacity(input.len() + 1)
+    ended.push_bytes(input)
+    ended.push_byte(3)
+    let _ = try brotli.decompress_into(ended, most, mut out)
+    out
+}
+
+/// The whole body.
+pub fn bytes(mut d: Desk, mut res: Response) -> std.bytes.Bytes needs { Host } fails { Failed, Left } {
+    let all = std.bytes.Bytes.new()
+    while !(read_some(mut d, mut res, mut all)? is .End) {}
+    all
+}
+
+/// The whole body as `response.text()` reads it: without a byte order mark, and U+FFFD for what is no UTF-8.
+pub fn text(mut d: Desk, mut res: Response) -> str needs { Host } fails { Failed, Left } {
+    let all = bytes(mut d, mut res)?
+    let from: u64 = if std.bytes.starts_with(all, b"\xef\xbb\xbf") { 3 } else { 0 }
+    std.text.from_utf8_lossy(all.view_of()[from..])
+}
+
+/// One server-sent event.
+pub struct Event {
+    pub name: str = "",
+    pub data: str = "",
+}
+
+/// Reads the next server-sent event into `event`. Comments are passed over.
+pub fn next_event(mut d: Desk, mut res: Response, mut event: Event, within_ms: Option<u64> = .None) -> Piece needs { Host } fails { Failed, Left } {
+    let ahead = std.mem.replace(mut res.ahead, std.bytes.Bytes.new())
+    let from = std.mem.replace(mut res.passed, 0)
+    let seen = from
+    loop {
+        if event_end(ahead, seen) is .Some((end, next)) {
+            let is_event = parse_event(ahead.view_of()[from..end], mut event)
+            from = next
+            seen = next
+            if !is_event { continue }
+            res.ahead = ahead
+            res.passed = from
+            return .More
+        }
+        // Not after every event: a piece that was packed can hold millions.
+        ahead.consume(from)
+        from = 0
+        seen = if ahead.len() > 3 { ahead.len() - 3 } else { 0 }
+        let got = read_some(mut d, mut res, mut ahead, within_ms)?
+        if got is .End && ahead.len() > 0 {
+            let is_event = parse_event(ahead, mut event)
+            if is_event { return .More }
+        }
+        if !(got is .More) {
+            if got is .Late { res.ahead = ahead }
+            return got
+        }
+    }
+}
+
+/// Where the event at the front of `rx` ends and the next one begins.
+priv fn event_end(rx: [u8], from: u64) -> Option<(u64, u64)> {
+    for i in from..rx.len() {
+        if rx[i] == '\n' && i + 1 < rx.len() && rx[i + 1] == '\n' { return .Some((i, i + 2)) }
+        if rx[i] == '\n' && i + 2 < rx.len() && rx[i + 1] == '\r' && rx[i + 2] == '\n' { return .Some((i, i + 3)) }
+    }
+    .None
+}
+
+priv fn parse_event(block: [u8], mut event: Event) -> bool {
+    event.name = ""
+    event.data = ""
+    let has_data = false
+    let at: u64 = 0
+    while at < block.len() {
+        let end = std.bytes.find_byte(block, at, block.len(), '\n')
+        let to = if end > at && block[end - 1] == '\r' { end - 1 } else { end }
+        let line = block[at..to]
+        let value_at: u64 = if line.len() > 5 && line[5] == ' ' { 6 } else { 5 }
+        if std.bytes.starts_with(line, b"data:") {
+            if has_data { event.data.push("\n") }
+            event.data.push(std.text.from_utf8_lossy(line[value_at..]))
+            has_data = true
+        } else if std.bytes.starts_with(line, b"event:") {
+            event.name = std.text.from_utf8_lossy(line[6..]).trim()
+        }
+        at = end + 1
+    }
+    has_data
+}

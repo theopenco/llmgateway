@@ -1,0 +1,258 @@
+/// The log row of a request on the desk, with everything that is counted along with it: `insertLog` (logs.ts) and
+/// `logGatewayClientError` (client-error-log.ts). What stands in the row is made by [[gateway.log_row]].
+namespace gateway.svc_log
+
+/// The fields of [[gateway.log_row.Options]] that say whose request it is.
+pub fn options(d: gateway.desk.Desk, c: gateway.desk.Call, project: gateway.account.Project, key: gateway.account.Key) -> gateway.log_row.Options {
+    let session: Option<str> = if key.session is .Some(s) { .Some(s.id.clone()) } else { .None }
+    gateway.log_row.Options {
+        request_id: "",
+        organization_id: project.organization_id.clone(),
+        project_id: key.project_id.clone(),
+        mode: project.mode.clone(),
+        api_key_id: key.id.clone(),
+        end_user_session_id: session,
+        end_customer_wallet_id: key.end_customer_wallet_id.clone(),
+        used_model: "",
+        used_provider: "",
+        requested_model: "",
+        messages: .List([]),
+        source: gateway.svc_account.header(c, "x-source"),
+        custom_headers: custom_headers(c),
+        debug_mode: d.cfg.keeps_bodies || gateway.svc_account.header(c, "x-debug") is .Some("true"),
+        user_agent: gateway.svc_account.header(c, "user-agent"),
+        trace_id: .Some(c.trace_id.clone()),
+    }
+}
+
+/// `extractCustomHeaders`.
+pub fn custom_headers(c: gateway.desk.Call) -> Vec<gateway.value.Field> {
+    let sent: Vec<(str, str)> = []
+    for header in c.headers { sent.push((header.name.clone(), header.value.clone())) }
+    gateway.log_row.custom_headers(sent)
+}
+
+/// `forwardedCustomHeaders`: those for a request this process makes for the client of `c`. How a model should think is only for
+/// other endpoints to say.
+pub fn forwarded_custom_headers(c: gateway.desk.Call) -> Vec<gateway.desk.Header> {
+    let list: Vec<gateway.desk.Header> = []
+    for field in custom_headers(c) { if field.value is .Text(value) && field.key != "thinking-type" { list.push(gateway.desk.Header { name: "x-llmgateway-${field.key}", value: value.clone() }) } }
+    list
+}
+
+/// `createLogEntry`.
+pub fn create_log_entry(d: gateway.desk.Desk, options: gateway.log_row.Options) -> Vec<gateway.value.Field> {
+    gateway.log_row.create(d.catalogue.logging, d.catalogue.agents, options)
+}
+
+/// `insertLog`, and the request has its row, so that a refusal after it leaves no other. `retains` is
+/// `svc_account.retains`. Without a Redis that takes the row the request fails, as it does in TypeScript.
+pub fn insert_log(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move row: Vec<gateway.value.Field>, retains: bool) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    insert(mut d, move row, retains)?
+    c.is_logged = true
+}
+
+/// The same for a row that belongs to no request of a client, such as one of a classifier.
+pub fn insert(mut d: gateway.desk.Desk, move row: Vec<gateway.value.Field>, retains: bool) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let row = row
+    let rules = gateway.log_row.Rules { retains, is_eu: d.cfg.is_eu }
+    if gateway.log_row.settle(mut row, d.catalogue.logging, rules) is .Some(reason) {
+        let line = gateway.journal.error("Unknown finish reason encountered").text("requestId", gateway.log_row.text_of(row, "requestId")).text("finishReason", reason)
+        gateway.desk.tell(d, line.text("provider", gateway.log_row.text_of(row, "usedProvider")).text("model", gateway.log_row.text_of(row, "usedModel")))
+    }
+    gateway.desk.count(d, gateway.metrics.row(row))
+    add_carrier(mut d, mut row)
+    let given = gateway.log_row.text_of(row, "id")
+    let id = if given.is_empty() { gateway.desk.short_id(mut d) } else { given }
+    let organization_id = gateway.log_row.text_of(row, "organizationId")
+    record_spend(mut d, organization_id, gateway.log_row.organization_cost(row))
+    record_rate_limit_usage(mut d, row, organization_id)
+    let message = gateway.log_row.message(mut row, id, gateway.desk.now_ms(d)).into_str_lossy()
+    let queue = d.cfg.log_queue.clone()
+    let taken: Option<gateway.desk.Reply> = try gateway.desk.lpush(mut d, queue, move message)
+    if taken is .Some(reply) && !(reply is .Error(_)) { return }
+    let why = if taken is .Some(.Error(text)) { text.clone() } else { "Redis is away" }
+    gateway.desk.tell(d, gateway.log_row.lost_line(row, d.cfg.log_queue, why))
+    fail gateway.desk.unexpected(d, why)
+}
+
+/// `db.insert(tables.log).values(fitLogColumns(row))`: stores a row at once, past the queue and all that is counted for it.
+/// For videos no provider took, whose rows say everything themselves.
+pub fn store(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move row: Vec<gateway.value.Field>) needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    put(mut d, move row)?
+    c.is_logged = true
+}
+
+/// The same for a row whose request is over.
+pub fn put(mut d: gateway.desk.Desk, move row: Vec<gateway.value.Field>) needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let row = row
+    if gateway.log_row.text_of(row, "id").is_empty() { gateway.value.set(mut row, "id", .Text(gateway.desk.short_id(mut d))) }
+    gateway.log_row.fit(mut row)
+    let (statement, params) = gateway.log_row.insertion(row)
+    let _ = gateway.desk.execute(mut d, statement, params)?
+}
+
+/// `getAirsideRoutingSnapshot`: what the carrier earns and gives away right now, nothing when nobody can say.
+pub fn get_airside_routing_snapshot(mut d: gateway.desk.Desk, provider: str, model: str) -> gateway.discounts.Snapshot needs { gateway.desk.Host } {
+    let query = if model.is_empty() { gateway.queries.carrier_margin(provider) } else { gateway.queries.carrier_margins(provider, model) }
+    let found: Option<std.json.Doc> = try gateway.desk.rows(mut d, query)
+    if found is .Some(doc) { return gateway.discounts.snapshot(doc.root(), model) }
+    gateway.desk.tell(d, gateway.journal.error("Failed to snapshot Airside routing settings").cause("the database does not answer"))
+    gateway.discounts.Snapshot {}
+}
+
+/// The carrier's terms at the time of the request, for a row that does not have them.
+priv fn add_carrier(mut d: gateway.desk.Desk, mut row: Vec<gateway.value.Field>) needs { gateway.desk.Host } {
+    let provider = gateway.log_row.text_of(row, "usedProvider")
+    if provider.is_empty() || gateway.value.get_in(row, "providerMarginPercent").is_some() { return }
+    let named = gateway.log_row.text_of(row, "usedModel")
+    let model: str = if named.starts_with("$provider/") { named[(provider.len() + 1)..].clone() } else { named }
+    let carrier = get_airside_routing_snapshot(mut d, provider, model)
+    gateway.value.set(mut row, "providerMarginPercent", if carrier.margin_percent is .Some(x) { .Number(x) } else { .Null })
+    gateway.value.set(mut row, "providerDiscountPercent", if carrier.discount_percent is .Some(x) { .Number(x) } else { .Null })
+}
+
+/// `recordSpend`: adds to the counters of the spend caps and notes when the organization last asked for something. For the
+/// paths that bill without a row of their own as well.
+pub fn record_spend(mut d: gateway.desk.Desk, organization_id: str, cost_usd: f64) needs { gateway.desk.Host } {
+    let commands = gateway.spend.record_commands(d.cfg.limits, organization_id, cost_usd, gateway.desk.now_ms(d))
+    let done: Option<Vec<gateway.desk.Reply>> = try gateway.desk.redis_batch(mut d, commands)
+    if done.is_none() { gateway.desk.tell(d, gateway.journal.error("Error recording org spend:").cause(gateway.desk.REDIS_AWAY)) }
+}
+
+/// `recordRateLimitUsage`: counts the tokens against the limits of the provider and of the stored key. A cached answer
+/// used neither.
+priv fn record_rate_limit_usage(mut d: gateway.desk.Desk, row: Vec<gateway.value.Field>, organization_id: str) needs { gateway.desk.Host } {
+    if gateway.value.get_in(row, "cached") is .Some(.Bool(true)) { return }
+    let tokens = gateway.log_row.tokens(row)
+    let provider = gateway.log_row.text_of(row, "usedProvider")
+    let model = gateway.log_row.root_model(gateway.log_row.text_of(row, "usedModel"))
+    if !provider.is_empty() && !gateway.log_row.text_of(row, "usedModel").is_empty() { gateway.svc_keys.record_provider_token_usage(mut d, organization_id, provider, model, tokens) }
+    let key_id = gateway.log_row.text_of(row, "providerKeyId")
+    if !key_id.is_empty() { record_provider_key_usage_by_id(mut d, key_id, tokens, model) }
+}
+
+/// `recordProviderKeyUsageById`: counts a request that a stored key served. `model` may be empty.
+pub fn record_provider_key_usage_by_id(mut d: gateway.desk.Desk, id: str, tokens: f64, model: str) needs { gateway.desk.Host } {
+    try {
+        let rows = gateway.desk.rows(mut d, gateway.queries.provider_key_caps(id))?
+        let .Some(keys) = gateway.credentials.parse_caps(rows.root()) else { return }
+        if !keys.is_empty() { gateway.svc_keys.record_provider_key_usage(mut d, keys[0], tokens, model) }
+    } catch {
+        gateway.desk.Unavailable {} => gateway.desk.tell(d, gateway.journal.error("Error loading provider key rate limits:").cause("the database does not answer")),
+    }
+}
+
+// Refusals
+
+/// `ClientErrorLogOptions`: a request that was refused before it had a row.
+pub struct ClientError {
+    /// `embeddings`, `messages`, …
+    pub api_origin: str,
+    pub message: str,
+    pub cause: str,
+    pub status: u16 = 400,
+    /// Left open it follows from the status, or from why the organization is blocked.
+    pub category: Option<str> = .None,
+    /// The body of the request, as far as anybody has read it.
+    pub body: gateway.value.Value = .Undefined,
+    /// The id of the row and the model a caller asked for, when fallback models were tried.
+    pub chain: Option<(str, str)> = .None,
+}
+
+/// Of the requests of one key that are turned away for their number, so many leave a row per minute.
+priv const SAMPLE_SIZE: i64 = 10
+
+/// `logGatewayClientError`: leaves a row for a request that was refused. Without a valid key there is nobody to show
+/// it to. That a row cannot be written changes nothing about the refusal.
+pub fn log_gateway_client_error(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, error: ClientError) needs { gateway.desk.Host } {
+    try {
+        write_client_error(mut d, mut c, error)?
+    } catch {
+        _ => gateway.desk.tell(d, gateway.journal.warn("Failed to persist gateway client error").text("apiOrigin", error.api_origin).cause("the row could not be written")),
+    }
+}
+
+priv fn write_client_error(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, error: ClientError) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let .Some(token) = gateway.svc_account.parse_api_token(c) else { return }
+    let .Some(key) = gateway.svc_account.find_api_key_by_token(mut d, token)? else { return }
+    let .Some(project) = gateway.svc_account.find_project_by_id(mut d, key.project_id)? else { return }
+    let organization = gateway.svc_account.find_organization_cached_by_id(mut d, project.organization_id)?
+    let retains = if organization is .Some(o) { gateway.svc_account.retains(d, o, key) } else { false }
+    let request_id = request_id_of(mut d, mut c)
+    c.was_read = true
+    if error.status == 429 && !is_within_sample(mut d, key.id) { return }
+    let o = options(d, c, project, key)
+    let model = requested_model(error) ?? "unknown"
+    o.request_id = request_id
+    o.used_model = if error.chain.is_some() { "" } else { model.clone() }
+    o.used_provider = "llmgateway"
+    o.requested_model = if error.chain is .Some(chain) { chain.1.clone() } else { model }
+    o.messages = if retains { messages_of(error) } else { .List([]) }
+    o.api_origin = .Some(error.api_origin.clone())
+    o.debug_mode = false
+    o.raw_request = identity_of(error)
+    let row = create_log_entry(d, o)
+    if error.chain is .Some(chain) { gateway.value.set(mut row, "id", .Text(chain.0.clone())) }
+    let category = error.category.clone()
+    if category.is_none() && organization is .Some(found) { category = blocked_category(found, error) }
+    gateway.log_row.refuse(mut row, error.status, error.message, error.cause, category)
+    gateway.log_row.make_storable(mut row)
+    insert_log(mut d, mut c, move row, retains)?
+}
+
+/// The id of the request, which its answer names from now on.
+pub fn request_id_of(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> str needs { gateway.desk.Host } {
+    for line in c.lines.split("\r\n") {
+        if line.len() > 14 && std.bytes.eq_ignore_ascii_case(line, 0, 14, "x-request-id: ") { return line[14..].clone() }
+    }
+    let sent = (gateway.svc_account.header(c, "x-request-id") ?? "").trim()
+    let id: str = if sent.is_empty() { gateway.desk.short_id(mut d, 40) } else { sent.clone() }
+    c.lines.push("x-request-id: $id\r\n")
+    id
+}
+
+/// `withinRateLimitLogSample`. A count nobody can read lets the row through.
+pub fn is_within_sample(mut d: gateway.desk.Desk, key_id: str) -> bool needs { gateway.desk.Host } {
+    let name = "client_error_log:429:$key_id"
+    let replies: Option<Vec<gateway.desk.Reply>> = try gateway.desk.redis_batch(mut d, [["set", name.clone(), "0", "EX", "60", "NX"], ["incr", name]])
+    if replies is .Some(found) && found.get_view(1) is .Some(.Int(count)) { count <= SAMPLE_SIZE } else { true }
+}
+
+/// Why the organization is blocked, if that is what the request was refused for.
+pub fn blocked_category(o: gateway.account.Organization, error: ClientError) -> Option<str> {
+    let .Some(block) = gateway.account.blocked(o) else { return .None }
+    if block.status != error.status || block.message != error.message { return .None }
+    .Some(if o.status == "deleted" { "account_disabled" } else { "account_review" })
+}
+
+priv fn text_in(value: gateway.value.Value, key: str) -> Option<str> { if gateway.value.text_at(value, key) is .Some(text) { .Some(text.to_owned()) } else { .None } }
+
+priv fn field_of(value: gateway.value.Value, key: str) -> gateway.value.Value { gateway.value.or_undefined(gateway.value.get(value, key)) }
+
+/// `readRequestedModel`.
+priv fn requested_model(error: ClientError) -> Option<str> {
+    if error.api_origin != "realtime" { return text_in(error.body, "model") }
+    let session = field_of(error.body, "session")
+    let transcription = field_of(field_of(field_of(session, "audio"), "input"), "transcription")
+    let own = text_in(session, "model")
+    if own.is_some() { own } else { text_in(transcription, "model") }
+}
+
+/// `readMessages`.
+priv fn messages_of(error: ClientError) -> gateway.value.Value {
+    let is_responses = error.api_origin == "responses"
+    let given = field_of(error.body, if is_responses { "input" } else { "messages" })
+    if given is .List(_) { return given }
+    if is_responses && given is .Text(text) {
+        return .List([.Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .Text(text))])])
+    }
+    .List([])
+}
+
+/// What says who the end user is, in the form of chats.
+priv fn identity_of(error: ClientError) -> gateway.value.Value {
+    if error.api_origin != "messages" { return error.body.clone() }
+    let user = text_in(field_of(error.body, "metadata"), "user_id")
+    .Object([gateway.value.named("user", if user is .Some(id) { .Text(id) } else { .Undefined })])
+}

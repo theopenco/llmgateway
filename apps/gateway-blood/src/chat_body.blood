@@ -4,11 +4,10 @@ namespace gateway.chat_request
 
 /// How TypeScript shapes a request for one mapping, found by `scripts/export/openai.mjs`. The
 /// defaults are OpenAI's.
+@derive(Eq)
 pub struct Traits {
     /// The model's name as sent; empty means the mapping's `external_id`.
     pub model: str = "",
-    /// Whether only streams are asked for this way, and whole answers over another API.
-    pub streams_only: bool = false,
     /// What the roles `developer` and `system` are sent as.
     pub developer_role: str = "developer",
     pub system_role: str = "system",
@@ -16,10 +15,16 @@ pub struct Traits {
     pub drops_empty_parts: bool = false,
     /// Whether `cache_control` stays on text parts.
     pub keeps_cache_markers: bool = false,
+    /// Whether its `ttl` stays as well.
+    pub keeps_cache_times: bool = false,
+    /// Whether the two penalties are left out.
+    pub drops_penalties: bool = false,
     /// Whether an earlier answer without content is sent with an empty one.
     pub fills_answers: bool = false,
     /// Whether the text parts of a tool's answer are joined by line breaks.
     pub joins_result_parts: bool = false,
+    /// Whether the data of a recording is sent as a data URL.
+    pub wraps_audio: bool = false,
     /// Which earlier answers carry `reasoning_content`: `calls` for those with tool calls, `every` for
     /// all, empty to send what the caller sent. `reasoning_filler` stands in for a missing one.
     pub replays_reasoning: str = "",
@@ -33,6 +38,8 @@ pub struct Traits {
     pub cache_key: str = "caller",
     /// The values of `prompt_cache_retention` that are sent.
     pub cache_retentions: Vec<str> = [],
+    /// Whether the caller can say what is cached, by marks and by `prompt_cache_options`.
+    pub explicit_cache: bool = false,
     /// Whether a stream is asked for its token counts.
     pub asks_for_usage: bool = true,
     /// Whether the limit is called `max_completion_tokens`, and the least one accepted.
@@ -41,6 +48,9 @@ pub struct Traits {
     pub fixed_temperature: Option<f64> = .None,
     pub sends_stop: bool = true,
     pub sends_seed: bool = true,
+    pub sends_verbosity: bool = false,
+    /// Whether the provider knows `sensitive_word_check`.
+    pub checks_words: bool = false,
     /// The modes of `tool_choice` sent as asked, and those with `reasoning_effort: "none"`. The others
     /// become `auto`.
     pub choices: Vec<str> = ["auto", "none", "required", "function"],
@@ -51,7 +61,7 @@ pub struct Traits {
     /// What happens to JSON schemas in tools and in `response_format`.
     pub tool_schemas: Rewrite = .Verbatim,
     pub format_schemas: Rewrite = .Verbatim,
-    pub tails: Vec<Tail> = [Tail { key: "", json: "" }],
+    pub tails: Vec<Tail> = [Tail { json: "" }],
 }
 
 /// What becomes of a JSON schema on its way to a provider.
@@ -64,17 +74,40 @@ pub enum Rewrite {
     Undefaulted,
     /// Array rules the provider refuses told in the description instead (`describeRefusedKeywords`).
     Described,
+    /// As it is, but all that a format says besides is left out (Perplexity).
+    Bare,
 }
 
 /// What stands at the end of a body to say how much to think.
+@derive(Eq)
 pub struct Tail {
-    /// The effort asked for, then `+budget` when `reasoning.max_tokens` is set, then `+shaped` for a
-    /// request with tools or a response format, where that differs.
-    pub key: str,
+    /// The effort it is for: any when empty.
+    pub effort: str = "",
+    /// Whether it is only for requests with `reasoning.max_tokens`, and only for those with tools or a response format.
+    pub for_budgets: bool = false,
+    pub for_shaped: bool = false,
     pub json: str,
+    /// What TypeScript says instead of sending such a request.
+    pub refusal: Option<str> = .None,
     /// The thinking budget written after `json`, unless the caller set one. It stays below the limit on
     /// the whole answer.
     pub budget: Option<f64> = .None,
+}
+
+/// Whether a request `tail` is for ends the same way without it. A caller's own budget takes the place of any other.
+pub fn is_covered(tails: Vec<Tail>, tail: Tail) -> bool {
+    for effort in [tail.effort.clone(), ""] {
+        for has_budget in [tail.for_budgets, false] {
+            for is_shaped in [tail.for_shaped, false] {
+                for other in tails {
+                    if other.effort != effort || other.for_budgets != has_budget || other.for_shaped != is_shaped { continue }
+                    let same_budget = if tail.for_budgets { other.budget.is_some() == tail.budget.is_some() } else { other.budget == tail.budget }
+                    return same_budget && other.json == tail.json && other.refusal == tail.refusal
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Reads the `wireTraits` of a mapping.
@@ -84,22 +117,29 @@ pub fn parse_traits(node: std.json.DocNode) -> Traits fails { gateway.catalogue.
     let .Some(found) = node.get("tails") else { fail gateway.catalogue.Invalid { field: "tails" } }
     let fields = found.fields()
     while fields.next(found) is .Some(field) {
+        // The key is the effort, then `+budget`, then `+shaped`.
+        let key = field.key_str()
         tails.push(Tail {
-            key: field.key_str()
+            effort: key[..(key.find("+") catch { std.NotFound { .. } => key.len() })].clone()
+            for_budgets: key.contains("+budget")
+            for_shaped: key.contains("+shaped")
+            refusal: gateway.catalogue.optional_text(field.value, "refusal")?
             json: gateway.catalogue.text(field.value, "json")?
             budget: gateway.catalogue.optional_number(field.value, "budget")?
         })
     }
     Traits {
         tails: move tails
-        streams_only: gateway.catalogue.flag(node, "streamsOnly")?
         model: gateway.catalogue.optional_text(node, "model")? ?? ""
         developer_role: gateway.catalogue.text(node, "developerRole")?
         system_role: gateway.catalogue.text(node, "systemRole")?
         drops_empty_parts: gateway.catalogue.flag(node, "dropsEmptyParts")?
         keeps_cache_markers: gateway.catalogue.flag(node, "keepsCacheMarkers")?
+        keeps_cache_times: gateway.completion.is_truthy(node.get("keepsCacheTimes"))
+        drops_penalties: gateway.completion.is_truthy(node.get("dropsPenalties"))
         fills_answers: gateway.catalogue.flag(node, "fillsAnswers")?
         joins_result_parts: gateway.catalogue.flag(node, "joinsResultParts")?
+        wraps_audio: gateway.completion.is_truthy(node.get("wrapsAudio"))
         replays_reasoning: gateway.catalogue.text(node, "replaysReasoning")?
         reasoning_filler: gateway.catalogue.optional_text(node, "reasoningFiller")?
         drops_reasoning: gateway.catalogue.flag(node, "dropsReasoning")?
@@ -107,12 +147,15 @@ pub fn parse_traits(node: std.json.DocNode) -> Traits fails { gateway.catalogue.
         identifier: gateway.catalogue.text(node, "identifier")?
         cache_key: gateway.catalogue.text(node, "cacheKey")?
         cache_retentions: gateway.catalogue.texts(node, "cacheRetentions")?
+        explicit_cache: gateway.completion.is_truthy(node.get("explicitCache"))
         asks_for_usage: gateway.catalogue.flag(node, "asksForUsage")?
         limits_completion: gateway.catalogue.flag(node, "limitsCompletion")?
         least_max_tokens: gateway.catalogue.optional_number(node, "leastMaxTokens")?
         fixed_temperature: gateway.catalogue.optional_number(node, "fixedTemperature")?
         sends_stop: gateway.catalogue.flag(node, "sendsStop")?
         sends_seed: gateway.catalogue.flag(node, "sendsSeed")?
+        sends_verbosity: gateway.completion.is_truthy(node.get("sendsVerbosity"))
+        checks_words: gateway.completion.is_truthy(node.get("checksWords"))
         choices: gateway.catalogue.texts(node, "choices")?
         quiet_choices: gateway.catalogue.texts(node, "quietChoices")?
         sends_parallel_tool_calls: gateway.catalogue.flag(node, "sendsParallelToolCalls")?
@@ -128,6 +171,7 @@ priv fn parse_rewrite(name: str) -> Rewrite fails { gateway.catalogue.Invalid } 
         "strict" => .Strict,
         "undefaulted" => .Undefaulted,
         "described" => .Described,
+        "bare" => .Bare,
         _ => fail gateway.catalogue.Invalid { field: "toolSchemas" },
     }
 }
@@ -145,6 +189,21 @@ pub struct Sampling {
     pub frequency_penalty: Option<f64> = .None,
     pub presence_penalty: Option<f64> = .None,
 }
+
+/// What some models get whatever the caller asks for, over the APIs that have no traits of their own for it.
+@derive(Copy, Eq)
+pub struct Forced {
+    pub temperature: Option<f64> = .None,
+    pub least_output: f64 = 0.0,
+}
+
+pub fn parse_forced(node: std.json.DocNode) -> Forced fails { gateway.catalogue.Invalid } {
+    Forced { temperature: gateway.catalogue.optional_number(node, "fixedTemperature")?, least_output: gateway.catalogue.optional_number(node, "leastOutput")? ?? 0.0 }
+}
+
+pub fn Forced.heat(forced: Forced, asked: Option<f64>) -> Option<f64> { if forced.temperature.is_some() { forced.temperature } else { asked } }
+
+pub fn Forced.output(forced: Forced, asked: Option<f64>) -> Option<f64> { if asked is .Some(most) { .Some(std.num.max(most, forced.least_output)) } else { .None } }
 
 /// What is left of the caller's sampling parameters: those the mapping does not take are dropped, and
 /// the temperature is lowered to the highest one it takes.
@@ -193,12 +252,11 @@ pub fn sent_max_tokens(req: gateway.types.ChatRequest, mapping: gateway.types.Ma
 /// prints as null: the provider goes by its own default.
 pub fn applied_effort(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> Option<str> {
     let .Some(traits) = mapping.openai else { return .None }
-    let .Some(i) = tail_of(traits, req) else { return .None }
-    let .Some(tail) = traits.tails.get_view(i) else { return .None }
+    let .Some(tail) = tail_of(traits, req, mapping) else { return .None }
     let budgeted = tail.budget is .Some(_)
     // The text of a tail with a budget ends where the number goes.
     let end = if budgeted { "0" } else { "" }
-    let doc = std.json.Doc.parse("{\"\":0${tail.json}$end}") catch { std.json.Bad { .. } => return .None }
+    let doc = std.json.Doc.parse_with("{\"\":0${tail.json}$end}", gateway.completion.STRICT) catch { std.json.Bad { .. } => return .None }
     let body = doc.root()
     let sent: str = ""
     if body.get("reasoning_effort") is .Some(effort) {
@@ -211,7 +269,7 @@ pub fn applied_effort(req: gateway.types.ChatRequest, mapping: gateway.types.Map
         if thinking.get("type") is .Some(kind) && (kind.as_str() ?? "") == "disabled" { return .Some("none") }
         budgeted = budgeted || thinking.get("budget_tokens") is .Some(_)
     }
-    if is_off(body.get("enable_thinking")) { return .Some("none") }
+    if is_off(body.get("enable_thinking")) || (tool_choice_json(req) is .Some(_) && is_quieted(req, traits)) { return .Some("none") }
     if body.get("chat_template_kwargs") is .Some(settings) && settings.is_object() {
         let fields = settings.fields()
         while fields.next(settings) is .Some(field) { if is_off(.Some(field.value)) { return .Some("none") } }
@@ -221,21 +279,10 @@ pub fn applied_effort(req: gateway.types.ChatRequest, mapping: gateway.types.Map
 
 priv fn is_off(node: Option<std.json.DocNode>) -> bool { if node is .Some(value) { !(value.as_bool() ?? true) } else { false } }
 
-/// Whether [[push_body]] writes what TypeScript sends to `route` for `req`. If not, TypeScript serves
-/// it, also when it would refuse the request.
-pub fn takes(req: gateway.types.ChatRequest, route: gateway.types.Route) -> bool {
-    let .Some(traits) = route.mapping.openai else { return false }
-    if traits.streams_only && !req.stream { return false }
-    let mapping = route.mapping
-    if req.response_format_type == "json_object" && !mapping.json_output { return false }
-    if req.response_format_type == "json_schema" && !mapping.json_output_schema { return false }
-    if req.effort is .Some(_) || req.verbosity is .Some(_) { return false }
-    if req.ends_with_assistant && !mapping.takes_prefill { return false }
-    if (req.tools is .Some(_) || req.empty_tools) && !mapping.tools { return false }
-    if tail_of(traits, req) is .None { return false }
-    if traits.tool_schemas is .Strict && req.tools is .Some(tools) && !is_ordinary(tools.json) { return false }
-    if traits.format_schemas is .Strict && req.response_format_json is .Some(format) && !is_ordinary(format) { return false }
-    true
+/// Why TypeScript does not send `req` to such a deployment, if it does not.
+pub fn refusal(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> Option<str> {
+    let traits = mapping.openai?
+    tail_of(traits, req, mapping)?.refusal.clone()
 }
 
 /// Appends the chat completions body for `route`.
@@ -260,13 +307,25 @@ priv fn push_shaped(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, ma
     }
     out.push_str(",\"messages\":")
     let writes_cache = with.cache_mode != "off"
-    push_history(mut out, req, traits, writes_cache)
+    let markers: Markers = if !writes_cache { .Dropped } else if with.forwards_markers { .Whole } else { kept_markers(traits) }
+    push_history(mut out, req, traits, markers)
     out.push_str(if req.stream { ",\"stream\":true" } else { ",\"stream\":false" })
-    if req.tools is .Some(tools) { push_tools_for(mut out, tools, traits, req.reasoning_effort) }
+    let search = gateway.search.sent(req, mapping)
+    if req.tools is .Some(tools) && tools.has_functions { push_tools_for(mut out, tools, traits, search, mapping.search) }
+    push_choice_for(mut out, req, traits)
     if !traits.identifier.is_empty() && with.safety_identifier is .Some(id) { push_member(mut out, traits.identifier, id) }
+    if with.tier is .Some(tier) && mapping.offer.tier_slot is .Early { push_member(mut out, "service_tier", tier) }
     if traits.cache_key == "caller" && writes_cache && with.prompt_cache_key is .Some(key) { push_member(mut out, "prompt_cache_key", key) }
     if writes_cache && req.prompt_cache_retention is .Some(asked) && traits.cache_retentions.contains(asked) {
         push_member(mut out, "prompt_cache_retention", asked)
+    }
+    if traits.explicit_cache {
+        if writes_cache && req.prompt_cache_options_json is .Some(options) {
+            out.push_str(",\"prompt_cache_options\":")
+            out.push_str(options)
+        } else if with.cache_mode != "auto" {
+            out.push_str(",\"prompt_cache_options\":{\"mode\":\"explicit\"}")
+        }
     }
     if req.stream && traits.asks_for_usage { out.push_str(",\"stream_options\":{\"include_usage\":true}") }
     if traits.cache_key == "conversation" && writes_cache {
@@ -277,20 +336,24 @@ priv fn push_shaped(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, ma
         }
     }
     if req.response_format_json is .Some(format) { push_format(mut out, format, req.response_format_type, traits.format_schemas) }
+    if with.tier is .Some(tier) && mapping.offer.tier_slot is .Late { push_member(mut out, "service_tier", tier) }
+    if search is .Some(tool) { push_search(mut out, tool, mapping.search, has_functions(req)) }
     let sampled = sampling(req, mapping)
     let limit = sampled.max_tokens
     if limit is .Some(asked) && traits.least_max_tokens is .Some(least) && asked < least { limit = .Some(least) }
     push_number(mut out, "temperature", if traits.fixed_temperature is .Some(_) { traits.fixed_temperature } else { sampled.temperature })
     push_number(mut out, if traits.limits_completion { "max_completion_tokens" } else { "max_tokens" }, limit)
     push_number(mut out, "top_p", sampled.top_p)
-    push_number(mut out, "frequency_penalty", sampled.frequency_penalty)
-    push_number(mut out, "presence_penalty", sampled.presence_penalty)
+    if !traits.drops_penalties {
+        push_number(mut out, "frequency_penalty", sampled.frequency_penalty)
+        push_number(mut out, "presence_penalty", sampled.presence_penalty)
+    }
     if traits.sends_stop && req.stop_json is .Some(stop) {
         out.push_str(",\"stop\":")
         out.push_str(stop)
     }
     if traits.sends_seed { push_number(mut out, "seed", req.seed) }
-    if tail_of(traits, req) is .Some(at) && traits.tails.get_view(at) is .Some(tail) {
+    if tail_of(traits, req, mapping) is .Some(tail) {
         out.push_str(tail.json)
         if tail.budget is .Some(usual) {
             let budget = req.reasoning_max_tokens ?? usual
@@ -298,30 +361,31 @@ priv fn push_shaped(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, ma
             gateway.js.push_number(mut out, budget)
         }
     }
+    if traits.sends_verbosity && req.verbosity is .Some(asked) { push_member(mut out, "verbosity", asked) }
+    if traits.checks_words && req.sensitive_word_check_json is .Some(check) {
+        out.push_str(",\"sensitive_word_check\":")
+        out.push_str(check)
+    }
+    push_number(mut out, "n", gateway.options.choices_of(req))
     out.push_byte('}')
 }
 
-/// Where in `traits.tails` the ending for this request stands. `None` when TypeScript refuses the
-/// request or the model does not reason.
-priv fn tail_of(traits: Traits, req: gateway.types.ChatRequest) -> Option<u64> {
-    let effort: view str = if req.reasoning_effort is .Some(asked) { asked } else { "" }
-    let plain: Option<u64> = .None
-    let is_shaped = req.tools is .Some(_) || req.response_format_json is .Some(_)
+/// The ending for this request: the one that fits most of what it asks for, the effort before the budget.
+priv fn tail_of(traits: Traits, req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> Option<view Tail> from { traits } {
+    let is_shaped = has_functions(req) || req.response_format_json is .Some(_) || (gateway.search.is_item(mapping.search) && gateway.search.sent(req, mapping) is .Some(_))
+    let best: Option<u64> = .None
+    let most: u64 = 0
     for i in 0..traits.tails.len() {
-        let .Some(tail) = traits.tails.get_view(i) else { continue }
-        if !tail.key.starts_with(effort) { continue }
-        let rest: view str = tail.key[effort.len()..]
-        if req.reasoning_max_tokens is .Some(_) {
-            if !rest.starts_with("+budget") { continue }
-            rest = rest["+budget".len()..]
-        }
-        if rest.is_empty() {
-            plain = .Some(i)
-        } else if is_shaped && rest == "+shaped" {
-            return .Some(i)
+        let tail = traits.tails[i]
+        if !tail.effort.is_empty() && !(req.reasoning_effort is .Some(asked) && asked == tail.effort) { continue }
+        if (tail.for_budgets && req.reasoning_max_tokens is .None) || (tail.for_shaped && !is_shaped) { continue }
+        let fits: u64 = (if tail.effort.is_empty() { 0 } else { 4 }) + (if tail.for_budgets { 2 } else { 0 }) + (if tail.for_shaped { 1 } else { 0 })
+        if best is .None || fits > most {
+            best = .Some(i)
+            most = fits
         }
     }
-    plain
+    traits.tails.get_view(best?)
 }
 
 priv fn push_member(mut out: std.bytes.Bytes, name: str, value: str) {
@@ -352,7 +416,8 @@ pub fn history(req: gateway.types.ChatRequest) -> view str from { req } {
 /// Whether the messages go out as the caller sent them, but for `reasoning_content` in turns with
 /// tool calls.
 priv fn is_copied(req: gateway.types.ChatRequest, traits: Traits) -> bool {
-    if req.has_cache_markers || req.has_extra_content || req.has_reasoning_details || req.has_item_markers { return false }
+    if req.has_cache_markers || req.has_extra_content || req.has_reasoning_details || req.has_item_markers || req.has_result_markers { return false }
+    if req.has_result_images || (traits.wraps_audio && !req.audio_formats.is_empty()) { return false }
     if traits.drops_empty_parts || traits.system_role != "system" || (req.has_developer_turn && traits.developer_role != "developer") { return false }
     if (traits.fills_answers && !req.call_ends.is_empty()) || (traits.joins_result_parts && req.has_result_parts) { return false }
     if req.has_reasoning { return traits.replays_reasoning.is_empty() && !traits.drops_reasoning && !traits.drops_reasoning_content }
@@ -360,19 +425,46 @@ priv fn is_copied(req: gateway.types.ChatRequest, traits: Traits) -> bool {
     traits.replays_reasoning.is_empty()
 }
 
-priv fn push_history(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, traits: Traits, writes_cache: bool) {
+/// What becomes of the caller's `cache_control`.
+@derive(Copy, Eq)
+priv enum Markers {
+    Dropped,
+    /// Sent on texts, without its `ttl`.
+    Bare,
+    /// Sent on texts as it is.
+    Timed,
+    /// Sent on texts as it is, that of a tool's answer on its last text.
+    Whole,
+}
+
+priv fn push_history(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, traits: Traits, markers: Markers) {
     if !is_copied(req, traits) {
-        let doc = std.json.Doc.parse(history(req)) catch { std.json.Bad { .. } => return out.push_str("[]") }
+        let doc = std.json.Doc.parse_with(history(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return out.push_str("[]") }
         let messages = doc.root()
         let items = messages.elems()
         let first = true
+        let lifted: Vec<std.json.DocNode> = []
         out.push_byte('[')
         while items.next(messages) is .Some(message) {
             if message.get("reasoning_details") is .Some(_) && is_silent(message) { continue }
+            let role = text_at(message, "role")
+            if !lifted.is_empty() && role != "tool" && role != "user" {
+                push_lifted_turn(mut out, lifted, mut first)
+                lifted.clear()
+            }
             if !first { out.push_byte(',') }
             first = false
-            push_turn(mut out, message, traits, writes_cache)
+            if role == "tool" && message.get("content") is .Some(content) && gateway.contents.has_image(content) {
+                push_result_without_images(mut out, message, content, traits, markers)
+                lifted.push(message)
+            } else if role == "user" && !lifted.is_empty() {
+                push_turn(mut out, message, traits, markers, lifted)
+                lifted.clear()
+            } else {
+                push_turn(mut out, message, traits, markers)
+            }
         }
+        if !lifted.is_empty() { push_lifted_turn(mut out, lifted, mut first) }
         out.push_byte(']')
         return
     }
@@ -399,9 +491,74 @@ priv fn is_silent(message: std.json.DocNode) -> bool {
     if !content.is_array() { return true }
     let parts = content.elems()
     while parts.next(content) is .Some(part) {
-        if part.get("text") is .Some(node) && !gateway.completion.is_blank(node.as_str_bytes() ?? b"") { return false }
+        let .Some(node) = part.get("text") else { return false }
+        if !gateway.completion.is_blank(node.as_str_bytes() ?? b"") { return false }
     }
     true
+}
+
+/// What the model gets to read of a tool's answer that is a picture and nothing else.
+priv const NOTHING_BUT_IMAGES: str = "The tool returned an image, attached in the next user message."
+
+/// Appends a tool's answer without its pictures, which chat completions take from the user alone
+/// (`liftToolResultImages`).
+priv fn push_result_without_images(mut out: std.bytes.Bytes, message: std.json.DocNode, content: std.json.DocNode, traits: Traits, markers: Markers) {
+    let left = std.bytes.Bytes.new()
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) {
+        if gateway.contents.is_image(part) { continue }
+        // With the picture there is something to say, so an empty text goes before the picture does.
+        if traits.drops_empty_parts && part.get("text") is .Some(text) && text.len() == 0 { continue }
+        left.push_byte(if left.len() == 0 { '[' } else { ',' })
+        left.push_bytes(part.raw_bytes())
+    }
+    let whole = std.bytes.Bytes.with_capacity(left.len() + 256)
+    let first = true
+    let fields = message.fields()
+    whole.push_byte('{')
+    while fields.next(message) is .Some(field) {
+        gateway.completion.push_key(mut whole, field.key(), mut first)
+        if !field.key_eq("content") {
+            whole.push_bytes(field.value.raw_bytes())
+        } else if left.len() > 0 {
+            whole.push_bytes(left.view_of())
+            whole.push_byte(']')
+        } else {
+            gateway.js.push_str(mut whole, NOTHING_BUT_IMAGES)
+        }
+    }
+    whole.push_byte('}')
+    let doc = std.json.Doc.parse_bytes(whole) catch { std.json.Bad { .. } => return out.push_str("{}") }
+    push_turn(mut out, doc.root(), traits, markers)
+}
+
+/// Appends a turn of the user with the pictures of the tools' answers before it.
+priv fn push_lifted_turn(mut out: std.bytes.Bytes, lifted: Vec<std.json.DocNode>, mut first: bool) {
+    out.push_str(if first { "{\"role\":\"user\",\"content\":[" } else { ",{\"role\":\"user\",\"content\":[" })
+    first = false
+    push_lifted(mut out, lifted)
+    out.push_str("]}")
+}
+
+priv fn push_lifted(mut out: std.bytes.Bytes, lifted: Vec<std.json.DocNode>) {
+    let first = true
+    for message in lifted {
+        let label = std.bytes.Bytes.new()
+        label.push_str("Image output of tool call ")
+        label.push_str(if message.get("tool_call_id") is .Some(id) { id.as_str() ?? "" } else { "undefined" })
+        label.push_byte(':')
+        out.push_str(if first { "{\"type\":\"text\",\"text\":" } else { ",{\"type\":\"text\",\"text\":" })
+        first = false
+        gateway.js.push_bytes(mut out, label)
+        out.push_byte('}')
+        let .Some(content) = message.get("content") else { continue }
+        let parts = content.elems()
+        while parts.next(content) is .Some(part) {
+            if !gateway.contents.is_image(part) { continue }
+            out.push_byte(',')
+            out.push_bytes(part.raw_bytes())
+        }
+    }
 }
 
 priv fn text_at(node: std.json.DocNode, key: str) -> str {
@@ -413,7 +570,8 @@ priv fn role_for(role: str, traits: Traits) -> view str from { role, traits } {
 }
 
 /// Appends one message the way this provider wants it.
-priv fn push_turn(mut out: std.bytes.Bytes, message: std.json.DocNode, traits: Traits, writes_cache: bool) {
+/// `lifted` are the tools' answers whose pictures open it.
+priv fn push_turn(mut out: std.bytes.Bytes, message: std.json.DocNode, traits: Traits, markers: Markers, lifted: Vec<std.json.DocNode> = []) {
     let role = text_at(message, "role")
     let is_answer = role == "assistant"
     out.push_str("{\"role\":")
@@ -429,8 +587,10 @@ priv fn push_turn(mut out: std.bytes.Bytes, message: std.json.DocNode, traits: T
             out.push_str("\"\"")
         } else if node.is_array() && role == "tool" && traits.joins_result_parts {
             push_joined(mut out, node)
+        } else if !lifted.is_empty() {
+            push_after_lifted(mut out, lifted, node, traits, markers)
         } else {
-            push_content_for(mut out, node, traits, writes_cache)
+            push_content_for(mut out, node, traits, markers, if markers is .Whole { message.get("tool_result_cache_control") } else { .None })
         }
     }
     for key in ["name", "tool_call_id"] {
@@ -473,30 +633,108 @@ priv fn push_turn(mut out: std.bytes.Bytes, message: std.json.DocNode, traits: T
     out.push_byte('}')
 }
 
+priv fn push_after_lifted(mut out: std.bytes.Bytes, lifted: Vec<std.json.DocNode>, content: std.json.DocNode, traits: Traits, markers: Markers) {
+    out.push_byte('[')
+    push_lifted(mut out, lifted)
+    if content.is_array() {
+        let own = std.bytes.Bytes.with_capacity(content.raw_bytes().len() + 64)
+        push_content_for(mut own, content, traits, markers, .None)
+        if own.len() > 2 {
+            out.push_byte(',')
+            out.push_bytes(own.view_of()[1..(own.len() - 1)])
+        }
+    } else if content.len() > 0 {
+        out.push_str(",{\"type\":\"text\",\"text\":")
+        gateway.completion.push_value(mut out, content)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
 priv fn push_late(mut out: std.bytes.Bytes, content: std.json.DocNode) { push_member(mut out, "content", content.as_str() ?? "") }
 
-priv fn push_content_for(mut out: std.bytes.Bytes, content: std.json.DocNode, traits: Traits, writes_cache: bool) {
-    if !content.is_array() { return gateway.completion.push_value(mut out, content) }
+/// `last` is a marker for the last text.
+priv fn push_content_for(mut out: std.bytes.Bytes, content: std.json.DocNode, traits: Traits, markers: Markers, last: Option<std.json.DocNode>) {
+    if !content.is_array() {
+        if last is .Some(marker) && content.is_str() && content.len() > 0 {
+            out.push_str("[{\"type\":\"text\",\"text\":")
+            gateway.completion.push_value(mut out, content)
+            push_marker(mut out, marker)
+            out.push_str("}]")
+            return
+        }
+        return gateway.completion.push_value(mut out, content)
+    }
+    let texts: u64 = 0
+    if last is .Some(_) {
+        let parts = content.elems()
+        while parts.next(content) is .Some(part) { if part.get("text") is .Some(_) { texts += 1 } }
+    }
     let spoken = false
     if traits.drops_empty_parts {
         let parts = content.elems()
-        while parts.next(content) is .Some(part) { spoken = spoken || (part.get("text") is .Some(text) && text.len() > 0) }
+        while parts.next(content) is .Some(part) { spoken = spoken || !(part.get("text") is .Some(text) && text.len() == 0) }
     }
     out.push_byte('[')
     let first = true
     let parts = content.elems()
     while parts.next(content) is .Some(part) {
-        let .Some(text) = part.get("text") else { continue }
+        let .Some(text) = part.get("text") else {
+            if !first { out.push_byte(',') }
+            first = false
+            push_untexted(mut out, part, traits)
+            continue
+        }
+        texts = texts.saturating_sub(1)
         if spoken && text.len() == 0 { continue }
         out.push_str(if first { "{\"type\":\"text\",\"text\":" } else { ",{\"type\":\"text\",\"text\":" })
         first = false
         gateway.completion.push_value(mut out, text)
-        if traits.keeps_cache_markers && writes_cache && part.get("cache_control") is .Some(_) {
-            out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+        if last is .Some(marker) && texts == 0 {
+            push_marker(mut out, marker)
+        } else if !(markers is .Dropped) && part.get("cache_control") is .Some(marker) {
+            if markers is .Whole | .Timed { push_marker(mut out, marker) } else { out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}") }
+        }
+        // Taken out before for whoever does not know it, see [[gateway.responses.keeps_breakpoints]].
+        if part.get("prompt_cache_breakpoint") is .Some(mark) {
+            out.push_str(",\"prompt_cache_breakpoint\":")
+            out.push_bytes(mark.raw_bytes())
         }
         out.push_byte('}')
     }
     out.push_byte(']')
+}
+
+priv fn kept_markers(traits: Traits) -> Markers { if !traits.keeps_cache_markers { .Dropped } else if traits.keeps_cache_times { .Timed } else { .Bare } }
+
+/// The marker as `chat_request` wrote it down, which let nothing else pass than what TypeScript sends.
+priv fn push_marker(mut out: std.bytes.Bytes, marker: std.json.DocNode) {
+    out.push_str(",\"cache_control\":")
+    out.push_bytes(marker.raw_bytes())
+}
+
+/// Appends a part that is no text.
+priv fn push_untexted(mut out: std.bytes.Bytes, part: std.json.DocNode, traits: Traits) {
+    if traits.wraps_audio && part.get("input_audio") is .Some(recording) && recording.get("data") is .Some(node) {
+        let data = node.as_str_bytes() ?? b""
+        if !is_url(data) {
+            // The schema leaves these two fields, the data first.
+            out.push_str("{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"data:;base64,")
+            out.push_bytes(node.raw_bytes()[1..])
+            out.push_str(",\"format\":")
+            if recording.get("format") is .Some(format) { out.push_bytes(format.raw_bytes()) }
+            out.push_str("}}")
+            return
+        }
+    }
+    out.push_bytes(part.raw_bytes())
+}
+
+priv fn is_url(data: [u8]) -> bool {
+    for scheme in ["data:", "http://", "https://"] {
+        if data.len() >= scheme.len() && gateway.picture.same_letters(data[..scheme.len()], scheme) { return true }
+    }
+    false
 }
 
 /// Appends the texts of `content` that say something as one, a line each.
@@ -534,7 +772,7 @@ priv fn push_calls_for(mut out: std.bytes.Bytes, calls: std.json.DocNode) {
 /// A cache key that stays the same through a conversation: a digest of the system messages it opens
 /// with and the one after them (`deriveConversationCacheKey`).
 priv fn conversation_key(req: gateway.types.ChatRequest, traits: Traits) -> Option<str> {
-    let doc = std.json.Doc.parse(history(req)) catch { std.json.Bad { .. } => return .None }
+    let doc = std.json.Doc.parse_with(history(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return .None }
     let messages = doc.root()
     let opening = std.bytes.Bytes.new()
     let items = messages.elems()
@@ -545,7 +783,7 @@ priv fn conversation_key(req: gateway.types.ChatRequest, traits: Traits) -> Opti
         gateway.js.push_str(mut opening, role_for(role, traits))
         if message.get("content") is .Some(content) {
             opening.push_str(",\"content\":")
-            push_content_for(mut opening, content, traits, true)
+            push_content_for(mut opening, content, traits, kept_markers(traits), .None)
         }
         opening.push_byte('}')
         if role_for(role, traits) != "system" { break }
@@ -560,40 +798,79 @@ priv fn conversation_key(req: gateway.types.ChatRequest, traits: Traits) -> Opti
 // Tools and schemas
 // ---------------------------------------------------------------------------
 
-priv fn push_tools_for(mut out: std.bytes.Bytes, tools: gateway.types.Tools, traits: Traits, effort: Option<str>) {
+priv fn has_functions(req: gateway.types.ChatRequest) -> bool { if req.tools is .Some(tools) { tools.has_functions } else { false } }
+
+priv fn push_tools_for(mut out: std.bytes.Bytes, tools: gateway.types.Tools, traits: Traits, search: Option<view gateway.search.Tool>, shape: gateway.search.Shape) {
     out.push_str(",\"tools\":")
     let json: view str = if tools.completed_json is .Some(completed) { completed } else { tools.json }
-    if traits.tool_schemas is .Verbatim && !tools.has_extensions {
+    if traits.tool_schemas is .Verbatim && !tools.has_extensions && !tools.has_server_tools && !tools.has_search_tool {
         out.push_str(json)
     } else {
         push_rewritten_tools(mut out, json, traits.tool_schemas)
     }
+    if search is .Some(tool) && gateway.search.is_item(shape) {
+        out.truncate(out.len() - 1)
+        out.push_byte(',')
+        gateway.search.push_item(mut out, tool, shape)
+        out.push_byte(']')
+    }
     if traits.sends_parallel_tool_calls && tools.parallel_tool_calls is .Some(value) {
         out.push_str(if value { ",\"parallel_tool_calls\":true" } else { ",\"parallel_tool_calls\":false" })
     }
-    let .Some(choice) = tools.choice_json else { return }
+}
+
+priv fn push_choice_for(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, traits: Traits) {
+    let .Some(choice) = tool_choice_json(req) else { return }
+    let mode = tool_choice_mode(req)
+    // No provider knows this one. What it asks for stands in the search.
+    if mode == "web_search" { return }
     out.push_str(",\"tool_choice\":")
-    let is_quiet = if effort is .Some(asked) { asked == "none" } else { false }
-    if !(if is_quiet { traits.quiet_choices.contains(tools.choice_mode) } else { traits.choices.contains(tools.choice_mode) }) {
+    if !takes_choice(req, traits, mode) {
         out.push_str("\"auto\"")
         return
     }
     out.push_str(choice)
-    if traits.quiets_forced_tools && (tools.choice_mode == "required" || tools.choice_mode == "function") {
-        out.push_str(",\"enable_thinking\":false")
+    if is_quieted(req, traits) { out.push_str(",\"enable_thinking\":false") }
+}
+
+priv fn takes_choice(req: gateway.types.ChatRequest, traits: Traits, mode: str) -> bool {
+    if req.reasoning_effort is .Some("none") { traits.quiet_choices.contains(mode) } else { traits.choices.contains(mode) }
+}
+
+/// Whether thinking is switched off because a tool has to be called.
+priv fn is_quieted(req: gateway.types.ChatRequest, traits: Traits) -> bool {
+    if !traits.quiets_forced_tools || !has_functions(req) { return false }
+    let mode = tool_choice_mode(req)
+    (mode == "required" || mode == "function") && takes_choice(req, traits, mode)
+}
+
+/// What a search adds to a body but for its place among function tools.
+priv fn push_search(mut out: std.bytes.Bytes, tool: gateway.search.Tool, shape: gateway.search.Shape, with_functions: bool) {
+    if !gateway.search.is_item(shape) {
+        gateway.search.push_members(mut out, tool, shape)
+        return
+    }
+    if with_functions { return }
+    out.push_str(",\"tools\":[")
+    gateway.search.push_item(mut out, tool, shape)
+    out.push_byte(']')
+    if tool.forced && shape.choice_json is .Some(choice) {
+        out.push_str(",\"tool_choice\":")
+        out.push_str(choice)
     }
 }
 
 priv fn push_rewritten_tools(mut out: std.bytes.Bytes, json: str, rule: Rewrite) {
-    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return out.push_str(json) }
+    let doc = std.json.Doc.parse_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return out.push_str(json) }
     let tools = doc.root()
     let items = tools.elems()
     let first = true
     out.push_byte('[')
     while items.next(tools) is .Some(tool) {
+        let .Some(function) = tool.get("function") else { continue }
         out.push_str(if first { "{\"type\":\"function\",\"function\":" } else { ",{\"type\":\"function\",\"function\":" })
         first = false
-        if tool.get("function") is .Some(function) { push_named_schema(mut out, function, "parameters", rule) }
+        push_named_schema(mut out, function, "parameters", rule)
         out.push_byte('}')
     }
     out.push_byte(']')
@@ -602,9 +879,20 @@ priv fn push_rewritten_tools(mut out: std.bytes.Bytes, json: str, rule: Rewrite)
 priv fn push_format(mut out: std.bytes.Bytes, format: str, kind: str, rule: Rewrite) {
     out.push_str(",\"response_format\":")
     if rule is .Verbatim || kind != "json_schema" { return out.push_str(format) }
-    let doc = std.json.Doc.parse(format) catch { std.json.Bad { .. } => return out.push_str(format) }
+    let doc = std.json.Doc.parse_with(format, gateway.completion.STRICT) catch { std.json.Bad { .. } => return out.push_str(format) }
     out.push_str("{\"type\":\"json_schema\",\"json_schema\":")
-    if doc.root().get("json_schema") is .Some(named) { push_named_schema(mut out, named, "schema", rule) }
+    if doc.root().get("json_schema") is .Some(named) {
+        if rule is .Bare {
+            out.push_byte('{')
+            if named.get("schema") is .Some(schema) {
+                out.push_str("\"schema\":")
+                gateway.completion.push_value(mut out, schema)
+            }
+            out.push_byte('}')
+        } else {
+            push_named_schema(mut out, named, "schema", rule)
+        }
+    }
     out.push_byte('}')
 }
 
@@ -629,7 +917,7 @@ priv fn push_named_schema(mut out: std.bytes.Bytes, node: std.json.DocNode, key:
 
 priv fn push_schema(mut out: std.bytes.Bytes, node: std.json.DocNode, rule: Rewrite) {
     match rule {
-        .Verbatim => gateway.completion.push_value(mut out, node),
+        .Verbatim | .Bare => gateway.completion.push_value(mut out, node),
         .Strict => push_closed(mut out, node),
         .Undefaulted => push_undefaulted(mut out, node, false),
         .Described => push_described(mut out, node),
@@ -676,8 +964,8 @@ priv fn push_closed(mut out: std.bytes.Bytes, node: std.json.DocNode) {
         gateway.completion.push_key(mut out, field.key(), mut first)
         if kind == "object" && field.key_eq("additionalProperties") {
             out.push_str("false")
-        } else if holds_schemas_by_name(field) && field.value.is_object() {
-            push_members(mut out, field.value, .Strict)
+        } else if holds_schemas_by_name(field) && gateway.completion.is_truthy(.Some(field.value)) {
+            push_named(mut out, field.value)
         } else if field.key_eq("items") || ((field.key_eq("anyOf") || field.key_eq("oneOf") || field.key_eq("allOf")) && field.value.is_array()) {
             push_closed(mut out, field.value)
         } else {
@@ -691,25 +979,31 @@ priv fn push_closed(mut out: std.bytes.Bytes, node: std.json.DocNode) {
     out.push_byte('}')
 }
 
-/// Whether every group of named schemas in this JSON is an object. JavaScript would turn a list or a
-/// text there into one, which [[push_closed]] does not.
-priv fn is_ordinary(json: str) -> bool {
-    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return false }
-    has_ordinary_groups(doc.root())
-}
-
-priv fn has_ordinary_groups(node: std.json.DocNode) -> bool {
-    if node.is_array() {
-        let items = node.elems()
-        while items.next(node) is .Some(item) { if !has_ordinary_groups(item) { return false } }
-    } else if node.is_object() {
-        let fields = node.fields()
-        while fields.next(node) is .Some(field) {
-            if holds_schemas_by_name(field) && !field.value.is_object() && gateway.completion.is_truthy(.Some(field.value)) { return false }
-            if !has_ordinary_groups(field.value) { return false }
+/// A group of named schemas, closed. JavaScript names what stands in a list by its place, and a text is one of letters.
+priv fn push_named(mut out: std.bytes.Bytes, node: std.json.DocNode) {
+    if node.is_object() { return push_members(mut out, node, .Strict) }
+    out.push_byte('{')
+    let at: u64 = 0
+    let items = node.elems()
+    while items.next(node) is .Some(item) {
+        push_place(mut out, mut at)
+        push_closed(mut out, item)
+    }
+    if node.as_str() is .Some(text) {
+        for unit in gateway.halves.units(text) {
+            push_place(mut out, mut at)
+            gateway.value.append_json(mut out, .Text(unit.clone()))
         }
     }
-    true
+    out.push_byte('}')
+}
+
+/// Appends the next number as a key.
+priv fn push_place(mut out: std.bytes.Bytes, mut at: u64) {
+    out.push_str(if at > 0 { ",\"" } else { "\"" })
+    out.push_u64(at)
+    out.push_str("\":")
+    at += 1
 }
 
 /// `is_names` holds for an object whose keys are the names of properties.
@@ -720,7 +1014,8 @@ priv fn push_undefaulted(mut out: std.bytes.Bytes, node: std.json.DocNode, is_na
     let first = true
     let fields = node.fields()
     while fields.next(node) is .Some(field) {
-        if !is_names && field.key_eq("default") { continue }
+        // Setting `__proto__` adds no property in JavaScript.
+        if (!is_names && field.key_eq("default")) || field.key_eq("__proto__") { continue }
         gateway.completion.push_key(mut out, field.key(), mut first)
         push_undefaulted(mut out, field.value, !is_names && field.key_eq("properties"))
     }

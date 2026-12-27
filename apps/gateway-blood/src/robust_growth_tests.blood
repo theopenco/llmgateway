@@ -1,0 +1,383 @@
+/// How the work grows with its input: four times as much may take four times as long, and not sixteen. Clocks are no good for
+/// that on a busy machine, so these run only when they are asked for, by `dev/fuzz.sh`.
+namespace gateway.robust
+
+/// Something that is read, made `size` large.
+priv struct Growth {
+    name: str,
+    /// The smaller of the two sizes.
+    size: u64,
+    run: fn(u64) -> (),
+}
+
+priv fn repeated(text: str, times: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() * times)
+    for _ in 0..times { out.push_str(text) }
+    out
+}
+
+/// `text` as often as wanted, each with another number for `#`.
+priv fn numbered(text: str, times: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let parts = text.split("#")
+    for i in 0..times {
+        for at in 0..parts.len() {
+            if at > 0 { out.push_u64(i) }
+            out.push_str(parts[at])
+        }
+    }
+    out
+}
+
+priv fn framed(before: str, middle: [u8], after: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(before.len() + middle.len() + after.len())
+    out.push_str(before)
+    out.push_bytes(middle)
+    out.push_str(after)
+    out
+}
+
+priv const ROUTE: str = "{\"model\":\"a/b\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}"
+
+/// Feeds a chat stream that has begun in pieces of `step` bytes.
+priv fn flow(all: [u8], step: u64) {
+    let s = gateway.stream.Stream.new("a/b", 5)
+    let out = std.bytes.Bytes.new()
+    let _ = gateway.stream.feed(mut s, chunk_of("\"content\":\"a\""), mut out)
+    let at: u64 = 0
+    let last = gateway.stream.Progress.More
+    while at < all.len() && last is .More | .FirstToken {
+        let end = std.num.min(at + step, all.len())
+        last = gateway.stream.feed(mut s, all[at..end], mut out)
+        out.clear()
+        at = end
+    }
+    if last is .More | .FirstToken { let _ = gateway.stream.end(mut s, mut out) }
+    let _ = gateway.stream.tool_calls(s)
+    let _ = gateway.stream.logged_content(s)
+}
+
+priv fn chunk_of(delta: str) -> str { "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{$delta},\"finish_reason\":null}]}\n\n" }
+
+/// The same stream as the surfaces of the other APIs hear it.
+priv fn worded(all: [u8]) {
+    provide { std.sys.Random.Fixed } {
+        let entropy = gateway.ids.Entropy.new()
+        let messages = gateway.messages_surface.State.new(true, "m")
+        let req: gateway.value.Value = .Object([gateway.value.named("model", .Text("m"))])
+        let responses = gateway.respond_surface.State.new(gateway.respond_surface.About { id: "resp_1", model: "m", project_id: "p", req: req.clone(), input: [], stores: true }, [gateway.respond_stream.Stream.new("resp_1", "m", req, gateway.respond_tools.Registry {}, 1)])
+        let sdk = gateway.aisdk_surface.State.new(true, "m", 3, gateway.aisdk.Built { body: std.bytes.Bytes.new(), warnings: std.bytes.Bytes.from_vec(std.bytes.of_str("[]")), search: .None }, false)
+        let plan = gateway.search_loop.Plan {
+            provider: "first",
+            model: "m",
+            location: .None,
+            streamed: true,
+            tool: gateway.search.Tool {},
+            can_force: true,
+            engine: gateway.web_search.Engine { id: "exa", name: "Exa", price: "0.007", form: .Exa },
+            about: gateway.web_search.About { request_id: "r", organization_id: "o", trace: gateway.trace.Trace { id: "", is_sampled: false } },
+        }
+        let .Some(begun) = gateway.search_loop.State.new(ROUTE, plan) else { return }
+        let looped = begun
+        let _ = looped.first()
+        let at: u64 = 0
+        let news: Vec<gateway.surface.News> = [.Head { status: 200, headers: [] }]
+        while at < all.len() {
+            let end = std.num.min(at + 60_000, all.len())
+            news.push(.Piece(all[at..end]))
+            at = end
+        }
+        news.push(.Whole)
+        for one in news {
+            let out = gateway.surface.Out {}
+            messages.hear(one, mut entropy, mut out)
+            out = gateway.surface.Out {}
+            responses.hear(one, mut entropy, mut out)
+            out = gateway.surface.Out {}
+            sdk.hear(one, mut entropy, mut out)
+            out = gateway.surface.Out {}
+            looped.hear(one, mut out)
+        }
+    }
+}
+
+priv fn worded_events(n: u64) { worded(repeated(chunk_of("\"content\":\"hello\""), n)) }
+
+priv fn worded_calls(n: u64) { worded(numbered(chunk_of("\"tool_calls\":[{\"index\":#,\"id\":\"c#\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]"), n)) }
+
+priv fn worded_notes(n: u64) { worded(numbered(chunk_of("\"content\":\"a\",\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://a.example/#\",\"title\":\"t\"}}]"), n)) }
+
+priv fn worded_details(n: u64) { worded(numbered(chunk_of("\"reasoning\":\"a\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"a\",\"signature\":\"s\",\"index\":#}]"), n)) }
+
+priv fn worded_thought(n: u64) { worded(repeated(chunk_of("\"reasoning\":\"a\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"a thought of some words\",\"index\":0}]"), n)) }
+
+priv fn worded_images(n: u64) { worded(numbered(chunk_of("\"images\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,#\"}}]"), n)) }
+
+priv fn worded_turns(n: u64) { worded(numbered("${chunk_of("\"content\":\"a\"")}${chunk_of("\"reasoning\":\"b\"")}${chunk_of("\"refusal\":\"c\"")}", n)) }
+
+priv fn many_events(n: u64) { flow(repeated(chunk_of("\"content\":\"hello\""), n), 1_000) }
+
+priv fn many_calls(n: u64) { flow(numbered(chunk_of("\"tool_calls\":[{\"index\":#,\"id\":\"c#\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]"), n), 60_000) }
+
+priv fn many_choices(n: u64) { flow(numbered("data: {\"id\":\"c\",\"choices\":[{\"index\":#,\"delta\":{\"content\":\"a\"},\"finish_reason\":null}]}\n\n", n), 60_000) }
+
+/// Pieces for calls that have no id, each for the oldest of them.
+priv fn many_call_pieces(n: u64) {
+    let all = numbered(chunk_of("\"tool_calls\":[{\"index\":#,\"id\":\"c#\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"\"}}]"), n)
+    all.push_bytes(repeated(chunk_of("\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"a\"}}]"), n))
+    flow(all, 60_000)
+}
+
+priv fn many_failed_choices(n: u64) { flow(numbered("data: {\"id\":\"c\",\"choices\":[{\"index\":#,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n", n), 60_000) }
+
+priv fn many_think_tags(n: u64) { flow(repeated(chunk_of("\"content\":\"<think>a</think>\""), n), 1_000) }
+
+priv fn many_notes(n: u64) { flow(numbered(chunk_of("\"content\":\"a\",\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://a.example/#\",\"title\":\"t\"}}]"), n), 60_000) }
+
+priv fn many_details(n: u64) { flow(numbered(chunk_of("\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"a\",\"index\":#}]"), n), 60_000) }
+
+priv fn many_comments(n: u64) { flow(repeated(": ping\n\n", n), 500) }
+
+priv fn many_strays(n: u64) { flow(repeated("event: x\nid: 5\n", n), 500) }
+
+priv fn long_event(n: u64) { flow(framed("data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"", repeated("hello ", n), "\"}}]}\n\n"), 1_000) }
+
+/// Every piece of it could be its last.
+priv fn long_event_of_ends(n: u64) { flow(framed("data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"", repeated("aaaaaaaaaaaaaaa}", n), "\"}}]}\n\n"), 64) }
+
+priv fn long_event_of_objects(n: u64) { flow(framed("data: {\"id\":\"c\",\"x\":[", repeated("{\"a\":[1,2,3,4]}\n", n), "{}]}\n\n"), 64) }
+
+/// A whole answer and what is said of an error.
+priv fn answer(body: [u8]) {
+    let traits = gateway.types.Traits {}
+    if move (try gateway.completion.read(body, traits, 5)) is .Ok(reply) { let _ = gateway.completion.judge(reply, "openai-completions", 200) }
+}
+
+priv fn answer_of_calls(n: u64) { answer(framed("{\"id\":\"c\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"a\",\"tool_calls\":[", numbered("{\"id\":\"c#\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}},", n), "{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"stop\"}]}")) }
+
+priv fn answer_of_keys(n: u64) { answer(framed("{\"id\":\"c\",", numbered("\"k#\":#,", n), "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"a\"},\"finish_reason\":\"stop\"}]}")) }
+
+priv fn answer_of_choices(n: u64) { answer(framed("{\"id\":\"c\",\"choices\":[", repeated("{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"some words of an answer\",\"reasoning\":\"some words of a thought\"},\"finish_reason\":\"stop\"},", n), "{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"a\"},\"finish_reason\":\"stop\"}]}")) }
+
+priv fn answer_of_numbers(n: u64) { answer(framed("{\"id\":\"c\",", numbered("\"#\":#,", n), "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"a\"},\"finish_reason\":\"stop\"}]}")) }
+
+priv fn error_of(body: [u8]) {
+    let failed = gateway.retry.answered(400, "Bad", body, false, b"")
+    let _ = failed.blocks_identifier()
+    let out = std.bytes.Bytes.new()
+    gateway.failure.push_error_details(mut out, failed, true, true)
+    let _ = gateway.account_errors.hide_fields(body, true, gateway.account_errors.excused(body))
+    let _ = gateway.json_error.explain(body)
+}
+
+priv fn error_of_words(n: u64) { error_of(repeated("your account has insufficient credit balance user_id was blocked for policy invalid_api_key content filter ", n)) }
+
+priv fn error_of_objects(n: u64) { error_of(framed("{\"error\":{\"message\":\"no\",\"a\":[", numbered("{\"message\":\"your account # is blocked\",\"code\":\"insufficient_quota\"},", n), "{}]}}")) }
+
+priv fn error_of_spaces(n: u64) { error_of(repeated("user                                                     ", n)) }
+
+/// A request, taken and sent on.
+priv fn ask(body: [u8]) {
+    let _ = gateway.refuse.raw(body)
+    let parsed = gateway.chat_request.parse(body)
+    let .Native(request) = parsed else { return }
+    let _ = gateway.chat_request.context_tokens_estimate(request)
+    let route = gateway.types.Route { model: gateway.types.Model { id: "b", name: "b", family: "b" }, mapping: gateway.types.Mapping { provider_id: "a", external_id: "b" }, provider_id: "a", label: "a/b" }
+    let out = std.bytes.Bytes.new()
+    gateway.wire.push_body(mut out, request, route, gateway.types.Outgoing {})
+}
+
+priv fn ask_messages(n: u64) { ask(framed("{\"model\":\"a/b\",\"messages\":[", repeated("{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"b\"},", n), "{\"role\":\"user\",\"content\":\"a\"}]}")) }
+
+priv fn ask_parts(n: u64) { ask(framed("{\"model\":\"a/b\",\"messages\":[{\"role\":\"user\",\"content\":[", repeated("{\"type\":\"text\",\"text\":\"a\"},", n), "{\"type\":\"text\",\"text\":\"a\"}]}]}")) }
+
+priv fn ask_calls(n: u64) { ask(framed("{\"model\":\"a/b\",\"messages\":[", numbered("{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c#\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c#\",\"content\":\"5\"},", n), "{\"role\":\"user\",\"content\":\"a\"}]}")) }
+
+priv fn ask_tools(n: u64) { ask(framed("{\"model\":\"a/b\",\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"tools\":[", numbered("{\"type\":\"function\",\"function\":{\"name\":\"f#\",\"parameters\":{\"type\":\"object\"}}},", n), "{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}")) }
+
+priv fn ask_keys(n: u64) { ask(framed("{", numbered("\"k#\":#,", n), "\"model\":\"a/b\",\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}")) }
+
+priv fn ask_one_key(n: u64) { ask(framed("{", repeated("\"user\":\"a\",", n), "\"model\":\"a/b\",\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}")) }
+
+priv fn ask_schema(n: u64) { ask(framed("{\"model\":\"a/b\",\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{", numbered("\"p#\":{\"type\":\"string\"},", n), "\"p\":{\"type\":\"string\"}}}}}]}")) }
+
+priv fn ask_wrong(n: u64) { ask(framed("{\"model\":\"a/b\",\"messages\":[", repeated("{\"role\":5},", n), "{\"role\":\"user\",\"content\":5}]}")) }
+
+priv fn ask_halves(n: u64) { ask(framed("{\"model\":\"a/b\",\"messages\":[{\"role\":\"user\",\"content\":\"", repeated("\\ud83d ", n), "\"}]}")) }
+
+priv fn nested(n: u64) {
+    let deep = framed("", repeated("[", n), "")
+    ask(framed("{\"model\":\"a/b\",\"user\":", deep, ""))
+    error_of(deep)
+    let closed = framed("", repeated("{\"a\":", n), "1")
+    closed.push_bytes(repeated("}", n))
+    ask(closed)
+    error_of(closed)
+    answer(closed)
+    let out = std.bytes.Bytes.new()
+    let _ = try gateway.again.push(mut out, closed)
+    let _ = gateway.realtime_voice.read(closed)
+    flow(framed("data: ", closed, "\n\n"), 60_000)
+}
+
+priv fn value_of(body: [u8]) { if move (try gateway.value.parse(body)) is .Ok(value) { let _ = gateway.value.to_json(value) } }
+
+priv fn values_of_keys(n: u64) { value_of(framed("{", numbered("\"k#\":#,", n), "\"a\":1}")) }
+
+priv fn values_of_numbers(n: u64) { value_of(framed("{", numbered("\"#\":#,", n), "\"a\":1}")) }
+
+priv fn values_of_one_key(n: u64) { value_of(framed("{", repeated("\"a\":1,", n), "\"a\":1}")) }
+
+priv fn head_of_customs(n: u64) {
+    let head = framed("POST /v1/chat/completions HTTP/1.1\r\n", numbered("x-llmgateway-#: a\r\n", n), "\r\n")
+    for _ in 0..20 {
+        let _ = gateway.heads.read(head)
+        let _ = gateway.chat.customs_in(head)
+    }
+}
+
+priv fn frame_in_drops(n: u64) {
+    let state = gateway.converse.State {}
+    let events = std.bytes.Bytes.new()
+    let size = 64 * n
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(size.to_u32() + 16)
+    head.push_u32_be(0)
+    head.push_u32_be(0)
+    let _ = gateway.converse.unframe(mut state, head, mut events)
+    let drop = repeated("a", 64)
+    for _ in 0..n { let _ = gateway.converse.unframe(mut state, drop, mut events) }
+}
+
+priv fn packed_in_drops(plain: [u8], coding: str, packed: [u8], step: u64) {
+    let coders = gateway.desk.coders_of(coding)
+    let at: u64 = 0
+    let got: u64 = 0
+    while at < packed.len() {
+        let end = std.num.min(at + step, packed.len())
+        if (try gateway.desk.decode_piece(mut coders, packed[at..end], end == packed.len(), 100_000_000)) is .Ok(piece) { got += piece.len() }
+        at = end
+    }
+    assert got == plain.len()
+}
+
+priv fn gzip_in_drops(n: u64) {
+    let plain = numbered("data: {\"a\":#}\n\n", n)
+    packed_in_drops(plain, "gzip", std.compress.gzip.compress(plain), 64)
+}
+
+priv fn deflate_in_drops(n: u64) {
+    let plain = numbered("data: {\"a\":#}\n\n", n)
+    packed_in_drops(plain, "deflate", std.compress.deflate.deflate_zlib(plain), 64)
+}
+
+priv fn zstd_in_drops(n: u64) {
+    let plain = numbered("data: {\"a\":#}\n\n", n)
+    packed_in_drops(plain, "zstd", std.compress.zstd.compress(plain), 64)
+}
+
+priv fn form_of_parts(n: u64) {
+    let body = framed("", numbered("--b\r\nContent-Disposition: form-data; name=\"a#\"\r\n\r\nx\r\n", n), "--b--\r\n")
+    let _ = try gateway.multipart.read(body, "multipart/form-data; boundary=b")
+}
+
+priv fn frames_of_one(n: u64) {
+    let all = std.bytes.Bytes.new()
+    for i in 0..n { http.ws_encode_frame_into(mut all, i + 1 == n, if i == 0 { 1 } else { 0 }, b"a", .Some([1, 2, 3, 4])) }
+    let reader = gateway.websocket.Reader.new(gateway.websocket.Rules { is_server: true, most_fragments: 0 })
+    let at: u64 = 0
+    while reader.next(all, mut at) is .Some(_) {}
+}
+
+/// Blocks of nothing, each with codes of its own.
+priv fn empty_blocks(n: u64) {
+    // Ten bits each: a last block no, codes as usual, the end of the block.
+    let data = std.bytes.Bytes.new()
+    for _ in 0..n { data.push_bytes([0x02, 0x08, 0x20, 0x80, 0x00]) }
+    data.push_byte(0)
+    let inflater = gateway.websocket_inflate.Inflater.new(true)
+    let got = try gateway.websocket_inflate.message(mut inflater, data, 100)
+    assert got is .Ok(_)
+}
+
+priv fn secrets_in_text(n: u64) {
+    let _ = gateway.svg.pictures_in(repeated("<svg ", n).into_str_lossy())
+    let _ = gateway.svg.pictures_in(repeated("```svg <svg>", n).into_str_lossy())
+}
+
+test "four times as much takes four times as long" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ROBUST_GROWTH") is .None { return }
+        let only = std.sys.Env.var("ROBUST_GROWTH") ?? ""
+        let all: [Growth; 49] = [
+            Growth { name: "worded events", size: 4_000, run: worded_events },
+            Growth { name: "worded calls", size: 2_000, run: worded_calls },
+            Growth { name: "worded notes", size: 2_000, run: worded_notes },
+            Growth { name: "worded details", size: 2_000, run: worded_details },
+            Growth { name: "worded thought", size: 10_000, run: worded_thought },
+            Growth { name: "worded images", size: 2_000, run: worded_images },
+            Growth { name: "answer of choices", size: 20_000, run: answer_of_choices },
+            Growth { name: "worded turns", size: 1_000, run: worded_turns },
+            Growth { name: "events", size: 20_000, run: many_events },
+            Growth { name: "calls", size: 4_000, run: many_calls },
+            Growth { name: "choices", size: 4_000, run: many_choices },
+            Growth { name: "call pieces", size: 4_000, run: many_call_pieces },
+            Growth { name: "failed choices", size: 4_000, run: many_failed_choices },
+            Growth { name: "think tags", size: 10_000, run: many_think_tags },
+            Growth { name: "notes", size: 4_000, run: many_notes },
+            Growth { name: "details", size: 4_000, run: many_details },
+            Growth { name: "comments", size: 50_000, run: many_comments },
+            Growth { name: "strays", size: 50_000, run: many_strays },
+            Growth { name: "long event", size: 100_000, run: long_event },
+            Growth { name: "long event of ends", size: 10_000, run: long_event_of_ends },
+            Growth { name: "long event of objects", size: 10_000, run: long_event_of_objects },
+            Growth { name: "answer of calls", size: 4_000, run: answer_of_calls },
+            Growth { name: "answer of keys", size: 10_000, run: answer_of_keys },
+            Growth { name: "answer of numbers", size: 10_000, run: answer_of_numbers },
+            Growth { name: "error of words", size: 2_000, run: error_of_words },
+            Growth { name: "error of objects", size: 4_000, run: error_of_objects },
+            Growth { name: "error of spaces", size: 4_000, run: error_of_spaces },
+            Growth { name: "messages", size: 5_000, run: ask_messages },
+            Growth { name: "parts", size: 5_000, run: ask_parts },
+            Growth { name: "calls sent", size: 4_000, run: ask_calls },
+            Growth { name: "tools", size: 4_000, run: ask_tools },
+            Growth { name: "keys", size: 10_000, run: ask_keys },
+            Growth { name: "one key", size: 10_000, run: ask_one_key },
+            Growth { name: "schema", size: 5_000, run: ask_schema },
+            Growth { name: "wrong", size: 2_000, run: ask_wrong },
+            Growth { name: "halves", size: 20_000, run: ask_halves },
+            Growth { name: "nested", size: 250_000, run: nested },
+            Growth { name: "values of keys", size: 10_000, run: values_of_keys },
+            Growth { name: "values of numbers", size: 10_000, run: values_of_numbers },
+            Growth { name: "values of one key", size: 10_000, run: values_of_one_key },
+            Growth { name: "custom headers", size: 250, run: head_of_customs },
+            Growth { name: "frame in drops", size: 10_000, run: frame_in_drops },
+            Growth { name: "gzip in drops", size: 10_000, run: gzip_in_drops },
+            Growth { name: "deflate in drops", size: 10_000, run: deflate_in_drops },
+            Growth { name: "zstd in drops", size: 10_000, run: zstd_in_drops },
+            Growth { name: "form", size: 10_000, run: form_of_parts },
+            Growth { name: "fragments", size: 20_000, run: frames_of_one },
+            Growth { name: "empty blocks", size: 20_000, run: empty_blocks },
+            Growth { name: "drawn", size: 10_000, run: secrets_in_text },
+        ]
+        let slow: Vec<str> = []
+        for one in all {
+            if only != "1" && one.name != only { continue }
+            let took: [f64; 2] = [0.0, 0.0]
+            for i in 0u64..2 {
+                // The best of three: other programs run here.
+                let best = std.f64.INFINITY
+                for _ in 0..3 {
+                    let run = one.run
+                    let began = std.sys.Clock.now()
+                    run(one.size * (1 + 3 * i))
+                    best = std.f64.minimum(best, (std.sys.Clock.now() - began).to_f64() / 1_000_000.0)
+                }
+                took[i] = best
+            }
+            std.sys.Stdio.eprintln("${one.name}: ${took[0]} ms, ${took[1]} ms, ${took[1] / took[0]}")
+            if took[1] > 5.0 && took[1] / took[0] > 8.0 { slow.push(one.name.clone()) }
+        }
+        assert std.text.join(slow, ", ") == ""
+    }
+}

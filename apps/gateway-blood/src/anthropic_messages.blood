@@ -3,14 +3,6 @@
 /// comes after it.
 namespace gateway.anthropic
 
-/// Something in the request TypeScript refuses, or that JavaScript would make something odd of.
-@derive(Copy)
-priv struct Foreign {}
-
-/// More calls in a turn, or repeated ids in a conversation with more, are TypeScript's: matching calls
-/// with their results compares all of them with each other.
-priv const MAX_CALLS: u64 = 1000
-
 /// Cache markers Anthropic takes in one request.
 priv const MAX_MARKERS: u64 = 4
 
@@ -22,7 +14,7 @@ priv enum Marker { None, Bare, Minutes, Hour }
 priv enum Role { User, Assistant, System }
 
 @derive(Copy, Eq)
-priv enum Kind { Text, Call, Result, Thinking }
+priv enum Kind { Text, Call, Result, Thinking, Media, Native }
 
 /// One message of the request.
 @derive(Copy)
@@ -44,7 +36,19 @@ priv struct Block {
     from: u64,
     to: u64,
     reminds: bool = false,
+    /// That of a native block stands inside its JSON already.
     marker: Marker = .None,
+    /// Whether an automatic marker may go on it.
+    is_markable: bool = false,
+}
+
+/// A marker on something in the result of a tool, which the client sent as Anthropic's blocks.
+@derive(Copy)
+priv struct Within {
+    /// The block in the plan, and the place in its list.
+    block: u64,
+    item: u64,
+    marker: Marker,
 }
 
 @derive(Copy)
@@ -65,13 +69,14 @@ priv struct Plan {
     system: Vec<Block> = [],
     turns: Vec<Turn> = [],
     blocks: Vec<Block> = [],
+    within: Vec<Within> = [],
     replays_thinking: bool = false,
     /// Markers used up so far.
     markers: u64 = 0,
 }
 
-priv fn marker_on(node: std.json.DocNode) -> Marker {
-    let .Some(marker) = node.get("cache_control") else { return .None }
+priv fn marker_on(node: std.json.DocNode, key: str = "cache_control") -> Marker {
+    let .Some(marker) = node.get(key) else { return .None }
     if !marker.is_object() { return .None }
     if is_text(marker.get("ttl"), "1h") { return .Hour }
     if marker.get("ttl") is .Some(_) { .Minutes } else { .Bare }
@@ -90,13 +95,6 @@ priv fn calls_in(node: std.json.DocNode) -> u64 {
     if node.get("tool_calls") is .Some(calls) { calls.len() } else { 0 }
 }
 
-/// Whether two messages or calls carry the same text under a key each.
-priv fn same_id(a: std.json.DocNode, a_key: str, b: std.json.DocNode, b_key: str) -> bool {
-    let .Some(x) = a.get(a_key) else { return false }
-    let .Some(y) = b.get(b_key) else { return false }
-    std.bytes.eq(x.raw_bytes(), y.raw_bytes())
-}
-
 priv fn is_blank_node(node: Option<std.json.DocNode>) -> bool {
     if node is .Some(value) && value.as_str_bytes() is .Some(text) { gateway.completion.is_blank(text) } else { true }
 }
@@ -106,7 +104,7 @@ priv fn is_silent(node: std.json.DocNode) -> bool {
     let .Some(content) = node.get("content") else { return true }
     if content.is_str() { return is_blank_node(.Some(content)) }
     let parts = content.elems()
-    while parts.next(content) is .Some(part) { if !is_blank_node(part.get("text")) { return false } }
+    while parts.next(content) is .Some(part) { if part.get("text") is .None || !is_blank_node(part.get("text")) { return false } }
     true
 }
 
@@ -115,7 +113,7 @@ priv fn is_silent(node: std.json.DocNode) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Lays out system prompt and messages. `tools` are the caller's markers on them.
-priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, traits: Traits, with: gateway.types.Outgoing) -> Plan fails { Foreign } {
+priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, traits: Traits, with: gateway.types.Outgoing) -> Plan {
     let system: Vec<Message> = []
     let rest: Vec<Message> = []
     let has_late_system = false
@@ -123,10 +121,12 @@ priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, traits: T
     let items = root.elems()
     while items.next(root) is .Some(node) {
         let role = role_of(node)
-        // An answer that says nothing goes, and so does one that brings only reasoning.
-        if role == .Assistant && calls_in(node) == 0 && is_silent(node) && (node.get("reasoning_details") is .Some(_) || !has_items(node)) {
-            is_marked = is_marked || (is_marked_message(node) && replays_reasoning(node, with))
-            continue
+        // An answer that says nothing goes, and so does one that brings only reasoning. Its marker counts if somebody could
+        // take that back.
+        if role == .Assistant && calls_in(node) == 0 && is_silent(node) {
+            let stays = has_native(node) || has_items(node) || replays_reasoning(node, with)
+            if stays && node.get("reasoning_details") is .Some(_) { is_marked = is_marked || is_marked_message(node) }
+            if !stays || node.get("reasoning_details") is .Some(_) { continue }
         }
         is_marked = is_marked || is_marked_message(node)
         let is_result = role == .User && node.get("tool_call_id") is .Some(id) && id.len() > 0
@@ -138,7 +138,7 @@ priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, traits: T
             rest.push(message)
         }
     }
-    let ordered = if has_late_system { order_reminders(rest)? } else { rest }
+    let ordered = if has_late_system { order_reminders(rest) } else { rest }
     let talk: Vec<Message> = []
     for message in ordered {
         if message.role == .System && !traits.takes_late_system {
@@ -161,7 +161,7 @@ priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, traits: T
     }
     plan_system(mut plan, system, traits, pass)
     pass.reserved = plan.markers
-    plan_turns(mut plan, talk, traits, with, mut pass)?
+    plan_turns(mut plan, talk, traits, with, mut pass)
     settle_late_system(mut plan)
     if pass.automatic { mark_last_turns(mut plan, pass) }
     drop_shorter_markers(mut plan)
@@ -172,11 +172,16 @@ priv fn plan_has_marker(tools: Vec<Marker>) -> bool { tools.any({ marker => mark
 
 /// Whether the caller marked any part of the message, even one that is not sent.
 priv fn is_marked_message(node: std.json.DocNode) -> bool {
+    if node.get(RESULT_MARKER) is .Some(_) { return true }
+    if node.get(NATIVE) is .Some(blocks) {
+        let items = blocks.elems()
+        while items.next(blocks) is .Some(block) { if block.get("cache_control") is .Some(_) { return true } }
+    }
     if node.get("content") is .Some(content) { last_marker(content) != .None } else { false }
 }
 
 /// Whether the turn brings reasoning some provider could take back (`isReplayableReasoning`).
-priv fn replays_reasoning(node: std.json.DocNode, with: gateway.types.Outgoing) -> bool {
+pub fn replays_reasoning(node: std.json.DocNode, with: gateway.types.Outgoing) -> bool {
     let .Some(details) = node.get("reasoning_details") else { return false }
     let items = details.elems()
     while items.next(details) is .Some(detail) {
@@ -205,13 +210,13 @@ priv struct Pass {
 }
 
 /// Whether the turn carries the Responses API's list of messages, which keeps a silent one.
-priv fn has_items(node: std.json.DocNode) -> bool {
+pub fn has_items(node: std.json.DocNode) -> bool {
     if node.get("message_items") is .Some(items) { items.len() > 0 } else { false }
 }
 
 /// Moves system messages that interrupt the results of a turn's calls behind all of them
 /// (`orderToolResultReminders`). Only a turn whose results are all there is touched.
-priv fn order_reminders(messages: Vec<Message>) -> Vec<Message> from { messages } fails { Foreign } {
+priv fn order_reminders(messages: Vec<Message>) -> Vec<Message> from { messages } {
     let ordered: Vec<Message> = []
     let index: u64 = 0
     while index < messages.len() {
@@ -220,30 +225,13 @@ priv fn order_reminders(messages: Vec<Message>) -> Vec<Message> from { messages 
         index += 1
         if messages[index - 1].role != .Assistant { continue }
         let .Some(calls) = messages[index - 1].node.get("tool_calls") else { continue }
-        if calls.len() > MAX_CALLS { fail Foreign {} }
-        // Which calls still wait for their result. Calls that share an id wait for the same one.
-        let waits: Vec<bool> = []
-        for _i in 0..calls.len() { waits.push(true) }
-        let waiting = calls.len()
+        let waiting = gateway.tool_ids.Waiting.of(calls)
         let end = index
-        while end < messages.len() && waiting > 0 {
-            if messages[end].role != .System {
-                if !messages[end].is_result { break }
-                let before = waiting
-                let items = calls.elems()
-                let at: u64 = 0
-                while items.next(calls) is .Some(call) {
-                    if waits[at] && same_id(call, "id", messages[end].node, "tool_call_id") {
-                        waits[at] = false
-                        waiting -= 1
-                    }
-                    at += 1
-                }
-                if waiting == before { break }
-            }
+        while end < messages.len() && waiting.left > 0 {
+            if messages[end].role != .System && !(messages[end].is_result && waiting.take(text_at(messages[end].node, "tool_call_id"))) { break }
             end += 1
         }
-        if calls.len() == 0 || waiting > 0 { continue }
+        if calls.len() == 0 || waiting.left > 0 { continue }
         for at in index..end { if messages[at].role != .System { ordered.push(messages[at].clone()) } }
         for at in index..end { if messages[at].role == .System { ordered.push(messages[at].clone()) } }
         index = end
@@ -263,7 +251,7 @@ priv fn own_markers_in(messages: Vec<Message>) -> Own {
     for message in messages {
         let .Some(content) = message.node.get("content") else { continue }
         if message.is_result {
-            count_own(mut own, last_marker(content))
+            count_own(mut own, result_marker(message.node, content))
             continue
         }
         let parts = content.elems()
@@ -290,6 +278,12 @@ priv fn last_marker(content: std.json.DocNode) -> Marker {
         if marker != .None { found = marker }
     }
     found
+}
+
+/// The marker on the result of a tool: the client's own for it, else the last one inside (`getToolResultCacheControl`).
+priv fn result_marker(message: std.json.DocNode, content: std.json.DocNode) -> Marker {
+    let own = marker_on(message, RESULT_MARKER)
+    if own != .None { own } else { last_marker(content) }
 }
 
 /// Whether Anthropic would refuse the text as empty. Wrapped as a reminder even a blank one is not,
@@ -379,28 +373,38 @@ priv const REMINDER_CLOSES: str = "\\n</system-reminder>"
 /// Their length once unescaped.
 priv const REMINDER_LENGTH: u64 = 37
 
-priv fn plan_turns(mut plan: Plan, talk: Vec<Message>, traits: Traits, with: gateway.types.Outgoing, mut pass: Pass) fails { Foreign } {
-    let order = group_results(talk)?
-    let names = name_calls(talk, order)?
-    let named: u64 = 0
-    let answered: Vec<Answered> = []
+priv fn plan_turns(mut plan: Plan, talk: Vec<Message>, traits: Traits, with: gateway.types.Outgoing, mut pass: Pass) {
+    let order = group_results(talk)
+    let names = gateway.tool_ids.Names.over(called_ids(talk))
+    let place: u64 = 0
     for at in order {
         let message = talk[at]
         let from = plan.blocks.len()
-        if message.role == .Assistant { plan_thinking(mut plan, message.node, traits, with) }
+        if message.role == .Assistant {
+            plan_thinking(mut plan, message.node, traits, with)
+            // An answer to go on with is no turn of a loop.
+            if traits.fills_thinking && plan.blocks.len() == from && (calls_in(message.node) > 0 || place + 1 < order.len()) { plan_unsigned(mut plan, message.node) }
+        }
+        place += 1
         let said_from = plan.blocks.len()
+        // What Anthropic found on the web comes before the answer built on it, its search for tools before their calls.
+        if message.role == .Assistant { plan_native(mut plan, message.node, traits, false) }
         if message.node.get("content") is .Some(content) {
             if message.is_result {
-                plan_result(mut plan, message.node, content, names, named, mut answered, mut pass)?
+                plan_result(mut plan, message.node, content, mut names, mut pass)
             } else {
-                plan_content(mut plan, content, message.reminds, traits, mut pass)?
+                plan_content(mut plan, content, message.reminds, traits, mut pass)
             }
         }
+        if message.role == .Assistant { plan_native(mut plan, message.node, traits, true) }
+        // A result is nothing else, whatever it brings along.
+        let is_only_result = message.is_result && message.node.get("content") is .Some(_)
         if message.node.get("tool_calls") is .Some(calls) {
+            names.begin_turn()
             let items = calls.elems()
             while items.next(calls) is .Some(call) {
-                plan_call(mut plan, call, names.get_view(named))?
-                named += 1
+                let id = names.name(gateway.tool_ids.id_of(call))
+                if !is_only_result { plan_call(mut plan, call, id) }
             }
         }
         if plan.blocks.len() == said_from {
@@ -415,7 +419,7 @@ priv fn plan_turns(mut plan: Plan, talk: Vec<Message>, traits: Traits, with: gat
 
 /// The messages in the order they are sent: results of the same call stand side by side within a run
 /// of results.
-priv fn group_results(talk: Vec<Message>) -> Vec<u64> fails { Foreign } {
+priv fn group_results(talk: Vec<Message>) -> Vec<u64> {
     let order: Vec<u64> = Vec.with_capacity(talk.len())
     let at: u64 = 0
     while at < talk.len() {
@@ -426,72 +430,28 @@ priv fn group_results(talk: Vec<Message>) -> Vec<u64> fails { Foreign } {
             at += 1
             continue
         }
-        if end - at > MAX_CALLS { fail Foreign {} }
-        for i in at..end {
-            let is_grouped = false
-            for j in at..i { if same_id(talk[j].node, "tool_call_id", talk[i].node, "tool_call_id") { is_grouped = true } }
-            if is_grouped { continue }
-            for j in i..end { if same_id(talk[j].node, "tool_call_id", talk[i].node, "tool_call_id") { order.push(j) } }
-        }
+        let ids: Vec<str> = Vec.with_capacity(end - at)
+        for i in at..end { ids.push(text_at(talk[i].node, "tool_call_id")) }
+        for place in gateway.tool_ids.grouped(ids) { order.push(at + place) }
         at = end
     }
     order
-}
-
-/// The id a call is sent with, which Anthropic wants to be unique. Both as they are, without quotes.
-priv struct Name {
-    original: str,
-    unique: str,
-}
-
-/// How many results of a call came so far.
-priv struct Answered {
-    id: str,
-    count: u64,
 }
 
 priv fn text_at(node: std.json.DocNode, key: str) -> str {
     if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" }
 }
 
-/// One entry per call in the conversation, or none when every id is unique already.
-priv fn name_calls(talk: Vec<Message>, order: Vec<u64>) -> Vec<Name> fails { Foreign } {
+/// The ids of all calls in the conversation.
+priv fn called_ids(talk: Vec<Message>) -> Vec<str> {
     let ids: Vec<str> = []
-    for at in order {
-        let .Some(calls) = talk[at].node.get("tool_calls") else { continue }
+    for message in talk {
+        let .Some(calls) = message.node.get("tool_calls") else { continue }
         let items = calls.elems()
-        while items.next(calls) is .Some(call) { ids.push(text_at(call, "id")) }
+        while items.next(calls) is .Some(call) { ids.push(gateway.tool_ids.id_of(call)) }
     }
-    let sorted = ids.clone()
-    sorted.sort()
-    let repeats = false
-    let last: Option<str> = .None
-    for id in sorted {
-        if last is .Some(earlier) && earlier == id { repeats = true }
-        last = .Some(id.clone())
-    }
-    if !repeats { return [] }
-    if ids.len() > MAX_CALLS { fail Foreign {} }
-    let names: Vec<Name> = []
-    for at in order {
-        let first = names.len()
-        for next in first..(first + calls_in(talk[at].node)) {
-            let original = ids[next].clone()
-            let earlier: u64 = 0
-            for other in first..next { if ids[other] == original { earlier += 1 } }
-            let unique = if earlier > 0 { "${original}_${earlier + 1}" } else { original.clone() }
-            if is_taken(names, unique) {
-                let counter: u64 = 1
-                while is_taken(names, "${unique}_$counter") { counter += 1 }
-                unique = "${unique}_$counter"
-            }
-            names.push(Name { original: move original, unique: move unique })
-        }
-    }
-    names
+    ids
 }
-
-priv fn is_taken(names: Vec<Name>, id: str) -> bool { names.any({ name => name.unique == id }) }
 
 // ---------------------------------------------------------------------------
 // Blocks
@@ -502,22 +462,35 @@ priv fn push_raw(mut out: std.bytes.Bytes, node: Option<std.json.DocNode>) {
     if node is .Some(value) { out.push_bytes(value.raw_bytes()) } else { out.push_str("null") }
 }
 
-priv fn plan_content(mut plan: Plan, content: std.json.DocNode, reminds: bool, traits: Traits, mut pass: Pass) fails { Foreign } {
+priv fn plan_content(mut plan: Plan, content: std.json.DocNode, reminds: bool, traits: Traits, mut pass: Pass) {
     if content.is_str() {
         if reminds || !is_blank_node(.Some(content)) { plan_text(mut plan, content, .None, reminds, traits, mut pass) }
         return
     }
-    if !content.is_array() {
-        if reminds { fail Foreign {} }
-        return
-    }
     let parts = content.elems()
     while parts.next(content) is .Some(part) {
-        let .Some(text) = part.get("text") else { fail Foreign {} }
-        if !is_text(part.get("type"), "text") { fail Foreign {} }
+        let .Some(text) = part.get("text") else {
+            plan_media(mut plan, part)
+            continue
+        }
         if is_dropped(.Some(text), reminds) { continue }
         plan_text(mut plan, text, if pass.marks { marker_on(part) } else { .None }, reminds, traits, mut pass)
     }
+}
+
+/// Adds a picture or a document. What Anthropic has no form for goes as it came.
+priv fn plan_media(mut plan: Plan, part: std.json.DocNode) {
+    let from = plan.json.len()
+    let kind: Kind = .Media
+    if gateway.contents.is_image(part) {
+        gateway.contents.push_anthropic_image(mut plan.json, part)
+    } else if gateway.contents.is_kind(part, "file") {
+        gateway.contents.push_anthropic_document(mut plan.json, part)
+    } else {
+        let raw = part.raw_bytes()
+        plan.json.push_bytes(raw[..(raw.len() - 1)])
+    }
+    plan.blocks.push(Block { kind, from, to: plan.json.len() })
 }
 
 /// Adds a text with the caller's marker, or with an automatic one if it is long.
@@ -538,43 +511,82 @@ priv fn plan_text(mut plan: Plan, text: std.json.DocNode, own: Marker, reminds: 
     plan.blocks.push(Block { kind: .Text, from, to: plan.json.len(), marker })
 }
 
-priv fn plan_call(mut plan: Plan, call: std.json.DocNode, name: Option<view Name>) fails { Foreign } {
-    let .Some(function) = call.get("function") else { fail Foreign {} }
+priv fn plan_call(mut plan: Plan, call: std.json.DocNode, id: str) {
+    let .Some(function) = call.get("function") else { return }
     let from = plan.json.len()
     plan.json.push_str("{\"type\":\"tool_use\",\"id\":")
-    if name is .Some(entry) { gateway.js.push_str(mut plan.json, entry.unique) } else { push_raw(mut plan.json, call.get("id")) }
+    gateway.js.push_str(mut plan.json, id)
     plan.json.push_str(",\"name\":")
     push_raw(mut plan.json, function.get("name"))
     plan.json.push_str(",\"input\":")
     if is_blank_node(function.get("arguments")) {
         plan.json.push_str("{}")
     } else if function.get("arguments") is .Some(arguments) {
-        // TypeScript answers 400 when they are no JSON object.
-        let doc = std.json.Doc.parse_bytes_with(arguments.as_str_bytes() ?? b"", gateway.completion.STRICT) catch { std.json.Bad { .. } => fail Foreign {} }
-        if !doc.root().is_object() { fail Foreign {} }
-        gateway.completion.push_value(mut plan.json, doc.root())
+        // What is no object is refused before, see [[gateway.tool_ids.refusal]].
+        let _ = try gateway.again.push(mut plan.json, arguments.as_str_bytes() ?? b"")
     }
     plan.blocks.push(Block { kind: .Call, from, to: plan.json.len() })
 }
 
-/// Adds a tool's answer, once for every id its call was sent with.
-priv fn plan_result(mut plan: Plan, message: std.json.DocNode, content: std.json.DocNode, names: Vec<Name>, named: u64, mut answered: Vec<Answered>, mut pass: Pass) fails { Foreign } {
-    if names.len() == 0 {
-        let from = plan.json.len()
-        plan.json.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
-        push_raw(mut plan.json, message.get("tool_call_id"))
-        push_result(mut plan.json, content)?
-        plan.blocks.push(Block { kind: .Result, from, to: plan.json.len() })
-    } else {
-        for id in sent_ids(text_at(message, "tool_call_id"), names, named, mut answered) {
-            let from = plan.json.len()
-            plan.json.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
-            gateway.js.push_str(mut plan.json, id)
-            push_result(mut plan.json, content)?
-            plan.blocks.push(Block { kind: .Result, from, to: plan.json.len() })
+/// Anthropic's own blocks on a message: on an answer calls of tools that ran at the provider with their results, on the
+/// result of a tool all it holds.
+priv const NATIVE: str = "anthropic_native_blocks"
+
+priv const RESULT_MARKER: str = "tool_result_cache_control"
+
+priv fn has_native(node: std.json.DocNode) -> bool { if node.get(NATIVE) is .Some(blocks) { blocks.len() > 0 } else { false } }
+
+/// Adds the blocks a client kept of an earlier answer: those of the tool search, or the others.
+priv fn plan_native(mut plan: Plan, message: std.json.DocNode, traits: Traits, finders: bool) {
+    let .Some(blocks) = message.get(NATIVE) else { return }
+    // Without the tool a fetch from an earlier turn cannot be told again (`withoutWebFetchBlocks`).
+    let fetches: Vec<str> = []
+    if traits.forgets_web_fetch {
+        let each = blocks.elems()
+        while each.next(blocks) is .Some(block) {
+            if text_at(block, "type") == "server_tool_use" && text_at(block, "name") == "web_fetch" { fetches.push(text_at(block, "id")) }
         }
     }
-    let marker: Marker = if pass.marks { last_marker(content) } else { .None }
+    let items = blocks.elems()
+    while items.next(blocks) is .Some(block) {
+        let kind = text_at(block, "type")
+        if is_finder(block) != finders { continue }
+        if traits.forgets_web_fetch && (kind == "web_fetch_tool_result" || fetches.contains(text_at(block, if kind == "server_tool_use" { "id" } else { "tool_use_id" }))) { continue }
+        let from = plan.json.len()
+        let raw = block.raw_bytes()
+        plan.json.push_bytes(raw[..(raw.len() - 1)])
+        plan.blocks.push(Block { kind: .Native, from, to: plan.json.len(), marker: marker_on(block), is_markable: kind == "text" || kind == "tool_result" })
+    }
+}
+
+/// Appends what the result of a tool holds and closes nothing.
+priv fn push_answer(mut plan: Plan, message: std.json.DocNode, content: std.json.DocNode) {
+    if !has_native(message) {
+        push_result(mut plan.json, content)
+        return
+    }
+    let .Some(blocks) = message.get(NATIVE) else { return }
+    plan.json.push_str(",\"content\":")
+    plan.json.push_bytes(blocks.raw_bytes())
+    let items = blocks.elems()
+    let item: u64 = 0
+    while items.next(blocks) is .Some(block) {
+        let marker = marker_on(block)
+        if marker != .None { plan.within.push(Within { block: plan.blocks.len(), item, marker }) }
+        item += 1
+    }
+}
+
+/// Adds a tool's answer, once for every id its call was sent with.
+priv fn plan_result(mut plan: Plan, message: std.json.DocNode, content: std.json.DocNode, mut names: gateway.tool_ids.Names, mut pass: Pass) {
+    for sent in names.answer(text_at(message, "tool_call_id")) {
+        let from = plan.json.len()
+        plan.json.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+        gateway.js.push_str(mut plan.json, sent)
+        push_answer(mut plan, message, content)
+        plan.blocks.push(Block { kind: .Result, from, to: plan.json.len(), is_markable: true })
+    }
+    let marker: Marker = if pass.marks { result_marker(message, content) } else { .None }
     if marker == .None { return }
     if pass.pending > 0 { pass.pending -= 1 }
     if plan.markers >= MAX_MARKERS { return }
@@ -583,35 +595,25 @@ priv fn plan_result(mut plan: Plan, message: std.json.DocNode, content: std.json
     plan.markers += 1
 }
 
-/// The ids a result is sent under. The first result for an id answers every call that had it so far,
-/// a later one the call at its own position.
-priv fn sent_ids(move id: str, names: Vec<Name>, named: u64, mut answered: Vec<Answered>) -> Vec<str> {
-    let seen: u64 = 0
-    let is_known = false
-    for entry in mut answered {
-        if entry.id != id { continue }
-        seen = entry.count
-        entry.count += 1
-        is_known = true
-    }
-    if !is_known { answered.push(Answered { id: id.clone(), count: 1 }) }
-    let ids: Vec<str> = []
-    for at in 0..std.num.min(named, names.len()) { if names[at].original == id { ids.push(names[at].unique.clone()) } }
-    if ids.len() == 0 { ids.push(move id) }
-    if seen == 0 { return ids }
-    [ids[if seen < ids.len() { seen } else { 0 }].clone()]
-}
-
 /// Appends a tool's answer as one string (`getToolResultText` and what is made of it).
-priv fn push_result(mut out: std.bytes.Bytes, content: std.json.DocNode) fails { Foreign } {
+priv fn push_result(mut out: std.bytes.Bytes, content: std.json.DocNode) {
     out.push_str(",\"content\":")
+    if content.is_array() && gateway.contents.has_image(content) {
+        gateway.contents.push_anthropic_result(mut out, content)
+        return
+    }
     if content.is_array() {
         let json = std.bytes.Bytes.with_capacity(256)
         json.push_byte('[')
         let parts = content.elems()
         let first = true
         while parts.next(content) is .Some(part) {
-            if !is_text(part.get("type"), "text") { fail Foreign {} }
+            if part.get("text") is .None {
+                if !first { json.push_byte(',') }
+                first = false
+                json.push_bytes(part.raw_bytes())
+                continue
+            }
             json.push_str(if first { "{\"type\":\"text\",\"text\":" } else { ",{\"type\":\"text\",\"text\":" })
             first = false
             push_raw(mut json, part.get("text"))
@@ -626,7 +628,7 @@ priv fn push_result(mut out: std.bytes.Bytes, content: std.json.DocNode) fails {
         return
     }
     let text = content.as_str_bytes() ?? b""
-    if !is_scalar(text) || !push_scalar(mut out, text)? { push_raw(mut out, .Some(content)) }
+    if !is_scalar(text) || !push_scalar(mut out, text) { push_raw(mut out, .Some(content)) }
 }
 
 /// Whether a text could be a JSON number, boolean or string.
@@ -640,24 +642,25 @@ priv fn is_scalar(text: [u8]) -> bool {
 
 /// Appends such a value the way TypeScript unpacks it: `String(JSON.parse(text))`. False when the
 /// text is no JSON after all.
-priv fn push_scalar(mut out: std.bytes.Bytes, text: [u8]) -> bool fails { Foreign } {
+priv fn push_scalar(mut out: std.bytes.Bytes, text: [u8]) -> bool {
     let doc = std.json.Doc.parse_bytes_with(text, std.json.ParseOptions { surrogates: .Replace }) catch { std.json.Bad { .. } => return false }
     let root = doc.root()
     if root.is_str() {
-        // Half a surrogate pair survives in JavaScript only.
-        let strict = std.json.Doc.parse_bytes_with(text, gateway.completion.STRICT) catch { std.json.Bad { .. } => fail Foreign {} }
-        let value = strict.root().as_str() ?? ""
-        if gateway.completion.is_blank(value) { out.push_str("\"No output\"") } else { gateway.js.push_str(mut out, value) }
+        let from = out.len()
+        let _ = try gateway.again.push(mut out, text)
+        if gateway.completion.is_blank(root.as_str_bytes() ?? b"") {
+            out.truncate(from)
+            out.push_str("\"No output\"")
+        }
         return true
     }
+    if !root.is_number() && !root.is_bool() { return false }
     out.push_byte('"')
     if root.is_number() {
         // Past the largest double there is only infinity.
         if root.as_f64() is .Some(x) { gateway.js.push_number(mut out, x) } else { out.push_str(if root.raw_bytes()[0] == '-' { "-Infinity" } else { "Infinity" }) }
-    } else if root.as_bool() is .Some(value) {
-        out.push_str(if value { "true" } else { "false" })
     } else {
-        fail Foreign {}
+        out.push_str(if root.as_bool() ?? false { "true" } else { "false" })
     }
     out.push_byte('"')
     true
@@ -698,6 +701,7 @@ priv fn is_rejected(detail: std.json.DocNode, with: gateway.types.Outgoing) -> b
 
 /// Adds the thinking an earlier answer opened with, as far as this provider signed it.
 priv fn plan_thinking(mut plan: Plan, message: std.json.DocNode, traits: Traits, with: gateway.types.Outgoing) {
+    if traits.drops_thinking { return }
     let .Some(details) = message.get("reasoning_details") else { return }
     let first = plan.blocks.len()
     let position: u64 = 0
@@ -728,6 +732,17 @@ priv fn plan_thinking(mut plan: Plan, message: std.json.DocNode, traits: Traits,
     }
 }
 
+/// Adds the reasoning of an earlier answer as thinking nobody signed.
+priv fn plan_unsigned(mut plan: Plan, message: std.json.DocNode) {
+    let own = gateway.completion.present(message, "reasoning_content")
+    if own is .None { own = gateway.completion.present(message, "reasoning") }
+    let from = plan.json.len()
+    plan.json.push_str("{\"type\":\"thinking\",\"thinking\":")
+    if own is .Some(node) { gateway.js.push_bytes(mut plan.json, gateway.completion.trimmed(node.as_str_bytes() ?? b"")) } else { plan.json.push_str("\"\"") }
+    plan.json.push_str(",\"signature\":\"\"")
+    plan.blocks.push(Block { kind: .Thinking, from, to: plan.json.len() })
+}
+
 /// The digests of `reasoning_credential:<organization>:<digest>` TypeScript looks up before it replays
 /// thinking, each with the signature it stands for (`stripRejectedAnthropicThinking`). A key whose
 /// value says `"rejected":true` puts the signature into [[gateway.types.Outgoing.rejected_thinking]].
@@ -739,7 +754,7 @@ pub struct ThinkingPin {
 pub fn thinking_pins(req: gateway.types.ChatRequest) -> Vec<ThinkingPin> {
     let pins: Vec<ThinkingPin> = []
     if !req.has_reasoning_details { return pins }
-    let doc = std.json.Doc.parse(req.messages_json) catch { std.json.Bad { .. } => return pins }
+    let doc = std.json.Doc.parse_with(req.messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return pins }
     let root = doc.root()
     let system = std.bytes.Bytes.new()
     system.push_byte('[')
@@ -824,8 +839,14 @@ priv fn mark_turn(mut plan: Plan, turn: u64, marker: Marker, mut used: u64) {
     let at = plan.turns[turn].to
     while at > plan.turns[turn].from {
         at -= 1
-        if plan.blocks[at].kind != .Text && plan.blocks[at].kind != .Result { continue }
+        if plan.blocks[at].kind != .Text && !plan.blocks[at].is_markable { continue }
         if plan.blocks[at].marker == .None {
+            if plan.blocks[at].kind == .Native {
+                let own = std.bytes.Bytes.new()
+                own.push_bytes(plan.json.view_of()[plan.blocks[at].from..plan.blocks[at].to])
+                push_marker(mut own, marker)
+                replace_block(mut plan, at, own)
+            }
             plan.blocks[at].marker = marker
             used += 1
         }
@@ -840,8 +861,19 @@ priv fn drop_shorter_markers(mut plan: Plan) {
     let at = plan.blocks.len()
     while at > 0 {
         at -= 1
+        let dropped: Vec<u64> = []
+        for i in 0..plan.within.len() {
+            let inner = plan.within[plan.within.len() - 1 - i]
+            if inner.block != at { continue }
+            is_behind = is_behind || inner.marker == .Hour
+            if is_behind && inner.marker != .Hour { dropped.push(inner.item) }
+        }
+        if !dropped.is_empty() { unmark_within(mut plan, at, dropped) }
         is_behind = is_behind || plan.blocks[at].marker == .Hour
-        if is_behind && plan.blocks[at].marker != .Hour { plan.blocks[at].marker = .None }
+        if is_behind && plan.blocks[at].marker != .Hour {
+            if plan.blocks[at].kind == .Native && plan.blocks[at].marker != .None { unmark_native(mut plan, at) }
+            plan.blocks[at].marker = .None
+        }
     }
     at = plan.system.len()
     while at > 0 {
@@ -855,6 +887,71 @@ priv fn drop_shorter_markers(mut plan: Plan) {
         is_behind = is_behind || plan.tools[at] == .Hour
         if is_behind && plan.tools[at] != .Hour { plan.tools[at] = .None }
     }
+}
+
+/// Gives a block other JSON, still without its closing brace.
+priv fn replace_block(mut plan: Plan, at: u64, json: std.bytes.Bytes) {
+    plan.blocks[at].from = plan.json.len()
+    plan.json.push_bytes(json)
+    plan.blocks[at].to = plan.json.len()
+}
+
+/// The JSON of a block with its brace, to read it again.
+priv fn whole_block(plan: Plan, at: u64) -> std.bytes.Bytes {
+    let json = std.bytes.Bytes.new()
+    json.push_bytes(plan.json.view_of()[plan.blocks[at].from..plan.blocks[at].to])
+    json.push_byte('}')
+    json
+}
+
+/// Appends an object without its marker and without its closing brace.
+priv fn push_unmarked(mut out: std.bytes.Bytes, node: std.json.DocNode) {
+    out.push_byte('{')
+    let first = true
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        if field.key_eq("cache_control") { continue }
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        out.push_bytes(field.value.raw_bytes())
+    }
+}
+
+priv fn unmark_native(mut plan: Plan, at: u64) {
+    let json = whole_block(plan, at)
+    let doc = std.json.Doc.parse_bytes_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let out = std.bytes.Bytes.new()
+    push_unmarked(mut out, doc.root())
+    replace_block(mut plan, at, out)
+}
+
+/// Takes the markers off some of what the result of a tool holds.
+priv fn unmark_within(mut plan: Plan, at: u64, items: [u64]) {
+    let json = whole_block(plan, at)
+    let doc = std.json.Doc.parse_bytes_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    let fields = doc.root().fields()
+    while fields.next(doc.root()) is .Some(field) {
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if !field.key_eq("content") {
+            out.push_bytes(field.value.raw_bytes())
+            continue
+        }
+        out.push_byte('[')
+        for i in 0..field.value.len() {
+            if i > 0 { out.push_byte(',') }
+            let .Some(item) = field.value.at(i) else { continue }
+            if !items.any({ wanted => wanted == i }) {
+                out.push_bytes(item.raw_bytes())
+                continue
+            }
+            push_unmarked(mut out, item)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    replace_block(mut plan, at, out)
 }
 
 // ---------------------------------------------------------------------------
@@ -880,7 +977,7 @@ priv fn push_block(mut out: std.bytes.Bytes, json: [u8], block: Block) {
     } else {
         out.push_bytes(json[block.from..block.to])
     }
-    push_marker(mut out, block.marker)
+    if block.kind != .Native { push_marker(mut out, block.marker) }
     out.push_byte('}')
 }
 
