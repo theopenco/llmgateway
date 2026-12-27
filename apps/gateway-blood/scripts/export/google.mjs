@@ -45,6 +45,8 @@ const KNOWN = new Set([
 	// Of listings, and without any meaning here.
 	...["apiFormat", "supportsDeveloperRole", "webSearchFormat"],
 	...["webSearchForcedOnly", "reasoningOutput", "quantization"],
+	// Only for the Interactions API, see "What differs" in the README.
+	"midConversationTools",
 	// Read by answers.mjs.
 	"healStreamingJsonOutput",
 	// Judged by options.mjs.
