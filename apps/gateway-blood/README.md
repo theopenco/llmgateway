@@ -140,8 +140,9 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
 - A video that its provider sends compressed goes out in chunks. TypeScript announces the packed length for the unpacked bytes.
 - Stored responses are brought to their bucket four at a time, not 64, so that a slow one does not hold up what else comes after an
   answer. More of them stay in Redis for all of their 30 days then.
-- Buckets are signed for with a service account's file or the machine's own account, not with `external_account` or
-  `impersonated_service_account` files. The machine is asked for an access token every time, not once an hour.
+- Buckets are signed for, and stored responses brought to theirs, with a service account's file or the machine's own account, not with
+  `authorized_user`, `external_account` or `impersonated_service_account` files. For a signature the machine is asked for an access
+  token every time, not once an hour.
 - Spans go to Google over REST, not gRPC. There are none for opening a socket (`tcp.connect`), and keys and signatures in the query of an address are
   blotted out, which TypeScript sends as they are. A service account's file or the machine's own account pays for them, no other kind of credentials.
 - Errors in the process log have no stack. Many warnings of endpoints other than chats and messages still have words of their own. `LOG_PRETTY` does nothing: lines are always JSON.

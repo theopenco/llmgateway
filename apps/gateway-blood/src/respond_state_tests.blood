@@ -233,7 +233,7 @@ priv fn came(word: gateway.respond_storage.Came, done: str) -> gateway.value.Val
 
 priv fn is_summary(item: gateway.value.Value) -> bool { gateway.value.says(item, "type", "compaction") }
 
-priv fn play(mut d: gateway.desk.Desk, op: str, args: gateway.value.Value) -> gateway.value.Value needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.respond_storage.Lost } {
+priv fn play(mut d: gateway.desk.Desk, op: str, args: gateway.value.Value) -> gateway.value.Value needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left, gateway.respond_storage.Lost } {
     let id = text(args, "id")
     match op {
         "store" => .Bool(gateway.respond_state.store(mut d, PROJECT, stored_of(field(args, "data")), if gateway.value.get(args, "compaction") is .Some(_) { is_summary } else { gateway.respond_state.all_made })),
@@ -295,7 +295,7 @@ priv fn drive(w: gateway.desk.World, steps: std.json.DocNode) -> Vec<str> needs 
     while next.next(steps) is .Some(step) {
         let given: gateway.value.Value = gateway.value.parse(expand(gateway.completion_tests.text(step, "args"), gateway.desk.now_ms(d))) catch { std.json.Bad { .. } => .Null }
         let result: gateway.value.Value = play(mut d, gateway.completion_tests.text(step, "op"), given) catch {
-            gateway.auth.Refusal { .. } | gateway.respond_storage.Lost { .. } => .Object([gateway.value.named("thrown", .Bool(true))]),
+            gateway.auth.Refusal { .. } | gateway.desk.Left {} | gateway.respond_storage.Lost { .. } => .Object([gateway.value.named("thrown", .Bool(true))]),
         }
         results.push(gateway.value.to_json(result).into_str_lossy())
     }

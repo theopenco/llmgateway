@@ -125,7 +125,7 @@ priv fn ask(mut d: gateway.desk.Desk, method: str, url: str, body: [u8], ms: u64
         Lost { why } => fail Lost { why },
         gateway.gcs_sign.Unsigned { why } => fail Lost { why: "Cloud Storage request failed ($why)" },
         gateway.desk.Left {} => fail Lost { why: "Cloud Storage request failed (no response)" },
-        gateway.desk.Failed { .. } => fail Lost { why: "Cloud Storage request failed (no response)" },
+        gateway.desk.Failed { cause, .. } => fail Lost { why: if cause is .TimedOut { "Cloud Storage request timed out" } else { "Cloud Storage request failed (no response)" } },
     }
 }
 
@@ -169,7 +169,13 @@ priv fn Uploads.takes(mut u: Uploads, move upload: Upload, size: u64) -> (bool, 
     (true, true)
 }
 
-/// Uploads until nothing waits.
+/// An upload is over, one way or another.
+pub fn Uploads.settle(mut u: Uploads, size: u64) {
+    u.count -= 1
+    u.bytes -= size
+}
+
+/// Uploads until nothing waits. A trap ends one upload: see `World.recover`, which has another thread go on.
 pub fn work(mut d: gateway.desk.Desk) needs { gateway.desk.Host } {
     loop {
         let next: Option<Upload> = d.world.uploads.with { mut u =>
@@ -178,7 +184,11 @@ pub fn work(mut d: gateway.desk.Desk) needs { gateway.desk.Host } {
             next
         }
         let .Some(upload) = next else { return }
+        let size = upload.data.len()
+        gateway.desk.uploads_now(d, .Some(size))
         send(mut d, upload)
+        gateway.desk.uploads_now(d, .None)
+        d.world.uploads.with { mut u => u.settle(size) }
     }
 }
 
@@ -195,11 +205,6 @@ priv fn send(mut d: gateway.desk.Desk, upload: Upload) needs { gateway.desk.Host
             },
         }
         if trouble is .None { break }
-    }
-    let size = upload.data.len()
-    d.world.uploads.with { mut u =>
-        u.count -= 1
-        u.bytes -= size
     }
     count(d, "write", if trouble is .None { "ok" } else { "error" })
     if trouble is .Some(why) {

@@ -132,6 +132,8 @@ priv struct Held {
     passengers: u64 = 0,
     /// Its client is slow, and whose client that is, see `desk_slow`.
     slow: Option<str> = .None,
+    /// The bytes of the stored response it brings to a bucket.
+    uploading: Option<u64> = .None,
 }
 
 /// A scan nobody but log rows waits for, see [[gateway.media_safety]].
@@ -781,6 +783,11 @@ priv fn recover(w: World, seat: u64) needs { Host } {
             let _ = w.later.send(.Redis([command.clone()]))
         }
     }
+    if held.uploading is .Some(size) {
+        w.uploads.with { mut u => u.settle(size) }
+        w.begin()
+        let _ = w.later.send(.Uploads)
+    }
     if held.transaction is .Some(open) { w.take_back(open) }
     if held.asking is .Some(key) { answer_waiting(w, key, .None) }
     if held.helping is .Some((batch, at)) {
@@ -950,6 +957,9 @@ priv fn next_ask(mut d: Desk) -> u64 {
 }
 
 // Work for later
+
+/// What this thread uploads from now on, for when a trap ends it.
+pub fn uploads_now(d: Desk, size: Option<u64>) { hold(d) { mut h => h.uploading = size } }
 
 /// Leaves `job` to another thread. It goes on after the answer, and the process does not end before it.
 pub fn later(d: Desk, move job: gateway.later.Job) {

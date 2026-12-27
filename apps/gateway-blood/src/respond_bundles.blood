@@ -2,7 +2,7 @@
 /// key, so that its time there can end early without touching items that other responses share.
 namespace gateway.respond_state
 
-priv struct Bundle {
+pub struct Bundle {
     stored_ms: f64,
     /// The fields of a record that are no references.
     meta: gateway.value.Value,
@@ -109,6 +109,39 @@ priv fn read_bundle(mut d: gateway.desk.Desk, project_id: str, response_id: str)
     .Some(bundle)
 }
 
+/// What came of [[read_bundle]] on another thread.
+pub enum Fetched {
+    Here(Option<Bundle>),
+    /// The bucket cannot tell.
+    Unsure,
+    Lost(str),
+}
+
+pub fn fetched(mut d: gateway.desk.Desk, project_id: str, response_id: str) -> Fetched needs { gateway.desk.Host } {
+    .Here(read_bundle(mut d, project_id, response_id) catch {
+        gateway.auth.Refusal { .. } => return .Unsure,
+        gateway.respond_storage.Lost { what } => return .Lost(what),
+    })
+}
+
+/// Bundles that are read at the same time.
+priv const AT_ONCE: u64 = 8
+
+/// [[read_bundle]] for a few at the same time, in their order.
+priv fn read_bundles(mut d: gateway.desk.Desk, project_id: str, ids: [str]) -> Vec<Fetched> needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    if ids.len() == 1 { return [fetched(mut d, project_id, ids[0])] }
+    let tasks: Vec<gateway.tasks.Task> = Vec.with_capacity(ids.len())
+    for id in ids { tasks.push(.Bundle { project_id: project_id.clone(), response_id: id.clone() }) }
+    let out: Vec<Fetched> = Vec.with_capacity(ids.len())
+    for answer in move gateway.desk.all_of(mut d, move tasks)? {
+        match move answer {
+            .Bundled(found) => out.push(found),
+            _ => out.push(.Lost("a thread broke off")),
+        }
+    }
+    out
+}
+
 /// Puts what the bucket had into Redis, and answers whether the response still exists.
 priv fn warm(mut d: gateway.desk.Desk, project_id: str, response_id: str, bundle: Bundle, data: [u8], seconds: u64) -> bool
     needs { gateway.desk.Host }
@@ -173,7 +206,7 @@ priv fn remove_copies(mut d: gateway.desk.Desk, project_id: str, response_id: st
 /// conversation with a hole, and nobody would know.
 priv fn bundled_items(mut d: gateway.desk.Desk, project_id: str, items: Vec<gateway.value.Value>) -> Map<str, gateway.value.Value>
     needs { gateway.desk.Host }
-    fails { gateway.auth.Refusal, gateway.respond_storage.Lost }
+    fails { gateway.auth.Refusal, gateway.desk.Left, gateway.respond_storage.Lost }
 {
     let found = Map.new<str, gateway.value.Value>()
     let known = gateway.places.Places {}
@@ -193,32 +226,39 @@ priv fn bundled_items(mut d: gateway.desk.Desk, project_id: str, items: Vec<gate
             fail gateway.respond_archive.refusal()
         },
     }
-    // The items that are wanted of each bundle, in the order of the references.
+    // Which items are wanted of which bundle, in the order of the references.
     let places = gateway.places.Places {}
-    let wanted: Vec<(str, Vec<str>)> = []
+    let bundles: Vec<str> = []
+    let wanted: Vec<Vec<str>> = []
     for at in 0..ids.len() {
         let owner = mark_at(owners, at)
         if owner.is_empty() { continue }
         if places.find(owner) is .Some(place) {
-            wanted[place].1.push(ids[at].clone())
+            wanted[place].push(ids[at].clone())
         } else {
             places.put(owner.clone(), wanted.len())
-            wanted.push((owner, [ids[at].clone()]))
+            bundles.push(owner)
+            wanted.push([ids[at].clone()])
         }
     }
-    for (owner, names) in wanted {
-        let bundle: Option<Bundle> = read_bundle(mut d, project_id, owner) catch {
-            why => {
-                // A conversation may have a copy of its own of the same items.
-                let .Some(copies) = standalone(mut d, project_id, names) else { fail why }
-                for at in 0..names.len() { found.insert(names[at].clone(), copies[at].clone()) }
-                continue
-            },
-        }
-        let .Some(whole) = bundle else { continue }
-        for at in 0..whole.output.len() {
-            if !(whole.made.get(at) ?? false) { continue }
-            if own_id(whole.output[at]) is .Some(id) && names.contains(id) { found.insert(id, whole.output[at].clone()) }
+    let place: u64 = 0
+    while place < bundles.len() {
+        for got in move read_bundles(mut d, project_id, bundles.view_of()[place..std.num.min(place + AT_ONCE, bundles.len())])? {
+            let names = wanted[place].clone()
+            place += 1
+            if got is .Here(.Some(whole)) {
+                for at in 0..whole.output.len() {
+                    if !(whole.made.get(at) ?? false) { continue }
+                    if own_id(whole.output[at]) is .Some(id) && names.contains(id) { found.insert(id, whole.output[at].clone()) }
+                }
+            }
+            if got is .Here(_) { continue }
+            // A conversation may have a copy of its own of the same items.
+            let .Some(copies) = standalone(mut d, project_id, names) else {
+                if got is .Lost(what) { fail gateway.respond_storage.Lost { what: what.clone() } }
+                fail gateway.respond_archive.refusal()
+            }
+            for at in 0..names.len() { found.insert(names[at].clone(), copies[at].clone()) }
         }
     }
     found

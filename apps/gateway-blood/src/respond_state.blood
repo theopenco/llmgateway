@@ -170,7 +170,7 @@ priv fn referred(mut d: gateway.desk.Desk, project_id: str, item_id: str, looks_
 /// Puts the stored items in the place of references to them. What cannot be found is left out.
 pub fn resolve(mut d: gateway.desk.Desk, project_id: str, move items: Vec<gateway.value.Value>, looks_back: bool = true) -> Vec<gateway.value.Value>
     needs { gateway.desk.Host }
-    fails { gateway.auth.Refusal, gateway.respond_storage.Lost }
+    fails { gateway.auth.Refusal, gateway.desk.Left, gateway.respond_storage.Lost }
 {
     if !items.any({ item => is_reference(item) }) { return items }
     let bundled = if gateway.respond_archive.is_configured(d) { bundled_items(mut d, project_id, items)? } else { Map.new<str, gateway.value.Value>() }

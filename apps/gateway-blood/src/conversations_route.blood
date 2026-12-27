@@ -100,7 +100,7 @@ priv fn read_body(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, rules: str
 /// The items of a body. References are looked up in the storage only, these endpoints never read the log.
 priv fn items_of(mut d: gateway.desk.Desk, project_id: str, body: gateway.value.Value) -> Vec<gateway.value.Value>
     needs { gateway.desk.Host }
-    fails { gateway.auth.Refusal, gateway.respond_storage.Lost }
+    fails { gateway.auth.Refusal, gateway.desk.Left, gateway.respond_storage.Lost }
 {
     gateway.respond_state.resolve(mut d, project_id, gateway.respond_state.list_at(body, "items"), false)?
 }

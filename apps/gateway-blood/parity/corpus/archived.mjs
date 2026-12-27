@@ -548,6 +548,52 @@ for (const [name, [first, objects, faults]] of Object.entries(REFERENCES)) {
 		body: { items: references },
 	});
 }
+/** Items of `count` responses, each of them kept by itself. The last one is nowhere. */
+const several = (count) => {
+	const numbers = Array.from({ length: count }, (_, n) => n);
+	const one = (n) => ({
+		...ANSWER,
+		id: `msg_${n}`,
+		content: [{ type: "output_text", text: `${n}`, annotations: [] }],
+	});
+	return {
+		first: async (storage) => {
+			for (const n of numbers) {
+				await storage.set(
+					`responses:gen-in:${PROJECT}:msg_${n}`,
+					`resp_${n}`,
+					"EX",
+					TTL,
+				);
+			}
+		},
+		objects: Object.fromEntries(
+			numbers
+				.slice(0, -1)
+				.map((n) => [
+					`resp_${n}`,
+					() => made({ output: [one(n)], generated: [true] }),
+				]),
+		),
+		input: [
+			SAID,
+			...numbers.map((n) => ({ type: "item_reference", id: `msg_${n}` })),
+		],
+	};
+};
+for (const count of [3, 12]) {
+	const { first, objects, input } = several(count);
+	call(
+		`archived/reference/of-${count}`,
+		asking({ input }, first, true, { upstream: withBucket(objects) }),
+	);
+	call(
+		`archived/reference/of-${count}-away`,
+		asking({ input }, first, true, {
+			upstream: withBucket(objects, { read: 503 }),
+		}),
+	);
+}
 call(
 	"archived/reference/off",
 	asking({ input: references }, [near(), named], false),

@@ -17,6 +17,8 @@ pub enum Task {
     Call(gateway.desk.Request),
     /// Has the moderation service look at pictures or videos.
     Scan(gateway.media_safety.Ask),
+    /// Reads a stored response with all of its items.
+    Bundle { project_id: str, response_id: str },
 }
 
 pub enum Answer {
@@ -27,6 +29,7 @@ pub enum Answer {
     Picture(gateway.contents_fetch.Outcome),
     Called(Reply),
     Scanned(gateway.media_safety.Outcome),
+    Bundled(gateway.respond_state.Fetched),
     /// A trap ended it, or nobody wanted it any more.
     Lost,
 }
@@ -58,5 +61,6 @@ pub fn run(mut d: gateway.desk.Desk, task: Task) -> Answer needs { gateway.desk.
         .Picture(job) => .Picture(gateway.contents_fetch.run(mut d, job)?),
         .Call(request) => .Called(call(mut d, request.clone())?),
         .Scan(ask) => .Scanned(gateway.media_safety.scan(mut d, ask)?),
+        .Bundle { project_id, response_id } => .Bundled(gateway.respond_state.fetched(mut d, project_id, response_id)),
     }
 }

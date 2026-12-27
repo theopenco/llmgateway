@@ -479,6 +479,14 @@
 		"reason": "How much of a frame had come when it was found to be too long depends on the pieces the network brings it in, in both gateways."
 	},
 	{
+		"case": "archived/reference/of-.*",
+		"area": "redis",
+		"path": "(main|storage) command(s| order)",
+		"a": "\\(absent\\)|(get|mget|set|setex|sadd|expire|eval|  lua) .*",
+		"b": "\\(absent\\)|(get|mget|set|setex|sadd|expire|eval|  lua) .*",
+		"reason": "Up to eight stored responses are read at the same time. Once one cannot be, the others may be a step further or behind."
+	},
+	{
 		"case": "archived/store/.*-stream",
 		"area": "redis",
 		"path": "main (command order|place of the slot)",
