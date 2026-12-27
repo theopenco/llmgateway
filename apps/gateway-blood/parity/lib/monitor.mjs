@@ -3,6 +3,8 @@ import { execFile } from "node:child_process";
 import net from "node:net";
 import { promisify } from "node:util";
 
+import { unpacked } from "./packed.mjs";
+
 const run = promisify(execFile);
 
 /** Decodes the argument list of a MONITOR line ("get" "a\"b\xe2…") into strings. */
@@ -32,7 +34,7 @@ export function parseArguments(text) {
 			index += 2;
 		}
 		index++;
-		args.push(Buffer.from(bytes).toString("utf8"));
+		args.push(unpacked(Buffer.from(bytes)).toString("utf8"));
 	}
 	return args;
 }

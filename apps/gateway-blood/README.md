@@ -78,7 +78,8 @@ pure converter. `messages_route` and `messages_surface` are such a pair, with `m
 `respond_route` and `respond_surface` are another, for `/v1/responses`. Whatever a response stores (`respond_state`, in the
 storage Redis) waits for a thread before the client hears the last event. `respond_talk` and `conversations_route` keep
 conversations. Runs in the background have no client: `respond_background` starts their chats and one thread watches all of
-them.
+them. When an admin has switched it on, a response goes to a bucket with all of its items (`respond_bundles`,
+`respond_archive`) and Redis keeps it for an hour.
 
 `aisdk_route` and `aisdk_surface` are the third, with `aisdk` and `aisdk_stream` for the words. `listing` decides which models
 a caller may see and at what price, for `/v1/models` and the AI SDK alike; `listing_carriers` adds what carriers offer and
@@ -137,6 +138,8 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
 - The prompts of up to eight canceled requests are counted at the same time. In TypeScript one waits for the other, in both a ninth is guessed
   from its length, so under load a few more are counted here.
 - A video that its provider sends compressed goes out in chunks. TypeScript announces the packed length for the unpacked bytes.
+- Stored responses are brought to their bucket four at a time, not 64, so that a slow one does not hold up what else comes after an
+  answer. More of them stay in Redis for all of their 30 days then.
 - Buckets are signed for with a service account's file or the machine's own account, not with `external_account` or
   `impersonated_service_account` files. The machine is asked for an access token every time, not once an hour.
 - Spans go to Google over REST, not gRPC. There are none for opening a socket (`tcp.connect`), and keys and signatures in the query of an address are

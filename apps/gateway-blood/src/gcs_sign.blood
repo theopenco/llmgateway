@@ -130,6 +130,50 @@ pub fn access_token(mut d: gateway.desk.Desk) -> gateway.gcp.Token needs { gatew
     gateway.gcp.parse_token(200, answer, now) catch { gateway.gcp.Rejected { message, .. } => fail Unsigned { why: message } }
 }
 
+/// A token for the storage itself, kept for as long as it holds. Nobody asks twice: whoever wants something of the storage has only
+/// so much time, and tries it all once more.
+pub fn storage_token(mut d: gateway.desk.Desk, within_ms: u64) -> str needs { gateway.desk.Host } fails { Unsigned, gateway.desk.Left } {
+    let name: str = "storage"
+    let now = gateway.desk.now_ms(d)
+    let known: Option<gateway.gcp.Token> = d.world.state.tokens.with { mut tokens => tokens.lookup(name) }
+    if known is .Some(token) && token.is_fresh(now) { return token.token.clone() }
+    let s = d.cfg.videos.clone()
+    let request: gateway.desk.Request = if account_of(s)? is .Some(account) {
+        let form = gateway.gcp.token_request(account, now) catch { gateway.gcp.Rejected { message, .. } => fail Unsigned { why: message } }
+        gateway.desk.Request {
+            method: "POST",
+            url: "https://${gateway.gcp.TOKEN_HOST}${gateway.gcp.TOKEN_PATH}",
+            headers: [gateway.desk.Header { name: "content-type", value: "application/x-www-form-urlencoded" }],
+            body: .Bytes(std.bytes.Bytes.from_vec(std.bytes.of_str(form))),
+            total_ms: .Some(within_ms),
+            is_unseen: true,
+            heeds_client: false,
+        }
+    } else {
+        gateway.desk.Request {
+            url: "${s.metadata_url}/computeMetadata/v1/instance/service-accounts/default/token?scopes=$STORAGE_SCOPES",
+            headers: [gateway.desk.Header { name: "Metadata-Flavor", value: "Google" }],
+            total_ms: .Some(within_ms),
+            is_unseen: true,
+            heeds_client: false,
+        }
+    }
+    let answer: str = try {
+        let res = gateway.desk.fetch(mut d, move request)?
+        let status = res.status
+        let text = gateway.desk.text(mut d, mut res)?
+        if status > 299 { fail Unsigned { why: "Google answered with status $status" } }
+        text
+    } catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        gateway.desk.Failed { .. } => fail Unsigned { why: "Google did not answer" },
+        Unsigned { why } => fail Unsigned { why },
+    }
+    let token = gateway.gcp.parse_token(200, answer, now) catch { gateway.gcp.Rejected { message, .. } => fail Unsigned { why: message } }
+    d.world.state.tokens.with { mut tokens => tokens.insert(name.clone(), token.clone()) }
+    token.token.clone()
+}
+
 /// How long the machine and Google's signer may take, and how often they are asked again.
 priv const PATIENCE_MS: u64 = 3_000
 priv const SIGNER_MS: u64 = 60_000
@@ -148,10 +192,12 @@ priv fn ask_about(mut d: gateway.desk.Desk, s: gateway.videos_settings.Settings,
     } }?
 }
 
+/// What Google's library for its storage asks for.
+priv const STORAGE_SCOPES: str = "https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fiam%2Chttps%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform%2Chttps%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdevstorage.full_control"
+
 /// `signBlob` of Google's IAM: the service account of the machine signs, its key never leaves Google.
 priv fn ask_for_signature(mut d: gateway.desk.Desk, s: gateway.videos_settings.Settings, email: str, to_sign: str) -> Vec<u8> needs { gateway.desk.Host } fails { Unsigned, gateway.desk.Left } {
-    let scopes = "https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fiam%2Chttps%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform%2Chttps%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdevstorage.full_control"
-    let token = field(ask_machine(mut d, s, "token?scopes=$scopes")?, "access_token")
+    let token = field(ask_machine(mut d, s, "token?scopes=$STORAGE_SCOPES")?, "access_token")
     if token.is_empty() { fail Unsigned { why: "Could not refresh access token" } }
     let payload = std.enc.base64_str(to_sign, .Standard)
     let answer = ask(mut d, SIGNER_MS) { => gateway.desk.Request {

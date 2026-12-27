@@ -479,6 +479,30 @@
 		"reason": "How much of a frame had come when it was found to be too long depends on the pieces the network brings it in, in both gateways."
 	},
 	{
+		"case": "archived/store/.*-stream",
+		"area": "redis",
+		"path": "main (command order|place of the slot)",
+		"reason": "TypeScript stores a streamed response beside the end of its chat, Blood behind it, so the switch is looked up later."
+	},
+	{
+		"case": "archived/background/dead-.*",
+		"area": "redis",
+		"path": "storage command order",
+		"reason": "What a dead run was billed is looked up beside the request."
+	},
+	{
+		"case": "archived/.*",
+		"area": "upstream",
+		"path": "token .*",
+		"reason": "Google's library buys a token for its storage at an older address and for three scopes, Blood one for the scope that covers them, as it does for Vertex."
+	},
+	{
+		"case": "video/scan/two-at-once/.*",
+		"area": "upstream",
+		"path": "#[12] header\\.(x-cloud-trace-context|traceparent)",
+		"reason": "Two requests wait for one judgement of the video. Which of them asks for the file first is up to the threads here."
+	},
+	{
 		"case": "missing/.*",
 		"area": "redis",
 		"path": "main command(s| order)",

@@ -136,6 +136,23 @@ pub fn put_if_present(mut d: gateway.desk.Desk, key: str, value: str, ttl_second
     is_ok(ask(mut d, ["set", key.clone(), value.clone(), "EX", "$ttl_seconds", "XX"])?)
 }
 
+/// [[put]] for what is no text.
+pub fn put_bytes(mut d: gateway.desk.Desk, key: str, value: [u8], ttl_seconds: u64) needs { gateway.desk.Host } fails { Lost } { write(mut d, key, value, ["EX", "$ttl_seconds"])? }
+
+/// The same, unless there is something already.
+pub fn put_bytes_if_absent(mut d: gateway.desk.Desk, key: str, value: [u8], ttl_seconds: u64) needs { gateway.desk.Host } fails { Lost } {
+    write(mut d, key, value, ["EX", "$ttl_seconds", "NX"])?
+}
+
+priv fn write(mut d: gateway.desk.Desk, key: str, value: [u8], options: [str]) needs { gateway.desk.Host } fails { Lost } {
+    let reply = gateway.desk.storage_put(mut d, key, value, options) catch { gateway.desk.Unavailable {} => fail away() }
+    if reply is .Error(text) { fail Lost { what: text.clone() } }
+}
+
+pub fn read_bytes(mut d: gateway.desk.Desk, key: str) -> Option<Vec<u8>> needs { gateway.desk.Host } fails { Lost } {
+    if ask(mut d, ["get", key.clone()])? is .Text(bytes) { .Some(bytes.clone()) } else { .None }
+}
+
 pub fn put_many(mut d: gateway.desk.Desk, move entries: Vec<Entry>, ttl_seconds: u64) needs { gateway.desk.Host } fails { Lost } {
     if entries.is_empty() { return }
     let commands: Vec<Vec<str>> = []

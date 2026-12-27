@@ -17,6 +17,8 @@ pub enum Job {
     ResponseEnd { run: gateway.respond_background.Run, answer: Option<gateway.desk.Asked>, reason: Option<gateway.respond_background.Reason> },
     ResponseWatch,
     ResponseUsage { project_id: str, response_id: str },
+    /// Brings stored responses to a bucket, see [[gateway.respond_archive]].
+    Uploads,
     /// Looks whether Postgres and Redis are there, see [[gateway.desk.World.is_ready]].
     Readiness,
     /// Looks whether accounts without a verified address are held back, see [[gateway.unverified.look]].
@@ -84,6 +86,10 @@ pub fn run(mut d: gateway.desk.Desk, move job: Job) needs { gateway.desk.Host } 
         },
         .ResponseUsage { project_id, response_id } => {
             gateway.respond_state.recover_usage(mut d, project_id, response_id)
+            false
+        },
+        .Uploads => {
+            gateway.respond_archive.work(mut d)
             false
         },
         .SignInProtection => {

@@ -98,13 +98,16 @@ priv fn read_body(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, rules: str
 }
 
 /// The items of a body. References are looked up in the storage only, these endpoints never read the log.
-priv fn items_of(mut d: gateway.desk.Desk, project_id: str, body: gateway.value.Value) -> Vec<gateway.value.Value> needs { gateway.desk.Host } {
-    gateway.respond_state.resolve(mut d, project_id, gateway.respond_state.list_at(body, "items"), false)
+priv fn items_of(mut d: gateway.desk.Desk, project_id: str, body: gateway.value.Value) -> Vec<gateway.value.Value>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.respond_storage.Lost }
+{
+    gateway.respond_state.resolve(mut d, project_id, gateway.respond_state.list_at(body, "items"), false)?
 }
 
 priv fn create(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_id: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left, gateway.respond_storage.Lost, gateway.zod.Broken } {
     let .Some(body) = read_body(mut d, mut c, gateway.respond_rules.CONVERSATION)? else { return }
-    let items = items_of(mut d, project_id, body)
+    let items = items_of(mut d, project_id, body)?
     let talk = gateway.respond_talk.create(mut d, project_id, gateway.value.or_undefined(gateway.value.get(body, "metadata")), items)?
     send_talk(mut d, mut c, talk)
 }
@@ -143,7 +146,7 @@ priv fn list(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_id: str
 
 priv fn add(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_id: str, id: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left, gateway.respond_storage.Lost, gateway.zod.Broken } {
     let .Some(body) = read_body(mut d, mut c, gateway.respond_rules.CONVERSATION_ITEMS)? else { return }
-    let items = items_of(mut d, project_id, body)
+    let items = items_of(mut d, project_id, body)?
     let (came, ids) = gateway.respond_talk.append(mut d, project_id, id, gateway.respond_talk.sent(items), "")?
     if came == .Missing {
         gateway.respond_route.no_conversation(mut d, mut c, id)

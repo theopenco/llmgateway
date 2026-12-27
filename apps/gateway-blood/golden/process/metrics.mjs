@@ -18,7 +18,12 @@ registerDbPoolMetrics(() => pool);
 const events = [];
 const texts = [];
 const look = async () => {
-	texts.push({ after: events.length, text: await getMetrics() });
+	const families = (await getMetrics()).split("\n\n");
+	// Only the gateway in front of this one counts what it passes on.
+	const own = families.filter(
+		(family) => !family.startsWith("# HELP gateway_blood_forwards_total "),
+	);
+	texts.push({ after: events.length, text: own.join("\n\n") });
 };
 const chat = (metrics) => {
 	recordChatCompletionMetrics(metrics);

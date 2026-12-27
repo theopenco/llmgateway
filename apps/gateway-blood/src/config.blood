@@ -104,6 +104,8 @@ pub struct Config {
     pub filter: gateway.safety_plan.Environment = gateway.safety_plan.Environment {},
     /// Links to videos and the buckets they are in.
     pub videos: gateway.videos_settings.Settings = gateway.videos_settings.unset(),
+    /// The bucket for stored responses, or empty.
+    pub responses_bucket: str = "",
     /// Whether a request whose client leaves is paid for (`shouldBillCancelledRequests`).
     pub bills_canceled: bool = true,
     /// Share of requests whose provider is picked at random, and whether that was set, in which case it
@@ -442,6 +444,7 @@ pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Startup } {
         limits: gateway.limits.settings { name => std.sys.Env.var(name) },
         filter: gateway.safety_plan.environment { name => std.sys.Env.var(name) },
         videos: gateway.videos_settings.settings { name => std.sys.Env.var(name) },
+        responses_bucket: text("RESPONSES_STORAGE_GCS_BUCKET"),
         bills_canceled: std.sys.Env.var("BILL_CANCELLED_REQUESTS") != .Some("false"),
         exploration: gateway.route.exploration_rate(std.sys.Env.var("EXPLORATION_RATE")) ?? 0.0,
         forced_exploration: !text("EXPLORATION_RATE").is_empty(),

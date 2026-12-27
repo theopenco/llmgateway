@@ -1,6 +1,7 @@
 // The two Redis servers a gateway uses: caches, limits and the log queue in one, stored responses
 // (response caching, the Responses API) in the other. Reads, saves and restores their contents.
 import { Monitor } from "./monitor.mjs";
+import { unpacked } from "./packed.mjs";
 import { connectRedis } from "./stack.mjs";
 
 /** Keys that belong to one request rather than to a cache; a warm run starts without them. */
@@ -20,7 +21,10 @@ export const isBackgroundKey = (key) =>
 	key.endsWith("system-setting:sign_in_protection");
 
 const READERS = {
-	string: (redis, key) => redis.get(key),
+	string: async (redis, key) => {
+		const bytes = await redis.getBuffer(key);
+		return bytes && unpacked(bytes).toString("utf8");
+	},
 	set: async (redis, key) => (await redis.smembers(key)).sort(),
 	hash: async (redis, key) => Object.entries(await redis.hgetall(key)).sort(),
 	list: (redis, key) => redis.lrange(key, 0, -1),

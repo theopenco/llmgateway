@@ -37,8 +37,7 @@ priv fn run() needs { gateway.desk.Host, std.sys.Env, std.tasks.Tasks } fails { 
     scope {
         let lanes = fork { std.tasks.parallel_for(most) { i => gateway.pg_lane.work(w, i) } }
         std.tasks.parallel_for(THREADS) { seat =>
-            if gateway.desk.Desk.open(w, seat) is .Some(desk) {
-                let d = desk
+            if gateway.desk.Desk.open(w, seat) is .Some(d) {
                 let out = std.bytes.Bytes.new()
                 let n: u64 = 0
                 while std.sys.Clock.now() < until {

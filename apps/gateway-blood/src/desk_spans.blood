@@ -141,6 +141,7 @@ priv fn trace_of_step(mut d: Desk, given: Option<view gateway.trace.Trace> = .No
 
 /// Begins the span of a call. Its id goes to whoever is called, wanted or not.
 priv fn open_call(mut d: Desk, request: Request) -> Option<gateway.spans.Open> needs { Host } {
+    if request.is_unseen { return .None }
     let trace = trace_of_step(mut d, if request.trace is .Some(told) { .Some(told) } else { .None })?
     let agent: str = "node"
     for header in request.headers { if std.text.eq_ignore_ascii_case(header.name, "user-agent") { agent = header.value.clone() } }

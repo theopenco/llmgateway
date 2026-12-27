@@ -66,6 +66,8 @@ pub struct Request {
     /// take, as in `upstream-dispatcher.ts`.
     pub head_ms: Option<u64> = .None,
     pub idle_ms: Option<u64> = .None,
+    /// It has no span and names no trace, as when Google's own libraries call.
+    pub is_unseen: bool = false,
     /// Ends the call when the client leaves.
     pub heeds_client: bool = true,
     /// When `head_ms` is over the caller goes on without the answer, but the call is not broken off: whoever is called finishes it.

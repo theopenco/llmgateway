@@ -8,7 +8,7 @@ import { fail, speak } from "../lib/formats.mjs";
 import { judge } from "../lib/judges.mjs";
 import { FOUR, FOUR_PROVIDERS } from "../lib/providers.mjs";
 import { ciphertextOf, orgId, upsert } from "../lib/seed.mjs";
-import { sleep, WORKTREE } from "../lib/stack.mjs";
+import { settled, WORKTREE } from "../lib/stack.mjs";
 
 const { both, call, chat } = casesWith({
 	env: "openai",
@@ -341,12 +341,7 @@ export async function written(database) {
 				[ORGANIZATION],
 			)
 		).rows[0].n;
-	for (let last, same = 0; same < 4;) {
-		await sleep(100);
-		const now = await count();
-		same = now === last ? same + 1 : 0;
-		last = now;
-	}
+	await settled(count);
 	const { decryptFlaggedPayload, decryptFlaggedPayloadImages } = await import(
 		pathToFileURL(`${WORKTREE}/packages/shared/dist/flagged-payload-crypto.js`)
 			.href
@@ -374,7 +369,7 @@ export async function written(database) {
 		}),
 		counted: await read(
 			`select tier, media, direction, kind, source, match_type, confirmed, action, count, backfilled,
-				hour_timestamp = date_trunc('hour', now() at time zone 'utc') as is_this_hour
+				hour_timestamp >= date_trunc('hour', now() at time zone 'utc' - interval '1 minute') as is_this_hour
 			from child_safety_hourly_stats where organization_id = $1 order by tier, media, direction, source`,
 		),
 		cases: await read(

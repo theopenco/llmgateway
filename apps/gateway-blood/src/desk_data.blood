@@ -71,6 +71,23 @@ pub fn storage_batch(mut d: Desk, commands: [Vec<str>]) -> Vec<Reply> needs { Ho
 
 pub fn storage_batch_within(mut d: Desk, commands: [Vec<str>], ms: u64) -> Vec<Reply> needs { Host } fails { Unavailable } { ask_redis(mut d, true, commands, ms)? }
 
+/// `SET` on the storage Redis with bytes that are no text. `options` come behind them.
+pub fn storage_put(mut d: Desk, key: str, value: [u8], options: [str]) -> Reply needs { Host } fails { Unavailable } {
+    let tx = std.bytes.Bytes.with_capacity(value.len() + 128)
+    tx.push_str("*${options.len() + 3}\r\n")
+    push_word(mut tx, b"set")
+    push_word(mut tx, key)
+    push_word(mut tx, value)
+    for option in options { push_word(mut tx, option) }
+    only(send_redis(mut d, true, tx, 1, REDIS_MS)?)
+}
+
+priv fn push_word(mut tx: std.bytes.Bytes, word: [u8]) {
+    tx.push_str("$$${word.len()}\r\n")
+    tx.push_bytes(word)
+    tx.push_str("\r\n")
+}
+
 priv fn only(move replies: Vec<Reply>) -> Reply { (try replies.pop()).ok() ?? Reply.Nil }
 
 /// What is asked from now on has to be there within `ms`, or it counts as lost. Ends with [[in_time]].

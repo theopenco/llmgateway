@@ -313,17 +313,32 @@ function withoutBoundary(request) {
 	};
 }
 
+const BUCKET = /^https?:\/\/[^/]+\/(?:upload\/)?storage\/v1\/b\//;
+
+/** Google's library for its storage and a gateway of its own agree on who asks for what, not on how a client says hello. */
+function fromAnyClient(request) {
+	if (!BUCKET.test(request.url)) {
+		return request;
+	}
+	return {
+		...request,
+		headers: request.headers
+			.map(([key, value]) => [key.toLowerCase(), value])
+			.filter(([key]) => key === "authorization" || key === "content-type")
+			.sort(),
+	};
+}
+
 function compareRequests(out, name, a, b, left, right) {
 	out.equal("upstream", `${name}requests`, left.length, right.length);
 	for (let i = 0; i < Math.min(left.length, right.length); i++) {
-		const [x, y] = [left[i], right[i]].map(withoutBoundary);
+		const [x, y] = [left[i], right[i]].map(withoutBoundary).map(fromAnyClient);
 		const at = `${name}${left.length > 1 ? `#${i} ` : ""}`;
-		out.equal(
-			"upstream",
-			`${at}request line`,
-			openLinks(`${x.method} ${x.url} HTTP/${x.httpVersion}`),
-			openLinks(`${y.method} ${y.url} HTTP/${y.httpVersion}`),
-		);
+		const lineOf = (side, { method, url, httpVersion }) =>
+			openLinks(
+				`${method} ${BUCKET.test(url) ? side.normaliser.text(decodeURIComponent(url)) : url} HTTP/${httpVersion}`,
+			);
+		out.equal("upstream", `${at}request line`, lineOf(a, x), lineOf(b, y));
 		out.headers(
 			"upstream",
 			`${at}header`,
@@ -481,6 +496,13 @@ const render = (side, { args, lua, store }) =>
 				/^2[5-9]\d{4}$/.test(arg)
 			) {
 				return "<envelope-life>";
+			}
+			// What is left of the thirty days a stored response is kept.
+			if (
+				args[lua ? 1 : 3]?.startsWith("responses:gen-in:") &&
+				/^25[89]\d{4}$/.test(arg)
+			) {
+				return "<rest-of-its-life>";
 			}
 			return store === "storage"
 				? side.normaliser.stored(arg)

@@ -5,7 +5,7 @@ import { searching } from "../lib/engines.mjs";
 import { speak } from "../lib/formats.mjs";
 import { textRoutes } from "../lib/providers.mjs";
 import { orgId } from "../lib/seed.mjs";
-import { sleep } from "../lib/stack.mjs";
+import { settled, sleep } from "../lib/stack.mjs";
 import { setting } from "./safety.mjs";
 
 const TENANT = "pinnedtier";
@@ -29,10 +29,14 @@ export async function hashed(database, wanted) {
 			)
 		).rows;
 	// TypeScript writes them two seconds after the first.
-	for (let waited = 0; waited < 40 && (await read()).length === 0; waited++) {
+	for (
+		let waited = 0;
+		waited < 60 && (await read()).length < wanted;
+		waited++
+	) {
 		await sleep(100);
 	}
-	await sleep(300);
+	await settled(async () => (await read()).length);
 	const rows = await read();
 	if (rows.length !== wanted) {
 		throw new Error(`${rows.length} rows of hashes, not ${wanted}`);

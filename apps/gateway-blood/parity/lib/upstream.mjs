@@ -6,6 +6,8 @@
 // would get it (https on the second port); or from Blood, which names the whole URL as to a proxy.
 import http from "node:http";
 
+import { unpacked } from "./packed.mjs";
+
 const TOKEN_HOST = "oauth2.googleapis.com";
 
 /** Where a request was going: { scheme, host, path }. */
@@ -70,7 +72,8 @@ export class Upstream {
 			record.headers.push([req.rawHeaders[i], req.rawHeaders[i + 1]]);
 		}
 		// Access tokens are cached for an hour, so their exchange belongs to no particular attempt.
-		const isToken = target.host === TOKEN_HOST;
+		const isToken =
+			target.host === TOKEN_HOST || target.path === "/oauth2/v4/token";
 		const attempt = isToken ? 0 : this.requests.length;
 		(isToken ? this.tokens : this.requests).push(record);
 		const chunks = [];
@@ -81,7 +84,7 @@ export class Upstream {
 			record.gatewayHungUp = !res.writableFinished && !record.cutByScript;
 		});
 		req.on("end", async () => {
-			record.body = Buffer.concat(chunks);
+			record.body = unpacked(Buffer.concat(chunks));
 			let json;
 			try {
 				json = JSON.parse(record.body.toString("utf8"));

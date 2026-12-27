@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -43,6 +44,23 @@ export const pg = createRequire(
 )("pg");
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Reads until the answer stays the same for half a second, or for two on a machine that has more to do than it can:
+ * what a gateway writes after its answer comes later there.
+ */
+export async function settled(read) {
+	const wanted = os.loadavg()[0] > os.availableParallelism() ? 20 : 4;
+	for (let last, same = 0; ;) {
+		await sleep(100);
+		const now = await read();
+		same = now === last ? same + 1 : 0;
+		if (same >= wanted) {
+			return now;
+		}
+		last = now;
+	}
+}
 
 /**
  * Settings both gateways get on top of gateway-env.sh. Production waits 10 and 20 minutes for a

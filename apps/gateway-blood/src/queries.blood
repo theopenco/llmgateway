@@ -201,6 +201,9 @@ const PUBLIC_DISCOUNTS_SQL: Statement = prepared(r#"select "id", "organization_i
 const CARRIER_DISCOUNTS_SQL: Statement = prepared(r#"select "id", "provider_id", "model_id", "discount_percent" from "provider_routing_settings" where (("provider_routing_settings"."provider_id" = $1) and ((("provider_routing_settings"."model_id" = $2) or (("provider_routing_settings"."model_id" is null)))))"#)
 const CARRIER_MARGINS_SQL: Statement = prepared(r#"select "model_id", "discount_percent", "margin_percent" from "provider_routing_settings" where (("provider_routing_settings"."provider_id" = $1) and ((("provider_routing_settings"."model_id" = $2) or (("provider_routing_settings"."model_id" is null)))))"#)
 const SCORE_MULTIPLIERS_SQL: Statement = prepared(r#"select "id", "provider", "model", "score_multiplier", "expires_at" from "routing_score_multiplier" where (((("routing_score_multiplier"."provider" = $1) or (("routing_score_multiplier"."provider" is null)))) and ((("routing_score_multiplier"."model" = $2) or (("routing_score_multiplier"."model" is null)))))"#)
+const SWITCH_SQL: str = r#"select "enabled" from "system_setting" where "system_setting"."id" = $1 limit $2"#
+/// Whether a project's organization is on legal hold.
+pub const LEGAL_HOLD_SQL: str = r#"select "project"."id" from "project" inner join "organization" on "project"."organization_id" = "organization"."id" where ("project"."id" = $1 and "organization"."legal_hold_until" > $2) limit $3"#
 const CONTENT_FILTER_SETTING_SQL: str = r#"select "value" from "system_setting" where "system_setting"."id" = $1 limit $2"#
 const CACHING_SETTINGS_SQL: Statement = prepared(r#"select "caching_enabled", "cache_duration_seconds", "provider_cache_control_mode", "provider_cache_auto_ttl" from "project" where "project"."id" = $1 limit $2"#)
 const PROVIDER_METRICS_SQL: str = provider_metrics_sql("10", "3", "1")
@@ -614,6 +617,14 @@ pub fn content_filter_setting(is_eu: bool = false) -> Query {
         "systemSetting:$id",
     )
     q.copy_tables = ["system_setting"]
+    q
+}
+
+/// The switch that moves stored responses to a bucket. Without a stale copy: one that is hours old could hide responses, or
+/// upload some after it was switched off.
+pub fn responses_archive() -> Query {
+    let q = tagged(SWITCH_SQL, [t("responses_archive"), .Int(1)], "system-setting:responses_archive", 60, "responsesArchive")
+    q.has_copy = false
     q
 }
 

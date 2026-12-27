@@ -1,16 +1,28 @@
 // Transactions of the desk while Postgres comes and goes: no transfer may be kept by half, none may be lost that the
 // thread was told is kept, none may appear that it was told is not, and after every outage the threads go on.
-//   PROBE=<build of gateway.desk_probe> DATABASE_URL=… GATEWAY_CATALOGUE=… CHECK_PORTS=… node dev/checks/transactions.mjs [seconds]
+// Usage: bash apps/gateway-blood/dev/check.sh transactions [seconds]
 // The database is one of its own on that server, made and dropped here.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import net from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 
-const { WT, PROBE, GATEWAY_CATALOGUE } = process.env;
+const { WT, SCRATCH } = process.env;
+const GATEWAY_CATALOGUE =
+	process.env.GATEWAY_CATALOGUE ?? `${WT}/apps/gateway-blood/catalogue.json`;
+const PROBE = `${SCRATCH}/probe`;
+execFileSync(
+	"blood",
+	["build", "--dev", "gateway.desk_probe.main", "-o", PROBE],
+	{
+		cwd: `${WT}/apps/gateway-blood`,
+		stdio: "inherit",
+	},
+);
 const { Client } = createRequire(`${WT}/packages/db/package.json`)("pg");
 const seconds = Number(process.argv[2] ?? 20);
-const port = Number(process.env.CHECK_PORTS ?? 14_259);
+// The first one is that of the check's Redis.
+const port = Number(process.env.CHECK_PORTS ?? 14_259) + 1;
 const server = new URL(process.env.DATABASE_URL);
 const name = `probe_${port}`;
 
@@ -100,10 +112,12 @@ const told = {
 	unsure: new Set(),
 };
 let slowest = 0;
-for (const line of said.trim().split("\n")) {
-	const [word, id, ms] = line.split(" ");
+// Beside them stand the lines of the process log.
+for (const [, word, id, ms] of said.matchAll(
+	/^(kept|lost|hurried|unsure) (\S+) (\d+)$/gm,
+)) {
 	counts[word] = (counts[word] ?? 0) + 1;
-	told[word]?.add(id);
+	told[word].add(id);
 	slowest = Math.max(slowest, Number(ms));
 }
 const journal = (await db.query("select id from probe_journal")).rows.map(

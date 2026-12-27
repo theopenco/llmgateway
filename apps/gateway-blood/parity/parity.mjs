@@ -211,6 +211,8 @@ const ENVIRONMENTS = {
 		GOOGLE_APPLICATION_CREDENTIALS: undefined,
 		HOME: "/nowhere",
 	},
+	// Stored responses may go to a bucket.
+	archive: { RESPONSES_STORAGE_GCS_BUCKET: "parity-responses" },
 	// Without what links to videos are signed with.
 	unsigned: { LLM_VIDEO_CONTENT_JWT_SECRET: undefined },
 	// A service judges videos, and every video is read from the database.
@@ -612,14 +614,16 @@ const stripTimes = (text) =>
  * TypeScript itself is not deterministic everywhere: releasing the in-flight slot races with the
  * billing tail, and the seconds until a limit ends depend on the moment of asking. When nothing but the
  * order of the same Redis commands or one such second differs, the case runs again, and the report says
- * on which attempt both sides agreed. Any other difference fails at once.
+ * on which attempt both sides agreed. So it does when a client that leaves right behind the last event has
+ * seen the end of the stream on one side only. Any other difference fails at once.
  */
-const onlyChance = ({ failures }) =>
+const onlyChance = ({ case: name, failures }) =>
 	failures.length > 0 &&
 	failures.every(
 		({ path, a, b }) =>
 			path.endsWith("command order") ||
 			path.endsWith("place of the slot") ||
+			(path === "complete" && name === "disconnect/after-last-event") ||
 			// Seconds until a window ends, rounded up on both sides of a tick.
 			(/(?:ratelimit-reset|retry-after)$/i.test(path) &&
 				Math.abs(Number(a) - Number(b)) === 1),

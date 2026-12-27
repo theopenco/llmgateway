@@ -256,6 +256,8 @@ pub struct World {
     pub busy: std.sync.Atomic<u64>,
     /// Responses that run in the background, and the log rows of chats somebody waits for, see `desk_asked.blood`.
     pub runs: std.sync.Mutex<gateway.respond_background.Board>,
+    /// Stored responses on their way to a bucket.
+    pub uploads: std.sync.Mutex<gateway.respond_archive.Uploads>,
     hops: std.sync.Mutex<Map<str, Option<Hop>>>,
     /// The connections to Postgres, the statements of transactions for each, and how many of those there were.
     pub lanes: gateway.pg_lane.Lanes,
@@ -342,6 +344,7 @@ pub fn World.new(cfg: gateway.config.Config, video: gateway.video_source.Setting
         running: std.sync.Atomic.new<u64>(0),
         busy: std.sync.Atomic.new<u64>(0),
         runs: std.sync.Mutex.new<gateway.respond_background.Board>(gateway.respond_background.Board {}),
+        uploads: std.sync.Mutex.new<gateway.respond_archive.Uploads>(gateway.respond_archive.Uploads {}),
         hops: std.sync.Mutex.new<Map<str, Option<Hop>>>(Map.new<str, Option<Hop>>()),
         lanes: gateway.pg_lane.Lanes { open: std.sync.Atomic.new<u64>(0), busy: std.sync.Atomic.new<u64>(0) },
         steps,
@@ -378,7 +381,7 @@ pub fn World.trusted(w: World) -> Option<std.sync.Shared<tls.TrustStore>> { if w
 priv fn part_from(move world: std.sync.Shared<World>) { std.sync.Shared.release_with(move world) { move w => w.close() } }
 
 pub fn World.close(move w: World) {
-    let World { stocks, visits, errands, wanted, later, passages, letters, harbour, queries, names, strange_names, boxes, seats, state, realtime, authorities, counter, common, metrics, spans, events, teller, steps, runs, hops, .. } = move w
+    let World { uploads, stocks, visits, errands, wanted, later, passages, letters, harbour, queries, names, strange_names, boxes, seats, state, realtime, authorities, counter, common, metrics, spans, events, teller, steps, runs, hops, .. } = move w
     let _ = std.sync.Mutex.into_inner(move stocks)
     visits.release()
     errands.release()
@@ -401,6 +404,7 @@ pub fn World.close(move w: World) {
     counter.close()
     let _ = std.sync.Mutex.into_inner(move common)
     let _ = std.sync.Mutex.into_inner(move runs)
+    let _ = std.sync.Mutex.into_inner(move uploads)
     let _ = std.sync.Mutex.into_inner(move hops)
     let _ = std.sync.Mutex.into_inner(move metrics)
     let _ = std.sync.Mutex.into_inner(move spans)

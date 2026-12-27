@@ -71,6 +71,7 @@ import "./corpus/kept.mjs";
 import "./corpus/looked-into.mjs";
 import "./corpus/respond.mjs";
 import "./corpus/batches.mjs";
+import "./corpus/archived.mjs";
 import "./corpus/airside.mjs";
 import "./corpus/audio.mjs";
 import "./corpus/transcriptions.mjs";
