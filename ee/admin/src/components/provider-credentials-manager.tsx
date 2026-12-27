@@ -248,6 +248,7 @@ const NO_MODELS_BY_KIND: Record<ProviderModelKind, string[]> = {
 	embedding: [],
 	video: [],
 	decision: [],
+	rerank: [],
 };
 
 const MODEL_KIND_LABELS: Record<ProviderModelKind, string> = {
@@ -257,6 +258,7 @@ const MODEL_KIND_LABELS: Record<ProviderModelKind, string> = {
 	embedding: "Embedding models",
 	video: "Video models",
 	decision: "Decision models",
+	rerank: "Rerank models",
 };
 
 interface ProviderCredentialsManagerProps {
@@ -2348,7 +2350,8 @@ function CredentialDialog({
 
 	const isRegionScoped = (selectedEntry?.regions.length ?? 0) > 0;
 	const availableModels = selectedEntry?.models ?? NO_MODELS;
-	const modelsByKind = selectedEntry?.modelsByKind ?? NO_MODELS_BY_KIND;
+	// An API deployed before this page lacks the newest kinds.
+	const modelsByKind = { ...NO_MODELS_BY_KIND, ...selectedEntry?.modelsByKind };
 	const allAvailableModelsSelected = useMemo(() => {
 		if (availableModels.length === 0) {
 			return false;
@@ -2976,8 +2979,8 @@ function CredentialDialog({
 									</Label>
 									<p className="text-xs text-muted-foreground">
 										Once a day, models the account starts serving are tested and
-										added to the restriction. Turn off to only change the list
-										by hand.
+										added to the restriction, except rerank models. Turn off to
+										only change the list by hand.
 									</p>
 								</div>
 							</div>
