@@ -4516,9 +4516,15 @@ export async function prepareRequestBody(
 			// system and message passes spend slots the tools already took, and
 			// Anthropic rejects the fifth breakpoint outright.
 			let toolMarkersKeptSoFar = 0;
-			// A tool added in place is sent without its marker.
+			// A tool added in place, which takes a user turn, is sent without its
+			// marker.
+			const lastUserIndex = nonSystemMessages
+				.map((message) => message.role === "user" || message.role === "tool")
+				.lastIndexOf(true);
 			const toolsToLoad = new Set(
-				nonSystemMessages.flatMap((message) => message.loads_tools ?? []),
+				nonSystemMessages
+					.slice(0, lastUserIndex + 1)
+					.flatMap((message) => message.loads_tools ?? []),
 			);
 			const toolCacheControlKept = anthropicFunctionTools.map((tool, index) => {
 				const marker = tool.cache_control;

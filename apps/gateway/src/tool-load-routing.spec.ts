@@ -187,6 +187,21 @@ describe("routing of tools added mid-conversation", () => {
 		expect(attempts).toEqual(["azure"]);
 	});
 
+	test("uses another provider when the one that can is capped", async () => {
+		await setup(["azure", "openai"]);
+		await db.insert(tables.rateLimit).values({
+			id: "openai-cap",
+			organizationId: "org-id",
+			provider: "openai",
+			model,
+			maxRpm: 0,
+		});
+		await clearCache();
+		const response = await request(model);
+		expect(response.status, response.body).toBe(200);
+		expect(attempts).toEqual(["azure"]);
+	});
+
 	test("stays on a named provider", async () => {
 		await setup(["azure", "openai"]);
 		const response = await request(`azure/${model}`);

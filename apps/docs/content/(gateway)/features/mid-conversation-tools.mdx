@@ -64,7 +64,7 @@ Once a conversation adds a tool, a request without a provider, `auto` and `smart
 - **Moving providers:** if an earlier turn ran elsewhere, the conversation moves once and pays the full input price on that turn. `auto` and `smart` can also change the model.
 - **Fallback:** a retry stays among these providers too.
 - **Your own keys:** in hybrid mode, a provider that takes the tool in place on credits wins over your own key for one that does not.
-- **No such provider:** the tools go up front, as in the table above. The same happens when none of the models `auto` or `smart` chooses from has one; list one that does in your [smart routing](/features/routing#smart-routing) models. A request that names its provider also stays there.
+- **No such provider:** the tools go up front, as in the table above. The same happens when none of the models `auto` or `smart` chooses from has one; list one that does in your [smart routing](/features/routing#smart-routing) models. A request that names its provider also stays there, short of the usual [low-uptime protection](/features/routing#low-uptime-protection).
 
 A tool goes up front everywhere when `tool_choice` names it, when it is also in `tools`, or when the conversation calls it before the item that adds it.
 
