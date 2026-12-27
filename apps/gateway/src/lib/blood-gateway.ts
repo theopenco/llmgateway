@@ -57,6 +57,7 @@ export class BloodGateway {
 	#refreshedAt = 0;
 	/** By fingerprint, so that a burst with one key is one lookup. */
 	readonly #lookups = new Map<string, Promise<string | null>>();
+	/** Requests and WebSockets the other gateway has right now. */
 	#forwarding = 0;
 	/** By fingerprint, never by the token itself. Oldest first. */
 	readonly #owners = new Map<string, TokenOwner>();
@@ -203,13 +204,14 @@ export class BloodGateway {
 
 	/** A connection of its own for a WebSocket, or null to serve it here. */
 	public async connect(): Promise<Socket | null> {
-		if (!this.#takeTurn()) {
+		if (this.#forwarding >= getMaxInflight() || !this.#takeTurn()) {
 			gatewayBloodForwardsTotal.inc({
 				transport: "websocket",
 				outcome: "paused",
 			});
 			return null;
 		}
+		this.#forwarding++;
 		return await new Promise((resolve) => {
 			this.#connector(
 				{
@@ -220,6 +222,7 @@ export class BloodGateway {
 				},
 				(error, socket) => {
 					if (error) {
+						this.#forwarding--;
 						this.#onUnreachable(error);
 						gatewayBloodForwardsTotal.inc({
 							transport: "websocket",
@@ -228,6 +231,7 @@ export class BloodGateway {
 						resolve(null);
 						return;
 					}
+					socket.once("close", () => this.#forwarding--);
 					this.#onConnected();
 					resolve(socket);
 				},

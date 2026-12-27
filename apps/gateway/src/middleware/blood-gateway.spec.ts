@@ -352,7 +352,7 @@ describe("Blood gateway middleware", () => {
 		vi.stubEnv("GATEWAY_MAX_INFLIGHT_REQUESTS", "1");
 		const reached = signal();
 		const release = signal();
-		const { send } = await front(
+		const { gateway, send } = await front(
 			await standIn(async (_req, res) => {
 				reached.resolve();
 				await release.happened;
@@ -364,6 +364,14 @@ describe("Blood gateway middleware", () => {
 		expect((await send()).body.toString()).toBe("here:");
 		release.resolve();
 		expect((await first).body.toString()).toBe("blood");
+		expect((await send()).body.toString()).toBe("blood");
+
+		// A WebSocket takes a place as well, until it is closed.
+		const socket = await gateway.connect();
+		expect(await gateway.connect()).toBeNull();
+		expect((await send()).body.toString()).toBe("here:");
+		socket!.destroy();
+		await once(socket!, "close");
 		expect((await send()).body.toString()).toBe("blood");
 	});
 
