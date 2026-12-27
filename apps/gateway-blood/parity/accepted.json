@@ -493,7 +493,7 @@
 		"reason": "TypeScript stores a streamed response beside the end of its chat, Blood behind it, so the switch is looked up later."
 	},
 	{
-		"case": "archived/background/dead-.*",
+		"case": "(archived/background/dead-|respond/(delete|read|cancel)-(running|dead)).*",
 		"area": "redis",
 		"path": "storage command order",
 		"reason": "What a dead run was billed is looked up beside the request."

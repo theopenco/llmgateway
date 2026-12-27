@@ -309,6 +309,14 @@ const wantedEnvironments = options.env.length
 		? Object.keys(ENVIRONMENTS)
 		: ["openai"];
 
+/** Which shard takes a case. Some files of the corpus wait for something before they add theirs, so the order is not that of every process. */
+const turnOf = new Map(
+	cases
+		.map(({ name }) => name)
+		.sort()
+		.map((name, index) => [name, index % shard.total]),
+);
+
 /** One environment after the other, because changing it restarts both gateways. */
 const selected = wantedEnvironments
 	.flatMap((wanted) =>
@@ -320,7 +328,7 @@ const selected = wantedEnvironments
 					options.only.some((part) => name.includes(part))),
 		),
 	)
-	.filter((_, index) => index % shard.total === shard.index);
+	.filter(({ name }) => turnOf.get(name) === shard.index);
 
 /** A process and everything it spawned: the start scripts may exec or fork the gateway. */
 function processTree(pid) {

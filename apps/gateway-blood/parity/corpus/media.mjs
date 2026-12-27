@@ -39,7 +39,13 @@ export async function hashed(database, wanted) {
 	await settled(async () => (await read()).length);
 	const rows = await read();
 	if (rows.length !== wanted) {
-		throw new Error(`${rows.length} rows of hashes, not ${wanted}`);
+		const { rows: found } = await database.query(
+			"select request_id, media, image_index, mime_type, created_at, now()::text as now from image_hash_record where organization_id = $1",
+			[ORGANIZATION],
+		);
+		throw new Error(
+			`${rows.length} rows of hashes, not ${wanted}: ${JSON.stringify(found)}`,
+		);
 	}
 	return rows;
 }
@@ -67,6 +73,11 @@ function hashes(name, content, settings, options = {}) {
 							: type === "image_url" && settings.storeImageHashes,
 					).length * (options.times ?? 1),
 				),
+			// Other cases of this tenant leave some behind.
+			before: async (redis, database) => {
+				await forgetHashes(database);
+				await wanted.before(redis, database);
+			},
 			after: async (redis, database) => {
 				await wanted.after(redis, database);
 				await forgetHashes(database);
