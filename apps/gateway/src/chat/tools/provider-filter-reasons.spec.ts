@@ -539,6 +539,41 @@ describe("preferInPlaceToolProviders", () => {
 		]);
 	});
 
+	it("keeps an opted-in Gemini request on Google AI Studio", () => {
+		const studio = mapping({
+			providerId: "google-ai-studio",
+			midConversationTools: true,
+		});
+		const googleVertex = mapping({ providerId: "google-vertex" });
+		const both = [googleVertex, studio];
+
+		expect(preferInPlaceToolProviders(both, { loadsTools: true })).toEqual(
+			both,
+		);
+		for (const loadsTools of [true, false]) {
+			expect(
+				preferInPlaceToolProviders(both, {
+					loadsTools,
+					googleInteractions: true,
+				}),
+			).toEqual([studio]);
+		}
+		// Signatures from Vertex cannot be replayed elsewhere.
+		expect(
+			preferInPlaceToolProviders(both, {
+				loadsTools: true,
+				googleInteractions: true,
+				reasoningPinnedProvider: "google-vertex",
+			}),
+		).toEqual(both);
+		// The opt-in does not change the routing of other models.
+		expect(
+			preferInPlaceToolProviders([vertex, anthropic], {
+				googleInteractions: true,
+			}),
+		).toEqual([vertex, anthropic]);
+	});
+
 	it("keeps every mapping when none can, or no tool is added", () => {
 		expect(preferInPlaceToolProviders([vertex], { loadsTools: true })).toEqual([
 			vertex,

@@ -1382,6 +1382,9 @@ anthropic.openapi(messages, async (c) => {
 			...(c.req.header("x-no-cache") !== undefined
 				? { "x-no-cache": c.req.header("x-no-cache")! }
 				: {}),
+			...(c.req.header("x-google-interactions") !== undefined
+				? { "x-google-interactions": c.req.header("x-google-interactions")! }
+				: {}),
 			// Signal to the inner /v1/chat/completions handler that the caller used
 			// Anthropic's explicit-budget thinking API (`thinking.type: "enabled"`).
 			// On adaptive-only models the budget maps to an unsupported

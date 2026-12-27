@@ -15,6 +15,7 @@ interface ReasoningFields {
 	generationConfig?: {
 		thinkingConfig?: { thinkingLevel?: unknown; thinkingBudget?: unknown };
 	};
+	generation_config?: { thinking_level?: unknown };
 }
 
 /**
@@ -40,7 +41,8 @@ export function getAppliedReasoningEffort(
 		fields.reasoning_effort ??
 		fields.reasoning?.effort ??
 		fields.output_config?.effort ??
-		thinkingConfig?.thinkingLevel;
+		thinkingConfig?.thinkingLevel ??
+		fields.generation_config?.thinking_level;
 	const effort = REASONING_EFFORTS.find((e) => e === sent);
 	if (effort) {
 		return effort;

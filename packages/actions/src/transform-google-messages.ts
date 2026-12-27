@@ -245,6 +245,10 @@ interface GooglePart {
 			result: unknown;
 		};
 	};
+	/** Only set for the Interactions API, which pairs results with calls by id. */
+	callId?: string;
+	/** Only set for the Interactions API, see `loads_tools`. */
+	loadsTools?: string[];
 }
 
 interface GoogleMessageExtended {
@@ -298,13 +302,21 @@ export async function transformGoogleMessages(
 	// Map of tool_call IDs to their thought signatures (retrieved from cache at gateway level)
 	thoughtSignatureCache?: Map<string, string>,
 	providerId?: ProviderId | string,
+	forInteractions = false,
 ): Promise<GoogleMessageExtended[]> {
 	const result: GoogleMessageExtended[] = [];
 	// Gemini matches a functionResponse to its functionCall by name, while an
 	// OpenAI tool message only carries the call's id.
 	const toolCallNames = new Map<string, string>();
+	const markLoads = (m: BaseMessage | undefined) => {
+		const lastPart = result.at(-1)?.parts.at(-1);
+		if (m?.loads_tools && lastPart) {
+			lastPart.loadsTools = m.loads_tools;
+		}
+	};
 
-	for (const m of messages) {
+	for (const [index, m] of messages.entries()) {
+		markLoads(messages[index - 1]);
 		// Preserve the normalizer's removal of foreign reasoning-only turns.
 		if (
 			m.role === "assistant" &&
@@ -326,6 +338,7 @@ export async function transformGoogleMessages(
 				? m.content.filter(isImageUrlContent)
 				: [];
 			const functionResponsePart: GooglePart = {
+				...(forInteractions && { callId: m.tool_call_id }),
 				functionResponse: {
 					name:
 						(m.tool_call_id && toolCallNames.get(m.tool_call_id)) ||
@@ -403,6 +416,7 @@ export async function transformGoogleMessages(
 						args = {};
 					}
 					const functionCallPart: GooglePart = {
+						...(forInteractions && { callId: toolCall.id }),
 						functionCall: {
 							name: toolCall.function.name,
 							args,
@@ -518,6 +532,7 @@ export async function transformGoogleMessages(
 					: parts,
 		});
 	}
+	markLoads(messages.at(-1));
 
 	return result;
 }
