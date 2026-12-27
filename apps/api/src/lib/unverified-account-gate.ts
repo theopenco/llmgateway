@@ -12,7 +12,7 @@ import {
 	unverifiedActionVerdict,
 } from "@llmgateway/shared/unverified-accounts";
 
-import type { Context, Next } from "hono";
+import type { Context } from "hono";
 
 interface AccountVerification {
 	id: string;
@@ -247,8 +247,11 @@ export const UNVERIFIED_EXEMPT_ROUTES: ExemptRoute[] = [
 	},
 ];
 
-/** The same for writes through a master or platform key. */
-export const UNVERIFIED_EXEMPT_KEY_ROUTES: ExemptRoute[] = [
+/**
+ * The same for writes through a master or platform key. Never with `when`: the
+ * repeated check of a slow request cannot read the body.
+ */
+export const UNVERIFIED_EXEMPT_KEY_ROUTES: Omit<ExemptRoute, "when">[] = [
 	...["/v1/master/keys/:id", "/v1/master/custom-providers/:id"].map((path) => ({
 		method: "DELETE",
 		path,
@@ -415,32 +418,34 @@ export async function assertKeyCreatorMayAct(
  * built on the platform, so it follows `unverifiedKeys` like the model requests
  * those sessions make.
  */
-export async function platformKeyServingGate(
+export async function assertPlatformKeyMayServe(
 	c: Context,
-	next: Next,
+	key: { apiKeyId: string; createdBy: string; organizationId: string },
 ): Promise<void> {
-	const key = READ_METHODS.has(c.req.method) ? undefined : c.get("platformKey");
-	const { unverifiedKeys } =
-		key && canVerifyEmails()
-			? await getSignInProtection()
-			: { unverifiedKeys: "off" };
-	if (key && unverifiedKeys !== "off") {
-		const creator = await findAccount(key.createdBy);
-		if (
-			creator &&
-			!creator.emailVerified &&
-			(await isHeldBack(creator.id, key.organizationId))
-		) {
-			logger.warn("API key of an unverified account used", {
-				apiKeyId: key.apiKeyId,
-				organizationId: key.organizationId,
-				mode: unverifiedKeys,
-				path: c.req.path,
-			});
-			if (unverifiedKeys === "enforce") {
-				throw new EmailNotVerifiedError(KEY_EMAIL_NOT_VERIFIED_MESSAGE);
-			}
-		}
+	if (READ_METHODS.has(c.req.method) || !canVerifyEmails()) {
+		return;
 	}
-	await next();
+	const { unverifiedKeys } = await getSignInProtection();
+	if (unverifiedKeys === "off") {
+		return;
+	}
+	const creator = await findAccount(key.createdBy);
+	if (
+		!creator ||
+		creator.emailVerified ||
+		!(await isHeldBack(creator.id, key.organizationId)) ||
+		(unverifiedKeys === "monitor" && loggedRequests.has(c))
+	) {
+		return;
+	}
+	loggedRequests.add(c);
+	logger.warn("API key of an unverified account used", {
+		apiKeyId: key.apiKeyId,
+		organizationId: key.organizationId,
+		mode: unverifiedKeys,
+		path: c.req.path,
+	});
+	if (unverifiedKeys === "enforce") {
+		throw new EmailNotVerifiedError(KEY_EMAIL_NOT_VERIFIED_MESSAGE);
+	}
 }
