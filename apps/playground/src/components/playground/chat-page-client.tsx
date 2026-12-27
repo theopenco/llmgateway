@@ -50,6 +50,7 @@ import {
 } from "@/hooks/useChats";
 import { useOrganization, useLiveOrganization } from "@/hooks/useOrganization";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { useSkills, type Skill } from "@/hooks/useSkills";
 import { useUser } from "@/hooks/useUser";
 import { createChatSettingsPersister } from "@/lib/chat-settings";
@@ -714,6 +715,7 @@ export default function ChatPageClient({
 	initialComparisonPanels,
 }: ChatPageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 	// In the personal context selectedOrganization is null; billing + top-ups run
 	// under the dedicated Chat org resolved here.
 	const { organization: chatOrg } = useOrganization();
@@ -917,12 +919,10 @@ export default function ChatPageClient({
 		chatId: chatIdFromUrl,
 		userId: user?.id,
 		onError: (e, shown) => {
+			const message = refusalText(getErrorMessage(e));
 			const msg = selectedOrganization
-				? organizationCreditErrorMessage(
-						getErrorMessage(e),
-						selectedOrganization.role,
-					)
-				: getErrorMessage(e);
+				? organizationCreditErrorMessage(message, selectedOrganization.role)
+				: message;
 			if (shown) {
 				setError(msg);
 			} else {
@@ -2110,10 +2110,11 @@ export default function ChatPageClient({
 			const data = await response.json();
 
 			if (!response.ok) {
-				const message =
+				const message = refusalText(
 					(data?.error?.message as string | undefined) ??
-					(typeof data?.error === "string" ? data.error : undefined) ??
-					"OCR request failed";
+						(typeof data?.error === "string" ? data.error : undefined) ??
+						"OCR request failed",
+				);
 				if (stillOnChat()) {
 					setError(message);
 				}
@@ -3319,6 +3320,14 @@ function ExtraChatPanel({
 		],
 	);
 
+	const refusalText = useRefusalText();
+	const errorText = (failure: Error) => {
+		const message = refusalText(getErrorMessage(failure));
+		return organizationRole
+			? organizationCreditErrorMessage(message, organizationRole)
+			: message;
+	};
+
 	const {
 		messages,
 		setMessages,
@@ -3347,10 +3356,7 @@ function ExtraChatPanel({
 			if (shown) {
 				return;
 			}
-			const msg = organizationRole
-				? organizationCreditErrorMessage(getErrorMessage(e), organizationRole)
-				: getErrorMessage(e);
-			toast.error(msg);
+			toast.error(errorText(e));
 		},
 		onFinish: async ({ result, interrupted, reply, save }) => {
 			const { message } = result;
@@ -3961,16 +3967,7 @@ function ExtraChatPanel({
 							? handleForkComparisonChat
 							: undefined
 					}
-					error={
-						panelError
-							? organizationRole
-								? organizationCreditErrorMessage(
-										getErrorMessage(panelError),
-										organizationRole,
-									)
-								: getErrorMessage(panelError)
-							: null
-					}
+					error={panelError ? errorText(panelError) : null}
 					isForkingChat={forkChatMutation.isPending}
 					isLoading={
 						(isParentLoading && messages.length === 0) ||

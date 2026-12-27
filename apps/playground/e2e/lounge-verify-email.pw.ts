@@ -399,8 +399,7 @@ test("a refused skill generation keeps the description", async ({ page }) => {
 	await expect(description).toHaveValue("Plan a vegetable garden");
 });
 
-test("a refused project file opens the dialog", async ({ page }) => {
-	await page.route("**/chat-projects/*/files", refuseFromApi);
+async function createProject(page: Page) {
 	await page.goto(`/projects?${context}`);
 	await page
 		.getByRole("button", { name: /new project|create your first project/i })
@@ -409,6 +408,11 @@ test("a refused project file opens the dialog", async ({ page }) => {
 	const create = page.getByRole("dialog");
 	await create.getByLabel("Name").fill(`Garden ${Date.now()}`);
 	await create.getByRole("button", { name: /create/i }).click();
+}
+
+test("a refused project file opens the dialog", async ({ page }) => {
+	await page.route("**/chat-projects/*/files", refuseFromApi);
+	await createProject(page);
 	await expect(
 		page.getByText("Upload PDF, CSV, text, or markdown files"),
 	).toBeVisible();
@@ -418,6 +422,34 @@ test("a refused project file opens the dialog", async ({ page }) => {
 		buffer: Buffer.from("Beans"),
 	});
 	await expect(dialogOf(page)).toBeVisible();
+	await expectOwnWording(page);
+});
+
+test("the file list names the member's own address too", async ({ page }) => {
+	// The API keeps the reason with the file it could not index.
+	await page.route(/\/chat-projects\/[^/?]+(\?|$)/, async (route) => {
+		if (route.request().method() !== "GET") {
+			await route.fallback();
+			return;
+		}
+		const response = await route.fetch();
+		const file = {
+			id: "refused-file",
+			name: "beds.txt",
+			mimeType: "text/plain",
+			size: 5,
+			status: "error",
+			error: KEY_EMAIL_NOT_VERIFIED_MESSAGE,
+			chunkCount: 0,
+			createdAt: new Date().toISOString(),
+		};
+		await route.fulfill({
+			response,
+			json: { ...(await response.json()), files: [file] },
+		});
+	});
+	await createProject(page);
+	await expect(page.getByText("beds.txt")).toBeVisible();
 	await expectOwnWording(page);
 });
 

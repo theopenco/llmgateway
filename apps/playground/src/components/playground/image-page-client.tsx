@@ -23,6 +23,7 @@ import {
 	useImageHistory,
 	useSaveImageHistory,
 } from "@/hooks/usePlaygroundHistory";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import {
 	useStudioSelection,
 	replaceStudioItem,
@@ -101,6 +102,7 @@ export default function ImagePageClient({
 	initialServiceTierPreference,
 }: ImagePageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 
 	const posthog = usePostHog();
 	const config = useAppConfig();
@@ -700,7 +702,7 @@ export default function ImagePageClient({
 										isInsufficientCreditsError(error.status, error.message)
 										? chatPlanCreditErrorMessage(chatPlanSubscribed, "images")
 										: organizationCreditErrorMessage(
-												error.message,
+												refusalText(error.message),
 												selectedOrganization?.role,
 												error.status,
 											),
@@ -820,6 +822,7 @@ export default function ImagePageClient({
 			selectedOrganization?.role,
 			selectedProject?.id,
 			formSelection,
+			refusalText,
 			isChatPlanContext,
 			chatPlanSubscribed,
 		],
