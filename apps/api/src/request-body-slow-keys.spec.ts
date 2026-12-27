@@ -181,6 +181,25 @@ const sendSlowly = (
 	options?: Parameters<typeof heldBackBody>[1],
 ) => send(name, heldBackBody(JSON.stringify(PLACES[name].body), options));
 
+/**
+ * Runs `change` once `count` bodies are about to end. A route reads its body
+ * after the sign-in, so all of them have been signed in by then.
+ */
+function onceAllSignedIn(count: number, change: () => Promise<unknown>) {
+	let waiting = 0;
+	let start = () => {};
+	const changed = new Promise<void>((resolve) => {
+		start = resolve;
+	}).then(change);
+	return async () => {
+		waiting++;
+		if (waiting === count) {
+			start();
+		}
+		await changed;
+	};
+}
+
 const answerOf = async (response: Response) => ({
 	status: response.status,
 	contentType: response.headers.get("content-type"),
@@ -263,10 +282,8 @@ describe("a slow body sent with a key", () => {
 			() => db.update(tables.wallet).set({ status: "frozen" }),
 		],
 	])("is refused like a new request once %s", async (_, statuses, change) => {
-		// One change for all places, as soon as the first body is due to end.
-		let changed: Promise<unknown> | undefined;
-		const meanwhile = () => (changed ??= Promise.resolve(change()));
 		const names = placeNames.filter((name) => statuses[name]);
+		const meanwhile = onceAllSignedIn(names.length, change);
 		const slow = await Promise.all(
 			names.map(
 				async (name) => await answerOf(await sendSlowly(name, { meanwhile })),
@@ -353,13 +370,13 @@ describe("a slow body sent with a key", () => {
 		const unavailable = async () => {
 			throw new Error("the database does not answer");
 		};
-		const meanwhile = async () => {
+		const meanwhile = onceAllSignedIn(placeNames.length, async () => {
 			for (const table of ["masterKey", "apiKey", "endUserSession"] as const) {
 				vi.spyOn(db.query[table], "findFirst").mockImplementation(
 					unavailable as never,
 				);
 			}
-		};
+		});
 		const responses = await Promise.all(
 			placeNames.map((name) => sendSlowly(name, { meanwhile })),
 		);
@@ -370,40 +387,52 @@ describe("a slow body sent with a key", () => {
 	});
 
 	test("is checked at its end on a real connection", async () => {
+		const signIns = [
+			vi.spyOn(db.query.masterKey, "findFirst"),
+			vi.spyOn(db.query.apiKey, "findFirst"),
+		];
 		const server = serve({ port: 0, fetch: app.fetch });
 		await once(server, "listening");
 		const { port } = server.address() as AddressInfo;
 		const names: Place[] = ["master key", "platform key, sessions"];
-		const requests = names.map((name) => {
-			const text = JSON.stringify(PLACES[name].body);
-			const request = httpRequest({
-				port,
-				method: "POST",
-				path: PLACES[name].path,
-				agent: false,
-				headers: { ...headersOf(name), "Content-Length": text.length },
+		try {
+			const requests = names.map((name) => {
+				const text = JSON.stringify(PLACES[name].body);
+				const request = httpRequest({
+					port,
+					method: "POST",
+					path: PLACES[name].path,
+					agent: false,
+					headers: { ...headersOf(name), "Content-Length": text.length },
+				});
+				request.write(text.slice(0, 5));
+				return {
+					request,
+					rest: text.slice(5),
+					answered: once(request, "response"),
+				};
 			});
-			request.write(text.slice(0, 5));
-			return {
-				request,
-				rest: text.slice(5),
-				answered: once(request, "response"),
-			};
-		});
-		await delay(HOLD_MS + 500);
-		await updateKeys("deleted");
-		const statuses = await Promise.all(
-			requests.map(async ({ request, rest, answered }) => {
-				request.end(rest);
-				const [response] = await answered;
-				response.resume();
-				return response.statusCode;
-			}),
-		);
-		const closed = once(server, "close");
-		server.close();
-		await closed;
-		expect(statuses).toEqual([401, 401]);
+			await vi.waitFor(() => {
+				for (const { mock } of signIns) {
+					expect(mock.settledResults).toMatchObject([{ type: "fulfilled" }]);
+				}
+			});
+			await delay(HOLD_MS);
+			await updateKeys("deleted");
+			const statuses = await Promise.all(
+				requests.map(async ({ request, rest, answered }) => {
+					request.end(rest);
+					const [response] = await answered;
+					response.resume();
+					return response.statusCode;
+				}),
+			);
+			expect(statuses).toEqual([401, 401]);
+		} finally {
+			const closed = once(server, "close");
+			server.close();
+			await closed;
+		}
 		for (const name of names) {
 			expect(await PLACES[name].written(), name).toBe(false);
 		}
