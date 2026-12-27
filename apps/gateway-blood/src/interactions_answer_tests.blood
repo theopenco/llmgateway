@@ -78,15 +78,15 @@ test "streams are translated" {
             while each.next(list) is .Some(cut) { cuts.push(cut.as_u64() ?? 0) }
             let got = played("text/event-stream", most, bytes, cuts)
             std.test.assert_eq("error of stream $at", got.error, wanted_error(item))
-            // Of the piece that broke it off TypeScript may lose what it had said before.
-            if got.error == "" { std.test.assert_eq("stream $at", got.text, text(item, "text")) } else { std.test.assert_eq("start of stream $at", got.text.starts_with(text(item, "text")), true) }
+            std.test.assert_eq("stream $at", got.text, text(item, "text"))
             if most < 1_048_576 { continue }
             // Wherever it is cut, the outcome is the same.
             let step = bytes.len() / 60 + 1
             let cut = at % step
             while cut <= bytes.len() {
                 let again = played("text/event-stream", most, bytes, [cut])
-                std.test.assert_eq("stream $at cut at $cut", again.text, got.text)
+                // How much is read of a piece that breaks it off depends on where it begins.
+                if got.error == "" { std.test.assert_eq("stream $at cut at $cut", again.text, got.text) }
                 std.test.assert_eq("error of stream $at cut at $cut", again.error, got.error)
                 cut += step
             }

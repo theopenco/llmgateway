@@ -47,8 +47,20 @@ pub fn Converter.for_type(content_type: str, move id: str, most: u64) -> Convert
 
 pub fn Converter.is_on(c: Converter) -> bool { c.mode != .Off }
 
-/// Translates what has come in. `out` gets what was finished before it throws.
+/// Translates what has come in. When it throws, `out` gets the first two events of the piece at most: TypeScript has read no more
+/// of them by then, and forgets the others.
 pub fn feed(mut c: Converter, chunk: [u8], mut out: std.bytes.Bytes) fails { Broken } {
+    let from = out.len()
+    let fed = try read(mut c, chunk, mut out)
+    if fed is .Err(_) {
+        let first = std.bytes.find(out, from, out.len(), b"\n\n")
+        let second = if first < out.len() { std.bytes.find(out, first + 2, out.len(), b"\n\n") } else { first }
+        if second < out.len() { out.truncate(second + 2) }
+    }
+    fed?
+}
+
+priv fn read(mut c: Converter, chunk: [u8], mut out: std.bytes.Bytes) fails { Broken } {
     if chunk.len() == 0 { return }
     if c.mode == .Whole {
         // A space, which JSON allows, goes out at once: a chain of models must not ask again for an answer that breaks off.

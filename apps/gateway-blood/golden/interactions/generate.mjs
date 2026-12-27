@@ -577,12 +577,14 @@ async function translate(pieces, most) {
 		for (const piece of pieces) {
 			await writer.write(piece);
 		}
+		await new Promise(setImmediate);
 		await writer.close();
 		await reading;
 	} catch (error) {
 		want.error = failure(error);
 	}
-	// What a piece says before it breaks the stream off may be lost, so all of it is only there without an error.
+	// Of a piece that breaks the stream off only the first two events are here: the stream forgets those nobody has read.
+	// The loop of chat.ts gets as many, and all of them when it is the end that breaks it off.
 	const text = Buffer.concat(parts).toString("utf8");
 	return {
 		...want,
