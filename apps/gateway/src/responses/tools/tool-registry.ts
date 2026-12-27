@@ -121,30 +121,44 @@ function flattenNode(
 	});
 }
 
+function isAdditionalToolsItem(
+	item: unknown,
+): item is { type: "additional_tools"; tools: ToolTreeNode[] } {
+	const candidate = item as { type?: string; tools?: unknown } | null;
+	return (
+		candidate?.type === "additional_tools" && Array.isArray(candidate.tools)
+	);
+}
+
+/** Flat names of the tools an `additional_tools` item declares. */
+export function additionalToolNames(item: unknown): string[] {
+	if (!isAdditionalToolsItem(item)) {
+		return [];
+	}
+	const tools: Record<string, unknown>[] = [];
+	for (const node of item.tools) {
+		flattenNode(node, undefined, tools, createToolRegistry());
+	}
+	return tools.map((tool) => tool.name as string);
+}
+
 /**
- * Pull every `additional_tools` item out of the input and turn the tool trees
- * it declares into top-level Responses API function tools.
+ * Turn the tool trees every `additional_tools` item declares into top-level
+ * Responses API function tools. The items stay in the input: their position
+ * says from where on the tools are available.
  */
 export function extractAdditionalTools(items: unknown[]): {
-	items: unknown[];
 	tools: Record<string, unknown>[];
 	registry: ToolRegistry;
 } {
 	const registry = createToolRegistry();
 	const tools: Record<string, unknown>[] = [];
-	const remaining: unknown[] = [];
 
 	for (const item of items) {
-		const candidate = item as { type?: string; tools?: ToolTreeNode[] } | null;
-		if (
-			!candidate ||
-			candidate.type !== "additional_tools" ||
-			!Array.isArray(candidate.tools)
-		) {
-			remaining.push(item);
+		if (!isAdditionalToolsItem(item)) {
 			continue;
 		}
-		for (const node of candidate.tools) {
+		for (const node of item.tools) {
 			flattenNode(node, undefined, tools, registry);
 		}
 	}
@@ -156,7 +170,7 @@ export function extractAdditionalTools(items: unknown[]): {
 		deduped.set(tool.name as string, tool);
 	}
 
-	return { items: remaining, tools: [...deduped.values()], registry };
+	return { tools: [...deduped.values()], registry };
 }
 
 /**

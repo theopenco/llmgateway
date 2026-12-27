@@ -11,6 +11,7 @@ import {
 	getProviderFilterReasons,
 	mergeFilteredProvider,
 	preferDeclaredReasoningEffortProviders,
+	preferInPlaceToolProviders,
 	preferToolChoiceCapableProviders,
 	recordFilteredProvider,
 	type FilteredProvider,
@@ -508,6 +509,43 @@ describe("mergeFilteredProvider", () => {
 				reasons: ["max_tokens exceeds provider limit"],
 				codes: ["max_tokens"],
 			},
+		]);
+	});
+});
+
+describe("preferInPlaceToolProviders", () => {
+	const anthropic = mapping({
+		providerId: "anthropic",
+		midConversationTools: true,
+	});
+	const vertex = mapping({ providerId: "vertex-anthropic" });
+	const openai = mapping({ supportsResponsesApi: true });
+	const azure = mapping({ providerId: "azure", supportsResponsesApi: true });
+
+	it("keeps only the mappings that add tools in place", () => {
+		const filteredOut: FilteredProvider[] = [];
+		expect(
+			preferInPlaceToolProviders(
+				[vertex, anthropic, azure, openai],
+				{ loadsTools: true },
+				filteredOut,
+			),
+		).toEqual([anthropic, openai]);
+		expect(
+			filteredOut.map(({ providerId, codes }) => [providerId, codes]),
+		).toEqual([
+			["vertex-anthropic", ["mid_conversation_tools"]],
+			["azure", ["mid_conversation_tools"]],
+		]);
+	});
+
+	it("keeps every mapping when none can, or no tool is added", () => {
+		expect(preferInPlaceToolProviders([vertex], { loadsTools: true })).toEqual([
+			vertex,
+		]);
+		expect(preferInPlaceToolProviders([vertex, anthropic], {})).toEqual([
+			vertex,
+			anthropic,
 		]);
 	});
 });

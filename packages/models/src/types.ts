@@ -208,6 +208,10 @@ export interface BaseMessage {
 	// re-attached to the tool_result block on the Anthropic Messages API path.
 	// Stripped for every other upstream, which would reject the unknown field.
 	tool_result_cache_control?: CacheControl;
+	// Names of tools in `tools` that become available only after this message.
+	// Rendered in place where the upstream can add tools mid-conversation,
+	// ignored (the tools load eagerly) everywhere else.
+	loads_tools?: string[];
 }
 
 // Provider-specific message formats

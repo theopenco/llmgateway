@@ -260,6 +260,7 @@ import {
 	routeProjectlessVertexEndpoint,
 	usesAwsBedrockConverse as isAwsBedrockConverse,
 	isPremiumServiceTier,
+	requestLoadsTools,
 	resolveServedServiceTier,
 	googleProviderSupportsAudioFormat,
 	InvalidFileContentError,
@@ -282,6 +283,7 @@ import {
 	ProviderConfigError,
 	reportedWebSearchCount,
 	billedServerToolUseCount,
+	mappingAddsToolsInPlace,
 	mappingSupportsToolChoice,
 	EuResidencyError,
 } from "@llmgateway/actions";
@@ -538,6 +540,7 @@ import {
 import {
 	exclusionReason,
 	getProviderFilterReasons,
+	preferInPlaceToolProviders,
 	mergeFilteredProvider,
 	preferDeclaredReasoningEffortProviders,
 	preferToolChoiceCapableProviders,
@@ -1083,6 +1086,7 @@ function filterEligibleModelProviders(
 		audioFormats?: string[];
 		hasDocuments: boolean;
 		hasAssistantPrefill?: boolean;
+		loadsTools?: boolean;
 		toolChoice?: ToolChoiceType;
 		maxTokens?: number;
 		reasoningEffort?: string;
@@ -1096,7 +1100,7 @@ function filterEligibleModelProviders(
 	/** Collects mappings the reasoning-effort ranking demoted (retry targets). */
 	effortDemoted?: ProviderModelMapping[],
 ): ProviderModelMapping[] {
-	const eligible = availableModelProviders.filter((provider) => {
+	const suitable = availableModelProviders.filter((provider) => {
 		if (!isEuResidentCandidate(provider)) {
 			if (filteredOut) {
 				recordFilteredProvider(filteredOut, provider.providerId, [
@@ -1184,6 +1188,8 @@ function filterEligibleModelProviders(
 
 		return true;
 	});
+
+	const eligible = preferInPlaceToolProviders(suitable, options, filteredOut);
 
 	// The model is pinned here, so an unsupported tool_choice only narrows the
 	// candidates when another mapping of the same model can honour it — dropping
@@ -2795,6 +2801,11 @@ chat.openapi(completions, async (c) => {
 	const hasDocuments = messagesContainDocuments(messages as BaseMessage[]);
 	const hasAssistantPrefill = messagesEndWithAssistant(
 		messages as BaseMessage[],
+	);
+	const loadsTools = requestLoadsTools(
+		messages as BaseMessage[],
+		tools,
+		tool_choice,
 	);
 
 	// Extract web_search tool from tools array if present
@@ -5406,6 +5417,7 @@ chat.openapi(completions, async (c) => {
 			audioFormats,
 			hasDocuments,
 			hasAssistantPrefill,
+			loadsTools,
 			// web_search is extracted from tools above and can leave an empty
 			// array; an empty tools list must not require function-tool support.
 			hasTools:
@@ -5883,9 +5895,22 @@ chat.openapi(completions, async (c) => {
 					},
 				);
 			}
+			const inPlaceToolProviders = preferInPlaceToolProviders(
+				rateLimitEligibleProviders,
+				autoFilterOpts,
+				filteredOutForModel,
+			);
+			if (inPlaceToolProviders !== rateLimitEligibleProviders) {
+				effortDemotedByModel.set(
+					modelDef.id,
+					(effortDemotedByModel.get(modelDef.id) ?? []).filter(
+						mappingAddsToolsInPlace,
+					),
+				);
+			}
 			const preferredSuitableProviders = preferProvidersWithKeys(
 				project.mode,
-				rateLimitEligibleProviders,
+				inPlaceToolProviders,
 				providersWithKeys,
 			);
 
@@ -5959,8 +5984,17 @@ chat.openapi(completions, async (c) => {
 						routingCfg.session.ttlSeconds,
 					)
 				: undefined;
+		// Among the models too, one that adds tools in place wins over the others.
+		const inPlaceToolCandidates = loadsTools
+			? smartRoutingCandidates.filter((candidate) =>
+					candidate.providers.every(mappingAddsToolsInPlace),
+				)
+			: [];
 		const smartRoutingSelection = await selectSmartRoutingModel({
-			candidates: smartRoutingCandidates,
+			candidates:
+				inPlaceToolCandidates.length > 0
+					? inPlaceToolCandidates
+					: smartRoutingCandidates,
 			configuredModels: configuredSmartModels,
 			classifier: smartRoutingClassifier,
 			fallbackModel: configuredSmartModels
@@ -6472,6 +6506,7 @@ chat.openapi(completions, async (c) => {
 					audioFormats,
 					hasDocuments,
 					hasAssistantPrefill,
+					loadsTools,
 					toolChoice: tool_choice,
 					maxTokens: max_tokens,
 					reasoningEffort: reasoning_effort,
@@ -6880,7 +6915,11 @@ chat.openapi(completions, async (c) => {
 				const candidatesForRouting = await pickNonRateLimitedCandidates(
 					project.organizationId,
 					baseModelId,
-					availableModelProviders,
+					preferInPlaceToolProviders(
+						availableModelProviders,
+						{ loadsTools },
+						preRoutingFilteredProviders,
+					),
 				);
 				const preferredCandidatesForRouting = preferProvidersWithKeys(
 					project.mode,
@@ -7075,6 +7114,7 @@ chat.openapi(completions, async (c) => {
 						audioFormats,
 						hasDocuments,
 						hasAssistantPrefill,
+						loadsTools,
 						toolChoice: tool_choice,
 						maxTokens: max_tokens,
 						reasoningEffort: reasoning_effort,
@@ -7544,13 +7584,22 @@ chat.openapi(completions, async (c) => {
 				sessionExemptible.has(existingSessionProvider)
 					? existingSessionProvider
 					: undefined;
+			const uncappedProviders = contentFilterPreferredProviders.filter(
+				(candidate) =>
+					!enforcedLimits.has(candidate.providerId) ||
+					candidate.providerId === sessionExemptProvider,
+			);
+			// After the caps, so a capped in-place provider does not fail a request
+			// that another provider can serve.
+			const inPlaceToolProviders = preferInPlaceToolProviders(
+				uncappedProviders,
+				{ loadsTools },
+				filteredOutProvidersDirect,
+			);
+			const narrowedToInPlaceTools = inPlaceToolProviders !== uncappedProviders;
 			const routingCandidates = getRoutingCandidatesForProjectMode(
 				project.mode,
-				contentFilterPreferredProviders.filter(
-					(candidate) =>
-						!enforcedLimits.has(candidate.providerId) ||
-						candidate.providerId === sessionExemptProvider,
-				),
+				inPlaceToolProviders,
 				new Set(
 					[...rateLimitedProviderIds].filter(
 						(providerId) => providerId !== sessionExemptProvider,
@@ -7801,13 +7850,19 @@ chat.openapi(completions, async (c) => {
 							contentFilterPreferredProviders.filter(
 								(candidate) =>
 									!routingCandidateProviderIds.has(candidate.providerId) &&
-									!rateLimitedProviderIds.has(candidate.providerId),
+									!rateLimitedProviderIds.has(candidate.providerId) &&
+									(!narrowedToInPlaceTools ||
+										inPlaceToolProviders.includes(candidate)),
 							),
 							modelWithPricing.id,
 						);
 						await appendDemotedProviderScores(
 							routingMetadata,
-							effortDemotedProviders,
+							narrowedToInPlaceTools
+								? effortDemotedProviders.filter((candidate) =>
+										mappingAddsToolsInPlace(candidate),
+									)
+								: effortDemotedProviders,
 							modelWithPricing.id,
 							false,
 						);
@@ -7922,6 +7977,7 @@ chat.openapi(completions, async (c) => {
 					audioFormats,
 					hasDocuments,
 					hasAssistantPrefill,
+					loadsTools,
 					toolChoice: tool_choice,
 					maxTokens: max_tokens,
 					reasoningEffort: reasoning_effort,
