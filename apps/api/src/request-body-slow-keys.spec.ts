@@ -28,7 +28,8 @@ import type { AddressInfo } from "node:net";
 const stripe = vi.hoisted(() => ({
 	accounts: { create: vi.fn() },
 	accountLinks: { create: vi.fn() },
-	paymentIntents: { retrieve: vi.fn(), confirm: vi.fn() },
+	paymentMethods: { retrieve: vi.fn() },
+	paymentIntents: { create: vi.fn(), retrieve: vi.fn(), confirm: vi.fn() },
 }));
 
 vi.mock(import("@/routes/payments.js"), async (importOriginal) => ({
@@ -171,11 +172,15 @@ const headersOf = (name: Place) => ({
 	Authorization: `Bearer ${PLACES[name].token}`,
 });
 
-async function send(name: Place, body?: BodyInit): Promise<Response> {
-	return await app.request(PLACES[name].path, {
+async function send(
+	name: Place,
+	body: BodyInit = JSON.stringify(PLACES[name].body),
+	path = PLACES[name].path,
+): Promise<Response> {
+	return await app.request(path, {
 		method: "POST",
 		headers: headersOf(name),
-		body: body ?? JSON.stringify(PLACES[name].body),
+		body,
 		duplex: "half",
 	} as RequestInit);
 }
@@ -333,6 +338,63 @@ describe("a slow body sent with a key", () => {
 			expect(responses[i].status, name).toBe(PLACES[name].done);
 			expect(await PLACES[name].written(), name).toBe(true);
 		}
+	});
+
+	test("is answered by the role its key's creator has at its end", async () => {
+		await db.insert(tables.user).values({
+			id: "other-owner",
+			name: "Other Owner",
+			email: "other-owner@example.com",
+			emailVerified: true,
+		});
+		await db.insert(tables.userOrganization).values({
+			id: "other-owner-membership",
+			userId: "other-owner",
+			organizationId: ORG_ID,
+			role: "owner",
+		});
+		const path = "/v1/master/members/other-owner-membership/iam";
+		const body = JSON.stringify({
+			ruleType: "deny_models",
+			ruleValue: { models: ["gpt-4o"] },
+		});
+		const meanwhile = () =>
+			db
+				.update(tables.userOrganization)
+				.set({ role: "admin" })
+				.where(eq(tables.userOrganization.userId, "test-user-id"));
+		const slow = await answerOf(
+			await send("master key", heldBackBody(body, { meanwhile }), path),
+		);
+		expect(slow.status).toBe(403);
+		expect(await db.query.userIamRule.findMany()).toEqual([]);
+		expect(slow).toEqual(await answerOf(await send("master key", body, path)));
+	});
+
+	test("is priced by the project's settings at its end", async () => {
+		await db.update(tables.endCustomer).set({ stripeCustomerId: "cus_slow" });
+		stripe.paymentMethods.retrieve.mockResolvedValue({
+			type: "card",
+			card: { country: "US" },
+		});
+		stripe.paymentIntents.create.mockResolvedValue({ id: "pi_slow" });
+		const path = "/v1/wallet/top-up";
+		const body = JSON.stringify({ amount: 10, paymentMethodId: "pm_slow" });
+		const meanwhile = () =>
+			updateProject({
+				endUserMarkupPercent: "25",
+				endUserTopUpBonusPercent: "50",
+			});
+		const slow = await answerOf(
+			await send("end-user session", heldBackBody(body, { meanwhile }), path),
+		);
+		expect(slow).toMatchObject({
+			status: 200,
+			body: { netCredited: 8, bonusCredited: 4 },
+		});
+		expect(slow).toEqual(
+			await answerOf(await send("end-user session", body, path)),
+		);
 	});
 
 	test.each(placeNames)(
