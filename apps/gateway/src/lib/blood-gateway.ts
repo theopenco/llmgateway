@@ -2,7 +2,7 @@ import { isIP } from "node:net";
 
 import { buildConnector, errors, Pool } from "undici";
 
-import { isPodFull } from "@/lib/backpressure.js";
+import { getMaxInflight, isPodFull } from "@/lib/backpressure.js";
 import { getBloodGatewayOrganizationIds } from "@/lib/cached-queries.js";
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
 import { resolveOrganizationIdForToken } from "@/lib/org-rate-limit.js";
@@ -55,7 +55,9 @@ export class BloodGateway {
 	/** Empty while the master switch is off. */
 	#organizationIds: ReadonlySet<string> = new Set();
 	#refreshedAt = 0;
-	#lookups = 0;
+	/** By fingerprint, so that a burst with one key is one lookup. */
+	readonly #lookups = new Map<string, Promise<string | null>>();
+	#forwarding = 0;
 	/** By fingerprint, never by the token itself. Oldest first. */
 	readonly #owners = new Map<string, TokenOwner>();
 	#failures = 0;
@@ -136,23 +138,30 @@ export class BloodGateway {
 		if (known && known.expiresAt > Date.now()) {
 			return this.#has(known.organizationId);
 		}
-		// This comes before the protection against overload, which has to cost no
-		// lookups: a full pod refuses the request right after this.
-		if (isPodFull() || this.#lookups >= MAX_LOOKUPS) {
-			return false;
+		let lookup = this.#lookups.get(fingerprint);
+		if (!lookup) {
+			// This comes before the protection against overload, which has to cost no
+			// lookups: a full pod refuses the request right after this.
+			if (isPodFull() || this.#lookups.size >= MAX_LOOKUPS) {
+				return false;
+			}
+			lookup = this.#lookUp(token, fingerprint);
+			this.#lookups.set(fingerprint, lookup);
+			void lookup.finally(() => this.#lookups.delete(fingerprint));
 		}
-		this.#lookups++;
+		return this.#has(await lookup);
+	}
+
+	async #lookUp(token: string, fingerprint: string): Promise<string | null> {
 		try {
 			const apiKey = await resolveMcpBearerToken(token);
 			const organizationId =
 				apiKey && (await resolveOrganizationIdForToken(apiKey));
 			this.#remember(fingerprint, organizationId);
-			return this.#has(organizationId);
+			return organizationId;
 		} catch (error) {
 			logger.warn("Blood gateway key lookup failed", { err: toError(error) });
-			return false;
-		} finally {
-			this.#lookups--;
+			return null;
 		}
 	}
 
@@ -160,21 +169,36 @@ export class BloodGateway {
 		incoming: IncomingMessage,
 		outgoing: ServerResponse,
 	): Promise<ForwardResult | { outcome: "paused" }> {
-		const result = this.#takeTurn()
-			? await forwardRequest(this.#pool, {
-					incoming,
-					outgoing,
-					clientIpHeader: getClientIpHeaderName(),
-					servername: this.#servername,
-					onConnected: () => this.#onConnected(),
-					onUnreachable: (error) => this.#onUnreachable(error),
-				})
-			: { outcome: "paused" as const };
+		// As many as this pod would serve itself. More would pile up in front of a
+		// peer that hangs, and take the sockets of everybody else.
+		const result =
+			this.#forwarding < getMaxInflight() && this.#takeTurn()
+				? await this.#forward(incoming, outgoing)
+				: { outcome: "paused" as const };
 		gatewayBloodForwardsTotal.inc({
 			transport: "http",
 			outcome: result.outcome,
 		});
 		return result;
+	}
+
+	async #forward(
+		incoming: IncomingMessage,
+		outgoing: ServerResponse,
+	): Promise<ForwardResult> {
+		this.#forwarding++;
+		try {
+			return await forwardRequest(this.#pool, {
+				incoming,
+				outgoing,
+				clientIpHeader: getClientIpHeaderName(),
+				servername: this.#servername,
+				onConnected: () => this.#onConnected(),
+				onUnreachable: (error) => this.#onUnreachable(error),
+			});
+		} finally {
+			this.#forwarding--;
+		}
 	}
 
 	/** A connection of its own for a WebSocket, or null to serve it here. */

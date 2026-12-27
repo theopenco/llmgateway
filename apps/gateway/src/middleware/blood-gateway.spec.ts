@@ -12,6 +12,7 @@ import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harne
 
 import {
 	BLOOD_GATEWAY_SETTING_ID,
+	cdb,
 	db,
 	eq,
 	invalidateBloodGatewayCache,
@@ -334,6 +335,35 @@ describe("Blood gateway middleware", () => {
 		expect(gateway.active).toBe(false);
 		expect((await send()).body.toString()).toBe("here:");
 		await gateway.refresh();
+		expect((await send()).body.toString()).toBe("blood");
+	});
+
+	test("a list that cannot be read is not taken from a stale copy", async () => {
+		const { gateway } = await front(await standIn(() => {}));
+		await invalidateBloodGatewayCache();
+		const select = vi.spyOn(cdb, "select").mockImplementation(() => {
+			throw new Error("away");
+		});
+		await expect(gateway.refresh()).rejects.toThrow("away");
+		select.mockRestore();
+	});
+
+	test("forwards no more at a time than this pod serves", async () => {
+		vi.stubEnv("GATEWAY_MAX_INFLIGHT_REQUESTS", "1");
+		const reached = signal();
+		const release = signal();
+		const { send } = await front(
+			await standIn(async (_req, res) => {
+				reached.resolve();
+				await release.happened;
+				res.end("blood");
+			}),
+		);
+		const first = send();
+		await reached.happened;
+		expect((await send()).body.toString()).toBe("here:");
+		release.resolve();
+		expect((await first).body.toString()).toBe("blood");
 		expect((await send()).body.toString()).toBe("blood");
 	});
 

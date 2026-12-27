@@ -23,7 +23,7 @@ import type { MiddlewareHandler } from "hono";
 // requests are shed immediately with a retryable HTTP 529 so the load balancer
 // gets a fast response instead of a hanging connection. Conservative default;
 // tune from real traffic via the gateway_inflight_requests gauge.
-function getMaxInflight(): number {
+export function getMaxInflight(): number {
 	const parsed = Number(process.env.GATEWAY_MAX_INFLIGHT_REQUESTS);
 	return Number.isFinite(parsed) && parsed > 0 ? parsed : 1000;
 }
