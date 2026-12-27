@@ -563,6 +563,7 @@ export async function getBloodGatewayOrganizationIds(): Promise<string[]> {
 				.where(
 					and(
 						eq(organizationTable.bloodGatewayEnabled, true),
+						sql`${organizationTable.status} is distinct from 'deleted'`,
 						sql`not exists (select 1 from ${systemSettingTable} where ${systemSettingTable.id} = ${BLOOD_GATEWAY_SETTING_ID} and not ${systemSettingTable.enabled})`,
 					),
 				)

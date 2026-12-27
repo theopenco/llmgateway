@@ -33,6 +33,12 @@ import type {
 } from "node:http";
 import type { AddressInfo } from "node:net";
 
+const pod = vi.hoisted(() => ({ isFull: false }));
+vi.mock("@/lib/backpressure.js", async (load) => ({
+	...(await load<object>()),
+	isPodFull: () => pod.isFull,
+}));
+
 const OPTED_IN = "opted-in-token";
 const OTHER = "other-token";
 
@@ -72,9 +78,14 @@ const standIn = async (listener: RequestListener, port?: number) =>
 	await listen(createServer(listener), port);
 
 /** This gateway, reduced to the middleware in front of a route that says so. */
-async function front(bloodPort: number, protocol = "http") {
+async function front(
+	bloodPort: number,
+	protocol = "http",
+	silenceTimeoutMs?: number,
+) {
 	const gateway = new BloodGateway(
 		new URL(`${protocol}://127.0.0.1:${bloodPort}`),
+		silenceTimeoutMs,
 	);
 	await gateway.refresh();
 	const app = new Hono<ServerTypes>();
@@ -155,6 +166,10 @@ test("no usable BLOOD_GATEWAY_URL means no forwarding", () => {
 	expect(createBloodGateway(undefined)).toBeNull();
 	expect(createBloodGateway(" ")).toBeNull();
 	expect(createBloodGateway("blood:4001")).toBeNull();
+	expect(createBloodGateway("http://blood:4001")).not.toBeNull();
+	vi.stubEnv("GATEWAY_REGION", "eu");
+	expect(createBloodGateway("http://blood:4001")).toBeNull();
+	vi.unstubAllEnvs();
 });
 
 describe("Blood gateway middleware", () => {
@@ -192,6 +207,7 @@ describe("Blood gateway middleware", () => {
 	});
 
 	afterEach(async () => {
+		pod.isFull = false;
 		vi.useRealTimers();
 		vi.unstubAllEnvs();
 		for (const cleanup of cleanups.splice(0).reverse()) {
@@ -230,7 +246,7 @@ describe("Blood gateway middleware", () => {
 					Host: "api.example.com",
 					"X-Client-Ip": "203.0.113.7",
 					"X-Mixed-Case": "Kept",
-					Connection: "close, X-Client-Ip, X-Secret-Hop",
+					Connection: "close, X-Client-Ip, X-Secret-Hop, Authorization",
 					"X-Secret-Hop": "1",
 					TE: "trailers",
 				},
@@ -249,6 +265,7 @@ describe("Blood gateway middleware", () => {
 				"Kept",
 				"203.0.113.7",
 				"api.example.com",
+				`Bearer ${OPTED_IN}`,
 			]),
 		);
 		expect(seen!.raw).not.toContain("X-Secret-Hop");
@@ -307,6 +324,45 @@ describe("Blood gateway middleware", () => {
 		await invalidateBloodGatewayCache();
 		await gateway.refresh();
 		expect((await send()).body.toString()).toBe("blood");
+	});
+
+	test("nobody is opted in once the list is too old", async () => {
+		const { gateway, send } = await front(
+			await standIn((_req, res) => res.end("blood")),
+		);
+		vi.useFakeTimers({ now: Date.now() + 360_000, toFake: ["Date"] });
+		expect(gateway.active).toBe(false);
+		expect((await send()).body.toString()).toBe("here:");
+		await gateway.refresh();
+		expect((await send()).body.toString()).toBe("blood");
+	});
+
+	test("a full pod looks up no key it does not know", async () => {
+		const { send } = await front(
+			await standIn((_req, res) => res.end("blood")),
+		);
+		pod.isFull = true;
+		expect((await send()).body.toString()).toBe("here:");
+		pod.isFull = false;
+		expect((await send()).body.toString()).toBe("blood");
+		pod.isFull = true;
+		expect((await send()).body.toString()).toBe("blood");
+	});
+
+	test("a peer that never answers ends in a 502", async () => {
+		let reached = 0;
+		const { send } = await front(
+			await standIn(() => {
+				reached++;
+			}),
+			"http",
+			300,
+		);
+		const answer = await send({}, "body");
+		expect(answer.status).toBe(502);
+		expect(answer.headers["x-llmgateway-gateway"]).toBe("blood");
+		expect(reached).toBe(1);
+		expect(await outcomes()).toEqual({ failed: 1 });
 	});
 
 	test("streams an answer event by event", async () => {

@@ -2,7 +2,9 @@ import { isIP } from "node:net";
 
 import { buildConnector, errors, Pool } from "undici";
 
+import { isPodFull } from "@/lib/backpressure.js";
 import { getBloodGatewayOrganizationIds } from "@/lib/cached-queries.js";
+import { isEuGatewayMode } from "@/lib/eu-mode.js";
 import { resolveOrganizationIdForToken } from "@/lib/org-rate-limit.js";
 import { resolveMcpBearerToken } from "@/mcp/oauth.js";
 
@@ -19,11 +21,17 @@ import type { ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 
 const REFRESH_INTERVAL_MS = 10_000;
+/** Nobody is opted in any more once the list could not be read for so long. */
+const LIST_TTL_MS = 5 * 60_000;
 const CONNECT_TIMEOUT_MS = 2_000;
+/** Longer than any request may take. A peer that says nothing until then is stuck. */
+const SILENCE_TIMEOUT_MS = 60 * 60_000;
 const FAILURES_UNTIL_PAUSE = 3;
 const PAUSE_MS = 5_000;
 const WARNING_INTERVAL_MS = 60_000;
 const MAX_CACHED_TOKENS = 10_000;
+/** Keys looked up at the same time. Those beyond are served here meanwhile. */
+const MAX_LOOKUPS = 64;
 const TOKEN_TTL_MS = 60_000;
 /** Short, so a key that did not work a moment ago is looked at again. */
 const UNKNOWN_TOKEN_TTL_MS = 10_000;
@@ -46,13 +54,15 @@ export class BloodGateway {
 	readonly #connector: buildConnector.connector;
 	/** Empty while the master switch is off. */
 	#organizationIds: ReadonlySet<string> = new Set();
+	#refreshedAt = 0;
+	#lookups = 0;
 	/** By fingerprint, never by the token itself. Oldest first. */
 	readonly #owners = new Map<string, TokenOwner>();
 	#failures = 0;
 	#pausedUntil = 0;
 	#warnedAt = Number.NEGATIVE_INFINITY;
 
-	public constructor(url: URL) {
+	public constructor(url: URL, silenceTimeoutMs = SILENCE_TIMEOUT_MS) {
 		this.#url = url;
 		this.#hostname = url.hostname.replace(/^\[|\]$/g, "");
 		// TLS has no names for addresses.
@@ -68,15 +78,18 @@ export class BloodGateway {
 			connect: this.#connector,
 			allowH2: false,
 			// How long an answer may take is for the gateway that produces it. TCP
-			// keep-alive finds a peer that is gone.
-			headersTimeout: 0,
-			bodyTimeout: 0,
+			// keep-alive finds a peer that is gone, this one that hangs.
+			headersTimeout: silenceTimeoutMs,
+			bodyTimeout: silenceTimeoutMs,
 		});
 	}
 
 	/** Whether any request can be forwarded at all. */
 	public get active(): boolean {
-		return this.#organizationIds.size > 0;
+		return (
+			this.#organizationIds.size > 0 &&
+			Date.now() - this.#refreshedAt < LIST_TTL_MS
+		);
 	}
 
 	/** Keeps the list of organizations fresh until the returned function runs. */
@@ -90,7 +103,7 @@ export class BloodGateway {
 			try {
 				await this.refresh();
 			} catch (error) {
-				// The last known list stays in use.
+				// The last known list stays in use for a while.
 				logger.warn("Failed to refresh the Blood gateway organizations", {
 					err: toError(error),
 				});
@@ -106,6 +119,7 @@ export class BloodGateway {
 
 	public async refresh(): Promise<void> {
 		this.#organizationIds = new Set(await getBloodGatewayOrganizationIds());
+		this.#refreshedAt = Date.now();
 	}
 
 	public async close(): Promise<void> {
@@ -122,6 +136,12 @@ export class BloodGateway {
 		if (known && known.expiresAt > Date.now()) {
 			return this.#has(known.organizationId);
 		}
+		// This comes before the protection against overload, which has to cost no
+		// lookups: a full pod refuses the request right after this.
+		if (isPodFull() || this.#lookups >= MAX_LOOKUPS) {
+			return false;
+		}
+		this.#lookups++;
 		try {
 			const apiKey = await resolveMcpBearerToken(token);
 			const organizationId =
@@ -131,6 +151,8 @@ export class BloodGateway {
 		} catch (error) {
 			logger.warn("Blood gateway key lookup failed", { err: toError(error) });
 			return false;
+		} finally {
+			this.#lookups--;
 		}
 	}
 
@@ -245,6 +267,10 @@ export function createBloodGateway(
 	value: string | undefined,
 ): BloodGateway | null {
 	if (!value?.trim()) {
+		return null;
+	}
+	if (isEuGatewayMode()) {
+		logger.error("The EU gateway forwards nothing; ignoring BLOOD_GATEWAY_URL");
 		return null;
 	}
 	const url = URL.parse(value.trim());

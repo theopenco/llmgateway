@@ -7,6 +7,8 @@ import type { Duplex } from "node:stream";
 
 const HEAD_END = "\r\n\r\n";
 const MAX_HEAD_BYTES = 64 * 1024;
+/** Longer than the Blood gateway waits for a provider before it answers. */
+const HANDSHAKE_TIMEOUT_MS = 60_000;
 
 function upgradeHead(req: IncomingMessage): string {
 	const lines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
@@ -27,10 +29,12 @@ export function tunnelUpgrade(
 	head: Buffer,
 	upstream: Duplex,
 	onClosed: (answered: boolean) => void,
+	handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS,
 ): { close: () => void } {
 	let answered = false;
 	let clientLeft = client.destroyed;
 	let received = Buffer.alloc(0);
+	const deadline = setTimeout(() => upstream.destroy(), handshakeTimeoutMs);
 
 	const onHead = (chunk: Buffer) => {
 		received = Buffer.concat([received, chunk]);
@@ -41,6 +45,7 @@ export function tunnelUpgrade(
 			return;
 		}
 		upstream.off("data", onHead);
+		clearTimeout(deadline);
 		answered = true;
 		const statusEnd = received.indexOf("\r\n") + 2;
 		client.write(received.subarray(0, statusEnd));
@@ -61,6 +66,7 @@ export function tunnelUpgrade(
 	});
 	upstream.on("error", () => upstream.destroy());
 	upstream.once("close", () => {
+		clearTimeout(deadline);
 		if (answered && !client.writableEnded) {
 			client.destroy();
 		}

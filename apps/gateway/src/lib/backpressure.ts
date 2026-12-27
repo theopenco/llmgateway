@@ -30,6 +30,9 @@ function getMaxInflight(): number {
 
 let inFlight = 0;
 
+/** Whether the next inference request is shed. */
+export const isPodFull = (): boolean => inFlight >= getMaxInflight();
+
 // Only inference requests are counted and shed: they can hold a connection for
 // the full duration of a model call (minutes for streams), so they are what
 // piles up under a slow upstream. Everything else (health, metrics, models
@@ -60,7 +63,7 @@ export const backpressureMiddleware: MiddlewareHandler<ServerTypes> = async (
 		return await next();
 	}
 
-	if (inFlight >= getMaxInflight()) {
+	if (isPodFull()) {
 		gatewayRequestsShedTotal.inc({ scope: "pod" });
 		c.header("Retry-After", "1");
 		return renderGatewayError(c, 529, "Gateway overloaded, please retry");

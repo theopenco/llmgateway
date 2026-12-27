@@ -55,10 +55,13 @@ function headerValue(raw: readonly string[], name: string): string {
 	return value;
 }
 
+/** What `parseApiToken` reads. */
+const KEY_HEADERS = new Set(["authorization", "x-api-key"]);
+
 /**
  * Raw name and value pairs without those that belong to one connection.
- * `Connection` can name more of them, but not the client address: a client
- * could otherwise hide its own.
+ * `Connection` can name more of them, but not the client address, which a
+ * client could otherwise hide, nor the key: both gateways see the same caller.
  */
 export function endToEndHeaders(
 	raw: readonly string[],
@@ -75,6 +78,7 @@ export function endToEndHeaders(
 		const name = raw[i].toLowerCase();
 		if (
 			name === clientIpHeader ||
+			KEY_HEADERS.has(name) ||
 			!(HOP_BY_HOP_HEADERS.has(name) || named.has(name))
 		) {
 			kept.push(raw[i], raw[i + 1]);
