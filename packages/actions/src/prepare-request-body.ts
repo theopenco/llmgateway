@@ -3313,7 +3313,10 @@ export async function prepareRequestBody(
 			const content = message.content.filter(
 				(part) => !isTextContent(part) || part.text !== "",
 			);
-			return content.length ? { ...message, content } : message;
+			if (content.length) {
+				return { ...message, content };
+			}
+			return message.tool_calls?.length ? { ...message, content: "" } : message;
 		});
 	}
 

@@ -11914,6 +11914,48 @@ describe("prepareRequestBody - empty text parts", () => {
 			]);
 		},
 	);
+
+	test("keeps a tool call whose only text part is empty", async () => {
+		const toolCalls = [
+			{
+				id: "call_1",
+				type: "function" as const,
+				function: { name: "get_weather", arguments: "{}" },
+			},
+		];
+		const requestBody = (await prepareRequestBody(
+			"moonshot",
+			"kimi-k3.2-flash",
+			null,
+			"kimi-k3.2-flash",
+			[
+				{ role: "user", content: "Weather?" },
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "" }],
+					tool_calls: toolCalls,
+				},
+				{ role: "tool", content: "Sunny", tool_call_id: "call_1" },
+			],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+		)) as { messages: { content: unknown; tool_calls?: unknown }[] };
+
+		expect(requestBody.messages[1]).toMatchObject({
+			content: "",
+			tool_calls: toolCalls,
+		});
+	});
 });
 
 describe("prepareRequestBody - fal image generation", () => {
