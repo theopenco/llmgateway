@@ -228,7 +228,7 @@ priv fn declare_in_turn(names: Vec<str>, mut declarations: Vec<Declaration>, mut
     }
     let added = Step.new(.System, "{\"type\":\"system_input\",\"added_tools\":[")
     declare(names, mut declarations, mut added)
-    if added.count > 0 { let _ = try steps.insert(last, move added) }
+    if added.count > 0 { steps.insert(last, move added) ?? () }
 }
 
 /// The steps of the conversation (`toSteps`). Marks the tools it has declared among them.
@@ -329,11 +329,11 @@ priv fn result_step(response: std.json.DocNode, part: std.json.DocNode, mut open
     let step = Step.new(.Result, "{\"type\":\"function_result\",\"name\":")
     gateway.js.push_str(mut step.json, name)
     step.json.push_str(",\"call_id\":")
-    if place is .Some(at) {
+    let call: Option<Open> = if place is .Some(at) { (try open.remove(at)).ok() } else { .None }
+    if call is .Some(answered) {
         step.json.push_str("\"call_")
-        step.json.push_u64(open[at].id)
+        step.json.push_u64(answered.id)
         step.json.push_byte('"')
-        let _ = try open.remove(at)
     } else {
         gateway.js.push_str(mut step.json, name)
     }
