@@ -1146,10 +1146,14 @@ pub fn Reply.withheld(r: Reply, text: str) -> Reply {
     shown
 }
 
-/// The same reply with these citations, a JSON list that is not empty, before its own.
+/// The same reply with these citations, a JSON list that is not empty, before its own. Half characters are there as stand-ins.
 pub fn Reply.with_citations(r: Reply, list: str) -> Reply {
     let shown = r.clone()
-    shown.found_annotations = .Some(list.clone())
+    let found = std.bytes.Bytes.with_capacity(list.len() + 8)
+    found.push_str(list)
+    // An answer that has some itself is written with all of them at once.
+    if !r.has_halves { gateway.value.settle(mut found, 0) }
+    shown.found_annotations = .Some(found.into_str_lossy())
     shown
 }
 

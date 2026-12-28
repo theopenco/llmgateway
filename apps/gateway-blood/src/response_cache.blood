@@ -193,7 +193,7 @@ priv fn read_whole(move kept: gateway.value.Value) -> Option<Found> {
         if choices.get_view(0) is .Some(first) {
             found.finish_reason = if gateway.value.text_at(first, "finish_reason") is .Some(reason) { .Some(reason.to_owned()) } else { .None }
             if gateway.value.get(first, "message") is .Some(message) && gateway.value.get(message, "tool_calls") is .Some(calls) && !gateway.value.is_nullish(calls) {
-                found.calls_json = .Some(gateway.value.to_json(calls).into_str_lossy())
+                found.calls_json = .Some(gateway.value.json_text(calls))
             }
         }
     }
@@ -246,7 +246,7 @@ priv fn read_events(kept: gateway.value.Value) -> Option<Found> {
     found.content = if whole is .Some(text) && !text.is_empty() { .Some(text.clone()) } else { .None }
     found.reasoning = if reasoning.is_empty() { .None } else { .Some(reasoning) }
     found.finish_reason = if gateway.value.text_at(metadata, "finishReason") is .Some(reason) { .Some(reason.to_owned()) } else { .None }
-    if gateway.value.get(metadata, "toolResults") is .Some(calls) && !gateway.value.is_nullish(calls) { found.calls_json = .Some(gateway.value.to_json(calls).into_str_lossy()) }
+    if gateway.value.get(metadata, "toolResults") is .Some(calls) && !gateway.value.is_nullish(calls) { found.calls_json = .Some(gateway.value.json_text(calls)) }
     found.form = .Events { pieces, has_details }
     .Some(found)
 }

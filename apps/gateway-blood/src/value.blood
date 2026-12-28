@@ -191,7 +191,7 @@ pub fn to_json(value: Value) -> std.bytes.Bytes {
     out
 }
 
-/// The same for a place inside of a text, which is read or written as JSON again.
+/// The same as a text that goes into JSON in its turn and is settled with it once more.
 pub fn json_text(value: Value) -> str {
     let out = std.bytes.Bytes.with_capacity(256)
     push(mut out, value)

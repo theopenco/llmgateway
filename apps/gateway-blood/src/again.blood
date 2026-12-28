@@ -10,7 +10,7 @@ pub enum Found { Object, Other }
 /// appended.
 pub fn push(mut out: std.bytes.Bytes, text: [u8], is_marked: bool) -> Found fails { std.json.Bad } {
     let from = out.len()
-    if !is_marked || !gateway.halves.escapes_stand_ins(text) {
+    if !is_marked || !gateway.halves.may_escape_stand_ins(text) {
         let easy = try std.json.Doc.parse_bytes_with(text, gateway.completion.STRICT)
         if easy is .Ok(doc) {
             gateway.completion.push_value(mut out, doc.root())

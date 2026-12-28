@@ -71,11 +71,11 @@ pub fn push_quoted(mut out: std.bytes.Bytes, json: [u8]) {
     gateway.js.push_bytes(mut out, text)
 }
 
-/// Whether JSON has the escapes of a character that looks like a stand-in once it is read: `\udbf6` or `\udbf7` and another half.
-pub fn escapes_stand_ins(json: [u8]) -> bool {
+/// Whether JSON may hold the escapes of a character that looks like a stand-in once it is read, which begin with `\udbf6` or `\udbf7`.
+pub fn may_escape_stand_ins(json: [u8]) -> bool {
     let at = std.bytes.find(json, 0, json.len(), b"\\u")
     while at + 6 <= json.len() {
-        if half_at(json, at) is .Some(half) && half | 1 == FIRST_OF_STAND_INS | 1 { return true }
+        if (half_at(json, at) ?? 0) | 1 == FIRST_OF_STAND_INS | 1 { return true }
         at = std.bytes.find(json, at + 2, json.len(), b"\\u")
     }
     false

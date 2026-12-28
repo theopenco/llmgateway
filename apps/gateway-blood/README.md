@@ -195,7 +195,7 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
 - Half a character, which a provider can leave at the end of a cut text, is U+FFFD in the log row, in JSON that
   had to be mended and in what a client is told of an error. The worker makes the same of it when it stores the row.
 - The private characters U+10D800 to U+10DFFF stand for half characters inside the gateway. When a request has one, or half a character,
-  those of the answer are U+FFFD in its log row.
+  those of the answer can be U+FFFD in its log row.
 - Google gives its tool calls no ids. TypeScript makes them from the clock, so that two calls of one function that
   arrive in the same millisecond of a stream become one in its log and in its estimate of the tokens. Here they stay two.
 - Tool arguments a provider sends in pieces that are numbers are joined, not added up.

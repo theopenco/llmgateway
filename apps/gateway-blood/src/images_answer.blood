@@ -220,6 +220,6 @@ priv fn words(value: gateway.value.Value) -> Option<str> {
     match gateway.value.get(value, "message") {
         .None | .Some(.Null) => .None,
         .Some(.Text(text)) => .Some(text.clone()),
-        .Some(other) => .Some(gateway.value.to_json(other).into_str_lossy()),
+        .Some(other) => .Some(gateway.value.json_text(other)),
     }
 }
