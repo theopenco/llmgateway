@@ -10,6 +10,7 @@ import {
 	getEmailChangeRateLimitKeys,
 } from "@/lib/email-change.js";
 import { verifyProvisionedMembersOnDomains } from "@/lib/sso-domains.js";
+import { isolatePasswordResetQuota } from "@/testing-password-reset.js";
 import {
 	address,
 	approveDevice,
@@ -927,5 +928,106 @@ describe("a sign-up with a password", () => {
 
 		await open(linkIn(lastMail()));
 		expect(await signInMethods()).toEqual(["credential"]);
+	});
+});
+
+describe("an account without a password", () => {
+	isolatePasswordResetQuota(address);
+
+	const newPassword = "new-test-password1A";
+
+	/** Opens the last mailed link to this path in a browser. */
+	const openMailed = async (path: string, cookie = "") => {
+		const link = await vi.waitFor(() => {
+			const urls = vi
+				.mocked(sendTransactionalEmail)
+				.mock.calls.filter(([mail]) => mail.to === address)
+				.flatMap(([mail]) => mail.text?.match(/https?:\/\/\S+/g) ?? [])
+				.filter((url) => url.includes(path));
+			expect(urls).not.toEqual([]);
+			return new URL(urls.at(-1)!);
+		});
+		return await open(`${link.pathname}${link.search}`, cookie);
+	};
+
+	test.each<[string, () => Promise<Response>]>([
+		[
+			"GitHub, which does not vouch for the address",
+			async () =>
+				await signInWithSocial("github", {
+					email: address,
+					verified: false,
+					signUp: true,
+				}),
+		],
+		[
+			"company SSO outside a verified domain",
+			async () => await signInWithSso(otherProviderId),
+		],
+	])("gets a new one after the link (%s)", async (_name, signInAgain) => {
+		await db.delete(tables.user).where(eq(tables.user.id, userId));
+		const logins = async () => {
+			const user = (await db.query.user.findFirst({
+				where: { email: address },
+			}))!;
+			const accounts = await db.query.account.findMany({
+				where: { userId: user.id },
+			});
+			return {
+				id: user.id,
+				confirmed: user.emailVerified,
+				providers: accounts.map((account) => account.providerId),
+			};
+		};
+
+		// The only login of the account starts it, and mails the link.
+		const cookie = cookies(await signInAgain());
+		const { id, confirmed, providers } = await logins();
+		expect(confirmed).toBe(false);
+		expect(providers).toHaveLength(1);
+		expect(await signedInAs(cookie)).toBe(id);
+
+		const opened = await openMailed("/verify-email", cookie);
+		expect(await signedInAs(sessionCookie(opened))).toBe(id);
+		expect(await logins()).toEqual({ id, confirmed: true, providers: [] });
+
+		// That session is over, and the login is not linked again.
+		await post(
+			"/auth/sign-out",
+			{},
+			{ Cookie: sessionCookie(opened), Origin: "http://localhost:3002" },
+		);
+		expect(await signedInAs(sessionCookie(opened))).toBeUndefined();
+		const refused = await signInAgain();
+		expect(refused.headers.get("location")).toContain(
+			"error=account_not_linked",
+		);
+
+		// "Forgot password", the link in the mail, and the new password.
+		const requested = await post("/auth/request-password-reset", {
+			email: address,
+			redirectTo: "http://localhost:3002/reset-password",
+		});
+		expect(requested.status).toBe(200);
+		const form = await openMailed("/reset-password/");
+		const page = new URL(form.headers.get("location")!);
+		expect(page.pathname).toBe("/reset-password");
+		const reset = await post("/auth/reset-password", {
+			token: page.searchParams.get("token"),
+			newPassword,
+		});
+		expect(reset.status).toBe(200);
+
+		const signedIn = await post("/auth/sign-in/email", {
+			email: address,
+			password: newPassword,
+		});
+		expect(signedIn.status).toBe(200);
+		expect(await signedInAs(cookies(signedIn))).toBe(id);
+		expect(await logins()).toEqual({
+			id,
+			confirmed: true,
+			providers: ["credential"],
+		});
 	});
 });
