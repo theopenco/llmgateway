@@ -444,13 +444,16 @@ priv fn start_block(mut s: gateway.stream.Stream, event: std.json.DocNode, mut o
         logged.push_byte(',')
     }
     logged.push_str("\"arguments\":\"\"}}]")
+    let has_index = gateway.completion.present(event, "contentBlockIndex") is .Some(_)
+    let is_again = has_index && s.converse.blocks.find("$index") is .Some(at) && s.converse.calls[at] == id
     delta.push_byte(',')
-    delta.push_bytes(logged)
+    // Clients append what is repeated, so they are told of a call once.
+    if is_again { delta.push_str("\"function\":{\"arguments\":\"\"}}]") } else { delta.push_bytes(logged) }
     delta.push_str(",\"role\":\"assistant\"")
     push_delta(mut s, delta, .None, .None, mut out)
     let is_known = s.converse.known.find(id) is .Some(_)
     log_call(mut s, logged)?
-    if is_known || gateway.completion.present(event, "contentBlockIndex") is .None { return }
+    if is_known || !has_index { return }
     // A block started twice belongs to the later call.
     s.converse.known.put(id.clone(), 0)
     s.converse.blocks.put("$index", s.converse.calls.len())

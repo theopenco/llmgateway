@@ -372,13 +372,12 @@ pub struct OpenThought {
     text: std.bytes.Bytes,
 }
 
-/// What the client is told again with every piece of a call's arguments: its id and its name as JSON, empty where the
-/// provider sent none.
+/// A call whose arguments are coming.
 pub struct OpenCall {
     /// Where it stands among the calls of the stream.
     place: u64,
+    /// Its id as JSON, empty where the provider sent none.
     id: str,
-    name: str,
 }
 
 /// How many blocks of thinking may wait for their signature, and how many calls of the provider's own tools are kept to be
@@ -572,28 +571,30 @@ priv fn start_block(mut s: gateway.stream.Stream, event: std.json.DocNode, count
     call.push_str("\"type\":\"function\",\"function\":{")
     if name != "" { call.push_str("\"name\":$name,") }
     call.push_str("\"arguments\":\"\"}}")
+    let has_id = text_at(block, "id") != ""
+    let block_name = "$index"
+    let begun: Option<u64> = .None
+    if gateway.completion.present(event, "index") is .Some(_) && s.anthropic.blocks.find(block_name) is .Some(at) && s.anthropic.calls[at].id == id { begun = .Some(s.anthropic.calls[at].place) }
     open_chunk(mut json, s, event, false)
     json.push_str("\"tool_calls\":[{\"index\":")
     json.push_u64(index)
     json.push_byte(',')
-    json.push_bytes(call)
+    // Clients append what is repeated, so they are told of a call once.
+    if begun is .Some(_) { json.push_str("\"function\":{\"arguments\":\"\"}}") } else { json.push_bytes(call) }
     json.push_str("],")
-    let has_id = text_at(block, "id") != ""
     if !has_id && text_at(block, "name") == "" {
         gateway.stream.note_calls(mut s)
         return true
     }
     let logged = std.json.Doc.parse_with("{${std.text.from_utf8_lossy(call)}", gateway.completion.STRICT) catch { std.json.Bad { .. } => fail .Malformed }
-    let block_name = "$index"
-    if s.anthropic.blocks.find(block_name) is .Some(at) && has_id && s.anthropic.calls[at].id == id {
-        // The same call begins again when its start is repeated.
-        gateway.stream.begin_call_again(mut s, s.anthropic.calls[at].place, logged.root())
-        s.anthropic.calls[at].name = move name
+    if has_id && begun is .Some(place) {
+        // In the log the call begins again.
+        gateway.stream.begin_call_again(mut s, place, logged.root())
         return true
     }
     let place = gateway.stream.begin_call(mut s, logged.root())
     s.anthropic.blocks.put(move block_name, s.anthropic.calls.len())
-    s.anthropic.calls.push(OpenCall { place, id: move id, name: move name })
+    s.anthropic.calls.push(OpenCall { place, id: move id })
     true
 }
 
@@ -753,7 +754,7 @@ priv fn add_piece(mut s: gateway.stream.Stream, event: std.json.DocNode, counts:
         if !s.anthropic.uses.is_empty() && s.anthropic.uses.find("$index") is .Some(_) {
             let .Some(node) = piece else { return }
             let input = node.as_str_bytes() ?? b""
-            let _ = extend_call(mut s, index, input)
+            extend_call(mut s, index, input)
             for call in mut s.anthropic.server_calls { if call.index == index { call.input.push_bytes(input) } }
             return
         }
@@ -771,25 +772,17 @@ priv fn add_arguments(mut s: gateway.stream.Stream, index: u64, piece: Option<st
         arguments = text
     }
     gateway.js.push_bytes(mut json, arguments)
-    let .Some(at) = extend_call(mut s, index, arguments) else {
-        json.push_str("}}],")
-        return
-    }
-    let call = s.anthropic.calls[at]
-    if call.name != "" { json.push_str(",\"name\":${call.name}") }
-    json.push_byte('}')
-    if call.id != "" { json.push_str(",\"id\":${call.id}") }
-    json.push_str(",\"type\":\"function\"}],")
+    json.push_str("}}],")
+    extend_call(mut s, index, arguments)
 }
 
-/// Logs arguments with the call of their content block, and answers where that call is known. Those of a call that never
-/// began leave an empty list in the log, no arguments leave nothing.
-priv fn extend_call(mut s: gateway.stream.Stream, index: u64, arguments: [u8]) -> Option<u64> {
-    if arguments.len() == 0 { return .None }
+/// Logs arguments with the call of their content block. Those of a call that never began leave an empty list in the log, no
+/// arguments leave nothing.
+priv fn extend_call(mut s: gateway.stream.Stream, index: u64, arguments: [u8]) {
+    if arguments.len() == 0 { return }
     gateway.stream.note_calls(mut s)
-    let .Some(at) = s.anthropic.blocks.find("$index") else { return .None }
+    let .Some(at) = s.anthropic.blocks.find("$index") else { return }
     gateway.stream.extend_call_at(mut s, s.anthropic.calls[at].place, arguments)
-    .Some(at)
 }
 
 priv fn extend_thought(mut state: State, index: u64, text: [u8]) {
