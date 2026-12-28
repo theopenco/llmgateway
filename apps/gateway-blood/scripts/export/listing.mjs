@@ -46,6 +46,7 @@ const MAPPING = [
 	...["webSearchApiFormat", "reasoningMode", "reasoningSummary"],
 	...["requiresDisableThinkingParam", "requiresEnableThinking"],
 	...["chatTemplateThinkingKey", "midConversationSystem"],
+	...["midConversationTools"],
 	...["supportedToolChoicesWithThinkingDisabled", "encryptedReasoning"],
 	...["splitTaggedReasoning", "healStreamingJsonOutput", "svgOnly"],
 	...["crossRegionProfiles", "usesPerplexityAgentApi", "svgOutput"],
