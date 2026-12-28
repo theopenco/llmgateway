@@ -566,11 +566,15 @@ describe("streaming tool-call accumulation", () => {
 			anthropicMessage(rome.flatMap((event, i) => [event, oslo[i]])),
 		);
 
-		const events = extractSseEventData(
+		const deltas = toolCallDeltas(
 			await streamChat("anthropic/claude-sonnet-4-6"),
 		);
 
-		expect(events.at(-1)).toBe("[DONE]");
+		expect(deltas).toHaveLength(6);
+		expect(appendDeltas(deltas)).toEqual([
+			{ id: "toolu_rome", name: "get_weather", args: '{"city":"Rome"}' },
+			{ id: "toolu_oslo", name: "get_weather", args: '{"city":"Oslo"}' },
+		]);
 		const toolCalls = await loggedToolCalls();
 		expect(
 			toolCalls?.map((call) => [call?.id, call?.function.arguments]),

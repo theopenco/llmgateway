@@ -275,8 +275,7 @@ describe("e2e", getConcurrentTestOptions(), () => {
 
 			// As with OpenAI, only a call's first chunk carries id, type and name;
 			// the rest match by index. Clients append what repeats. Checked for
-			// Claude, whose chunks the gateway builds itself; other upstreams'
-			// chunks are passed through.
+			// Claude only: OpenAI-compatible upstreams' chunks are passed through.
 			if (model.includes("claude")) {
 				const startedIndexes = new Set<number>();
 				for (const chunk of toolCallChunks) {
