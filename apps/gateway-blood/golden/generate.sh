@@ -58,6 +58,7 @@ parts=(
 	plans
 	sessions
 	chains
+	gates
 	http
 	unpacker
 )
