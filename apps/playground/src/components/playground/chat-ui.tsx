@@ -130,6 +130,7 @@ import { parseImagePartToDataUrl } from "@/lib/image-utils";
 import {
 	parsePlaygroundMessageMetadata,
 	type PlaygroundMessageMetadata,
+	isRecord,
 } from "@/lib/message-metadata";
 import { getFallbackReasoningEffortOptions } from "@/lib/model-utils";
 import { parseStoredImages } from "@/lib/stored-parts";
@@ -225,7 +226,7 @@ interface ChatUIProps {
 	setText: (text: string) => void;
 	status: ChatStatus;
 	stop: () => void;
-	regenerate: () => void;
+	regenerate?: () => void;
 	speed?: { fast: boolean; setFast: (enabled: boolean) => void };
 	reasoningEffort: "" | ReasoningEffortOption;
 	setReasoningEffort: (value: "" | ReasoningEffortOption) => void;
@@ -288,6 +289,7 @@ interface ChatUIProps {
 	onRegionChange?: (region: string) => void;
 	onUserMessage?: (
 		content: string,
+		requestType: "chat" | "ocr",
 		images?: Array<{
 			type: "image_url";
 			image_url: {
@@ -649,7 +651,6 @@ const AssistantMessage = memo(
 		status,
 		regenerate,
 		busy,
-		isOcr,
 		finishReason,
 		error,
 		forkChat,
@@ -662,9 +663,8 @@ const AssistantMessage = memo(
 		previous?: SavedMessage[];
 		isLastMessage: boolean;
 		status: string;
-		regenerate: () => void;
+		regenerate?: () => void;
 		busy?: boolean;
-		isOcr?: boolean;
 		finishReason?: string | null;
 		error?: string | null;
 		forkChat?: () => void | Promise<void>;
@@ -825,7 +825,7 @@ const AssistantMessage = memo(
 						) : null}
 						{status !== "streaming" ? (
 							<>
-								{!isOcr && isLastMessage ? (
+								{regenerate && isLastMessage ? (
 									<Action
 										disabled={busy}
 										onClick={() => regenerate()}
@@ -1158,7 +1158,6 @@ VirtualUserMessageItem.displayName = "VirtualUserMessageItem";
 
 const MESSAGE_ESTIMATE_SIZE = 74;
 const LOADER_HEIGHT = 52;
-const ERROR_BANNER_HEIGHT = 44;
 
 // Streamdown wraps a markdown image in block markup even inside a paragraph
 // or a link. The HTML parser repairs that nesting, so hydrating it fails.
@@ -1261,9 +1260,23 @@ interface SavedMessage {
 	role: string;
 	content: string | null;
 	images?: string | null;
+	documents?: string | null;
 	reasoning?: string | null;
 	metadata?: unknown;
 }
+
+function isChatPrompt(message: SavedMessage) {
+	if (isRecord(message.metadata)) {
+		if (typeof message.metadata.ocr === "boolean") {
+			return !message.metadata.ocr;
+		}
+		if (message.metadata.revisedPrompt === true) {
+			return true;
+		}
+	}
+	return !!message.content?.trim() || !(message.images || message.documents);
+}
+
 function ReplyImages({
 	imageParts,
 }: {
@@ -1345,7 +1358,6 @@ export function ReadOnlyChatMessages({
 								message={message}
 								isLastMessage={false}
 								status="ready"
-								regenerate={() => {}}
 								finishReason={null}
 								isPublic={isPublic}
 							/>
@@ -1789,6 +1801,7 @@ export const ChatUI = ({
 				const savedMessage = onUserMessage
 					? await onUserMessage(
 							content,
+							"ocr",
 							imagesToSave,
 							audioToSave,
 							documentsToSave,
@@ -1826,6 +1839,7 @@ export const ChatUI = ({
 				savedMessage =
 					(await onUserMessage(
 						content,
+						"chat",
 						imagesToSave,
 						audioToSave,
 						documentsToSave,
@@ -1860,15 +1874,20 @@ export const ChatUI = ({
 	const totalSize = virtualizer.getTotalSize();
 
 	const showSubmittedLoader = status === "submitted" || ocrPending;
-	const showErrorBanner =
-		messages.length > 0 &&
-		messages[messages.length - 1]!.role === "user" &&
-		(interrupted || !!error);
-	const extraScrollHeight = showSubmittedLoader
-		? LOADER_HEIGHT
-		: showErrorBanner
-			? ERROR_BANNER_HEIGHT
-			: 0;
+	const extraScrollHeight = showSubmittedLoader ? LOADER_HEIGHT : 0;
+	const forkSavedChat = isBusy ? undefined : forkChat;
+	const last = messages.at(-1);
+	const saved =
+		last?.role === "user"
+			? savedMessages?.findLast((message) => message.id === last.id)
+			: undefined;
+	const canRetryAsChat = !saved || isChatPrompt(saved);
+	const retryPrompt = isOcr
+		? onOcrRetry
+		: canRetryAsChat
+			? regenerate
+			: undefined;
+	const promptError = interrupted ? LOUNGE_STREAM_INTERRUPTED_MESSAGE : error;
 
 	useEffect(() => {
 		if (messages.length > 0 && wasAtEndRef.current) {
@@ -1884,6 +1903,46 @@ export const ChatUI = ({
 			virtualizerRef.current.scrollToEnd();
 		}
 	}, [status]);
+
+	const promptActions = last?.role === "user" &&
+		(promptError || forkSavedChat) && (
+			<div
+				role={promptError ? "alert" : undefined}
+				className={cn(
+					"mb-2 flex flex-wrap items-center gap-x-2 rounded-md border pr-2 pl-4 text-xs",
+					promptError
+						? "border-red-200 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200"
+						: "bg-muted/40 text-muted-foreground",
+				)}
+			>
+				<span className="flex min-w-0 items-center gap-2 py-2 wrap-anywhere">
+					{promptError && <AlertTriangle className="size-3.5 shrink-0" />}
+					{promptError || "No reply saved."}
+				</span>
+				<div className="ml-auto flex items-center font-medium">
+					{retryPrompt && (
+						<button
+							type="button"
+							className="min-h-10 px-2 underline disabled:opacity-50"
+							disabled={isBusy || isForkingChat}
+							onClick={() => retryPrompt()}
+						>
+							Retry
+						</button>
+					)}
+					{forkSavedChat && (
+						<button
+							type="button"
+							className="min-h-10 px-2 underline disabled:opacity-50"
+							disabled={isForkingChat}
+							onClick={() => void forkSavedChat()}
+						>
+							Fork chat
+						</button>
+					)}
+				</div>
+			</div>
+		);
 
 	const messagesContent =
 		isLoading && messages.length === 0 ? (
@@ -2063,7 +2122,6 @@ export const ChatUI = ({
 									status={isLastMessage ? status : "ready"}
 									regenerate={regenerate}
 									busy={isLastMessage && isBusy}
-									isOcr={isOcr}
 									finishReason={
 										isLastMessage
 											? interrupted
@@ -2071,11 +2129,7 @@ export const ChatUI = ({
 												: finishReason
 											: null
 									}
-									forkChat={
-										isLastMessage && status === "ready" && !isOcr
-											? forkChat
-											: undefined
-									}
+									forkChat={isLastMessage ? forkSavedChat : undefined}
 									isForkingChat={isForkingChat}
 									onToolApproval={retrySave ? undefined : onToolApproval}
 								/>
@@ -2084,13 +2138,16 @@ export const ChatUI = ({
 									message={m}
 									isLastMessage={isLastMessage}
 									status={isLastMessage ? status : "ready"}
-									canEdit={canEditUserMessages}
+									canEdit={
+										canEditUserMessages && (!isLastMessage || !!retryPrompt)
+									}
 									isEditing={editingMessageId === m.id}
 									setEditingMessageId={setEditingMessageId}
 									onEditUserMessage={onEditUserMessage}
 									isOcr={isOcr}
 								/>
 							)}
+							{isLastMessage && editingMessageId !== m.id && promptActions}
 						</div>
 					);
 				})}
@@ -2106,38 +2163,6 @@ export const ChatUI = ({
 						className="px-4 mt-3"
 					>
 						<Loader />
-					</div>
-				)}
-				{showErrorBanner && (
-					<div
-						role="alert"
-						style={{
-							position: "absolute",
-							top: 0,
-							left: 0,
-							transform: `translateY(${virtualizer.getTotalSize()}px)`,
-							width: "100%",
-						}}
-						className="px-4 mt-2 flex items-center gap-2 rounded-md border border-red-200 bg-red-50 py-2 text-xs text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200"
-					>
-						<AlertTriangle className="size-3.5 shrink-0" />
-						<span>
-							{interrupted ? LOUNGE_STREAM_INTERRUPTED_MESSAGE : error}
-						</span>
-						{/* Regenerate resends through chat completions, which an OCR
-						    request never went through. */}
-						{(interrupted || !isOcr || onOcrRetry) && (
-							<button
-								type="button"
-								className="ml-auto shrink-0 font-medium underline"
-								disabled={isBusy}
-								onClick={() =>
-									isOcr && onOcrRetry ? onOcrRetry() : regenerate()
-								}
-							>
-								Retry
-							</button>
-						)}
 					</div>
 				)}
 			</>
