@@ -139,8 +139,8 @@ priv fn chat_calls(move value: gateway.value.Value) -> gateway.value.Value fails
 // The other APIs
 // ---------------------------------------------------------------------------
 
-/// Content blocks beyond this are counted as this one.
-priv const LAST_BLOCK: f64 = 4095.0
+/// Content blocks beyond this, the last whole number JavaScript is sure of, are counted as this one.
+priv const LAST_BLOCK: f64 = 9007199254740991.0
 
 priv fn anthropic_event(mut root: Vec<gateway.value.Field>) fails { Thrown } {
     put(mut root, "choices", .Undefined)

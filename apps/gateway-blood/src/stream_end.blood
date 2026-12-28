@@ -579,16 +579,12 @@ pub fn tool_calls(s: Stream) -> Option<str> {
     out.push_byte('[')
     for at in 0..s.calls.len() {
         if at > 0 { out.push_byte(',') }
-        if s.calls[at].state is .Vacant {
-            out.push_str("null")
-            continue
-        }
         out.push_bytes(s.calls[at].head)
         match s.calls[at].state {
             .Text => gateway.js.push_bytes(mut out, s.calls[at].arguments),
             .Json => out.push_bytes(s.calls[at].arguments),
             .Null => out.push_str("null"),
-            .Absent | .Homeless | .Vacant => {},
+            .Absent | .Homeless => {},
         }
         out.push_bytes(s.calls[at].tail)
     }
