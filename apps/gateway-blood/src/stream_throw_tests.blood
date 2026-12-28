@@ -1,0 +1,50 @@
+/// Streams that end because their events cannot be translated, recorded by `golden/interactions/generate.mjs`.
+namespace gateway.stream
+
+priv fn text_in(node: std.json.DocNode, key: str) -> str { if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" } }
+
+/// A stream of Google's that has said something, if it `has_begun`.
+priv fn begun(has_begun: bool) -> Stream {
+    let s = Stream.new("google-ai-studio/m", 1)
+    s.wire = .Google
+    let out = std.bytes.Bytes.new()
+    if has_begun { let _ = feed(mut s, b"data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"a\"}]}}]}\n\n", mut out) }
+    s
+}
+
+test "a stream that cannot be translated any further fails as in TypeScript" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/interactions.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let .Some(cases) = doc.root().get("thrown") else { fail std.NotFound {} }
+        assert cases.len() >= 10
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let message = text_in(item, "message")
+            for is_platform in [false, true] {
+                let s = begun(true)
+                std.test.assert_eq(message, throw(mut s, text_in(item, "name"), message, text_in(item, "code")), Progress.Failed)
+                let out = std.bytes.Bytes.new()
+                push_failure(mut s, mut out, false, is_platform)
+                let sent = out.into_str_lossy()
+                let want = "{\"error\":${text_in(item, if is_platform { "platform" } else { "own" })}}"
+                std.test.assert_eq("$message: $sent", sent.contains(want), true)
+                if !is_platform { std.test.assert_eq("log of $message", thrown_json(s, 200, "google-ai-studio", "m", 0) ?? "", text_in(item, "log")) }
+                let verdict = judge(s, 200, "google-ai-studio", "m", 0, true)
+                std.test.assert_eq(message, verdict.unified, "gateway_error")
+                let .Some(trouble) = verdict.trouble else { fail std.NotFound {} }
+                std.test.assert_eq(message, trouble.response_text, message)
+                std.test.assert_eq(message, trouble.status_text, "Streaming Read Error")
+            }
+        }
+    }
+}
+
+test "one that has not begun can go elsewhere" {
+    let s = begun(false)
+    std.test.assert_eq("progress", throw(mut s, "SyntaxError", "Unexpected end of JSON input", ""), Progress.Rejected)
+    let .Some(failed) = s.rejection else { fail std.NotFound {} }
+    std.test.assert_eq("code", failed.code, "stream_read_error")
+    std.test.assert_eq("message", failed.message, "Unexpected end of JSON input")
+    std.test.assert_eq("again", throw(mut s, "Error", "x", ""), Progress.More)
+}

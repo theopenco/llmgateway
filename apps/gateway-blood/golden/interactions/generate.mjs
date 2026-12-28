@@ -14,6 +14,10 @@ const { fetchChatProvider, interactionStreamToGenerateContent } = await import(
 	`${WT}/apps/gateway/dist/lib/google-interactions.js`
 );
 
+const { normalizeStreamingError } = await import(
+	`${WT}/apps/gateway/dist/chat/tools/normalize-streaming-error.js`
+);
+
 let state = Number(process.env.GOLDEN_SEED ?? 5831);
 const scale = Number(process.env.GOLDEN_SCALE ?? 1);
 /** mulberry32. */
@@ -631,6 +635,34 @@ for (let i = 0; i < 300 * scale; i++) {
 	);
 }
 
+/** What chat.ts makes of the errors that end a stream which had begun, for one's own key, the platform's, and the log. */
+const thrown = [];
+for (const { error } of streams) {
+	if (error && !thrown.some(({ message }) => message === error.message)) {
+		const made = Object.assign(
+			new { Error, SyntaxError, TypeError }[error.name](error.message),
+			error.code && { code: error.code },
+		);
+		const said = (platformKey) =>
+			normalizeStreamingError({
+				error: made,
+				provider: "google-ai-studio",
+				model: "m",
+				phase: "upstream_read",
+				platformKey,
+			});
+		const { log } = said(false);
+		delete log.details.stack;
+		log.details.timestamp = "1970-01-01T00:00:00.000Z";
+		thrown.push({
+			...error,
+			own: JSON.stringify(said(false).client),
+			platform: JSON.stringify(said(true).client),
+			log: JSON.stringify(log),
+		});
+	}
+}
+
 const counted = (list) => list.filter(({ error }) => error).length;
 console.log(
 	`${urls.length} addresses, ${requests.length} requests on ${routes.length} routes, ${bodies.length} bodies, ` +
@@ -655,6 +687,7 @@ writeFileSync(
 		bodies,
 		wholes,
 		streams,
+		thrown,
 	})}\n`,
 );
 process.exit(0);
