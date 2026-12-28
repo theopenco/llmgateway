@@ -488,6 +488,7 @@ import {
 	webSearchAnnotations,
 	webSearchLogFields,
 } from "./tools/internal-web-search.js";
+import { isAnthropicMessagesProvider } from "./tools/is-anthropic-messages-provider.js";
 import {
 	isModelTrulyFree,
 	isZeroCostModel,
@@ -519,6 +520,10 @@ import {
 	isUpstreamTermination,
 	normalizeStreamingError,
 } from "./tools/normalize-streaming-error.js";
+import {
+	createToolCallNumbering,
+	numberToolCalls,
+} from "./tools/number-tool-calls.js";
 import { toOpenAiAnnotations } from "./tools/openai-annotations.js";
 import {
 	buildOpenAIContentFilterImageInputs,
@@ -1377,19 +1382,6 @@ function resolveImageEditUrl(
 
 function isVertexCompatibleProvider(provider: string): boolean {
 	return provider === "google-vertex" || provider === "quartz";
-}
-
-/**
- * Providers that speak Anthropic's Messages API wire format (request body,
- * streaming events and response shape), whether first-party or fronted by a
- * cloud vendor.
- */
-function isAnthropicMessagesProvider(provider: string): boolean {
-	return (
-		provider === "anthropic" ||
-		provider === "vertex-anthropic" ||
-		provider === "azure-anthropic"
-	);
 }
 
 /**
@@ -13487,6 +13479,7 @@ chat.openapi(completions, async (c) => {
 				// arrives, so the pair can be forwarded to native clients intact.
 				const toolSearchState: AnthropicToolSearchState = new Map();
 				const toolCallChoiceIndices = new Set<number>();
+				const toolCallNumbering = createToolCallNumbering();
 				const googleToolCallIndices = new Map<number, number>();
 				const googleThoughtSignatureState = new Map<
 					number,
@@ -14526,6 +14519,12 @@ chat.openapi(completions, async (c) => {
 										}
 									}
 								}
+
+								numberToolCalls(
+									streamFormatProvider,
+									transformedData.choices?.[0]?.delta?.tool_calls,
+									toolCallNumbering,
+								);
 
 								// When buffering for healing, strip content from chunks and buffer it
 								// We still send metadata (usage, finish_reason, tool_calls) but buffer text content
