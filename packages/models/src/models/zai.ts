@@ -193,6 +193,7 @@ export const zaiModels = [
 			{
 				providerId: "deepinfra",
 				externalId: "zai-org/GLM-5.4",
+				maxChatInputImages: 30,
 				inputPrice: "1.19e-6",
 				cachedInputPrice: "0.221e-6",
 				outputPrice: "3.74e-6",
