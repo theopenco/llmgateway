@@ -66,6 +66,20 @@ describe("Tencent observed usage costs", () => {
 		},
 	);
 
+	it("bills hy4.1-flash on DeepInfra at the list prices", async () => {
+		const result = await calculateCosts(
+			"hy4.1-flash",
+			"deepinfra",
+			null,
+			1000,
+			200,
+			400,
+			undefined,
+			150,
+		);
+		expect(result.totalCost).toBeCloseTo(0.0000994, 12);
+	});
+
 	it.each([
 		["2026-10-29T00:59:59Z", 0.0000147],
 		["2026-10-29T01:00:00Z", 0.0000294],

@@ -3088,6 +3088,7 @@ describe("prepareRequestBody - reasoning_effort none", () => {
 	test.each([
 		["deepinfra", "deepseek-v4-pro"],
 		["deepinfra", "hy3"],
+		["deepinfra", "hy4.1-flash"],
 		["novita", "hy3"],
 		["canopywave", "kimi-k3"],
 	])(
@@ -11064,6 +11065,12 @@ describe("prepareRequestBody - developer role normalization", () => {
 			expect(requestBody.messages[1].role).toBe("user");
 		},
 	);
+
+	// DeepInfra's schema for this model lists no `developer` role.
+	test("rewrites developer to system for deepinfra/hy4.1-flash", async () => {
+		const requestBody = await prepare("deepinfra", "hy4.1-flash");
+		expect(requestBody.messages[0].role).toBe("system");
+	});
 
 	test("preserves developer role for another deepseek-v4-pro provider (deepinfra)", async () => {
 		const requestBody = await prepare("deepinfra", "deepseek-v4-pro");
