@@ -347,7 +347,7 @@ priv fn may_read_history(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, key
     read_access(mut d, mut c)?
 }
 
-priv fn messages_of(items: Vec<gateway.value.Value>, instructions: str, move known: Set<str> = Set.new<str>()) -> Vec<gateway.value.Value> fails { gateway.auth.Refusal } {
+priv fn messages_of(items: Vec<gateway.value.Value>, instructions: str, move known: std.BTreeSet<str> = std.BTreeSet.new<str>()) -> Vec<gateway.value.Value> fails { gateway.auth.Refusal } {
     gateway.respond_request.messages(items, instructions, move known) catch { gateway.respond_request.Refused { message } => fail gateway.auth.Refusal { status: 400, message: message.clone() } }
 }
 

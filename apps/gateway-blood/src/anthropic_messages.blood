@@ -76,12 +76,11 @@ priv struct Plan {
     replays_thinking: bool = false,
     loads: Vec<Load> = [],
     additions: Vec<Addition> = [],
+    /// Every tool in `additions`: the provider is told of it where it is added.
+    added: std.BTreeSet<str> = std.BTreeSet.new<str>(),
     /// Markers used up so far.
     markers: u64 = 0,
 }
-
-/// Whether the provider is told of the tool where it is added.
-priv fn is_added(plan: Plan, name: str) -> bool { plan.additions.any { one => one.names.contains(name) } }
 
 priv fn marker_on(node: std.json.DocNode, key: str = "cache_control") -> Marker {
     let .Some(marker) = node.get(key) else { return .None }
@@ -186,12 +185,13 @@ priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, names: Ve
 /// Which of the tools are added by a message up to the user's last one, for each its place in the list. They go without their
 /// marker.
 priv fn added_later(talk: Vec<Message>, names: Vec<str>) -> Vec<bool> {
-    let added: Vec<str> = []
+    let added = std.BTreeSet.new<str>()
     let recent: Vec<str> = []
     if !names.is_empty() {
         for message in talk {
             recent.append_move(gateway.tool_loads.names_in(message.node))
-            if message.reminds || is_text(message.node.get("role"), "user") || is_text(message.node.get("role"), "tool") { added.append_move(std.mem.take(mut recent)) }
+            if !(message.reminds || is_text(message.node.get("role"), "user") || is_text(message.node.get("role"), "tool")) { continue }
+            for name in std.mem.take(mut recent) { let _ = added.insert(name.clone()) }
         }
     }
     let list: Vec<bool> = []
@@ -202,20 +202,29 @@ priv fn added_later(talk: Vec<Message>, names: Vec<str>) -> Vec<bool> {
 /// Anthropic takes added tools only right after the user and before an answer or the end, so they wait for the next such place
 /// (`placeAnthropicToolAdditions`).
 priv fn place_additions(mut plan: Plan, names: Vec<str>) {
+    // Those no message has added so far.
+    let left = std.BTreeSet.new<str>()
+    for name in names { let _ = left.insert(name.clone()) }
     let pending: Vec<str> = []
     let next: u64 = 0
     let follows_user = false
     for at in 0..plan.turns.len() {
         let role = plan.turns[at].role
-        if role == .Assistant && follows_user && !pending.is_empty() { plan.additions.push(Addition { at, names: std.mem.take(mut pending) }) }
+        if role == .Assistant && follows_user { plan.add(at, std.mem.take(mut pending)) }
         if role != .System { follows_user = role == .User }
         while next < plan.loads.len() && plan.loads[next].turn == at {
             let name: str = plan.loads[next].name.clone()
             next += 1
-            if names.contains(name) && !is_added(plan, name) && !pending.contains(name) { pending.push(name) }
+            if left.remove(name) { pending.push(name) }
         }
     }
-    if follows_user && !pending.is_empty() { plan.additions.push(Addition { at: plan.turns.len(), names: pending }) }
+    if follows_user { plan.add(plan.turns.len(), move pending) }
+}
+
+priv fn Plan.add(mut plan: Plan, at: u64, move names: Vec<str>) {
+    if names.is_empty() { return }
+    for name in names { let _ = plan.added.insert(name.clone()) }
+    plan.additions.push(Addition { at, names: move names })
 }
 
 priv fn plan_has_marker(tools: Vec<Marker>) -> bool { tools.any({ marker => marker != .None }) }
@@ -1061,11 +1070,12 @@ priv fn push_system(mut out: std.bytes.Bytes, plan: Plan) {
 /// Appends the turns, and between them the tools that are added there. `tools` are all of them.
 priv fn push_turns(mut out: std.bytes.Bytes, plan: Plan, tools: std.json.DocNode, traits: Traits) {
     out.push_byte('[')
+    let definitions = definitions_of(plan, tools, traits)
     let next: u64 = 0
     for at in 0..=plan.turns.len() {
         if next < plan.additions.len() && plan.additions[next].at == at {
             if at > 0 { out.push_byte(',') }
-            push_addition(mut out, plan.additions[next].names, tools, traits)
+            push_addition(mut out, plan.additions[next].names, definitions)
             next += 1
         }
         if at == plan.turns.len() { break }
@@ -1085,15 +1095,28 @@ priv fn push_turns(mut out: std.bytes.Bytes, plan: Plan, tools: std.json.DocNode
     out.push_byte(']')
 }
 
-/// Appends the message that tells of new tools. Of several with one name the last counts.
-priv fn push_addition(mut out: std.bytes.Bytes, names: Vec<str>, tools: std.json.DocNode, traits: Traits) {
+/// The tools that are added on the way, by name and as they are sent. Of several with one name the last counts.
+priv fn definitions_of(plan: Plan, tools: std.json.DocNode, traits: Traits) -> std.BTreeMap<str, str> {
+    let found = std.BTreeMap.new<str, str>()
+    if plan.added.is_empty() { return found }
+    let items = tools.elems()
+    while items.next(tools) is .Some(tool) {
+        let .Some(function) = tool.get("function") else { continue }
+        let name = text_at(function, "name")
+        if !plan.added.contains(name) { continue }
+        let json = std.bytes.Bytes.new()
+        push_definition(mut json, tool, traits)
+        found.insert(move name, json.into_str_lossy())
+    }
+    found
+}
+
+/// Appends the message that tells of new tools.
+priv fn push_addition(mut out: std.bytes.Bytes, names: Vec<str>, definitions: std.BTreeMap<str, str>) {
     out.push_str("{\"role\":\"system\",\"content\":[")
     for i in 0..names.len() {
-        let found: Option<std.json.DocNode> = .None
-        let items = tools.elems()
-        while items.next(tools) is .Some(tool) { if tool.get("function") is .Some(function) && is_text(function.get("name"), names[i]) { found = .Some(tool) } }
         out.push_str(if i == 0 { "{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\",\"definition\":" } else { ",{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\",\"definition\":" })
-        if found is .Some(tool) { push_definition(mut out, tool, traits) }
+        if definitions.get_view(names[i]) is .Some(definition) { out.push_str(definition) }
         out.push_str("}}}")
     }
     out.push_str("]}")

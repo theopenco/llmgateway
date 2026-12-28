@@ -623,7 +623,6 @@ priv fn send(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
         gateway.flight.begin_call(mut r, f, "POST", "${if endpoint.secure { "https" } else { "http" }}://${endpoint.authority}$path", child_span)
     }
     let with = outgoing(r, c)
-
     let form = write_body(mut r, mut c, with)
     gateway.raw_log.keep_sent(r, mut c, form is .Some(_))
     c.attempt.most_tokens = if form is .None && gateway.search.needs_proof(c.request, r.routes[route].mapping.search) { gateway.search.most_tokens(r.scratch) } else { .None }

@@ -16,10 +16,10 @@ test "an input becomes the messages TypeScript makes of it" {
             let input = gateway.value.parse(label)?
             let items: Vec<gateway.value.Value> = []
             if input is .List(list) { items = list.clone() }
-            let known = Set.new<str>()
+            let known = std.BTreeSet.new<str>()
             if case.get("declared") is .Some(names) {
                 let every = names.elems()
-                while every.next(names) is .Some(name) { known.insert(name.as_str() ?? "") }
+                while every.next(names) is .Some(name) { let _ = known.insert(name.as_str() ?? "") }
             }
             let made = try gateway.respond_request.messages(items, gateway.completion_tests.text(case, "instructions"), move known)
             match move made {

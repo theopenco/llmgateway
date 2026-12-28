@@ -215,7 +215,7 @@ pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route
     out.push_str(if req.stream { ",\"stream\":true" } else { ",\"stream\":false" })
     let search = gateway.search.sent(req, mapping)
     // Those that are added on the way are not among the others.
-    let has_functions = if req.tools is .Some(tools) { tools.has_functions && (plan.additions.is_empty() || names_of(tools_doc.root()).any({ name => !is_added(plan, name) })) } else { false }
+    let has_functions = if req.tools is .Some(tools) { tools.has_functions && (plan.additions.is_empty() || names_of(tools_doc.root()).any({ name => !plan.added.contains(name) })) } else { false }
     let has_tools = has_functions && push_tools(mut out, tools_doc.root(), plan, traits, search)
     if traits.sends_user && with.safety_identifier is .Some(id) {
         out.push_str(",\"metadata\":{\"user_id\":")
@@ -324,21 +324,22 @@ pub fn push_headers(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, ro
     let .Some(traits) = route.mapping.anthropic else { return }
     let first = true
     let thinking = thinking_for(req, route.mapping, traits)
-    let added: Vec<str> = if gateway.tool_loads.goes_in_place(req, route) { added_names(req, traits, with) } else { [] }
+    let added = if gateway.tool_loads.goes_in_place(req, route) { added_names(req, traits, with) } else { std.BTreeSet.new<str>() }
     if traits.names_betas {
         if thinking.depth is .Adaptive || req.effort is .Some(_) { push_beta(mut out, "effort-2025-11-24", mut first) }
         let tools_doc = std.json.Doc.parse_with(tools_text(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
         let strict = false
         let has_callers = false
         let items = tools_doc.root().elems()
+        // Of several with the name of an added one only the last is sent.
+        let lasts = std.BTreeMap.new<str, u64>()
         let names: Vec<str> = if added.is_empty() { [] } else { names_of(tools_doc.root()) }
+        for at in 0..names.len() { if added.contains(names[at]) { lasts.insert(names[at].clone(), at) } }
         let at: u64 = 0
         while items.next(tools_doc.root()) is .Some(tool) {
-            if !names.is_empty() && tool.get("function") is .Some(function) {
-                // Of several with the name of an added one only the last is sent.
-                let name = text_at(function, "name")
+            if !names.is_empty() && tool.get("function") is .Some(_) {
                 at += 1
-                if added.contains(name) && names[at..].any({ other => other == name }) { continue }
+                if lasts.get_cloned(names[at - 1]) is .Some(last) && last >= at { continue }
             }
             if is_strict(tool) { strict = true }
             if traits.sends_callers && tool.get("allowed_callers") is .Some(_) { has_callers = true }
@@ -367,14 +368,13 @@ priv fn replays_thinking(req: gateway.types.ChatRequest, traits: Traits, with: g
 }
 
 /// The tools the body tells of in the middle of the conversation.
-priv fn added_names(req: gateway.types.ChatRequest, traits: Traits, with: gateway.types.Outgoing) -> Vec<str> {
-    let names: Vec<str> = []
+priv fn added_names(req: gateway.types.ChatRequest, traits: Traits, with: gateway.types.Outgoing) -> std.BTreeSet<str> {
+    let none = std.BTreeSet.new<str>()
     let placed = gateway.tool_loads.placed(req, .Anthropic, with)
-    let doc = std.json.Doc.parse_with(placed, gateway.completion.STRICT) catch { std.json.Bad { .. } => return names }
-    let tools = std.json.Doc.parse_with(tools_text(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return names }
+    let doc = std.json.Doc.parse_with(placed, gateway.completion.STRICT) catch { std.json.Bad { .. } => return none }
+    let tools = std.json.Doc.parse_with(tools_text(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return none }
     let plan = plan_messages(doc.root(), [], names_of(tools.root()), traits, with)
-    for addition in plan.additions { for name in addition.names { names.push(name.clone()) } }
-    names
+    std.mem.replace(mut plan.added, move none)
 }
 
 // ---------------------------------------------------------------------------
@@ -497,7 +497,7 @@ priv fn push_functions(mut out: std.bytes.Bytes, from: u64, tools: std.json.DocN
     while items.next(tools) is .Some(tool) {
         let .Some(function) = tool.get("function") else { continue }
         index += 1
-        if !plan.additions.is_empty() && is_added(plan, text_at(function, "name")) { continue }
+        if !plan.additions.is_empty() && plan.added.contains(text_at(function, "name")) { continue }
         if out.len() > from { out.push_byte(',') }
         push_definition(mut out, tool, traits)
         if tool.get("defer_loading") is .Some(late) && (late.as_bool() ?? false) { out.push_str(",\"defer_loading\":true") }

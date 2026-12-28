@@ -22,7 +22,7 @@ pub struct Filter {
     /// The one tool the caller demands. Some models only take that from the usual place.
     priv forced: Option<str> = .None,
     /// If it has to be one of these.
-    priv known: Option<Vec<str>> = .None,
+    priv known: Option<std.BTreeSet<str>> = .None,
 }
 
 priv fn Filter.keeps(filter: Filter, name: str) -> bool {
@@ -59,11 +59,11 @@ pub fn asks(req: gateway.types.ChatRequest) -> bool {
     false
 }
 
-priv fn function_names(tools: gateway.types.Tools) -> Vec<str> {
-    let names: Vec<str> = []
+priv fn function_names(tools: gateway.types.Tools) -> std.BTreeSet<str> {
+    let names = std.BTreeSet.new<str>()
     let doc = std.json.Doc.parse_with(tools.json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return names }
     let items = doc.root().elems()
-    while items.next(doc.root()) is .Some(tool) { if tool.get("function") is .Some(function) && function.get("name") is .Some(name) { names.push(name.as_str() ?? "") } }
+    while items.next(doc.root()) is .Some(tool) { if tool.get("function") is .Some(function) && function.get("name") is .Some(name) { let _ = names.insert(name.as_str() ?? "") } }
     names
 }
 

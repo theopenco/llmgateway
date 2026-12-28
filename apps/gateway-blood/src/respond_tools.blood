@@ -50,7 +50,7 @@ pub struct Lifted {
 /// The tools that the `additional_tools` items of an input declare. The items stay where they are, because that says from where
 /// on there are the tools. Of a name declared twice the last one counts, at the place of the first, and none that the caller has
 /// among its `own` functions: calls of those come back as plain ones.
-pub fn lift(items: Vec<gateway.value.Value>, own: Set<str>) -> Lifted {
+pub fn lift(items: Vec<gateway.value.Value>, own: std.BTreeSet<str>) -> Lifted {
     let declared: Vec<(Known, gateway.value.Value)> = []
     for item in items { if is_declaration(item) && gateway.value.get(item, "tools") is .Some(.List(nodes)) { for node in nodes { flatten(node, "", mut declared) } } }
     let places: Vec<u64> = Vec.with_capacity(declared.len())

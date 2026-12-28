@@ -24,7 +24,7 @@ priv const SKIPPED: [str; 9] = [
 pub struct Added {
     pub registry: gateway.respond_tools.Registry = gateway.respond_tools.Registry {},
     /// The tools that are there from the start.
-    pub known: Set<str> = Set.new<str>(),
+    pub known: std.BTreeSet<str> = std.BTreeSet.new<str>(),
 }
 
 /// Puts the tools that the input adds behind those of the request, whose own functions win. A conversation does not keep the items,
@@ -32,10 +32,10 @@ pub struct Added {
 pub fn add_tools(mut req: gateway.value.Value, items: Vec<gateway.value.Value>, in_talk: bool) -> Added {
     if !items.any({ item => gateway.respond_tools.is_declaration(item) }) { return Added {} }
     let tools = gateway.respond_state.list_at(req, "tools")
-    let known = Set.new<str>()
-    for tool in tools { if gateway.value.says(tool, "type", "function") && gateway.value.text_at(tool, "name") is .Some(name) { known.insert(name.to_owned()) } }
+    let known = std.BTreeSet.new<str>()
+    for tool in tools { if gateway.value.says(tool, "type", "function") && gateway.value.text_at(tool, "name") is .Some(name) { let _ = known.insert(name.to_owned()) } }
     let lifted = gateway.respond_tools.lift(items, known)
-    if in_talk { for tool in lifted.tools { if gateway.value.text_at(tool, "name") is .Some(name) { known.insert(name.to_owned()) } } }
+    if in_talk { for tool in lifted.tools { if gateway.value.text_at(tool, "name") is .Some(name) { let _ = known.insert(name.to_owned()) } } }
     if !lifted.tools.is_empty() {
         tools.append_move(lifted.tools.clone())
         change(mut req, "tools", .List(move tools))
@@ -75,7 +75,7 @@ priv struct Signed {
 priv struct Script {
     out: Vec<gateway.value.Value> = [],
     /// The tools there are by now.
-    known: Set<str>,
+    known: std.BTreeSet<str>,
     /// The names of those added since the last message, which goes on to say so.
     loads: Vec<gateway.value.Value> = [],
     /// Whether there is a message that is no system one. Tools added before that are ordinary ones.
@@ -100,15 +100,13 @@ priv fn Script.settle(mut s: Script) {
 
 priv fn Script.add(mut s: Script, item: gateway.value.Value) {
     for name in gateway.respond_tools.names_in(item) {
-        if s.known.contains(name) { continue }
-        s.known.insert(name.clone())
-        s.loads.push(.Text(name.clone()))
+        if s.known.insert(name.clone()) { s.loads.push(.Text(name.clone())) }
     }
 }
 
 /// `convertResponsesInputToMessages`. A message says in `loads_tools` which tools are added behind it, except those that are
 /// `known` from the start.
-pub fn messages(items: Vec<gateway.value.Value>, instructions: str, move known: Set<str> = Set.new<str>()) -> Vec<gateway.value.Value> fails { Refused } {
+pub fn messages(items: Vec<gateway.value.Value>, instructions: str, move known: std.BTreeSet<str> = std.BTreeSet.new<str>()) -> Vec<gateway.value.Value> fails { Refused } {
     let out = Script { known: move known }
     if !instructions.is_empty() { out.push(message("system", .Text(instructions.clone()))) }
     let w = Waiting {}

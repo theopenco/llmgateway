@@ -326,7 +326,7 @@ priv fn push_reasoning(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest,
 priv fn strict_of(req: gateway.types.ChatRequest, traits: Traits) -> Option<bool> { if req.caller is .Responses { .None } else { traits.strict_by_default } }
 
 /// The functions and the search the model may call, without those that are `added` on the way.
-priv fn push_tools(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, traits: Traits, search: Option<view gateway.search.Tool>, added: Vec<str>) {
+priv fn push_tools(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, traits: Traits, search: Option<view gateway.search.Tool>, added: std.BTreeSet<str>) {
     let first = true
     if req.tools is .Some(tools) { push_functions(mut out, tools, strict_of(req, traits), added, mut first) }
     if search is .Some(tool) {
@@ -344,7 +344,7 @@ priv fn push_tools(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, tra
     if !first { out.push_byte(']') }
 }
 
-priv fn push_functions(mut out: std.bytes.Bytes, tools: gateway.types.Tools, default_strict: Option<bool>, added: Vec<str>, mut first: bool) {
+priv fn push_functions(mut out: std.bytes.Bytes, tools: gateway.types.Tools, default_strict: Option<bool>, added: std.BTreeSet<str>, mut first: bool) {
     let doc = std.json.Doc.parse_with(tools.completed_json ?? tools.json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
     let list = doc.root()
     let items = list.elems()
@@ -371,17 +371,17 @@ priv fn push_function(mut out: std.bytes.Bytes, function: std.json.DocNode, defa
 /// The tools that messages add on the way.
 priv struct Added {
     /// All that some message names, with or without a function of that name.
-    names: Vec<str> = [],
+    names: std.BTreeSet<str> = std.BTreeSet.new<str>(),
     /// The functions among them by name, each as it is sent. Of several with one name the last counts.
-    waiting: Map<str, str> = Map.new(),
+    waiting: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(),
     /// Those the provider has been told of.
-    told: Vec<str> = [],
+    told: std.BTreeSet<str> = std.BTreeSet.new<str>(),
 }
 
 priv fn added_in(req: gateway.types.ChatRequest, traits: Traits, messages: std.json.DocNode) -> Added {
     let added = Added {}
     let items = messages.elems()
-    while items.next(messages) is .Some(message) { for name in gateway.tool_loads.names_in(message) { if !added.names.contains(name) { added.names.push(name.clone()) } } }
+    while items.next(messages) is .Some(message) { for name in gateway.tool_loads.names_in(message) { let _ = added.names.insert(name.clone()) } }
     let .Some(tools) = req.tools else { return added }
     let doc = std.json.Doc.parse_with(tools.completed_json ?? tools.json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return added }
     let each = doc.root().elems()
@@ -410,7 +410,7 @@ priv fn push_added(mut out: std.bytes.Bytes, message: std.json.DocNode, mut adde
         }
         is_open = true
         out.push_str(json)
-        added.told.push(name.clone())
+        let _ = added.told.insert(name.clone())
     }
     if is_open { out.push_str("]}") }
 }
@@ -622,7 +622,7 @@ pub fn keeps_breakpoints(route: gateway.types.Route, cache_mode: str) -> bool {
 /// An earlier answer: the reasoning it carries, its calls, and its texts where they stood among them.
 /// `draws` holds for a model that draws in its text, whose provider cannot read the reasoning of others. `told` are the tools
 /// that were added before.
-priv fn push_turn(mut out: std.bytes.Bytes, turn: std.json.DocNode, draws: bool, replays_text: bool, told: Vec<str>, mut first: bool, mut open: Vec<Call>) {
+priv fn push_turn(mut out: std.bytes.Bytes, turn: std.json.DocNode, draws: bool, replays_text: bool, told: std.BTreeSet<str>, mut first: bool, mut open: Vec<Call>) {
     if draws && turn.get("reasoning_details") is .Some(_) && says_nothing(turn) { return }
     let replays = !draws && push_replayed_reasoning(mut out, turn, mut first)
     let content = gateway.completion.present(turn, "content")
@@ -673,7 +673,7 @@ priv fn push_thoughts(mut out: std.bytes.Bytes, turn: std.json.DocNode, mut firs
     out.push_str("}]}")
 }
 
-priv fn push_call(mut out: std.bytes.Bytes, call: std.json.DocNode, told: Vec<str>, mut first: bool, mut open: Vec<Call>) {
+priv fn push_call(mut out: std.bytes.Bytes, call: std.json.DocNode, told: std.BTreeSet<str>, mut first: bool, mut open: Vec<Call>) {
     // The schema of a request leaves no call without a function.
     let .Some(function) = call.get("function") else { return }
     push_comma(mut out, mut first)
