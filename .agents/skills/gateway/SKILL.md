@@ -163,10 +163,15 @@ goes through `estimateCanceledPromptUsage`, streamed or not, unless
 `BILL_CANCELLED_REQUESTS` is off: it prices the prompt from the conversation's
 last reported turn, kept in Redis as counts (`prompt_usage:*`). The invariants,
 tested in `test-utils/canceled-request-cost.ts` per endpoint: a canceled request
-never costs more than the same request completed when a turn is remembered,
-never 0 once the provider was called, and is one log row. Its `estimatedCost` is
-false only when the provider counted everything. The key covers the messages,
-tools, native web search tool and response format; a new field that changes the
+never costs more than the same request completed when there is any sign of what
+the provider has cached (an earlier turn, the same instructions in another
+conversation, or a Redis read that failed, which counts as cached), never 0
+once the provider was called unless the model is free, and is one log row. Every
+completed request writes an entry: keep its expiry at an hour or less. Its
+`estimatedCost` is false only when the provider counted everything, reasoning
+and images included. Images added since the last turn count by size, below what
+providers count. The key covers the messages, tools, native web search tool and
+response format; a new field that changes the
 provider's whole cached prefix belongs in `Prompt`. An estimate never replaces a
 reported count, and cache writes end at the last marked block of the sent body.
 A completed request that will be remembered (prompt count reported, not free)

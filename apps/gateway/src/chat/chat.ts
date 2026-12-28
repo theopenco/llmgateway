@@ -16332,7 +16332,15 @@ chat.openapi(completions, async (c) => {
 						cost: costs.totalCost,
 						estimatedCost:
 							costs.estimatedCost ||
-							(canceledUsageEstimated && billCancelledRequests),
+							(canceled &&
+								billCancelledRequests &&
+								(canceledUsageEstimated ||
+									calculatedReasoningTokens !== reasoningTokens ||
+									// The number for an image the provider did not count.
+									(costs.imageInputTokens ?? imageInputTokens) !==
+										imageInputTokens ||
+									(costs.imageOutputTokens ?? imageOutputTokens) !==
+										imageOutputTokens)),
 						discount: costs.discount,
 						pricingTier: costs.pricingTier,
 						pricingPeriod: costs.pricingPeriod,

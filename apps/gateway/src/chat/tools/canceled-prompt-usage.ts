@@ -9,6 +9,7 @@ import {
 } from "@llmgateway/models";
 import { estimateChatMessageTokens } from "@llmgateway/shared";
 import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
+import { readImageInfo } from "@llmgateway/shared/image-dimensions";
 
 import {
 	countTokens,
@@ -28,7 +29,8 @@ import type { CompletionsRequest } from "@/chat/schemas/completions.js";
 
 // A canceled request usually ends before the provider reports its usage. Its
 // prompt is then priced from the conversation's last reported usage: what that
-// turn left in the provider's cache is read back, the rest is new input.
+// turn left in the provider's cache is read back, the rest is new input. Whatever
+// the provider may still have cached is priced as cached.
 
 const KEY_PREFIX = "prompt_usage:";
 const HMAC_DOMAIN = "llmgw:prompt-usage:v1:";
@@ -39,7 +41,11 @@ const MAX_NEW_MESSAGES = 64;
 const MIN_CACHEABLE_TOKENS = 1024;
 /** A smaller prompt says too little about the tokenizer to correct with. */
 const MIN_RATIO_TOKENS = 1000;
-const DEFAULT_TTL_SECONDS = 30 * 60;
+/**
+ * Providers that cache on their own usually keep a prompt for half an hour, some
+ * for longer. Every completed request adds an entry, so it must not stay longer.
+ */
+const DEFAULT_TTL_SECONDS = 60 * 60;
 const MARKED_TTL_SECONDS = 5 * 60;
 const MARKED_1H_TTL_SECONDS = 60 * 60;
 
@@ -52,9 +58,21 @@ const MARKED_CACHE_PROVIDERS = new Set([
 ]);
 /** Fields of an image or file, which can hold megabytes of base64. */
 const DATA_FIELDS = new Set(["data", "bytes", "url", "image_url", "file_data"]);
+const DATA_URL = /^data:[^,]{1,300};base64,/;
 const BASE64 = /^(?:data:[^,]{1,300},)?[\w+/=-]{200}/;
 /** An image block in JSON of Anthropic, OpenAI or Bedrock. */
 const IMAGE = /"type":"(?:image|image_url|input_image)"|"image":\{/;
+
+/** Holds the size in the header of an image, after a JPEG's metadata too. */
+const IMAGE_HEADER_CHARS = 256 * 1024;
+/** Providers scale larger images down to this length or a longer one. */
+const MAX_IMAGE_EDGE = 1568;
+/** What an image has at most where its size decides. */
+const MAX_PATCH_IMAGE_TOKENS = 1500;
+/** Of an image that is counted in tiles, at least. */
+const TILE_PIXELS_PER_TOKEN = 1900;
+/** The least that providers count for an image in low detail. */
+const LOW_DETAIL_IMAGE_TOKENS = 70;
 
 /** Only for what is not worth counting, or not possible to count. */
 const toTokens = (chars: number) => Math.round(chars / 4);
@@ -95,6 +113,8 @@ interface Turn {
 	promptTokens: number;
 	/** The part of the prompt the provider's cache holds after the turn. */
 	coveredTokens: number;
+	/** Canceled with a search nothing reported, so a repeat pays for one again. */
+	searched?: boolean;
 }
 
 interface Boundary {
@@ -105,6 +125,23 @@ interface Boundary {
 	textOnly: boolean;
 }
 
+/** What a prompt can have in the provider's cache. */
+interface Boundaries {
+	/** One per message: the prompt up to and including it. */
+	messages: Boundary[];
+	/** The tools and system messages at the start, which conversations share. */
+	instructions?: { digest: string; messageCount: number };
+}
+
+function leadingInstructions<T extends { role?: string }>(
+	messages: readonly T[],
+): readonly T[] {
+	const end = messages.findIndex(
+		({ role }) => role !== "system" && role !== "developer",
+	);
+	return end === -1 ? messages : messages.slice(0, end);
+}
+
 function isTextOnly({ content }: Message): boolean {
 	return (
 		!Array.isArray(content) ||
@@ -112,11 +149,10 @@ function isTextOnly({ content }: Message): boolean {
 	);
 }
 
-/** One boundary per message: the prompt up to and including it. */
 async function promptBoundaries(
 	{ messages, tools, responseFormat, webSearchTool }: Prompt,
 	pause: Pause,
-): Promise<Boundary[]> {
+): Promise<Boundaries> {
 	const toolText = tools?.length ? toolsJson(tools) : "";
 	let digest = createHash("sha256")
 		.update(toolText)
@@ -133,6 +169,8 @@ async function promptBoundaries(
 	let chars = toolText.length;
 	let textOnly = true;
 	const boundaries: Boundary[] = [];
+	const leading = leadingInstructions(messages).length;
+	let instructions = tools?.length ? { digest, messageCount: 0 } : undefined;
 	for (const message of messages) {
 		digest = await digestMessage(digest, message, pause);
 		for (const text of messageTexts([message])) {
@@ -140,11 +178,17 @@ async function promptBoundaries(
 		}
 		textOnly &&= isTextOnly(message);
 		boundaries.push({ digest, chars, textOnly });
+		if (boundaries.length === leading) {
+			instructions = { digest, messageCount: leading };
+		}
 	}
-	return boundaries;
+	return { messages: boundaries, instructions };
 }
 
-function redisKey(scope: PromptUsageScope, { digest }: Boundary): string {
+function redisKey(
+	scope: PromptUsageScope,
+	{ digest }: { digest: string },
+): string {
 	const owner = JSON.stringify([
 		scope.organizationId,
 		scope.providerKeyId ?? null,
@@ -162,6 +206,16 @@ function redisKey(scope: PromptUsageScope, { digest }: Boundary): string {
 			.digest("hex")
 	);
 }
+
+/** Providers share these between sessions. */
+const instructionsKey = (
+	scope: PromptUsageScope,
+	{ digest }: { digest: string },
+) =>
+	redisKey(
+		{ ...scope, sessionId: undefined },
+		{ digest: `instructions:${digest}` },
+	);
 
 function cachesOnlyMarked(
 	{ transport, mapping }: PromptUsageScope,
@@ -202,40 +256,63 @@ function implicitlyCovered(
 		: 0;
 }
 
+function ttlSeconds(
+	scope: PromptUsageScope,
+	oneHour: boolean,
+	explicitCacheUsed: boolean,
+): number {
+	return !cachesOnlyMarked(scope, explicitCacheUsed)
+		? DEFAULT_TTL_SECONDS
+		: oneHour
+			? MARKED_1H_TTL_SECONDS
+			: MARKED_TTL_SECONDS;
+}
+
+/** Never awaited, nor queued for a lost connection: no request depends on it. */
+function write(
+	addCommands: (pipeline: ReturnType<typeof redisClient.pipeline>) => void,
+) {
+	if (redisClient.status !== "ready") {
+		return;
+	}
+	const pipeline = redisClient.pipeline();
+	addCommands(pipeline);
+	pipeline
+		.exec()
+		.then((results) => {
+			const error = results?.find(([failure]) => failure)?.[0];
+			if (error) {
+				throw error;
+			}
+		})
+		.catch((error: unknown) => {
+			logger.warn("Failed to store a turn's prompt usage", toError(error));
+		});
+}
+
 function store(
 	scope: PromptUsageScope,
-	at: Boundary,
+	{ messages, instructions }: Boundaries,
 	turn: Turn,
-	written1h: boolean,
-	explicitCacheUsed: boolean,
+	ttl: number,
 	/** For an estimate, which must not replace what a provider reported. */
 	onlyIfNew: boolean,
 ) {
-	const ttl = !cachesOnlyMarked(scope, explicitCacheUsed)
-		? DEFAULT_TTL_SECONDS
-		: written1h
-			? MARKED_1H_TTL_SECONDS
-			: MARKED_TTL_SECONDS;
-	// Never awaited, nor queued for a lost connection: no request depends on it.
-	if (redisClient.status === "ready") {
-		const key = redisKey(scope, at);
-		const counts = `${turn.promptTokens}:${turn.coveredTokens}`;
-		const pipeline = redisClient.pipeline();
-		(onlyIfNew
-			? pipeline.set(key, counts, "EX", ttl, "NX")
-			: pipeline.set(key, counts, "EX", ttl)
-		)
-			.exec()
-			.then((results) => {
-				const error = results?.[0]?.[0];
-				if (error) {
-					throw error;
-				}
-			})
-			.catch((error: unknown) => {
-				logger.warn("Failed to store a turn's prompt usage", toError(error));
-			});
-	}
+	const key = redisKey(scope, messages.at(-1)!);
+	const counts = `${turn.promptTokens}:${turn.coveredTokens}${turn.searched ? ":1" : ""}`;
+	write((pipeline) => {
+		if (onlyIfNew) {
+			pipeline.set(key, counts, "EX", ttl, "NX");
+		} else {
+			pipeline.set(key, counts, "EX", ttl);
+		}
+		if (instructions && turn.coveredTokens > 0) {
+			// Only that they were sent; a cancel counts them.
+			const shared = instructionsKey(scope, instructions);
+			pipeline.set(shared, "0:0", "EX", ttl, "NX");
+			pipeline.expire(shared, ttl, "GT");
+		}
+	});
 }
 
 /** Keep the usage a provider reported for a turn until its cache expires. */
@@ -252,7 +329,8 @@ export function rememberPromptUsage(
 	}
 	const { cacheWriteTokens, cacheWrite1hTokens } = usage;
 	const remember = async () => {
-		const end = (await promptBoundaries(prompt, createPause())).at(-1)!;
+		const boundaries = await promptBoundaries(prompt, createPause());
+		const end = boundaries.messages.at(-1)!;
 		const promptTokens = searched
 			? Math.min(usage.promptTokens, toTokens(end.chars))
 			: usage.promptTokens;
@@ -261,13 +339,16 @@ export function rememberPromptUsage(
 			: implicitlyCovered(scope, promptTokens);
 		store(
 			scope,
-			end,
+			boundaries,
 			{
 				promptTokens,
 				coveredTokens: Math.min(promptTokens, coveredTokens),
 			},
-			cacheWrite1hTokens > 0 && cacheWrite1hTokens >= cacheWriteTokens,
-			explicitCacheUsed,
+			ttlSeconds(
+				scope,
+				cacheWrite1hTokens > 0 && cacheWrite1hTokens >= cacheWriteTokens,
+				explicitCacheUsed,
+			),
 			// Without the search's text it is an estimate.
 			promptTokens < usage.promptTokens,
 		);
@@ -280,37 +361,57 @@ export function rememberPromptUsage(
 	});
 }
 
-/** The longest earlier turn of this conversation, unless Redis is slow. */
+/** What is known of a prompt the provider may have in its cache. */
+type Recalled =
+	| { turn: Turn; at: Boundary }
+	/** Another conversation had the same instructions. */
+	| "instructions"
+	| "nothing"
+	/** Redis failed or was too slow, so there may have been an earlier turn. */
+	| "unknown";
+
+/** The longest earlier turn of this conversation. */
 async function recallTurn(
 	scope: PromptUsageScope,
-	boundaries: Boundary[],
-): Promise<{ turn: Turn; at: Boundary } | null> {
-	const candidates = boundaries.slice(-1 - MAX_NEW_MESSAGES).reverse();
-	if (candidates.length === 0 || redisClient.status !== "ready") {
-		return null;
+	{ messages, instructions }: Boundaries,
+): Promise<Recalled> {
+	const candidates = messages.slice(-1 - MAX_NEW_MESSAGES).reverse();
+	if (candidates.length === 0) {
+		return "nothing";
+	}
+	if (redisClient.status !== "ready") {
+		return "unknown";
+	}
+	const keys = candidates.map((boundary) => redisKey(scope, boundary));
+	if (instructions) {
+		keys.push(instructionsKey(scope, instructions));
 	}
 	let timer: NodeJS.Timeout | undefined;
 	try {
 		const results = await Promise.race([
-			redisClient
-				.pipeline()
-				.mget(candidates.map((boundary) => redisKey(scope, boundary)))
-				.exec(),
+			redisClient.pipeline().mget(keys).exec(),
 			new Promise<null>((resolve) => {
 				timer = setTimeout(() => resolve(null), RECALL_TIMEOUT_MS);
 			}),
 		]);
-		const [error, values] = results?.[0] ?? [null, []];
+		if (!results) {
+			return "unknown";
+		}
+		const [error, values] = results[0];
 		if (error) {
 			throw error;
 		}
 		for (const [index, value] of (values as (string | null)[]).entries()) {
-			const counts = value?.match(/^(\d+):(\d+)$/);
+			const counts = value?.match(/^(\d+):(\d+)(:1)?$/);
+			if (counts && index === candidates.length) {
+				return "instructions";
+			}
 			if (counts) {
 				return {
 					turn: {
 						promptTokens: Number(counts[1]),
 						coveredTokens: Number(counts[2]),
+						searched: counts[3] !== undefined,
 					},
 					at: candidates[index],
 				};
@@ -318,14 +419,16 @@ async function recallTurn(
 		}
 	} catch (error) {
 		logger.warn("Failed to read a turn's prompt usage", toError(error));
+		return "unknown";
 	} finally {
 		clearTimeout(timer);
 	}
-	return null;
+	return "nothing";
 }
 
 /** A tool, message or content block of a request body. */
 interface PromptItem {
+	role?: string;
 	content?: unknown;
 	/** A tool result of the OpenAI Responses API. */
 	output?: unknown;
@@ -393,6 +496,8 @@ async function cacheWriteScope(
 	unwritten: string[];
 	unwrittenImages: boolean;
 	oneHour: boolean;
+	/** Whether the tools and system messages are cached on their own too. */
+	cachesInstructions: boolean;
 } | null> {
 	if (
 		scope.mapping?.cacheWriteInputPrice === undefined ||
@@ -408,16 +513,23 @@ async function cacheWriteScope(
 		supportsOpenAIExplicitPromptCache(scope.model) &&
 		options?.mode !== "explicit"
 	) {
-		return { unwritten: [], unwrittenImages: false, oneHour: false };
+		return {
+			unwritten: [],
+			unwrittenImages: false,
+			oneHour: false,
+			cachesInstructions: true,
+		};
 	}
 	// In the order the provider reads them.
-	const items = [
+	const messages = asList(body.messages ?? body.input);
+	const start = [
 		body.tools,
 		body.toolConfig,
 		body.system,
 		body.instructions,
-		body.messages ?? body.input,
 	].flatMap(asList);
+	const items = [...start, ...messages];
+	const instructions = [...start, ...leadingInstructions(messages.map(asItem))];
 	const markers = items.flatMap(markersIn);
 	if (markers.length === 0) {
 		return null;
@@ -448,8 +560,87 @@ async function cacheWriteScope(
 		unwritten,
 		unwrittenImages,
 		oneHour: markers.every(({ ttl }) => ttl === "1h"),
+		cachesInstructions: instructions.flatMap(markersIn).length > 0,
 	};
 }
+
+/** Pixels of an image sent along, scaled down as providers do. */
+function imagePixels(url: string): number | undefined {
+	if (!DATA_URL.test(url)) {
+		return undefined;
+	}
+	const start = url.indexOf(",") + 1;
+	const header = url.slice(start, start + IMAGE_HEADER_CHARS);
+	const info = readImageInfo(Buffer.from(header, "base64"));
+	if (!info) {
+		return undefined;
+	}
+	const { width, height } = info;
+	const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(width, height));
+	return width * height * scale * scale;
+}
+
+/**
+ * Tokens of the images in messages, at most what the provider counts where
+ * their size is known. Remote images are not: those are `unknown`, or the
+ * model's usual number.
+ */
+function imageTokens(
+	{ model, mapping }: PromptUsageScope,
+	messages: readonly Message[],
+	unknown?: number,
+): number {
+	// Models can price images apart from the prompt.
+	if (mapping?.imageInputPrice !== undefined) {
+		return 0;
+	}
+	// These count patches of up to 32 by 32 pixels, others tiles.
+	const countsPatches =
+		supportsOpenAIExplicitPromptCache(model) || model.startsWith("claude-");
+	let tokens = 0;
+	for (const { content } of messages) {
+		for (const part of Array.isArray(content) ? content : []) {
+			if (part.type !== "image_url") {
+				continue;
+			}
+			const { url, detail } = part.image_url;
+			const usual = estimateChatMessageTokens([{ content: [part] }], model);
+			const pixels = imagePixels(url);
+			const counted =
+				pixels === undefined
+					? (unknown ?? usual)
+					: countsPatches
+						? Math.min(MAX_PATCH_IMAGE_TOKENS, Math.floor(pixels / 1024))
+						: Math.min(usual, Math.floor(pixels / TILE_PIXELS_PER_TOKEN));
+			tokens +=
+				detail === "low" ? Math.min(LOW_DETAIL_IMAGE_TOKENS, counted) : counted;
+		}
+	}
+	return tokens;
+}
+
+/** Tokens of files, audio and video, for which nothing better is known. */
+function fileTokens(
+	{ model, mapping }: PromptUsageScope,
+	messages: readonly Message[],
+): number {
+	if (mapping?.imageInputPrice !== undefined) {
+		return 0;
+	}
+	const files = messages.map(({ content }) => ({
+		content: Array.isArray(content)
+			? content.filter(({ type }) => type !== "text" && type !== "image_url")
+			: null,
+	}));
+	return estimateChatMessageTokens(files, model);
+}
+
+/** OpenAI adds to its cache in larger steps than marked text. */
+const withoutSmallWrites = (scope: PromptUsageScope, tokens: number) =>
+	supportsOpenAIExplicitPromptCache(scope.model) &&
+	tokens < MIN_CACHEABLE_TOKENS
+		? 0
+		: tokens;
 
 /** A request that is too odd to be read in full is still logged and priced. */
 async function unlessItFails<T>(step: Promise<T>, otherwise: T): Promise<T> {
@@ -463,19 +654,21 @@ async function unlessItFails<T>(step: Promise<T>, otherwise: T): Promise<T> {
 
 /**
  * The prompt usage of a canceled request the provider reported none for, and
- * whether an earlier turn of its conversation was found.
+ * whether its conversation has, or may have, an earlier turn.
  */
 export async function estimateCanceledPromptUsage(
 	scope: PromptUsageScope,
 	prompt: Prompt,
 	requestBody: unknown,
 	explicitCacheUsed: boolean,
-	/** A repeat has to pay for its search again, so it must not be recognized. */
+	/** Whether a search is charged that no provider reported. */
 	searches: boolean,
 ): Promise<PromptUsage & { fromEarlierTurn: boolean }> {
 	const pause = createPause();
-	const boundaries = await unlessItFails(promptBoundaries(prompt, pause), []);
-	const end = boundaries.at(-1);
+	const boundaries = await unlessItFails(promptBoundaries(prompt, pause), {
+		messages: [],
+	});
+	const { instructions } = boundaries;
 	const written = await unlessItFails(
 		cacheWriteScope(scope, requestBody, explicitCacheUsed, pause),
 		null,
@@ -486,21 +679,35 @@ export async function estimateCanceledPromptUsage(
 		cacheWriteTokens: number,
 	) => ({
 		promptTokens,
-		cachedTokens,
+		// Free cached input must not make the request free. Providers never read
+		// the very end of a prompt from their cache either.
+		cachedTokens:
+			Number(scope.mapping?.cachedInputPrice) === 0
+				? Math.min(cachedTokens, promptTokens - 1)
+				: cachedTokens,
 		cacheWriteTokens,
 		cacheWrite1hTokens: written?.oneHour ? cacheWriteTokens : 0,
 	});
 
+	const ttl = ttlSeconds(scope, written?.oneHour ?? false, explicitCacheUsed);
+
 	const recalled = await recallTurn(scope, boundaries);
-	if (!end || !recalled) {
-		// Images are part of the prompt unless the model prices them apart.
+	if (typeof recalled === "string") {
 		const images =
-			scope.mapping?.imageInputPrice === undefined
-				? estimateChatMessageTokens([...prompt.messages], scope.model) -
-					estimateChatMessageTokens([...prompt.messages])
-				: 0;
-		const [text, unwritten] = await countTokens(
-			[promptTexts(prompt.tools, prompt.messages), written?.unwritten ?? []],
+			imageTokens(scope, prompt.messages) + fileTokens(scope, prompt.messages);
+		const isShared =
+			recalled === "instructions" && (!written || written.cachesInstructions);
+		const [text, unwritten, shared] = await countTokens(
+			[
+				promptTexts(prompt.tools, prompt.messages),
+				written?.unwritten ?? [],
+				isShared
+					? promptTexts(
+							prompt.tools,
+							prompt.messages.slice(0, instructions?.messageCount),
+						)
+					: [],
+			],
 			scope.model,
 			pause,
 		);
@@ -514,41 +721,48 @@ export async function estimateCanceledPromptUsage(
 		const mostWritable = written
 			? mostTokens - unwritten.most - unwrittenImages
 			: 0;
+		// What the provider may hold once it has read the prompt.
+		const coveredTokens = reportsCacheWrites(scope, explicitCacheUsed)
+			? mostWritable >= minimum
+				? Math.max(0, writable)
+				: 0
+			: implicitlyCovered(scope, promptTokens, mostTokens);
+		const cachedTokens =
+			recalled === "unknown"
+				? coveredTokens
+				: shared.most >= minimum
+					? Math.min(coveredTokens, shared.least)
+					: 0;
+		const added = writable >= minimum ? writable - cachedTokens : 0;
 		const usage = withWrites(
 			promptTokens,
-			0,
-			writable >= minimum ? writable : 0,
+			cachedTokens,
+			cachedTokens > 0 ? withoutSmallWrites(scope, added) : added,
 		);
-		if (end && !searches) {
+		if (boundaries.messages.length > 0) {
 			// A repeat finds the prompt cached and does not pay for it in full.
 			store(
 				scope,
-				end,
-				{
-					promptTokens,
-					coveredTokens: reportsCacheWrites(scope, explicitCacheUsed)
-						? mostWritable >= minimum
-							? Math.max(0, writable)
-							: 0
-						: implicitlyCovered(scope, promptTokens, mostTokens),
-				},
-				written?.oneHour ?? false,
-				explicitCacheUsed,
+				boundaries,
+				{ promptTokens, coveredTokens, searched: searches },
+				ttl,
 				// Redis may only have been too slow to return a reported turn.
 				true,
 			);
 		}
-		return { ...usage, fromEarlierTurn: false };
+		return { ...usage, fromEarlierTurn: recalled === "unknown" };
 	}
 
 	const { turn, at } = recalled;
-	const next = boundaries.indexOf(at) + 1;
-	// Added images are left out: their size is unknown, and a canceled request
-	// must not cost more than the completed one.
+	const next = boundaries.messages.indexOf(at) + 1;
+	const addedMessages = prompt.messages.slice(next);
+	// A canceled request must not cost more than the completed one, so that
+	// images of unknown size count as small ones. Files are left out.
+	const images = imageTokens(scope, addedMessages, LOW_DETAIL_IMAGE_TOKENS);
 	const needsRatio = at.textOnly && !hasPublishedTokenizer(scope.model);
 	const [counted, unwritten, before] = await countTokens(
 		[
-			messageTexts(prompt.messages.slice(next)),
+			messageTexts(addedMessages),
 			written?.unwritten ?? [],
 			needsRatio && next < prompt.messages.length
 				? promptTexts(prompt.tools, prompt.messages.slice(0, next))
@@ -562,30 +776,36 @@ export async function estimateCanceledPromptUsage(
 		before.least >= MIN_RATIO_TOKENS
 			? Math.min(1, Math.max(0.25, turn.promptTokens / before.least))
 			: 1;
-	const added = Math.floor(counted.least * ratio);
+	const addedText = Math.floor(counted.least * ratio);
+	const added = addedText + images;
+	const markedImages = written?.unwrittenImages ? 0 : images;
 	const marked = written
-		? Math.max(0, added - Math.ceil(unwritten.least * ratio))
+		? Math.max(0, addedText - Math.ceil(unwritten.least * ratio)) + markedImages
 		: 0;
-	const mostMarked = written ? counted.most - unwritten.most : 0;
+	const mostMarked = written ? counted.most - unwritten.most + markedImages : 0;
 	// The minimum counts from the start of the prompt.
 	const writable =
 		turn.coveredTokens + marked >= minimumTokens(scope) ? marked : 0;
 	const usage = withWrites(
 		turn.promptTokens + added,
 		turn.coveredTokens,
-		// OpenAI adds to its cache in larger steps than marked text.
-		supportsOpenAIExplicitPromptCache(scope.model) &&
-			writable < MIN_CACHEABLE_TOKENS
-			? 0
-			: writable,
+		withoutSmallWrites(scope, writable),
 	);
+	// The provider keeps what it reads for longer.
+	write((pipeline) => {
+		pipeline.expire(redisKey(scope, at), ttl, "GT");
+		if (instructions) {
+			pipeline.expire(instructionsKey(scope, instructions), ttl, "GT");
+		}
+	});
 	if (added > 0) {
 		// The provider has read the addition too: a repeat finds it cached.
 		store(
 			scope,
-			end,
+			boundaries,
 			{
 				promptTokens: usage.promptTokens,
+				searched: turn.searched,
 				coveredTokens: reportsCacheWrites(scope, explicitCacheUsed)
 					? marked > 0 && turn.promptTokens + mostMarked >= minimumTokens(scope)
 						? // A cache holds everything before its marker.
@@ -594,14 +814,13 @@ export async function estimateCanceledPromptUsage(
 					: implicitlyCovered(
 							scope,
 							usage.promptTokens,
-							turn.promptTokens + counted.most,
+							turn.promptTokens + counted.most + images,
 						),
 			},
-			written?.oneHour ?? false,
-			explicitCacheUsed,
+			ttl,
 			// The provider may have reported this turn in the meantime.
 			true,
 		);
 	}
-	return { ...usage, fromEarlierTurn: true };
+	return { ...usage, fromEarlierTurn: !turn.searched };
 }
