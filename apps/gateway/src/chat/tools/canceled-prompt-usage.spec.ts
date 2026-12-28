@@ -90,7 +90,7 @@ describe("canceled prompt usage", () => {
 		scope: PromptUsageScope,
 		messages: Messages,
 		reported: PromptUsage,
-		tools?: unknown[],
+		tools?: object[],
 		fields?: Fields,
 	) {
 		rememberPromptUsage(
@@ -107,7 +107,7 @@ describe("canceled prompt usage", () => {
 		scope: PromptUsageScope,
 		messages: Messages,
 		body: unknown = {},
-		tools?: unknown[],
+		tools?: object[],
 		searches = false,
 		fields?: Fields,
 	) {
@@ -638,11 +638,8 @@ describe("canceled prompt usage", () => {
 					},
 				},
 			];
-			const tokens = async (
-				messages: Messages,
-				scope = openai,
-				t?: unknown[],
-			) => (await estimate(scope, messages, {}, t)).promptTokens;
+			const tokens = async (messages: Messages, scope = openai, t?: object[]) =>
+				(await estimate(scope, messages, {}, t)).promptTokens;
 			// The names, descriptions and allowed values, each a token or more.
 			expect(await tokens([user(100)], openai, tools)).toBe(
 				100 + 1 + 50 + 1 + 2 + 1 + 40,
@@ -916,6 +913,33 @@ describe("canceled prompt usage", () => {
 			expect(turns).toBeGreaterThan(5);
 		});
 
+		test("reads large tools about as fast as they are written", async () => {
+			const schema = { default: new Array<number>(1_000_000).fill(1) };
+			const tools = [{ function: { name: "a", parameters: schema } }];
+			const digest = vi.spyOn(hmac, "digest");
+			const writing: number[] = [];
+			const reading: number[] = [];
+			for (let run = 1; run <= 5; run++) {
+				let start = performance.now();
+				JSON.stringify(tools);
+				writing.push(performance.now() - start);
+
+				rememberPromptUsage(
+					openai,
+					{ messages: [user(1)], tools },
+					usage(2000),
+					false,
+					false,
+				);
+				start = performance.now();
+				await vi.waitFor(() => expect(digest).toHaveBeenCalledTimes(run), {
+					interval: 1,
+				});
+				reading.push(performance.now() - start);
+			}
+			expect(Math.min(...reading)).toBeLessThan(Math.min(...writing) * 5);
+		});
+
 		test("counts no tokens after a completed request", async () => {
 			const counting = vi.spyOn(Worker.prototype, "postMessage");
 			await remember(openai, [user(5000)], usage(5000));
@@ -937,7 +961,7 @@ describe("canceled prompt usage", () => {
 
 	describe("the earlier turn", () => {
 		const opening = [user(2000)];
-		const found = async (messages: Messages, tools?: unknown[]) =>
+		const found = async (messages: Messages, tools?: object[]) =>
 			(await estimate(openai, messages, {}, tools)).fromEarlierTurn;
 
 		test("is found when its cache marker moved on", async () => {
@@ -951,6 +975,22 @@ describe("canceled prompt usage", () => {
 			expect(await found([{ role: "user", content: "a" }, marked("b")])).toBe(
 				true,
 			);
+		});
+
+		test("is found when the marker of its tools moved on", async () => {
+			const tool = { type: "function", function: { name: "a" } };
+			const marked = { ...tool, cache_control: { type: "ephemeral" } };
+			await remember(openai, opening, usage(2000), [tool, marked]);
+			expect(await found([...opening, user(1)], [marked, tool])).toBe(true);
+		});
+
+		test("is not found with another parameter named like a marker", async () => {
+			const tool = (type: string) => ({
+				function: { parameters: { properties: { cache_control: { type } } } },
+			});
+			await remember(openai, opening, usage(2000), [tool("string")]);
+			expect(await found([...opening, user(1)], [tool("string")])).toBe(true);
+			expect(await found([...opening, user(1)], [tool("number")])).toBe(false);
 		});
 
 		test("is not found with other tools or too many messages ago", async () => {
@@ -1059,7 +1099,7 @@ describe("canceled prompt usage", () => {
 			deep = { content: deep };
 		}
 		const { tools, body } = request(deep) as {
-			tools?: unknown[];
+			tools?: object[];
 			body?: unknown;
 		};
 		expect(await estimate(anthropic, [user(2000)], body, tools)).toMatchObject({

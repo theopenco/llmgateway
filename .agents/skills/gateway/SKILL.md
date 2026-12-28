@@ -171,7 +171,8 @@ provider's whole cached prefix belongs in `Prompt`. An estimate never replaces a
 reported count, and cache writes end at the last marked block of the sent body.
 A completed request that will be remembered (prompt count reported, not free)
 hashes its whole prompt for this, through `digestMessage`: it gives the event
-loop back after a millisecond and only samples images and files. `countTokens`
+loop back after a millisecond and only samples images and files. `toolsJson`
+writes the tools in one go, so never with a replacer. `countTokens`
 tokenizes in a worker thread, and only what a canceled request has to estimate,
 never a completed one. Price with `least`: its ratios are the lowest that public
 tokenizers reach per script. Use `most` to tell whether the provider may have

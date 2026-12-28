@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+import { jsonOutline } from "./json-outline.js";
+
 import type { CompletionsRequest } from "@/chat/schemas/completions.js";
 
 type Message = CompletionsRequest["messages"][number];
@@ -7,6 +9,7 @@ type Message = CompletionsRequest["messages"][number];
 /** Hashing shares the event loop with every live request: at most this long. */
 const MAX_BLOCK_MS = 1;
 const SLICE_CHARS = 64 * 1024;
+const MAX_JSON_CHARS = 8 * 1024;
 /** How much of an image or file is read. A smaller one is read completely. */
 const SAMPLE_CHARS = 256 * 1024;
 /** Read completely: a PNG ends with the checksum of its pixels. */
@@ -20,8 +23,16 @@ const MARKER_FIELDS = new Set([
 	"prompt_cache_breakpoint",
 ]);
 
-export const withoutMarkers = (key: string, value: unknown) =>
+const withoutMarkers = (key: string, value: unknown) =>
 	MARKER_FIELDS.has(key) ? undefined : value;
+
+/**
+ * Tools as JSON without their cache markers, which only a tool itself has: in
+ * its schema the name is a parameter's. A replacer would be called for every
+ * value of the schema, which takes many times as long.
+ */
+export const toolsJson = (tools: readonly object[]) =>
+	JSON.stringify(tools.map((tool) => ({ ...tool, cache_control: undefined })));
 
 /** Hands the event loop back once the caller has held it for long enough. */
 export type Pause = () => Promise<void>;
@@ -58,29 +69,46 @@ function* slices(text: string): Generator<string> {
 	}
 }
 
+interface LongText {
+	value: string;
+	isData: boolean;
+}
+
 /**
- * A message as short JSON, which holds the length of every longer string, and
- * those strings. Cache markers are left out, they move on to later messages.
- * Neighboring texts count as one: they may have been sent apart only to mark
- * the last.
+ * A message as short JSON in pieces, which holds the length of every longer
+ * string, and those strings. Cache markers are left out, they move on to later
+ * messages. Neighboring texts count as one: they may have been sent apart only
+ * to mark the last.
  */
-function outline({ content, ...message }: Message) {
-	const strings: { value: string; isData: boolean }[] = [];
-	const shorten = (isPart: boolean) => (key: string, value: unknown) => {
-		if (typeof value !== "string" || value.length <= MAX_INLINE_CHARS) {
-			return withoutMarkers(key, value);
+function* outline(
+	{ content, ...message }: Message,
+	strings: LongText[],
+): Generator<string> {
+	let json = "[[";
+	function* write(value: object, isPart: boolean) {
+		const onLong = (text: string) =>
+			strings.push({ value: text, isData: isPart || DATA_URL.test(text) });
+		for (const piece of jsonOutline(
+			value,
+			withoutMarkers,
+			MAX_INLINE_CHARS,
+			onLong,
+		)) {
+			// A string in the JSON around it. A piece never ends within a character.
+			json += JSON.stringify(piece).slice(1, -1);
+			if (json.length > MAX_JSON_CHARS) {
+				yield json;
+				json = "";
+			}
 		}
-		strings.push({ value, isData: isPart || DATA_URL.test(value) });
-		return { length: value.length };
-	};
-	const parts: unknown[] = [];
+	}
 	let texts: string[] = [];
 	const endText = () => {
 		const isData = DATA_URL.test(texts[0] ?? "");
 		for (const value of isData ? [texts.join("")] : texts) {
 			strings.push({ value, isData });
 		}
-		parts.push(texts.reduce((sum, text) => sum + text.length, 0));
+		json += texts.reduce((sum, text) => sum + text.length, 0);
 		texts = [];
 	};
 	for (const part of Array.isArray(content) ? content : [content ?? ""]) {
@@ -90,14 +118,15 @@ function outline({ content, ...message }: Message) {
 			texts.push(part.text);
 		} else {
 			endText();
-			parts.push(JSON.stringify(part, shorten(true)));
+			json += ',"';
+			yield* write(part, true);
+			json += '",';
 		}
 	}
 	endText();
-	return {
-		json: JSON.stringify([parts, JSON.stringify(message, shorten(false))]),
-		strings,
-	};
+	json += '],"';
+	yield* write(message, false);
+	yield `${json}"]`;
 }
 
 /** The digest of a prompt that goes on with `message` after `previous`. */
@@ -107,8 +136,11 @@ export async function digestMessage(
 	pause: Pause,
 ): Promise<string> {
 	const hash = createHash("sha256").update(previous);
-	const { json, strings } = outline(message);
-	hash.update(json);
+	const strings: LongText[] = [];
+	for (const piece of outline(message, strings)) {
+		hash.update(piece);
+		await pause();
+	}
 	for (const { value, isData } of strings) {
 		const sampled = isData && value.length > SAMPLE_CHARS;
 		for (const chunk of sampled ? sample(value) : slices(value)) {

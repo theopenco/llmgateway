@@ -68,6 +68,55 @@ const OPENAI_USAGE_CHUNK = {
 	usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 },
 };
 
+function anthropicSse(events: Record<string, unknown>[]): string {
+	return events
+		.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+		.join("");
+}
+
+function anthropicToolBlock(
+	index: number | string,
+	id: string,
+	fragments: string[],
+) {
+	return [
+		{
+			type: "content_block_start",
+			index,
+			content_block: { type: "tool_use", id, name: "get_weather", input: {} },
+		},
+		...fragments.map((partial_json) => ({
+			type: "content_block_delta",
+			index,
+			delta: { type: "input_json_delta", partial_json },
+		})),
+		{ type: "content_block_stop", index },
+	];
+}
+
+function anthropicMessage(blocks: Record<string, unknown>[]) {
+	return anthropicSse([
+		{
+			type: "message_start",
+			message: {
+				id: "msg_tool",
+				type: "message",
+				role: "assistant",
+				model: "claude-sonnet-4-6",
+				content: [],
+				usage: { input_tokens: 12, output_tokens: 1 },
+			},
+		},
+		...blocks,
+		{
+			type: "message_delta",
+			delta: { stop_reason: "tool_use" },
+			usage: { output_tokens: 8 },
+		},
+		{ type: "message_stop" },
+	]);
+}
+
 async function streamChat(model: string): Promise<string> {
 	const res = await app.request("/v1/chat/completions", {
 		method: "POST",
@@ -401,6 +450,78 @@ describe("streaming tool-call accumulation", () => {
 		expect(toolCalls).toHaveLength(1);
 		expect(toolCalls?.[0]?.id).toBe("tooluse_weather");
 		expect(toolCalls?.[0]?.function.name).toBe("get_weather");
+		expect(toolCalls?.[0]?.function.arguments).toBe('{"city":"Paris"}');
+	});
+
+	it.each([0, 1, 5000, "tool-block"])(
+		"logs one Anthropic tool call for content block index %s",
+		async (index) => {
+			await addProviderKey("anthropic");
+			mockUpstream("text/event-stream", () =>
+				anthropicMessage(
+					anthropicToolBlock(index, "toolu_weather", ['{"city":', '"Paris"}']),
+				),
+			);
+
+			const events = extractSseEventData(
+				await streamChat("anthropic/claude-sonnet-4-6"),
+			);
+
+			expect(events.at(-1)).toBe("[DONE]");
+			expect(await loggedToolCalls()).toEqual([
+				{
+					id: "toolu_weather",
+					type: "function",
+					function: { name: "get_weather", arguments: '{"city":"Paris"}' },
+				},
+			]);
+		},
+	);
+
+	it("keeps interleaved Anthropic tool calls apart", async () => {
+		await addProviderKey("anthropic");
+		const rome = anthropicToolBlock(1, "toolu_rome", ['{"city":', '"Rome"}']);
+		const oslo = anthropicToolBlock(2, "toolu_oslo", ['{"city":', '"Oslo"}']);
+		mockUpstream("text/event-stream", () =>
+			anthropicMessage(rome.flatMap((event, i) => [event, oslo[i]])),
+		);
+
+		const events = extractSseEventData(
+			await streamChat("anthropic/claude-sonnet-4-6"),
+		);
+
+		const deltas = events
+			.filter((event) => event !== "[DONE]")
+			.flatMap(
+				(event) => JSON.parse(event).choices?.[0]?.delta?.tool_calls ?? [],
+			);
+		expect(deltas).toHaveLength(6);
+		for (const delta of deltas) {
+			expect(delta).toMatchObject({
+				id: delta.index === 1 ? "toolu_rome" : "toolu_oslo",
+				function: { name: "get_weather" },
+			});
+		}
+		const toolCalls = await loggedToolCalls();
+		expect(
+			toolCalls?.map((call) => [call?.id, call?.function.arguments]),
+		).toEqual([
+			["toolu_rome", '{"city":"Rome"}'],
+			["toolu_oslo", '{"city":"Oslo"}'],
+		]);
+	});
+
+	it("logs a repeated Anthropic block start once", async () => {
+		await addProviderKey("anthropic");
+		const block = anthropicToolBlock(0, "toolu_weather", ['{"city":"Paris"}']);
+		mockUpstream("text/event-stream", () =>
+			anthropicMessage([...block, ...block]),
+		);
+
+		await streamChat("anthropic/claude-sonnet-4-6");
+
+		const toolCalls = await loggedToolCalls();
+		expect(toolCalls).toHaveLength(1);
 		expect(toolCalls?.[0]?.function.arguments).toBe('{"city":"Paris"}');
 	});
 });

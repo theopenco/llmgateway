@@ -21,7 +21,7 @@ import {
 	digestMessage,
 	MAX_INLINE_CHARS,
 	type Pause,
-	withoutMarkers,
+	toolsJson,
 } from "./prompt-digest.js";
 
 import type { CompletionsRequest } from "@/chat/schemas/completions.js";
@@ -77,7 +77,7 @@ type Message = CompletionsRequest["messages"][number];
 
 export interface Prompt {
 	messages: readonly Message[];
-	tools: readonly unknown[] | undefined;
+	tools: readonly object[] | undefined;
 	responseFormat?: CompletionsRequest["response_format"];
 	/** The native search tool, which is not part of `tools`. */
 	webSearchTool?: WebSearchTool;
@@ -117,7 +117,7 @@ async function promptBoundaries(
 	{ messages, tools, responseFormat, webSearchTool }: Prompt,
 	pause: Pause,
 ): Promise<Boundary[]> {
-	const toolText = tools?.length ? JSON.stringify(tools, withoutMarkers) : "";
+	const toolText = tools?.length ? toolsJson(tools) : "";
 	let digest = createHash("sha256")
 		.update(toolText)
 		.update("\n")
