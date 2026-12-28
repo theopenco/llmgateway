@@ -776,6 +776,7 @@ pub fn on_head(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, l: u64, 
     // Nobody asked for it, and some compress all the same.
     c.attempt.coders = if gateway.upstream.header(lines, "content-encoding") is .Some(kind) { gateway.desk.coders_of(std.text.from_utf8_lossy(kind)) } else { [] }
     let good = head.status >= 200 && head.status <= 299
+    let is_bodiless = head.status == 204 || head.status == 205
     c.attempt.status = head.status
     if r.flights[f].call is .Some(_) {
         let peer = peer_of(r, c)
@@ -795,7 +796,8 @@ pub fn on_head(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, l: u64, 
             c.attempt.stream.served_tier = c.attempt.tier.clone()
         }
         if !good { c.attempt.lines.push_bytes(lines) }
-        if good && c.attempt.interacts {
+        // Without a body there is nothing to translate.
+        if good && c.attempt.interacts && !is_bodiless {
             let kind: str = if gateway.upstream.header(lines, "content-type") is .Some(value) { std.text.from_utf8_lossy(value) } else { "" }
             c.attempt.translator = gateway.interactions_answer.Converter.for_type(kind, gateway.ids.uuid(mut r.entropy), r.cfg.stream_buffer())
         }
@@ -831,7 +833,6 @@ pub fn on_head(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, l: u64, 
         return
     }
     let is_empty = r.links[l].framing is .Empty
-    let is_bodiless = head.status == 204 || head.status == 205
     if good && c.request.stream && (is_empty || is_bodiless) {
         if is_empty { gateway.server.release_link(mut r, l) } else { gateway.server.drop_link(mut r, l) }
         if is_bodiless { failed(mut r, mut c, f, gateway.retry.missing_body()) } else { on_events_end(mut r, mut c, f) }
