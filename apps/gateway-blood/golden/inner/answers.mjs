@@ -20,6 +20,8 @@ const { transformResponseToOpenai } = await tool(
 const { transformStreamingToOpenai } = await tool(
 	"transform-streaming-to-openai",
 );
+const { createToolCallNumbering, numberToolCalls } =
+	await tool("number-tool-calls");
 const { stripRefusalOrderFlag } = await tool("strip-refusal-order-flag");
 const { isToolSearchBlock } = await load("packages/actions/dist/index.js");
 const { models } = await load("packages/models/dist/index.js");
@@ -357,6 +359,7 @@ for (const model of catalogue.models) {
 	for (const [index, events] of (STREAMS[wire] ?? []).entries()) {
 		for (const caller of CALLERS) {
 			const seen = [new Set(), new Map(), new Set()];
+			const numbering = createToolCallNumbering();
 			const options = {
 				cacheThoughtSignatures: false,
 				anthropicThinkingText: new Map(),
@@ -380,6 +383,7 @@ for (const model of catalogue.models) {
 					continue;
 				}
 				const { delta } = choice;
+				numberToolCalls(transport, delta?.tool_calls, numbering);
 				if (caller !== "messages" && delta) {
 					delete delta.anthropic_text_block_start;
 					delete delta.anthropic_citation;

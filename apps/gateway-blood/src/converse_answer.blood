@@ -251,6 +251,7 @@ pub struct State {
     calls: Vec<str> = [],
     known: gateway.places.Places = gateway.places.Places {},
     blocks: gateway.places.Places = gateway.places.Places {},
+    numbers: gateway.tool_numbers.Numbers = gateway.tool_numbers.Numbers {},
     /// Whether the stream ended without a reason and without an answer. What follows is not read.
     pub is_over: bool = false,
 }
@@ -428,9 +429,6 @@ priv fn start_block(mut s: gateway.stream.Stream, event: std.json.DocNode, mut o
     let id = text_under(call, "toolUseId")
     for key in ["toolUseId", "name"] { if call.get(key) is .Some(node) && !node.is_str() && !node.is_null() { fail .Unsupported } }
     let index = block_index(event)?
-    let delta = std.bytes.Bytes.with_capacity(128)
-    delta.push_str("\"tool_calls\":[{\"index\":")
-    delta.push_u64(index)
     let logged = std.bytes.Bytes.with_capacity(128)
     if call.get("toolUseId") is .Some(node) {
         logged.push_str("\"id\":")
@@ -446,6 +444,9 @@ priv fn start_block(mut s: gateway.stream.Stream, event: std.json.DocNode, mut o
     logged.push_str("\"arguments\":\"\"}}]")
     let has_index = gateway.completion.present(event, "contentBlockIndex") is .Some(_)
     let is_again = has_index && s.converse.blocks.find("$index") is .Some(at) && s.converse.calls[at] == id
+    let delta = std.bytes.Bytes.with_capacity(128)
+    delta.push_str("\"tool_calls\":[{\"index\":")
+    delta.push_u64(s.converse.numbers.of("$index", if is_again { "" } else { id }))
     delta.push_byte(',')
     // Clients append what is repeated, so they are told of a call once.
     if is_again { delta.push_str("\"function\":{\"arguments\":\"\"}}]") } else { delta.push_bytes(logged) }
@@ -530,7 +531,7 @@ priv fn add_arguments(mut s: gateway.stream.Stream, index: u64, input: Option<st
     logged.push_str("}}]")
     let json = std.bytes.Bytes.with_capacity(logged.len() + 64)
     json.push_str("\"tool_calls\":[{\"index\":")
-    json.push_u64(index)
+    json.push_u64(s.converse.numbers.of("$index", ""))
     json.push_byte(',')
     json.push_bytes(logged)
     json.push_str(",\"role\":\"assistant\"")

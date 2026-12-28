@@ -346,6 +346,7 @@ pub struct State {
     /// The calls of tools, and which of them a content block's arguments belong to.
     calls: Vec<OpenCall> = [],
     blocks: gateway.places.Places = gateway.places.Places {},
+    numbers: gateway.tool_numbers.Numbers = gateway.tool_numbers.Numbers {},
     /// Content blocks that call a tool of the provider's own, and those calls that can be sent back later.
     uses: gateway.places.Places = gateway.places.Places {},
     server_calls: Vec<ServerCall> = [],
@@ -577,7 +578,7 @@ priv fn start_block(mut s: gateway.stream.Stream, event: std.json.DocNode, count
     if gateway.completion.present(event, "index") is .Some(_) && s.anthropic.blocks.find(block_name) is .Some(at) && s.anthropic.calls[at].id == id { begun = .Some(s.anthropic.calls[at].place) }
     open_chunk(mut json, s, event, false)
     json.push_str("\"tool_calls\":[{\"index\":")
-    json.push_u64(index)
+    json.push_u64(s.anthropic.numbers.of(block_name, if begun is .Some(_) { "" } else { text_at(block, "id") }))
     json.push_byte(',')
     // Clients append what is repeated, so they are told of a call once.
     if begun is .Some(_) { json.push_str("\"function\":{\"arguments\":\"\"}}") } else { json.push_bytes(call) }
@@ -764,7 +765,7 @@ priv fn add_piece(mut s: gateway.stream.Stream, event: std.json.DocNode, counts:
 
 priv fn add_arguments(mut s: gateway.stream.Stream, index: u64, piece: Option<std.json.DocNode>, mut json: std.bytes.Bytes) fails { gateway.completion.Fault } {
     json.push_str("\"tool_calls\":[{\"index\":")
-    json.push_u64(index)
+    json.push_u64(s.anthropic.numbers.of("$index", ""))
     json.push_str(",\"function\":{\"arguments\":")
     let arguments: [u8] = b""
     if piece is .Some(node) {

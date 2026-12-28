@@ -17,6 +17,7 @@ pub struct State {
     calls: Vec<(str, f64)> = [],
     signed: Vec<Signed> = [],
     thoughts: Vec<(str, str)> = [],
+    numbers: gateway.tool_numbers.Numbers = gateway.tool_numbers.Numbers {},
 }
 
 priv struct Search {
@@ -235,6 +236,11 @@ priv fn add_thought(mut s: State, index: str, said: str) {
     if s.thoughts.find_index({ known => known.0 == index }) is .Some(at) { s.thoughts[at].1.push(said) } else { s.thoughts.push((index.clone(), said.clone())) }
 }
 
+/// The `index` of a call that `block` brings, with an id or a piece of its arguments: its place among the calls.
+priv fn numbered(mut s: State, block: gateway.value.Value, id: Option<view gateway.value.Value>) -> gateway.value.Field {
+    named("index", .Number(s.numbers.of(key_of(.Some(block)), if is_set(id) { key_of(id) } else { "" }).to_f64()))
+}
+
 /// The call of a server tool with the input that came in pieces, marked as passed on.
 priv fn complete(mut call: Search) -> gateway.value.Value {
     call.is_out = true
@@ -288,7 +294,7 @@ priv fn anthropic(mut s: State, a: About, data: gateway.value.Value) -> Option<V
         said = assistant()
     } else if is_start && block_kind == "tool_use" {
         let call: gateway.value.Value = .Object([
-            named("index", or(index, .Number(0.0))), named("id", gateway.value.or_undefined(gateway.value.get(block, "id"))), named("type", .Text("function")),
+            numbered(mut s, or(index, .Number(0.0)), gateway.value.get(block, "id")), named("id", gateway.value.or_undefined(gateway.value.get(block, "id"))), named("type", .Text("function")),
             named("function", .Object([named("name", gateway.value.or_undefined(gateway.value.get(block, "name"))), named("arguments", .Text(""))])),
         ])
         said = [named("tool_calls", .List([call])), named("role", .Text("assistant"))]
@@ -298,7 +304,7 @@ priv fn anthropic(mut s: State, a: About, data: gateway.value.Value) -> Option<V
             if s.searches.find_index({ known => known.index == place }) is .Some(at) && piece is .Text(json) { s.searches[at].input.push(json) }
             said = assistant()
         } else {
-            let call: gateway.value.Value = .Object([named("index", or(index, .Number(0.0))), named("function", .Object([named("arguments", piece)]))])
+            let call: gateway.value.Value = .Object([numbered(mut s, or(index, .Number(0.0)), .None), named("function", .Object([named("arguments", piece)]))])
             said = [named("tool_calls", .List([call])), named("role", .Text("assistant"))]
         }
     } else if is_start && block_kind.ends_with("_tool_result") && block_kind != "tool_result" {
@@ -733,14 +739,14 @@ priv fn bedrock(mut s: State, a: About, data: gateway.value.Value) -> Option<Vec
     }
     if kind == "contentBlockStart" && at(data, ["start", "toolUse"]) is .Some(tool) && gateway.value.is_truthy(tool) {
         let call: gateway.value.Value = .Object([
-            named("index", index), named("id", gateway.value.or_undefined(gateway.value.get(tool, "toolUseId"))), named("type", .Text("function")),
+            numbered(mut s, index, gateway.value.get(tool, "toolUseId")), named("id", gateway.value.or_undefined(gateway.value.get(tool, "toolUseId"))), named("type", .Text("function")),
             named("function", .Object([named("name", gateway.value.or_undefined(gateway.value.get(tool, "name"))), named("arguments", .Text(""))])),
         ])
         return .Some(chunk(a, made_up(a), seconds(a), [named("tool_calls", .List([call])), role]))
     }
     if is_delta && gateway.value.get(delta, "toolUse") is .Some(tool) && gateway.value.is_truthy(tool) {
         let input = if gateway.value.text_at(tool, "input") is .Some(json) { json.to_owned() } else { gateway.airside_usage.arguments_of(gateway.value.get(tool, "input")) }
-        let call: gateway.value.Value = .Object([named("index", index), named("function", .Object([named("arguments", .Text(input))]))])
+        let call: gateway.value.Value = .Object([numbered(mut s, index, .None), named("function", .Object([named("arguments", .Text(input))]))])
         return .Some(chunk(a, made_up(a), seconds(a), [named("tool_calls", .List([call])), role]))
     }
     if is_delta && gateway.value.text_at(thought, "signature").is_some() {

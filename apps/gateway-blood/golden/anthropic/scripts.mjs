@@ -379,6 +379,17 @@ export const streams = {
 		end("tool_use"),
 		stop,
 	],
+	callLate: [
+		start(),
+		...says(0, "Hi"),
+		delta(1, { type: "input_json_delta", partial_json: '{"a": 1}' }),
+		...calls(1, "toolu_1", "get_weather", '{"city": "Oslo"}'),
+		...calls(1, "toolu_2", "get_time", '{"b": 2}'),
+		...calls(3, "toolu_3", "get_time", '{"c": 3}'),
+		...calls(3, "toolu_4", "get_time", '{"d": 4}'),
+		end("tool_use"),
+		stop,
+	],
 	callSameId: [
 		start(),
 		...calls(0, "toolu_1", "get_weather", '{"city"'),

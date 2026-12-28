@@ -20,6 +20,8 @@ const { transformResponseToOpenai } = await tool(
 const { transformStreamingToOpenai } = await tool(
 	"transform-streaming-to-openai",
 );
+const { createToolCallNumbering, numberToolCalls } =
+	await tool("number-tool-calls");
 const packages = async (path) =>
 	await import(new URL(`../../../../packages/${path}`, import.meta.url).href);
 const { billedServerToolUseCount, isToolSearchBlock } = await packages(
@@ -847,6 +849,7 @@ for (const { model, mapping } of chosen.values()) {
 	}
 	for (const [index, events] of STREAMS[mapping.wire].entries()) {
 		const seen = [new Set(), new Map(), new Set()];
+		const numbering = createToolCallNumbering();
 		const options = {
 			cacheThoughtSignatures: false,
 			googleThoughtSignatureState: new Map(),
@@ -873,6 +876,7 @@ for (const { model, mapping } of chosen.values()) {
 			if (!delta) {
 				continue;
 			}
+			numberToolCalls(transport, delta.tool_calls, numbering);
 			delete delta.anthropic_text_block_start;
 			delete delta.anthropic_citation;
 			const blocks = delta.anthropic_native_blocks?.filter(isToolSearchBlock);
