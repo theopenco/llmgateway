@@ -7,6 +7,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { bodyOf } from "../../scripts/export/search.mjs";
+import { bare } from "../bare.mjs";
 
 const { models, expandAllProviderRegions } = await import(
 	new URL("../../../../packages/models/dist/index.js", import.meta.url).href
@@ -152,6 +153,20 @@ const REQUESTS = [
 			{ role: "user", content: "v" },
 		],
 	},
+	// Tools added on the way leave the search, and what is Anthropic's own, alone in the list.
+	...[
+		{ tools: [tool, f("one"), f("two")] },
+		{ tools: [tool, f("one")], tool_choice: forced },
+		{ tools: [tool, f("one")], parallel_tool_calls: false },
+		{ tools: [f("one"), fetcher, tool, finder] },
+	].map((asked) => ({
+		...asked,
+		messages: [
+			{ role: "user", content: "u", loads_tools: ["one"] },
+			{ role: "assistant", content: "a" },
+			{ role: "user", content: "v" },
+		],
+	})),
 ];
 
 /** What `chat.ts` does between the schema and the routing (its lines 2669 to 2859). */
@@ -212,7 +227,8 @@ function waysOf(mapping) {
 const kinds = new Map();
 for (const model of catalogue.models) {
 	for (const [mapping, origin] of model.providers.flatMap(waysOf)) {
-		if (!mapping.native) {
+		// What draws has a body of its own, see golden/image.
+		if (!mapping.native || mapping.wire === "image") {
 			continue;
 		}
 		const { adaptive, asksForEncryptedReasoning, choices, toolChoices } =
@@ -295,7 +311,7 @@ for (const { model, mapping } of chosen) {
 // One test route may stand for several models; only those chosen are kept.
 const names = new Set(chosen.map(({ model }) => model.id));
 const kept = {
-	...catalogue,
+	...bare(catalogue),
 	models: catalogue.models
 		.filter(({ id }) => names.has(id))
 		.map((model) => ({

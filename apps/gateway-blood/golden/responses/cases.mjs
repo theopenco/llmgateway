@@ -1,4 +1,6 @@
 // Requests, answers and streams for providers spoken to over OpenAI's Responses API.
+import { named as loads, random as randomLoads } from "../tool-loads.mjs";
+
 export const user = (content = "Say hello in one sentence 😀.") => ({
 	role: "user",
 	content,
@@ -312,7 +314,42 @@ export const requests = [
 			tools: TOOLS,
 		},
 	],
+	[
+		"loads after reasoning",
+		{
+			messages: [
+				...weather,
+				{
+					role: "assistant",
+					content: null,
+					reasoning_details: [sealed("one")],
+					loads_tools: ["now"],
+				},
+				{
+					role: "assistant",
+					content: "Wait",
+					phase: "commentary",
+					content_before_tool_calls: true,
+					tool_calls: [call("c1", "now"), call("c2")],
+					loads_tools: ["loose", "get_weather"],
+				},
+				result("c1"),
+				result("c2", "5 °C", { loads_tools: ["now"] }),
+			],
+			tools: TOOLS,
+		},
+	],
 ];
+
+/** Those that add tools on the way, for the first mapping of these providers alone. */
+export const loadRequests = [
+	...loads,
+	...Array.from({ length: 40 }, (_, index) => [
+		`random loads ${index}`,
+		randomLoads(9000 + index),
+	]),
+];
+export const loadProviders = ["openai", "azure"];
 
 // ---------------------------------------------------------------------------
 // Answers
