@@ -65,6 +65,7 @@ priv fn check_bodies(path: str) -> u64 needs { std.sys.Fs, std.test.Asserts } fa
         let name = "$label ${gateway.completion_tests.text(case, "name")}"
         let route = route_to(catalogue, label)?
         let req = request(name, filled(root, "clients", case, "client")?)?
+        gateway.chat_request.name_calls(mut req)
         std.test.assert_eq("$name: refused", gateway.wire.refusal(req, route) is .Some(_), false)
         let with = gateway.types.Outgoing {
             safety_identifier: .Some(gateway.completion_tests.text(root, "safetyIdentifier"))

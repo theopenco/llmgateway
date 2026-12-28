@@ -163,6 +163,12 @@ const ENVIRONMENTS = {
 	guarded: { ALLOW_INSECURE_PROVIDER_URLS: "false" },
 	// Little is held of an answer from a host a customer names.
 	bounded: { MAX_STREAMING_BUFFER_MB: 1 },
+	// The same of any answer that is translated on its way.
+	confined: {
+		...providerEnvironment(),
+		LLM_OPENAI_BASE_URL: undefined,
+		MAX_STREAMING_BUFFER_MB: 1,
+	},
 	// The same for videos, with a bucket for those of the platform's own Google project.
 	filmed: {
 		...providerEnvironment({ keys: 2 }),

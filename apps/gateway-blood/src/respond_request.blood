@@ -10,11 +10,47 @@ pub struct Refused {
 /// What the ids of the compaction items this gateway makes start with.
 pub const COMPACTION_PREFIX: str = "cmp_gw_"
 
-/// Items chat completions has nothing for: what a client or another provider did, and tools that are lifted out.
-priv const SKIPPED: [str; 10] = [
+/// Items chat completions has nothing for: what a client or another provider did.
+priv const SKIPPED: [str; 9] = [
     "agent_message", "local_shell_call", "local_shell_call_output", "web_search_call", "tool_search_call", "tool_search_output", "compaction",
-    "compaction_trigger", "context_compaction", "additional_tools",
+    "compaction_trigger", "context_compaction",
 ]
+
+// ---------------------------------------------------------------------------
+// Tools in the input
+// ---------------------------------------------------------------------------
+
+/// What the `additional_tools` items of an input come to.
+pub struct Added {
+    pub registry: gateway.respond_tools.Registry = gateway.respond_tools.Registry {},
+    /// The tools that are there from the start.
+    pub known: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+}
+
+/// Puts the tools that the input adds behind those of the request, whose own functions win. A conversation does not keep the items,
+/// so clients send them again and their place moves with each turn: there all of them count as known from the start.
+pub fn add_tools(mut req: gateway.value.Value, items: Vec<gateway.value.Value>, in_talk: bool) -> Added {
+    if !items.any({ item => gateway.respond_tools.is_declaration(item) }) { return Added {} }
+    let tools = gateway.respond_state.list_at(req, "tools")
+    let known = std.BTreeSet.new<str>()
+    for tool in tools { if gateway.value.says(tool, "type", "function") && gateway.value.text_at(tool, "name") is .Some(name) { let _ = known.insert(name.to_owned()) } }
+    let lifted = gateway.respond_tools.lift(items, known)
+    if in_talk { for tool in lifted.tools { if gateway.value.text_at(tool, "name") is .Some(name) { let _ = known.insert(name.to_owned()) } } }
+    if !lifted.tools.is_empty() {
+        tools.append_move(lifted.tools.clone())
+        change(mut req, "tools", .List(move tools))
+    }
+    Added { registry: lifted.registry.clone(), known: move known }
+}
+
+/// Changes one field of an object.
+pub fn change(mut object: gateway.value.Value, key: str, move value: gateway.value.Value) {
+    let whole = std.mem.replace(mut object, .Null)
+    if move whole is .Object(fields) {
+        gateway.value.set(mut fields, key.clone(), move value)
+        object = .Object(move fields)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Messages
@@ -35,15 +71,54 @@ priv struct Signed {
     phase: gateway.value.Value,
 }
 
-/// `convertResponsesInputToMessages`.
-pub fn messages(items: Vec<gateway.value.Value>, instructions: str) -> Vec<gateway.value.Value> fails { Refused } {
-    let out: Vec<gateway.value.Value> = []
+/// The messages so far.
+priv struct Script {
+    out: Vec<gateway.value.Value> = [],
+    /// The tools there are by now.
+    known: std.BTreeSet<str>,
+    /// The names of those added since the last message, which goes on to say so.
+    loads: Vec<gateway.value.Value> = [],
+    /// Whether there is a message that is no system one. Tools added before that are ordinary ones.
+    has_begun: bool = false,
+}
+
+/// Results stay next to their calls, so tools added among them count from the last result on.
+priv fn Script.push(mut s: Script, move message: gateway.value.Value) {
+    if !gateway.value.says(message, "role", "tool") { s.settle() }
+    if !gateway.value.says(message, "role", "system") { s.has_begun = true }
+    s.out.push(move message)
+}
+
+/// Writes the tools that were added on the message they follow.
+priv fn Script.settle(mut s: Script) {
+    if s.loads.is_empty() { return }
+    let names = std.mem.take(mut s.loads)
+    if !s.has_begun { return }
+    let last = s.out.len() - 1
+    change(mut s.out[last], "loads_tools", .List(move names))
+}
+
+priv fn Script.add(mut s: Script, item: gateway.value.Value) {
+    for name in gateway.respond_tools.names_in(item) {
+        if s.known.insert(name.clone()) { s.loads.push(.Text(name.clone())) }
+    }
+}
+
+/// `convertResponsesInputToMessages`. A message says in `loads_tools` which tools are added behind it, except those that are
+/// `known` from the start.
+pub fn messages(items: Vec<gateway.value.Value>, instructions: str, move known: std.BTreeSet<str> = std.BTreeSet.new<str>()) -> Vec<gateway.value.Value> fails { Refused } {
+    let out = Script { known: move known }
     if !instructions.is_empty() { out.push(message("system", .Text(instructions.clone()))) }
     let w = Waiting {}
     let at: u64 = 0
     while at < items.len() {
         if is_call(items.get_view(at)) {
             at = push_calls(items, at, mut w, mut out)
+            continue
+        }
+        if gateway.respond_tools.is_declaration(items[at]) {
+            out.add(items[at])
+            at += 1
             continue
         }
         let item = items[at].clone()
@@ -66,7 +141,8 @@ pub fn messages(items: Vec<gateway.value.Value>, instructions: str) -> Vec<gatew
         }
     }
     if !w.pictures.is_empty() { out.push(message("user", .List(std.mem.take(mut w.pictures)))) }
-    out
+    out.settle()
+    std.mem.take(mut out.out)
 }
 
 priv fn message(role: str, move content: gateway.value.Value) -> gateway.value.Value {
@@ -94,12 +170,12 @@ priv fn truthy_at(value: gateway.value.Value, key: str) -> Option<view gateway.v
 }
 
 /// One assistant message for calls that follow each other and the text right behind them. Strict providers refuse a
-/// message between a call and its result. Answers where the next item is.
-priv fn push_calls(items: Vec<gateway.value.Value>, from: u64, mut w: Waiting, mut out: Vec<gateway.value.Value>) -> u64 {
+/// message between a call and its result. Tools added in between do not end it. Answers where the next item is.
+priv fn push_calls(items: Vec<gateway.value.Value>, from: u64, mut w: Waiting, mut out: Script) -> u64 {
     let at = from
     let calls: Vec<gateway.value.Value> = []
-    while at < items.len() && is_call(items.get_view(at)) {
-        calls.push(call_of(items[at]))
+    while at < items.len() && (is_call(items.get_view(at)) || gateway.respond_tools.is_declaration(items[at])) {
+        if is_call(items.get_view(at)) { calls.push(call_of(items[at])) }
         at += 1
     }
     let text: Option<str> = .None
@@ -110,6 +186,10 @@ priv fn push_calls(items: Vec<gateway.value.Value>, from: u64, mut w: Waiting, m
     }
     let is_text_first = text.is_some()
     while at < items.len() {
+        if gateway.respond_tools.is_declaration(items[at]) {
+            at += 1
+            continue
+        }
         let next = items[at].clone()
         let has_role = gateway.value.get(next, "role") is .Some(_)
         if !gateway.value.says(next, "type", "message") || (has_role && !gateway.value.says(next, "role", "assistant")) { break }
@@ -130,6 +210,7 @@ priv fn push_calls(items: Vec<gateway.value.Value>, from: u64, mut w: Waiting, m
     if is_text_first { fields.push(gateway.value.named("content_before_tool_calls", .Bool(true))) }
     take_reasoning(mut w, mut fields)
     out.push(.Object(move fields))
+    for i in from..at { if gateway.respond_tools.is_declaration(items[i]) { out.add(items[i]) } }
     at
 }
 
@@ -140,7 +221,7 @@ priv fn call_of(item: gateway.value.Value) -> gateway.value.Value {
     if gateway.value.says(item, "type", "custom_tool_call") {
         let input: gateway.value.Value = .Text("")
         if gateway.value.get(item, "input") is .Some(given) && !gateway.value.is_nullish(given) { input = given.to_owned() }
-        arguments = .Text(gateway.value.to_json(.Object([gateway.value.named("input", move input)])).into_str_lossy())
+        arguments = .Text(gateway.value.json_text(.Object([gateway.value.named("input", move input)])))
     } else if gateway.value.get(item, "arguments") is .Some(given) && !gateway.value.is_nullish(given) {
         arguments = given.to_owned()
     }
@@ -195,7 +276,7 @@ priv fn take_reasoning(mut w: Waiting, mut fields: Vec<gateway.value.Field>) {
     if !details.is_empty() { fields.push(gateway.value.named("reasoning_details", .List(move details))) }
 }
 
-priv fn push_message(item: gateway.value.Value, before_call: bool, mut w: Waiting, mut out: Vec<gateway.value.Value>) fails { Refused } {
+priv fn push_message(item: gateway.value.Value, before_call: bool, mut w: Waiting, mut out: Script) fails { Refused } {
     let role = gateway.value.or_undefined(gateway.value.get(item, "role"))
     if gateway.value.says(item, "role", "developer") { role = .Text("system") }
     let is_assistant = gateway.value.says(item, "role", "assistant")
@@ -246,13 +327,13 @@ priv fn summary_of(item: gateway.value.Value, kind: str) -> Option<str> {
 /// A list stays JSON in a text unless it has a picture, which the model could not see there.
 priv fn tool_output(output: gateway.value.Value) -> gateway.value.Value fails { Refused } {
     if output is .List(parts) {
-        if !parts.any({ part => shows_picture(part) }) { return .Text(gateway.value.to_json(output).into_str_lossy()) }
+        if !parts.any({ part => shows_picture(part) }) { return .Text(gateway.value.json_text(output)) }
         let out: Vec<gateway.value.Value> = Vec.with_capacity(parts.len())
         for part in parts {
             if gateway.value.says(part, "type", "input_text") || shows_picture(part) {
                 out.push(converted_part(part)?)
             } else {
-                out.push(.Object([gateway.value.named("type", .Text("text")), gateway.value.named("text", .Text(gateway.value.to_json(part).into_str_lossy()))]))
+                out.push(.Object([gateway.value.named("type", .Text("text")), gateway.value.named("text", .Text(gateway.value.json_text(part)))]))
             }
         }
         .List(move out)

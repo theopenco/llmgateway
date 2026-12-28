@@ -223,6 +223,9 @@ pub struct Facts {
     /// The same as far as the model as a whole goes, which counts for a deployment without a price.
     pub model_scored: bool = true,
     pub encrypted_reasoning: bool = false,
+    /// Whether it is told of a tool where the conversation adds it, and whether Google may be asked over its Interactions API.
+    pub adds_tools: bool = false,
+    pub takes_interactions: bool = false,
     /// `None` when the catalogue does not list them.
     pub reasoning_efforts: Option<Vec<str>> = .None,
     pub reasoning_max_tokens: bool = false,
@@ -273,6 +276,8 @@ pub fn parse_facts(node: std.json.DocNode) -> Facts fails { gateway.catalogue.In
         scored: gateway.catalogue.flag(node, "scored")?,
         model_scored: gateway.catalogue.flag(node, "modelScored")?,
         encrypted_reasoning: gateway.catalogue.flag(node, "encryptedReasoning")?,
+        adds_tools: gateway.completion.is_truthy(node.get("addsTools")),
+        takes_interactions: gateway.completion.is_truthy(node.get("takesInteractions")),
         reasoning_efforts: if node.get("reasoningEfforts").is_some() { .Some(gateway.catalogue.texts(node, "reasoningEfforts")?) } else { .None },
         reasoning_max_tokens: gateway.catalogue.flag(node, "reasoningMaxTokens")?,
         tool_choices: gateway.catalogue.texts(node, "toolChoices")?,

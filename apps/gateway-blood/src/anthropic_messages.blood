@@ -57,20 +57,29 @@ priv struct Turn {
     /// Its blocks.
     from: u64,
     to: u64,
-    /// Whether it was a system message until its place turned out wrong. TypeScript writes the keys of
-    /// those the other way round.
-    is_moved: bool = false,
 }
+
+/// A tool that is there from a turn on.
+priv struct Load { turn: u64, name: str }
+
+/// Tools the provider is told of before the turn at `at`, or at the end.
+priv struct Addition { at: u64, names: Vec<str> }
 
 /// Everything about the conversation that is decided before the first byte is written.
 priv struct Plan {
     tools: Vec<Marker>,
     json: std.bytes.Bytes,
+    /// Whether half characters are there as stand-ins.
+    has_halves: bool,
     system: Vec<Block> = [],
     turns: Vec<Turn> = [],
     blocks: Vec<Block> = [],
     within: Vec<Within> = [],
     replays_thinking: bool = false,
+    loads: Vec<Load> = [],
+    additions: Vec<Addition> = [],
+    /// Every tool in `additions`: the provider is told of it where it is added.
+    added: std.BTreeSet<str> = std.BTreeSet.new<str>(),
     /// Markers used up so far.
     markers: u64 = 0,
 }
@@ -108,12 +117,18 @@ priv fn is_silent(node: std.json.DocNode) -> bool {
     true
 }
 
+/// Whether it is an answer without a word or a call.
+pub fn says_nothing(node: std.json.DocNode) -> bool { role_of(node) == .Assistant && calls_in(node) == 0 && is_silent(node) }
+
+/// Whether an answer that says nothing brings something a provider could want back.
+pub fn carries_more(node: std.json.DocNode, with: gateway.types.Outgoing) -> bool { has_native(node) || has_items(node) || replays_reasoning(node, with) }
+
 // ---------------------------------------------------------------------------
 // Planning
 // ---------------------------------------------------------------------------
 
-/// Lays out system prompt and messages. `tools` are the caller's markers on them.
-priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, traits: Traits, with: gateway.types.Outgoing) -> Plan {
+/// Lays out system prompt and messages. `tools` are the caller's markers on them, `names` their names when tools can be added.
+priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, names: Vec<str>, has_halves: bool, traits: Traits, with: gateway.types.Outgoing) -> Plan {
     let system: Vec<Message> = []
     let rest: Vec<Message> = []
     let has_late_system = false
@@ -123,8 +138,8 @@ priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, traits: T
         let role = role_of(node)
         // An answer that says nothing goes, and so does one that brings only reasoning. Its marker counts if somebody could
         // take that back.
-        if role == .Assistant && calls_in(node) == 0 && is_silent(node) {
-            let stays = has_native(node) || has_items(node) || replays_reasoning(node, with)
+        if says_nothing(node) {
+            let stays = carries_more(node, with)
             if stays && node.get("reasoning_details") is .Some(_) { is_marked = is_marked || is_marked_message(node) }
             if !stays || node.get("reasoning_details") is .Some(_) { continue }
         }
@@ -149,8 +164,8 @@ priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, traits: T
     }
     let marks = with.cache_mode != "off"
     let own = if marks { own_markers_in(talk) } else { Own {} }
-    let plan = Plan { tools: move tools, json: std.bytes.Bytes.with_capacity(root.raw_bytes().len()) }
-    keep_tool_markers(mut plan, own.has_hour || (marks && strongest_marker(system) == .Hour))
+    let plan = Plan { tools: move tools, json: std.bytes.Bytes.with_capacity(root.raw_bytes().len()), has_halves }
+    keep_tool_markers(mut plan, own.has_hour || (marks && strongest_marker(system) == .Hour), added_later(talk, names))
     let lasts = with.cache_mode == "auto" && with.cache_ttl == "1h" && traits.caches_for_an_hour && !is_marked
     let pass = Pass {
         pending: own.count
@@ -165,7 +180,53 @@ priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, traits: T
     settle_late_system(mut plan)
     if pass.automatic { mark_last_turns(mut plan, pass) }
     drop_shorter_markers(mut plan)
+    if !names.is_empty() { place_additions(mut plan, names) }
     plan
+}
+
+/// Which of the tools are added by a message up to the user's last one, for each its place in the list. They go without their
+/// marker.
+priv fn added_later(talk: Vec<Message>, names: Vec<str>) -> Vec<bool> {
+    let added = std.BTreeSet.new<str>()
+    let recent: Vec<str> = []
+    if !names.is_empty() {
+        for message in talk {
+            recent.append_move(gateway.tool_loads.names_in(message.node))
+            if !(message.reminds || is_text(message.node.get("role"), "user") || is_text(message.node.get("role"), "tool")) { continue }
+            for name in std.mem.take(mut recent) { let _ = added.insert(name.clone()) }
+        }
+    }
+    let list: Vec<bool> = []
+    for name in names { list.push(added.contains(name)) }
+    list
+}
+
+/// Anthropic takes added tools only right after the user and before an answer or the end, so they wait for the next such place
+/// (`placeAnthropicToolAdditions`).
+priv fn place_additions(mut plan: Plan, names: Vec<str>) {
+    // Those no message has added so far.
+    let left = std.BTreeSet.new<str>()
+    for name in names { let _ = left.insert(name.clone()) }
+    let pending: Vec<str> = []
+    let next: u64 = 0
+    let follows_user = false
+    for at in 0..plan.turns.len() {
+        let role = plan.turns[at].role
+        if role == .Assistant && follows_user { plan.add(at, std.mem.take(mut pending)) }
+        if role != .System { follows_user = role == .User }
+        while next < plan.loads.len() && plan.loads[next].turn == at {
+            let name: str = plan.loads[next].name.clone()
+            next += 1
+            if left.remove(name) { pending.push(name) }
+        }
+    }
+    if follows_user { plan.add(plan.turns.len(), move pending) }
+}
+
+priv fn Plan.add(mut plan: Plan, at: u64, move names: Vec<str>) {
+    if names.is_empty() { return }
+    for name in names { let _ = plan.added.insert(name.clone()) }
+    plan.additions.push(Addition { at, names: move names })
 }
 
 priv fn plan_has_marker(tools: Vec<Marker>) -> bool { tools.any({ marker => marker != .None }) }
@@ -308,13 +369,15 @@ priv fn strongest_marker(messages: Vec<Message>) -> Marker {
 }
 
 /// Keeps the markers on tools that Anthropic's order allows: none may last longer than an earlier one.
-priv fn keep_tool_markers(mut plan: Plan, hour_follows: bool) {
+/// Those of tools that are `added_later` go in any case.
+priv fn keep_tool_markers(mut plan: Plan, hour_follows: bool, added_later: Vec<bool>) {
     let after_hours: u64 = 0
     for at in 0..plan.tools.len() { if plan.tools[at] == .Hour { after_hours = at + 1 } }
     for at in 0..plan.tools.len() {
         let marker = plan.tools[at]
         let in_order = marker == .Hour || (!hour_follows && at >= after_hours)
-        if marker != .None && in_order && plan.markers < MAX_MARKERS { plan.markers += 1 } else { plan.tools[at] = .None }
+        let is_added = added_later.get_cloned(at) ?? false
+        if marker != .None && in_order && !is_added && plan.markers < MAX_MARKERS { plan.markers += 1 } else { plan.tools[at] = .None }
     }
 }
 
@@ -357,7 +420,7 @@ priv fn plan_system(mut plan: Plan, system: Vec<Message>, traits: Traits, pass: 
 
 /// UTF-16 length of a text.
 priv fn length_of(node: Option<std.json.DocNode>) -> u64 {
-    if node is .Some(value) && value.as_str_bytes() is .Some(text) { gateway.js.utf16_len(text) } else { 0 }
+    if node is .Some(value) && value.as_str_bytes() is .Some(text) { gateway.halves.len(text) } else { 0 }
 }
 
 /// Appends the JSON of a string without its quotes. It is this gateway's own print, so JavaScript
@@ -410,10 +473,11 @@ priv fn plan_turns(mut plan: Plan, talk: Vec<Message>, traits: Traits, with: gat
         if plan.blocks.len() == said_from {
             // Thinking alone is no message.
             plan.blocks.truncate(from)
-            continue
+        } else {
+            if said_from > from { plan.replays_thinking = true }
+            plan.turns.push(Turn { role: message.role, from, to: plan.blocks.len() })
         }
-        if said_from > from { plan.replays_thinking = true }
-        plan.turns.push(Turn { role: message.role, from, to: plan.blocks.len() })
+        if traits.adds_tools && plan.turns.len() > 0 { for name in gateway.tool_loads.names_in(message.node) { plan.loads.push(Load { turn: plan.turns.len() - 1, name: name.clone() }) } }
     }
 }
 
@@ -523,7 +587,7 @@ priv fn plan_call(mut plan: Plan, call: std.json.DocNode, id: str) {
         plan.json.push_str("{}")
     } else if function.get("arguments") is .Some(arguments) {
         // What is no object is refused before, see [[gateway.tool_ids.refusal]].
-        let _ = try gateway.again.push(mut plan.json, arguments.as_str_bytes() ?? b"")
+        let _ = try gateway.again.push(mut plan.json, arguments.as_str_bytes() ?? b"", plan.has_halves)
     }
     plan.blocks.push(Block { kind: .Call, from, to: plan.json.len() })
 }
@@ -562,7 +626,7 @@ priv fn plan_native(mut plan: Plan, message: std.json.DocNode, traits: Traits, f
 /// Appends what the result of a tool holds and closes nothing.
 priv fn push_answer(mut plan: Plan, message: std.json.DocNode, content: std.json.DocNode) {
     if !has_native(message) {
-        push_result(mut plan.json, content)
+        push_result(mut plan.json, content, plan.has_halves)
         return
     }
     let .Some(blocks) = message.get(NATIVE) else { return }
@@ -596,7 +660,7 @@ priv fn plan_result(mut plan: Plan, message: std.json.DocNode, content: std.json
 }
 
 /// Appends a tool's answer as one string (`getToolResultText` and what is made of it).
-priv fn push_result(mut out: std.bytes.Bytes, content: std.json.DocNode) {
+priv fn push_result(mut out: std.bytes.Bytes, content: std.json.DocNode, has_halves: bool) {
     out.push_str(",\"content\":")
     if content.is_array() && gateway.contents.has_image(content) {
         gateway.contents.push_anthropic_result(mut out, content)
@@ -620,7 +684,7 @@ priv fn push_result(mut out: std.bytes.Bytes, content: std.json.DocNode) {
             json.push_byte('}')
         }
         json.push_byte(']')
-        gateway.js.push_bytes(mut out, json)
+        gateway.halves.push_quoted(mut out, json)
         return
     }
     if is_blank_node(.Some(content)) {
@@ -628,7 +692,7 @@ priv fn push_result(mut out: std.bytes.Bytes, content: std.json.DocNode) {
         return
     }
     let text = content.as_str_bytes() ?? b""
-    if !is_scalar(text) || !push_scalar(mut out, text) { push_raw(mut out, .Some(content)) }
+    if !is_scalar(text) || !push_scalar(mut out, text, has_halves) { push_raw(mut out, .Some(content)) }
 }
 
 /// Whether a text could be a JSON number, boolean or string.
@@ -642,12 +706,12 @@ priv fn is_scalar(text: [u8]) -> bool {
 
 /// Appends such a value the way TypeScript unpacks it: `String(JSON.parse(text))`. False when the
 /// text is no JSON after all.
-priv fn push_scalar(mut out: std.bytes.Bytes, text: [u8]) -> bool {
+priv fn push_scalar(mut out: std.bytes.Bytes, text: [u8], has_halves: bool) -> bool {
     let doc = std.json.Doc.parse_bytes_with(text, std.json.ParseOptions { surrogates: .Replace }) catch { std.json.Bad { .. } => return false }
     let root = doc.root()
     if root.is_str() {
         let from = out.len()
-        let _ = try gateway.again.push(mut out, text)
+        let _ = try gateway.again.push(mut out, text, has_halves)
         if gateway.completion.is_blank(root.as_str_bytes() ?? b"") {
             out.truncate(from)
             out.push_str("\"No output\"")
@@ -810,7 +874,6 @@ priv fn settle_late_system(mut plan: Plan) {
         if !follows_user || (end < plan.turns.len() && plan.turns[end].role != .Assistant) {
             for i in at..end {
                 plan.turns[i].role = .User
-                plan.turns[i].is_moved = true
                 for b in plan.turns[i].from..plan.turns[i].to { plan.blocks[b].reminds = true }
             }
         }
@@ -1006,21 +1069,57 @@ priv fn push_system(mut out: std.bytes.Bytes, plan: Plan) {
     out.push_byte(']')
 }
 
-priv fn push_turns(mut out: std.bytes.Bytes, plan: Plan) {
+/// Appends the turns, and between them the tools that are added there. `tools` are all of them.
+priv fn push_turns(mut out: std.bytes.Bytes, plan: Plan, tools: std.json.DocNode, traits: Traits) {
     out.push_byte('[')
-    for at in 0..plan.turns.len() {
+    let definitions = definitions_of(plan, tools, traits)
+    let next: u64 = 0
+    for at in 0..=plan.turns.len() {
+        if next < plan.additions.len() && plan.additions[next].at == at {
+            if at > 0 { out.push_byte(',') }
+            push_addition(mut out, plan.additions[next].names, definitions)
+            next += 1
+        }
+        if at == plan.turns.len() { break }
         let turn = plan.turns[at]
         if at > 0 { out.push_byte(',') }
-        out.push_str(if turn.is_moved { "{\"role\":\"user\",\"content\":[" } else { "{\"content\":[" })
+        out.push_str("{\"content\":[")
         for b in turn.from..turn.to {
             if b > turn.from { out.push_byte(',') }
             push_block(mut out, plan.json, plan.blocks[b])
         }
         out.push_str(match turn.role {
-            .User => if turn.is_moved { "]}" } else { "],\"role\":\"user\"}" },
+            .User => "],\"role\":\"user\"}",
             .Assistant => "],\"role\":\"assistant\"}",
             .System => "],\"role\":\"system\"}",
         })
     }
     out.push_byte(']')
+}
+
+/// The tools that are added on the way, by name and as they are sent. Of several with one name the last counts.
+priv fn definitions_of(plan: Plan, tools: std.json.DocNode, traits: Traits) -> std.BTreeMap<str, str> {
+    let found = std.BTreeMap.new<str, str>()
+    if plan.added.is_empty() { return found }
+    let items = tools.elems()
+    while items.next(tools) is .Some(tool) {
+        let .Some(function) = tool.get("function") else { continue }
+        let name = text_at(function, "name")
+        if !plan.added.contains(name) { continue }
+        let json = std.bytes.Bytes.new()
+        push_definition(mut json, tool, traits)
+        found.insert(move name, json.into_str_lossy())
+    }
+    found
+}
+
+/// Appends the message that tells of new tools.
+priv fn push_addition(mut out: std.bytes.Bytes, names: Vec<str>, definitions: std.BTreeMap<str, str>) {
+    out.push_str("{\"role\":\"system\",\"content\":[")
+    for i in 0..names.len() {
+        out.push_str(if i == 0 { "{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\",\"definition\":" } else { ",{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\",\"definition\":" })
+        if definitions.get_view(names[i]) is .Some(definition) { out.push_str(definition) }
+        out.push_str("}}}")
+    }
+    out.push_str("]}")
 }

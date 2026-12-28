@@ -215,7 +215,7 @@ priv fn nested(n: u64) {
     error_of(closed)
     answer(closed)
     let out = std.bytes.Bytes.new()
-    let _ = try gateway.again.push(mut out, closed)
+    let _ = try gateway.again.push(mut out, closed, false)
     let _ = gateway.realtime_voice.read(closed)
     flow(framed("data: ", closed, "\n\n"), 60_000)
 }
@@ -305,11 +305,122 @@ priv fn secrets_in_text(n: u64) {
     let _ = gateway.svg.pictures_in(repeated("```svg <svg>", n).into_str_lossy())
 }
 
+priv const CLAUDE: str = r#"{"signer":"anthropic","cacheableLength":2048,"marksLongTexts":true,"cachesForAnHour":true,"adaptive":true,"canStopThinking":false,"takesTemperature":false,"takesBudget":false,"takesEffort":true,"takesStop":false,"takesLateSystem":true,"addsTools":true,"toolChoices":["auto","none"],"sendsUser":true,"sendsCallers":true,"sendsWebFetch":true,"forgetsWebFetch":false,"bindsThinking":true,"namesBetas":true,"modelInUrl":false}"#
+
+priv const GPT: str = r#"{"modelPrefix":"","efforts":{"low":"low"},"refusedEfforts":{},"summary":"detailed","sendsContext":true,"storesNothing":true,"asksForEncryptedReasoning":true,"cacheRetentions":[],"explicitCacheModes":[],"takesCacheKey":true,"derivesCacheKey":false,"sendsSafetyIdentifier":true,"strictByDefault":false,"choices":["auto"],"sendsParallelToolCalls":true,"minOutputTokens":16,"sendsVerbosity":true,"addsTools":true,"keepsStreamedCalls":true,"dropsFilterEvents":false,"readsServiceTier":true,"showsServiceTier":true,"bindsReasoning":true}"#
+
+priv const GEMINI: str = r#"{"takesInteractions":true,"standardSchemas":true,"thinking":"{\"includeThoughts\":true}","efforts":[],"choices":["auto"],"takesStop":false,"takesSeed":false}"#
+
+/// A deployment that is told of tools where a message adds them.
+priv fn placing(wire: gateway.types.Wire) -> gateway.types.Route {
+    let mapping = gateway.types.Mapping { provider_id: "a", external_id: "b", wire }
+    if move (try std.json.Doc.parse(match wire { .Anthropic => CLAUDE, .Google => GEMINI, _ => GPT })) is .Ok(doc) {
+        match wire {
+            .Anthropic => mapping.anthropic = (try gateway.anthropic.parse_traits(doc.root())).ok(),
+            .Google => mapping.google = (try gateway.google.parse_traits(doc.root())).ok(),
+            _ => mapping.responses = (try gateway.responses.parse_traits(doc.root())).ok(),
+        }
+    }
+    gateway.types.Route { model: gateway.types.Model { id: "b", name: "b", family: "b" }, mapping: move mapping, provider_id: "a", label: "a/b" }
+}
+
+/// Sends a conversation that adds tools to each of the three.
+priv fn place(messages: [u8], tools: [u8]) {
+    let body = framed("{\"model\":\"a/b\",\"tools\":[", tools, "{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"messages\":[")
+    body.push_bytes(messages)
+    body.push_str("{\"role\":\"user\",\"content\":\"a\"}]}")
+    let parsed = gateway.chat_request.parse(body)
+    assert parsed is .Native(_)
+    let .Native(found) = parsed else { return }
+    let request = found.clone()
+    request.wants_interactions = true
+    request.fits_interactions = true
+    assert gateway.tool_loads.asks(request)
+    for wire in [gateway.types.Wire.Anthropic, .Responses, .Google] {
+        let route = placing(wire)
+        assert gateway.tool_loads.goes_in_place(request, route)
+        let out = std.bytes.Bytes.new()
+        gateway.wire.push_body(mut out, request, route, gateway.types.Outgoing {})
+        gateway.wire.push_headers(mut out, request, route, gateway.types.Outgoing {})
+        let mark: [u8] = match wire { .Anthropic => b"tool_addition", .Google => b"\"type\":\"function\",\"name\":\"f0\"", _ => b"additional_tools" }
+        assert std.bytes.find(out, 0, out.len(), mark) < out.len()
+    }
+}
+
+priv fn loads_in_turns(n: u64) { place(numbered("{\"role\":\"user\",\"content\":\"a\",\"loads_tools\":[\"f#\"]},{\"role\":\"assistant\",\"content\":\"b\"},", n), numbered("{\"type\":\"function\",\"function\":{\"name\":\"f#\"}},", n)) }
+
+priv fn loads_in_a_row(n: u64) { place(numbered("{\"role\":\"user\",\"content\":\"a\",\"loads_tools\":[\"f#\",\"f\",\"x#\"]},", n), numbered("{\"type\":\"function\",\"function\":{\"name\":\"f#\"}},", n)) }
+
+priv fn loads_at_once(n: u64) { place(framed("{\"role\":\"user\",\"content\":\"a\",\"loads_tools\":[", numbered("\"f#\",", n), "\"f\"]},"), numbered("{\"type\":\"function\",\"function\":{\"name\":\"f#\"}},", n)) }
+
+priv fn loads_among_calls(n: u64) {
+    let messages = framed("{\"role\":\"user\",\"content\":\"a\",\"loads_tools\":[\"f\"]},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[", numbered("{\"id\":\"c#\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}},", n), "{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]},")
+    // The first is answered last.
+    messages.push_bytes(numbered("{\"role\":\"tool\",\"tool_call_id\":\"c1#\",\"content\":\"x\",\"loads_tools\":[\"f#\"]},", n))
+    messages.push_str("{\"role\":\"tool\",\"tool_call_id\":\"c0\",\"content\":\"x\"},")
+    place(messages, numbered("{\"type\":\"function\",\"function\":{\"name\":\"f#\"}},", n))
+}
+
+priv fn added_items(n: u64) {
+    let items: Vec<gateway.value.Value> = []
+    for i in 0..n {
+        let one = try gateway.value.parse(std.bytes.of_str("{\"type\":\"additional_tools\",\"tools\":[{\"type\":\"function\",\"name\":\"f$i\"}]}"))
+        if move one is .Ok(item) { items.push(move item) }
+        if i % 3 == 0 { items.push(.Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .Text("a"))])) }
+    }
+    let req: gateway.value.Value = .Object([gateway.value.named("model", .Text("m"))])
+    let added = gateway.respond_request.add_tools(mut req, items, false)
+    let made = try gateway.respond_request.messages(items, "", std.mem.take(mut added.known))
+    assert made.is_ok()
+}
+
+/// An answer of the Interactions API that comes in pieces of `step` bytes.
+priv fn interacted(all: [u8], step: u64) {
+    let converter = gateway.interactions_answer.Converter.for_type("text/event-stream", "id", 1_000_000_000)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.num.min(at + step, all.len())
+        assert (try gateway.interactions_answer.feed(mut converter, all[at..end], mut out)).is_ok()
+        out.clear()
+        at = end
+    }
+    assert (try gateway.interactions_answer.end(mut converter, mut out)).is_ok()
+}
+
+priv fn interaction_events(n: u64) { interacted(numbered("data: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"a#\"}}\n\n", n), 7) }
+
+priv fn interaction_line(n: u64) { interacted(framed("data: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"", repeated("abcdefgh", n), "\"}}\n\n"), 64) }
+
+priv fn interaction_call(n: u64) { interacted(framed("data: {\"event_type\":\"step.start\",\"step\":{\"type\":\"function_call\",\"name\":\"f\"}}\n\ndata: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"a\\\":\\\"\"}}\n\n", repeated("data: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"some words\"}}\n\n", n), "data: {\"event_type\":\"step.stop\"}\n\n"), 60_000) }
+
+/// A stream of Claude's.
+priv fn told_by_claude(events: [u8]) {
+    let parsed = gateway.chat_request.parse(ROUTE)
+    let .Native(request) = parsed else { return }
+    let s = gateway.stream.Stream.for_route(request, placing(.Anthropic))
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < events.len() {
+        let end = std.num.min(at + 60_000, events.len())
+        let _ = gateway.stream.feed(mut s, events[at..end], mut out)
+        out.clear()
+        at = end
+    }
+    let _ = gateway.stream.tool_calls(s)
+}
+
+priv fn claude_calls(n: u64) { told_by_claude(numbered("data: {\"type\":\"content_block_start\",\"index\":#,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t#\",\"name\":\"f\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":#,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n", n)) }
+
+priv fn claude_searches(n: u64) { told_by_claude(numbered("data: {\"type\":\"content_block_start\",\"index\":#,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"t#\",\"name\":\"web_search\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":#,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"t#\",\"content\":[]}}\n\n", n)) }
+
+priv fn claude_thoughts(n: u64) { told_by_claude(numbered("data: {\"type\":\"content_block_delta\",\"index\":#,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"a\"}}\n\n", n)) }
+
 test "four times as much takes four times as long" {
     provide { std.sys.Host } {
         if std.sys.Env.var("ROBUST_GROWTH") is .None { return }
         let only = std.sys.Env.var("ROBUST_GROWTH") ?? ""
-        let all: [Growth; 49] = [
+        let all: [Growth; 60] = [
             Growth { name: "worded events", size: 4_000, run: worded_events },
             Growth { name: "worded calls", size: 2_000, run: worded_calls },
             Growth { name: "worded notes", size: 2_000, run: worded_notes },
@@ -359,6 +470,17 @@ test "four times as much takes four times as long" {
             Growth { name: "fragments", size: 20_000, run: frames_of_one },
             Growth { name: "empty blocks", size: 20_000, run: empty_blocks },
             Growth { name: "drawn", size: 10_000, run: secrets_in_text },
+            Growth { name: "loads in turns", size: 2_000, run: loads_in_turns },
+            Growth { name: "loads in a row", size: 2_000, run: loads_in_a_row },
+            Growth { name: "loads at once", size: 4_000, run: loads_at_once },
+            Growth { name: "loads among calls", size: 2_000, run: loads_among_calls },
+            Growth { name: "added items", size: 2_000, run: added_items },
+            Growth { name: "interaction events", size: 5_000, run: interaction_events },
+            Growth { name: "interaction line", size: 50_000, run: interaction_line },
+            Growth { name: "interaction call", size: 10_000, run: interaction_call },
+            Growth { name: "claude calls", size: 4_000, run: claude_calls },
+            Growth { name: "claude searches", size: 2_000, run: claude_searches },
+            Growth { name: "claude thoughts", size: 4_000, run: claude_thoughts },
         ]
         let slow: Vec<str> = []
         for one in all {

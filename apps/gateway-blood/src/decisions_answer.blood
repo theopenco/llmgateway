@@ -154,8 +154,7 @@ pub fn client_body(a: Answer, bill: Bill, wire: gateway.decisions_facts.Wire) ->
 
 /// What the log keeps of the answers.
 priv fn logged(content: gateway.value.Value) -> gateway.value.Value {
-    let text = gateway.value.to_json(if content is .Undefined { .Null } else { content }).into_str_lossy()
-    .Text(gateway.halves.first_units(text, 1_000))
+    .Text(gateway.halves.first_units(gateway.value.json_text(if content is .Undefined { .Null } else { content }), 1_000))
 }
 
 // Tokens nobody has counted

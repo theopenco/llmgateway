@@ -38,6 +38,7 @@ pub fn responses(book: Book, l: Listed, stem: gateway.responses.Traits, encrypts
     traits.cache_retentions = nuance.cache_retentions.clone()
     traits.explicit_cache_modes = nuance.explicit_cache_modes.clone()
     traits.replays_text = nuance.replays_text
+    traits.adds_tools = l.provider == OPENAI
     if stem.draws_in_text {
         traits.qualities = []
         for name in EFFORTS { if lists(declared, name) { traits.qualities.push(name.clone()) } }
@@ -72,6 +73,18 @@ priv fn forced(book: Book, l: Listed) -> gateway.chat_request.Forced {
     }
 }
 
+/// Whether a provider is told of a tool where the conversation adds it, by what is `said` of the deployment (`mappingAddsToolsInPlace`).
+pub fn adds_tools(provider: str, said: gateway.value.Value) -> bool {
+    match provider {
+        "openai" => is_on(said, "supportsResponsesApi"),
+        "anthropic" | "azure-anthropic" => is_on(said, "midConversationTools"),
+        _ => false,
+    }
+}
+
+/// The same for Google over its Interactions API (`mappingTakesGoogleInteractions`).
+pub fn takes_interactions(provider: str, said: gateway.value.Value) -> bool { provider == "google-ai-studio" && is_on(said, "midConversationTools") }
+
 /// How requests are worded over Anthropic's Messages API.
 pub fn anthropic(book: Book, l: Listed, stem: gateway.anthropic.Traits) -> gateway.anthropic.Traits {
     let own = seen(l)
@@ -87,6 +100,7 @@ pub fn anthropic(book: Book, l: Listed, stem: gateway.anthropic.Traits) -> gatew
     traits.binds_thinking = thinks(l) && stem.binds_thinking
     traits.takes_stop = !leaves_out(list_in(own, "supportedParameters"), "stop")
     traits.takes_late_system = is_on(own, "midConversationSystem")
+    traits.adds_tools = l.provider != OPENAI && adds_tools(l.provider, l.said)
     traits.tool_choices = or_auto(choices(own, true))
     traits
 }
@@ -132,6 +146,7 @@ pub fn google(book: Book, l: Listed, stem: gateway.google.Traits) -> gateway.goo
     traits.takes_seed = !leaves_out(parameters, "seed")
     traits.takes_background = is_on(own, "supportsTransparentBackground")
     traits.layers_svg = is_on(own, "svgOutput")
+    traits.takes_interactions = takes_interactions(l.provider, l.said)
     traits
 }
 

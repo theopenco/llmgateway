@@ -35,6 +35,8 @@ pub struct Traits {
     pub sends_verbosity: bool,
     /// Whether what a turn with calls thought goes back as plain text when no sealed reasoning does.
     pub replays_text: bool = false,
+    /// Whether tools may be added in the middle of a conversation.
+    pub adds_tools: bool = false,
     /// Whether a stream's tool calls are logged. TypeScript loses them for some providers.
     keeps_streamed_calls: bool,
     /// Whether an event that holds nothing at all is dropped.
@@ -112,6 +114,7 @@ pub fn parse_traits(node: std.json.DocNode) -> Traits fails { gateway.catalogue.
         min_output_tokens: gateway.catalogue.optional_number(node, "minOutputTokens")? ?? 0.0
         sends_verbosity: gateway.catalogue.flag(node, "sendsVerbosity")?
         replays_text: gateway.completion.is_truthy(node.get("replaysText"))
+        adds_tools: gateway.completion.is_truthy(node.get("addsTools"))
         keeps_streamed_calls: gateway.catalogue.flag(node, "keepsStreamedCalls")?
         drops_filter_events: gateway.catalogue.flag(node, "dropsFilterEvents")?
         reads_service_tier: gateway.catalogue.flag(node, "readsServiceTier")?
@@ -172,7 +175,7 @@ pub fn unmatched_result(req: gateway.types.ChatRequest) -> Option<str> {
     if !req.has_tool_results { return .None }
     let doc = std.json.Doc.parse_with(sent_messages(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return .None }
     let input = std.bytes.Bytes.with_capacity(sent_messages(req).len())
-    if push_input(mut input, doc.root(), Drawing {}) { return .None }
+    if push_input(mut input, doc.root(), Drawing {}, mut Added {}) { return .None }
     .Some("tool message could not be matched to a preceding tool call; the Responses API requires every function_call_output to reference a function_call (supply tool_call_id)")
 }
 
@@ -212,15 +215,18 @@ priv fn drawn_effort(req: gateway.types.ChatRequest, traits: Traits) -> Option<s
 /// Appends the request body.
 pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {
     let .Some(traits) = route.mapping.responses else { return }
+    let in_place = gateway.tool_loads.goes_in_place(req, route)
+    let placed: Option<str> = if in_place { .Some(gateway.tool_loads.placed(req, .Responses, with)) } else { .None }
     // `parse` wrote these messages, so they are JSON.
-    let doc = std.json.Doc.parse_with(sent_messages(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let doc = std.json.Doc.parse_with(gateway.tool_loads.either(placed, sent_messages(req)), gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
     let messages = doc.root()
     out.push_str("{\"model\":\"")
     // Neither part of the name holds anything to escape.
     out.push_str(traits.model_prefix)
     out.push_str(if with.model == "" { route.mapping.external_id } else { with.model })
     out.push_str("\",\"input\":")
-    let _ = push_input(mut out, messages, if traits.draws_in_text { drawing_of(req, messages) } else { Drawing { replays_text: traits.replays_text } })
+    let added = if in_place { added_in(req, traits, messages) } else { Added {} }
+    let _ = push_input(mut out, messages, if traits.draws_in_text { drawing_of(req, messages) } else { Drawing { replays_text: traits.replays_text } }, mut added)
     push_reasoning(mut out, req, route, traits, with.is_rewritten)
     if traits.stores_nothing { out.push_str(",\"store\":false") }
     let search = gateway.search.sent(req, route.mapping)
@@ -242,12 +248,12 @@ pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route
     }
     if writes_cache && with.prompt_cache_key is .Some(key) && traits.takes_cache_key {
         push_text(mut out, "prompt_cache_key", key)
-    } else if writes_cache && with.prompt_cache_key is .None && traits.derives_cache_key {
-        push_text(mut out, "prompt_cache_key", conversation_cache_key(messages))
+    } else if writes_cache && with.prompt_cache_key is .None && traits.derives_cache_key && conversation_cache_key(messages) is .Some(key) {
+        push_text(mut out, "prompt_cache_key", key)
     }
     if traits.sends_safety_identifier && with.safety_identifier is .Some(id) { push_text(mut out, "safety_identifier", id) }
     if req.stream { out.push_str(",\"stream\":true") }
-    push_tools(mut out, req, traits, search)
+    push_tools(mut out, req, traits, search, added.names)
     if lists_sources && !traits.asks_for_encrypted_reasoning { out.push_str(",\"include\":[\"web_search_call.action.sources\"]") }
     let forced = if search is .Some(tool) { tool.forced } else { false }
     if forced && route.mapping.search.choice_json is .Some(choice) {
@@ -258,7 +264,7 @@ pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route
         push_choice(mut out, choice, gateway.chat_request.tool_choice_mode(req), traits)
     }
     let has_functions = if req.tools is .Some(tools) { tools.has_functions } else { false }
-    if traits.sends_parallel_tool_calls && (has_functions || search is .Some(_) || !traits.drawn_sizes.is_empty()) && req.parallel_tool_calls is .Some(parallel) {
+    if traits.sends_parallel_tool_calls && (has_functions || search is .Some(_) || !traits.drawn_sizes.is_empty() || !added.names.is_empty()) && req.parallel_tool_calls is .Some(parallel) {
         out.push_str(if parallel { ",\"parallel_tool_calls\":true" } else { ",\"parallel_tool_calls\":false" })
     }
     let sampling = gateway.chat_request.sampling(req, route.mapping)
@@ -316,12 +322,13 @@ priv fn push_reasoning(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest,
     out.push_byte('}')
 }
 
-/// The functions and the search the model may call.
-priv fn push_tools(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, traits: Traits, search: Option<view gateway.search.Tool>) {
+/// `strict` of a function that does not say. A request in this same format means what it leaves out, unlike one in that of chats.
+priv fn strict_of(req: gateway.types.ChatRequest, traits: Traits) -> Option<bool> { if req.caller is .Responses { .None } else { traits.strict_by_default } }
+
+/// The functions and the search the model may call, without those that are `added` on the way.
+priv fn push_tools(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, traits: Traits, search: Option<view gateway.search.Tool>, added: std.BTreeSet<str>) {
     let first = true
-    // A request in this same format means what it leaves out, unlike one in that of chats.
-    let default_strict: Option<bool> = if req.caller is .Responses { .None } else { traits.strict_by_default }
-    if req.tools is .Some(tools) { push_functions(mut out, tools, default_strict, mut first) }
+    if req.tools is .Some(tools) { push_functions(mut out, tools, strict_of(req, traits), added, mut first) }
     if search is .Some(tool) {
         out.push_str(if first { ",\"tools\":[" } else { "," })
         first = false
@@ -337,23 +344,75 @@ priv fn push_tools(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, tra
     if !first { out.push_byte(']') }
 }
 
-priv fn push_functions(mut out: std.bytes.Bytes, tools: gateway.types.Tools, default_strict: Option<bool>, mut first: bool) {
+priv fn push_functions(mut out: std.bytes.Bytes, tools: gateway.types.Tools, default_strict: Option<bool>, added: std.BTreeSet<str>, mut first: bool) {
     let doc = std.json.Doc.parse_with(tools.completed_json ?? tools.json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
     let list = doc.root()
     let items = list.elems()
     while items.next(list) is .Some(tool) {
         let .Some(function) = tool.get("function") else { continue }
+        if !added.is_empty() && added.contains(text_at(function, "name")) { continue }
         out.push_str(if first { ",\"tools\":[" } else { "," })
         first = false
-        out.push_str("{\"type\":\"function\"")
-        if function.get("name") is .Some(name) { push_field(mut out, "name", name) }
-        if function.get("description") is .Some(description) { push_field(mut out, "description", description) }
-        if function.get("parameters") is .Some(parameters) { push_field(mut out, "parameters", parameters) }
-        let asked = default_strict
-        if function.get("strict") is .Some(node) && node.as_bool() is .Some(own) { asked = .Some(own) }
-        if asked is .Some(strict) { out.push_str(if strict { ",\"strict\":true" } else { ",\"strict\":false" }) }
-        out.push_byte('}')
+        push_function(mut out, function, default_strict)
     }
+}
+
+priv fn push_function(mut out: std.bytes.Bytes, function: std.json.DocNode, default_strict: Option<bool>) {
+    out.push_str("{\"type\":\"function\"")
+    if function.get("name") is .Some(name) { push_field(mut out, "name", name) }
+    if function.get("description") is .Some(description) { push_field(mut out, "description", description) }
+    if function.get("parameters") is .Some(parameters) { push_field(mut out, "parameters", parameters) }
+    let asked = default_strict
+    if function.get("strict") is .Some(node) && node.as_bool() is .Some(own) { asked = .Some(own) }
+    if asked is .Some(strict) { out.push_str(if strict { ",\"strict\":true" } else { ",\"strict\":false" }) }
+    out.push_byte('}')
+}
+
+/// The tools that messages add on the way.
+priv struct Added {
+    /// All that some message names, with or without a function of that name.
+    names: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    /// The functions among them by name, each as it is sent. Of several with one name the last counts.
+    waiting: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(),
+    /// Those the provider has been told of.
+    told: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+}
+
+priv fn added_in(req: gateway.types.ChatRequest, traits: Traits, messages: std.json.DocNode) -> Added {
+    let added = Added {}
+    let items = messages.elems()
+    while items.next(messages) is .Some(message) { for name in gateway.tool_loads.names_in(message) { let _ = added.names.insert(name.clone()) } }
+    let .Some(tools) = req.tools else { return added }
+    let doc = std.json.Doc.parse_with(tools.completed_json ?? tools.json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return added }
+    let each = doc.root().elems()
+    while each.next(doc.root()) is .Some(tool) {
+        let .Some(function) = tool.get("function") else { continue }
+        let name = text_at(function, "name")
+        if !added.names.contains(name) { continue }
+        let json = std.bytes.Bytes.new()
+        push_function(mut json, function, strict_of(req, traits))
+        added.waiting.insert(name, json.into_str_lossy())
+    }
+    added
+}
+
+/// Appends an item that tells of the tools a message adds, if it adds any.
+priv fn push_added(mut out: std.bytes.Bytes, message: std.json.DocNode, mut added: Added, mut first: bool) {
+    if added.names.is_empty() { return }
+    let is_open = false
+    for name in gateway.tool_loads.names_in(message) {
+        let .Some(json) = added.waiting.remove(name) else { continue }
+        if is_open {
+            out.push_byte(',')
+        } else {
+            push_comma(mut out, mut first)
+            out.push_str("{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":[")
+        }
+        is_open = true
+        out.push_str(json)
+        let _ = added.told.insert(name.clone())
+    }
+    if is_open { out.push_str("]}") }
 }
 
 /// A named function is nested in chat completions and flat here.
@@ -440,7 +499,7 @@ priv fn drawing_of(req: gateway.types.ChatRequest, messages: std.json.DocNode) -
 
 /// Appends the messages as the flat list of items this API takes. False when a tool's result answers
 /// no call that can be told, which TypeScript refuses.
-priv fn push_input(mut out: std.bytes.Bytes, messages: std.json.DocNode, drawing: Drawing) -> bool {
+priv fn push_input(mut out: std.bytes.Bytes, messages: std.json.DocNode, drawing: Drawing, mut added: Added) -> bool {
     out.push_byte('[')
     let first = true
     let index: u64 = 0
@@ -459,11 +518,12 @@ priv fn push_input(mut out: std.bytes.Bytes, messages: std.json.DocNode, drawing
             out.push_byte('}')
             let _ = try open.remove(at)
         } else if role == "assistant" {
-            push_turn(mut out, message, drawing.is_on, drawing.replays_text, mut first, mut open)
+            push_turn(mut out, message, drawing.is_on, drawing.replays_text, added.told, mut first, mut open)
         } else {
             push_comma(mut out, mut first)
             push_message(mut out, role, message.get("content"), "", drawing.is_on, if index == drawing.last { drawing.canvas } else { "" })
         }
+        push_added(mut out, message, mut added, mut first)
         index += 1
     }
     out.push_byte(']')
@@ -518,7 +578,7 @@ priv fn push_result(mut out: std.bytes.Bytes, content: Option<std.json.DocNode>)
     } else if node.is_array() {
         let parts = std.bytes.Bytes.with_capacity(256)
         push_plain_parts(mut parts, node)
-        gateway.js.push_bytes(mut out, parts)
+        gateway.halves.push_quoted(mut out, parts)
     } else {
         out.push_str("\"\"")
     }
@@ -560,8 +620,9 @@ pub fn keeps_breakpoints(route: gateway.types.Route, cache_mode: str) -> bool {
 }
 
 /// An earlier answer: the reasoning it carries, its calls, and its texts where they stood among them.
-/// `draws` holds for a model that draws in its text, whose provider cannot read the reasoning of others.
-priv fn push_turn(mut out: std.bytes.Bytes, turn: std.json.DocNode, draws: bool, replays_text: bool, mut first: bool, mut open: Vec<Call>) {
+/// `draws` holds for a model that draws in its text, whose provider cannot read the reasoning of others. `told` are the tools
+/// that were added before.
+priv fn push_turn(mut out: std.bytes.Bytes, turn: std.json.DocNode, draws: bool, replays_text: bool, told: std.BTreeSet<str>, mut first: bool, mut open: Vec<Call>) {
     if draws && turn.get("reasoning_details") is .Some(_) && says_nothing(turn) { return }
     let replays = !draws && push_replayed_reasoning(mut out, turn, mut first)
     let content = gateway.completion.present(turn, "content")
@@ -587,7 +648,7 @@ priv fn push_turn(mut out: std.bytes.Bytes, turn: std.json.DocNode, draws: bool,
                 push_comma(mut out, mut first)
                 push_message(mut out, "assistant", content, text_at(turn, "phase"), draws, "")
             }
-            push_call(mut out, call, mut first, mut open)
+            push_call(mut out, call, told, mut first, mut open)
             index += 1
         }
     }
@@ -612,13 +673,15 @@ priv fn push_thoughts(mut out: std.bytes.Bytes, turn: std.json.DocNode, mut firs
     out.push_str("}]}")
 }
 
-priv fn push_call(mut out: std.bytes.Bytes, call: std.json.DocNode, mut first: bool, mut open: Vec<Call>) {
+priv fn push_call(mut out: std.bytes.Bytes, call: std.json.DocNode, told: std.BTreeSet<str>, mut first: bool, mut open: Vec<Call>) {
     // The schema of a request leaves no call without a function.
     let .Some(function) = call.get("function") else { return }
     push_comma(mut out, mut first)
     out.push_str("{\"type\":\"function_call\"")
     push_text_at(mut out, "call_id", call, "id")
     push_text_at(mut out, "name", function, "name")
+    // Some models put a tool that was added into a namespace of its own name, and want that back.
+    if !told.is_empty() && told.contains(text_at(function, "name")) { push_text_at(mut out, "namespace", function, "name") }
     push_text_at(mut out, "arguments", function, "arguments")
     out.push_byte('}')
     open.push(Call { id: text_at(call, "id"), name: text_at(function, "name") })
@@ -699,7 +762,8 @@ priv fn push_parts(mut out: std.bytes.Bytes, list: std.json.DocNode, opening: st
             out.push_byte('}')
         } else if is_result {
             out.push_str(opening)
-            push_text(mut out, "text", part.raw_bytes())
+            out.push_str(",\"text\":")
+            gateway.halves.push_quoted(mut out, part.raw_bytes())
             push_breakpoint(mut out, part)
             out.push_byte('}')
         } else {
@@ -755,8 +819,8 @@ pub fn hash_cache_key(secret: str, key: str) -> str {
 }
 
 /// A cache key all turns of a conversation share: a hash of its leading system messages and the one
-/// after them (`deriveConversationCacheKey`).
-pub fn conversation_cache_key(messages: std.json.DocNode) -> str {
+/// after them (`deriveConversationCacheKey`). `None` when nothing is left of it.
+pub fn conversation_cache_key(messages: std.json.DocNode) -> Option<str> {
     let text = std.bytes.Bytes.with_capacity(1024)
     text.push_byte('[')
     let first = true
@@ -775,8 +839,10 @@ pub fn conversation_cache_key(messages: std.json.DocNode) -> str {
         text.push_byte('}')
         if role != "system" { break }
     }
+    if first { return .None }
     text.push_byte(']')
-    short_hex(std.crypto.sha256(text))
+    gateway.value.settle(mut text, 0)
+    .Some(short_hex(std.crypto.sha256(text)))
 }
 
 /// Whether an assistant turn has neither text nor calls.

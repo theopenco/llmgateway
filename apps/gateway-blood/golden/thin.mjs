@@ -9,6 +9,8 @@ import {
 	writeFileSync,
 } from "node:fs";
 
+import { bare } from "./bare.mjs";
+
 const [from, to] = process.argv.slice(2);
 mkdirSync(to, { recursive: true });
 const has = (name) => existsSync(`${from}/${name}.json`);
@@ -61,7 +63,7 @@ const saveCatalogue = (name, labels) => {
 		models.flatMap((model) => model.providers.map((p) => p.providerId)),
 	);
 	save(name, {
-		...whole,
+		...bare(whole),
 		models,
 		providers: whole.providers.filter(({ id }) => used.has(id)),
 	});
@@ -453,10 +455,9 @@ if (has("transform-providers")) {
 	});
 }
 if (has("transform-tools")) {
-	const { requests, refused, answers } = load("transform-tools");
+	const { requests, answers } = load("transform-tools");
 	save("transform-tools", {
 		requests: requests.map((item) => without(item, "routing")),
-		refused: refused.map((item) => without(item, "status")),
 		answers: answers.map((item) =>
 			item.deferred
 				? without(item, "status", "sawError", "client", "row", "requestId")
@@ -465,7 +466,7 @@ if (has("transform-tools")) {
 	});
 	saveCatalogue(
 		"transform-tools-catalogue",
-		[requests, refused, answers].flat().map(({ label }) => label),
+		[requests, answers].flat().map(({ label }) => label),
 	);
 }
 if (has("transform-requests")) {

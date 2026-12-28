@@ -81,7 +81,7 @@ pub fn is_allowed(allowed: Vec<str>, origin: str) -> bool {
     false
 }
 
-priv const ALLOWED_HEADERS: str = "Content-Type,Content-Encoding,Authorization,Cache-Control,x-api-key,mcp-session-id,MCP-Protocol-Version,x-no-cache,x-no-fallback,x-session-id,x-session-affinity,session_id,session-id,x-request-id,x-source,HTTP-Referer,X-Title"
+priv const ALLOWED_HEADERS: str = "Content-Type,Content-Encoding,Authorization,Cache-Control,x-api-key,mcp-session-id,MCP-Protocol-Version,x-no-cache,x-no-fallback,x-google-interactions,x-session-id,x-session-affinity,session_id,session-id,x-request-id,x-source,HTTP-Referer,X-Title"
 priv const EXPOSED_HEADERS: str = "Content-Length,mcp-session-id,WWW-Authenticate,Retry-After,x-should-retry,RateLimit,RateLimit-Policy,RateLimit-Limit,RateLimit-Remaining,RateLimit-Reset,X-RateLimit-Limit,X-RateLimit-Remaining,X-RateLimit-Reset,x-request-id,x-llmgateway-cache,x-llmgateway-prompt-id,x-llmgateway-prompt-version,x-llmgateway-prompt-label,x-llmgateway-smart-model,x-llmgateway-smart-effort,x-llmgateway-smart-change"
 priv const MOST_REFLECTED: u64 = 32
 

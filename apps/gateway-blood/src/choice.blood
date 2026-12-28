@@ -29,6 +29,8 @@ priv struct Cheapest {
     left: gateway.choose.Leftovers,
     session: Option<gateway.scores.Pin>,
     price: f64,
+    /// Whether whoever serves it adds the request's tools in place.
+    adds_tools: bool,
 }
 
 /// A model `auto` weighed, and its cheapest deployment, for the log's comparison of what the request
@@ -123,6 +125,8 @@ pub struct Choice {
     /// What a request may go to, retries included, by which `auto` picks an effort.
     priv reach: Vec<u64> = [],
     priv fit: Vec<u64> = [],
+    /// Those of them no cap holds back, and of these only the ones that add tools in place if there are any.
+    priv open: Vec<u64> = [],
     /// How many of the organization's own deployments among them still wait for their discount.
     priv own_left: u64 = 0,
     priv free: Vec<u64> = [],
@@ -1449,7 +1453,7 @@ priv fn named(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) n
             let fit: Vec<u64> = {
                 let pool = pool_of(r, c.choice)
                 let limits = alternatives(r, c, pool)
-                gateway.choose.cap_alternatives(pool, c.choice.used, needs_of(c), limits)
+                gateway.choose.cap_alternatives(pool, c.choice.used, needs_of(c), limits, mut c.choice.pool.filtered)
             }
             c.choice.fit = fit
             let ids = gateway.choose.providers_of(r.catalogue.models[c.choice.model], c.choice.fit)
@@ -1934,7 +1938,7 @@ priv fn find_open(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
         locks,
         context_min: gateway.choose.context_min(pool),
     }
-    let needs = needs_of(c)
+    let needs = needs_of(c).before_caps()
     let left = gateway.choose.Leftovers {}
     c.choice.fit = gateway.choose.eligible(pool.model, pool.mappings, prepared, needs, limits, mut left)
     c.choice.left = left
@@ -1945,7 +1949,8 @@ priv fn keep_below_caps(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     let model = r.catalogue.models[c.choice.model]
     let peeks = peeks_of(c.choice, gateway.choose.distinct_providers(model, c.choice.fit))
     let session: Option<str> = if c.choice.session is .Some(pin) && !c.chain.is_fallback() { .Some(pin.provider.clone()) } else { .None }
-    c.choice.candidates = gateway.choose.below_caps(c.mode, model, c.choice.fit, peeks, session, owners(r, c, model.id))
+    c.choice.open = gateway.choose.keep_in_place(model, gateway.choose.uncapped(model, c.choice.fit, peeks, session), needs_of(c), mut c.choice.left)
+    c.choice.candidates = gateway.choose.below_caps(c.mode, model, c.choice.open, peeks, session, owners(r, c, model.id))
     if c.choice.candidates.is_empty() {
         for peek in peeks {
             if peek.is_enforced() {
@@ -2060,7 +2065,7 @@ priv fn trace_open(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
     }
     let model = r.catalogue.models[c.choice.model]
     let peeks = peeks_of(c.choice, gateway.choose.distinct_providers(model, c.choice.fit))
-    c.choice.passed = gateway.choose.passed_over(model, c.choice.fit, c.choice.candidates, peeks)
+    c.choice.passed = gateway.choose.passed_over(model, c.choice.open, c.choice.candidates, peeks)
     let list = c.choice.passed.clone()
     for at in c.choice.left.demoted { list.push(at) }
     let ids = unranked(r, c.choice, list, c.choice.best)
@@ -2406,7 +2411,8 @@ priv fn keep_auto(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
             break
         }
     }
-    c.choice.candidates = gateway.choose.prefer_own(c.mode, model, below, owners(r, c, model.id))
+    let open = gateway.choose.keep_in_place(model, below, needs_of(c), mut c.choice.left)
+    c.choice.candidates = gateway.choose.prefer_own(c.mode, model, open, owners(r, c, model.id))
 }
 
 priv fn price_auto(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
@@ -2425,7 +2431,13 @@ priv fn price_auto(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     let provider: str = model.providers[cheapest].provider_id.clone()
     let place = about_of(mut c.choice, provider)
     if c.dynamic.name is .None && (c.smart.is_on || gateway.choose.is_auto(model)) { c.choice.considered.push(Considered { model: c.choice.model, at: cheapest, discount: c.choice.about[place].discount.clone() }) }
-    if !c.smart.is_on && c.choice.cheapest is .Some(found) && found.price <= price { return }
+    let adds_tools = c.request.loads_tools && gateway.choose.add_in_place(model, c.choice.candidates, needs_of(c))
+    // Among the models too, one that adds the tools in place wins over the others.
+    if !c.smart.is_on && c.choice.cheapest is .Some(found) && (if found.adds_tools == adds_tools { found.price <= price } else { found.adds_tools }) { return }
+    if c.choice.found.get_view(0) is .Some(first) && first.adds_tools != adds_tools {
+        if first.adds_tools { return }
+        c.choice.found = []
+    }
     let one = Cheapest {
         model: c.choice.model,
         pool: c.choice.pool.clone(),
@@ -2434,6 +2446,7 @@ priv fn price_auto(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
         left: c.choice.left.clone(),
         session: c.choice.session.clone(),
         price,
+        adds_tools,
     }
     if !c.smart.is_on {
         c.choice.cheapest = .Some(one)

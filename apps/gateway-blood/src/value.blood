@@ -191,6 +191,14 @@ pub fn to_json(value: Value) -> std.bytes.Bytes {
     out
 }
 
+/// The same as a text that goes into JSON in its turn and is settled with it once more.
+pub fn json_text(value: Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    push(mut out, value)
+    gateway.halves.spell(mut out, 0)
+    out.into_str_lossy()
+}
+
 /// Appends `JSON.stringify(value)` with real halves instead of stand-ins.
 pub fn append_json(mut out: std.bytes.Bytes, value: Value) {
     let from = out.len()

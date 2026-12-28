@@ -1146,10 +1146,14 @@ pub fn Reply.withheld(r: Reply, text: str) -> Reply {
     shown
 }
 
-/// The same reply with these citations, a JSON list that is not empty, before its own.
+/// The same reply with these citations, a JSON list that is not empty, before its own. Half characters are there as stand-ins.
 pub fn Reply.with_citations(r: Reply, list: str) -> Reply {
     let shown = r.clone()
-    shown.found_annotations = .Some(list.clone())
+    let found = std.bytes.Bytes.with_capacity(list.len() + 8)
+    found.push_str(list)
+    // An answer that has some itself is written with all of them at once.
+    if !r.has_halves { gateway.value.settle(mut found, 0) }
+    shown.found_annotations = .Some(found.into_str_lossy())
     shown
 }
 
@@ -1495,7 +1499,7 @@ priv const ODD_SHAPE: str = "Provider response body has an unexpected shape"
 pub fn rejection(body: [u8], status: u64, is_text: bool = false) -> gateway.retry.Failed {
     if repaired(body, is_text) is .Some(text) { return rejection(text, status, true) }
     if gateway.json_error.explain(body) is .Some(message) {
-        return gateway.retry.Failed { stage: .Body, status, status_text: "SyntaxError", text: message.clone(), reason: .UpstreamError, message }
+        return unread(status, "SyntaxError", message)
     }
     let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return unreadable(status, NO_OBJECT.clone()) }
     if !doc.root().is_object() { return unreadable(status, NO_OBJECT.clone()) }
@@ -1512,6 +1516,9 @@ pub fn rejection(body: [u8], status: u64, is_text: bool = false) -> gateway.retr
     }
 }
 
-priv fn unreadable(status: u64, move message: str) -> gateway.retry.Failed {
-    gateway.retry.Failed { stage: .Body, status, status_text: "TypeError", text: message.clone(), reason: .UpstreamError, message }
+priv fn unreadable(status: u64, move message: str) -> gateway.retry.Failed { unread(status, "TypeError", message) }
+
+/// The answer was there, and TypeScript threw an error of this name while it read it.
+pub fn unread(status: u64, name: str, message: str) -> gateway.retry.Failed {
+    gateway.retry.Failed { stage: .Body, status, status_text: name.clone(), text: message.clone(), reason: .UpstreamError, message: message.clone() }
 }

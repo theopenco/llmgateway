@@ -2,6 +2,8 @@
 // Run: golden/generate.sh tools
 import { writeFileSync } from "node:fs";
 
+import { named as loads } from "../tool-loads.mjs";
+
 const J = JSON.stringify;
 const schema = {
 	type: "object",
@@ -279,6 +281,8 @@ const requests = [
 		"odd arguments",
 		history(calls([call("a", {}, 'not "json" \\ 😀\u0001')]), result("a")),
 	],
+	// The log keeps the unnamed calls, which this test does not look for.
+	...loads.filter(([name]) => !name.includes("unnamed")),
 ];
 
 const image = {

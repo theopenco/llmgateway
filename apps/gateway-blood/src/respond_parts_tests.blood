@@ -28,8 +28,7 @@ test "declared tools are lifted out of the input, and their calls translated bac
         let each = list.elems()
         while each.next(list) is .Some(case) {
             let label = gateway.completion_tests.text(case, "input")
-            let lifted = gateway.respond_tools.lift(items(case, "input")?)
-            check(label, .List(lifted.items.clone()), case, "items")
+            let lifted = gateway.respond_tools.lift(items(case, "input")?, std.BTreeSet.new<str>())
             check(label, .List(lifted.tools.clone()), case, "tools")
             let calls = cases_in(case, "calls")?
             let every = calls.elems()

@@ -7,7 +7,14 @@ import http from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { describe } from "../../scripts/export/responses.mjs";
-import { answers, requests, streams, wire } from "./cases.mjs";
+import {
+	answers,
+	loadProviders,
+	loadRequests,
+	requests,
+	streams,
+	wire,
+} from "./cases.mjs";
 import { recordPins } from "./pins.mjs";
 
 const { WT, GOLDEN_OUT, GATEWAY_PORT, UPSTREAM_PORT, REDIS_PORT } = process.env;
@@ -45,6 +52,8 @@ async function pickRoutes() {
 				!PROVIDERS.includes(mapping.providerId) ||
 				!isActive(mapping) ||
 				mapping.supportsResponsesApi !== true ||
+				// What draws is asked another way, see golden/image.
+				mapping.imageGenerations === true ||
 				(model.providers.find((m) => m.providerId === mapping.providerId)
 					.regions &&
 					!mapping.region)
@@ -207,7 +216,10 @@ for (let attempt = 0; ; attempt++) {
 
 const bodies = [];
 for (const [at, route] of routes.entries()) {
-	for (const [name, request] of requests) {
+	const isFirst =
+		routes.findIndex(({ provider }) => provider === route.provider) === at;
+	const adds = isFirst && loadProviders.includes(route.provider);
+	for (const [name, request] of [...requests, ...(adds ? loadRequests : [])]) {
 		const body = { model: route.name, ...request };
 		const result = await run(
 			body,

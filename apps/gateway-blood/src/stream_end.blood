@@ -251,10 +251,17 @@ pub fn push_failure(mut s: Stream, mut out: std.bytes.Bytes, stealth: bool = fal
         let covered: str = if platform { gateway.account_errors.NEUTRAL } else { gateway.failure.redacted(500) }
         let is_covered = platform || stealth
         gateway.js.push_str(mut json, if is_covered { covered.clone() } else { "Streaming error: ${failure_message(s)}" })
-        json.push_str(",\"type\":\"gateway_error\",\"param\":null,\"code\":\"streaming_error\",\"responseText\":")
-        gateway.js.push_str(mut json, if is_covered { move covered } else { s.thrown_over.clone() })
+        json.push_str(",\"type\":\"gateway_error\",\"param\":null,\"code\":\"streaming_error\"")
+        if is_covered || !s.thrown_over.is_empty() {
+            json.push_str(",\"responseText\":")
+            gateway.js.push_str(mut json, if is_covered { move covered } else { s.thrown_over.clone() })
+        }
         json.push_str(",\"details\":{\"statusCode\":500,\"statusText\":\"Streaming Read Error\"")
-        json.push_str(if is_covered { "}}}" } else { ",\"errorName\":\"TypeError\"}}}" })
+        if !is_covered {
+            json.push_str(",\"errorName\":${quoted(s.thrown_name)}")
+            if !s.thrown_code.is_empty() { json.push_str(",\"errorCode\":${quoted(s.thrown_code)}") }
+        }
+        json.push_str("}}}")
         push_error(mut s, json, mut out)
         return
     }
@@ -395,6 +402,13 @@ pub fn thrown_json(s: Stream, status: u64, provider: str, model: str, now_ms: i6
         .Overflow => {
             let sizes = "\"bufferSize\":${gateway.js.utf16_len(s.pending)},\"maxBufferSize\":${gateway.limits.number_text(s.buffer_mb * 1_048_576.0)}"
             .Some(thrown(failure_message(s), "buffer_overflow", "buffer_overflow", "$sizes,$place"))
+        },
+        .Thrown => {
+            let message = failure_message(s)
+            let code = if s.thrown_code.is_empty() { "" } else { ",\"errorCode\":${quoted(s.thrown_code)}" }
+            let left = if s.thrown_over.is_empty() { "" } else { ",\"bufferSnapshot\":${quoted(s.thrown_over)}" }
+            let read = "\"statusCode\":500,\"statusText\":\"Streaming Read Error\",\"responseText\":${quoted(message)},\"name\":${quoted(s.thrown_name)}$code"
+            .Some(thrown(message, "streaming_error", "streaming_error", "$read,\"timestamp\":\"${gateway.queries.iso_time(now_ms, "Z")}\",$place,\"phase\":\"upstream_read\"$left"))
         },
         _ => .Some(thrown("Failed to parse streaming JSON", "json_parse_error", "json_parse_error", place)),
     }
@@ -565,16 +579,12 @@ pub fn tool_calls(s: Stream) -> Option<str> {
     out.push_byte('[')
     for at in 0..s.calls.len() {
         if at > 0 { out.push_byte(',') }
-        if s.calls[at].state is .Vacant {
-            out.push_str("null")
-            continue
-        }
         out.push_bytes(s.calls[at].head)
         match s.calls[at].state {
             .Text => gateway.js.push_bytes(mut out, s.calls[at].arguments),
             .Json => out.push_bytes(s.calls[at].arguments),
             .Null => out.push_str("null"),
-            .Absent | .Homeless | .Vacant => {},
+            .Absent | .Homeless => {},
         }
         out.push_bytes(s.calls[at].tail)
     }

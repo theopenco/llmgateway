@@ -71,7 +71,7 @@ priv fn identify(mut body: Vec<gateway.value.Field>, request_id: str) {
 
 /// `JSON.stringify(body).slice(0, 1000)`.
 priv fn beginning(body: Vec<gateway.value.Field>) -> gateway.value.Value {
-    .Text(gateway.halves.first_units(gateway.value.to_json(.Object(body.clone())).into_str_lossy(), 1000))
+    .Text(gateway.halves.first_units(gateway.value.json_text(.Object(body.clone())), 1000))
 }
 
 // Search
@@ -119,11 +119,11 @@ priv fn spread(json: gateway.value.Value) -> Vec<gateway.value.Field> {
 /// `getResponseContent`: what the log keeps of an answer of OCR, also of a bad one.
 pub fn summary(json: gateway.value.Value) -> gateway.value.Value {
     if gateway.value.is_nullish(json) { return .Null }
-    if !(json is .Object(_) | .List(_)) { return .Text(gateway.value.to_json(json).into_str_lossy()) }
+    if !(json is .Object(_) | .List(_)) { return .Text(gateway.value.json_text(json)) }
     let kept: Vec<gateway.value.Field> = []
     for key in ["model", "usage_info"] { if gateway.value.get(json, key) is .Some(found) { kept.push(gateway.value.named(key, found.to_owned())) } }
     if gateway.value.get(json, "pages") is .Some(.List(pages)) { kept.push(gateway.value.named("page_count", .Number(pages.len().to_f64()))) }
-    .Text(gateway.value.to_json(.Object(move kept)).into_str_lossy())
+    .Text(gateway.value.json_text(.Object(move kept)))
 }
 
 // Rerank

@@ -6,21 +6,21 @@ namespace gateway.again
 @derive(Copy, Eq)
 pub enum Found { Object, Other }
 
-/// Appends what `text` says. Halves of characters in it may be there as stand-ins already.
-pub fn push(mut out: std.bytes.Bytes, text: [u8]) -> Found fails { std.json.Bad } {
+/// Appends what `text` says. If it `is_marked`, halves of characters are there as stand-ins already, and so they are in what is
+/// appended.
+pub fn push(mut out: std.bytes.Bytes, text: [u8], is_marked: bool) -> Found fails { std.json.Bad } {
     let from = out.len()
-    let easy = try std.json.Doc.parse_bytes_with(text, gateway.completion.STRICT)
-    if easy is .Ok(doc) {
-        gateway.completion.push_value(mut out, doc.root())
-        return found_in(doc.root())
+    if !is_marked || !gateway.halves.may_escape_stand_ins(text) {
+        let easy = try std.json.Doc.parse_bytes_with(text, gateway.completion.STRICT)
+        if easy is .Ok(doc) {
+            gateway.completion.push_value(mut out, doc.root())
+            return found_in(doc.root())
+        }
     }
-    let real = std.bytes.Bytes.with_capacity(text.len())
-    real.push_bytes(text)
-    if gateway.halves.has_stand_ins(text) { gateway.halves.unmark(mut real, 0) }
-    let marked = gateway.halves.mark(real)
+    let marked = gateway.halves.mark_rest(text, is_marked)
     let doc = std.json.Doc.parse_bytes_with(marked, std.json.ParseOptions { max_depth: marked.len(), surrogates: .Replace })?
     push_deep(mut out, doc.root())
-    gateway.value.settle(mut out, from)
+    if !is_marked { gateway.value.settle(mut out, from) }
     found_in(doc.root())
 }
 

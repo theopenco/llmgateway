@@ -368,6 +368,7 @@ pub enum Exclusion {
     ReasoningMaxTokens
     Tools
     ToolChoice
+    MidConversationTools
     WebSearch
     WebSearchForcedOnly
     JsonOutput
@@ -456,6 +457,7 @@ pub fn Exclusion.code(e: Exclusion) -> view str {
         .ReasoningMaxTokens => "reasoning_max_tokens",
         .Tools => "tools",
         .ToolChoice => "tool_choice",
+        .MidConversationTools => "mid_conversation_tools",
         .WebSearch => "web_search",
         .WebSearchForcedOnly => "web_search_forced_only",
         .JsonOutput => "json_output",
@@ -520,6 +522,7 @@ priv fn Exclusion.message(e: Exclusion) -> view str {
         .ReasoningMaxTokens => "reasoning_max_tokens not supported",
         .Tools => "tools not supported",
         .ToolChoice => "requested tool_choice not supported",
+        .MidConversationTools => "cannot add tools mid-conversation in place",
         .WebSearch => "web_search not supported",
         .WebSearchForcedOnly => "web_search only supported when required via tool_choice",
         .JsonOutput => "json_output not supported",
@@ -612,6 +615,14 @@ pub fn steer(providers: [gateway.types.Provider], model: gateway.types.Model, li
     if kept.is_empty() { (list.clone(), []) } else { (kept, excluded) }
 }
 
+/// Notes on the request whether it adds tools that some provider takes in place, whether the caller lets Google be asked over its
+/// Interactions API, and whether that can say all the request asks for (`googleInteractionsCover`).
+pub fn note_places(mut req: gateway.types.ChatRequest, wants_interactions: bool) {
+    req.loads_tools = gateway.tool_loads.asks(req)
+    req.wants_interactions = wants_interactions
+    req.fits_interactions = gateway.search.live(req) is .None && req.image_config_json is .None && (req.n ?? 1.0) == 1.0 && req.reasoning_max_tokens is .None
+}
+
 /// What a request asks of a deployment.
 pub struct Needs {
     pub tools: bool = false,
@@ -632,6 +643,9 @@ pub struct Needs {
     /// A web search is offered, and whether it is even demanded.
     pub search: bool = false,
     pub forces_search: bool = false,
+    /// The conversation adds tools on its way, and the caller lets Google be asked over its Interactions API.
+    pub loads_tools: bool = false,
+    pub interactions: bool = false,
 
     pub safeguards: bool = false,
 
@@ -661,6 +675,8 @@ pub fn Needs.of(req: gateway.types.ChatRequest) -> Needs {
         documents: req.has_documents,
         search: search is .Some(_),
         forces_search: if search is .Some(tool) { tool.forced } else { false },
+        loads_tools: req.loads_tools,
+        interactions: req.wants_interactions && req.fits_interactions,
 
         safeguards: req.wants_safeguards,
 
@@ -787,13 +803,54 @@ pub fn eligible(
         if (needs.reasoning_effort ?? "none") == "none" && mapping.reasoning && has_plain_variant(model, variants, mapping.provider_id) { continue }
         fit.push(at)
     }
-    let declared = prefer_declared_effort(model, fit, needs, mut left)
+    let declared = prefer_declared_effort(model, prefer_in_place(model, fit, needs, mut left.filtered), needs, mut left)
     prefer_tool_choice(model, declared, needs, mut left.filtered)
 }
 
 priv fn has_plain_variant(model: gateway.types.Model, variants: [u64], provider: str) -> bool {
     for at in variants { if model.providers.get_view(at) is .Some(other) && other.provider_id == provider && !other.reasoning { return true } }
     false
+}
+
+/// The same needs for a request that names no provider: its deployments are only narrowed to those that add tools in place once
+/// the caps are known, by [[keep_in_place]].
+pub fn Needs.before_caps(needs: Needs) -> Needs { Needs { loads_tools: false, interactions: false, ..needs.clone() } }
+
+/// Whether all of them add the request's tools where it adds them.
+pub fn add_in_place(model: gateway.types.Model, list: [u64], needs: Needs) -> bool {
+    needs.loads_tools && list.all { at => if model.providers.get_view(at) is .Some(mapping) { is_in_place(mapping, needs) } else { false } }
+}
+
+/// `mappingAddsToolsInPlace`, or `mappingTakesGoogleInteractions` for a request that adds no tools.
+priv fn is_in_place(mapping: gateway.types.Mapping, needs: Needs) -> bool {
+    let .Some(facts) = mapping.routing else { return false }
+    (needs.loads_tools && facts.adds_tools) || (needs.interactions && facts.takes_interactions)
+}
+
+/// `preferInPlaceToolProviders`: what a provider has cached of the prompt stays valid when it takes added tools in place. The
+/// others are told of all tools at the start, which works as well, so they only go when one of these is there. A conversation
+/// that began over Google's Interactions API stays with it, and one whose signatures are another Google's stays there.
+priv fn prefer_in_place(model: gateway.types.Model, move list: Vec<u64>, needs: Needs, mut filtered: Vec<Filtered>) -> Vec<u64> {
+    if !needs.loads_tools && !needs.interactions { return list }
+    let capable = list.filter { at => if model.providers.get_view(at) is .Some(mapping) { is_in_place(mapping, needs) } else { false } }
+    if capable.is_empty() || capable.len() == list.len() { return list }
+    if needs.reasoning_provider is .Some(bound) && bound.starts_with("google-") && has_provider(model, list, bound) && !has_provider(model, capable, bound) { return list }
+    for at in list {
+        if model.providers.get_view(at) is .Some(mapping) && !has_provider(model, capable, mapping.provider_id) {
+            record(mut filtered, mapping.provider_id, .MidConversationTools)
+        }
+    }
+    capable
+}
+
+/// Leaves those of `list`, which no cap holds back, that add tools in place, and the same of those a retry may turn to.
+pub fn keep_in_place(model: gateway.types.Model, list: Vec<u64>, needs: Needs, mut left: Leftovers) -> Vec<u64> {
+    let kept = prefer_in_place(model, list.clone(), needs, mut left.filtered)
+    if kept.len() == list.len() { return kept }
+    let all = kept.clone()
+    for at in left.demoted { all.push(at) }
+    left.demoted = prefer_in_place(model, all, needs, mut []).filter { at => !kept.contains(at) }
+    kept
 }
 
 /// `preferDeclaredReasoningEffortProviders`. What it ranks out goes to `left.demoted`.
@@ -918,6 +975,20 @@ pub fn prefer_own(mode: Mode, model: gateway.types.Model, move list: Vec<u64>, o
     if mode != .Hybrid { return list }
     let keyed = of_providers(model, list, own)
     if keyed.is_empty() { list } else { keyed }
+}
+
+/// Those no cap holds back. A session keeps its provider (`session`) at caps that allow it.
+pub fn uncapped(model: gateway.types.Model, list: [u64], caps: [gateway.caps.Peek], session: Option<str>) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for at in list {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        if gateway.caps.of(caps, mapping.provider_id) is .Some(peek) && peek.is_limited() && peek.is_enforced() {
+            let exempt = if session is .Some(provider) { mapping.provider_id == provider && peek.is_session_exempt() } else { false }
+            if !exempt { continue }
+        }
+        kept.push(at)
+    }
+    kept
 }
 
 /// `getRoutingCandidatesForProjectMode` over the caps of the candidates' providers. A session keeps its
@@ -1212,7 +1283,7 @@ pub fn other_providers(pool: Pool, used: u64) -> Vec<str> {
 }
 
 /// Replacements for a pinned provider at its cap. They pass fewer checks than others do.
-pub fn cap_alternatives(pool: Pool, used: u64, needs: Needs, limits: Limits) -> Vec<u64> {
+pub fn cap_alternatives(pool: Pool, used: u64, needs: Needs, limits: Limits, mut filtered: Vec<Filtered>) -> Vec<u64> {
     let kept: Vec<u64> = []
     for at in prepare(pool.model, pool.allowed, limits.locks, pool.location) {
         let .Some(mapping) = pool.model.providers.get_view(at) else { continue }
@@ -1225,7 +1296,7 @@ pub fn cap_alternatives(pool: Pool, used: u64, needs: Needs, limits: Limits) -> 
         if !media_misfits(mapping, needs).is_empty() { continue }
         kept.push(at)
     }
-    kept
+    prefer_in_place(pool.model, kept, needs, mut filtered)
 }
 
 /// Whether a pinned provider is left for another: its uptime is low, the caller allows it, and no
@@ -1480,7 +1551,7 @@ pub fn auto_context(prompt_tokens: u64, max_tokens: Option<f64>) -> f64 {
     prompt_tokens.to_f64() + (if wanted == 0.0 { 4096.0 } else { wanted })
 }
 
-/// Drops the deployments of an `auto` candidate at a cap that never yields.
+/// Drops the deployments of an `auto` candidate at a cap that never yields. [[keep_in_place]] comes after it.
 pub fn auto_below_caps(model: gateway.types.Model, list: [u64], caps: [gateway.caps.Peek], session: Option<str>, mut left: Leftovers) -> Vec<u64> {
     let kept: Vec<u64> = []
     for at in list {

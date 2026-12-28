@@ -258,6 +258,8 @@ priv fn facts_of(book: gateway.wording.Book, kin: Kin, usual: gateway.scores.Fac
     facts.deprecated_at_ms = dates.deprecated_at_ms
     facts.assistant_prefill = mapping.takes_prefill
     facts.encrypted_reasoning = encrypts
+    facts.adds_tools = gateway.wording.adds_tools(mapping.provider_id, own)
+    facts.takes_interactions = gateway.wording.takes_interactions(mapping.provider_id, own)
     facts.reasoning_efforts = gateway.wording.list_in(own, "reasoningEfforts")
     facts.reasoning_max_tokens = is_on(own, "reasoningMaxTokens")
     facts.tool_choices = without_auto(gateway.wording.choices(own, true))

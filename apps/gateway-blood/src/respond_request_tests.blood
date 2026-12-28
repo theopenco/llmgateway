@@ -16,13 +16,18 @@ test "an input becomes the messages TypeScript makes of it" {
             let input = gateway.value.parse(label)?
             let items: Vec<gateway.value.Value> = []
             if input is .List(list) { items = list.clone() }
-            let made = try gateway.respond_request.messages(items, gateway.completion_tests.text(case, "instructions"))
+            let known = std.BTreeSet.new<str>()
+            if case.get("declared") is .Some(names) {
+                let every = names.elems()
+                while every.next(names) is .Some(name) { let _ = known.insert(name.as_str() ?? "") }
+            }
+            let made = try gateway.respond_request.messages(items, gateway.completion_tests.text(case, "instructions"), move known)
             match move made {
                 .Ok(messages) => gateway.completion_tests.check_same(label, gateway.value.to_json(.List(move messages)), gateway.completion_tests.optional_text(case, "messages") ?? "refused"),
                 .Err(refused) => std.test.assert_eq(label, refused.message, gateway.completion_tests.optional_text(case, "refused") ?? "taken"),
             }
         }
-        assert cases.len() > 250
+        assert cases.len() > 500
     }
 }
 
@@ -37,5 +42,80 @@ test "a request becomes the chat request TypeScript makes of it" {
             gateway.completion_tests.check_same(label, gateway.value.to_json(chat), gateway.completion_tests.text(case, "chat"))
         }
         assert cases.len() > 120
+    }
+}
+
+test "tools in the input stand beside those of the request, whose own functions win" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let .Some(cases) = doc.root().get("additions") else { fail Broken {} }
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let label = gateway.completion_tests.text(case, "req")
+            let req = gateway.value.parse(label)?
+            let items = gateway.respond_state.list_at(req, "input")
+            let instructions: str = if gateway.value.text_at(req, "instructions") is .Some(text) { text.to_owned() } else { "" }
+            let in_talk = gateway.value.get(req, "conversation") is .Some(_)
+            let added = gateway.respond_request.add_tools(mut req, items, in_talk)
+            let messages = gateway.respond_request.messages(items, instructions, added.known.clone()) catch { gateway.respond_request.Refused { .. } => fail Broken {} }
+            gateway.completion_tests.check_same(label, gateway.value.to_json(gateway.respond_request.chat_request(req, move messages)), gateway.completion_tests.text(case, "chat"))
+            let tools: str = if gateway.value.get(req, "tools") is .Some(found) { gateway.value.to_json(found).into_str_lossy() } else { "none" }
+            gateway.completion_tests.check_same("tools of $label", tools, gateway.completion_tests.optional_text(case, "tools") ?? "none")
+            let .Some(calls) = case.get("calls") else { fail Broken {} }
+            let every = calls.elems()
+            while every.next(calls) is .Some(call) {
+                let flat = word_at(call, 0)
+                let item = gateway.respond_tools.call_item(added.registry, gateway.respond_tools.Call { id: "fc_1", call_id: .Null, name: .Text(flat.clone()), arguments: .Text("{}") }, true)
+                for (at, key) in [(1u64, "type"), (2, "namespace"), (3, "name")] {
+                    let got: str = if gateway.value.text_at(item, key) is .Some(text) { text.to_owned() } else { "" }
+                    std.test.assert_eq("$key of a call of '$flat' in $label", got, word_at(call, at))
+                }
+            }
+        }
+        assert cases.len() == 100
+    }
+}
+
+priv fn word_at(list: std.json.DocNode, at: u64) -> str { if list.at(at) is .Some(node) { node.as_str() ?? "" } else { "" } }
+
+/// A request with these headers, as a [[gateway.desk.Call]].
+pub fn call_with(given: Option<std.json.DocNode>) -> Option<gateway.desk.Call> {
+    let headers: Vec<gateway.desk.Header> = []
+    if given is .Some(list) { for (name, value) in gateway.credentials.entries(list) { headers.push(gateway.desk.Header { name: name.clone(), value: value.trim() }) } }
+    let .Whole { head, .. } = gateway.heads.read(b"POST /v1/x HTTP/1.1\r\nhost: x\r\n\r\n") else { return .None }
+    .Some(gateway.desk.Call { method: "POST", path: "/v1/x", query: "", headers, trace_id: "", started_ms: 0, lines: "", head })
+}
+
+/// The recorded headers of the inner request without those that are made for it, and what `got` has of them. An empty `x-debug` is none.
+pub fn check_headers(label: str, got: Vec<gateway.desk.Header>, want: std.json.DocNode, others: [str]) needs { std.test.Asserts } {
+    let is_left_out: fn(str, str) -> bool = { name, value => name.starts_with("x-internal-") || name == "content-type" || name == "x-request-id" || (name == "x-debug" && value.is_empty()) }
+    let sent: Vec<str> = []
+    for one in got { if !is_left_out(one.name, one.value) { sent.push("${std.text.ascii_lower_str(one.name)}: ${one.value}") } }
+    let told: Vec<str> = []
+    let pairs = want.elems()
+    while pairs.next(want) is .Some(pair) {
+        let name = word_at(pair, 0)
+        let value = word_at(pair, 1)
+        if !is_left_out(name, value) && !others.any({ other => other == name }) { told.push("$name: $value") }
+    }
+    sent.sort_by { a, b => a.cmp(b) }
+    told.sort_by { a, b => a.cmp(b) }
+    std.test.assert_eq(label, std.text.join(sent, "\n"), std.text.join(told, "\n"))
+}
+
+test "the headers of the client that go on are those of TypeScript" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let .Some(cases) = doc.root().get("headers") else { fail Broken {} }
+        let each = cases.elems()
+        let at: u64 = 0
+        while each.next(cases) is .Some(case) {
+            at += 1
+            let .Some(c) = call_with(case.get("given")) else { fail Broken {} }
+            let .Some(want) = case.get("sent") else { fail Broken {} }
+            // Who the caller is goes on by itself, see `internal_principal_headers`.
+            check_headers("headers $at", gateway.respond_route.passed_on(c), want, ["origin", "x-forwarded-for"])
+        }
+        assert at > 50
     }
 }

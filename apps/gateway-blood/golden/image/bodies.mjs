@@ -156,7 +156,8 @@ const kinds = new Map();
 for (const model of models) {
 	for (const mapping of expandAllProviderRegions(model.providers)) {
 		const traits = await describe(model, mapping);
-		if (!traits) {
+		// The Responses API has its bodies from `responses`, which has a part of its own.
+		if (!traits || traits.api === "responses") {
 			continue;
 		}
 		const key = JSON.stringify(traits);

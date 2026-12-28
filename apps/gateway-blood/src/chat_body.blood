@@ -416,7 +416,7 @@ pub fn history(req: gateway.types.ChatRequest) -> view str from { req } {
 /// Whether the messages go out as the caller sent them, but for `reasoning_content` in turns with
 /// tool calls.
 priv fn is_copied(req: gateway.types.ChatRequest, traits: Traits) -> bool {
-    if req.has_cache_markers || req.has_extra_content || req.has_reasoning_details || req.has_item_markers || req.has_result_markers { return false }
+    if req.has_cache_markers || req.has_extra_content || req.has_reasoning_details || req.has_item_markers || req.has_result_markers || req.has_loads { return false }
     if req.has_result_images || (traits.wraps_audio && !req.audio_formats.is_empty()) { return false }
     if traits.drops_empty_parts || traits.system_role != "system" || (req.has_developer_turn && traits.developer_role != "developer") { return false }
     if (traits.fills_answers && !req.call_ends.is_empty()) || (traits.joins_result_parts && req.has_result_parts) { return false }
@@ -790,6 +790,7 @@ priv fn conversation_key(req: gateway.types.ChatRequest, traits: Traits) -> Opti
     }
     if opening.len() == 0 { return .None }
     opening.push_byte(']')
+    gateway.value.settle(mut opening, 0)
     let digest = std.crypto.sha256(opening)
     .Some(std.enc.hex_str(digest[..16]))
 }
@@ -1042,7 +1043,9 @@ priv fn push_described(mut out: std.bytes.Bytes, node: std.json.DocNode) {
         if rules.len() > 0 { rules.push_str(", ") }
         rules.push_bytes(field.key())
         rules.push_str(": ")
+        let from = rules.len()
         gateway.completion.push_value(mut rules, field.value)
+        gateway.halves.spell(mut rules, from)
     }
     out.push_byte('{')
     let first = true

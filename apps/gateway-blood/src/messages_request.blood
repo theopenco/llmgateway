@@ -445,7 +445,7 @@ priv fn push_message(mut out: std.bytes.Bytes, message: std.json.DocNode, mut w:
 priv fn push_nested(mut out: std.bytes.Bytes, is_marked: bool, write: (mut std.bytes.Bytes) -> ()) {
     let inner = std.bytes.Bytes.new()
     write(mut inner)
-    gateway.messages.settle(mut inner, 0, is_marked)
+    gateway.messages.spell(mut inner, is_marked)
     gateway.js.push_bytes(mut out, inner)
 }
 
@@ -761,7 +761,7 @@ priv fn push_result_text(mut out: std.bytes.Bytes, group: Vec<std.json.DocNode>,
             push_unmarked(mut inner, part)
         }
         inner.push_byte(']')
-        gateway.messages.settle(mut inner, 0, is_marked)
+        gateway.messages.spell(mut inner, is_marked)
         gateway.messages.push_escaped(mut out, inner)
     }
     out.push_byte('"')

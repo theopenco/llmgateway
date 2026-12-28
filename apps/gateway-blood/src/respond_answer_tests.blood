@@ -33,7 +33,7 @@ priv fn shared(root: std.json.DocNode) -> Shared fails { Broken, std.json.Bad } 
     let declared = gateway.value.parse(gateway.completion_tests.text(root, "declared"))?
     let items: Vec<gateway.value.Value> = []
     if declared is .List(list) { items = list.clone() }
-    Shared { requests, usual, registry: gateway.respond_tools.lift(move items).registry }
+    Shared { requests, usual, registry: gateway.respond_tools.lift(items, std.BTreeSet.new<str>()).registry }
 }
 
 priv fn word_at(pair: std.json.DocNode, at: u64) -> str { if pair.at(at) is .Some(node) { node.as_str() ?? "" } else { "" } }

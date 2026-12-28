@@ -444,13 +444,16 @@ priv fn start_block(mut s: gateway.stream.Stream, event: std.json.DocNode, mut o
         logged.push_byte(',')
     }
     logged.push_str("\"arguments\":\"\"}}]")
+    let has_index = gateway.completion.present(event, "contentBlockIndex") is .Some(_)
+    let is_again = has_index && s.converse.blocks.find("$index") is .Some(at) && s.converse.calls[at] == id
     delta.push_byte(',')
-    delta.push_bytes(logged)
+    // Clients append what is repeated, so they are told of a call once.
+    if is_again { delta.push_str("\"function\":{\"arguments\":\"\"}}]") } else { delta.push_bytes(logged) }
     delta.push_str(",\"role\":\"assistant\"")
     push_delta(mut s, delta, .None, .None, mut out)
     let is_known = s.converse.known.find(id) is .Some(_)
     log_call(mut s, logged)?
-    if is_known || event.get("contentBlockIndex") is .None { return }
+    if is_known || !has_index { return }
     // A block started twice belongs to the later call.
     s.converse.known.put(id.clone(), 0)
     s.converse.blocks.put("$index", s.converse.calls.len())
@@ -495,7 +498,7 @@ priv fn add_piece(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out
     if gateway.completion.is_truthy(delta.get("toolUse")) && delta.get("toolUse") is .Some(call) {
         // Even arguments of a call that never began leave a list in the log.
         gateway.stream.note_calls(mut s)
-        add_arguments(mut s, index, event.get("contentBlockIndex") is .Some(_), call.get("input"), mut out)?
+        add_arguments(mut s, index, call.get("input"), mut out)?
         return
     }
     let .Some(sealed) = thought else { return }
@@ -512,7 +515,7 @@ priv fn add_piece(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out
     push_delta(mut s, json, .None, .None, mut out)
 }
 
-priv fn add_arguments(mut s: gateway.stream.Stream, index: u64, has_index: bool, input: Option<std.json.DocNode>, mut out: std.bytes.Bytes) fails { gateway.completion.Fault } {
+priv fn add_arguments(mut s: gateway.stream.Stream, index: u64, input: Option<std.json.DocNode>, mut out: std.bytes.Bytes) fails { gateway.completion.Fault } {
     let text = std.bytes.Bytes.with_capacity(64)
     if input is .Some(node) && node.as_str_bytes() is .Some(piece) {
         text.push_bytes(piece)

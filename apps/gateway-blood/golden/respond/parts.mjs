@@ -78,7 +78,7 @@ for (let i = 0; i < 60; i++) {
 	const names = [...found.tools.map((tool) => tool.name), "a", "a__b", "none"];
 	lifted.push({
 		input,
-		items: json(found.items),
+
 		tools: json(found.tools),
 		calls: [...new Set(names)].slice(0, 8).map((name) => {
 			const call = {
@@ -189,6 +189,13 @@ const ITEMS = [
 	},
 	{ type: "image_generation_call", output: [PICTURE] },
 	{ content: "no role" },
+	{
+		type: "additional_tools",
+		id: "at_1",
+		role: "developer",
+		tools: [{ type: "custom", name: "sh" }],
+		content: "kept",
+	},
 	{},
 	"text",
 	null,

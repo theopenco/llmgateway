@@ -207,6 +207,7 @@ for (const [name, rounds] of Object.entries({
 	skipped: [speak()],
 	failed: [calls(call("fail:500")), speak()],
 	"found-nothing": [calls(call("nothing")), speak()],
+	"found-halves": [calls(call("in two")), speak()],
 })) {
 	both(
 		`search-loop/demanded/${name}`,
@@ -235,6 +236,7 @@ const PLANS = {
 	},
 	"engine-fails": { search: true, queries: ["fail:500"] },
 	"finds-nothing": { search: true, queries: ["nothing"] },
+	"finds-halves": { search: true, queries: ["in two"] },
 };
 for (const [name, plan] of Object.entries(PLANS)) {
 	for (const [way, choice] of [

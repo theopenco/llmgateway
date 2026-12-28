@@ -50,9 +50,9 @@ pub fn keep_head(mut s: State, lines: [u8]) {
 
 /// What TypeScript passes on when it asks itself for a model of a chain (`PASSED_HEADERS` and what `runModelChain` adds).
 /// `x-llmgateway-*` goes along as well.
-priv const PASSED: [str; 16] = [
+priv const PASSED: [str; 17] = [
     "x-onboarding-sponsor", "authorization", "x-api-key", "user-agent", "x-source", "http-referer", "x-debug", "x-session-id", "x-session-affinity",
-    "session_id", "session-id", "x-no-fallback", "x-no-cache", "x-title", "x-openrouter-title", "origin",
+    "session_id", "session-id", "x-no-fallback", "x-no-cache", "x-google-interactions", "x-title", "x-openrouter-title", "origin",
 ]
 
 /// The state for the next model of a chain, whose route sees no more of the caller's head than that.

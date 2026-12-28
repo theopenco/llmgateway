@@ -84,7 +84,7 @@ pub fn said(text: str) -> gateway.value.Value {
 }
 
 /// `getResponseContent`: what the log keeps of it.
-pub fn content(body: gateway.value.Value) -> gateway.value.Value { if gateway.value.is_nullish(body) { .Null } else { .Text(gateway.value.to_json(body).into_str_lossy()) } }
+pub fn content(body: gateway.value.Value) -> gateway.value.Value { if gateway.value.is_nullish(body) { .Null } else { .Text(gateway.value.json_text(body)) } }
 
 /// The client's answer: the provider's under our name and with what it cost.
 pub fn answer(facts: Facts, body: gateway.value.Value) -> std.bytes.Bytes {

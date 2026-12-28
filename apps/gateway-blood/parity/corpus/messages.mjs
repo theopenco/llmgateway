@@ -123,6 +123,33 @@ both("no-usage", {}, { upstream: speak({ usage: null }) });
 both("odd-text", say('"\\ \u0001\u2028 \ud83d\ude80 \ud83d </script>'), {
 	upstream: speak({ text: ['"\\\n', "\u2028 \ud83d\ude80", "", " "] }),
 });
+/** Half a character, and one that stands in for a half in Blood. */
+for (const [name, model] of Object.entries(MODELS)) {
+	const used = {
+		...{ type: "tool_use", id: "toolu_1", name: "get_weather" },
+		input: { city: "\u{10d800} \ud83d" },
+	};
+	const content = ["\u{10d800}", "Cut \ud83d"].map((text) => ({
+		type: "text",
+		text,
+	}));
+	both(
+		`odd-results-${name}`,
+		{
+			model,
+			tools: TOOLS,
+			messages: [
+				HELLO,
+				{ role: "assistant", content: [used] },
+				{
+					role: "user",
+					content: [{ type: "tool_result", tool_use_id: "toolu_1", content }],
+				},
+			],
+		},
+		{ coldOnly: true },
+	);
+}
 both("bytes", {}, { upstream: speak(FULL, { size: 1 }) });
 
 // Blocks only Anthropic has ------------------------------------------------------------------------

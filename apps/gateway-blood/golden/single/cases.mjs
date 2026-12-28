@@ -108,7 +108,11 @@ const FAILURES = [
 
 // Rerank -------------------------------------------------------------------------------------------
 
-const TEXTS = ["Paris", "Zoë 😀", "a\ud83d", 'line\n"two"', "", "x".repeat(9)];
+const TEXTS = [
+	...["Paris", "Zoë 😀", "a\ud83d", 'line\n"two"', "", "x".repeat(9)],
+	// In Blood it stands in for a half.
+	"\u{10d800}",
+];
 const LONG = [
 	"x".repeat(2045),
 	"é".repeat(2044),

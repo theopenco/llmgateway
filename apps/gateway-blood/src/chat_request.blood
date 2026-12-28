@@ -29,7 +29,8 @@ priv const EFFORTS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhi
 
 /// Reads a request body, whatever it asks for.
 pub fn parse(body: [u8]) -> Parsed {
-    if std.bytes.find(body, 0, body.len(), NUL_ESCAPE) != body.len() { return read_any(body) }
+    // What looks like the stand-in of a half would be taken for one.
+    if std.bytes.find(body, 0, body.len(), NUL_ESCAPE) != body.len() || gateway.halves.has_stand_ins(body) || gateway.halves.may_escape_stand_ins(body) { return read_any(body) }
     let doc = std.json.Doc.parse_bytes_with(body, WHOLE) catch { std.json.Bad { .. } => return read_any(body) }
     let request = read(doc.root(), body.len(), false) catch { Foreign { .. } => return read_any(body) }
     .Native(move request)
@@ -98,7 +99,7 @@ priv fn read(root: std.json.DocNode, size: u64, has_halves: bool) -> gateway.typ
 priv fn read_messages(messages: std.json.DocNode, size: u64, has_halves: bool, mut req: gateway.types.ChatRequest) fails { Foreign } {
     let w = Written { json: std.bytes.Bytes.with_capacity(size), prompt: std.bytes.Bytes.with_capacity(size), has_halves }
     push_messages(messages, mut w, mut req)?
-    if !w.dropped.is_empty() { req.history_json = .Some(without(w.json, w.dropped)?) }
+    if !w.dropped.is_empty() { req.history_json = .Some(if req.has_loads { without_silent(w.json, w.dropped)? } else { without(w.json, w.dropped)? }) }
     req.prompt_tokens_estimate = gateway.completion.estimate_tokens(w.units)
     req.messages_json = into_text(move w.json)?
     req.prompt_text = into_text(move w.prompt)?
@@ -497,7 +498,7 @@ priv struct Written {
     has_halves: bool = false,
     /// Where in `json` stands what most providers do not get, in order.
     dropped: Vec<Gap> = [],
-    /// The same within the message being written: Anthropic's blocks, and the marker on a result.
+    /// The same within the message being written: Anthropic's blocks.
     foreign: Vec<Gap> = [],
 }
 
@@ -507,6 +508,8 @@ priv struct Gap {
     to: u64,
     /// A whole message, which takes a comma with it.
     is_message: bool,
+    /// An answer that says nothing. What it adds is added by the message before it.
+    is_silent: bool = false,
 }
 
 priv fn push_messages(messages: std.json.DocNode, mut w: Written, mut req: gateway.types.ChatRequest) fails { Foreign } {
@@ -520,7 +523,7 @@ priv fn push_messages(messages: std.json.DocNode, mut w: Written, mut req: gatew
         let from = w.json.len()
         w.foreign.clear()
         if push_message(message, mut w, mut req)? {
-            w.dropped.push(Gap { from, to: w.json.len(), is_message: true })
+            w.dropped.push(Gap { from, to: w.json.len(), is_message: true, is_silent: true })
         } else {
             for gap in w.foreign { w.dropped.push(gap) }
         }
@@ -543,6 +546,29 @@ priv fn without(json: std.bytes.Bytes, dropped: Vec<Gap>) -> str fails { Foreign
     if left.len() > 0 && left.view_of()[left.len() - 1] == ',' { left.truncate(left.len() - 1) }
     left.push_byte(']')
     into_text(move left)?
+}
+
+/// The same when messages add tools: what one adds that says nothing goes over to the message before it.
+priv fn without_silent(json: std.bytes.Bytes, dropped: Vec<Gap>) -> str fails { Foreign } {
+    let doc = std.json.Doc.parse_bytes_with(json, WHOLE) catch { std.json.Bad { .. } => fail Foreign {} }
+    let root = doc.root()
+    let fates: Vec<gateway.tool_loads.Fate> = Vec.with_capacity(root.len())
+    let from: u64 = 1
+    let next: u64 = 0
+    let items = root.elems()
+    while items.next(root) is .Some(message) {
+        let to = from + message.raw_bytes().len()
+        let fate: gateway.tool_loads.Fate = .Stays
+        while next < dropped.len() && dropped[next].from < to {
+            if dropped[next].is_message { fate = if dropped[next].is_silent { .Silent } else { .Foreign } }
+            next += 1
+        }
+        fates.push(fate)
+        from = to + 1
+    }
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    gateway.tool_loads.push(mut out, root, fates, false, .None)
+    into_text(move out)?
 }
 
 /// Appends a message, whose keys the schema writes in one order whatever order they came in, and
@@ -710,7 +736,20 @@ priv fn push_extras(message: std.json.DocNode, mut json: std.bytes.Bytes, mut fo
         push_cache_control(node, ",\"tool_result_cache_control\":", mut json)?
         req.has_result_markers = true
     }
+    if message.get("loads_tools") is .Some(node) {
+        push_names(node, mut json)?
+        req.has_loads = true
+    }
     keeps
+}
+
+/// The names of the tools a message adds.
+priv fn push_names(names: std.json.DocNode, mut json: std.bytes.Bytes) fails { Foreign } {
+    if !names.is_array() { fail Foreign {} }
+    let items = names.elems()
+    while items.next(names) is .Some(name) { if !name.is_str() { fail Foreign {} } }
+    json.push_str(",\"loads_tools\":")
+    gateway.completion.push_value(mut json, names)
 }
 
 priv fn check_phase(node: std.json.DocNode) fails { Foreign } {
@@ -1147,6 +1186,7 @@ pub fn put_messages(mut req: gateway.types.ChatRequest, json: str) {
     req.prompt_text = read.prompt_text.clone()
     req.prompt_tokens_estimate = read.prompt_tokens_estimate
     req.call_ends = read.call_ends.clone()
+    req.has_loads = read.has_loads
     req.has_halves = req.has_halves || read.has_halves
 }
 

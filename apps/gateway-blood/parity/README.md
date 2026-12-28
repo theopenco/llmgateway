@@ -69,7 +69,8 @@ environment after the other and restarts both gateways in between.
 - `keys`: the same with two keys per provider.
 - `enforced`: as `all`, where a request is refused when those that run may cost what is left.
 - `guarded`: as `openai`, where addresses named by customers are checked as in production. `filmed`: as `keys`, checked in the same way,
-  with a bucket for videos. `bounded`: as `openai`, with little room for the answers of hosts that customers name.
+  with a bucket for videos. `bounded`: as `openai`, with little room for the answers of hosts that customers name. `confined`:
+  as `all`, with the same room for an answer that is translated on its way.
 - `browsers`: as `openai`, for browsers of some sites and with few tries for keys. `eu`: the gateway of the EU.
 - `hurried`: as `all`, where all attempts of a request together have 5 seconds.
 - `europe`: as `all`, for the gateway of the EU.
@@ -187,9 +188,9 @@ A difference you decide to live with goes into `accepted.json`, with a reason:
 ]
 ```
 
-`case`, `path`, `a` and `b` are regular expressions that must match completely; `"answered": true`
-limits a rule to requests whose client heard an answer, `false` to those whose client left before it did, and
-`"bodyOver": 65536` to those with a longer body. Rules that match nothing are printed at the end.
+`case`, `path`, `a` and `b` are regular expressions that must match completely. `"goesOn": true` asks for a value of A that
+begins with all of B's, `"answered": true` limits a rule to requests whose client heard an answer, `false` to those whose client
+left before it did, and `"bodyOver": 65536` to those with a longer body. Rules that match nothing are printed at the end.
 
 ## Add a case
 

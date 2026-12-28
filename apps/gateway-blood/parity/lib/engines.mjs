@@ -15,6 +15,15 @@ export const PAGES = [
 	{ url: "ftp://example.net/", title: "No page", words: "x" },
 ];
 
+/** What an engine finds when it cuts texts within an emoji. */
+const CUT = [
+	{
+		url: "https://example.org/cut",
+		title: "Cut \ud83d",
+		words: "\ude00 and so on \ud83d",
+	},
+];
+
 const busy = { error: { message: "The engine is busy.", code: "busy" } };
 const drop = ({ record, res }) => cut(record, res);
 
@@ -70,9 +79,10 @@ export function searching(
 				return FAILURES[failure](call);
 			}
 			const isExa = target.host.includes("exa");
+			const pages = query.includes("in two") ? CUT : PAGES;
 			return reply(
 				{
-					results: resultsOf(isExa, query.includes("nothing") ? [] : PAGES),
+					results: resultsOf(isExa, query.includes("nothing") ? [] : pages),
 				},
 				{ delayMs: query.includes("slow") ? 5000 : 0 },
 			)(call);

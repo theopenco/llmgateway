@@ -186,6 +186,7 @@ const RICH = [
 					{ type: "input_audio", input_audio: { data: "d", format: "wav" } },
 					{ type: "file", file: { file_id: "i" } },
 				],
+				loads_tools: ["f", "g"],
 			},
 		],
 	},

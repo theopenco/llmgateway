@@ -217,6 +217,10 @@ async function traitsOf(model, mapping) {
 			user("Go on."),
 		],
 	});
+	const added = await body({
+		messages: [{ ...user("Hi"), loads_tools: ["a"] }],
+		tools: [tool("a")],
+	});
 	const toolChoices = [];
 	for (const [mode, choice, type] of TOOL_CHOICES) {
 		const sent = await body({ tools: [tool("a")], tool_choice: choice });
@@ -271,6 +275,7 @@ async function traitsOf(model, mapping) {
 		takesEffort: mapping.supportedParameters?.includes("effort") === true,
 		takesStop: plain.stop_sequences !== undefined,
 		takesLateSystem: late.messages.at(-1).role === "system",
+		addsTools: added.messages.length === 2 || undefined,
 		toolChoices,
 		sendsUser: plain.metadata?.user_id === SAFETY_IDENTIFIER,
 		sendsCallers: callers.tools[0].allowed_callers !== undefined,

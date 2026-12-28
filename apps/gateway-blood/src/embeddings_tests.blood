@@ -4,7 +4,8 @@ namespace gateway.embeddings_tests
 
 priv fn cells(value: Option<view gateway.value.Value>) -> Vec<gateway.value.Value> { if value is .Some(.List(items)) { items.clone() } else { [] } }
 
-priv fn text(value: gateway.value.Value, key: str) -> str { if gateway.value.text_at(value, key) is .Some(found) { found.to_owned() } else { "" } }
+/// A body in the file, as it came: a private character in it is no pair of stand-ins.
+priv fn text(value: gateway.value.Value, key: str) -> str { gateway.halves.joined(gateway.value.text_at(value, key) ?? "") }
 
 priv fn json(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
 
@@ -27,7 +28,7 @@ priv struct Outcome {
 priv fn reply_of(case: gateway.value.Value) -> (u64, str) {
     let parts = cells(gateway.value.get(case, "reply"))
     let status: u64 = if parts.get_view(0) is .Some(.Number(x)) { x.to_u64() } else { 0 }
-    (status, if parts.get_view(1) is .Some(.Text(found)) { found.clone() } else { "" })
+    (status, if parts.get_view(1) is .Some(.Text(found)) { gateway.halves.joined(found) } else { "" })
 }
 
 priv fn embed(catalogue: gateway.catalogue.Catalogue, case: gateway.value.Value) -> Outcome fails { gateway.auth.Refusal, gateway.zod.Broken, std.json.Bad } {

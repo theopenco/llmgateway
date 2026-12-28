@@ -175,7 +175,7 @@ for (const [name, body, signatures = {}] of cases.requests) {
 	const indexes = [];
 	let logged;
 	for (const route of routes) {
-		if (body.reasoning?.max_tokens && !route.traits.takesBudget) {
+		if (body.reasoning?.max_tokens && !route.mapping.reasoningMaxTokens) {
 			indexes.push(null);
 			continue;
 		}

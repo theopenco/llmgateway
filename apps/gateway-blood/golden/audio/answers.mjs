@@ -4,6 +4,9 @@ import { writeFileSync } from "node:fs";
 
 import { base64, gateway, load, stage } from "./load.mjs";
 
+// Audio is not fetched from the own network, as in production.
+delete process.env.ALLOW_INSECURE_PROVIDER_URLS;
+
 const { speech } = await gateway("speech/speech");
 const { encryptProviderKey } = await load(
 	"packages/shared/dist/provider-key-crypto.js",

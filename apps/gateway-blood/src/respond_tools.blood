@@ -42,24 +42,17 @@ pub fn flat_name(name: str, space: str) -> str { if space.is_empty() || space ==
 
 /// What [[lift]] finds in an input.
 pub struct Lifted {
-    pub items: Vec<gateway.value.Value>,
     /// As function tools of the Responses API, one per name.
     pub tools: Vec<gateway.value.Value>,
     pub registry: Registry,
 }
 
-/// Takes the `additional_tools` items out of the input. Of a name declared twice the last one counts, at the
-/// place of the first.
-pub fn lift(move items: Vec<gateway.value.Value>) -> Lifted {
-    let rest: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+/// The tools that the `additional_tools` items of an input declare. The items stay where they are, because that says from where
+/// on there are the tools. Of a name declared twice the last one counts, at the place of the first, and none that the caller has
+/// among its `own` functions: calls of those come back as plain ones.
+pub fn lift(items: Vec<gateway.value.Value>, own: std.BTreeSet<str>) -> Lifted {
     let declared: Vec<(Known, gateway.value.Value)> = []
-    for item in move items {
-        if !is_declaration(item) {
-            rest.push(move item)
-            continue
-        }
-        if gateway.value.get(item, "tools") is .Some(tools) && tools is .List(nodes) { for node in nodes { flatten(node, "", mut declared) } }
-    }
+    for item in items { if is_declaration(item) && gateway.value.get(item, "tools") is .Some(.List(nodes)) { for node in nodes { flatten(node, "", mut declared) } } }
     let places: Vec<u64> = Vec.with_capacity(declared.len())
     for at in 0..declared.len() { places.push(at) }
     places.sort_by { a, b =>
@@ -79,29 +72,43 @@ pub fn lift(move items: Vec<gateway.value.Value>) -> Lifted {
             if !declared[last].0.space.is_empty() { space = declared[last].0.space.clone() }
             at += 1
         }
+        if own.contains(declared[first].0.flat) { continue }
         registry.known.push(Known { flat: declared[first].0.flat.clone(), space: move space, is_freeform: declared[last].0.is_freeform })
         order.push((first, last))
     }
     order.sort_by { a, b => a.0.cmp(b.0) }
     let tools: Vec<gateway.value.Value> = Vec.with_capacity(order.len())
     for entry in order { tools.push(std.mem.replace(mut declared[entry.1].1, .Undefined)) }
-    Lifted { items: move rest, tools: move tools, registry: move registry }
+    Lifted { tools: move tools, registry: move registry }
 }
 
-pub fn is_declaration(item: gateway.value.Value) -> bool {
-    if !gateway.value.says(item, "type", "additional_tools") { return false }
-    if gateway.value.get(item, "tools") is .Some(tools) { tools is .List(_) } else { false }
+pub fn is_declaration(item: gateway.value.Value) -> bool { gateway.value.says(item, "type", "additional_tools") }
+
+/// The flat names of the tools an item declares, each as often as it is there (`additionalToolNames`).
+pub fn names_in(item: gateway.value.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    if gateway.value.get(item, "tools") is .Some(.List(nodes)) { for node in nodes { collect_names(node, "", mut names) } }
+    names
 }
+
+priv fn collect_names(node: gateway.value.Value, space: str, mut names: Vec<str>) {
+    let flat = flat_name(name_of(node), space)
+    if !gateway.value.says(node, "type", "namespace") {
+        names.push(move flat)
+        return
+    }
+    if gateway.value.get(node, "tools") is .Some(.List(nodes)) { for child in nodes { collect_names(child, flat, mut names) } }
+}
+
+priv fn name_of(node: gateway.value.Value) -> str { if gateway.value.text_at(node, "name") is .Some(text) { text.to_owned() } else { "" } }
 
 /// The input was checked, so a tree is never deeper than a request may nest.
 priv fn flatten(node: gateway.value.Value, space: str, mut declared: Vec<(Known, gateway.value.Value)>) {
-    let name: str = if gateway.value.text_at(node, "name") is .Some(text) { text.to_owned() } else { "" }
+    let flat = flat_name(name_of(node), space)
     if gateway.value.says(node, "type", "namespace") {
-        let nested = flat_name(name, space)
-        if gateway.value.get(node, "tools") is .Some(tools) && tools is .List(nodes) { for child in nodes { flatten(child, nested, mut declared) } }
+        if gateway.value.get(node, "tools") is .Some(tools) && tools is .List(nodes) { for child in nodes { flatten(child, flat, mut declared) } }
         return
     }
-    let flat = flat_name(name, space)
     let is_freeform = gateway.value.says(node, "type", "custom")
     let tool: Vec<gateway.value.Field> = [
         gateway.value.named("type", .Text("function")),

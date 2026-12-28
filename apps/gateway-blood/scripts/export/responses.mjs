@@ -348,6 +348,10 @@ async function requestTraits(model, mapping) {
 			cacheRetentions.push(prompt_cache_retention);
 		}
 	}
+	const added = await send(model, mapping, {
+		messages: [{ ...USER[0], loads_tools: ["g"] }],
+		tools: TOOLS,
+	});
 	return {
 		...(await drawingTraits(model, mapping)),
 		modelPrefix: plain.model.slice(0, -mapping.externalId.length),
@@ -370,6 +374,7 @@ async function requestTraits(model, mapping) {
 		minOutputTokens: full.max_output_tokens,
 		sendsVerbosity: full.text?.verbosity !== undefined,
 		replaysText: await replaysText(model, mapping),
+		addsTools: added.input.length === 2 || undefined,
 	};
 }
 

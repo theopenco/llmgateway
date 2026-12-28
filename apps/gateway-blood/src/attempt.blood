@@ -44,6 +44,9 @@ pub struct Attempt {
     priv then: gateway.chat.Step = .GateKey,
     priv account: Option<gateway.gcp.ServiceAccount> = .None,
     // The attempt that runs.
+    /// Whether Google is asked over its Interactions API, and what makes its usual answer of what comes back.
+    priv interacts: bool = false,
+    priv translator: gateway.interactions_answer.Converter = gateway.interactions_answer.Converter.new(),
     pub client_request_id: str = "",
     /// Milliseconds since the epoch at which the provider was called.
     pub called_ms: i64 = 0,
@@ -584,13 +587,23 @@ priv fn ready(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) needs { s
     c.attempt.received = 0
     c.attempt.failed = .None
     c.attempt.streaming = false
+    c.attempt.interacts = false
+    c.attempt.translator = gateway.interactions_answer.Converter.new()
     gateway.raw_log.forget_sent(mut c)
+}
+
+/// The path the request goes to.
+priv fn path_of(r: gateway.server.Reactor, c: gateway.chat.Chat, endpoint: gateway.endpoint.Endpoint) -> str {
+    let route = c.attempt.route
+    if gateway.drawing.is_ordered(r.routes[route].mapping) { return gateway.drawing.path_of(endpoint.path, c.request, r.routes[route]) }
+    if c.attempt.interacts { gateway.interactions.path_of(endpoint.path) } else { endpoint.path.clone() }
 }
 
 priv fn send(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     ready(mut r, mut c)
     gateway.chat.to(r, mut c, .Upstream)
     let route = c.attempt.route
+    c.attempt.interacts = gateway.interactions.takes(c.request, r.routes[route])
     if gateway.ride.is_alone(r, c, f) && !r.routes[route].mapping.outlives_client {
         cancel(mut r, mut c, f)
         return
@@ -606,11 +619,10 @@ priv fn send(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
     }
     let child_span = gateway.ids.hex_id(mut r.entropy, 8)
     if c.attempt.endpoint.clone() is .Some(endpoint) {
-        let path = if gateway.drawing.is_ordered(r.routes[route].mapping) { gateway.drawing.path_of(endpoint.path, c.request, r.routes[route]) } else { endpoint.path.clone() }
+        let path = path_of(r, c, endpoint)
         gateway.flight.begin_call(mut r, f, "POST", "${if endpoint.secure { "https" } else { "http" }}://${endpoint.authority}$path", child_span)
     }
     let with = outgoing(r, c)
-    let draws = gateway.drawing.is_ordered(r.routes[route].mapping)
     let form = write_body(mut r, mut c, with)
     gateway.raw_log.keep_sent(r, mut c, form is .Some(_))
     c.attempt.most_tokens = if form is .None && gateway.search.needs_proof(c.request, r.routes[route].mapping.search) { gateway.search.most_tokens(r.scratch) } else { .None }
@@ -621,7 +633,7 @@ priv fn send(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
             tx.push_str(if endpoint.secure { "https://" } else { "http://" })
             tx.push_str(endpoint.authority)
         }
-        if draws { tx.push_str(gateway.drawing.path_of(endpoint.path, c.request, r.routes[route])) } else { tx.push_str(endpoint.path) }
+        tx.push_str(path_of(r, c, endpoint))
         tx.push_str(" HTTP/1.1\r\nhost: ")
         tx.push_str(endpoint.authority)
         tx.push_str("\r\nconnection: keep-alive\r\nx-request-id: ")
@@ -764,6 +776,7 @@ pub fn on_head(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, l: u64, 
     // Nobody asked for it, and some compress all the same.
     c.attempt.coders = if gateway.upstream.header(lines, "content-encoding") is .Some(kind) { gateway.desk.coders_of(std.text.from_utf8_lossy(kind)) } else { [] }
     let good = head.status >= 200 && head.status <= 299
+    let is_bodiless = head.status == 204 || head.status == 205
     c.attempt.status = head.status
     if r.flights[f].call is .Some(_) {
         let peer = peer_of(r, c)
@@ -783,6 +796,11 @@ pub fn on_head(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, l: u64, 
             c.attempt.stream.served_tier = c.attempt.tier.clone()
         }
         if !good { c.attempt.lines.push_bytes(lines) }
+        // Without a body there is nothing to translate.
+        if good && c.attempt.interacts && !is_bodiless {
+            let kind: str = if gateway.upstream.header(lines, "content-type") is .Some(value) { std.text.from_utf8_lossy(value) } else { "" }
+            c.attempt.translator = gateway.interactions_answer.Converter.for_type(kind, gateway.ids.uuid(mut r.entropy), r.cfg.stream_buffer())
+        }
         if !good || gateway.drawing.draws(r.routes[c.attempt.route].mapping) { c.attempt.status_text = std.text.from_utf8_lossy(gateway.upstream.reason_phrase(r.links[l].rx, head.head_start)) }
     }
     let codings: Option<str> = if gateway.upstream.header(lines, "content-encoding") is .Some(kind) { gateway.desk.too_many_codings(std.text.from_utf8_lossy(kind)) } else { .None }
@@ -815,7 +833,6 @@ pub fn on_head(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, l: u64, 
         return
     }
     let is_empty = r.links[l].framing is .Empty
-    let is_bodiless = head.status == 204 || head.status == 205
     if good && c.request.stream && (is_empty || is_bodiless) {
         if is_empty { gateway.server.release_link(mut r, l) } else { gateway.server.drop_link(mut r, l) }
         if is_bodiless { failed(mut r, mut c, f, gateway.retry.missing_body()) } else { on_events_end(mut r, mut c, f) }
@@ -950,6 +967,17 @@ priv fn complete(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
         failed(mut r, mut c, f, answer)
         return
     }
+    if c.attempt.translator.is_on() {
+        let is_empty = c.attempt.body.len() == 0
+        match move try gateway.interactions_answer.convert(mut c.attempt.translator, c.attempt.body) {
+            .Ok(answer) => c.attempt.body = answer,
+            .Err(broken) => {
+                let failure = gateway.completion.unread(status, broken.name, broken.message)
+                if is_empty { lose_answer(c, mut failure) }
+                return failed(mut r, mut c, f, move failure)
+            },
+        }
+    }
     if r.routes[route].mapping.wire is .Image {
         read_drawing(mut r, mut c, f)
         return
@@ -1043,15 +1071,32 @@ priv fn on_events_end(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f
     on_events(mut r, mut c, f, true)
 }
 
+/// Turns what has come over the Interactions API in `r.body` into Google's usual events. Answers with what made that impossible.
+priv fn translate(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, last: bool) -> Option<gateway.interactions_answer.Broken> {
+    if !c.attempt.translator.is_on() { return .None }
+    let events = std.bytes.Bytes.with_capacity(r.body.len())
+    let done = try gateway.interactions_answer.feed(mut c.attempt.translator, r.body, mut events)
+    if last && done is .Ok(_) { done = try gateway.interactions_answer.end(mut c.attempt.translator, mut events) }
+    std.mem.swap(mut r.body, mut events)
+    done.err()
+}
+
 /// Turns the provider's events in `r.body` into the client's.
 priv fn on_events(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, last: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if last { gateway.flight.end_call(mut r, f) }
     c.attempt.stream.now_ms = r.now_ms
     r.scratch.clear()
+    let broken = translate(mut r, mut c, last)
     if c.attempt.stream.meets_error(r.body) { c.attempt.stream.excused = .Some(gateway.account_errors.excused(sent_body(r, c, f))) }
     let progress = gateway.stream.feed(mut c.attempt.stream, r.body, mut r.scratch)
     c.attempt.streaming = c.attempt.streaming || (r.body.len() > 0 && c.attempt.stream.is_underway())
-    if last && (progress is .More || progress is .FirstToken) { progress = gateway.stream.end(mut c.attempt.stream, mut r.scratch) }
+    if progress is .More || progress is .FirstToken {
+        if broken is .Some(why) {
+            progress = gateway.stream.throw(mut c.attempt.stream, why.name, why.message, why.code)
+        } else if last {
+            progress = gateway.stream.end(mut c.attempt.stream, mut r.scratch)
+        }
+    }
     if c.attempt.stream.first_token && c.attempt.first_token_ms is .None { c.attempt.first_token_ms = .Some(r.now_ms - c.attempt.called_ms) }
     if c.attempt.stream.reasoning.len() > 0 && c.attempt.first_reasoning_ms is .None {
         c.attempt.first_reasoning_ms = .Some(r.now_ms - c.attempt.called_ms)
@@ -1173,17 +1218,20 @@ pub fn on_broken(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
     } else if !c.request.stream {
         let failure = gateway.failure.unfinished(cause, status)
         if cause is .Said { failure.why = .Some(c.attempt.stream.undecodable.clone()) }
-        // For a chain TypeScript waits for the first byte before it takes the answer for one.
-        if c.chain.is_on() && c.attempt.body.len() == 0 {
-            failure.stage = .Connect
-            failure.status = 0
-        }
+        if c.attempt.body.len() == 0 { lose_answer(c, mut failure) }
         failed(mut r, mut c, f, failure)
     } else if c.attempt.stream.is_held() {
         failed(mut r, mut c, f, gateway.failure.unopened(cause))
     } else {
         break_off(mut r, mut c, f, cause)
     }
+}
+
+/// Not a byte of the answer has come. For a chain TypeScript waits for the first one before it takes the answer for one.
+priv fn lose_answer(c: gateway.chat.Chat, mut failure: gateway.retry.Failed) {
+    if !c.chain.is_on() { return }
+    failure.stage = .Connect
+    failure.status = 0
 }
 
 /// An attempt failed: finds out what comes next, before the attempt is logged.

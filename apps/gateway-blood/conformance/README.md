@@ -34,4 +34,11 @@ npx vitest run --config apps/gateway-blood/conformance/vitest.config.mts [part o
 Use a build without `--dev`: some tests give the gateway a second from its start to its first call.
 
 A test that looks inside the process cannot pass here: one that replaces a module, the clock or the logger, or reads what a
-module remembers. Those are the tests that fail with `CONFORMANCE_TARGET=ts` as well. All others have to pass with Blood.
+module remembers. Those are the tests that fail with `CONFORMANCE_TARGET=ts` as well. All others have to pass with Blood, but
+for those that need a customer's host to exist (`refused-url-message`, "requests a public base URL"): Blood asks DNS for it, not
+the relay.
+
+Settings a test replaces in a module can often come from the database instead. Three tests of `tool-load-routing` need other
+priorities of providers. They pass, for both gateways, with triggers in the database that give every new organization the
+enterprise plan and every new project a row in `routing_config` with `provider_priorities` of `{"azure": 2}`. One request in a
+hundred explores another route in either gateway, unless `EXPLORATION_RATE=0`.

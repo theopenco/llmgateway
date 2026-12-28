@@ -364,7 +364,8 @@ for (let i = 0; i < Number(WILD); i++) {
 	found.push(await listingOf(model, first, places, row));
 }
 
-// KEEP listings for each API, those with something seldom first, and the catalogue as far as they need it.
+// KEEP listings for each API, those with something seldom first, one more that takes tools in the middle of a conversation, and
+// the catalogue as far as they need it.
 const rarity = new Map();
 const signs = ({ provider, model, wanted }) => [
 	provider,
@@ -382,14 +383,25 @@ for (const sign of found.flatMap(signs)) {
 const rank = (one) => Math.min(...signs(one).map((sign) => rarity.get(sign)));
 /** Not one of a model that embeds, speaks or decides, whose requests are written elsewhere. */
 const isChat = ({ wanted }) => wanted.some(({ native }) => native);
+const addsTools = ({ wanted }) =>
+	wanted.some(
+		({ wireTraits }) => wireTraits?.addsTools || wireTraits?.takesInteractions,
+	);
 const kept =
 	KEEP === undefined
 		? found
 		: Object.values(
 				Object.groupBy(found.filter(isChat), ({ wanted }) => wanted[0].wire),
-			).flatMap((list) =>
-				list.toSorted((a, b) => rank(a) - rank(b)).slice(0, Number(KEEP)),
-			);
+			).flatMap((list) => {
+				const first = list.toSorted((a, b) => rank(a) - rank(b));
+				const adding = first.find(addsTools);
+				return [
+					...new Set([
+						...first.slice(0, Number(KEEP)),
+						...(adding ? [adding] : []),
+					]),
+				];
+			});
 const catalogue = JSON.parse(
 	readFileSync(new URL("../../catalogue.json", import.meta.url), "utf8"),
 );

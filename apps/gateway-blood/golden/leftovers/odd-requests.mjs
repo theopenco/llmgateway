@@ -1,4 +1,5 @@
 /** Requests for `odd.mjs`, as texts: some of what is in them does not survive a trip through JavaScript objects. */
+import { named as loads, random as randomLoads } from "../tool-loads.mjs";
 
 const hi = { role: "user", content: "Hi" };
 const bye = { role: "user", content: "Bye" };
@@ -149,6 +150,8 @@ PROPERTIES.push(
 	'{"required":["a"],"properties":null}',
 	'{"required":{"a":1},"properties":{"b":{}}}',
 	'{"default":{"__proto__":1,"2":1,"1":[{"__proto__":null}]},"example":{"type":["null"]}}',
+	'{"contains":{"const":"\\ud83d\\udbf6\\udc00"},"minimum":1,"description":"\\ude00"}',
+	'{"uniqueItems":true,"contains":{"\u{10d800}":"\\ude00"},"maximum":2,"enum":["\\ud83d"]}',
 	'{"__proto__":{"type":"string"},"type":"object"}',
 	'{"__proto__":{"allOf":[{"type":"string"},{"type":"number"}]}}',
 	'{"title":{"type":["null"]},"propertyOrdering":["a"],"nullable":{"type":"x"}}',
@@ -251,7 +254,43 @@ const HASHES = {
 	nothing: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 };
 
+/** Half characters, and the last private ones of Unicode, which stand in for halves in Blood. */
+const HALVES = [
+	...["\u{10d800}", "\ud83d", "\u{10d800}\ud83d", "\ude00\u{10dfff}\udc00"],
+	...["\udbf6\udc01\udbf6", "\u{10d83d}\u{10de00}", "\u{10d800}\u{1f600}"],
+];
+const halved = (half) => {
+	const quoted = JSON.stringify({ [half]: [half, "\u{10dc00}"] });
+	const texts = [half, JSON.stringify(half), [marked(half)], quoted];
+	return [
+		[{ role: "user", content: `a${half}` }, bye],
+		[hi, calls(call("1", quoted)), result("1"), bye],
+		[hi, calls(call("1", `{"a":"${half}"}`)), result("1"), bye],
+		...texts.map((text) => [hi, calls(call("1")), result("1", text), bye]),
+		...[quoted, `{"a":"${half}\\ud800"}`].map((args) => [
+			{ role: "system", content: half },
+			...[calls(call("1", args)), result("1", texts[2]), bye],
+		]),
+		...[
+			[place(0, 1, HASHES.half)],
+			[place(1, 1, HASHES.half)],
+			[place(4, 0, HASHES.nothing)],
+			[{ google_part: { thought: true, text_offset: 1 } }],
+			[{ google_response: { original_text: `${half}O`, text: `${half}abc` } }],
+		].map((list) => [
+			hi,
+			{
+				role: "assistant",
+				content: `${half}abc`,
+				reasoning_details: list.map((more) => google(more)),
+			},
+			bye,
+		]),
+	];
+};
+
 const TALKS = [
+	...HALVES.flatMap(halved),
 	...ARGUMENTS.map((args) => [hi, calls(call("1", args)), result("1"), bye]),
 	...RESULTS.map((content) => [
 		hi,
@@ -357,6 +396,30 @@ const TALKS = [
 	],
 ];
 
+/** Tools that messages add on the way. LOADS says how many of those by chance. */
+const LOADS = [
+	...loads.map(([, request]) => request),
+	...Array.from({ length: Number(process.env.LOADS ?? 90) }, (_, index) =>
+		randomLoads(index, index % 2 === 0 ? undefined : "anthropic"),
+	),
+].map((request) => JSON.stringify(request));
+
+/** A request with its private characters written as clients in Python write them. */
+const escaped = (json) =>
+	json.replace(
+		/[\u{10d800}-\u{10dfff}]/gu,
+		(whole) =>
+			`\\u${whole.charCodeAt(0).toString(16)}\\u${whole.charCodeAt(1).toString(16)}`,
+	);
+
 export const REQUESTS = [
-	...new Set([...FIELDS, ...SCHEMAS, ...TALKS.map((talk) => text(talk))]),
+	...new Set([
+		...FIELDS,
+		...SCHEMAS,
+		...TALKS.map((talk) => text(talk)),
+		...[HALVES[0], HALVES[2]]
+			.flatMap(halved)
+			.map((talk) => escaped(text(talk))),
+		...LOADS,
+	]),
 ];

@@ -144,10 +144,8 @@ const KNOWN_MAPPING = new Set([
 	...["serviceTierRegions", "dataPolicy"],
 	// Read by agent.mjs.
 	"usesPerplexityAgentApi",
-	// Read by anthropic.mjs.
-	"midConversationSystem",
-	// Read by nobody: see "What differs" in the README.
-	"midConversationTools",
+	// Read by anthropic.mjs, the second by google.mjs and routing.mjs as well.
+	...["midConversationSystem", "midConversationTools"],
 	// Read by images.mjs, and by nobody where another API is asked.
 	"imageGenerations",
 ]);

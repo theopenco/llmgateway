@@ -91,7 +91,11 @@ Endpoints that wait for the whole answer of one provider share `door`. `single` 
 The rest is pure and tested on its own:
 
 - What is said to a provider and what it says back: `chat_request` and `chat_body`, `completion`, `stream`,
-  and `responses`, `anthropic`, `google` and `converse` for the other APIs, behind `wire`.
+  and `responses`, `anthropic`, `google` and `converse` for the other APIs, behind `wire`. `tool_loads` says which tools a
+  request adds in the middle of a conversation (`loads_tools`) and which of them a provider takes there, so that its cache of the
+  prompt stays valid. `interactions` writes the address and the body of Google's Interactions API, for callers that send
+  `x-google-interactions: true`, out of a finished `generateContent` body. `interactions_answer` makes the answer of
+  `generateContent` out of what comes back, whole or as a stream.
 - Decisions: `names`, `iam`, `caps`, `scores`, `choose`, `credentials`, `endpoint`, `retry`, `limits`,
   `budget`, `spend`, `costs`, `discounts`, `source`.
 - What a prompt costs whose client left before it was counted: `prompt_usage`, with `prompt_count` and `tokens`, which cuts text into
@@ -135,9 +139,6 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
 
 - Whether accounts without a verified address are held back is looked up every 20 seconds while the setting is off, not with every
   request, so switching it on takes that long to work. Once it is on, changes are seen as fast as in TypeScript.
-- Tools that are added in the middle of a conversation (`loads_tools`, `additional_tools`) are declared up front for every
-  model, and `x-google-interactions` is not looked at. TypeScript adds them in place for GPT, Claude and, with that header, Gemini,
-  so that the provider's cache of the prompt stays valid.
 - The prompts of up to eight canceled requests are counted at the same time. In TypeScript one waits for the other, in both a ninth is guessed
   from its length, so under load a few more are counted here.
 - A video that its provider sends compressed goes out in chunks. TypeScript announces the packed length for the unpacked bytes.
@@ -148,6 +149,8 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
   token every time, not once an hour.
 - Spans go to Google over REST, not gRPC. There are none for opening a socket (`tcp.connect`), and keys and signatures in the query of an address are
   blotted out, which TypeScript sends as they are. A service account's file or the machine's own account pays for them, no other kind of credentials.
+- When the client of a stream with `x-debug: true` leaves in the middle, its log row has the events that were sent. TypeScript goes on to write
+  the counts, the metadata, `canceled` and `[DONE]` to nobody, and logs those as well.
 - Errors in the process log have no stack. Many warnings of endpoints other than chats and messages still have words of their own. `LOG_PRETTY` does nothing: lines are always JSON.
 - Events for PostHog that wait when the process ends are sent. TypeScript has closed its connections by then and loses them.
 - AVIF, TIFF, SVG and JPEG with arithmetic coding or without loss have no hash of their looks (PDQ), as if they were damaged; they
@@ -191,10 +194,14 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
   `finish_reason` of a chat completion is handed on as it is here too.
 - Half a character, which a provider can leave at the end of a cut text, is U+FFFD in the log row, in JSON that
   had to be mended and in what a client is told of an error. The worker makes the same of it when it stores the row.
+- The private characters U+10D800 to U+10DFFF stand for half characters inside the gateway. When a request has one, or half a character,
+  those of the answer can be U+FFFD in its log row.
 - Google gives its tool calls no ids. TypeScript makes them from the clock, so that two calls of one function that
   arrive in the same millisecond of a stream become one in its log and in its estimate of the tokens. Here they stay two.
 - Tool arguments a provider sends in pieces that are numbers are joined, not added up.
 - An answer or an event of a stream that nests deeper than 512 levels ends as a failure.
+- When Google's Interactions API answers a request without `stream` in events all the same, they are translated once all have come. One
+  that is too long is given up then, in TypeScript at once.
 - A guardrail whose pattern looks at a text for about a minute ends the request with 500. In TypeScript the whole process
   stands still until it is done.
 - While DNS does not answer, a provider is called at the addresses it had last. TypeScript fails the attempt.

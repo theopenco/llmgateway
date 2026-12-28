@@ -101,7 +101,8 @@ test "prompts of canceled requests are estimated like TypeScript estimates them"
             let .Some(replied) = item.get("replies") else { fail std.NotFound {} }
             let replies: Vec<Option<str>> = []
             for i in 0..replied.len() { replies.push(if replied.at(i) is .Some(reply) { reply.as_str() } else { .None }) }
-            let messages: str = grown(text(item, "messages"))
+            // A request that holds halves, or what looks like their stand-ins, is read with all of them marked.
+            let messages: str = gateway.halves.mark(grown(text(item, "messages"))).into_str_lossy()
             let body = std.bytes.Bytes.new()
             body.push_str(grown(text(item, "body")))
             let ask = gateway.prompt_usage.Ask { scope: scope_in(item, caching), prompt: prompt_in(item, messages), body, searches: flag(item, "searches"), picture_tokens: if item.get("pictures") is .Some(tokens) { tokens.as_u64() ?? 0 } else { 0 } }

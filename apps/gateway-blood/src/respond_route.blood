@@ -287,15 +287,22 @@ priv fn request_id(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> str ne
     id
 }
 
-/// `forwardedHeaders`. Some go on empty when the client sent none, others mean something by being there.
+/// `forwardedHeaders`.
 priv fn inner_headers(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> Vec<gateway.desk.Header> needs { gateway.desk.Host } {
     let out: Vec<gateway.desk.Header> = [gateway.desk.Header { name: "content-type", value: "application/json" }, gateway.desk.Header { name: "x-request-id", value: request_id(mut d, mut c) }]
-    for name in ["authorization", "x-api-key", "user-agent", "x-source", "http-referer"] {
-        out.push(gateway.desk.Header { name: name.clone(), value: gateway.svc_account.header(c, name) ?? "" })
-    }
     // The chat belongs to the trace of this request.
     out.push(gateway.desk.Header { name: "x-cloud-trace-context", value: "${c.trace_id}/1;o=1" })
     out.append_move(gateway.svc_account.internal_principal_headers(d, c))
+    out.append_move(passed_on(c))
+    out
+}
+
+/// The headers of the client that go on by their names. Some go on empty when it sent none, others mean something by being there.
+pub fn passed_on(c: gateway.desk.Call) -> Vec<gateway.desk.Header> {
+    let out: Vec<gateway.desk.Header> = []
+    for name in ["authorization", "x-api-key", "user-agent", "x-source", "http-referer"] {
+        out.push(gateway.desk.Header { name: name.clone(), value: gateway.svc_account.header(c, name) ?? "" })
+    }
     let seen: Vec<str> = []
     for header in c.headers {
         let name = std.text.ascii_lower_str(header.name)
@@ -303,7 +310,7 @@ priv fn inner_headers(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> Vec
         seen.push(name.clone())
         out.push(gateway.desk.Header { name: name.clone(), value: gateway.svc_account.header(c, name) ?? "" })
     }
-    for name in ["x-no-fallback", "x-no-cache", "x-session-id", "x-session-affinity", "session_id", "session-id", "x-debug"] {
+    for name in ["x-no-fallback", "x-no-cache", "x-google-interactions", "x-session-id", "x-session-affinity", "session_id", "session-id", "x-debug"] {
         // An empty `x-debug` is none.
         if gateway.svc_account.header(c, name) is .Some(value) && (name != "x-debug" || !value.is_empty()) { out.push(gateway.desk.Header { name: name.clone(), value }) }
     }
@@ -317,15 +324,6 @@ priv fn is_on(value: gateway.value.Value, key: str) -> bool { if gateway.value.g
 
 priv fn text_of(value: gateway.value.Value, key: str) -> str { if gateway.value.text_at(value, key) is .Some(found) { found.to_owned() } else { "" } }
 
-/// Changes one field of an object.
-priv fn change(mut object: gateway.value.Value, key: str, move value: gateway.value.Value) {
-    let whole = std.mem.replace(mut object, .Null)
-    if move whole is .Object(fields) {
-        gateway.value.set(mut fields, key.clone(), move value)
-        object = .Object(move fields)
-    }
-}
-
 /// The items before those of the request: of the response it goes on from. None when it was answered, because there is no such response or
 /// it has not ended. Takes over its instructions when the request has none.
 priv fn go_on_from(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_id: str, id: str, mut req: gateway.value.Value) -> Option<Vec<gateway.value.Value>> needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
@@ -337,7 +335,7 @@ priv fn go_on_from(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_i
         invalid(mut d, mut c, "Previous response '$id' has status '${stored.status}'; only a completed or incomplete response can be continued.")
         return .None
     }
-    if text_of(req, "instructions").is_empty() && gateway.value.is_truthy(stored.instructions) { change(mut req, "instructions", stored.instructions.clone()) }
+    if text_of(req, "instructions").is_empty() && gateway.value.is_truthy(stored.instructions) { gateway.respond_request.change(mut req, "instructions", stored.instructions.clone()) }
     let items = stored.input.clone()
     items.append_move(stored.output.clone())
     .Some(items)
@@ -349,8 +347,8 @@ priv fn may_read_history(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, key
     read_access(mut d, mut c)?
 }
 
-priv fn messages_of(items: Vec<gateway.value.Value>, instructions: str) -> Vec<gateway.value.Value> fails { gateway.auth.Refusal } {
-    gateway.respond_request.messages(items, instructions) catch { gateway.respond_request.Refused { message } => fail gateway.auth.Refusal { status: 400, message: message.clone() } }
+priv fn messages_of(items: Vec<gateway.value.Value>, instructions: str, move known: std.BTreeSet<str> = std.BTreeSet.new<str>()) -> Vec<gateway.value.Value> fails { gateway.auth.Refusal } {
+    gateway.respond_request.messages(items, instructions, move known) catch { gateway.respond_request.Refused { message } => fail gateway.auth.Refusal { status: 400, message: message.clone() } }
 }
 
 // ---------------------------------------------------------------------------
@@ -380,7 +378,7 @@ priv fn create(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
     let .Some(who) = payer(mut d, mut c)? else { return }
     let is_refused = if gateway.value.get(req, "store") is .Some(.Bool(on)) { !on } else { false }
     let stores = !is_refused && who.key.session.is_none()
-    change(mut req, "store", .Bool(stores))
+    gateway.respond_request.change(mut req, "store", .Bool(stores))
     if stores && who.keeps_nothing() {
         say(mut d, mut c, 400, "Responses API storage is unavailable while zero data retention is active. Set store to false.", "zdr_storage_conflict")
         return
@@ -425,15 +423,9 @@ priv fn create(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
         all.append_move(move items)
         items = move all
     }
-    let lifted = gateway.respond_tools.lift(move items)
-    if lifted.tools.len() > 0 {
-        let tools = gateway.respond_state.list_at(req, "tools")
-        tools.append_move(lifted.tools.clone())
-        change(mut req, "tools", .List(move tools))
-    }
-    let registry = lifted.registry.clone()
-    let input = lifted.items.clone()
-    let messages = messages_of(input, text_of(req, "instructions"))?
+    let added = gateway.respond_request.add_tools(mut req, items, talk_id is .Some(_))
+    let registry = added.registry.clone()
+    let messages = messages_of(items, text_of(req, "instructions"), std.mem.take(mut added.known))?
     let chat = gateway.respond_request.chat_request(req, move messages)
     let model = gateway.prompts.model_for(mut d, chat, project_id)? ?? text_of(req, "model")
     let id = "resp_${gateway.desk.short_id(mut d, 24)}"
@@ -459,7 +451,7 @@ priv fn create(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
         let queued = gateway.respond_stream.queued(gateway.respond_stream.Stream.new(id.clone(), model.clone(), req, registry.clone(), began_s))
         let stored = gateway.respond_state.Stored {
             id: id.clone(),
-            input: move input,
+            input: move items,
             instructions: gateway.value.or_undefined(gateway.value.get(req, "instructions")),
             model: model.clone(),
             status: "queued",
@@ -477,7 +469,7 @@ priv fn create(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
     }
     let inner = gateway.desk.Inner { origin: "responses", log_id: .Some(id.clone()) }
     let stream: Vec<gateway.respond_stream.Stream> = if streams { [gateway.respond_stream.Stream.new(id.clone(), model.clone(), req, registry.clone(), began_s)] } else { [] }
-    let about = gateway.respond_surface.About { id, model, project_id, req, registry, input, stores, turn }
+    let about = gateway.respond_surface.About { id, model, project_id, req, registry, input: items, stores, turn }
     gateway.desk.ride(mut d, mut c, move headers, move body, move inner, .Responses(gateway.respond_surface.State.new(move about, move stream)))
 }
 

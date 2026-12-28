@@ -117,6 +117,8 @@ priv struct Turn {
 
 priv struct Plan {
     json: std.bytes.Bytes,
+    /// Whether half characters are there as stand-ins.
+    has_halves: bool,
     system: Vec<Block> = [],
     turns: Vec<Turn> = [],
     /// Cache points set so far.
@@ -200,7 +202,7 @@ priv fn has_marked_block(message: std.json.DocNode) -> bool {
 }
 
 /// `has_marked_tool` tells whether the caller put a cache marker on a tool.
-priv fn plan_messages(root: std.json.DocNode, has_marked_tool: bool, traits: Traits, with: gateway.types.Outgoing) -> Plan {
+priv fn plan_messages(root: std.json.DocNode, has_marked_tool: bool, has_halves: bool, traits: Traits, with: gateway.types.Outgoing) -> Plan {
     let system: Vec<Message> = []
     let rest: Vec<Message> = []
     let has_late_system = false
@@ -247,7 +249,7 @@ priv fn plan_messages(root: std.json.DocNode, has_marked_tool: bool, traits: Tra
         cacheable_length: traits.cacheable_length ?? std.u64.MAX
     }
     if marks { count_own(mut pass, talk) }
-    let plan = Plan { json: std.bytes.Bytes.with_capacity(root.raw_bytes().len() + 512) }
+    let plan = Plan { json: std.bytes.Bytes.with_capacity(root.raw_bytes().len() + 512), has_halves }
     plan_system(mut plan, system, pass)
     let results = Turn { role: .User }
     for message in talk {
@@ -386,7 +388,7 @@ priv fn plan_system_text(mut plan: Plan, text: [u8], marker: Marker, has_own: bo
     if gateway.completion.is_blank(text) { return }
     let block = text_block(mut plan, text, false)
     plan.system.push(move block)
-    let set = marker != .None || (!has_own && is_cached(plan, pass, gateway.js.utf16_len(text)))
+    let set = marker != .None || (!has_own && is_cached(plan, pass, gateway.halves.len(text)))
     if set && point(mut plan, pass, if marker != .None { marker } else { pass.marker }) is .Some(made) { plan.system.push(made.clone()) }
 }
 
@@ -394,8 +396,10 @@ priv fn plan_system_text(mut plan: Plan, text: [u8], marker: Marker, has_own: bo
 priv fn plan_result(mut plan: Plan, mut results: Turn, message: Message, mut pass: Pass) {
     let id = text_under(message.node, "tool_call_id")
     let text = std.bytes.Bytes.new()
+    let is_list = false
     if message.node.get("content") is .Some(content) {
-        if content.is_array() { push_parts(mut text, content) } else { text.push_str(text_in(.Some(content))) }
+        is_list = content.is_array()
+        if is_list { push_parts(mut text, content) } else { text.push_str(text_in(.Some(content))) }
     }
     if gateway.completion.is_blank(text) {
         text.clear()
@@ -405,7 +409,7 @@ priv fn plan_result(mut plan: Plan, mut results: Turn, message: Message, mut pas
     plan.json.push_str("{\"toolResult\":{\"toolUseId\":")
     gateway.js.push_str(mut plan.json, id)
     plan.json.push_str(",\"content\":[{\"text\":")
-    gateway.js.push_bytes(mut plan.json, text)
+    if is_list { gateway.halves.push_quoted(mut plan.json, text) } else { gateway.js.push_bytes(mut plan.json, text) }
     plan.json.push_str("}]}}")
     results.blocks.push(Block { kind: .Result, from, to: plan.json.len(), id: move id })
     let marker = if pass.marks { last_marker(message.node) } else { Marker.None }
@@ -541,7 +545,7 @@ priv fn plan_text(mut plan: Plan, mut turn: Turn, text: [u8], reminds: bool, mar
     if gateway.completion.is_blank(text) && !reminds { return }
     turn.blocks.push(text_block(mut plan, text, reminds))
     let set = marker != .None
-    if set { pass.pending -= 1 } else { set = is_cached(plan, pass, gateway.js.utf16_len(text) + (if reminds { REMINDER_LENGTH } else { 0 })) }
+    if set { pass.pending -= 1 } else { set = is_cached(plan, pass, gateway.halves.len(text) + (if reminds { REMINDER_LENGTH } else { 0 })) }
     if set && point(mut plan, pass, if marker != .None { marker } else { pass.marker }) is .Some(made) { turn.blocks.push(made.clone()) }
 }
 
@@ -562,7 +566,7 @@ priv fn plan_call(mut plan: Plan, mut turn: Turn, call: std.json.DocNode) {
         plan.json.push_str("{}")
     } else {
         // What is no object is refused before, see [[gateway.tool_ids.refused_in]].
-        let _ = try gateway.again.push(mut plan.json, arguments)
+        let _ = try gateway.again.push(mut plan.json, arguments, plan.has_halves)
     }
     plan.json.push_str("}}")
     turn.blocks.push(Block { kind: .Call, from, to: plan.json.len(), id: move id })
@@ -641,7 +645,7 @@ pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route
     let doc = std.json.Doc.parse_with(req.messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
     let tools_json: view str = if req.tools is .Some(given) { sent_tools(given) } else { "[]" }
     let tools = std.json.Doc.parse_with(tools_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
-    let plan = plan_messages(doc.root(), has_marked_tool(tools.root()), traits, with)
+    let plan = plan_messages(doc.root(), has_marked_tool(tools.root()), req.has_halves, traits, with)
     let thinking = thinking_for(req, route.mapping, traits)
     out.push_byte('{')
     if plan.system.len() > 0 {

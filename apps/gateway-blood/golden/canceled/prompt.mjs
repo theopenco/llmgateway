@@ -89,6 +89,9 @@ const text = () =>
 		"ünï 😀",
 		"\ud83d half",
 		"tail \ude00",
+		// In Blood these stand in for halves of others.
+		"\u{10d800} private",
+		"\u{10dfff}\ud83d",
 		long(1),
 		long(14),
 		`${long(13)}é`,
@@ -130,7 +133,7 @@ const part = () =>
 		() => ({
 			type: "input_audio",
 			input_audio: { data: pick([base64(200), base64(900)]), format: "wav" },
-			cache_control: maybe(2, () => pick(MARKS)),
+			cache_control: maybe(2, () => pick([...MARKS, long(60)])),
 		}),
 		() => ({
 			type: "file",
@@ -140,7 +143,10 @@ const part = () =>
 const call = (i) => ({
 	id: `call_${i}`,
 	type: "function",
-	function: { name: "look_up", arguments: pick(["{}", '{"q":"é"}', long(30)]) },
+	function: {
+		name: "look_up",
+		arguments: pick(["{}", '{"q":"é"}', '{"q":"\u{10d800}"}', long(30)]),
+	},
 });
 function message(i) {
 	const role = pick(["user", "assistant", "tool", "system"]);
@@ -153,7 +159,7 @@ function message(i) {
 	return {
 		role,
 		content,
-		name: maybe(5, () => "Ann"),
+		name: maybe(5, () => pick(["Ann", "\u{10d800}\ud83d"])),
 		tool_calls:
 			role === "assistant" ? maybe(2, () => [call(i), call(i + 1)]) : undefined,
 		tool_call_id: role === "tool" ? `call_${i}` : undefined,
@@ -180,6 +186,8 @@ const RICH_TOOL = {
 				name: { type: "string", description: "数字" },
 				7: { enum: ["a", 1, null, { b: 2 }] },
 				description: { type: "array", items: { description: "inner" } },
+				cache_control: { type: "string" },
+				prompt_cache_breakpoint: { cache_control: 1 },
 			},
 		},
 	},
@@ -332,6 +340,7 @@ for (let n = 0; n < 210; n++) {
 		[TOOL],
 		[{ ...TOOL, cache_control: MARKS[0] }],
 		[RICH_TOOL, TOOL],
+		[{ ...RICH_TOOL, cache_control: MARKS[0] }],
 	]);
 	const responseFormat = pick(FORMATS);
 	const webSearchTool = pick(SEARCHES);

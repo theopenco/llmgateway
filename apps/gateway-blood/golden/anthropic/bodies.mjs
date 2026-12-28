@@ -10,6 +10,8 @@ import {
 	kindOf,
 	transportOf,
 } from "../../scripts/export/anthropic.mjs";
+import { bare } from "../bare.mjs";
+import { named as loads, random as randomLoads } from "../tool-loads.mjs";
 import { randomRequest, requests } from "./requests.mjs";
 
 const root = new URL("../../../../", import.meta.url).href;
@@ -86,7 +88,11 @@ function betas(transport, request, body) {
 
 const exported = catalogue.models.flatMap((model) =>
 	model.providers
-		.filter((mapping) => mapping.native && mapping.wireTraits?.signer)
+		// A retired one is described too, but the gateway refuses it.
+		.filter(
+			({ native, wireTraits, deactivatedAtMs }) =>
+				native && wireTraits?.signer && !(deactivatedAtMs <= Date.now()),
+		)
 		.map((mapping) => ({ model, mapping })),
 );
 const kinds = new Map();
@@ -207,6 +213,30 @@ for (const entry of chosen) {
 		);
 	}
 }
+// Tools added on the way, where the provider is told of them there. LOADS says how many of those by chance.
+const PROJECTS = [
+	{},
+	{ cacheTtl: "1h" },
+	{ cacheMode: "passthrough" },
+	{ cacheMode: "off" },
+];
+for (const provider of ["anthropic", "azure-anthropic"]) {
+	const adder = [...kinds.values()].find(
+		({ mapping, traits }) =>
+			mapping.providerId === provider && traits.addsTools,
+	);
+	const some = [
+		...loads,
+		...Array.from({ length: Number(process.env.LOADS ?? 40) }, (_, index) => [
+			`random loads ${index}`,
+			randomLoads(5000 + index, provider),
+			PROJECTS[index % PROJECTS.length],
+		]),
+	];
+	for (const item of some.filter(([, request]) => accepts(adder, request))) {
+		kept.push(await record(adder, item));
+	}
+}
 
 /** Long runs are written once. */
 const FILLERS = [
@@ -262,7 +292,7 @@ if (Number(randomCount) > 0) {
 }
 const labelled = new Set([...kinds.values()].map(labelOf));
 write("anthropic-catalogue", {
-	...catalogue,
+	...bare(catalogue),
 	aliases: [],
 	providers: catalogue.providers.filter(({ id }) =>
 		exported.some(({ mapping }) => mapping.providerId === id),

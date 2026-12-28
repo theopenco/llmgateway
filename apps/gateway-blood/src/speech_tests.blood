@@ -105,10 +105,8 @@ priv fn replies_of(value: gateway.value.Value) -> Vec<Reply> fails { std.Malform
 
 /// What the desk would find behind the URL.
 priv fn downloaded(json: gateway.value.Value, reply: Option<view Reply>) -> gateway.speech_answer.Download {
-    let .Some(url) = gateway.speech_answer.audio_url(json) else { return gateway.speech_answer.Download {} }
-    let .Some(found) = reply else {
-        return gateway.speech_answer.Download { error: .Some(if url.starts_with("https") { "User-provided URL points at a private or reserved address" } else { "User-provided URL must use https" }) }
-    }
+    if gateway.speech_answer.audio_url(json) is .None { return gateway.speech_answer.Download {} }
+    let .Some(found) = reply else { return gateway.speech_answer.Download { error: .Some(gateway.refused_url.MESSAGE) } }
     if found.status == 0 { return gateway.speech_answer.Download { error: .Some(std.text.from_utf8_lossy(found.body)) } }
     gateway.speech_answer.downloaded(found.status.to_u16(), found.kind, found.body)
 }

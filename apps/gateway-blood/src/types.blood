@@ -317,7 +317,7 @@ pub struct ChatRequest {
     pub seed: Option<f64> = .None,
     pub verbosity: Option<str> = .None,
     /// `messages_json` without what no provider ever gets, such as an earlier answer that says
-    /// nothing. `None` when all of it is sent.
+    /// nothing. `None` when all of it is sent. Writers leave out `loads_tools`, which stays in both.
     pub history_json: Option<str> = .None,
     /// Whether what is sent ends with an answer to continue.
     pub ends_with_assistant: bool = false,
@@ -379,6 +379,13 @@ pub struct ChatRequest {
     /// Whether a message carries `anthropic_native_blocks` or `tool_result_cache_control`.
     pub has_native_blocks: bool = false,
     pub has_result_markers: bool = false,
+    /// Whether a message carries `loads_tools`, and whether it adds a tool that some provider takes where it stands, see
+    /// [[gateway.tool_loads]].
+    pub has_loads: bool = false,
+    pub loads_tools: bool = false,
+    /// `x-google-interactions: true`: Google may be asked over its Interactions API. And whether that can say all there is.
+    pub wants_interactions: bool = false,
+    pub fits_interactions: bool = false,
     /// Whether an earlier turn has a call without a name. No provider takes one, so `other_turns` are the messages without
     /// them, or with them once [[gateway.chat_request.name_calls]] has put the others in their place.
     pub has_unnamed_calls: bool = false,

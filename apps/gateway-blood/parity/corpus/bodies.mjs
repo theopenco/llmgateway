@@ -206,6 +206,8 @@ for (const [name, body] of [
 	["halves-apart", saying('[{"type":"text","text":"\\ude00 \\ud83d"}]')],
 	["half-user", with_('"user":"u\\ud83d"')],
 	["private-plane", saying('"\u{10d83d}"')],
+	["private-plane-escaped", saying('"\\udbf6\\udc3d"')],
+	["private-plane-and-half", saying('"\u{10d83d} \\ud83d"')],
 	["infinite", with_('"temperature":1e999')],
 	["deep", with_(`"extra":${"[".repeat(250)}${"]".repeat(250)}`)],
 	["deepest", with_(`"extra":${"[".repeat(255)}${"]".repeat(255)}`)],

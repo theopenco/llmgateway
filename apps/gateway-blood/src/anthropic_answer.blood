@@ -342,11 +342,13 @@ priv fn read_usage(usage: std.json.DocNode, streamed: bool) -> gateway.types.Usa
 /// What a stream remembers between events.
 pub struct State {
     /// Thinking whose signature has not come yet.
-    pub thoughts: Vec<OpenThought> = [],
-    pub calls: Vec<OpenCall> = [],
+    thoughts: Vec<OpenThought> = [],
+    /// The calls of tools, and which of them a content block's arguments belong to.
+    calls: Vec<OpenCall> = [],
+    blocks: gateway.places.Places = gateway.places.Places {},
     /// Content blocks that call a tool of the provider's own, and those calls that can be sent back later.
-    pub uses: Vec<u64> = [],
-    pub server_calls: Vec<ServerCall> = [],
+    uses: gateway.places.Places = gateway.places.Places {},
+    server_calls: Vec<ServerCall> = [],
     /// Whether the client got a finish reason.
     pub sent_reason: bool = false,
     /// Whether the stream is for `/v1/messages`, which answers in the same format and so gets every block, where each text
@@ -370,15 +372,17 @@ pub struct OpenThought {
     text: std.bytes.Bytes,
 }
 
-/// What the client is told again with every piece of a call's arguments.
+/// A call whose arguments are coming.
 pub struct OpenCall {
-    index: u64,
+    /// Where it stands among the calls of the stream.
+    place: u64,
+    /// Its id as JSON, empty where the provider sent none.
     id: str,
-    name: str,
 }
 
-/// Content blocks beyond this index are TypeScript's: it logs an empty slot for each one before.
-priv const MAX_BLOCKS: u64 = 4096
+/// How many blocks of thinking may wait for their signature, and how many calls of the provider's own tools are kept to be
+/// sent back. No answer has as many.
+priv const MOST_OPEN: u64 = 512
 
 /// Handles one event of a stream: writes what the client gets for it and counts what it brought.
 pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: std.bytes.Bytes) fails { gateway.completion.Fault } {
@@ -428,7 +432,7 @@ pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: 
     }
     s.unsent_finish_reason = .None
     if s.finish_reason is .Some(_) && !s.anthropic.sent_reason {
-        s.unsent_finish_reason = .Some(client_reason(s.finish_reason, s.anthropic.calls.len() > 0).to_owned())
+        s.unsent_finish_reason = .Some(client_reason(s.finish_reason, gateway.stream.calls_tools(s)).to_owned())
     }
     count(mut s, counts, kind == "message_start")
     count_searches(mut s, event, kind)
@@ -460,7 +464,7 @@ priv fn has_safeguards(event: std.json.DocNode) -> bool {
 }
 
 priv fn is_silent_stream(s: gateway.stream.Stream) -> bool {
-    s.anthropic.calls.len() == 0 && gateway.completion.is_blank(s.content) && gateway.completion.is_blank(s.refusal) && gateway.completion.is_blank(s.reasoning)
+    !gateway.stream.calls_tools(s) && gateway.completion.is_blank(s.content) && gateway.completion.is_blank(s.refusal) && gateway.completion.is_blank(s.reasoning)
 }
 
 /// Appends a chunk up to the opening brace of its delta.
@@ -526,12 +530,13 @@ priv fn start_block(mut s: gateway.stream.Stream, event: std.json.DocNode, count
     let kind = text_at(block, "type")
     if kind == "server_tool_use" {
         let index = block_index(event)?
-        if !s.anthropic.uses.contains(index) { s.anthropic.uses.push(index) }
+        s.anthropic.uses.put("$index", 0)
         let name = text_at(block, "name")
         if is_forwarded(name) {
             let own = std.bytes.Bytes.new()
             gateway.completion.push_value(mut own, block)
             s.anthropic.server_calls.retain({ call => call.index != index })
+            if s.anthropic.server_calls.len() == MOST_OPEN { let _ = try s.anthropic.server_calls.remove(0) }
             s.anthropic.server_calls.push(ServerCall { index, id: text_at(block, "id"), json: own.into_str_lossy(), is_finder: name.starts_with(FINDER), input: std.bytes.Bytes.new() })
         }
         open_chunk(mut json, s, event, false)
@@ -558,33 +563,43 @@ priv fn start_block(mut s: gateway.stream.Stream, event: std.json.DocNode, count
     }
     if kind != "tool_use" { return false }
     let index = block_index(event)?
-    let id = text_at(block, "id")
-    let name = text_at(block, "name")
     if !is_text_or_none(block.get("id")) || !is_text_or_none(block.get("name")) { fail .Unsupported }
+    let id = json_at(block, "id")
+    let name = json_at(block, "name")
+    let call = std.bytes.Bytes.with_capacity(96)
+    if id != "" { call.push_str("\"id\":$id,") }
+    call.push_str("\"type\":\"function\",\"function\":{")
+    if name != "" { call.push_str("\"name\":$name,") }
+    call.push_str("\"arguments\":\"\"}}")
+    let has_id = text_at(block, "id") != ""
+    let block_name = "$index"
+    let begun: Option<u64> = .None
+    if gateway.completion.present(event, "index") is .Some(_) && s.anthropic.blocks.find(block_name) is .Some(at) && s.anthropic.calls[at].id == id { begun = .Some(s.anthropic.calls[at].place) }
     open_chunk(mut json, s, event, false)
     json.push_str("\"tool_calls\":[{\"index\":")
     json.push_u64(index)
-    if block.get("id") is .Some(node) {
-        json.push_str(",\"id\":")
-        gateway.completion.push_value(mut json, node)
-    }
-    json.push_str(",\"type\":\"function\",\"function\":{")
-    if block.get("name") is .Some(node) {
-        json.push_str("\"name\":")
-        gateway.completion.push_value(mut json, node)
-        json.push_byte(',')
-    }
-    json.push_str("\"arguments\":\"\"}}],")
-    if id == "" {
-        // Nobody can tell what follows belongs to it.
-        if name != "" { gateway.stream.add_unnamed_call(mut s, name)? }
+    json.push_byte(',')
+    // Clients append what is repeated, so they are told of a call once.
+    if begun is .Some(_) { json.push_str("\"function\":{\"arguments\":\"\"}}") } else { json.push_bytes(call) }
+    json.push_str("],")
+    if !has_id && text_at(block, "name") == "" {
+        gateway.stream.note_calls(mut s)
         return true
     }
-    gateway.stream.place_call(mut s, index, id, name)?
-    s.anthropic.calls.retain({ call => call.index != index })
-    s.anthropic.calls.push(OpenCall { index, id: move id, name: move name })
+    let logged = std.json.Doc.parse_with("{${std.text.from_utf8_lossy(call)}", gateway.completion.STRICT) catch { std.json.Bad { .. } => fail .Malformed }
+    if has_id && begun is .Some(place) {
+        // In the log the call begins again.
+        gateway.stream.begin_call_again(mut s, place, logged.root())
+        return true
+    }
+    let place = gateway.stream.begin_call(mut s, logged.root())
+    s.anthropic.blocks.put(move block_name, s.anthropic.calls.len())
+    s.anthropic.calls.push(OpenCall { place, id: move id })
     true
 }
+
+/// What is under `key` as JSON, nothing if it is not there.
+priv fn json_at(node: std.json.DocNode, key: str) -> str { if node.get(key) is .Some(value) { gateway.completion.printed(value) } else { "" } }
 
 /// The result of a tool that ran at the provider: the pages of a web search as citations, and what the client may send back
 /// as it is, behind its call.
@@ -679,7 +694,6 @@ priv fn is_text_or_none(node: Option<std.json.DocNode>) -> bool { if node is .So
 priv fn block_index(event: std.json.DocNode) -> u64 fails { gateway.completion.Fault } {
     let .Some(node) = event.get("index") else { fail .Unsupported }
     let .Some(index) = node.as_u64() else { fail .Unsupported }
-    if index > MAX_BLOCKS { fail .Unsupported }
     index
 }
 
@@ -737,10 +751,11 @@ priv fn add_piece(mut s: gateway.stream.Stream, event: std.json.DocNode, counts:
     } else if kind == "input_json_delta" || delta.get("partial_json") is .Some(_) {
         let index = block_index(event)?
         let piece = gateway.completion.present(delta, "partial_json")
-        if s.anthropic.uses.contains(index) {
+        if !s.anthropic.uses.is_empty() && s.anthropic.uses.find("$index") is .Some(_) {
             let .Some(node) = piece else { return }
-            if !(node.as_str_bytes() ?? b"").is_empty() { gateway.stream.note_calls(mut s) }
-            for call in mut s.anthropic.server_calls { if call.index == index { call.input.push_bytes(node.as_str_bytes() ?? b"") } }
+            let input = node.as_str_bytes() ?? b""
+            extend_call(mut s, index, input)
+            for call in mut s.anthropic.server_calls { if call.index == index { call.input.push_bytes(input) } }
             return
         }
         add_arguments(mut s, index, piece, mut json)?
@@ -751,30 +766,23 @@ priv fn add_arguments(mut s: gateway.stream.Stream, index: u64, piece: Option<st
     json.push_str("\"tool_calls\":[{\"index\":")
     json.push_u64(index)
     json.push_str(",\"function\":{\"arguments\":")
-    let has_more = false
+    let arguments: [u8] = b""
     if piece is .Some(node) {
-        let .Some(arguments) = node.as_str_bytes() else { fail .Unsupported }
-        gateway.js.push_bytes(mut json, arguments)
-        gateway.stream.extend_call_at(mut s, index, arguments)
-        has_more = arguments.len() > 0
-    } else {
-        json.push_str("\"\"")
+        let .Some(text) = node.as_str_bytes() else { fail .Unsupported }
+        arguments = text
     }
-    for call in s.anthropic.calls {
-        if !has_more || call.index != index { continue }
-        json.push_str(",\"name\":")
-        gateway.js.push_str(mut json, call.name)
-        json.push_str("},\"id\":")
-        gateway.js.push_str(mut json, call.id)
-        json.push_str(",\"type\":\"function\"}],")
-        return
-    }
+    gateway.js.push_bytes(mut json, arguments)
     json.push_str("}}],")
-    if s.anthropic.calls.len() == 0 {
-        // Arguments of a call that never began. TypeScript logs an empty list for them.
-        let none = std.json.Doc.parse("[]") catch { std.json.Bad { .. } => return }
-        gateway.stream.add_calls(mut s, none.root())?
-    }
+    extend_call(mut s, index, arguments)
+}
+
+/// Logs arguments with the call of their content block. Those of a call that never began leave an empty list in the log, no
+/// arguments leave nothing.
+priv fn extend_call(mut s: gateway.stream.Stream, index: u64, arguments: [u8]) {
+    if arguments.len() == 0 { return }
+    gateway.stream.note_calls(mut s)
+    let .Some(at) = s.anthropic.blocks.find("$index") else { return }
+    gateway.stream.extend_call_at(mut s, s.anthropic.calls[at].place, arguments)
 }
 
 priv fn extend_thought(mut state: State, index: u64, text: [u8]) {
@@ -786,6 +794,7 @@ priv fn extend_thought(mut state: State, index: u64, text: [u8]) {
     }
     let first = std.bytes.Bytes.with_capacity(text.len())
     first.push_bytes(text)
+    if state.thoughts.len() == MOST_OPEN { let _ = try state.thoughts.remove(0) }
     state.thoughts.push(OpenThought { index, text: move first })
 }
 

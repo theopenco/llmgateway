@@ -86,8 +86,10 @@ pub struct Stream {
     pub healing: Option<gateway.heal.Healing> = .None,
     /// Why the stream was refused or failed.
     pub fault: Option<gateway.completion.Fault> = .None,
-    /// What V8 says where TypeScript throws, and the events it was reading then.
+    /// What V8 says where TypeScript throws, the kind of error and its `code`, and the events it was reading then.
     pub thrown: str = "",
+    pub thrown_name: str = "TypeError",
+    pub thrown_code: str = "",
     pub thrown_over: str = "",
     /// Why the bytes could not be unpacked, if that is what ended the stream.
     pub undecodable: str = "",
@@ -199,8 +201,6 @@ priv enum Arguments {
     Json,
     /// The call has no `function` to hold any.
     Homeless,
-    /// There is no call here: a hole in the list, logged as null.
-    Vacant,
 }
 
 /// The UTF-16 length of a text that grows. What was counted once is not read again.
@@ -352,6 +352,24 @@ pub fn Stream.meets_error(s: Stream, chunk: [u8]) -> bool {
 /// `[DONE]` never came.
 pub fn end(mut s: Stream, mut out: std.bytes.Bytes) -> Progress {
     advance(mut s, b"", true, mut out)
+}
+
+/// What the provider sent could not be translated into events: TypeScript throws while it reads on.
+pub fn throw(mut s: Stream, name: str, message: str, code: str) -> Progress {
+    if s.over { return .More }
+    s.over = true
+    if s.is_held() {
+        s.rejection = .Some(gateway.retry.broken_opening(message))
+        s.fault = .Some(.Error)
+        return .Rejected
+    }
+    s.thrown = message.clone()
+    s.thrown_name = name.clone()
+    s.thrown_code = code.clone()
+    s.thrown_over = std.text.from_utf8_lossy(s.pending.view_of()[..prefix_len(s.pending, 5000)])
+    s.fault = .Some(.Thrown)
+    close_texts(mut s)
+    .Failed
 }
 
 priv fn advance(mut s: Stream, chunk: [u8], at_end: bool, mut out: std.bytes.Bytes) -> Progress {
@@ -868,16 +886,6 @@ pub fn add_reasoning(mut s: Stream, text: [u8]) { s.reasoning.push_bytes(text) }
 /// Merges the pieces of tool calls a chunk brings, given as the `tool_calls` list the client gets.
 pub fn add_calls(mut s: Stream, pieces: std.json.DocNode) fails { gateway.completion.Fault } { collect_calls(mut s, pieces)? }
 
-/// Logs a call that came without an id.
-pub fn add_unnamed_call(mut s: Stream, name: str) fails { gateway.completion.Fault } {
-    let json = std.bytes.Bytes.with_capacity(96)
-    json.push_str("[{\"type\":\"function\",\"function\":{\"name\":")
-    gateway.js.push_str(mut json, name)
-    json.push_str(",\"arguments\":\"\"}}]")
-    let doc = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => fail .Malformed }
-    collect_calls(mut s, doc.root())?
-}
-
 /// Writes `json` as the client's next chunk. Text that waits for repair is taken out of it.
 pub fn push_chunk(mut s: Stream, json: [u8], mut out: std.bytes.Bytes) {
     if s.heals {
@@ -902,49 +910,30 @@ pub fn close_chunk(mut s: Stream, mut out: std.bytes.Bytes) { push_id(mut s, mut
 /// `provider/model`, the `model` of every chunk.
 pub fn label_of(s: Stream) -> view str from { s } { s.label }
 
-/// Tool calls a provider may number itself. More than this is no answer.
-priv const MAX_CALLS: u64 = 4096
-
 /// Has the calls logged as an empty list if none follows, for a piece of a call that is no function's.
 pub fn note_calls(mut s: Stream) { s.saw_calls = true }
 
-/// Puts a tool call where Anthropic counts it: by content block, with holes for the blocks that are none.
-pub fn place_call(mut s: Stream, at: u64, id: [u8], name: [u8]) fails { gateway.completion.Fault } {
-    if at >= MAX_CALLS { fail .Unsupported }
+/// Whether the model has called a tool so far.
+pub fn calls_tools(s: Stream) -> bool { s.calls.len() > 0 }
+
+/// Begins a call whose arguments come in pieces, and answers its place, by which [[extend_call_at]] finds it.
+pub fn begin_call(mut s: Stream, call: std.json.DocNode) -> u64 {
     s.saw_calls = true
-    while s.calls.len() <= at {
-        s.calls.push(ToolCall {
-            id: std.bytes.Bytes.new()
-            index: .Absent
-            name: std.bytes.Bytes.new()
-            arguments: std.bytes.Bytes.new()
-            state: .Vacant
-            head: std.bytes.Bytes.new()
-            tail: std.bytes.Bytes.new()
-        })
-    }
-    let head = std.bytes.Bytes.with_capacity(96)
-    head.push_str("{\"id\":")
-    gateway.js.push_bytes(mut head, id)
-    head.push_str(",\"type\":\"function\",\"function\":{\"name\":")
-    gateway.js.push_bytes(mut head, name)
-    head.push_str(",\"arguments\":")
-    s.calls[at] = ToolCall {
-        id: copy_of(id)
-        index: .Absent
-        name: copy_of(name)
-        arguments: std.bytes.Bytes.new()
-        state: .Text
-        head
-        tail: copy_of("},\"_contentBlockIndex\":$at}")
-        born: s.counts
-        grown: s.counts
-    }
+    let begun = begun_call(s, call)
+    s.calls.push(move begun)
+    s.calls.len() - 1
 }
 
-/// Adds to the arguments of a placed call. Nothing happens where there is none.
+/// Begins the call at `at` once more, with nothing of what came for it.
+pub fn begin_call_again(mut s: Stream, at: u64, call: std.json.DocNode) { s.calls[at] = begun_call(s, call) }
+
+priv fn begun_call(s: Stream, call: std.json.DocNode) -> ToolCall {
+    let name: str = if gateway.completion.present(call, "function") is .Some(function) { text_under(function, "name") } else { "" }
+    new_call(call, text_under(call, "id"), .Absent, name, b"", false, s.counts)
+}
+
+/// Adds to the arguments of the call at `at`.
 pub fn extend_call_at(mut s: Stream, at: u64, arguments: [u8]) {
-    if at >= s.calls.len() || s.calls[at].state is .Vacant { return }
     grows(mut s.calls[at], s.counts)
     s.calls[at].arguments.push_bytes(arguments)
 }

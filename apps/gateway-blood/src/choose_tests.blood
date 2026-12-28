@@ -74,7 +74,7 @@ pub fn load_world() -> World needs { std.sys.Fs } fails { std.sys.IoError, std.j
         let nodes = gateway.catalogue.array(item, "providers")?
         let each = nodes.elems()
         while each.next(nodes) is .Some(node) { mappings.push(mapping_of(node)?) }
-        models.push(gateway.types.Model { id: text(item, "id"), name: "", family: "", free: flag(item, "free"), providers: mappings })
+        models.push(gateway.types.Model { id: text(item, "id"), name: "", family: "", free: flag(item, "free"), emits_images: flag(item, "emitsImages"), providers: mappings })
     }
     let providers: Vec<gateway.types.Provider> = []
     for id in texts(root, "providers") { providers.push(gateway.types.Provider { id: id.clone(), name: "" }) }
@@ -135,6 +135,20 @@ priv fn scene_of(case: std.json.DocNode, nothing: std.json.DocNode) -> Scene fai
     let .Some(config) = gateway.scores.Config.for_strategy(optional(case, "strategy") ?? "auto", exploration, true) else { fail Broken {} }
     if text(case, "name").contains("/") { config = gateway.scores.Config { exploration } }
     let now_ms = (count(case, "nowMs") ?? 0).to_i64()
+    let wanted = gateway.choose.Needs {
+        tools: flag(needs, "tools"),
+        tool_choice: if choice == "auto" { "" } else { choice },
+        reasoning_effort: optional(needs, "effort"),
+        response_format: text(needs, "format"),
+        max_tokens: number(needs, "maxTokens"),
+        assistant_prefill: flag(needs, "prefill"),
+    }
+    if case.get("body") is .Some(body) {
+        let .Native(request) = move gateway.chat_request.parse(body.raw_bytes()) else { fail Broken {} }
+        let _ = gateway.search.fold(mut request)
+        gateway.choose.note_places(mut request, text(case, "interactions") == "true")
+        wanted = gateway.choose.Needs.of(request)
+    }
     Scene {
         case,
         nothing,
@@ -145,14 +159,7 @@ priv fn scene_of(case: std.json.DocNode, nothing: std.json.DocNode) -> Scene fai
         },
         now_ms,
         own,
-        needs: gateway.choose.Needs {
-            tools: flag(needs, "tools"),
-            tool_choice: if choice == "auto" { "" } else { choice },
-            reasoning_effort: optional(needs, "effort"),
-            response_format: text(needs, "format"),
-            max_tokens: number(needs, "maxTokens"),
-            assistant_prefill: flag(needs, "prefill"),
-        },
+        needs: wanted,
         ask: gateway.scores.Ask {
             config,
             streaming: flag(case, "stream"),
@@ -366,7 +373,9 @@ priv fn run_pinned(world: World, s: Scene, model: gateway.types.Model, mut pool:
         let others = gateway.choose.other_providers(pool, used)
         if !others.is_empty() {
             let limits = gateway.choose.Limits { available: .Some(s.available(world, others)), locks: s.locks(), context_min: gateway.choose.context_min(pool) }
-            let fit = gateway.choose.cap_alternatives(pool, used, s.needs, limits)
+            let filtered = pool.filtered.clone()
+            let fit = gateway.choose.cap_alternatives(pool, used, s.needs, limits, mut filtered)
+            pool.filtered = filtered
             let free = gateway.choose.unlimited(model, fit, s.peek(model.id, gateway.choose.distinct_providers(model, fit)))
             let preferred = gateway.choose.prefer_own(s.mode, model, free.clone(), s.owners(true))
             let known = s.metrics(model, preferred)?
@@ -466,12 +475,14 @@ priv fn run_open(world: World, s: Scene, model: gateway.types.Model, mut pool: g
     let prepared = gateway.choose.prepare(model, pool.allowed_expanded, locks, .None)
     let ids = gateway.choose.providers_of(model, pool.allowed)
     let limits = gateway.choose.Limits { available: .Some(s.available(world, ids)), locks, context_min: gateway.choose.context_min(pool) }
-    let fit = gateway.choose.eligible(model, pool.mappings, prepared, s.needs, limits, mut left)
-    if fit.is_empty() { return refused(gateway.choose.no_provider(pool, prepared, s.needs, limits, s.mode)) }
+    let needs = s.needs.before_caps()
+    let fit = gateway.choose.eligible(model, pool.mappings, prepared, needs, limits, mut left)
+    if fit.is_empty() { return refused(gateway.choose.no_provider(pool, prepared, needs, limits, s.mode)) }
     let caps = s.peek(model.id, gateway.choose.distinct_providers(model, fit))
     let session = s.pin("session", model.id)
     let session_provider: Option<str> = if session is .Some(pin) { .Some(pin.provider.clone()) } else { .None }
-    let candidates = gateway.choose.below_caps(s.mode, model, fit, caps, session_provider, owners)
+    let open = gateway.choose.keep_in_place(model, gateway.choose.uncapped(model, fit, caps, session_provider), s.needs, mut left)
+    let candidates = gateway.choose.below_caps(s.mode, model, open, caps, session_provider, owners)
     if candidates.is_empty() {
         for peek in caps { if peek.is_enforced() { return rejected(peek.rejection(.None, id, s.no_fallback)) } }
     }
@@ -499,7 +510,7 @@ priv fn run_open(world: World, s: Scene, model: gateway.types.Model, mut pool: g
     }
     let trace = gateway.choose.Trace.of(pool, picked, used, reason, left.filtered)
     trace.flag_limited(caps)
-    trace.demote(model, gateway.choose.passed_over(model, fit, candidates, caps), terms, s.now_ms, true)
+    trace.demote(model, gateway.choose.passed_over(model, open, candidates, caps), terms, s.now_ms, true)
     trace.demote(model, left.demoted, terms, s.now_ms, false)
     let done = finish(s, model, used, trace, .None, false)
     let .Some(mapping) = model.providers.get_view(used) else { return done }
@@ -520,6 +531,7 @@ priv struct Option_ {
     candidates: Vec<u64>,
     left: gateway.choose.Leftovers,
     price: f64,
+    adds_tools: bool,
 }
 
 priv fn run_auto(world: World, s: Scene, pseudo: gateway.types.Model) -> Outcome fails { std.Malformed, std.json.Bad } {
@@ -554,11 +566,13 @@ priv fn run_auto(world: World, s: Scene, pseudo: gateway.types.Model) -> Outcome
                 break
             }
         }
-        let candidates = gateway.choose.prefer_own(s.mode, model, below, s.owners(true))
+        let open = gateway.choose.keep_in_place(model, below, s.needs, mut left)
+        let candidates = gateway.choose.prefer_own(s.mode, model, open, s.owners(true))
         if candidates.is_empty() { continue }
         let price = gateway.choose.auto_price(model, candidates, s.terms(model)?, s.now_ms)
-        if best is .Some(found) && found.price <= price { continue }
-        best = .Some(Option_ { model: i, candidates, left, price })
+        let adds_tools = gateway.choose.add_in_place(model, candidates, s.needs)
+        if best is .Some(found) && (if found.adds_tools == adds_tools { found.price <= price } else { found.adds_tools }) { continue }
+        best = .Some(Option_ { model: i, candidates, left, price, adds_tools })
     }
     let .Some(chosen) = best else {
         if blocked is .Some(outcome) { return outcome.clone() }
@@ -721,6 +735,53 @@ test "names mean what they mean to TypeScript" {
         }
         assert checked > 500
     }
+}
+
+test "deployments that add tools in place are preferred as TypeScript does" {
+    provide { std.sys.Host } {
+        let world = load_world()?
+        let doc = std.json.Doc.parse_bytes(std.sys.Fs.read("testdata/route-places.json")?)?
+        let list = doc.root()
+        let items = list.elems()
+        let narrowed: u64 = 0
+        while items.next(list) is .Some(case) {
+            let .Some(at) = world.catalogue.models.find_index({ model => model.id == text(case, "model") }) else { continue }
+            let needs = gateway.choose.Needs { loads_tools: flag(case, "loadsTools"), interactions: flag(case, "interactions"), reasoning_provider: optional(case, "boundTo") }
+            let left = gateway.choose.Leftovers { demoted: places(case, "demoted") }
+            let kept = gateway.choose.keep_in_place(world.catalogue.models[at], places(case, "list"), needs, mut left)
+            assert kept == places(case, "kept")
+            assert left.demoted == places(case, "rest")
+            let filtered: Vec<str> = []
+            for one in left.filtered { for why in one.why { filtered.push("${one.provider} | cannot add tools mid-conversation in place | ${why.code()}") } }
+            assert filtered == texts(case, "filtered")
+            if !filtered.is_empty() { narrowed += 1 }
+        }
+        assert narrowed > 100
+    }
+}
+
+test "Google's Interactions API is only asked for what it can say" {
+    let cases = [
+        ("", true), (",\"n\":1", true), (",\"n\":2", false), (",\"image_config\":{}", false), (",\"reasoning\":{\"max_tokens\":2000}", false),
+        (",\"tools\":[{\"type\":\"web_search\"}]", false), (",\"tools\":[{\"type\":\"web_search\",\"external_web_access\":false}]", true),
+    ]
+    for (rest, fits) in cases {
+        let body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]$rest}"
+        let .Native(request) = move gateway.chat_request.parse(body) else { fail Broken {} }
+        let _ = gateway.search.fold(mut request)
+        gateway.choose.note_places(mut request, true)
+        assert gateway.choose.Needs.of(request).interactions == fits
+        gateway.choose.note_places(mut request, false)
+        assert !gateway.choose.Needs.of(request).interactions
+    }
+}
+
+priv fn places(node: std.json.DocNode, field: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let .Some(list) = node.get(field) else { return found }
+    let items = list.elems()
+    while items.next(list) is .Some(item) { found.push((item.as_i64() ?? 0).to_u64()) }
+    found
 }
 
 test "conversations have the key TypeScript gives them" {

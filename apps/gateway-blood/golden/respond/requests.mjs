@@ -1,5 +1,5 @@
-// Records the messages and the chat request TypeScript makes of requests to /v1/responses. The middle of the
-// handler is no function of its own, so its compiled text is cut out and run.
+// Records the messages, the chat request and the headers TypeScript makes of requests to /v1/responses. The middle of
+// the handler is no function of its own, so its compiled text is cut out and run.
 import { readFileSync, writeFileSync } from "node:fs";
 
 const { WT, TESTDATA } = process.env;
@@ -11,17 +11,50 @@ const { responsesRequestSchema } = await import(`${dist}/responses/schemas.js`);
 const { getClientSafetyIdentifierParams } = await import(
 	`${dist}/lib/safety-identifier.js`
 );
+const { extractAdditionalTools, toResponsesToolCallItem } = await import(
+	`${dist}/responses/tools/tool-registry.js`
+);
+const { internalPrincipalHeaders } = await import(
+	`${dist}/lib/internal-principal-headers.js`
+);
+const { forwardedCustomHeaders } = await import(
+	`${dist}/chat/tools/extract-custom-headers.js`
+);
 const source = readFileSync(`${dist}/responses/responses.js`, "utf8");
-const start = source.indexOf("    const tools = req.tools\n");
-const end = source.indexOf("    const responseModel = (await resolve", start);
-if (start < 0 || end < 0) {
-	throw new Error("the handler changed: find its middle again");
+function cut(from, to) {
+	const start = source.indexOf(from);
+	const end = source.indexOf(to, start);
+	if (start < 0 || end < 0) {
+		throw new Error(`the handler changed: find "${from}" again`);
+	}
+	return source.slice(start, end);
 }
+const END = "    const responseModel = (await resolve";
 const middle = new Function(
 	"req",
 	"messages",
 	"getClientSafetyIdentifierParams",
-	`${source.slice(start, end)}\nreturn chatRequest;`,
+	`${cut("    const tools = req.tools\n", END)}\nreturn chatRequest;`,
+);
+const handle = new Function(
+	"req",
+	"inputItems",
+	"extractAdditionalTools",
+	"convertResponsesInputToMessages",
+	"getClientSafetyIdentifierParams",
+	`${cut("    const additionalTools = extract", END)}\nreturn { chatRequest, toolRegistry };`,
+);
+const forwardedHeaders = new Function(
+	"resolveRequestId",
+	"internalApiOriginHeaders",
+	"internalPrincipalHeaders",
+	"forwardedCustomHeaders",
+	`${cut("function forwardedHeaders(c)", "async function requestChatCompletion")}\nreturn forwardedHeaders;`,
+)(
+	() => "made",
+	() => ({}),
+	internalPrincipalHeaders,
+	forwardedCustomHeaders,
 );
 const json = (value) => JSON.stringify(value);
 let state = 11;
@@ -31,6 +64,36 @@ const random = (n) => {
 };
 const pick = (list) => list[random(list.length)];
 const base64 = (text) => Buffer.from(text, "latin1").toString("base64");
+
+// --- tools added in the input ---
+const TOOL_NAMES = ["f", "sh", "a", "b", "ns__f", "ü", ""];
+function tree(depth) {
+	const type = pick([
+		"function",
+		"custom",
+		depth > 2 ? "function" : "namespace",
+		"function",
+	]);
+	if (type === "namespace") {
+		return {
+			type,
+			name: pick(["ns", "functions", "a", ""]),
+			tools: Array.from({ length: random(3) }, () => tree(depth + 1)),
+		};
+	}
+	return {
+		type,
+		name: pick(TOOL_NAMES),
+		...pick([{}, { description: "does it" }]),
+		...(type === "function" &&
+			pick([{}, { parameters: { type: "object" } }, { strict: true }])),
+	};
+}
+const added = () => ({
+	type: "additional_tools",
+	...pick([{}, { id: "at_1" }, { role: "developer" }]),
+	tools: Array.from({ length: random(3) }, () => tree(0)),
+});
 
 // --- messages ---
 const signed = {
@@ -114,7 +177,7 @@ const ITEMS = [
 		call_id: "c2",
 		name: "sh",
 		namespace: "ns",
-		input: pick(['say "hi"\n', "\ud83d", undefined]),
+		input: pick(['say "hi"\n', "\ud83d", "\u{10d800}\ude00", undefined]),
 	}),
 	() => ({
 		type: "reasoning",
@@ -137,6 +200,9 @@ const ITEMS = [
 			[PARTS[0], PARTS[7]],
 			[PARTS[0], PARTS[5], PARTS[7], { type: "input_image", file_id: "x" }],
 			[{ type: "input_text", text: "\ud83d" }],
+			// In Blood the first stands in for a half.
+			[{ type: "input_text", text: "\u{10d800}\ud83d" }],
+			[PARTS[5], { type: "note", text: "\ude00\u{10dfff}" }],
 		]),
 	}),
 	() => ({ type: "image_generation_call", result: pick(PICTURES) }),
@@ -176,13 +242,17 @@ const PICTURES = [
 	base64("<svgx>"),
 ];
 const conversions = [];
-const convert = (items, instructions) => {
+const convert = (items, instructions, declared = []) => {
 	let messages = null;
 	let refused = null;
 	const input = json(items);
 	try {
 		messages = json(
-			convertResponsesInputToMessages(JSON.parse(input), instructions),
+			convertResponsesInputToMessages(
+				JSON.parse(input),
+				instructions,
+				new Set(declared),
+			),
 		);
 	} catch (error) {
 		refused = error.message;
@@ -190,6 +260,7 @@ const convert = (items, instructions) => {
 	conversions.push({
 		input,
 		instructions: instructions ?? "",
+		declared,
 		messages,
 		refused,
 	});
@@ -216,6 +287,41 @@ for (let i = 0; i < 220; i++) {
 		Array.from({ length: 2 + random(8) }, () => pick(ITEMS)()),
 		pick([undefined, "", "be kind"]),
 	);
+}
+// Tools added at every place: among calls, between a call and its result, behind a signed text, before anything is said.
+const TURNS = [
+	...ITEMS,
+	...ITEMS.slice(2, 8),
+	() => ({ role: "tool", content: "r", tool_call_id: "c1" }),
+];
+for (let i = 0; i < 250; i++) {
+	convert(
+		Array.from({ length: 2 + random(7) }, () =>
+			random(5) < 2 ? added() : pick(TURNS)(),
+		),
+		pick([undefined, "be kind"]),
+		TOOL_NAMES.filter(() => random(4) === 0),
+	);
+}
+for (const text of ["", "signed"]) {
+	const before = { ...ITEMS[3](), content: text };
+	const call = { type: "function_call", call_id: "c1", name: "f" };
+	const result = { type: "function_call_output", call_id: "c1", output: "r" };
+	const one = {
+		type: "additional_tools",
+		tools: [{ type: "function", name: "a" }],
+	};
+	for (const items of [
+		[before, one, call, result],
+		[before, call, one, result],
+		[before, call, one, call, result, result],
+		[before, call, result, one, result, one],
+		[call, one, before, result],
+		[one, before],
+	]) {
+		convert(items, undefined);
+		convert([{ role: "user", content: "hi" }, ...items], "be kind");
+	}
 }
 
 // --- requests ---
@@ -332,13 +438,128 @@ for (let i = 0; i < 100; i++) {
 	request(body);
 }
 
+// --- requests whose input adds tools ---
+const SAID = [
+	() => ({ role: pick(["user", "developer"]), content: "hi" }),
+	() => ({ type: "message", role: "assistant", content: "yes" }),
+	() => ({
+		type: "function_call",
+		call_id: "c1",
+		name: "f",
+		namespace: pick([undefined, "ns"]),
+		arguments: "{}",
+	}),
+	() => ({ type: "function_call_output", call_id: "c1", output: "r" }),
+	() => ({ type: "reasoning", encrypted_content: "enc", summary: [] }),
+];
+const OWN = [
+	...TOOL_NAMES.map((name) => ({ type: "function", name, strict: false })),
+	{ type: "web_search" },
+	{ type: "custom", name: "sh" },
+];
+const additions = [];
+for (let i = 0; i < 100; i++) {
+	const { data, error } = responsesRequestSchema.safeParse({
+		model: "m",
+		input: Array.from({ length: 1 + random(7) }, () =>
+			random(5) < 2 ? added() : pick(SAID)(),
+		),
+		...pick([{}, { instructions: "be kind" }]),
+		...pick([{}, { conversation: { id: "conv_1" } }, {}]),
+		...pick([
+			{},
+			{ tools: [] },
+			{ tools: OWN.filter(() => random(3) === 0) },
+			{ tools: OWN.filter(() => random(2) === 0) },
+		]),
+	});
+	if (error) {
+		throw error;
+	}
+	const req = json(data);
+	const input = json(data.input);
+	const { chatRequest, toolRegistry } = handle(
+		data,
+		JSON.parse(input),
+		extractAdditionalTools,
+		convertResponsesInputToMessages,
+		getClientSafetyIdentifierParams,
+	);
+	additions.push({
+		req,
+		chat: json(chatRequest),
+		tools: data.tools ? json(data.tools) : null,
+		// How a call of each tool goes back. The whole item is in parts.mjs.
+		calls: [...TOOL_NAMES, "ns__sh", "a__f", "ns__ns__f"].map((flat) => {
+			const item = toResponsesToolCallItem(toolRegistry, { name: flat });
+			return [flat, item.type, item.namespace ?? "", item.name];
+		}),
+	});
+}
+
+// --- headers ---
+const HEADERS = {
+	authorization: ["Bearer k", ""],
+	"x-api-key": ["k"],
+	"user-agent": ["codex/1", ""],
+	"x-source": ["example.com"],
+	"x-debug": ["true", ""],
+	"http-referer": ["https://example.com/"],
+	origin: ["https://example.com", ""],
+	"x-forwarded-for": ["10.0.0.1, 10.0.0.2", ""],
+	"x-no-fallback": ["true", ""],
+	"x-no-cache": ["true", ""],
+	"x-google-interactions": ["true", "", "false", " true ", "TRUE"],
+	"x-session-id": [" s-1 ", ""],
+	"x-session-affinity": ["aff"],
+	session_id: ["under"],
+	"session-id": ["minus"],
+	"x-llmgateway-team": ["blue"],
+	"X-LLMGateway-Thinking-Type": ["enabled"],
+	"x-internal-api-origin": ["forged:responses"],
+	"x-title": ["mine"],
+};
+const headers = [];
+const pass = (given) => {
+	const raw = new Headers(given);
+	const sent = forwardedHeaders({
+		req: {
+			raw: { headers: raw },
+			header: (name) => raw.get(name) ?? undefined,
+		},
+	});
+	headers.push({
+		given,
+		sent: Object.entries(sent)
+			.map(([name, value]) => [name.toLowerCase(), value])
+			.sort(([a], [b]) => (a < b ? -1 : 1)),
+	});
+};
+pass({});
+for (const [name, values] of Object.entries(HEADERS)) {
+	for (const value of values) {
+		pass({ [name]: value });
+	}
+}
+for (let i = 0; i < 30; i++) {
+	pass(
+		Object.fromEntries(
+			Object.entries(HEADERS)
+				.filter(() => random(2) === 0)
+				.map(([name, values]) => [name, pick(values)]),
+		),
+	);
+}
+
 writeFileSync(
 	`${TESTDATA}/respond-requests.json`,
-	`${json({ conversions, requests })}\n`,
+	`${json({ conversions, requests, additions, headers })}\n`,
 );
 console.log("respond requests:", {
 	conversions: conversions.length,
 	refused: conversions.filter((item) => item.refused).length,
 	requests: requests.length,
+	additions: additions.length,
+	headers: headers.length,
 });
 process.exit(0);

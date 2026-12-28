@@ -92,16 +92,23 @@ priv fn all_of(c: gateway.desk.Call, name: str) -> Option<str> {
     found
 }
 
-/// What the inner chat has to know of the request. TypeScript sends some headers empty when the client sent none.
+/// What the inner chat has to know of the request.
 priv fn inner_headers(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, chat: gateway.messages_request.Lowered) -> Vec<gateway.desk.Header> needs { gateway.desk.Host } {
     let request_id = request_id_of(mut d, mut c)
     let out: Vec<gateway.desk.Header> = [gateway.desk.Header { name: "content-type", value: "application/json" }, gateway.desk.Header { name: "x-request-id", value: request_id }]
+    out.append_move(passed_on(c, d.cfg.client_ip_header, chat))
+    out
+}
+
+/// The headers that come from the client. TypeScript sends some empty when there were none, others mean something by being there.
+pub fn passed_on(c: gateway.desk.Call, client_ip_header: str, chat: gateway.messages_request.Lowered) -> Vec<gateway.desk.Header> {
+    let out: Vec<gateway.desk.Header> = []
     for name in ["authorization", "x-api-key", "user-agent", "x-source", "x-debug", "http-referer"] {
         out.push(gateway.desk.Header { name: name.clone(), value: all_of(c, name) ?? "" })
     }
-    for name in [d.cfg.client_ip_header.clone(), "origin", "x-no-fallback", "x-no-cache"] {
-        if name.is_empty() { continue }
-        if all_of(c, name) is .Some(value) && (!value.is_empty() || name.starts_with("x-no-") || name == "origin") { out.push(gateway.desk.Header { name: name.clone(), value }) }
+    if !client_ip_header.is_empty() && all_of(c, client_ip_header) is .Some(ip) && !ip.is_empty() { out.push(gateway.desk.Header { name: client_ip_header.clone(), value: ip }) }
+    for name in ["origin", "x-no-fallback", "x-no-cache", "x-google-interactions"] {
+        if all_of(c, name) is .Some(value) { out.push(gateway.desk.Header { name: name.clone(), value }) }
     }
     let seen: Vec<str> = []
     for header in c.headers {

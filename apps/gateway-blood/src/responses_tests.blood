@@ -82,6 +82,7 @@ test "bodies are TypeScript's byte for byte" {
                 std.test.fail_msg("$name: not native")
                 continue
             }
+            gateway.chat_request.name_calls(mut req)
             let .Some(upstream) = gateway.completion_tests.optional_text(case, "upstream") else {
                 // Nothing was sent: the request is refused.
                 if gateway.responses.refusal(req, route) is .Some(message) {

@@ -26,6 +26,7 @@ parts=(
 	answer
 	anthropic
 	google
+	interactions
 	converse
 	responses
 	respond
@@ -57,6 +58,7 @@ parts=(
 	plans
 	sessions
 	chains
+	gates
 	http
 	unpacker
 )
@@ -327,6 +329,11 @@ voices() {
 	for name in realtime-voices/pricing realtime-voices/sessions realtime-openai/inputs realtime-openai/sessions; do
 		TESTDATA="$TESTDATA" node "$here/$name.mjs"
 	done
+}
+
+interactions() {
+	# Needs the compiled TypeScript alone, and no thinning.
+	TESTDATA="$TESTDATA" node "$here/interactions/generate.mjs"
 }
 
 converse() {

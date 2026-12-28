@@ -17,6 +17,7 @@ import { WORKTREE } from "../lib/stack.mjs";
 import { BLOCKS, setting } from "./safety.mjs";
 import { rated } from "./smart.mjs";
 import { first, good as drawing } from "./drawings.mjs";
+import { GEMINI } from "../lib/loads-seed.mjs";
 
 const { call } = casesWith({ coldOnly: true });
 const [FIRST] = FOUR_PROVIDERS;
@@ -177,6 +178,12 @@ const FEATURES = {
 		},
 	},
 	session: { headers: { "X-Session-Id": "mixed-session" } },
+	// A tool that the last message adds, in place where the provider can.
+	loads: { loads: true },
+	interacts: {
+		model: `google-ai-studio/${GEMINI}`,
+		headers: { "x-google-interactions": "true" },
+	},
 	two: { chatOnly: true, body: { n: 2 } },
 	cached: { warmUp: 1 },
 	bound: {
@@ -340,12 +347,13 @@ const EDIT = {
 	description: "Edit a file",
 	parameters: { type: "object", properties: {} },
 };
+const LATER = { ...EDIT, name: "Later", description: "Do it later" };
 
 /** The conversation in the words of an endpoint. */
 const SURFACES = {
 	chat: {
 		path: "/v1/chat/completions",
-		body: ({ said, shows, sealed, called, tools, searches }) => ({
+		body: ({ said, shows, sealed, called, loads, tools, searches }) => ({
 			messages: [
 				SYSTEM,
 				...(sealed
@@ -394,10 +402,14 @@ const SURFACES = {
 								},
 							]
 						: said,
+					loads_tools: loads ? [LATER.name] : undefined,
 				},
 			],
 			tools: list([
-				...tools.map((tool) => ({ type: "function", function: tool })),
+				...[...tools, ...(loads ? [LATER] : [])].map((tool) => ({
+					type: "function",
+					function: tool,
+				})),
 				...(searches ? [{ type: "web_search" }] : []),
 			]),
 		}),
@@ -438,7 +450,7 @@ const SURFACES = {
 	},
 	responses: {
 		path: "/v1/responses",
-		body: ({ said, shows, tools, searches }) => ({
+		body: ({ said, shows, loads, tools, searches }) => ({
 			instructions: SYSTEM.content,
 			input: [
 				{
@@ -455,6 +467,15 @@ const SURFACES = {
 							: []),
 					],
 				},
+				...(loads
+					? [
+							{
+								type: "additional_tools",
+								role: "developer",
+								tools: [{ type: "function", ...LATER }],
+							},
+						]
+					: []),
 			],
 			tools: list([
 				...tools.map((tool) => ({ type: "function", ...tool })),
@@ -496,6 +517,7 @@ function mix(names, outcome, surface = "chat") {
 			shows: has("shows"),
 			sealed: has("sealed"),
 			called: has("called"),
+			loads: has("loads"),
 			tools: has("tool") || has("called") ? [EDIT] : [],
 			searches: has("searches"),
 		}),

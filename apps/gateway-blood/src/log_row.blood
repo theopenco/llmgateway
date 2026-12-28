@@ -502,7 +502,7 @@ priv fn stored_reason(row: Vec<gateway.value.Field>) -> gateway.value.Value {
     match reason {
         .Null => .Null,
         .Text(text) => .Text(gateway.halves.first_units(text.clone(), MOST_REASON)),
-        other => .Text(gateway.halves.first_units(gateway.value.to_json(other).into_str_lossy(), MOST_REASON)),
+        other => .Text(gateway.halves.first_units(gateway.value.json_text(other), MOST_REASON)),
     }
 }
 
@@ -555,8 +555,8 @@ priv fn shortened(value: gateway.value.Value) -> gateway.value.Value {
     match value {
         .Text(text) => .Text(gateway.halves.first_units(text, MOST_ERROR_TEXT)),
         .List(_) | .Object(_) => {
-            let json = gateway.value.to_json(value).into_str_lossy()
-            if gateway.js.utf16_len(json) > MOST_ERROR_TEXT { .Text(gateway.halves.first_units(json, MOST_ERROR_TEXT)) } else { value.clone() }
+            let json = gateway.value.json_text(value)
+            if gateway.halves.len(json) > MOST_ERROR_TEXT { .Text(gateway.halves.first_units(json, MOST_ERROR_TEXT)) } else { value.clone() }
         },
         _ => value.clone(),
     }

@@ -25,6 +25,8 @@ pub struct Traits {
     pub forced: gateway.chat_request.Forced = gateway.chat_request.Forced {},
     /// Whether another provider speaks Google's API, whose counts a stream shows as they come.
     pub shows_counts: bool = false,
+    /// Whether the deployment can be asked over the Interactions API instead, see [[gateway.interactions]].
+    pub takes_interactions: bool = false,
 }
 
 @derive(Eq)
@@ -86,6 +88,7 @@ pub fn parse_traits(node: std.json.DocNode) -> Traits fails { gateway.catalogue.
         layers_svg: gateway.completion.is_truthy(node.get("layersSvg"))
         forced: gateway.chat_request.parse_forced(node)?
         shows_counts: gateway.completion.is_truthy(node.get("showsCounts"))
+        takes_interactions: gateway.completion.is_truthy(node.get("takesInteractions"))
     }
 }
 
@@ -227,6 +230,15 @@ priv const UNSIGNED: str = "skip_thought_signature_validator"
 
 /// Appends the request body.
 pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {
+    if !gateway.interactions.takes(req, route) { return push_generation(mut out, req, route, with, false) }
+    let body = std.bytes.Bytes.with_capacity(req.messages_json.len() + 1024)
+    push_generation(mut body, req, route, with, true)
+    gateway.interactions.push_body(mut out, body, if with.model == "" { route.mapping.external_id } else { with.model }, req.stream, req.has_halves)
+}
+
+/// Appends the body of `generateContent`. When it `is_marked`, its parts also say what the Interactions API wants to know: the
+/// ids of calls, and the tools that are added behind a part.
+priv fn push_generation(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing, is_marked: bool) {
     let .Some(traits) = route.mapping.google else { return }
     out.push_byte('{')
     let searches = gateway.search.sent(req, route.mapping) is .Some(_)
@@ -237,7 +249,9 @@ pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route
         has_config = push_tool_config(mut out, tools, traits, searches)
     }
     out.push_str("\"contents\":[")
-    push_contents(mut out, history(req), with.signatures, route.provider_id)
+    let in_place = is_marked && gateway.tool_loads.goes_in_place(req, route)
+    let placed: Option<str> = if in_place { .Some(gateway.tool_loads.placed(req, .Google, with)) } else { .None }
+    push_contents(mut out, gateway.tool_loads.either(placed, history(req)), with.signatures, route.provider_id, req.has_halves, is_marked, in_place)
     out.push_str("],")
     if searches && !has_functions { out.push_str("\"tools\":[{\"google_search\":{}}],") }
     // Gemini takes its own tools next to functions only when told so.
@@ -415,27 +429,51 @@ pub fn applied_effort(req: gateway.types.ChatRequest, route: gateway.types.Route
 @derive(Copy, Eq)
 priv enum Turn { None, User, Model }
 
-priv fn push_contents(mut out: std.bytes.Bytes, messages_json: str, signatures: Vec<Signature>, provider: str) {
+priv fn push_contents(mut out: std.bytes.Bytes, messages_json: str, signatures: Vec<Signature>, provider: str, has_halves: bool, is_marked: bool, has_loads: bool) {
     let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
     let root = doc.root()
     let open: Turn = .None
     // Which function each tool call named: a tool's answer only carries the id of its call, and Google wants the
     // name. An id used twice belongs to the later call.
     let called = std.BTreeMap.new<str, str>()
+    let mark: Option<(u64, u64)> = .None
     let messages = root.elems()
     while messages.next(root) is .Some(message) {
         let role = text_under(message, "role")
         if role == "tool" {
-            if open == .User { out.push_byte(',') } else { open_turn(mut out, mut open, .User) }
-            push_tool_result(mut out, message, called, provider)
+            if open != .User {
+                open_turn(mut out, mut open, .User)
+            } else if out.view_of()[out.len() - 1] != '[' {
+                // The message before it may have had no parts.
+                out.push_byte(',')
+            }
+            push_tool_result(mut out, message, called, provider, is_marked)
         } else if role == "assistant" {
-            push_model_turn(mut out, message, signatures, provider, mut called, mut open)
+            push_model_turn(mut out, message, signatures, provider, mut called, mut open, has_halves, is_marked)
         } else {
             open_turn(mut out, mut open, .User)
             push_plain_parts(mut out, message.get("content"), provider, false)
         }
+        if has_loads { mark_loads(mut out, message, open, mut mark) }
     }
     if open != .None { out.push_str("]}") }
+}
+
+/// Notes on the last part so far which tools the message adds. `mark` is where the last such note begins and ends: one on the same
+/// part takes its place.
+priv fn mark_loads(mut out: std.bytes.Bytes, message: std.json.DocNode, open: Turn, mut mark: Option<(u64, u64)>) {
+    let names = gateway.tool_loads.names_in(message)
+    if names.is_empty() || open == .None || out.view_of()[out.len() - 1] != '}' { return }
+    let from = out.len() - 1
+    if mark is .Some((before, end)) && end == out.len() { from = before }
+    out.truncate(from)
+    out.push_str(",\"loadsTools\":[")
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        gateway.js.push_str(mut out, names[i])
+    }
+    out.push_str("]}")
+    mark = .Some((from, out.len()))
 }
 
 priv fn open_turn(mut out: std.bytes.Bytes, mut open: Turn, next: Turn) {
@@ -444,10 +482,12 @@ priv fn open_turn(mut out: std.bytes.Bytes, mut open: Turn, next: Turn) {
     open = next
 }
 
-priv fn push_tool_result(mut out: std.bytes.Bytes, message: std.json.DocNode, called: std.BTreeMap<str, str>, provider: str) {
+priv fn push_tool_result(mut out: std.bytes.Bytes, message: std.json.DocNode, called: std.BTreeMap<str, str>, provider: str, is_marked: bool) {
     let name = text_under(message, "name")
     if called.get_view(text_under(message, "tool_call_id")) is .Some(known) && known != "" { name = known.to_owned() }
-    out.push_str("{\"functionResponse\":{\"name\":")
+    out.push_byte('{')
+    if is_marked { push_call_id(mut out, message.get("tool_call_id")) }
+    out.push_str("\"functionResponse\":{\"name\":")
     gateway.js.push_str(mut out, if name == "" { "unknown_function" } else { name })
     out.push_str(",\"response\":{")
     if message.get("content") is .Some(content) {
@@ -463,6 +503,13 @@ priv fn push_tool_result(mut out: std.bytes.Bytes, message: std.json.DocNode, ca
         out.push_byte(',')
         gateway.contents.push_google_part(mut out, part, provider)
     }
+}
+
+priv fn push_call_id(mut out: std.bytes.Bytes, id: Option<std.json.DocNode>) {
+    if id is .None { return }
+    out.push_str("\"callId\":")
+    push_text(mut out, id)
+    out.push_byte(',')
 }
 
 /// Text parts as they came, without the marks for a provider's cache.
@@ -538,6 +585,8 @@ priv fn push_model_turn(
     provider: str,
     mut called: std.BTreeMap<str, str>,
     mut open: Turn,
+    has_halves: bool,
+    is_marked: bool,
 ) {
     let calls = gateway.completion.present(message, "tool_calls")
     let calls_tools = if calls is .Some(list) { list.len() > 0 } else { false }
@@ -551,7 +600,7 @@ priv fn push_model_turn(
         let parts = turn_parts(message, provider)
         for at in 0..parts.len() {
             if at > 0 { out.push_byte(',') }
-            push_part(mut out, parts[at])
+            push_part(mut out, parts[at], has_halves)
         }
     } else if !calls_tools || says_something(content) {
         push_plain_parts(mut out, content, provider, calls_tools)
@@ -561,7 +610,7 @@ priv fn push_model_turn(
     let items = list.elems()
     while items.next(list) is .Some(call) {
         if out.len() > mark { out.push_byte(',') }
-        push_call(mut out, call, signatures, first_call, mut called)
+        push_call(mut out, call, signatures, first_call, mut called, has_halves, is_marked)
         first_call = false
     }
 }
@@ -569,16 +618,26 @@ priv fn push_model_turn(
 /// Whether a turn that calls tools has text before the calls.
 priv fn says_something(content: Option<std.json.DocNode>) -> bool { if content is .Some(node) { node.len() > 0 } else { false } }
 
-priv fn push_call(mut out: std.bytes.Bytes, call: std.json.DocNode, signatures: Vec<Signature>, is_first: bool, mut called: std.BTreeMap<str, str>) {
+priv fn push_call(
+    mut out: std.bytes.Bytes,
+    call: std.json.DocNode,
+    signatures: Vec<Signature>,
+    is_first: bool,
+    mut called: std.BTreeMap<str, str>,
+    has_halves: bool,
+    is_marked: bool,
+) {
     let id = text_under(call, "id")
     let .Some(function) = call.get("function") else { return }
     let name = text_under(function, "name")
-    out.push_str("{\"functionCall\":{\"name\":")
+    out.push_byte('{')
+    if is_marked { push_call_id(mut out, call.get("id")) }
+    out.push_str("\"functionCall\":{\"name\":")
     gateway.js.push_str(mut out, name)
     out.push_str(",\"args\":")
     let arguments = function.get("arguments")
     let text: [u8] = if arguments is .Some(node) { node.as_str_bytes() ?? b"" } else { b"" }
-    push_arguments(mut out, text)
+    if (try gateway.again.push(mut out, text, has_halves)).is_err() { out.push_str("{}") }
     out.push_byte('}')
     if own_signature(call) is .Some(signature) {
         push_signature(mut out, signature)
@@ -597,9 +656,6 @@ priv fn kept_signature(signatures: Vec<Signature>, id: str) -> Option<view str> 
     for kept in signatures { if kept.call_id == id && kept.value != "" { return .Some(kept.value) } }
     .None
 }
-
-/// The arguments as a value. What is not JSON becomes `{}`.
-priv fn push_arguments(mut out: std.bytes.Bytes, text: [u8]) { if (try gateway.again.push(mut out, text)).is_err() { out.push_str("{}") } }
 
 /// The text under `key`, empty when there is none.
 priv fn text_under(node: std.json.DocNode, key: str) -> str {
@@ -640,13 +696,13 @@ priv struct Place {
     text: str,
 }
 
-priv fn push_part(mut out: std.bytes.Bytes, part: Part) {
+priv fn push_part(mut out: std.bytes.Bytes, part: Part, has_halves: bool) {
     if part.media is .Some(json) { return out.push_str(json) }
     out.push_str("{\"text\":")
     // A signature can cut a character in two.
     let from = out.len()
     gateway.js.push_str(mut out, part.text)
-    gateway.value.settle(mut out, from)
+    if !has_halves { gateway.value.settle(mut out, from) }
     if part.thought { out.push_str(",\"thought\":true") }
     if part.signature is .Some(signature) { push_signature(mut out, signature) }
     out.push_byte('}')

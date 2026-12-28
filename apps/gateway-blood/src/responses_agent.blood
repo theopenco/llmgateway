@@ -44,7 +44,7 @@ pub fn push_agent_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest,
 /// The list of messages without empty texts, which this API refuses, and without messages that say nothing else.
 priv fn push_spoken_input(mut out: std.bytes.Bytes, messages: std.json.DocNode) {
     let input = std.bytes.Bytes.with_capacity(1024)
-    let _ = push_input(mut input, messages, Drawing {})
+    let _ = push_input(mut input, messages, Drawing {}, mut Added {})
     let doc = std.json.Doc.parse_bytes(input) catch { std.json.Bad { .. } => return }
     out.push_byte('[')
     let first = true

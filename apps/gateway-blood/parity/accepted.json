@@ -21,7 +21,7 @@
 		"reason": "The client closes as soon as it has the last event, while the row is written, in both gateways: the slot goes back when that is heard."
 	},
 	{
-		"case": "respond/.*(stream|leaves).*|(mix|strays|outside|shared)/(.*/)?responses.*-stream|defer/v1-responses-stream",
+		"case": "respond/.*(stream|leaves).*|(mix|strays|outside|shared)/(.*/)?responses.*-stream|defer/v1-responses-stream|loads/(responses/.*-stream|(previous|conversation)/.*/anthropic/.*)",
 		"area": "redis",
 		"path": "main place of the slot",
 		"reason": "The stream of a response ends with the last event of the chat made for it, and that chat writes its log row at the same time, in both gateways. TypeScript gives the slot back anywhere from before the spending is counted to after the row, Blood does as well."
@@ -369,20 +369,27 @@
 		"reason": "The one command that begins such work comes from a thread beside the download, so it can be a place earlier or later. It is there once on both sides."
 	},
 	{
-		"case": "rival-auto/who/smart/key_baseless",
+		"case": "rival-auto/who/smart/key_baseless|loads/keys/byok-azure/auto(-said)?(-stream)?",
 		"area": "redis",
 		"path": "main commands",
 		"answered": true,
 		"a": "(mget drizzle:cache:\\S+ drizzle:tables:(discount|provider_routing_settings)\\n?)+",
 		"b": "\\(absent\\)",
-		"reason": "TypeScript looks the discount up for the log's comparison and once more for the ranking. Which of these equal reads become one is chance, as with every request for `smart`; this one leaves no row by which the comparison would know it."
+		"reason": "TypeScript looks the discount and the settings of providers up for the log's comparison and once more for the ranking. Which of these equal reads become one depends on how long the metrics between them take, as with every request for `smart`; these leave no row by which the comparison would know it."
 	},
 	{
-		"case": "looked-into/.*",
+		"case": "(looked-into|loads)/.*",
 		"area": "log",
 		"path": "row\\.(rawResponse|upstreamResponse)\\.details\\.stack",
 		"b": "\\(absent\\)",
 		"reason": "The lines of Node.js where the error came from."
+	},
+	{
+		"case": "loads/leaves/within-debugged/.*",
+		"area": "log",
+		"path": "row\\.rawResponse",
+		"goesOn": true,
+		"reason": "The client is gone. TypeScript goes on to write the counts, the metadata, `canceled` and `[DONE]` to nobody and logs them as well. Blood logs what it has sent."
 	},
 	{
 		"case": "looked-into/long-stream",

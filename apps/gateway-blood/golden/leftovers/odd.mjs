@@ -9,6 +9,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { transportOf } from "../../scripts/export/search.mjs";
+import { bare } from "../bare.mjs";
 import { REQUESTS } from "./odd-requests.mjs";
 
 const dist = async (path) =>
@@ -25,6 +26,9 @@ const { completionsRequestSchema } = await dist(
 const { foldAssistantRefusals } = await dist(
 	"apps/gateway/dist/chat/tools/fold-assistant-refusals.js",
 );
+const { clampTemperature } = await dist(
+	"apps/gateway/dist/chat/tools/clamp-temperature.js",
+);
 const { logger } = await dist("packages/logger/dist/index.js");
 logger.warn = () => {};
 logger.debug = () => {};
@@ -32,7 +36,7 @@ logger.debug = () => {};
 const catalogue = JSON.parse(readFileSync(process.env.CATALOGUE, "utf8"));
 
 /** The body `chat.ts` has written for a request, over the Responses API or as the mapping's own transport has it. */
-async function bodyOf(model, mapping, asked, overResponses) {
+async function bodyOf(model, mapping, asked, overResponses, dropped) {
 	const request = completionsRequestSchema.parse({ model: model.id, ...asked });
 	return await prepareRequestBody(
 		transportOf(mapping, false),
@@ -41,7 +45,11 @@ async function bodyOf(model, mapping, asked, overResponses) {
 		mapping.externalId,
 		foldAssistantRefusals(request.messages),
 		request.stream === true,
-		...[undefined, request.max_tokens, undefined, undefined, undefined],
+		...[
+			clampTemperature(undefined, mapping.providerId, mapping),
+			dropped.includes("max_tokens") ? undefined : request.max_tokens,
+			...[undefined, undefined, undefined],
+		],
 		request.response_format,
 		request.tools,
 		request.tool_choice,
@@ -88,6 +96,10 @@ function kindOf(mapping, way) {
 const chosen = new Map();
 for (const model of catalogue.models) {
 	for (const mapping of model.providers) {
+		// Nobody is sent to one that is retired.
+		if (mapping.deactivatedAtMs <= Date.now()) {
+			continue;
+		}
 		for (const name of ["plain", "elsewhere"]) {
 			const way = name === "plain" ? mapping : mapping[name];
 			if (!mapping.native || !way?.native || !way.wireTraits) {
@@ -131,7 +143,10 @@ for (const { model, mapping, way, name } of chosen.values()) {
 	for (const text of REQUESTS) {
 		const asked = JSON.parse(text);
 		try {
-			const body = await bodyOf(source, own, asked, way.wire === "responses");
+			const body = await bodyOf(
+				...[source, own, asked, way.wire === "responses"],
+				mapping.droppedParameters,
+			);
 			const json = JSON.stringify(body);
 			sent.push(json);
 			bodies.push(createHash("sha256").update(json).digest("hex").slice(0, 6));
@@ -179,7 +194,7 @@ const usedRefusals = new Set(
 	),
 );
 const kept = {
-	...catalogue,
+	...bare(catalogue),
 	models: catalogue.models
 		.filter(({ id }) => names.has(id))
 		.map((model) => ({
@@ -194,12 +209,6 @@ for (const found of cases) {
 	found.at = kept.models
 		.find(({ id }) => id === found.model)
 		.providers.indexOf(providers[found.at]);
-}
-for (const part of [
-	...["keepMore", "moderation", "engines", "guardrails", "gates", "listing"],
-	...["imageEndpoints", "moderations", "searches", "pages", "mcp", "smart"],
-]) {
-	delete kept[part];
 }
 const { TESTDATA, FULL } = process.env;
 writeFileSync(join(TESTDATA, "odd-catalogue.json"), JSON.stringify(kept));
