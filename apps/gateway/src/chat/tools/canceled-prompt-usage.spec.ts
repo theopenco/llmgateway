@@ -801,6 +801,19 @@ describe("canceled prompt usage", () => {
 		}
 	});
 
+	test("free cached input does not make a canceled request free", async () => {
+		const scope = { ...implicit, mapping: mapping({ cachedInputPrice: "0" }) };
+		await estimate(scope, [user(5000)]);
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		const repeat = { cachedTokens: least(5000) - 1, cacheWriteTokens: 0 };
+		expect(await estimate(scope, [user(5000)])).toMatchObject(repeat);
+		vi.spyOn(redisClient, "pipeline").mockImplementationOnce(() => {
+			throw new Error("redis down");
+		});
+		expect(await estimate(scope, [user(5000)])).toMatchObject(repeat);
+		vi.restoreAllMocks();
+	});
+
 	test("an entry is renewed when the provider reads its cache again", async () => {
 		const opening = [user(5000)];
 		await remember(openai, opening, usage(5000, 0, 4990));

@@ -676,7 +676,12 @@ export async function estimateCanceledPromptUsage(
 		cacheWriteTokens: number,
 	) => ({
 		promptTokens,
-		cachedTokens,
+		// Free cached input must not make the request free. Providers never read
+		// the very end of a prompt from their cache either.
+		cachedTokens:
+			Number(scope.mapping?.cachedInputPrice) === 0
+				? Math.min(cachedTokens, promptTokens - 1)
+				: cachedTokens,
 		cacheWriteTokens,
 		cacheWrite1hTokens: written?.oneHour ? cacheWriteTokens : 0,
 	});
