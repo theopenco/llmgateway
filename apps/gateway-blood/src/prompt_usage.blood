@@ -1,6 +1,7 @@
 /// What the prompt of a request costs whose client left before the provider had counted it. After every turn its counts
 /// are kept in Redis, two numbers under a key made of a digest of the prompt. A later turn that is canceled finds them: what
-/// that turn left in the provider's cache is read again, the rest is new. Mirrors `canceled-prompt-usage.ts`.
+/// that turn left in the provider's cache is read again, the rest is new. Whatever the provider may still have in its cache
+/// is priced as read from there. Mirrors `canceled-prompt-usage.ts`.
 namespace gateway.prompt_usage
 
 /// What the catalogue says about the cache a deployment keeps of prompts.
@@ -9,6 +10,8 @@ pub struct Caching {
     /// Whether there is a price for writing to it, and one for reading from it.
     pub is_write_priced: bool = false,
     pub is_read_priced: bool = false,
+    /// The price for reading is zero.
+    pub is_read_free: bool = false,
     /// The tokens a prompt needs to be kept.
     pub least: u64 = 1024,
     /// Its API keeps only what a request marks (`MARKED_CACHE_PROVIDERS`), always or once a request marks anything.
@@ -22,12 +25,16 @@ pub fn parse_caching(node: std.json.DocNode) -> Caching fails { gateway.catalogu
     Caching {
         is_write_priced: gateway.completion.is_truthy(node.get("writePriced")),
         is_read_priced: gateway.completion.is_truthy(node.get("readPriced")),
+        is_read_free: gateway.completion.is_truthy(node.get("readFree")),
         least: gateway.catalogue.optional_count(node, "least")? ?? 1024,
         keeps_marked: gateway.completion.is_truthy(node.get("keepsMarked")),
         keeps_marked_if_any: gateway.completion.is_truthy(node.get("keepsMarkedIfAny")),
         prices_pictures: gateway.completion.is_truthy(node.get("pricesPictures")),
     }
 }
+
+/// `Number(price) === 0`
+pub fn is_free(price: Option<str>) -> bool { if price is .Some(amount) { gateway.js.number_of(amount) == 0.0 } else { false } }
 
 /// Whose cache a prompt is in. Nothing is shared between two of them.
 pub struct Scope {
@@ -70,6 +77,8 @@ pub struct Usage {
 
 priv const PREFIX: str = "prompt_usage:"
 priv const DOMAIN: str = "llmgw:prompt-usage:v1:"
+/// What stands under the key of instructions.
+pub const SENT: str = "0:0"
 /// How long a canceled request waits for Redis.
 priv const RECALL_MS: u64 = 250
 /// So many messages can a turn add before the one before it is not found.
@@ -78,9 +87,21 @@ priv const MOST_NEW: u64 = 64
 priv const LEAST_FOR_RATIO: u64 = 1000
 /// The step in which a model that keeps more than marks adds to its cache.
 priv const STEP: u64 = 1024
-priv const TTL: u64 = 1800
+/// Most providers that keep everything by themselves do so for half an hour, some for longer.
+priv const TTL: u64 = 3600
 priv const MARKED_TTL: u64 = 300
 priv const MARKED_1H_TTL: u64 = 3600
+/// The size of a picture is in the first units of its base64, even behind what a JPEG says of itself.
+priv const HEAD: u64 = 262_144
+/// Providers make larger pictures smaller, down to this length or a longer one.
+priv const LONGEST_EDGE: f64 = 1568.0
+/// What a picture has at most where its size decides, and how many pixels a token stands for: exactly where the model counts
+/// patches of 32 by 32, at least where it counts tiles.
+priv const MOST_FOR_PATCHES: u64 = 1500
+priv const PATCH: f64 = 1024.0
+priv const TILE_PER_TOKEN: f64 = 1900.0
+/// The least that providers count for a picture in low detail.
+priv const LOW_DETAIL: u64 = 70
 
 priv fn Scope.keeps_only_marked(s: Scope) -> bool { (s.caching.keeps_marked && s.caching.is_write_priced) || (s.caching.keeps_marked_if_any && s.is_marked) }
 
@@ -89,6 +110,17 @@ priv fn Scope.counts_writes(s: Scope) -> bool { s.keeps_more || s.keeps_only_mar
 
 /// What a provider that keeps everything by itself holds of a prompt it has read, which it may have read as up to `most`.
 priv fn Scope.kept(s: Scope, prompt: u64, most: u64) -> u64 { if s.caching.is_read_priced && most >= s.caching.least { prompt } else { 0 } }
+
+/// For how many seconds the provider keeps what it has read. `is_hour`: all marks ask for an hour.
+priv fn Scope.ttl(s: Scope, is_hour: bool) -> u64 { if !s.keeps_only_marked() { TTL } else if is_hour { MARKED_1H_TTL } else { MARKED_TTL } }
+
+/// What is billed as written of `tokens` that follow others in the cache.
+priv fn Scope.billed_writes(s: Scope, tokens: u64) -> u64 { if s.keeps_more && tokens < STEP { 0 } else { tokens } }
+
+/// Reading for free must not make a request free. A provider never finds the very end of a prompt in its cache either.
+priv fn Scope.usage(s: Scope, prompt: u64, cached: u64, written: u64, is_hour: bool) -> Usage {
+    Usage { prompt, cached: if s.caching.is_read_free { std.num.min(cached, prompt.saturating_sub(1)) } else { cached }, written, written_1h: if is_hour { written } else { 0 } }
+}
 
 /// Only for what is not worth counting.
 priv fn tokens_of(chars: u64) -> u64 { (chars + 2) / 4 }
@@ -104,6 +136,20 @@ priv struct Boundary {
     chars: u64,
     /// Whether there was nothing but text.
     is_text: bool,
+}
+
+/// What a prompt can have in the provider's cache.
+priv struct Known {
+    /// One for every message.
+    turns: Vec<Boundary> = [],
+    /// The tools and system messages at its start, which conversations share.
+    instructions: Option<Instructions> = .None,
+}
+
+priv struct Instructions {
+    digest: str,
+    /// How many messages are among them.
+    messages: u64,
 }
 
 /// Longer texts are hashed as they are, and only their length is in the JSON.
@@ -377,8 +423,11 @@ priv fn tools_json(offered: gateway.value.Value) -> str {
     gateway.value.to_json(.List(move tools)).into_str_lossy()
 }
 
-/// One boundary for every message. `offered` and `messages` are those of the prompt.
-priv fn boundaries(prompt: Prompt, offered: gateway.value.Value, messages: gateway.value.Value) -> Vec<Boundary> {
+/// Whether a message of a prompt or of a body tells the model how to behave.
+priv fn instructs(message: gateway.value.Value) -> bool { gateway.value.says(message, "role", "system") || gateway.value.says(message, "role", "developer") }
+
+/// `offered` and `messages` are those of the prompt.
+priv fn boundaries(prompt: Prompt, offered: gateway.value.Value, messages: gateway.value.Value) -> Known {
     let tools = tools_json(offered)
     // Plain text is what a provider answers in anyway.
     let format = read(prompt.format)
@@ -390,51 +439,74 @@ priv fn boundaries(prompt: Prompt, offered: gateway.value.Value, messages: gatew
     let digest = std.enc.hex_32(hash.finish())
     let chars = gateway.js.utf16_len(tools)
     let is_text = true
-    let found: Vec<Boundary> = []
+    let known = Known { instructions: if tools.is_empty() { .None } else { .Some(Instructions { digest: digest.clone(), messages: 0 }) } }
     if messages is .List(items) {
+        let still_instructs = true
         for message in items {
             digest = digest_of(digest, message)
             let (own, is_own_text) = measure(message)
             chars += own
             is_text = is_text && is_own_text
-            found.push(Boundary { digest: digest.clone(), chars, is_text })
+            known.turns.push(Boundary { digest: digest.clone(), chars, is_text })
+            still_instructs = still_instructs && instructs(message)
+            if still_instructs { known.instructions = .Some(Instructions { digest: digest.clone(), messages: known.turns.len() }) }
         }
     }
-    found
+    known
 }
 
 priv fn push_or_null(mut list: Vec<gateway.value.Value>, value: Option<str>) { list.push(if value is .Some(text) { .Text(text.clone()) } else { .Null }) }
 
-priv fn Scope.owner(s: Scope) -> str {
+/// `session_id` is none for what sessions share.
+priv fn Scope.owner(s: Scope, session_id: Option<str>) -> str {
     let owner: Vec<gateway.value.Value> = [.Text(s.organization_id.clone())]
     push_or_null(mut owner, s.provider_key_id)
-    push_or_null(mut owner, s.session_id)
+    push_or_null(mut owner, session_id)
     owner.push(.Text(s.provider.clone()))
     push_or_null(mut owner, s.location)
     owner.push(.Text(s.model.clone()))
     gateway.value.to_json(.List(move owner)).into_str_lossy()
 }
 
-priv fn key_of(s: Scope, owner: str, at: Boundary) -> str { "$PREFIX${std.enc.hex_32(std.crypto.hmac_sha256(s.secret, "$DOMAIN$owner${at.digest}"))}" }
+priv fn key_of(s: Scope, owner: str, digest: str) -> str { "$PREFIX${std.enc.hex_32(std.crypto.hmac_sha256(s.secret, "$DOMAIN$owner$digest"))}" }
 
-/// The command that keeps a turn. An estimate does not replace what a provider has counted.
-priv fn keep(s: Scope, at: Boundary, prompt: u64, covered: u64, is_hour: bool, is_estimate: bool) -> Vec<str> {
-    let ttl = if !s.keeps_only_marked() { TTL } else if is_hour { MARKED_1H_TTL } else { MARKED_TTL }
-    let command: Vec<str> = ["set", key_of(s, s.owner(), at), "$prompt:$covered", "EX", "$ttl"]
-    if is_estimate { command.push("NX") }
-    command
+/// Where it is noted that instructions were sent.
+priv fn shared_key(s: Scope, instructions: Instructions) -> str { key_of(s, s.owner(.None), "instructions:${instructions.digest}") }
+
+/// What an earlier turn left: all of its prompt, and the part of it in the provider's cache.
+@derive(Copy)
+priv struct Turn {
+    prompt: u64,
+    covered: u64,
+    /// It was canceled with a search that nothing had reported, so one that repeats it pays for a search again.
+    searched: bool = false,
 }
 
-/// The command that keeps what a provider has counted for a turn until its cache is gone. `searched`: a search has added
+/// The commands that keep the last turn of a prompt. An estimate does not replace what a provider has counted.
+priv fn keep(s: Scope, known: Known, turn: Turn, ttl: u64, is_estimate: bool) -> Vec<Vec<str>> {
+    let .Some(end) = known.turns.get_view(known.turns.len().saturating_sub(1)) else { return [] }
+    let command: Vec<str> = ["set", key_of(s, s.owner(s.session_id), end.digest), "${turn.prompt}:${turn.covered}${if turn.searched { ":1" } else { "" }}", "EX", "$ttl"]
+    if is_estimate { command.push("NX") }
+    let commands: Vec<Vec<str>> = [command]
+    if turn.covered > 0 && known.instructions is .Some(instructions) {
+        // Only that they were sent. Whoever finds them counts them.
+        let key = shared_key(s, instructions)
+        commands.push(["set", key.clone(), SENT.clone(), "EX", "$ttl", "NX"])
+        commands.push(["expire", key, "$ttl", "GT"])
+    }
+    commands
+}
+
+/// The commands that keep what a provider has counted for a turn until its cache is gone. `searched`: a search has added
 /// text that the next turn does not send.
-pub fn remembered(s: Scope, prompt: Prompt, usage: Usage, searched: bool) -> Option<Vec<str>> {
-    if usage.prompt == 0 { return .None }
-    let turns = boundaries(prompt, read(prompt.tools), read(prompt.messages))
-    let .Some(end) = turns.get_view(turns.len().saturating_sub(1)) else { return .None }
+pub fn remembered(s: Scope, prompt: Prompt, usage: Usage, searched: bool) -> Vec<Vec<str>> {
+    if usage.prompt == 0 { return [] }
+    let known = boundaries(prompt, read(prompt.tools), read(prompt.messages))
+    let .Some(end) = known.turns.get_view(known.turns.len().saturating_sub(1)) else { return [] }
     let counted = if searched { std.num.min(usage.prompt, tokens_of(end.chars)) } else { usage.prompt }
     let covered = if s.counts_writes() { usage.cached.saturating_add(usage.written) } else { s.kept(counted, counted) }
     let is_hour = usage.written_1h > 0 && usage.written_1h >= usage.written
-    .Some(keep(s, end, counted, std.num.min(counted, covered), is_hour, counted < usage.prompt))
+    keep(s, known, Turn { prompt: counted, covered: std.num.min(counted, covered) }, s.ttl(is_hour), counted < usage.prompt)
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +518,8 @@ priv struct Written {
     after: gateway.prompt_count.Group = gateway.prompt_count.Group {},
     has_pictures_after: bool = false,
     is_hour: bool = false,
+    /// The tools and system messages are kept by themselves too.
+    keeps_instructions: bool = false,
 }
 
 /// Deeper than this nothing in a body has marks.
@@ -544,16 +618,20 @@ priv fn written_by(s: Scope, body: [u8]) -> Option<Written> {
     let sent: gateway.value.Value = gateway.value.parse(body) catch { std.json.Bad { .. } => return .None }
     if !(sent is .Object(_)) { return .None }
     let is_explicit = if gateway.value.get(sent, "prompt_cache_options") is .Some(options) { gateway.value.says(options, "mode", "explicit") } else { false }
-    if s.keeps_more && !is_explicit { return .Some(Written {}) }
+    if s.keeps_more && !is_explicit { return .Some(Written { keeps_instructions: true }) }
     let items: Vec<gateway.value.Value> = []
     // In the order the provider reads them.
     for key in ["tools", "toolConfig", "system", "instructions"] { push_all(mut items, gateway.value.get(sent, key)) }
+    let instructions = items.len()
     let has_messages = if gateway.value.get(sent, "messages") is .Some(found) { !gateway.value.is_nullish(found) } else { false }
     push_all(mut items, gateway.value.get(sent, if has_messages { "messages" } else { "input" }))
+    while instructions < items.len() && instructs(items[instructions]) { instructions += 1 }
     let marks: Vec<str> = []
-    for item in items { marks_in(item, mut marks, 0) }
+    for item in items[..instructions] { marks_in(item, mut marks, 0) }
+    let keeps_instructions = !marks.is_empty()
+    for item in items[instructions..] { marks_in(item, mut marks, 0) }
     if marks.is_empty() { return .None }
-    let written = Written { is_hour: marks.all({ ttl => ttl == "1h" }) }
+    let written = Written { is_hour: marks.all({ ttl => ttl == "1h" }), keeps_instructions }
     for item in after_last(items, 0) {
         let json = gateway.value.json_text(outlined(item, "", mut written.after))
         written.has_pictures_after = written.has_pictures_after || names_picture(json)
@@ -609,6 +687,68 @@ pub fn add_tools(value: gateway.value.Value, key: str, mut texts: gateway.prompt
 priv fn allowed(value: gateway.value.Value) -> str { if value is .Text(text) { text.clone() } else { gateway.value.json_text(value) } }
 
 // ---------------------------------------------------------------------------
+// Pictures and files
+// ---------------------------------------------------------------------------
+
+/// How many pixels a provider sees of a picture. None for one that is elsewhere, and for one of an unknown kind.
+priv fn pixels_of(url: str) -> Option<f64> {
+    if !url.starts_with("data:") { return .None }
+    // `/^data:[^,]{1,300};base64,/`
+    let bytes: [u8] = url
+    let comma = std.bytes.find_byte(bytes, 5, bytes.len(), ',')
+    let ending: [u8] = b";base64"
+    if comma == bytes.len() || !std.bytes.ends_with(bytes[5..comma], ending) { return .None }
+    let length = gateway.halves.len(bytes[5..(comma - ending.len())])
+    if length == 0 || length > 300 { return .None }
+    let data = bytes[(comma + 1)..]
+    let head = if data.len() <= HEAD {
+        gateway.js.from_base64(data)
+    } else if std.bytes.is_ascii(data[..HEAD]) {
+        gateway.js.from_base64(data[..HEAD])
+    } else {
+        gateway.js.from_base64(gateway.halves.first_units(url[(comma + 1)..].clone(), HEAD))
+    }
+    let info = gateway.image_info.read(head)?
+    let (width, height) = (info.width.to_f64(), info.height.to_f64())
+    let scale = LONGEST_EDGE / (if width > height { width } else { height })
+    if scale > 1.0 { scale = 1.0 }
+    .Some(width * height * scale * scale)
+}
+
+/// The tokens of the pictures in messages, at most what the provider counts where their size is known. Any other counts for
+/// `unknown`.
+priv fn picture_tokens(ask: Ask, messages: [gateway.value.Value], unknown: u64) -> u64 {
+    // Models can price them apart from the prompt.
+    if ask.scope.caching.prices_pictures { return 0 }
+    let has_patches = ask.scope.keeps_more || ask.scope.model.starts_with("claude-")
+    let tokens: u64 = 0
+    for message in messages {
+        let .Some(.List(parts)) = gateway.value.get(message, "content") else { continue }
+        for part in parts {
+            if !gateway.value.says(part, "type", "image_url") { continue }
+            let .Some(picture) = gateway.value.get(part, "image_url") else { continue }
+            let counted = match pixels_of(gateway.value.text_at(picture, "url") ?? "") {
+                .None => unknown,
+                .Some(pixels) => if has_patches { std.num.min(MOST_FOR_PATCHES, (pixels / PATCH).floor().to_u64()) } else { std.num.min(ask.per_picture, (pixels / TILE_PER_TOKEN).floor().to_u64()) },
+            }
+            tokens = tokens.saturating_add(if gateway.value.says(picture, "detail", "low") { std.num.min(LOW_DETAIL, counted) } else { counted })
+        }
+    }
+    tokens
+}
+
+/// Those of recordings and documents, of which nothing better is known.
+priv fn file_tokens(ask: Ask, messages: [gateway.value.Value]) -> u64 {
+    if ask.scope.caching.prices_pictures { return 0 }
+    let files: u64 = 0
+    for message in messages {
+        let .Some(.List(parts)) = gateway.value.get(message, "content") else { continue }
+        for part in parts { if gateway.value.says(part, "type", "input_audio") || gateway.value.says(part, "type", "file") { files += 1 } }
+    }
+    files.saturating_mul(gateway.chat_request.TOKENS_PER_PART)
+}
+
+// ---------------------------------------------------------------------------
 // The estimate
 // ---------------------------------------------------------------------------
 
@@ -618,109 +758,129 @@ pub struct Ask {
     pub prompt: Prompt,
     /// What the provider was sent, if [[Scope.wants_body]].
     pub body: std.bytes.Bytes,
-    /// A repeat pays for its search again, so it must not find this one.
+    /// It pays for a search that no provider has reported.
     pub searches: bool,
-    /// The tokens of the pictures and files in the prompt.
-    pub picture_tokens: u64,
+    /// What the model usually counts for a picture.
+    pub per_picture: u64,
 }
 
 pub struct Estimate {
     pub usage: Usage,
-    /// An earlier turn of the conversation was found.
+    /// The conversation has an earlier turn that shows what it costs without a search, or may have one.
     pub continues: bool = false,
-    /// Keeps this turn, since the provider has read it.
-    pub command: Option<Vec<str>> = .None,
+    /// Keep this turn, since the provider has read it, and what it has found in its cache for longer.
+    pub commands: Vec<Vec<str>> = [],
+}
+
+/// What is known of a prompt that the provider may have in its cache.
+@derive(Copy)
+priv enum Recalled {
+    /// The longest earlier turn, and how many messages are behind it.
+    Earlier(Turn, u64),
+    /// Another conversation had the same instructions.
+    Instructions,
+    Nothing,
+    /// Redis has failed or was too slow, so there may have been an earlier turn.
+    Unknown,
 }
 
 priv fn count_at(counts: Vec<gateway.prompt_count.Count>, index: u64) -> gateway.prompt_count.Count { if counts.get_view(index) is .Some(found) { found.to_owned() } else { gateway.prompt_count.Count {} } }
-
-/// What an earlier turn left: all of its prompt, and the part of it in the provider's cache.
-@derive(Copy)
-priv struct Turn {
-    prompt: u64,
-    covered: u64,
-}
 
 priv fn count_of(digits: str) -> Option<u64> {
     if digits.is_empty() || !std.bytes.of_str(digits).all({ b => b >= '0' && b <= '9' }) { return .None }
     (try std.num.parse_u64(digits)).ok()
 }
 
-/// `/^(\d+):(\d+)$/`
+/// `/^(\d+):(\d+)(:1)?$/`
 priv fn turn_of(text: str) -> Option<Turn> {
     let colon = text.find(":") catch { std.NotFound { .. } => return .None }
-    .Some(Turn { prompt: count_of(text[..colon])?, covered: count_of(text[(colon + 1)..])? })
+    let rest = text[(colon + 1)..]
+    let searched = rest.ends_with(":1")
+    .Some(Turn { prompt: count_of(text[..colon])?, covered: count_of(if searched { rest[..(rest.len() - 2)] } else { rest })?, searched })
 }
 
 /// Asks Redis for the longest earlier turn, but not for long, and counts what it does not say.
 pub fn run(mut d: gateway.desk.Desk, ask: Ask) -> Estimate needs { gateway.desk.Host } {
     let seen = look_at(ask)
-    let keys = keys_of(ask.scope, seen.turns)
+    let keys = keys_of(ask.scope, seen.known)
     if keys.len() > 1 {
         let replies: Option<Vec<gateway.desk.Reply>> = try gateway.desk.redis_batch_within(mut d, [keys], RECALL_MS)
-        let values: Vec<Option<str>> = []
-        if replies is .Some(all) && all.get_view(0) is .Some(.List(items)) { for item in items { values.push(item.text()) } }
-        seen.earlier = found_in(values)
+        let values: Option<Vec<Option<str>>> = .None
+        if replies is .Some(all) && all.get_view(0) is .Some(.List(items)) {
+            let found: Vec<Option<str>> = []
+            for item in items { found.push(item.text()) }
+            values = .Some(move found)
+        }
+        seen.recalled = found_in(values, seen.known.asked())
     }
     let counts = gateway.prompt_count.run(d, seen.groups(ask), ask.scope.tokenizer)
     estimate(ask, seen, counts)
 }
 
-/// `mget` for the last turns, the longest first.
-priv fn keys_of(s: Scope, turns: Vec<Boundary>) -> Vec<str> {
+/// How many turns Redis is asked for.
+priv fn Known.asked(known: Known) -> u64 { std.num.min(known.turns.len(), MOST_NEW + 1) }
+
+/// `mget` for the last turns, the longest first, and for the instructions.
+priv fn keys_of(s: Scope, known: Known) -> Vec<str> {
     let command: Vec<str> = ["mget"]
-    let owner = s.owner()
-    let first = turns.len().saturating_sub(MOST_NEW + 1)
-    for i in 0..(turns.len() - first) { command.push(key_of(s, owner, turns[turns.len() - 1 - i])) }
+    if known.turns.is_empty() { return command }
+    let owner = s.owner(s.session_id)
+    for back in 0..known.asked() { command.push(key_of(s, owner, known.turns[known.turns.len() - 1 - back].digest)) }
+    if known.instructions is .Some(instructions) { command.push(shared_key(s, instructions)) }
     command
 }
 
-/// The first turn among the replies, and how many are before it.
-priv fn found_in(values: Vec<Option<str>>) -> Option<(Turn, u64)> {
-    for i in 0..values.len() { if values[i] is .Some(text) && turn_of(text) is .Some(turn) { return .Some((turn, i)) } }
-    .None
+/// The first of the replies that is one. Those behind `turns` are about the instructions.
+priv fn found_in(replies: Option<Vec<Option<str>>>, turns: u64) -> Recalled {
+    let .Some(values) = replies else { return .Unknown }
+    for i in 0..values.len() { if values[i] is .Some(text) && turn_of(text) is .Some(turn) { return if i < turns { .Earlier(turn, i) } else { .Instructions } } }
+    .Nothing
 }
 
-/// For tests: the estimate with these replies from Redis, and the command that asks for them.
-pub fn estimated(ask: Ask, replies: Vec<Option<str>>, table: gateway.tokens.Table) -> (Vec<str>, Estimate) needs { std.sys.Clock } fails { gateway.prompt_count.Late } {
+/// For tests: the estimate with these replies from Redis, none if it fails, and the command that asks for them.
+pub fn estimated(ask: Ask, replies: Option<Vec<Option<str>>>, table: gateway.tokens.Table) -> (Vec<str>, Estimate) needs { std.sys.Clock } fails { gateway.prompt_count.Late } {
     let seen = look_at(ask)
-    if !seen.turns.is_empty() { seen.earlier = found_in(replies) }
+    if !seen.known.turns.is_empty() { seen.recalled = found_in(replies, seen.known.asked()) }
     let counts = gateway.prompt_count.count(table, seen.groups(ask), ask.scope.tokenizer, std.u64.MAX)?
-    (keys_of(ask.scope, seen.turns), estimate(ask, seen, counts))
+    (keys_of(ask.scope, seen.known), estimate(ask, seen, counts))
 }
 
 /// What there is to know of a canceled request before anything is counted.
 priv struct Seen {
     tools: gateway.value.Value,
     messages: Vec<gateway.value.Value>,
-    turns: Vec<Boundary>,
+    known: Known,
     written: Option<Written>,
-    /// An earlier turn, and how many are behind it.
-    earlier: Option<(Turn, u64)> = .None,
+    recalled: Recalled = .Nothing,
 }
 
 priv fn look_at(ask: Ask) -> Seen {
     let tools = read(ask.prompt.tools)
     let messages = read(ask.prompt.messages)
-    let turns = boundaries(ask.prompt, tools, messages)
-    Seen { tools, messages: if move messages is .List(items) { items } else { [] }, turns, written: written_by(ask.scope, ask.body) }
+    let known = boundaries(ask.prompt, tools, messages)
+    Seen { tools, messages: if move messages is .List(items) { items } else { [] }, known, written: written_by(ask.scope, ask.body) }
 }
 
-/// What is counted: the text that is new, what is not written of it, and what was there before if its count is of use.
+/// What is counted: the text that is new, what is not written of it, and what the provider has read before if its count is of
+/// use: the text up to the earlier turn, or the instructions of another conversation.
 priv fn Seen.groups(s: Seen, ask: Ask) -> Vec<gateway.prompt_count.Group> {
     let added = gateway.prompt_count.Group {}
     let before = gateway.prompt_count.Group {}
-    if s.earlier is .Some((_, back)) {
+    let until: Option<u64> = .None
+    if s.recalled is .Earlier(_, back) {
         let next = s.messages.len().saturating_sub(back)
         add_messages(s.messages.view_of()[next..], mut added)
-        let is_text = if s.turns.get_view(next.saturating_sub(1)) is .Some(at) { at.is_text } else { false }
-        if is_text && back > 0 && !(ask.scope.tokenizer is .Published) {
-            add_tools(s.tools, "", mut before)
-            add_messages(s.messages.view_of()[..next], mut before)
-        }
+        let is_text = if s.known.turns.get_view(next.saturating_sub(1)) is .Some(at) { at.is_text } else { false }
+        if is_text && back > 0 && !(ask.scope.tokenizer is .Published) { until = .Some(next) }
     } else {
         add_tools(s.tools, "", mut added)
         add_messages(s.messages, mut added)
+        let are_kept = if s.written is .Some(w) { w.keeps_instructions } else { true }
+        if are_kept && s.recalled is .Instructions && s.known.instructions is .Some(instructions) { until = .Some(instructions.messages) }
+    }
+    if until is .Some(end) {
+        add_tools(s.tools, "", mut before)
+        add_messages(s.messages.view_of()[..end], mut before)
     }
     [added, if s.written is .Some(w) { w.after.clone() } else { gateway.prompt_count.Group {} }, before]
 }
@@ -728,31 +888,33 @@ priv fn Seen.groups(s: Seen, ask: Ask) -> Vec<gateway.prompt_count.Group> {
 /// `counts` are those of [[Seen.groups]].
 priv fn estimate(ask: Ask, seen: Seen, counts: Vec<gateway.prompt_count.Count>) -> Estimate {
     let s: view Scope = ask.scope
+    let least = s.caching.least
     let text = count_at(counts, 0)
     let after = count_at(counts, 1)
     let before = count_at(counts, 2)
     let is_written = seen.written is .Some(_)
     let is_hour = seen.written is .Some(w) && w.is_hour
-    let end = seen.turns.get_view(seen.turns.len().saturating_sub(1))
-    let .Some((turn, _)) = seen.earlier else {
-        // Pictures are a part of the prompt unless the model prices them apart.
-        let pictures = if s.caching.prices_pictures { 0 } else { ask.picture_tokens }
+    let has_pictures_after = seen.written is .Some(w) && w.has_pictures_after
+    let ttl = s.ttl(is_hour)
+    let .Earlier(turn, back) = seen.recalled else {
+        let pictures = picture_tokens(ask, seen.messages, ask.per_picture).saturating_add(file_tokens(ask, seen.messages))
         let prompt = std.num.max(1u64, text.least.saturating_add(pictures))
         let most = text.most.saturating_add(pictures)
-        let kept: u64 = 0
-        let covered = s.kept(prompt, most)
+        let writable: u64 = 0
+        // What the provider may have in its cache once it has read the prompt.
+        let covered: u64 = 0
         if is_written {
-            let left_out = if seen.written is .Some(w) && w.has_pictures_after { pictures } else { 0 }
-            let writable = prompt.saturating_sub(after.least).saturating_sub(left_out)
-            if writable >= s.caching.least { kept = writable }
-            covered = if most.saturating_sub(after.most).saturating_sub(left_out) >= s.caching.least { writable } else { 0 }
-        } else if s.counts_writes() {
-            covered = 0
+            let left_out = if has_pictures_after { pictures } else { 0 }
+            writable = prompt.saturating_sub(after.least).saturating_sub(left_out)
+            if most.saturating_sub(after.most).saturating_sub(left_out) >= least { covered = writable }
+        } else if !s.counts_writes() {
+            covered = s.kept(prompt, most)
         }
-        let command: Option<Vec<str>> = .None
+        let cached = if seen.recalled is .Unknown { covered } else if before.most >= least { std.num.min(covered, before.least) } else { 0 }
+        let added = if writable >= least { writable.saturating_sub(cached) } else { 0 }
+        let usage = s.usage(prompt, cached, if cached > 0 { s.billed_writes(added) } else { added }, is_hour)
         // A repeat finds the prompt in the cache and does not pay for all of it.
-        if !ask.searches && end is .Some(last) { command = .Some(keep(s, last, prompt, covered, is_hour, true)) }
-        return Estimate { usage: Usage { prompt, written: kept, written_1h: if is_hour { kept } else { 0 } }, command }
+        return Estimate { usage, continues: seen.recalled is .Unknown, commands: keep(s, seen.known, Turn { prompt, covered, searched: ask.searches }, ttl, true) }
     }
     // Lowered where the provider has counted less than this for the earlier turn.
     let ratio: f64 = 1.0
@@ -761,20 +923,28 @@ priv fn estimate(ask: Ask, seen: Seen, counts: Vec<gateway.prompt_count.Count>) 
         if ratio < 0.25 { ratio = 0.25 }
         if ratio > 1.0 { ratio = 1.0 }
     }
-    // Pictures that were added are left out: a canceled request must not cost more than one that was not.
-    let added = (text.least.to_f64() * ratio).floor().to_u64()
-    let marked = if is_written { added.saturating_sub((after.least.to_f64() * ratio).ceil().to_u64()) } else { 0 }
+    let next = seen.messages.len().saturating_sub(back)
+    // A canceled request must not cost more than one that was not: a picture of unknown size counts as a small one, and files
+    // are left out.
+    let pictures = picture_tokens(ask, seen.messages.view_of()[next..], LOW_DETAIL)
+    let words = (text.least.to_f64() * ratio).floor().to_u64()
+    let added = words.saturating_add(pictures)
+    let marked_pictures = if is_written && !has_pictures_after { pictures } else { 0 }
+    let marked = if is_written { words.saturating_sub((after.least.to_f64() * ratio).ceil().to_u64()).saturating_add(marked_pictures) } else { 0 }
     // The least counts from the start of the prompt.
-    let writable = if turn.covered.saturating_add(marked) >= s.caching.least { marked } else { 0 }
-    let billed = if s.keeps_more && writable < STEP { 0 } else { writable }
+    let writable = if turn.covered.saturating_add(marked) >= least { marked } else { 0 }
     let prompt = turn.prompt.saturating_add(added)
-    let covered = s.kept(prompt, turn.prompt.saturating_add(text.most))
+    let covered = s.kept(prompt, turn.prompt.saturating_add(text.most).saturating_add(pictures))
     if s.counts_writes() {
         // A cache holds everything before its mark.
-        let may_be_kept = marked > 0 && turn.prompt.saturating_add(text.most).saturating_sub(after.most) >= s.caching.least
+        let may_be_kept = marked > 0 && turn.prompt.saturating_add(text.most).saturating_add(marked_pictures).saturating_sub(after.most) >= least
         covered = if may_be_kept { turn.prompt.saturating_add(marked) } else { turn.covered }
     }
-    let command: Option<Vec<str>> = .None
-    if added > 0 && end is .Some(last) { command = .Some(keep(s, last, prompt, covered, is_hour, true)) }
-    Estimate { usage: Usage { prompt, cached: turn.covered, written: billed, written_1h: if is_hour { billed } else { 0 } }, continues: true, command }
+    // The provider keeps what it reads for longer.
+    let commands: Vec<Vec<str>> = []
+    if seen.known.turns.get_view(next.saturating_sub(1)) is .Some(at) { commands.push(["expire", key_of(s, s.owner(s.session_id), at.digest), "$ttl", "GT"]) }
+    if seen.known.instructions is .Some(instructions) { commands.push(["expire", shared_key(s, instructions), "$ttl", "GT"]) }
+    // It has read what is new as well, so a repeat finds that in the cache.
+    if added > 0 { for command in keep(s, seen.known, Turn { prompt, covered, searched: turn.searched }, ttl, true) { commands.push(command.clone()) } }
+    Estimate { usage: s.usage(prompt, turn.covered, s.billed_writes(writable), is_hour), continues: !turn.searched, commands }
 }

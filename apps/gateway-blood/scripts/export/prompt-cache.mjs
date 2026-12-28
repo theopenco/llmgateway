@@ -27,6 +27,7 @@ export function describe(mapping) {
 	return {
 		writePriced: mapping.cacheWriteInputPrice !== undefined || undefined,
 		readPriced: mapping.cachedInputPrice !== undefined || undefined,
+		readFree: Number(mapping.cachedInputPrice) === 0 || undefined,
 		least: mapping.minCacheableTokens,
 		keepsMarked: KEEPS_MARKED.has(transport) || undefined,
 		keepsMarkedIfAny: transport === "alibaba" || undefined,

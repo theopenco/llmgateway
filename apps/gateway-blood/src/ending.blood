@@ -163,6 +163,9 @@ priv fn searches_in(c: gateway.chat.Chat, shape: gateway.search.Shape, early: bo
     if seen == 0 && !tells && c.attempt.most_tokens is .Some(most) && (prompt ?? 0) > most { 1 } else { seen }
 }
 
+/// Whether pictures are billed with a number of tokens that the provider has not given.
+priv fn is_guess(billed: Option<u64>, given: Option<u64>) -> bool { billed is .Some(_) && billed != given }
+
 /// Works out what the request costs and which counts are logged. `tells` is for the event that tells a client
 /// what its stream cost: TypeScript leaves the fee of a content filter out of that one, and an output the
 /// provider counted as zero is guessed from the tool calls as well.
@@ -230,7 +233,7 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat, tells: bool =
         let total = most.saturating_mul((gateway.options.choices_of(c.request) ?? 1.0).to_u64())
         let output = gateway.stream.left_tokens(c.attempt.stream, total)
         left = .Some(gateway.costs.Left { output, total: told_total })
-        is_estimate = is_estimate || gateway.stream.is_left_estimated(c.attempt.stream, output)
+        is_estimate = is_estimate || gateway.stream.is_left_estimated(c.attempt.stream, output) || gateway.stream.reasoning_tokens(c.attempt.stream) != c.attempt.stream.usage.reasoning_tokens
         if gateway.stream.left_image_tokens(c.attempt.stream) is .Some(tokens) { usage.image_output_tokens = .Some(tokens) }
     }
     if tells && usage.completion_tokens is .Some(0) {
@@ -261,6 +264,7 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat, tells: bool =
             settled.costs.estimated = told.estimated
         }
     }
+    if left is .Some(_) && (is_guess(settled.costs.image_input_tokens, usage.image_input_tokens) || is_guess(settled.costs.image_output_tokens, usage.image_output_tokens)) { is_estimate = true }
     if is_estimate { settled.costs.estimated = true }
     if c.search.bill is .Some(bill) { gateway.costs.add_searches(mut settled.costs, bill) }
     // An estimate of the reasoning is logged, but never billed.

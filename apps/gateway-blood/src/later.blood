@@ -128,7 +128,10 @@ pub fn run(mut d: gateway.desk.Desk, move job: Job) needs { gateway.desk.Host } 
             gateway.media_safety.record(mut d, finding)
             false
         },
-        .RememberPrompt { scope, prompt, usage, searched } => if gateway.prompt_usage.remembered(scope, prompt, usage, searched) is .Some(command) { (try gateway.desk.redis_batch(mut d, [command])).is_err() } else { false },
+        .RememberPrompt { scope, prompt, usage, searched } => {
+            let commands = gateway.prompt_usage.remembered(scope, prompt, usage, searched)
+            !commands.is_empty() && (try gateway.desk.redis_batch(mut d, commands)).is_err()
+        },
         .Videos { owner, films } => {
             gateway.media_hashes.remember_videos(mut d, owner, films)
             false

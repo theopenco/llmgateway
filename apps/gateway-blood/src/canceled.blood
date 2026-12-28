@@ -36,7 +36,7 @@ pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
         prompt: prompt_of(r, c),
         body: if scope.wants_body() { gateway.attempt.body_again(mut r, mut c) } else { std.bytes.Bytes.new() },
         searches: gateway.search.live(c.request) is .Some(_),
-        picture_tokens: gateway.chat_request.media_tokens(c.request, r.catalogue.models[c.choice.model].picture_tokens),
+        per_picture: r.catalogue.models[c.choice.model].picture_tokens,
         scope,
     }
     gateway.chat.to(r, mut c, .LeftPrompt)
@@ -45,7 +45,7 @@ pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
 
 /// The estimate is back.
 pub fn take(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move estimate: gateway.prompt_usage.Estimate) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
-    if estimate.command is .Some(command) { gateway.chat.send(mut r, command) }
+    for command in estimate.commands { gateway.chat.send(mut r, command) }
     c.canceled.prompt = .Some(estimate)
     gateway.ending.ask_discounts(mut r, mut c, f, .LogDiscounts)
 }
@@ -63,19 +63,21 @@ pub fn remember(mut r: gateway.server.Reactor, c: gateway.chat.Chat, asker: (u64
     if turn.is_long() {
         let Turn { scope, prompt, usage, searched } = turn
         r.outbox.push(.Later(.RememberPrompt { scope, prompt, usage, searched }))
-    } else if turn.command() is .Some(command) {
-        gateway.ride.send_behind(mut r, asker, !c.request.stream, command)
+        return
     }
+    for command in turn.commands() { gateway.ride.send_behind(mut r, asker, !c.request.stream, command.clone()) }
 }
 
-/// The same for a chat a thread waits for: it hears of the command ahead of the answer, and sends it when it has given back
+/// The same for a chat a thread waits for: it hears of the commands ahead of the answer, and sends them when it has given back
 /// what the request had. `false` when that is not possible and [[remember]] has to do it.
 pub fn lend(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     if c.request.stream || !gateway.ride.is_called(c) { return false }
     let .Some(turn) = turn_of(r, c) else { return false }
     if turn.is_long() { return false }
-    let .Some(command) = turn.command() else { return false }
-    gateway.ride.lend(mut r, c, f, command)
+    let commands = turn.commands()
+    if commands.is_empty() || !gateway.ride.lend(mut r, c, f, commands[0]) { return false }
+    for command in commands[1..] { if !gateway.ride.lend(mut r, c, f, command) { gateway.chat.send(mut r, command) } }
+    true
 }
 
 /// A turn whose prompt the provider has counted.
@@ -88,7 +90,7 @@ priv struct Turn {
 
 priv fn Turn.is_long(t: Turn) -> bool { t.prompt.messages.len() + t.prompt.tools.len() > MOST_AT_ONCE }
 
-priv fn Turn.command(t: Turn) -> Option<Vec<str>> { gateway.prompt_usage.remembered(t.scope, t.prompt, t.usage, t.searched) }
+priv fn Turn.commands(t: Turn) -> Vec<Vec<str>> { gateway.prompt_usage.remembered(t.scope, t.prompt, t.usage, t.searched) }
 
 priv fn turn_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<Turn> {
     if !r.cfg.bills_canceled || gateway.drawing.draws(r.routes[c.attempt.route].mapping) || c.attempt.broken is .Some(_) { return .None }
