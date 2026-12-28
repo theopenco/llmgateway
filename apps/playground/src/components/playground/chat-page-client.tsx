@@ -802,7 +802,7 @@ export default function ChatPageClient({
 	const [ocrPending, setOcrPending] = useState(false);
 	const [ocrPrompt, setOcrPrompt] = useState<{
 		id: string;
-		document?: OcrDocument;
+		document: OcrDocument;
 	}>();
 	const [showTopUp, setShowTopUp] = useState(false);
 	const [isTemporaryChat, setIsTemporaryChat] = useState(false);
@@ -1483,7 +1483,11 @@ export default function ChatPageClient({
 			return;
 		}
 
-		if (!currentChatData?.messages) {
+		if (
+			!currentChatData?.messages ||
+			currentChatId !== chatIdFromUrl ||
+			chatIdRef.current !== currentChatId
+		) {
 			return;
 		}
 
@@ -1542,14 +1546,7 @@ export default function ChatPageClient({
 			return;
 		}
 
-		const last = currentChatData.messages.at(-1);
-		const savedModel = getSelectedModelInfo(models, currentChatData.chat.model);
-		setOcrPrompt(
-			last?.role === "user" &&
-				(last.metadata?.ocr === true || savedModel?.def.output?.includes("ocr"))
-				? { id: last.id }
-				: undefined,
-		);
+		setOcrPrompt(undefined);
 
 		const filteredMessages = currentChatData.messages.filter(
 			(msg, index, arr) =>
@@ -1651,8 +1648,8 @@ export default function ChatPageClient({
 		);
 	}, [
 		currentChatId,
+		chatIdFromUrl,
 		currentChatData,
-		models,
 		isChatRefreshing,
 		status,
 		setMessages,
@@ -1898,7 +1895,7 @@ export default function ChatPageClient({
 					params: { path: { id: chatId } },
 					body: {
 						role: "user",
-						...(isOcrModel ? { metadata: { ocr: true } } : {}),
+						metadata: { ocr: isOcrModel },
 						...(content.trim() ? { content } : {}),
 						...(images?.length ? { images: JSON.stringify(images) } : {}),
 						...(audio?.length ? { audios: JSON.stringify(audio) } : {}),
@@ -2079,10 +2076,7 @@ export default function ChatPageClient({
 		setError(null);
 		setFinishReason(null);
 		setOcrPending(true);
-		// Kept until a reply follows it, should the retry fail for another reason.
-		setOcrPrompt((last) =>
-			last?.id === userMessage.id ? last : { id: userMessage.id },
-		);
+		setOcrPrompt({ id: userMessage.id, document });
 
 		// Mirror the user's upload into the live message list so it renders
 		// immediately; persistence already happened via handleUserMessage.
@@ -2114,9 +2108,7 @@ export default function ChatPageClient({
 				},
 				body: JSON.stringify({ model: ocrModel, document }),
 			});
-			if ((await reportEmailNotVerified(response)) && stillOnChat()) {
-				setOcrPrompt({ id: userMessage.id, document });
-			}
+			await reportEmailNotVerified(response);
 			const data = await response.json();
 
 			if (!response.ok) {
@@ -2217,8 +2209,8 @@ export default function ChatPageClient({
 
 	const lastMessage = messages.at(-1);
 	const lastOcr = lastMessage?.id === ocrPrompt?.id ? ocrPrompt : undefined;
-	const retryRefusedOcr = () => {
-		if (!lastOcr?.document || !lastMessage || !isOcrModel || !beginTurn()) {
+	const retryOcr = () => {
+		if (!lastOcr || !lastMessage || !isOcrModel || !beginTurn()) {
 			return;
 		}
 		trackReply(chatIdRef.current);
@@ -2931,7 +2923,9 @@ export default function ChatPageClient({
 										setText={setPrimaryText}
 										status={status}
 										stop={stop}
-										regenerate={regenerateWithHeaders}
+										regenerate={
+											isOcrModel || lastOcr ? undefined : regenerateWithHeaders
+										}
 										speed={speed}
 										reasoningEffort={reasoningEffort}
 										setReasoningEffort={setReasoningEffort}
@@ -2961,8 +2955,7 @@ export default function ChatPageClient({
 										}
 										isOcr={isOcrModel}
 										onOcrMessage={handleOcrMessage}
-										isOcrPrompt={!!lastOcr}
-										onOcrRetry={lastOcr?.document ? retryRefusedOcr : undefined}
+										onOcrRetry={lastOcr ? retryOcr : undefined}
 										ocrPending={ocrPending}
 										isLoading={isLoading || isChatOpening}
 										turnPending={turnPending}
@@ -3714,6 +3707,7 @@ function ExtraChatPanel({
 		],
 	);
 
+	const isOcrModel = selectedModelInfo?.def.output?.includes("ocr");
 	const effectiveText = syncInput ? syncedText : text;
 	const handleSetText = (value: string) => {
 		if (syncInput) {
@@ -3737,7 +3731,7 @@ function ExtraChatPanel({
 				}
 				const savedMessage = await addMessage.mutateAsync({
 					params: { path: { id: chatId } },
-					body: { role: "user", content },
+					body: { role: "user", content, metadata: { ocr: false } },
 				});
 				persistPanelSettings(chatId);
 				// Stopped while saved: the prompt stays, but starts no reply.
@@ -3945,7 +3939,7 @@ function ExtraChatPanel({
 					setText={handleSetText}
 					status={status}
 					stop={stop}
-					regenerate={regenerateWithHeaders}
+					regenerate={isOcrModel ? undefined : regenerateWithHeaders}
 					speed={speed}
 					reasoningEffort={reasoningEffort}
 					setReasoningEffort={setReasoningEffort}

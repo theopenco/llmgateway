@@ -130,6 +130,7 @@ import { parseImagePartToDataUrl } from "@/lib/image-utils";
 import {
 	parsePlaygroundMessageMetadata,
 	type PlaygroundMessageMetadata,
+	isRecord,
 } from "@/lib/message-metadata";
 import { getFallbackReasoningEffortOptions } from "@/lib/model-utils";
 import { parseStoredImages } from "@/lib/stored-parts";
@@ -225,7 +226,7 @@ interface ChatUIProps {
 	setText: (text: string) => void;
 	status: ChatStatus;
 	stop: () => void;
-	regenerate: () => void;
+	regenerate?: () => void;
 	speed?: { fast: boolean; setFast: (enabled: boolean) => void };
 	reasoningEffort: "" | ReasoningEffortOption;
 	setReasoningEffort: (value: "" | ReasoningEffortOption) => void;
@@ -309,7 +310,6 @@ interface ChatUIProps {
 	) => Promise<{ id: string } | undefined>;
 	onEditUserMessage?: (message: UIMessage, content: string) => Promise<boolean>;
 	isOcr?: boolean;
-	isOcrPrompt?: boolean;
 	onOcrMessage?: (
 		document: OcrDocument,
 		userMessage: { id: string; parts: UIMessage["parts"] },
@@ -650,7 +650,6 @@ const AssistantMessage = memo(
 		status,
 		regenerate,
 		busy,
-		isOcr,
 		finishReason,
 		error,
 		forkChat,
@@ -663,9 +662,8 @@ const AssistantMessage = memo(
 		previous?: SavedMessage[];
 		isLastMessage: boolean;
 		status: string;
-		regenerate: () => void;
+		regenerate?: () => void;
 		busy?: boolean;
-		isOcr?: boolean;
 		finishReason?: string | null;
 		error?: string | null;
 		forkChat?: () => void | Promise<void>;
@@ -826,7 +824,7 @@ const AssistantMessage = memo(
 						) : null}
 						{status !== "streaming" ? (
 							<>
-								{!isOcr && isLastMessage ? (
+								{regenerate && isLastMessage ? (
 									<Action
 										disabled={busy}
 										onClick={() => regenerate()}
@@ -1261,9 +1259,18 @@ interface SavedMessage {
 	role: string;
 	content: string | null;
 	images?: string | null;
+	documents?: string | null;
 	reasoning?: string | null;
 	metadata?: unknown;
 }
+
+function isChatPrompt(message: SavedMessage) {
+	if (isRecord(message.metadata) && typeof message.metadata.ocr === "boolean") {
+		return !message.metadata.ocr;
+	}
+	return !!message.content?.trim() || !(message.images || message.documents);
+}
+
 function ReplyImages({
 	imageParts,
 }: {
@@ -1345,7 +1352,6 @@ export function ReadOnlyChatMessages({
 								message={message}
 								isLastMessage={false}
 								status="ready"
-								regenerate={() => {}}
 								finishReason={null}
 								isPublic={isPublic}
 							/>
@@ -1414,7 +1420,6 @@ export const ChatUI = ({
 	onEditUserMessage,
 	isOcr = false,
 	onOcrMessage,
-	isOcrPrompt,
 	onOcrRetry,
 	ocrPending = false,
 	isLoading = false,
@@ -1863,7 +1868,17 @@ export const ChatUI = ({
 	const showSubmittedLoader = status === "submitted" || ocrPending;
 	const extraScrollHeight = showSubmittedLoader ? LOADER_HEIGHT : 0;
 	const forkSavedChat = isBusy ? undefined : forkChat;
-	const retryPrompt = isOcr ? onOcrRetry : isOcrPrompt ? undefined : regenerate;
+	const last = messages.at(-1);
+	const saved =
+		last?.role === "user"
+			? savedMessages?.findLast((message) => message.id === last.id)
+			: undefined;
+	const canRetryAsChat = !saved || isChatPrompt(saved);
+	const retryPrompt = isOcr
+		? onOcrRetry
+		: canRetryAsChat
+			? regenerate
+			: undefined;
 	const promptError = interrupted ? LOUNGE_STREAM_INTERRUPTED_MESSAGE : error;
 
 	useEffect(() => {
@@ -1881,7 +1896,7 @@ export const ChatUI = ({
 		}
 	}, [status]);
 
-	const promptActions = messages.at(-1)?.role === "user" &&
+	const promptActions = last?.role === "user" &&
 		(promptError || forkSavedChat) && (
 			<div
 				role={promptError ? "alert" : undefined}
@@ -2099,7 +2114,6 @@ export const ChatUI = ({
 									status={isLastMessage ? status : "ready"}
 									regenerate={regenerate}
 									busy={isLastMessage && isBusy}
-									isOcr={isOcr}
 									finishReason={
 										isLastMessage
 											? interrupted
@@ -2117,7 +2131,7 @@ export const ChatUI = ({
 									isLastMessage={isLastMessage}
 									status={isLastMessage ? status : "ready"}
 									canEdit={
-										canEditUserMessages && !(isLastMessage && isOcrPrompt)
+										canEditUserMessages && (!isLastMessage || !!retryPrompt)
 									}
 									isEditing={editingMessageId === m.id}
 									setEditingMessageId={setEditingMessageId}

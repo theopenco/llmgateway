@@ -83,6 +83,10 @@ async function sendHeld(page: Page, respond = reply) {
 	return { prompt, release: () => held.resolve(null) };
 }
 
+function newChatButton(page: Page) {
+	return page.getByRole("button", { name: /^New Chat (?:⌘J|Alt\+J)$/ });
+}
+
 function stopButton(page: Page) {
 	return page.getByRole("button", { name: "Stop", exact: true });
 }
@@ -314,7 +318,7 @@ test("a prompt sent before New Chat has finished navigating stays on screen", as
 		}
 		await route.continue();
 	});
-	await page.getByRole("button", { name: /^New Chat/ }).click();
+	await newChatButton(page).click();
 	const box = page.getByPlaceholder("Message");
 	await box.fill("Which beds come first?");
 	await expect(
@@ -331,8 +335,10 @@ test("a prompt sent before New Chat has finished navigating stays on screen", as
 	await expect(page).toHaveURL(/[?&]id=/);
 	navigation.resolve(null);
 	await expect(page).not.toHaveURL(/[?&]id=/);
+	const sending = page.waitForRequest("**/api/chat");
 	creation.resolve(null);
 
+	expect((await sending).postDataJSON().messages).toHaveLength(1);
 	await expect(log.getByText("Which beds come first?")).toBeVisible();
 	await expect(log.getByText(answer)).toBeVisible();
 	await expect(log.getByText(earlier.prompt)).toHaveCount(0);
@@ -376,7 +382,7 @@ for (const { step, holds } of panelSteps) {
 		const held = await holding.promise;
 		await expect(page).toHaveURL(/[?&]id=/);
 
-		await page.getByRole("button", { name: /^New Chat/ }).click();
+		await newChatButton(page).click();
 		await expect(page).not.toHaveURL(/[?&]id=/);
 		const saved = page.waitForResponse((response) =>
 			isPromptSave(response.request()),
@@ -401,7 +407,7 @@ test("browser history leaves a reply running in the background", async ({
 	await expect(log.getByText(answer)).toBeVisible();
 	await expect(page).toHaveURL(/[?&]id=/);
 	const earlierChat = page.url();
-	await page.getByRole("button", { name: /^New Chat/ }).click();
+	await newChatButton(page).click();
 	await expect(page).not.toHaveURL(/[?&]id=/);
 
 	const { prompt, release } = await sendHeld(page);
@@ -597,7 +603,7 @@ test("browser history during a prompt save still gets its reply", async ({
 	await expect(log.getByText(answer)).toBeVisible();
 	await expect(page).toHaveURL(/[?&]id=/);
 	const earlierChat = page.url();
-	await page.getByRole("button", { name: /^New Chat/ }).click();
+	await newChatButton(page).click();
 	await expect(page).not.toHaveURL(/[?&]id=/);
 	const current = await sendHeld(page);
 	current.release();
@@ -727,7 +733,7 @@ test("starting a new chat still stops every panel's reply", async ({
 	const { prompt } = await sendHeld(page);
 	await expect(stopButton(page)).toHaveCount(2);
 	await expect(page).toHaveURL(/[?&]id=/);
-	await page.getByRole("button", { name: /^New Chat/ }).click();
+	await newChatButton(page).click();
 	await expect.poll(() => stopped).toBe(2);
 	await expect(stopButton(page)).toHaveCount(0);
 	await expect(page).not.toHaveURL(/[?&]id=/);

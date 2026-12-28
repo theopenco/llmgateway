@@ -1784,15 +1784,28 @@ test("an unanswered image chat can be forked and retried after reopening", async
 	);
 	await expect(log.getByRole("alert")).toContainText("No reply available");
 	await expect(fork).toBeVisible();
-	await page.reload();
-	await expect(log.getByText("Describe the same image")).toBeVisible();
 	const original = new URL(page.url()).searchParams.get("id");
+	const staleSettings = await page.request.patch(`${api}/chats/${original}`, {
+		data: { model: "mistral-ocr-latest" },
+	});
+	expect(staleSettings.ok()).toBe(true);
+	await page.reload();
+	await page.waitForURL(/[?&]model=mistral-ocr-latest/);
+	await expect(log.getByText("Describe the same image")).toBeVisible();
 	await fork.click();
 	await page.waitForURL(
 		(url) =>
 			!!url.searchParams.get("id") && url.searchParams.get("id") !== original,
 	);
 	await expect(log.getByText("Describe the same image")).toBeVisible();
+	const picker = page.getByRole("combobox").first();
+	await expect(picker).toContainText("Mistral OCR");
+	await picker.click();
+	await page.locator('[data-model="auto"]').click();
+	await expect(picker).toContainText("Auto Route");
+	await expect(
+		log.getByRole("button", { name: "Retry", exact: true }),
+	).toBeVisible();
 	const retried = page.waitForRequest("**/api/chat");
 	await log.getByRole("button", { name: "Retry", exact: true }).click();
 	const { messages } = (await retried).postDataJSON();
@@ -1823,6 +1836,9 @@ test("a saved unanswered OCR upload can be forked without retrying as chat", asy
 	await page.getByRole("button", { name: "Submit", exact: true }).click();
 	const log = page.getByRole("log");
 	await expect(log.getByRole("alert")).toContainText("OCR offline");
+	await expect(
+		log.getByRole("button", { name: "Retry", exact: true }),
+	).toBeEnabled();
 	await page.waitForURL(/[?&]id=/);
 	await page.reload();
 	const original = new URL(page.url()).searchParams.get("id");
@@ -1850,4 +1866,56 @@ test("a saved unanswered OCR upload can be forked without retrying as chat", asy
 	await expect(log.getByRole("button", { name: "Edit and retry" })).toHaveCount(
 		0,
 	);
+});
+
+test("a failed comparison panel keeps Fork but not chat Retry on an OCR model", async ({
+	page,
+}) => {
+	await page.route("**/api/chat", (route) =>
+		route.fulfill({ status: 503, json: { error: "Offline" } }),
+	);
+	await page.goto("/?orgId=" + org + "&model=auto,auto&compare=1");
+	const log = page.getByRole("log");
+	await expect(log).toHaveCount(2);
+	await sendPrompt(page);
+	const panel = log.last();
+	const retry = panel.getByRole("button", { name: "Retry", exact: true });
+	await expect(retry).toBeEnabled();
+	const picker = page.getByRole("combobox").last();
+	await picker.click();
+	await page.getByPlaceholder("Search models...").fill("mistral-ocr-latest");
+	await page
+		.getByRole("option", { name: /Mistral OCR/ })
+		.first()
+		.click();
+	await expect(picker).toContainText("Mistral OCR");
+	await expect(retry).toHaveCount(0);
+	await expect(panel.getByRole("button", { name: "Fork chat" })).toBeEnabled();
+});
+
+test("an older upload without a known request type can be forked but not replayed as chat", async ({
+	page,
+}) => {
+	const response = await page.request.post(api + "/chats", {
+		data: { title: "Older scan", model: "auto", organizationId: org },
+	});
+	expect(response.status()).toBe(201);
+	const { chat } = await response.json();
+	const saved = await page.request.post(
+		api + "/chats/" + chat.id + "/messages",
+		{
+			data: {
+				role: "user",
+				images: JSON.stringify([{ image_url: { url: pixel } }]),
+			},
+		},
+	);
+	expect(saved.status()).toBe(201);
+	await page.goto("/?orgId=" + org + "&id=" + chat.id);
+	const log = page.getByRole("log");
+	await expect(log.getByRole("button", { name: "Fork chat" })).toBeVisible();
+	await expect(
+		log.getByRole("button", { name: "Retry", exact: true }),
+	).toHaveCount(0);
+	await expect(page.getByPlaceholder("Message", { exact: true })).toBeEnabled();
 });
