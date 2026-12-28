@@ -416,7 +416,7 @@ interface SelectedModelInfo {
 }
 
 function chatTitle(text: string) {
-	const title = text.trim().replace(/\s+/g, " ");
+	const title = text.trim().replace(/\s+/g, " ") || "New Chat";
 	return title.length > 200
 		? `${title.slice(0, 199).replace(/[\uD800-\uDBFF]$/, "")}…`
 		: title;
@@ -1781,7 +1781,7 @@ export default function ChatPageClient({
 		}
 
 		try {
-			const title = chatTitle(userMessage) || "New Chat";
+			const title = chatTitle(userMessage);
 
 			const chatData = await createChat.mutateAsync({
 				body: {
@@ -3317,7 +3317,7 @@ function ExtraChatPanel({
 			const creation = createChat
 				.mutateAsync({
 					body: {
-						title: chatTitle(content) || "New Chat",
+						title: chatTitle(content),
 						model: selectedModel,
 						webSearch: webSearchEnabled,
 						parentChatId: parentId,
