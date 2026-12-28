@@ -48,6 +48,18 @@ jobs:
         timeout-minutes: 5
         uses: actions/checkout@v7.0.1
 
+      # A checkout cut off by its limit leaves `git` running. If that finishes during
+      # the retry, it takes over the index lock and the retry fails.
+      - name: Stop the leftover checkout before the retry
+        if: steps.checkout.outcome == 'failure'
+        run: |
+          for pid in $(pgrep '^git'); do
+            if [ "/proc/$pid/cwd" -ef . ]; then
+              kill -KILL "$pid" || true
+            fi
+          done
+          sleep 1
+
       - name: Retry checkout
         if: steps.checkout.outcome == 'failure'
         timeout-minutes: 5
@@ -108,6 +120,18 @@ jobs:
           # build context excludes.
           fetch-depth: ${{ matrix.app == 'docs' && '0' || '1' }}
           filter: ${{ matrix.app == 'docs' && 'blob:none' || '' }}
+
+      # A checkout cut off by its limit leaves `git` running. If that finishes during
+      # the retry, it takes over the index lock and the retry fails.
+      - name: Stop the leftover checkout before the retry
+        if: steps.checkout.outcome == 'failure'
+        run: |
+          for pid in $(pgrep '^git'); do
+            if [ "/proc/$pid/cwd" -ef . ]; then
+              kill -KILL "$pid" || true
+            fi
+          done
+          sleep 1
 
       - name: Retry checkout
         if: steps.checkout.outcome == 'failure'
@@ -336,6 +360,18 @@ jobs:
           # build context excludes.
           fetch-depth: 0
           filter: blob:none
+
+      # A checkout cut off by its limit leaves `git` running. If that finishes during
+      # the retry, it takes over the index lock and the retry fails.
+      - name: Stop the leftover checkout before the retry
+        if: steps.checkout.outcome == 'failure'
+        run: |
+          for pid in $(pgrep '^git'); do
+            if [ "/proc/$pid/cwd" -ef . ]; then
+              kill -KILL "$pid" || true
+            fi
+          done
+          sleep 1
 
       - name: Retry checkout
         if: steps.checkout.outcome == 'failure'
