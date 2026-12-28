@@ -171,6 +171,35 @@ for (const [name, body] of Object.entries({
 		],
 		tools: TOOLS,
 	},
+	// Half a character, and one that stands in for a half in Blood.
+	"odd-results": {
+		prompt: [
+			...HELLO.prompt,
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "tool-call",
+						toolCallId: "call_1",
+						toolName: "get_weather",
+						input: { city: "\u{10d800} \ud83d" },
+					},
+				],
+			},
+			{
+				role: "tool",
+				content: [
+					{
+						type: "tool-result",
+						toolCallId: "call_1",
+						toolName: "get_weather",
+						output: { type: "json", value: { "\ud83d": "\u{10d800}" } },
+					},
+				],
+			},
+		],
+		tools: TOOLS,
+	},
 	picture: say(
 		{ type: "file", mediaType: "image/png", data: { type: "data", data: PNG } },
 		question,

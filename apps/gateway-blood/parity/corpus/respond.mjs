@@ -631,6 +631,22 @@ both("items", {
 	],
 	tools: TOOLS,
 });
+/** Half a character, and one that stands in for a half in Blood. */
+const ODD = "\u{10d800} \ud83d";
+both("odd-items", {
+	input: [
+		SAID,
+		CALL,
+		{
+			type: "function_call_output",
+			call_id: "call_1",
+			output: [{ type: "input_text", text: ODD }],
+		},
+		{ type: "custom_tool_call", call_id: "call_2", name: "sh", input: ODD },
+		{ type: "custom_tool_call_output", call_id: "call_2", output: ODD },
+	],
+	tools: TOOLS,
+});
 both(
 	"previous",
 	{ input: "And 3+3?", previous_response_id: "resp_seeded" },

@@ -128,8 +128,9 @@ class Differences {
 	}
 
 	add(area, path, a, b, detail) {
-		// Whether A says all that B does and goes on, both as texts or as JSON strings.
-		const goesOn = a?.startsWith(b?.replace(/"$/, "")) ?? false;
+		// Whether A says all that B does, which is something, and goes on, both as texts or as JSON strings.
+		const said = b?.replace(/"$/, "") ?? "";
+		const goesOn = said.length > 1 && a !== undefined && a.startsWith(said);
 		this.list.push({ area, path, a: clip(a), b: clip(b), goesOn, detail });
 	}
 
