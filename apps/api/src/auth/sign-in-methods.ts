@@ -1,19 +1,27 @@
 import { getCurrentAdapter } from "@better-auth/core/context";
 import {
 	APIError,
+	callbackOAuth,
 	createAuthEndpoint,
 	getOAuthState,
 	getSessionFromCtx,
 	isAPIError,
+	linkSocialAccount,
+	signInSocial,
 } from "better-auth/api";
 import { deleteSessionCookie } from "better-auth/cookies";
 
+import { confirmAddress } from "@/auth/confirm-address.js";
 import { forwardHeaders, withUserTransaction } from "@/auth/password-reset.js";
 
 import { db } from "@llmgateway/db";
 
 import type { passkey } from "@better-auth/passkey";
-import type { AuthContext, GenericEndpointContext } from "better-auth";
+import type {
+	AuthContext,
+	BetterAuthPlugin,
+	GenericEndpointContext,
+} from "better-auth";
 import type { deviceAuthorization } from "better-auth/plugins";
 
 type NewSession = NonNullable<AuthContext["newSession"]>;
@@ -24,6 +32,38 @@ async function connectionFromState(): Promise<string | undefined> {
 	const reference = state?.serverContext?.ssoProviderReference as
 		{ providerId?: string } | undefined;
 	return reference?.providerId;
+}
+
+/** Whether this path ends a sign-in at a provider or a company's SSO. */
+const isLinkedLoginPath = (path: string) =>
+	path === "/sign-in/social" ||
+	path === "/callback/:id" ||
+	path.startsWith("/sso/");
+
+/** The provider or connection whose login a session was started with, if any. */
+export async function getSignInProviderId(
+	ctx: GenericEndpointContext,
+): Promise<string | undefined> {
+	if (ctx.path === "/sign-in/social") {
+		return (ctx.body as { provider: string }).provider;
+	}
+	if (ctx.path === "/callback/:id") {
+		return ctx.params?.id;
+	}
+	if (ctx.path === "/sso/callback") {
+		// The shared callback does not name its connection in the path.
+		return await connectionFromState();
+	}
+	return ctx.path.startsWith("/sso/") ? ctx.params?.providerId : undefined;
+}
+
+/** Whether the request started this session, or came with it. */
+export async function startedNewSession(
+	ctx: GenericEndpointContext,
+	token: string,
+): Promise<boolean> {
+	const { name } = ctx.context.authCookies.sessionToken;
+	return (await ctx.getSignedCookie(name, ctx.context.secret)) !== token;
 }
 
 /**
@@ -43,19 +83,10 @@ async function hasSignInMethod(
 		return used !== undefined;
 	}
 
-	let providerId: string | undefined;
-	if (ctx.path === "/sign-in/social") {
-		providerId = (ctx.body as { provider: string }).provider;
-	} else if (ctx.path === "/callback/:id") {
-		providerId = ctx.params?.id;
-	} else if (ctx.path === "/sso/callback") {
-		// The shared callback does not name its connection in the path.
-		providerId = await connectionFromState();
-	} else if (ctx.path.startsWith("/sso/")) {
-		providerId = ctx.params?.providerId;
-	} else {
+	if (!isLinkedLoginPath(ctx.path)) {
 		return true;
 	}
+	const providerId = await getSignInProviderId(ctx);
 	if (!providerId) {
 		return false;
 	}
@@ -135,6 +166,129 @@ const native = {
 	returnHeaders: true,
 	returnStatus: false,
 } as const;
+
+/** Adds a login only while the session that asked for it exists. */
+function createLinkedAccount(
+	context: AuthContext,
+	sessionToken: string,
+): AuthContext["internalAdapter"]["createAccount"] {
+	const { createAccount, findSession } = context.internalAdapter;
+	return async (account) =>
+		await withUserTransaction(account.userId, context, async () => {
+			if (!(await findSession(sessionToken))) {
+				throw new APIError("UNAUTHORIZED", {
+					code: "INVALID_SESSION",
+					message: "The authenticated session is no longer current",
+				});
+			}
+			return await createAccount(account);
+		});
+}
+
+/**
+ * The context of a sign-in with Google or GitHub. When the provider vouches for
+ * an address that was not confirmed before, the confirmation removes the
+ * earlier sign-ins and keeps the login that was used.
+ */
+function socialContext(ctx: GenericEndpointContext): AuthContext {
+	const { internalAdapter } = ctx.context;
+	let owner: Awaited<ReturnType<typeof internalAdapter.findAccountOwnerByKey>>;
+	const context: AuthContext = {
+		...ctx.context,
+		setNewSession: (session) => ctx.context.setNewSession(session),
+		internalAdapter: {
+			...internalAdapter,
+			findAccountOwnerByKey: async (...args) => {
+				owner = await internalAdapter.findAccountOwnerByKey(...args);
+				return owner;
+			},
+			// Only linking reads a session here: the one that asked for it.
+			findSession: async (token) => {
+				context.internalAdapter.createAccount = createLinkedAccount(
+					ctx.context,
+					token,
+				);
+				return await internalAdapter.findSession(token);
+			},
+			updateUser: (async (userId, data) => {
+				if (!data.emailVerified) {
+					return await internalAdapter.updateUser(userId, data);
+				}
+				if (owner?.kind !== "owned" || owner.user.id !== userId) {
+					throw new Error("Only a linked login can confirm an address");
+				}
+				const { user, account } = owner;
+				await withUserTransaction(
+					userId,
+					ctx.context,
+					async (database) =>
+						await confirmAddress(database, userId, user.email, account),
+				);
+				// Nothing reads the answer.
+				return user;
+			}) as AuthContext["internalAdapter"]["updateUser"],
+		},
+	};
+	return context;
+}
+
+/** Serializes what a login at Google or GitHub changes on an account. */
+export function serializedSocialSignIn(): BetterAuthPlugin {
+	const nativeSignInSocial = signInSocial();
+	return {
+		id: "serialized-social-sign-in",
+		endpoints: {
+			signInSocial: createAuthEndpoint(
+				nativeSignInSocial.path,
+				nativeSignInSocial.options,
+				async (ctx) => {
+					const { headers, response } = await nativeSignInSocial({
+						...ctx,
+						context: socialContext(ctx),
+						...native,
+					});
+					forwardHeaders(ctx.responseHeaders, headers);
+					return response;
+				},
+			),
+			callbackOAuth: createAuthEndpoint(
+				callbackOAuth.path,
+				callbackOAuth.options,
+				async (ctx) => {
+					const { headers, response } = await callbackOAuth({
+						...ctx,
+						context: socialContext(ctx),
+						...native,
+					});
+					forwardHeaders(ctx.responseHeaders, headers);
+					return response;
+				},
+			),
+			linkSocialAccount: createAuthEndpoint(
+				linkSocialAccount.path,
+				linkSocialAccount.options,
+				async (ctx) => {
+					const { headers, response } = await linkSocialAccount({
+						...ctx,
+						context: {
+							...ctx.context,
+							internalAdapter: {
+								...ctx.context.internalAdapter,
+								createAccount: createLinkedAccount(
+									ctx.context,
+									ctx.context.session.session.token,
+								),
+							},
+						},
+						...native,
+					});
+					forwardHeaders(ctx.responseHeaders, headers);
+					return response;
+				},
+			),
+		},
+	};
+}
 
 /** Adds a passkey only while the session that asked for it exists. */
 export function serializedPasskey(

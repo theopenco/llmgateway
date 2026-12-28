@@ -6,7 +6,7 @@ import type { Redis } from "ioredis";
 export const PROVIDER_SIGN_IN_PROOF_MINUTES = 15;
 
 const proofKey = (sessionId: string) =>
-	`email-change:provider-sign-in:${sessionId}`;
+	`email-change:sign-in-provider:${sessionId}`;
 
 /** Whether this auth path just authenticated somebody at Google or GitHub. */
 export function isProviderSignInPath(path: string): boolean {
@@ -22,11 +22,12 @@ export function isProviderSignInPath(path: string): boolean {
 export async function rememberProviderSignIn(
 	redis: Redis,
 	sessionId: string,
+	providerId: string,
 ): Promise<void> {
 	try {
 		await redis.set(
 			proofKey(sessionId),
-			"1",
+			providerId,
 			"EX",
 			PROVIDER_SIGN_IN_PROOF_MINUTES * 60,
 		);
@@ -35,9 +36,10 @@ export async function rememberProviderSignIn(
 	}
 }
 
-export async function hasRecentProviderSignIn(
+/** The provider the session came from in the last minutes, or null. */
+export async function getRecentSignInProvider(
 	redis: Redis,
 	sessionId: string,
-): Promise<boolean> {
-	return (await redis.exists(proofKey(sessionId))) === 1;
+): Promise<string | null> {
+	return await redis.get(proofKey(sessionId));
 }

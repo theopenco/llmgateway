@@ -7,6 +7,7 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import { apiAuth, isSSOEnforcedForEmail, redisClient } from "@/auth/config.js";
+import { removeEarlierSignIns } from "@/auth/confirm-address.js";
 import { getSignInProtection } from "@/auth/sign-in-protection-settings.js";
 import {
 	getReservedSignupDomains,
@@ -15,7 +16,7 @@ import {
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { recordEmailChange } from "@/lib/member-removals.js";
 import {
-	hasRecentProviderSignIn,
+	getRecentSignInProvider,
 	PROVIDER_SIGN_IN_PROOF_MINUTES,
 } from "@/lib/recent-provider-sign-in.js";
 import { moveResendContact } from "@/lib/resend-contacts.js";
@@ -32,11 +33,16 @@ import { getClientIpFromHeaders } from "@llmgateway/shared/client-ip";
 
 const EMAIL_CHANGE_TTL_MS = 60 * 60 * 1000;
 
+const REMOVAL_NOTICE =
+	" Passkeys and other linked logins of the account are removed.";
+
 const pendingEmailSchema = z.object({
 	userId: z.string(),
 	email: z.string(),
 	newEmail: z.string().email(),
 	credentialProof: z.string().regex(/^[a-f0-9]{32}:[a-f0-9]{128}$/),
+	/** The provider that proved the request of an account without a password. */
+	login: z.string().optional(),
 });
 
 function hashIdentifier(value: string): string {
@@ -202,6 +208,7 @@ export async function requestEmailChange(
 				: "Too many attempts. Try again in an hour.",
 		});
 	}
+	let login: string | undefined;
 	if (passwordHash) {
 		const { password } = await apiAuth.$context;
 		if (
@@ -214,14 +221,17 @@ export async function requestEmailChange(
 				message: "Current password is incorrect",
 			});
 		}
-	} else if (
-		user.emailVerified ||
-		!sessionId ||
-		!(await hasRecentProviderSignIn(redisClient, sessionId))
-	) {
-		throw new HTTPException(403, {
-			message: `To change your email address, sign out, sign in again with Google or GitHub, and make the change within ${PROVIDER_SIGN_IN_PROOF_MINUTES} minutes.`,
-		});
+	} else {
+		login =
+			(!user.emailVerified &&
+				sessionId &&
+				(await getRecentSignInProvider(redisClient, sessionId))) ||
+			undefined;
+		if (!login) {
+			throw new HTTPException(403, {
+				message: `To change your email address, sign out, sign in again with Google or GitHub, and make the change within ${PROVIDER_SIGN_IN_PROOF_MINUTES} minutes.`,
+			});
+		}
 	}
 	await assertEmailMaySignUp(newEmail, await getRefusedDomains());
 
@@ -283,6 +293,7 @@ export async function requestEmailChange(
 				email: user.email,
 				newEmail,
 				credentialProof,
+				login,
 			}),
 			expiresAt: new Date(Date.now() + EMAIL_CHANGE_TTL_MS),
 		};
@@ -316,7 +327,7 @@ export async function requestEmailChange(
 					}
 				: {
 						subject: "Confirm your new LLM Gateway email",
-						text: `Confirm this email address for your LLM Gateway account:\n\n${url.toString()}\n\nThis link expires in one hour. After confirmation, sign in again${passwordHash ? " with your new address" : " the way you did before"}. If you didn't request this, ignore this email.`,
+						text: `Confirm this email address for your LLM Gateway account:\n\n${url.toString()}\n\nThis link expires in one hour. After confirmation, sign in again${passwordHash ? " with your new address" : " the way you did before"}.${user.emailVerified ? "" : REMOVAL_NOTICE} If you didn't request this, ignore this email.`,
 					}),
 			strict: true,
 			logSafe: true,
@@ -395,7 +406,8 @@ export async function confirmEmailChange(
 				user.email !== change.email ||
 				// Its old address must not become free for another sign-up.
 				user.status === "deactivated" ||
-				(!hasPassword && user.emailVerified) ||
+				// A first confirmation leaves only the login that asked for it.
+				(!hasPassword && (user.emailVerified || !change.login)) ||
 				!(await verifyPassword({
 					hash: change.credentialProof,
 					password: signInMethodsProof(accounts),
@@ -422,6 +434,13 @@ export async function confirmEmailChange(
 				throw new HTTPException(400, {
 					message: "That email address is already in use",
 				});
+			}
+			if (!user.emailVerified) {
+				await removeEarlierSignIns(
+					tx,
+					user.id,
+					change.login ? { providerId: change.login } : undefined,
+				);
 			}
 			await tx
 				.update(tables.user)
