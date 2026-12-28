@@ -1603,12 +1603,12 @@ const STREAM_PREAMBLE_EVENT_TYPES = new Set([
 ]);
 
 function findLastStreamingToolCall<T>(
-	calls: readonly (T | null | undefined)[],
+	calls: readonly T[],
 	predicate: (call: T) => boolean,
 ): T | null {
 	for (let i = calls.length - 1; i >= 0; i--) {
 		const call = calls[i];
-		if (call && predicate(call)) {
+		if (predicate(call)) {
 			return call;
 		}
 	}
@@ -13465,15 +13465,10 @@ chat.openapi(completions, async (c) => {
 				let cachedAudioInputTokens: number | null = null;
 				let imageInputTokens: number | null = null;
 				let imageOutputTokens: number | null = null;
-				let streamingToolCalls:
-					| (ToolCall & { index?: number; _contentBlockIndex?: number })[]
-					| null = null;
-				// Bedrock tool deltas carry only contentBlockIndex; map it to the
-				// call started by the matching contentBlockStart.
-				const bedrockToolCallsByBlockIndex = new Map<
-					number,
-					{ function: { arguments?: string } }
-				>();
+				let streamingToolCalls: (ToolCall & { index?: number })[] | null = null;
+				// Anthropic and Bedrock tool deltas carry only the content block
+				// index; map it to the call started by the matching block start.
+				const toolCallsByBlockIndex = new Map<unknown, ToolCall>();
 				let imageByteSize = 0; // Track total image data size for token estimation
 				let outputImageCount = 0; // Track number of output images for cost calculation
 				// Track web search calls for cost calculation. Providers that report
@@ -14508,20 +14503,23 @@ chat.openapi(completions, async (c) => {
 											for (const newCall of rawToolCalls) {
 												// For content_block_start events (have id), add to tracking
 												if (newCall.id) {
-													const contentBlockIndex: number =
-														typeof data.index === "number"
-															? data.index
-															: streamingToolCalls.length;
-													// Store at the content block index position
-													streamingToolCalls[contentBlockIndex] = {
-														...newCall,
-														_contentBlockIndex: contentBlockIndex,
-													};
+													const blockIndex =
+														data.index ?? streamingToolCalls.length;
+													const startedCall =
+														toolCallsByBlockIndex.get(blockIndex);
+													if (startedCall && startedCall.id === newCall.id) {
+														// A repeated start begins the same call again
+														startedCall.function = newCall.function;
+													} else {
+														toolCallsByBlockIndex.set(blockIndex, newCall);
+														streamingToolCalls.push(newCall);
+													}
 												}
 												// For content_block_delta events, enrich with stored id/type/name
 												else if (newCall._contentBlockIndex !== undefined) {
-													const existingCall =
-														streamingToolCalls[newCall._contentBlockIndex];
+													const existingCall = toolCallsByBlockIndex.get(
+														newCall._contentBlockIndex,
+													);
 													if (existingCall) {
 														// Enrich the transformed data with id, type, and function.name
 														for (const tc of toolCalls) {
@@ -14806,21 +14804,13 @@ chat.openapi(completions, async (c) => {
 									for (const newCall of toolCallsChunk) {
 										let existingCall = null;
 
-										// For Anthropic content_block_delta events, match by content block index
-										if (
-											isAnthropicMessagesProvider(transportProvider) &&
-											newCall._contentBlockIndex !== undefined
-										) {
-											existingCall =
-												streamingToolCalls[newCall._contentBlockIndex];
-										} else if (newCall.id) {
+										if (newCall.id) {
 											// Match by ID when the chunk carries one
-											// Note: Array may have sparse entries due to index-based assignment, so check for null/undefined
 											existingCall = streamingToolCalls.find(
-												(call) => call && call.id === newCall.id,
+												(call) => call.id === newCall.id,
 											);
 										} else if (newCall._contentBlockIndex !== undefined) {
-											existingCall = bedrockToolCallsByBlockIndex.get(
+											existingCall = toolCallsByBlockIndex.get(
 												newCall._contentBlockIndex,
 											);
 										} else if (newCall.index !== undefined) {
@@ -14849,14 +14839,13 @@ chat.openapi(completions, async (c) => {
 											const cleanCall = { ...newCall };
 											delete cleanCall._contentBlockIndex;
 											streamingToolCalls.push(cleanCall);
-											if (
-												streamFormatProvider === "aws-bedrock" &&
-												typeof data.contentBlockIndex === "number"
-											) {
-												bedrockToolCallsByBlockIndex.set(
-													data.contentBlockIndex,
-													cleanCall,
-												);
+											const blockIndex = isAnthropicMessagesProvider(
+												streamFormatProvider,
+											)
+												? data.index
+												: data.contentBlockIndex;
+											if (blockIndex !== undefined) {
+												toolCallsByBlockIndex.set(blockIndex, cleanCall);
 											}
 										}
 									}
