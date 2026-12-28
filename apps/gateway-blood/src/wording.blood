@@ -395,13 +395,16 @@ priv fn sent_name(l: Listed, branch: str) -> str {
     name.clone()
 }
 
+/// The effort of a request that names none. The maker of this model has it think by itself, DeepInfra does not.
+priv fn usual_effort(l: Listed, branch: str) -> Option<str> { if branch == "deepinfra" && l.model == "hy4.1-flash" && is_on(l.said, "reasoning") { .Some("high") } else { .None } }
+
 /// The endings for every way to ask for reasoning, only those that differ from the one another stands for.
 priv fn tails(l: Listed, branch: str, own: gateway.value.Value, limits_completion: bool) -> Vec<gateway.chat_request.Tail> {
     let found: Vec<gateway.chat_request.Tail> = []
     for has_budget in [false, true] {
         for i in 0..EFFORTS.len() + 1 {
             let name: str = if i == 0 { "" } else { EFFORTS[i - 1].clone() }
-            let asked: Option<str> = if i == 0 { .None } else { .Some(name.clone()) }
+            let asked: Option<str> = if i > 0 { .Some(name.clone()) } else if has_budget { .None } else { usual_effort(l, branch) }
             for is_shaped in [false, true] {
                 let tail = match effort_for(l, asked) {
                     .Refused(why) => gateway.chat_request.Tail { json: "", refusal: .Some(why) },
