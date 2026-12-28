@@ -103,6 +103,13 @@ fn scope_in(item: std.json.DocNode, caching: gateway.prompt_usage.Caching) -> ga
     }
 }
 
+test "what is kept about a prompt is told from other commands" {
+    let scope = gateway.prompt_usage.Scope { secret: "s", organization_id: "o", provider: "p", model: "m", caching: gateway.prompt_usage.Caching { is_read_priced: true, least: 1 } }
+    let kept = gateway.prompt_usage.remembered(scope, gateway.prompt_usage.Prompt { messages: "[{\"role\":\"system\",\"content\":\"a\"}]" }, gateway.prompt_usage.Usage { prompt: 9 }, false)
+    assert kept.len() == 3 && kept.all({ command => gateway.prompt_usage.is_note(command) })
+    assert !gateway.prompt_usage.is_note(["zrem", "rate_limit:org_inflight:o", "prompt_usage:"]) && !gateway.prompt_usage.is_note(["ping"])
+}
+
 test "prompts of canceled requests are estimated like TypeScript estimates them" {
     provide { std.sys.Host } {
         let golden = std.sys.Fs.read_text("testdata/canceled-prompt.json")?

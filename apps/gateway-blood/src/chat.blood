@@ -1003,11 +1003,13 @@ pub fn goes_on(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.s
     if r.flights[f].pending == 0 { advance(mut r, mut c, f) }
 }
 
-/// Sends a command the request does not wait for.
-pub fn send(mut r: gateway.server.Reactor, args: Vec<str>) { r.redis.push(args, gateway.redis_mux.Waiter { kind: gateway.reads.IGNORE, lasts: true }) }
-
-/// The same for one that nothing depends on: without a connection to Redis it is left out, not kept for later.
-pub fn mention(mut r: gateway.server.Reactor, args: Vec<str>) { if r.redis.is_up() { r.redis.push(args, gateway.redis_mux.Waiter { kind: gateway.reads.IGNORE }) } }
+/// Sends a command the request does not wait for. It is kept for a Redis that is away, but for a note about a prompt: what that
+/// says of a provider's cache would no longer be true.
+pub fn send(mut r: gateway.server.Reactor, args: Vec<str>) {
+    let is_note = gateway.prompt_usage.is_note(args)
+    if is_note && !r.redis.is_up() { return }
+    r.redis.push(args, gateway.redis_mux.Waiter { kind: gateway.reads.IGNORE, lasts: !is_note })
+}
 
 /// The same for commands that count something together, see [[count]].
 pub fn send_counts(mut r: gateway.server.Reactor, commands: Vec<Vec<str>>) {
