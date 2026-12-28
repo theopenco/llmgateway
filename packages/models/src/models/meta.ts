@@ -630,7 +630,9 @@ export const metaModels = [
 				reasoningEfforts: ["minimal", "low", "medium", "high", "xhigh", "max"],
 				vision: true,
 				tools: true,
-				supportedToolChoices: ["auto", "none", "required", "function"],
+				// Forced tool calls on an unrelated prompt can reason until the token
+				// limit without calling the tool.
+				supportedToolChoices: ["auto", "none"],
 				jsonOutput: true,
 				jsonOutputSchema: true,
 				supportsAssistantPrefill: false,
