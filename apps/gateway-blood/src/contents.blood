@@ -274,7 +274,7 @@ pub fn push_anthropic_result(mut out: std.bytes.Bytes, content: std.json.DocNode
             push_anthropic_image(mut out, part)
         } else {
             out.push_str("{\"type\":\"text\",\"text\":")
-            gateway.js.push_bytes(mut out, if says { text } else { part.raw_bytes() })
+            if says { gateway.js.push_bytes(mut out, text) } else { gateway.halves.push_quoted(mut out, part.raw_bytes()) }
         }
         out.push_byte('}')
     }

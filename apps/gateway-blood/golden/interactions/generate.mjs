@@ -69,6 +69,8 @@ const urls = PATHS.flatMap((path, at) =>
 const TEXTS = [
 	...["Hi", "", 'ein "Wort"\n', "日本 😀", "a\\b\u2028c", " ", "0"],
 	"long ".repeat(12),
+	// Half characters, and one that stands in for a half in Blood.
+	...["half \ud83d", "\u{10d800}", "\ude00\u{10dfff}\ud83d"],
 ];
 const PICTURE = "data:image/png;base64,iVBORw0KGgo=";
 const NAMES = ["get_weather", "send_mail", "f", "read.file", "x-1"];
@@ -93,7 +95,9 @@ const tool = (name) => ({
 });
 const RESULTS = [
 	...["sunny", "", '{"a": 1}', "null", 'ein "Wort" 😀'],
+	...["\u{10d800}\ud83d", JSON.stringify("\ud83d\u{10d83d}")],
 	[{ type: "text", text: "one" }],
+	[{ type: "text", text: "\ud83d\u{10d800}" }],
 	[
 		{ type: "text", text: "one" },
 		{ type: "text", text: "two" },
@@ -108,6 +112,7 @@ const RESULTS = [
 const ARGUMENTS = [
 	...["{}", '{"q":"a","2":1,"1":2.50}', "{bad", "[1]"],
 	'{"x":"\\ud800","y":"\\ude00 \\ud83d\\ude00"}',
+	...['{"x":"\u{10d800}"}', '{"\u{10d800}":["\\ud800","\ud83d"]}'],
 	`{"deep":${"[".repeat(700)}${"]".repeat(700)}}`,
 ];
 const content = () =>
@@ -267,7 +272,10 @@ const part = (role, names) => {
 	]);
 	const inline_data = { mime_type: media, data: "QUJD" };
 	if (role === "user" && kind === 0) {
-		const result = pick(["ok", "", { a: [1, "x"] }, [], 0, false, null]);
+		const result = pick([
+			...["ok", "", { a: [1, "x"] }, [], 0, false, null],
+			{ "\ud83d": ["\u{10d800}"] },
+		]);
 		return {
 			callId,
 			functionResponse: {

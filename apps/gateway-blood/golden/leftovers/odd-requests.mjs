@@ -252,7 +252,43 @@ const HASHES = {
 	nothing: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 };
 
+/** Half characters, and the last private ones of Unicode, which stand in for halves in Blood. */
+const HALVES = [
+	...["\u{10d800}", "\ud83d", "\u{10d800}\ud83d", "\ude00\u{10dfff}\udc00"],
+	...["\udbf6\udc01\udbf6", "\u{10d83d}\u{10de00}", "\u{10d800}\u{1f600}"],
+];
+const halved = (half) => {
+	const quoted = JSON.stringify({ [half]: [half, "\u{10dc00}"] });
+	const texts = [half, JSON.stringify(half), [marked(half)], quoted];
+	return [
+		[{ role: "user", content: `a${half}` }, bye],
+		[hi, calls(call("1", quoted)), result("1"), bye],
+		[hi, calls(call("1", `{"a":"${half}"}`)), result("1"), bye],
+		...texts.map((text) => [hi, calls(call("1")), result("1", text), bye]),
+		...[quoted, `{"a":"${half}\\ud800"}`].map((args) => [
+			{ role: "system", content: half },
+			...[calls(call("1", args)), result("1", texts[2]), bye],
+		]),
+		...[
+			[place(0, 1, HASHES.half)],
+			[place(1, 1, HASHES.half)],
+			[place(4, 0, HASHES.nothing)],
+			[{ google_part: { thought: true, text_offset: 1 } }],
+			[{ google_response: { original_text: `${half}O`, text: `${half}abc` } }],
+		].map((list) => [
+			hi,
+			{
+				role: "assistant",
+				content: `${half}abc`,
+				reasoning_details: list.map((more) => google(more)),
+			},
+			bye,
+		]),
+	];
+};
+
 const TALKS = [
+	...HALVES.flatMap(halved),
 	...ARGUMENTS.map((args) => [hi, calls(call("1", args)), result("1"), bye]),
 	...RESULTS.map((content) => [
 		hi,

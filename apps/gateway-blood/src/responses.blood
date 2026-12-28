@@ -578,7 +578,7 @@ priv fn push_result(mut out: std.bytes.Bytes, content: Option<std.json.DocNode>)
     } else if node.is_array() {
         let parts = std.bytes.Bytes.with_capacity(256)
         push_plain_parts(mut parts, node)
-        gateway.js.push_bytes(mut out, parts)
+        gateway.halves.push_quoted(mut out, parts)
     } else {
         out.push_str("\"\"")
     }
@@ -762,7 +762,8 @@ priv fn push_parts(mut out: std.bytes.Bytes, list: std.json.DocNode, opening: st
             out.push_byte('}')
         } else if is_result {
             out.push_str(opening)
-            push_text(mut out, "text", part.raw_bytes())
+            out.push_str(",\"text\":")
+            gateway.halves.push_quoted(mut out, part.raw_bytes())
             push_breakpoint(mut out, part)
             out.push_byte('}')
         } else {
@@ -840,6 +841,7 @@ pub fn conversation_cache_key(messages: std.json.DocNode) -> Option<str> {
     }
     if first { return .None }
     text.push_byte(']')
+    gateway.value.settle(mut text, 0)
     .Some(short_hex(std.crypto.sha256(text)))
 }
 

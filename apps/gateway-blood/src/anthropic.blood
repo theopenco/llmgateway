@@ -202,7 +202,7 @@ pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route
     let placed: Option<str> = if in_place { .Some(gateway.tool_loads.placed(req, .Anthropic, with)) } else { .None }
     let doc = std.json.Doc.parse_with(gateway.tool_loads.either(placed, req.messages_json), gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
     let tools_doc = std.json.Doc.parse_with(tools_text(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
-    let plan = plan_messages(doc.root(), own_markers(tools_doc.root(), with), if in_place { names_of(tools_doc.root()) } else { [] }, traits, with)
+    let plan = plan_messages(doc.root(), own_markers(tools_doc.root(), with), if in_place { names_of(tools_doc.root()) } else { [] }, req.has_halves, traits, with)
     let mapping = route.mapping
     out.push_byte('{')
     if !traits.model_in_url {
@@ -364,7 +364,7 @@ priv fn push_beta(mut out: std.bytes.Bytes, name: str, mut first: bool) {
 
 priv fn replays_thinking(req: gateway.types.ChatRequest, traits: Traits, with: gateway.types.Outgoing) -> bool {
     let doc = std.json.Doc.parse_with(req.messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
-    plan_messages(doc.root(), [], [], traits, with).replays_thinking
+    plan_messages(doc.root(), [], [], req.has_halves, traits, with).replays_thinking
 }
 
 /// The tools the body tells of in the middle of the conversation.
@@ -373,7 +373,7 @@ priv fn added_names(req: gateway.types.ChatRequest, traits: Traits, with: gatewa
     let placed = gateway.tool_loads.placed(req, .Anthropic, with)
     let doc = std.json.Doc.parse_with(placed, gateway.completion.STRICT) catch { std.json.Bad { .. } => return none }
     let tools = std.json.Doc.parse_with(tools_text(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return none }
-    let plan = plan_messages(doc.root(), [], names_of(tools.root()), traits, with)
+    let plan = plan_messages(doc.root(), [], names_of(tools.root()), req.has_halves, traits, with)
     std.mem.replace(mut plan.added, move none)
 }
 

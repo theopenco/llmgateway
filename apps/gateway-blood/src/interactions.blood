@@ -181,18 +181,13 @@ priv fn Tail.look(mut tail: Tail, steps: Vec<Step>) {
     tail.seen = steps.len()
 }
 
-/// Appends the translation of a `generateContent` body ([[gateway.google]] wrote it, with notes for this).
-pub fn push_body(mut out: std.bytes.Bytes, body: [u8], model: str, stream: bool) {
+/// Appends the translation of a `generateContent` body ([[gateway.google]] wrote it, with notes for this). In one that `is_marked`
+/// half characters are there as stand-ins ([[gateway.halves]]), and so they are in what is appended.
+pub fn push_body(mut out: std.bytes.Bytes, body: [u8], model: str, stream: bool, is_marked: bool) {
     let from = out.len()
     // The arguments of a call may hold half characters and nest as deep as they are long.
     let has_halves = gateway.value.may_hold_halves(body)
-    let marked = std.bytes.Bytes.new()
-    if has_halves {
-        let real = std.bytes.Bytes.with_capacity(body.len() + 16)
-        real.push_bytes(body)
-        if gateway.halves.has_stand_ins(body) { gateway.halves.unmark(mut real, 0) }
-        marked = gateway.halves.mark(real)
-    }
+    let marked = if has_halves { gateway.halves.mark_rest(body, is_marked) } else { std.bytes.Bytes.new() }
     let json: [u8] = if has_halves { marked.view_of() } else { body }
     let doc = std.json.Doc.parse_bytes_with(json, std.json.ParseOptions { max_depth: json.len(), surrogates: .Replace }) catch { std.json.Bad { .. } => return }
     let root = doc.root()
@@ -232,7 +227,7 @@ pub fn push_body(mut out: std.bytes.Bytes, body: [u8], model: str, stream: bool)
         out.push_bytes(tier.raw_bytes())
     }
     out.push_byte('}')
-    if has_halves { gateway.halves.unmark(mut out, from) }
+    if has_halves && !is_marked { gateway.halves.unmark(mut out, from) }
 }
 
 /// The functions, a later one in the place of an earlier one of its name.
@@ -386,21 +381,12 @@ priv fn result_step(response: std.json.DocNode, part: std.json.DocNode, mut call
     if result is .Some(node) && node.is_str() {
         step.json.push_bytes(node.raw_bytes())
     } else if result is .Some(node) && !node.is_null() {
-        push_quoted(mut step.json, node.raw_bytes())
+        gateway.halves.push_quoted(mut step.json, node.raw_bytes())
     } else {
         step.json.push_str("\"\\\"\\\"\"")
     }
     step.json.push_byte('}')
     step
-}
-
-/// Appends JSON as a text. Halves of characters are written out first, as JavaScript does.
-priv fn push_quoted(mut out: std.bytes.Bytes, json: [u8]) {
-    if !gateway.halves.has_stand_ins(json) { return gateway.js.push_bytes(mut out, json) }
-    let plain = std.bytes.Bytes.with_capacity(json.len() + 16)
-    plain.push_bytes(json)
-    gateway.halves.unmark(mut plain, 0)
-    gateway.js.push_bytes(mut out, plain)
 }
 
 /// Adds a part to the last step.

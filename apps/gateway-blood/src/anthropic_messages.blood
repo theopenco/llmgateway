@@ -69,6 +69,8 @@ priv struct Addition { at: u64, names: Vec<str> }
 priv struct Plan {
     tools: Vec<Marker>,
     json: std.bytes.Bytes,
+    /// Whether half characters are there as stand-ins.
+    has_halves: bool,
     system: Vec<Block> = [],
     turns: Vec<Turn> = [],
     blocks: Vec<Block> = [],
@@ -126,7 +128,7 @@ pub fn carries_more(node: std.json.DocNode, with: gateway.types.Outgoing) -> boo
 // ---------------------------------------------------------------------------
 
 /// Lays out system prompt and messages. `tools` are the caller's markers on them, `names` their names when tools can be added.
-priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, names: Vec<str>, traits: Traits, with: gateway.types.Outgoing) -> Plan {
+priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, names: Vec<str>, has_halves: bool, traits: Traits, with: gateway.types.Outgoing) -> Plan {
     let system: Vec<Message> = []
     let rest: Vec<Message> = []
     let has_late_system = false
@@ -162,7 +164,7 @@ priv fn plan_messages(root: std.json.DocNode, move tools: Vec<Marker>, names: Ve
     }
     let marks = with.cache_mode != "off"
     let own = if marks { own_markers_in(talk) } else { Own {} }
-    let plan = Plan { tools: move tools, json: std.bytes.Bytes.with_capacity(root.raw_bytes().len()) }
+    let plan = Plan { tools: move tools, json: std.bytes.Bytes.with_capacity(root.raw_bytes().len()), has_halves }
     keep_tool_markers(mut plan, own.has_hour || (marks && strongest_marker(system) == .Hour), added_later(talk, names))
     let lasts = with.cache_mode == "auto" && with.cache_ttl == "1h" && traits.caches_for_an_hour && !is_marked
     let pass = Pass {
@@ -418,7 +420,7 @@ priv fn plan_system(mut plan: Plan, system: Vec<Message>, traits: Traits, pass: 
 
 /// UTF-16 length of a text.
 priv fn length_of(node: Option<std.json.DocNode>) -> u64 {
-    if node is .Some(value) && value.as_str_bytes() is .Some(text) { gateway.js.utf16_len(text) } else { 0 }
+    if node is .Some(value) && value.as_str_bytes() is .Some(text) { gateway.halves.len(text) } else { 0 }
 }
 
 /// Appends the JSON of a string without its quotes. It is this gateway's own print, so JavaScript
@@ -585,7 +587,7 @@ priv fn plan_call(mut plan: Plan, call: std.json.DocNode, id: str) {
         plan.json.push_str("{}")
     } else if function.get("arguments") is .Some(arguments) {
         // What is no object is refused before, see [[gateway.tool_ids.refusal]].
-        let _ = try gateway.again.push(mut plan.json, arguments.as_str_bytes() ?? b"")
+        let _ = try gateway.again.push(mut plan.json, arguments.as_str_bytes() ?? b"", plan.has_halves)
     }
     plan.blocks.push(Block { kind: .Call, from, to: plan.json.len() })
 }
@@ -624,7 +626,7 @@ priv fn plan_native(mut plan: Plan, message: std.json.DocNode, traits: Traits, f
 /// Appends what the result of a tool holds and closes nothing.
 priv fn push_answer(mut plan: Plan, message: std.json.DocNode, content: std.json.DocNode) {
     if !has_native(message) {
-        push_result(mut plan.json, content)
+        push_result(mut plan.json, content, plan.has_halves)
         return
     }
     let .Some(blocks) = message.get(NATIVE) else { return }
@@ -658,7 +660,7 @@ priv fn plan_result(mut plan: Plan, message: std.json.DocNode, content: std.json
 }
 
 /// Appends a tool's answer as one string (`getToolResultText` and what is made of it).
-priv fn push_result(mut out: std.bytes.Bytes, content: std.json.DocNode) {
+priv fn push_result(mut out: std.bytes.Bytes, content: std.json.DocNode, has_halves: bool) {
     out.push_str(",\"content\":")
     if content.is_array() && gateway.contents.has_image(content) {
         gateway.contents.push_anthropic_result(mut out, content)
@@ -682,7 +684,7 @@ priv fn push_result(mut out: std.bytes.Bytes, content: std.json.DocNode) {
             json.push_byte('}')
         }
         json.push_byte(']')
-        gateway.js.push_bytes(mut out, json)
+        gateway.halves.push_quoted(mut out, json)
         return
     }
     if is_blank_node(.Some(content)) {
@@ -690,7 +692,7 @@ priv fn push_result(mut out: std.bytes.Bytes, content: std.json.DocNode) {
         return
     }
     let text = content.as_str_bytes() ?? b""
-    if !is_scalar(text) || !push_scalar(mut out, text) { push_raw(mut out, .Some(content)) }
+    if !is_scalar(text) || !push_scalar(mut out, text, has_halves) { push_raw(mut out, .Some(content)) }
 }
 
 /// Whether a text could be a JSON number, boolean or string.
@@ -704,12 +706,12 @@ priv fn is_scalar(text: [u8]) -> bool {
 
 /// Appends such a value the way TypeScript unpacks it: `String(JSON.parse(text))`. False when the
 /// text is no JSON after all.
-priv fn push_scalar(mut out: std.bytes.Bytes, text: [u8]) -> bool {
+priv fn push_scalar(mut out: std.bytes.Bytes, text: [u8], has_halves: bool) -> bool {
     let doc = std.json.Doc.parse_bytes_with(text, std.json.ParseOptions { surrogates: .Replace }) catch { std.json.Bad { .. } => return false }
     let root = doc.root()
     if root.is_str() {
         let from = out.len()
-        let _ = try gateway.again.push(mut out, text)
+        let _ = try gateway.again.push(mut out, text, has_halves)
         if gateway.completion.is_blank(root.as_str_bytes() ?? b"") {
             out.truncate(from)
             out.push_str("\"No output\"")

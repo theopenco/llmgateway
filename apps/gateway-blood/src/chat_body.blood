@@ -790,6 +790,7 @@ priv fn conversation_key(req: gateway.types.ChatRequest, traits: Traits) -> Opti
     }
     if opening.len() == 0 { return .None }
     opening.push_byte(']')
+    gateway.value.settle(mut opening, 0)
     let digest = std.crypto.sha256(opening)
     .Some(std.enc.hex_str(digest[..16]))
 }

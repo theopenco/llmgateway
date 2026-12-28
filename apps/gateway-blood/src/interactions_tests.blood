@@ -59,7 +59,7 @@ test "bodies of generateContent are translated" {
         while items.next(bodies) is .Some(item) {
             let body = text_under(item, "body")
             let out = std.bytes.Bytes.new()
-            push_body(mut out, body, "m\"1", gateway.completion.is_truthy(item.get("stream")))
+            push_body(mut out, body, "m\"1", gateway.completion.is_truthy(item.get("stream")), false)
             check_same(body, out, text_under(item, "want"))
         }
     }
@@ -88,6 +88,7 @@ test "requests become the bodies TypeScript sends" {
             assert takes(req, route)
             let out = std.bytes.Bytes.new()
             gateway.google.push_body(mut out, req, route, gateway.types.Outgoing {})
+            if req.has_halves { gateway.halves.unmark(mut out, 0) }
             check_same("request $at", out, text_under(item, "sent"))
         }
     }
@@ -115,6 +116,6 @@ test "a request has to want it, to fit, and to go where it is taken" {
 
 test "a tier goes behind the rest" {
     let out = std.bytes.Bytes.new()
-    push_body(mut out, b"{\"contents\":[],\"service_tier\":\"flex\"}", "m", false)
+    push_body(mut out, b"{\"contents\":[],\"service_tier\":\"flex\"}", "m", false, false)
     std.test.assert_eq("body", out.into_str_lossy(), "{\"model\":\"m\",\"input\":[],\"store\":false,\"stream\":false,\"generation_config\":{},\"service_tier\":\"flex\"}")
 }

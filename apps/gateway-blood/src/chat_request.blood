@@ -29,7 +29,8 @@ priv const EFFORTS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhi
 
 /// Reads a request body, whatever it asks for.
 pub fn parse(body: [u8]) -> Parsed {
-    if std.bytes.find(body, 0, body.len(), NUL_ESCAPE) != body.len() { return read_any(body) }
+    // What looks like the stand-in of a half would be taken for one.
+    if std.bytes.find(body, 0, body.len(), NUL_ESCAPE) != body.len() || gateway.halves.has_stand_ins(body) { return read_any(body) }
     let doc = std.json.Doc.parse_bytes_with(body, WHOLE) catch { std.json.Bad { .. } => return read_any(body) }
     let request = read(doc.root(), body.len(), false) catch { Foreign { .. } => return read_any(body) }
     .Native(move request)
@@ -497,7 +498,7 @@ priv struct Written {
     has_halves: bool = false,
     /// Where in `json` stands what most providers do not get, in order.
     dropped: Vec<Gap> = [],
-    /// The same within the message being written: Anthropic's blocks, and the marker on a result.
+    /// The same within the message being written: Anthropic's blocks.
     foreign: Vec<Gap> = [],
 }
 
