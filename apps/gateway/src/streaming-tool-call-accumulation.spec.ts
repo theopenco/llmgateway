@@ -498,7 +498,7 @@ describe("streaming tool-call accumulation", () => {
 		expect(deltas).toHaveLength(6);
 		for (const delta of deltas) {
 			expect(delta).toMatchObject({
-				id: delta.index === 1 ? "toolu_rome" : "toolu_oslo",
+				id: delta.index === 0 ? "toolu_rome" : "toolu_oslo",
 				function: { name: "get_weather" },
 			});
 		}
