@@ -493,9 +493,10 @@ test("resizing keeps the primary attachment and secondary response settings", as
 		.toBe(upload.buffer.length);
 });
 
+const pixel =
+	"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+
 test("image-only comparison replies survive a reload", async ({ page }) => {
-	const pixel =
-		"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
 	const saves: number[] = [];
 	page.on("response", (response) => {
 		if (
@@ -1742,4 +1743,55 @@ test("Escape keeps a saved text model that also outputs images", async ({
 	await step.click();
 	expect((await move).postDataJSON()).toEqual({ levelId, moves: [], model });
 	expect(await readPreference()).toBe(value);
+});
+
+test("an unanswered image chat can be forked and retried after reopening", async ({
+	page,
+}) => {
+	let turns = 0;
+	await page.route("**/api/chat", (route) => {
+		turns++;
+		return turns === 2
+			? route.fulfill({ status: 503, json: { error: "No reply available" } })
+			: complete(route);
+	});
+	await page.goto("/?orgId=" + org + "&model=anthropic/claude-opus-5-6");
+	await page
+		.locator('input[aria-label="Upload files"]')
+		.first()
+		.setInputFiles({
+			name: "pixel.png",
+			mimeType: "image/png",
+			buffer: Buffer.from(pixel.split(",")[1]!, "base64"),
+		});
+	const log = page.getByRole("log");
+	const fork = log.getByRole("button", { name: "Fork chat" });
+	await sendPrompt(page);
+	await expect(fork).toBeEnabled();
+	await page.reload();
+	await expect(log.getByText("A sample answer")).toBeVisible();
+	const prompt = page.getByPlaceholder("Message", { exact: true });
+	const followUp = page.waitForRequest("**/api/chat");
+	await prompt.fill("Describe the same image");
+	await prompt.press("Enter");
+	const history = (await followUp).postDataJSON().messages;
+	expect(history[0].parts).toContainEqual(
+		expect.objectContaining({ type: "file", url: pixel }),
+	);
+	await expect(log.getByRole("alert")).toContainText("No reply available");
+	await expect(fork).toBeVisible();
+	await page.reload();
+	await expect(log.getByText("Describe the same image")).toBeVisible();
+	const original = new URL(page.url()).searchParams.get("id");
+	await fork.click();
+	await expect
+		.poll(() => new URL(page.url()).searchParams.get("id"))
+		.not.toBe(original);
+	await expect(log.getByText("Describe the same image")).toBeVisible();
+	const retried = page.waitForRequest("**/api/chat");
+	await log.getByRole("button", { name: "Retry", exact: true }).click();
+	const { messages } = (await retried).postDataJSON();
+	expect(messages).toHaveLength(3);
+	expect(messages[0].parts).toEqual(history[0].parts);
+	await expect(log.getByText("A sample answer")).toHaveCount(2);
 });
