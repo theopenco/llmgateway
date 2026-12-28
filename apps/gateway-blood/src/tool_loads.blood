@@ -93,7 +93,8 @@ pub fn placed(req: gateway.types.ChatRequest, wire: gateway.types.Wire, with: ga
     let root = doc.root()
     let fates: Vec<Fate> = Vec.with_capacity(root.len())
     let messages = root.elems()
-    while messages.next(root) is .Some(message) { fates.push(if gateway.anthropic.says_nothing(message) && !gateway.anthropic.carries_more(message, with) { .Silent } else { .Stays }) }
+    // The others read messages those are gone from already.
+    while messages.next(root) is .Some(message) { fates.push(if wire is .Anthropic && gateway.anthropic.says_nothing(message) && !gateway.anthropic.carries_more(message, with) { .Silent } else { .Stays }) }
     let out = std.bytes.Bytes.with_capacity(json.len())
     push(mut out, root, fates, true, .Some(Filter { forced: forced_in(req) }))
     out.into_str_lossy()

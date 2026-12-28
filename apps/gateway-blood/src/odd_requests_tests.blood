@@ -57,6 +57,7 @@ test "requests few clients send are written like TypeScript writes them" {
                 std.test.fail_msg("not read: $text")
                 fail Broken {}
             }
+            gateway.chat_request.name_calls(mut req)
             requests.push(req)
             texts.push(text)
         }

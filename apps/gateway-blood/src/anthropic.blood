@@ -324,13 +324,22 @@ pub fn push_headers(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, ro
     let .Some(traits) = route.mapping.anthropic else { return }
     let first = true
     let thinking = thinking_for(req, route.mapping, traits)
+    let added: Vec<str> = if gateway.tool_loads.goes_in_place(req, route) { added_names(req, traits, with) } else { [] }
     if traits.names_betas {
         if thinking.depth is .Adaptive || req.effort is .Some(_) { push_beta(mut out, "effort-2025-11-24", mut first) }
         let tools_doc = std.json.Doc.parse_with(tools_text(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
         let strict = false
         let has_callers = false
         let items = tools_doc.root().elems()
+        let names: Vec<str> = if added.is_empty() { [] } else { names_of(tools_doc.root()) }
+        let at: u64 = 0
         while items.next(tools_doc.root()) is .Some(tool) {
+            if !names.is_empty() && tool.get("function") is .Some(function) {
+                // Of several with the name of an added one only the last is sent.
+                let name = text_at(function, "name")
+                at += 1
+                if added.contains(name) && names[at..].any({ other => other == name }) { continue }
+            }
             if is_strict(tool) { strict = true }
             if traits.sends_callers && tool.get("allowed_callers") is .Some(_) { has_callers = true }
         }
@@ -339,7 +348,7 @@ pub fn push_headers(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, ro
     }
     // The first version of the tool that fetches pages is a beta of its own.
     if traits.sends_web_fetch && req.tools is .Some(tools) && tools.has_server_tools && fetches_as(req, "web_fetch_20250910") { push_beta(mut out, "web-fetch-2025-09-10", mut first) }
-    if gateway.tool_loads.goes_in_place(req, route) && adds_tools(req, traits, with) { push_beta(mut out, "inline-tools-2026-09-15", mut first) }
+    if !added.is_empty() { push_beta(mut out, "inline-tools-2026-09-15", mut first) }
     if traits.binds_thinking && req.has_reasoning_details && thinking.depth is .Budget | .Adaptive && replays_thinking(req, traits, with) {
         push_beta(mut out, "thinking-binding-controls-2026-08-01", mut first)
     }
@@ -357,11 +366,15 @@ priv fn replays_thinking(req: gateway.types.ChatRequest, traits: Traits, with: g
     plan_messages(doc.root(), [], [], traits, with).replays_thinking
 }
 
-/// Whether the body tells of tools in the middle of the conversation.
-priv fn adds_tools(req: gateway.types.ChatRequest, traits: Traits, with: gateway.types.Outgoing) -> bool {
-    let doc = std.json.Doc.parse_with(gateway.tool_loads.placed(req, .Anthropic, with), gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
-    let tools = std.json.Doc.parse_with(tools_text(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
-    !plan_messages(doc.root(), [], names_of(tools.root()), traits, with).additions.is_empty()
+/// The tools the body tells of in the middle of the conversation.
+priv fn added_names(req: gateway.types.ChatRequest, traits: Traits, with: gateway.types.Outgoing) -> Vec<str> {
+    let names: Vec<str> = []
+    let placed = gateway.tool_loads.placed(req, .Anthropic, with)
+    let doc = std.json.Doc.parse_with(placed, gateway.completion.STRICT) catch { std.json.Bad { .. } => return names }
+    let tools = std.json.Doc.parse_with(tools_text(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return names }
+    let plan = plan_messages(doc.root(), [], names_of(tools.root()), traits, with)
+    for addition in plan.additions { for name in addition.names { names.push(name.clone()) } }
+    names
 }
 
 // ---------------------------------------------------------------------------

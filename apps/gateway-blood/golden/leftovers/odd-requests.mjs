@@ -1,4 +1,5 @@
 /** Requests for `odd.mjs`, as texts: some of what is in them does not survive a trip through JavaScript objects. */
+import { named as loads, random as randomLoads } from "../tool-loads.mjs";
 
 const hi = { role: "user", content: "Hi" };
 const bye = { role: "user", content: "Bye" };
@@ -357,6 +358,19 @@ const TALKS = [
 	],
 ];
 
+/** Tools that messages add on the way. LOADS says how many of those by chance. */
+const LOADS = [
+	...loads.map(([, request]) => request),
+	...Array.from({ length: Number(process.env.LOADS ?? 90) }, (_, index) =>
+		randomLoads(index, index % 2 === 0 ? undefined : "anthropic"),
+	),
+].map((request) => JSON.stringify(request));
+
 export const REQUESTS = [
-	...new Set([...FIELDS, ...SCHEMAS, ...TALKS.map((talk) => text(talk))]),
+	...new Set([
+		...FIELDS,
+		...SCHEMAS,
+		...TALKS.map((talk) => text(talk)),
+		...LOADS,
+	]),
 ];

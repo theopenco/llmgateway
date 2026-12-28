@@ -248,8 +248,8 @@ pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route
     }
     if writes_cache && with.prompt_cache_key is .Some(key) && traits.takes_cache_key {
         push_text(mut out, "prompt_cache_key", key)
-    } else if writes_cache && with.prompt_cache_key is .None && traits.derives_cache_key {
-        push_text(mut out, "prompt_cache_key", conversation_cache_key(messages))
+    } else if writes_cache && with.prompt_cache_key is .None && traits.derives_cache_key && conversation_cache_key(messages) is .Some(key) {
+        push_text(mut out, "prompt_cache_key", key)
     }
     if traits.sends_safety_identifier && with.safety_identifier is .Some(id) { push_text(mut out, "safety_identifier", id) }
     if req.stream { out.push_str(",\"stream\":true") }
@@ -818,8 +818,8 @@ pub fn hash_cache_key(secret: str, key: str) -> str {
 }
 
 /// A cache key all turns of a conversation share: a hash of its leading system messages and the one
-/// after them (`deriveConversationCacheKey`).
-pub fn conversation_cache_key(messages: std.json.DocNode) -> str {
+/// after them (`deriveConversationCacheKey`). `None` when nothing is left of it.
+pub fn conversation_cache_key(messages: std.json.DocNode) -> Option<str> {
     let text = std.bytes.Bytes.with_capacity(1024)
     text.push_byte('[')
     let first = true
@@ -838,8 +838,9 @@ pub fn conversation_cache_key(messages: std.json.DocNode) -> str {
         text.push_byte('}')
         if role != "system" { break }
     }
+    if first { return .None }
     text.push_byte(']')
-    short_hex(std.crypto.sha256(text))
+    .Some(short_hex(std.crypto.sha256(text)))
 }
 
 /// Whether an assistant turn has neither text nor calls.
