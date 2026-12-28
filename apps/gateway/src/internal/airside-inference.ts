@@ -13,6 +13,10 @@ import {
 } from "@/chat/tools/extract-sse-event-data.js";
 import { extractTokenUsage } from "@/chat/tools/extract-token-usage.js";
 import { extractToolCalls } from "@/chat/tools/extract-tool-calls.js";
+import {
+	createToolCallNumbering,
+	numberToolCalls,
+} from "@/chat/tools/number-tool-calls.js";
 import { parseTrailingUpstreamError } from "@/chat/tools/parse-trailing-upstream-error.js";
 import { getAvailableCredits } from "@/chat/tools/resolve-provider-context.js";
 import { transformStreamingToOpenai } from "@/chat/tools/transform-streaming-to-openai.js";
@@ -966,6 +970,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		const toolIndices = new Set<number>();
 		const toolSearchState: AnthropicToolSearchState = new Map();
 		const toolCallIndices = new Set<number>();
+		const toolCallNumbering = createToolCallNumbering();
 		const googleToolCallIndices = new Map<number, number>();
 		const googleThoughtSignatureState = new Map<
 			number,
@@ -1030,7 +1035,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 				return;
 			}
 			let parsed: unknown;
-			let transformed: unknown;
+			let transformed: ReturnType<typeof transformStreamingToOpenai>;
 			try {
 				parsed = JSON.parse(data);
 				if (!parsed || typeof parsed !== "object") {
@@ -1051,6 +1056,11 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 						googleThoughtSignatureState,
 						anthropicThinkingText,
 					},
+				);
+				numberToolCalls(
+					usageProvider,
+					transformed?.choices?.[0]?.delta?.tool_calls,
+					toolCallNumbering,
 				);
 			} catch {
 				throw new AirsideInferenceInfrastructureFailure();
