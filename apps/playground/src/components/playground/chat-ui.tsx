@@ -2313,6 +2313,10 @@ export const ChatUI = ({
 							)}
 							{!isOcr && (
 								<PromptInputSpeechButton
+									// Remount on temporary-mode toggles so an active dictation
+									// stops at the privacy boundary instead of feeding the other
+									// mode's draft.
+									key={isTemporaryChat ? "speech-temporary" : "speech-regular"}
 									onTranscriptionChange={setText}
 									textareaRef={textareaRef}
 								/>
