@@ -967,9 +967,14 @@ priv fn complete(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
         return
     }
     if c.attempt.translator.is_on() {
+        let is_empty = c.attempt.body.len() == 0
         match move try gateway.interactions_answer.convert(mut c.attempt.translator, c.attempt.body) {
             .Ok(answer) => c.attempt.body = answer,
-            .Err(broken) => return failed(mut r, mut c, f, gateway.completion.unread(status, broken.name, broken.message)),
+            .Err(broken) => {
+                let failure = gateway.completion.unread(status, broken.name, broken.message)
+                if is_empty { lose_answer(c, mut failure) }
+                return failed(mut r, mut c, f, move failure)
+            },
         }
     }
     if r.routes[route].mapping.wire is .Image {
@@ -1212,17 +1217,20 @@ pub fn on_broken(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
     } else if !c.request.stream {
         let failure = gateway.failure.unfinished(cause, status)
         if cause is .Said { failure.why = .Some(c.attempt.stream.undecodable.clone()) }
-        // For a chain TypeScript waits for the first byte before it takes the answer for one.
-        if c.chain.is_on() && c.attempt.body.len() == 0 {
-            failure.stage = .Connect
-            failure.status = 0
-        }
+        if c.attempt.body.len() == 0 { lose_answer(c, mut failure) }
         failed(mut r, mut c, f, failure)
     } else if c.attempt.stream.is_held() {
         failed(mut r, mut c, f, gateway.failure.unopened(cause))
     } else {
         break_off(mut r, mut c, f, cause)
     }
+}
+
+/// Not a byte of the answer has come. For a chain TypeScript waits for the first one before it takes the answer for one.
+priv fn lose_answer(c: gateway.chat.Chat, mut failure: gateway.retry.Failed) {
+    if !c.chain.is_on() { return }
+    failure.stage = .Connect
+    failure.status = 0
 }
 
 /// An attempt failed: finds out what comes next, before the attempt is logged.
