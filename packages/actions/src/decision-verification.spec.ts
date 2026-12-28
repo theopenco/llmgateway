@@ -297,6 +297,35 @@ describe("decision listing verification", () => {
 		]);
 	});
 
+	it("verifies Prime Intellect decisions on the System One route it is served from", async () => {
+		const fetchImplementation = vi.fn(
+			async (_url: string | URL | Request, _init?: RequestInit) =>
+				Response.json({
+					answers: { is_outage: { type: "noul", noul: 0.95 } },
+					usage: { input_tokens: 70, output_tokens: 0 },
+				}),
+		);
+		await expect(
+			runProviderKeySmokeTest({
+				target: {
+					...target,
+					providerId: "prime-intellect",
+					modelName: "nemotron-3.5-decision-8b",
+					externalId: "nvidia/nemotron-3.5-decision-8b",
+				},
+				token: crypto.randomUUID(),
+				fetchImplementation,
+			}),
+		).resolves.toBeNull();
+		const [url, init] = fetchImplementation.mock.calls[0];
+		expect(url).toBe("https://api.pinference.ai/api/v1/systemone");
+		expect(JSON.parse(String(init?.body))).toMatchObject({
+			model: "nvidia/nemotron-3.5-decision-8b",
+			state: expect.any(String),
+			questions: { is_outage: { type: "noul" } },
+		});
+	});
+
 	it("does not manufacture missing Gemini Decision probabilities during verification", async () => {
 		const result = await runProviderModelVerification({
 			target: gemini,
