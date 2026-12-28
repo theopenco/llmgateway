@@ -314,8 +314,7 @@ priv fn digest_of(previous: str, message: gateway.value.Value) -> str {
             } else {
                 end_text(mut texts, mut long, mut parts)
                 let found: Option<Vec<Long>> = .Some([])
-                let json = gateway.value.to_json(stripped(item, mut found, true)).into_str_lossy()
-                parts.push(.Text(json))
+                parts.push(.Text(json_text(stripped(item, mut found, true))))
                 for one in found ?? [] { long.push(Long { text: one.text.clone(), is_data: one.is_data }) }
             }
         },
@@ -325,7 +324,7 @@ priv fn digest_of(previous: str, message: gateway.value.Value) -> str {
     let rest: Vec<gateway.value.Field> = []
     if message is .Object(fields) { for field in fields { if field.key != "content" { rest.push(field.clone()) } } }
     let found: Option<Vec<Long>> = .Some([])
-    let outline = gateway.value.to_json(stripped(.Object(move rest), mut found, false)).into_str_lossy()
+    let outline = json_text(stripped(.Object(move rest), mut found, false))
     for one in found ?? [] { long.push(Long { text: one.text.clone(), is_data: one.is_data }) }
     let hash = std.crypto.Sha256.new()
     hash.update(previous)
@@ -389,7 +388,7 @@ priv fn boundaries(prompt: Prompt, offered: gateway.value.Value, messages: gatew
     hash.update("\n")
     hash.update(gateway.value.to_json(.List([format, read(prompt.search)])))
     let digest = std.enc.hex_32(hash.finish())
-    let chars = gateway.halves.len(tools)
+    let chars = gateway.js.utf16_len(tools)
     let is_text = true
     let found: Vec<Boundary> = []
     if messages is .List(items) {

@@ -418,7 +418,13 @@ pub fn text_of(units: Vec<u16>, keeps_halves: bool) -> std.bytes.Bytes {
         let code = units[at].to_u32()
         at += 1
         if code >= 0xd800 && code < 0xdc00 && at < units.len() && units[at] >= 0xdc00 && units[at] < 0xe000 {
-            code = 0x10000 + ((code - 0xd800) << 10) + (units[at].to_u32() - 0xdc00)
+            let whole = 0x10000 + ((code - 0xd800) << 10) + (units[at].to_u32() - 0xdc00)
+            if keeps_halves && gateway.halves.meant_by(whole) is .Some(_) {
+                // It would look like the stand-in of a half.
+                let _ = out.push_scalar(gateway.halves.stand_in_for(code))
+                whole = gateway.halves.stand_in_for(units[at].to_u32())
+            }
+            code = whole
             at += 1
         } else if code >= 0xd800 && code < 0xe000 {
             code = if keeps_halves { gateway.halves.stand_in_for(code) } else { 0xfffd }
