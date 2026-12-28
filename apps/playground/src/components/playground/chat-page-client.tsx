@@ -945,6 +945,7 @@ export default function ChatPageClient({
 	// stale URL value while router navigation is catching up.
 	const pendingNewChatRef = useRef<string | null>(null);
 	const [syncInput, setSyncInput] = useState(true);
+	const [text, setText] = useState(initialPrompt ?? "");
 	const [panelDrafts, setPanelDrafts] = useState<Record<number, string>>({});
 	const setPanelDraft = useCallback((id: number, value: string) => {
 		setPanelDrafts((drafts) => {
@@ -2455,7 +2456,7 @@ export default function ChatPageClient({
 	};
 
 	const handleForkChat = useCallback(
-		async (panelChatId?: string) => {
+		async (panelChatId?: string, panelDraft?: string) => {
 			const chatId = panelChatId ?? chatIdRef.current;
 			if (!chatId || isForkingChat || isTemporaryChat) {
 				return;
@@ -2470,6 +2471,10 @@ export default function ChatPageClient({
 					return;
 				}
 				const newChatId = data.chat.id;
+				if (panelDraft !== undefined) {
+					setText(panelDraft);
+					setSyncedText(panelDraft);
+				}
 				setError(null);
 				setFinishReason(null);
 				newSession();
@@ -2600,7 +2605,6 @@ export default function ChatPageClient({
 		router,
 	]);
 
-	const [text, setText] = useState(initialPrompt ?? "");
 	const primaryText = syncInput ? syncedText : text;
 	const setPrimaryText = (value: string) => {
 		if (syncInput) {
@@ -3161,7 +3165,7 @@ interface ExtraChatPanelProps {
 	primaryChatId: string | null;
 	primaryChatIdRef: React.RefObject<string | null>;
 	verifyPanelRetry: (id: string) => Promise<boolean>;
-	onForkChat: (id: string) => Promise<void>;
+	onForkChat: (id: string, draft: string) => Promise<void>;
 	isForkingChat: boolean;
 	initialChatId?: string | null;
 	isParentLoading?: boolean;
@@ -3781,6 +3785,9 @@ function ExtraChatPanel({
 			const attachments = storedAttachments(images, audio, documents);
 			if (syncInput && onSyncedSubmitFromPanel) {
 				if (Object.keys(attachments).length) {
+					if (content && !text) {
+						setPanelDraft(panelId, content);
+					}
 					toast.error(
 						"Turn off Sync prompt input to send files from this pane.",
 					);
@@ -3791,7 +3798,14 @@ function ExtraChatPanel({
 			}
 			return await savePanelMessage(content.trim(), "local", attachments);
 		},
-		[syncInput, onSyncedSubmitFromPanel, savePanelMessage],
+		[
+			syncInput,
+			onSyncedSubmitFromPanel,
+			savePanelMessage,
+			panelId,
+			setPanelDraft,
+			text,
+		],
 	);
 
 	// When the primary chat is reset (New Chat), clear this panel's messages,
@@ -3982,7 +3996,9 @@ function ExtraChatPanel({
 					onRegionChange={handlePanelRegionChange}
 					onUserMessage={handlePanelUserMessage}
 					forkChat={
-						comparisonChatId ? () => onForkChat(comparisonChatId) : undefined
+						comparisonChatId
+							? () => onForkChat(comparisonChatId, effectiveText)
+							: undefined
 					}
 					error={panelError ? errorText(panelError) : null}
 					isForkingChat={isForkingChat}

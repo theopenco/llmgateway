@@ -2089,9 +2089,12 @@ for (const text of ["Explain this image", ""]) {
 				await expect(logs).toHaveCount(2);
 				await expect(logs.last().getByText(text)).toBeVisible();
 			} else {
+				const draft = page.getByPlaceholder("Message", { exact: true }).last();
+				await draft.fill("A follow-up for this pane");
 				await logs.last().getByRole("button", { name: "Fork chat" }).click();
 				await expect(logs).toHaveCount(1);
 				await expect(logs.getByText("No reply saved.")).toBeVisible();
+				await expect(draft).toHaveValue("A follow-up for this pane");
 			}
 			const retried = page.waitForRequest("**/api/chat");
 			await logs
@@ -2220,6 +2223,7 @@ test("independent comparison files stay local and survive reload", async ({
 	).toBeVisible();
 	await expect(box).toHaveValue("Read these together");
 	await page.getByRole("button", { name: "On", exact: true }).click();
+	await expect(box).toHaveValue("Read these together");
 	await page.route(
 		"**/api/chat",
 		(route) => route.fulfill({ status: 503, json: { error: "Offline" } }),
