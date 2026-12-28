@@ -436,17 +436,22 @@ describe("streamed tool-call index", () => {
 			anthropicStream.body(["text", ROME, OSLO]),
 		);
 
-		const deltas = toolCallDeltas(
-			await streamChat("anthropic/claude-haiku-4-5", {
-				messages: [
-					{ role: "user", content: "Weather in Rome? Answer in JSON." },
-				],
-				response_format: { type: "json_object" },
-				plugins: [{ id: "response-healing" }],
-			}),
-		);
+		const sse = await streamChat("anthropic/claude-haiku-4-5", {
+			messages: [{ role: "user", content: "Weather in Rome? Answer in JSON." }],
+			response_format: { type: "json_object" },
+			plugins: [{ id: "response-healing" }],
+		});
 
-		expect(collectByPosition(deltas)).toEqual(expectedCalls([ROME, OSLO]));
+		// Held-back text goes out after the calls.
+		const kinds = jsonEvents(sse).flatMap(({ choices }) => {
+			const delta = choices?.[0]?.delta;
+			return delta?.tool_calls ? ["call"] : delta?.content ? ["text"] : [];
+		});
+		expect(kinds.indexOf("text")).toBeGreaterThan(kinds.lastIndexOf("call"));
+
+		expect(collectByPosition(toolCallDeltas(sse))).toEqual(
+			expectedCalls([ROME, OSLO]),
+		);
 	});
 
 	it("replays a cached stream with the same indexes", async () => {
