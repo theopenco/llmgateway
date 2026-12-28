@@ -160,6 +160,7 @@ describe("a NO_IMAGE answer", () => {
 		expect(log).toHaveLength(1);
 		expect(log[0].hasError).toBe(false);
 		expect(log[0].finishReason).toBe("NO_IMAGE");
+		expect(log[0].cost).not.toBeNull();
 		expect(Number(log[0].cost)).toBe(0);
 		expect(log[0].cached).toBe(false);
 	});
@@ -180,6 +181,7 @@ describe("a NO_IMAGE answer", () => {
 		const log = await waitForLogs(1);
 		expect(log).toHaveLength(1);
 		expect(log[0].hasError).toBe(false);
+		expect(log[0].cost).not.toBeNull();
 		expect(Number(log[0].cost)).toBe(0);
 	});
 
@@ -199,6 +201,7 @@ describe("a NO_IMAGE answer", () => {
 		const log = await waitForLogs(1);
 		expect(log).toHaveLength(1);
 		expect(log[0].hasError).toBe(false);
+		expect(log[0].cost).not.toBeNull();
 		expect(Number(log[0].cost)).toBe(0);
 	});
 

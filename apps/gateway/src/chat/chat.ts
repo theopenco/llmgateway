@@ -15776,12 +15776,14 @@ chat.openapi(completions, async (c) => {
 						}
 
 						// A NO_IMAGE answer bills nothing (no image was produced; see
-						// the non-streaming path): serve it at cost 0.
+						// the non-streaming path): serve it at cost 0. Thought text
+						// is output, so use the estimated count the parser derives
+						// when the provider reported none.
 						if (
 							isNoImageFinishReason(finishReason, transportProvider) &&
 							!hasMeaningfulAssistantOutput({
 								completionTokens: calculatedCompletionTokens,
-								reasoningTokens,
+								reasoningTokens: calculatedReasoningTokens,
 								content: fullContent,
 								refusal: fullRefusal,
 								toolResults: streamingToolCalls,
@@ -16083,12 +16085,13 @@ chat.openapi(completions, async (c) => {
 					}
 
 					// The streamed NO_IMAGE answer is unbilled too (idempotent when the
-					// usage chunk already zeroed streamingCostsEarly).
+					// usage chunk already zeroed streamingCostsEarly). Thought text
+					// is output, so use the estimated reasoning count.
 					if (
 						isNoImageFinishReason(finishReason, transportProvider) &&
 						!hasMeaningfulAssistantOutput({
 							completionTokens: calculatedCompletionTokens,
-							reasoningTokens,
+							reasoningTokens: calculatedReasoningTokens,
 							content: fullContent,
 							refusal: fullRefusal,
 							toolResults: streamingToolCalls,
