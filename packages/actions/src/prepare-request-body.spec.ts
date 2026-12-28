@@ -11804,6 +11804,7 @@ describe("prepareRequestBody - alibaba forced tool use", () => {
 describe("prepareRequestBody - empty text parts", () => {
 	test.each([
 		["baidu", "kimi-k3", "qianfan-vl-v1"],
+		["moonshot", "kimi-k3.2-flash", "kimi-k3.2-flash"],
 		["sakana", "sakana-namazu", "sakana-namazu-v1.0"],
 	] as const)(
 		"drops empty text parts for %s/%s",
