@@ -58,3 +58,27 @@ describe("DeepInfra December 2026 retirements", () => {
 		expect(isLiveMapping(novita!, deactivatedAt)).toBe(true);
 	});
 });
+
+describe("DeepInfra January 2027 retirements", () => {
+	it("retires deepinfra/ling-3.2-flash on 2027-01-04 for ling-3.3-flash", () => {
+		const deactivatedAt = new Date("2027-01-04");
+		const find = (id: string) =>
+			(inclusionaiModels as readonly ModelDefinition[])
+				.find((model) => model.id === id)
+				?.providers.find((entry) => entry.providerId === "deepinfra");
+		const mapping = find("ling-3.2-flash");
+		const successor = find("ling-3.3-flash");
+
+		expect(mapping).toBeDefined();
+		expect(mapping?.externalId).toBe("inclusionAI/Ling-3.2-flash");
+		expect(mapping?.deprecatedAt).toEqual(deactivatedAt);
+		expect(mapping?.deactivatedAt).toEqual(deactivatedAt);
+		expect(mapping?.replacedBy).toBe("ling-3.3-flash");
+		expect(isLiveMapping(mapping!, new Date(deactivatedAt.getTime() - 1))).toBe(
+			true,
+		);
+		expect(isLiveMapping(mapping!, deactivatedAt)).toBe(false);
+		expect(successor).toBeDefined();
+		expect(isLiveMapping(successor!, deactivatedAt)).toBe(true);
+	});
+});
