@@ -131,6 +131,10 @@ function ContactSalesCard() {
 
 export function DynamicRoutesClient({ projectId }: { projectId: string }) {
 	const api = useApi();
+	// A fresh observer refetches /orgs on mount once the layout's cached copy
+	// goes stale, so a changed role shows up on navigation (as the team-list
+	// fetch this replaced did).
+	api.useQuery("get", "/orgs", {});
 	const queryClient = useQueryClient();
 	const { selectedOrganization } = useDashboardNavigation();
 	// The caller's own org role, already populated by GET /orgs. Fetching the

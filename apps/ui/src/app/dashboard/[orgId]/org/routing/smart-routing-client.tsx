@@ -29,6 +29,10 @@ export function SmartRoutingClient() {
 	const queryClient = useQueryClient();
 
 	const api = useApi();
+	// A fresh observer refetches /orgs on mount once the layout's cached copy
+	// goes stale, so a changed role shows up on navigation (as the team-list
+	// fetch this replaced did).
+	api.useQuery("get", "/orgs", {});
 	const updateOrganization = api.useMutation("patch", "/orgs/{id}", {
 		onSuccess: () => {
 			const queryKey = api.queryOptions("get", "/orgs").queryKey;
