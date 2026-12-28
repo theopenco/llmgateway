@@ -1,11 +1,11 @@
 ---
 name: changelog
-description: Required for any changelog entry or announcement. Write a new LLM Gateway changelog entry. Use when the user says "changelog", "changelog entry", "write a changelog", "add a changelog", "announce this feature", or asks to document a shipped feature for the public changelog. Produces the dated markdown file under apps/ui/src/content/changelog plus a gpt-image-2 prompt for the OpenGraph image.
+description: Required for any changelog entry or announcement. Write a new LLM Gateway changelog entry. Use when the user says "changelog", "changelog entry", "write a changelog", "add a changelog", "announce this feature", or asks to document a shipped feature for the public changelog. Produces the dated markdown file under apps/ui/src/content/changelog with a Nano Banana 3 OpenGraph image via LLM Gateway.
 ---
 
 # Changelog
 
-Write a public changelog entry for LLM Gateway, in the house style, and hand back a ready-to-run gpt-image-2 prompt for its OpenGraph image.
+Write a public changelog entry for LLM Gateway, in the house style, and generate its OpenGraph image with Nano Banana 3.
 
 ## What you need first
 
@@ -60,6 +60,7 @@ image:
   alt: "<Descriptive alt text: the feature and what the image shows>"
   width: 1536
   height: 1024
+  useAsSocialCard: true
 ---
 
 <Opening paragraph: the problem this solves, then the one-line statement of what shipped. Bold the feature name once.>
@@ -92,60 +93,21 @@ Read the two or three most recent files in `apps/ui/src/content/changelog/` befo
 - Keep section headers in `##`. Keep it scannable — short paragraphs, bullets for lists of behaviors.
 - Never name customers or cite revenue, spend, signup or traffic figures (AGENTS.md "Public repository"), and never hardcode model or provider lists (AGENTS.md "Documentation").
 
-## Step 3 — Produce the OpenGraph image prompt
+## Step 3 — Generate the OpenGraph image
 
-Hand the user a single, ready-to-paste **gpt-image-2** prompt that produces the OG image, plus where to save it.
-
-**Resolution.** Target **1536×1024** (3:2 landscape), matching current
-changelog entries and the repository's gpt-image-2 image presets. Match the
-frontmatter dimensions to the generated file.
-
-**Prompt guidance.** Write a _small summary_ prompt — 2–4 sentences — in the **house image style**: a glossy 3D-rendered circuit-board scene, not a flat/minimal gradient backdrop. The prompt should:
-
-- Set the scene: a dark navy computer circuit board in glossy 3D isometric perspective, with bright neon-teal light traces flowing across it toward a central raised chip.
-- Put the feature's concept at the center: a glowing element mounted on the central chip (e.g. a glowing doorway for the gateway, a glowing key for API keys). Concept over literalism.
-- Surround it with supporting glossy rounded 3D icons that fit the feature (chat bubbles, keys, charts, coins…) in vivid purple, lime green, and mint, each on small pedestals on the board.
-- Add the render feel: subtle depth of field at the edges, soft reflections, premium 3D render, vibrant against the dark board.
-- Reserve the top-left corner as clean negative space: no logo, icon, wordmark, or brand text.
-- **Says "no text, no words, no letters, no logos, no UI chrome"** — the title lives on the page; composite the official logo afterward.
-- Specifies the aspect: "wide 3:2 landscape composition, 1536×1024".
-
-Output the prompt in a fenced block, then the save path, e.g.:
-
-````
-Prompt for gpt-image-2 (1536×1024):
-
-```
-A dark navy computer circuit board in glossy 3D isometric perspective, with
-bright neon-teal light traces flowing across it toward a central raised chip.
-On the chip sits a glowing <concept element>. Around it, glossy rounded 3D
-<supporting icons> in vivid purple, lime green, and mint stand on small
-pedestals on the board. Subtle depth of field at the edges, soft reflections,
-premium 3D render. Leave the top-left corner empty for the official logo.
-Wide 3:2 landscape composition, 1536×1024. No text, no words, no letters,
-no logos, no UI chrome.
-```
-
-Save the background to: /tmp/<slug>-bg.png
-````
-
-Generate the background with gpt-image-2 as in the `blog` skill, reading
-`LLM_GATEWAY_API_KEY` from the environment; never ask the user to paste a key.
-Then composite the official aligned lockup using the same helper as blog posts:
+Follow [the blog image workflow](../blog/SKILL.md#step-3--generate-the-opengraph-image-with-nano-banana-3)
+using **Nano Banana 3** (`gemini-nano-banana-3`) through LLM Gateway. Illustrate the
+feature on a glossy navy circuit board. Leave the top-left empty. Use 3:2 at
+2K, resize to 1536×1024, then composite the official lockup onto the clean
+background, changing the destination to the changelog directory:
 
 ```bash
 .agents/skills/blog/scripts/composite-logo.sh \
-  /tmp/<slug>-bg.png apps/ui/public/changelog/<slug>.png
-file apps/ui/public/changelog/<slug>.png
+  ".context/$slug-bg.png" "apps/ui/public/changelog/$slug.png"
 ```
 
-The helper uses `apps/ui/public/brand/logo-with-name-white.svg` at 360 px wide,
-positioned at (72, 72) on a 1536×1024 background. It checks for `rsvg-convert`,
-`ffmpeg`, and `ffprobe` and validates dimensions. Inspect the final PNG: the
-symbol and name must be vertically centered on one line. Keep the outlined
-lockup intact; never retype the name, resize the symbol independently, or
-composite over an existing logo. For text-based OG cards, use the shared
-`apps/ui/src/lib/og.tsx` template, which renders the same lockup.
+Inspect the finished logo, dimensions and social preview. If generation is
+blocked, provide the prompt, missing prerequisite and output path.
 
 ## Step 4 — Validate
 
