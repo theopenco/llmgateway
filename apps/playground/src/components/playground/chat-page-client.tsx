@@ -946,6 +946,7 @@ export default function ChatPageClient({
 	const pendingNewChatRef = useRef<string | null>(null);
 	const [syncInput, setSyncInput] = useState(true);
 	const [text, setText] = useState(initialPrompt ?? "");
+	const blockedUploadPanels = useRef(new Set<number>());
 	const [panelDrafts, setPanelDrafts] = useState<Record<number, string>>({});
 	const setPanelDraft = useCallback((id: number, value: string) => {
 		setPanelDrafts((drafts) => {
@@ -2605,6 +2606,17 @@ export default function ChatPageClient({
 		router,
 	]);
 
+	const toggleSyncInput = () => {
+		if (syncInput) {
+			for (const panelId of extraPanelIds) {
+				if (blockedUploadPanels.current.has(panelId) && !panelDrafts[panelId]) {
+					setPanelDraft(panelId, syncedText);
+				}
+			}
+		}
+		blockedUploadPanels.current.clear();
+		setSyncInput(!syncInput);
+	};
 	const primaryText = syncInput ? syncedText : text;
 	const setPrimaryText = (value: string) => {
 		if (syncInput) {
@@ -2884,7 +2896,7 @@ export default function ChatPageClient({
 								<Button
 									size="sm"
 									variant={syncInput ? "default" : "outline"}
-									onClick={() => setSyncInput((prev) => !prev)}
+									onClick={toggleSyncInput}
 								>
 									{syncInput ? "On" : "Off"}
 								</Button>
@@ -3038,6 +3050,9 @@ export default function ChatPageClient({
 													panelId={panelId}
 													text={panelDrafts[panelId] ?? ""}
 													setPanelDraft={setPanelDraft}
+													onBlockedUpload={() =>
+														blockedUploadPanels.current.add(panelId)
+													}
 													onRegisterStop={registerPanelStop}
 													onSyncedSubmitFromPanel={
 														handleSyncedSubmitFromExtraPanel
@@ -3157,6 +3172,7 @@ interface ExtraChatPanelProps {
 	panelId: number;
 	text: string;
 	setPanelDraft: (panelId: number, text: string) => void;
+	onBlockedUpload: () => void;
 	onRegisterStop: (panelId: number, stop: () => void) => () => void;
 	onModelChange?: (model: string) => void;
 	/** Offers the studio for a model the chat cannot serve; true if offered. */
@@ -3193,6 +3209,7 @@ function ExtraChatPanel({
 	panelId,
 	text,
 	setPanelDraft,
+	onBlockedUpload,
 	onRegisterStop,
 	onModelChange,
 	offerStudio,
@@ -3785,9 +3802,7 @@ function ExtraChatPanel({
 			const attachments = storedAttachments(images, audio, documents);
 			if (syncInput && onSyncedSubmitFromPanel) {
 				if (Object.keys(attachments).length) {
-					if (content && !text) {
-						setPanelDraft(panelId, content);
-					}
+					onBlockedUpload();
 					toast.error(
 						"Turn off Sync prompt input to send files from this pane.",
 					);
@@ -3798,14 +3813,7 @@ function ExtraChatPanel({
 			}
 			return await savePanelMessage(content.trim(), "local", attachments);
 		},
-		[
-			syncInput,
-			onSyncedSubmitFromPanel,
-			savePanelMessage,
-			panelId,
-			setPanelDraft,
-			text,
-		],
+		[syncInput, onSyncedSubmitFromPanel, savePanelMessage, onBlockedUpload],
 	);
 
 	// When the primary chat is reset (New Chat), clear this panel's messages,

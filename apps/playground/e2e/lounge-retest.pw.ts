@@ -2222,8 +2222,11 @@ test("independent comparison files stay local and survive reload", async ({
 		page.getByText("Turn off Sync prompt input to send files from this pane."),
 	).toBeVisible();
 	await expect(box).toHaveValue("Read these together");
+	await box.fill("Use the revised instructions");
+	await box.press("Enter");
+	await box.fill("Use the latest instructions");
 	await page.getByRole("button", { name: "On", exact: true }).click();
-	await expect(box).toHaveValue("Read these together");
+	await expect(box).toHaveValue("Use the latest instructions");
 	await page.route(
 		"**/api/chat",
 		(route) => route.fulfill({ status: 503, json: { error: "Offline" } }),
