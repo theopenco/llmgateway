@@ -2503,6 +2503,17 @@ export async function prepareRequestBody(
 		usedProvider === "azure-anthropic" ||
 		usesBedrockClaudeConverse ||
 		(providerMappingForOptions?.reasoningEfforts?.includes("none") ?? false);
+	// Tencent thinks on `high` when a request sets no level, DeepInfra not at all.
+	// Ask for `high` there, so the answer does not depend on the route.
+	if (
+		supportsReasoning &&
+		usedProvider === "deepinfra" &&
+		usedInternalModel === "hy4.1-flash" &&
+		reasoning_effort === undefined &&
+		reasoning_max_tokens === undefined
+	) {
+		reasoning_effort = "high";
+	}
 	// Automatic routing skips mappings that do not declare the requested effort,
 	// but a request that names the provider still arrives here. Where the
 	// upstream is known to answer 400 to an undeclared tier, send the nearest
