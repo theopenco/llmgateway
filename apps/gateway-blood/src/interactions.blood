@@ -183,7 +183,18 @@ priv fn Tail.look(mut tail: Tail, steps: Vec<Step>) {
 
 /// Appends the translation of a `generateContent` body ([[gateway.google]] wrote it, with notes for this).
 pub fn push_body(mut out: std.bytes.Bytes, body: [u8], model: str, stream: bool) {
-    let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let from = out.len()
+    // The arguments of a call may hold half characters and nest as deep as they are long.
+    let has_halves = gateway.value.may_hold_halves(body)
+    let marked = std.bytes.Bytes.new()
+    if has_halves {
+        let real = std.bytes.Bytes.with_capacity(body.len() + 16)
+        real.push_bytes(body)
+        if gateway.halves.has_stand_ins(body) { gateway.halves.unmark(mut real, 0) }
+        marked = gateway.halves.mark(real)
+    }
+    let json: [u8] = if has_halves { marked.view_of() } else { body }
+    let doc = std.json.Doc.parse_bytes_with(json, std.json.ParseOptions { max_depth: json.len(), surrogates: .Replace }) catch { std.json.Bad { .. } => return }
     let root = doc.root()
     let declarations = declarations_in(root)
     let steps = if root.get("contents") is .Some(contents) { steps_of(contents, mut declarations) } else { [] }
@@ -221,6 +232,7 @@ pub fn push_body(mut out: std.bytes.Bytes, body: [u8], model: str, stream: bool)
         out.push_bytes(tier.raw_bytes())
     }
     out.push_byte('}')
+    if has_halves { gateway.halves.unmark(mut out, from) }
 }
 
 /// The functions, a later one in the place of an earlier one of its name.

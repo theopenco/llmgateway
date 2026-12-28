@@ -441,7 +441,12 @@ priv fn push_contents(mut out: std.bytes.Bytes, messages_json: str, signatures: 
     while messages.next(root) is .Some(message) {
         let role = text_under(message, "role")
         if role == "tool" {
-            if open == .User { out.push_byte(',') } else { open_turn(mut out, mut open, .User) }
+            if open != .User {
+                open_turn(mut out, mut open, .User)
+            } else if out.view_of()[out.len() - 1] != '[' {
+                // The message before it may have had no parts.
+                out.push_byte(',')
+            }
             push_tool_result(mut out, message, called, provider, is_marked)
         } else if role == "assistant" {
             push_model_turn(mut out, message, signatures, provider, mut called, mut open, is_marked)

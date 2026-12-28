@@ -104,14 +104,22 @@ const RESULTS = [
 	],
 	[{ type: "image_url", image_url: { url: PICTURE } }],
 ];
+/** Nobody looks into them: they may hold half characters and nest deeper than a request. */
+const ARGUMENTS = [
+	...["{}", '{"q":"a","2":1,"1":2.50}', "{bad", "[1]"],
+	'{"x":"\\ud800","y":"\\ude00 \\ud83d\\ude00"}',
+	`{"deep":${"[".repeat(700)}${"]".repeat(700)}}`,
+];
 const content = () =>
-	chance(0.7)
-		? pick(TEXTS)
-		: times(1 + below(3), () =>
-				chance(0.6)
-					? { type: "text", text: pick(TEXTS) }
-					: { type: "image_url", image_url: { url: PICTURE } },
-			);
+	chance(0.05)
+		? []
+		: chance(0.7)
+			? pick(TEXTS)
+			: times(1 + below(3), () =>
+					chance(0.6)
+						? { type: "text", text: pick(TEXTS) }
+						: { type: "image_url", image_url: { url: PICTURE } },
+				);
 
 /** A conversation with every kind of turn, which adds tools here and there. */
 function conversation(names) {
@@ -147,7 +155,7 @@ function conversation(names) {
 					type: "function",
 					function: {
 						name: pick(NAMES),
-						arguments: pick(["{}", '{"q":"a","2":1,"1":2.50}', "{bad", "[1]"]),
+						arguments: pick(ARGUMENTS),
 					},
 					extra_content: chance(0.4)
 						? { google: { thought_signature: pick(SIGNATURES) } }
@@ -162,6 +170,9 @@ function conversation(names) {
 				}),
 			);
 			const answered = chance(0.3) ? calls.toReversed() : calls;
+			if (chance(0.2)) {
+				messages.push({ role: "user", content: [] });
+			}
 			for (const { id } of answered.slice(chance(0.1) ? 1 : 0)) {
 				messages.push(
 					loads(
