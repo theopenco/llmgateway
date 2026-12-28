@@ -15775,6 +15775,22 @@ chat.openapi(completions, async (c) => {
 							zeroInferenceCosts(streamingCostsEarly);
 						}
 
+						// A NO_IMAGE answer bills nothing (no image was produced; see
+						// the non-streaming path): serve it at cost 0.
+						if (
+							isNoImageFinishReason(finishReason, transportProvider) &&
+							!hasMeaningfulAssistantOutput({
+								completionTokens: calculatedCompletionTokens,
+								reasoningTokens,
+								content: fullContent,
+								refusal: fullRefusal,
+								toolResults: streamingToolCalls,
+								images: null,
+							})
+						) {
+							zeroInferenceCosts(streamingCostsEarly);
+						}
+
 						// Always send final usage chunk with cost data for SDK compatibility
 						try {
 							const finalUsageChunk = {
@@ -16062,6 +16078,22 @@ chat.openapi(completions, async (c) => {
 						!canceled &&
 						streamingError !== null &&
 						!isBilledFailureFinishReason(finishReason)
+					) {
+						zeroInferenceCosts(costs);
+					}
+
+					// The streamed NO_IMAGE answer is unbilled too (idempotent when the
+					// usage chunk already zeroed streamingCostsEarly).
+					if (
+						isNoImageFinishReason(finishReason, transportProvider) &&
+						!hasMeaningfulAssistantOutput({
+							completionTokens: calculatedCompletionTokens,
+							reasoningTokens,
+							content: fullContent,
+							refusal: fullRefusal,
+							toolResults: streamingToolCalls,
+							images: null,
+						})
 					) {
 						zeroInferenceCosts(costs);
 					}
@@ -16415,6 +16447,8 @@ chat.openapi(completions, async (c) => {
 						finishReason &&
 						// The caller has to retry a schema failure, so never replay one.
 						finishReason !== "schema_enforcement_failed" &&
+						// An empty NO_IMAGE answer is never stored or replayed.
+						!isNoImageFinishReason(finishReason, transportProvider) &&
 						!streamingError
 					) {
 						try {
@@ -18360,6 +18394,25 @@ chat.openapi(completions, async (c) => {
 		zeroInferenceCosts(costs);
 	}
 
+	// A NO_IMAGE answer is a normal 200 — the model simply produced no image —
+	// but nothing was output, and the provider does not bill it (Google AI
+	// Studio: a 200 whose finishReason is not STOP/MAX_TOKENS/CONTINUATION/SAFETY
+	// has unbilled input, even when usageMetadata still reports the prompt
+	// count). Serve it, never charge it.
+	if (
+		isNoImageFinishReason(finishReason, transportProvider) &&
+		!hasMeaningfulAssistantOutput({
+			completionTokens: calculatedCompletionTokens,
+			reasoningTokens: calculatedReasoningTokens,
+			content,
+			refusal,
+			toolResults,
+			images: convertedImages,
+		})
+	) {
+		zeroInferenceCosts(costs);
+	}
+
 	const hasEmptyNonStreamingResponse = isEmptyCompletion(
 		transportProvider,
 		finishReason,
@@ -18778,6 +18831,8 @@ chat.openapi(completions, async (c) => {
 		!failedResponse &&
 		// The caller has to retry a schema failure, so never replay one.
 		finishReason !== "schema_enforcement_failed" &&
+		// An empty NO_IMAGE answer is never stored or replayed.
+		!isNoImageFinishReason(finishReason, transportProvider) &&
 		!generatedImagesWithheld
 	) {
 		await setCache(
