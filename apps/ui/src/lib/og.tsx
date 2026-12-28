@@ -40,3 +40,11 @@ export function socialCardImages(path: string, alt: string) {
 		{ url: `${path}/opengraph-image`, ...ogSize, type: ogContentType, alt },
 	];
 }
+
+export function contentSocialCard({ image }: Blog | Changelog) {
+	if (!image?.useAsSocialCard) {
+		return {};
+	}
+	const { src, alt, width, height } = image;
+	return { images: [{ url: src, alt, width, height }] };
+}
