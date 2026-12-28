@@ -289,6 +289,7 @@ interface ChatUIProps {
 	onRegionChange?: (region: string) => void;
 	onUserMessage?: (
 		content: string,
+		requestType: "chat" | "ocr",
 		images?: Array<{
 			type: "image_url";
 			image_url: {
@@ -1265,8 +1266,13 @@ interface SavedMessage {
 }
 
 function isChatPrompt(message: SavedMessage) {
-	if (isRecord(message.metadata) && typeof message.metadata.ocr === "boolean") {
-		return !message.metadata.ocr;
+	if (isRecord(message.metadata)) {
+		if (typeof message.metadata.ocr === "boolean") {
+			return !message.metadata.ocr;
+		}
+		if (message.metadata.revisedPrompt === true) {
+			return true;
+		}
 	}
 	return !!message.content?.trim() || !(message.images || message.documents);
 }
@@ -1795,6 +1801,7 @@ export const ChatUI = ({
 				const savedMessage = onUserMessage
 					? await onUserMessage(
 							content,
+							"ocr",
 							imagesToSave,
 							audioToSave,
 							documentsToSave,
@@ -1832,6 +1839,7 @@ export const ChatUI = ({
 				savedMessage =
 					(await onUserMessage(
 						content,
+						"chat",
 						imagesToSave,
 						audioToSave,
 						documentsToSave,

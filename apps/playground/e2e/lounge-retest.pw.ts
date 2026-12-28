@@ -1939,3 +1939,40 @@ test("a synced text prompt never becomes an OCR upload", async ({ page }) => {
 	await expect(prompt).toHaveValue("Compare the letters");
 	await expect(page.getByRole("log").getByRole("article")).toHaveCount(0);
 });
+
+test("an image-only chat revision stays retryable after a failed reply and reload", async ({
+	page,
+}) => {
+	const response = await page.request.post(api + "/chats", {
+		data: { title: "Revised image", model: "auto", organizationId: org },
+	});
+	expect(response.status()).toBe(201);
+	const { chat } = await response.json();
+	const saved = await page.request.post(
+		api + "/chats/" + chat.id + "/messages",
+		{
+			data: {
+				role: "user",
+				content: "Check the picture",
+				images: JSON.stringify([{ image_url: { url: pixel } }]),
+				metadata: { ocr: false },
+			},
+		},
+	);
+	expect(saved.status()).toBe(201);
+	await page.route("**/api/chat", (route) =>
+		route.fulfill({ status: 503, json: { error: "Offline" } }),
+	);
+	await page.goto("/?orgId=" + org + "&id=" + chat.id);
+	const log = page.getByRole("log");
+	const edit = log.getByRole("button", { name: "Edit and retry" });
+	await edit.click();
+	await log.getByRole("textbox").fill("");
+	await log.getByRole("button", { name: "Send", exact: true }).click();
+	await expect(log.getByRole("alert")).toContainText("Offline");
+	await page.reload();
+	await expect(
+		log.getByRole("button", { name: "Retry", exact: true }),
+	).toBeVisible();
+	await expect(edit).toBeEnabled();
+});

@@ -1839,6 +1839,7 @@ export default function ChatPageClient({
 
 	const handleUserMessage = async (
 		content: string,
+		requestType: "chat" | "ocr",
 		images?: Array<{
 			type: "image_url";
 			image_url: { url: string };
@@ -1895,7 +1896,7 @@ export default function ChatPageClient({
 					params: { path: { id: chatId } },
 					body: {
 						role: "user",
-						metadata: { ocr: isOcrModel },
+						metadata: { ocr: requestType === "ocr" },
 						...(content.trim() ? { content } : {}),
 						...(images?.length ? { images: JSON.stringify(images) } : {}),
 						...(audio?.length ? { audios: JSON.stringify(audio) } : {}),
@@ -2224,7 +2225,7 @@ export default function ChatPageClient({
 			);
 			return;
 		}
-		const savedMessage = await handleUserMessage(content);
+		const savedMessage = await handleUserMessage(content, "chat");
 		if (!savedMessage) {
 			return;
 		}
