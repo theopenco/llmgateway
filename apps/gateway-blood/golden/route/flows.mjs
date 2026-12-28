@@ -35,6 +35,9 @@ const { resolveModelInfo } = await load(
 const { encodeChatMessages } = await load(
 	"apps/gateway/dist/chat/tools/tokenizer.js",
 );
+const { preferInPlaceToolProviders } = await load(
+	"apps/gateway/dist/chat/tools/provider-filter-reasons.js",
+);
 const { encryptProviderKey } = await load(
 	"packages/shared/dist/provider-key-crypto.js",
 );
@@ -53,6 +56,16 @@ const some = (list, p) => list.filter(() => chance(p));
 const whole = (from, to) => from + Math.floor(random() * (to - from + 1));
 
 // --- models: every feature routing looks at is there a few times
+// Nobody adds tools in place to a model `auto` may choose. Here some do, one of them not everywhere.
+for (const [id, providerId] of [
+	["claude-sonnet-4-6", "anthropic"],
+	["claude-opus-4-6", "azure-anthropic"],
+]) {
+	const mapping = models
+		.find((model) => model.id === id)
+		.providers.find((entry) => entry.providerId === providerId);
+	mapping.midConversationTools = true;
+}
 const now = new Date();
 const isActive = (mapping) =>
 	!mapping.deactivatedAt || mapping.deactivatedAt > now;
@@ -72,6 +85,8 @@ const featuresOf = (model) => {
 				facts[i].peakRates && `peak ${count > 1}`,
 				facts[i].rates.tiers.length > 0 && `tiers ${count > 1}`,
 				facts[i].encryptedReasoning && `encrypted ${count > 1}`,
+				facts[i].addsTools && `adds tools ${mapping.providerId} ${count > 1}`,
+				facts[i].takesInteractions && `interactions ${count > 1}`,
 				!facts[i].scored && `unscored ${count > 1}`,
 				!facts[i].caches && "no cache price",
 				!mapping.tools && "no tools",
@@ -138,6 +153,7 @@ const exported = {
 	models: listed.map((model) => ({
 		id: model.id,
 		free: model.free === true,
+		emitsImages: model.output?.includes("image") === true,
 		providers: expanded.get(model.id).map((mapping) => ({
 			providerId: mapping.providerId,
 			region: mapping.region,
@@ -157,9 +173,11 @@ const exported = {
 
 // --- what a request meets
 const METRICS = 11;
-function metricsRow(modelId, providerId) {
-	const logs = pick([0, 3, 40, 400, 5000]);
-	const errors = Math.floor(logs * pick([0, 0, 0.03, 0.08, 0.12, 0.3, 0.9, 1]));
+function metricsRow(modelId, providerId, fails = false) {
+	const logs = fails ? 400 : pick([0, 3, 40, 400, 5000]);
+	const errors = Math.floor(
+		logs * (fails ? 0.9 : pick([0, 0, 0.03, 0.08, 0.12, 0.3, 0.9, 1])),
+	);
 	const streamed = Math.floor(logs * random());
 	const thinking = chance(0.3) ? Math.floor(streamed * random()) : 0;
 	const total = [
@@ -358,13 +376,60 @@ const TOOLS = [
 		function: { name: "f", parameters: { type: "object", properties: {} } },
 	},
 ];
+const LATER = ["g", "h"].map((name) => ({
+	type: "function",
+	function: { name, parameters: { type: "object", properties: {} } },
+}));
+
+// Models some deployments of which add tools in the middle of a conversation, or are asked over the Interactions API.
+const adding = chosen.filter((model) =>
+	expanded.get(model.id).some((mapping) => {
+		const facts = isActive(mapping) && describe(model, mapping);
+		return facts && (facts.addsTools || facts.takesInteractions);
+	}),
+);
+// `zz` is no tool of the request.
+const names = () => some(["g", "h", "f", "zz"], 0.45);
+/** Turns that add tools, with calls of tools before, in and behind them. */
+function talk() {
+	const turns = [];
+	for (let i = whole(1, 3); i > 0; i--) {
+		const id = `call_${turns.length}`;
+		if (chance(0.6)) {
+			turns.push(
+				{
+					role: "assistant",
+					content: null,
+					tool_calls: [
+						{
+							id,
+							type: "function",
+							function: { name: pick(["f", "f", "g"]), arguments: "{}" },
+						},
+					],
+				},
+				{ role: "tool", tool_call_id: id, content: "done" },
+			);
+		} else {
+			turns.push(
+				{ role: "assistant", content: chance(0.8) ? "yes" : "" },
+				{ role: "user", content: "more" },
+			);
+		}
+		if (chance(0.7)) {
+			pick(turns.slice(-2)).loads_tools = names();
+		}
+	}
+	return turns;
+}
 
 const ROUTING_ERRORS =
 	/^(Access denied: |Rate limit exceeded: maximum |No (available )?provider |Provider \S+ (is currently unavailable|no longer serves|does not support model)|Region |Model \S+ has been deactivated|Requested model )/;
 
 async function flow(index) {
 	const kind = random();
-	const model = pick(chosen);
+	const adds = chance(0.35);
+	const model = pick(adds && chance(0.85) ? adding : chosen);
 	const active = expanded.get(model.id).filter(isActive);
 	let name = model.id;
 	let target = [model];
@@ -394,7 +459,7 @@ async function flow(index) {
 				}));
 
 	// The request.
-	const long = chance(0.15);
+	const long = !adds && chance(0.15);
 	const messages = [
 		{
 			role: "user",
@@ -402,6 +467,9 @@ async function flow(index) {
 		},
 	];
 	const needs = {};
+	if (adds && chance(0.85)) {
+		messages.push(...talk());
+	}
 	if (chance(0.08)) {
 		needs.prefill = true;
 		messages.push({ role: "assistant", content: "And" });
@@ -410,14 +478,14 @@ async function flow(index) {
 	if (chance(0.3)) {
 		body.stream = true;
 	}
-	if (chance(0.25)) {
-		body.tools = TOOLS;
+	if (chance(adds ? 0.9 : 0.25)) {
+		body.tools = adds ? [...TOOLS, ...LATER] : TOOLS;
 		const choice = pick([
 			undefined,
 			"auto",
 			"none",
 			"required",
-			{ type: "function", function: { name: "f" } },
+			{ type: "function", function: { name: adds ? "g" : "f" } },
 		]);
 		if (choice) {
 			body.tool_choice = choice;
@@ -474,6 +542,26 @@ async function flow(index) {
 		authorization: `Bearer ${TOKEN}`,
 		"x-forwarded-for": pick(IPS),
 	};
+	if (adds) {
+		if (chance(0.55)) {
+			headers["x-google-interactions"] = pick(["true", "true", "true", "TRUE"]);
+		}
+		// Some of what the Interactions API cannot say.
+		if (chance(0.08) && !body.reasoning_effort) {
+			body.reasoning = { max_tokens: 2000 };
+		}
+		if (chance(0.05)) {
+			body.image_config = { aspect_ratio: "1:1" };
+		}
+		if (chance(0.1)) {
+			body.n = 1;
+		}
+		// Only looked up in a cache: a search of its own would make other requests of this one.
+		if (chance(0.1)) {
+			const search = { type: "web_search", external_web_access: false };
+			body.tools = [...(body.tools ?? []), search];
+		}
+	}
 	const noFallback = pick([
 		undefined,
 		undefined,
@@ -494,6 +582,17 @@ async function flow(index) {
 	const metrics = chance(0.3)
 		? []
 		: target.flatMap((m) => some(ids, 0.75).map((id) => metricsRow(m.id, id)));
+	// A provider that is named and in trouble, so that others are looked at.
+	const named = adds && name.includes("/") ? name.split("/")[0] : undefined;
+	const trouble = named && pick(["fails", "capped", undefined]);
+	if (trouble === "fails") {
+		metrics.splice(
+			0,
+			metrics.length,
+			...metrics.filter((row) => row[1] !== named),
+			metricsRow(model.id, named, true),
+		);
+	}
 	const discounts = Object.fromEntries(
 		some(ids, 0.25).map((id) => [
 			id,
@@ -553,6 +652,17 @@ async function flow(index) {
 	const { rules, drafts } = chance(0.2)
 		? capsFor(target[0].id, ids)
 		: { rules: [], drafts: {} };
+	if (trouble === "capped") {
+		rules.push({
+			id: "r-named",
+			organization_id: ORGANIZATION,
+			provider: named,
+			model: model.id,
+			max_rpm: 0,
+			enforcement: "per_org",
+			mode: "strict",
+		});
+	}
 
 	await redis.flushall();
 	// Mondays to Sundays, at any hour, for prices that change with the time.
@@ -715,6 +825,9 @@ async function flow(index) {
 			conversations.length > 0 ? await redis.get(conversations[0]) : undefined,
 	};
 	moveClock();
+	const functions = (body.tools ?? []).filter(
+		({ type }) => type === "function",
+	);
 	return {
 		// Work left over from the request before can draw a number of its own.
 		stray: explores && countDraws() > 2 ? true : undefined,
@@ -727,8 +840,12 @@ async function flow(index) {
 		stream: body.stream,
 		promptTokens:
 			encodeChatMessages(messages) +
-			(body.tools ? Math.round(JSON.stringify(body.tools).length / 4) : 0),
+			(functions.length > 0
+				? Math.round(JSON.stringify(functions).length / 4)
+				: 0),
 		needs,
+		body: adds ? body : undefined,
+		interactions: headers["x-google-interactions"],
 		strategy: strategy === "auto" ? undefined : strategy,
 		targets: Object.keys(targets).length > 0 ? targets : undefined,
 		noFallback,
@@ -847,12 +964,16 @@ function thin(all) {
 				Object.keys(score).map((key) => `${kind} score ${key}`),
 			),
 			`${kind} effort ${entry.effort}`,
+			entry.body && `${kind} adds ${entry.mode} ${metadata.selectionReason}`,
+			entry.metadata?.includes('"mid_conversation_tools"') &&
+				`${kind} in place ${entry.mode} ${metadata.selectionReason}`,
+			entry.interactions && `${kind} header ${metadata.selectionReason}`,
 			(metadata.routing?.length ?? 0) > 1 && `${kind} attempts`,
 			metadata.usedCredentialSource === "byok" && `${kind} own key`,
 		].filter(Boolean);
 		const fresh = features.filter((name) => (counts.get(name) ?? 0) < 3);
 		const length = JSON.stringify(entry).length;
-		if (fresh.length === 0 || size + length > 390_000) {
+		if (fresh.length === 0 || size + length > 520_000) {
 			return false;
 		}
 		size += length;
@@ -870,6 +991,49 @@ for (let index = 0; index < COUNT; index++) {
 		process.stdout.write(`${index + 1} flows\n`);
 	}
 }
+
+// --- which of some deployments add tools in place, and which of those a retry may turn to, also when signatures bind
+// the conversation to a provider
+const placeCases = Array.from({ length: 1200 }, () => {
+	const model = pick(adding);
+	const all = expanded.get(model.id);
+	const list = some(all, 0.7);
+	const demoted = some(all, 0.5).filter((mapping) => !list.includes(mapping));
+	const options = {
+		loadsTools: chance(0.6),
+		googleInteractions: chance(0.6),
+		reasoningPinnedProvider: chance(0.5)
+			? pick([
+					"google-vertex",
+					"google-ai-studio",
+					...all.map((m) => m.providerId),
+				])
+			: undefined,
+	};
+	const filtered = [];
+	const kept = preferInPlaceToolProviders(list, options, filtered);
+	// What chat.ts makes of the others.
+	const rest =
+		kept === list
+			? demoted
+			: preferInPlaceToolProviders([...kept, ...demoted], options).filter(
+					(mapping) => !kept.includes(mapping),
+				);
+	const places = (mappings) => mappings.map((mapping) => all.indexOf(mapping));
+	return {
+		model: model.id,
+		list: places(list),
+		demoted: places(demoted),
+		loadsTools: options.loadsTools,
+		interactions: options.googleInteractions,
+		boundTo: options.reasoningPinnedProvider,
+		kept: places(kept),
+		rest: places(rest),
+		filtered: filtered.map(({ providerId, reasons, codes }) =>
+			[providerId, ...reasons, ...codes].join(" | "),
+		),
+	};
+});
 
 // --- names alone
 const NAMES = [
@@ -958,6 +1122,10 @@ const out = process.env.GOLDEN_OUT;
 writeFileSync(
 	`${out}/route-names.json`,
 	`[\n${nameCases.map((entry) => JSON.stringify(entry)).join(",\n")}\n]\n`,
+);
+writeFileSync(
+	`${out}/route-places.json`,
+	`[\n${placeCases.map((entry) => JSON.stringify(entry)).join(",\n")}\n]\n`,
 );
 writeFileSync(`${out}/route-models.json`, `${JSON.stringify(exported)}\n`);
 writeFileSync(
