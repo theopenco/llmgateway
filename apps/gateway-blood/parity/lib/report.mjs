@@ -2,10 +2,10 @@
 import { readFileSync, writeFileSync } from "node:fs";
 
 /**
- * accepted.json is a list of { case, area, path, reason, a?, b?, answered?, bodyOver? }. `case` and `path` are
+ * accepted.json is a list of { case, area, path, reason, a?, b?, goesOn?, answered?, bodyOver? }. `case` and `path` are
  * regular expressions that must match completely; `a` and `b`, when given, must match the two values,
- * `answered` limits a rule to requests whose client heard an answer, or to those whose client left before
- * it did, and `bodyOver` to requests with more bytes than that.
+ * `goesOn` asks for a value of A that begins with all of B's, `answered` limits a rule to requests whose client
+ * heard an answer, or to those whose client left before it did, and `bodyOver` to requests with more bytes than that.
  * Every rule needs a reason, and a rule that matched nothing is reported.
  */
 export function loadAccepted(file) {
@@ -25,6 +25,7 @@ export function loadAccepted(file) {
 				(rule.bodyOver === undefined || bytes > rule.bodyOver) &&
 				rule.area === difference.area &&
 				whole(rule.path).test(difference.path) &&
+				(rule.goesOn === undefined || rule.goesOn === difference.goesOn) &&
 				(rule.a === undefined || whole(rule.a).test(difference.a)) &&
 				(rule.b === undefined || whole(rule.b).test(difference.b)),
 		};

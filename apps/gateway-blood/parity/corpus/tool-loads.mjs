@@ -12,6 +12,7 @@ import {
 	CHAT,
 	CLOCK,
 	HELLO,
+	nextTenant,
 	SYSTEM,
 	WEATHER,
 } from "../lib/cases.mjs";
@@ -86,6 +87,14 @@ const calls = (...named) => ({
 		function: { name, arguments: '{"city":"Zürich"}' },
 	})),
 });
+/** A call whose arguments are just this text. */
+const called = (args) => ({
+	role: "assistant",
+	content: null,
+	tool_calls: [
+		{ id: "call_1", type: "function", function: { name: W, arguments: args } },
+	],
+});
 const result = (id, content, ...loads) => ({
 	role: "tool",
 	tool_call_id: `call_${id}`,
@@ -150,20 +159,7 @@ const TALKS = {
 	"on-first-empty": [assistant("", C), HELLO],
 	"half-arguments": [
 		HELLO,
-		{
-			role: "assistant",
-			content: null,
-			tool_calls: [
-				{
-					id: "call_1",
-					type: "function",
-					function: {
-						name: W,
-						arguments: '{"city":"\\ud800","more":["\\ude00 \\ud83d\\ude00"]}',
-					},
-				},
-			],
-		},
+		called('{"city":"\\ud800","more":["\\ude00 \\ud83d\\ude00"]}'),
 		{ role: "user", content: [] },
 		result(1, "Sunny.", C),
 		HELLO,
@@ -172,6 +168,22 @@ const TALKS = {
 		user("Half \ud83d", C),
 		calls([1, W]),
 		result(1, "\ude00"),
+	],
+	"half-parts": [
+		user("Hi.", C),
+		calls([1, W]),
+		result(1, [{ type: "text", text: "Cut \ud83d" }]),
+	],
+	// In Blood these stand in for halves of others.
+	"private-characters": [
+		user("Private \u{10d800}", C),
+		called('{"city":"\u{10d83d}\u{10de00}"}'),
+		result(1, [{ type: "text", text: "\u{10dfff}" }]),
+	],
+	"private-and-half": [
+		user("Private \u{10d800}\ud83d", C),
+		called('{"\u{10d800}":["\\ud800"]}'),
+		result(1, [{ type: "text", text: "\ude00\u{10dfff}" }]),
 	],
 	"marked-result": [
 		HELLO,
@@ -221,11 +233,12 @@ const TALKS = {
 		HELLO,
 	],
 };
-/** Who is asked: the first three add tools in place, the others are given all of them at the top. */
+/** Who is asked: the first four add tools in place, the others are given all of them at the top. */
 const WIRES = {
 	anthropic: `anthropic/${CLAUDE}`,
 	interactions: `google-ai-studio/${GEMINI}`,
 	openai: `openai/${GPT}`,
+	azure: `azure/${GPT}`,
 	bedrock: `aws-bedrock/${CLAUDE}`,
 	vertex: `google-vertex/${GEMINI}`,
 	"vertex-anthropic": `vertex-anthropic/${CLAUDE}`,
@@ -259,6 +272,7 @@ for (const name of [
 	}
 }
 const LOADS = { messages: TALKS["on-result"], tools: ALL };
+const NOTHING = reply("", { status: 204 });
 
 /** Conversations by chance, the same in every run. */
 function random(seed) {
@@ -657,6 +671,25 @@ for (const model of ["auto", "smart"]) {
 		{ tenant, headers: SESSION, warmUp: 1, upstream: judged(rated(1)) },
 	);
 }
+/** Conversations that have been with a provider so far, which can add tools in place or not. */
+for (const [model, provider] of [
+	[CLAUDE, "aws-bedrock"],
+	[CLAUDE, "azure-anthropic"],
+	[GEMINI, "google-vertex"],
+	[GPT, "azure"],
+]) {
+	const tenant = nextTenant();
+	const key = `session_provider:${orgId(tenant)}:${model}:loads-session`;
+	const before = async (redis) =>
+		await redis.set(key, JSON.stringify({ providerId: provider }), "EX", 3000);
+	for (const [kind, body] of Object.entries({ loads: LOADS, plain: {} })) {
+		both(
+			`loads/session/${provider}/${kind}`,
+			{ ...body, model },
+			{ tenant, headers: SESSION, before },
+		);
+	}
+}
 for (const route of LOADS_ROUTES) {
 	const routed = { tenant: "loads_routes", env: "licensed" };
 	both(`loads/route/${route}`, { ...LOADS, model: `dynamic/${route}` }, routed);
@@ -684,6 +717,7 @@ for (const [name, models, upstream] of [
 	["empty", [`google-ai-studio/${GEMINI}`, GPT], [reply("")]],
 	["empty-once", [GEMINI, GPT], [reply("")]],
 	["torn", [`google-ai-studio/${GEMINI}`, GPT], [reply("{")]],
+	["no-body", [`google-ai-studio/${GEMINI}`, GPT], [NOTHING]],
 ]) {
 	both(
 		`loads/chain/${name}`,
@@ -818,6 +852,8 @@ const ANSWERS = {
 		{ status: "completed", steps: [OUTPUT] },
 		{ status: 201 },
 	),
+	"status-204": NOTHING,
+	"status-205": reply("", { status: 205 }),
 	"status-302": reply("", {
 		status: 302,
 		headers: { location: "https://x.test/" },
@@ -853,6 +889,35 @@ for (const [name, answer] of Object.entries(ANSWERS)) {
 			{ ...LOADS, model },
 			{ upstream: elsewhere(answer), headers, poisons: true },
 		);
+	}
+}
+const LETTERS = "x".repeat(100_000);
+/** More than the gateway holds of them. */
+for (const [name, events] of Object.entries({
+	event: `${DATA(TYPED("a"))}data: ${LETTERS.repeat(12)}`,
+	"first-event": `data: ${LETTERS.repeat(12)}`,
+	arguments:
+		DATA(CALLED[0]) +
+		DATA({
+			event_type: "step.delta",
+			delta: { type: "arguments_delta", arguments: LETTERS },
+		}).repeat(12),
+	"many-events": `${DATA(TYPED(LETTERS)).repeat(12)}${DATA(DONE())}`,
+})) {
+	for (const model of [INTERACTS, GEMINI]) {
+		for (const stream of [false, true]) {
+			// Whoever has had enough of a stream hangs up long before the provider does.
+			const holdMs = stream ? 3000 : 0;
+			chat(
+				`loads/endless/${name}/${model}${stream ? "-stream" : ""}`,
+				{ ...LOADS, model, stream },
+				{
+					env: "confined",
+					upstream: elsewhere(asStream(events, { size: 60_000, holdMs })),
+					poisons: true,
+				},
+			);
+		}
 	}
 }
 for (const [name, options, delivery] of [
@@ -1392,6 +1457,15 @@ call("loads/elsewhere/images", {
 	path: "/v1/images/generations",
 	body: { model: "gemini-2.5-flash-image", prompt: "A tree" },
 	upstream: speak({ text: [], images: [{ data: PNG }] }),
+});
+call("loads/elsewhere/ai-sdk", {
+	path: "/v4/ai/language-model",
+	body: { prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }] },
+	headers: {
+		"ai-language-model-specification-version": "4",
+		"ai-language-model-id": INTERACTS,
+		"ai-language-model-streaming": "false",
+	},
 });
 call("loads/elsewhere/embeddings", {
 	path: "/v1/embeddings",

@@ -38,7 +38,7 @@ module remembers. Those are the tests that fail with `CONFORMANCE_TARGET=ts` as 
 for those that need a customer's host to exist (`refused-url-message`, "requests a public base URL"): Blood asks DNS for it, not
 the relay.
 
-Settings a test replaces in a module can often come from the database instead. `tool-load-routing` replaces the priorities of
-providers: three of its tests pass, for both gateways, once every project has a row in `routing_config` with
-`provider_priorities` of `{"azure": 2}` and its organization is on the enterprise plan. One request in a hundred explores another
-route in either gateway, unless `EXPLORATION_RATE=0`.
+Settings a test replaces in a module can often come from the database instead. Three tests of `tool-load-routing` need other
+priorities of providers. They pass, for both gateways, with triggers in the database that give every new organization the
+enterprise plan and every new project a row in `routing_config` with `provider_priorities` of `{"azure": 2}`. One request in a
+hundred explores another route in either gateway, unless `EXPLORATION_RATE=0`.

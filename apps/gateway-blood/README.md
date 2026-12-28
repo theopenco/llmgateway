@@ -198,6 +198,8 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
   arrive in the same millisecond of a stream become one in its log and in its estimate of the tokens. Here they stay two.
 - Tool arguments a provider sends in pieces that are numbers are joined, not added up.
 - An answer or an event of a stream that nests deeper than 512 levels ends as a failure.
+- When Google's Interactions API answers a request without `stream` in events all the same, they are translated once all have come. One
+  that is too long is given up then, in TypeScript at once.
 - A guardrail whose pattern looks at a text for about a minute ends the request with 500. In TypeScript the whole process
   stands still until it is done.
 - While DNS does not answer, a provider is called at the addresses it had last. TypeScript fails the attempt.

@@ -128,7 +128,9 @@ class Differences {
 	}
 
 	add(area, path, a, b, detail) {
-		this.list.push({ area, path, a: clip(a), b: clip(b), detail });
+		// Whether A says all that B does and goes on, both as texts or as JSON strings.
+		const goesOn = a?.startsWith(b?.replace(/"$/, "")) ?? false;
+		this.list.push({ area, path, a: clip(a), b: clip(b), goesOn, detail });
 	}
 
 	equal(area, path, a, b) {

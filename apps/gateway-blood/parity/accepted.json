@@ -375,7 +375,7 @@
 		"answered": true,
 		"a": "(mget drizzle:cache:\\S+ drizzle:tables:(discount|provider_routing_settings)\\n?)+",
 		"b": "\\(absent\\)",
-		"reason": "TypeScript looks the discount up for the log's comparison and once more for the ranking. Which of these equal reads become one depends on how long the metrics between them take, as with every request for `smart`; these leave no row by which the comparison would know it."
+		"reason": "TypeScript looks the discount and the settings of providers up for the log's comparison and once more for the ranking. Which of these equal reads become one depends on how long the metrics between them take, as with every request for `smart`; these leave no row by which the comparison would know it."
 	},
 	{
 		"case": "(looked-into|loads)/.*",
@@ -388,6 +388,7 @@
 		"case": "loads/leaves/within-debugged/.*",
 		"area": "log",
 		"path": "row\\.rawResponse",
+		"goesOn": true,
 		"reason": "The client is gone. TypeScript goes on to write the counts, the metadata, `canceled` and `[DONE]` to nobody and logs them as well. Blood logs what it has sent."
 	},
 	{
