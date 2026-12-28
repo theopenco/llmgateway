@@ -319,6 +319,7 @@ interface ChatUIProps {
 	onOcrRetry?: () => void;
 	ocrPending?: boolean;
 	isLoading?: boolean;
+	onRetryLoad?: () => void;
 	turnPending: boolean;
 	retrySave?: RetrySave;
 	error?: string | null;
@@ -1429,6 +1430,7 @@ export const ChatUI = ({
 	onOcrRetry,
 	ocrPending = false,
 	isLoading = false,
+	onRetryLoad,
 	turnPending,
 	retrySave,
 	error = null,
@@ -1947,7 +1949,19 @@ export const ChatUI = ({
 	const messagesContent =
 		isLoading && messages.length === 0 ? (
 			<div className="flex items-center justify-center h-full">
-				<Loader />
+				{onRetryLoad ? (
+					<div
+						role="alert"
+						className="flex flex-col items-center gap-3 text-sm text-muted-foreground"
+					>
+						Could not load the conversation.
+						<Button type="button" variant="outline" onClick={onRetryLoad}>
+							Retry loading chat
+						</Button>
+					</div>
+				) : (
+					<Loader />
+				)}
 			</div>
 		) : messages.length === 0 ? (
 			<AnimatePresence mode="wait" initial={false}>

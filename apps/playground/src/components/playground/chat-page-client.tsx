@@ -278,10 +278,17 @@ function getAudiosForStorage(
 	return audios;
 }
 
-function getImagesForStorage(
-	message: UIMessage,
-): Array<{ type: "image_url"; image_url: { url: string } }> {
-	const images: Array<{ type: "image_url"; image_url: { url: string } }> = [];
+interface PromptImage {
+	type: "image_url";
+	image_url: { url: string };
+}
+
+function storedImages(images?: PromptImage[]) {
+	return images?.length ? { images: JSON.stringify(images) } : {};
+}
+
+function getImagesForStorage(message: UIMessage): PromptImage[] {
+	const images: PromptImage[] = [];
 
 	for (const part of message.parts as unknown[]) {
 		if (!isRecord(part)) {
@@ -1357,10 +1364,15 @@ export default function ChatPageClient({
 	// message failed to save, a closed comparison window), so without a toast.
 	const deleteChat = useDeleteChat({ silent: true });
 	const forkChat = useForkChat();
+	const [openingForkId, setOpeningForkId] = useState<string | null>(null);
+	const isForkingChat =
+		forkChat.isPending ||
+		(openingForkId !== null && openingForkId === currentChatId);
 	const {
 		data: currentChatData,
 		refetch: refreshPrimary,
 		isLoading: isChatLoading,
+		isError: isChatLoadError,
 		isRefreshing: isChatRefreshing,
 	} = useDataChat(currentChatId ?? "");
 	// A chat waiting for its refreshed copy has nothing to show yet.
@@ -1381,7 +1393,9 @@ export default function ChatPageClient({
 		return true;
 	};
 	const isChatOpening =
-		isChatLoading || (isChatRefreshing && messages.length === 0);
+		isForkingChat ||
+		isChatLoading ||
+		(isChatRefreshing && messages.length === 0);
 	const { mutateAsync: updateChatAsync } = updateChat;
 	const saveChatSettings = useMemo(
 		() =>
@@ -1513,6 +1527,7 @@ export default function ChatPageClient({
 		}
 
 		loadedChatIdRef.current = fetchedChatId;
+		setOpeningForkId(null);
 
 		if (currentChatData.chat?.model) {
 			setSelectedModel(currentChatData.chat.model);
@@ -1840,10 +1855,7 @@ export default function ChatPageClient({
 	const handleUserMessage = async (
 		content: string,
 		requestType: "chat" | "ocr",
-		images?: Array<{
-			type: "image_url";
-			image_url: { url: string };
-		}>,
+		images?: PromptImage[],
 		audio?: Array<{
 			type: "audio";
 			url: string;
@@ -1898,7 +1910,7 @@ export default function ChatPageClient({
 						role: "user",
 						metadata: { ocr: requestType === "ocr" },
 						...(content.trim() ? { content } : {}),
-						...(images?.length ? { images: JSON.stringify(images) } : {}),
+						...storedImages(images),
 						...(audio?.length ? { audios: JSON.stringify(audio) } : {}),
 						...(documents?.length
 							? { documents: JSON.stringify(documents) }
@@ -2278,7 +2290,7 @@ export default function ChatPageClient({
 					body: {
 						revision: {
 							...(content.trim() ? { content } : {}),
-							...(images.length ? { images: JSON.stringify(images) } : {}),
+							...storedImages(images),
 							...(audios.length ? { audios: JSON.stringify(audios) } : {}),
 						},
 					},
@@ -2328,6 +2340,8 @@ export default function ChatPageClient({
 	};
 
 	const clearMessages = () => {
+		setOpeningForkId(null);
+		pendingNewChatRef.current = null;
 		setPanelDrafts({});
 		stopReplies();
 		newSession();
@@ -2376,6 +2390,8 @@ export default function ChatPageClient({
 	};
 
 	const handleNewChat = async () => {
+		setOpeningForkId(null);
+		pendingNewChatRef.current = null;
 		setPanelDrafts({});
 		stopReplies();
 		newSession();
@@ -2419,6 +2435,7 @@ export default function ChatPageClient({
 	const handleChatSelect = (chatId: string) => {
 		// Reopening the chat on screen must not interrupt its reply.
 		if (chatId !== chatIdRef.current) {
+			pendingNewChatRef.current = null;
 			stopReplies();
 			speed?.setFast(false);
 			setError(null);
@@ -2438,61 +2455,53 @@ export default function ChatPageClient({
 		);
 	};
 
-	const handleForkChat = useCallback(async () => {
-		if (
-			forkChat.isPending ||
-			isTemporaryChat ||
-			turnPending ||
-			status === "submitted" ||
-			status === "streaming"
-		) {
-			return;
-		}
+	const handleForkChat = useCallback(
+		async (panelChatId?: string) => {
+			const chatId = panelChatId ?? chatIdRef.current;
+			if (!chatId || isForkingChat || isTemporaryChat) {
+				return;
+			}
+			const origin = chatIdRef.current;
+			try {
+				const data = await forkChat.mutateAsync({
+					params: { path: { id: chatId } },
+				});
+				if (!isShown() || chatIdRef.current !== origin) {
+					return;
+				}
+				const newChatId = data.chat.id;
+				setError(null);
+				setFinishReason(null);
+				newSession();
+				loadedChatIdRef.current = null;
+				pendingNewChatRef.current = newChatId;
+				setOpeningForkId(newChatId);
+				setCurrentChatId(newChatId);
+				chatIdRef.current = newChatId;
 
-		const chatId = chatIdRef.current ?? currentChatId;
-		if (!chatId) {
-			return;
-		}
-
-		try {
-			const data = await forkChat.mutateAsync({
-				params: { path: { id: chatId } },
-			});
-			const newChatId = data.chat.id;
-
-			setError(null);
-			setFinishReason(null);
-			newSession();
-			loadedChatIdRef.current = null;
-			pendingNewChatRef.current = newChatId;
-			setCurrentChatId(newChatId);
-			chatIdRef.current = newChatId;
-
-			const params = new URLSearchParams(searchParams.toString());
-			params.set("id", newChatId);
-			params.delete("view");
-			params.delete("shareOrgId");
-			params.delete("shareId");
-			const targetPathname = pathname;
-			router.push(
-				params.toString()
-					? `${targetPathname}?${params.toString()}`
-					: targetPathname,
-			);
-			sidebarRef.current?.scrollToTop();
-			toast.success("Chat forked");
-		} catch {}
-	}, [
-		currentChatId,
-		forkChat,
-		isTemporaryChat,
-		newSession,
-		pathname,
-		router,
-		searchParams,
-		status,
-		turnPending,
-	]);
+				const params = new URLSearchParams(searchParams.toString());
+				params.set("id", newChatId);
+				params.delete("model");
+				params.delete("compare");
+				params.delete("view");
+				params.delete("shareOrgId");
+				params.delete("shareId");
+				router.push(`${pathname}?${params.toString()}`);
+				sidebarRef.current?.scrollToTop();
+				toast.success("Chat forked");
+			} catch {}
+		},
+		[
+			forkChat,
+			isForkingChat,
+			isTemporaryChat,
+			isShown,
+			newSession,
+			pathname,
+			router,
+			searchParams,
+		],
+	);
 
 	const handleSelectModel = useCallback(
 		(model: string) => {
@@ -2768,7 +2777,7 @@ export default function ChatPageClient({
 							hasTemporaryMessages={hasTemporaryMessages}
 							currentChatId={currentChatId}
 							isShareChatDisabled={
-								isChatLoading ||
+								isChatOpening ||
 								status === "submitted" ||
 								status === "streaming"
 							}
@@ -2965,6 +2974,13 @@ export default function ChatPageClient({
 										onOcrRetry={lastOcr ? retryOcr : undefined}
 										ocrPending={ocrPending}
 										isLoading={isLoading || isChatOpening}
+										onRetryLoad={
+											openingForkId &&
+											openingForkId === currentChatId &&
+											isChatLoadError
+												? () => void refreshPrimary()
+												: undefined
+										}
 										turnPending={turnPending}
 										retrySave={retrySave}
 										interrupted={interrupted}
@@ -2973,7 +2989,7 @@ export default function ChatPageClient({
 										floatingInput={!showPanels}
 										isTemporaryChat={isTemporaryChat}
 										forkChat={!isTemporaryChat ? handleForkChat : undefined}
-										isForkingChat={forkChat.isPending}
+										isForkingChat={isForkingChat}
 										activeSkills={activeSkills}
 										onSelectSkill={(skill) =>
 											setActiveSkills((prev) =>
@@ -3035,6 +3051,8 @@ export default function ChatPageClient({
 													primaryChatId={currentChatId}
 													primaryChatIdRef={chatIdRef}
 													verifyPanelRetry={verifyPanelRetry}
+													onForkChat={handleForkChat}
+													isForkingChat={isForkingChat}
 													initialChatId={
 														comparisonChatIds[index] ||
 														extraPanelChatIdsRef.current[panelId] ||
@@ -3142,6 +3160,8 @@ interface ExtraChatPanelProps {
 	primaryChatId: string | null;
 	primaryChatIdRef: React.RefObject<string | null>;
 	verifyPanelRetry: (id: string) => Promise<boolean>;
+	onForkChat: (id: string) => Promise<void>;
+	isForkingChat: boolean;
 	initialChatId?: string | null;
 	isParentLoading?: boolean;
 	onSyncedSubmitFromPanel?: (content: string) => Promise<void>;
@@ -3175,6 +3195,8 @@ function ExtraChatPanel({
 	primaryChatId,
 	primaryChatIdRef,
 	verifyPanelRetry,
+	onForkChat,
+	isForkingChat,
 	initialChatId = null,
 	onComparisonChatCreated,
 	isParentLoading = false,
@@ -3239,12 +3261,8 @@ function ExtraChatPanel({
 	const [webSearchEnabled, setWebSearchEnabled] = useState(false);
 	const [activeSkills, setActiveSkills] = useState<Skill[]>([]);
 
-	const router = useRouter();
-	const pathname = usePathname();
-	const searchParams = useSearchParams();
 	const createChat = useCreateChat({ silent: true });
 	const addMessage = useAddMessage();
-	const forkChatMutation = useForkChat();
 	const {
 		data: comparisonChatData,
 		isLoading: isComparisonChatLoading,
@@ -3299,7 +3317,7 @@ function ExtraChatPanel({
 			const creation = createChat
 				.mutateAsync({
 					body: {
-						title: chatTitle(content),
+						title: chatTitle(content) || "New Chat",
 						model: selectedModel,
 						webSearch: webSearchEnabled,
 						parentChatId: parentId,
@@ -3418,34 +3436,6 @@ function ExtraChatPanel({
 			resumedRef.current = true;
 		}
 	}, [resumeReply]);
-
-	const handleForkComparisonChat = useCallback(async () => {
-		if (
-			forkChatMutation.isPending ||
-			!comparisonChatId ||
-			status === "submitted" ||
-			status === "streaming"
-		) {
-			return;
-		}
-		try {
-			const data = await forkChatMutation.mutateAsync({
-				params: { path: { id: comparisonChatId } },
-			});
-			const params = new URLSearchParams(searchParams.toString());
-			params.set("id", data.chat.id);
-			params.delete("compare");
-			router.push(`${pathname}?${params.toString()}`);
-			toast.success("Chat forked");
-		} catch {}
-	}, [
-		forkChatMutation,
-		comparisonChatId,
-		status,
-		router,
-		pathname,
-		searchParams,
-	]);
 
 	const selectedModelInfo = useMemo(
 		() => getSelectedModelInfo(models, selectedModel),
@@ -3725,8 +3715,12 @@ function ExtraChatPanel({
 	};
 
 	const savePanelMessage = useCallback(
-		async (content: string, source: "local" | "mirror") => {
-			if (!content || !beginTurn(source)) {
+		async (
+			content: string,
+			source: "local" | "mirror",
+			images?: PromptImage[],
+		) => {
+			if ((!content && !images?.length) || !beginTurn(source)) {
 				return undefined;
 			}
 			const live = startSend();
@@ -3738,7 +3732,12 @@ function ExtraChatPanel({
 				}
 				const savedMessage = await addMessage.mutateAsync({
 					params: { path: { id: chatId } },
-					body: { role: "user", content, metadata: { ocr: false } },
+					body: {
+						role: "user",
+						...(content ? { content } : {}),
+						...storedImages(images),
+						metadata: { ocr: false },
+					},
 				});
 				persistPanelSettings(chatId);
 				// Stopped while saved: the prompt stays, but starts no reply.
@@ -3768,12 +3767,16 @@ function ExtraChatPanel({
 	);
 
 	const handlePanelUserMessage = useCallback(
-		async (content: string) => {
+		async (
+			content: string,
+			_requestType: "chat" | "ocr",
+			images?: PromptImage[],
+		) => {
 			if (syncInput && onSyncedSubmitFromPanel) {
 				await onSyncedSubmitFromPanel(content);
 				return undefined;
 			}
-			return await savePanelMessage(content.trim(), "local");
+			return await savePanelMessage(content.trim(), "local", images);
 		},
 		[syncInput, onSyncedSubmitFromPanel, savePanelMessage],
 	);
@@ -3971,10 +3974,13 @@ function ExtraChatPanel({
 					selectedRegion={panelSelectedRegion}
 					onRegionChange={handlePanelRegionChange}
 					onUserMessage={handlePanelUserMessage}
-					forkChat={comparisonChatId ? handleForkComparisonChat : undefined}
+					forkChat={
+						comparisonChatId ? () => onForkChat(comparisonChatId) : undefined
+					}
 					error={panelError ? errorText(panelError) : null}
-					isForkingChat={forkChatMutation.isPending}
+					isForkingChat={isForkingChat}
 					isLoading={
+						isForkingChat ||
 						(isParentLoading && messages.length === 0) ||
 						isComparisonChatOpening
 					}
