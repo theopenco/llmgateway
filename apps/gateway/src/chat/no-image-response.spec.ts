@@ -1,6 +1,13 @@
 import { createServer } from "node:http";
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
+import {
+	afterAll,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	test,
+} from "vitest";
 
 import { app } from "@/app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
@@ -9,7 +16,6 @@ import { waitForLogs } from "@/test-utils/test-helpers.js";
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
-
 
 import type { Server } from "node:http";
 
@@ -53,6 +59,7 @@ describe("a NO_IMAGE answer", () => {
 	let upstream: Server;
 	let upstreamUrl = "";
 	let upstreamCalls = 0;
+	let thoughtsTokenCount = 0;
 
 	beforeAll(async () => {
 		upstream = createServer((req, res) => {
@@ -71,6 +78,11 @@ describe("a NO_IMAGE answer", () => {
 					usageMetadata: {
 						promptTokenCount: 1000,
 						totalTokenCount: 1000,
+						...(thoughtsTokenCount > 0 && {
+							thoughtsTokenCount,
+							candidatesTokenCount: thoughtsTokenCount,
+							totalTokenCount: 1000 + thoughtsTokenCount,
+						}),
 					},
 				};
 				if (!req.url?.includes("streamGenerateContent")) {
@@ -101,6 +113,7 @@ describe("a NO_IMAGE answer", () => {
 
 	beforeEach(async () => {
 		upstreamCalls = 0;
+		thoughtsTokenCount = 0;
 		await db.insert(tables.apiKey).values({
 			id: "token-id-no-image",
 			...hashApiKeyForStorage(TOKEN),
@@ -151,6 +164,25 @@ describe("a NO_IMAGE answer", () => {
 		expect(log[0].cached).toBe(false);
 	});
 
+	test("non-streaming: thinking tokens on a NO_IMAGE answer are not billed", async () => {
+		// Gemini reports thoughtsTokenCount beside a NO_IMAGE finishReason. The
+		// unary answer produced nothing, so thinking is no output either.
+		thoughtsTokenCount = 150;
+		const res = await chat(
+			false,
+			"what is the capital of France?",
+			"noimg-think",
+		);
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		expect(json.choices[0].finish_reason).toBe("stop");
+
+		const log = await waitForLogs(1);
+		expect(log).toHaveLength(1);
+		expect(log[0].hasError).toBe(false);
+		expect(Number(log[0].cost)).toBe(0);
+	});
+
 	test("streaming: 200, no error event, finish_reason stop, cost 0", async () => {
 		const res = await chat(true, "what is the capital of France?", "noimg-2");
 		expect(res.status).toBe(200);
@@ -159,9 +191,7 @@ describe("a NO_IMAGE answer", () => {
 			false,
 		);
 		const finishReasons = events
-			.flatMap((e) =>
-				Array.isArray(e.data?.choices) ? e.data.choices : [],
-			)
+			.flatMap((e) => (Array.isArray(e.data?.choices) ? e.data.choices : []))
 			.map((c: { finish_reason?: unknown }) => c.finish_reason)
 			.filter((r: unknown) => typeof r === "string");
 		expect(finishReasons).toContain("stop");

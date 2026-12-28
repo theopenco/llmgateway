@@ -18398,12 +18398,14 @@ chat.openapi(completions, async (c) => {
 	// but nothing was output, and the provider does not bill it (Google AI
 	// Studio: a 200 whose finishReason is not STOP/MAX_TOKENS/CONTINUATION/SAFETY
 	// has unbilled input, even when usageMetadata still reports the prompt
-	// count). Serve it, never charge it.
+	// count). Thinking tokens are no output either for a unary answer: only
+	// content, a refusal, tool calls or images make it billable. Serve it,
+	// never charge it.
 	if (
 		isNoImageFinishReason(finishReason, transportProvider) &&
 		!hasMeaningfulAssistantOutput({
-			completionTokens: calculatedCompletionTokens,
-			reasoningTokens: calculatedReasoningTokens,
+			completionTokens: 0,
+			reasoningTokens: 0,
 			content,
 			refusal,
 			toolResults,
