@@ -71,7 +71,7 @@ Suppose your team would accept a slower answer, but not a higher token rate. Add
 }
 ```
 
-`max_price` is in USD **per token**. Divide the per-million price you’re willing to pay by one million. The gateway checks fixed catalogue rates before discounts, including applicable cache and modality rates. It excludes unknown and tiered rates. This controls the rate, not the number of tokens or the total bill.
+`max_price` is in USD **per token**. Divide the per-million price you’re willing to pay by one million. The gateway checks fixed catalogue rates before discounts, including applicable cache and modality rates. It excludes unknown and tiered rates. This filters catalogue rates. It doesn’t cap the number of tokens, separate fees or what a provider bills directly on your own key.
 
 Test each model with the ceiling on its own. If the primary has no eligible route within the ceiling, the gateway returns `400`. Putting a cheaper backup second won’t help.
 

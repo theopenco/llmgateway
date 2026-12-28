@@ -6,7 +6,10 @@ import Footer from "@/components/landing/footer";
 import { Navbar } from "@/components/landing/navbar";
 import { CiteThis } from "@/components/seo/cite-this";
 import { JsonLd } from "@/components/seo/json-ld";
-import { STATE_OF_AI_2026 } from "@/lib/state-of-ai-2026";
+import {
+	STATE_OF_AI_2026,
+	STATE_OF_AI_2026_UPDATED as updated,
+} from "@/lib/state-of-ai-2026";
 
 import type {
 	ReportSeries,
@@ -28,7 +31,6 @@ const title = "The State of AI Usage in 2026";
 const description =
 	"AI usage in 2026 from a year of production traffic on LLM Gateway: open-weight share, lab share, hosting, coding agents and caching, in interactive charts.";
 const published = "2026-12-09";
-const updated = "2026-12-28";
 const url = "https://llmgateway.io/state-of-ai/2026";
 const image = "https://llmgateway.io/blog/state-of-ai-usage-2026.png";
 
@@ -440,7 +442,7 @@ const faqs = [
 const findings = [
 	{
 		value: `${round(first.openTokens)}% → ${round(last.openTokens)}%`,
-		label: "Open-weight share of tokens",
+		label: "Open-weight share of classified tokens",
 		href: "#open-weight",
 	},
 	{
@@ -465,7 +467,7 @@ const findings = [
 	},
 	{
 		value: `${round(last.freshTokens)}%`,
-		label: "Tokens on models under 90 days old",
+		label: "Classified tokens on models under 90 days old",
 		href: "#turnover",
 	},
 ];

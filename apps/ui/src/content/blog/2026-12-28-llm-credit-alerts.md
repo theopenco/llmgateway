@@ -31,7 +31,7 @@ Start with a practical question: how long does a top-up take if the person who a
 An organization owner or admin can set these under **Billing → Credit Balance Alerts**:
 
 1. Enter a dollar amount and select **Add**. You can save up to five thresholds.
-2. Select the billing address or members with verified email addresses. If you leave the list empty, the billing address receives the alerts.
+2. Select the billing address or members with verified email addresses. With no recipients selected, alerts go to the billing address or, if none is set, to a verified owner.
 3. Select **Save Alerts**.
 
 Email delivery starts only after at least one owner has verified their email. Each recipient’s credit balance email preference still applies.
@@ -66,7 +66,7 @@ curl -fsS https://api.llmgateway.io/v1/key \
 
 The money fields are decimal strings. Compare them as decimals, not alphabetically. Values can briefly lag recent requests while usage settles. Two workers can see the same headroom, so treat the read as a scheduling hint, not a reservation.
 
-For a DevPass key, the plan’s allowance meters are separate again. For a hard stop shared by several workers, set a [project budget](https://docs.llmgateway.io/features/project-budgets) instead of trying to enforce one with email.
+DevPass allowance meters are separate from the key’s own window. A [project budget](https://docs.llmgateway.io/features/project-budgets) adds a check across keys, but spending totals can lag by about a minute. Concurrent jobs can overshoot the limit, and requests can go through if the gateway can’t read the totals. For a strict cap, have workers reserve funds against a shared balance before starting a job.
 
 ---
 

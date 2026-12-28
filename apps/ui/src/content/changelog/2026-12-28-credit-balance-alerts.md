@@ -17,7 +17,7 @@ A percentage of the last top-up can mean a different amount every month. **Credi
 
 ## Choose who gets notified
 
-Organization owners and admins can open **Billing → Credit Balance Alerts**, add up to five thresholds and select the billing address or verified members. With no recipients selected, the billing address gets the alert.
+Organization owners and admins can open **Billing → Credit Balance Alerts**, add up to five thresholds and select the billing address or verified members. Alerts can only go out after at least one owner verifies their email. With no recipients selected, they go to the billing address or, if none is set, to a verified owner.
 
 Usage must take the balance below a threshold to trigger it. The balance has to rise above that amount before it can fire again. Custom thresholds replace percentage reminders for the organization.
 

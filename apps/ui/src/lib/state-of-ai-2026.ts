@@ -1,6 +1,9 @@
 // Monthly shares, ratios and indexed growth from aggregated LLM Gateway
 // traffic, December 2025 through December 27, 2026 UTC. Use the admin global
 // stats export; never add absolute volumes or spend here.
+
+export const STATE_OF_AI_2026_UPDATED = "2026-12-28";
+
 export const STATE_OF_AI_2026 = [
 	{
 		month: "Dec '25",

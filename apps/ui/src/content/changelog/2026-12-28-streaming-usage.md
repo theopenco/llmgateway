@@ -3,7 +3,7 @@ id: "151"
 slug: "streaming-usage"
 date: "2026-12-28"
 title: "Usage on Canceled Requests"
-summary: "Canceling a stream stops the upstream call. Logs distinguish estimated costs, and completed Responses API calls now break out cache writes and audio input."
+summary: "Canceling a stream stops the upstream call. Check estimatedCost on the API log record for estimates. Completed Responses API calls now break out cache writes and audio input."
 tags: ["llmgateway"]
 image:
   src: "/changelog/streaming-usage.png"
@@ -15,9 +15,9 @@ image:
 
 Stop a long answer before the final usage event and the provider may never send a token count. **Canceled request accounting** uses the counts the provider did send and estimates what’s missing.
 
-## Read a canceled request in Logs
+## Check the API log record
 
-Cancel before the gateway calls a provider and there’s no charge. After that, chat, Messages and Responses requests can incur charges for the prompt and the output delivered so far. The log marks the cost as estimated if a count was missing.
+Cancel before the gateway calls a provider and there’s no charge. After that, chat, Messages and Responses requests can incur charges for the prompt and the output delivered so far. If the gateway estimated a missing count, the API log record has `estimatedCost: true`. The dashboard shows the cost without that flag.
 
 For an unreported prompt, the gateway checks how much of the previous turn the provider could still have cached. If that information isn’t available, it treats the prompt as new input.
 

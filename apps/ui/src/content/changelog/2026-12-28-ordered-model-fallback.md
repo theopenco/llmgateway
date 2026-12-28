@@ -36,11 +36,11 @@ The gateway tries eligible providers for the first model. It moves on after an o
 
 ## Set a price ceiling or a speed target
 
-| Field                      | What it does                                                             |
-| -------------------------- | ------------------------------------------------------------------------ |
-| `max_price`                | Excludes routes above your `input` or `output` ceiling in USD per token. |
-| `preferred_max_latency`    | Favors routes that reach the first token within this many seconds.       |
-| `preferred_min_throughput` | Favors routes that generate at least this many output tokens per second. |
+| Field                      | What it does                                                                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `max_price`                | Filters catalogue rates by your `input` or `output` ceiling in USD per token. It doesn’t cap direct provider billing on your own key. |
+| `preferred_max_latency`    | Favors routes that reach the first token within this many seconds.                                                                    |
+| `preferred_min_throughput` | Favors routes that generate at least this many output tokens per second.                                                              |
 
 The ceiling applies to every model. If none of a model’s eligible routes fit, the gateway returns `400` rather than moving to a cheaper model. Speed targets are preferences, not deadlines. Coding plans reject the two speed fields.
 
