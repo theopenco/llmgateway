@@ -51,14 +51,34 @@ pub fn mark_rest(json: [u8], is_marked: bool) -> std.bytes.Bytes {
     mark(real)
 }
 
-/// Appends marked JSON as a text, as `JSON.stringify` does with what it wrote before: a half is six letters by then.
+/// Rewrites the marked JSON behind `from` for a place inside of a text, where a half is the six letters `JSON.stringify` has written
+/// for it.
+pub fn spell(mut out: std.bytes.Bytes, from: u64) {
+    if !has_stand_ins(out.view_of()[from..]) { return }
+    let text = tail_of(out, from)
+    unmark(mut text, 0)
+    protect(mut text)
+    out.truncate(from)
+    out.push_bytes(text)
+}
+
+/// Appends marked JSON as a text.
 pub fn push_quoted(mut out: std.bytes.Bytes, json: [u8]) {
     if !has_stand_ins(json) { return gateway.js.push_bytes(mut out, json) }
     let text = std.bytes.Bytes.with_capacity(json.len() + 16)
     text.push_bytes(json)
-    unmark(mut text, 0)
-    protect(mut text)
+    spell(mut text, 0)
     gateway.js.push_bytes(mut out, text)
+}
+
+/// Whether JSON has the escapes of a character that looks like a stand-in once it is read: `\udbf6` or `\udbf7` and another half.
+pub fn escapes_stand_ins(json: [u8]) -> bool {
+    let at = std.bytes.find(json, 0, json.len(), b"\\u")
+    while at + 6 <= json.len() {
+        if half_at(json, at) is .Some(half) && half | 1 == FIRST_OF_STAND_INS | 1 { return true }
+        at = std.bytes.find(json, at + 2, json.len(), b"\\u")
+    }
+    false
 }
 
 /// Rewrites a text from before the first half came, so that nothing in it looks like a stand-in.

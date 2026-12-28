@@ -116,6 +116,6 @@ pub fn run(mut d: gateway.desk.Desk, move job: Job) -> Outcome needs { gateway.d
         } }
     }
     let .Some(found) = context else { return Outcome { request, snapshot: .Some(snapshot) } }
-    let json = gateway.value.to_json(gateway.session_context.injected(messages, found.text)).into_str_lossy()
+    let json = gateway.value.json_text(gateway.session_context.injected(messages, found.text))
     Outcome { request, snapshot: .Some(snapshot), messages_json: .Some(json), count: found.count }
 }

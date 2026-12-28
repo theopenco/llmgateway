@@ -190,7 +190,7 @@ priv fn packed(values: Vec<gateway.value.Value>) -> str {
 /// `getResponseContent`: what the log keeps of an answer, without the numbers.
 pub fn summary(body: gateway.value.Value) -> gateway.value.Value {
     if gateway.value.is_nullish(body) { return .Null }
-    if !(body is .Object(_) | .List(_)) { return .Text(gateway.value.to_json(body).into_str_lossy()) }
+    if !(body is .Object(_) | .List(_)) { return .Text(gateway.value.json_text(body)) }
     let kept: Vec<gateway.value.Field> = []
     for key in ["object", "model", "usage"] { if gateway.value.get(body, key) is .Some(found) { kept.push(gateway.value.named(key, found.to_owned())) } }
     if gateway.value.get(body, "data") is .Some(.List(items)) {
@@ -203,5 +203,5 @@ pub fn summary(body: gateway.value.Value) -> gateway.value.Value {
             }
         }
     }
-    .Text(gateway.value.to_json(.Object(move kept)).into_str_lossy())
+    .Text(gateway.value.json_text(.Object(move kept)))
 }

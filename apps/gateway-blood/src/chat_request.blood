@@ -30,7 +30,7 @@ priv const EFFORTS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhi
 /// Reads a request body, whatever it asks for.
 pub fn parse(body: [u8]) -> Parsed {
     // What looks like the stand-in of a half would be taken for one.
-    if std.bytes.find(body, 0, body.len(), NUL_ESCAPE) != body.len() || gateway.halves.has_stand_ins(body) { return read_any(body) }
+    if std.bytes.find(body, 0, body.len(), NUL_ESCAPE) != body.len() || gateway.halves.has_stand_ins(body) || gateway.halves.escapes_stand_ins(body) { return read_any(body) }
     let doc = std.json.Doc.parse_bytes_with(body, WHOLE) catch { std.json.Bad { .. } => return read_any(body) }
     let request = read(doc.root(), body.len(), false) catch { Foreign { .. } => return read_any(body) }
     .Native(move request)

@@ -48,7 +48,11 @@ Object.assign(stage, {
 });
 
 const maybe = (chance, make) => (random(100) < chance ? make() : undefined);
-const TEXTS = ["Hello", "Zoë 😀", "a\ud83d", 'line\n"two"', "", "x".repeat(9)];
+const TEXTS = [
+	...["Hello", "Zoë 😀", "a\ud83d", 'line\n"two"', "", "x".repeat(9)],
+	// In Blood it stands in for a half.
+	"\u{10d800}",
+];
 const INPUTS = [
 	() => pick(TEXTS),
 	() => pick(TEXTS),

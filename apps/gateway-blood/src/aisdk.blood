@@ -109,13 +109,6 @@ pub fn js_text(value: gateway.value.Value) -> str {
 
 priv fn text_or_empty(value: gateway.value.Value, key: str) -> str { if gateway.value.text_at(value, key) is .Some(text) { text.to_owned() } else { "" } }
 
-/// `JSON.stringify(value)` as a text, halves as stand-ins.
-priv fn json(value: gateway.value.Value) -> str {
-    let out = std.bytes.Bytes.with_capacity(64)
-    gateway.value.push(mut out, value)
-    out.into_str_lossy()
-}
-
 // ---------------------------------------------------------------------------
 // The prompt
 // ---------------------------------------------------------------------------
@@ -321,7 +314,7 @@ priv fn push_assistant(mut p: Prompt, parts: Vec<gateway.value.Value>) {
                 gateway.js.push_str(mut calls, text_or_empty(part, "toolName"))
                 calls.push_str(",\"arguments\":")
                 if gateway.value.get(part, "input") is .Some(input) && !(input is .Null) {
-                    if input is .Text(raw) { gateway.js.push_str(mut calls, raw) } else { gateway.js.push_str(mut calls, json(input)) }
+                    if input is .Text(raw) { gateway.js.push_str(mut calls, raw) } else { gateway.js.push_str(mut calls, gateway.value.json_text(input)) }
                 } else {
                     calls.push_str("\"{}\"")
                 }
@@ -353,9 +346,9 @@ priv fn tool_output(output: gateway.value.Value) -> str fails { Thrown } {
     match kind {
         "text" | "error-text" => {
             let .Some(found) = value else { return "\"\"" }
-            if found is .Text(text) { text.clone() } else if found is .Null { "\"\"" } else { json(found) }
+            if found is .Text(text) { text.clone() } else if found is .Null { "\"\"" } else { gateway.value.json_text(found) }
         },
-        "json" | "error-json" => if value is .Some(found) { json(found) } else { "null" },
+        "json" | "error-json" => if value is .Some(found) { gateway.value.json_text(found) } else { "null" },
         "execution-denied" => {
             let out = std.bytes.Bytes.with_capacity(64)
             let first = true
@@ -364,6 +357,7 @@ priv fn tool_output(output: gateway.value.Value) -> str fails { Thrown } {
             out.push_str("\"execution-denied\"")
             push_if_set(mut out, "reason", gateway.value.get(output, "reason"), mut first)
             out.push_byte('}')
+            gateway.halves.spell(mut out, 0)
             out.into_str_lossy()
         },
         "content" => {
@@ -382,7 +376,7 @@ priv fn tool_output(output: gateway.value.Value) -> str fails { Thrown } {
             }
             text
         },
-        _ => json(output),
+        _ => gateway.value.json_text(output),
     }
 }
 

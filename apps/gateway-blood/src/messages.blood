@@ -25,6 +25,9 @@ pub const JSON: std.json.ParseOptions = std.json.ParseOptions { max_depth: 256, 
 /// Puts the halves of characters behind `from` back, when what was read had to be marked for `gateway.halves`.
 pub fn settle(mut out: std.bytes.Bytes, from: u64, is_marked: bool) { if is_marked { gateway.value.settle(mut out, from) } }
 
+/// The same for JSON that goes into a text of the body.
+pub fn spell(mut json: std.bytes.Bytes, is_marked: bool) { if is_marked { gateway.halves.spell(mut json, 0) } }
+
 /// Appends a text escaped as in JSON, without quotes.
 pub fn push_escaped(mut out: std.bytes.Bytes, text: [u8]) {
     let from: u64 = 0

@@ -314,7 +314,7 @@ priv fn digest_of(previous: str, message: gateway.value.Value) -> str {
             } else {
                 end_text(mut texts, mut long, mut parts)
                 let found: Option<Vec<Long>> = .Some([])
-                parts.push(.Text(json_text(stripped(item, mut found, true))))
+                parts.push(.Text(gateway.value.json_text(stripped(item, mut found, true))))
                 for one in found ?? [] { long.push(Long { text: one.text.clone(), is_data: one.is_data }) }
             }
         },
@@ -324,7 +324,7 @@ priv fn digest_of(previous: str, message: gateway.value.Value) -> str {
     let rest: Vec<gateway.value.Field> = []
     if message is .Object(fields) { for field in fields { if field.key != "content" { rest.push(field.clone()) } } }
     let found: Option<Vec<Long>> = .Some([])
-    let outline = json_text(stripped(.Object(move rest), mut found, false))
+    let outline = gateway.value.json_text(stripped(.Object(move rest), mut found, false))
     for one in found ?? [] { long.push(Long { text: one.text.clone(), is_data: one.is_data }) }
     let hash = std.crypto.Sha256.new()
     hash.update(previous)
@@ -412,9 +412,7 @@ priv fn Scope.owner(s: Scope) -> str {
     owner.push(.Text(s.provider.clone()))
     push_or_null(mut owner, s.location)
     owner.push(.Text(s.model.clone()))
-    let json = gateway.value.to_json(.List(move owner))
-    gateway.halves.unmark(mut json, 0)
-    json.into_str_lossy()
+    gateway.value.to_json(.List(move owner)).into_str_lossy()
 }
 
 priv fn key_of(s: Scope, owner: str, at: Boundary) -> str { "$PREFIX${std.enc.hex_32(std.crypto.hmac_sha256(s.secret, "$DOMAIN$owner${at.digest}"))}" }
@@ -510,7 +508,7 @@ priv fn after_last(items: Vec<gateway.value.Value>, depth: u64) -> Vec<gateway.v
 priv fn outlined(value: gateway.value.Value, key: str, mut texts: gateway.prompt_count.Group) -> gateway.value.Value {
     // Arguments of a tool call are text, and so is encoded data in them.
     if key == "input" && value is .List(_) | .Object(_) {
-        texts.add(json_text(value))
+        texts.add(gateway.value.json_text(value))
         return .Text("")
     }
     match value {
@@ -532,13 +530,6 @@ priv fn outlined(value: gateway.value.Value, key: str, mut texts: gateway.prompt
         },
         _ => value.clone(),
     }
-}
-
-/// `JSON.stringify(value)` as a text whose halves can be read again.
-priv fn json_text(value: gateway.value.Value) -> str {
-    let json = gateway.value.to_json(value)
-    gateway.halves.protect(mut json)
-    json.into_str_lossy()
 }
 
 /// `/"type":"(?:image|image_url|input_image)"|"image":\{/`
@@ -564,7 +555,7 @@ priv fn written_by(s: Scope, body: [u8]) -> Option<Written> {
     if marks.is_empty() { return .None }
     let written = Written { is_hour: marks.all({ ttl => ttl == "1h" }) }
     for item in after_last(items, 0) {
-        let json = json_text(outlined(item, "", mut written.after))
+        let json = gateway.value.json_text(outlined(item, "", mut written.after))
         written.has_pictures_after = written.has_pictures_after || names_picture(json)
         written.after.add(json)
     }
@@ -615,7 +606,7 @@ pub fn add_tools(value: gateway.value.Value, key: str, mut texts: gateway.prompt
 }
 
 /// A value of an enumeration: JSON for an object, and what `String()` makes of the others.
-priv fn allowed(value: gateway.value.Value) -> str { if value is .Text(text) { text.clone() } else { json_text(value) } }
+priv fn allowed(value: gateway.value.Value) -> str { if value is .Text(text) { text.clone() } else { gateway.value.json_text(value) } }
 
 // ---------------------------------------------------------------------------
 // The estimate

@@ -653,6 +653,10 @@ const raw = {
 	numbers: `{"model":"a","max_tokens":1.5e2,"temperature":0.10,"top_p":1E-1,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"n","input":{"a":1.0,"b":-0,"c":1e400,"d":123456789012345678901234567890,"e":0.1e-6,"f":5E-324}}]}]}`,
 	"max tokens with a fraction": `{"model":"a","max_tokens":1.25,"messages":[]}`,
 	"halves of characters": `{"model":"a","max_tokens":5,"messages":[{"role":"user","content":"a\\ud83d"},{"role":"user","content":[{"type":"text","text":"x\\ud83d"},{"type":"text","text":"\\ude00y"}]},{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"n","input":{"a":"\\ude00","b":"\\ud83d\\ude00"}}]}]}`,
+	"halves of characters in results": `{"model":"a","max_tokens":5,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"n","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"x\\ud83d"}]}]}]}`,
+	// In Blood they stand in for halves.
+	"private characters": `{"model":"a","max_tokens":5,"messages":[{"role":"user","content":"\u{10d800}"},{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"n","input":{"\u{10d800}":["\u{10dfff}\\ud83d"]}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"\u{10d800}"},{"type":"text","text":"\\ude00"}]}]}]}`,
+	"private characters as escapes": `{"model":"a","max_tokens":5,"messages":[{"role":"user","content":"\\udbf6\\udc00"},{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"n","input":{"\\uDBF7\\uDFFF":1}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"\\udbf6\\udc00"}]}]}]}`,
 	escapes: `{"model":"\\u0061\\/b","max_tokens":5,"messages":[{"role":"user","\\u0063ontent":"\\u00e9\\t\\b\\f\\r\\u001f\\u007f\\u2028"}]}`,
 	spaces: ` {\n\t"model" : "a" , "max_tokens":5,\r\n"messages" : [ { "role":"user" , "content" : [ ] } ] } `,
 	"null system": `{"model":"a","max_tokens":5,"system":null,"messages":[]}`,

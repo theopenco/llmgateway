@@ -150,6 +150,8 @@ PROPERTIES.push(
 	'{"required":["a"],"properties":null}',
 	'{"required":{"a":1},"properties":{"b":{}}}',
 	'{"default":{"__proto__":1,"2":1,"1":[{"__proto__":null}]},"example":{"type":["null"]}}',
+	'{"contains":{"const":"\\ud83d\\udbf6\\udc00"},"minimum":1,"description":"\\ude00"}',
+	'{"uniqueItems":true,"contains":{"\u{10d800}":"\\ude00"},"maximum":2,"enum":["\\ud83d"]}',
 	'{"__proto__":{"type":"string"},"type":"object"}',
 	'{"__proto__":{"allOf":[{"type":"string"},{"type":"number"}]}}',
 	'{"title":{"type":["null"]},"propertyOrdering":["a"],"nullable":{"type":"x"}}',
@@ -402,11 +404,22 @@ const LOADS = [
 	),
 ].map((request) => JSON.stringify(request));
 
+/** A request with its private characters written as clients in Python write them. */
+const escaped = (json) =>
+	json.replace(
+		/[\u{10d800}-\u{10dfff}]/gu,
+		(whole) =>
+			`\\u${whole.charCodeAt(0).toString(16)}\\u${whole.charCodeAt(1).toString(16)}`,
+	);
+
 export const REQUESTS = [
 	...new Set([
 		...FIELDS,
 		...SCHEMAS,
 		...TALKS.map((talk) => text(talk)),
+		...[HALVES[0], HALVES[2]]
+			.flatMap(halved)
+			.map((talk) => escaped(text(talk))),
 		...LOADS,
 	]),
 ];

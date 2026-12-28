@@ -598,7 +598,9 @@ priv fn push_schema_object(mut out: std.bytes.Bytes, schema: std.json.DocNode, c
         if refused.len() > 0 { refused.push_str(", ") }
         refused.push_bytes(field.key())
         refused.push_str(": ")
+        let from = refused.len()
         gateway.completion.push_value(mut refused, field.value)
+        gateway.halves.spell(mut refused, from)
     }
     out.push_byte('{')
     let first = true

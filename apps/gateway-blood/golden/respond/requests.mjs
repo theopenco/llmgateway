@@ -177,7 +177,7 @@ const ITEMS = [
 		call_id: "c2",
 		name: "sh",
 		namespace: "ns",
-		input: pick(['say "hi"\n', "\ud83d", undefined]),
+		input: pick(['say "hi"\n', "\ud83d", "\u{10d800}\ude00", undefined]),
 	}),
 	() => ({
 		type: "reasoning",
@@ -200,6 +200,9 @@ const ITEMS = [
 			[PARTS[0], PARTS[7]],
 			[PARTS[0], PARTS[5], PARTS[7], { type: "input_image", file_id: "x" }],
 			[{ type: "input_text", text: "\ud83d" }],
+			// In Blood the first stands in for a half.
+			[{ type: "input_text", text: "\u{10d800}\ud83d" }],
+			[PARTS[5], { type: "note", text: "\ude00\u{10dfff}" }],
 		]),
 	}),
 	() => ({ type: "image_generation_call", result: pick(PICTURES) }),

@@ -221,7 +221,7 @@ priv fn call_of(item: gateway.value.Value) -> gateway.value.Value {
     if gateway.value.says(item, "type", "custom_tool_call") {
         let input: gateway.value.Value = .Text("")
         if gateway.value.get(item, "input") is .Some(given) && !gateway.value.is_nullish(given) { input = given.to_owned() }
-        arguments = .Text(gateway.value.to_json(.Object([gateway.value.named("input", move input)])).into_str_lossy())
+        arguments = .Text(gateway.value.json_text(.Object([gateway.value.named("input", move input)])))
     } else if gateway.value.get(item, "arguments") is .Some(given) && !gateway.value.is_nullish(given) {
         arguments = given.to_owned()
     }
@@ -327,13 +327,13 @@ priv fn summary_of(item: gateway.value.Value, kind: str) -> Option<str> {
 /// A list stays JSON in a text unless it has a picture, which the model could not see there.
 priv fn tool_output(output: gateway.value.Value) -> gateway.value.Value fails { Refused } {
     if output is .List(parts) {
-        if !parts.any({ part => shows_picture(part) }) { return .Text(gateway.value.to_json(output).into_str_lossy()) }
+        if !parts.any({ part => shows_picture(part) }) { return .Text(gateway.value.json_text(output)) }
         let out: Vec<gateway.value.Value> = Vec.with_capacity(parts.len())
         for part in parts {
             if gateway.value.says(part, "type", "input_text") || shows_picture(part) {
                 out.push(converted_part(part)?)
             } else {
-                out.push(.Object([gateway.value.named("type", .Text("text")), gateway.value.named("text", .Text(gateway.value.to_json(part).into_str_lossy()))]))
+                out.push(.Object([gateway.value.named("type", .Text("text")), gateway.value.named("text", .Text(gateway.value.json_text(part)))]))
             }
         }
         .List(move out)
