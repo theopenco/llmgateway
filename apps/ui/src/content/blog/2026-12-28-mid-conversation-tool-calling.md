@@ -11,7 +11,7 @@ faqs:
   - question: "Does adding a tool guarantee a cache hit?"
     answer: "No. Support depends on the route, the provider’s minimum cacheable length and whether the earlier prefix is still cached."
   - question: "Should I resend additional_tools after compaction?"
-    answer: "Yes. After /v1/responses/compact, send the definitions again. With previous_response_id the gateway replays the earlier item for you."
+    answer: "Yes. After /v1/responses/compact, send the definitions again. With `previous_response_id` the gateway replays the earlier item for you."
 image:
   src: "/blog/mid-conversation-tool-calling.png"
   alt: "A gripper adds a violet tool to the end of a chain of glass links"
