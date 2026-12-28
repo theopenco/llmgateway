@@ -372,6 +372,6 @@ test "responses and conversations ask Redis what TypeScript asks and make the sa
             }
             for one in wrong { std.test.fail_msg("${gateway.completion_tests.text(scenario, "name")}: $one") }
         }
-        assert count == 87
+        assert count == 90
     }
 }

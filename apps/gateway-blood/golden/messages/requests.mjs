@@ -923,6 +923,13 @@ const HEADERS = {
 			"a, dangerous-tool-use-2026-05-01 ,,auto-mode-classifier-2026-01-02,auto-mode-classifier-2026-1-2,dangerous-tool-use-2026-05-01x",
 	},
 	"other betas": { "anthropic-beta": "context-1m-2025-08-07," },
+	interactions: { "x-google-interactions": "true" },
+	"interactions off": { "x-google-interactions": " false ", origin: "" },
+	"interactions empty": {
+		"x-google-interactions": "",
+		"x-forwarded-for": "",
+		"x-no-cache": "",
+	},
 };
 
 /** Conversations put together at random from the pieces above. */

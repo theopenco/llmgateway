@@ -17,9 +17,9 @@ pub struct State {
 pub fn State.new() -> State { State {} }
 
 /// Headers of the caller that a chat asked for on its behalf gets (`PASSED_HEADERS` and what goes with them).
-priv const PASSED: [str; 14] = [
+priv const PASSED: [str; 15] = [
     "x-onboarding-sponsor", "authorization", "x-api-key", "user-agent", "x-source", "http-referer", "x-debug", "x-session-id", "x-session-affinity", "session_id",
-    "session-id", "x-no-fallback", "x-no-cache", "origin",
+    "session-id", "x-no-fallback", "x-no-cache", "x-google-interactions", "origin",
 ]
 priv const THINKING: str = "x-llmgateway-thinking-type"
 

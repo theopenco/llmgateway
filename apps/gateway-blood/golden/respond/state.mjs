@@ -300,6 +300,24 @@ await scenario("a response, read, continued and deleted", async (run) => {
 	await run("get", { id: "resp_1" });
 	await run("delete", { id: "resp_1" });
 });
+await scenario("tools added in the input", async (run) => {
+	const added = (name, id) => ({
+		...(id && { id }),
+		type: "additional_tools",
+		role: "developer",
+		tools: [{ type: "function", name, parameters: { 2: 1, b: 1 } }],
+	});
+	await run("store", {
+		data: data({
+			id: "resp_tools",
+			input: [added("a"), user("hi"), added("b", "at_1"), added("b")],
+		}),
+	});
+	await run("get", { id: "resp_tools" });
+	await run("resolve", {
+		items: [{ type: "item_reference", id: "at_1" }, added("c", "at_2")],
+	});
+});
 await scenario("odd forms of responses", async (run) => {
 	await run("store", {
 		data: {
