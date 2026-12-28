@@ -1771,6 +1771,7 @@ test("an unanswered image chat can be forked and retried after reopening", async
 	const fork = log.getByRole("button", { name: "Fork chat" });
 	await sendPrompt(page);
 	await expect(fork).toBeEnabled();
+	await page.waitForURL(/[?&]id=/);
 	await page.reload();
 	await expect(log.getByText("A sample answer")).toBeVisible();
 	const prompt = page.getByPlaceholder("Message", { exact: true });
@@ -1787,9 +1788,10 @@ test("an unanswered image chat can be forked and retried after reopening", async
 	await expect(log.getByText("Describe the same image")).toBeVisible();
 	const original = new URL(page.url()).searchParams.get("id");
 	await fork.click();
-	await expect
-		.poll(() => new URL(page.url()).searchParams.get("id"))
-		.not.toBe(original);
+	await page.waitForURL(
+		(url) =>
+			!!url.searchParams.get("id") && url.searchParams.get("id") !== original,
+	);
 	await expect(log.getByText("Describe the same image")).toBeVisible();
 	const retried = page.waitForRequest("**/api/chat");
 	await log.getByRole("button", { name: "Retry", exact: true }).click();
@@ -1821,6 +1823,7 @@ test("a saved unanswered OCR upload can be forked without retrying as chat", asy
 	await page.getByRole("button", { name: "Submit", exact: true }).click();
 	const log = page.getByRole("log");
 	await expect(log.getByRole("alert")).toContainText("OCR offline");
+	await page.waitForURL(/[?&]id=/);
 	await page.reload();
 	const original = new URL(page.url()).searchParams.get("id");
 	await log.getByRole("button", { name: "Fork chat" }).click();
@@ -1829,7 +1832,13 @@ test("a saved unanswered OCR upload can be forked without retrying as chat", asy
 			!!url.searchParams.get("id") && url.searchParams.get("id") !== original,
 	);
 	await expect(log.getByText("note.pdf")).toBeVisible();
-	await expect(
-		log.getByRole("button", { name: "Retry", exact: true }),
-	).toHaveCount(0);
+	const retry = log.getByRole("button", { name: "Retry", exact: true });
+	await expect(retry).toHaveCount(0);
+	await page.getByRole("combobox").first().click();
+	await page.locator('[data-model="auto"]').click();
+	await expect(page.getByRole("combobox").first()).toContainText("Auto Route");
+	await expect(retry).toHaveCount(0);
+	await expect(log.getByRole("button", { name: "Edit and retry" })).toHaveCount(
+		0,
+	);
 });

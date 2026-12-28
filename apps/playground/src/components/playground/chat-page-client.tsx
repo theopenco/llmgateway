@@ -800,10 +800,9 @@ export default function ChatPageClient({
 	const [error, setError] = useState<string | null>(null);
 	const [finishReason, setFinishReason] = useState<string | null>(null);
 	const [ocrPending, setOcrPending] = useState(false);
-	/** What a refused OCR request sent, to send it again. */
-	const [refusedOcr, setRefusedOcr] = useState<{
-		document: OcrDocument;
-		userMessage: { id: string; parts: UIMessage["parts"] };
+	const [ocrPrompt, setOcrPrompt] = useState<{
+		id: string;
+		document?: OcrDocument;
 	}>();
 	const [showTopUp, setShowTopUp] = useState(false);
 	const [isTemporaryChat, setIsTemporaryChat] = useState(false);
@@ -1543,6 +1542,17 @@ export default function ChatPageClient({
 			return;
 		}
 
+		const last = currentChatData.messages.at(-1);
+		setOcrPrompt(
+			last?.role === "user" &&
+				getSelectedModelInfo(
+					models,
+					currentChatData.chat.model,
+				)?.def.output?.includes("ocr")
+				? { id: last.id }
+				: undefined,
+		);
+
 		const filteredMessages = currentChatData.messages.filter(
 			(msg, index, arr) =>
 				msg.role !== "assistant" || arr[index + 1]?.role !== "assistant",
@@ -1644,6 +1654,7 @@ export default function ChatPageClient({
 	}, [
 		currentChatId,
 		currentChatData,
+		models,
 		isChatRefreshing,
 		status,
 		setMessages,
@@ -2070,8 +2081,8 @@ export default function ChatPageClient({
 		setFinishReason(null);
 		setOcrPending(true);
 		// Kept until a reply follows it, should the retry fail for another reason.
-		setRefusedOcr((last) =>
-			last?.userMessage.id === userMessage.id ? last : undefined,
+		setOcrPrompt((last) =>
+			last?.id === userMessage.id ? last : { id: userMessage.id },
 		);
 
 		// Mirror the user's upload into the live message list so it renders
@@ -2104,8 +2115,8 @@ export default function ChatPageClient({
 				},
 				body: JSON.stringify({ model: ocrModel, document }),
 			});
-			if (await reportEmailNotVerified(response)) {
-				setRefusedOcr({ document, userMessage });
+			if ((await reportEmailNotVerified(response)) && stillOnChat()) {
+				setOcrPrompt({ id: userMessage.id, document });
 			}
 			const data = await response.json();
 
@@ -2205,12 +2216,14 @@ export default function ChatPageClient({
 		}
 	};
 
+	const lastMessage = messages.at(-1);
+	const lastOcr = lastMessage?.id === ocrPrompt?.id ? ocrPrompt : undefined;
 	const retryRefusedOcr = () => {
-		if (!refusedOcr || !beginTurn()) {
+		if (!lastOcr?.document || !lastMessage || !isOcrModel || !beginTurn()) {
 			return;
 		}
 		trackReply(chatIdRef.current);
-		void handleOcrMessage(refusedOcr.document, refusedOcr.userMessage);
+		void handleOcrMessage(lastOcr.document, lastMessage);
 	};
 
 	const handleSyncedSubmitFromExtraPanel = async (content: string) => {
@@ -2949,12 +2962,8 @@ export default function ChatPageClient({
 										}
 										isOcr={isOcrModel}
 										onOcrMessage={handleOcrMessage}
-										onOcrRetry={
-											refusedOcr &&
-											messages.at(-1)?.id === refusedOcr.userMessage.id
-												? retryRefusedOcr
-												: undefined
-										}
+										isOcrPrompt={!!lastOcr}
+										onOcrRetry={lastOcr?.document ? retryRefusedOcr : undefined}
 										ocrPending={ocrPending}
 										isLoading={isLoading || isChatOpening}
 										turnPending={turnPending}

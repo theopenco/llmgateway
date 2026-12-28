@@ -309,6 +309,7 @@ interface ChatUIProps {
 	) => Promise<{ id: string } | undefined>;
 	onEditUserMessage?: (message: UIMessage, content: string) => Promise<boolean>;
 	isOcr?: boolean;
+	isOcrPrompt?: boolean;
 	onOcrMessage?: (
 		document: OcrDocument,
 		userMessage: { id: string; parts: UIMessage["parts"] },
@@ -1413,6 +1414,7 @@ export const ChatUI = ({
 	onEditUserMessage,
 	isOcr = false,
 	onOcrMessage,
+	isOcrPrompt,
 	onOcrRetry,
 	ocrPending = false,
 	isLoading = false,
@@ -1861,7 +1863,7 @@ export const ChatUI = ({
 	const showSubmittedLoader = status === "submitted" || ocrPending;
 	const extraScrollHeight = showSubmittedLoader ? LOADER_HEIGHT : 0;
 	const forkSavedChat = isBusy ? undefined : forkChat;
-	const retryPrompt = isOcr ? onOcrRetry : regenerate;
+	const retryPrompt = isOcr ? onOcrRetry : isOcrPrompt ? undefined : regenerate;
 	const promptError = interrupted ? LOUNGE_STREAM_INTERRUPTED_MESSAGE : error;
 
 	useEffect(() => {
@@ -2114,7 +2116,9 @@ export const ChatUI = ({
 									message={m}
 									isLastMessage={isLastMessage}
 									status={isLastMessage ? status : "ready"}
-									canEdit={canEditUserMessages}
+									canEdit={
+										canEditUserMessages && !(isLastMessage && isOcrPrompt)
+									}
 									isEditing={editingMessageId === m.id}
 									setEditingMessageId={setEditingMessageId}
 									onEditUserMessage={onEditUserMessage}
