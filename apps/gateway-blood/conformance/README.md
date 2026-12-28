@@ -40,5 +40,4 @@ the relay.
 
 Settings a test replaces in a module can often come from the database instead. Three tests of `tool-load-routing` need other
 priorities of providers. They pass, for both gateways, with triggers in the database that give every new organization the
-enterprise plan and every new project a row in `routing_config` with `provider_priorities` of `{"azure": 2}`. One request in a
-hundred explores another route in either gateway, unless `EXPLORATION_RATE=0`.
+enterprise plan and every new project a row in `routing_config` with `provider_priorities` of `{"azure": 2}`.

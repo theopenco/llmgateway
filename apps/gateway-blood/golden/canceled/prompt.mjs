@@ -1,6 +1,7 @@
 // What the prompt of a canceled request is estimated at, and what a finished one leaves in Redis for that:
 // canceled-prompt.json. Redis is played by a list of answers, so nothing has to run.
 // Usage: WT=<worktree with the built TypeScript> TESTDATA=<folder> node prompt.mjs
+// GOLDEN_SEED and GOLDEN_SCALE make others and more.
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 
@@ -28,21 +29,26 @@ Object.defineProperty(redisClient, "status", {
 });
 let asked;
 let kept;
+/** By the place among the keys, or none when Redis fails. */
 let answers = [];
-redisClient.pipeline = () => ({
-	mget: (keys) => {
-		asked = keys;
-		return {
-			exec: async () => [[null, keys.map((_, i) => answers[i] ?? null)]],
-		};
-	},
-	set: (...args) => {
-		kept = ["set", ...args.map(String)];
-		return { exec: async () => [[null, "OK"]] };
-	},
-});
+redisClient.pipeline = () => {
+	const pipeline = {
+		mget: (keys) => {
+			asked = keys;
+			return {
+				exec: async () =>
+					answers && [[null, keys.map((_, i) => answers[i] ?? null)]],
+			};
+		},
+		exec: async () => [[null, "OK"]],
+	};
+	for (const name of ["set", "expire"]) {
+		pipeline[name] = (...args) => kept.push([name, ...args.map(String)]);
+	}
+	return pipeline;
+};
 
-let state = 11;
+let state = Number(process.env.GOLDEN_SEED ?? 11);
 const below = (n) => {
 	state = (state * 48271) % 2147483647;
 	return state % n;
@@ -66,10 +72,23 @@ const MAKE = {
 		letters(n)
 			.map((c, i) => (i % 1777 === 1776 ? "😀" : i % 1000 === 999 ? "é" : c))
 			.join(""),
+	// A JPEG of 640 by 480 behind so many bytes about it.
+	P: (n) =>
+		Buffer.concat([
+			Buffer.from([0xff, 0xd8]),
+			...Array.from({ length: Math.ceil(n / 60_000) }, (_, i) => {
+				const size = Math.min(60_000, n - i * 60_000);
+				return Buffer.from([
+					...[0xff, 0xe1, (size + 2) >> 8, (size + 2) & 255],
+					...new Uint8Array(size),
+				]);
+			}),
+			Buffer.from("ffc000110801e0028003", "hex"),
+		]).toString("base64"),
 };
 const made = new Map();
 const grown = (json) =>
-	json.replace(/~([BTWCVJD])(\d+)~/g, (token, kind, n) => {
+	json.replace(/~([BTWCVJDP])(\d+)~/g, (token, kind, n) => {
 		made.set(token, made.get(token) ?? MAKE[kind](Number(n)));
 		return made.get(token);
 	});
@@ -112,8 +131,50 @@ const text = () =>
 		"~B300000~",
 		"data:image/png;base64,~W280000~",
 	]);
+/** All that the size of a picture is read from. */
+function png(width, height) {
+	const bytes = Buffer.alloc(33);
+	bytes.write("89504e470d0a1a0a0000000d49484452", "hex");
+	bytes.writeUInt32BE(width, 16);
+	bytes.writeUInt32BE(height, 20);
+	return bytes.toString("base64");
+}
+const SIZES = [
+	...[1024, 64, 1, 512, 1568, 1569, 100_000].map((edge) => [edge, edge]),
+	...[
+		[31, 33],
+		[3000, 2000],
+		[4032, 3024],
+		[9000, 10],
+		[0, 5],
+		[4294967295, 4294967295],
+	],
+];
+const picture = () => ({
+	type: "image_url",
+	image_url: {
+		url: pick([
+			() => `data:image/png;base64,${png(...pick(SIZES))}`,
+			() => `data:image/png;base64,${png(...pick(SIZES))}`,
+			() => `data:image/png;base64,${png(...pick(SIZES))}`,
+			() => `data:${"é".repeat(300)};base64,${png(1000, 1000)}`,
+			() => `data:${"é".repeat(301)};base64,${png(1000, 1000)}`,
+			() => `data:;base64,${png(1000, 1000)}`,
+			() => `data:image/png,${png(1000, 1000)}`,
+			() => `data:image/png;base64,é ${png(1000, 1000)}`,
+			() => `data:image/png;base64,${png(1000, 1000).slice(0, 40)}`,
+			() => `DATA:image/png;base64,${png(1000, 1000)}`,
+			() =>
+				`data:image/jpeg;base64,~P${pick([0, 9, 70_000, 196_580, 196_620])}~`,
+			() => "https://example.com/a.png",
+		])(),
+		detail: maybe(3, () => pick(["low", "high", "auto"])),
+	},
+});
 const part = () =>
 	pick([
+		picture,
+		picture,
 		() => ({
 			type: "text",
 			text: text(),
@@ -149,7 +210,12 @@ const call = (i) => ({
 	},
 });
 function message(i) {
-	const role = pick(["user", "assistant", "tool", "system"]);
+	// Conversations begin with their instructions.
+	const role = pick(
+		i < 2 && below(3) > 0
+			? ["system", "developer"]
+			: ["user", "assistant", "tool", "system"],
+	);
 	const content = pick([
 		text,
 		text,
@@ -311,12 +377,14 @@ const caches = [
 		cachedInputPrice: "0.1",
 		minCacheableTokens: 512,
 	},
+	{ cacheWriteInputPrice: "0.1", cachedInputPrice: "0" },
 	{
 		cacheWriteInputPrice: "0.1",
 		cachedInputPrice: "0.1",
 		imageInputPrice: "0.1",
 	},
 	{ cachedInputPrice: "0.1" },
+	{ cachedInputPrice: "0.0", minCacheableTokens: 40 },
 	{ cachedInputPrice: "0.1", minCacheableTokens: 4096 },
 	{},
 	undefined,
@@ -324,7 +392,7 @@ const caches = [
 
 const sha = (value) => createHash("sha256").update(value).digest("hex");
 const cases = [];
-for (let n = 0; n < 210; n++) {
+for (let n = 0; n < 280 * Number(process.env.GOLDEN_SCALE ?? 1); n++) {
 	const count = n % 120 === 7 ? 70 : n % 50 === 3 ? 0 : 1 + below(5);
 	const small = JSON.stringify(
 		Array.from({ length: count }, (_, i) =>
@@ -352,7 +420,7 @@ for (let n = 0; n < 210; n++) {
 	]);
 	// Every other one can write to a cache.
 	const writes = n % 2 === 1;
-	const mapping = writes ? pick(caches.slice(0, 2)) : pick(caches);
+	const mapping = writes ? pick(caches.slice(0, 3)) : pick(caches);
 	const scope = {
 		organizationId: "org_1",
 		providerKeyId: maybe(3, () => "key_1"),
@@ -373,16 +441,23 @@ for (let n = 0; n < 210; n++) {
 		pick([body, body, body, () => undefined, () => "text"])(),
 	);
 	const sent = written && JSON.parse(grown(written));
-	answers =
-		maybe(2, () => {
-			const list = Array.from({ length: below(count || 1) }, () =>
-				pick([null, "x", "12:", "1:2:3"]),
-			);
-			return [
-				...list,
-				pick(["1500:1400", "40:0", "9000:9000", "2000:0", "100000:512"]),
-			];
-		}) ?? [];
+	const noise = (length) =>
+		Array.from({ length }, () => pick([null, "x", "12:", "1:2:3", "1::1"]));
+	const earlier = () => [
+		...noise(below(count || 1)),
+		pick([
+			...["1500:1400", "40:0", "9000:9000", "2000:0", "100000:512"],
+			...["1500:1400:1", "2000:0:1", "12:1"],
+		]),
+	];
+	answers = pick([
+		() => [],
+		earlier,
+		earlier,
+		// The instructions are asked for last.
+		() => [...noise(Math.min(count, 65)), "0:0"],
+		() => null,
+	])();
 	const prompt = {
 		messages: JSON.parse(grown(messages)),
 		tools,
@@ -390,7 +465,7 @@ for (let n = 0; n < 210; n++) {
 		webSearchTool,
 	};
 	asked = [];
-	kept = null;
+	kept = [];
 	const estimate = await estimateCanceledPromptUsage(
 		scope,
 		prompt,
@@ -414,7 +489,7 @@ for (let n = 0; n < 210; n++) {
 		[1024, 2000, 10, 0],
 	]);
 	const searched = below(4) === 0;
-	kept = null;
+	kept = [];
 	rememberPromptUsage(
 		scope,
 		prompt,
@@ -427,7 +502,7 @@ for (let n = 0; n < 210; n++) {
 		searched,
 		marked,
 	);
-	while (count > 0 && !kept) {
+	while (count > 0 && kept.length === 0) {
 		await new Promise((resolve) => setImmediate(resolve));
 	}
 	cases.push({
@@ -449,6 +524,7 @@ for (let n = 0; n < 210; n++) {
 		caching: {
 			writePriced: mapping?.cacheWriteInputPrice !== undefined,
 			readPriced: mapping?.cachedInputPrice !== undefined,
+			readFree: Number(mapping?.cachedInputPrice) === 0,
 			least: mapping?.minCacheableTokens,
 			keepsMarked: ["anthropic", "aws-bedrock"].includes(scope.transport),
 			keepsMarkedIfAny: scope.transport === "alibaba",
@@ -456,9 +532,10 @@ for (let n = 0; n < 210; n++) {
 		},
 		marked,
 		searches,
-		pictures:
-			estimateChatMessageTokens(prompt.messages, model) -
-			estimateChatMessageTokens(prompt.messages),
+		perPicture: estimateChatMessageTokens(
+			[{ content: [{ type: "image_url", image_url: { url: "" } }] }],
+			model,
+		),
 		body: written ?? "",
 		replies: answers,
 		asks: sha(asked.join("\n")),

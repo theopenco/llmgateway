@@ -42,6 +42,9 @@ const kept = await load("apps/gateway/dist/internal/airside-inference.js");
 const { transformStreamingToOpenai } = await load(
 	"apps/gateway/dist/chat/tools/transform-streaming-to-openai.js",
 );
+const { createToolCallNumbering, numberToolCalls } = await load(
+	"apps/gateway/dist/chat/tools/number-tool-calls.js",
+);
 const actions = await load("packages/actions/dist/index.js");
 
 writeFileSync(
@@ -860,6 +863,7 @@ for (const provider of PROVIDERS) {
 		: [true];
 	for (const reasons of Array.from({ length: SCALE }, () => both).flat()) {
 		const memory = [new Set(), new Map(), new Set()];
+		const numbering = createToolCallNumbering();
 		const options = {
 			cacheThoughtSignatures: false,
 			googleToolCallIndices: new Map(),
@@ -876,6 +880,11 @@ for (const provider of PROVIDERS) {
 							...[provider, "our-model", event, [], memory[0], reasons],
 							...[memory[1], memory[2], options],
 						) ?? null;
+					numberToolCalls(
+						provider,
+						made?.choices?.[0]?.delta?.tool_calls,
+						numbering,
+					);
 				} catch {
 					made = "odd";
 				}

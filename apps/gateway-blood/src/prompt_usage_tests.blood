@@ -3,8 +3,26 @@ namespace gateway.prompt_usage_tests
 
 const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
+/// A JPEG of 640 by 480 behind so many bytes about it, as base64.
+fn photo(about: u64) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(b"\xff\xd8")
+    let left = about
+    while left > 0 {
+        let size = std.num.min(left, 60_000)
+        bytes.push_bytes(b"\xff\xe1")
+        bytes.push_byte(((size + 2) >> 8).to_u8())
+        bytes.push_byte(((size + 2) & 255).to_u8())
+        for _ in 0..size { bytes.push_byte(0) }
+        left -= size
+    }
+    bytes.push_bytes(b"\xff\xc0\x00\x11\x08\x01\xe0\x02\x80\x03")
+    std.enc.base64_str(bytes, .Standard)
+}
+
 /// `~T12~` stands for a text too long for a file.
 fn made(kind: u8, length: u64) -> str {
+    if kind == 'P' { return photo(length) }
     let out = std.bytes.Bytes.new()
     let part: str = match kind {
         'T' => "Lorem ipsum dolor. ",
@@ -51,13 +69,14 @@ fn optional(node: std.json.DocNode, key: str) -> Option<str> { gateway.completio
 
 fn count(list: std.json.DocNode, at: u64) -> u64 { if list.at(at) is .Some(found) { found.as_u64() ?? 0 } else { 0 } }
 
-fn commands(node: std.json.DocNode) -> str { if node.is_null() { "null" } else { gateway.completion.printed(node) } }
-
-fn command_json(command: Option<Vec<str>>) -> str {
-    let .Some(args) = command else { return "null" }
-    let list: Vec<gateway.value.Value> = []
-    for arg in args { list.push(.Text(arg.clone())) }
-    gateway.value.to_json(.List(move list)).into_str_lossy()
+fn commands_json(commands: Vec<Vec<str>>) -> str {
+    let all: Vec<gateway.value.Value> = []
+    for command in commands {
+        let list: Vec<gateway.value.Value> = []
+        for arg in command { list.push(.Text(arg.clone())) }
+        all.push(.List(move list))
+    }
+    gateway.value.to_json(.List(move all)).into_str_lossy()
 }
 
 fn prompt_in(item: std.json.DocNode, messages: str) -> gateway.prompt_usage.Prompt {
@@ -84,6 +103,13 @@ fn scope_in(item: std.json.DocNode, caching: gateway.prompt_usage.Caching) -> ga
     }
 }
 
+test "what is kept about a prompt is told from other commands" {
+    let scope = gateway.prompt_usage.Scope { secret: "s", organization_id: "o", provider: "p", model: "m", caching: gateway.prompt_usage.Caching { is_read_priced: true, least: 1 } }
+    let kept = gateway.prompt_usage.remembered(scope, gateway.prompt_usage.Prompt { messages: "[{\"role\":\"system\",\"content\":\"a\"}]" }, gateway.prompt_usage.Usage { prompt: 9 }, false)
+    assert kept.len() == 3 && kept.all({ command => gateway.prompt_usage.is_note(command) })
+    assert !gateway.prompt_usage.is_note(["zrem", "rate_limit:org_inflight:o", "prompt_usage:"]) && !gateway.prompt_usage.is_note(["ping"])
+}
+
 test "prompts of canceled requests are estimated like TypeScript estimates them" {
     provide { std.sys.Host } {
         let golden = std.sys.Fs.read_text("testdata/canceled-prompt.json")?
@@ -99,26 +125,30 @@ test "prompts of canceled requests are estimated like TypeScript estimates them"
             let .Some(out) = item.get("out") else { fail std.NotFound {} }
             let .Some(counts) = item.get("counts") else { fail std.NotFound {} }
             let .Some(replied) = item.get("replies") else { fail std.NotFound {} }
-            let replies: Vec<Option<str>> = []
-            for i in 0..replied.len() { replies.push(if replied.at(i) is .Some(reply) { reply.as_str() } else { .None }) }
+            let replies: Option<Vec<Option<str>>> = .None
+            if !replied.is_null() {
+                let list: Vec<Option<str>> = []
+                for i in 0..replied.len() { list.push(if replied.at(i) is .Some(reply) { reply.as_str() } else { .None }) }
+                replies = .Some(move list)
+            }
             // A request that holds halves, or what looks like their stand-ins, is read with all of them marked.
             let messages: str = gateway.halves.mark(grown(text(item, "messages"))).into_str_lossy()
             let body = std.bytes.Bytes.new()
             body.push_str(grown(text(item, "body")))
-            let ask = gateway.prompt_usage.Ask { scope: scope_in(item, caching), prompt: prompt_in(item, messages), body, searches: flag(item, "searches"), picture_tokens: if item.get("pictures") is .Some(tokens) { tokens.as_u64() ?? 0 } else { 0 } }
+            let ask = gateway.prompt_usage.Ask { scope: scope_in(item, caching), prompt: prompt_in(item, messages), body, searches: flag(item, "searches"), per_picture: if item.get("perPicture") is .Some(tokens) { tokens.as_u64() ?? 0 } else { 0 } }
             let (asked, estimate) = gateway.prompt_usage.estimated(ask, replies, table)?
             let keys: str = ""
             for i in 1..asked.len() {
                 if i > 1 { keys.push("\n") }
                 keys.push(asked[i])
             }
-            let got = "$index ${estimate.usage.prompt} ${estimate.usage.cached} ${estimate.usage.written} ${estimate.usage.written_1h} ${estimate.continues} ${std.enc.hex_32(std.crypto.sha256(keys))} ${command_json(estimate.command)}"
-            let .Some(command) = out.at(5) else { fail std.NotFound {} }
+            let got = "$index ${estimate.usage.prompt} ${estimate.usage.cached} ${estimate.usage.written} ${estimate.usage.written_1h} ${estimate.continues} ${std.enc.hex_32(std.crypto.sha256(keys))} ${commands_json(estimate.commands)}"
+            let .Some(kept) = out.at(5) else { fail std.NotFound {} }
             let continues = if out.at(4) is .Some(found) { found.as_bool() ?? false } else { false }
-            assert got == "$index ${count(out, 0)} ${count(out, 1)} ${count(out, 2)} ${count(out, 3)} $continues ${text(item, "asks")} ${commands(command)}"
+            assert got == "$index ${count(out, 0)} ${count(out, 1)} ${count(out, 2)} ${count(out, 3)} $continues ${text(item, "asks")} ${gateway.completion.printed(kept)}"
             let usage = gateway.prompt_usage.Usage { prompt: count(counts, 0), cached: count(counts, 1), written: count(counts, 2), written_1h: count(counts, 3) }
-            let kept = command_json(gateway.prompt_usage.remembered(scope_in(item, caching), prompt_in(item, messages), usage, flag(item, "searched")))
-            assert "$index $kept" == "$index ${if item.get("kept") is .Some(found) { commands(found) } else { "null" }}"
+            let left = commands_json(gateway.prompt_usage.remembered(scope_in(item, caching), prompt_in(item, messages), usage, flag(item, "searched")))
+            assert "$index $left" == "$index ${if item.get("kept") is .Some(found) { gateway.completion.printed(found) } else { "none" }}"
             index += 1
         }
     }

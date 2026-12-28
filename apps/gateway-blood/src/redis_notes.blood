@@ -43,6 +43,8 @@ pub fn of_chat(mut r: gateway.server.Reactor, c: gateway.chat.Chat, part: u16, w
 pub fn of_command(mut r: gateway.server.Reactor, args: Vec<Option<str>>, why: str) {
     let .Some(.Some(name)) = args.get_view(0) else { return }
     let .Some(.Some(key)) = args.get_view(1) else { return }
+    // This one follows the turn itself, in the same pipeline.
+    if name == "set" && key.starts_with("prompt_usage:") && args.get_view(2) is .Some(.Some(value)) && value == gateway.prompt_usage.SENT { return }
     if words_for(name, key) is .Some(line) { gateway.chat_journal.say(mut r, line.cause(why, "ReplyError")) }
 }
 

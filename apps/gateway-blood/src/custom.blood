@@ -193,7 +193,12 @@ pub fn mapping_of(kind: Kind, model: str, entry: Option<Entry>) -> gateway.types
         priced.cache_write_price = p.cache_write.clone()
         mapping.routing = .Some(priced)
     }
-    mapping.caching = gateway.prompt_usage.Caching { is_write_priced: p.cache_write is .Some(_), is_read_priced: p.cached_input is .Some(_), prices_pictures: p.image_input is .Some(_) }
+    mapping.caching = gateway.prompt_usage.Caching {
+        is_write_priced: p.cache_write is .Some(_),
+        is_read_priced: p.cached_input is .Some(_),
+        is_read_free: gateway.prompt_usage.is_free(p.cached_input),
+        prices_pictures: p.image_input is .Some(_),
+    }
     mapping.prices = gateway.costs.Prices.flat(gateway.costs.Flat {
         input: p.input,
         output: p.output,

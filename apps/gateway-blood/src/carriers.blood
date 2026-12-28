@@ -485,6 +485,7 @@ priv fn take_columns(mut mapping: gateway.types.Mapping, own: gateway.value.Valu
     mapping.charges = costs(own, false, 0)
     mapping.caching.is_write_priced = has(own, "cacheWriteInputPrice")
     mapping.caching.is_read_priced = has(own, "cachedInputPrice")
+    mapping.caching.is_read_free = gateway.prompt_usage.is_free(mapping.cached_input_price)
 
 }
 
