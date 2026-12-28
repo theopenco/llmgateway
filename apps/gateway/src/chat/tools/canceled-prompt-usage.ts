@@ -41,8 +41,11 @@ const MAX_NEW_MESSAGES = 64;
 const MIN_CACHEABLE_TOKENS = 1024;
 /** A smaller prompt says too little about the tokenizer to correct with. */
 const MIN_RATIO_TOKENS = 1000;
-/** The longest that providers keep what they cache on their own. */
-const DEFAULT_TTL_SECONDS = 24 * 60 * 60;
+/**
+ * Providers that cache on their own usually keep a prompt for half an hour, some
+ * for longer. Every completed request adds an entry, so it must not stay longer.
+ */
+const DEFAULT_TTL_SECONDS = 60 * 60;
 const MARKED_TTL_SECONDS = 5 * 60;
 const MARKED_1H_TTL_SECONDS = 60 * 60;
 

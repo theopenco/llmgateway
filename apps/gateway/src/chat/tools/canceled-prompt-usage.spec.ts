@@ -818,11 +818,11 @@ describe("canceled prompt usage", () => {
 		const opening = [user(5000)];
 		await remember(openai, opening, usage(5000, 0, 4990));
 		const [key] = await redisClient.keys("prompt_usage:*");
-		expect(await redisClient.ttl(key)).toBeGreaterThan(23 * 60 * 60);
+		expect(await redisClient.ttl(key)).toBeGreaterThan(3590);
 		await redisClient.expire(key, 100);
 		await estimate(openai, opening);
 		await new Promise((resolve) => setTimeout(resolve, 30));
-		expect(await redisClient.ttl(key)).toBeGreaterThan(23 * 60 * 60);
+		expect(await redisClient.ttl(key)).toBeGreaterThan(3590);
 	});
 
 	describe("instructions shared with another conversation", () => {

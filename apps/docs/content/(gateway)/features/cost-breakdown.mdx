@@ -128,7 +128,7 @@ Token counts the provider reported are used as they are. What it had not reporte
 
 Estimated prompt text is counted with OpenAI's public tokenizer. For models that do not use it, the count is lowered to the least that public tokenizers of other models find in such text. Very long prompts are counted in part. Images sent as data are counted by their size, remote images and files by a fixed estimate; files added after the earlier turn are not counted. If counting fails or takes too long, the text is estimated at 6 characters per token. Output the provider did not count is estimated at 4.
 
-For this, the gateway keeps the token counts of a turn, never its text, for as long as the provider may keep its cache: 5 or 60 minutes where the request marks what to cache, otherwise up to 24 hours.
+For this, the gateway keeps the token counts of a turn, never its text, for about as long as the provider usually keeps its cache: 5 to 60 minutes. A prompt sent again later than that is new input.
 
 ## Every Endpoint
 

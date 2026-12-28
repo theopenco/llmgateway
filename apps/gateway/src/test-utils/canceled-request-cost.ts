@@ -646,7 +646,7 @@ export function describeCanceledRequestCost(path: Path) {
 					expect(await redisClient.get(key)).toMatch(/^\d+:\d+$/);
 					const ttl = await redisClient.ttl(key);
 					expect(ttl).toBeGreaterThan(0);
-					expect(ttl).toBeLessThanOrEqual(24 * 60 * 60);
+					expect(ttl).toBeLessThanOrEqual(3600);
 				}
 			});
 
