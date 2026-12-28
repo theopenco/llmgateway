@@ -38,6 +38,9 @@ async function proxy(request: Request) {
 	// Skip Fumadocs' buffering path; the override forwards the original stream.
 	const proxyHeaders = new Headers(request.headers);
 	proxyHeaders.delete("content-length");
+	// The docs site shares the auth cookie domain; never forward a visitor's
+	// own cookies upstream. An explicit `cookie` parameter still applies.
+	proxyHeaders.delete("cookie");
 	const proxyRequest = new Request(request.url, {
 		method: request.method,
 		headers: proxyHeaders,
@@ -51,9 +54,19 @@ async function proxy(request: Request) {
 				...(process.env.NODE_ENV === "production"
 					? []
 					: ["http://localhost:3005", "http://localhost:3006"]),
-				...(process.env.API_URL ? [new URL(process.env.API_URL).origin] : []),
 			],
 			overrides: {
+				// Upstream cookies would land on the shared auth cookie domain.
+				response(upstream) {
+					const headers = new Headers(upstream.headers);
+					headers.delete("set-cookie");
+					headers.delete("set-auth-token");
+					return new Response(upstream.body, {
+						status: upstream.status,
+						statusText: upstream.statusText,
+						headers,
+					});
+				},
 				request(proxied) {
 					const withBody = request.body
 						? new Request(proxied, request)
