@@ -149,6 +149,8 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
   token every time, not once an hour.
 - Spans go to Google over REST, not gRPC. There are none for opening a socket (`tcp.connect`), and keys and signatures in the query of an address are
   blotted out, which TypeScript sends as they are. A service account's file or the machine's own account pays for them, no other kind of credentials.
+- When the client of a stream with `x-debug: true` leaves in the middle, its log row has the events that were sent. TypeScript goes on to write
+  the counts, the metadata, `canceled` and `[DONE]` to nobody, and logs those as well.
 - Errors in the process log have no stack. Many warnings of endpoints other than chats and messages still have words of their own. `LOG_PRETTY` does nothing: lines are always JSON.
 - Events for PostHog that wait when the process ends are sent. TypeScript has closed its connections by then and loses them.
 - AVIF, TIFF, SVG and JPEG with arithmetic coding or without loss have no hash of their looks (PDQ), as if they were damaged; they

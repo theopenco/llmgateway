@@ -737,7 +737,7 @@ const ANSWERS = {
 	"null-delta": asStream(
 		DATA(
 			{ event_type: "step.delta" },
-			{ event_type: "step.delta", delta: { type: "text", text: 5 } },
+			{ event_type: "step.delta", delta: { type: "text", text: null } },
 			DONE(),
 		),
 	),
@@ -883,7 +883,12 @@ const BOUND = {
 	],
 };
 for (const model of [GEMINI, INTERACTS, `google-vertex/${GEMINI}`, CLAUDE]) {
-	both(`loads/bound/${model}`, { ...BOUND, model }, { warmUp: 1 });
+	both(
+		`loads/bound/${model}`,
+		{ ...BOUND, model },
+		// A call of the first answer would leave a key made of an id nobody can know.
+		{ warmUp: 1, upstream: speak({ reasoning: REASONING }) },
+	);
 }
 /** The turn of a model and the one after it, by the same organization. */
 for (const env of ["all", "keys"]) {
@@ -1004,7 +1009,12 @@ const doors = (path, body, prefix) => {
 	refused("byok", { tenant: "loads_byok_google" });
 	refused("hybrid", { tenant: "loads_hybrid_googles" });
 	refused("capped", { tenant: "loads_limit_google", warmUp: 1 });
-	refused("kept", { tenant: "loads_caching", warmUp: 1 });
+	// Two calls of the first answer would be stored in the order of their ids, which are random.
+	refused("kept", {
+		tenant: "loads_caching",
+		warmUp: 1,
+		upstream: speak({ reasoning: REASONING, tools: TOOL_CALLS.slice(0, 1) }),
+	});
 };
 doors("/v1/messages", { model: GEMINI, ...MESSAGE }, "loads/messages");
 

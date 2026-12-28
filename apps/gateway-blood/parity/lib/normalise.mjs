@@ -17,7 +17,7 @@ const HEX = (length) => new RegExp(`^[0-9a-f]{${length}}$`);
  * AI SDK's streams, what the MCP server gives to its clients, the names in Redis made from that, and the API key as each sealed it.
  */
 const GENERATED =
-	/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|\b(?:resp|msg|fc|rs|ws|ig|conv|item|batch|cmp_gw|get_weather|get_time|web_search|Edit)_[0-9A-Za-z]{24}\b|\bfile-[0-9A-Za-z]{24}\b|(?<=^|")[0-9A-Za-z]{24}(?=:\d+(?:$|"))|mcp_(?:at|rt|client|cs)_[\w-]{43}|mcp-oauth:[a-z]+:[0-9a-f]{64}|(?<=[?&]code=)[\w-]{43}|(?<="sealedApiKey":")[\w-]{16}\.[\w-]{22}\.[\w-]+|\b(?:text|reasoning)-[0-9A-Za-z]{8}\b/g;
+	/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|\b(?:resp|msg|fc|rs|ws|ig|conv|item|batch|cmp_gw|get_weather|(?:desk__)?get_time|patch|web_search|Edit)_[0-9A-Za-z]{24}\b|\bfile-[0-9A-Za-z]{24}\b|(?<=^|")[0-9A-Za-z]{24}(?=:\d+(?:$|"))|mcp_(?:at|rt|client|cs)_[\w-]{43}|mcp-oauth:[a-z]+:[0-9a-f]{64}|(?<=[?&]code=)[\w-]{43}|(?<="sealedApiKey":")[\w-]{16}\.[\w-]{22}\.[\w-]+|\b(?:text|reasoning)-[0-9A-Za-z]{8}\b/g;
 
 /**
  * Fixed distances from now the gateway writes: rate-limit window, in-flight staleness, hold lease, the
