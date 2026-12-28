@@ -89,6 +89,26 @@ describe("Tencent Singapore catalogue", () => {
 		).toBe(true);
 	});
 
+	it("offers hy4.1-flash on DeepInfra at its list prices and limits", () => {
+		const mapping = catalogue
+			.find((model) => model.id === "hy4.1-flash")
+			?.providers.find((provider) => provider.providerId === "deepinfra");
+		expect(mapping).toMatchObject({
+			externalId: "tencent/Hy4.1-flash",
+			inputPrice: "0.07e-6",
+			cachedInputPrice: "0.003e-6",
+			outputPrice: "0.281e-6",
+			contextSize: 1048576,
+			maxOutput: 131072,
+			maxChatInputImages: 30,
+			quantization: "fp4",
+			reasoningEfforts: ["none", "low", "medium", "high", "xhigh"],
+			supportsDeveloperRole: false,
+			supportsAssistantPrefill: false,
+		});
+		expect(mapping).not.toHaveProperty("discount");
+	});
+
 	it("never duplicates a provider mapping within a model", () => {
 		for (const model of catalogue) {
 			const providerIds = model.providers.map((mapping) => mapping.providerId);

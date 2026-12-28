@@ -3004,6 +3004,71 @@ describe("prepareRequestBody - AWS Bedrock service tier", () => {
 	});
 });
 
+describe("prepareRequestBody - hy4.1-flash without a thinking level", () => {
+	async function sentEffort(
+		provider: "deepinfra" | "tencent",
+		model: string,
+		effort?: "none" | "low",
+		budget?: number,
+		supportsReasoning = true,
+	) {
+		const body = (await prepareRequestBody(
+			provider,
+			model,
+			null,
+			model,
+			[{ role: "user", content: "Hello!" }],
+			false, // stream
+			undefined, // temperature
+			undefined, // max_tokens
+			undefined, // top_p
+			undefined, // frequency_penalty
+			undefined, // presence_penalty
+			undefined, // response_format
+			undefined, // tools
+			undefined, // tool_choice
+			effort,
+			supportsReasoning,
+			false, // isProd
+			20,
+			null,
+			undefined, // sensitive_word_check
+			undefined, // image_config
+			undefined, // effort
+			undefined, // imageGenerations
+			undefined, // webSearchTool
+			budget,
+		)) as { reasoning_effort?: string };
+		return body.reasoning_effort;
+	}
+
+	test("asks DeepInfra for high", async () => {
+		expect(await sentEffort("deepinfra", "hy4.1-flash")).toBe("high");
+	});
+
+	test("keeps an explicit level or budget as sent", async () => {
+		expect(await sentEffort("deepinfra", "hy4.1-flash", "none")).toBe("none");
+		expect(await sentEffort("deepinfra", "hy4.1-flash", "low")).toBe("low");
+		expect(
+			await sentEffort("deepinfra", "hy4.1-flash", undefined, 2000),
+		).toBeUndefined();
+	});
+
+	test.each([
+		["tencent", "hy4.1-flash"],
+		["deepinfra", "hy4-flash"],
+		["deepinfra", "deepseek-v4-pro"],
+	] as const)("sends nothing new to %s/%s", async (provider, model) => {
+		expect(await sentEffort(provider, model)).toBeUndefined();
+	});
+
+	test("leaves callers that switch reasoning off alone", async () => {
+		expect(
+			await sentEffort("deepinfra", "hy4.1-flash", undefined, undefined, false),
+		).toBeUndefined();
+	});
+});
+
 describe("prepareRequestBody - reasoning_effort none", () => {
 	async function prepare(options: {
 		provider: Parameters<typeof prepareRequestBody>[0];
@@ -3088,6 +3153,7 @@ describe("prepareRequestBody - reasoning_effort none", () => {
 	test.each([
 		["deepinfra", "deepseek-v4-pro"],
 		["deepinfra", "hy3"],
+		["deepinfra", "hy4.1-flash"],
 		["novita", "hy3"],
 		["canopywave", "kimi-k3"],
 	])(
@@ -11064,6 +11130,12 @@ describe("prepareRequestBody - developer role normalization", () => {
 			expect(requestBody.messages[1].role).toBe("user");
 		},
 	);
+
+	// DeepInfra's schema for this model lists no `developer` role.
+	test("rewrites developer to system for deepinfra/hy4.1-flash", async () => {
+		const requestBody = await prepare("deepinfra", "hy4.1-flash");
+		expect(requestBody.messages[0].role).toBe("system");
+	});
 
 	test("preserves developer role for another deepseek-v4-pro provider (deepinfra)", async () => {
 		const requestBody = await prepare("deepinfra", "deepseek-v4-pro");
