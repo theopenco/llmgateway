@@ -135,6 +135,7 @@ import {
 	holdWalletCostEarly,
 	isContentFilterFinishReason,
 	isLengthLimitFinishReason,
+	isNoImageFinishReason,
 	insertLog as _insertLog,
 } from "@/lib/logs.js";
 import { isSponsoredOnboardingRequest } from "@/lib/onboarding-sponsorship.js";
@@ -1766,6 +1767,7 @@ function isEmptyCompletion(
 		reason !== "incomplete" &&
 		!isContentFilterFinishReason(reason, provider) &&
 		!isLengthLimitFinishReason(reason, provider) &&
+		!isNoImageFinishReason(reason, provider) &&
 		!output.reasoningContent?.trim() &&
 		!hasMeaningfulAssistantOutput(
 			reason

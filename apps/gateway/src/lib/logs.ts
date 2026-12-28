@@ -284,6 +284,24 @@ export function isLengthLimitFinishReason(
 }
 
 /**
+ * Whether the finish reason means the provider ended a normal 200 without
+ * producing an image. Google's `NO_IMAGE` is an ordinary outcome (the model
+ * answered in text or withheld the image), not a policy block and not an
+ * upstream error: the response is served as a 200 with prompt tokens billed.
+ */
+export function isNoImageFinishReason(
+	finishReason: string | null | undefined,
+	provider: string | null | undefined,
+): boolean {
+	return (
+		finishReason === "NO_IMAGE" &&
+		(provider === "google-ai-studio" ||
+			provider === "google-vertex" ||
+			provider === "quartz")
+	);
+}
+
+/**
  * Map unified finish reason to an error type for metrics (if applicable)
  */
 function getErrorTypeFromUnifiedFinishReason(

@@ -9,6 +9,7 @@ import {
 	isContentFilterFinishReason,
 	isExpectedUnknownFinishReason,
 	isLengthLimitFinishReason,
+	isNoImageFinishReason,
 } from "./logs.js";
 
 describe("inferenceLocationOfUsedModel", () => {
@@ -415,6 +416,21 @@ describe("isLengthLimitFinishReason", () => {
 		expect(
 			isLengthLimitFinishReason("model_context_window_exceeded", "anthropic"),
 		).toBe(true);
+	});
+
+	it("treats Google NO_IMAGE as an ordinary outcome, not an empty response", () => {
+		// A no-image answer is a normal 200 with prompt tokens billed, like the
+		// providers' own NO_IMAGE responses: never an upstream error.
+		expect(isNoImageFinishReason("NO_IMAGE", "google-vertex")).toBe(true);
+		expect(isNoImageFinishReason("NO_IMAGE", "google-ai-studio")).toBe(true);
+		expect(isNoImageFinishReason("NO_IMAGE", "quartz")).toBe(true);
+		expect(isNoImageFinishReason("NO_IMAGE", "openai")).toBe(false);
+		expect(isNoImageFinishReason("STOP", "google-vertex")).toBe(false);
+		expect(isNoImageFinishReason(null, "google-vertex")).toBe(false);
+		// NO_IMAGE is not a policy block either.
+		expect(isContentFilterFinishReason("NO_IMAGE", "google-vertex")).toBe(
+			false,
+		);
 	});
 
 	it("returns false for normal stop finish reasons", () => {
