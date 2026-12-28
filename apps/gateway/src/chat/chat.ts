@@ -14480,51 +14480,41 @@ chat.openapi(completions, async (c) => {
 									}
 								}
 
-								// For Anthropic streaming tool calls, enrich delta chunks with id/type/name
-								// from the initial content_block_start event. This ensures OpenAI SDK compatibility.
-								if (isAnthropicMessagesProvider(transportProvider)) {
-									const toolCalls =
-										transformedData.choices?.[0]?.delta?.tool_calls;
-									if (toolCalls && toolCalls.length > 0) {
-										// First, extract tool calls to update our tracking
-										const rawToolCalls = extractToolCalls(
+								const toolCallDeltas =
+									transformedData.choices?.[0]?.delta?.tool_calls;
+								if (toolCallDeltas?.length > 0) {
+									// OpenAI sends a call's id, type and name once, and clients
+									// append what repeats. A block start that comes twice
+									// therefore goes out as an ordinary delta.
+									const startedCall = toolCallsByBlockIndex.get(
+										data.index ?? data.contentBlockIndex,
+									);
+									if (startedCall) {
+										for (const toolCall of toolCallDeltas) {
+											if (toolCall.id === startedCall.id) {
+												delete toolCall.id;
+												delete toolCall.type;
+												delete toolCall.function.name;
+											}
+										}
+									}
+
+									if (isAnthropicMessagesProvider(transportProvider)) {
+										const startedCalls = extractToolCalls(
 											data,
 											streamFormatProvider,
-										);
-										if (rawToolCalls && rawToolCalls.length > 0) {
+										)?.filter((call) => call.id);
+										for (const newCall of startedCalls ?? []) {
 											streamingToolCalls ??= [];
-											for (const newCall of rawToolCalls) {
-												// For content_block_start events (have id), add to tracking
-												if (newCall.id) {
-													const blockIndex =
-														data.index ?? streamingToolCalls.length;
-													const startedCall =
-														toolCallsByBlockIndex.get(blockIndex);
-													if (startedCall && startedCall.id === newCall.id) {
-														// A repeated start begins the same call again
-														startedCall.function = newCall.function;
-													} else {
-														toolCallsByBlockIndex.set(blockIndex, newCall);
-														streamingToolCalls.push(newCall);
-													}
-												}
-												// For content_block_delta events, enrich with stored id/type/name
-												else if (newCall._contentBlockIndex !== undefined) {
-													const existingCall = toolCallsByBlockIndex.get(
-														newCall._contentBlockIndex,
-													);
-													if (existingCall) {
-														// Enrich the transformed data with id, type, and function.name
-														for (const tc of toolCalls) {
-															if (tc.index === newCall._contentBlockIndex) {
-																tc.id = existingCall.id;
-																tc.type = "function";
-																tc.function ??= {};
-																tc.function.name = existingCall.function.name;
-															}
-														}
-													}
-												}
+											const blockIndex =
+												data.index ?? streamingToolCalls.length;
+											const knownCall = toolCallsByBlockIndex.get(blockIndex);
+											if (knownCall && knownCall.id === newCall.id) {
+												// A repeated start begins the same call again
+												knownCall.function = newCall.function;
+											} else {
+												toolCallsByBlockIndex.set(blockIndex, newCall);
+												streamingToolCalls.push(newCall);
 											}
 										}
 									}

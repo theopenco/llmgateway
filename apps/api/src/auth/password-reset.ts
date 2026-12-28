@@ -14,10 +14,11 @@ import {
 	verifyEmail,
 } from "better-auth/api";
 
+import { confirmAddress } from "@/auth/confirm-address.js";
 import { createAuthDatabase, type AuthDatabase } from "@/auth/database.js";
 import { isConfirmedByPasswordReset } from "@/lib/email-confirmed.js";
 
-import { and, db, eq, ne, tables } from "@llmgateway/db";
+import { and, db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getApiKeyHashSecrets } from "@llmgateway/shared/api-key-hash";
 
@@ -75,27 +76,6 @@ function resetLinkIds(token: string, email: string): string[] {
 	);
 }
 
-/** Leaves the password as the only way to sign in to the account. */
-async function removeOtherSignInMethods(
-	database: AuthDatabase,
-	userId: string,
-): Promise<void> {
-	await database
-		.delete(tables.passkey)
-		.where(eq(tables.passkey.userId, userId));
-	await database
-		.delete(tables.deviceCode)
-		.where(eq(tables.deviceCode.userId, userId));
-	await database
-		.delete(tables.account)
-		.where(
-			and(
-				eq(tables.account.userId, userId),
-				ne(tables.account.providerId, "credential"),
-			),
-		);
-}
-
 /**
  * Confirms the account's address if the reset link was mailed to it, and
  * removes the sign-in methods added before that, in the transaction that holds
@@ -103,7 +83,6 @@ async function removeOtherSignInMethods(
  */
 async function confirmMailedAddress(
 	database: AuthDatabase,
-	context: AuthContext,
 	link: { id: string; userId: string; token: string },
 ): Promise<User | undefined> {
 	const [user] = await database
@@ -121,17 +100,31 @@ async function confirmMailedAddress(
 	) {
 		return undefined;
 	}
-	await removeOtherSignInMethods(database, link.userId);
-	return await context.internalAdapter.updateUser(link.userId, {
-		emailVerified: true,
-	});
+	return await confirmAddress(database, link.userId, user.email);
 }
 
-async function createVerifiedSession(
+/** Runs what follows a confirmed address, once that is committed. */
+async function followUpConfirmation(
+	ctx: { context: AuthContext; request?: Request },
+	confirmed: User,
+): Promise<void> {
+	try {
+		await ctx.context.options.emailVerification?.afterEmailVerification?.(
+			confirmed,
+			ctx.request,
+		);
+	} catch (error) {
+		// The address is confirmed; the next sign-in accepts invites.
+		logger.error(
+			"Follow-up of a confirmed address failed",
+			error instanceof Error ? error : new Error(String(error)),
+		);
+	}
+}
+
+async function createPasswordSession(
 	context: AuthContext,
-	proof:
-		| { email: string | undefined; passwordHash: string | undefined }
-		| { email: string | undefined },
+	proof: { email: string; passwordHash: string | undefined },
 	args: Parameters<AuthContext["internalAdapter"]["createSession"]>,
 ) {
 	return await withUserTransaction(args[0], context, async () => {
@@ -140,31 +133,21 @@ async function createVerifiedSession(
 			model: "user",
 			where: [{ field: "id", value: args[0] }],
 		});
-		let valid = user && user.email === proof.email?.toLowerCase();
-		if ("passwordHash" in proof) {
-			const account = await adapter.findOne<Account>({
-				model: "account",
-				where: [
-					{ field: "userId", value: args[0] },
-					{ field: "providerId", value: "credential" },
-				],
-			});
-			valid = !!(
-				valid &&
-				proof.passwordHash &&
-				account?.password === proof.passwordHash
-			);
-		}
-		if (!valid) {
+		const account = await adapter.findOne<Account>({
+			model: "account",
+			where: [
+				{ field: "userId", value: args[0] },
+				{ field: "providerId", value: "credential" },
+			],
+		});
+		if (
+			user?.email !== proof.email.toLowerCase() ||
+			!proof.passwordHash ||
+			account?.password !== proof.passwordHash
+		) {
 			throw new APIError("UNAUTHORIZED", {
-				code:
-					"passwordHash" in proof
-						? "INVALID_EMAIL_OR_PASSWORD"
-						: "INVALID_USER",
-				message:
-					"passwordHash" in proof
-						? "Invalid email or password"
-						: "Invalid user",
+				code: "INVALID_EMAIL_OR_PASSWORD",
+				message: "Invalid email or password",
 			});
 		}
 		return await context.internalAdapter.createSession(...args);
@@ -215,6 +198,95 @@ export function forwardHeaders(target: Headers, source: Headers) {
 	}
 	for (const cookie of source.getSetCookie()) {
 		target.append("set-cookie", cookie);
+	}
+}
+
+/** Thrown when another request confirmed the address while a link was opened. */
+class ConfirmedMeanwhileError extends Error {}
+
+type VerifyEmailContext = Parameters<typeof verifyEmail>[0] & {
+	context: AuthContext;
+};
+
+/**
+ * Opens a confirmation link. The first one confirms the address, removes the
+ * earlier sign-ins and starts the session of this browser, all or nothing. A
+ * link opened on a confirmed account changes nothing.
+ */
+async function openConfirmationLink(ctx: VerifyEmailContext) {
+	const { internalAdapter, options } = ctx.context;
+	let holder: User | undefined;
+	let started: Awaited<ReturnType<typeof internalAdapter.createSession>>;
+	const open = async () =>
+		await verifyEmail({
+			...ctx,
+			context: {
+				...ctx.context,
+				// Read again below, where an earlier one has ended.
+				session: null,
+				options: {
+					...options,
+					emailVerification: {
+						...options.emailVerification,
+						afterEmailVerification: async (user: User) =>
+							await followUpConfirmation(ctx, user),
+					},
+				},
+				setNewSession: (session: Parameters<AuthContext["setNewSession"]>[0]) =>
+					ctx.context.setNewSession(session),
+				internalAdapter: {
+					...internalAdapter,
+					findUserByEmail: async (
+						...args: Parameters<typeof internalAdapter.findUserByEmail>
+					) => {
+						const found = await internalAdapter.findUserByEmail(...args);
+						holder = found?.user;
+						return found;
+					},
+					updateUserByEmail: async () => {
+						const { id, email } = holder!;
+						const confirmed = await withUserTransaction(
+							id,
+							ctx.context,
+							async (database) => {
+								const user = await confirmAddress(database, id, email);
+								if (
+									user &&
+									options.emailVerification?.autoSignInAfterVerification
+								) {
+									started = await internalAdapter.createSession(id);
+								}
+								return user;
+							},
+						);
+						if (!confirmed) {
+							throw new ConfirmedMeanwhileError();
+						}
+						return confirmed;
+					},
+					createSession: async () => {
+						// An address change during the follow-up has ended it.
+						if (!(await internalAdapter.findSession(started.token))) {
+							throw new APIError("UNAUTHORIZED", {
+								code: "INVALID_USER",
+								message: "Invalid user",
+							});
+						}
+						return started;
+					},
+				},
+			},
+			asResponse: false,
+			returnHeaders: true,
+			returnStatus: false,
+		});
+	try {
+		return await open();
+	} catch (error) {
+		if (error instanceof ConfirmedMeanwhileError) {
+			return await open();
+		}
+		throw error;
 	}
 }
 
@@ -285,42 +357,7 @@ export function serializedPasswordReset({
 				verifyEmail.path,
 				verifyEmail.options,
 				async (ctx) => {
-					let verifiedEmail: string | undefined;
-					const result = await verifyEmail({
-						...ctx,
-						context: {
-							...ctx.context,
-							setNewSession: (
-								session: Parameters<AuthContext["setNewSession"]>[0],
-							) => ctx.context.setNewSession(session),
-							internalAdapter: {
-								...ctx.context.internalAdapter,
-								findUserByEmail: async (
-									...args: Parameters<
-										AuthContext["internalAdapter"]["findUserByEmail"]
-									>
-								) => {
-									const user =
-										await ctx.context.internalAdapter.findUserByEmail(...args);
-									verifiedEmail = user?.user.email;
-									return user;
-								},
-								createSession: async (
-									...args: Parameters<
-										AuthContext["internalAdapter"]["createSession"]
-									>
-								) =>
-									await createVerifiedSession(
-										ctx.context,
-										{ email: verifiedEmail },
-										args,
-									),
-							},
-						},
-						asResponse: false,
-						returnHeaders: true,
-						returnStatus: false,
-					});
+					const result = await openConfirmationLink(ctx);
 					forwardHeaders(ctx.responseHeaders, result.headers);
 					return result.response;
 				},
@@ -356,7 +393,7 @@ export function serializedPasswordReset({
 										AuthContext["internalAdapter"]["createSession"]
 									>
 								) =>
-									await createVerifiedSession(
+									await createPasswordSession(
 										ctx.context,
 										{ email: ctx.body.email, passwordHash: verifiedPassword },
 										args,
@@ -402,7 +439,7 @@ export function serializedPasswordReset({
 								returnStatus: false,
 							});
 							if (token && verification) {
-								confirmed = await confirmMailedAddress(database, ctx.context, {
+								confirmed = await confirmMailedAddress(database, {
 									id: verification.id,
 									userId: verification.value,
 									token,
@@ -412,18 +449,7 @@ export function serializedPasswordReset({
 						},
 					);
 					if (confirmed) {
-						try {
-							await ctx.context.options.emailVerification?.afterEmailVerification?.(
-								confirmed,
-								ctx.request,
-							);
-						} catch (error) {
-							// The reset is committed; the next sign-in accepts invites.
-							logger.error(
-								"Follow-up of a confirmed address failed",
-								error instanceof Error ? error : new Error(String(error)),
-							);
-						}
+						await followUpConfirmation(ctx, confirmed);
 					}
 					recordCredentialHash(result, written);
 					return result;
