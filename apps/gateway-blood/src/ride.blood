@@ -442,7 +442,7 @@ pub fn send_behind(mut r: gateway.server.Reactor, asker: (u64, u32), is_whole: b
     if o != gateway.server.NONE && r.flights[o].live && r.flights[o].gen == gen && r.flights[o].rider.get_view(0) is .Some(rider) && (rider.is_settling || is_whole && rider.surface is .Responses(state) && !state.keeps) {
         r.flights[o].slots.push(command)
     } else {
-        gateway.chat.send(mut r, command)
+        gateway.chat.mention(mut r, command)
     }
 }
 

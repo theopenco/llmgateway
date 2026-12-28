@@ -142,6 +142,8 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
   request, so switching it on takes that long to work. Once it is on, changes are seen as fast as in TypeScript.
 - The prompts of up to eight canceled requests are counted at the same time. In TypeScript one waits for the other, in both a ninth is guessed
   from its length, so under load a few more are counted here.
+- Where reading its cache is free, TypeScript logs -1 cached tokens for a canceled prompt that counts as empty, such as a repeated search for
+  one character. Here there are none.
 - A video that its provider sends compressed goes out in chunks. TypeScript announces the packed length for the unpacked bytes.
 - Stored responses are brought to their bucket four at a time, not 64, so that a slow one does not hold up what else comes after an
   answer. More of them stay in Redis for all of their 30 days then.
