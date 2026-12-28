@@ -105,6 +105,7 @@ import "./corpus/holds.mjs";
 import "./corpus/mix.mjs";
 import "./corpus/found.mjs";
 import "./corpus/missing-tables.mjs";
+import "./corpus/tool-loads.mjs";
 import "./corpus/fuzz.mjs";
 
 export { cases } from "./lib/cases.mjs";

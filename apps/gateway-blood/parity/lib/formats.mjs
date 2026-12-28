@@ -942,6 +942,8 @@ function errorOf(format, status, message, code) {
 			};
 		case "google":
 			return { body: { error: { code: status, message, status: googleName } } };
+		case "interactions":
+			return { body: { error: { message, code: googleName.toLowerCase() } } };
 		case "converse":
 			return {
 				body: { message },
@@ -969,6 +971,8 @@ function errorEvent(format, status, message, code) {
 			return sse(body, "error");
 		case "google":
 			return sse(body).replaceAll("\n", "\r\n");
+		case "interactions":
+			return sse({ event_type: "error", ...body }, "error");
 		case "responses":
 			return sse(
 				{ type: "error", sequence_number: 3, code, message, param: null },
@@ -996,6 +1000,7 @@ const FORMATS = {
 	chat: { body: chatBody, events: chatEvents },
 	anthropic: { body: anthropicBody, events: anthropicEvents },
 	google: { body: googleBody, events: googleEvents },
+	interactions: { body: interactionBody, events: interactionEvents },
 	responses: { body: responsesBody, events: responsesEvents },
 	converse: { body: converseBody, events: converseEvents },
 };
@@ -1012,6 +1017,13 @@ export function requestOf({ req, json, target }) {
 			...known,
 			format: "google",
 			isStream: path.includes(":stream"),
+		};
+	}
+	if (path.endsWith("/interactions")) {
+		return {
+			...known,
+			format: "interactions",
+			isStream: json.stream === true,
 		};
 	}
 	if (/\/converse(?:-stream)?$/.test(path)) {
@@ -1137,3 +1149,125 @@ export const byHost = (answers, other) => (call) => {
 	);
 	return (key ? answers[key] : other)(call);
 };
+
+// Google Interactions --------------------------------------------------------------------------
+
+/** `failed` stands for a model that a filter stopped: the API has no word of its own for it. */
+const INTERACTION_STATUS = {
+	stop: "completed",
+	tools: "requires_action",
+	length: "incomplete",
+	filter: "failed",
+};
+
+/**
+ * Google's Interactions API. Every thing said is a step: thoughts with their signature, calls, and texts, which a stream
+ * opens, fills and closes one after the other. A model that was stopped says so by the status of the whole.
+ */
+function interactionSteps({ text, reasoning, tools, searches }) {
+	const thinks = reasoning.length > 0 || tools.length > 0;
+	return [
+		...(thinks
+			? [
+					{
+						type: "thought",
+						signature: SIGNATURE,
+						summary: reasoning.map((part) => ({ type: "text", text: part })),
+					},
+				]
+			: []),
+		...searches.map(({ query }) => ({
+			type: "google_search_call",
+			arguments: { queries: [query] },
+		})),
+		...(text.length
+			? [
+					{
+						type: "model_output",
+						content: text.map((part) => ({ type: "text", text: part })),
+					},
+				]
+			: []),
+		...tools.map(({ id, name, input }) => ({
+			type: "function_call",
+			id,
+			name,
+			arguments: input,
+		})),
+	];
+}
+function interactionUsage(usage) {
+	return (
+		usage && {
+			total_input_tokens: usage.input,
+			input_tokens_by_modality: [
+				{ modality: "text", tokens: usage.input },
+				...(usage.audio ? [{ modality: "audio", tokens: usage.audio }] : []),
+			],
+			total_cached_tokens: usage.cacheRead || undefined,
+			cached_tokens_by_modality: usage.cachedAudio && [
+				{ modality: "audio", tokens: usage.cachedAudio },
+			],
+			total_output_tokens: usage.output - usage.reasoning,
+			total_thought_tokens: usage.reasoning || undefined,
+			total_tokens: usage.input + usage.output,
+		}
+	);
+}
+function interactionOf({ model }, { usage, finish }, status, more) {
+	return {
+		id: "v1_parity0001",
+		object: "interaction",
+		model,
+		status: status ?? INTERACTION_STATUS[finish],
+		...more,
+		usage: interactionUsage(usage),
+		service_tier: usage?.tier,
+	};
+}
+function interactionBody(request, turnOf) {
+	return interactionOf(request, turnOf, undefined, {
+		steps: interactionSteps({
+			...turnOf,
+			text: turnOf.text.length ? [turnOf.text.join("")] : [],
+		}),
+	});
+}
+function interactionEvents(request, turnOf) {
+	const event = (event_type, more) => sse({ event_type, ...more }, event_type);
+	const steps = interactionSteps(turnOf);
+	return [
+		event("interaction.created", {
+			interaction: interactionOf(request, { finish: "stop" }, "in_progress"),
+		}),
+		...steps.flatMap(({ type, ...step }, index) => {
+			const deltas = {
+				thought: () => [
+					...step.summary.map((content) => ({
+						type: "thought_summary",
+						content,
+					})),
+					{ type: "thought_signature", signature: step.signature },
+				],
+				model_output: () => step.content,
+				function_call: () =>
+					pieces(step.arguments).map((part) => ({
+						type: "arguments_delta",
+						arguments: part,
+					})),
+			};
+			const { id, name } = step;
+			return [
+				event("step.start", { index, step: { type, id, name } }),
+				...(deltas[type]?.() ?? []).map((delta) =>
+					event("step.delta", { index, delta }),
+				),
+				event("step.stop", { index }),
+			];
+		}),
+		event("interaction.completed", {
+			interaction: interactionOf(request, turnOf),
+		}),
+		sse("[DONE]", "done"),
+	];
+}

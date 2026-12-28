@@ -15,6 +15,7 @@ import {
 	SMART_TENANTS,
 } from "./routes-seed.mjs";
 import { SINGLE_TENANTS } from "./single-seed.mjs";
+import { LOADS_TENANTS } from "./loads-seed.mjs";
 
 export const SECRET = "llmgateway-dev-api-key-hash-secret";
 /** `ONBOARDING_SPONSOR_SECRET` of the gateways that have one. */
@@ -1197,6 +1198,7 @@ export async function seed(client, upstreamPort, { isPrivate, more = {} }) {
 		SHARING_TENANTS,
 		ROUTING_TENANTS,
 		POLICY_TENANTS,
+		LOADS_TENANTS,
 		more,
 	);
 	const { rows: existing } = await client.query(
