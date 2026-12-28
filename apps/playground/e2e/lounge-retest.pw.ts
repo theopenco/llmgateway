@@ -1919,3 +1919,23 @@ test("an older upload without a known request type can be forked but not replaye
 	).toHaveCount(0);
 	await expect(page.getByPlaceholder("Message", { exact: true })).toBeEnabled();
 });
+
+test("a synced text prompt never becomes an OCR upload", async ({ page }) => {
+	await page.goto(
+		"/?orgId=" + org + "&model=mistral-ocr-latest,auto&compare=1",
+	);
+	await expect(page.getByRole("log")).toHaveCount(2);
+	await expect(
+		page.getByRole("button", { name: /admin@example\.com/ }),
+	).toBeVisible();
+	const prompt = page.getByPlaceholder("Message", { exact: true }).last();
+	await prompt.fill("Compare the letters");
+	await prompt.press("Enter");
+	await expect(
+		page.getByText(
+			"Choose a chat model in the first pane or turn off Sync prompt input.",
+		),
+	).toBeVisible();
+	await expect(prompt).toHaveValue("Compare the letters");
+	await expect(page.getByRole("log").getByRole("article")).toHaveCount(0);
+});

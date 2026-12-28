@@ -2218,6 +2218,12 @@ export default function ChatPageClient({
 	};
 
 	const handleSyncedSubmitFromExtraPanel = async (content: string) => {
+		if (isOcrModel) {
+			toast.error(
+				"Choose a chat model in the first pane or turn off Sync prompt input.",
+			);
+			return;
+		}
 		const savedMessage = await handleUserMessage(content);
 		if (!savedMessage) {
 			return;
