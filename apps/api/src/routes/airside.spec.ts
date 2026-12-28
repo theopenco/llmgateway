@@ -7966,9 +7966,9 @@ describe("airside provider portal", () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
 		const teammateCookie = await createSecondUser("pilot@mistral.ai");
-		const teammateCompanies = async () => {
+		const teammateCompanies = async (session: string) => {
 			const response = await app.request("/airside/companies", {
-				headers: { Cookie: teammateCookie },
+				headers: { Cookie: session },
 			});
 			return ((await response.json()) as { companies: unknown[] }).companies;
 		};
@@ -7995,7 +7995,7 @@ describe("airside provider portal", () => {
 				),
 			}),
 		);
-		expect(await teammateCompanies()).toHaveLength(0);
+		expect(await teammateCompanies(teammateCookie)).toHaveLength(0);
 
 		const { secret } = await apiAuth.$context;
 		const token = await createEmailVerificationToken(
@@ -8004,7 +8004,8 @@ describe("airside provider portal", () => {
 		);
 		const confirmed = await app.request(`/auth/verify-email?token=${token}`);
 		expect(confirmed.status).toBe(200);
-		expect(await teammateCompanies()).toHaveLength(1);
+		const [session] = confirmed.headers.get("set-cookie")!.split(";");
+		expect(await teammateCompanies(session)).toHaveLength(1);
 	});
 
 	it("does not promise a blocked account that a reset verifies it", async () => {

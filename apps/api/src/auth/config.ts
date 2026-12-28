@@ -8,6 +8,7 @@ import { APIError, createAuthMiddleware, getOAuthState } from "better-auth/api";
 import { bearer, deviceAuthorization } from "better-auth/plugins";
 import { Redis } from "ioredis";
 
+import { CONFIRMATION_NOTICE, confirmAddress } from "@/auth/confirm-address.js";
 import { createAuthDatabase } from "@/auth/database.js";
 import {
 	MAX_PASSWORD_LENGTH,
@@ -16,9 +17,12 @@ import {
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
 import {
+	getSignInProviderId,
 	requireSignInMethod,
 	serializedDeviceAuthorization,
 	serializedPasskey,
+	serializedSocialSignIn,
+	startedNewSession,
 } from "@/auth/sign-in-methods.js";
 import {
 	signInProtection,
@@ -1058,6 +1062,7 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 				serializedPasswordReset({
 					consumeEmailQuota: consumePasswordResetEmailQuota,
 				}),
+				serializedSocialSignIn(),
 				bearer(),
 				serializedDeviceAuthorization(
 					deviceAuthorization({
@@ -1320,6 +1325,8 @@ Your LLM Gateway account was just signed in to with your password. To finish sig
 
 ${url}
 
+${CONFIRMATION_NOTICE}
+
 If this wasn't you, someone else knows your password. Reset it now at ${uiUrl}/forgot-password; resetting signs out every session.
 
 — The LLM Gateway Team`,
@@ -1340,6 +1347,8 @@ Welcome to LLM Gateway — glad to have you here.
 First things first, verify your email by clicking the link below:
 
 ${url}
+
+${CONFIRMATION_NOTICE}
 
 Quick question — what made you sign up? We'd love to know what you're building or what caught your eye. Just hit reply and let us know.
 
@@ -1739,20 +1748,26 @@ The LLM Gateway Team`.trim();
 
 					// An account without a password proves itself with this when it
 					// corrects its email address (lib/email-change.ts).
+					const signInProviderId = await getSignInProviderId(ctx);
 					if (
 						!newSession.user.emailVerified &&
+						signInProviderId &&
 						isProviderSignInPath(ctx.path)
 					) {
-						await rememberProviderSignIn(redisClient, newSession.session.id);
+						await rememberProviderSignIn(
+							redisClient,
+							newSession.session.id,
+							signInProviderId,
+						);
 					}
 
 					// Audit enterprise SSO sign-ins. These arrive on the plugin's
-					// `/sso/...` callback paths; resolve the org from the SSO provider
-					// whose slug matches one of the user's linked accounts (the same
-					// derivation used for `isSsoUser`). Logged before the org
-					// auto-creation early-returns below so every SSO login is recorded.
-					// The resolved provider is reused below to JIT-join its org and to
-					// decide whether the IdP-asserted email can be trusted.
+					// `/sso/...` callback paths; resolve the org from the connection that
+					// signed the user in, so another linked one cannot stand in for it.
+					// Logged before the org auto-creation early-returns below so every
+					// SSO login is recorded. The resolved provider is reused below to
+					// JIT-join its org and to decide whether the IdP-asserted email can
+					// be trusted.
 					let ssoProvider: {
 						id: string;
 						providerId: string;
@@ -1760,31 +1775,17 @@ The LLM Gateway Team`.trim();
 						domain: string;
 						domainVerified: boolean;
 					} | null = null;
-					if (ctx.path.startsWith("/sso/")) {
-						const linkedAccounts = await db.query.account.findMany({
-							where: { userId: { eq: userId } },
-							columns: { providerId: true },
+					if (ctx.path.startsWith("/sso/") && signInProviderId) {
+						const provider = await db.query.ssoProvider.findFirst({
+							where: { providerId: signInProviderId },
+							columns: {
+								id: true,
+								providerId: true,
+								organizationId: true,
+								domain: true,
+								domainVerified: true,
+							},
 						});
-						// Per-provider callback paths name the provider that signed the
-						// user in; bind to it so another linked connection's org cannot
-						// stand in for the SSO feature check.
-						const callbackProviderId: unknown = ctx.params?.providerId;
-						const providerIds =
-							typeof callbackProviderId === "string"
-								? [callbackProviderId]
-								: linkedAccounts.map((a) => a.providerId);
-						const provider = providerIds.length
-							? await db.query.ssoProvider.findFirst({
-									where: { providerId: { in: providerIds } },
-									columns: {
-										id: true,
-										providerId: true,
-										organizationId: true,
-										domain: true,
-										domainVerified: true,
-									},
-								})
-							: null;
 						ssoProvider = provider ?? null;
 						if (provider?.organizationId) {
 							const organization = await db.query.organization.findFirst({
@@ -1885,20 +1886,29 @@ The LLM Gateway Team`.trim();
 					// email-verified claim. Off-domain emails stay unverified: the IdP
 					// can assert any address, and a verified email would let the real
 					// owner's later social sign-in implicitly link into this account.
+					// An SSO path that only refreshed an earlier session confirms nothing.
 					if (
 						ctx.path.startsWith("/sso/") &&
+						ssoProvider &&
 						ssoEmailTrusted &&
-						!newSession.user.emailVerified
+						!newSession.user.emailVerified &&
+						(await startedNewSession(ctx, newSession.session.token))
 					) {
-						await db
-							.update(tables.user)
-							.set({ emailVerified: true })
-							.where(eq(tables.user.id, userId));
-						newSession.user.emailVerified = true;
-
-						logger.info("Automatically verified email for SSO user", {
-							userId,
-						});
+						const { providerId } = ssoProvider;
+						const { email } = newSession.user;
+						const confirmed = await db.transaction(
+							async (tx) =>
+								await confirmAddress(tx, userId, email, {
+									providerId,
+									sessionId: newSession.session.id,
+								}),
+						);
+						if (confirmed) {
+							newSession.user.emailVerified = true;
+							logger.info("Automatically verified email for SSO user", {
+								userId,
+							});
+						}
 					}
 
 					// Self-hosted sign-ups, which confirm no address, an address

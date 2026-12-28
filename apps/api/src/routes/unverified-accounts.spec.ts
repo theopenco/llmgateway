@@ -302,7 +302,8 @@ describe("account actions before the email is verified", () => {
 		expect(resend.status).toBe(200);
 		const text = vi.mocked(sendTransactionalEmail).mock.calls.at(-1)![0].text!;
 		const link = new URL(/https?:\/\/\S+verify-email\S+/.exec(text)![0]);
-		await app.request(`${link.pathname}${link.search}`);
+		const opened = await app.request(`${link.pathname}${link.search}`);
+		cookie = opened.headers.get("set-cookie")!;
 
 		const project = await request("POST", "/projects", {
 			name: "New project",

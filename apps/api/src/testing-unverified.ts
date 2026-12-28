@@ -79,14 +79,11 @@ export async function expectRefused(response: Response) {
 	});
 }
 
-/**
- * Signs in or up with Google. Its signing key is ours here; the rest of the
- * check is real. Needs GOOGLE_CLIENT_ID to be `test-google-client`.
- */
-export async function signInWithGoogle(
+/** An ID token of Google that the API accepts. */
+export async function googleIdToken(
 	address: string,
 	{ emailVerified = false, accountId = "google-account" } = {},
-): Promise<Response> {
+): Promise<string> {
 	const context = await apiAuth.$context;
 	const google = context.socialProviders.find(({ id }) => id === "google")!;
 	const { privateKey, publicKey } = generateKeyPairSync("rsa", {
@@ -112,10 +109,21 @@ export async function signInWithGoogle(
 	const signature = createSign("RSA-SHA256")
 		.update(unsigned)
 		.sign(privateKey, "base64url");
+	return `${unsigned}.${signature}`;
+}
+
+/**
+ * Signs in or up with Google. Its signing key is ours here; the rest of the
+ * check is real. Needs GOOGLE_CLIENT_ID to be `test-google-client`.
+ */
+export async function signInWithGoogle(
+	address: string,
+	answer: Parameters<typeof googleIdToken>[1] = {},
+): Promise<Response> {
 	return await send("POST", "/auth/sign-in/social", {
 		provider: "google",
 		requestSignUp: true,
-		idToken: { token: `${unsigned}.${signature}` },
+		idToken: { token: await googleIdToken(address, answer) },
 	});
 }
 

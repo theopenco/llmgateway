@@ -271,6 +271,7 @@ describe("an account held back until its email is verified", () => {
 		await createPerson(false);
 	});
 
+	/** Returns the session that the link starts. */
 	const verify = async (headers: Record<string, string>) => {
 		await send(
 			"POST",
@@ -280,7 +281,8 @@ describe("an account held back until its email is verified", () => {
 		);
 		const text = vi.mocked(sendTransactionalEmail).mock.calls.at(-1)![0].text!;
 		const link = new URL(/https?:\/\/\S+verify-email\S+/.exec(text)![0]);
-		await app.request(`${link.pathname}${link.search}`);
+		const opened = await app.request(`${link.pathname}${link.search}`);
+		return { Cookie: opened.headers.get("set-cookie")! };
 	};
 
 	test.each([
@@ -295,8 +297,7 @@ describe("an account held back until its email is verified", () => {
 			await expectRefused(await createOrganization(cookie));
 			expect(await organizationsOf()).toHaveLength(filled);
 
-			await verify(cookie);
-			const response = await createOrganization(cookie);
+			const response = await createOrganization(await verify(cookie));
 			expect(response.status).toBe(afterwards);
 			expect(await response.text()).not.toContain("email_not_verified");
 			expect(await organizationsOf()).toHaveLength(3);

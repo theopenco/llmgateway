@@ -125,7 +125,7 @@ describe("an unverified account without a password", () => {
 		const session = await db.query.session.findFirst({
 			where: { userId: { eq: userId } },
 		});
-		await redisClient.del(`email-change:provider-sign-in:${session!.id}`);
+		await redisClient.del(`email-change:sign-in-provider:${session!.id}`);
 		const response = await correct();
 		expect(response.status).toBe(403);
 		expect((await response.json()).message).toContain("sign in again");
