@@ -1150,6 +1150,9 @@ export const PromptInputSpeechButton = ({
 
 		return () => {
 			if (recognitionRef.current) {
+				// Detach before stop(): a final result for already-captured audio
+				// can still arrive after stop() and must not reach the draft.
+				recognitionRef.current.onresult = null;
 				recognitionRef.current.stop();
 			}
 		};
