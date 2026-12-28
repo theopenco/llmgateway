@@ -17,7 +17,7 @@ You leave a chat to check your balance. When you come back, your question is the
 
 ## Keep the answer you already have
 
-The sidebar refreshes your balance after usage settles. If you retry an answer and the new request fails or comes back empty, the original text and images stay in the chat. Turning off comparison also keeps hidden panels from restarting on a retry.
+The sidebar refreshes your balance after usage settles. If you retry an answer and the new request fails or you stop it before any output arrives, the original text and images stay in the chat.
 
 ## Inside Lounge for iOS 1.1
 

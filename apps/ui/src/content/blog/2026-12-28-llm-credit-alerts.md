@@ -32,7 +32,9 @@ An organization owner or admin can set these under **Billing → Credit Balance 
 
 1. Enter a dollar amount and select **Add**. You can save up to five thresholds.
 2. Select the billing address or members with verified email addresses. If you leave the list empty, the billing address receives the alerts.
-3. Select **Save Alerts**. At least one owner must have a verified email. Each recipient’s credit balance email preference still applies.
+3. Select **Save Alerts**.
+
+Email delivery starts only after at least one owner has verified their email. Each recipient’s credit balance email preference still applies.
 
 Custom alerts replace reminders based on a percentage of the last top-up. They work with auto top-up on or off. They don’t pause jobs for you.
 

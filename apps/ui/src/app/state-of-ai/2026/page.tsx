@@ -143,7 +143,7 @@ const chapters: Chapter[] = [
 		id: "open-weight",
 		heading: "Open-weight won the volume, not the requests",
 		stat: `${round(last.openTokens)}%`,
-		statLabel: `of tokens, up from ${round(first.openTokens)}%`,
+		statLabel: `of classified tokens, up from ${round(first.openTokens)}%`,
 		body: (
 			<>
 				<p>
@@ -183,7 +183,7 @@ const chapters: Chapter[] = [
 		id: "labs",
 		heading: "One lab stopped being the default",
 		stat: `${round(last.frontierRequests)}%`,
-		statLabel: `of requests still go to Anthropic, Google and OpenAI, with ${round(last.frontierTokens)}% of tokens`,
+		statLabel: `of classified requests went to Anthropic, Google and OpenAI, with ${round(last.frontierTokens)}% of classified tokens`,
 		body: (
 			<>
 				<p>
@@ -216,7 +216,7 @@ const chapters: Chapter[] = [
 				},
 			],
 		},
-		note: "Hover or tap a lab to isolate it.",
+		note: "Hover or tap a lab to isolate it. December request shares are rounded to tenths that add up to 100%.",
 	},
 	{
 		id: "hosting",
@@ -368,7 +368,7 @@ const chapters: Chapter[] = [
 	},
 	{
 		id: "turnover",
-		heading: "Production runs on models under 90 days old",
+		heading: "Most tokens went to models under 90 days old",
 		stat: `${round(last.freshTokens)}%`,
 		statLabel:
 			"of classified tokens on models under 90 days old through December 27",

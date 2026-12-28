@@ -111,7 +111,7 @@ For a repeated workload, compare both the input rate and the cache read rate. A 
 
 ## Two Thirds of Tokens Went to Recent Models
 
-In December through the 27th, models released in the previous 90 days handled 68% of classified tokens, down from 86% in November. Widen the window to 180 days and the December share was 96%.
+In December through the 27th, models released in the previous 90 days handled 68% of classified tokens, down from 86% in November. Widen the window to 180 days and the December share was 95.5%.
 
 ![Share of tokens on models released in the previous 90 days by month](/blog/state-of-ai-usage-2026/model-freshness.png)
 
