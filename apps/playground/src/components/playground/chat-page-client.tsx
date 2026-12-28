@@ -283,8 +283,70 @@ interface PromptImage {
 	image_url: { url: string };
 }
 
-function storedImages(images?: PromptImage[]) {
-	return images?.length ? { images: JSON.stringify(images) } : {};
+interface PromptFile {
+	type: "audio" | "file";
+	url: string;
+	mediaType: string;
+	name?: string;
+}
+
+function storedAttachments(
+	images?: PromptImage[],
+	audio?: PromptFile[],
+	documents?: PromptFile[],
+) {
+	return {
+		...(images?.length ? { images: JSON.stringify(images) } : {}),
+		...(audio?.length ? { audios: JSON.stringify(audio) } : {}),
+		...(documents?.length ? { documents: JSON.stringify(documents) } : {}),
+	};
+}
+
+function restoreAttachments(message: {
+	images?: string | null;
+	audios?: string | null;
+	documents?: string | null;
+}) {
+	const parts: UIMessage["parts"] = [];
+	if (message.images) {
+		try {
+			parts.push(...parseStoredImages(message.images));
+		} catch (error) {
+			toast.error("Failed to parse images: " + getErrorMessage(error));
+		}
+	}
+	for (const kind of ["audios", "documents"] as const) {
+		const value = message[kind];
+		if (!value) {
+			continue;
+		}
+		try {
+			const files: unknown = JSON.parse(value);
+			if (!Array.isArray(files)) {
+				continue;
+			}
+			for (const file of files) {
+				if (
+					!isRecord(file) ||
+					typeof file.url !== "string" ||
+					!URL.canParse(file.url)
+				) {
+					continue;
+				}
+				parts.push({
+					type: "file",
+					url: file.url,
+					mediaType:
+						readString(file.mediaType) ??
+						(kind === "audios" ? "audio/mpeg" : "application/octet-stream"),
+					...(typeof file.name === "string" ? { name: file.name } : {}),
+				});
+			}
+		} catch (error) {
+			toast.error("Failed to parse " + kind + ": " + getErrorMessage(error));
+		}
+	}
+	return parts;
 }
 
 function getImagesForStorage(message: UIMessage): PromptImage[] {
@@ -1579,55 +1641,7 @@ export default function ChatPageClient({
 					parts.push({ type: "reasoning", text: (msg as any).reasoning });
 				}
 
-				if (msg.images) {
-					try {
-						parts.push(...parseStoredImages(msg.images));
-					} catch (error) {
-						toast.error("Failed to parse images: " + getErrorMessage(error));
-					}
-				}
-
-				if (msg.audios) {
-					try {
-						const parsedAudios = JSON.parse(msg.audios);
-						if (Array.isArray(parsedAudios)) {
-							for (const a of parsedAudios) {
-								if (!a?.url) {
-									continue;
-								}
-								parts.push({
-									type: "file",
-									mediaType: a.mediaType ?? "audio/mpeg",
-									url: a.url,
-									...(a.name ? { name: a.name } : {}),
-								});
-							}
-						}
-					} catch (error) {
-						toast.error("Failed to parse audios: " + getErrorMessage(error));
-					}
-				}
-
-				if ((msg as any).documents) {
-					try {
-						const parsedDocuments = JSON.parse((msg as any).documents);
-						if (Array.isArray(parsedDocuments)) {
-							for (const d of parsedDocuments) {
-								if (!d?.url) {
-									continue;
-								}
-								parts.push({
-									type: "file",
-									mediaType: d.mediaType ?? "application/octet-stream",
-									url: d.url,
-									...(d.name ? { name: d.name } : {}),
-								});
-							}
-						}
-					} catch (error) {
-						toast.error("Failed to parse documents: " + getErrorMessage(error));
-					}
-				}
+				parts.push(...restoreAttachments(msg));
 
 				if ((msg as any).tools) {
 					try {
@@ -1856,18 +1870,8 @@ export default function ChatPageClient({
 		content: string,
 		requestType: "chat" | "ocr",
 		images?: PromptImage[],
-		audio?: Array<{
-			type: "audio";
-			url: string;
-			mediaType: string;
-			name?: string;
-		}>,
-		documents?: Array<{
-			type: "file";
-			url: string;
-			mediaType: string;
-			name?: string;
-		}>,
+		audio?: PromptFile[],
+		documents?: PromptFile[],
 	) => {
 		// A chat still loading has no history to send a prompt after.
 		if (isChatOpening || !beginTurn()) {
@@ -1910,11 +1914,7 @@ export default function ChatPageClient({
 						role: "user",
 						metadata: { ocr: requestType === "ocr" },
 						...(content.trim() ? { content } : {}),
-						...storedImages(images),
-						...(audio?.length ? { audios: JSON.stringify(audio) } : {}),
-						...(documents?.length
-							? { documents: JSON.stringify(documents) }
-							: {}),
+						...storedAttachments(images, audio, documents),
 					},
 				});
 				comparisonConfirmed = savedMessage.comparisonEnabled;
@@ -2290,8 +2290,7 @@ export default function ChatPageClient({
 					body: {
 						revision: {
 							...(content.trim() ? { content } : {}),
-							...storedImages(images),
-							...(audios.length ? { audios: JSON.stringify(audios) } : {}),
+							...storedAttachments(images, audios),
 						},
 					},
 				});
@@ -2462,11 +2461,12 @@ export default function ChatPageClient({
 				return;
 			}
 			const origin = chatIdRef.current;
+			const live = startSend();
 			try {
 				const data = await forkChat.mutateAsync({
 					params: { path: { id: chatId } },
 				});
-				if (!isShown() || chatIdRef.current !== origin) {
+				if (!live() || !isShown() || chatIdRef.current !== origin) {
 					return;
 				}
 				const newChatId = data.chat.id;
@@ -2493,6 +2493,7 @@ export default function ChatPageClient({
 		},
 		[
 			forkChat,
+			startSend,
 			isForkingChat,
 			isTemporaryChat,
 			isShown,
@@ -3718,9 +3719,12 @@ function ExtraChatPanel({
 		async (
 			content: string,
 			source: "local" | "mirror",
-			images?: PromptImage[],
+			attachments: ReturnType<typeof storedAttachments> = {},
 		) => {
-			if ((!content && !images?.length) || !beginTurn(source)) {
+			if (
+				(!content && !Object.keys(attachments).length) ||
+				!beginTurn(source)
+			) {
 				return undefined;
 			}
 			const live = startSend();
@@ -3735,7 +3739,7 @@ function ExtraChatPanel({
 					body: {
 						role: "user",
 						...(content ? { content } : {}),
-						...storedImages(images),
+						...attachments,
 						metadata: { ocr: false },
 					},
 				});
@@ -3771,12 +3775,21 @@ function ExtraChatPanel({
 			content: string,
 			_requestType: "chat" | "ocr",
 			images?: PromptImage[],
+			audio?: PromptFile[],
+			documents?: PromptFile[],
 		) => {
+			const attachments = storedAttachments(images, audio, documents);
 			if (syncInput && onSyncedSubmitFromPanel) {
+				if (Object.keys(attachments).length) {
+					toast.error(
+						"Turn off Sync prompt input to send files from this pane.",
+					);
+					return undefined;
+				}
 				await onSyncedSubmitFromPanel(content);
 				return undefined;
 			}
-			return await savePanelMessage(content.trim(), "local", images);
+			return await savePanelMessage(content.trim(), "local", attachments);
 		},
 		[syncInput, onSyncedSubmitFromPanel, savePanelMessage],
 	);
@@ -3834,13 +3847,7 @@ function ExtraChatPanel({
 				if (msg.content) {
 					parts.push({ type: "text", text: msg.content });
 				}
-				if (msg.images) {
-					try {
-						parts.push(...parseStoredImages(msg.images));
-					} catch (error) {
-						toast.error("Failed to parse images: " + getErrorMessage(error));
-					}
-				}
+				parts.push(...restoreAttachments(msg));
 				if ((msg as any).reasoning) {
 					parts.push({ type: "reasoning", text: (msg as any).reasoning });
 				}

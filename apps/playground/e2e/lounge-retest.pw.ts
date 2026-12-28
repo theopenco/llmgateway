@@ -2143,3 +2143,109 @@ test("a fork can retry loading its history without submitting the draft", async 
 	await expect(box).toBeEnabled();
 	await expect(box).toHaveValue("A draft for the copy");
 });
+
+test("selecting another chat wins over a delayed fork response", async ({
+	page,
+}) => {
+	const title = "Selected chat " + Date.now();
+	const other = await page.request.post(api + "/chats", {
+		data: { model: "auto", title, organizationId: org },
+	});
+	const { chat } = await other.json();
+	await page.route("**/api/chat", (route) => complete(route));
+	await page.goto("/?orgId=" + org);
+	await sendPrompt(page);
+	const fork = page.getByRole("log").getByRole("button", { name: "Fork chat" });
+	await expect(fork).toBeEnabled();
+	await page.waitForURL(/[?&]id=/);
+	const held = Promise.withResolvers<Route>();
+	const navigating = Promise.withResolvers<Route>();
+	await page.route("**/chats/*/fork", (route) => held.resolve(route));
+	await page.route(
+		(url) =>
+			url.searchParams.has("_rsc") && url.searchParams.get("id") === chat.id,
+		(route) => navigating.resolve(route),
+		{ times: 1 },
+	);
+	await fork.click();
+	const forkRequest = await held.promise;
+	await page.getByTitle(title, { exact: true }).click();
+	const visit = await navigating.promise;
+	const refreshed = page.waitForResponse(
+		(r) =>
+			r.request().method() === "GET" && new URL(r.url()).pathname === "/chats",
+	);
+	await forkRequest.continue();
+	await refreshed;
+	await visit.continue();
+	await expect
+		.poll(() => new URL(page.url()).searchParams.get("id"))
+		.toBe(chat.id);
+	await expect(page.getByTitle(title, { exact: true })).toHaveAttribute(
+		"aria-current",
+		"page",
+	);
+});
+
+test("independent comparison files stay local and survive reload", async ({
+	page,
+}) => {
+	await page.route("**/api/chat", (route) => complete(route));
+	await page.goto(
+		"/?orgId=" +
+			org +
+			"&model=auto,google-ai-studio/gemini-3-flash-preview&compare=1",
+	);
+	const logs = page.getByRole("log");
+	await expect(logs).toHaveCount(2);
+	await sendPrompt(page);
+	await expect(logs.getByRole("button", { name: "Fork chat" })).toHaveCount(2);
+	const files = [
+		{
+			name: "scan.pdf",
+			mimeType: "application/pdf",
+			buffer: Buffer.from("%PDF-1.4"),
+		},
+		{ name: "memo.wav", mimeType: "audio/wav", buffer: Buffer.from("RIFF") },
+	];
+	await page
+		.locator('input[aria-label="Upload files"]')
+		.last()
+		.setInputFiles(files);
+	const box = page.getByPlaceholder("Message", { exact: true }).last();
+	await box.fill("Read these together");
+	await box.press("Enter");
+	await expect(
+		page.getByText("Turn off Sync prompt input to send files from this pane."),
+	).toBeVisible();
+	await expect(box).toHaveValue("Read these together");
+	await page.getByRole("button", { name: "On", exact: true }).click();
+	await page.route(
+		"**/api/chat",
+		(route) => route.fulfill({ status: 503, json: { error: "Offline" } }),
+		{ times: 1 },
+	);
+	await box.fill("");
+	await page
+		.getByRole("button", { name: "Submit", exact: true })
+		.last()
+		.click();
+	await expect(logs.last().getByRole("alert")).toContainText("Offline");
+	await page.reload();
+	await expect(logs).toHaveCount(2);
+	await expect(logs.last().getByText("scan.pdf")).toBeVisible();
+	await expect(logs.first().getByText("scan.pdf")).toHaveCount(0);
+	const retried = page.waitForRequest("**/api/chat");
+	await logs.last().getByRole("button", { name: "Retry", exact: true }).click();
+	const { messages } = (await retried).postDataJSON();
+	for (const file of files) {
+		expect(messages.at(-1).parts).toContainEqual(
+			expect.objectContaining({
+				type: "file",
+				mediaType: file.mimeType,
+				url:
+					"data:" + file.mimeType + ";base64," + file.buffer.toString("base64"),
+			}),
+		);
+	}
+});
