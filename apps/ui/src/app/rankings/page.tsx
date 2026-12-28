@@ -5,6 +5,7 @@ import Footer from "@/components/landing/footer";
 import { Navbar } from "@/components/landing/navbar";
 import { CiteThis } from "@/components/seo/cite-this";
 import { JsonLd } from "@/components/seo/json-ld";
+import { fetchPublicApps } from "@/lib/fetch-models";
 import { fetchServerData } from "@/lib/server-api";
 
 import {
@@ -14,7 +15,6 @@ import {
 } from "@llmgateway/models";
 
 import type {
-	RankingsAppStat,
 	RankingsModelMeta,
 	RankingsStats,
 } from "@/components/rankings/rankings-content";
@@ -51,10 +51,6 @@ export const metadata: Metadata = {
 	},
 };
 
-interface PublicApps {
-	apps: RankingsAppStat[];
-}
-
 export default async function RankingsPage() {
 	const knownProviderIds = new Set<string>(
 		providerDefinitions.map((p) => p.id),
@@ -87,9 +83,7 @@ export default async function RankingsPage() {
 		fetchServerData<RankingsStats>("GET", "/public/models/stats", {
 			params: { query: { window: "7d" } },
 		}),
-		fetchServerData<PublicApps>("GET", "/public/apps", {
-			params: { query: { limit: "5" } },
-		}),
+		fetchPublicApps(5),
 	]);
 	const statsFetchedAt = Date.now();
 	const topModels = (stats?.models ?? []).slice(0, 10);

@@ -179,6 +179,9 @@ export default function ImagePageClient({
 	);
 	const [isGenerating, setIsGenerating] = useState(false);
 	const [showTopUp, setShowTopUp] = useState(false);
+	// Mounted on first open and kept mounted, so the Stripe chunk is only
+	// fetched when the dialog is actually used (see credits-display.tsx).
+	const [topUpMounted, setTopUpMounted] = useState(false);
 
 	// Image config state
 	const [imageAspectRatio, setImageAspectRatio] = useState<AspectRatio>("auto");
@@ -963,7 +966,12 @@ export default function ImagePageClient({
 								<Button
 									variant="outline"
 									size="sm"
-									onClick={() => setShowTopUp(true)}
+									onClick={() => {
+										setTopUpMounted(true);
+										setShowTopUp(true);
+									}}
+									onMouseEnter={() => setTopUpMounted(true)}
+									onFocus={() => setTopUpMounted(true)}
 								>
 									Top Up
 								</Button>
@@ -1044,11 +1052,13 @@ export default function ImagePageClient({
 				</div>
 			</div>
 			<AuthDialog open={showAuthDialog} returnUrl={returnUrl} />
-			<TopUpCreditsDialog
-				open={showTopUp}
-				onOpenChange={setShowTopUp}
-				organizationId={selectedOrganization?.id}
-			/>
+			{topUpMounted && (
+				<TopUpCreditsDialog
+					open={showTopUp}
+					onOpenChange={setShowTopUp}
+					organizationId={selectedOrganization?.id}
+				/>
+			)}
 		</SidebarProvider>
 	);
 }

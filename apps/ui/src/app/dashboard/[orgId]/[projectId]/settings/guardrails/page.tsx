@@ -1,5 +1,7 @@
 import { GuardrailsSettings } from "@/components/guardrails/guardrails-settings";
 
+import { listDecisionModels } from "@llmgateway/models";
+
 export default async function ProjectGuardrailsPage({
 	params,
 }: {
@@ -17,6 +19,9 @@ export default async function ProjectGuardrailsPage({
 				</div>
 				<GuardrailsSettings
 					scope={{ kind: "project", organizationId: orgId, projectId }}
+					// Resolved on the server so the catalogue stays out of the
+					// client bundle; the picker only needs id/name pairs.
+					decisionModels={listDecisionModels()}
 				/>
 			</div>
 		</div>

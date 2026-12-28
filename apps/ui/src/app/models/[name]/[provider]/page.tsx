@@ -27,10 +27,7 @@ import { Navbar } from "@/components/landing/navbar";
 import { adaptModel } from "@/components/models/adapt-model";
 import { CopyModelName } from "@/components/models/copy-model-name";
 import { DetailProviderCards } from "@/components/models/detail-provider-cards";
-import {
-	GlobalDiscountBanner,
-	type DiscountData,
-} from "@/components/models/global-discount-banner";
+import { GlobalDiscountBanner } from "@/components/models/global-discount-banner";
 import { MediaPricingSection } from "@/components/models/media-pricing-section";
 import {
 	ModelCtaButton,
@@ -49,7 +46,7 @@ import {
 	discountFraction,
 	findEffectiveProviderDiscount,
 } from "@/lib/discount";
-import { fetchProviders } from "@/lib/fetch-models";
+import { fetchModelDiscounts, fetchProviders } from "@/lib/fetch-models";
 import {
 	buildMediaPricing,
 	buildMediaPricingNotes,
@@ -97,13 +94,12 @@ export default async function ModelProviderPage({ params }: PageProps) {
 	const canonicalName = getVirtualModelTarget(decodedName)?.id ?? decodedName;
 	const decodedProvider = decodeRouteParam(provider);
 
-	// fetchServerData resolves to null on failure, including after an early 404.
+	// Both resolve instead of throwing on failure: fetchModelDiscounts to [],
+	// fetchServerData to null, including after an early 404.
 	const modelDataPromise = Promise.all([
-		fetchServerData<{ discounts: DiscountData[] }>(
-			"GET",
-			"/public/discounts/model/{modelId}",
-			{ params: { path: { modelId: canonicalName } } },
-		),
+		// Cached per-model fetcher (60s revalidate), shared with the model page,
+		// instead of an uncached per-view request.
+		fetchModelDiscounts(canonicalName),
 		fetchServerData<ModelRatingsData>("GET", "/public/model-ratings", {
 			params: { query: { modelId: canonicalName } },
 		}),
@@ -137,9 +133,7 @@ export default async function ModelProviderPage({ params }: PageProps) {
 	const providerInfo = await providerInfoPromise;
 	const trainingNote = getOwnKeyTrainingNote(providerInfo);
 	const [discountData, ratingsData] = await modelDataPromise;
-	const discounts = takesDiscounts(modelDef.output)
-		? (discountData?.discounts ?? [])
-		: [];
+	const discounts = takesDiscounts(modelDef.output) ? discountData : [];
 	// A provider whose mappings are all deactivated still renders this page, but
 	// nothing can be routed to it — so it must not advertise a discounted price.
 	const hasRoutableMapping = providerMappings.some(

@@ -8,7 +8,7 @@ import { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 
-import { useUser } from "@/hooks/useUser";
+import { useSessionStatus, useUser } from "@/hooks/useUser";
 import { useAuth } from "@/lib/auth-client";
 import { getAuthErrorMessage } from "@/lib/auth-errors";
 import { getAuthRedirect, isCliAuthRedirect } from "@/lib/auth-redirect";
@@ -52,10 +52,14 @@ export default function Sso() {
 
 	const defaultEmail = searchParams.get("email") ?? "";
 
+	// Gated like login/signup so anonymous visitors don't hit /user/me's 401.
+	const { isAuthenticated } = useSessionStatus();
+
 	useUser({
 		redirectTo: reauthenticate ? undefined : redirectTarget,
 		redirectWhen: "authenticated",
 		checkOnboarding: !isCliAuthRedirect(redirectTarget),
+		enabled: isAuthenticated,
 	});
 
 	useEffect(() => {

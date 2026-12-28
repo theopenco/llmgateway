@@ -5,8 +5,6 @@ import { RotateCcw, Save } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
-import { useTeamMembers } from "@/hooks/useTeam";
-import { useUser } from "@/hooks/useUser";
 import { Badge } from "@/lib/components/badge";
 import { Button } from "@/lib/components/button";
 import {
@@ -323,10 +321,9 @@ export function RoutingConfigClient({
 	const queryClient = useQueryClient();
 	const fetchClient = useFetchClient();
 	const { selectedOrganization } = useDashboardNavigation();
-	const { user } = useUser();
-	const { data: teamData } = useTeamMembers(selectedOrganization?.id ?? "");
-
-	const role = teamData?.members.find((m) => m.userId === user?.id)?.role;
+	// The caller's own org role, already populated by GET /orgs. Fetching the
+	// whole team list for it held both config queries behind that request.
+	const role = selectedOrganization?.role;
 	const canManage =
 		hasEnterpriseFeature(selectedOrganization, "advanced_routing") &&
 		canManageProject(role);
@@ -347,8 +344,7 @@ export function RoutingConfigClient({
 		"/routing-config/config/{projectId}",
 		{ params: { path: { projectId } } },
 		// Another admin may have changed the policy since the cache was filled,
-		// so entering the editor always revalidates before the form is seeded —
-		// including when the query only becomes enabled after team data loads.
+		// so entering the editor always revalidates before the form is seeded.
 		{ enabled: canManage, refetchOnMount: "always", staleTime: 0 },
 	);
 	const configQueryKey = api.queryOptions(

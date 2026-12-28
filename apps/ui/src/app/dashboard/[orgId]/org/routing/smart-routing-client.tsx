@@ -5,8 +5,6 @@ import { useParams } from "next/navigation";
 
 import { SmartRoutingSettings } from "@/components/settings/smart-routing-settings";
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
-import { useTeamMembers } from "@/hooks/useTeam";
-import { useUser } from "@/hooks/useUser";
 import { Button } from "@/lib/components/button";
 import {
 	Card,
@@ -28,9 +26,6 @@ export function SmartRoutingClient() {
 	const params = useParams();
 	const organizationId = params.orgId as string;
 	const { selectedOrganization } = useDashboardNavigation();
-	const { user } = useUser();
-	const { data: teamData, isLoading: isLoadingTeam } =
-		useTeamMembers(organizationId);
 	const queryClient = useQueryClient();
 
 	const api = useApi();
@@ -41,10 +36,9 @@ export function SmartRoutingClient() {
 		},
 	});
 
-	const role = teamData?.members.find(
-		(member) => member.userId === user?.id,
-	)?.role;
-	const isAdmin = isOrganizationAdmin(role);
+	// The caller's own org role, already populated by GET /orgs. Fetching the
+	// whole team list for it blocked the page behind that request.
+	const isAdmin = isOrganizationAdmin(selectedOrganization?.role);
 	const savedConfig =
 		(selectedOrganization?.smartRoutingConfig as SmartRoutingConfig | null) ??
 		null;
@@ -70,7 +64,7 @@ export function SmartRoutingClient() {
 		}
 	};
 
-	if (isLoadingTeam) {
+	if (!selectedOrganization) {
 		return (
 			<div className="flex items-center justify-center py-12">
 				<div className="animate-spin h-8 w-8 border-4 border-primary border-t-transparent rounded-full" />

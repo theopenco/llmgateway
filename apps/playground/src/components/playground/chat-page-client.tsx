@@ -592,7 +592,8 @@ function useLoungeChat({
 		}
 	}, [end, panel, isShown]);
 	const busy = syncInput ? active.size > 0 : active.has(panel);
-	const chat = useChat({ chat: session.chat });
+	// Batch stream chunks: unthrottled, every chunk re-renders the page.
+	const chat = useChat({ chat: session.chat, throttle: 50 });
 
 	// The session outlives this component, so it reports to whichever render
 	// showed it last.
@@ -806,6 +807,9 @@ export default function ChatPageClient({
 		userMessage: { id: string; parts: UIMessage["parts"] };
 	}>();
 	const [showTopUp, setShowTopUp] = useState(false);
+	// Mounted on first open and kept mounted, so the Stripe chunk is only
+	// fetched when the dialog is actually used (see credits-display.tsx).
+	const [topUpMounted, setTopUpMounted] = useState(false);
 	const [isTemporaryChat, setIsTemporaryChat] = useState(false);
 	// A model the chat cannot serve, offered in the studio that can.
 	const [pendingStudio, setPendingStudio] = useState<{
@@ -1814,6 +1818,7 @@ export default function ChatPageClient({
 				isOrganizationAdmin(billingOrganization?.role) &&
 				Number(billingOrganization?.credits) <= 0
 			) {
+				setTopUpMounted(true);
 				setShowTopUp(true);
 				return false;
 			}
@@ -3049,11 +3054,13 @@ export default function ChatPageClient({
 					</section>
 				</main>
 			</div>
-			<TopUpCreditsDialog
-				open={showTopUp}
-				onOpenChange={setShowTopUp}
-				organizationId={selectedOrganization?.id ?? chatOrg?.id}
-			/>
+			{topUpMounted && (
+				<TopUpCreditsDialog
+					open={showTopUp}
+					onOpenChange={setShowTopUp}
+					organizationId={selectedOrganization?.id ?? chatOrg?.id}
+				/>
+			)}
 			<AuthDialog open={showAuthDialog} returnUrl={returnUrl} />
 			<Dialog
 				open={pendingStudio !== null}
