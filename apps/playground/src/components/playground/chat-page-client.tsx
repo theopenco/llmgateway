@@ -1543,12 +1543,10 @@ export default function ChatPageClient({
 		}
 
 		const last = currentChatData.messages.at(-1);
+		const savedModel = getSelectedModelInfo(models, currentChatData.chat.model);
 		setOcrPrompt(
 			last?.role === "user" &&
-				getSelectedModelInfo(
-					models,
-					currentChatData.chat.model,
-				)?.def.output?.includes("ocr")
+				(last.metadata?.ocr === true || savedModel?.def.output?.includes("ocr"))
 				? { id: last.id }
 				: undefined,
 		);
@@ -1900,6 +1898,7 @@ export default function ChatPageClient({
 					params: { path: { id: chatId } },
 					body: {
 						role: "user",
+						...(isOcrModel ? { metadata: { ocr: true } } : {}),
 						...(content.trim() ? { content } : {}),
 						...(images?.length ? { images: JSON.stringify(images) } : {}),
 						...(audio?.length ? { audios: JSON.stringify(audio) } : {}),

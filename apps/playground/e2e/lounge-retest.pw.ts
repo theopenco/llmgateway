@@ -1838,6 +1838,15 @@ test("a saved unanswered OCR upload can be forked without retrying as chat", asy
 	await page.locator('[data-model="auto"]').click();
 	await expect(page.getByRole("combobox").first()).toContainText("Auto Route");
 	await expect(retry).toHaveCount(0);
+	const copy = new URL(page.url()).searchParams.get("id");
+	const staleSettings = await page.request.patch(`${api}/chats/${copy}`, {
+		data: { model: "auto" },
+	});
+	expect(staleSettings.ok()).toBe(true);
+	await page.reload();
+	await expect(log.getByText("note.pdf")).toBeVisible();
+	await expect(page.getByRole("combobox").first()).toContainText("Auto Route");
+	await expect(retry).toHaveCount(0);
 	await expect(log.getByRole("button", { name: "Edit and retry" })).toHaveCount(
 		0,
 	);
