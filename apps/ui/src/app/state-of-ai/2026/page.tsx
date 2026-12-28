@@ -28,6 +28,7 @@ const title = "The State of AI Usage in 2026";
 const description =
 	"AI usage in 2026 from a year of production traffic on LLM Gateway: open-weight share, lab share, hosting, coding agents and caching, in interactive charts.";
 const published = "2026-12-09";
+const updated = "2026-12-28";
 const url = "https://llmgateway.io/state-of-ai/2026";
 const image = "https://llmgateway.io/blog/state-of-ai-usage-2026.png";
 
@@ -40,6 +41,7 @@ export const metadata: Metadata = {
 		description,
 		type: "article",
 		publishedTime: published,
+		modifiedTime: updated,
 		url,
 	},
 	twitter: { card: "summary_large_image", title, description },
@@ -55,6 +57,7 @@ const LIME = { light: "#65a30d", dark: "#a3e635" };
 const SLATE = { light: "#94a3b8", dark: "#64748b" };
 
 const first = STATE_OF_AI_2026[0];
+const previous = STATE_OF_AI_2026[STATE_OF_AI_2026.length - 2];
 const last = STATE_OF_AI_2026[STATE_OF_AI_2026.length - 1];
 const round = (value: number) => Math.round(value);
 
@@ -98,19 +101,18 @@ const chapters: Chapter[] = [
 	{
 		id: "growth",
 		heading: "Tokens grew faster than requests",
-		stat: `${round(last.tokenIndex)}x`,
-		statLabel: "monthly tokens vs December 2025",
+		stat: `${last.tokenIndex}x`,
+		statLabel: "tokens through December 27 vs all of December 2025",
 		body: (
 			<>
 				<p>
-					Monthly token volume in November was {round(last.tokenIndex)} times
-					what it was last December. Requests grew {round(last.requestIndex)}{" "}
-					times.
+					In the first 27 days of December, token volume reached{" "}
+					{last.tokenIndex} times the December 2025 total. Requests reached{" "}
+					{last.requestIndex} times that month’s total.
 				</p>
 				<p>
-					The gap between the two lines is the story of the year: requests did
-					not only become more frequent, they became much larger, because more
-					of them carry a full agent context.
+					Dividing the two indices tells us how much a typical call changed: the
+					average request carried almost three times as many tokens.
 				</p>
 			</>
 		),
@@ -135,7 +137,7 @@ const chapters: Chapter[] = [
 				},
 			],
 		},
-		note: "Indexed to December 2025 = 1.",
+		note: "December 2025 = 1. *December 2026 includes 27 days, with no projection.",
 	},
 	{
 		id: "open-weight",
@@ -145,14 +147,13 @@ const chapters: Chapter[] = [
 		body: (
 			<>
 				<p>
-					Open-weight models passed half of all tokens in June and ended
-					November at {round(last.openTokens)}%. Counted by requests, the same
-					models reached {round(last.openRequests)}%.
+					Open-weight models passed half of classified tokens in June. In the
+					first 27 days of December, they handled {round(last.openTokens)}% of
+					tokens on just {round(last.openRequests)}% of classified requests.
 				</p>
 				<p>
-					They are used for long-running, context-heavy loops where the price
-					per token decides whether a workload is affordable. Short, one-off
-					calls still go mostly to proprietary models.
+					The average open-weight request carried about eight times as many
+					tokens as the average proprietary request.
 				</p>
 			</>
 		),
@@ -187,15 +188,16 @@ const chapters: Chapter[] = [
 			<>
 				<p>
 					In December 2025, three US frontier labs accounted for{" "}
-					{round(first.frontierTokens)}% of tokens, almost all of it Google. By
-					November their combined token share was {round(last.frontierTokens)}
-					%, and DeepSeek led every month from May.
+					{round(first.frontierTokens)}% of classified tokens, almost all of
+					them Google’s. Their combined share fell to{" "}
+					{round(last.frontierTokens)}% in December 2026 through the 27th.
 				</p>
 				<p>
-					Switch the chart to requests and the picture changes: OpenAI is the
-					largest single lab. Token share shows who carries the bulk workloads.
-					Request share shows who gets called when the answer matters more than
-					the cost.
+					Switch the chart to requests. DeepSeek accounted for{" "}
+					{round(last.deepseekTokens)}% of tokens but{" "}
+					{round(last.deepseekRequests)}% of calls. Google had{" "}
+					{round(last.googleTokens)}% of tokens and {round(last.googleRequests)}
+					% of calls.
 				</p>
 			</>
 		),
@@ -226,9 +228,8 @@ const chapters: Chapter[] = [
 				<p>
 					Open weights mean anyone with GPUs can serve the model. In December
 					2025 the model creator&apos;s own API served {round(first.creatorApi)}
-					% of open-weight tokens. In November, independent inference providers
-					served {round(last.independentHosts)}
-					%.
+					% of open-weight tokens. From December 1 to 27, 2026, independent
+					providers served {round(last.independentHosts)}%.
 				</p>
 				<p>
 					The second view covers open-weight models from Chinese labs, by where
@@ -265,7 +266,7 @@ const chapters: Chapter[] = [
 						{ key: "hostUs", label: "US-headquartered", ...SKY },
 						{
 							key: "hostAirside",
-							label: "Airside-listed, not classified",
+							label: "Airside / unclassified",
 							...VIOLET,
 						},
 						{ key: "hostElsewhere", label: "Elsewhere", ...SLATE },
@@ -276,20 +277,20 @@ const chapters: Chapter[] = [
 	},
 	{
 		id: "agents",
-		heading: "Coding agents send most of the tokens",
+		heading: "Coding agents make larger requests",
 		stat: `${round(last.agentTokens)}%`,
 		statLabel: `of tokens from ${round(last.agentRequests)}% of requests`,
 		body: (
 			<>
 				<p>
-					Counting only clients that identify themselves as coding agents, they
-					sent {round(last.agentTokens)}% of tokens in November from{" "}
-					{round(last.agentRequests)}% of requests. A year ago they were close
-					to zero on both.
+					Identified coding agents accounted for {round(last.agentTokens)}% of
+					tokens from {round(last.agentRequests)}% of requests in December
+					through the 27th. Their token share fell from{" "}
+					{round(previous.agentTokens)}% in November.
 				</p>
 				<p>
-					This is a floor. Many agents run through general-purpose SDKs and send
-					no source at all.
+					That doesn’t tell us how many teams use agents. Many agents run
+					through general-purpose SDKs and send no source at all.
 				</p>
 			</>
 		),
@@ -329,10 +330,10 @@ const chapters: Chapter[] = [
 					{round(first.cachedInput)}% of input to {round(last.cachedInput)}%.
 				</p>
 				<p>
-					Models also read far more than they write: about{" "}
-					{round(last.inputPerOutput)} input tokens for every output token in
-					November, up from {round(first.inputPerOutput)}. Input and
-					cached-input prices now drive a production bill.
+					Models read about {round(last.inputPerOutput)} input tokens for every
+					output token in December through the 27th, up from{" "}
+					{round(first.inputPerOutput)} a year earlier. Compare both the input
+					and cache read rates when pricing a workload.
 				</p>
 			</>
 		),
@@ -369,17 +370,19 @@ const chapters: Chapter[] = [
 		id: "turnover",
 		heading: "Production runs on models under 90 days old",
 		stat: `${round(last.freshTokens)}%`,
-		statLabel: "of November tokens on models released in the previous 90 days",
+		statLabel:
+			"of classified tokens on models under 90 days old through December 27",
 		body: (
 			<>
 				<p>
-					Teams are not standardizing on a model and leaving it in place. When a
-					lab ships a successor, traffic moves within weeks.
+					In November, {round(previous.freshTokens)}% of classified tokens went
+					to models less than 90 days old. That share fell to{" "}
+					{round(last.freshTokens)}% in December, still more than two thirds.
 				</p>
 				<p>
-					Keep the model a configuration value, not a code dependency. The one
-					you ship with this quarter is unlikely to be the one you run next
-					quarter.
+					A model can cross the 90-day mark without anyone switching models.
+					This chart measures the age of the models in use, not how often a team
+					migrates.
 				</p>
 			</>
 		),
@@ -409,28 +412,28 @@ const chapters: Chapter[] = [
 const faqs = [
 	{
 		question: "What share of AI usage is open-weight in 2026?",
-		answer: `On LLM Gateway, open-weight models served ${round(last.openTokens)}% of tokens in November 2026, up from ${round(first.openTokens)}% in December 2025. By requests they handled ${round(last.openRequests)}%, because they are used for long, high-volume agent workloads while proprietary models still answer most individual calls.`,
+		answer: `On LLM Gateway, open-weight models served ${round(last.openTokens)}% of classified tokens and ${round(last.openRequests)}% of classified requests from December 1 to 27, 2026. Their token share was ${round(first.openTokens)}% in December 2025.`,
 	},
 	{
 		question: "Which AI labs are used most in production?",
-		answer: `It depends on the measure. By tokens, DeepSeek led every month from May 2026 and reached ${round(last.deepseekTokens)}% in November. By requests, Anthropic, Google and OpenAI together handled ${round(last.frontierRequests)}% of calls in November, with OpenAI the largest single lab at ${round(last.openaiRequests)}%.`,
+		answer: `DeepSeek accounted for ${round(last.deepseekTokens)}% of classified tokens from December 1 to 27. By requests, Anthropic, Google and OpenAI together accounted for ${round(last.frontierRequests)}% of classified calls.`,
 	},
 	{
 		question: "How much AI traffic comes from coding agents?",
-		answer: `Clients that identify themselves as coding agents sent ${round(last.agentTokens)}% of tokens on LLM Gateway in November 2026 from ${round(last.agentRequests)}% of requests. That is a floor, since many agents run through generic SDKs and do not identify themselves.`,
+		answer: `Clients that identify themselves as coding agents sent ${round(last.agentTokens)}% of tokens on LLM Gateway from December 1 to 27, 2026, on ${round(last.agentRequests)}% of requests. That is a floor, since many agents run through generic SDKs and do not identify themselves.`,
 	},
 	{
 		question: "How much of an LLM prompt is cached in production?",
-		answer: `In November 2026, ${round(last.cachedInput)}% of input tokens on LLM Gateway were cache reads, up from ${round(first.cachedInput)}% in December 2025. Agents re-send the same instructions, tools and context on every step, so most of the input repeats.`,
+		answer: `From December 1 to 27, 2026, ${round(last.cachedInput)}% of input tokens on LLM Gateway were cache reads, up from ${round(first.cachedInput)}% in December 2025. Agents re-send the same instructions, tools and context on every step, so most of the input repeats.`,
 	},
 	{
 		question: "Who hosts open-weight models?",
-		answer: `Mostly independent inference providers. They served ${round(last.independentHosts)}% of open-weight tokens on LLM Gateway in November 2026, up from ${round(first.independentHosts)}% in December 2025, when the model creator's own API served almost all of them.`,
+		answer: `Mostly independent inference providers. They served ${round(last.independentHosts)}% of open-weight tokens on LLM Gateway from December 1 to 27, 2026, up from ${round(first.independentHosts)}% in December 2025, when the model creator's own API served almost all of them.`,
 	},
 	{
 		question: "Where does this data come from?",
 		answer:
-			"From aggregated request metadata on LLM Gateway between December 2025 and November 2026: model, provider, token counts and the client's self-reported source. No prompt or response content is used, and all figures are shares, ratios or indexed growth, not absolute volumes.",
+			"From aggregated request metadata on LLM Gateway from December 1, 2025 through December 27, 2026: model, provider, token counts and the client's self-reported source. No prompt or response content is used, and all figures are shares, ratios or indexed growth, not absolute volumes.",
 	},
 ];
 
@@ -442,7 +445,7 @@ const findings = [
 	},
 	{
 		value: `${round(last.frontierRequests)}%`,
-		label: "Requests still answered by the three US frontier labs",
+		label: "Classified requests answered by the three US frontier labs",
 		href: "#labs",
 	},
 	{
@@ -489,7 +492,7 @@ export default function StateOfAi2026Page() {
 			description,
 			image,
 			datePublished: published,
-			dateModified: published,
+			dateModified: updated,
 			mainEntityOfPage: url,
 			author: {
 				"@type": "Organization",
@@ -509,7 +512,8 @@ export default function StateOfAi2026Page() {
 			description,
 			url,
 			license: "https://llmgateway.io/legal/terms",
-			temporalCoverage: "2025-12-01/2026-11-30",
+			temporalCoverage: "2025-12-01/2026-12-27",
+			dateModified: updated,
 			datePublished: published,
 			isAccessibleForFree: true,
 			measurementTechnique:
@@ -535,23 +539,23 @@ export default function StateOfAi2026Page() {
 					/>
 					<div className="container relative mx-auto px-4 pt-6 pb-12 md:pb-16">
 						<p className="font-mono text-xs uppercase tracking-[0.2em] text-muted-foreground">
-							LLM Gateway production index · Dec 2025 to Nov 2026
+							LLM Gateway production index · Dec 1, 2025 to Dec 27, 2026
 						</p>
 						<h1 className="mt-5 max-w-4xl font-display text-4xl font-bold tracking-tight text-balance md:text-7xl">
 							The State of AI Usage in{" "}
 							<span className="text-sky-600 dark:text-sky-400">2026</span>
 						</h1>
 						<p className="mt-6 max-w-2xl text-lg text-muted-foreground md:text-xl">
-							In 2026, open-weight models went from {round(first.openTokens)}%
-							to {round(last.openTokens)}% of tokens routed through LLM Gateway,
-							while Anthropic, Google and OpenAI still answered{" "}
-							{round(last.frontierRequests)}% of requests. Coding agents now
-							send most of the tokens, and {round(last.cachedInput)}% of input
-							tokens are cache reads.
+							Open-weight models handled {round(last.openTokens)}% of classified
+							tokens but only {round(last.openRequests)}% of classified requests
+							in December. Across all traffic, {round(last.cachedInput)}% of
+							input tokens were cache reads.
 						</p>
 						<p className="mt-4 text-sm text-muted-foreground">
-							Published <time dateTime={published}>December 9, 2026</time> by
-							LLM Gateway. Prefer prose?{" "}
+							Published <time dateTime={published}>December 9</time> by LLM
+							Gateway. Updated <time dateTime={updated}>December 28, 2026</time>
+							. The final point (*) covers December 1 to 27 UTC, the last
+							complete days available.{" "}
 							<Link
 								href="/blog/state-of-ai-usage-2026"
 								className="whitespace-nowrap font-medium text-foreground underline underline-offset-4"
@@ -704,7 +708,7 @@ export default function StateOfAi2026Page() {
 								{[
 									[
 										"Source",
-										"Aggregated request metadata on LLM Gateway from December 1, 2025 to November 30, 2026: model, provider, token counts and the client's self-reported source. No prompt or response content was read.",
+										"Aggregated request metadata on LLM Gateway from December 1, 2025 through December 27, 2026 UTC. December 2026 (*) is partial. No prompt or response content was read.",
 									],
 									[
 										"What is shown",
@@ -712,7 +716,11 @@ export default function StateOfAi2026Page() {
 									],
 									[
 										"Open-weight",
-										"A model counts as open-weight when its creator publishes the weights for download, the same flag as the filter on the rankings page. Hosted speed tiers of an open model count as proprietary. Models outside the catalogue, about 3% of tokens, are excluded from lab and open-weight shares.",
+										"We use the same downloadable-weights flag as the rankings page. Hosted speed tiers of an open model count as proprietary.",
+									],
+									[
+										"Coverage",
+										"Model, lab, hosting and age charts use only traffic matched to the catalogue. We matched 94.5% of tokens and 71% of requests in December through the 27th, compared with 95.7% and 97.3% in November. The change in coverage can move request shares. Growth, coding agents and caching use all traffic.",
 									],
 									[
 										"Coding agents",
@@ -735,7 +743,7 @@ export default function StateOfAi2026Page() {
 								))}
 							</dl>
 							<CiteThis
-								citation={`LLM Gateway, "${title}", data from December 2025 to November 2026. ${url}`}
+								citation={`LLM Gateway, "${title}", data from December 1, 2025 through December 27, 2026. ${url}`}
 							/>
 							<p className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
 								<Link
