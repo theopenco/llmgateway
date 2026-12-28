@@ -148,6 +148,41 @@ const TALKS = {
 	everything: [user("Hi.", W, C, N, P)],
 	"on-empty-answer": [HELLO, assistant("", C), user("Go on.", N)],
 	"on-first-empty": [assistant("", C), HELLO],
+	"half-arguments": [
+		HELLO,
+		{
+			role: "assistant",
+			content: null,
+			tool_calls: [
+				{
+					id: "call_1",
+					type: "function",
+					function: {
+						name: W,
+						arguments: '{"city":"\\ud800","more":["\\ude00 \\ud83d\\ude00"]}',
+					},
+				},
+			],
+		},
+		{ role: "user", content: [] },
+		result(1, "Sunny.", C),
+		HELLO,
+	],
+	"half-characters": [
+		user("Half \ud83d", C),
+		calls([1, W]),
+		result(1, "\ude00"),
+	],
+	"marked-result": [
+		HELLO,
+		assistant("", C),
+		calls([1, W]),
+		{
+			...result(1, "Sunny."),
+			tool_result_cache_control: { type: "ephemeral" },
+		},
+		HELLO,
+	],
 	pictures: [
 		HELLO,
 		calls([1, W]),
@@ -211,6 +246,17 @@ for (const [wire, model] of Object.entries(WIRES)) {
 		{ model, messages: TALKS["on-user"], tools: ALL },
 		{ headers: {} },
 	);
+}
+for (const name of [
+	...["on-result", "on-first-empty", "on-empty-answer", "marked-result"],
+]) {
+	for (const model of ["acme/m", "markers/m"]) {
+		both(
+			`loads/custom/${name}/${model}`,
+			{ model, messages: TALKS[name], tools: ALL },
+			{ env: "openai", tenant: "custom_own" },
+		);
+	}
 }
 const LOADS = { messages: TALKS["on-result"], tools: ALL };
 
@@ -635,6 +681,9 @@ for (const [name, models, upstream] of [
 	],
 	["gemini-first", [`google-ai-studio/${GEMINI}`, GPT], [fail(500)]],
 	["broken-off", [`google-ai-studio/${GEMINI}`, GPT], [halt({}, 0)]],
+	["empty", [`google-ai-studio/${GEMINI}`, GPT], [reply("")]],
+	["empty-once", [GEMINI, GPT], [reply("")]],
+	["torn", [`google-ai-studio/${GEMINI}`, GPT], [reply("{")]],
 ]) {
 	both(
 		`loads/chain/${name}`,
