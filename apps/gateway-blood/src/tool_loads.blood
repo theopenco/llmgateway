@@ -106,7 +106,7 @@ pub fn either(placed: Option<str>, usual: str) -> view str from { placed, usual 
     usual
 }
 
-/// Appends the messages that stay, those that are left of them without Anthropic's own fields unless `keeps_native`.
+/// Appends the messages that stay, without Anthropic's own blocks unless it `keeps_native` ones.
 pub fn push(mut out: std.bytes.Bytes, messages: std.json.DocNode, fates: [Fate], keeps_native: bool, filter: Option<Filter>) {
     // The names each message adds in the end.
     let added: Vec<Vec<str>> = []
@@ -148,7 +148,7 @@ priv fn push_message(mut out: std.bytes.Bytes, message: std.json.DocNode, names:
     let first = true
     let fields = message.fields()
     while fields.next(message) is .Some(field) {
-        if field.key_eq(LOADS) || (!keeps_native && (field.key_eq("anthropic_native_blocks") || field.key_eq("tool_result_cache_control"))) { continue }
+        if field.key_eq(LOADS) || (!keeps_native && field.key_eq("anthropic_native_blocks")) { continue }
         gateway.completion.push_key(mut out, field.key(), mut first)
         out.push_bytes(field.value.raw_bytes())
     }
