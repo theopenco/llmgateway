@@ -41,6 +41,13 @@ const differing = [];
 let turn = 0;
 for (const { id, providers: exported } of catalogue.models) {
 	const model = models.find((found) => found.id === id);
+	// No chat of the organization that asks here gets to these.
+	if (
+		model.enterpriseOnly ||
+		model.providers.some((it) => it.realtime || it.realtimeTranscription)
+	) {
+		continue;
+	}
 	const mappings = expandAllProviderRegions(model.providers);
 	const labels = new Set();
 	for (const [at, found] of exported.entries()) {
@@ -58,6 +65,8 @@ for (const { id, providers: exported } of catalogue.models) {
 		if (
 			!found.native ||
 			found.wire !== "openai" ||
+			// Nobody is let through to these any more.
+			found.deactivatedAtMs <= Date.now() ||
 			!isExact ||
 			labels.has(found.providerId)
 		) {
