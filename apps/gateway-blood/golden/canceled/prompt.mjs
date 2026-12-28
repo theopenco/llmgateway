@@ -130,7 +130,7 @@ const part = () =>
 		() => ({
 			type: "input_audio",
 			input_audio: { data: pick([base64(200), base64(900)]), format: "wav" },
-			cache_control: maybe(2, () => pick(MARKS)),
+			cache_control: maybe(2, () => pick([...MARKS, long(60)])),
 		}),
 		() => ({
 			type: "file",
@@ -180,6 +180,8 @@ const RICH_TOOL = {
 				name: { type: "string", description: "数字" },
 				7: { enum: ["a", 1, null, { b: 2 }] },
 				description: { type: "array", items: { description: "inner" } },
+				cache_control: { type: "string" },
+				prompt_cache_breakpoint: { cache_control: 1 },
 			},
 		},
 	},
@@ -332,6 +334,7 @@ for (let n = 0; n < 210; n++) {
 		[TOOL],
 		[{ ...TOOL, cache_control: MARKS[0] }],
 		[RICH_TOOL, TOOL],
+		[{ ...RICH_TOOL, cache_control: MARKS[0] }],
 	]);
 	const responseFormat = pick(FORMATS);
 	const webSearchTool = pick(SEARCHES);

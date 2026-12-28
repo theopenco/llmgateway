@@ -119,10 +119,12 @@ priv struct Long {
     is_data: bool,
 }
 
+priv fn is_long(value: gateway.value.Value) -> bool { if value is .Text(text) { gateway.halves.len(text) > MOST_INLINE } else { false } }
+
 /// Marks for a cache move on to later messages, so they do not count.
 priv fn is_marker(key: str) -> bool { key is "cache_control" | "tool_result_cache_control" | "prompt_cache_breakpoint" }
 
-/// A copy without marks. With `long` texts that are too long go there and leave their length.
+/// A copy. With `long` it is one without marks, and texts that are too long go there and leave their length.
 priv fn stripped(value: gateway.value.Value, mut long: Option<Vec<Long>>, in_part: bool) -> gateway.value.Value {
     match value {
         .Text(text) => {
@@ -147,7 +149,8 @@ priv fn stripped(value: gateway.value.Value, mut long: Option<Vec<Long>>, in_par
             if indexes.len() > 1 { indexes.sort_by { a, b => a.0.cmp(b.0) } }
             for entry in indexes { copy.push(gateway.value.Field { key: fields[entry.1].key.clone(), value: stripped(fields[entry.1].value, mut long, in_part) }) }
             for field in fields {
-                if is_marker(field.key) || (indexes.len() > 0 && gateway.value.array_index(field.key) is .Some(_)) { continue }
+                if long is .Some(_) && is_marker(field.key) && !is_long(field.value) { continue }
+                if indexes.len() > 0 && gateway.value.array_index(field.key) is .Some(_) { continue }
                 copy.push(gateway.value.Field { key: field.key.clone(), value: stripped(field.value, mut long, in_part) })
             }
             .Object(move copy)
@@ -356,11 +359,28 @@ priv fn read(json: str) -> gateway.value.Value {
     gateway.value.parse_again(json) catch { std.json.Bad { .. } => .Undefined }
 }
 
+/// The tools without the marks they have themselves. In a schema the name of one is a parameter's.
+priv fn tools_json(offered: gateway.value.Value) -> str {
+    let .List(items) = offered else { return "" }
+    if items.is_empty() { return "" }
+    let tools: Vec<gateway.value.Value> = []
+    let no_long: Option<Vec<Long>> = .None
+    for tool in items {
+        match stripped(tool, mut no_long, false) {
+            .Object(fields) => {
+                let own = move fields
+                gateway.value.drop_key(mut own, "cache_control")
+                tools.push(.Object(move own))
+            },
+            other => tools.push(move other),
+        }
+    }
+    gateway.value.to_json(.List(move tools)).into_str_lossy()
+}
+
 /// One boundary for every message. `offered` and `messages` are those of the prompt.
 priv fn boundaries(prompt: Prompt, offered: gateway.value.Value, messages: gateway.value.Value) -> Vec<Boundary> {
-    let no_long: Option<Vec<Long>> = .None
-    let tools: str = ""
-    if offered is .List(items) && items.len() > 0 { tools = gateway.value.to_json(stripped(offered, mut no_long, false)).into_str_lossy() }
+    let tools = tools_json(offered)
     // Plain text is what a provider answers in anyway.
     let format = read(prompt.format)
     if gateway.value.says(format, "type", "text") { format = .Null }
