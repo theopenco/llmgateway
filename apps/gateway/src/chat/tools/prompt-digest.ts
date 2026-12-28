@@ -20,8 +20,16 @@ const MARKER_FIELDS = new Set([
 	"prompt_cache_breakpoint",
 ]);
 
-export const withoutMarkers = (key: string, value: unknown) =>
+const withoutMarkers = (key: string, value: unknown) =>
 	MARKER_FIELDS.has(key) ? undefined : value;
+
+/**
+ * Tools as JSON without their cache markers, which only a tool itself has: in
+ * its schema the name is a parameter's. A replacer would be called for every
+ * value of the schema, which takes many times as long.
+ */
+export const toolsJson = (tools: readonly object[]) =>
+	JSON.stringify(tools.map((tool) => ({ ...tool, cache_control: undefined })));
 
 /** Hands the event loop back once the caller has held it for long enough. */
 export type Pause = () => Promise<void>;
