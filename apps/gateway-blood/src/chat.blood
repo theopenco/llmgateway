@@ -243,6 +243,8 @@ pub struct Chat {
     /// `x-no-fallback`: whether it is `true`, and whether it is there.
     pub no_fallback: bool = false,
     pub no_fallback_header: bool = false,
+    /// `x-google-interactions: true`, for every request that is made of this one.
+    priv wants_interactions: bool = false,
     /// The session the caller names.
     pub session_id: Option<str> = .None,
     // The caller.
@@ -356,6 +358,7 @@ priv struct Heads {
     trace_parent: Option<std.bytes.Span> = .None,
     client_ip: Option<std.bytes.Span> = .None,
     no_fallback: Option<std.bytes.Span> = .None,
+    interactions: Option<std.bytes.Span> = .None,
     no_cache: Option<std.bytes.Span> = .None,
     debug: Option<std.bytes.Span> = .None,
     source: Option<std.bytes.Span> = .None,
@@ -410,6 +413,8 @@ priv fn read_heads(rx: [u8], from: u64, end: u64, client_ip_header: str, is_fold
                 once(mut h.client_ip, span, mut h.is_odd)
             } else if is(name, "x-no-fallback") {
                 once(mut h.no_fallback, span, mut h.is_odd)
+            } else if is(name, "x-google-interactions") {
+                once(mut h.interactions, span, mut h.is_odd)
             } else if session_header(name) is .Some(i) {
                 once(mut h.sessions[i], span, mut h.is_odd)
             } else if is(name, "x-no-cache") {
@@ -487,6 +492,7 @@ priv struct Told {
     title: Option<str> = .None,
     client_ip: Option<str> = .None,
     no_fallback: Option<str> = .None,
+    wants_interactions: bool = false,
     no_cache: bool = false,
     debugs: bool = false,
     /// What the platform's own API shows for the first call of a new account.
@@ -507,6 +513,7 @@ priv fn told_of(rx: [u8], heads: Heads) -> Told {
         title: text_of(rx, if heads.title is .Some(_) { heads.title } else { heads.other_title })
         client_ip: first_hop(text_of(rx, heads.client_ip))
         no_fallback: text_of(rx, heads.no_fallback)
+        wants_interactions: (text_of(rx, heads.interactions) ?? "") == "true"
         no_cache: (text_of(rx, heads.no_cache) ?? "") == "true"
         debugs: (text_of(rx, heads.debug) ?? "") == "true"
         sponsor: text_of(rx, heads.sponsor)
@@ -635,6 +642,7 @@ priv fn take_body(mut c: Chat, body: [u8], is_final: bool = false) needs { gatew
         refuse(mut c, gateway.search.conflict())
         return
     }
+    gateway.choose.note_places(mut c.request, c.wants_interactions)
     // Redis and hashes take U+FFFD for half a character, and Postgres does for the row.
     if c.session_id is .None && c.request.session_id is .Some(id) { c.session_id = .Some(if c.request.has_halves { gateway.halves.joined(id) } else { id.clone() }) }
 }
@@ -684,6 +692,7 @@ pub fn anew(mut c: Chat, now_ms: i64, seed: u64, ip_header: str) -> Chat {
         log_id: std.mem.take(mut c.log_id),
         no_fallback: c.no_fallback,
         no_fallback_header: c.no_fallback_header,
+        wants_interactions: c.wants_interactions,
         session_id: std.mem.take(mut c.session_id),
         headers: std.mem.take(mut c.headers),
         rate: std.mem.take(mut c.rate),
@@ -842,6 +851,7 @@ pub fn begin(mut r: gateway.server.Reactor, f: u64, head: gateway.heads.Head, bo
     }
     let c = Chat { body_at, body_len: head.content_length, chunked: head.chunked, began_ms: r.now_ms, stepped_ms: r.now_ms, is_eu: r.cfg.is_eu }
     c.session_id = std.mem.take(mut told.session_id)
+    c.wants_interactions = told.wants_interactions
     c.codings = std.mem.take(mut told.codings)
     c.is_json = gateway.bodies.is_json_type(told.content_type)
     c.inner = r.conns[conn].inner.clone()
