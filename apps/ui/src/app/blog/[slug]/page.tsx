@@ -10,8 +10,9 @@ import { ContentNextStep } from "@/components/content-next-step";
 import { CopyMarkdownButton } from "@/components/copy-markdown-button";
 import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
+import { JsonLd } from "@/components/seo/json-ld";
 import { blogAuthorSlug } from "@/lib/blog-authors";
-import { serializeJsonLd } from "@/lib/json-ld";
+import { contentSocialCard } from "@/lib/og";
 import { pageTitle } from "@/lib/page-title";
 import { getMarkdownOptions } from "@/lib/utils/markdown";
 import { plainTextFromMarkdown } from "@/lib/utils/plain-text";
@@ -142,29 +143,9 @@ export default async function BlogEntryPage({ params }: BlogEntryPageProps) {
 
 	return (
 		<>
-			<script
-				type="application/ld+json"
-				// eslint-disable-next-line @eslint-react/dom/no-dangerously-set-innerhtml
-				dangerouslySetInnerHTML={{
-					__html: serializeJsonLd(articleSchema),
-				}}
-			/>
-			<script
-				type="application/ld+json"
-				// eslint-disable-next-line @eslint-react/dom/no-dangerously-set-innerhtml
-				dangerouslySetInnerHTML={{
-					__html: serializeJsonLd(breadcrumbSchema),
-				}}
-			/>
-			{faqSchema ? (
-				<script
-					type="application/ld+json"
-					// eslint-disable-next-line @eslint-react/dom/no-dangerously-set-innerhtml
-					dangerouslySetInnerHTML={{
-						__html: serializeJsonLd(faqSchema),
-					}}
-				/>
-			) : null}
+			<JsonLd data={articleSchema} />
+			<JsonLd data={breadcrumbSchema} />
+			{faqSchema ? <JsonLd data={faqSchema} /> : null}
 			<HeroRSC />
 			<div className="min-h-screen bg-white text-black dark:bg-black dark:text-white pt-30">
 				<main className="container mx-auto px-4 py-8">
@@ -319,18 +300,7 @@ export async function generateMetadata({
 		return {};
 	}
 
-	const socialCard = entry.image?.useAsSocialCard
-		? {
-				images: [
-					{
-						url: entry.image.src,
-						alt: entry.image.alt,
-						width: entry.image.width,
-						height: entry.image.height,
-					},
-				],
-			}
-		: {};
+	const socialCard = contentSocialCard(entry);
 
 	return {
 		title: pageTitle(entry.title),

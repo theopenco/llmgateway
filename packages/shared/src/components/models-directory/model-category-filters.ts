@@ -331,6 +331,7 @@ export const CLOSED_SOURCE_MODEL_IDS: ReadonlySet<string> = new Set([
 	"kimi-k3",
 	"kimi-k3.1-pro",
 	"kimi-k3.1-pro-highspeed",
+	"kimi-k3.2-flash",
 ]);
 
 // Labs whose model lines are open-weight-first. Broader than the strict

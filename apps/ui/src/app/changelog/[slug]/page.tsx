@@ -8,7 +8,9 @@ import { ChangelogTags } from "@/components/changelog-tags";
 import { CopyMarkdownButton } from "@/components/copy-markdown-button";
 import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
+import { JsonLd } from "@/components/seo/json-ld";
 import { changelogProducts } from "@/lib/changelog";
+import { contentSocialCard } from "@/lib/og";
 import { pageTitle } from "@/lib/page-title";
 import { getMarkdownOptions } from "@/lib/utils/markdown";
 
@@ -99,20 +101,8 @@ export default async function ChangelogEntryPage({
 
 	return (
 		<>
-			<script
-				type="application/ld+json"
-				// eslint-disable-next-line @eslint-react/dom/no-dangerously-set-innerhtml
-				dangerouslySetInnerHTML={{
-					__html: JSON.stringify(articleSchema).replace(/</g, "\\u003c"),
-				}}
-			/>
-			<script
-				type="application/ld+json"
-				// eslint-disable-next-line @eslint-react/dom/no-dangerously-set-innerhtml
-				dangerouslySetInnerHTML={{
-					__html: JSON.stringify(breadcrumbSchema).replace(/</g, "\\u003c"),
-				}}
-			/>
+			<JsonLd data={articleSchema} />
+			<JsonLd data={breadcrumbSchema} />
 			<HeroRSC />
 
 			<div className="min-h-screen bg-white text-black dark:bg-black dark:text-white pt-30">
@@ -197,17 +187,20 @@ export async function generateMetadata({
 		notFound();
 	}
 
+	const socialCard = contentSocialCard(entry);
 	return {
 		title: pageTitle(`${entry.title} - Changelog`),
 		description: entry.summary ?? "LLM Gateway changelog entry",
 		alternates: { canonical: `/changelog/${entry.slug}` },
 		openGraph: {
+			...socialCard,
 			title: `${entry.title} - Changelog | LLM Gateway`,
 			description: entry.summary ?? "LLM Gateway changelog entry",
 			type: "article",
 			url: `https://llmgateway.io/changelog/${entry.slug}`,
 		},
 		twitter: {
+			...socialCard,
 			card: "summary_large_image",
 			title: `${entry.title} - Changelog | LLM Gateway`,
 			description: entry.summary ?? "LLM Gateway changelog entry",
