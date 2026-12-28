@@ -59,6 +59,8 @@ function environment(): Record<string, string> {
 		}
 	}
 	delete own.PORT;
+	// TypeScript tries no other routes by chance while it is tested.
+	own.EXPLORATION_RATE ??= "0";
 	if (own.GATEWAY_REGION === "eu" && !own.STORAGE_REDIS_HOST) {
 		// Only a gateway that starts asks for the second Redis. Inside the test's process it is the first one.
 		own.STORAGE_REDIS_HOST = own.REDIS_HOST ?? "127.0.0.1";
