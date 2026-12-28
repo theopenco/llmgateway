@@ -3962,11 +3962,7 @@ function ExtraChatPanel({
 					selectedRegion={panelSelectedRegion}
 					onRegionChange={handlePanelRegionChange}
 					onUserMessage={handlePanelUserMessage}
-					forkChat={
-						comparisonChatId && status === "ready"
-							? handleForkComparisonChat
-							: undefined
-					}
+					forkChat={comparisonChatId ? handleForkComparisonChat : undefined}
 					error={panelError ? errorText(panelError) : null}
 					isForkingChat={forkChatMutation.isPending}
 					isLoading={

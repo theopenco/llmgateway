@@ -1860,7 +1860,8 @@ export const ChatUI = ({
 
 	const showSubmittedLoader = status === "submitted" || ocrPending;
 	const extraScrollHeight = showSubmittedLoader ? LOADER_HEIGHT : 0;
-	const forkSavedChat = !isBusy && !isOcr ? forkChat : undefined;
+	const forkSavedChat = isBusy ? undefined : forkChat;
+	const retryPrompt = isOcr ? onOcrRetry : regenerate;
 	const promptError = interrupted ? LOUNGE_STREAM_INTERRUPTED_MESSAGE : error;
 
 	useEffect(() => {
@@ -1894,14 +1895,12 @@ export const ChatUI = ({
 					{promptError || "No reply saved."}
 				</span>
 				<div className="ml-auto flex items-center font-medium">
-					{(interrupted || !isOcr || onOcrRetry) && (
+					{retryPrompt && (
 						<button
 							type="button"
 							className="min-h-10 px-2 underline disabled:opacity-50"
 							disabled={isBusy || isForkingChat}
-							onClick={() =>
-								isOcr && onOcrRetry ? onOcrRetry() : regenerate()
-							}
+							onClick={() => retryPrompt()}
 						>
 							Retry
 						</button>

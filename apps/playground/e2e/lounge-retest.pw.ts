@@ -866,6 +866,9 @@ for (const mode of ["primary", "secondary", "stop"] as const) {
 				hold();
 			} else {
 				await expect(log.getByRole("alert")).toContainText("Retry offline");
+				await expect(
+					log.getByRole("button", { name: "Fork chat" }),
+				).toBeEnabled();
 			}
 			await expect(log.getByText("A sample answer")).toBeVisible();
 			const input = page.getByPlaceholder("Message", { exact: true }).last();
@@ -1794,4 +1797,39 @@ test("an unanswered image chat can be forked and retried after reopening", async
 	expect(messages).toHaveLength(3);
 	expect(messages[0].parts).toEqual(history[0].parts);
 	await expect(log.getByText("A sample answer")).toHaveCount(2);
+});
+
+test("a saved unanswered OCR upload can be forked without retrying as chat", async ({
+	page,
+}) => {
+	await page.route("**/api/ocr", (route) =>
+		route.fulfill({ status: 503, json: { error: "OCR offline" } }),
+	);
+	await page.goto("/?orgId=" + org + "&model=mistral-ocr-latest");
+	await expect(
+		page.getByRole("button", { name: /admin@example\.com/ }),
+	).toBeVisible();
+	await page
+		.locator('input[aria-label="Upload files"]')
+		.first()
+		.setInputFiles({
+			name: "note.pdf",
+			mimeType: "application/pdf",
+			buffer: Buffer.from("%PDF-1.4"),
+		});
+	await expect(page.getByText("note.pdf")).toBeVisible();
+	await page.getByRole("button", { name: "Submit", exact: true }).click();
+	const log = page.getByRole("log");
+	await expect(log.getByRole("alert")).toContainText("OCR offline");
+	await page.reload();
+	const original = new URL(page.url()).searchParams.get("id");
+	await log.getByRole("button", { name: "Fork chat" }).click();
+	await page.waitForURL(
+		(url) =>
+			!!url.searchParams.get("id") && url.searchParams.get("id") !== original,
+	);
+	await expect(log.getByText("note.pdf")).toBeVisible();
+	await expect(
+		log.getByRole("button", { name: "Retry", exact: true }),
+	).toHaveCount(0);
 });
