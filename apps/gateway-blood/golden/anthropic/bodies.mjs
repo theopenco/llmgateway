@@ -213,7 +213,7 @@ for (const entry of chosen) {
 		);
 	}
 }
-// Tools added on the way, where the provider is told of them there.
+// Tools added on the way, where the provider is told of them there. LOADS says how many of those by chance.
 const PROJECTS = [
 	{},
 	{ cacheTtl: "1h" },
@@ -227,7 +227,7 @@ for (const provider of ["anthropic", "azure-anthropic"]) {
 	);
 	const some = [
 		...loads,
-		...Array.from({ length: 40 }, (_, index) => [
+		...Array.from({ length: Number(process.env.LOADS ?? 40) }, (_, index) => [
 			`random loads ${index}`,
 			randomLoads(5000 + index, provider),
 			PROJECTS[index % PROJECTS.length],
