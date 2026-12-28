@@ -86,8 +86,10 @@ pub struct Stream {
     pub healing: Option<gateway.heal.Healing> = .None,
     /// Why the stream was refused or failed.
     pub fault: Option<gateway.completion.Fault> = .None,
-    /// What V8 says where TypeScript throws, and the events it was reading then.
+    /// What V8 says where TypeScript throws, the kind of error and its `code`, and the events it was reading then.
     pub thrown: str = "",
+    pub thrown_name: str = "TypeError",
+    pub thrown_code: str = "",
     pub thrown_over: str = "",
     /// Why the bytes could not be unpacked, if that is what ended the stream.
     pub undecodable: str = "",
@@ -352,6 +354,24 @@ pub fn Stream.meets_error(s: Stream, chunk: [u8]) -> bool {
 /// `[DONE]` never came.
 pub fn end(mut s: Stream, mut out: std.bytes.Bytes) -> Progress {
     advance(mut s, b"", true, mut out)
+}
+
+/// What the provider sent could not be translated into events: TypeScript throws while it reads on.
+pub fn throw(mut s: Stream, name: str, message: str, code: str) -> Progress {
+    if s.over { return .More }
+    s.over = true
+    if s.is_held() {
+        s.rejection = .Some(gateway.retry.broken_opening(message))
+        s.fault = .Some(.Error)
+        return .Rejected
+    }
+    s.thrown = message.clone()
+    s.thrown_name = name.clone()
+    s.thrown_code = code.clone()
+    s.thrown_over = std.text.from_utf8_lossy(s.pending.view_of()[..prefix_len(s.pending, 5000)])
+    s.fault = .Some(.Thrown)
+    close_texts(mut s)
+    .Failed
 }
 
 priv fn advance(mut s: Stream, chunk: [u8], at_end: bool, mut out: std.bytes.Bytes) -> Progress {

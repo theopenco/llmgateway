@@ -1,0 +1,118 @@
+/// Golden cases recorded from the TypeScript by `golden/interactions/generate.mjs`.
+namespace gateway.interactions_answer
+
+const GOLDEN: str = "testdata/interactions.json"
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { std.NotFound } {
+    let .Some(value) = node.get(key) else { fail std.NotFound {} }
+    value
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> str { if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" } }
+
+/// What a converter made of an answer: what it wrote, and how it ended.
+priv struct Outcome {
+    text: str,
+    error: str = "",
+}
+
+priv fn words(broken: Broken) -> str { "${broken.name} ${broken.code}: ${broken.message}" }
+
+/// Gives an answer to a converter in pieces that end at `cuts`.
+priv fn played(content_type: str, most: u64, body: [u8], cuts: Vec<u64>) -> Outcome {
+    let c = Converter.for_type(content_type, "ID", most)
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for cut in cuts {
+        let fed = try feed(mut c, body[from..cut], mut out)
+        if fed is .Err(broken) { return Outcome { text: std.text.from_utf8_lossy(out), error: words(broken) } }
+        from = cut
+    }
+    let fed = try feed(mut c, body[from..], mut out)
+    if fed is .Err(broken) { return Outcome { text: std.text.from_utf8_lossy(out), error: words(broken) } }
+    let ended = try end(mut c, mut out)
+    if ended is .Err(broken) { return Outcome { text: std.text.from_utf8_lossy(out), error: words(broken) } }
+    Outcome { text: std.text.from_utf8_lossy(out) }
+}
+
+priv fn wanted_error(item: std.json.DocNode) -> str {
+    let .Some(error) = item.get("error") else { return "" }
+    "${text(error, "name")} ${text(error, "code")}: ${text(error, "message")}"
+}
+
+test "whole answers are translated" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let wholes = field(doc.root(), "wholes")?
+        assert wholes.len() >= 250
+        let items = wholes.elems()
+        while items.next(wholes) is .Some(item) {
+            let json = text(item, "body")
+            let half = json.len() / 2
+            let ways: Vec<Vec<u64>> = [[], [half], [half, half, json.len()]]
+            for cuts in ways {
+                let got = played("application/json; charset=UTF-8", 1_048_576, json, cuts)
+                std.test.assert_eq("error of $json", got.error, wanted_error(item))
+                if got.error == "" { std.test.assert_eq(json, got.text, text(item, "text")) }
+            }
+        }
+    }
+}
+
+test "streams are translated" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let streams = field(doc.root(), "streams")?
+        assert streams.len() >= 300
+        let at: u64 = 0
+        let items = streams.elems()
+        while items.next(streams) is .Some(item) {
+            at += 1
+            let bytes = if item.get("base64") is .Some(packed) { gateway.js.from_base64(packed.as_str_bytes() ?? b"") } else { std.bytes.of_str(text(item, "body")) }
+            let most = field(item, "most")?.as_u64() ?? 0
+            let cuts: Vec<u64> = []
+            let list = field(item, "cuts")?
+            let each = list.elems()
+            while each.next(list) is .Some(cut) { cuts.push(cut.as_u64() ?? 0) }
+            let got = played("text/event-stream", most, bytes, cuts)
+            std.test.assert_eq("error of stream $at", got.error, wanted_error(item))
+            std.test.assert_eq("stream $at", got.text, text(item, "text"))
+            if most < 1_048_576 { continue }
+            // Wherever it is cut, the outcome is the same.
+            let step = bytes.len() / 60 + 1
+            let cut = at % step
+            while cut <= bytes.len() {
+                let again = played("text/event-stream", most, bytes, [cut])
+                // How much is read of a piece that breaks it off depends on where it begins.
+                if got.error == "" { std.test.assert_eq("stream $at cut at $cut", again.text, got.text) }
+                std.test.assert_eq("error of stream $at cut at $cut", again.error, got.error)
+                cut += step
+            }
+        }
+    }
+}
+
+test "a stream can come byte by byte" {
+    let stream = "data: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"é😀\"}}\r\n\r\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}"
+    let cuts: Vec<u64> = []
+    for i in 0..stream.len() { cuts.push(i) }
+    let got = played("text/event-stream", 1000, stream, cuts)
+    std.test.assert_eq("error", got.error, "")
+    std.test.assert_eq(
+        "text",
+        got.text,
+        "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"é😀\"}]}}],\"responseId\":\"ID\"}\n\ndata: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"STOP\"}],\"responseId\":\"ID\"}\n\n",
+    )
+}
+
+test "a space goes out with the first bytes of a whole answer" {
+    let c = Converter.for_type("application/json", "ID", 1000)
+    let out = std.bytes.Bytes.new()
+    feed(mut c, b"", mut out)?
+    std.test.assert_eq("length", out.len(), 0)
+    feed(mut c, b"{", mut out)?
+    feed(mut c, b"\"status\"", mut out)?
+    std.test.assert_eq("so far", out.into_str_lossy(), " ")
+}

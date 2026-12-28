@@ -1,0 +1,469 @@
+/// What Google's Interactions API answers, translated into `generateContent`, so that everything behind reads Google's usual form.
+///
+/// Mirrors `fromGoogleInteraction` and `createGoogleInteractionStreamConverter` of `packages/actions`, and the two streams around
+/// them in `apps/gateway/src/lib/google-interactions.ts`. An answer that cannot be translated breaks off there, with the words of
+/// Node.js.
+namespace gateway.interactions_answer
+
+/// The error TypeScript throws.
+pub struct Broken {
+    pub name: str = "TypeError",
+    pub message: str,
+    /// The `code` Node.js gives some of its errors.
+    pub code: str = "",
+}
+
+@derive(Copy, Eq)
+priv enum Mode {
+    /// The answer is Google's usual one.
+    Off,
+    Events,
+    Whole,
+}
+
+/// Takes one answer in, split anywhere.
+pub struct Converter {
+    priv mode: Mode = .Off,
+    /// Random, for the chunks of a stream.
+    priv id: str = "",
+    /// The most bytes a line or the arguments of a call may have.
+    priv most: u64 = 0,
+    /// The line, or the whole answer, that is still coming.
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv has_begun: bool = false,
+    priv signature: gateway.value.Value = .Undefined,
+    /// Whether a call is coming, its name, and the pieces of its arguments so far.
+    priv is_calling: bool = false,
+    priv name: gateway.value.Value = .Undefined,
+    priv arguments: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub fn Converter.new() -> Converter { Converter {} }
+
+/// The converter for an answer with this `Content-Type`.
+pub fn Converter.for_type(content_type: str, move id: str, most: u64) -> Converter {
+    Converter { mode: if content_type.contains("text/event-stream") { .Events } else { .Whole }, id: move id, most }
+}
+
+pub fn Converter.is_on(c: Converter) -> bool { c.mode != .Off }
+
+/// Translates what has come in. When it throws, `out` gets the first two events of the piece at most: TypeScript has read no more
+/// of them by then, and forgets the others.
+pub fn feed(mut c: Converter, chunk: [u8], mut out: std.bytes.Bytes) fails { Broken } {
+    let from = out.len()
+    let fed = try read(mut c, chunk, mut out)
+    if fed is .Err(_) {
+        let first = std.bytes.find(out, from, out.len(), b"\n\n")
+        let second = if first < out.len() { std.bytes.find(out, first + 2, out.len(), b"\n\n") } else { first }
+        if second < out.len() { out.truncate(second + 2) }
+    }
+    fed?
+}
+
+priv fn read(mut c: Converter, chunk: [u8], mut out: std.bytes.Bytes) fails { Broken } {
+    if chunk.len() == 0 { return }
+    if c.mode == .Whole {
+        // A space, which JSON allows, goes out at once: a chain of models must not ask again for an answer that breaks off.
+        if !c.has_begun { out.push_byte(' ') }
+        c.has_begun = true
+        c.pending.push_bytes(chunk)
+        return
+    }
+    let from: u64 = 0
+    while from < chunk.len() {
+        let end = std.bytes.find_byte(chunk, from, chunk.len(), '\n')
+        if end == chunk.len() { break }
+        if c.pending.len() == 0 {
+            read_line(mut c, chunk[from..end], mut out)?
+        } else {
+            let line = std.mem.replace(mut c.pending, std.bytes.Bytes.new())
+            line.push_bytes(chunk[from..end])
+            read_line(mut c, line, mut out)?
+        }
+        from = end + 1
+    }
+    c.pending.push_bytes(chunk[from..])
+    if c.pending.len() > c.most { fail Broken { name: "Error", message: "A streamed interaction event is too large" } }
+}
+
+/// The answer is complete.
+pub fn end(mut c: Converter, mut out: std.bytes.Bytes) fails { Broken } {
+    let rest = std.mem.replace(mut c.pending, std.bytes.Bytes.new())
+    match c.mode {
+        .Off => {},
+        .Events => read_line(mut c, rest, mut out)?,
+        .Whole => push_whole(mut out, parsed(rest)?)?,
+    }
+    c.mode = .Off
+}
+
+/// Translates a whole answer at once.
+pub fn convert(mut c: Converter, body: [u8]) -> std.bytes.Bytes fails { Broken } {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+    feed(mut c, body, mut out)?
+    end(mut c, mut out)?
+    out
+}
+
+priv fn parsed(json: [u8]) -> gateway.value.Value fails { Broken } {
+    gateway.value.parse(json) catch {
+        std.json.Bad { .. } => {
+            let mark: [u8; 3] = b"\xef\xbb\xbf"
+            let text = std.text.from_utf8_lossy(json[(if std.bytes.starts_with(json, mark) { 3 } else { 0 })..])
+            fail Broken { name: "SyntaxError", message: gateway.json_error.explain(std.bytes.of_str(text)) ?? "Unexpected end of JSON input" }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pieces
+// ---------------------------------------------------------------------------
+
+/// `value[key]` of anything but null.
+priv fn at(value: gateway.value.Value, key: str) -> Option<view gateway.value.Value> from { value } { gateway.value.get(value, key) }
+
+/// The same with null for undefined, as `??` sees it.
+priv fn there(value: gateway.value.Value, key: str) -> Option<view gateway.value.Value> from { value } {
+    let .Some(found) = gateway.value.get(value, key) else { return .None }
+    if found is .Null { .None } else { .Some(found) }
+}
+
+/// The value under `key` if JavaScript takes it for true.
+priv fn set_under(value: gateway.value.Value, key: str) -> Option<view gateway.value.Value> from { value } {
+    let .Some(found) = gateway.value.get(value, key) else { return .None }
+    if gateway.value.is_truthy(found) { .Some(found) } else { .None }
+}
+
+/// Appends a field unless its value is undefined.
+priv fn push_field(mut out: std.bytes.Bytes, key: str, value: Option<view gateway.value.Value>, mut first: bool) {
+    let .Some(found) = value else { return }
+    gateway.completion.push_key(mut out, key, mut first)
+    gateway.value.append_json(mut out, found)
+}
+
+/// Begins a part.
+priv fn open_part(mut out: std.bytes.Bytes, mut count: u64) {
+    out.push_str(if count == 0 { "{" } else { ",{" })
+    count += 1
+}
+
+/// Ends a part with the signature of the thought that led to it.
+priv fn sign(mut signature: gateway.value.Value, mut out: std.bytes.Bytes) {
+    if gateway.value.is_truthy(signature) {
+        out.push_str(",\"thoughtSignature\":")
+        gateway.value.append_json(mut out, signature)
+    }
+    signature = .Undefined
+    out.push_byte('}')
+}
+
+/// Appends a part for a signature that nothing has followed.
+priv fn flush(mut signature: gateway.value.Value, mut out: std.bytes.Bytes, mut count: u64) {
+    if !gateway.value.is_truthy(signature) { return }
+    open_part(mut out, mut count)
+    out.push_str("\"text\":\"\"")
+    sign(mut signature, mut out)
+}
+
+/// Another thought is signed.
+priv fn think(mut signature: gateway.value.Value, next: Option<view gateway.value.Value>, mut out: std.bytes.Bytes, mut count: u64) {
+    let .Some(found) = next else { return }
+    if found is .Null { return }
+    if gateway.value.is_truthy(found) { flush(mut signature, mut out, mut count) }
+    signature = found.to_owned()
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: gateway.value.Value, mut count: u64) {
+    open_part(mut out, mut count)
+    out.push_str("\"text\":")
+    gateway.value.append_json(mut out, text)
+}
+
+priv fn push_call(mut out: std.bytes.Bytes, name: Option<view gateway.value.Value>, arguments: Option<view gateway.value.Value>, mut count: u64) {
+    open_part(mut out, mut count)
+    out.push_str("\"functionCall\":{")
+    let first = true
+    push_field(mut out, "name", name, mut first)
+    gateway.completion.push_key(mut out, "args", mut first)
+    if arguments is .Some(value) { gateway.value.append_json(mut out, value) } else { out.push_str("{}") }
+    out.push_byte('}')
+}
+
+/// Calls and finished answers are both `STOP`. Every status without a name here is a failure.
+priv fn finish_reason(status: Option<view gateway.value.Value>) -> Option<str> {
+    let .Some(found) = status else { return .None }
+    let .Text(name) = found else { return .None }
+    match name {
+        "completed" | "requires_action" => .Some("STOP"),
+        "incomplete" | "requires_continuation" => .Some("MAX_TOKENS"),
+        _ => .None,
+    }
+}
+
+/// `toUsageMetadata`, with the comma before it.
+priv fn push_usage(mut out: std.bytes.Bytes, usage: Option<view gateway.value.Value>, tier: Option<view gateway.value.Value>) fails { Broken } {
+    let .Some(counts) = usage else { return }
+    if !gateway.value.is_truthy(counts) { return }
+    out.push_str(",\"usageMetadata\":{")
+    let first = true
+    push_field(mut out, "promptTokenCount", at(counts, "total_input_tokens"), mut first)
+    push_field(mut out, "candidatesTokenCount", at(counts, "total_output_tokens"), mut first)
+    push_field(mut out, "thoughtsTokenCount", at(counts, "total_thought_tokens"), mut first)
+    push_field(mut out, "toolUsePromptTokenCount", at(counts, "total_tool_use_tokens"), mut first)
+    push_field(mut out, "cachedContentTokenCount", at(counts, "total_cached_tokens"), mut first)
+    push_field(mut out, "totalTokenCount", at(counts, "total_tokens"), mut first)
+    push_details(mut out, "promptTokensDetails", there(counts, "input_tokens_by_modality"), mut first)?
+    push_details(mut out, "cacheTokensDetails", there(counts, "cached_tokens_by_modality"), mut first)?
+    push_details(mut out, "candidatesTokensDetails", there(counts, "output_tokens_by_modality"), mut first)?
+    push_field(mut out, "serviceTier", tier, mut first)
+    out.push_byte('}')
+}
+
+priv fn push_details(mut out: std.bytes.Bytes, key: str, details: Option<view gateway.value.Value>, mut first: bool) fails { Broken } {
+    let .Some(found) = details else { return }
+    let .List(items) = found else { fail Broken { message: "details?.map is not a function" } }
+    gateway.completion.push_key(mut out, key, mut first)
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if items[i] is .Null { fail Broken { message: "Cannot destructure property 'modality' of 'object null' as it is null." } }
+        let .Some(modality) = at(items[i], "modality") else { fail Broken { message: "Cannot read properties of undefined (reading 'toUpperCase')" } }
+        if modality is .Null { fail Broken { message: "Cannot read properties of null (reading 'toUpperCase')" } }
+        let .Text(name) = modality else { fail Broken { message: "modality.toUpperCase is not a function" } }
+        out.push_str(if i == 0 { "{\"modality\":" } else { ",{\"modality\":" })
+        gateway.value.append_json(mut out, gateway.value.Value.Text(std.text.upper(name)))
+        let is_first = false
+        push_field(mut out, "tokenCount", at(items[i], "tokens"), mut is_first)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+// ---------------------------------------------------------------------------
+// A whole answer
+// ---------------------------------------------------------------------------
+
+/// `fromGoogleInteraction`.
+priv fn push_whole(mut out: std.bytes.Bytes, answer: gateway.value.Value) fails { Broken } {
+    if answer is .Null { fail Broken { message: "Cannot read properties of null (reading 'status')" } }
+    let first = false
+    let .Some(reason) = finish_reason(at(answer, "status")) else {
+        // An empty answer is taken for a failure and costs nothing.
+        out.push_str("{\"candidates\":[]")
+        push_field(mut out, "modelVersion", at(answer, "model"), mut first)
+        out.push_byte('}')
+        return
+    }
+    out.push_str("{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[")
+    let signature: gateway.value.Value = .Undefined
+    let count: u64 = 0
+    if there(answer, "steps") is .Some(steps) {
+        let .List(items) = steps else { fail Broken { message: "(interaction.steps ?? []).flatMap is not a function" } }
+        for step in items { push_step(mut out, step, mut signature, mut count)? }
+    }
+    flush(mut signature, mut out, mut count)
+    out.push_str("]},\"finishReason\":\"")
+    out.push_str(reason)
+    out.push_str("\"}]")
+    push_usage(mut out, at(answer, "usage"), at(answer, "service_tier"))?
+    push_field(mut out, "modelVersion", at(answer, "model"), mut first)
+    out.push_byte('}')
+}
+
+priv fn push_step(mut out: std.bytes.Bytes, step: gateway.value.Value, mut signature: gateway.value.Value, mut count: u64) fails { Broken } {
+    if step is .Null { fail Broken { message: "Cannot read properties of null (reading 'type')" } }
+    match gateway.value.text_at(step, "type") ?? "" {
+        "thought" => {
+            think(mut signature, at(step, "signature"), mut out, mut count)
+            let .Some(summary) = there(step, "summary") else { return }
+            let .List(items) = summary else { fail Broken { message: "(step.summary ?? []).filter is not a function" } }
+            check_items(items)?
+            for item in items {
+                let .Some(text) = set_under(item, "text") else { continue }
+                push_text(mut out, text, mut count)
+                out.push_str(",\"thought\":true}")
+            }
+        },
+        "function_call" => {
+            push_call(mut out, at(step, "name"), there(step, "arguments"), mut count)
+            sign(mut signature, mut out)
+        },
+        "model_output" => {
+            let .Some(content) = there(step, "content") else { return }
+            let .List(items) = content else { fail Broken { message: "(step.content ?? []).filter is not a function" } }
+            check_items(items)?
+            for item in items {
+                let .Some(text) = set_under(item, "text") else { continue }
+                push_text(mut out, text, mut count)
+                sign(mut signature, mut out)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn check_items(items: Vec<gateway.value.Value>) fails { Broken } {
+    for item in items { if item is .Null { fail Broken { message: "Cannot read properties of null (reading 'text')" } } }
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+/// Reads a line of the stream. Only those with an object in `data:` count.
+priv fn read_line(mut c: Converter, line: [u8], mut out: std.bytes.Bytes) fails { Broken } {
+    let mark: [u8; 3] = b"\xef\xbb\xbf"
+    let from: u64 = if !c.has_begun && std.bytes.starts_with(line, mark) { 3 } else { 0 }
+    c.has_begun = true
+    let text = gateway.completion.trimmed_end(line[from..])
+    if !std.bytes.starts_with(text, b"data:") { return }
+    let data = gateway.completion.trimmed_start(text[5..])
+    if data.len() == 0 || data[0] != '{' || breaks_line(data) { return }
+    read_event(mut c, parsed(data)?, mut out)?
+}
+
+/// Whether there is a character in it that ends a line for a regular expression, which then does not match.
+priv fn breaks_line(data: [u8]) -> bool {
+    if std.bytes.find_byte_opt(data, '\r') is .Some(_) { return true }
+    std.bytes.find(data, 0, data.len(), b"\xe2\x80\xa8") < data.len() || std.bytes.find(data, 0, data.len(), b"\xe2\x80\xa9") < data.len()
+}
+
+/// Begins an event with a chunk of the answer.
+priv fn open_chunk(mut out: std.bytes.Bytes) { out.push_str("data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[") }
+
+priv fn close_chunk(mut out: std.bytes.Bytes, id: str) {
+    out.push_str("]}}],\"responseId\":")
+    gateway.js.push_str(mut out, id)
+    out.push_str("}\n\n")
+}
+
+priv fn read_event(mut c: Converter, event: gateway.value.Value, mut out: std.bytes.Bytes) fails { Broken } {
+    if set_under(event, "error") is .Some(error) {
+        out.push_str("data: {\"error\":")
+        gateway.value.append_json(mut out, error)
+        out.push_str("}\n\n")
+        return
+    }
+    match gateway.value.text_at(event, "event_type") ?? "" {
+        "step.start" => {
+            c.is_calling = false
+            if at(event, "step") is .Some(step) && gateway.value.says(step, "type", "function_call") {
+                c.is_calling = true
+                c.name = gateway.value.or_undefined(at(step, "name"))
+                c.arguments.clear()
+            }
+        },
+        "step.delta" => if at(event, "delta") is .Some(delta) { read_delta(mut c, delta, mut out)? },
+        "step.stop" => {
+            if !c.is_calling { return }
+            c.is_calling = false
+            let arguments = gateway.value.parse_again(std.text.from_utf8_lossy(c.arguments)) catch { std.json.Bad { .. } => gateway.value.Value.Object([]) }
+            let name: Option<view gateway.value.Value> = if c.name is .Undefined { .None } else { .Some(c.name) }
+            let count: u64 = 0
+            open_chunk(mut out)
+            push_call(mut out, name, .Some(arguments), mut count)
+            sign(mut c.signature, mut out)
+            close_chunk(mut out, c.id)
+        },
+        "interaction.completed" => push_end(mut c, there(event, "interaction"), mut out)?,
+        _ => {},
+    }
+}
+
+priv fn read_delta(mut c: Converter, delta: gateway.value.Value, mut out: std.bytes.Bytes) fails { Broken } {
+    let count: u64 = 0
+    match gateway.value.text_at(delta, "type") ?? "" {
+        "thought_signature" => {
+            let parts = std.bytes.Bytes.new()
+            think(mut c.signature, at(delta, "signature"), mut parts, mut count)
+            if count == 0 { return }
+            open_chunk(mut out)
+            out.push_bytes(parts)
+            close_chunk(mut out, c.id)
+        },
+        "thought_summary" => {
+            let .Some(content) = there(delta, "content") else { return }
+            let .Some(text) = set_under(content, "text") else { return }
+            open_chunk(mut out)
+            push_text(mut out, text, mut count)
+            out.push_str(",\"thought\":true}")
+            close_chunk(mut out, c.id)
+        },
+        "text" => {
+            let .Some(text) = set_under(delta, "text") else { return }
+            open_chunk(mut out)
+            push_text(mut out, text, mut count)
+            sign(mut c.signature, mut out)
+            close_chunk(mut out, c.id)
+        },
+        "arguments_delta" => {
+            if !c.is_calling { return }
+            let .Some(piece) = there(delta, "arguments") else { return }
+            let .Text(text) = piece else { fail no_text(piece) }
+            c.arguments.push_str(text)
+            if c.arguments.len() > c.most { fail Broken { name: "Error", message: "Streamed tool call arguments are too large" } }
+        },
+        _ => {},
+    }
+}
+
+/// What `Buffer.byteLength` says to something that is no text.
+priv fn no_text(value: gateway.value.Value) -> Broken {
+    let received: str = match value {
+        .Number(_) => "type number (${gateway.value.to_json(value).into_str_lossy()})",
+        .Bool(on) => if on { "type boolean (true)" } else { "type boolean (false)" },
+        .List(_) => "an instance of Array",
+        _ => "an instance of Object",
+    }
+    Broken { message: "The \"string\" argument must be of type string or an instance of Buffer or ArrayBuffer. Received $received", code: "ERR_INVALID_ARG_TYPE" }
+}
+
+/// The end of the stream, which has the status and the counts.
+priv fn push_end(mut c: Converter, interaction: Option<view gateway.value.Value>, mut out: std.bytes.Bytes) fails { Broken } {
+    let none = gateway.value.Value.Object([])
+    let ended: gateway.value.Value = if interaction is .Some(found) { found.to_owned() } else { move none }
+    let first = false
+    let .Some(reason) = finish_reason(at(ended, "status")) else {
+        push_failure(mut out, ended)
+        return
+    }
+    // It throws before anything is written.
+    let usage = std.bytes.Bytes.new()
+    let parts = std.bytes.Bytes.new()
+    let count: u64 = 0
+    flush(mut c.signature, mut parts, mut count)
+    push_usage(mut usage, at(ended, "usage"), at(ended, "service_tier"))?
+    open_chunk(mut out)
+    out.push_bytes(parts)
+    out.push_str("]},\"finishReason\":\"")
+    out.push_str(reason)
+    out.push_str("\"}],\"responseId\":")
+    gateway.js.push_str(mut out, c.id)
+    out.push_bytes(usage)
+    push_field(mut out, "modelVersion", at(ended, "model"), mut first)
+    out.push_str("}\n\n")
+}
+
+/// A status that is a failure, as an error in the stream.
+priv fn push_failure(mut out: std.bytes.Bytes, ended: gateway.value.Value) {
+    let error: gateway.value.Value = .Undefined
+    if there(ended, "errors") is .Some(errors) && errors is .List(items) && items.len() > 0 { error = items[0].clone() }
+    out.push_str("data: {\"error\":{\"message\":")
+    if there(error, "message") is .Some(message) {
+        gateway.value.append_json(mut out, message)
+    } else {
+        gateway.value.append_json(mut out, gateway.value.Value.Text("The interaction ended as ${status_name(at(ended, "status"))}"))
+    }
+    out.push_str(",\"code\":")
+    if there(error, "code") is .Some(code) { gateway.value.append_json(mut out, code) } else { out.push_str("\"upstream_error\"") }
+    out.push_str("}}\n\n")
+}
+
+/// `String(status)`.
+priv fn status_name(status: Option<view gateway.value.Value>) -> str {
+    let .Some(found) = status else { return "undefined" }
+    match found {
+        .Text(name) => name.clone(),
+        .Object(_) => "[object Object]",
+        _ => gateway.value.to_json(found).into_str_lossy(),
+    }
+}
