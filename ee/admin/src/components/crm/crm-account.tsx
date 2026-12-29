@@ -113,12 +113,12 @@ function useAccountMutations(id: string) {
 	const queryClient = useQueryClient();
 	const refresh = () => {
 		void queryClient.invalidateQueries({
+			queryKey: $api.queryOptions("get", "/admin/crm/accounts").queryKey,
+		});
+		return queryClient.invalidateQueries({
 			queryKey: $api.queryOptions("get", "/admin/crm/accounts/{id}", {
 				params: { path: { id } },
 			}).queryKey,
-		});
-		void queryClient.invalidateQueries({
-			queryKey: $api.queryOptions("get", "/admin/crm/accounts").queryKey,
 		});
 	};
 	const onError = () => toast.error("Save failed");
