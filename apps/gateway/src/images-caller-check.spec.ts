@@ -1,0 +1,174 @@
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { db, eq, tables } from "@llmgateway/db";
+import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+
+import { app } from "./app.js";
+import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
+
+const IMAGE_URL = "https://images.example/in.png";
+const png = Buffer.from([
+	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+]);
+
+function editImage(headers: Record<string, string>) {
+	return app.request("/v1/images/edits", {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			"x-no-fallback": "true",
+			...headers,
+		},
+		body: JSON.stringify({
+			model: "google-ai-studio/gemini-3-pro-image",
+			prompt: "A blue circle",
+			images: [{ image_url: IMAGE_URL }],
+		}),
+	});
+}
+
+const withKey = { Authorization: "Bearer test-token" };
+
+describe("image edits check the caller before loading input images", () => {
+	const harness = createGatewayApiTestHarness();
+	let fetched: string[] = [];
+
+	beforeEach(async () => {
+		fetched = [];
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("test-token"),
+			projectId: "project-id",
+			createdBy: "user-id",
+			description: "Test API Key",
+		});
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-google",
+			...encryptProviderKeyForStorage(
+				"provider-token",
+				"provider-key-google",
+				"org-id",
+			),
+			provider: "google-ai-studio",
+			organizationId: "org-id",
+			baseUrl: harness.mockServerUrl,
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+			const url =
+				typeof input === "string" || input instanceof URL
+					? String(input)
+					: input.url;
+			fetched.push(url);
+			if (url === IMAGE_URL) {
+				return new Response(png, { headers: { "content-type": "image/png" } });
+			}
+			return Response.json({
+				candidates: [
+					{
+						content: {
+							role: "model",
+							parts: [
+								{
+									inlineData: {
+										mimeType: "image/png",
+										data: png.toString("base64"),
+									},
+								},
+							],
+						},
+						finishReason: "STOP",
+						index: 0,
+					},
+				],
+				usageMetadata: {
+					promptTokenCount: 10,
+					candidatesTokenCount: 1120,
+					totalTokenCount: 1130,
+				},
+			});
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	test("loads the image and edits it for a valid key", async () => {
+		const res = await editImage(withKey);
+
+		expect(res.status, await res.text()).toBe(200);
+		expect(fetched.filter((url) => url === IMAGE_URL)).toHaveLength(1);
+		expect(fetched.length).toBeGreaterThan(1);
+	});
+
+	test.each([
+		["no key", {}, "No API key provided"],
+		["an unknown bearer key", { Authorization: "Bearer nobody" }, "Invalid"],
+		["an unknown x-api-key", { "x-api-key": "nobody" }, "Invalid"],
+	])("answers 401 without a fetch for %s", async (_name, headers, message) => {
+		const res = await editImage(headers as Record<string, string>);
+
+		expect(res.status).toBe(401);
+		expect(await res.text()).toContain(message);
+		expect(fetched).toEqual([]);
+	});
+
+	test.each([
+		["inactive", { status: "inactive" as const }, "not active"],
+		["expired", { expiresAt: new Date(0) }, "expired"],
+		["used up", { usageLimit: "1", usage: "1" }, "usage limit"],
+	])(
+		"answers 401 without a fetch for an %s key",
+		async (_name, change, message) => {
+			await db
+				.update(tables.apiKey)
+				.set(change)
+				.where(eq(tables.apiKey.id, "token-id"));
+
+			const res = await editImage(withKey);
+
+			expect(res.status).toBe(401);
+			expect(await res.text()).toContain(message);
+			expect(fetched).toEqual([]);
+		},
+	);
+
+	test.each([
+		["disabled", { status: "deleted" as const }, 410],
+		["flagged", { riskFlagged: true }, 403],
+		[
+			"suspended",
+			{
+				status: "inactive" as const,
+				blockReason: "child_safety_review" as const,
+			},
+			403,
+		],
+	])(
+		"refuses the key of a %s organization without a fetch",
+		async (_name, change, status) => {
+			await db
+				.update(tables.organization)
+				.set(change)
+				.where(eq(tables.organization.id, "org-id"));
+
+			const res = await editImage(withKey);
+
+			expect(res.status).toBe(status);
+			expect(fetched).toEqual([]);
+		},
+	);
+
+	test("refuses the key of an archived project without a fetch", async () => {
+		await db
+			.update(tables.project)
+			.set({ status: "deleted" })
+			.where(eq(tables.project.id, "project-id"));
+
+		const res = await editImage(withKey);
+
+		expect(res.status).toBe(410);
+		expect(fetched).toEqual([]);
+	});
+});
