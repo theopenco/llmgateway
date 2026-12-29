@@ -209,7 +209,7 @@ const FAQ = [
 	},
 	{
 		q: "Can a provider claim SOC 2 or ISO 27001 without proof?",
-		a: "Not anymore. Airside saves a new claim only with the auditor's report or certificate attached as a PDF, and a Type I report does not cover a Type II claim. Carriers that made the claim before December 29, 2026 are asked to attach theirs. Only the carrier's own team and LLM Gateway can open the file. An attached report is not a certificate: the Airworthy stamp appears once a reviewer has checked it.",
+		a: "Not anymore. Airside saves a new claim only with the auditor's report or certificate attached as a PDF, and a Type I report does not cover a Type II claim. Carriers that made the claim before December 29, 2026 are asked to attach theirs. Some established providers show a status LLM Gateway reviewed itself, which needs no attachment. Only the carrier's own team and LLM Gateway can open the file. An attached report is not a certificate: the Airworthy stamp appears once a reviewer has checked it.",
 	},
 	{
 		q: "Who can be certified?",

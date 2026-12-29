@@ -14,15 +14,15 @@ export function formatCompactNumber(value: number): string {
 	return compactNumberFormatter.format(value).replace("K", "k");
 }
 
-/** A file's size, e.g. "4.3 MB". */
+/** A file's size, e.g. "4.3 MB", in the decimal units our limits are set in. */
 export function formatBytes(bytes: number): string {
-	if (bytes < 1024) {
+	if (bytes < 1_000) {
 		return `${bytes} B`;
 	}
-	if (bytes < 1024 * 1024) {
-		return `${(bytes / 1024).toFixed(1)} KB`;
+	if (bytes < 1_000_000) {
+		return `${(bytes / 1_000).toFixed(1)} KB`;
 	}
-	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+	return `${(bytes / 1_000_000).toFixed(1)} MB`;
 }
 
 export function formatChartValue(

@@ -48,7 +48,8 @@ export default function ListingGuide() {
 					a PDF: the Type I or Type II report, or the certificate. Airside saves
 					the certification only with it attached, and only your crew and LLM
 					Gateway can open the file. Without it, leave the field on Not stated
-					and set it later.
+					and set it later. If you claim an existing catalogue provider, the
+					status we already reviewed stays without a document.
 				</p>
 			</section>
 			<section>

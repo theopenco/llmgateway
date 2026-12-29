@@ -35,9 +35,10 @@ describe("number formatting", () => {
 
 	it.each([
 		[0, "0 B"],
-		[1_023, "1023 B"],
-		[1_536, "1.5 KB"],
-		[10_000_000, "9.5 MB"],
+		[999, "999 B"],
+		[1_500, "1.5 KB"],
+		[500_000, "500.0 KB"],
+		[10_000_000, "10.0 MB"],
 	])("formats %s bytes as %s", (value, expected) => {
 		expect(formatBytes(value)).toBe(expected);
 	});
