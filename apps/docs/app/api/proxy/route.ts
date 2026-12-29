@@ -46,7 +46,7 @@ async function proxy(request: Request) {
 		headers: proxyHeaders,
 		signal: request.signal,
 	});
-	return await openapi
+	const response = await openapi
 		.createProxy({
 			allowedOrigins: [
 				"https://docs.llmgateway.io",
@@ -56,17 +56,6 @@ async function proxy(request: Request) {
 					: ["http://localhost:3005", "http://localhost:3006"]),
 			],
 			overrides: {
-				// Upstream cookies would land on the shared auth cookie domain.
-				response(upstream) {
-					const headers = new Headers(upstream.headers);
-					headers.delete("set-cookie");
-					headers.delete("set-auth-token");
-					return new Response(upstream.body, {
-						status: upstream.status,
-						statusText: upstream.statusText,
-						headers,
-					});
-				},
 				request(proxied) {
 					const withBody = request.body
 						? new Request(proxied, request)
@@ -101,6 +90,11 @@ async function proxy(request: Request) {
 			},
 		})
 		.handle(proxyRequest);
+	// Let Fumadocs read the upstream URL for X-Forwarded-Host before
+	// stripping session headers from its response on the shared auth domain.
+	response.headers.delete("set-cookie");
+	response.headers.delete("set-auth-token");
+	return response;
 }
 
 export {

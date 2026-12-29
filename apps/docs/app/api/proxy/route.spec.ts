@@ -263,14 +263,16 @@ test("strips upstream session cookies from the response", async () => {
 	headers.append("set-cookie", "session=attacker; Domain=.example.com");
 	headers.append("set-cookie", "other=1");
 	headers.set("set-auth-token", "token");
-	vi.spyOn(globalThis, "fetch").mockResolvedValue(
-		new Response('{"ok":true}', { status: 201, headers }),
-	);
+	const upstream = new Response('{"ok":true}', { status: 201, headers });
+	const upstreamUrl = "https://backend.example.com/v1/models";
+	Object.defineProperty(upstream, "url", { value: upstreamUrl });
+	vi.spyOn(globalThis, "fetch").mockResolvedValue(upstream);
 	const target = "https://gateway.example.com/v1/models";
 	const response = await POST(
 		new Request(`http://localhost/api/proxy?url=${encodeURIComponent(target)}`),
 	);
 	expect(response.status).toBe(201);
+	expect(response.headers.get("x-forwarded-host")).toBe(upstreamUrl);
 	expect(response.headers.getSetCookie()).toEqual([]);
 	expect(response.headers.get("set-auth-token")).toBeNull();
 	expect(response.headers.get("content-type")).toBe("application/json");
