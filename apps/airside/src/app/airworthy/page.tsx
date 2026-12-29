@@ -129,7 +129,7 @@ const STEPS = [
 	{
 		icon: PlaneTakeoff,
 		title: "File the profile",
-		body: "List as a carrier on Airside and complete the public profile: legal entity, headquarters, training, logging, retention and audits. SOC 2 and ISO 27001 only go on it with the auditor's document attached. These are the claims we inspect.",
+		body: "List as a carrier on Airside and complete the public profile: legal entity, headquarters, training, logging, retention and audits. Adding SOC 2 or ISO 27001 takes the auditor's document. These are the claims we inspect.",
 	},
 	{
 		icon: FileSearch,
