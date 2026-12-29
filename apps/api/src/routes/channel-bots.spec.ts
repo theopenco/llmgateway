@@ -115,8 +115,12 @@ test("installs only after a single-use OAuth grant; scopes each key by actor and
 		(await post("alerts", { id: list.channels[0].id, providerId: "unrelated" }))
 			.status,
 	).toBe(403);
-	expect((await post("pair", { token: "unknown" })).status).toBe(403);
-	const { code } = await (await post("pair", { token: "test-token" })).json();
+	expect(
+		(await post("pair", { platform: "slack", token: "unknown" })).status,
+	).toBe(403);
+	const { code } = await (
+		await post("pair", { platform: "slack", token: "test-token" })
+	).json();
 	expect((await (await command("link " + code)).json()).text).toContain(
 		"Linked",
 	);
@@ -229,7 +233,9 @@ test("pairs a Discord guild channel, accepts its threads and rejects other guild
 	);
 	expect(callback.headers.get("location")).toContain("installed=discord");
 	expect(grant).toHaveBeenCalledOnce();
-	const { code } = await (await post("pair", { token: "test-token" })).json();
+	const { code } = await (
+		await post("pair", { platform: "discord", token: "test-token" })
+	).json();
 	async function interact(text: string, guild = "101", type = 11) {
 		const time = String(Math.floor(Date.now() / 1000));
 		const body = JSON.stringify({
@@ -258,6 +264,12 @@ test("pairs a Discord guild channel, accepts its threads and rejects other guild
 		});
 		return await response.json();
 	}
+	const other = await (
+		await post("pair", { platform: "slack", token: "test-token" })
+	).json();
+	expect((await interact("link " + other.code)).data.content).not.toContain(
+		"Linked",
+	);
 	expect((await interact("link " + code)).data.content).toContain("Linked");
 	expect((await interact("credits", "999")).type).toBe(4);
 	expect((await interact("credits", "101", 0)).type).toBe(4);
@@ -278,7 +290,11 @@ test("rolling a project key removes linked copies and invalidates outstanding li
 		encryptedWebhook: "unused",
 	});
 	const create = async () =>
-		(await (await post("pair", { token: "test-token" })).json()).code;
+		(
+			await (
+				await post("pair", { platform: "slack", token: "test-token" })
+			).json()
+		).code;
 	await command("link " + (await create()));
 	const pending = await create();
 	expect(await db.query.channelBotLink.findFirst()).toBeDefined();

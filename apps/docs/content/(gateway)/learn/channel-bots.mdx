@@ -13,7 +13,7 @@ Open [Slack and Discord](https://llmgateway.io/bots) to add a channel or manage 
 	alt="Channel connections, a personal project key and the Airside alerts selector"
 	basePath="/learn/channel-bots"
 	width={1440}
-	height={1158}
+	height={1210}
 />
 
 ## Add a channel
@@ -24,14 +24,14 @@ Open [Slack and Discord](https://llmgateway.io/bots) to add a channel or manage 
 
 ## Link your own project
 
-Create a dedicated [API key](/learn/api-keys) with a spending limit in a standard LLM Gateway project. Enter the key under **Link your project key** and choose **Create link code**. The key must be active and belong to you. Keys under a zero data retention policy cannot be linked.
+Create a dedicated [API key](/learn/api-keys) with a spending limit in a standard LLM Gateway project. Choose **Slack** or **Discord** under **Link your project key**, enter the key and choose **Create link code**. The key must be active and belong to you. Keys under a zero data retention policy cannot be linked.
 
 <Callout type="warning">
 	Never paste an API key in chat. Keep the link code private too. The first
 	person to redeem it can use your project in that channel.
 </Callout>
 
-Choose **Copy command**, then run it as a slash command within five minutes. On Discord, select `/llmgateway` first and enter `link` followed by the code in **prompt**. The code works once. Run `/llmgateway usage today` to check the connection. [See the command reference](/features/channel-bots) for model selection and media.
+In Slack, choose **Copy command** and run it as a slash command within five minutes. In Discord, choose **Copy prompt**, select `/llmgateway` in the installed channel and paste `link` followed by the code in **prompt**. Never post it as a message. The code works once. Run `/llmgateway usage today` to check the connection. [See the command reference](/features/channel-bots) for model selection and media.
 
 ## Manage access
 

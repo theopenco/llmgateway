@@ -59,7 +59,7 @@ const jobSchema = z.object({
 		.optional(),
 });
 const fallback =
-	"Request failed. Check your key, model and limits in LLM Gateway.";
+	"The model returned no usable output. The request may have been charged. Check activity before retrying.";
 
 class CommandRefused extends Error {}
 

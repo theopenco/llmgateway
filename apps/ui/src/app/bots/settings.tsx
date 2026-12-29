@@ -109,7 +109,15 @@ function Connections() {
 					})}
 				</div>
 			</section>
-			<PairKey />
+			<PairKey
+				initial={
+					search.get("installed") === "discord" ||
+					search.get("platform") === "discord"
+						? "discord"
+						: "slack"
+				}
+				onDone={() => void refetch()}
+			/>
 			{data.links.length > 0 && (
 				<section className="space-y-2">
 					<h2 className="text-lg font-semibold">Your linked keys</h2>
@@ -188,6 +196,12 @@ function Connections() {
 											}
 										>
 											<option value="">Off</option>
+											{channel.alertProviderId &&
+												!data.providers.includes(channel.alertProviderId) && (
+													<option value={channel.alertProviderId} disabled>
+														{channel.alertProviderId} (inactive claim)
+													</option>
+												)}
 											{data.providers.map((id) => (
 												<option key={id} value={id}>
 													{id}
@@ -214,14 +228,24 @@ function Connections() {
 		</div>
 	);
 }
-function PairKey() {
+function PairKey({
+	initial,
+	onDone,
+}: {
+	initial: BotPlatform;
+	onDone: () => void;
+}) {
 	const api = useApi();
 	const [copied, setCopied] = useState(false);
+	const [platform, setPlatform] = useState(initial);
+	const discord = platform === "discord";
 	const pair = api.useMutation("post", "/bots/pair", {
 		gcTime: 0,
 		retry: false,
 	});
-	const command = pair.data ? "/llmgateway link " + pair.data.code : "";
+	const command = pair.data
+		? (discord ? "link " : "/llmgateway link ") + pair.data.code
+		: "";
 	return (
 		<section className="ph-no-capture space-y-4 rounded-2xl border bg-card p-5 sm:p-6">
 			<div className="space-y-2">
@@ -231,11 +255,37 @@ function PairKey() {
 					and bill generation to its project. Never paste the key into chat.
 				</p>
 			</div>
+			{!command && (
+				<div
+					className="flex gap-2"
+					role="group"
+					aria-label="Link code platform"
+				>
+					{(["slack", "discord"] as const).map((name) => {
+						const Mark = botMarks[name];
+						return (
+							<Button
+								type="button"
+								key={name}
+								variant={name === platform ? "default" : "outline"}
+								aria-pressed={name === platform}
+								disabled={pair.isPending}
+								onClick={() => setPlatform(name)}
+							>
+								<Mark className="size-4" />
+								{botNames[name]}
+							</Button>
+						);
+					})}
+				</div>
+			)}
 			{command ? (
 				<div className="space-y-3">
 					<p className="text-sm">
-						Run this private slash command in the installed channel within five
-						minutes. Anyone with this code can use the key until you unlink it.
+						{discord
+							? "In Discord, select /llmgateway and paste only the text below into the prompt field. Never post it as a message."
+							: "Run the private slash command below in the connected Slack channel."}{" "}
+						The code works once for five minutes. Keep it private.
 					</p>
 					<code className="block break-all rounded-lg bg-muted p-3 text-sm">
 						{command}
@@ -248,13 +298,14 @@ function PairKey() {
 							}}
 						>
 							{copied ? <Check /> : <Copy />}
-							{copied ? "Copied" : "Copy command"}
+							{copied ? "Copied" : discord ? "Copy prompt" : "Copy command"}
 						</Button>
 						<Button
 							variant="ghost"
 							onClick={() => {
 								setCopied(false);
 								pair.reset();
+								onDone();
 							}}
 						>
 							Done
@@ -269,7 +320,7 @@ function PairKey() {
 						const form = event.currentTarget;
 						const token = String(new FormData(form).get("token") ?? "");
 						form.reset();
-						pair.mutate({ body: { token } });
+						pair.mutate({ body: { token, platform } });
 					}}
 				>
 					<Input

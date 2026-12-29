@@ -71,13 +71,22 @@ const pairing = z.object({
 	apiKeyId: z.string(),
 });
 const links = tables.channelBotLink;
-async function pair(code: string, botId: string, actorId: string) {
-	const encrypted = await redisClient.getdel("channel-bot:pair:" + code);
+async function pair(
+	code: string,
+	botId: string,
+	actorId: string,
+	platform: BotJob["reply"]["platform"],
+) {
+	const encrypted = await redisClient.getdel(
+		"channel-bot:pair:" + platform + ":" + code,
+	);
 	if (!encrypted) {
 		return "Code expired or already used. Create another in LLM Gateway.";
 	}
 	const { token, userId, apiKeyId } = pairing.parse(
-		JSON.parse(decryptProviderKey(encrypted, code, "channel-bot:pair")),
+		JSON.parse(
+			decryptProviderKey(encrypted, code, "channel-bot:pair:" + platform),
+		),
 	);
 	const id = randomUUID();
 	const encryptedToken = encryptProviderKey(
@@ -179,7 +188,7 @@ async function handleCommand({
 	if (/^link(?:\s|$)/i.test(text)) {
 		const code = /^link\s+([a-zA-Z0-9_-]{24})$/i.exec(text)?.[1];
 		return code
-			? await pair(code, bot.id, actorId)
+			? await pair(code, bot.id, actorId, platform)
 			: "Use a five-minute code from " + url + ". Never paste a key in chat.";
 	}
 	if (text.length > 3500) {

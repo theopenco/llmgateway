@@ -4547,11 +4547,11 @@ async function runModelErrorRateAlertsLoop() {
 								error instanceof Error ? error : new Error(String(error)),
 							);
 						});
-						await checkModelErrorRateAlerts();
-						await checkFailingCredentialAlerts();
 						await deliverBotAlerts().catch(() =>
 							logger.warn("Airside channel alert check failed"),
 						);
+						await checkModelErrorRateAlerts();
+						await checkFailingCredentialAlerts();
 					} finally {
 						await releaseLock(MODEL_ERROR_RATE_ALERTS_LOCK_KEY);
 					}

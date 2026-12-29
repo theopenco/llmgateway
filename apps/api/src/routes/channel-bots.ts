@@ -153,12 +153,17 @@ channelBots.openapi(
 		method: "post",
 		path: "/pair",
 		request: {
-			body: json(z.object({ token: z.string().trim().min(1).max(512) })),
+			body: json(
+				z.object({
+					platform: botPlatform,
+					token: z.string().trim().min(1).max(512),
+				}),
+			),
 		},
 		responses: { 200: json(z.object({ code: z.string() })) },
 	}),
 	async (c) => {
-		const { token } = c.req.valid("json");
+		const { token, platform } = c.req.valid("json");
 		const userId = c.get("user")!.id;
 		const key = await db.query.apiKey.findFirst({
 			where: {
@@ -194,11 +199,11 @@ channelBots.openapi(
 		}
 		const code = randomBytes(18).toString("base64url");
 		await redisClient.set(
-			"channel-bot:pair:" + code,
+			"channel-bot:pair:" + platform + ":" + code,
 			encryptProviderKey(
 				JSON.stringify({ token, userId, apiKeyId: key.id }),
 				code,
-				"channel-bot:pair",
+				"channel-bot:pair:" + platform,
 			),
 			"EX",
 			300,
