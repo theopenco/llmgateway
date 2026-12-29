@@ -59,9 +59,11 @@ pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, kind: gateway.i
     }
 
     // Whoever asks is checked before the pictures are read (`assertCallerMayEdit`). No model that draws is free.
+    let editor: Option<(gateway.account.Key, gateway.svc_account.Payer)> = .None
     if kind is .Edit {
         let key = gateway.door.key_of(mut d, c)?
-        let _ = gateway.door.payer_of(mut d, c, key)?
+        let payer = gateway.door.payer_of(mut d, c, key)?
+        editor = .Some((key, payer))
     }
     find_caller(mut d, mut c, mut who)?
     if who is .Somebody(caller) && caller.organization is .Some(organization) { gateway.svc_account.assert_no_coding_plan(organization, "Image generation is")? }
@@ -72,6 +74,7 @@ pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, kind: gateway.i
         if why.is_logged { log(mut d, mut c, mut who, told, why.refusal.status, why.refusal.message, began_ms) }
         fail why.refusal.clone()
     }
+    if editor is .Some((key, payer)) { assert_can_be_paid(mut d, ask.model, key, payer)? }
     let pictures = fetched(mut d, c, ask) catch {
         gateway.auth.Refusal { status, message, .. } => {
             log(mut d, mut c, mut who, told, status, message, began_ms)
@@ -97,6 +100,31 @@ pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, kind: gateway.i
     }
     let answer = gateway.images_answer.answer(ask, chat, move drawn, gateway.desk.now_ms(d) / 1_000)
     gateway.desk.send_json(mut d, mut c, 200, answer)
+}
+
+/// `assertEditCanBePaid`: the chat asks the same once it knows the provider. Until then a key of their own for any provider of
+/// the model counts, or any key when nobody knows the model.
+priv fn assert_can_be_paid(mut d: gateway.desk.Desk, name: str, key: gateway.account.Key, payer: gateway.svc_account.Payer) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let mode = payer.project.mode.clone()
+    let wanted = gateway.images_catalogue.wanted(name).model
+    let providers: Option<Vec<str>> = .None
+    if wanted != "auto" && wanted != "custom" && d.catalogue.model(wanted) is .Some(known) {
+        let ids: Vec<str> = []
+        for mapping in known.providers { ids.push(mapping.provider_id.clone()) }
+        providers = .Some(ids)
+    }
+    let has_own = false
+    if mode != "credits" {
+        for row in gateway.svc_keys.find_active_provider_keys(mut d, payer.project.organization_id)? {
+            if providers is .Some(ids) && !ids.contains(row.provider) { continue }
+            has_own = true
+        }
+    }
+    if !has_own {
+        if mode == "api-keys" { fail gateway.auth.Refusal { status: 400, message: "No API key set for a provider of this model. Please add a provider key in your settings or add credits and switch to credits or hybrid mode." } }
+        gateway.svc_purse.assert_credits_available(mut d, payer.organization, false, .ChatFirst, mode == "hybrid")?
+    }
+    gateway.svc_purse.assert_storage_credits(payer.organization, gateway.svc_account.retains(d, payer.organization, key))?
 }
 
 // Reading the request

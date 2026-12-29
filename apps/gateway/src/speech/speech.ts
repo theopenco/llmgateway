@@ -567,10 +567,10 @@ function findSpeechMapping(modelId: string): {
 	return null;
 }
 
-async function assertCreditsAvailable(
+export async function assertCreditsAvailable(
 	c: Context,
 	organization: InferSelectModel<typeof tables.organization>,
-	modelDef: ModelDefinition,
+	modelDef: Pick<ModelDefinition, "free">,
 	insufficientCreditsMessage: string,
 	devPlanCreditLimitMessage: (renewalDate: string) => string,
 	walletFunded: boolean = false,
