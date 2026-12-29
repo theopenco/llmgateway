@@ -57,6 +57,7 @@ const KNOWN_SOURCES = [
 	"mezair",
 	"anvil",
 	"empryo",
+	"picasso",
 	"soulforge",
 ] as const;
 
@@ -68,6 +69,7 @@ const SOURCE_OPTIONS = [
 	{ value: "autohand", label: "Autohand Code" },
 	{ value: "mezair", label: "Mezair" },
 	{ value: "empryo", label: "Empryo" },
+	{ value: "picasso", label: "Picasso" },
 	{ value: "soulforge", label: "SoulForge" },
 ] as const;
 
@@ -162,6 +164,8 @@ function formatSourceLabel(source: string): string {
 			return "Mezair";
 		case "empryo":
 			return "Empryo";
+		case "picasso":
+			return "Picasso";
 		case "soulforge":
 			return "SoulForge";
 		case "chatbox":

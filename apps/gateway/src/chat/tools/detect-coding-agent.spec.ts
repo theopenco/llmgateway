@@ -81,6 +81,13 @@ describe("detectCodingAgentFromUserAgent", () => {
 		expect(detectCodingAgentFromUserAgent("empryo/1.0.0")).toBe("empryo");
 	});
 
+	it("detects Picasso without matching the Android image library", () => {
+		expect(detectCodingAgentFromUserAgent("picasso/1.0.0")).toBe("picasso");
+		expect(
+			detectCodingAgentFromUserAgent("okhttp/4.12.0 picasso/2.8"),
+		).toBeUndefined();
+	});
+
 	it("detects SoulForge", () => {
 		expect(detectCodingAgentFromUserAgent("soulforge/0.9.0")).toBe("soulforge");
 	});

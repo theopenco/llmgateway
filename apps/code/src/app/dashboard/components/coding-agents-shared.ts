@@ -1,3 +1,5 @@
+import { Terminal } from "lucide-react";
+
 import {
 	AnthropicIcon,
 	MezairIcon,
@@ -81,6 +83,13 @@ export const AGENTS: AgentDefinition[] = [
 		icon: EmpryoIcon,
 		sources: ["empryo"],
 		guideUrl: "/guides/empryo",
+	},
+	{
+		id: "picasso",
+		label: "Picasso",
+		icon: Terminal,
+		sources: ["picasso"],
+		guideUrl: "/guides/picasso",
 	},
 	{
 		id: "soulforge",
