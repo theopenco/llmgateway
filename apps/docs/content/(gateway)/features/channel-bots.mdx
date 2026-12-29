@@ -1,0 +1,40 @@
+---
+title: Slack and Discord bots
+description: Use a private slash command to check usage, choose a model and generate media. Send Airside alerts to one channel.
+icon: MessagesSquare
+---
+
+Install the [Slack bot](https://llmgateway.io/integrations/slack) or [Discord app](https://llmgateway.io/integrations/discord) in a channel. Each member [links a project key](/learn/channel-bots) separately. Installing the app never makes your credits available to everyone else.
+
+## Run a command
+
+In Slack, type the whole command. In Discord, select `/llmgateway` and put the rest in **prompt**. Replies are private. The app receives the command, not the thread or message history.
+
+| Command                                                          | Result                                                                                           |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `/llmgateway Explain a rate limit in one sentence`               | Ask the default chat model.                                                                      |
+| `/llmgateway ask --model MODEL_ID Why would a request time out?` | Choose a [model ID](https://llmgateway.io/models) for this question.                             |
+| `/llmgateway credits`                                            | Check the organization balance. Only owners and admins see the amount.                           |
+| `/llmgateway usage 7d`                                           | See requests, tokens, credit costs and provider-billed costs over seven UTC dates.               |
+| `/llmgateway usage today by model`                               | Show up to five models ranked by requests. Also accepts `by provider`, `by app` or `by api_key`. |
+| `/llmgateway image A green glass lighthouse`                     | Make an image.                                                                                   |
+| `/llmgateway audio Welcome to the harbor`                        | Generate speech from text.                                                                       |
+| `/llmgateway video Waves over a breakwater`                      | Submit a five-second video job once.                                                             |
+| `/llmgateway status VIDEO_ID`                                    | Check a video job. Open the temporary link when complete.                                        |
+| `/llmgateway unlink`                                             | Disconnect your key in this channel.                                                             |
+
+For image, audio or video, put `--model MODEL_ID` **after** the command name and before the prompt. Select a model that supports the requested medium and, for video, a five-second duration. Keep the whole command input within 3,500 characters. Each request stands alone.
+
+## Understand the charges
+
+The bots call the [MCP server](/developers/mcp) with the linked key. Model requests follow that project's permissions, limits and billing. The `usage` and `credits` commands make read-only calls without model charges. Developers see their own keys in the project. Owners, admins and project admins see the project. Usage comes from hourly aggregates and can lag. The default is 30 UTC dates including today. Specify `today`, `yesterday` or a number of days up to 366.
+
+Use a regular key you created in a standard LLM Gateway organization. DevPass and Lounge plan keys are not supported by the bots. The app encrypts the linked key and queues one command at a time per linked member, encrypted for up to 15 minutes. It cannot be used with a zero data retention policy. Slack and Discord apply their own privacy and retention policies.
+
+Open inline image and audio results within ten minutes while signed in to the linked LLM Gateway account. The app temporarily stores these files encrypted. A model may return an image URL directly. Treat video and provider links as private: anyone with the URL may be able to open them until they expire.
+
+## Send Airside alerts to a channel
+
+These notices are **visible to the channel** and off by default. The person who connected the channel can select a provider under [Airside alerts](https://llmgateway.io/bots) if they belong to a company with an active [Airside claim](/features/airside). Choose a channel whose members may see these operational counts.
+
+A warning names each affected model mapping, its error percentage, errors and request count, and the split between upstream and gateway errors. A mapping needs at least **250 credit requests** over four hours and an error rate of **40% or higher**. Retried errors are excluded. A delivered warning silences that mapping in the channel for four hours. Select **Off** to stop alerts.

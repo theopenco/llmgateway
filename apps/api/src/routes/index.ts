@@ -43,6 +43,7 @@ import { airside } from "./airside.js";
 import { analytics } from "./analytics.js";
 import { assistant } from "./assistant.js";
 import { auditLogs } from "./audit-logs.js";
+import { channelBots } from "./channel-bots.js";
 import { chatPlans } from "./chat-plans.js";
 import { chatProjects } from "./chat-projects.js";
 import { chat } from "./chat.js";
@@ -137,6 +138,7 @@ routes.use("/*", async (c, next) => {
 routes.route("/user", user);
 routes.route("/installation", installation);
 routes.route("/connectors", connectors);
+routes.route("/bots", channelBots);
 routes.route("/notifications", notifications);
 
 routes.route("/logs", logs);

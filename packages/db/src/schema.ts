@@ -5390,11 +5390,61 @@ export const contentFilterHourlyScoreStats = snakeCase.table(
 	],
 );
 
+export const channelBot = snakeCase.table(
+	"channel_bot",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		ownerId: text()
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		platform: text({ enum: ["slack", "discord"] }).notNull(),
+		teamId: text().notNull(),
+		channelId: text().notNull(),
+		label: text().notNull(),
+		encryptedWebhook: text().notNull(),
+		alertProviderId: text(),
+	},
+	(t) => [
+		uniqueIndex("channel_bot_destination").on(
+			t.platform,
+			t.teamId,
+			t.channelId,
+		),
+		index("channel_bot_owner").on(t.ownerId),
+	],
+);
+
+export const channelBotLink = snakeCase.table(
+	"channel_bot_link",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		botId: text()
+			.notNull()
+			.references(() => channelBot.id, { onDelete: "cascade" }),
+		actorId: text().notNull(),
+		userId: text()
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		apiKeyId: text()
+			.notNull()
+			.references(() => apiKey.id, { onDelete: "cascade" }),
+		encryptedToken: text().notNull(),
+	},
+	(t) => [
+		uniqueIndex("channel_bot_link_actor").on(t.botId, t.actorId),
+		index("channel_bot_link_user").on(t.userId),
+		index("channel_bot_link_key").on(t.apiKeyId),
+	],
+);
+
 // Hourly rollup of the moderation errors stored on
 // log.gatewayContentFilterEvaluation.moderationErrors, so failed moderation
 // calls can be reviewed in the admin dashboard without reading the gateway's
 // logs or scanning `log`. One row per (org, project, classifier, source, kind,
 // status, code); an evaluation with several errors counts once per error.
+
 export const contentFilterHourlyErrorStats = snakeCase.table(
 	"content_filter_hourly_error_stats",
 	{

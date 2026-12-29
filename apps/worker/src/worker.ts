@@ -86,6 +86,7 @@ import {
 	usedModelBaseId,
 	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
+import { botQueue } from "@llmgateway/shared/channel-bots";
 import {
 	getLogRetentionCutoff,
 	LOG_RETENTION_DAYS,
@@ -105,6 +106,8 @@ import {
 	runBatchLoopIteration,
 } from "./services/batches.js";
 import { processNextBenchmarkRun } from "./services/benchmark-runs.js";
+import { deliverBotAlerts } from "./services/channel-bot-alerts.js";
+import { consumeBotCommand } from "./services/channel-bots.js";
 import { processChildSafetyReviewEmails } from "./services/child-safety-review-emails.js";
 import {
 	paysOutsideStripe,
@@ -4483,6 +4486,29 @@ async function runNotificationsLoop() {
 	}
 }
 
+async function runChannelBotLoop(index: number) {
+	activeLoops++;
+	const consumer = queueConsumerId(index);
+	let nextRecovery = 0;
+	try {
+		while (!isStopRequested()) {
+			try {
+				if (index === 0 && Date.now() >= nextRecovery) {
+					await recoverAbandonedClaims(botQueue);
+					nextRecovery = Date.now() + 30_000;
+				}
+				if (!(await consumeBotCommand(consumer))) {
+					await interruptibleSleep(1000);
+				}
+			} catch {
+				logger.warn("Channel bot processing failed");
+				await interruptibleSleep(5000);
+			}
+		}
+	} finally {
+		activeLoops--;
+	}
+}
 async function runModelErrorRateAlertsLoop() {
 	activeLoops++;
 	const interval = 60 * 1000;
@@ -4505,6 +4531,9 @@ async function runModelErrorRateAlertsLoop() {
 						});
 						await checkModelErrorRateAlerts();
 						await checkFailingCredentialAlerts();
+						await deliverBotAlerts().catch(() =>
+							logger.warn("Airside channel alert check failed"),
+						);
 					} finally {
 						await releaseLock(MODEL_ERROR_RATE_ALERTS_LOCK_KEY);
 					}
@@ -4924,6 +4953,9 @@ export async function startWorker() {
 	void runMarginPayoutLoop();
 	void runNotificationsLoop();
 	void runModelErrorRateAlertsLoop();
+	for (let worker = 0; worker < 4; worker++) {
+		void runChannelBotLoop(worker);
+	}
 	void runAirsidePayoutsLoop();
 	void runAirsidePriceSyncLoop();
 	void runDataStreamsLoop();

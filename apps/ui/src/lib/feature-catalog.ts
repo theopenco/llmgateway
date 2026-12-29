@@ -57,6 +57,62 @@ const curl = (path: string, body: string, headers: string[] = []) =>
 
 export const docFeatures: FeatureDefinition[] = [
 	{
+		id: "channel-bots",
+		slug: "channel-bots",
+		title: "Slack and Discord bots",
+		subtitle: "One channel, individual project keys",
+		description:
+			"Ask questions, check usage and generate media with a private slash command.",
+		longDescription:
+			"Install the Slack bot or Discord app in one channel. Each member links their own project, so model permissions, usage scope and spending limits follow the person asking.",
+		icon: MessageSquareCode,
+		category: "build",
+		docsPath: "/features/channel-bots",
+		cta: { label: "Connect a channel", href: "/bots" },
+		visual: {
+			kind: "flow",
+			source: "/llmgateway",
+			hub: "MCP",
+			targets: [
+				{ label: "Ask a model", status: "active" },
+				{ label: "Usage", status: "active" },
+				{ label: "Generate media", status: "active" },
+			],
+			caption: "Private replies to the person who asked",
+		},
+		benefits: [
+			{ title: "Your project", description: "No shared chat key." },
+			{ title: "Private replies", description: "Only you see the response." },
+			{
+				title: "Model choice",
+				description: "Choose the model before your prompt.",
+			},
+			{
+				title: "Airside alerts",
+				description: "Send warnings to a channel you manage.",
+			},
+		],
+		useCases: [
+			{
+				title: "Check costs",
+				description: "Separate credits from provider charges.",
+			},
+			{
+				title: "Create a clip",
+				description: "Start a video, then check it by job ID.",
+			},
+			{
+				title: "Watch reliability",
+				description: "See high error rates on your own provider.",
+			},
+		],
+		codeExample: {
+			title: "In Slack or Discord",
+			language: "text",
+			code: "/llmgateway usage 7d by model\n/llmgateway image A glass lighthouse at dawn",
+		},
+	},
+	{
 		id: "anthropic-endpoint",
 		slug: "anthropic-endpoint",
 		title: "Anthropic-Compatible API",
