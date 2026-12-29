@@ -498,6 +498,14 @@ both(
 );
 both("models-no-family", call("list-models", { family: "écoute" }));
 both("image-models", call("list-image-models"));
+for (const [name, args] of [
+	["generate-audio", { model: "invalid-audio", input: "Hello" }],
+	["generate-video", { model: "invalid-video", prompt: "A wave", seconds: 5 }],
+	["get-video", { video_id: "missing-job" }],
+]) {
+	both(name + "-missing", call(name, args), { logsNothing: true });
+	both(name + "-invalid", call(name, {}), { logsNothing: true });
+}
 
 // Usage -------------------------------------------------------------------------------------------
 const asked = { logsNothing: true };

@@ -61,6 +61,14 @@ priv fn Play.use(mut p: Play, case: std.json.DocNode, book: gateway.mcp.Book, as
             let Reply { status, body: said } = reply_in(case, p.at - 1)
             if status == 200 { gateway.mcp.usage_answered(book, ask, said) } else { gateway.mcp.usage_refused(status) }
         },
+        .Audio | .Video | .GetVideo => {
+            let reading = ask.tool is .GetVideo
+            let body = if reading { "" } else { gateway.value.to_json(ask.input).into_str_lossy() }
+            let method = if reading { "GET" } else { "POST" }
+            p.hear(case, "$method https://gateway.example/v1/${gateway.mcp.media_path(ask)} $body")
+            let Reply { status, body: said } = reply_in(case, p.at - 1)
+            gateway.mcp.media_answer(ask.tool, status, "audio/mpeg", said, "")
+        },
         .ListSessions | .GetSession => gateway.mcp.mistake("not played here"),
         _ => {
             let refusal = text(case, "refuses")
