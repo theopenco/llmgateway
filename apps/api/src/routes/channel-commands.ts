@@ -315,12 +315,6 @@ const discordInteraction = z.object({
 		.object({ type: z.number(), parent_id: z.string().nullable().optional() })
 		.optional(),
 	token: z.string(),
-	attachment_size_limit: z
-		.number()
-		.int()
-		.positive()
-		.optional()
-		.catch(undefined),
 	member: z.object({ user: z.object({ id: z.string() }) }),
 	data: z.object({
 		name: z.literal("llmgateway"),
@@ -366,7 +360,6 @@ channelCommands.post("/discord", async (c) => {
 			platform: "discord",
 			appId: data.application_id,
 			token: data.token,
-			fileLimit: data.attachment_size_limit,
 		},
 	});
 	return message

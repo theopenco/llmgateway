@@ -12,7 +12,7 @@ import { BatchSpanProcessor } from "@opentelemetry/sdk-trace-base";
 
 import { createLogger } from "@llmgateway/logger";
 
-import { isCredentialUrl } from "./bot-urls.js";
+import { hasCredentialQuery, isCredentialUrl } from "./bot-urls.js";
 import { getSamplerConfig } from "./samplers/config.js";
 import { FinalStatusSpanProcessor } from "./samplers/final-status-processor.js";
 
@@ -62,8 +62,7 @@ export function initializeInstrumentation(
 		instrumentations: [
 			getNodeAutoInstrumentations({
 				"@opentelemetry/instrumentation-http": {
-					ignoreIncomingRequestHook: (req) =>
-						req.url?.startsWith("/bots/callback/") ?? false,
+					ignoreIncomingRequestHook: (req) => hasCredentialQuery(req.url),
 				},
 				"@opentelemetry/instrumentation-undici": {
 					ignoreRequestHook: isCredentialUrl,

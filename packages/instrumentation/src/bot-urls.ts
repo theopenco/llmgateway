@@ -2,11 +2,16 @@ import { unsuppressTracing } from "@opentelemetry/core";
 
 import type { Context } from "@opentelemetry/api";
 
-const callbackQuery = /(\/bots\/callback\/[^?\s]*)\?\S*/;
-const signedVideo = /^\/v1\/videos\/[^?]+\/content\?/;
+const credentialQuery =
+	/(\/bots\/callback\/[^?\s]*|\/v1\/videos\/[^?\s]+\/content)\?\S*/;
+const credentialPath = /^\/(?:bots\/callback\/|v1\/videos\/.+\/content$)/;
 
-export function redactBotCallback(value: string) {
-	return value.replace(callbackQuery, "$1");
+export function redactCredentialQuery(value: string) {
+	return value.replace(credentialQuery, "$1");
+}
+
+export function hasCredentialQuery(path = "") {
+	return path.startsWith("/bots/callback/") || credentialQuery.test(path);
 }
 
 export function isCredentialUrl({
@@ -22,12 +27,10 @@ export function isCredentialUrl({
 		(origin === "https://files.slack.com" && path.startsWith("/upload/")) ||
 		(origin === "https://discord.com" &&
 			path.startsWith("/api/v10/webhooks/")) ||
-		signedVideo.test(path)
+		hasCredentialQuery(path)
 	);
 }
 
 export function manualSpanContext(path: string, parent: Context) {
-	return path.startsWith("/bots/callback/")
-		? unsuppressTracing(parent)
-		: parent;
+	return credentialPath.test(path) ? unsuppressTracing(parent) : parent;
 }

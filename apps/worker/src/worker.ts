@@ -4515,8 +4515,7 @@ async function runChannelBotLoop(index: number) {
 					await recoverAbandonedClaims(botQueue);
 					nextRecovery = Date.now() + 30_000;
 				}
-				const answered = await consumeBotCommand(consumer);
-				if (!(await deliverBotVideo()) && !answered) {
+				if (!(await consumeBotCommand(consumer))) {
 					await interruptibleSleep(1000);
 				}
 			} catch {
@@ -4528,6 +4527,25 @@ async function runChannelBotLoop(index: number) {
 		activeLoops--;
 	}
 }
+
+async function runChannelBotVideoLoop() {
+	activeLoops++;
+	try {
+		while (!isStopRequested()) {
+			try {
+				if (!(await deliverBotVideo())) {
+					await interruptibleSleep(1000);
+				}
+			} catch {
+				logger.warn("Channel bot video delivery failed");
+				await interruptibleSleep(1000);
+			}
+		}
+	} finally {
+		activeLoops--;
+	}
+}
+
 async function runModelErrorRateAlertsLoop() {
 	activeLoops++;
 	const interval = 60 * 1000;
@@ -4975,6 +4993,8 @@ export async function startWorker() {
 	for (let worker = 0; worker < 4; worker++) {
 		void runChannelBotLoop(worker);
 	}
+	void runChannelBotVideoLoop();
+	void runChannelBotVideoLoop();
 	void runAirsidePayoutsLoop();
 	void runAirsidePriceSyncLoop();
 	void runDataStreamsLoop();

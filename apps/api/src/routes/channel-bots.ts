@@ -283,6 +283,11 @@ channelBots.get("/media/:id", async (c) => {
 	);
 	c.header("Content-Type", file.mimeType);
 	c.header("X-Content-Type-Options", "nosniff");
-	c.header("Content-Security-Policy", "default-src 'none'; media-src 'self'");
+	c.header(
+		"Content-Security-Policy",
+		file.mimeType.startsWith("image/")
+			? "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+			: "default-src 'none'; media-src 'self'",
+	);
 	return c.body(new Uint8Array(Buffer.from(file.data, "base64")));
 });

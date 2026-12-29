@@ -9,7 +9,7 @@ import {
 import { z } from "zod";
 
 import { sniffRasterImageMimeType } from "@llmgateway/actions";
-import { storageRedisClient } from "@llmgateway/cache";
+import { redisClient, storageRedisClient } from "@llmgateway/cache";
 import { db } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -17,6 +17,7 @@ import {
 	botMedia,
 	botMediaContext,
 	botWebhook,
+	type BotAnswer,
 	type BotFile,
 	type BotJob,
 } from "@llmgateway/shared/channel-bots";
@@ -24,19 +25,14 @@ import { limitResponseBody } from "@llmgateway/shared/limit-response";
 import { decryptProviderKey } from "@llmgateway/shared/provider-key-crypto";
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
+import { saveBotJob } from "./channel-bot-jobs.js";
+
 import type { channelBot } from "@llmgateway/db";
 
-export interface BotAnswer {
-	text: string;
-	file?: BotFile;
-	video?: BotJob["video"];
-}
-type Destination = Pick<BotJob, "botId" | "actorId" | "reply">;
+type AnsweredJob = BotJob & BotAnswer;
 type DiscordReply = Extract<BotJob["reply"], { platform: "discord" }>;
 
-const mebibyte = 1024 * 1024;
-const maxFileBytes = 50 * mebibyte;
-const discordFileBytes = 20 * mebibyte;
+const maxFileBytes = 20 * 1024 * 1024;
 const transferTimeoutMs = 60_000;
 const suppressEmbeds = 4;
 const slackInbox = "your messages with LLM Gateway";
@@ -78,47 +74,68 @@ async function openStoredFile({ id, userId }: NonNullable<BotFile["stored"]>) {
 	return { data: Buffer.from(data, "base64"), mimeType };
 }
 
-async function downloadFile(url: string, limit: number) {
+async function downloadFile({ url, mimeType: expected }: BotFile) {
 	const response = limitResponseBody(
 		await fetchSafeUserUrl(url, {
 			signal: AbortSignal.timeout(transferTimeoutMs),
 		}),
-		limit,
+		maxFileBytes,
 	);
 	const data = Buffer.from(await response.arrayBuffer());
 	if (!response.ok) {
 		throw new Error("File returned HTTP " + response.status);
 	}
 	const declared = response.headers.get("content-type")?.split(";")[0].trim();
-	const mimeType =
-		declared && /^(?:image|audio|video)\/[\w.+-]+$/i.test(declared)
-			? declared.toLowerCase()
-			: sniffRasterImageMimeType(data);
+	const mimeType = [declared, sniffRasterImageMimeType(data), expected].find(
+		(type) => type && /^(?:image|audio|video)\/[\w.+-]+$/i.test(type),
+	);
 	if (!mimeType) {
 		throw new Error("Unexpected file type");
 	}
-	return { data, mimeType };
+	return { data, mimeType: mimeType.toLowerCase() };
 }
 
-async function openFile(file: BotFile, limit: number) {
+async function openFile(file: BotFile) {
 	const { data, mimeType } = file.stored
 		? await openStoredFile(file.stored)
-		: await downloadFile(file.url, limit);
-	if (!data.length || data.length > limit) {
+		: await downloadFile(file);
+	if (!data.length || data.length > maxFileBytes) {
 		throw new Error("File size not supported");
 	}
 	return { data, mimeType, name: fileName(file.title, mimeType) };
 }
 
-function warnNotAttached(platform: string, error: unknown) {
-	logger.warn("Channel bot could not attach a file", {
-		platform,
-		reason:
-			error instanceof SlackApiError
-				? (error.response?.error ?? error.message)
-				: error instanceof Error
-					? error.message
-					: "unknown",
+function describeError(error: unknown) {
+	if (error instanceof SlackApiError) {
+		return error.response?.error ?? error.message;
+	}
+	return error instanceof Error ? error.message : "unknown";
+}
+
+let transfers: Promise<unknown> = Promise.resolve();
+async function transfer<T>(
+	id: string,
+	platform: string,
+	run: () => Promise<T>,
+) {
+	const marker = "channel-bot:transfer:" + id;
+	const turn = transfers.then(async () => {
+		if (!(await redisClient.set(marker, "1", "EX", 1800, "NX"))) {
+			throw new Error("An earlier transfer did not finish");
+		}
+		try {
+			return await run();
+		} finally {
+			await redisClient.del(marker);
+		}
+	});
+	transfers = turn.catch(() => undefined);
+	return await turn.catch((error: unknown) => {
+		logger.warn("Channel bot could not attach a file", {
+			platform,
+			reason: describeError(error),
+		});
+		return undefined;
 	});
 }
 
@@ -176,10 +193,7 @@ function clip(text: string, limit: number) {
 }
 
 async function attachInDiscord(reply: DiscordReply, file: BotFile) {
-	const { data, mimeType, name } = await openFile(
-		file,
-		Math.min(reply.fileLimit ?? discordFileBytes, maxFileBytes),
-	);
+	const { data, mimeType, name } = await openFile(file);
 	const form = new FormData();
 	form.set(
 		"payload_json",
@@ -193,35 +207,35 @@ async function attachInDiscord(reply: DiscordReply, file: BotFile) {
 	return await post(reply, form);
 }
 
-async function sendToDiscord(reply: DiscordReply, { text, file }: BotAnswer) {
-	if (file) {
-		const attached = await attachInDiscord(reply, file).catch(
-			(error: unknown) => {
-				warnNotAttached(reply.platform, error);
-				return false;
-			},
-		);
-		if (attached) {
-			return true;
-		}
+async function sendToDiscord(
+	id: string,
+	reply: DiscordReply,
+	{ result, file }: AnsweredJob,
+) {
+	if (
+		file &&
+		(await transfer(id, reply.platform, () => attachInDiscord(reply, file)))
+	) {
+		return true;
 	}
 	const publicLink = file && !file.stored;
 	await post(reply, {
-		content: clip(text, 1950),
+		content: clip(result, 1950),
 		allowed_mentions: { parse: [] },
 		flags: publicLink ? 0 : suppressEmbeds,
 	});
 	return false;
 }
 
-async function shareInSlack({ botId, actorId }: Destination, file: BotFile) {
+async function readSlackToken(botId: string) {
 	const bot = await db.query.channelBot.findFirst({ where: { id: botId } });
 	const hook = bot && openBotWebhook(bot);
-	if (hook?.platform !== "slack" || !hook.token) {
-		return null;
-	}
+	return hook?.platform === "slack" ? hook.token : undefined;
+}
+
+async function shareInSlack(token: string, actorId: string, file: BotFile) {
 	const options = {
-		token: hook.token,
+		token,
 		fetch: async (input: string | URL | Request, init?: RequestInit) =>
 			await fetch(input, {
 				...init,
@@ -229,7 +243,7 @@ async function shareInSlack({ botId, actorId }: Destination, file: BotFile) {
 				signal: AbortSignal.timeout(transferTimeoutMs),
 			}),
 	};
-	const { data, mimeType, name } = await openFile(file, maxFileBytes);
+	const { data, mimeType, name } = await openFile(file);
 	const opened = await callSlackApi(
 		"conversations.open",
 		{ users: actorId },
@@ -250,14 +264,14 @@ async function shareInSlack({ botId, actorId }: Destination, file: BotFile) {
 		],
 		{ ...options, channelId: channel.id },
 	);
-	const { data: shared } = z
+	const { data: sent } = z
 		.object({ files: z.array(z.object({ permalink: z.url() })).min(1) })
 		.safeParse(raw);
 	return {
 		id: fileIds[0],
 		mimeType,
-		inbox: shared
-			? `<${new URL("/archives/" + channel.id, shared.files[0].permalink).href}|${slackInbox}>`
+		inbox: sent
+			? `<${new URL("/archives/" + channel.id, sent.files[0].permalink).href}|${slackInbox}>`
 			: slackInbox,
 	};
 }
@@ -282,16 +296,12 @@ function slackNote(text: string) {
 
 async function announceInSlack(
 	reply: BotJob["reply"],
-	file: BotFile,
-	{ id, mimeType, inbox }: { id: string; mimeType: string; inbox: string },
+	{ id, mimeType, inbox }: NonNullable<BotAnswer["shared"]>,
+	title: string,
 ) {
 	const kind = mimeType.split("/")[0];
 	if (/^image\/(?:png|jpeg|gif)$/.test(mimeType)) {
-		const image = {
-			type: "image",
-			slack_file: { id },
-			alt_text: file.title,
-		};
+		const image = { type: "image", slack_file: { id }, alt_text: title };
 		const shown = await post(
 			reply,
 			slackMessage("Your image", image, slackNote(`Saved in ${inbox}.`)),
@@ -309,69 +319,70 @@ async function announceInSlack(
 	);
 }
 
-async function sendToSlack(
-	destination: Destination,
-	{ text, file }: BotAnswer,
+async function answerInSlack(
+	reply: BotJob["reply"],
+	{ result, markdown }: AnsweredJob,
 ) {
-	const { reply } = destination;
-	if (!file) {
-		const content = clip(text, 2900);
-		const plain = { type: "plain_text", text: content };
-		if (
-			!(await post(
-				reply,
-				slackMessage(content, { type: "markdown", text: content }),
-			))
-		) {
-			await post(
-				reply,
-				slackMessage(content, { type: "section", text: plain }),
-			);
-		}
-		return false;
-	}
-	const shared = await shareInSlack(destination, file).catch(
-		(error: unknown) => {
-			warnNotAttached(reply.platform, error);
-			return undefined;
-		},
-	);
-	if (shared) {
-		await announceInSlack(reply, file, shared).catch(() =>
-			logger.warn("Channel bot note not delivered", {
-				platform: reply.platform,
+	const content = clip(result, 2900);
+	const formatted =
+		markdown &&
+		(await post(
+			reply,
+			slackMessage(content, { type: "markdown", text: content }),
+		));
+	if (!formatted) {
+		await post(
+			reply,
+			slackMessage(content, {
+				type: "section",
+				text: { type: "plain_text", text: content },
 			}),
 		);
+	}
+}
+
+async function sendToSlack(id: string, job: AnsweredJob) {
+	const { reply, file, result } = job;
+	if (!file) {
+		await answerInSlack(reply, job);
+		return false;
+	}
+	const token = job.shared ? undefined : await readSlackToken(job.botId);
+	const shared =
+		job.shared ??
+		(token &&
+			(await transfer(id, reply.platform, () =>
+				shareInSlack(token, job.actorId, file),
+			)));
+	if (shared) {
+		await saveBotJob(id, { ...job, shared });
+		await announceInSlack(reply, shared, file.title);
 		return true;
 	}
 	const link = `<${file.url.replaceAll("&", "&amp;")}|Open file>`;
-	const reconnect =
-		shared === null
-			? "Reconnect this channel in LLM Gateway to get files in Slack.\n"
-			: "";
+	const reconnect = token
+		? ""
+		: "Reconnect this channel in LLM Gateway to get files in Slack.\n";
 	await post(
 		reply,
 		slackMessage(
 			"Your file is ready",
-			slackNote(reconnect + text.replace(file.url, () => link)),
+			slackNote(reconnect + result.replace(file.url, () => link)),
 		),
 	);
 	return false;
 }
 
-export async function deliverReply(
-	destination: Destination,
-	answer: BotAnswer,
-) {
-	const { reply } = destination;
+export async function deliverReply(id: string, job: AnsweredJob) {
+	const { reply } = job;
 	const attached =
 		reply.platform === "discord"
-			? await sendToDiscord(reply, answer)
-			: await sendToSlack(destination, answer);
-	const stored = answer.file?.stored;
+			? await sendToDiscord(id, reply, job)
+			: await sendToSlack(id, job);
+	const stored = job.file?.stored;
 	if (attached && stored) {
-		await storageRedisClient.del(
-			botMediaContext(stored.userId) + ":" + stored.id,
-		);
+		await storageRedisClient
+			.del(botMediaContext(stored.userId) + ":" + stored.id)
+			.catch(() => logger.warn("Channel bot file not removed"));
 	}
 }

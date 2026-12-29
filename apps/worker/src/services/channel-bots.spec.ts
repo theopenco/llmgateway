@@ -10,7 +10,7 @@ import { answerBotCommand, consumeBotCommand } from "./channel-bots.js";
 
 const userId = "bot-test-owner";
 async function ask(input: string, platform = "slack") {
-	return (await answerBotCommand(input, "test-token", userId, platform)).text;
+	return (await answerBotCommand(input, "test-token", userId, platform)).result;
 }
 afterEach(async () => {
 	vi.restoreAllMocks();
@@ -458,7 +458,7 @@ test("keeps an external image link when an earlier text block describes it", asy
 	const url = "https://example.com/image.png";
 	expect(
 		await answerBotCommand("image A harbor", "test-token", userId, "slack"),
-	).toEqual({ text: "Image URL: " + url, file: { title: "A harbor", url } });
+	).toEqual({ result: "Image URL: " + url, file: { title: "A harbor", url } });
 });
 async function queueSavedReply(platform: "slack" | "discord" = "slack") {
 	const id = crypto.randomUUID();
@@ -518,7 +518,7 @@ test.each([400, 403, 404, 410])(
 			.spyOn(globalThis, "fetch")
 			.mockImplementation(async () => new Response(null, { status }));
 		expect(await consumeBotCommand("test:" + id)).toBe(true);
-		expect(deliver).toHaveBeenCalledTimes(2);
+		expect(deliver).toHaveBeenCalledOnce();
 		expect(await redisClient.mget(key, busy)).toEqual([null, null]);
 		expect(await consumeBotCommand("test:" + id)).toBe(false);
 	},

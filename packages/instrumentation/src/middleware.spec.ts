@@ -81,29 +81,31 @@ describe("TracingMiddleware with Force Trace Header", () => {
 		vi.clearAllMocks();
 	});
 
-	it.each(["slack", "discord", "slack/", "unknown"])(
-		"keeps %s callback parameters out of telemetry",
-		async (platform) => {
-			const path = "/bots/callback/" + platform;
-			mockTracer.startSpan = vi.fn(() => mockSpan);
-			app.use(path, createRequestLifecycleMiddleware({ serviceName: "test" }));
-			app.use(path, createHonoRequestLogger({ service: "test" }));
-			app.get(path, (c) => c.text(c.req.query("code") ?? ""));
-			const response = await app.request(
-				path + "?code=fixture-code&state=fixture-state",
-			);
-			expect(await response.text()).toBe("fixture-code");
-			expect(
-				mockTracer.startActiveSpan.mock.calls[0][1].attributes["http.url"],
-			).toBe("http://localhost" + path);
-			expect(
-				mockTracer.startSpan.mock.calls[0][1].attributes["lifecycle.url"],
-			).toBe("http://localhost" + path);
-			const logs = JSON.stringify(vi.mocked(logger.info).mock.calls);
-			expect(logs).toContain(path);
-			expect(logs).not.toContain("fixture-");
-		},
-	);
+	it.each([
+		"/bots/callback/slack",
+		"/bots/callback/discord",
+		"/bots/callback/slack/",
+		"/bots/callback/unknown",
+		"/v1/videos/logs/1/content",
+	])("keeps %s query parameters out of telemetry", async (path) => {
+		mockTracer.startSpan = vi.fn(() => mockSpan);
+		app.use(path, createRequestLifecycleMiddleware({ serviceName: "test" }));
+		app.use(path, createHonoRequestLogger({ service: "test" }));
+		app.get(path, (c) => c.text(c.req.query("code") ?? ""));
+		const response = await app.request(
+			path + "?code=fixture-code&state=fixture-state",
+		);
+		expect(await response.text()).toBe("fixture-code");
+		expect(
+			mockTracer.startActiveSpan.mock.calls[0][1].attributes["http.url"],
+		).toBe("http://localhost" + path);
+		expect(
+			mockTracer.startSpan.mock.calls[0][1].attributes["lifecycle.url"],
+		).toBe("http://localhost" + path);
+		const logs = JSON.stringify(vi.mocked(logger.info).mock.calls);
+		expect(logs).toContain(path);
+		expect(logs).not.toContain("fixture-");
+	});
 
 	it("should capture x-force-trace header in span attributes when present with 'true'", async () => {
 		const response = await app.request("/test", {

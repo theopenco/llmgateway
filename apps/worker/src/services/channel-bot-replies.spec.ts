@@ -24,6 +24,7 @@ const videos = "channel-bot:videos";
 const key = ["bot", "media", "key"].join("-");
 const slackToken = ["xoxb", "1", "demo"].join("-");
 const png = Buffer.from("89504e470d0a1a0a00", "hex");
+const clip = "https://media.example.com/clip.mp4";
 const slackReply = {
 	platform: "slack",
 	url: "https://hooks.slack.com/commands/T1/demo",
@@ -35,19 +36,30 @@ const discordReply = {
 } as const;
 const privateLink = "/bots/media/";
 
-type Tool = (args: Record<string, unknown>) => unknown[];
+type Tool = (args: Record<string, unknown>) => unknown[] | Promise<unknown[]>;
 interface Call {
 	url: string;
 	init: RequestInit;
 }
 
-function image(data = png) {
+function image() {
 	return [
-		{ type: "image", mimeType: "image/png", data: data.toString("base64") },
+		{ type: "image", mimeType: "image/png", data: png.toString("base64") },
 	];
 }
-function job(value: object) {
-	return [{ type: "text", text: JSON.stringify(value) }];
+function video(status: string, extra: object = {}) {
+	return [
+		{ type: "text", text: JSON.stringify({ id: "job1", status, ...extra }) },
+	];
+}
+const readyVideo = () => video("completed", { content: [{ url: clip }] });
+function mockClip(headers: Record<string, string> = {}) {
+	vi.mocked(fetchSafeUserUrl).mockImplementation(
+		async () =>
+			new Response("clip", {
+				headers: { "Content-Type": "video/mp4", ...headers },
+			}),
+	);
 }
 
 async function connect(reply: BotJob["reply"], token?: string) {
@@ -87,7 +99,7 @@ async function connect(reply: BotJob["reply"], token?: string) {
 			botLinkContext(bot.id, link.actorId, userId, link.apiKeyId),
 		),
 	});
-	return async (input: string) => {
+	return async (input: string, target = reply) => {
 		const id = crypto.randomUUID();
 		await redisClient.set(
 			"channel-bot:job:" + id,
@@ -98,7 +110,7 @@ async function connect(reply: BotJob["reply"], token?: string) {
 					actorId: link.actorId,
 					queuedAt: Date.now(),
 					input,
-					reply,
+					reply: target,
 				}),
 				id,
 				"channel-bot:job",
@@ -123,7 +135,7 @@ function network(
 		if (url.endsWith("/mcp")) {
 			const { name, arguments: args } = JSON.parse(String(init.body)).params;
 			mcp.push(name);
-			return Response.json({ result: { content: tools[name](args) } });
+			return Response.json({ result: { content: await tools[name](args) } });
 		}
 		const call = { url, init };
 		sent.push(call);
@@ -156,8 +168,18 @@ function form({ init }: Call) {
 	expect(init.body).toBeInstanceOf(FormData);
 	return init.body as FormData;
 }
+function message({ init }: Call) {
+	return JSON.parse(String(init.body));
+}
+function uploads(sent: Call[]) {
+	return sent.filter(({ url }) => url.includes("files.slack.com/upload"));
+}
 async function storedFiles() {
 	return await storageRedisClient.keys(`channel-bot:media:${userId}:*`);
+}
+async function nextCheck() {
+	vi.setSystemTime(Date.now() + 11_000);
+	return await deliverBotVideo();
 }
 
 beforeEach(async () => {
@@ -205,7 +227,7 @@ afterEach(async () => {
 test("shows a generated image inside the private Discord reply", async () => {
 	const queue = await connect(discordReply);
 	const { busy } = await queue("image A green   glass lighthouse!");
-	const { mcp, sent } = network({ "generate-image": () => image() });
+	const { mcp, sent } = network({ "generate-image": image });
 	expect(await consumeBotCommand("media")).toBe(true);
 	expect(mcp).toEqual(["generate-image"]);
 	expect(sent).toHaveLength(1);
@@ -231,28 +253,29 @@ test("shows a generated image inside the private Discord reply", async () => {
 	expect(await redisClient.get(busy)).toBeNull();
 });
 
-test.each([
-	{ name: "is above the server limit", fileLimit: 4, status: 200, uploads: 0 },
-	{ name: "is refused by Discord", fileLimit: 1024, status: 413, uploads: 1 },
-])(
-	"links to the stored copy when a file $name",
-	async ({ fileLimit, status, uploads }) => {
-		const queue = await connect({ ...discordReply, fileLimit });
-		await queue("image A lighthouse");
-		const { sent } = network({ "generate-image": () => image() }, ({ init }) =>
-			init.body instanceof FormData
-				? new Response(null, { status })
-				: undefined,
-		);
-		expect(await consumeBotCommand("media")).toBe(true);
-		expect(
-			sent.filter(({ init }) => init.body instanceof FormData),
-		).toHaveLength(uploads);
-		const last = JSON.parse(String(sent.at(-1)!.init.body));
-		expect(last.content).toContain(privateLink);
-		expect(await storedFiles()).toHaveLength(1);
-	},
-);
+test("links to the stored copy when Discord refuses a file", async () => {
+	const queue = await connect(discordReply);
+	await queue("image A lighthouse");
+	const { sent } = network({ "generate-image": image }, ({ init }) =>
+		init.body instanceof FormData
+			? new Response(null, { status: 413 })
+			: undefined,
+	);
+	expect(await consumeBotCommand("media")).toBe(true);
+	expect(sent).toHaveLength(2);
+	expect(message(sent[1]).content).toContain(privateLink);
+	expect(await storedFiles()).toHaveLength(1);
+});
+
+test("sends only the link after a transfer that never finished", async () => {
+	const queue = await connect(discordReply);
+	const { id } = await queue("image A lighthouse");
+	await redisClient.set("channel-bot:transfer:" + id, "1", "EX", 60);
+	const { sent } = network({ "generate-image": image });
+	expect(await consumeBotCommand("media")).toBe(true);
+	expect(sent).toHaveLength(1);
+	expect(message(sent[0]).content).toContain(privateLink);
+});
 
 test("uploads a saved file again after an outage without generating twice", async () => {
 	const queue = await connect(discordReply);
@@ -279,7 +302,7 @@ test("uploads a saved file again after an outage without generating twice", asyn
 test("saves a Slack image to the member's messages and shows it in the private reply", async () => {
 	const queue = await connect(slackReply, slackToken);
 	await queue("image A lighthouse");
-	const { sent } = network({ "generate-image": () => image() });
+	const { sent } = network({ "generate-image": image });
 	expect(await consumeBotCommand("media")).toBe(true);
 	const [opened, ticket, bytes, shared, note] = sent;
 	const fields = ({ init }: Call) =>
@@ -303,17 +326,17 @@ test("saves a Slack image to the member's messages and shows it in the private r
 		).toBe(true);
 	}
 	expect(note.url).toBe(slackReply.url);
-	const message = JSON.parse(String(note.init.body));
-	expect(message.response_type).toBe("ephemeral");
-	expect(message.blocks[0]).toEqual({
+	const reply = message(note);
+	expect(reply.response_type).toBe("ephemeral");
+	expect(reply.blocks[0]).toEqual({
 		type: "image",
 		slack_file: { id: "F1" },
 		alt_text: "A lighthouse",
 	});
-	expect(message.blocks[1].text.text).toContain(
+	expect(reply.blocks[1].text.text).toContain(
 		"<https://team.slack.com/archives/D1|",
 	);
-	expect(JSON.stringify(message).includes(slackToken)).toBe(false);
+	expect(JSON.stringify(reply).includes(slackToken)).toBe(false);
 	expect(await storedFiles()).toEqual([]);
 });
 
@@ -328,29 +351,42 @@ test.each([
 	async ({ refusal }) => {
 		const queue = await connect(slackReply, slackToken);
 		await queue("image A lighthouse");
-		const { sent } = network({ "generate-image": () => image() }, (call) =>
+		const { sent } = network({ "generate-image": image }, (call) =>
 			String(call.init.body).includes("slack_file") ? refusal() : undefined,
 		);
 		expect(await consumeBotCommand("media")).toBe(true);
-		const [{ text }] = JSON.parse(String(sent.at(-1)!.init.body)).blocks;
-		expect(text.text).toContain("Your image is ready in <https://team");
-		expect(sent.filter(({ url }) => url.includes("/upload/"))).toHaveLength(1);
+		expect(message(sent.at(-1)!).blocks[0].text.text).toContain(
+			"Your image is ready in <https://team",
+		);
+		expect(uploads(sent)).toHaveLength(1);
 	},
 );
 
-test("points to the member's messages for Slack audio", async () => {
+test("repeats only the Slack note after an outage", async () => {
 	const queue = await connect(slackReply, slackToken);
 	await queue("audio Welcome aboard");
-	const { sent } = network({
-		"generate-audio": () => [
-			{ type: "audio", mimeType: "audio/wav", data: "UklGRg==" },
-		],
-	});
+	let down = true;
+	const { mcp, sent } = network(
+		{
+			"generate-audio": () => [
+				{ type: "audio", mimeType: "audio/wav", data: "UklGRg==" },
+			],
+		},
+		({ url }) =>
+			down && url === slackReply.url
+				? new Response(null, { status: 503 })
+				: undefined,
+	);
+	await expect(consumeBotCommand("media")).rejects.toThrow("deliver");
+	down = false;
 	expect(await consumeBotCommand("media")).toBe(true);
-	const { blocks } = JSON.parse(String(sent.at(-1)!.init.body));
+	expect(mcp).toEqual(["generate-audio"]);
+	expect(uploads(sent)).toHaveLength(1);
+	const { blocks } = message(sent.at(-1)!);
 	expect(blocks).toHaveLength(1);
 	expect(blocks[0].text.text).toContain("Your audio is ready in <https://team");
-});
+	expect(await storedFiles()).toEqual([]);
+}, 20_000);
 
 test.each([
 	{ name: "was connected before file access", token: undefined, calls: 0 },
@@ -358,7 +394,7 @@ test.each([
 ])("links to the stored copy when Slack $name", async ({ token, calls }) => {
 	const queue = await connect(slackReply, token);
 	await queue("image A lighthouse");
-	const { sent } = network({ "generate-image": () => image() }, ({ url }) =>
+	const { sent } = network({ "generate-image": image }, ({ url }) =>
 		url.startsWith("https://slack.com/api/")
 			? Response.json({ ok: false, error: "missing_scope" })
 			: undefined,
@@ -367,76 +403,97 @@ test.each([
 	expect(
 		sent.filter(({ url }) => url.startsWith("https://slack.com/api/")),
 	).toHaveLength(calls);
-	const { text } = JSON.parse(String(sent.at(-1)!.init.body)).blocks[0];
+	const { text } = message(sent.at(-1)!).blocks[0];
 	expect(text.text).toContain(privateLink);
 	expect(text.text.includes("Reconnect")).toBe(!token);
 	expect(await storedFiles()).toHaveLength(1);
 });
 
-test("renders Markdown answers in Slack", async () => {
+test("renders Markdown answers in Slack and falls back to plain text", async () => {
 	const queue = await connect(slackReply, slackToken);
-	await queue("Explain a rate limit");
 	const text = "**A cap** on requests.\n\n- Per key\n- Per project";
-	const { sent } = network({ chat: () => [{ type: "text", text }] });
-	expect(await consumeBotCommand("media")).toBe(true);
-	expect(sent).toHaveLength(1);
-	expect(JSON.parse(String(sent[0].init.body)).blocks).toEqual([
-		{ type: "markdown", text },
-	]);
-});
-
-test("falls back to plain text when Slack refuses a Markdown answer", async () => {
-	const queue = await connect(slackReply, slackToken);
-	await queue("Explain a rate limit");
-	const text = "A cap on requests.";
+	let refuse = false;
 	const { sent } = network(
 		{ chat: () => [{ type: "text", text }] },
 		({ init }) =>
-			String(init.body).includes('"markdown"')
+			refuse && String(init.body).includes('"markdown"')
 				? new Response("invalid_blocks", { status: 400 })
 				: undefined,
 	);
+	await queue("Explain a rate limit");
 	expect(await consumeBotCommand("media")).toBe(true);
-	expect(JSON.parse(String(sent[1].init.body)).blocks).toEqual([
+	expect(sent).toHaveLength(1);
+	expect(message(sent[0]).blocks).toEqual([{ type: "markdown", text }]);
+	refuse = true;
+	await queue("Explain a rate limit");
+	expect(await consumeBotCommand("media")).toBe(true);
+	expect(message(sent.at(-1)!).blocks).toEqual([
 		{ type: "section", text: { type: "plain_text", text } },
 	]);
 });
 
+test.each([
+	{ reply: slackReply, shown: "[Renew](https://example.com): 2 requests" },
+	{
+		reply: discordReply,
+		shown: "\\[Renew\\](https://example.com): 2 requests",
+	},
+])("shows key names as text in $reply.platform", async ({ reply, shown }) => {
+	const queue = await connect(reply, slackToken);
+	await queue("usage today by api_key");
+	const { sent } = network({
+		"get-usage-breakdown": () => [
+			{
+				type: "text",
+				text: JSON.stringify({
+					scope: { type: "project" },
+					from: "2026-12-29",
+					to: "2026-12-29",
+					rows: [
+						{
+							name: "[Renew](https://example.com)",
+							requestCount: 2,
+							totalTokens: 1,
+							creditsCostUsd: 0,
+							byokCostUsd: 0,
+						},
+					],
+				}),
+			},
+		],
+	});
+	expect(await consumeBotCommand("media")).toBe(true);
+	const body = message(sent[0]);
+	expect(body.content ?? body.blocks[0].text.text).toContain(shown);
+	expect(JSON.stringify(body)).not.toContain('"markdown"');
+});
+
 test("delivers a finished video to the original reply without submitting again", async () => {
 	vi.useFakeTimers({ toFake: ["Date"] });
+	mockClip();
 	const queue = await connect(discordReply);
 	const { id, busy } = await queue("video Waves over a breakwater");
-	const url = "https://media.example.com/clip.mp4";
-	const states = [
-		() => job({ id: "job1", status: "in_progress" }),
+	const states: (() => unknown[])[] = [
+		() => video("in_progress"),
 		() => {
 			throw new Error("offline");
 		},
-		() => job({ id: "job1", status: "completed", content: [{ url }] }),
+		() => video("completed"),
+		readyVideo,
 	];
 	const { mcp, sent } = network({
-		"generate-video": () => job({ id: "job1", status: "queued" }),
+		"generate-video": () => video("queued"),
 		"get-video": () => states.shift()!(),
 	});
-	vi.mocked(fetchSafeUserUrl).mockResolvedValueOnce(
-		new Response("clip", { headers: { "Content-Type": "video/mp4" } }),
-	);
 	expect(await consumeBotCommand("media")).toBe(true);
-	expect(JSON.parse(String(sent[0].init.body)).content).toContain(
-		"will appear here",
-	);
+	expect(message(sent[0]).content).toContain("This reply updates");
 	expect(await redisClient.get(busy)).toBeNull();
+	expect(await redisClient.ttl("channel-bot:job:" + id)).toBeGreaterThan(1700);
 	expect(await deliverBotVideo()).toBe(false);
-	for (let check = 0; check < 3; check++) {
-		vi.setSystemTime(Date.now() + 6_000);
-		expect(await deliverBotVideo()).toBe(true);
+	for (let check = 0; check < 4; check++) {
+		expect(await nextCheck()).toBe(true);
 	}
-	expect(mcp).toEqual([
-		"generate-video",
-		"get-video",
-		"get-video",
-		"get-video",
-	]);
+	expect(mcp).toEqual(["generate-video", ...Array(4).fill("get-video")]);
 	expect(sent).toHaveLength(2);
 	const file = form(sent[1]).get("files[0]") as File;
 	expect([file.name, file.type, await file.text()]).toEqual([
@@ -444,30 +501,112 @@ test("delivers a finished video to the original reply without submitting again",
 		"video/mp4",
 		"clip",
 	]);
-	expect(vi.mocked(fetchSafeUserUrl).mock.calls[0][0]).toBe(url);
+	expect(vi.mocked(fetchSafeUserUrl).mock.calls[0][0]).toBe(clip);
 	expect(await redisClient.zcard(videos)).toBe(0);
 	expect(await redisClient.get("channel-bot:job:" + id)).toBeNull();
 });
 
-test("links to a video that is too large to attach", async () => {
+test("checks a video from one loop at a time", async () => {
 	vi.useFakeTimers({ toFake: ["Date"] });
-	const queue = await connect({ ...discordReply, fileLimit: 2 });
+	const queue = await connect(discordReply);
 	await queue("video Waves");
-	const url = "https://media.example.com/clip.mp4";
-	const { sent } = network({
-		"generate-video": () =>
-			job({ id: "job1", status: "completed", content: [{ url }] }),
+	let finish = () => {};
+	const { mcp } = network({
+		"generate-video": () => video("queued"),
+		"get-video": async () => {
+			await new Promise<void>((resolve) => {
+				finish = resolve;
+			});
+			return video("in_progress");
+		},
 	});
-	vi.mocked(fetchSafeUserUrl).mockResolvedValueOnce(
-		new Response("clip", { headers: { "Content-Type": "video/mp4" } }),
+	await consumeBotCommand("media");
+	const first = nextCheck();
+	await vi.waitFor(() => expect(mcp).toContain("get-video"));
+	expect(await deliverBotVideo()).toBe(false);
+	finish();
+	expect(await first).toBe(true);
+});
+
+test("retries a finished video soon after a delivery outage", async () => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	mockClip();
+	const queue = await connect(slackReply, slackToken);
+	await queue("video Waves");
+	let down = false;
+	const { sent } = network(
+		{
+			"generate-video": () => video("queued"),
+			"get-video": readyVideo,
+		},
+		({ url }) =>
+			down && url === slackReply.url
+				? new Response(null, { status: 503 })
+				: undefined,
 	);
+	await consumeBotCommand("media");
+	down = true;
+	await expect(nextCheck()).rejects.toThrow("deliver");
+	down = false;
+	expect(await nextCheck()).toBe(true);
+	expect(uploads(sent)).toHaveLength(1);
+	expect(message(sent.at(-1)!).blocks[0].text.text).toContain(
+		"Your video is ready in <https://team",
+	);
+	expect(await redisClient.zcard(videos)).toBe(0);
+}, 20_000);
+
+test("sends a video once when its status was requested again", async () => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	mockClip();
+	const queue = await connect(discordReply);
+	const states = [() => video("in_progress"), readyVideo];
+	const { sent } = network({
+		"generate-video": () => video("queued"),
+		"get-video": () => states.shift()!(),
+	});
+	await queue("video Waves");
+	await consumeBotCommand("media");
+	await queue("status job1", { ...discordReply, token: "newer" });
+	await consumeBotCommand("media");
+	expect(await nextCheck()).toBe(true);
+	expect(await deliverBotVideo()).toBe(true);
+	expect(await deliverBotVideo()).toBe(false);
+	const files = sent.filter(({ init }) => init.body instanceof FormData);
+	expect(files).toHaveLength(1);
+	expect(files[0].url).toContain("/newer/");
+	const notice = sent.find(({ init }) =>
+		String(init.body).includes("newer reply"),
+	);
+	expect(notice?.url).toContain("/interaction/");
+	expect(await redisClient.zcard(videos)).toBe(0);
+});
+
+test("links to a video that is too large to attach", async () => {
+	mockClip({ "Content-Length": String(21 * 1024 * 1024) });
+	const queue = await connect(discordReply);
+	await queue("video Waves");
+	const { sent } = network({ "generate-video": readyVideo });
 	expect(await consumeBotCommand("media")).toBe(true);
 	expect(sent).toHaveLength(1);
-	expect(JSON.parse(String(sent[0].init.body))).toMatchObject({
-		content: "Video ready: " + url,
+	expect(message(sent[0])).toMatchObject({
+		content: "Video ready: " + clip,
 		flags: 0,
 	});
 	expect(await redisClient.zcard(videos)).toBe(0);
+});
+
+test("uses the reported type when a video host sends a generic one", async () => {
+	mockClip({ "Content-Type": "application/octet-stream" });
+	const queue = await connect(discordReply);
+	await queue("video Waves");
+	const { sent } = network({
+		"generate-video": () =>
+			video("completed", { content: [{ url: clip, mime_type: "video/webm" }] }),
+	});
+	expect(await consumeBotCommand("media")).toBe(true);
+	const file = form(sent[0]).get("files[0]") as File;
+	expect([file.name, file.type]).toEqual(["waves.webm", "video/webm"]);
 });
 
 test.each([
@@ -480,8 +619,8 @@ test.each([
 		const queue = await connect(reply, slackToken);
 		await queue("video Waves");
 		const { mcp, sent } = network({
-			"generate-video": () => job({ id: "job1", status: "queued" }),
-			"get-video": () => job({ id: "job1", status: "in_progress" }),
+			"generate-video": () => video("queued"),
+			"get-video": () => video("in_progress"),
 		});
 		await consumeBotCommand("media");
 		const wait = (minutes - 1) * 60_000;

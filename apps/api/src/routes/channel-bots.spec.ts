@@ -10,7 +10,6 @@ import { db, tables, eq } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { botQueue } from "@llmgateway/shared/channel-bots";
-import { decryptProviderKey } from "@llmgateway/shared/provider-key-crypto";
 
 let cookie: string;
 const secret = randomUUID();
@@ -275,7 +274,6 @@ test("pairs a Discord guild channel, accepts its threads and rejects other guild
 			channel_id: "404",
 			channel: { type, parent_id: "202" },
 			token: randomUUID(),
-			attachment_size_limit: 52_428_800,
 			member: { user: { id: "505" } },
 			data: { name: "llmgateway", options: [{ name: "prompt", value: text }] },
 		});
@@ -308,12 +306,6 @@ test("pairs a Discord guild channel, accepts its threads and rejects other guild
 		data: { flags: 64 },
 	});
 	expect(await redisClient.llen(botQueue)).toBe(1);
-	const jobId = (await redisClient.lindex(botQueue, 0))!;
-	const saved = (await redisClient.get("channel-bot:job:" + jobId))!;
-	expect(
-		JSON.parse(decryptProviderKey(saved, jobId, "channel-bot:job")).reply
-			.fileLimit,
-	).toBe(52_428_800);
 });
 
 test("rolling a project key removes linked copies and invalidates outstanding link codes", async () => {

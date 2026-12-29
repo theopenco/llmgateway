@@ -2,18 +2,28 @@ import { z } from "zod";
 
 export const botQueue = "channel-bot:commands";
 export const botPlatform = z.enum(["slack", "discord"]);
-const botFile = z.object({
-	title: z.string(),
-	url: z.url(),
-	stored: z.object({ id: z.string(), userId: z.string() }).optional(),
+const botAnswer = z.object({
+	result: z.string(),
+	markdown: z.boolean().optional(),
+	file: z
+		.object({
+			title: z.string(),
+			url: z.url(),
+			mimeType: z.string().optional(),
+			stored: z.object({ id: z.string(), userId: z.string() }).optional(),
+		})
+		.optional(),
+	shared: z
+		.object({ id: z.string(), mimeType: z.string(), inbox: z.string() })
+		.optional(),
+	video: z.object({ id: z.string(), title: z.string() }).optional(),
 });
-export type BotFile = z.infer<typeof botFile>;
+export type BotAnswer = z.infer<typeof botAnswer>;
+export type BotFile = NonNullable<BotAnswer["file"]>;
 export const botJob = z.object({
+	...botAnswer.partial().shape,
 	linkId: z.string(),
 	queuedAt: z.number(),
-	result: z.string().optional(),
-	file: botFile.optional(),
-	video: z.object({ id: z.string(), title: z.string() }).optional(),
 	actorId: z.string(),
 	botId: z.string(),
 	input: z.string().max(3500),
@@ -28,7 +38,6 @@ export const botJob = z.object({
 			platform: z.literal("discord"),
 			appId: z.string().regex(/^\d+$/),
 			token: z.string().regex(/^[a-zA-Z0-9._-]+$/),
-			fileLimit: z.number().int().positive().optional(),
 		}),
 	]),
 });
