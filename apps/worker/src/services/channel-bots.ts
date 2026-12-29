@@ -29,6 +29,21 @@ import {
 	encryptProviderKey,
 } from "@llmgateway/shared/provider-key-crypto";
 
+function asksForBalance(query: string) {
+	const subject = query
+		.replace(/^what(?:'s| is| are) /, "")
+		.replace(/ (?:left|remaining|available)$/, "");
+	return (
+		/^(?:my|our) (?:(?:current|remaining|available) )?(?:(?:credit )?balance|credits)$/.test(
+			subject,
+		) ||
+		/^how (?:many credits|much credit) do (?:i|we) have$/.test(subject) ||
+		/^how (?:many credits|much credit) (?:is|are) (?:left|remaining|available)$/.test(
+			query,
+		)
+	);
+}
+
 const resultSchema = z.object({
 	result: z.object({
 		isError: z.boolean().optional(),
@@ -96,15 +111,7 @@ function commandMode(input: string) {
 			/ (?:(?:for|in|over|during) )?(?:the )?(?:today|yesterday|(?:this|last|past) (?:week|month)|(?:(?:last|past) )?\d{1,3} ?(?:days?|d))$/,
 			"",
 		);
-	if (
-		/^credits(?: |$)/.test(normalized) ||
-		/^how (?:many credits|much credit) (?:do (?:i|we) have(?: left| remaining)?|(?:is|are) (?:left|remaining))$/.test(
-			query,
-		) ||
-		/^(?:what(?:'s| is) )?(?:my|our) (?:current )?(?:(?:credit )?balance|credits)$/.test(
-			query,
-		)
-	) {
+	if (/^credits(?: |$)/.test(normalized) || asksForBalance(query)) {
 		return { mode: "credits", rest: "" };
 	}
 	if (
