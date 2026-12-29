@@ -216,6 +216,7 @@ describe("NUL characters in requests", () => {
 	);
 
 	test("rejects one in the prompt of an image edit form", async () => {
+		await harness.setProjectMode("credits");
 		const body = new FormData();
 		body.append("prompt", "a\0b");
 		body.append(
