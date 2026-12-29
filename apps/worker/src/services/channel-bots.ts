@@ -13,6 +13,7 @@ import {
 } from "@llmgateway/cache";
 import { db } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { mcpUsageBreakdownSchema } from "@llmgateway/shared";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
 import {
 	botJob,
@@ -66,34 +67,49 @@ const fallback =
 class CommandRefused extends Error {}
 
 function commandMode(input: string) {
-	const command =
-		/^(ask|image|audio|video|status|usage|credits)(?:\s+|$)/i.exec(input);
+	const command = /^(ask|image|audio|video|status)(?:\s+|$)/i.exec(input);
 	if (command) {
 		return {
 			mode: command[1].toLowerCase(),
 			rest: input.slice(command[0].length),
 		};
 	}
-	const query = input
-		.trim()
+	const normalized = input
 		.toLowerCase()
 		.replaceAll("’", "'")
+		.replace(/[?.!,:;…]+/g, " ")
 		.replace(/\s+/g, " ")
-		.replace(/[?.!]$/, "")
+		.trim();
+	const grouping =
+		/ (?:(?:grouped|broken down|split) )?(?:by|per) (model|provider|app|api[ _-]?key)s?\b/;
+	const dimension = normalized.match(grouping)?.[1];
+	const group = dimension?.startsWith("api") ? "api_key" : dimension;
+	const query = normalized
+		.replace(grouping, "")
+		.replace(/^(?:can|could|would) you /, "")
+		.replace(/^please | please$/g, "")
 		.replace(
-			/ (?:(?:for|in|over|during) )?(?:the )?(?:today|yesterday|(?:this|last|past) (?:week|month)|(?:last|past) \d{1,3} days?)$/,
+			/^(?:show(?: me)?|give me|tell me|break down|list) (?:a breakdown of )?/,
+			"",
+		)
+		.replace(
+			/ (?:(?:for|in|over|during) )?(?:the )?(?:today|yesterday|(?:this|last|past) (?:week|month)|(?:(?:last|past) )?\d{1,3} ?(?:days?|d))$/,
 			"",
 		);
 	if (
+		/^credits(?: |$)/.test(normalized) ||
 		/^how (?:many credits|much credit) (?:do (?:i|we) have(?: left| remaining)?|(?:is|are) (?:left|remaining))$/.test(
 			query,
 		) ||
-		/^what(?:'s| is) (?:my|our) (?:current )?(?:credit )?balance$/.test(query)
+		/^(?:what(?:'s| is) )?(?:my|our) (?:current )?(?:(?:credit )?balance|credits)$/.test(
+			query,
+		)
 	) {
 		return { mode: "credits", rest: "" };
 	}
 	if (
-		/^what(?:'s| is| was) (?:my|our) (?:current )?(?:token )?usage$/.test(
+		/^usage(?: |$)/.test(normalized) ||
+		/^(?:what(?:'s| is| was) )?(?:(?:my|our|the) )?(?:current )?(?:token )?usage(?: breakdown)?$/.test(
 			query,
 		) ||
 		/^how many (?:requests|tokens|credits) (?:did (?:i|we) (?:make|use|spend)|have (?:i|we) (?:made|used|spent))$/.test(
@@ -101,7 +117,7 @@ function commandMode(input: string) {
 		) ||
 		/^how much (?:did (?:i|we) spend|have (?:i|we) spent)$/.test(query)
 	) {
-		return { mode: "usage", rest: input };
+		return { mode: "usage", group, rest: input };
 	}
 	const ranked =
 		query.match(
@@ -116,7 +132,8 @@ function commandMode(input: string) {
 	if (ranked) {
 		return {
 			mode: "ranking",
-			rest: ranked[1].replace(/s$/, ""),
+			group: ranked[1].replace(/s$/, ""),
+			rest: input,
 			limit: ranked[1].endsWith("s") ? 5 : 1,
 		};
 	}
@@ -195,7 +212,16 @@ async function mcp(
 		if (uncertain) {
 			throw new Error("MCP outcome unknown");
 		}
-		const safeText = text.replaceAll(token, "[hidden]").slice(0, 400);
+		const message =
+			name === "generate-video"
+				? text.replace(
+						"Use get-video with video_id ",
+						platform === "discord"
+							? "Select /llmgateway and enter status "
+							: "Use /llmgateway status ",
+					)
+				: text;
+		const safeText = message.replaceAll(token, "[hidden]").slice(0, 400);
 		throw new CommandRefused(
 			safeText || "Request rejected. Check your key, model and parameters.",
 		);
@@ -311,7 +337,7 @@ async function runBotCommand(
 ) {
 	const call = async (name: string, args: Record<string, unknown>) =>
 		await mcp(token, platform, name, args);
-	const { mode, rest, limit } = commandMode(input);
+	const { mode, rest, group, limit } = commandMode(input);
 	if (mode === "credits") {
 		const { text } = await call("get-account", {});
 		const { creditsBalanceUsd } = z
@@ -323,12 +349,6 @@ async function runBotCommand(
 	}
 	if (mode === "usage" || mode === "ranking") {
 		const range = dateRange(input);
-		const group =
-			mode === "ranking"
-				? rest
-				: input
-						.match(/\bby\s+(model|app|provider|api_key)\b/i)?.[1]
-						.toLowerCase();
 		const { text } = await call(
 			group ? "get-usage-breakdown" : "get-usage",
 			group
@@ -352,21 +372,33 @@ async function runBotCommand(
 			const rows = z
 				.array(totals.extend({ name: z.string() }))
 				.parse(report.rows);
-			return (
-				label +
-				"\n" +
-				(rows
-					.map(
-						(row) =>
-							row.name +
-							": " +
-							row.requestCount +
-							" requests · " +
-							costs.format(row.creditsCostUsd) +
-							" credits",
-					)
-					.join("\n") || "No usage in this range.")
-			);
+			const { data: coverage } =
+				mcpUsageBreakdownSchema.shape.coverage.safeParse(report.coverage);
+			const lines = [label];
+			if (!coverage) {
+				lines.push("Breakdown coverage is unavailable.");
+			} else if (coverage.requestCount > coverage.totalRequestCount) {
+				lines.push(
+					"Incomplete breakdown: request counts disagree. Totals may still be updating.",
+				);
+			} else if (!coverage.complete) {
+				lines.push(
+					`Partial coverage: ${coverage.requestCount} of ${coverage.totalRequestCount} requests included.`,
+				);
+			}
+			if (!rows.length) {
+				lines.push(
+					coverage?.complete && coverage.totalRequestCount === 0
+						? "No usage in this range."
+						: "No breakdown rows are available for this range.",
+				);
+			}
+			for (const row of rows) {
+				lines.push(
+					`${row.name}: ${row.requestCount} requests · ${costs.format(row.creditsCostUsd)} credits`,
+				);
+			}
+			return lines.join("\n");
 		}
 		const total = totals.parse(report.totals);
 		return (
