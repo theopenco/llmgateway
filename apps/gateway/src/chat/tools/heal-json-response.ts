@@ -66,23 +66,30 @@ function extractJsonFromMixedContent(
 	// Bound repeated scans of malformed input, including a failed root attempt.
 	const MAX_START_POSITIONS = 50;
 	let attempts = 0;
-	let rootEnd = -1;
+	let triedRoot = false;
+	let scannedUntil = 0;
 	for (let i = 0; i < content.length && attempts < MAX_START_POSITIONS; i++) {
+		// Even a prose wrapper can have a quoted label that looks like JSON.
+		if (i >= scannedUntil && content[i] === '"') {
+			const end = findStringEnd(content, i, '"');
+			scannedUntil = end === -1 ? content.length : end;
+			if (end !== -1) {
+				let after = end;
+				while (after < content.length && WHITESPACE.test(content[after])) {
+					after++;
+				}
+				if (content[after] === ":") {
+					i = end - 1;
+					continue;
+				}
+			}
+		}
 		if (content[i] !== "{" && content[i] !== "[") {
 			continue;
 		}
 		attempts++;
 		const extracted = extractBalancedJson(content, i);
 		if (extracted && isValidJson(extracted)) {
-			if (i < rootEnd) {
-				// Check only the first valid candidate inside a failed root. If closing
-				// the prefix through it works, it belongs to the root, not to prose.
-				// Never return the prefix: it omits the rest of the original reply.
-				const prefix = content.slice(first, i + extracted.length);
-				if (isValidJson(completeTruncatedJson(fixJsonSyntax(prefix)))) {
-					return null;
-				}
-			}
 			return {
 				healed: true,
 				content: extracted,
@@ -91,14 +98,16 @@ function extractJsonFromMixedContent(
 			};
 		}
 		if (i === first) {
-			rootEnd = extracted ? i + extracted.length : content.length;
-			const repaired = repairJsonValue(extracted ?? content, originalContent);
-			if (repaired) {
+			triedRoot = true;
+			const root = extracted ?? content;
+			const fixed = fixJsonSyntax(root);
+			const repaired = repairJsonValue(root, originalContent, fixed);
+			if (repaired || isJsonRootPrefix(fixed)) {
 				return repaired;
 			}
 		}
 	}
-	return rootEnd === -1 ? repairJsonValue(content, originalContent) : null;
+	return triedRoot ? null : repairJsonValue(content, originalContent);
 }
 
 /**
@@ -173,6 +182,73 @@ function findStringEnd(content: string, start: number, quote: string): number {
 		}
 	}
 	return -1;
+}
+
+// Only used once, after repair fails. Read through the entire leading container:
+// a valid child followed by prose is not evidence of a truncated JSON response.
+function isJsonRootPrefix(content: string): boolean {
+	const closers: string[] = [];
+	let nextToken: "key" | "colon" | "value" | "delimiter" = "value";
+	for (let i = 0; i < content.length; i++) {
+		const char = content[i];
+		if (WHITESPACE.test(char)) {
+			continue;
+		}
+		const closer = closers.at(-1);
+		if (char === closer) {
+			// Also protect damaged objects closed immediately after a missing value.
+			closers.pop();
+			nextToken = "delimiter";
+			continue;
+		}
+		if (nextToken === "delimiter") {
+			if (char !== "," || !closer) {
+				return false;
+			}
+			nextToken = closer === "}" ? "key" : "value";
+		} else if (nextToken === "colon") {
+			if (char !== ":") {
+				return false;
+			}
+			nextToken = "value";
+		} else if (char === '"') {
+			const end = findStringEnd(content, i, char);
+			if (end === -1) {
+				return true;
+			}
+			i = end - 1;
+			nextToken = nextToken === "key" ? "colon" : "delimiter";
+		} else if (nextToken === "key") {
+			return false;
+		} else if (char === "{" || char === "[") {
+			closers.push(char === "{" ? "}" : "]");
+			nextToken = char === "{" ? "key" : "value";
+		} else {
+			const start = i;
+			while (i < content.length && /[a-zA-Z0-9+.-]/.test(content[i])) {
+				i++;
+			}
+			if (start === i) {
+				return false;
+			}
+			const token = content.slice(start, i);
+			if (
+				!/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(
+					token,
+				)
+			) {
+				// At EOF a literal or number may end midway through a token.
+				return (
+					i === content.length &&
+					(["true", "false", "null"].some((word) => word.startsWith(token)) ||
+						isValidJson(token + "0"))
+				);
+			}
+			i--;
+			nextToken = "delimiter";
+		}
+	}
+	return true;
 }
 
 function toDoubleQuoted(singleQuotedBody: string): string {
@@ -315,8 +391,8 @@ function completeTruncatedJson(content: string): string {
 function repairJsonValue(
 	content: string,
 	originalContent: string,
+	fixed = fixJsonSyntax(content),
 ): HealingResult | null {
-	const fixed = fixJsonSyntax(content);
 	if (fixed !== content && isValidJson(fixed)) {
 		return {
 			healed: true,

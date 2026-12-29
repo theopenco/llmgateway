@@ -79,9 +79,13 @@ describe("healJsonResponse", () => {
 
 		it.each([
 			'[Result: {"a":1}]',
+			'[{"a":1} is the answer]',
+			'[{"a":1} is the answer',
+			'[{"a":1}, followed by prose]',
 			'[Result: {"a":1}',
 			'{Result: here is {"a":1}',
 			'{"label": prose before {"a":1}',
+			'{"items[0]": prose before {"a":1}',
 			'[true, here is {"a":1}',
 			'[2026, report: {"a":1}',
 			'["Note", report: {"a":1}',
@@ -312,6 +316,7 @@ describe("healJsonResponse", () => {
 		});
 
 		it.each([
+			'{"items[0]":"a","n":',
 			'{"user":{"name":"a"},"items":',
 			'{"user":{"name":"a"},"items":[1,2],"n',
 			'{"user":{"name":"a"},"ok":tru',
@@ -323,6 +328,27 @@ describe("healJsonResponse", () => {
 				content: input,
 				originalContent: input,
 			});
+		});
+
+		it.each([
+			String.raw`{"items[0]":"a","n":{"k\"[1]":"x\\[2]","flag":true},"count":-1.23e+4}`,
+			String.raw`[{"id":1},false,null,[{"{}":"\u0041"},-0.25E-3],"[3]"]`,
+		])("should preserve the root at every cut of %s", (json) => {
+			expect(healJsonResponse(json).content).toBe(json);
+			for (let end = 0; end < json.length; end++) {
+				const input = json.slice(0, end);
+				const result = healJsonResponse(input);
+				// A repair may drop a dangling comma and append closers, but never
+				// discard a prefix or replace it with a separately parseable child.
+				if (!result.healed) {
+					expect(result.content).toBe(input);
+					continue;
+				}
+				expect(result.content.startsWith(input.replace(/,$/, "")), input).toBe(
+					true,
+				);
+				expect(() => JSON.parse(result.content)).not.toThrow();
+			}
 		});
 
 		it("should keep all array elements when cut after a comma", () => {
