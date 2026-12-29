@@ -68,7 +68,7 @@ import {
 	AccountTypeChips,
 	AccountTypeField,
 	otherTags,
-	selectedTypes,
+	accountTagChanges,
 } from "./crm-meta";
 
 type Person = CrmAccountDetail["people"][number];
@@ -113,12 +113,12 @@ function useAccountMutations(id: string) {
 	const queryClient = useQueryClient();
 	const refresh = () => {
 		void queryClient.invalidateQueries({
+			queryKey: $api.queryOptions("get", "/admin/crm/accounts").queryKey,
+		});
+		return queryClient.invalidateQueries({
 			queryKey: $api.queryOptions("get", "/admin/crm/accounts/{id}", {
 				params: { path: { id } },
 			}).queryKey,
-		});
-		void queryClient.invalidateQueries({
-			queryKey: $api.queryOptions("get", "/admin/crm/accounts").queryKey,
 		});
 	};
 	const onError = () => toast.error("Save failed");
@@ -1089,7 +1089,6 @@ function ProfilePanel({
 		linkedinUrl: p.linkedinUrl ?? "",
 		useCase: p.useCase ?? "",
 		competitors: p.competitors ?? "",
-
 		notes: p.notes ?? "",
 		lostReason: p.lostReason ?? "",
 	};
@@ -1101,7 +1100,12 @@ function ProfilePanel({
 	const field = (k: keyof typeof form, label: string, placeholder?: string) => (
 		<div className="grid gap-1.5">
 			<Label className="text-xs">{label}</Label>
-			<Input value={form[k]} onChange={set(k)} placeholder={placeholder} />
+			<Input
+				value={form[k]}
+				onChange={set(k)}
+				placeholder={placeholder}
+				disabled={m.update.isPending}
+			/>
 		</div>
 	);
 	return (
@@ -1109,26 +1113,29 @@ function ProfilePanel({
 			className="grid gap-4 rounded-xl border border-border/70 bg-card p-4 md:grid-cols-2"
 			onSubmit={(e) => {
 				e.preventDefault();
-				const fields = new FormData(e.currentTarget);
-				const tags = String(fields.get("tags") ?? "");
+				if (m.update.isPending) {
+					return;
+				}
+				const body = {
+					...Object.fromEntries(
+						Object.entries(form)
+							.filter(
+								([key, value]) =>
+									value !== initial[key as keyof typeof initial],
+							)
+							.map(([key, value]) => [key, value.trim() || null]),
+					),
+					...accountTagChanges(
+						new FormData(e.currentTarget),
+						detail.account.tags,
+					),
+				};
+				if (!Object.keys(body).length) {
+					toast.info("No changes to save");
+					return;
+				}
 				m.update.mutate(
-					{
-						params: { path: { id: detail.account.id } },
-						body: {
-							...Object.fromEntries(
-								Object.entries(form).map(([k, v]) => [k, v.trim() || null]),
-							),
-							tags: [
-								...selectedTypes(fields),
-								...otherTags(
-									tags
-										.split(",")
-										.map((t) => t.trim().toLowerCase())
-										.filter(Boolean),
-								),
-							],
-						},
-					},
+					{ params: { path: { id: detail.account.id } }, body },
 					{ onSuccess: () => toast.success("Company profile saved") },
 				);
 			}}
@@ -1145,13 +1152,17 @@ function ProfilePanel({
 				"Competing / incumbent",
 				"Portkey, LiteLLM, in-house…",
 			)}
-			<AccountTypeField tags={detail.account.tags} />
+			<AccountTypeField
+				tags={detail.account.tags}
+				disabled={m.update.isPending}
+			/>
 			<div className="grid content-start gap-1.5">
 				<Label htmlFor="crm-tags" className="text-xs">
 					Tags (comma separated)
 				</Label>
 				<Input
 					key={savedTags}
+					disabled={m.update.isPending}
 					id="crm-tags"
 					name="tags"
 					defaultValue={savedTags}
@@ -1161,6 +1172,7 @@ function ProfilePanel({
 			<div className="grid gap-1.5 md:col-span-2">
 				<Label className="text-xs">Account notes</Label>
 				<Textarea
+					disabled={m.update.isPending}
 					value={form.notes}
 					onChange={set("notes")}
 					className="min-h-[96px]"
