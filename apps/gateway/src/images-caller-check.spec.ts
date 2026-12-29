@@ -160,6 +160,72 @@ describe("image edits check the caller before loading input images", () => {
 		},
 	);
 
+	describe("an organization without credits", () => {
+		const setUp = async (
+			mode: "api-keys" | "credits" | "hybrid",
+			ownKey: string | null,
+			retentionLevel: "retain" | "none" = "none",
+		) => {
+			await db
+				.update(tables.organization)
+				.set({ credits: "0", retentionLevel })
+				.where(eq(tables.organization.id, "org-id"));
+			await db
+				.update(tables.project)
+				.set({ mode })
+				.where(eq(tables.project.id, "project-id"));
+			if (ownKey) {
+				await db
+					.update(tables.providerKey)
+					.set({ provider: ownKey })
+					.where(eq(tables.providerKey.id, "provider-key-google"));
+			} else {
+				await db.delete(tables.providerKey);
+			}
+		};
+
+		test.each([
+			["credits", "google-ai-studio", 402, "has insufficient credits"],
+			["hybrid", null, 402, "organization has insufficient credits"],
+			["hybrid", "anthropic", 402, "organization has insufficient credits"],
+			["api-keys", null, 400, "No API key set"],
+			["api-keys", "anthropic", 400, "No API key set"],
+		] as const)(
+			"is refused in %s mode with own key %s without a fetch",
+			async (mode, ownKey, status, message) => {
+				await setUp(mode, ownKey);
+
+				const res = await editImage(withKey);
+
+				expect(res.status).toBe(status);
+				expect(await res.text()).toContain(message);
+				expect(fetched).toEqual([]);
+			},
+		);
+
+		test.each(["hybrid", "api-keys"] as const)(
+			"edits with its own key in %s mode",
+			async (mode) => {
+				await setUp(mode, "google-ai-studio");
+
+				const res = await editImage(withKey);
+
+				expect(res.status, await res.text()).toBe(200);
+				expect(fetched).toContain(IMAGE_URL);
+			},
+		);
+
+		test("is refused with its own key while it retains data", async () => {
+			await setUp("api-keys", "google-ai-studio", "retain");
+
+			const res = await editImage(withKey);
+
+			expect(res.status).toBe(402);
+			expect(await res.text()).toContain("data retention");
+			expect(fetched).toEqual([]);
+		});
+	});
+
 	test("refuses the key of an archived project without a fetch", async () => {
 		await db
 			.update(tables.project)

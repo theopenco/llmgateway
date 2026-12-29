@@ -61,7 +61,9 @@ Object.assign(stage, {
 		id: "org",
 		kind: "default",
 		status: "active",
+		credits: "1",
 		devPlan: "none",
+		chatPlan: "none",
 	},
 });
 

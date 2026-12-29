@@ -13,6 +13,7 @@ import {
 	extractCustomHeaders,
 	forwardedCustomHeaders,
 } from "@/chat/tools/extract-custom-headers.js";
+import { getAvailableCredits } from "@/chat/tools/resolve-provider-context.js";
 import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
@@ -21,6 +22,7 @@ import {
 } from "@/lib/api-key-usage-limits.js";
 import { internalApiOriginHeaders } from "@/lib/api-origin.js";
 import {
+	findActiveProviderKeys,
 	findApiKeyByToken,
 	findOrganizationById,
 	findProjectById,
@@ -43,6 +45,7 @@ import {
 	formSafetyIdentifierFields,
 } from "@/lib/safety-identifier.js";
 import { validateModelOutput } from "@/lib/validate-model-output.js";
+import { assertCreditsAvailable } from "@/speech/speech.js";
 
 import {
 	imageFormatFromBase64,
@@ -61,7 +64,10 @@ import {
 import { parseDynamicRouteModel } from "@llmgateway/shared/dynamic-route";
 
 import { isValidBase64ImageDataUrl } from "./data-url.js";
-import { getImageConstraintError } from "./image-constraints.js";
+import {
+	getImageConstraintError,
+	parseImageModel,
+} from "./image-constraints.js";
 
 import type { ServerTypes } from "@/vars.js";
 import type { ImageFormat } from "@llmgateway/actions";
@@ -659,7 +665,7 @@ async function resolveImageClientErrorLogContext(
 // Checks the caller in the order of the sibling endpoints, before the request's
 // images are loaded. No image model is free, so the budgets apply without
 // exemption.
-async function assertCallerMayEdit(c: Context): Promise<void> {
+async function assertCallerMayEdit(c: Context) {
 	const apiKey = await findApiKeyByToken(extractApiToken(c));
 	if (!apiKey) {
 		throw new HTTPException(401, {
@@ -693,7 +699,67 @@ async function assertCallerMayEdit(c: Context): Promise<void> {
 		throw new HTTPException(500, { message: "Could not find organization" });
 	}
 	assertOrganizationUsable(organization);
-	await applyEndUserSession(c, apiKey, project, organization);
+	return {
+		apiKey,
+		...(await applyEndUserSession(c, apiKey, project, organization)),
+	};
+}
+
+// Refuses an edit nobody can pay for, by the rules the chat handler applies to
+// the provider it picks. The provider is not known yet here, so one own key for
+// any provider of the model counts, or any own key when the model is unknown.
+async function assertEditCanBePaid(
+	c: Context,
+	model: string,
+	{
+		apiKey,
+		project,
+		organization,
+		wallet,
+	}: Awaited<ReturnType<typeof assertCallerMayEdit>>,
+): Promise<void> {
+	const { modelId } = parseImageModel(model);
+	const modelInfo = models.find((m) => m.id === modelId);
+	const providerIds =
+		modelInfo && modelId !== "auto" && modelId !== "custom"
+			? new Set<string>(modelInfo.providers.map((p) => p.providerId))
+			: undefined;
+	const hasOwnKey =
+		project.mode !== "credits" &&
+		(await findActiveProviderKeys(project.organizationId)).some(
+			(key) => !providerIds || providerIds.has(key.provider),
+		);
+
+	if (!hasOwnKey) {
+		if (project.mode === "api-keys") {
+			throw new HTTPException(400, {
+				message:
+					"No API key set for a provider of this model. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.",
+			});
+		}
+		const hybrid = project.mode === "hybrid";
+		await assertCreditsAvailable(
+			c,
+			organization,
+			{ free: modelInfo?.free },
+			hybrid
+				? "No API key set for provider and organization has insufficient credits"
+				: `Organization ${organization.id} has insufficient credits`,
+			(renewalDate) =>
+				`${hybrid ? "No API key set for provider. " : ""}Dev Plan credit limit reached. Upgrade your plan or wait for renewal on ${renewalDate}.`,
+			wallet !== null,
+		);
+	}
+
+	if (
+		getEffectiveRetentionLevel(organization, apiKey) === "retain" &&
+		getAvailableCredits(organization).totalAvailableCredits <= 0
+	) {
+		throw new HTTPException(402, {
+			message:
+				"Organization has insufficient credits for data retention. Data retention requires credits for storage costs ($0.01 per 1M tokens). Please add credits or disable data retention in organization settings.",
+		});
+	}
 }
 
 // Defense in depth: the chat handler already blocks image-emitting models on
@@ -1654,7 +1720,7 @@ async function processImageEdit(
 		moderation: request.moderation,
 	};
 
-	await assertCallerMayEdit(c);
+	const caller = await assertCallerMayEdit(c);
 	await assertNotDevPlan(getLogContext);
 
 	// Validate the model before fetching any source images so a request that is
@@ -1699,6 +1765,7 @@ async function processImageEdit(
 			message: "markup requires an OpenAI or Azure image model.",
 		});
 	}
+	await assertEditCanBePaid(c, model, caller);
 
 	const { imageResults, imageCount } = await (async () => {
 		try {

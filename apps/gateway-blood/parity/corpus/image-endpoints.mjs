@@ -436,6 +436,7 @@ for (const [tenant, expect] of Object.entries({
 	keyoff: 401,
 	projectdeleted: 410,
 	orgdeleted: 410,
+	nocredits: 402,
 })) {
 	edit(
 		`caller/${tenant}`,
