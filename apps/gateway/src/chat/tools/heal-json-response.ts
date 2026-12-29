@@ -50,43 +50,33 @@ function extractFromMarkdown(content: string): string | null {
  * Uses proper bracket matching that respects string boundaries
  */
 function extractJsonFromMixedContent(content: string): string | null {
-	// Find potential JSON start positions (all { and [)
-	// Limit to first 50 positions to avoid O(n²) worst case on large inputs
-	const startPositions: number[] = [];
-	const MAX_START_POSITIONS = 50;
-	// Content that opens with JSON is that one value; a value nested inside it is not the answer
 	const first = content.search(/\S/);
-	const maxStarts =
-		content[first] === "{" || content[first] === "[" ? 1 : MAX_START_POSITIONS;
-
-	for (
-		let i = 0;
-		i < content.length && startPositions.length < maxStarts;
-		i++
-	) {
-		if (content[i] === "{" || content[i] === "[") {
-			startPositions.push(i);
+	// Bound repeated scans of malformed input.
+	const MAX_START_POSITIONS = 50;
+	let attempts = 0;
+	for (let i = 0; i < content.length && attempts < MAX_START_POSITIONS; i++) {
+		if (content[i] !== "{" && content[i] !== "[") {
+			continue;
 		}
-	}
-
-	if (startPositions.length === 0) {
-		return null;
-	}
-
-	// Try each potential start position
-	for (const start of startPositions) {
-		const extracted = extractBalancedJson(content, start);
-		if (extracted) {
-			try {
-				JSON.parse(extracted);
-				return extracted;
-			} catch {
-				// Try next start position
-				continue;
+		attempts++;
+		const extracted = extractBalancedJson(content, i);
+		if (!extracted) {
+			// Leave a truncated outer value intact for completion, not a nested fragment.
+			if (i === first) {
+				return null;
+			}
+			continue;
+		}
+		try {
+			JSON.parse(extracted);
+			return extracted;
+		} catch {
+			// A balanced prefix like [Note] can precede the actual answer.
+			if (i === first) {
+				i += extracted.length - 1;
 			}
 		}
 	}
-
 	return null;
 }
 
