@@ -94,7 +94,7 @@ function commandMode(input: string) {
 		.replace(/\s+/g, " ")
 		.replace(/[?.!]$/, "")
 		.replace(
-			/ (?:today|yesterday|(?:this|last) (?:week|month)|(?:in |over )?(?:the )?(?:last|past) \d{1,3} days?)$/,
+			/ (?:today|yesterday|(?:(?:in|over|during) )?(?:the )?(?:(?:this|last|past) (?:week|month)|(?:last|past) \d{1,3} days?))$/,
 			"",
 		);
 	const ranked =

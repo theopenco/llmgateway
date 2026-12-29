@@ -111,6 +111,27 @@ test.each([
 test.each([
 	["What are our most used models?", "model", 5, "2026-11-30", "2026-12-29"],
 	[
+		"Which model handled the most requests in the last week?",
+		"model",
+		1,
+		"2026-12-21",
+		"2026-12-27",
+	],
+	[
+		"What’s our most used provider over the past month?",
+		"provider",
+		1,
+		"2026-11-30",
+		"2026-12-29",
+	],
+	[
+		"Which apps did we use most in the past week?",
+		"app",
+		5,
+		"2026-12-23",
+		"2026-12-29",
+	],
+	[
 		"Which model did we use most last week?",
 		"model",
 		1,
