@@ -58,12 +58,22 @@ test("sends questions, billing reads and generation only to the requested MCP to
 		"generate-audio",
 		"generate-video",
 	]);
-	await ask("Use simple words to explain caches");
-	await ask("How many tokens fit in a model's context?");
-	await ask("What is token usage?");
-	expect(calls.slice(-3).map((c) => c.name)).toEqual(["chat", "chat", "chat"]);
+	const chatQuestions = [
+		"Use simple words to explain caches",
+		"How many tokens fit in a model's context?",
+		"What is token usage?",
+		"What is the token usage?",
+		"What is the usage breakdown?",
+	];
+	for (const question of chatQuestions) {
+		await ask(question);
+		expect(calls.at(-1)).toMatchObject({
+			name: "chat",
+			arguments: { messages: [{ role: "user", content: question }] },
+		});
+	}
 	expect(calls[5].arguments.model).not.toBe("simple");
-	expect(fetcher).toHaveBeenCalledTimes(8);
+	expect(fetcher).toHaveBeenCalledTimes(5 + chatQuestions.length);
 });
 
 test.each([
@@ -699,7 +709,11 @@ test.each(["slack", "discord"])(
 		expect(answer).toContain("Do not resubmit");
 		expect(answer).toContain("within 24 hours");
 		expect(answer).not.toContain("get-video");
-		expect(answer).toContain("status " + id);
+		const instruction =
+			platform === "discord"
+				? "Select /llmgateway and enter status "
+				: "Use /llmgateway status ";
+		expect(answer).toContain(instruction + id);
 		expect(await ask("status " + id)).toContain("queued");
 		const calls = fetcher.mock.calls.map(
 			([, request]) => JSON.parse(String(request?.body)).params,

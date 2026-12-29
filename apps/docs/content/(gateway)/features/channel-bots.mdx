@@ -31,7 +31,7 @@ For image, audio or video, put `--model MODEL_ID` **after** the command name and
 
 The bots call the [MCP server](/developers/mcp) with the linked key. Model requests follow that project's permissions, limits and billing. The `usage` and `credits` commands make read-only calls without model charges. Developers see their own keys in the project. Owners, admins and project admins see the project. Usage comes from hourly aggregates and can lag. The default is 30 UTC dates including today. Specify `today`, `yesterday` or a number of days up to 366.
 
-A **partial coverage** notice tells you how many requests could be grouped. For example, if only 12 of 50 requests identify an app, the ranking covers those 12. Run `/llmgateway usage` for the same period to see the full total, even when the breakdown is empty.
+A **partial coverage** notice tells you how many requests could be grouped. For example, if only 12 of 50 requests identify an app, the ranking covers those 12. To see the full total, repeat the period without the grouping. For example, follow `/llmgateway usage today by app` with `/llmgateway usage today`.
 
 Use a regular key you created in a standard LLM Gateway organization. DevPass and Lounge plan keys are not supported by the bots. The app encrypts the linked key and queues one command at a time per linked member, encrypted for up to 15 minutes. It cannot be used with a zero data retention policy. Slack and Discord apply their own privacy and retention policies.
 

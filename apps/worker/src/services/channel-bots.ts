@@ -109,7 +109,7 @@ function commandMode(input: string) {
 	}
 	if (
 		/^usage(?: |$)/.test(normalized) ||
-		/^(?:(?:what(?:'s| is| was) )?(?:my|our|the) )?(?:current )?(?:token )?usage(?: breakdown)?$/.test(
+		/^(?:(?:what(?:'s| is| was) )?(?:my|our) )?(?:current )?(?:token )?usage(?: breakdown)?$/.test(
 			query,
 		) ||
 		/^how many (?:requests|tokens|credits) (?:did (?:i|we) (?:make|use|spend)|have (?:i|we) (?:made|used|spent))$/.test(
