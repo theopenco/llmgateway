@@ -5,6 +5,7 @@ import {
 	Terminal,
 	AudioLines as WaveIcon,
 } from "lucide-react";
+import Image from "next/image";
 import Link from "next/link";
 
 import Footer from "@/components/landing/footer";
@@ -29,17 +30,17 @@ export function BotPage({ platform }: { platform: BotPlatform }) {
 				],
 				[
 					"audio Welcome to the launch briefing.",
-					"Turn a sentence into a voice clip.",
+					"Turn a sentence into a voice clip you can play in Slack.",
 				],
 			]
 		: [
 				[
 					"image An observatory on a floating island",
-					"Get an image without leaving your server.",
+					"See the image in your private reply.",
 				],
 				[
 					"video A telescope turns toward the stars",
-					"Start a five-second clip and check the job by ID.",
+					"Get a five-second clip in the same reply when it’s ready.",
 				],
 				[
 					"usage today",
@@ -119,16 +120,25 @@ export function BotPage({ platform }: { platform: BotPlatform }) {
 								</span>{" "}
 								{slack
 									? "Write a five-word launch headline about private replies."
-									: "Name a harbor where the moon never sets."}
+									: "image A green glass lighthouse at dusk"}
 							</p>
 							<div className="mt-8 flex items-center gap-2 text-sm font-semibold">
 								<WaveIcon className="size-5" /> LLM Gateway
 							</div>
-							<p className="mt-2 text-xl font-medium tracking-tight">
-								{slack
-									? "One channel. Your answers, privately."
-									: "Stillmoon Quay"}
-							</p>
+							{slack ? (
+								<p className="mt-2 text-xl font-medium tracking-tight">
+									One channel. Your answers, privately.
+								</p>
+							) : (
+								<Image
+									src="/integrations/discord-lighthouse.webp"
+									alt="A lighthouse built from green glass, lit against a dusk sky"
+									width={960}
+									height={600}
+									priority
+									className="mt-3 w-full rounded-xl"
+								/>
+							)}
 							<div className="mt-5 flex items-center gap-1.5 text-xs text-muted-foreground">
 								<LockKeyhole className="size-3" />
 								Only visible to you

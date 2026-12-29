@@ -4,7 +4,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 
 import { logger } from "@llmgateway/logger";
 
-import { isBotWebhook } from "./bot-urls.js";
+import { isCredentialUrl } from "./bot-urls.js";
 import { createHonoRequestLogger } from "./logger.js";
 import { createTracingMiddleware } from "./middleware.js";
 import { createRequestLifecycleMiddleware } from "./request-lifecycle.js";
@@ -26,11 +26,17 @@ describe("bot delivery telemetry", () => {
 			true,
 		],
 		["https://discord.com/api/v10/webhooks/123/fixture", true],
+		["https://files.slack.com/upload/v1/fixture", true],
+		["https://example.com/v1/videos/logs/1/content?token=fixture", true],
+		["https://example.com/v1/videos/1", false],
+		["https://slack.com/api/files.completeUploadExternal", false],
 		["https://discord.com/api/v10/oauth2/token", false],
 		["https://example.com/api/v10/webhooks/123/fixture", false],
 	] as const)("classifies %s", (target, sensitive) => {
-		const { origin, pathname: path } = new URL(target);
-		expect(isBotWebhook({ origin, path })).toBe(sensitive);
+		const { origin, pathname, search } = new URL(target);
+		expect(isCredentialUrl({ origin, path: pathname + search })).toBe(
+			sensitive,
+		);
 	});
 });
 

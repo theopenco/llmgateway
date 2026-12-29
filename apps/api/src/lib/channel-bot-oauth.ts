@@ -52,7 +52,7 @@ export async function beginBotInstall(platform: Platform, sessionId: string) {
 		redirect_uri: config.redirect,
 		state,
 		scope: slack
-			? "commands,incoming-webhook"
+			? "commands,incoming-webhook,chat:write,files:write,im:write"
 			: "applications.commands webhook.incoming",
 		...(!slack
 			? { integration_type: "0", response_type: "code", prompt: "consent" }
@@ -68,6 +68,7 @@ export async function beginBotInstall(platform: Platform, sessionId: string) {
 }
 const slackGrant = z.object({
 	ok: z.literal(true),
+	access_token: z.string(),
 	app_id: z.string().optional(),
 	team: z.object({ id: z.string(), name: z.string().optional() }),
 	incoming_webhook: z.object({
@@ -90,6 +91,7 @@ function destination(platform: Platform, grant: unknown) {
 			team,
 			incoming_webhook: hook,
 			app_id: app,
+			access_token: token,
 		} = slackGrant.parse(grant);
 		if (app && app !== process.env.SLACK_BOT_APP_ID) {
 			throw new Error("Unexpected Slack app");
@@ -98,7 +100,7 @@ function destination(platform: Platform, grant: unknown) {
 			teamId: team.id,
 			channelId: hook.channel_id,
 			label: (team.name ?? team.id) + " / " + hook.channel,
-			webhook: botWebhook.parse({ platform, url: hook.url }),
+			webhook: botWebhook.parse({ platform, url: hook.url, token }),
 		};
 	}
 	const { webhook: hook } = discordGrant.parse(grant);

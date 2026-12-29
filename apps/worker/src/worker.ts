@@ -107,7 +107,7 @@ import {
 } from "./services/batches.js";
 import { processNextBenchmarkRun } from "./services/benchmark-runs.js";
 import { deliverBotAlerts } from "./services/channel-bot-alerts.js";
-import { consumeBotCommand } from "./services/channel-bots.js";
+import { consumeBotCommand, deliverBotVideo } from "./services/channel-bots.js";
 import { processChildSafetyReviewEmails } from "./services/child-safety-review-emails.js";
 import {
 	paysOutsideStripe,
@@ -4515,7 +4515,8 @@ async function runChannelBotLoop(index: number) {
 					await recoverAbandonedClaims(botQueue);
 					nextRecovery = Date.now() + 30_000;
 				}
-				if (!(await consumeBotCommand(consumer))) {
+				const answered = await consumeBotCommand(consumer);
+				if (!(await deliverBotVideo()) && !answered) {
 					await interruptibleSleep(1000);
 				}
 			} catch {

@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
 
 import { z } from "zod";
 
@@ -19,6 +18,7 @@ import {
 	botJob,
 	botLinkContext,
 	botMedia,
+	botMediaContext,
 	botQueue,
 	type BotJob,
 	botZeroRetention,
@@ -28,6 +28,8 @@ import {
 	decryptProviderKey,
 	encryptProviderKey,
 } from "@llmgateway/shared/provider-key-crypto";
+
+import { deliverReply, type BotAnswer } from "./channel-bot-replies.js";
 
 function asksForBalance(query: string) {
 	const subject = query
@@ -78,6 +80,10 @@ const jobSchema = z.object({
 });
 const fallback =
 	"The model returned no usable output. The request may have been charged. Check activity before retrying.";
+const botVideos = "channel-bot:videos";
+const videoPollMs = 5_000;
+const videoLeaseMs = 300_000;
+const videoWindowMs = { discord: 14 * 60_000, slack: 29 * 60_000 };
 
 class CommandRefused extends Error {}
 
@@ -181,7 +187,7 @@ async function mcp(
 			params: { name, arguments: args },
 		}),
 		redirect: "error",
-		signal: AbortSignal.timeout(130_000),
+		signal: AbortSignal.timeout(name === "get-video" ? 30_000 : 130_000),
 	});
 	if (!response.ok) {
 		await response.body?.cancel();
@@ -241,47 +247,50 @@ async function mcp(
 	};
 }
 
-function videoResult(text: string) {
+function videoAnswer(text: string, title: string, platform: string): BotAnswer {
 	const job = jobSchema.parse(JSON.parse(text));
 	const url = job.content?.[0]?.url;
 	if (job.status === "completed" && url) {
-		return "Video ready: " + url;
+		return { text: "Video ready: " + url, file: { title, url } };
 	}
 	if (job.status === "failed" && job.error?.message) {
-		return "Video failed: " + job.error.message;
+		return { text: "Video failed: " + job.error.message };
 	}
-	const pending = ["queued", "in_progress"].includes(job.status);
-	return (
-		"Video " +
-		job.id +
-		" · " +
-		job.status +
-		(pending ? "\nCheck progress with /llmgateway status " + job.id : "")
-	);
+	const state = "Video " + job.id + " · " + job.status.replaceAll("_", " ");
+	if (!["queued", "in_progress"].includes(job.status)) {
+		return { text: state };
+	}
+	const place =
+		platform === "slack" ? "in your messages with LLM Gateway" : "here";
+	return {
+		text: `${state}\nIt will appear ${place} when it’s ready.`,
+		video: { id: job.id, title },
+	};
 }
 
-async function storeMedia(file: unknown, userId: string) {
+async function storeMedia(
+	file: unknown,
+	userId: string,
+	title: string,
+): Promise<BotAnswer> {
 	const media = botMedia.parse(file);
 	const id = randomUUID();
-	const encrypted = encryptProviderKey(
-		JSON.stringify(media),
-		id,
-		"channel-bot:media:" + userId,
-	);
+	const context = botMediaContext(userId);
 	await storageRedisClient.set(
-		"channel-bot:media:" + userId + ":" + id,
-		encrypted,
+		context + ":" + id,
+		encryptProviderKey(JSON.stringify(media), id, context),
 		"EX",
 		600,
 	);
-	const url = new URL(
+	const { href: url } = new URL(
 		"/bots/media/" + id,
 		process.env.API_URL ?? "http://localhost:4002",
 	);
-	return (
-		"Open your file within 10 minutes while signed in to LLM Gateway: " +
-		url.href
-	);
+	return {
+		text:
+			"Open your file within 10 minutes while signed in to LLM Gateway: " + url,
+		file: { title, url, stored: { id, userId } },
+	};
 }
 
 function dateRange(question: string) {
@@ -319,20 +328,23 @@ export async function answerBotCommand(
 	token: string,
 	userId: string,
 	platform: string,
-) {
+): Promise<BotAnswer> {
 	try {
-		return await runBotCommand(input, token, userId, platform);
+		const answer = await runBotCommand(input, token, userId, platform);
+		return typeof answer === "string" ? { text: answer } : answer;
 	} catch (error) {
 		if (error instanceof CommandRefused) {
-			return error.message;
+			return { text: error.message };
 		}
 		logger.warn("Channel bot tool unavailable", {
 			platform,
 			mode: commandMode(input).mode,
 		});
-		return isReadOnly(input)
-			? "Could not read this information. Check your key and try again."
-			: "Could not confirm the result. Generation may still finish and be charged. Check activity before trying again.";
+		return {
+			text: isReadOnly(input)
+				? "Could not read this information. Check your key and try again."
+				: "Could not confirm the result. Generation may still finish and be charged. Check activity before trying again.",
+		};
 	}
 }
 
@@ -341,7 +353,7 @@ async function runBotCommand(
 	token: string,
 	userId: string,
 	platform: string,
-) {
+): Promise<string | BotAnswer> {
 	const call = async (name: string, args: Record<string, unknown>) =>
 		await mcp(token, platform, name, args);
 	const { mode, rest, group, limit } = commandMode(input);
@@ -425,7 +437,8 @@ async function runBotCommand(
 		if (!/^[a-zA-Z0-9_-]{1,128}$/.test(rest)) {
 			return "Use /llmgateway status followed by your video ID.";
 		}
-		return videoResult((await call("get-video", { video_id: rest })).text);
+		const { text } = await call("get-video", { video_id: rest });
+		return videoAnswer(text, "Video", platform);
 	}
 	const option = /^--model\s+(\S+)\s+/i.exec(rest);
 	if (!option && rest.startsWith("--model")) {
@@ -436,16 +449,14 @@ async function runBotCommand(
 	if (!prompt) {
 		return "Add a prompt after the command.";
 	}
+	const title = prompt.replace(/\s+/g, " ").slice(0, 100);
 	if (mode === "video") {
-		return videoResult(
-			(
-				await call("generate-video", {
-					prompt,
-					model: model ?? "seedance-2-0",
-					seconds: 5,
-				})
-			).text,
-		);
+		const { text } = await call("generate-video", {
+			prompt,
+			model: model ?? "seedance-2-0",
+			seconds: 5,
+		});
+		return videoAnswer(text, title, platform);
 	}
 	if (mode === "image" || mode === "audio") {
 		const { file, text } =
@@ -456,9 +467,10 @@ async function runBotCommand(
 						input: prompt,
 					});
 		if (file) {
-			return await storeMedia(file, userId);
+			return await storeMedia(file, userId, title);
 		}
-		return /^Image URL: https:\/\/\S+$/.test(text) ? text : fallback;
+		const url = text.match(/^Image URL: (https:\/\/\S+)$/)?.[1];
+		return url ? { text, file: { title, url } } : fallback;
 	}
 	return (
 		(
@@ -471,75 +483,7 @@ async function runBotCommand(
 	);
 }
 
-async function sendReply(reply: BotJob["reply"], text: string) {
-	const slack = reply.platform === "slack";
-	const url = slack
-		? reply.url
-		: "https://discord.com/api/v10/webhooks/" +
-			reply.appId +
-			"/" +
-			reply.token +
-			"/messages/@original";
-	const limit = slack ? 2900 : 1950;
-	const content = text.length > limit ? text.slice(0, limit) + "…" : text;
-	const link = content.match(
-		/^(Video ready: |Image URL: |Open your file within 10 minutes while signed in to LLM Gateway: )(https?:\/\/[^\s<>|]+)$/,
-	);
-	const section = link
-		? {
-				type: "mrkdwn",
-				verbatim: true,
-				text: link[1] + "<" + link[2].replaceAll("&", "&amp;") + "|Open file>",
-			}
-		: { type: "plain_text", text: content };
-	const body = slack
-		? {
-				response_type: "ephemeral",
-				replace_original: true,
-				unfurl_links: false,
-				unfurl_media: false,
-				blocks: [{ type: "section", text: section }],
-			}
-		: { content, allowed_mentions: { parse: [] }, flags: 4 };
-	const retries = [750, 2500];
-	let awaitingDiscordAck = !slack;
-	while (true) {
-		const result = await fetch(url, {
-			method: slack ? "POST" : "PATCH",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify(body),
-			redirect: "error",
-			signal: AbortSignal.timeout(8000),
-		}).catch(() => null);
-		await result?.body?.cancel();
-		if (result?.ok) {
-			return;
-		}
-		if (awaitingDiscordAck && result?.status === 404) {
-			awaitingDiscordAck = false;
-			await delay(750);
-			continue;
-		}
-		if (
-			result &&
-			result.status < 500 &&
-			![408, 425, 429].includes(result.status)
-		) {
-			logger.warn("Channel bot reply rejected", {
-				platform: reply.platform,
-				status: result.status,
-			});
-			return;
-		}
-		const wait = retries.shift();
-		if (wait === undefined) {
-			throw new Error("Could not deliver bot reply");
-		}
-		await delay(wait);
-	}
-}
-
-async function answer(job: BotJob) {
+async function openLink(job: BotJob) {
 	const link = await db.query.channelBotLink.findFirst({
 		where: { id: job.linkId, botId: job.botId, actorId: job.actorId },
 	});
@@ -584,26 +528,46 @@ async function answer(job: BotJob) {
 	if (!key.tokenHash || !getApiKeyFingerprints(token).includes(key.tokenHash)) {
 		return "Your key has changed. Link the replacement before sending another command.";
 	}
-	return await answerBotCommand(job.input, token, userId, job.reply.platform);
+	return { token, userId };
 }
 
-async function generateReply(job: BotJob, key: string) {
+async function answer(job: BotJob): Promise<BotAnswer> {
+	const link = await openLink(job);
+	return typeof link === "string"
+		? { text: link }
+		: await answerBotCommand(
+				job.input,
+				link.token,
+				link.userId,
+				job.reply.platform,
+			);
+}
+
+async function generateReply(job: BotJob, key: string): Promise<BotAnswer> {
 	if (job.result !== undefined) {
-		return job.result;
+		return { text: job.result, file: job.file, video: job.video };
 	}
 	const started = await redisClient.set(key + ":started", "1", "EX", 900, "NX");
 	if (!started) {
-		return isReadOnly(job.input)
-			? "The read was interrupted. Try again."
-			: "Processing was interrupted. A generation may have finished and been charged. Check activity before trying again.";
+		return {
+			text: isReadOnly(job.input)
+				? "The read was interrupted. Try again."
+				: "Processing was interrupted. A generation may have finished and been charged. Check activity before trying again.",
+		};
 	}
 	if (Date.now() - job.queuedAt > 600_000) {
-		return "The command expired before it ran. No request was sent.";
+		return { text: "The command expired before it ran. No request was sent." };
 	}
 	return await answer(job).catch(() => {
 		logger.warn("Channel bot request failed", { platform: job.reply.platform });
-		return "Could not check your connection. Try again.";
+		return { text: "Could not check your connection. Try again." };
 	});
+}
+
+function readJob(data: string, id: string) {
+	return botJob.parse(
+		JSON.parse(decryptProviderKey(data, id, "channel-bot:job")),
+	);
 }
 
 export async function consumeBotCommand(consumerId: string) {
@@ -623,13 +587,17 @@ export async function consumeBotCommand(consumerId: string) {
 			await ackClaimed(botQueue, consumerId);
 			return true;
 		}
-		const job = botJob.parse(
-			JSON.parse(decryptProviderKey(data, id, "channel-bot:job")),
-		);
-		const text = await generateReply(job, key);
+		const job = readJob(data, id);
+		const reply = await generateReply(job, key);
 		if (job.result === undefined) {
 			const saved = encryptProviderKey(
-				JSON.stringify({ ...job, input: "", result: text.slice(0, 3000) }),
+				JSON.stringify({
+					...job,
+					input: "",
+					result: reply.text.slice(0, 3000),
+					file: reply.file,
+					video: reply.video,
+				}),
 				id,
 				"channel-bot:job",
 			);
@@ -639,17 +607,24 @@ export async function consumeBotCommand(consumerId: string) {
 			}
 		}
 		try {
-			await sendReply(job.reply, text);
+			await deliverReply(job, reply);
 		} catch (error) {
 			await requeueClaimedLast(botQueue, consumerId, [0]);
 			throw error;
 		}
+		if (reply.video) {
+			await redisClient
+				.multi()
+				.expire(key, 1800)
+				.zadd(botVideos, Date.now() + videoPollMs, id)
+				.exec();
+		} else {
+			await redisClient.del(key);
+		}
 		await redisClient.eval(
-			`if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[1]) end
- redis.call('DEL',KEYS[2])`,
-			2,
+			`if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[1]) end`,
+			1,
 			"channel-bot:busy:" + job.linkId,
-			key,
 			id,
 		);
 		await ackClaimed(botQueue, consumerId);
@@ -657,4 +632,63 @@ export async function consumeBotCommand(consumerId: string) {
 	} finally {
 		clearInterval(heartbeat);
 	}
+}
+
+async function checkVideo(
+	job: BotJob,
+	video: NonNullable<BotJob["video"]>,
+): Promise<BotAnswer> {
+	const { platform } = job.reply;
+	const link = await openLink(job);
+	if (typeof link === "string") {
+		return { text: link };
+	}
+	const { text } = await mcp(link.token, platform, "get-video", {
+		video_id: video.id,
+	});
+	return videoAnswer(text, video.title, platform);
+}
+
+export async function deliverBotVideo() {
+	const now = Date.now();
+	const id = await redisClient.eval(
+		`local due = redis.call('ZRANGEBYSCORE',KEYS[1],'-inf',ARGV[1],'LIMIT',0,1)
+ if due[1] then redis.call('ZADD',KEYS[1],ARGV[2],due[1]) end
+ return due[1]`,
+		1,
+		botVideos,
+		now,
+		now + videoLeaseMs,
+	);
+	if (typeof id !== "string") {
+		return false;
+	}
+	const key = "channel-bot:job:" + id;
+	const data = await redisClient.get(key);
+	const job = data ? readJob(data, id) : undefined;
+	if (job?.video) {
+		const { platform } = job.reply;
+		const reply = await checkVideo(job, job.video).catch(() => undefined);
+		const finished = reply && !reply.video;
+		if (!finished && now - job.queuedAt < videoWindowMs[platform]) {
+			await redisClient.zadd(botVideos, "XX", Date.now() + videoPollMs, id);
+			return true;
+		}
+		await deliverReply(
+			job,
+			finished
+				? reply
+				: {
+						text:
+							"This video is taking longer than usual. " +
+							(platform === "discord"
+								? "Select /llmgateway and enter status "
+								: "Use /llmgateway status ") +
+							job.video.id +
+							" to check it.",
+					},
+		);
+	}
+	await redisClient.multi().zrem(botVideos, id).del(key).exec();
+	return true;
 }

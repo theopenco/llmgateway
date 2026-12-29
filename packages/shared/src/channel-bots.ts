@@ -2,10 +2,18 @@ import { z } from "zod";
 
 export const botQueue = "channel-bot:commands";
 export const botPlatform = z.enum(["slack", "discord"]);
+const botFile = z.object({
+	title: z.string(),
+	url: z.url(),
+	stored: z.object({ id: z.string(), userId: z.string() }).optional(),
+});
+export type BotFile = z.infer<typeof botFile>;
 export const botJob = z.object({
 	linkId: z.string(),
 	queuedAt: z.number(),
 	result: z.string().optional(),
+	file: botFile.optional(),
+	video: z.object({ id: z.string(), title: z.string() }).optional(),
 	actorId: z.string(),
 	botId: z.string(),
 	input: z.string().max(3500),
@@ -20,6 +28,7 @@ export const botJob = z.object({
 			platform: z.literal("discord"),
 			appId: z.string().regex(/^\d+$/),
 			token: z.string().regex(/^[a-zA-Z0-9._-]+$/),
+			fileLimit: z.number().int().positive().optional(),
 		}),
 	]),
 });
@@ -29,6 +38,8 @@ export const botMedia = z.object({
 		"image/png",
 		"image/jpeg",
 		"image/webp",
+		"image/gif",
+		"image/svg+xml",
 		"audio/mpeg",
 		"audio/wav",
 		"audio/x-wav",
@@ -45,6 +56,10 @@ export const botWebhook = z
 		url: z
 			.string()
 			.regex(/^https:\/\/hooks\.slack\.com\/services\/[a-zA-Z0-9_/-]+$/),
+		token: z
+			.string()
+			.regex(/^xoxb-[a-zA-Z0-9-]+$/)
+			.optional(),
 	})
 	.or(
 		z.object({
@@ -53,6 +68,9 @@ export const botWebhook = z
 			token: z.string().regex(/^[a-zA-Z0-9._-]+$/),
 		}),
 	);
+export function botMediaContext(userId: string) {
+	return "channel-bot:media:" + userId;
+}
 export function botLinkContext(
 	botId: string,
 	actorId: string,

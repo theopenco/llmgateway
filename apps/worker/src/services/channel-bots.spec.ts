@@ -9,6 +9,9 @@ import { deliverBotAlerts } from "./channel-bot-alerts.js";
 import { answerBotCommand, consumeBotCommand } from "./channel-bots.js";
 
 const userId = "bot-test-owner";
+async function ask(input: string, platform = "slack") {
+	return (await answerBotCommand(input, "test-token", userId, platform)).text;
+}
 afterEach(async () => {
 	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
@@ -43,8 +46,6 @@ test("sends questions, billing reads and generation only to the requested MCP to
 						: "Hi";
 			return Response.json({ result: { content: [{ type: "text", text }] } });
 		});
-	const ask = (input: string) =>
-		answerBotCommand(input, "test-token", userId, "slack");
 	expect(await ask("How many credits do I have?")).toContain("owner");
 	expect(await ask("ask --model my-model Hello")).toContain("Hi");
 	expect(calls[1].arguments.model).toBe("my-model");
@@ -109,7 +110,7 @@ test.each([
 			},
 		}),
 	);
-	const answer = await answerBotCommand(input, "test-token", userId, "slack");
+	const answer = await ask(input);
 	expect(upstream).toHaveBeenCalledOnce();
 	const { params } = JSON.parse(String(upstream.mock.calls[0][1]?.body));
 	expect(params).toMatchObject({
@@ -254,9 +255,7 @@ test.each([
 					},
 				}),
 			);
-			expect(
-				await answerBotCommand(input, "test-token", userId, "discord"),
-			).toContain("No usage");
+			expect(await ask(input, "discord")).toContain("No usage");
 			expect(
 				JSON.parse(String(fetcher.mock.calls[0][1]?.body)).params,
 			).toMatchObject({
@@ -423,8 +422,6 @@ test.each(["expired", "interrupted"])(
 
 test("distinguishes refusals and read errors from uncertain generation outcomes", async () => {
 	const mock = vi.spyOn(globalThis, "fetch");
-	const ask = (input: string) =>
-		answerBotCommand(input, "test-token", userId, "discord");
 	const failure = (text: string) =>
 		Response.json({
 			result: { isError: true, content: [{ type: "text", text }] },
@@ -458,9 +455,10 @@ test("keeps an external image link when an earlier text block describes it", asy
 			},
 		}),
 	);
+	const url = "https://example.com/image.png";
 	expect(
 		await answerBotCommand("image A harbor", "test-token", userId, "slack"),
-	).toContain("https://example.com/image.png");
+	).toEqual({ text: "Image URL: " + url, file: { title: "A harbor", url } });
 });
 async function queueSavedReply(platform: "slack" | "discord" = "slack") {
 	const id = crypto.randomUUID();
@@ -520,7 +518,7 @@ test.each([400, 403, 404, 410])(
 			.spyOn(globalThis, "fetch")
 			.mockImplementation(async () => new Response(null, { status }));
 		expect(await consumeBotCommand("test:" + id)).toBe(true);
-		expect(deliver).toHaveBeenCalledOnce();
+		expect(deliver).toHaveBeenCalledTimes(2);
 		expect(await redisClient.mget(key, busy)).toEqual([null, null]);
 		expect(await consumeBotCommand("test:" + id)).toBe(false);
 	},
@@ -550,7 +548,7 @@ test.each([
 			},
 		}),
 	);
-	const answer = await answerBotCommand(input, "test-token", userId, "discord");
+	const answer = await ask(input, "discord");
 	expect(fetcher).toHaveBeenCalledOnce();
 	expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body)).params).toEqual({
 		name: "get-account",
@@ -600,12 +598,7 @@ test.each([
 					result: { content: [{ type: "text", text: JSON.stringify(report) }] },
 				}),
 			);
-			const answer = await answerBotCommand(
-				input,
-				"test-token",
-				userId,
-				"slack",
-			);
+			const answer = await ask(input);
 			expect(fetcher).toHaveBeenCalledOnce();
 			expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body)).params).toEqual(
 				{ name: "get-usage", arguments: { from, to } },
@@ -664,10 +657,8 @@ test.each([
 				result: { content: [{ type: "text", text: JSON.stringify(report) }] },
 			}),
 		);
-		const answer = await answerBotCommand(
+		const answer = await ask(
 			requestCount ? "Which app did we use most?" : "usage by app",
-			"test-token",
-			userId,
 			"discord",
 		);
 		expect(fetcher).toHaveBeenCalledOnce();
@@ -714,9 +705,7 @@ test.each(["slack", "discord"])(
 					},
 				}),
 			);
-		const ask = (input: string) =>
-			answerBotCommand(input, "test-token", userId, platform);
-		const answer = await ask("video A sailboat");
+		const answer = await ask("video A sailboat", platform);
 		expect(answer).toContain("Do not resubmit");
 		expect(answer).toContain("within 24 hours");
 		expect(answer).not.toContain("get-video");
@@ -725,7 +714,7 @@ test.each(["slack", "discord"])(
 				? "Select /llmgateway and enter status "
 				: "Use /llmgateway status ";
 		expect(answer).toContain(instruction + id);
-		expect(await ask("status " + id)).toContain("queued");
+		expect(await ask("status " + id, platform)).toContain("queued");
 		const calls = fetcher.mock.calls.map(
 			([, request]) => JSON.parse(String(request?.body)).params,
 		);

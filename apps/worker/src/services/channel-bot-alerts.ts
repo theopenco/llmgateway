@@ -1,9 +1,8 @@
 import { redisClient } from "@llmgateway/cache";
 import { db, botAlertProviders } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
-import { botHookContext, botWebhook } from "@llmgateway/shared/channel-bots";
-import { decryptProviderKey } from "@llmgateway/shared/provider-key-crypto";
 
+import { openBotWebhook } from "./channel-bot-replies.js";
 import {
 	buildAlertPayload,
 	findMappingsOverThreshold,
@@ -28,11 +27,7 @@ async function notify(
 	bot: Destination,
 	hits: ReturnType<typeof findMappingsOverThreshold>,
 ) {
-	const hook = botWebhook.parse(
-		JSON.parse(
-			decryptProviderKey(bot.encryptedWebhook, bot.id, botHookContext(bot)),
-		),
-	);
+	const hook = openBotWebhook(bot);
 	if (bot.platform !== hook.platform) {
 		throw new Error("Destination changed");
 	}

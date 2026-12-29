@@ -19,13 +19,30 @@ In Slack, type the whole command. In Discord, select `/llmgateway` and put the r
 | `/llmgateway usage today by model`                                | Show up to five models ranked by requests. Also accepts `by provider`, `by app` or `by api_key`.        |
 | `/llmgateway What’s my usage by provider this month?`             | See the leading providers by requests since the first UTC day of the month.                             |
 | `/llmgateway Which model handled most of the requests this week?` | Find the top model by requests over the last seven UTC dates. This reads usage without calling a model. |
-| `/llmgateway image A green glass lighthouse`                      | Make an image.                                                                                          |
-| `/llmgateway audio Welcome to the harbor`                         | Generate speech from text.                                                                              |
-| `/llmgateway video Waves over a breakwater`                       | Submit a five-second video job once.                                                                    |
-| `/llmgateway status VIDEO_ID`                                     | Check a video job. Open the temporary link when complete.                                               |
+| `/llmgateway image A green glass lighthouse`                      | See the image in the reply.                                                                             |
+| `/llmgateway audio Welcome to the harbor`                         | Turn text into a voice clip you can play in the app.                                                    |
+| `/llmgateway video Waves over a breakwater`                       | Make a five-second video. It arrives when it’s ready.                                                   |
+| `/llmgateway status VIDEO_ID`                                     | Get a video that took too long to arrive.                                                               |
 | `/llmgateway unlink`                                              | Disconnect your key in this channel.                                                                    |
 
 For image, audio or video, put `--model MODEL_ID` **after** the command name and before the prompt. Select a model that supports the requested medium and, for video, a five-second duration. Keep the whole command input within 3,500 characters. Each request stands alone.
+
+## See and play your files
+
+Only the person who ran the command gets the file.
+
+| File         | In Discord                 | In Slack                                                              |
+| ------------ | -------------------------- | --------------------------------------------------------------------- |
+| Image        | Shows in the private reply | Shows in the private reply and is saved in your messages with the app |
+| Audio, video | Plays in the private reply | Plays in your messages with the app. The private reply links there    |
+
+Slack doesn’t allow audio or video in a private channel reply, so the app sends you a direct message. Download files you want to keep from Discord, because private replies go away when you dismiss them or restart Discord.
+
+A video takes a few minutes. The app waits up to 14 minutes in Discord and 29 minutes in Slack, then gives you a `status` command to run. Checking a video never submits it again.
+
+If a file is above the upload limit or the platform refuses it, the reply has a link. Links to stored images and audio work for ten minutes while you’re signed in to the linked LLM Gateway account. Treat video and provider links as private, because anyone with the URL may be able to open them until they expire.
+
+Was your Slack channel connected before the app could send files? Choose **Add to Slack** again for the same channel on [Slack and Discord](https://llmgateway.io/bots).
 
 ## Understand the charges
 
@@ -33,11 +50,11 @@ The bots call the [MCP server](/developers/mcp) with the linked key. Model reque
 
 A **partial coverage** notice tells you how many requests could be grouped. For example, if only 12 of 50 requests identify an app, the ranking covers those 12. To see the full total, repeat the period without the grouping. For example, follow `/llmgateway usage today by app` with `/llmgateway usage today`.
 
-Use a regular key you created in a standard LLM Gateway organization. DevPass and Lounge plan keys are not supported by the bots. The app encrypts the linked key and queues one command at a time per linked member, encrypted for up to 15 minutes. It cannot be used with a zero data retention policy. Slack and Discord apply their own privacy and retention policies.
+Use a regular key you created in a standard LLM Gateway organization. DevPass and Lounge plan keys are not supported by the bots. The app encrypts the linked key and queues one command at a time per linked member, encrypted for up to 15 minutes, or 30 minutes while a video renders. It cannot be used with a zero data retention policy. Slack and Discord apply their own privacy and retention policies.
 
 The app keeps the encrypted key until you unlink, disconnect the channel, disable, delete or roll the key. The worker also removes links for inactive and expired keys during its periodic cleanup. Unused link codes expire after five minutes. If a key, team or member has IP restrictions, the worker must be allowed to call the gateway. Chat services cannot provide your device’s IP address.
 
-Open inline image and audio results within ten minutes while signed in to the linked LLM Gateway account. The app temporarily stores these files encrypted. A model may return an image URL directly. Treat video and provider links as private: anyone with the URL may be able to open them until they expire.
+The app encrypts generated images and audio, and deletes its copy once Slack or Discord accepts the file or after ten minutes. In Slack, the app can post in the connected channel, upload files and message people who run its command. It can’t read messages.
 
 ## Send Airside alerts to a channel
 

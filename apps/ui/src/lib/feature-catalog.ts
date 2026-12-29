@@ -99,7 +99,7 @@ export const docFeatures: FeatureDefinition[] = [
 			},
 			{
 				title: "Create a clip",
-				description: "Start a video, then check it by job ID.",
+				description: "Start a video and get it when it’s ready.",
 			},
 			{
 				title: "Watch reliability",

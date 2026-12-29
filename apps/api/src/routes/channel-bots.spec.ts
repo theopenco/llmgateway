@@ -10,6 +10,7 @@ import { db, tables, eq } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { botQueue } from "@llmgateway/shared/channel-bots";
+import { decryptProviderKey } from "@llmgateway/shared/provider-key-crypto";
 
 let cookie: string;
 const secret = randomUUID();
@@ -94,7 +95,10 @@ test("installs only after a single-use OAuth grant; scopes each key by actor and
 	expect((await app.request("/bots")).status).toBe(401);
 	const start = await post("install", { platform: "slack" });
 	expect(start.status).toBe(200);
-	const state = new URL((await start.json()).url).searchParams.get("state");
+	const { searchParams } = new URL((await start.json()).url);
+	expect(searchParams.get("scope")?.split(",")).toContain("files:write");
+	const state = searchParams.get("state");
+	const accessToken = ["xoxb", "1", "demo"].join("-");
 	const callback = () =>
 		app.request("/bots/callback/slack?code=test&state=" + state, {
 			headers: { cookie },
@@ -102,6 +106,7 @@ test("installs only after a single-use OAuth grant; scopes each key by actor and
 	const exchange = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
 		Response.json({
 			ok: true,
+			access_token: accessToken,
 			app_id: "A1",
 			team: { id: "T1", name: "Team" },
 			incoming_webhook: {
@@ -116,6 +121,8 @@ test("installs only after a single-use OAuth grant; scopes each key by actor and
 	);
 	await callback();
 	expect(exchange).toHaveBeenCalledTimes(1);
+	const installed = await db.query.channelBot.findFirst();
+	expect(installed?.encryptedWebhook.includes(accessToken)).toBe(false);
 	const list = await (
 		await app.request("/bots", { headers: { cookie } })
 	).json();
@@ -151,6 +158,7 @@ test("installs only after a single-use OAuth grant; scopes each key by actor and
 	exchange.mockResolvedValueOnce(
 		Response.json({
 			ok: true,
+			access_token: accessToken,
 			app_id: "A1",
 			team: { id: "T1", name: "Studio" },
 			incoming_webhook: {
@@ -267,6 +275,7 @@ test("pairs a Discord guild channel, accepts its threads and rejects other guild
 			channel_id: "404",
 			channel: { type, parent_id: "202" },
 			token: randomUUID(),
+			attachment_size_limit: 52_428_800,
 			member: { user: { id: "505" } },
 			data: { name: "llmgateway", options: [{ name: "prompt", value: text }] },
 		});
@@ -299,6 +308,12 @@ test("pairs a Discord guild channel, accepts its threads and rejects other guild
 		data: { flags: 64 },
 	});
 	expect(await redisClient.llen(botQueue)).toBe(1);
+	const jobId = (await redisClient.lindex(botQueue, 0))!;
+	const saved = (await redisClient.get("channel-bot:job:" + jobId))!;
+	expect(
+		JSON.parse(decryptProviderKey(saved, jobId, "channel-bot:job")).reply
+			.fileLimit,
+	).toBe(52_428_800);
 });
 
 test("rolling a project key removes linked copies and invalidates outstanding link codes", async () => {

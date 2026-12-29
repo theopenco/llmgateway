@@ -17,6 +17,7 @@ import { logger } from "@llmgateway/logger";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
 import {
 	botMedia,
+	botMediaContext,
 	botPlatform,
 	botZeroRetention,
 } from "@llmgateway/shared/channel-bots";
@@ -270,17 +271,15 @@ channelBots.openapi(
 );
 channelBots.get("/media/:id", async (c) => {
 	const id = c.req.param("id");
-	const userId = c.get("user")!.id;
-	const data = await storageRedisClient.get(
-		"channel-bot:media:" + userId + ":" + id,
-	);
+	const context = botMediaContext(c.get("user")!.id);
+	const data = await storageRedisClient.get(context + ":" + id);
 	if (!data) {
 		throw new HTTPException(404, {
 			message: "Sign in with the linked account or generate a new file.",
 		});
 	}
 	const file = botMedia.parse(
-		JSON.parse(decryptProviderKey(data, id, "channel-bot:media:" + userId)),
+		JSON.parse(decryptProviderKey(data, id, context)),
 	);
 	c.header("Content-Type", file.mimeType);
 	c.header("X-Content-Type-Options", "nosniff");
