@@ -341,6 +341,11 @@ export const tencentModels = [
 				tools: true,
 				jsonOutput: true,
 				jsonOutputSchema: true,
+				// DeepInfra redirects requests to tencent/Hy4.1-flash from this date;
+				// they belong to hy4.1-flash.
+				deprecatedAt: new Date("2027-01-05"),
+				deactivatedAt: new Date("2027-01-05"),
+				replacedBy: "hy4.1-flash",
 			},
 			{
 				providerId: "fireworks",
