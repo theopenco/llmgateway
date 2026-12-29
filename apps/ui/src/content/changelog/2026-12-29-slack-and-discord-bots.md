@@ -17,7 +17,7 @@ Sharing a bot used to mean deciding whose API key everyone would use. The **Slac
 
 ## Ask from a channel
 
-[Connect a channel](https://llmgateway.io/bots), then create a one-time link code on LLM Gateway. Run the copied command in the channel within five minutes. Never paste the API key into chat.
+[Connect a channel](https://llmgateway.io/bots), then create a one-time link code on LLM Gateway. Choose your platform. In Slack, run the copied command. In Discord, select `/llmgateway` and paste the copied text in **prompt**. The code expires in five minutes. Never paste the API key into chat.
 
 | Command                                            | What it does                                                      |
 | -------------------------------------------------- | ----------------------------------------------------------------- |

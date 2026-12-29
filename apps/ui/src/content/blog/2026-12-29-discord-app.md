@@ -26,9 +26,9 @@ With the **LLM Gateway** Discord app, one person installs the app in a channel. 
 
 ## Add the Discord app to your server
 
-Choose [Add to Discord](/integrations/discord). Select a server where you can install apps and a channel for commands. Already have the app? Go straight to [Slack and Discord](/bots), enter a dedicated [project key](https://docs.llmgateway.io/learn/api-keys) with a spending limit, and create a link code.
+Choose [Add to Discord](/integrations/discord). Select a server where you can install apps and a channel for commands. Already have the app? Go straight to [Slack and Discord](/bots), choose **Discord**, enter a dedicated [project key](https://docs.llmgateway.io/learn/api-keys) with a spending limit, and create a link code.
 
-Select `/llmgateway` in Discord and type `link` followed by the code in **prompt**. Use the code once within five minutes. Never send a project key in Discord.
+Choose **Copy prompt**. Select `/llmgateway` in Discord and paste `link` and the code in **prompt**, not in a regular message. Use the code once within five minutes. Never send a project key in Discord.
 
 ## Sketch the opening shot
 
