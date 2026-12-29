@@ -74,29 +74,35 @@ function commandMode(input: string) {
 			rest: input.slice(command[0].length),
 		};
 	}
-	if (
-		/^(?:how many credits (?:do (?:I|we) have|are left)|what(?:'s| is) (?:my|our) credit balance)\??$/i.test(
-			input,
-		)
-	) {
-		return { mode: "credits", rest: "" };
-	}
-	if (
-		/^(?:what(?:'s| is) (?:my|our) usage|how many (?:requests|tokens) (?:did (?:I|we) (?:make|use)|have (?:I|we) (?:made|used)))(?: (?:today|yesterday|this week))?\??$/i.test(
-			input,
-		)
-	) {
-		return { mode: "usage", rest: input };
-	}
 	const query = input
+		.trim()
 		.toLowerCase()
 		.replaceAll("’", "'")
 		.replace(/\s+/g, " ")
 		.replace(/[?.!]$/, "")
 		.replace(
-			/ (?:today|yesterday|(?:(?:in|over|during) )?(?:the )?(?:(?:this|last|past) (?:week|month)|(?:last|past) \d{1,3} days?))$/,
+			/ (?:(?:for|in|over|during) )?(?:the )?(?:today|yesterday|(?:this|last|past) (?:week|month)|(?:last|past) \d{1,3} days?)$/,
 			"",
 		);
+	if (
+		/^how (?:many credits|much credit) (?:do (?:i|we) have(?: left| remaining)?|(?:is|are) (?:left|remaining))$/.test(
+			query,
+		) ||
+		/^what(?:'s| is) (?:my|our) (?:current )?(?:credit )?balance$/.test(query)
+	) {
+		return { mode: "credits", rest: "" };
+	}
+	if (
+		/^what(?:'s| is| was) (?:my|our) (?:current )?(?:token )?usage$/.test(
+			query,
+		) ||
+		/^how many (?:requests|tokens|credits) (?:did (?:i|we) (?:make|use|spend)|have (?:i|we) (?:made|used|spent))$/.test(
+			query,
+		) ||
+		/^how much (?:did (?:i|we) spend|have (?:i|we) spent)$/.test(query)
+	) {
+		return { mode: "usage", rest: input };
+	}
 	const ranked =
 		query.match(
 			/^(?:which|what) (models?|providers?|apps?) (?:handled|served|received|had) (?:the )?most (?:of (?:the |our |my )?)?requests$/,
@@ -456,10 +462,9 @@ async function sendReply(reply: BotJob["reply"], text: string) {
 				blocks: [{ type: "section", text: section }],
 			}
 		: { content, allowed_mentions: { parse: [] }, flags: 4 };
-	for (const wait of [0, 750, 2500]) {
-		if (wait) {
-			await delay(wait);
-		}
+	const retries = [750, 2500];
+	let awaitingDiscordAck = !slack;
+	while (true) {
 		const result = await fetch(url, {
 			method: slack ? "POST" : "PATCH",
 			headers: { "Content-Type": "application/json" },
@@ -467,18 +472,32 @@ async function sendReply(reply: BotJob["reply"], text: string) {
 			redirect: "error",
 			signal: AbortSignal.timeout(8000),
 		}).catch(() => null);
-		if (!result) {
-			continue;
-		}
-		await result.body?.cancel();
-		if (result.ok) {
+		await result?.body?.cancel();
+		if (result?.ok) {
 			return;
 		}
-		if (result.status < 500 && result.status !== 429 && result.status !== 404) {
-			break;
+		if (awaitingDiscordAck && result?.status === 404) {
+			awaitingDiscordAck = false;
+			await delay(750);
+			continue;
 		}
+		if (
+			result &&
+			result.status < 500 &&
+			![408, 425, 429].includes(result.status)
+		) {
+			logger.warn("Channel bot reply rejected", {
+				platform: reply.platform,
+				status: result.status,
+			});
+			return;
+		}
+		const wait = retries.shift();
+		if (wait === undefined) {
+			throw new Error("Could not deliver bot reply");
+		}
+		await delay(wait);
 	}
-	throw new Error("Could not deliver bot reply");
 }
 
 async function answer(job: BotJob) {

@@ -279,6 +279,9 @@ channelCommands.post("/slack", async (c) => {
 		return c.body(null, 401);
 	}
 	const params = Object.fromEntries(new URLSearchParams(body));
+	if (params.ssl_check === "1") {
+		return c.body(null, 200);
+	}
 	if (
 		!process.env.SLACK_BOT_APP_ID ||
 		params.api_app_id !== process.env.SLACK_BOT_APP_ID ||

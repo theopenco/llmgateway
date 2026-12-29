@@ -12,6 +12,7 @@ const userId = "bot-test-owner";
 afterEach(async () => {
 	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
+	await redisClient.del(botQueue);
 	await db
 		.delete(tables.providerCompany)
 		.where(eq(tables.providerCompany.id, "bot-company"));
@@ -391,20 +392,21 @@ test("keeps an external image link when an earlier text block describes it", asy
 		await answerBotCommand("image A harbor", "test-token", userId, "slack"),
 	).toContain("https://example.com/image.png");
 });
-test("redelivers the encrypted reply after a delivery outage without rerunning a tool", async () => {
+async function queueSavedReply(platform: "slack" | "discord" = "slack") {
 	const id = crypto.randomUUID();
 	const linkId = crypto.randomUUID();
 	const key = "channel-bot:job:" + id;
+	const busy = "channel-bot:busy:" + linkId;
 	const job = {
 		linkId,
 		botId: "bot",
 		actorId: "actor",
 		queuedAt: Date.now(),
 		input: "",
-		reply: {
-			platform: "slack",
-			url: "https://hooks.slack.com/commands/T1/demo",
-		},
+		reply:
+			platform === "discord"
+				? { platform, appId: "123", token: crypto.randomUUID() }
+				: { platform, url: "https://hooks.slack.com/commands/T1/demo" },
 		result: "Recovered answer",
 	};
 	await redisClient.set(
@@ -413,20 +415,142 @@ test("redelivers the encrypted reply after a delivery outage without rerunning a
 		"EX",
 		900,
 	);
+	await redisClient.set(busy, id, "EX", 900);
 	await redisClient.rpush(botQueue, id);
+	return { id, key, busy, job };
+}
+
+test("redelivers the encrypted reply after a delivery outage without rerunning a tool", async () => {
+	const { id, key, busy, job } = await queueSavedReply();
 	const deliver = vi
 		.spyOn(globalThis, "fetch")
-		.mockResolvedValueOnce(new Response(null, { status: 400 }))
+		.mockResolvedValueOnce(new Response(null, { status: 429 }))
+		.mockResolvedValueOnce(new Response(null, { status: 503 }))
+		.mockRejectedValueOnce(new Error("offline"))
 		.mockResolvedValueOnce(new Response("ok"));
 	await expect(consumeBotCommand("test:" + id)).rejects.toThrow("deliver");
 	const saved = await redisClient.get(key);
 	expect(saved).toBeTruthy();
 	expect(saved?.includes(job.result)).toBe(false);
+	expect(await redisClient.get(busy)).toBe(id);
 	expect(await consumeBotCommand("test:" + id)).toBe(true);
-	expect(await redisClient.get(key)).toBeNull();
-	expect(deliver).toHaveBeenCalledTimes(2);
+	expect(await redisClient.mget(key, busy)).toEqual([null, null]);
+	expect(deliver).toHaveBeenCalledTimes(4);
 	for (const [url, init] of deliver.mock.calls) {
 		expect(url).toBe(job.reply.url);
 		expect(init?.body).toContain(job.result);
 	}
 });
+
+test.each([400, 403, 404, 410])(
+	"retires a reply rejected with HTTP %i and releases the link",
+	async (status) => {
+		const { id, key, busy } = await queueSavedReply();
+		const deliver = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async () => new Response(null, { status }));
+		expect(await consumeBotCommand("test:" + id)).toBe(true);
+		expect(deliver).toHaveBeenCalledOnce();
+		expect(await redisClient.mget(key, busy)).toEqual([null, null]);
+		expect(await consumeBotCommand("test:" + id)).toBe(false);
+	},
+);
+
+test.each([
+	"How many credits do I have left?",
+	"How much credit do we have remaining?",
+	"What’s my current credit balance?",
+])("reads the balance without a chat charge for %s", async (input) => {
+	const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+		Response.json({
+			result: {
+				content: [
+					{ type: "text", text: JSON.stringify({ creditsBalanceUsd: 24.75 }) },
+				],
+			},
+		}),
+	);
+	const answer = await answerBotCommand(input, "test-token", userId, "discord");
+	expect(fetcher).toHaveBeenCalledOnce();
+	expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body)).params).toEqual({
+		name: "get-account",
+		arguments: {},
+	});
+	expect(answer).toContain("$24.75");
+});
+
+test.each([
+	["What's my usage this month?", "2026-12-01", "2026-12-29"],
+	["What's my usage for this month?", "2026-12-01", "2026-12-29"],
+	["What’s my usage for today?", "2026-12-29", "2026-12-29"],
+	[
+		"How many requests did we make over the last 7 days?",
+		"2026-12-23",
+		"2026-12-29",
+	],
+	["What’s our usage last  month?", "2026-11-01", "2026-11-30"],
+	[
+		"How many tokens have we used in the past 3 days?",
+		"2026-12-27",
+		"2026-12-29",
+	],
+	["How much did I spend yesterday?", "2026-12-28", "2026-12-28"],
+])(
+	"reads scoped usage without a chat charge for %s",
+	async (input, from, to) => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(new Date("2026-12-29T11:15:00Z"));
+		try {
+			const report = {
+				scope: { type: "member" },
+				from,
+				to,
+				totals: {
+					requestCount: 3,
+					totalTokens: 81,
+					creditsCostUsd: 0.25,
+					byokCostUsd: 0,
+				},
+			};
+			const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				Response.json({
+					result: { content: [{ type: "text", text: JSON.stringify(report) }] },
+				}),
+			);
+			const answer = await answerBotCommand(
+				input,
+				"test-token",
+				userId,
+				"slack",
+			);
+			expect(fetcher).toHaveBeenCalledOnce();
+			expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body)).params).toEqual(
+				{ name: "get-usage", arguments: { from, to } },
+			);
+			expect(answer).toContain("Your keys");
+			expect(answer).toContain("81 tokens");
+		} finally {
+			vi.useRealTimers();
+		}
+	},
+);
+
+test.each([
+	{ statuses: [404, 200], attempts: 2 },
+	{ statuses: [404, 404], attempts: 2 },
+	{ statuses: [503, 404, 200], attempts: 3 },
+])(
+	"gives the first Discord 404 one retry for $statuses",
+	async ({ statuses, attempts }) => {
+		const { id, key, busy } = await queueSavedReply("discord");
+		const send = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(
+				async () => new Response(null, { status: statuses.shift() ?? 400 }),
+			);
+		expect(await consumeBotCommand("test:" + id)).toBe(true);
+		expect(send).toHaveBeenCalledTimes(attempts);
+		expect(await redisClient.mget(key, busy)).toEqual([null, null]);
+		expect(await redisClient.llen(botQueue)).toBe(0);
+	},
+);
