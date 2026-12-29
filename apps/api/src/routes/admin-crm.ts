@@ -248,7 +248,7 @@ adminCrm.openapi(createAccount, async (c) => {
 			target: tables.crmAccount.id,
 			set: {
 				manual: true,
-				...(body.accountTypes?.length
+				...(body.accountTypes !== undefined
 					? {
 							tags: sql`((${tables.crmAccount.tags}::jsonb - ${sql.param(CRM_ACCOUNT_TYPES)}::text[]) || ${JSON.stringify(body.accountTypes)}::jsonb)::json`,
 						}

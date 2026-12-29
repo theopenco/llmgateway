@@ -313,7 +313,7 @@ describe("admin enterprise CRM", () => {
 
 	it("keeps type selections separate from other tags when merging a manual prospect", async () => {
 		const path = "/crm/accounts/orbit.example";
-		const create = (accountTypes: string[]) =>
+		const create = (accountTypes?: string[]) =>
 			call(cookie, "/crm/accounts", {
 				method: "POST",
 				body: { name: "Orbit", domain: "orbit.example", accountTypes },
@@ -334,7 +334,11 @@ describe("admin enterprise CRM", () => {
 				accountTypes: ["enterprise-client"],
 			},
 		});
-		await call(cookie, path, { method: "PATCH", body: { tags: ["sso"] } });
+		expect((await create()).status).toBe(200);
+		expect(await (await call(cookie, path)).json()).toMatchObject({
+			account: { tags: ["sso", "enterprise-client"] },
+		});
+		expect((await create([])).status).toBe(200);
 		expect(await (await call(cookie, path)).json()).toMatchObject({
 			account: { tags: ["sso"], accountTypes: [] },
 		});

@@ -455,7 +455,7 @@ function NewAccountDialog({
 							body: {
 								domain,
 								name,
-								accountTypes: selectedTypes(e.currentTarget),
+								accountTypes: selectedTypes(new FormData(e.currentTarget)),
 								dealValue: deal ? Number(deal) : undefined,
 							},
 						});

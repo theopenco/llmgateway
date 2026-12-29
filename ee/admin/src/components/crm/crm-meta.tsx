@@ -274,8 +274,8 @@ export function AccountTypeChips({ account }: { account: CrmAccount }) {
 	);
 }
 
-export function selectedTypes(form: HTMLFormElement): AccountType[] {
-	const selection = new FormData(form).get("accountType");
+export function selectedTypes(data: FormData): AccountType[] {
+	const selection = data.get("accountType");
 	return ACCOUNT_TYPES.filter(
 		({ value }) => selection === "both" || selection === value,
 	).map(({ value }) => value);
@@ -283,15 +283,15 @@ export function selectedTypes(form: HTMLFormElement): AccountType[] {
 
 export function AccountTypeField({ tags = [] }: { tags?: string[] }) {
 	const chosen = ACCOUNT_TYPES.filter(({ value }) => tags.includes(value));
+	const initial = chosen.length === 2 ? "both" : (chosen[0]?.value ?? "auto");
 	return (
 		<label className="grid gap-1.5 text-sm font-medium">
 			Account type
 			<select
 				name="accountType"
 				className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm font-normal shadow-xs focus-visible:ring-2 focus-visible:ring-ring"
-				defaultValue={
-					chosen.length === 2 ? "both" : (chosen[0]?.value ?? "auto")
-				}
+				key={initial}
+				defaultValue={initial}
 			>
 				<option value="auto">Automatic</option>
 				{ACCOUNT_TYPES.map(({ value, label }) => (

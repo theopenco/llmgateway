@@ -1079,6 +1079,7 @@ function ProfilePanel({
 	m: Mutations;
 }) {
 	const p = detail.profile;
+	const savedTags = otherTags(detail.account.tags).join(", ");
 	const initial = {
 		displayName: p.displayName ?? "",
 		website: p.website ?? "",
@@ -1088,7 +1089,7 @@ function ProfilePanel({
 		linkedinUrl: p.linkedinUrl ?? "",
 		useCase: p.useCase ?? "",
 		competitors: p.competitors ?? "",
-		tags: otherTags(detail.account.tags).join(", "),
+
 		notes: p.notes ?? "",
 		lostReason: p.lostReason ?? "",
 	};
@@ -1108,16 +1109,17 @@ function ProfilePanel({
 			className="grid gap-4 rounded-xl border border-border/70 bg-card p-4 md:grid-cols-2"
 			onSubmit={(e) => {
 				e.preventDefault();
-				const { tags, ...rest } = form;
+				const fields = new FormData(e.currentTarget);
+				const tags = String(fields.get("tags") ?? "");
 				m.update.mutate(
 					{
 						params: { path: { id: detail.account.id } },
 						body: {
 							...Object.fromEntries(
-								Object.entries(rest).map(([k, v]) => [k, v.trim() || null]),
+								Object.entries(form).map(([k, v]) => [k, v.trim() || null]),
 							),
 							tags: [
-								...selectedTypes(e.currentTarget),
+								...selectedTypes(fields),
 								...otherTags(
 									tags
 										.split(",")
@@ -1144,7 +1146,18 @@ function ProfilePanel({
 				"Portkey, LiteLLM, in-house…",
 			)}
 			<AccountTypeField tags={detail.account.tags} />
-			<div>{field("tags", "Tags (comma separated)", "self-host, sso")}</div>
+			<div className="grid content-start gap-1.5">
+				<Label htmlFor="crm-tags" className="text-xs">
+					Tags (comma separated)
+				</Label>
+				<Input
+					key={savedTags}
+					id="crm-tags"
+					name="tags"
+					defaultValue={savedTags}
+					placeholder="self-host, sso"
+				/>
+			</div>
 			<div className="grid gap-1.5 md:col-span-2">
 				<Label className="text-xs">Account notes</Label>
 				<Textarea
@@ -1374,7 +1387,7 @@ export function CrmAccountView({ id }: { id: string }) {
 					</TabsContent>
 					<TabsContent value="profile" className="mt-4">
 						<ProfilePanel
-							key={JSON.stringify([data.profile, a.tags])}
+							key={JSON.stringify(data.profile)}
 							detail={data}
 							m={m}
 						/>
