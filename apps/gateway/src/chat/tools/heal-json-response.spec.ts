@@ -77,6 +77,12 @@ describe("healJsonResponse", () => {
 			},
 		);
 
+		it("should extract JSON inside bracketed prose", () => {
+			const result = healJsonResponse('[Result: {"a":1}]');
+			expect(result.healingMethod).toBe("mixed_content_extraction");
+			expect(JSON.parse(result.content)).toEqual({ a: 1 });
+		});
+
 		it("should extract JSON from surrounding text", () => {
 			const input =
 				'The response is: {"status": "success", "code": 200} as expected.';

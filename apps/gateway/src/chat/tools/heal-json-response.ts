@@ -71,10 +71,7 @@ function extractJsonFromMixedContent(content: string): string | null {
 			JSON.parse(extracted);
 			return extracted;
 		} catch {
-			// A balanced prefix like [Note] can precede the actual answer.
-			if (i === first) {
-				i += extracted.length - 1;
-			}
+			// Balanced prose can contain the answer or precede it. Keep scanning.
 		}
 	}
 	return null;
