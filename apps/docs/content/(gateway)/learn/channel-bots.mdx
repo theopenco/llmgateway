@@ -1,0 +1,44 @@
+---
+title: Slack and Discord
+description: Install a bot in one channel, link a personal project key and set up Airside warnings
+icon: MessagesSquare
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+import { ThemedImage } from "@/components/themed-image";
+
+Open [Slack and Discord](https://llmgateway.io/bots) to add a channel or manage your own links. Sign in with a verified email. Only the installer manages the channel. Everyone who wants to ask questions links their own project separately.
+
+<ThemedImage
+	alt="Channel connections, a personal project key and the Airside alerts selector"
+	basePath="/learn/channel-bots"
+	width={1440}
+	height={1210}
+/>
+
+## Add a channel
+
+1. Choose **Add to Slack** or **Add to Discord**. If the button says **not configured**, the service operator needs to finish platform setup.
+2. Select the workspace or server, approve the app and choose the channel. You need permission to install apps there.
+3. Check **Channels you manage**. A channel can have one installation. Skip these steps if a teammate already installed the app.
+
+## Link your own project
+
+Create a dedicated [API key](/learn/api-keys) with a spending limit in a standard LLM Gateway project. Choose **Slack** or **Discord** under **Link your project key**, enter the key and choose **Create link code**. The key must be active and belong to you. Keys under a zero data retention policy cannot be linked.
+
+<Callout type="warning">
+	Never paste an API key in chat. Keep the link code private too. The first
+	person to redeem it can use your project in that channel.
+</Callout>
+
+In Slack, choose **Copy command** and run it as a slash command within five minutes. In Discord, choose **Copy prompt**, select `/llmgateway` in the installed channel and paste `link` followed by the code in **prompt**. Never post it as a message. The code works once. Run `/llmgateway usage today` to check the connection. [See the command reference](/features/channel-bots) for model selection and media.
+
+## Manage access
+
+| Control            | What changes                                                                                                                                                                 |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Unlink**         | Removes your key in that channel. You can also run `/llmgateway unlink`. Other members keep their links.                                                                     |
+| **Airside alerts** | The installer selects one actively claimed provider or **Off**. Everyone in the channel can see [mapping warnings](/features/channel-bots#send-airside-alerts-to-a-channel). |
+| **Disconnect**     | Choose **Disconnect channel** to stop warnings and unlink everyone from this channel. Remove the app in Slack or Discord separately to remove its platform permissions.      |
+
+Rotated or revoked keys stop working. Create a new link code for the replacement key. Open stored image and audio files within ten minutes, signed in to the linked account. Direct image URLs and video links have their own expiration times.

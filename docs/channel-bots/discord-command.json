@@ -1,0 +1,20 @@
+{
+  "name": "llmgateway",
+  "type": 1,
+  "description": "Ask a question, check usage or generate media with your LLM Gateway project",
+  "integration_types": [
+    0
+  ],
+  "contexts": [
+    0
+  ],
+  "options": [
+    {
+      "type": 3,
+      "name": "prompt",
+      "description": "Question, help, credits, usage, ask, image, audio, video, status, link or unlink",
+      "required": false,
+      "max_length": 3500
+    }
+  ]
+}

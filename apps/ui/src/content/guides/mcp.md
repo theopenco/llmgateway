@@ -3,7 +3,7 @@ id: mcp
 slug: mcp
 title: MCP Server Integration
 seoTitle: Use the LLM Gateway MCP Server
-description: Use LLM Gateway's built-in MCP server to give Claude Code, Codex, Grok Build, or any MCP client access to the model catalogue — chat, image generation, and model discovery as tools.
+description: Use LLM Gateway's built-in MCP server to give Claude Code, Codex, Grok Build, or any MCP client access to the model catalogue — chat, images, audio, video, usage and model discovery as tools.
 date: 2026-07-03
 ---
 
@@ -27,13 +27,16 @@ LLM Gateway ships a hosted [Model Context Protocol](https://modelcontextprotocol
 
 ## What you get
 
-The MCP server exposes ten tools:
+The [Slack bot](/integrations/slack) and [Discord app](/integrations/discord) use this same MCP server for private commands. For a coding agent, connect directly to use these tools:
 
 - **`get-account`** — inspect your connected account, project, access scope, and key spending limits
 - **`get-usage`** — get request/token totals, costs, trends, and your most-used provider, model, and coding app
 - **`get-usage-breakdown`** — rank providers, models, apps, or API keys by requests, cost, or tokens
 - **`list-shared-sessions`** / **`get-shared-session`** — read earlier coding sessions from other agents on the project (Enterprise, with [shared sessions](https://docs.llmgateway.io/features/shared-sessions) on)
 - **`chat`** — send messages to any supported LLM (`model`, `messages`, optional `temperature` / `max_tokens`)
+- **`generate-audio`** — return audio for a model and input text
+- **`generate-video`** — start a job with a model, prompt and duration in seconds
+- **`get-video`** — check the job by video ID and get its temporary URL
 - **`generate-image`** — text-to-image with supported image models (`prompt`, optional `model`, `size`, `n`)
 - **`generate-nano-banana`** — image generation with the configured image model, with optional save-to-disk
 - **`list-models`** / **`list-image-models`** — browse available models with capabilities and pricing

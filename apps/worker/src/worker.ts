@@ -86,6 +86,7 @@ import {
 	usedModelBaseId,
 	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
+import { botQueue } from "@llmgateway/shared/channel-bots";
 import {
 	getLogRetentionCutoff,
 	LOG_RETENTION_DAYS,
@@ -105,6 +106,8 @@ import {
 	runBatchLoopIteration,
 } from "./services/batches.js";
 import { processNextBenchmarkRun } from "./services/benchmark-runs.js";
+import { deliverBotAlerts } from "./services/channel-bot-alerts.js";
+import { consumeBotCommand } from "./services/channel-bots.js";
 import { processChildSafetyReviewEmails } from "./services/child-safety-review-emails.js";
 import {
 	paysOutsideStripe,
@@ -3887,6 +3890,24 @@ async function disableExpiredApiKeys(): Promise<void> {
 			)
 			.returning({ id: tables.apiKey.id });
 
+		await db.delete(tables.channelBotLink).where(
+			inArray(
+				tables.channelBotLink.apiKeyId,
+				db
+					.select({ id: tables.apiKey.id })
+					.from(tables.apiKey)
+					.innerJoin(
+						tables.channelBotLink,
+						eq(tables.apiKey.id, tables.channelBotLink.apiKeyId),
+					)
+					.where(
+						or(
+							ne(tables.apiKey.status, "active"),
+							lte(tables.apiKey.expiresAt, new Date()),
+						),
+					),
+			),
+		);
 		if (expired.length > 0) {
 			logger.info(`Disabled ${expired.length} expired API key(s)`);
 		}
@@ -4483,6 +4504,29 @@ async function runNotificationsLoop() {
 	}
 }
 
+async function runChannelBotLoop(index: number) {
+	activeLoops++;
+	const consumer = queueConsumerId(index);
+	let nextRecovery = 0;
+	try {
+		while (!isStopRequested()) {
+			try {
+				if (index === 0 && Date.now() >= nextRecovery) {
+					await recoverAbandonedClaims(botQueue);
+					nextRecovery = Date.now() + 30_000;
+				}
+				if (!(await consumeBotCommand(consumer))) {
+					await interruptibleSleep(1000);
+				}
+			} catch {
+				logger.warn("Channel bot processing failed");
+				await interruptibleSleep(5000);
+			}
+		}
+	} finally {
+		activeLoops--;
+	}
+}
 async function runModelErrorRateAlertsLoop() {
 	activeLoops++;
 	const interval = 60 * 1000;
@@ -4503,6 +4547,9 @@ async function runModelErrorRateAlertsLoop() {
 								error instanceof Error ? error : new Error(String(error)),
 							);
 						});
+						await deliverBotAlerts().catch(() =>
+							logger.warn("Airside channel alert check failed"),
+						);
 						await checkModelErrorRateAlerts();
 						await checkFailingCredentialAlerts();
 					} finally {
@@ -4924,6 +4971,9 @@ export async function startWorker() {
 	void runMarginPayoutLoop();
 	void runNotificationsLoop();
 	void runModelErrorRateAlertsLoop();
+	for (let worker = 0; worker < 4; worker++) {
+		void runChannelBotLoop(worker);
+	}
 	void runAirsidePayoutsLoop();
 	void runAirsidePriceSyncLoop();
 	void runDataStreamsLoop();

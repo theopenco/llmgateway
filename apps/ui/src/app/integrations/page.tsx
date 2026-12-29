@@ -13,9 +13,9 @@ const IntegrationCards = dynamic(() =>
 const Footer = dynamic(() => import("@/components/landing/footer"));
 
 const PAGE_URL = "https://llmgateway.io/integrations";
-const TITLE = "Integrations — Claude Code, Grok Build, Cline, n8n";
+const TITLE = "Integrations: AI coding tools, Slack and Discord";
 const DESCRIPTION =
-	"Connect LLM Gateway with your favorite tools. Integrate with Claude Code, Grok Build, Cline, n8n, and more.";
+	"Connect LLM Gateway to Slack, Discord, your editor or your terminal.";
 
 export const metadata = {
 	title: pageTitle(TITLE),
@@ -88,8 +88,8 @@ export default function IntegrationsPage() {
 							Integrations
 						</h1>
 						<p className="text-lg text-muted-foreground leading-relaxed">
-							Connect LLM Gateway with your favorite tools and workflows. Access
-							powerful AI capabilities wherever you work.
+							Use your project credits in Slack, Discord, your editor or your
+							terminal.
 						</p>
 					</div>
 					<IntegrationCards />

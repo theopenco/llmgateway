@@ -230,6 +230,11 @@
 			"import": "./dist/flagged-payload-crypto.js",
 			"default": "./dist/flagged-payload-crypto.js"
 		},
+		"./channel-bots": {
+			"types": "./dist/channel-bots.d.ts",
+			"import": "./dist/channel-bots.js",
+			"default": "./dist/channel-bots.js"
+		},
 		"./provider-key-crypto": {
 			"types": "./dist/provider-key-crypto.d.ts",
 			"import": "./dist/provider-key-crypto.js",
