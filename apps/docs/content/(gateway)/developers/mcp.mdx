@@ -8,7 +8,7 @@ import { Step, Steps } from "fumadocs-ui/components/steps";
 import { Callout } from "fumadocs-ui/components/callout";
 import { Tabs, Tab } from "fumadocs-ui/components/tabs";
 
-Connect your AI assistant to LLM Gateway to inspect your usage and costs, discover your most-used models, providers and coding apps, and generate text or images. The same API key connects all of these tools.
+Connect your AI assistant to LLM Gateway to inspect your usage and costs, discover your most-used models, providers and coding apps, and generate text, images, audio or video. The same API key connects all of these tools.
 
 <Callout type="info">
 	**Using DevPass?** This integration also works with a
@@ -47,7 +47,7 @@ The Model Context Protocol (MCP) is an open standard that allows AI assistants t
 - **Account and usage analytics** - Check spending limits, request/token totals, costs, trends, and provider/model/app rankings
 - **Shared sessions** - Read earlier coding sessions from other agents on the project (Enterprise)
 - **Chat completions** - Send messages to any supported LLM
-- **Image generation** - Generate images using models like Qwen Image
+- **Media generation** - Make images and audio, submit a video and check its status
 - **Nano Banana image generation** - Generate images with Gemini 3 Pro Image and optionally save to disk
 - **Model discovery** - List available models with capabilities and pricing
 
@@ -151,6 +151,40 @@ Send a message to any LLM and get a response.
 	"messages": [{ "role": "user", "content": "Explain quantum computing" }],
 	"temperature": 0.7
 }
+```
+
+### `generate-audio`
+
+Pass `model` and `input`. The result is an MCP audio block with base64 `data` and a `mimeType`. Optional `voice`, `instructions` and `response_format` depend on the [speech model](/features/speech-generation). Omit the format to use its default.
+
+```json
+{
+	"name": "generate-audio",
+	"arguments": { "model": "AUDIO_MODEL_ID", "input": "Welcome aboard." }
+}
+```
+
+### `generate-video`
+
+Create one billable [video job](/features/video-generation). Supply `model`, `prompt` and a positive integer `seconds`. Add `size` if the model needs it. Use a supported duration and resolution. The text block contains JSON with the job `id` and `status`. Submitting again starts another job.
+
+```json
+{
+	"name": "generate-video",
+	"arguments": {
+		"model": "VIDEO_MODEL_ID",
+		"prompt": "Light moves over a sand dune",
+		"seconds": 5
+	}
+}
+```
+
+### `get-video`
+
+Check the job with the original key. When `status` is `completed`, open the temporary `content[0].url`. Keep that link private.
+
+```json
+{ "name": "get-video", "arguments": { "video_id": "VIDEO_ID" } }
 ```
 
 ### `generate-image`
@@ -571,4 +605,4 @@ The MCP server respects your account's rate limits. If you're hitting limits:
 - **Cost Tracking** - Ask your assistant about usage, spending, and your most-used models, providers, and apps
 - **Caching** - Opt-in per-project response caching reduces costs and latency
 - **Fallback** - Automatic provider failover ensures reliability
-- **Image Generation** - Generate images directly from your AI assistant
+- **Media Generation** - Generate images, audio and video directly from your AI assistant

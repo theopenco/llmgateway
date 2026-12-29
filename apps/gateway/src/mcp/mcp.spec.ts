@@ -47,6 +47,9 @@ describe("MCP endpoint", () => {
 				[
 					"chat",
 					"generate-image",
+					"generate-audio",
+					"generate-video",
+					"get-video",
 					"generate-nano-banana",
 					"get-account",
 					"get-shared-session",
@@ -226,6 +229,104 @@ describe("MCP endpoint", () => {
 		});
 	}
 
+	test("returns playable audio, starts a video and reads the job under the same key", async () => {
+		await seedActiveKey();
+		const fetcher = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(
+				new Response(new Uint8Array([1, 2, 3]), {
+					headers: { "content-type": "audio/mpeg" },
+				}),
+			)
+			.mockResolvedValueOnce(
+				Response.json({ id: "video_123", status: "queued" }),
+			)
+			.mockResolvedValueOnce(
+				Response.json({
+					id: "video_123",
+					status: "completed",
+					content: [{ url: "https://example.com/clip" }],
+				}),
+			);
+		const call = async (name: string, args: Record<string, unknown>) =>
+			(await (await rpc("tools/call", { name, arguments: args })).json())
+				.result;
+		expect(
+			(await call("generate-audio", { model: "speech", input: "Hello" }))
+				.content,
+		).toEqual([{ type: "audio", data: "AQID", mimeType: "audio/mpeg" }]);
+		expect(
+			JSON.parse(
+				(
+					await call("generate-video", {
+						model: "video",
+						prompt: "Wave",
+						seconds: 5,
+					})
+				).content[0].text,
+			),
+		).toMatchObject({ status: "queued" });
+		expect(
+			JSON.parse(
+				(await call("get-video", { video_id: "video_123" })).content[0].text,
+			),
+		).toMatchObject({
+			status: "completed",
+			content: [{ url: "https://example.com/clip" }],
+		});
+		expect(
+			fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname),
+		).toEqual(["/v1/audio/speech", "/v1/videos", "/v1/videos/video_123"]);
+		for (const [, init] of fetcher.mock.calls) {
+			expect(
+				new Headers(init?.headers).get("Authorization") === "Bearer real-token",
+			).toBe(true);
+			expect(init?.redirect).toBe("error");
+		}
+		expect((await call("get-video", { video_id: "../other" })).isError).toBe(
+			true,
+		);
+		expect(fetcher).toHaveBeenCalledTimes(3);
+	});
+	const paths: Record<string, string> = {
+		"generate-audio": "audio/speech",
+		"generate-video": "videos",
+		"get-video": "videos/video_123",
+	};
+	test("preserves media validation messages and failed job details", async () => {
+		await seedActiveKey();
+		vi.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(
+				Response.json(
+					{ error: { message: "Unsupported duration" } },
+					{ status: 400 },
+				),
+			)
+			.mockResolvedValueOnce(
+				Response.json({
+					id: "clip",
+					status: "failed",
+					error: { message: "No frames" },
+				}),
+			);
+		const invalid = await (
+			await rpc("tools/call", {
+				name: "generate-video",
+				arguments: { model: "video", prompt: "wave", seconds: 3 },
+			})
+		).json();
+		expect(invalid.result.isError).toBe(true);
+		expect(invalid.result.content[0].text).toContain("Unsupported duration");
+		const job = await (
+			await rpc("tools/call", {
+				name: "get-video",
+				arguments: { video_id: "clip" },
+			})
+		).json();
+		expect(JSON.parse(job.result.content[0].text).error.message).toBe(
+			"No frames",
+		);
+	});
 	const generationCalls = [
 		{
 			name: "chat",
@@ -235,6 +336,14 @@ describe("MCP endpoint", () => {
 			},
 		},
 		{ name: "generate-image", arguments: { prompt: "a blue circle" } },
+		{
+			name: "generate-audio",
+			arguments: { model: "speech", input: "Welcome" },
+		},
+		{
+			name: "generate-video",
+			arguments: { model: "video", prompt: "A wave", seconds: 5 },
+		},
 		{ name: "generate-nano-banana", arguments: { prompt: "a blue circle" } },
 	];
 
@@ -290,8 +399,10 @@ describe("MCP endpoint", () => {
 				headers: { Location: "https://redirect.example.com" },
 			}),
 		);
+
 		for (const params of [
 			...generationCalls,
+			{ name: "get-video", arguments: { video_id: "video_123" } },
 			{ name: "get-account", arguments: {} },
 		]) {
 			const body = await (await rpc("tools/call", params)).json();
@@ -299,7 +410,7 @@ describe("MCP endpoint", () => {
 			expect(fetchSpy).toHaveBeenLastCalledWith(
 				params.name === "get-account"
 					? new URL("https://internal.example.com/mcp/account")
-					: "https://mcp.example.com/v1/chat/completions",
+					: `https://mcp.example.com/v1/${paths[params.name] ?? "chat/completions"}`,
 				expect.objectContaining({
 					redirect: "error",
 					headers: expect.objectContaining({
@@ -308,7 +419,7 @@ describe("MCP endpoint", () => {
 				}),
 			);
 		}
-		expect(fetchSpy).toHaveBeenCalledTimes(4);
+		expect(fetchSpy).toHaveBeenCalledTimes(generationCalls.length + 2);
 	});
 
 	test("advertises private reads with read-only annotations and output schemas", async () => {
@@ -332,7 +443,7 @@ describe("MCP endpoint", () => {
 				}),
 			);
 		}
-		expect(body.result.tools).toHaveLength(10);
+		expect(body.result.tools).toHaveLength(13);
 	});
 
 	test("allows account inspection at the key spending limit and returns structured data", async () => {
@@ -496,7 +607,9 @@ describe("MCP endpoint", () => {
 						expect(forwarded.get("x-forwarded-for")).toBeNull();
 						expect(forwarded.get("x-real-ip")).toBeNull();
 						if (!params.name.startsWith("get-")) {
-							expect(url).toBe(`${backend}/v1/chat/completions`);
+							expect(url).toBe(
+								`${backend}/v1/${paths[params.name] ?? "chat/completions"}`,
+							);
 						}
 					}
 				},

@@ -50,6 +50,8 @@ import {
 } from "@llmgateway/models";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
+import { registerMediaTools } from "./media-tools.js";
+
 import type { ApiKey } from "@llmgateway/db";
 import type { Context } from "hono";
 
@@ -259,7 +261,8 @@ function createMcpServer(
 
 				// Extract the assistant's response
 				const assistantMessage =
-					data.choices?.[0]?.message?.content ?? "No response";
+					data.choices?.[0]?.message?.content?.trim() ||
+					"The model returned no visible answer. Try another model or a higher output limit.";
 				const usage = data.usage;
 
 				let responseText = assistantMessage;
@@ -876,6 +879,7 @@ function createMcpServer(
 		},
 	);
 
+	registerMediaTools(server, generationHeaders, assertGenerationAllowed);
 	return server;
 }
 
