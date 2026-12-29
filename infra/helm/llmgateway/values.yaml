@@ -372,7 +372,7 @@ worker:
       memory: 128Mi
     limits:
       cpu: 200m
-      memory: 256Mi
+      memory: 512Mi
   config:
     backfillDurationSeconds: 300
     enableDataRetentionCleanup: false

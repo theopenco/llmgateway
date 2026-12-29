@@ -11,7 +11,7 @@ faqs:
   - question: "Does the Discord app read my server history?"
     answer: "No. It receives the slash command, not the conversation. Include the context you want the model to use."
   - question: "Do I have to pay for a video again to check its status?"
-    answer: "No. Use status with the original job ID. Repeating the video command starts another billable job."
+    answer: "No. The video appears in the original reply. If it takes too long, use status with the job ID. Repeating the video command starts another billable job."
 image:
   src: "/blog/discord-app.png"
   alt: "Make a Trailer With the Discord App on an LLM Gateway release card"
@@ -26,8 +26,6 @@ With the **LLM Gateway** Discord app, one person installs the app in a channel. 
 
 ## Add the Discord app to your server
 
-Check [Slack and Discord](/bots) first. If Discord says **not configured**, installation isn’t available on this deployment yet. You don’t need a key until the app is installed.
-
 Choose [Add to Discord](/integrations/discord). Select a server where you can install apps and a channel for commands. Already have the app? Go straight to [Slack and Discord](/bots), choose **Discord**, enter a dedicated [project key](https://docs.llmgateway.io/learn/api-keys) with a spending limit, and create a link code.
 
 Choose **Copy prompt**. Select `/llmgateway` in Discord and paste `link` and the code in **prompt**, not in a regular message. Use the code once within five minutes. Never send a project key in Discord.
@@ -40,7 +38,7 @@ In each example, enter the text after `/llmgateway` in **prompt**. Start with th
 /llmgateway image A lighthouse made of sea glass on a black sand beach. Moonlight. Wide shot.
 ```
 
-Open the result and pick one detail to carry forward. Here it’s the sea glass. The bot doesn’t read your channel history or pass the previous image to a video model. Repeating that detail in the next prompt gives the model a visual direction, not an exact reference frame.
+The image shows up in your private reply. Pick one detail to carry forward. Here it’s the sea glass. The bot doesn’t read your channel history or pass the previous image to a video model. Repeating that detail in the next prompt gives the model a visual direction, not an exact reference frame.
 
 ## Record a line, then direct the camera
 
@@ -49,15 +47,15 @@ Open the result and pick one detail to carry forward. Here it’s the sea glass.
 /llmgateway video A sea glass lighthouse on black sand. Slowly push toward the lens as it lights up.
 ```
 
-Those are separate generations. The first creates an audio clip. The second starts a five-second video job and returns an ID. To choose a specific model, put `--model MODEL_ID` between `video` and the description. Check the [video guide](https://docs.llmgateway.io/features/video-generation) for supported durations.
+Those are separate generations. The first plays in the reply as an audio clip. The second starts a five-second video job, and the clip appears in the same reply when it’s ready. To choose a specific model, put `--model MODEL_ID` between `video` and the description. Check the [video guide](https://docs.llmgateway.io/features/video-generation) for supported durations.
 
-Use the ID from the reply to check progress:
+If a video takes longer than 12 minutes, use the ID from the reply to get it:
 
 ```text
 /llmgateway status VIDEO_ID
 ```
 
-Repeating `video` starts another billable job. Checking `status` retrieves the existing one. Save the result when it’s ready. For inline image and audio files, open the private link within ten minutes while signed in to the linked account. Treat temporary video links like the file itself.
+Repeating `video` starts another billable job. Checking `status` retrieves the existing one. Download the files you want to keep. Private replies go away when you dismiss them or restart Discord.
 
 To finish the trailer, line up the voice clip with the light turning on in your editor. The bot returns the assets separately. Upload the cut you like to your channel.
 

@@ -3417,7 +3417,7 @@ async function getPublicVideoContentUrl(
 		resolvedLogId &&
 		(job.contentUrl ||
 			job.storageUri ||
-			getGoogleAiStudioVideoFileNameFromJob(job) ||
+			shouldProxyDirectUpstreamVideoContent(job) ||
 			getInlineGoogleVertexVideoFromBodies([
 				job.upstreamStatusResponse,
 				job.upstreamCreateResponse,

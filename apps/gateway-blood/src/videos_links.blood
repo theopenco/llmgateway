@@ -7,7 +7,7 @@ namespace gateway.videos_links
 pub fn public_url(mut d: gateway.desk.Desk, job: gateway.videos_job.Job, row: std.json.DocNode, log_id: Option<str>) -> Option<str> needs { gateway.desk.Host } {
     if job.status != "completed" { return .None }
     let id = log_id ?? job.log_id ?? ""
-    let is_somewhere = is_filled(job.content_url) || is_filled(job.storage_uri) || gateway.videos_content.file_name(row, job.used_provider) is .Some(_) || gateway.videos_content.has_inline(row)
+    let is_somewhere = is_filled(job.content_url) || is_filled(job.storage_uri) || gateway.videos_content.is_with_provider(row, job.used_provider) || gateway.videos_content.has_inline(row)
     if !id.is_empty() && is_somewhere {
         let now = gateway.desk.now_ms(d)
         let link: Option<str> = if d.cfg.videos.link_secret is .Some(secret) { gateway.videos_tokens.log_url(d.cfg.videos.public_url, id, secret, now) } else { .None }

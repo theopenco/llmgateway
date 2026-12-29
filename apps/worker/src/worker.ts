@@ -107,7 +107,7 @@ import {
 } from "./services/batches.js";
 import { processNextBenchmarkRun } from "./services/benchmark-runs.js";
 import { deliverBotAlerts } from "./services/channel-bot-alerts.js";
-import { consumeBotCommand } from "./services/channel-bots.js";
+import { consumeBotCommand, deliverBotVideo } from "./services/channel-bots.js";
 import { processChildSafetyReviewEmails } from "./services/child-safety-review-emails.js";
 import {
 	paysOutsideStripe,
@@ -4527,6 +4527,25 @@ async function runChannelBotLoop(index: number) {
 		activeLoops--;
 	}
 }
+
+async function runChannelBotVideoLoop() {
+	activeLoops++;
+	try {
+		while (!isStopRequested()) {
+			try {
+				if (!(await deliverBotVideo())) {
+					await interruptibleSleep(1000);
+				}
+			} catch {
+				logger.warn("Channel bot video delivery failed");
+				await interruptibleSleep(1000);
+			}
+		}
+	} finally {
+		activeLoops--;
+	}
+}
+
 async function runModelErrorRateAlertsLoop() {
 	activeLoops++;
 	const interval = 60 * 1000;
@@ -4974,6 +4993,8 @@ export async function startWorker() {
 	for (let worker = 0; worker < 4; worker++) {
 		void runChannelBotLoop(worker);
 	}
+	void runChannelBotVideoLoop();
+	void runChannelBotVideoLoop();
 	void runAirsidePayoutsLoop();
 	void runAirsidePriceSyncLoop();
 	void runDataStreamsLoop();

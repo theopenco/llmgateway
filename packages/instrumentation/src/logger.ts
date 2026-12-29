@@ -2,7 +2,7 @@ import { logger as honoLogger } from "hono/logger";
 
 import { logger } from "@llmgateway/logger";
 
-import { redactBotCallback } from "./bot-urls.js";
+import { redactCredentialQuery } from "./bot-urls.js";
 
 export interface HonoRequestLoggerOptions {
 	service: string;
@@ -14,7 +14,7 @@ export function createHonoRequestLogger(options: HonoRequestLoggerOptions) {
 	}
 
 	return honoLogger((message: string, ...args: any) => {
-		logger.info(redactBotCallback(message), {
+		logger.info(redactCredentialQuery(message), {
 			kind: "request",
 			service: options.service,
 			source: "hono-logger",

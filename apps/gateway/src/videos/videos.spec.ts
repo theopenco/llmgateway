@@ -4685,6 +4685,16 @@ describe("videos", () => {
 				expect(content.status).toBe(200);
 				expect(await content.text()).toBe("meta-video-bytes");
 				expect(mock.contentRequests.at(-1)).toBe("Bearer meta-test-token");
+
+				const state = await app.request(`/v1/videos/${id}`, {
+					headers: { Authorization: "Bearer real-token" },
+				});
+				const { content: files } = (await state.json()) as {
+					content: { url: string }[];
+				};
+				const { pathname, search } = new URL(files[0].url);
+				const signed = await app.request(pathname + search);
+				expect(await signed.text()).toBe("meta-video-bytes");
 			} finally {
 				await mock.close();
 			}

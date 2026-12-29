@@ -10,7 +10,7 @@ import { createMiddleware } from "hono/factory";
 import { logger } from "@llmgateway/logger";
 import { getClientIpFromContext } from "@llmgateway/shared/client-ip";
 
-import { redactBotCallback, manualSpanContext } from "./bot-urls.js";
+import { redactCredentialQuery, manualSpanContext } from "./bot-urls.js";
 
 import type { Attributes } from "@opentelemetry/api";
 
@@ -40,7 +40,7 @@ export function createTracingMiddleware(options: TracingMiddlewareOptions) {
 
 		const attributes: Attributes = {
 			"http.method": method,
-			"http.url": redactBotCallback(c.req.url),
+			"http.url": redactCredentialQuery(c.req.url),
 			"http.route": path,
 			"http.user_agent": c.req.header("user-agent") ?? "",
 			"http.remote_addr": getClientIpFromContext(c) ?? "",

@@ -19,7 +19,7 @@ Open [Slack and Discord](https://llmgateway.io/bots) to add a channel or manage 
 ## Add a channel
 
 1. Choose **Add to Slack** or **Add to Discord**. If the button says **not configured**, the service operator needs to finish platform setup.
-2. Select the workspace or server, approve the app and choose the channel. You need permission to install apps there.
+2. Select the workspace or server, approve the app and choose the channel. You need permission to install apps there. Slack also asks to let the app send files and direct messages, so members get their audio and video.
 3. Check **Channels you manage**. A channel can have one installation. Skip these steps if a teammate already installed the app.
 
 ## Link your own project
@@ -41,6 +41,6 @@ In Slack, choose **Copy command** and run it as a slash command within five minu
 | **Airside alerts** | The installer selects one actively claimed provider or **Off**. Everyone in the channel can see [mapping warnings](/features/channel-bots#send-airside-alerts-to-a-channel). |
 | **Disconnect**     | Choose **Disconnect channel** to stop warnings and unlink everyone from this channel. Remove the app in Slack or Discord separately to remove its platform permissions.      |
 
-Rotated or revoked keys stop working. Create a new link code for the replacement key. Open stored image and audio files within ten minutes, signed in to the linked account. Direct image URLs and video links have their own expiration times.
+Rotated or revoked keys stop working. Create a new link code for the replacement key. [See where images, audio and video appear](/features/channel-bots#see-and-play-your-files).
 
 If a video submission returns a recovery ID, check it within 24 hours using the same linked key. In Slack, run `/llmgateway status RECOVERY_ID`. In Discord, select `/llmgateway` and enter `status RECOVERY_ID` in **prompt**. Don’t submit the video again while its status is unknown. A second submission can cost credits.
