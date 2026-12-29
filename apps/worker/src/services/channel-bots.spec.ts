@@ -481,6 +481,13 @@ test.each([
 
 test.each([
 	["What's my usage this month?", "2026-12-01", "2026-12-29"],
+	["What's my usage for this month?", "2026-12-01", "2026-12-29"],
+	["What’s my usage for today?", "2026-12-29", "2026-12-29"],
+	[
+		"How many requests did we make over the last 7 days?",
+		"2026-12-23",
+		"2026-12-29",
+	],
 	["What’s our usage last  month?", "2026-11-01", "2026-11-30"],
 	[
 		"How many tokens have we used in the past 3 days?",

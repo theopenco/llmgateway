@@ -81,7 +81,7 @@ function commandMode(input: string) {
 		.replace(/\s+/g, " ")
 		.replace(/[?.!]$/, "")
 		.replace(
-			/ (?:today|yesterday|(?:(?:in|over|during) )?(?:the )?(?:(?:this|last|past) (?:week|month)|(?:last|past) \d{1,3} days?))$/,
+			/ (?:(?:for|in|over|during) )?(?:the )?(?:today|yesterday|(?:this|last|past) (?:week|month)|(?:last|past) \d{1,3} days?)$/,
 			"",
 		);
 	if (
