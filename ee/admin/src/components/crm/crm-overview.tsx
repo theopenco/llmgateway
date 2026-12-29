@@ -52,7 +52,7 @@ import {
 	ACCOUNT_TYPES,
 	AccountTypeChips,
 	AccountTypeField,
-	selectedTypes,
+	accountTagChanges,
 	typeLabels,
 } from "./crm-meta";
 
@@ -455,7 +455,7 @@ function NewAccountDialog({
 							body: {
 								domain,
 								name,
-								accountTypes: selectedTypes(new FormData(e.currentTarget)),
+								...accountTagChanges(new FormData(e.currentTarget)),
 								dealValue: deal ? Number(deal) : undefined,
 							},
 						});

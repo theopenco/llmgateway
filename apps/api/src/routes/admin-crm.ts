@@ -191,6 +191,30 @@ adminCrm.openapi(listAccounts, async (c) => {
 	});
 });
 
+const accountTypesSchema = z
+	.array(z.enum(CRM_ACCOUNT_TYPES))
+	.max(CRM_ACCOUNT_TYPES.length);
+
+function mergeAccountTags(
+	accountTypes?: z.infer<typeof accountTypesSchema>,
+	customTags?: string[],
+) {
+	if (accountTypes === undefined && customTags === undefined) {
+		return undefined;
+	}
+	const stored = sql`${tables.crmAccount.tags}::jsonb`;
+	const reserved = sql`${sql.param(CRM_ACCOUNT_TYPES)}::text[]`;
+	const custom =
+		customTags === undefined
+			? sql`(${stored} - ${reserved})`
+			: sql`${JSON.stringify(customTags)}::jsonb`;
+	const types =
+		accountTypes === undefined
+			? sql`to_jsonb(array(select tag from jsonb_array_elements_text(${stored}) as t(tag) where tag = any(${reserved})))`
+			: sql`${JSON.stringify(accountTypes)}::jsonb`;
+	return sql`(${custom} || ${types})::json`;
+}
+
 const createAccount = createRoute({
 	method: "post",
 	path: "/crm/accounts",
@@ -207,10 +231,7 @@ const createAccount = createRoute({
 								"Enter a domain like acme.com",
 							),
 						name: z.string().min(1),
-						accountTypes: z
-							.array(z.enum(CRM_ACCOUNT_TYPES))
-							.max(CRM_ACCOUNT_TYPES.length)
-							.optional(),
+						accountTypes: accountTypesSchema.optional(),
 						ownerEmail: z.string().email().optional(),
 						dealValue: z.number().min(0).optional(),
 					}),
@@ -248,11 +269,7 @@ adminCrm.openapi(createAccount, async (c) => {
 			target: tables.crmAccount.id,
 			set: {
 				manual: true,
-				...(body.accountTypes !== undefined
-					? {
-							tags: sql`((${tables.crmAccount.tags}::jsonb - ${sql.param(CRM_ACCOUNT_TYPES)}::text[]) || ${JSON.stringify(body.accountTypes)}::jsonb)::json`,
-						}
-					: {}),
+				tags: mergeAccountTags(body.accountTypes),
 			},
 		});
 	return c.json({ id });
@@ -909,24 +926,46 @@ const updateAccount = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						displayName: nullableText,
-						stage: stageSchema.nullable().optional(),
-						ownerEmail: nullableText,
-						priority: prioritySchema.optional(),
-						dealValue: z.number().min(0).nullable().optional(),
-						closeDate: closeDateInput,
-						website: nullableText,
-						industry: nullableText,
-						employeeCount: nullableText,
-						headquarters: nullableText,
-						linkedinUrl: nullableText,
-						useCase: nullableText,
-						competitors: nullableText,
-						tags: z.array(z.string()).optional(),
-						notes: nullableText,
-						lostReason: nullableText,
-					}),
+					schema: z
+						.object({
+							displayName: nullableText,
+							stage: stageSchema.nullable().optional(),
+							ownerEmail: nullableText,
+							priority: prioritySchema.optional(),
+							dealValue: z.number().min(0).nullable().optional(),
+							closeDate: closeDateInput,
+							website: nullableText,
+							industry: nullableText,
+							employeeCount: nullableText,
+							headquarters: nullableText,
+							linkedinUrl: nullableText,
+							useCase: nullableText,
+							competitors: nullableText,
+							tags: z.array(z.string()).optional(),
+							accountTypes: accountTypesSchema.optional(),
+							customTags: z
+								.array(
+									z
+										.string()
+										.refine(
+											(tag) =>
+												!CRM_ACCOUNT_TYPES.some(
+													(type) => type === tag.trim().toLowerCase(),
+												),
+											"Use accountTypes for reserved tags",
+										),
+								)
+								.optional(),
+							notes: nullableText,
+							lostReason: nullableText,
+						})
+						.refine(
+							(body) =>
+								body.tags === undefined ||
+								(body.accountTypes === undefined &&
+									body.customTags === undefined),
+							"Use either tags or separate type and custom tag edits",
+						),
 				},
 			},
 		},
@@ -947,11 +986,13 @@ adminCrm.openapi(updateAccount, async (c) => {
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
 	await assertAccount(id);
-	const { dealValue, closeDate, ...rest } = body;
+	const { dealValue, closeDate, tags, accountTypes, customTags, ...rest } =
+		body;
 	await db
 		.update(tables.crmAccount)
 		.set({
 			...rest,
+			tags: tags ?? mergeAccountTags(accountTypes, customTags),
 			...(dealValue !== undefined
 				? { dealValue: dealValue === null ? null : dealValue.toString() }
 				: {}),

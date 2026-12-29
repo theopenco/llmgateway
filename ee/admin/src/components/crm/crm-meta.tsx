@@ -274,16 +274,40 @@ export function AccountTypeChips({ account }: { account: CrmAccount }) {
 	);
 }
 
-export function selectedTypes(data: FormData): AccountType[] {
-	const selection = data.get("accountType");
-	return ACCOUNT_TYPES.filter(
-		({ value }) => selection === "both" || selection === value,
-	).map(({ value }) => value);
+function typeSelection(tags?: string[]) {
+	if (!tags) {
+		return "keep";
+	}
+	const chosen = ACCOUNT_TYPES.filter(({ value }) => tags.includes(value));
+	return chosen.length === 2 ? "both" : (chosen[0]?.value ?? "auto");
 }
 
-export function AccountTypeField({ tags = [] }: { tags?: string[] }) {
-	const chosen = ACCOUNT_TYPES.filter(({ value }) => tags.includes(value));
-	const initial = chosen.length === 2 ? "both" : (chosen[0]?.value ?? "auto");
+export function accountTagChanges(data: FormData, saved?: string[]) {
+	const changes: { accountTypes?: AccountType[]; customTags?: string[] } = {};
+	const selection = data.get("accountType");
+	if (selection && selection !== "keep" && selection !== typeSelection(saved)) {
+		changes.accountTypes = ACCOUNT_TYPES.filter(
+			({ value }) => selection === "both" || selection === value,
+		).map(({ value }) => value);
+	}
+	const text = data.get("tags");
+	if (
+		saved &&
+		typeof text === "string" &&
+		text !== otherTags(saved).join(", ")
+	) {
+		changes.customTags = otherTags(
+			text
+				.split(",")
+				.map((t) => t.trim().toLowerCase())
+				.filter(Boolean),
+		);
+	}
+	return changes;
+}
+
+export function AccountTypeField({ tags }: { tags?: string[] }) {
+	const initial = typeSelection(tags);
 	return (
 		<label className="grid gap-1.5 text-sm font-medium">
 			Account type
@@ -293,6 +317,7 @@ export function AccountTypeField({ tags = [] }: { tags?: string[] }) {
 				key={initial}
 				defaultValue={initial}
 			>
+				{!tags && <option value="keep">Keep existing or detect</option>}
 				<option value="auto">Automatic</option>
 				{ACCOUNT_TYPES.map(({ value, label }) => (
 					<option key={value} value={value}>
@@ -302,7 +327,9 @@ export function AccountTypeField({ tags = [] }: { tags?: string[] }) {
 				<option value="both">Both</option>
 			</select>
 			<span className="text-xs font-normal text-muted-foreground">
-				Automatic uses current enterprise plans and active Airside claims.
+				{tags
+					? "Automatic uses current enterprise plans and active Airside claims."
+					: "New accounts use automatic detection. Choose Automatic to reset an existing account’s type."}
 			</span>
 		</label>
 	);

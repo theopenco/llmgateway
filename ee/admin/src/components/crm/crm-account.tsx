@@ -68,7 +68,7 @@ import {
 	AccountTypeChips,
 	AccountTypeField,
 	otherTags,
-	selectedTypes,
+	accountTagChanges,
 } from "./crm-meta";
 
 type Person = CrmAccountDetail["people"][number];
@@ -1089,7 +1089,6 @@ function ProfilePanel({
 		linkedinUrl: p.linkedinUrl ?? "",
 		useCase: p.useCase ?? "",
 		competitors: p.competitors ?? "",
-
 		notes: p.notes ?? "",
 		lostReason: p.lostReason ?? "",
 	};
@@ -1109,26 +1108,26 @@ function ProfilePanel({
 			className="grid gap-4 rounded-xl border border-border/70 bg-card p-4 md:grid-cols-2"
 			onSubmit={(e) => {
 				e.preventDefault();
-				const fields = new FormData(e.currentTarget);
-				const tags = String(fields.get("tags") ?? "");
+				const body = {
+					...Object.fromEntries(
+						Object.entries(form)
+							.filter(
+								([key, value]) =>
+									value !== initial[key as keyof typeof initial],
+							)
+							.map(([key, value]) => [key, value.trim() || null]),
+					),
+					...accountTagChanges(
+						new FormData(e.currentTarget),
+						detail.account.tags,
+					),
+				};
+				if (!Object.keys(body).length) {
+					toast.info("No changes to save");
+					return;
+				}
 				m.update.mutate(
-					{
-						params: { path: { id: detail.account.id } },
-						body: {
-							...Object.fromEntries(
-								Object.entries(form).map(([k, v]) => [k, v.trim() || null]),
-							),
-							tags: [
-								...selectedTypes(fields),
-								...otherTags(
-									tags
-										.split(",")
-										.map((t) => t.trim().toLowerCase())
-										.filter(Boolean),
-								),
-							],
-						},
-					},
+					{ params: { path: { id: detail.account.id } }, body },
 					{ onSuccess: () => toast.success("Company profile saved") },
 				);
 			}}

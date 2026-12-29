@@ -344,6 +344,45 @@ describe("admin enterprise CRM", () => {
 		});
 	});
 
+	it("merges partial edits against current tags without overwriting another admin's changes", async () => {
+		const path = "/crm/accounts/orbit.example";
+		const patch = async (body: unknown) =>
+			await call(cookie, path, { method: "PATCH", body });
+		const tags = async () =>
+			(
+				(await (await call(cookie, path)).json()) as {
+					account: { tags: string[] };
+				}
+			).account.tags;
+		await call(cookie, "/crm/accounts", {
+			method: "POST",
+			body: {
+				name: "Orbit",
+				domain: "orbit.example",
+				accountTypes: ["airside-provider"],
+			},
+		});
+		expect((await patch({ customTags: ["gpu"] })).status).toBe(200);
+		expect(await tags()).toEqual(["gpu", "airside-provider"]);
+		await Promise.all([
+			patch({ customTags: ["sso"] }),
+			patch({ accountTypes: ["enterprise-client"] }),
+		]);
+		await patch({ notes: "Draft from the original profile" });
+		expect(await tags()).toEqual(["sso", "enterprise-client"]);
+		expect((await patch({ customTags: ["airside-provider"] })).status).toBe(
+			400,
+		);
+		expect((await patch({ tags: ["legacy"], accountTypes: [] })).status).toBe(
+			400,
+		);
+		expect((await patch({ accountTypes: ["other"] })).status).toBe(400);
+		await patch({ accountTypes: [] });
+		expect(await tags()).toEqual(["sso"]);
+		await patch({ customTags: [], accountTypes: ["airside-provider"] });
+		expect(await tags()).toEqual(["airside-provider"]);
+	});
+
 	it("keeps prospects added by hand", async () => {
 		const res = await call(cookie, "/crm/accounts", {
 			method: "POST",
