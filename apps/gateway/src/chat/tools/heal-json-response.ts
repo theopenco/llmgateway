@@ -54,10 +54,14 @@ function extractJsonFromMixedContent(content: string): string | null {
 	// Limit to first 50 positions to avoid O(n²) worst case on large inputs
 	const startPositions: number[] = [];
 	const MAX_START_POSITIONS = 50;
+	// Content that opens with JSON is that one value; a value nested inside it is not the answer
+	const first = content.search(/\S/);
+	const maxStarts =
+		content[first] === "{" || content[first] === "[" ? 1 : MAX_START_POSITIONS;
 
 	for (
 		let i = 0;
-		i < content.length && startPositions.length < MAX_START_POSITIONS;
+		i < content.length && startPositions.length < maxStarts;
 		i++
 	) {
 		if (content[i] === "{" || content[i] === "[") {

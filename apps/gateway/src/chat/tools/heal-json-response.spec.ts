@@ -249,6 +249,27 @@ describe("healJsonResponse", () => {
 			expect(result.healingMethod).toBe("truncation_completion");
 			expect(JSON.parse(result.content)).toEqual({ note: "a}b" });
 		});
+
+		it("should complete the outer object instead of returning a nested one", () => {
+			const input = '{"user": {"name": "a"}, "items": [1, 2';
+			const result = healJsonResponse(input);
+
+			expect(result.healed).toBe(true);
+			expect(result.healingMethod).toBe("truncation_completion");
+			expect(JSON.parse(result.content)).toEqual({
+				user: { name: "a" },
+				items: [1, 2],
+			});
+		});
+
+		it("should complete a truncated array of objects", () => {
+			const input = '[{"id": 1}, {"id": 2}';
+			const result = healJsonResponse(input);
+
+			expect(result.healed).toBe(true);
+			expect(result.healingMethod).toBe("truncation_completion");
+			expect(JSON.parse(result.content)).toEqual([{ id: 1 }, { id: 2 }]);
+		});
 	});
 
 	describe("combined strategies", () => {
