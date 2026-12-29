@@ -20,7 +20,7 @@ Listing on llmgateway.io carries a one-time **$5,000 listing fee** per provider 
 
 ## Review notifications
 
-Self-hosted operators can set `DISCORD_AIRSIDE_NOTIFICATION_URL` on the API to send pending carrier claims, branding and provider-key submissions, model listings and relist requests, price and metadata changes, and fare filings to a dedicated Discord channel. Set `ADMIN_URL` to your admin origin to include a review-queue link; without it, notifications omit the link. Delivery is best-effort: a Discord outage does not prevent filing.
+Self-hosted operators can set `DISCORD_AIRSIDE_NOTIFICATION_URL` on the API to send pending carrier claims, branding and provider-key submissions, attached [audit reports](#public-profile-and-certifications), model listings and relist requests, price and metadata changes, and fare filings to a dedicated Discord channel. Set `ADMIN_URL` to your admin origin to include a link to the page where each one is reviewed; without it, notifications omit the link. Delivery is best-effort: a Discord outage does not prevent filing.
 
 ## Crew
 
@@ -29,6 +29,27 @@ A listing covers your whole team. Under **Crew**, company owners invite teammate
 ## Registering a new carrier
 
 Not in the [provider catalogue](https://llmgateway.io/providers) yet? Register your provider as a **new carrier** from the onboarding page: pick a carrier id, display name, and the base URL of your **OpenAI-compatible API** (the gateway calls `<base URL>/v1/chat/completions`, unless a listing picks a different [upstream API](#upstream-api-and-preflight)). Enter the base URL only: a URL whose path contains `/v1` or `/chat/completions` is rejected, because the gateway appends the endpoint path itself and the doubled path would fail every request. The endpoint must live on your verified email's domain or a domain your company verified over DNS — the same anti-squatting rule as claiming — and registrations go through the same review. Once approved, your carrier appears on the public providers and models pages and its listings route like any other provider's.
+
+## Public profile and certifications
+
+[**Brand & profile**](/learn/airside-brand-profile) holds what developers see about you: name, logo, links, company, data policy, and certifications. A new name or logo on a live carrier is reviewed before it shows. The rest applies as soon as you save, on your provider page and in the [compliance policies](/features/compliance) that decide which organizations may route to you.
+
+Stating SOC 2 or ISO 27001 takes proof, attached as a PDF in the same save:
+
+| You state         | You attach                                        |
+| ----------------- | ------------------------------------------------- |
+| **SOC 2 Type I**  | The Type I report                                 |
+| **SOC 2 Type II** | The Type II report; a Type I report is not enough |
+| **ISO 27001**     | The certificate                                   |
+
+GDPR and HIPAA have no auditor's document to attach, so you declare them yourself. Without a report at hand, leave the certification on **Not stated**, save the rest, and set it later.
+
+- **File:** one PDF per certification, up to 10 MB, that opens without a password.
+- **Access:** your crew and LLM Gateway's admins can open it. It is never published.
+- **Renewal:** replacing a report deletes the previous one.
+- **Withdrawal:** a certification you no longer state loses its report on the next save.
+- **Catalogue providers:** a certification LLM Gateway already reviewed needs no report. You can still attach one, for example before an [Airworthy](https://airside.llmgateway.io/airworthy) inspection.
+- **Stated earlier:** a certification saved before reports were required stays on your profile, and the console asks for the missing report.
 
 ## Listing your fleet
 

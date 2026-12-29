@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import {
 	bigint,
 	boolean,
+	bytea,
 	check,
 	decimal,
 	index,
@@ -7062,8 +7063,8 @@ export const providerClaim = snakeCase.table(
 		// files are approved on arrival, and the worker applies the prices the
 		// carrier publishes on its /v1/models the same way.
 		autoApproveFares: boolean().notNull().default(false),
-		// Self-declared public profile shown on the provider page. Display only:
-		// it never feeds compliance routing, which reads the static catalogue.
+		// Self-declared public profile, shown on the provider page and read by
+		// compliance routing. SOC 2 and ISO 27001 need a `providerAuditReport`.
 		website: text(),
 		privacyPolicyUrl: text(),
 		termsUrl: text(),
@@ -7097,6 +7098,33 @@ export const providerClaim = snakeCase.table(
 			.where(sql`status IN ('pending', 'active')`),
 		index("provider_claim_company_idx").on(table.providerCompanyId),
 		index("provider_claim_status_idx").on(table.status),
+	],
+);
+
+// The auditor's document behind a certification a carrier states on its
+// profile, one per kind. Confidential: only the carrier's crew and admins may
+// open it. Saving a profile that no longer states the certification deletes it.
+export const providerAuditReport = snakeCase.table(
+	"provider_audit_report",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		providerClaimId: text()
+			.notNull()
+			.references(() => providerClaim.id, { onDelete: "cascade" }),
+		// See AUDIT_REPORT_KINDS in @llmgateway/shared/airside-audit-reports.
+		kind: text({ enum: ["soc2_type1", "soc2_type2", "iso27001"] }).notNull(),
+		fileName: text().notNull(),
+		size: integer().notNull(),
+		// The PDF. Leave it out of every query that lists reports.
+		content: bytea().notNull(),
+		uploadedBy: text().references(() => user.id, { onDelete: "set null" }),
+	},
+	(table) => [
+		unique("provider_audit_report_claim_kind_unique").on(
+			table.providerClaimId,
+			table.kind,
+		),
 	],
 );
 

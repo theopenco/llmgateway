@@ -121,6 +121,34 @@ describe("admin provider detail for airside carriers", () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = originalAdminEmails;
 	});
 
+	test("lists the carrier's audit reports without their content", async () => {
+		await db.insert(tables.providerAuditReport).values({
+			id: "airside-detail-report",
+			providerClaimId: CLAIM_ID,
+			kind: "iso27001",
+			fileName: "iso.pdf",
+			size: 4,
+			content: Buffer.from("%PDF"),
+			uploadedBy: "test-user-id",
+		});
+		const response = await app.request(`/admin/providers/${CARRIER_ID}`, {
+			headers: { Cookie: cookie },
+		});
+		const { airside } = (await response.json()) as {
+			airside: { settings: { auditReports: unknown[] } };
+		};
+		expect(airside.settings.auditReports).toEqual([
+			{
+				id: "airside-detail-report",
+				kind: "iso27001",
+				fileName: "iso.pdf",
+				size: 4,
+				uploadedAt: expect.any(String),
+				uploadedByEmail: "admin@example.com",
+			},
+		]);
+	});
+
 	test("exposes the carrier's routing settings alongside its mappings", async () => {
 		await db.insert(tables.providerRoutingSettings).values({
 			id: SETTINGS_ID,

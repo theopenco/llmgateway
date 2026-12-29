@@ -6,6 +6,11 @@ import Link from "next/link";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 
+import {
+	AuditReportEntry,
+	AuditReports,
+	MissingAuditReport,
+} from "@/components/airside-audit-reports";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -41,6 +46,7 @@ import { useApi } from "@/lib/fetch-client";
 import { cn } from "@/lib/utils";
 
 import { countryCodeToFlag } from "@llmgateway/models";
+import { requiredAuditReport } from "@llmgateway/shared/airside-audit-reports";
 import { AirworthyStamp, CarrierMark } from "@llmgateway/shared/components";
 
 import type { paths } from "@/lib/api/v1";
@@ -231,6 +237,41 @@ function ClaimSummary({ carrier }: { carrier: Carrier }) {
 	);
 }
 
+/** What the reviewer opens to check a claim, for claims with a document. */
+function ClaimReport({
+	carrier,
+	claim,
+}: {
+	carrier: Carrier;
+	claim: AttestedKey;
+}) {
+	const kind =
+		claim === "soc2" || claim === "iso27001"
+			? requiredAuditReport(claim, carrier.profile)
+			: null;
+	if (!kind) {
+		return null;
+	}
+	const report = carrier.auditReports.find((entry) => entry.kind === kind);
+	return (
+		<div className="mt-1.5">
+			{report ? (
+				<AuditReportEntry
+					report={report}
+					certifiedAt={carrier.certification?.issuedAt}
+				/>
+			) : carrier.kind === "custom" ||
+			  carrier.auditReportsMissing.includes(kind) ? (
+				<MissingAuditReport kind={kind} />
+			) : (
+				<p className="text-muted-foreground text-xs">
+					Status from our catalogue review; the carrier attached no document.
+				</p>
+			)}
+		</div>
+	);
+}
+
 function formatDate(iso: string) {
 	return new Date(iso).toLocaleDateString("en-US", {
 		day: "numeric",
@@ -299,7 +340,15 @@ export function AirsideCertificationClient() {
 	const carriers = useMemo(
 		() =>
 			(query.data?.carriers ?? [])
-				.map((carrier) => ({ carrier, standing: standingOf(carrier, now) }))
+				.map((answer) => {
+					// The previous API release answers without the audit reports.
+					const carrier = {
+						...answer,
+						auditReports: answer.auditReports ?? [],
+						auditReportsMissing: answer.auditReportsMissing ?? [],
+					};
+					return { carrier, standing: standingOf(carrier, now) };
+				})
 				.sort(
 					(a, b) =>
 						STANDING_ORDER.indexOf(a.standing) -
@@ -322,6 +371,10 @@ export function AirsideCertificationClient() {
 		}
 		return tally;
 	}, [carriers]);
+
+	const missingReports = carriers.filter(
+		({ carrier }) => carrier.auditReportsMissing.length > 0,
+	).length;
 
 	const attestable = certifying
 		? CLAIM_ORDER.filter((key) => certifying.profile[key] !== null)
@@ -403,8 +456,12 @@ export function AirsideCertificationClient() {
 				<CardHeader>
 					<CardTitle>Carriers</CardTitle>
 					<CardDescription>
-						Every active Airside carrier and the claims on its public profile.
-						Red claims changed since the certificate was issued.
+						Every active Airside carrier, the claims on its public profile and
+						the audit reports it attached. Red claims changed since the
+						certificate was issued.
+						{missingReports > 0
+							? ` ${missingReports} ${missingReports === 1 ? "carrier states" : "carriers state"} SOC 2 or ISO 27001 without a report on file.`
+							: ""}
 					</CardDescription>
 				</CardHeader>
 				<CardContent>
@@ -466,8 +523,14 @@ export function AirsideCertificationClient() {
 										<TableCell>
 											<StandingBadge standing={standing} />
 										</TableCell>
-										<TableCell>
+										<TableCell className="min-w-80">
 											<ClaimSummary carrier={carrier} />
+											<AuditReports
+												reports={carrier.auditReports}
+												missing={carrier.auditReportsMissing}
+												certifiedAt={carrier.certification?.issuedAt}
+												className="mt-2 max-w-md"
+											/>
 										</TableCell>
 										<TableCell className="whitespace-nowrap">
 											{carrier.certification ? (
@@ -586,6 +649,7 @@ export function AirsideCertificationClient() {
 											<p className="text-muted-foreground text-xs">
 												{CLAIM_EVIDENCE[key]}
 											</p>
+											<ClaimReport carrier={certifying} claim={key} />
 										</div>
 									</label>
 								))
@@ -623,6 +687,9 @@ export function AirsideCertificationClient() {
 									body: {
 										reviewNote: reviewNote.trim(),
 										attested: reviewedClaims(certifying.profile),
+										auditReportIds: certifying.auditReports.map(
+											(report) => report.id,
+										),
 									},
 								});
 							}}

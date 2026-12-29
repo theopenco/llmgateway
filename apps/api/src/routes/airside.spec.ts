@@ -6,6 +6,7 @@ import { app } from "@/index.js";
 import { resolveVerificationCredential } from "@/lib/model-verification.js";
 import { resetModelSearchRowsMemo } from "@/routes/internal-models.js";
 import { whileSwitchingOff } from "@/testing-credential-lock.js";
+import { buildPdf } from "@/testing-pdf.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as discordUtils from "@/utils/discord.js";
 import * as emailUtils from "@/utils/email.js";
@@ -879,7 +880,16 @@ describe("airside provider portal", () => {
 				await (await app.request("/internal/provider-facts")).json()
 			).providers.find((p: { id: string }) => p.id === "mistral");
 
-		const declared = await patch({ soc2: 1, iso27001: false });
+		const declared = await patch({
+			soc2: 1,
+			iso27001: false,
+			auditReports: {
+				soc2_type1: {
+					fileName: "type-1.pdf",
+					contentBase64: buildPdf([["Type I"]]).toString("base64"),
+				},
+			},
+		});
 		expect(declared.status).toBe(200);
 		expect((await declared.json()).claim.profile).toEqual({
 			...reviewed,
@@ -6693,7 +6703,7 @@ describe("airside provider portal", () => {
 				...carrierProfile,
 				headquarters: "DE",
 				apiTraining: false,
-				soc2: 2,
+				soc2: 0,
 			},
 		});
 		expect(created.status).toBe(201);
@@ -6702,7 +6712,7 @@ describe("airside provider portal", () => {
 			...carrierProfile,
 			headquarters: "DE",
 			apiTraining: false,
-			soc2: 2,
+			soc2: 0,
 			statusPageUrl: null,
 		});
 		expect(claim.profileMissing).toEqual([]);
@@ -6715,7 +6725,7 @@ describe("airside provider portal", () => {
 			privacyPolicyUrl: carrierProfile.privacyPolicyUrl,
 			termsUrl: carrierProfile.termsUrl,
 			headquarters: "DE",
-			soc2: 2,
+			soc2: 0,
 		});
 	});
 

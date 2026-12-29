@@ -19,6 +19,10 @@ const PDF_HEADER = "%PDF-";
 // Some writers put bytes before the header; pdf.js looks this far for it.
 const PDF_HEADER_SEARCH_BYTES = 1024;
 
+export function hasPdfHeader(buffer: Buffer): boolean {
+	return buffer.subarray(0, PDF_HEADER_SEARCH_BYTES).includes(PDF_HEADER);
+}
+
 // Reads one page at a time, so extraction ends at the first limit it reaches.
 // Pages are joined with a newline and every whitespace run becomes one space.
 async function extractPdfText(name: string, buffer: Buffer, maxChars: number) {
@@ -104,7 +108,7 @@ export async function extractFileText(
 	}
 
 	if (isPdf) {
-		if (!buffer.subarray(0, PDF_HEADER_SEARCH_BYTES).includes(PDF_HEADER)) {
+		if (!hasPdfHeader(buffer)) {
 			throw new FileExtractError(
 				"invalid_pdf",
 				`${name} is not a valid PDF file`,

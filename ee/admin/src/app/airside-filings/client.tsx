@@ -14,6 +14,7 @@ import {
 import { Fragment, useState } from "react";
 import { toast } from "sonner";
 
+import { AuditReports } from "@/components/airside-audit-reports";
 import { AirsideListingsTable } from "@/components/airside-listings-table";
 import {
 	ModelVerificationDialog,
@@ -537,6 +538,11 @@ export function AirsideFilingsClient() {
 													{claim.customName}
 												</div>
 											) : null}
+											<AuditReports
+												reports={claim.auditReports}
+												missing={claim.auditReportsMissing}
+												className="mt-2 font-sans"
+											/>
 										</TableCell>
 										<TableCell className="font-mono text-xs">
 											{claim.matchedDomain}

@@ -66,6 +66,11 @@
 			"import": "./dist/index.js",
 			"default": "./dist/index.js"
 		},
+		"./airside-audit-reports": {
+			"types": "./dist/airside-audit-reports.d.ts",
+			"import": "./dist/airside-audit-reports.js",
+			"default": "./dist/airside-audit-reports.js"
+		},
 		"./airside-billing": {
 			"types": "./dist/airside-billing.d.ts",
 			"import": "./dist/airside-billing.js",
