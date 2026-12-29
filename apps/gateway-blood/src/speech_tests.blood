@@ -249,6 +249,13 @@ test "streams of audio are passed on, counted and ended as TypeScript does" {
     }
 }
 
+test "generic binary speech uses the requested audio format" {
+    let ask = gateway.speech_request.Ask { model: "voice", input: "Hello" }
+    let plan = gateway.speech_request.Plan { api: .OpenAi, provider: "openai", upstream_model: "voice", on_vertex: false, format: "wav", voice: "a", is_raw_voice: false, upstream_events: false }
+    assert gateway.speech_request.answer_type(plan, ask, .Some("application/octet-stream")) == "audio/wav"
+    assert gateway.speech_request.answer_type(plan, ask, .Some("audio/mpeg")) == "audio/mpeg"
+}
+
 test "an event has a limit" {
     provide { std.sys.Host } {
         for case in cells(golden("streams")?) {

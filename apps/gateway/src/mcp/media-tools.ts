@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import { db } from "@llmgateway/db";
@@ -55,7 +56,20 @@ export function registerMediaTools(
 		let recovery: string | undefined;
 		try {
 			if (body) {
-				await assertGenerationAllowed();
+				try {
+					await assertGenerationAllowed();
+				} catch (error) {
+					const reason =
+						error instanceof HTTPException && error.status < 500
+							? error.message
+							: "Could not verify generation limits.";
+					return {
+						isError: true,
+						content: [
+							{ type: "text", text: "Generation was not submitted. " + reason },
+						],
+					};
+				}
 				signal.throwIfAborted();
 			}
 			const url = getMcpGatewayUrl() + "/v1/" + path;

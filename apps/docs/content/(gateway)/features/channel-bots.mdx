@@ -10,18 +10,19 @@ Install the [Slack bot](https://llmgateway.io/integrations/slack) or [Discord ap
 
 In Slack, type the whole command. In Discord, select `/llmgateway` and put the rest in **prompt**. Replies are private. The app receives the command, not the thread or message history.
 
-| Command                                                          | Result                                                                                           |
-| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `/llmgateway Explain a rate limit in one sentence`               | Ask the default chat model.                                                                      |
-| `/llmgateway ask --model MODEL_ID Why would a request time out?` | Choose a [model ID](https://llmgateway.io/models) for this question.                             |
-| `/llmgateway credits`                                            | Check the organization balance. Only owners and admins see the amount.                           |
-| `/llmgateway usage 7d`                                           | See requests, tokens, credit costs and provider-billed costs over seven UTC dates.               |
-| `/llmgateway usage today by model`                               | Show up to five models ranked by requests. Also accepts `by provider`, `by app` or `by api_key`. |
-| `/llmgateway image A green glass lighthouse`                     | Make an image.                                                                                   |
-| `/llmgateway audio Welcome to the harbor`                        | Generate speech from text.                                                                       |
-| `/llmgateway video Waves over a breakwater`                      | Submit a five-second video job once.                                                             |
-| `/llmgateway status VIDEO_ID`                                    | Check a video job. Open the temporary link when complete.                                        |
-| `/llmgateway unlink`                                             | Disconnect your key in this channel.                                                             |
+| Command                                                           | Result                                                                                                  |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `/llmgateway Explain a rate limit in one sentence`                | Ask the default chat model.                                                                             |
+| `/llmgateway ask --model MODEL_ID Why would a request time out?`  | Choose a [model ID](https://llmgateway.io/models) for this question.                                    |
+| `/llmgateway credits`                                             | Check the organization balance. Only owners and admins see the amount.                                  |
+| `/llmgateway usage 7d`                                            | See requests, tokens, credit costs and provider-billed costs over seven UTC dates.                      |
+| `/llmgateway usage today by model`                                | Show up to five models ranked by requests. Also accepts `by provider`, `by app` or `by api_key`.        |
+| `/llmgateway Which model handled most of the requests this week?` | Find the top model by requests over the last seven UTC dates. This reads usage without calling a model. |
+| `/llmgateway image A green glass lighthouse`                      | Make an image.                                                                                          |
+| `/llmgateway audio Welcome to the harbor`                         | Generate speech from text.                                                                              |
+| `/llmgateway video Waves over a breakwater`                       | Submit a five-second video job once.                                                                    |
+| `/llmgateway status VIDEO_ID`                                     | Check a video job. Open the temporary link when complete.                                               |
+| `/llmgateway unlink`                                              | Disconnect your key in this channel.                                                                    |
 
 For image, audio or video, put `--model MODEL_ID` **after** the command name and before the prompt. Select a model that supports the requested medium and, for video, a five-second duration. Keep the whole command input within 3,500 characters. Each request stands alone.
 

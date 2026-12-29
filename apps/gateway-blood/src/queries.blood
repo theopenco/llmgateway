@@ -186,6 +186,7 @@ const PINNABLE_KEY_SQL: Statement = prepared(select(PROVIDER_KEY_COLUMNS, r#"fro
 const MANAGED_KEY_SQL: Statement = prepared(select(PROVIDER_KEY_COLUMNS, r#"from "provider_key" where (("provider_key"."id" = $1) and ("provider_key"."managed" = $2)) limit $3"#))
 const VIDEO_JOB_SQL: str = select(VIDEO_JOB_COLUMNS, r#"from "video_job" where (("video_job"."id" = $1) and ("video_job"."project_id" = $2)) limit $3"#)
 const VIDEO_JOB_BY_LOG_SQL: str = select(VIDEO_JOB_COLUMNS, r#"from "video_job" where "video_job"."log_id" = $1 limit $2"#)
+pub const MCP_VIDEO_RECOVERY_SQL: str = r#"select "id" from "video_job" where "project_id" = $1 and "api_key_id" = $2 and "request_id" = $3 and "created_at" >= now() - interval '24 hours' limit 1"#
 /// Reads one job whoever it belongs to.
 pub const VIDEO_JOB_BY_ID_SQL: str = select(VIDEO_JOB_COLUMNS, r#"from "video_job" where "video_job"."id" = $1 limit $2"#)
 /// Counts a download in the log row of the video, with [[download_params]].
