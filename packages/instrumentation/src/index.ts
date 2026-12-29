@@ -12,6 +12,7 @@ import { BatchSpanProcessor } from "@opentelemetry/sdk-trace-base";
 
 import { createLogger } from "@llmgateway/logger";
 
+import { isBotWebhook } from "./bot-urls.js";
 import { getSamplerConfig } from "./samplers/config.js";
 import { FinalStatusSpanProcessor } from "./samplers/final-status-processor.js";
 
@@ -60,6 +61,13 @@ export function initializeInstrumentation(
 		textMapPropagator: propagator,
 		instrumentations: [
 			getNodeAutoInstrumentations({
+				"@opentelemetry/instrumentation-http": {
+					ignoreIncomingRequestHook: (req) =>
+						req.url?.startsWith("/bots/callback/") ?? false,
+				},
+				"@opentelemetry/instrumentation-undici": {
+					ignoreRequestHook: isBotWebhook,
+				},
 				"@opentelemetry/instrumentation-fs": {
 					enabled: false,
 				},

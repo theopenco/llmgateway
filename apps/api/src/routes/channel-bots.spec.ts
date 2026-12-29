@@ -36,6 +36,13 @@ function command(
 		trigger_id: id,
 		text,
 	}).toString();
+	return signedSlackRequest(body, time);
+}
+
+function signedSlackRequest(
+	body: string,
+	time = Math.floor(Date.now() / 1000),
+) {
 	const signature = createHmac("sha256", secret)
 		.update("v0:" + time + ":" + body)
 		.digest("hex");
@@ -50,6 +57,7 @@ function command(
 	});
 }
 beforeEach(async () => {
+	await redisClient.del(botQueue);
 	cookie = await createTestUser();
 	vi.stubEnv("SLACK_BOT_CLIENT_ID", "client");
 	vi.stubEnv("SLACK_BOT_CLIENT_SECRET", secret);
@@ -352,3 +360,13 @@ test.each(["organization", "key"])(
 		expect(await redisClient.llen(botQueue)).toBe(0);
 	},
 );
+
+test("acknowledges signed Slack SSL checks without dispatching a command", async () => {
+	const body = "ssl_check=1&token=test";
+	const response = await signedSlackRequest(body);
+	expect(response.status).toBe(200);
+	expect(await response.text()).toBe("");
+	expect((await signedSlackRequest(body, 1)).status).toBe(401);
+	expect((await signedSlackRequest("ssl_check=0&token=test")).status).toBe(400);
+	expect(await redisClient.llen(botQueue)).toBe(0);
+});

@@ -10,6 +10,8 @@ import { createMiddleware } from "hono/factory";
 import { logger } from "@llmgateway/logger";
 import { getClientIpFromContext } from "@llmgateway/shared/client-ip";
 
+import { redactBotCallback, manualSpanContext } from "./bot-urls.js";
+
 import type { Attributes } from "@opentelemetry/api";
 
 export interface TracingMiddlewareOptions {
@@ -38,7 +40,7 @@ export function createTracingMiddleware(options: TracingMiddlewareOptions) {
 
 		const attributes: Attributes = {
 			"http.method": method,
-			"http.url": c.req.url,
+			"http.url": redactBotCallback(c.req.url),
 			"http.route": path,
 			"http.user_agent": c.req.header("user-agent") ?? "",
 			"http.remote_addr": getClientIpFromContext(c) ?? "",
@@ -49,13 +51,14 @@ export function createTracingMiddleware(options: TracingMiddlewareOptions) {
 			attributes["http.header.x-force-trace"] = forceTrace;
 		}
 
+		const spanParent = manualSpanContext(path, parentContext);
 		return await tracer.startActiveSpan(
 			spanName,
 			{
 				kind: SpanKind.SERVER,
 				attributes,
 			},
-			parentContext,
+			spanParent,
 			async (span) => {
 				// Add trace context to request for downstream services
 				const spanContext = span.spanContext();
@@ -63,7 +66,11 @@ export function createTracingMiddleware(options: TracingMiddlewareOptions) {
 				c.set("spanId", spanContext.spanId);
 
 				try {
-					await next();
+					if (spanParent === parentContext) {
+						await next();
+					} else {
+						await context.with(trace.setSpan(parentContext, span), next);
+					}
 
 					// Set span attributes based on response
 					const status = c.res.status;
