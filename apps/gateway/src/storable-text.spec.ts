@@ -28,7 +28,7 @@ async function readError(response: Response): Promise<string> {
 }
 
 describe("NUL characters in requests", () => {
-	createGatewayApiTestHarness();
+	const harness = createGatewayApiTestHarness();
 
 	beforeEach(async () => {
 		await redisClient.del(LOG_QUEUE);
