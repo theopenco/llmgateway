@@ -14,6 +14,7 @@ import {
 	loadCrmBook,
 	loadSummaries,
 	parseUserAgent,
+	CRM_ACCOUNT_TYPES,
 } from "@llmgateway/actions/crm";
 import {
 	and,
@@ -71,6 +72,7 @@ const summarySchema = z.object({
 	dealValue: z.number().nullable(),
 	closeDate: z.string().nullable(),
 	tags: z.array(z.string()),
+	accountTypes: z.array(z.enum(CRM_ACCOUNT_TYPES)),
 	orgs: z.array(
 		z.object({
 			id: z.string(),
@@ -205,6 +207,10 @@ const createAccount = createRoute({
 								"Enter a domain like acme.com",
 							),
 						name: z.string().min(1),
+						accountTypes: z
+							.array(z.enum(CRM_ACCOUNT_TYPES))
+							.max(CRM_ACCOUNT_TYPES.length)
+							.optional(),
 						ownerEmail: z.string().email().optional(),
 						dealValue: z.number().min(0).optional(),
 					}),
@@ -232,6 +238,7 @@ adminCrm.openapi(createAccount, async (c) => {
 		.values({
 			id,
 			displayName: body.name,
+			tags: body.accountTypes,
 			manual: true,
 			ownerEmail: body.ownerEmail ?? c.get("user")?.email ?? null,
 			dealValue: body.dealValue?.toString() ?? null,
@@ -239,7 +246,14 @@ adminCrm.openapi(createAccount, async (c) => {
 		})
 		.onConflictDoUpdate({
 			target: tables.crmAccount.id,
-			set: { manual: true },
+			set: {
+				manual: true,
+				...(body.accountTypes !== undefined
+					? {
+							tags: sql`((${tables.crmAccount.tags}::jsonb - ${sql.param(CRM_ACCOUNT_TYPES)}::text[]) || ${JSON.stringify(body.accountTypes)}::jsonb)::json`,
+						}
+					: {}),
+			},
 		});
 	return c.json({ id });
 });

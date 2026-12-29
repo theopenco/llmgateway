@@ -258,6 +258,92 @@ describe("admin enterprise CRM", () => {
 		).toBe(404);
 	});
 
+	it("tags enterprise and active Airside relationships without changing segments or free-form tags", async () => {
+		await db
+			.insert(tables.providerCompany)
+			.values({ id: "crm-carrier", name: "Demo Carrier" });
+		await db.insert(tables.providerClaim).values([
+			{
+				providerCompanyId: "crm-carrier",
+				providerId: "crm-a",
+				matchedDomain: "acme-corp.com",
+				status: "active",
+			},
+			{
+				providerCompanyId: "crm-carrier",
+				providerId: "crm-b",
+				matchedDomain: "trialco.io",
+				status: "pending",
+			},
+			{
+				providerCompanyId: "crm-carrier",
+				providerId: "crm-c",
+				matchedDomain: "prospectco.com",
+				status: "active",
+			},
+			{
+				providerCompanyId: "crm-carrier",
+				providerId: "crm-d",
+				matchedDomain: "unlisted.example",
+				status: "active",
+			},
+		]);
+		const { accounts } = await listAccounts(cookie);
+		const byId = new Map(accounts.map((a) => [a.id, a]));
+		expect(byId.get("acme-corp.com")).toMatchObject({
+			segment: "customer",
+			accountTypes: ["enterprise-client", "airside-provider"],
+			tags: [],
+		});
+		expect(byId.get("prospectco.com")).toMatchObject({
+			segment: "lead",
+			accountTypes: ["airside-provider"],
+		});
+		expect(byId.get("trialco.io")).toMatchObject({ accountTypes: [] });
+		expect(byId.has("unlisted.example")).toBe(false);
+		await db
+			.update(tables.providerClaim)
+			.set({ status: "revoked" })
+			.where(eq(tables.providerClaim.providerId, "crm-a"));
+		const detail = await call(cookie, "/crm/accounts/acme-corp.com");
+		expect(await detail.json()).toMatchObject({
+			account: { accountTypes: ["enterprise-client"] },
+		});
+	});
+
+	it("keeps type selections separate from other tags when merging a manual prospect", async () => {
+		const path = "/crm/accounts/orbit.example";
+		const create = (accountTypes?: string[]) =>
+			call(cookie, "/crm/accounts", {
+				method: "POST",
+				body: { name: "Orbit", domain: "orbit.example", accountTypes },
+			});
+		expect((await create(["other"])).status).toBe(400);
+		expect((await create(["airside-provider"])).status).toBe(200);
+		expect(await (await call(cookie, path)).json()).toMatchObject({
+			account: { accountTypes: ["airside-provider"], segment: "prospect" },
+		});
+		await call(cookie, path, {
+			method: "PATCH",
+			body: { tags: ["sso", "airside-provider"] },
+		});
+		expect((await create(["enterprise-client"])).status).toBe(200);
+		expect(await (await call(cookie, path)).json()).toMatchObject({
+			account: {
+				tags: ["sso", "enterprise-client"],
+				accountTypes: ["enterprise-client"],
+			},
+		});
+		expect((await create()).status).toBe(200);
+		expect(await (await call(cookie, path)).json()).toMatchObject({
+			account: { tags: ["sso", "enterprise-client"] },
+		});
+		expect((await create([])).status).toBe(200);
+		expect(await (await call(cookie, path)).json()).toMatchObject({
+			account: { tags: ["sso"], accountTypes: [] },
+		});
+	});
+
 	it("keeps prospects added by hand", async () => {
 		const res = await call(cookie, "/crm/accounts", {
 			method: "POST",
