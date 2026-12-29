@@ -1,11 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
+import { spendDailyKey } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
+import {
+	sdkToken,
+	seedGatewaySdkSession,
+} from "./test-utils/gateway-sdk-session.js";
 
 const IMAGE_URL = "https://images.example/in.png";
 const png = Buffer.from([
@@ -224,6 +230,43 @@ describe("image edits check the caller before loading input images", () => {
 			expect(await res.text()).toContain("data retention");
 			expect(fetched).toEqual([]);
 		});
+	});
+
+	test("refuses an organization at its spend cap without a fetch", async () => {
+		vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
+		await db
+			.update(tables.organization)
+			.set({ plan: "free", trustTierOverride: 0 })
+			.where(eq(tables.organization.id, "org-id"));
+		await harness.setProjectMode("credits");
+		const capKey = spendDailyKey("org-id", Date.now());
+		await redisClient.set(capKey, "1000000");
+		try {
+			const res = await editImage(withKey);
+
+			expect(res.status).toBe(429);
+			expect(fetched).toEqual([]);
+		} finally {
+			await redisClient.del(capKey);
+			vi.unstubAllEnvs();
+		}
+	});
+
+	test("refuses an end user with an empty wallet without a fetch", async () => {
+		await seedGatewaySdkSession();
+		await db
+			.update(tables.wallet)
+			.set({ balance: "0" })
+			.where(eq(tables.wallet.id, "sdk-wallet"));
+
+		const res = await editImage({
+			Authorization: `Bearer ${sdkToken}`,
+			Origin: "https://allowed.example",
+		});
+
+		expect(res.status).toBe(402);
+		expect(await res.text()).toContain("wallet has insufficient credits");
+		expect(fetched).toEqual([]);
 	});
 
 	test("refuses the key of an archived project without a fetch", async () => {

@@ -741,7 +741,7 @@ async function assertEditCanBePaid(
 		await assertCreditsAvailable(
 			c,
 			organization,
-			{ free: modelInfo?.free },
+			{ free: false },
 			hybrid
 				? "No API key set for provider and organization has insufficient credits"
 				: `Organization ${organization.id} has insufficient credits`,
