@@ -74,21 +74,8 @@ function commandMode(input: string) {
 			rest: input.slice(command[0].length),
 		};
 	}
-	if (
-		/^(?:how many credits (?:do (?:I|we) have|are left)|what(?:'s| is) (?:my|our) credit balance)\??$/i.test(
-			input,
-		)
-	) {
-		return { mode: "credits", rest: "" };
-	}
-	if (
-		/^(?:what(?:'s| is) (?:my|our) usage|how many (?:requests|tokens) (?:did (?:I|we) (?:make|use)|have (?:I|we) (?:made|used)))(?: (?:today|yesterday|this week))?\??$/i.test(
-			input,
-		)
-	) {
-		return { mode: "usage", rest: input };
-	}
 	const query = input
+		.trim()
 		.toLowerCase()
 		.replaceAll("’", "'")
 		.replace(/\s+/g, " ")
@@ -97,6 +84,25 @@ function commandMode(input: string) {
 			/ (?:today|yesterday|(?:(?:in|over|during) )?(?:the )?(?:(?:this|last|past) (?:week|month)|(?:last|past) \d{1,3} days?))$/,
 			"",
 		);
+	if (
+		/^how (?:many credits|much credit) (?:do (?:i|we) have(?: left| remaining)?|(?:is|are) (?:left|remaining))$/.test(
+			query,
+		) ||
+		/^what(?:'s| is) (?:my|our) (?:current )?(?:credit )?balance$/.test(query)
+	) {
+		return { mode: "credits", rest: "" };
+	}
+	if (
+		/^what(?:'s| is| was) (?:my|our) (?:current )?(?:token )?usage$/.test(
+			query,
+		) ||
+		/^how many (?:requests|tokens|credits) (?:did (?:i|we) (?:make|use|spend)|have (?:i|we) (?:made|used|spent))$/.test(
+			query,
+		) ||
+		/^how much (?:did (?:i|we) spend|have (?:i|we) spent)$/.test(query)
+	) {
+		return { mode: "usage", rest: input };
+	}
 	const ranked =
 		query.match(
 			/^(?:which|what) (models?|providers?|apps?) (?:handled|served|received|had) (?:the )?most (?:of (?:the |our |my )?)?requests$/,
@@ -474,8 +480,16 @@ async function sendReply(reply: BotJob["reply"], text: string) {
 		if (result.ok) {
 			return;
 		}
-		if (result.status < 500 && result.status !== 429 && result.status !== 404) {
-			break;
+		const awaitingDiscordAck = !slack && wait === 0 && result.status === 404;
+		if (awaitingDiscordAck) {
+			continue;
+		}
+		if (result.status < 500 && ![408, 425, 429].includes(result.status)) {
+			logger.warn("Channel bot reply rejected", {
+				platform: reply.platform,
+				status: result.status,
+			});
+			return;
 		}
 	}
 	throw new Error("Could not deliver bot reply");
