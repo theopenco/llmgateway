@@ -1,4 +1,5 @@
 "use client";
+import { useQuery } from "@tanstack/react-query";
 import { Check, Copy, ArrowUpRight, Unlink } from "lucide-react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -12,7 +13,7 @@ import {
 import { useAuth } from "@/lib/auth-client";
 import { Button } from "@/lib/components/button";
 import { Input } from "@/lib/components/input";
-import { useApi } from "@/lib/fetch-client";
+import { useApi, useFetchClient } from "@/lib/fetch-client";
 
 export function BotSettings() {
 	const { useSession } = useAuth();
@@ -30,17 +31,26 @@ export function BotSettings() {
 	if (!session.data.user.emailVerified) {
 		return <p>Verify your email before connecting a channel.</p>;
 	}
-	return <Connections key={session.data.user.id} />;
+	return (
+		<Connections key={session.data.user.id} userId={session.data.user.id} />
+	);
 }
-function Connections() {
+function Connections({ userId }: { userId: string }) {
 	const api = useApi();
 	const search = useSearchParams();
-	const { data, isPending, isError, refetch } = api.useQuery(
-		"get",
-		"/bots",
-		{},
-		{ retry: false },
-	);
+	const client = useFetchClient();
+	const { data, isPending, isError, refetch } = useQuery({
+		queryKey: ["channel-bots", userId],
+		gcTime: 0,
+		retry: false,
+		queryFn: async ({ signal }) => {
+			const { data } = await client.GET("/bots", { signal });
+			if (!data) {
+				throw new Error("Connections unavailable");
+			}
+			return data;
+		},
+	});
 	const install = api.useMutation("post", "/bots/install", {
 		onSuccess: ({ url }) => window.location.assign(url),
 	});

@@ -206,3 +206,58 @@ test("distinguishes refusals and read errors from uncertain generation outcomes"
 	);
 	expect(await ask("audio Test")).toContain("charged");
 });
+
+test("keeps an external image link when an earlier text block describes it", async () => {
+	vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+		Response.json({
+			result: {
+				content: [
+					{ type: "text", text: "A view of the harbor" },
+					{ type: "text", text: "Image URL: https://example.com/image.png" },
+				],
+			},
+		}),
+	);
+	expect(
+		await answerBotCommand("image A harbor", "test-token", userId, "slack"),
+	).toContain("https://example.com/image.png");
+});
+test("redelivers the encrypted reply after a delivery outage without rerunning a tool", async () => {
+	const id = crypto.randomUUID();
+	const linkId = crypto.randomUUID();
+	const key = "channel-bot:job:" + id;
+	const job = {
+		linkId,
+		botId: "bot",
+		actorId: "actor",
+		queuedAt: Date.now(),
+		input: "",
+		reply: {
+			platform: "slack",
+			url: "https://hooks.slack.com/commands/T1/demo",
+		},
+		result: "Recovered answer",
+	};
+	await redisClient.set(
+		key,
+		encryptProviderKey(JSON.stringify(job), id, "channel-bot:job"),
+		"EX",
+		900,
+	);
+	await redisClient.rpush(botQueue, id);
+	const deliver = vi
+		.spyOn(globalThis, "fetch")
+		.mockResolvedValueOnce(new Response(null, { status: 400 }))
+		.mockResolvedValueOnce(new Response("ok"));
+	await expect(consumeBotCommand("test:" + id)).rejects.toThrow("deliver");
+	const saved = await redisClient.get(key);
+	expect(saved).toBeTruthy();
+	expect(saved?.includes(job.result)).toBe(false);
+	expect(await consumeBotCommand("test:" + id)).toBe(true);
+	expect(await redisClient.get(key)).toBeNull();
+	expect(deliver).toHaveBeenCalledTimes(2);
+	for (const [url, init] of deliver.mock.calls) {
+		expect(url).toBe(job.reply.url);
+		expect(init?.body).toContain(job.result);
+	}
+});

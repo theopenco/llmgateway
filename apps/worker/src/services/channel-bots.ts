@@ -8,6 +8,8 @@ import {
 	claimFromQueue,
 	ackClaimed,
 	storageRedisClient,
+	requeueClaimedLast,
+	refreshConsumerHeartbeat,
 } from "@llmgateway/cache";
 import { db } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -144,7 +146,13 @@ async function mcp(
 		throw new Error("MCP unavailable");
 	}
 	const { result } = resultSchema.parse(await response.json());
-	const text = result.content.find((part) => part.type === "text")?.text ?? "";
+	const texts = result.content.flatMap((part) =>
+		part.type === "text" && part.text ? [part.text] : [],
+	);
+	const text =
+		(name === "generate-image"
+			? texts.find((value) => /^Image URL: https:\/\/\S+$/.test(value))
+			: undefined) ?? texts.join("\n");
 	if (result.isError) {
 		const uncertain =
 			/^Could not complete the media request|^Error: (?:5\d\d|408)\b|^Media request failed \((?:5\d\d|408)\)|timeout|timed out|fetch failed/i.test(
@@ -470,39 +478,63 @@ async function answer(job: BotJob) {
 	return await answerBotCommand(job.input, token, userId, job.reply.platform);
 }
 
+async function generateReply(job: BotJob, key: string) {
+	if (job.result !== undefined) {
+		return job.result;
+	}
+	const started = await redisClient.set(key + ":started", "1", "EX", 900, "NX");
+	if (!started) {
+		return isReadOnly(job.input)
+			? "The read was interrupted. Try again."
+			: "Processing was interrupted. A generation may have finished and been charged. Check activity before trying again.";
+	}
+	if (Date.now() - job.queuedAt > 600_000) {
+		return "The command expired before it ran. No request was sent.";
+	}
+	return await answer(job).catch(() => {
+		logger.warn("Channel bot request failed", { platform: job.reply.platform });
+		return "Could not check your connection. Try again.";
+	});
+}
+
 export async function consumeBotCommand(consumerId: string) {
-	const [id] = await claimFromQueue(botQueue, consumerId, 1, 200_000);
+	const [id] = await claimFromQueue(botQueue, consumerId, 1);
 	if (!id) {
 		return false;
 	}
-	const key = "channel-bot:job:" + id;
-	const data = await redisClient.get(key);
-	if (!data) {
-		await ackClaimed(botQueue, consumerId);
-		return true;
-	}
-	const job = botJob.parse(
-		JSON.parse(decryptProviderKey(data, id, "channel-bot:job")),
-	);
-	const started = await redisClient.set(key + ":started", "1", "EX", 900, "NX");
-	let text: string;
-	if (!started) {
-		text = isReadOnly(job.input)
-			? "The read was interrupted. Try again."
-			: "Processing was interrupted. A generation may have finished and been charged. Check activity before trying again.";
-	} else if (Date.now() - job.queuedAt > 600_000) {
-		text = "The command expired before it ran. No request was sent.";
-	} else {
-		text = await answer(job).catch(() => {
-			logger.warn("Channel bot request failed", {
-				platform: job.reply.platform,
-			});
-			return "Could not check your connection. Try again.";
-		});
-	}
+	const heartbeat = setInterval(() => {
+		void refreshConsumerHeartbeat(botQueue, consumerId).catch(() =>
+			logger.warn("Bot heartbeat failed"),
+		);
+	}, 10_000);
 	try {
-		await sendReply(job.reply, text);
-	} finally {
+		const key = "channel-bot:job:" + id;
+		const data = await redisClient.get(key);
+		if (!data) {
+			await ackClaimed(botQueue, consumerId);
+			return true;
+		}
+		const job = botJob.parse(
+			JSON.parse(decryptProviderKey(data, id, "channel-bot:job")),
+		);
+		const text = await generateReply(job, key);
+		if (job.result === undefined) {
+			const saved = encryptProviderKey(
+				JSON.stringify({ ...job, input: "", result: text.slice(0, 3000) }),
+				id,
+				"channel-bot:job",
+			);
+			if (!(await redisClient.set(key, saved, "KEEPTTL", "XX"))) {
+				await ackClaimed(botQueue, consumerId);
+				return true;
+			}
+		}
+		try {
+			await sendReply(job.reply, text);
+		} catch (error) {
+			await requeueClaimedLast(botQueue, consumerId, [0]);
+			throw error;
+		}
 		await redisClient.eval(
 			`if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[1]) end
  redis.call('DEL',KEYS[2])`,
@@ -512,6 +544,8 @@ export async function consumeBotCommand(consumerId: string) {
 			id,
 		);
 		await ackClaimed(botQueue, consumerId);
+		return true;
+	} finally {
+		clearInterval(heartbeat);
 	}
-	return true;
 }

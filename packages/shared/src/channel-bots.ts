@@ -5,6 +5,7 @@ export const botPlatform = z.enum(["slack", "discord"]);
 export const botJob = z.object({
 	linkId: z.string(),
 	queuedAt: z.number(),
+	result: z.string().optional(),
 	actorId: z.string(),
 	botId: z.string(),
 	input: z.string().max(3500),

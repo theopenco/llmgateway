@@ -4,10 +4,16 @@ import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
 import { McpContent } from "@/components/mcp/mcp-content";
 
+const title = "MCP Server: Usage, Costs and Model Access";
+const description =
+	"Ask about LLM Gateway usage and costs. Generate text, images, audio and video from your MCP client, Slack or Discord.";
+const url = "https://llmgateway.io/mcp";
 export const metadata = {
-	title: "MCP Server: Usage, Costs and Model Access",
-	description:
-		"Ask about LLM Gateway usage and costs. Generate text, images, audio and video from your MCP client, Slack or Discord.",
+	title,
+	description,
+	alternates: { canonical: url },
+	openGraph: { title, description, url, type: "website" },
+	twitter: { card: "summary_large_image", title, description },
 };
 
 export default function McpPage() {
