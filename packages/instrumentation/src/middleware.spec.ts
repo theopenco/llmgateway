@@ -75,7 +75,7 @@ describe("TracingMiddleware with Force Trace Header", () => {
 		vi.clearAllMocks();
 	});
 
-	it.each(["slack", "discord"])(
+	it.each(["slack", "discord", "slack/", "unknown"])(
 		"keeps %s callback parameters out of telemetry",
 		async (platform) => {
 			const path = "/bots/callback/" + platform;

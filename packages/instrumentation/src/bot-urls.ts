@@ -2,7 +2,7 @@ import { unsuppressTracing } from "@opentelemetry/core";
 
 import type { Context } from "@opentelemetry/api";
 
-const callbackQuery = /(\/bots\/callback\/(?:slack|discord))\?\S*/;
+const callbackQuery = /(\/bots\/callback\/[^?\s]*)\?\S*/;
 
 export function redactBotCallback(value: string) {
 	return value.replace(callbackQuery, "$1");
