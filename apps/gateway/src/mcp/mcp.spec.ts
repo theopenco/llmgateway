@@ -467,6 +467,29 @@ describe("MCP endpoint", () => {
 			"No frames",
 		);
 	});
+	test.each(["generate-video", "generate-audio"])(
+		"reports a preflight refusal without starting %s",
+		async (name) => {
+			await seedActiveKey();
+			await db
+				.update(tables.apiKey)
+				.set({ usage: "5", usageLimit: "5" })
+				.where(eq(tables.apiKey.id, "token-id"));
+			const upstream = vi
+				.spyOn(globalThis, "fetch")
+				.mockRejectedValue(new Error("Unexpected request"));
+			const args =
+				name === "generate-video"
+					? { model: "video", prompt: "Wave", seconds: 5 }
+					: { model: "speech", input: "Hi" };
+			const response = await (
+				await rpc("tools/call", { name, arguments: args })
+			).json();
+			expect(response.result.isError).toBe(true);
+			expect(response.result.content[0].text).toContain("usage limit");
+			expect(upstream).not.toHaveBeenCalled();
+		},
+	);
 	const generationCalls = [
 		{
 			name: "chat",

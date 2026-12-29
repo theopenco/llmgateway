@@ -17,6 +17,7 @@ import {
 	botLinkContext,
 	botQueue,
 	type BotJob,
+	botZeroRetention,
 } from "@llmgateway/shared/channel-bots";
 import {
 	encryptProviderKey,
@@ -99,8 +100,15 @@ async function pair(
 			.select({
 				hash: tables.apiKey.tokenHash,
 				expiresAt: tables.apiKey.expiresAt,
+				keyPolicy: tables.apiKey.providerCompliancePolicy,
+				orgPolicy: tables.organization.providerCompliancePolicy,
 			})
 			.from(tables.apiKey)
+			.innerJoin(tables.project, eq(tables.apiKey.projectId, tables.project.id))
+			.innerJoin(
+				tables.organization,
+				eq(tables.organization.id, tables.project.organizationId),
+			)
 			.where(
 				and(
 					eq(tables.apiKey.id, apiKeyId),
@@ -108,13 +116,16 @@ async function pair(
 					eq(tables.apiKey.status, "active"),
 				),
 			)
-			.for("update");
+			.for("update", { of: tables.apiKey });
 		if (
 			!key?.hash ||
 			!getApiKeyFingerprints(token).includes(key.hash) ||
 			(key.expiresAt && key.expiresAt <= new Date())
 		) {
 			return "Key changed or expired. Create another link code.";
+		}
+		if (botZeroRetention(key.keyPolicy, key.orgPolicy)) {
+			return "Zero data retention is enabled. This key cannot be linked.";
 		}
 		await tx
 			.insert(links)
@@ -194,14 +205,35 @@ async function handleCommand({
 	if (text.length > 3500) {
 		return "Please shorten your message to 3,500 characters.";
 	}
-	const link = await db.query.channelBotLink.findFirst({
-		where: { botId: bot.id, actorId },
-		columns: { id: true },
-	});
+	const [link] = await db
+		.select({
+			id: links.id,
+			keyPolicy: tables.apiKey.providerCompliancePolicy,
+			orgPolicy: tables.organization.providerCompliancePolicy,
+		})
+		.from(links)
+		.innerJoin(tables.apiKey, eq(tables.apiKey.id, links.apiKeyId))
+		.innerJoin(tables.project, eq(tables.project.id, tables.apiKey.projectId))
+		.innerJoin(
+			tables.organization,
+			eq(tables.organization.id, tables.project.organizationId),
+		)
+		.where(
+			and(
+				eq(links.botId, bot.id),
+				eq(links.actorId, actorId),
+				eq(tables.apiKey.createdBy, links.userId),
+				eq(tables.apiKey.status, "active"),
+			),
+		)
+		.limit(1);
 	if (!link) {
 		return (
 			"Link your own project first at " + url + ". Never paste a key in chat."
 		);
+	}
+	if (botZeroRetention(link.keyPolicy, link.orgPolicy)) {
+		return "Zero data retention is enabled. This command was not queued.";
 	}
 	const job: BotJob = {
 		queuedAt: Date.now(),

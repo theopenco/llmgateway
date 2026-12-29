@@ -317,7 +317,10 @@ pub fn content_type(format: str) -> str {
 /// The type of an answer that passes through. `given` is what the provider said.
 pub fn answer_type(p: Plan, ask: Ask, given: Option<str>) -> str {
     if ask.wants_events { return "text/event-stream" }
-    if !p.upstream_events && given is .Some(own) { return own.clone() }
+    if !p.upstream_events && given is .Some(own) && !own.is_empty() {
+        let end = std.text.find_byte_in(own, 0, own.len(), ';')
+        if std.text.ascii_lower_str(own[..end].trim()) != "application/octet-stream" { return own.clone() }
+    }
     content_type(p.format)
 }
 

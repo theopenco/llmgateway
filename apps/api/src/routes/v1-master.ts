@@ -125,6 +125,7 @@ import {
 	getApiKeyCurrentPeriodState,
 	shortid,
 	tables,
+	deleteStoredApiKeyCredentials,
 } from "@llmgateway/db";
 import { accountBlockMessage } from "@llmgateway/shared/account-block";
 import {
@@ -962,22 +963,27 @@ v1Master.openapi(updateApiKey, async (c) => {
 		}
 	}
 
-	const [updated] = await cdb
-		.update(tables.apiKey)
-		.set(setPayload)
-		.where(
-			and(
-				eq(tables.apiKey.id, id),
-				updates.status === "active"
-					? apiKeyActivationGuard(existing, !expiresAtProvided)
-					: undefined,
-			),
-		)
-		.returning();
+	const updated = await cdb.transaction(async (tx) => {
+		const [key] = await tx
+			.update(tables.apiKey)
+			.set(setPayload)
+			.where(
+				and(
+					eq(tables.apiKey.id, id),
+					updates.status === "active"
+						? apiKeyActivationGuard(existing, !expiresAtProvided)
+						: undefined,
+				),
+			)
+			.returning();
+		if (key && (reactivating || updates.status === "inactive")) {
+			await deleteStoredApiKeyCredentials([id], tx);
+		}
+		return key;
+	});
 	if (!updated) {
 		throw await apiKeyChangedOrMissingError(id);
 	}
-
 	const statusChanged =
 		updates.status !== undefined && updates.status !== existing.status;
 	const descriptionChanged =
@@ -1192,10 +1198,13 @@ v1Master.openapi(deleteApiKey, async (c) => {
 		});
 	}
 
-	await cdb
-		.update(tables.apiKey)
-		.set({ status: "deleted" })
-		.where(eq(tables.apiKey.id, id));
+	await cdb.transaction(async (tx) => {
+		await tx
+			.update(tables.apiKey)
+			.set({ status: "deleted" })
+			.where(eq(tables.apiKey.id, id));
+		await deleteStoredApiKeyCredentials([id], tx);
+	});
 
 	await logAuditEvent({
 		organizationId: existing.project.organizationId,

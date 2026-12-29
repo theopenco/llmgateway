@@ -9,18 +9,17 @@ type BatchRequestStatus = (typeof batchRequest.$inferSelect)["status"];
 
 export async function deleteStoredApiKeyCredentials(
 	apiKeyIds: readonly string[],
+	client: Pick<typeof db, "delete"> = db,
 ) {
 	if (!apiKeyIds.length) {
 		return;
 	}
-	await Promise.all([
-		db
-			.delete(batchCredential)
-			.where(inArray(batchCredential.apiKeyId, [...apiKeyIds])),
-		db
-			.delete(channelBotLink)
-			.where(inArray(channelBotLink.apiKeyId, [...apiKeyIds])),
-	]);
+	await client
+		.delete(batchCredential)
+		.where(inArray(batchCredential.apiKeyId, [...apiKeyIds]));
+	await client
+		.delete(channelBotLink)
+		.where(inArray(channelBotLink.apiKeyId, [...apiKeyIds]));
 }
 
 /** Deletes a batch's request rows in chunks, keeping each statement short. */

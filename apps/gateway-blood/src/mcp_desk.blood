@@ -247,6 +247,7 @@ priv fn use_tool(mut d: gateway.desk.Desk, caller: Caller, ask: gateway.mcp.Ask,
             let told: Option<gateway.value.Value> = try read_sessions(mut d, caller, ask)
             .Some(told ?? gateway.mcp.mistake("Shared sessions are temporarily unavailable. Please try again."))
         },
+        .Audio | .Video | .GetVideo => .Some(ask_media(mut d, caller, ask)),
         .Chat | .Image | .Banana => ask_chat(mut d, caller, ask, until_ns),
     }
 }
@@ -263,6 +264,48 @@ priv fn obstacle(mut d: gateway.desk.Desk, caller: Caller) -> Option<str> needs 
         gateway.desk.Unavailable {} => .Some("Database temporarily unavailable (circuit open)"),
         gateway.auth.Refusal { message, .. } => .Some(message.clone()),
     }
+}
+
+priv fn recover_video(mut d: gateway.desk.Desk, key: gateway.account.Key, id: str) -> Option<str> needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let rows = gateway.desk.sql(mut d, gateway.queries.MCP_VIDEO_RECOVERY_SQL, [.Text(key.project_id.clone()), .Text(key.id.clone()), .Text(id.clone())])?
+    let .Some(row) = rows.root().at(0) else { return .None }
+    let .Some(cell) = row.at(0) else { return .None }
+    cell.as_str()
+}
+
+priv fn ask_media(mut d: gateway.desk.Desk, caller: Caller, ask: gateway.mcp.Ask) -> gateway.value.Value needs { gateway.desk.Host } {
+    let deadline = gateway.desk.now_ns(d) + 115_000_000_000
+    let reading = ask.tool is .GetVideo
+    if !reading && obstacle(mut d, caller) is .Some(why) { return gateway.mcp.mistake("Generation was not submitted. $why") }
+    let place: str = match d.cfg.mcp.chats { .At(base) => base.clone(), .Nobody(_) => return gateway.mcp.media_failed("") }
+    let path = gateway.mcp.media_path(ask)
+    if reading && gateway.value.text_at(ask.input, "video_id") is .Some(id) && id.starts_with("mcp-video-") && id.len() == 46 {
+        let saved = recover_video(mut d, caller.key, id) catch { _ => return gateway.mcp.media_failed("") }
+        let .Some(job) = saved else { return gateway.mcp.mistake("No job found for this key yet. Check again with the recovery ID. Do not resubmit blindly.") }
+        path = "videos/$job"
+    }
+    let headers = caller.headers.clone()
+    headers.push(gateway.desk.Header { name: "Content-Type", value: "application/json" })
+    headers.push(gateway.desk.Header { name: "Authorization", value: "Bearer ${caller.api_key}" })
+    let now = gateway.desk.now_ns(d)
+    if now >= deadline { return gateway.mcp.media_failed("") }
+    let recovery = if ask.tool is .Video { "mcp-video-${gateway.ids.uuid(mut d.entropy)}" } else { "" }
+    if !recovery.is_empty() { headers.push(gateway.desk.Header { name: "x-request-id", value: recovery.clone() }) }
+    let request = gateway.desk.Request {
+        method: if reading { "GET" } else { "POST" },
+        url: "$place/v1/$path",
+        headers,
+        body: if reading { .Empty } else { .Bytes(gateway.value.to_json(ask.input)) },
+        is_direct: true,
+        trace: .Some(caller.trace.clone()),
+        redirects: .Refused,
+        total_ms: .Some((deadline - now) / 1_000_000),
+        heeds_client: false,
+    }
+    let res = gateway.desk.fetch(mut d, move request) catch { _ => return gateway.mcp.media_failed(recovery) }
+    let mime = (res.header("content-type") ?? "").to_owned()
+    let bytes = gateway.desk.bytes(mut d, mut res) catch { _ => return gateway.mcp.media_failed(recovery) }
+    gateway.mcp.media_answer(ask.tool, res.status, mime, bytes, recovery)
 }
 
 /// Has the chat of a tool answered by the gateway, as any client would. That counts against every limit the key has.

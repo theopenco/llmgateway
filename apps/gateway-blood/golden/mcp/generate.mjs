@@ -100,7 +100,13 @@ globalThis.fetch = async (url, { method, headers, body }) => {
 	if (status === 0) {
 		throw new TypeError("fetch failed");
 	}
-	return new Response(text, { status });
+	return new Response(text, {
+		status,
+		headers:
+			String(url).endsWith("/audio/speech") && status === 200
+				? { "content-type": "audio/mpeg" }
+				: {},
+	});
 };
 const realNow = Date.now;
 /** Texts of the book that would fill the file. */
@@ -364,6 +370,36 @@ await both("the tools where nothing is kept", message("tools/list"), {
 });
 
 // Input of every tool
+for (const [name, args, answer] of [
+	["generate-audio", { model: "voice", input: "Welcome" }, "mock audio"],
+	[
+		"generate-video",
+		{ model: "clip", prompt: "A wave", seconds: 5 },
+		{
+			id: "job_1",
+			status: "queued",
+			model: "clip",
+			progress: 0,
+			ignored: "hidden",
+		},
+	],
+	[
+		"get-video",
+		{ video_id: "job_1" },
+		{
+			id: "job_1",
+			status: "completed",
+			content: [{ url: "https://example.com/video.mp4" }],
+			expires_at: 777,
+		},
+	],
+]) {
+	await both(name + " result", call(name, args), { answers: [[200, answer]] });
+	await both(name + " invalid", call(name, {}));
+	await both(name + " refused", call(name, args), {
+		answers: [[400, { error: { message: "Invalid parameters" } }]],
+	});
+}
 const HELLO = [{ role: "user", content: "Hello é" }];
 for (const [tool, inputs] of Object.entries({
 	chat: [
