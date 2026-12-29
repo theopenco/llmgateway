@@ -49,7 +49,7 @@ The image shows up in your private reply. Pick one detail to carry forward. Here
 
 Those are separate generations. The first plays in the reply as an audio clip. The second starts a five-second video job, and the clip appears in the same reply when it’s ready. To choose a specific model, put `--model MODEL_ID` between `video` and the description. Check the [video guide](https://docs.llmgateway.io/features/video-generation) for supported durations.
 
-If a video takes longer than 14 minutes, use the ID from the reply to get it:
+If a video takes longer than 12 minutes, use the ID from the reply to get it:
 
 ```text
 /llmgateway status VIDEO_ID

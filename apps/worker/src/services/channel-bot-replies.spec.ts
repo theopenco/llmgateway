@@ -583,6 +583,25 @@ test("sends a video once when its status was requested again", async () => {
 	expect(await redisClient.zcard(videos)).toBe(0);
 });
 
+test("sends a video once when its status already has the file", async () => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	mockClip();
+	const queue = await connect(slackReply, slackToken);
+	const { sent } = network({
+		"generate-video": () => video("queued"),
+		"get-video": readyVideo,
+	});
+	await queue("video Waves");
+	await consumeBotCommand("media");
+	await queue("status job1");
+	await consumeBotCommand("media");
+	expect(uploads(sent)).toHaveLength(1);
+	expect(await nextCheck()).toBe(true);
+	expect(uploads(sent)).toHaveLength(1);
+	expect(String(sent.at(-1)!.init.body)).toContain("newer reply");
+	expect(await redisClient.zcard(videos)).toBe(0);
+});
+
 test("ends the wait when a finished video never gets a file", async () => {
 	vi.useFakeTimers({ toFake: ["Date"] });
 	const queue = await connect(discordReply);
@@ -642,8 +661,8 @@ test("uses the reported type when a video host sends a generic one", async () =>
 });
 
 test.each([
-	{ reply: discordReply, minutes: 14, hint: "enter status job1" },
-	{ reply: slackReply, minutes: 29, hint: "/llmgateway status job1" },
+	{ reply: discordReply, minutes: 12, hint: "enter status job1" },
+	{ reply: slackReply, minutes: 25, hint: "/llmgateway status job1" },
 ])(
 	"stops waiting for a video before the $reply.platform reply expires",
 	async ({ reply, minutes, hint }) => {

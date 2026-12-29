@@ -90,7 +90,7 @@ const botVideos = "channel-bot:videos";
 const videoPollMs = 10_000;
 const videoLeaseMs = 30_000;
 const videoFileGraceMs = 120_000;
-const videoWindowMs = { discord: 14 * 60_000, slack: 29 * 60_000 };
+const videoWindowMs = { discord: 12 * 60_000, slack: 25 * 60_000 };
 
 class CommandRefused extends Error {}
 
@@ -261,6 +261,7 @@ function videoAnswer(text: string, title: string): BotAnswer {
 		return {
 			result: "Video ready: " + video.url,
 			file: { title, url: video.url, mimeType: video.mime_type ?? undefined },
+			video: { id, title },
 		};
 	}
 	if (status === "failed" && error?.message) {
@@ -610,16 +611,18 @@ export async function consumeBotCommand(consumerId: string) {
 			await ackClaimed(botQueue, consumerId);
 			return true;
 		}
+		if (job.video) {
+			await redisClient.set(videoWatchKey(job, job.video.id), id, "EX", 1800);
+		}
 		try {
 			await deliverReply(id, job);
 		} catch (error) {
 			await requeueClaimedLast(botQueue, consumerId, [0]);
 			throw error;
 		}
-		if (job.video) {
+		if (job.video && !job.file) {
 			await redisClient
 				.multi()
-				.set(videoWatchKey(job, job.video.id), id, "EX", 1800)
 				.expire(botJobKey(id), 1800)
 				.zadd(botVideos, Date.now() + videoPollMs, id)
 				.exec();
@@ -676,10 +679,13 @@ async function nextVideoAnswer(
 		};
 	}
 	const answer = await checkVideo(id, job, video).catch(() => undefined);
-	if (answer && !answer.video) {
+	if (!answer) {
+		return undefined;
+	}
+	if (answer.file || !answer.video) {
 		return answer;
 	}
-	const finishedAt = video.finishedAt ?? answer?.video?.finishedAt;
+	const finishedAt = video.finishedAt ?? answer.video.finishedAt;
 	if (finishedAt && Date.now() - finishedAt >= videoFileGraceMs) {
 		return {
 			result: `Video ${video.id} finished without a file. A safety check may have blocked it.`,
