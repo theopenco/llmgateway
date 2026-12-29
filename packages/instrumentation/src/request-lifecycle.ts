@@ -3,6 +3,7 @@ import { createMiddleware } from "hono/factory";
 
 import { getClientIpFromContext } from "@llmgateway/shared/client-ip";
 
+import { redactBotCallback } from "./bot-urls.js";
 import { clientIpMissingTotal } from "./metrics.js";
 
 import type { Attributes } from "@opentelemetry/api";
@@ -18,7 +19,7 @@ export function createRequestLifecycleMiddleware(
 		const tracer = trace.getTracer(options.serviceName);
 		const method = c.req.method;
 		const path = c.req.path;
-		const url = c.req.url;
+		const url = redactBotCallback(c.req.url);
 		const startTime = Date.now();
 
 		// Health probes arrive in-cluster without the header and are not a signal.
