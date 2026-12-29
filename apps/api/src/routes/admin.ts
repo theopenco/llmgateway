@@ -30,6 +30,11 @@ import {
 	loadRefundOriginals,
 	sumRefundsByTransaction,
 } from "@/lib/admin-refund.js";
+import {
+	type AdminAuditReport,
+	adminAuditReportsByClaim,
+	adminAuditReportSchema,
+} from "@/lib/airside-audit-reports.js";
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import {
 	contentFilterProviderEditsSchema,
@@ -12270,6 +12275,8 @@ const providerDetailSchema = z.object({
 						verifiedAt: z.string().nullable(),
 					}),
 				),
+				// The auditor's documents behind the stated certifications.
+				auditReports: z.array(adminAuditReportSchema),
 				// Active listings, the models a fare override can target.
 				listedModels: z.array(z.string()),
 				modelOverrides: z.array(
@@ -12476,6 +12483,7 @@ admin.openapi(getProviderDetail, async (c) => {
 		carrierFilings,
 		carrierModels,
 		carrierMembers,
+		carrierReports,
 	] = carrier
 		? await Promise.all([
 				db.query.providerCompanyDomain.findMany({
@@ -12506,8 +12514,9 @@ admin.openapi(getProviderDetail, async (c) => {
 					with: { user: true },
 					orderBy: { createdAt: "asc" },
 				}),
+				adminAuditReportsByClaim([carrier.claim.id]),
 			])
-		: [[], [], [], [], []];
+		: [[], [], [], [], [], new Map<string, AdminAuditReport[]>()];
 	const fareFields = (row: {
 		discountPercent: string;
 		marginPercent: string;
@@ -12682,6 +12691,7 @@ admin.openapi(getProviderDetail, async (c) => {
 							verificationMethod: d.verificationMethod,
 							verifiedAt: d.verifiedAt?.toISOString() ?? null,
 						})),
+						auditReports: carrierReports.get(carrier.claim.id) ?? [],
 						listedModels: carrierModels.map((m) => m.modelName),
 						modelOverrides: carrierOverrides.flatMap((row) =>
 							row.modelId

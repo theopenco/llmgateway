@@ -2,6 +2,7 @@ import type { AirsideCompany } from "@/components/dashboard/company-context";
 import type { paths } from "@/lib/api/v1";
 
 export type CompanyClaim = AirsideCompany["claims"][number];
+export type AuditReport = CompanyClaim["auditReports"][number];
 
 export type ProfilePatchBody = NonNullable<
 	paths["/airside/claims/{id}/profile"]["patch"]["requestBody"]

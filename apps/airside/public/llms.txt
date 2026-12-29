@@ -1,6 +1,6 @@
 # Airside by LLM Gateway
 
-Last updated: 2026-10-31
+Last updated: 2026-12-29
 
 > Airside is the self-service provider portal for LLM Gateway. LLM API providers can verify their domain, submit models and pricing for approval, and track routed traffic. Providers control their routing discount and the gateway margin they accept.
 
@@ -9,6 +9,7 @@ Last updated: 2026-10-31
 - Claim your carrier: sign up with a company email whose registrable domain matches your API endpoint's domain (or your published website). Free and disposable email domains are rejected. Claims are reviewed and approved by the LLM Gateway team before going live, and only one live claim exists per provider.
 - Register a new provider: a provider that isn't in the catalogue yet can be registered as a custom carrier by submitting its OpenAI-compatible API base URL on the same verified domain.
 - Register your fleet: list models with context size, max output, capabilities (streaming, vision, audio, tools, JSON output, reasoning efforts) and per-model rate limits. Draft metadata can be edited directly; changes to active model metadata are filed for review. New listings require preflight verification and initial fare approval before entering service.
+- Prove your certifications: stating SOC 2 (Type I or II) or ISO 27001 takes the auditor's report or certificate, attached as a PDF of up to 10 MB. Only the carrier's crew and LLM Gateway can open it. Two statuses stay without one: those stated before 2026-12-29, whose carriers are asked for the report, and those LLM Gateway already reviewed for a catalogue provider. GDPR and HIPAA are self-declared. A carrier without a report can list now and add the certification later.
 - File your fares: pricing never changes silently — every price change is a tariff filing that takes effect only after approval. Input, output, cached-input and per-request prices are all supported. One filing can be pending per model at a time.
 - Win traffic: routing scores carriers on price (after your discount and the gateway margin you accept), availability, throughput and latency. Lower scores win the request.
 - Watch your traffic: requests, errors, tokens and billed traffic, aggregated per model and per day across every gateway tenant. Aggregates never expose tenant identities, and prompts and responses are never shown to carriers.
@@ -41,6 +42,7 @@ Last updated: 2026-10-31
 - Provider legal & data-handling information: https://llmgateway.io/legal/providers
 - Docs: https://docs.llmgateway.io
 - Airside feature docs: https://docs.llmgateway.io/features/airside
+- Brand & profile guide: https://docs.llmgateway.io/learn/airside-brand-profile
 
 ## Airworthy certification
 

@@ -1,9 +1,25 @@
 import { randomBytes } from "node:crypto";
 
 import { OpenAPIHono } from "@hono/zod-openapi";
+import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import {
+	assertNoAuditedCertifications,
+	AUDIT_REPORT_METADATA,
+	AUDIT_REPORT_TOO_LARGE,
+	auditReportKindSchema,
+	type AuditReportMetadata,
+	auditReportResponse,
+	auditReportSchema,
+	auditReportUploadsSchema,
+	MAX_PROFILE_BODY_BYTES,
+	missingAuditReports,
+	readAuditReports,
+	serializeAuditReport,
+	syncAuditReports,
+} from "@/lib/airside-audit-reports.js";
 import {
 	ICON_MAX_BYTES,
 	imageDataUrl,
@@ -151,7 +167,9 @@ import {
 	computeAirsideAdjustment,
 	db,
 	desc,
+	drizzleCache,
 	eq,
+	getTableName,
 	gte,
 	inArray,
 	isNotNull,
@@ -374,6 +392,10 @@ const claimSchema = z.object({
 	profileMissing: z.array(z.string()),
 	profileRecommendedMissing: z.array(z.string()),
 	profileUpdatedAt: z.string().nullable(),
+	// The auditor's documents behind the stated certifications.
+	auditReports: z.array(auditReportSchema),
+	// Documents missing behind the ones the carrier states itself.
+	auditReportsMissing: z.array(auditReportKindSchema),
 	createdAt: z.string(),
 });
 
@@ -587,7 +609,7 @@ type DraftModelRow = typeof tables.providerDraftModel.$inferSelect;
 type CarrierKeySummary = z.infer<typeof carrierKeySchema>;
 
 function serializeClaim(
-	row: ProviderClaimRow,
+	row: ProviderClaimRow & { auditReports: AuditReportMetadata[] },
 	providerNames: Map<string, string>,
 	credentialedProviders?: Set<string>,
 	carrierKeys?: Map<string, CarrierKeySummary>,
@@ -619,6 +641,8 @@ function serializeClaim(
 			? (carrierKeys?.get(row.pendingProviderKeyId) ?? null)
 			: null,
 		...serializeClaimProfile(row),
+		auditReports: row.auditReports.map(serializeAuditReport),
+		auditReportsMissing: missingAuditReports(row, row.auditReports),
 		createdAt: row.createdAt.toISOString(),
 	};
 }
@@ -1100,7 +1124,14 @@ airside.openapi(listCompanies, async (c) => {
 	await attachPendingCrewInvites(user);
 	const memberships = await db.query.providerCompanyMember.findMany({
 		where: { userId: { eq: user.id } },
-		with: { providerCompany: { with: { claims: true, domains: true } } },
+		with: {
+			providerCompany: {
+				with: {
+					claims: { with: { auditReports: AUDIT_REPORT_METADATA } },
+					domains: true,
+				},
+			},
+		},
 		orderBy: { createdAt: "asc" },
 	});
 	const providerNames = providerNamesById;
@@ -2288,6 +2319,7 @@ airside.openapi(createClaim, async (c) => {
 	await requireCompanyMembership(user.id, providerCompanyId);
 	assertEditableProfile("catalogue", profile);
 	assertRequiredProfile(profile, staticCarrierProfile(providerId));
+	assertNoAuditedCertifications(profile);
 
 	if (airsideListingFeeRequired()) {
 		const company = await db.query.providerCompany.findFirst({
@@ -2360,8 +2392,12 @@ airside.openapi(createClaim, async (c) => {
 		user.email,
 	);
 	await notifyAirsideFiling({ kind: "claim", id: claim.id, providerId });
-	const providerNames = providerNamesById;
-	return c.json({ claim: serializeClaim(claim, providerNames) }, 201);
+	return c.json(
+		{
+			claim: serializeClaim({ ...claim, auditReports: [] }, providerNamesById),
+		},
+		201,
+	);
 });
 
 // ---------------------------------------------------------------------------
@@ -2423,6 +2459,7 @@ airside.openapi(registerCarrier, async (c) => {
 	const user = requireVerifiedUser(c.get("user"));
 	const body = c.req.valid("json");
 	await requireCompanyMembership(user.id, body.providerCompanyId);
+	assertNoAuditedCertifications(body.profile);
 
 	if (airsideListingFeeRequired()) {
 		const company = await db.query.providerCompany.findFirst({
@@ -2543,7 +2580,12 @@ airside.openapi(registerCarrier, async (c) => {
 		user.email,
 	);
 	await notifyAirsideFiling({ kind: "claim", id: claim.id, providerId });
-	return c.json({ claim: serializeClaim(claim, providerNamesById) }, 201);
+	return c.json(
+		{
+			claim: serializeClaim({ ...claim, auditReports: [] }, providerNamesById),
+		},
+		201,
+	);
 });
 
 // Names and images on active claims only go public after admin approval.
@@ -2583,6 +2625,7 @@ airside.openapi(updateClaimBranding, async (c) => {
 	const body = c.req.valid("json");
 	const claim = await db.query.providerClaim.findFirst({
 		where: { id: { eq: id } },
+		with: { auditReports: AUDIT_REPORT_METADATA },
 	});
 	if (!claim) {
 		throw new HTTPException(404, { message: "Claim not found" });
@@ -2631,19 +2674,38 @@ airside.openapi(updateClaimBranding, async (c) => {
 		id: claim.id,
 		providerId: claim.providerId,
 	});
-	return c.json({ claim: serializeClaim(updated, providerNamesById) });
+	return c.json({
+		claim: serializeClaim(
+			{ ...updated, auditReports: claim.auditReports },
+			providerNamesById,
+		),
+	});
 });
 
-// Profile edits apply immediately: they are self-declared display info, not
-// branding, and never feed compliance routing.
+// Profile edits apply immediately, without review, on the provider page and in
+// compliance routing. Stating SOC 2 or ISO 27001 takes the auditor's report.
 const updateClaimProfile = createRoute({
 	method: "patch",
 	path: "/claims/{id}/profile",
+	middleware: [
+		bodyLimit({
+			maxSize: MAX_PROFILE_BODY_BYTES,
+			onError: () => {
+				throw new HTTPException(413, { message: AUDIT_REPORT_TOO_LARGE });
+			},
+		}),
+	] as const,
 	request: {
 		params: z.object({ id: z.string() }),
 		body: {
 			content: {
-				"application/json": { schema: carrierProfilePatchSchema },
+				"application/json": {
+					schema: carrierProfilePatchSchema.extend({
+						// Reports to store with this save. One replaces the report on
+						// file; a certification no longer stated loses its report.
+						auditReports: auditReportUploadsSchema.optional(),
+					}),
+				},
 			},
 		},
 	},
@@ -2662,37 +2724,119 @@ const updateClaimProfile = createRoute({
 airside.openapi(updateClaimProfile, async (c) => {
 	const user = requireVerifiedUser(c.get("user"));
 	const { id } = c.req.valid("param");
-	const body = c.req.valid("json");
+	const { auditReports: uploads, ...body } = c.req.valid("json");
+	const existing = await db.query.providerClaim.findFirst({
+		where: { id: { eq: id } },
+	});
+	if (!existing) {
+		throw new HTTPException(404, { message: "Claim not found" });
+	}
+	await requireCompanyMembership(user.id, existing.providerCompanyId);
+	assertNoRequiredCleared(body);
+	const attached = await readAuditReports(uploads);
+	const edited = Object.keys(profileColumns(body)).length > 0;
+	await db.transaction(async (tx) => {
+		// Saves take turns, so each sees the reports the other left on file.
+		const [claim] = await tx
+			.select()
+			.from(tables.providerClaim)
+			.where(eq(tables.providerClaim.id, id))
+			.for("update");
+		if (!claim) {
+			throw new HTTPException(404, { message: "Claim not found" });
+		}
+		if (claim.status !== "pending" && claim.status !== "active") {
+			throw new HTTPException(409, {
+				message: "Only pending or active claims can change their profile.",
+			});
+		}
+		assertEditableProfile(effectiveClaimKind(claim), body);
+		const changes = edited
+			? {
+					...(effectiveClaimKind(claim) === "catalogue"
+						? catalogueProfileColumns(effectiveCarrierProfile(claim), body)
+						: profileColumns(body)),
+					profileUpdatedAt: new Date(),
+				}
+			: {};
+		await syncAuditReports(tx, {
+			claimId: id,
+			profile: effectiveCarrierProfile({ ...claim, ...changes }),
+			stated: body,
+			attached,
+			uploadedBy: user.id,
+		});
+		if (edited) {
+			await tx
+				.update(tables.providerClaim)
+				.set(changes)
+				.where(eq(tables.providerClaim.id, id));
+		}
+	});
+	if (edited) {
+		// After the commit: until then compliance routing can cache the old
+		// certifications again.
+		await drizzleCache.onMutate({
+			tables: [getTableName(tables.providerClaim)],
+		});
+	}
+	if (attached.length > 0) {
+		await notifyAirsideFiling({
+			kind: "audit-report",
+			id,
+			providerId: existing.providerId,
+			page:
+				existing.status === "active"
+					? "airside-certification"
+					: "airside-filings",
+		});
+	}
+	const updated = await db.query.providerClaim.findFirst({
+		where: { id: { eq: id } },
+		with: { auditReports: AUDIT_REPORT_METADATA },
+	});
+	if (!updated) {
+		throw new HTTPException(404, { message: "Claim not found" });
+	}
+	return c.json({ claim: serializeClaim(updated, providerNamesById) });
+});
+
+const downloadAuditReport = createRoute({
+	method: "get",
+	path: "/claims/{id}/audit-reports/{reportId}",
+	request: {
+		params: z.object({ id: z.string(), reportId: z.string() }),
+	},
+	responses: {
+		200: {
+			content: {
+				"application/pdf": {
+					schema: z.any().openapi({ type: "string", format: "binary" }),
+				},
+			},
+			description: "The report on file, for the carrier's crew only.",
+		},
+	},
+});
+
+airside.openapi(downloadAuditReport, async (c) => {
+	const user = requireUser(c.get("user"));
+	const { id, reportId } = c.req.valid("param");
 	const claim = await db.query.providerClaim.findFirst({
 		where: { id: { eq: id } },
+		columns: { providerCompanyId: true },
 	});
 	if (!claim) {
 		throw new HTTPException(404, { message: "Claim not found" });
 	}
 	await requireCompanyMembership(user.id, claim.providerCompanyId);
-	if (claim.status !== "pending" && claim.status !== "active") {
-		throw new HTTPException(409, {
-			message: "Only pending or active claims can change their profile.",
-		});
+	const report = await db.query.providerAuditReport.findFirst({
+		where: { id: { eq: reportId }, providerClaimId: { eq: id } },
+	});
+	if (!report) {
+		throw new HTTPException(404, { message: "Report not found" });
 	}
-	assertNoRequiredCleared(body);
-	assertEditableProfile(effectiveClaimKind(claim), body);
-	if (Object.keys(profileColumns(body)).length === 0) {
-		return c.json({ claim: serializeClaim(claim, providerNamesById) });
-	}
-	const changes =
-		effectiveClaimKind(claim) === "catalogue"
-			? catalogueProfileColumns(effectiveCarrierProfile(claim), body)
-			: profileColumns(body);
-	const [updated] = await cdb
-		.update(tables.providerClaim)
-		.set({ ...changes, profileUpdatedAt: new Date() })
-		.where(eq(tables.providerClaim.id, id))
-		.returning();
-	if (!updated) {
-		throw new HTTPException(404, { message: "Claim not found" });
-	}
-	return c.json({ claim: serializeClaim(updated, providerNamesById) });
+	return auditReportResponse(c, report);
 });
 
 // A custom carrier's provider key serves live traffic, so a replacement only
