@@ -58,11 +58,22 @@ test("sends questions, billing reads and generation only to the requested MCP to
 		"generate-audio",
 		"generate-video",
 	]);
-	await ask("Use simple words to explain caches");
-	await ask("How many tokens fit in a model's context?");
-	expect(calls.slice(-2).map((c) => c.name)).toEqual(["chat", "chat"]);
+	const chatQuestions = [
+		"Use simple words to explain caches",
+		"How many tokens fit in a model's context?",
+		"What is token usage?",
+		"What is the token usage?",
+		"What is the usage breakdown?",
+	];
+	for (const question of chatQuestions) {
+		await ask(question);
+		expect(calls.at(-1)).toMatchObject({
+			name: "chat",
+			arguments: { messages: [{ role: "user", content: question }] },
+		});
+	}
 	expect(calls[5].arguments.model).not.toBe("simple");
-	expect(fetcher).toHaveBeenCalledTimes(7);
+	expect(fetcher).toHaveBeenCalledTimes(5 + chatQuestions.length);
 });
 
 test.each([
@@ -110,6 +121,57 @@ test.each([
 });
 
 test.each([
+	[
+		"What's my usage by model this month?",
+		"model",
+		5,
+		"2026-12-01",
+		"2026-12-29",
+	],
+	[
+		"What’s our usage this week by provider?",
+		"provider",
+		5,
+		"2026-12-23",
+		"2026-12-29",
+	],
+	[
+		"Show me my usage by app for the last 7 days.",
+		"app",
+		5,
+		"2026-12-23",
+		"2026-12-29",
+	],
+	[
+		"Can you break down our usage by API key yesterday?",
+		"api_key",
+		5,
+		"2026-12-28",
+		"2026-12-28",
+	],
+	["Usage: today by model?", "model", 5, "2026-12-29", "2026-12-29"],
+	[
+		"How many requests did I make per model today?",
+		"model",
+		5,
+		"2026-12-29",
+		"2026-12-29",
+	],
+	[
+		"What was my usage by API keys last month?",
+		"api_key",
+		5,
+		"2026-11-01",
+		"2026-11-30",
+	],
+	[
+		"What's my usage by provider over the past 3 days?",
+		"provider",
+		5,
+		"2026-12-27",
+		"2026-12-29",
+	],
+	["Show my usage today grouped by app", "app", 5, "2026-12-29", "2026-12-29"],
 	["What are our most used models?", "model", 5, "2026-11-30", "2026-12-29"],
 	[
 		"Which model did we use most last  week?",
@@ -177,6 +239,11 @@ test.each([
 									scope: { type: "project" },
 									from,
 									to,
+									coverage: {
+										requestCount: 0,
+										totalRequestCount: 0,
+										complete: true,
+									},
 									rows: [],
 								}),
 							},
@@ -457,6 +524,9 @@ test.each([400, 403, 404, 410])(
 );
 
 test.each([
+	"credits?",
+	"Credits!",
+	"What’s my credit balance?!",
 	"How many credits do I have left?",
 	"How much credit do we have remaining?",
 	"What’s my current credit balance?",
@@ -480,6 +550,8 @@ test.each([
 });
 
 test.each([
+	["Usage?", "2026-11-30", "2026-12-29"],
+	["Usage: 7d!", "2026-12-23", "2026-12-29"],
 	["What's my usage this month?", "2026-12-01", "2026-12-29"],
 	["What's my usage for this month?", "2026-12-01", "2026-12-29"],
 	["What’s my usage for today?", "2026-12-29", "2026-12-29"],
@@ -552,5 +624,104 @@ test.each([
 		expect(send).toHaveBeenCalledTimes(attempts);
 		expect(await redisClient.mget(key, busy)).toEqual([null, null]);
 		expect(await redisClient.llen(botQueue)).toBe(0);
+	},
+);
+
+test.each([
+	[0, 50, "0 of 50 requests"],
+	[12, 50, "12 of 50 requests"],
+	[12, 0, "counts disagree"],
+] as const)(
+	"warns about incomplete coverage (%i grouped, %i total)",
+	async (requestCount, totalRequestCount, notice) => {
+		const row = {
+			name: "Demo app",
+			requestCount,
+			totalTokens: 42,
+			creditsCostUsd: 0.25,
+			byokCostUsd: 0,
+		};
+		const report = {
+			scope: { type: "member" },
+			from: "2026-12-01",
+			to: "2026-12-29",
+			coverage: { requestCount, totalRequestCount, complete: false },
+			rows: requestCount ? [row] : [],
+		};
+		const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			Response.json({
+				result: { content: [{ type: "text", text: JSON.stringify(report) }] },
+			}),
+		);
+		const answer = await answerBotCommand(
+			requestCount ? "Which app did we use most?" : "usage by app",
+			"test-token",
+			userId,
+			"discord",
+		);
+		expect(fetcher).toHaveBeenCalledOnce();
+		expect(answer).toMatch(/partial|incomplete/i);
+		expect(answer).toContain(notice);
+		expect(answer).not.toContain("No usage");
+		if (requestCount) {
+			expect(answer).toContain("Demo app: 12 requests");
+		}
+	},
+);
+
+test.each(["slack", "discord"])(
+	"offers a usable %s status command after uncertain video submission",
+	async (platform) => {
+		const id = "mcp-video-" + crypto.randomUUID();
+		const fetcher = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(
+				Response.json({
+					result: {
+						isError: true,
+						content: [
+							{
+								type: "text",
+								text:
+									"Video submission outcome unknown. A job may exist and may be billed. Do not resubmit. Use get-video with video_id " +
+									id +
+									" within 24 hours.",
+							},
+						],
+					},
+				}),
+			)
+			.mockResolvedValueOnce(
+				Response.json({
+					result: {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({ id: "job1", status: "queued" }),
+							},
+						],
+					},
+				}),
+			);
+		const ask = (input: string) =>
+			answerBotCommand(input, "test-token", userId, platform);
+		const answer = await ask("video A sailboat");
+		expect(answer).toContain("Do not resubmit");
+		expect(answer).toContain("within 24 hours");
+		expect(answer).not.toContain("get-video");
+		const instruction =
+			platform === "discord"
+				? "Select /llmgateway and enter status "
+				: "Use /llmgateway status ";
+		expect(answer).toContain(instruction + id);
+		expect(await ask("status " + id)).toContain("queued");
+		const calls = fetcher.mock.calls.map(
+			([, request]) => JSON.parse(String(request?.body)).params,
+		);
+		expect(calls.map((call) => call.name)).toEqual([
+			"generate-video",
+			"get-video",
+		]);
+		expect(calls[1].arguments).toEqual({ video_id: id });
 	},
 );
