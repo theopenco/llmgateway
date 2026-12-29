@@ -63,6 +63,7 @@ import {
 	MAX_KNOWLEDGE_PDF_BYTES,
 	pdfTooLargeMessage,
 } from "@llmgateway/shared/knowledge-file";
+import { formatBytes } from "@llmgateway/shared/number-format";
 
 import type {
 	ChatProject,
@@ -95,16 +96,6 @@ function toBase64(bytes: Uint8Array) {
 		);
 	}
 	return btoa(binary);
-}
-
-function formatBytes(bytes: number) {
-	if (bytes < 1024) {
-		return `${bytes} B`;
-	}
-	if (bytes < 1024 * 1024) {
-		return `${(bytes / 1024).toFixed(1)} KB`;
-	}
-	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 interface ProjectsPageClientProps {

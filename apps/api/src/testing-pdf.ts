@@ -1,5 +1,8 @@
+// Trailer entries that lock the document behind a password nobody knows.
+export const LOCKED_PDF_TRAILER = `/ID [<00> <00>] /Encrypt << /Filter /Standard /V 1 /R 2 /Length 40 /P -4 /O <${"00".repeat(32)}> /U <${"11".repeat(32)}> >>`;
+
 // Builds a small PDF from the text lines of each page.
-export function buildPdf(pages: string[][]): Buffer {
+export function buildPdf(pages: string[][], trailer = ""): Buffer {
 	const contentsStart = 4 + pages.length;
 	const objects = [
 		"<< /Type /Catalog /Pages 2 0 R >>",
@@ -27,6 +30,6 @@ export function buildPdf(pages: string[][]): Buffer {
 	const entries = offsets.map(
 		(offset) => `${String(offset).padStart(10, "0")} 00000 n \n`,
 	);
-	pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${entries.join("")}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF`;
+	pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${entries.join("")}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R ${trailer} >>\nstartxref\n${pdf.length}\n%%EOF`;
 	return Buffer.from(pdf, "latin1");
 }

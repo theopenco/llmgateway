@@ -3,6 +3,14 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	type AdminAuditReport,
+	adminAuditReportsByClaim,
+	adminAuditReportSchema,
+	auditedCertificationSchema,
+	auditReportResponse,
+	unprovenCertifications,
+} from "@/lib/airside-audit-reports.js";
+import {
 	attestedFromProfile,
 	attestedProfileSchema,
 	attestedSnapshot,
@@ -71,6 +79,10 @@ const certificationCandidateSchema = z.object({
 	logoUrl: z.string().nullable(),
 	iconUrl: z.string().nullable(),
 	profile: carrierProfileSchema,
+	// The auditor's documents the carrier attached to its SOC 2 and ISO 27001
+	// claims, and the ones it states without any.
+	auditReports: z.array(adminAuditReportSchema),
+	auditReportsMissing: z.array(auditedCertificationSchema),
 	missingKeys: z.array(attestedKeySchema),
 	certification: adminCertificationSchema.nullable(),
 	history: z.array(adminCertificationSchema),
@@ -132,6 +144,7 @@ async function serializeCandidate(
 		certifications: CertificationRow[];
 	},
 	emails: Map<string, string>,
+	auditReports: AdminAuditReport[],
 ) {
 	const profile = effectiveCarrierProfile(claim);
 	const sorted = [...claim.certifications].sort(
@@ -150,6 +163,8 @@ async function serializeCandidate(
 		logoUrl: claim.logoUrl,
 		iconUrl: claim.iconUrl,
 		profile,
+		auditReports,
+		auditReportsMissing: unprovenCertifications(claim, auditReports),
 		missingKeys: missingAttestedKeys(profile),
 		certification: active
 			? serializeCertification(active, claim, emails)
@@ -168,10 +183,11 @@ async function loadCandidate(claimId: string) {
 	if (!claim) {
 		throw new HTTPException(404, { message: "Claim not found" });
 	}
-	const emails = await emailsFor(
-		claim.certifications.map((row) => row.issuedBy),
-	);
-	return await serializeCandidate(claim, emails);
+	const [emails, reports] = await Promise.all([
+		emailsFor(claim.certifications.map((row) => row.issuedBy)),
+		adminAuditReportsByClaim([claim.id]),
+	]);
+	return await serializeCandidate(claim, emails, reports.get(claim.id) ?? []);
 }
 
 const listCertifications = createRoute({
@@ -200,17 +216,57 @@ adminAirsideCertification.openapi(listCertifications, async (c) => {
 		with: { providerCompany: true, certifications: true },
 		orderBy: { createdAt: "asc" },
 	});
-	const emails = await emailsFor(
-		claims.flatMap((claim) => claim.certifications.map((row) => row.issuedBy)),
-	);
+	const [emails, reports] = await Promise.all([
+		emailsFor(
+			claims.flatMap((claim) =>
+				claim.certifications.map((row) => row.issuedBy),
+			),
+		),
+		adminAuditReportsByClaim(claims.map((claim) => claim.id)),
+	]);
 	const carriers = await Promise.all(
-		claims.map((claim) => serializeCandidate(claim, emails)),
+		claims.map((claim) =>
+			serializeCandidate(claim, emails, reports.get(claim.id) ?? []),
+		),
 	);
 	return c.json({
 		carriers: carriers.sort((a, b) =>
 			a.providerName.localeCompare(b.providerName),
 		),
 	});
+});
+
+const viewAuditReport = createRoute({
+	operationId: "admin_view_airside_audit_report",
+	summary: "Open a carrier's audit report",
+	method: "get",
+	path: "/airside/audit-reports/{id}",
+	request: { params: z.object({ id: z.string() }) },
+	responses: {
+		200: {
+			content: {
+				"application/pdf": {
+					schema: z.any().openapi({ type: "string", format: "binary" }),
+				},
+			},
+			description:
+				"The PDF a carrier attached to its SOC 2 or ISO 27001 claim. Full-access admins only.",
+		},
+	},
+});
+
+adminAirsideCertification.openapi(viewAuditReport, async (c) => {
+	const { id } = c.req.valid("param");
+	const report = await db.query.providerAuditReport.findFirst({
+		where: { id: { eq: id } },
+	});
+	if (!report) {
+		throw new HTTPException(404, {
+			message:
+				"Report not found. The carrier may have replaced or withdrawn it.",
+		});
+	}
+	return auditReportResponse(c, report);
 });
 
 const certifyClaim = createRoute({
@@ -232,6 +288,9 @@ const certifyClaim = createRoute({
 						attested: attestedProfileSchema.extend({
 							hipaa: z.boolean().nullable().optional(),
 						}),
+						// The audit reports on file when the review was opened. Issuing
+						// fails if the carrier attached, replaced or withdrew one since.
+						auditReportIds: z.array(z.string()).optional(),
 					}),
 				},
 			},
@@ -253,7 +312,11 @@ const certifyClaim = createRoute({
 adminAirsideCertification.openapi(certifyClaim, async (c) => {
 	const user = c.get("user");
 	const { id } = c.req.valid("param");
-	const { reviewNote, attested: reviewed } = c.req.valid("json");
+	const {
+		reviewNote,
+		attested: reviewed,
+		auditReportIds,
+	} = c.req.valid("json");
 	const issuedAt = new Date();
 	const certificateNumber = newCertificateNumber(issuedAt);
 	await db.transaction(async (tx) => {
@@ -283,6 +346,20 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 		if (changed.length > 0) {
 			throw new HTTPException(409, {
 				message: `The carrier changed its ${describeAttestedKeys(changed)} since you opened the review. Reload and review the new values.`,
+			});
+		}
+		const reports = await tx
+			.select({ id: tables.providerAuditReport.id })
+			.from(tables.providerAuditReport)
+			.where(eq(tables.providerAuditReport.providerClaimId, claim.id));
+		if (
+			auditReportIds &&
+			(reports.length !== auditReportIds.length ||
+				reports.some((report) => !auditReportIds.includes(report.id)))
+		) {
+			throw new HTTPException(409, {
+				message:
+					"The carrier changed its audit reports since you opened the review. Reload and review them again.",
 			});
 		}
 		await tx

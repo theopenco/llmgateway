@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	formatBytes,
 	formatChartValue,
 	formatCompactNumber,
 	formatNumber,
@@ -30,6 +31,15 @@ describe("number formatting", () => {
 		[999_999_999_999, "1T"],
 	])("formats %s as %s", (value, expected) => {
 		expect(formatCompactNumber(value)).toBe(expected);
+	});
+
+	it.each([
+		[0, "0 B"],
+		[1_023, "1023 B"],
+		[1_536, "1.5 KB"],
+		[10_000_000, "9.5 MB"],
+	])("formats %s bytes as %s", (value, expected) => {
+		expect(formatBytes(value)).toBe(expected);
 	});
 
 	it("formats chart ranges while preserving string labels", () => {

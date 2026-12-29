@@ -23,10 +23,15 @@ import {
 import { useApi } from "@/lib/fetch-client";
 import { cn } from "@/lib/utils";
 
+import {
+	AUDIT_REPORT_LABELS,
+	requiredAuditReport,
+} from "@llmgateway/shared/airside-audit-reports";
+
 export interface AirsideNotification {
 	id: string;
 	priority: "required" | "recommended";
-	kind: "profile" | "terms";
+	kind: "profile" | "report" | "terms";
 	title: string;
 	description: string;
 	href?: string;
@@ -76,6 +81,24 @@ export function useAirsideNotifications() {
 			}
 		}
 		for (const claim of claims) {
+			if (claim.auditReportsMissing.length > 0) {
+				const documents = claim.auditReportsMissing.flatMap((certification) => {
+					const kind = requiredAuditReport(certification, claim.profile);
+					return kind ? [AUDIT_REPORT_LABELS[kind]] : [];
+				});
+				items.push({
+					id: `reports:${claim.id}:${claim.auditReportsMissing.join(",")}`,
+					priority: "required",
+					kind: "report",
+					title: `Attach ${claim.providerName}'s ${joinList(documents)}`,
+					description:
+						"SOC 2 and ISO 27001 now need the auditor's document on file. Attach it in Brand & profile.",
+					href: brandHref(claim.providerId),
+					companyId: company.id,
+				});
+			}
+		}
+		for (const claim of claims) {
 			if (claim.profileRecommendedMissing.length > 0) {
 				const count = claim.profileRecommendedMissing.length;
 				items.push({
@@ -97,7 +120,7 @@ export function useAirsideNotifications() {
 			items,
 			required,
 			recommended,
-			brandCount: required.filter((item) => item.kind === "profile").length,
+			brandCount: required.filter((item) => item.kind !== "terms").length,
 		};
 	}, [company]);
 }
@@ -228,7 +251,11 @@ export function CarrierProfileBanner() {
 									variant="outline"
 									className="font-semibold"
 								>
-									<Link href={item.href}>Add profile links</Link>
+									<Link href={item.href}>
+										{item.kind === "report"
+											? "Attach report"
+											: "Add profile links"}
+									</Link>
 								</Button>
 							) : null}
 						</li>

@@ -1,0 +1,285 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "088830c8-e0f3-4bfa-aaf3-ee93876df2f5",
+  "prevIds": [
+    "1d187739-2d77-4923-8ed5-9aa830b50eb2",
+    "35c2089e-9333-4c0b-8742-cea6b71f371b"
+  ],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "provider_audit_report"
+      ],
+      "writes": [
+        "s|tbl|public.provider_audit_report",
+        "n|tbl|public.provider_audit_report",
+        "e|tbl|public.provider_audit_report",
+        "n|rel|public.provider_audit_report",
+        "n|type|public.provider_audit_report",
+        "n|rel|public.provider_audit_report_pkey",
+        "n|rel|public.provider_audit_report_claim_kind_unique"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "provider_audit_report"
+      ],
+      "writes": [
+        "s|fk|public.provider_audit_report.provider_audit_report_provider_claim_id_provider_claim_id_fkey",
+        "n|fk|public.provider_audit_report.provider_audit_report_provider_claim_id_provider_claim_id_fkey",
+        "e|fk|public.provider_audit_report.provider_audit_report_provider_claim_id_provider_claim_id_fkey",
+        "n|con|public.provider_audit_report.provider_audit_report_provider_claim_id_provider_claim_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.provider_audit_report",
+        "n|sch|public",
+        "n|tbl|public.provider_claim",
+        "n|sch|public",
+        "n|col|public.provider_audit_report.provider_claim_id",
+        "n|col|public.provider_claim.id",
+        "e|uniqueness|public.provider_claim.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "provider_audit_report"
+      ],
+      "writes": [
+        "s|fk|public.provider_audit_report.provider_audit_report_uploaded_by_user_id_fkey",
+        "n|fk|public.provider_audit_report.provider_audit_report_uploaded_by_user_id_fkey",
+        "e|fk|public.provider_audit_report.provider_audit_report_uploaded_by_user_id_fkey",
+        "n|con|public.provider_audit_report.provider_audit_report_uploaded_by_user_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.provider_audit_report",
+        "n|sch|public",
+        "n|tbl|public.user",
+        "n|sch|public",
+        "n|col|public.provider_audit_report.uploaded_by",
+        "n|col|public.user.id",
+        "e|uniqueness|public.user.id"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "provider_audit_report",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_audit_report",
+        "name": "id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_audit_report",
+        "name": "created_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_audit_report",
+        "name": "provider_claim_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_audit_report",
+        "name": "kind",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_audit_report",
+        "name": "file_name",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_audit_report",
+        "name": "size",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_audit_report",
+        "name": "content",
+        "type": "bytea",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_audit_report",
+        "name": "uploaded_by",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_audit_report",
+        "name": "provider_audit_report_provider_claim_id_provider_claim_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "provider_claim_id"
+        ],
+        "schemaTo": "public",
+        "tableTo": "provider_claim",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_audit_report",
+        "name": "provider_audit_report_uploaded_by_user_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "uploaded_by"
+        ],
+        "schemaTo": "public",
+        "tableTo": "user",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "SET NULL",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_audit_report",
+        "name": "provider_audit_report_pkey",
+        "columns": [
+          "id"
+        ],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_audit_report",
+        "name": "provider_audit_report_claim_kind_unique",
+        "nameExplicit": true,
+        "columns": [
+          "provider_claim_id",
+          "kind"
+        ],
+        "nullsNotDistinct": false,
+        "entityType": "uniques"
+      }
+    }
+  ]
+}
