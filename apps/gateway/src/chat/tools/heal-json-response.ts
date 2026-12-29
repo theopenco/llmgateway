@@ -51,11 +51,7 @@ function extractFromMarkdown(content: string): string | null {
  */
 function extractJsonFromMixedContent(content: string): string | null {
 	const first = content.search(/\S/);
-	// Recognize plausible roots, including the keys and quotes fixJsonSyntax repairs.
-	// An unclosed prose wrapper like `[Result: {"a":1}` is not an array.
-	const startsWithJson =
-		/^\s*\{\s*(?:["']|\w+\s*:)/.test(content) ||
-		/^\s*\[\s*(?:\{|\[|["'\d-]|true\b|false\b|null\b)/.test(content);
+
 	// Bound repeated scans of malformed input.
 	const MAX_START_POSITIONS = 50;
 	let attempts = 0;
@@ -67,7 +63,7 @@ function extractJsonFromMixedContent(content: string): string | null {
 		const extracted = extractBalancedJson(content, i);
 		if (!extracted) {
 			// Leave a truncated outer value intact for completion, not a nested fragment.
-			if (i === first && startsWithJson) {
+			if (i === first && hasJsonRootPrefix(content, i)) {
 				return null;
 			}
 			continue;
@@ -154,6 +150,35 @@ function findStringEnd(content: string, start: number, quote: string): number {
 		}
 	}
 	return -1;
+}
+
+function hasJsonRootPrefix(content: string, start: number): boolean {
+	const body = content.slice(start + 1).trimStart();
+	const object = content[start] === "{";
+	// Quoted keys and string elements may themselves contain brackets or commas.
+	if (body[0] === '"' || body[0] === "'") {
+		const end = findStringEnd(body, 0, body[0]);
+		const rest = body.slice(end).trimStart();
+		return end === -1 || !rest || rest.startsWith(object ? ":" : ",");
+	}
+	if (object) {
+		// fixJsonSyntax also accepts unquoted keys.
+		return /^\w+\s*:/.test(body);
+	}
+	if (body.startsWith("[") || body.startsWith("{")) {
+		return true;
+	}
+	// A primitive preceding another array element must be followed by a comma.
+	const comma = body.indexOf(",");
+	if (comma === -1) {
+		return false;
+	}
+	try {
+		JSON.parse(body.slice(0, comma));
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 function toDoubleQuoted(singleQuotedBody: string): string {

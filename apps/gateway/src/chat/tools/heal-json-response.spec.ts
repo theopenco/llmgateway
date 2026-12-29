@@ -77,14 +77,26 @@ describe("healJsonResponse", () => {
 			},
 		);
 
-		it.each(['[Result: {"a":1}]', '[Result: {"a":1}', ' {Result is {"a":1}'])(
-			"should extract JSON inside prose: %s",
-			(input) => {
-				const result = healJsonResponse(input);
-				expect(result.healingMethod).toBe("mixed_content_extraction");
-				expect(JSON.parse(result.content)).toEqual({ a: 1 });
-			},
-		);
+		it.each([
+			'[Result: {"a":1}]',
+			'[Result: {"a":1}',
+			' {Result is {"a":1}',
+			'[2026 report: {"a":1}',
+			'["label" says {"a":1}',
+			'{"note" says {"a":1}',
+		])("should extract JSON inside prose: %s", (input) => {
+			const result = healJsonResponse(input);
+			expect(result.healingMethod).toBe("mixed_content_extraction");
+			expect(JSON.parse(result.content)).toEqual({ a: 1 });
+		});
+
+		it("should consider the 50th candidate but not the 51st", () => {
+			const prefix = "[Note]".repeat(49);
+			expect(healJsonResponse(prefix + '{"ok":true}').content).toBe(
+				'{"ok":true}',
+			);
+			expect(healJsonResponse(prefix + '[Note]{"ok":true}').healed).toBe(false);
+		});
 
 		it("should extract JSON from surrounding text", () => {
 			const input =
@@ -282,6 +294,9 @@ describe("healJsonResponse", () => {
 
 		it.each([
 			{ input: '  [true, {"a":1}', expected: [true, { a: 1 }] },
+			{ input: '[-1.2e3, {"a":1}', expected: [-1200, { a: 1 }] },
+			{ input: '["x,y", {"a":1}', expected: ["x,y", { a: 1 }] },
+			{ input: '["{}"', expected: ["{}"] },
 			{ input: "[null, {a:1}", expected: [null, { a: 1 }] },
 			{ input: "{items: [1, 2]", expected: { items: [1, 2] } },
 		])("should preserve the outer value of $input", ({ input, expected }) => {
