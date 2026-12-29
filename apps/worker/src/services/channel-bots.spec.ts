@@ -64,6 +64,9 @@ test("sends questions, billing reads and generation only to the requested MCP to
 		"What is token usage?",
 		"What is the token usage?",
 		"What is the usage breakdown?",
+		"What are credits?",
+		"What is a credit balance?",
+		"How do I top up my remaining credit balance?",
 	];
 	for (const question of chatQuestions) {
 		await ask(question);
@@ -530,6 +533,13 @@ test.each([
 	"How many credits do I have left?",
 	"How much credit do we have remaining?",
 	"What’s my current credit balance?",
+	"What are my current credits?",
+	"What is my remaining credit balance?",
+	"What are our remaining credits?",
+	"What’s our available balance?",
+	"Show me my available credits, please.",
+	"How many credits do we have available?",
+	"What are my credits remaining?",
 ])("reads the balance without a chat charge for %s", async (input) => {
 	const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
 		Response.json({
@@ -567,6 +577,7 @@ test.each([
 		"2026-12-29",
 	],
 	["How much did I spend yesterday?", "2026-12-28", "2026-12-28"],
+	["How many credits have we spent this month?", "2026-12-01", "2026-12-29"],
 ])(
 	"reads scoped usage without a chat charge for %s",
 	async (input, from, to) => {
