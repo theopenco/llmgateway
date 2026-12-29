@@ -1,16 +1,19 @@
+import Link from "next/link";
+
 import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
 import { McpContent } from "@/components/mcp/mcp-content";
 
+const title = "MCP Server: Usage, Costs and Model Access";
+const description =
+	"Ask about LLM Gateway usage and costs. Generate text, images, audio and video from your MCP client, Slack or Discord.";
+const url = "https://llmgateway.io/mcp";
 export const metadata = {
-	title: "MCP Server — Usage, Costs & Model Access",
-	description:
-		"Connect your AI assistant to LLM Gateway. Track usage and costs, find your most-used models, providers and coding apps, and generate text or images.",
-	openGraph: {
-		title: "LLM Gateway MCP Server — Usage, Costs & Model Access",
-		description:
-			"Connect your AI assistant to LLM Gateway. Track usage and costs, find your most-used models, providers and coding apps, and generate text or images.",
-	},
+	title,
+	description,
+	alternates: { canonical: url },
+	openGraph: { title, description, url, type: "website" },
+	twitter: { card: "summary_large_image", title, description },
 };
 
 export default function McpPage() {
@@ -25,8 +28,16 @@ export default function McpPage() {
 						</h1>
 						<p className="text-lg text-muted-foreground leading-relaxed">
 							Ask your AI assistant about your usage, costs, and most-used
-							models, providers, and coding apps. Generate text and images
-							through the same MCP connection.
+							models, providers, and coding apps. Generate text, images, audio
+							and video. Use the same tools in{" "}
+							<Link className="underline" href="/integrations/slack">
+								Slack
+							</Link>{" "}
+							or{" "}
+							<Link className="underline" href="/integrations/discord">
+								Discord
+							</Link>
+							.
 						</p>
 					</div>
 					<McpContent />

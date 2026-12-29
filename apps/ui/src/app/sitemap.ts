@@ -423,10 +423,16 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 				]
 			: []),
 		{
-			url: `${baseUrl}/mcp`,
+			url: `${baseUrl}/integrations/slack`,
 			changeFrequency: "monthly",
 			priority: 0.7,
 		},
+		{
+			url: `${baseUrl}/integrations/discord`,
+			changeFrequency: "monthly",
+			priority: 0.7,
+		},
+		{ url: `${baseUrl}/mcp`, changeFrequency: "monthly", priority: 0.7 },
 		{
 			url: `${baseUrl}/agents`,
 			changeFrequency: "monthly",
