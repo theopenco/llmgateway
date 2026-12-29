@@ -89,7 +89,7 @@ export const AGENTS: AgentDefinition[] = [
 		label: "Picasso",
 		icon: Terminal,
 		sources: ["picasso"],
-		guideUrl: "/guides/picasso",
+		guideUrl: "https://picassohq.com",
 	},
 	{
 		id: "soulforge",
