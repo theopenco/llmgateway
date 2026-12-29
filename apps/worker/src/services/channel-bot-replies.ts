@@ -351,11 +351,12 @@ async function sendToSlack(id: string, job: AnsweredJob) {
 	const shared =
 		job.shared ??
 		(token &&
-			(await transfer(id, reply.platform, () =>
-				shareInSlack(token, job.actorId, file),
-			)));
+			(await transfer(id, reply.platform, async () => {
+				const sent = await shareInSlack(token, job.actorId, file);
+				await saveBotJob(id, { ...job, shared: sent });
+				return sent;
+			})));
 	if (shared) {
-		await saveBotJob(id, { ...job, shared });
 		await announceInSlack(reply, shared, file.title);
 		return true;
 	}

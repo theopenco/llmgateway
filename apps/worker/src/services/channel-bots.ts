@@ -644,10 +644,6 @@ async function checkVideo(
 	job: BotJob,
 	video: NonNullable<BotAnswer["video"]>,
 ): Promise<BotAnswer> {
-	const newest = await redisClient.get(videoWatchKey(job, video.id));
-	if (newest && newest !== id) {
-		return { result: "Video " + video.id + " will arrive in a newer reply." };
-	}
 	const link = await openLink(job);
 	if (typeof link === "string") {
 		return { result: link };
@@ -655,7 +651,10 @@ async function checkVideo(
 	const { text } = await mcp(link.token, job.reply.platform, "get-video", {
 		video_id: video.id,
 	});
-	return videoAnswer(text, video.title);
+	const newest = await redisClient.get(videoWatchKey(job, video.id));
+	return newest && newest !== id
+		? { result: "Video " + video.id + " will arrive in a newer reply." }
+		: videoAnswer(text, video.title);
 }
 
 async function nextVideoAnswer(
@@ -667,7 +666,15 @@ async function nextVideoAnswer(
 		return { result: job.result ?? "", file: job.file, shared: job.shared };
 	}
 	const { platform } = job.reply;
-	const overdue = Date.now() - job.queuedAt >= videoWindowMs[platform];
+	if (Date.now() - job.queuedAt >= videoWindowMs[platform]) {
+		const command =
+			platform === "discord"
+				? "Select /llmgateway and enter status "
+				: "Use /llmgateway status ";
+		return {
+			result: `This video is taking longer than usual. ${command}${video.id} to check it.`,
+		};
+	}
 	const answer = await checkVideo(id, job, video).catch(() => undefined);
 	if (answer && !answer.video) {
 		return answer;
@@ -681,15 +688,7 @@ async function nextVideoAnswer(
 	if (finishedAt !== video.finishedAt) {
 		await saveBotJob(id, { ...job, video: { ...video, finishedAt } });
 	}
-	const command =
-		platform === "discord"
-			? "Select /llmgateway and enter status "
-			: "Use /llmgateway status ";
-	return overdue
-		? {
-				result: `This video is taking longer than usual. ${command}${video.id} to check it.`,
-			}
-		: undefined;
+	return undefined;
 }
 
 export async function deliverBotVideo() {

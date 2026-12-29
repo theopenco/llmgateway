@@ -560,15 +560,16 @@ test("sends a video once when its status was requested again", async () => {
 	vi.useFakeTimers({ toFake: ["Date"] });
 	mockClip();
 	const queue = await connect(discordReply);
-	const states = [() => video("in_progress"), readyVideo];
+	let ready = false;
 	const { sent } = network({
 		"generate-video": () => video("queued"),
-		"get-video": () => states.shift()!(),
+		"get-video": () => (ready ? readyVideo() : video("in_progress")),
 	});
 	await queue("video Waves");
 	await consumeBotCommand("media");
 	await queue("status job1", { ...discordReply, token: "newer" });
 	await consumeBotCommand("media");
+	ready = true;
 	expect(await nextCheck()).toBe(true);
 	expect(await deliverBotVideo()).toBe(true);
 	expect(await deliverBotVideo()).toBe(false);
