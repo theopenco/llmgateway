@@ -77,11 +77,14 @@ describe("healJsonResponse", () => {
 			},
 		);
 
-		it("should extract JSON inside bracketed prose", () => {
-			const result = healJsonResponse('[Result: {"a":1}]');
-			expect(result.healingMethod).toBe("mixed_content_extraction");
-			expect(JSON.parse(result.content)).toEqual({ a: 1 });
-		});
+		it.each(['[Result: {"a":1}]', '[Result: {"a":1}', ' {Result is {"a":1}'])(
+			"should extract JSON inside prose: %s",
+			(input) => {
+				const result = healJsonResponse(input);
+				expect(result.healingMethod).toBe("mixed_content_extraction");
+				expect(JSON.parse(result.content)).toEqual({ a: 1 });
+			},
+		);
 
 		it("should extract JSON from surrounding text", () => {
 			const input =
@@ -275,6 +278,16 @@ describe("healJsonResponse", () => {
 				user: { name: "a" },
 				items: [1, 2],
 			});
+		});
+
+		it.each([
+			{ input: '  [true, {"a":1}', expected: [true, { a: 1 }] },
+			{ input: "[null, {a:1}", expected: [null, { a: 1 }] },
+			{ input: "{items: [1, 2]", expected: { items: [1, 2] } },
+		])("should preserve the outer value of $input", ({ input, expected }) => {
+			const result = healJsonResponse(input);
+			expect(result.healingMethod).toBe("truncation_completion");
+			expect(JSON.parse(result.content)).toEqual(expected);
 		});
 
 		it("should complete a truncated array of objects", () => {

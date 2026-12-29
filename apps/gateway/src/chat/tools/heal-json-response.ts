@@ -51,6 +51,11 @@ function extractFromMarkdown(content: string): string | null {
  */
 function extractJsonFromMixedContent(content: string): string | null {
 	const first = content.search(/\S/);
+	// Recognize plausible roots, including the keys and quotes fixJsonSyntax repairs.
+	// An unclosed prose wrapper like `[Result: {"a":1}` is not an array.
+	const startsWithJson =
+		/^\s*\{\s*(?:["']|\w+\s*:)/.test(content) ||
+		/^\s*\[\s*(?:\{|\[|["'\d-]|true\b|false\b|null\b)/.test(content);
 	// Bound repeated scans of malformed input.
 	const MAX_START_POSITIONS = 50;
 	let attempts = 0;
@@ -62,7 +67,7 @@ function extractJsonFromMixedContent(content: string): string | null {
 		const extracted = extractBalancedJson(content, i);
 		if (!extracted) {
 			// Leave a truncated outer value intact for completion, not a nested fragment.
-			if (i === first) {
+			if (i === first && startsWithJson) {
 				return null;
 			}
 			continue;
