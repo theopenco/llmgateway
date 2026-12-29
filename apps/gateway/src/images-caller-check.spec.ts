@@ -234,10 +234,16 @@ describe("image edits check the caller before loading input images", () => {
 				const model = "gpt-image-2";
 				const parseResult = parseModelInput(model);
 				const info = resolveModelInfo(parseResult.requestedModel, undefined);
-				const listing = resolveModelInfo(
-					"gemini-3-pro-image",
-					"google-ai-studio",
-				).activeProviders.find((p) => p.providerId === "google-ai-studio")!;
+				// Bare requests require a listing serving the model's full context window.
+				const listing = {
+					...resolveModelInfo(
+						"gemini-3-pro-image",
+						"google-ai-studio",
+					).activeProviders.find((p) => p.providerId === "google-ai-studio")!,
+					contextSize: Math.max(
+						...info.activeProviders.map((p) => p.contextSize ?? 0),
+					),
+				};
 				expect(
 					info.activeProviders.some((p) => p.providerId === listing.providerId),
 				).toBe(false);
