@@ -83,6 +83,8 @@ describe("healJsonResponse", () => {
 			'{Result: here is {"a":1}',
 			'{"label": prose before {"a":1}',
 			'[true, here is {"a":1}',
+			'[2026, report: {"a":1}',
+			'["Note", report: {"a":1}',
 			'[{not JSON} then {"a":1}',
 			' {Result is {"a":1}',
 			'[2026 report: {"a":1}',
@@ -307,6 +309,35 @@ describe("healJsonResponse", () => {
 			const result = healJsonResponse(input);
 			expect(result.healingMethod).toBe("truncation_completion");
 			expect(JSON.parse(result.content)).toEqual(expected);
+		});
+
+		it.each([
+			'{"user":{"name":"a"},"items":',
+			'{"user":{"name":"a"},"items":[1,2],"n',
+			'{"user":{"name":"a"},"ok":tru',
+			'{"user":{"name":"a"},"ok":}',
+			'[{"id":1},{"id":',
+		])("should leave an unrecoverable root intact: %s", (input) => {
+			expect(healJsonResponse(input)).toEqual({
+				healed: false,
+				content: input,
+				originalContent: input,
+			});
+		});
+
+		it("should keep all array elements when cut after a comma", () => {
+			const result = healJsonResponse('[{"id":1},{"id":2},');
+			expect(result.healingMethod).toBe("truncation_completion");
+			expect(JSON.parse(result.content)).toEqual([{ id: 1 }, { id: 2 }]);
+		});
+
+		it("should repair a closed root before extracting any child", () => {
+			const result = healJsonResponse('{"user":{"name":"a"},"items":[1,2],}');
+			expect(result.healingMethod).toBe("syntax_fix");
+			expect(JSON.parse(result.content)).toEqual({
+				user: { name: "a" },
+				items: [1, 2],
+			});
 		});
 
 		it("should complete a truncated array of objects", () => {

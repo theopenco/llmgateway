@@ -45,6 +45,15 @@ function extractFromMarkdown(content: string): string | null {
 	return null;
 }
 
+function isValidJson(value: string): boolean {
+	try {
+		JSON.parse(value);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Attempts to extract JSON from mixed content (text before/after JSON)
  * Uses proper bracket matching that respects string boundaries
@@ -57,38 +66,39 @@ function extractJsonFromMixedContent(
 	// Bound repeated scans of malformed input, including a failed root attempt.
 	const MAX_START_POSITIONS = 50;
 	let attempts = 0;
-	let triedRoot = false;
+	let rootEnd = -1;
 	for (let i = 0; i < content.length && attempts < MAX_START_POSITIONS; i++) {
 		if (content[i] !== "{" && content[i] !== "[") {
 			continue;
 		}
 		attempts++;
 		const extracted = extractBalancedJson(content, i);
-		if (!extracted) {
-			// Only prefer a truncated root if it repairs to a complete JSON value.
-			// Otherwise the opener may be prose surrounding a valid answer.
-			if (i === first) {
-				triedRoot = true;
-				const repaired = repairJsonValue(content, originalContent);
-				if (repaired) {
-					return repaired;
+		if (extracted && isValidJson(extracted)) {
+			if (i < rootEnd) {
+				// Check only the first valid candidate inside a failed root. If closing
+				// the prefix through it works, it belongs to the root, not to prose.
+				// Never return the prefix: it omits the rest of the original reply.
+				const prefix = content.slice(first, i + extracted.length);
+				if (isValidJson(completeTruncatedJson(fixJsonSyntax(prefix)))) {
+					return null;
 				}
 			}
-			continue;
-		}
-		try {
-			JSON.parse(extracted);
 			return {
 				healed: true,
 				content: extracted,
 				originalContent,
 				healingMethod: "mixed_content_extraction",
 			};
-		} catch {
-			// Balanced prose can contain the answer or precede it. Keep scanning.
+		}
+		if (i === first) {
+			rootEnd = extracted ? i + extracted.length : content.length;
+			const repaired = repairJsonValue(extracted ?? content, originalContent);
+			if (repaired) {
+				return repaired;
+			}
 		}
 	}
-	return triedRoot ? null : repairJsonValue(content, originalContent);
+	return rootEnd === -1 ? repairJsonValue(content, originalContent) : null;
 }
 
 /**
@@ -245,7 +255,7 @@ function fixJsonSyntax(content: string): string {
 /**
  * Attempts to complete truncated JSON by adding missing closing brackets
  */
-function completeTruncatedJson(content: string): string | null {
+function completeTruncatedJson(content: string): string {
 	let completed = content.trim();
 
 	// Track unclosed structures with a string-aware scan. A naive bracket count
@@ -289,6 +299,9 @@ function completeTruncatedJson(content: string): string | null {
 	// If we're in an unclosed string, close it
 	if (inString) {
 		completed += '"';
+	} else if (stack.length && completed.endsWith(",")) {
+		// The cut followed a complete element, before the next one started.
+		completed = completed.slice(0, -1);
 	}
 
 	// Close any remaining brackets in reverse order
@@ -304,34 +317,24 @@ function repairJsonValue(
 	originalContent: string,
 ): HealingResult | null {
 	const fixed = fixJsonSyntax(content);
-	if (fixed !== content) {
-		try {
-			JSON.parse(fixed);
-			return {
-				healed: true,
-				content: fixed,
-				originalContent,
-				healingMethod: "syntax_fix",
-			};
-		} catch {
-			// The syntax may be repaired but the value still truncated.
-		}
-	}
-	const completed = completeTruncatedJson(fixed);
-	if (!completed || completed === fixed) {
-		return null;
-	}
-	try {
-		JSON.parse(completed);
+	if (fixed !== content && isValidJson(fixed)) {
 		return {
 			healed: true,
-			content: completed,
+			content: fixed,
 			originalContent,
-			healingMethod: "truncation_completion",
+			healingMethod: "syntax_fix",
 		};
-	} catch {
+	}
+	const completed = completeTruncatedJson(fixed);
+	if (completed === fixed || !isValidJson(completed)) {
 		return null;
 	}
+	return {
+		healed: true,
+		content: completed,
+		originalContent,
+		healingMethod: "truncation_completion",
+	};
 }
 
 /**
