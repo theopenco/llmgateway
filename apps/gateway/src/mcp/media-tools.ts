@@ -1,9 +1,13 @@
+import { randomUUID } from "node:crypto";
+
 import { z } from "zod";
 
+import { db } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 import { getMcpGatewayUrl } from "./request-url.js";
 
+import type { ApiKey } from "@llmgateway/db";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
@@ -44,24 +48,33 @@ export function registerMediaTools(
 	server: McpServer,
 	headers: Record<string, string>,
 	assertGenerationAllowed: () => Promise<void>,
+	key: Pick<ApiKey, "id" | "projectId">,
 ) {
 	async function request(path: string, body?: object): Promise<CallToolResult> {
+		let recovery: string | undefined;
 		try {
 			if (body) {
 				await assertGenerationAllowed();
 			}
-			const response = await fetch(`${getMcpGatewayUrl()}/v1/${path}`, {
+			const url = getMcpGatewayUrl() + "/v1/" + path;
+			if (path === "videos" && body) {
+				recovery = "mcp-video-" + randomUUID();
+			}
+			const response = await fetch(url, {
 				method: body ? "POST" : "GET",
-				headers,
+				headers: recovery ? { ...headers, "x-request-id": recovery } : headers,
 				body: body ? JSON.stringify(body) : undefined,
 				redirect: "error",
 				signal: AbortSignal.timeout(115_000),
 			});
 			if (!response.ok) {
-				const error =
-					response.status === 400 || response.status === 422
-						? await response.json().catch(() => null)
-						: null;
+				if (recovery && (response.status >= 500 || response.status === 408)) {
+					await response.body?.cancel();
+					throw new Error("Video submission unconfirmed");
+				}
+				const error = [400, 402, 403, 422, 429].includes(response.status)
+					? await response.json().catch(() => null)
+					: null;
 				const message = error?.error?.message ?? error?.message;
 				if (typeof message === "string") {
 					return {
@@ -115,6 +128,9 @@ export function registerMediaTools(
 				expires_at,
 				error,
 			} = await response.json();
+			if (recovery && !id) {
+				throw new Error("Missing video job ID");
+			}
 			return {
 				content: [
 					{
@@ -131,8 +147,9 @@ export function registerMediaTools(
 					},
 				],
 			};
-		} catch {
+		} catch (error) {
 			logger.warn("MCP media request failed", {
+				type: error instanceof Error ? error.name : "unknown",
 				operation: body ? path : "videos/status",
 			});
 			return {
@@ -140,7 +157,11 @@ export function registerMediaTools(
 				content: [
 					{
 						type: "text",
-						text: "Could not complete the media request. Check your key, limits and job status.",
+						text: recovery
+							? "Video submission outcome unknown. A job may exist and may be billed. Do not resubmit. Use get-video with video_id " +
+								recovery +
+								" within 24 hours."
+							: "Could not complete the media request. Check your key, limits and job status.",
 					},
 				],
 			};
@@ -172,6 +193,32 @@ export function registerMediaTools(
 			inputSchema: job,
 			annotations: { readOnlyHint: true, idempotentHint: true },
 		},
-		async ({ video_id }) => await request("videos/" + video_id),
+		async ({ video_id }) => {
+			if (!/^mcp-video-[a-f0-9-]{36}$/.test(video_id)) {
+				return await request("videos/" + video_id);
+			}
+			const createdAt = new Date(Date.now() - 86_400_000);
+			const saved = await db.query.videoJob.findFirst({
+				columns: { id: true },
+				where: {
+					apiKeyId: key.id,
+					projectId: key.projectId,
+					requestId: video_id,
+					createdAt: { gte: createdAt },
+				},
+			});
+			if (!saved) {
+				return {
+					isError: true,
+					content: [
+						{
+							type: "text" as const,
+							text: "No job found for this key yet. Check again with the recovery ID. Do not resubmit blindly.",
+						},
+					],
+				};
+			}
+			return await request("videos/" + saved.id);
+		},
 	);
 }

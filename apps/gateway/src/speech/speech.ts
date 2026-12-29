@@ -2067,13 +2067,15 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			// requested format. ElevenLabs bills by input characters, matching the
 			// binary (non-SSE) OpenAI path below.
 			if (isEncodedPassthrough) {
+				const upstreamType = upstreamResponse.headers.get("content-type");
+				const generic =
+					upstreamType?.split(";")[0].trim().toLowerCase() ===
+					"application/octet-stream";
 				const contentType = clientSse
 					? "text/event-stream"
-					: useSse
+					: useSse || generic || !upstreamType
 						? (OPENAI_CONTENT_TYPES[responseFormat] ?? "audio/mpeg")
-						: (upstreamResponse.headers.get("content-type") ??
-							OPENAI_CONTENT_TYPES[responseFormat] ??
-							"audio/mpeg");
+						: upstreamType;
 				streamingResponse = true;
 				const passthroughCosts = (
 					billable: boolean,
