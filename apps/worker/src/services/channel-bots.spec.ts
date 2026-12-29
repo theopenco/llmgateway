@@ -60,9 +60,10 @@ test("sends questions, billing reads and generation only to the requested MCP to
 	]);
 	await ask("Use simple words to explain caches");
 	await ask("How many tokens fit in a model's context?");
-	expect(calls.slice(-2).map((c) => c.name)).toEqual(["chat", "chat"]);
+	await ask("What is token usage?");
+	expect(calls.slice(-3).map((c) => c.name)).toEqual(["chat", "chat", "chat"]);
 	expect(calls[5].arguments.model).not.toBe("simple");
-	expect(fetcher).toHaveBeenCalledTimes(7);
+	expect(fetcher).toHaveBeenCalledTimes(8);
 });
 
 test.each([
