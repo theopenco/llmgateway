@@ -296,12 +296,7 @@ export function accountTagChanges(data: FormData, saved?: string[]) {
 		typeof text === "string" &&
 		text !== otherTags(saved).join(", ")
 	) {
-		changes.customTags = otherTags(
-			text
-				.split(",")
-				.map((t) => t.trim().toLowerCase())
-				.filter(Boolean),
-		);
+		changes.customTags = parseCustomTags(text);
 	}
 	return changes;
 }
@@ -340,4 +335,20 @@ export function AccountTypeField({
 			</span>
 		</label>
 	);
+}
+
+function parseCustomTags(text: string) {
+	return text
+		.split(",")
+		.map((tag) => tag.trim().toLowerCase())
+		.filter(Boolean);
+}
+
+export function customTagError(text: string) {
+	const tags = parseCustomTags(text);
+	const reserved = ACCOUNT_TYPES.filter(({ value }) => tags.includes(value));
+	if (!reserved.length) {
+		return "";
+	}
+	return `Remove ${reserved.map(({ value }) => value).join(" and ")} from Tags. Choose ${reserved.length === 1 ? reserved[0]!.label : "Both"} under Account type.`;
 }
