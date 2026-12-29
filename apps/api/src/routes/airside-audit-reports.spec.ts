@@ -152,7 +152,7 @@ describe("audit reports behind carrier certifications", () => {
 		const content = pdf("Type II");
 		const claim = await saved({
 			soc2: 2,
-			auditReports: { soc2: attach(content, "SOC 2 (näïve) – it's.pdf") },
+			auditReports: { soc2_type2: attach(content, "SOC 2 (näïve) – it's.pdf") },
 		});
 		expect(claim.profile.soc2).toBe(2);
 		expect(claim.auditReports).toEqual([
@@ -192,18 +192,29 @@ describe("audit reports behind carrier certifications", () => {
 	});
 
 	it("needs the report of the type that is stated", async () => {
-		await saved({ soc2: 1, auditReports: { soc2: attach(pdf("Type I")) } });
+		await saved({
+			soc2: 1,
+			auditReports: { soc2_type1: attach(pdf("Type I")) },
+		});
 		expect(await refusal({ soc2: 2 })).toMatchObject({
 			status: 400,
 			message: expect.stringContaining("SOC 2 Type II report"),
 		});
+		expect(
+			(
+				await refusal({
+					soc2: 2,
+					auditReports: { soc2_type1: attach(pdf("Type I")) },
+				})
+			).status,
+		).toBe(409);
 		expect((await listed()).auditReports).toMatchObject([
 			{ kind: "soc2_type1" },
 		]);
 
 		const upgraded = await saved({
 			soc2: 2,
-			auditReports: { soc2: attach(pdf("Type II")) },
+			auditReports: { soc2_type2: attach(pdf("Type II")) },
 		});
 		expect(upgraded.auditReports).toMatchObject([{ kind: "soc2_type2" }]);
 	});
@@ -213,7 +224,7 @@ describe("audit reports behind carrier certifications", () => {
 			await refusal({
 				soc2: 2,
 				iso27001: true,
-				auditReports: { soc2: attach(pdf("Type II")) },
+				auditReports: { soc2_type2: attach(pdf("Type II")) },
 			}),
 		).toMatchObject({
 			status: 400,
@@ -255,7 +266,7 @@ describe("audit reports behind carrier certifications", () => {
 			soc2: 2,
 			iso27001: true,
 			auditReports: {
-				soc2: attach(pdf("Type II")),
+				soc2_type2: attach(pdf("Type II")),
 				iso27001: attach(pdf("ISO")),
 			},
 		});
@@ -273,7 +284,7 @@ describe("audit reports behind carrier certifications", () => {
 		for (let round = 0; round < 5; round++) {
 			await saved({
 				soc2: 2,
-				auditReports: { soc2: attach(pdf("Type II")) },
+				auditReports: { soc2_type2: attach(pdf("Type II")) },
 			});
 			const [withdrawn] = await Promise.all([
 				save({ soc2: 0 }),
@@ -288,22 +299,31 @@ describe("audit reports behind carrier certifications", () => {
 		}
 	});
 
-	it("does not keep a report for a certification that is not stated", async () => {
-		expect(
-			await refusal({ auditReports: { soc2: attach(pdf("Type II")) } }),
-		).toEqual({
-			status: 400,
-			message: "Set SOC 2 to Type I or Type II to attach its report.",
-		});
+	it("refuses a report for a certification the profile does not state", async () => {
 		expect(
 			await refusal({
 				iso27001: false,
 				auditReports: { iso27001: attach(pdf("ISO")) },
 			}),
 		).toEqual({
-			status: 400,
-			message: "Set ISO 27001 to Yes to attach its certificate.",
+			status: 409,
+			message:
+				"Your profile does not state the certification your ISO 27001 certificate proves. Reload the page and attach it again.",
 		});
+
+		// Renewed in a tab opened before a teammate moved to Type II.
+		const { auditReports } = await saved({
+			soc2: 2,
+			auditReports: { soc2_type2: attach(pdf("Type II")) },
+		});
+		expect(
+			(
+				await refusal({
+					auditReports: { soc2_type1: attach(pdf("Type I, renewed")) },
+				})
+			).status,
+		).toBe(409);
+		expect((await listed()).auditReports).toEqual(auditReports);
 	});
 
 	it.each([
@@ -332,32 +352,36 @@ describe("audit reports behind carrier certifications", () => {
 			auditReports: { iso27001: padded(10_000_000) },
 		});
 		expect(claim.auditReports[0].size).toBe(10_000_000);
+		const tooLarge = { status: 413, message: "A report can be up to 10 MB." };
+		expect(
+			await refusal({ auditReports: { iso27001: padded(10_000_001) } }),
+		).toEqual(tooLarge);
 		expect(
 			(await save({ auditReports: { iso27001: padded(10_000_003) } })).status,
 		).toBe(400);
 		expect(
 			await refusal({
 				auditReports: {
-					soc2: padded(11_000_000),
+					soc2_type2: padded(11_000_000),
 					iso27001: padded(11_000_000),
 				},
 			}),
-		).toEqual({ status: 413, message: "A report can be up to 10 MB." });
+		).toEqual(tooLarge);
 	});
 
 	it("flags certifications stated before reports were required, without blocking edits", async () => {
 		await setClaim({ soc2: 2, iso27001: true });
 		expect(await listed()).toMatchObject({
 			auditReports: [],
-			auditReportsMissing: ["soc2", "iso27001"],
+			auditReportsMissing: ["soc2_type2", "iso27001"],
 		});
 		const edited = await saved({ statusPageUrl: "https://status.example" });
 		expect(edited).toMatchObject({
 			profile: { soc2: 2, iso27001: true },
-			auditReportsMissing: ["soc2", "iso27001"],
+			auditReportsMissing: ["soc2_type2", "iso27001"],
 		});
 		const attached = await saved({
-			auditReports: { soc2: attach(pdf("Type II")) },
+			auditReports: { soc2_type2: attach(pdf("Type II")) },
 		});
 		expect(attached).toMatchObject({
 			auditReports: [{ kind: "soc2_type2" }],
@@ -372,7 +396,7 @@ describe("audit reports behind carrier certifications", () => {
 			auditReportsMissing: [],
 		});
 		const attached = await saved({
-			auditReports: { soc2: attach(pdf("Type II")) },
+			auditReports: { soc2_type2: attach(pdf("Type II")) },
 		});
 		expect(attached.auditReports).toMatchObject([{ kind: "soc2_type2" }]);
 
@@ -424,7 +448,7 @@ describe("audit reports behind carrier certifications", () => {
 	it("shows a report to nobody outside the crew and full-access admins", async () => {
 		const { auditReports } = await saved({
 			soc2: 2,
-			auditReports: { soc2: attach(pdf("Type II"), "type-2.pdf") },
+			auditReports: { soc2_type2: attach(pdf("Type II"), "type-2.pdf") },
 		});
 		const crewPath = `/airside/claims/${CLAIM_ID}/audit-reports/${auditReports[0].id}`;
 		const adminPath = `/admin/airside/audit-reports/${auditReports[0].id}`;
@@ -489,9 +513,16 @@ describe("audit reports behind carrier certifications", () => {
 				{
 					id: CLAIM_ID,
 					auditReports: [{ kind: "iso27001", fileName: "iso.pdf" }],
+					auditReportsMissing: [],
 				},
 			],
 		});
 		expect(text).not.toContain("content");
+
+		await db.delete(tables.providerAuditReport);
+		const overdue = await get("/admin/airside/claims?status=pending");
+		expect(await overdue.json()).toMatchObject({
+			claims: [{ auditReports: [], auditReportsMissing: ["iso27001"] }],
+		});
 	});
 });

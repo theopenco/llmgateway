@@ -216,7 +216,7 @@ describe("Airworthy certification", () => {
 		const [report] = (await adminCarrier())!.auditReports;
 		await fileReport("report-2026");
 
-		for (const opened of [[report.id], []]) {
+		for (const opened of [[report.id], [], undefined]) {
 			const response = await certify(REVIEWED, opened);
 			expect(response.status).toBe(409);
 			expect(((await response.json()) as { message: string }).message).toBe(

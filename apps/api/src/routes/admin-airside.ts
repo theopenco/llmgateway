@@ -7,6 +7,8 @@ import { z } from "zod";
 import {
 	adminAuditReportsByClaim,
 	adminAuditReportSchema,
+	auditReportKindSchema,
+	missingAuditReports,
 } from "@/lib/airside-audit-reports.js";
 import {
 	ICON_MAX_BYTES,
@@ -862,8 +864,10 @@ const adminClaimSchema = z.object({
 	// replacement awaiting approval here.
 	providerKey: carrierKeySchema.nullable(),
 	pendingProviderKey: carrierKeySchema.nullable(),
-	// The auditor's documents behind the certifications the carrier states.
+	// The auditor's documents behind the certifications the carrier states, and
+	// the ones missing.
 	auditReports: z.array(adminAuditReportSchema),
+	auditReportsMissing: z.array(auditReportKindSchema),
 	company: z.object({
 		id: z.string(),
 		name: z.string(),
@@ -962,6 +966,10 @@ async function serializeAdminClaims(rows: ClaimWithRelations[]) {
 		providerKey: keySummary(row.providerKeyId),
 		pendingProviderKey: keySummary(row.pendingProviderKeyId),
 		auditReports: auditReports.get(row.id) ?? [],
+		auditReportsMissing: missingAuditReports(
+			row,
+			auditReports.get(row.id) ?? [],
+		),
 		company: {
 			id: row.providerCompany.id,
 			name: row.providerCompany.name,

@@ -884,7 +884,7 @@ describe("airside provider portal", () => {
 			soc2: 1,
 			iso27001: false,
 			auditReports: {
-				soc2: {
+				soc2_type1: {
 					fileName: "type-1.pdf",
 					contentBase64: buildPdf([["Type I"]]).toString("base64"),
 				},

@@ -6,9 +6,9 @@ import {
 	type AdminAuditReport,
 	adminAuditReportsByClaim,
 	adminAuditReportSchema,
-	auditedCertificationSchema,
+	auditReportKindSchema,
 	auditReportResponse,
-	unprovenCertifications,
+	missingAuditReports,
 } from "@/lib/airside-audit-reports.js";
 import {
 	attestedFromProfile,
@@ -79,10 +79,10 @@ const certificationCandidateSchema = z.object({
 	logoUrl: z.string().nullable(),
 	iconUrl: z.string().nullable(),
 	profile: carrierProfileSchema,
-	// The auditor's documents the carrier attached to its SOC 2 and ISO 27001
-	// claims, and the ones it states without any.
+	// The auditor's documents behind the SOC 2 and ISO 27001 claims, and the
+	// ones missing behind what the carrier states itself.
 	auditReports: z.array(adminAuditReportSchema),
-	auditReportsMissing: z.array(auditedCertificationSchema),
+	auditReportsMissing: z.array(auditReportKindSchema),
 	missingKeys: z.array(attestedKeySchema),
 	certification: adminCertificationSchema.nullable(),
 	history: z.array(adminCertificationSchema),
@@ -164,7 +164,7 @@ async function serializeCandidate(
 		iconUrl: claim.iconUrl,
 		profile,
 		auditReports,
-		auditReportsMissing: unprovenCertifications(claim, auditReports),
+		auditReportsMissing: missingAuditReports(claim, auditReports),
 		missingKeys: missingAttestedKeys(profile),
 		certification: active
 			? serializeCertification(active, claim, emails)
@@ -288,9 +288,9 @@ const certifyClaim = createRoute({
 						attested: attestedProfileSchema.extend({
 							hipaa: z.boolean().nullable().optional(),
 						}),
-						// The audit reports on file when the review was opened. Issuing
-						// fails if the carrier attached, replaced or withdrew one since.
-						auditReportIds: z.array(z.string()).optional(),
+						// The audit reports the reviewer had on screen. Issuing fails if
+						// others are on file, so a page that shows none sends none.
+						auditReportIds: z.array(z.string()).default([]),
 					}),
 				},
 			},
@@ -353,9 +353,8 @@ adminAirsideCertification.openapi(certifyClaim, async (c) => {
 			.from(tables.providerAuditReport)
 			.where(eq(tables.providerAuditReport.providerClaimId, claim.id));
 		if (
-			auditReportIds &&
-			(reports.length !== auditReportIds.length ||
-				reports.some((report) => !auditReportIds.includes(report.id)))
+			reports.length !== auditReportIds.length ||
+			reports.some((report) => !auditReportIds.includes(report.id))
 		) {
 			throw new HTTPException(409, {
 				message:

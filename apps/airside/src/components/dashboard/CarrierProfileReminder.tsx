@@ -23,10 +23,7 @@ import {
 import { useApi } from "@/lib/fetch-client";
 import { cn } from "@/lib/utils";
 
-import {
-	AUDIT_REPORT_LABELS,
-	requiredAuditReport,
-} from "@llmgateway/shared/airside-audit-reports";
+import { AUDIT_REPORT_LABELS } from "@llmgateway/shared/airside-audit-reports";
 
 export interface AirsideNotification {
 	id: string;
@@ -82,10 +79,9 @@ export function useAirsideNotifications() {
 		}
 		for (const claim of claims) {
 			if (claim.auditReportsMissing.length > 0) {
-				const documents = claim.auditReportsMissing.flatMap((certification) => {
-					const kind = requiredAuditReport(certification, claim.profile);
-					return kind ? [AUDIT_REPORT_LABELS[kind]] : [];
-				});
+				const documents = claim.auditReportsMissing.map(
+					(kind) => AUDIT_REPORT_LABELS[kind],
+				);
 				items.push({
 					id: `reports:${claim.id}:${claim.auditReportsMissing.join(",")}`,
 					priority: "required",

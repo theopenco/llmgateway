@@ -2,21 +2,11 @@ import { HTTPException } from "hono/http-exception";
 import { getDocumentProxy } from "unpdf";
 import { z } from "zod";
 
-import {
-	and,
-	db,
-	desc,
-	eq,
-	inArray,
-	notInArray,
-	tables,
-	type cdb,
-} from "@llmgateway/db";
+import { and, db, desc, eq, inArray, tables } from "@llmgateway/db";
 import {
 	AUDIT_REPORT_KINDS,
 	AUDIT_REPORT_LABELS,
 	AUDITED_CERTIFICATIONS,
-	type AuditedCertification,
 	type AuditReportKind,
 	MAX_AUDIT_REPORT_BYTES,
 	MAX_AUDIT_REPORT_SIZE_LABEL,
@@ -27,7 +17,7 @@ import { hasPdfHeader } from "./file-extract.js";
 
 import type { Context } from "hono";
 
-type CacheTransaction = Parameters<Parameters<typeof cdb.transaction>[0]>[0];
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type AuditReportRow = typeof tables.providerAuditReport.$inferSelect;
 type StatedCertifications = Parameters<typeof requiredAuditReport>[1];
 
@@ -59,17 +49,20 @@ const auditReportUploadSchema = z.object({
 		.max(MAX_AUDIT_REPORT_BASE64_CHARS, AUDIT_REPORT_TOO_LARGE),
 });
 
-/** PDFs attached to a profile save, by the certification each one proves. */
-export const auditReportUploadsSchema = z.object({
-	soc2: auditReportUploadSchema.optional(),
-	iso27001: auditReportUploadSchema.optional(),
-});
+/** PDFs attached to a profile save, by the statement each one proves. */
+export const auditReportUploadsSchema = z
+	.object({
+		soc2_type1: auditReportUploadSchema,
+		soc2_type2: auditReportUploadSchema,
+		iso27001: auditReportUploadSchema,
+	})
+	.partial();
 
-export const auditedCertificationSchema = z.enum(AUDITED_CERTIFICATIONS);
+export const auditReportKindSchema = z.enum(AUDIT_REPORT_KINDS);
 
 export const auditReportSchema = z.object({
 	id: z.string(),
-	kind: z.enum(AUDIT_REPORT_KINDS),
+	kind: auditReportKindSchema,
 	fileName: z.string(),
 	size: z.number(),
 	uploadedAt: z.string(),
@@ -128,53 +121,66 @@ export async function adminAuditReportsByClaim(
 	return byClaim;
 }
 
-/**
- * Certifications the carrier states itself without the matching report on
- * file. Only claims saved before reports were required can have any.
- */
-export function unprovenCertifications(
-	declared: StatedCertifications,
-	reports: readonly { kind: AuditReportKind }[],
-): AuditedCertification[] {
-	return AUDITED_CERTIFICATIONS.filter((certification) => {
-		const kind = requiredAuditReport(certification, declared);
-		return kind !== null && !reports.some((report) => report.kind === kind);
-	});
+function requiredReports(profile: StatedCertifications): AuditReportKind[] {
+	return AUDITED_CERTIFICATIONS.flatMap(
+		(certification) => requiredAuditReport(certification, profile) ?? [],
+	);
 }
 
-const UNSTATED_MESSAGES: Record<AuditedCertification, string> = {
-	soc2: "Set SOC 2 to Type I or Type II to attach its report.",
-	iso27001: "Set ISO 27001 to Yes to attach its certificate.",
-};
+/**
+ * Reports missing behind what the carrier states itself. Only claims saved
+ * before reports were required can miss any.
+ */
+export function missingAuditReports(
+	declared: StatedCertifications,
+	reports: readonly { kind: AuditReportKind }[],
+): AuditReportKind[] {
+	return requiredReports(declared).filter(
+		(kind) => !reports.some((report) => report.kind === kind),
+	);
+}
 
-function missingReportError(kind: AuditReportKind) {
-	return new HTTPException(400, {
-		message: `Attach your ${AUDIT_REPORT_LABELS[kind]} to state this certification, or set it later once you have it.`,
-	});
+function assertNothingMissing([kind]: AuditReportKind[]) {
+	if (kind) {
+		throw new HTTPException(400, {
+			message: `Attach your ${AUDIT_REPORT_LABELS[kind]} to state this certification, or set it later once you have it.`,
+		});
+	}
 }
 
 /** Filing a claim takes no files, so it cannot state a certification. */
 export function assertNoAuditedCertifications(
 	profile: StatedCertifications | undefined,
 ) {
-	for (const certification of AUDITED_CERTIFICATIONS) {
-		const kind = requiredAuditReport(certification, profile ?? {});
-		if (kind) {
-			throw missingReportError(kind);
-		}
-	}
+	assertNothingMissing(requiredReports(profile ?? {}));
 }
 
-export interface AttachedReport {
+interface AttachedReport {
+	kind: AuditReportKind;
 	fileName: string;
 	content: Buffer;
 }
 
-async function readPdf(
-	fileName: string,
-	contentBase64: string,
-): Promise<AttachedReport> {
-	const content = Buffer.from(contentBase64, "base64");
+/** Decodes the attached files, refusing any a reviewer could not open. */
+export async function readAuditReports(
+	uploads: z.infer<typeof auditReportUploadsSchema> | undefined,
+): Promise<AttachedReport[]> {
+	const attached: AttachedReport[] = [];
+	for (const kind of AUDIT_REPORT_KINDS) {
+		const upload = uploads?.[kind];
+		if (upload) {
+			const content = Buffer.from(upload.contentBase64, "base64");
+			await assertReadablePdf(upload.fileName, content);
+			attached.push({ kind, fileName: upload.fileName, content });
+		}
+	}
+	return attached;
+}
+
+async function assertReadablePdf(fileName: string, content: Buffer) {
+	if (content.length > MAX_AUDIT_REPORT_BYTES) {
+		throw new HTTPException(413, { message: AUDIT_REPORT_TOO_LARGE });
+	}
 	if (!hasPdfHeader(content)) {
 		throw new HTTPException(400, {
 			message: `${fileName} is not a PDF. Attach the document as a PDF.`,
@@ -194,88 +200,69 @@ async function readPdf(
 					: `${fileName} could not be opened. Export the PDF again and attach the new file.`,
 		});
 	}
-	return { fileName, content };
-}
-
-/** Decodes the attached files, refusing any a reviewer could not open. */
-export async function readAuditReports(
-	uploads: z.infer<typeof auditReportUploadsSchema> | undefined,
-): Promise<Partial<Record<AuditedCertification, AttachedReport>>> {
-	const attached: Partial<Record<AuditedCertification, AttachedReport>> = {};
-	for (const certification of AUDITED_CERTIFICATIONS) {
-		const upload = uploads?.[certification];
-		if (upload) {
-			attached[certification] = await readPdf(
-				upload.fileName,
-				upload.contentBase64,
-			);
-		}
-	}
-	return attached;
 }
 
 /**
  * Brings a claim's reports in line with the profile being saved: stores the
  * attached ones and deletes those the profile no longer states. Refuses a
  * certification `stated` in this save whose report is neither attached nor on
- * file. The caller holds the claim's row lock.
+ * file, and a report for one the profile does not state. The caller holds the
+ * claim's row lock.
  */
 export async function syncAuditReports(
-	tx: CacheTransaction,
+	tx: Transaction,
 	save: {
 		claimId: string;
 		profile: StatedCertifications;
 		stated: StatedCertifications;
-		attached: Partial<Record<AuditedCertification, AttachedReport>>;
+		attached: AttachedReport[];
 		uploadedBy: string;
 	},
 ): Promise<void> {
 	const report = tables.providerAuditReport;
+	const required = requiredReports(save.profile);
+	for (const { kind } of save.attached) {
+		if (!required.includes(kind)) {
+			throw new HTTPException(409, {
+				message: `Your profile does not state the certification your ${AUDIT_REPORT_LABELS[kind]} proves. Reload the page and attach it again.`,
+			});
+		}
+	}
 	const onFile = await tx
 		.select({ kind: report.kind })
 		.from(report)
-		.where(eq(report.providerClaimId, save.claimId))
-		.$withCache(false);
-	const kept: AuditReportKind[] = [];
-	const added: (typeof report.$inferInsert)[] = [];
-	for (const certification of AUDITED_CERTIFICATIONS) {
-		const kind = requiredAuditReport(certification, save.profile);
-		const file = save.attached[certification];
-		if (file) {
-			if (!kind) {
-				throw new HTTPException(400, {
-					message: UNSTATED_MESSAGES[certification],
-				});
-			}
-			added.push({
-				providerClaimId: save.claimId,
-				kind,
-				fileName: file.fileName,
-				size: file.content.length,
-				content: file.content,
-				uploadedBy: save.uploadedBy,
-			});
-		} else if (kind && onFile.some((row) => row.kind === kind)) {
-			kept.push(kind);
-		} else {
-			const missing = requiredAuditReport(certification, save.stated);
-			if (missing) {
-				throw missingReportError(missing);
-			}
-		}
-	}
-	if (onFile.length > kept.length) {
+		.where(eq(report.providerClaimId, save.claimId));
+	assertNothingMissing(
+		missingAuditReports(save.stated, [...onFile, ...save.attached]),
+	);
+	const outdated = onFile
+		.map(({ kind }) => kind)
+		.filter(
+			(kind) =>
+				!required.includes(kind) ||
+				save.attached.some((attached) => attached.kind === kind),
+		);
+	if (outdated.length > 0) {
 		await tx
 			.delete(report)
 			.where(
 				and(
 					eq(report.providerClaimId, save.claimId),
-					notInArray(report.kind, kept),
+					inArray(report.kind, outdated),
 				),
 			);
 	}
-	if (added.length > 0) {
-		await tx.insert(report).values(added);
+	if (save.attached.length > 0) {
+		await tx.insert(report).values(
+			save.attached.map(({ kind, fileName, content }) => ({
+				providerClaimId: save.claimId,
+				kind,
+				fileName,
+				size: content.length,
+				content,
+				uploadedBy: save.uploadedBy,
+			})),
+		);
 	}
 }
 

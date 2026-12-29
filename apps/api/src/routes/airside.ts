@@ -9,16 +9,16 @@ import {
 	assertNoAuditedCertifications,
 	AUDIT_REPORT_METADATA,
 	AUDIT_REPORT_TOO_LARGE,
-	auditedCertificationSchema,
+	auditReportKindSchema,
 	type AuditReportMetadata,
 	auditReportResponse,
 	auditReportSchema,
 	auditReportUploadsSchema,
 	MAX_PROFILE_BODY_BYTES,
+	missingAuditReports,
 	readAuditReports,
 	serializeAuditReport,
 	syncAuditReports,
-	unprovenCertifications,
 } from "@/lib/airside-audit-reports.js";
 import {
 	ICON_MAX_BYTES,
@@ -167,7 +167,9 @@ import {
 	computeAirsideAdjustment,
 	db,
 	desc,
+	drizzleCache,
 	eq,
+	getTableName,
 	gte,
 	inArray,
 	isNotNull,
@@ -392,8 +394,8 @@ const claimSchema = z.object({
 	profileUpdatedAt: z.string().nullable(),
 	// The auditor's documents behind the stated certifications.
 	auditReports: z.array(auditReportSchema),
-	// Certifications the carrier states without its report on file.
-	auditReportsMissing: z.array(auditedCertificationSchema),
+	// Documents missing behind the ones the carrier states itself.
+	auditReportsMissing: z.array(auditReportKindSchema),
 	createdAt: z.string(),
 });
 
@@ -640,7 +642,7 @@ function serializeClaim(
 			: null,
 		...serializeClaimProfile(row),
 		auditReports: row.auditReports.map(serializeAuditReport),
-		auditReportsMissing: unprovenCertifications(row, row.auditReports),
+		auditReportsMissing: missingAuditReports(row, row.auditReports),
 		createdAt: row.createdAt.toISOString(),
 	};
 }
@@ -2732,15 +2734,14 @@ airside.openapi(updateClaimProfile, async (c) => {
 	await requireCompanyMembership(user.id, existing.providerCompanyId);
 	assertNoRequiredCleared(body);
 	const attached = await readAuditReports(uploads);
-	const hasNewReport = Object.keys(attached).length > 0;
-	await cdb.transaction(async (tx) => {
+	const edited = Object.keys(profileColumns(body)).length > 0;
+	await db.transaction(async (tx) => {
 		// Saves take turns, so each sees the reports the other left on file.
 		const [claim] = await tx
 			.select()
 			.from(tables.providerClaim)
 			.where(eq(tables.providerClaim.id, id))
-			.for("update")
-			.$withCache(false);
+			.for("update");
 		if (!claim) {
 			throw new HTTPException(404, { message: "Claim not found" });
 		}
@@ -2750,10 +2751,6 @@ airside.openapi(updateClaimProfile, async (c) => {
 			});
 		}
 		assertEditableProfile(effectiveClaimKind(claim), body);
-		const edited = Object.keys(profileColumns(body)).length > 0;
-		if (!edited && !hasNewReport) {
-			return;
-		}
 		const changes = edited
 			? {
 					...(effectiveClaimKind(claim) === "catalogue"
@@ -2776,7 +2773,14 @@ airside.openapi(updateClaimProfile, async (c) => {
 				.where(eq(tables.providerClaim.id, id));
 		}
 	});
-	if (hasNewReport) {
+	if (edited) {
+		// After the commit: until then compliance routing can cache the old
+		// certifications again.
+		await drizzleCache.onMutate({
+			tables: [getTableName(tables.providerClaim)],
+		});
+	}
+	if (attached.length > 0) {
 		await notifyAirsideFiling({
 			kind: "audit-report",
 			id,

@@ -50,6 +50,7 @@ import {
 	AUDIT_REPORT_LABELS,
 	AUDITED_CERTIFICATIONS,
 	type AuditedCertification,
+	type AuditReportKind,
 	MAX_AUDIT_REPORT_SIZE_LABEL,
 	requiredAuditReport,
 } from "@llmgateway/shared/airside-audit-reports";
@@ -59,12 +60,13 @@ import type {
 	CompanyClaim,
 	ProfileDraft,
 	ProfileKey,
+	ProfilePatchBody,
 	Soc2State,
 	TriState,
 } from "@/components/brand/carrier-profile";
 import type { ReactNode } from "react";
 
-type ReportFiles = Partial<Record<AuditedCertification, File>>;
+type ReportFiles = Partial<Record<AuditReportKind, File>>;
 
 const NOT_STATED = "__none";
 
@@ -265,14 +267,15 @@ function readBase64(file: File): Promise<string> {
 	});
 }
 
-async function reportUploads(files: ReportFiles) {
-	const upload = async (file: File | undefined) =>
-		file && { fileName: file.name, contentBase64: await readBase64(file) };
-	const [soc2, iso27001] = await Promise.all([
-		upload(files.soc2),
-		upload(files.iso27001),
-	]);
-	return { soc2, iso27001 };
+async function reportUploads(files: { kind: AuditReportKind; file: File }[]) {
+	const uploads: NonNullable<ProfilePatchBody["auditReports"]> = {};
+	for (const { kind, file } of files) {
+		uploads[kind] = {
+			fileName: file.name,
+			contentBase64: await readBase64(file),
+		};
+	}
+	return uploads;
 }
 
 function brandingBaseline(claim: CompanyClaim) {
@@ -307,7 +310,9 @@ function BrandEditor({
 	const [name, setName] = useState(baseline.name);
 	const [logoUrl, setLogoUrl] = useState<string | null>(baseline.logoUrl);
 	const [iconUrl, setIconUrl] = useState<string | null>(baseline.iconUrl);
-	const [profile, setProfile] = useState<ProfileDraft>(initialProfile);
+	// Only the edited fields: the rest follow what the crew saves elsewhere.
+	const [edits, setEdits] = useState<Partial<ProfileDraft>>({});
+	const profile = { ...initialProfile, ...edits };
 	const [reportFiles, setReportFiles] = useState<ReportFiles>({});
 	const [saving, setSaving] = useState(false);
 
@@ -324,17 +329,19 @@ function BrandEditor({
 	const brandingDirty = nameChanged || logoChanged || iconChanged;
 	const profileChanges = changedProfileKeys(profile, initialProfile);
 	const profileDirty = profileChanges.length > 0;
-	const hasReportFiles = Object.values(reportFiles).some(Boolean);
-	const dirty = brandingDirty || profileDirty || hasReportFiles;
-	const reportsToAttach = AUDITED_CERTIFICATIONS.flatMap((certification) => {
-		const { kind, report, missing } = reportState(certification);
-		return kind &&
-			!report &&
-			missing === "required" &&
-			!reportFiles[certification]
-			? [AUDIT_REPORT_LABELS[kind]]
-			: [];
-	});
+	const statedReports = AUDITED_CERTIFICATIONS.flatMap(
+		(certification) => statedReport(certification) ?? [],
+	);
+	const newReports = statedReports.flatMap(({ kind, file }) =>
+		file ? [{ kind, file }] : [],
+	);
+	const reportsToAttach = statedReports.flatMap(
+		({ kind, report, missing, file }) =>
+			missing === "required" && !report && !file
+				? [AUDIT_REPORT_LABELS[kind]]
+				: [],
+	);
+	const dirty = brandingDirty || profileDirty || newReports.length > 0;
 	const nameError =
 		trimmedName.length < 2 ? "Use at least 2 characters." : null;
 	const blockingProfileErrors = profileChanges.filter(
@@ -350,71 +357,70 @@ function BrandEditor({
 	const policyLocked = claim.kind === "catalogue";
 
 	function setField(key: ProfileKey, value: string) {
-		setProfile((current) => ({ ...current, [key]: value }));
+		setEdits((current) => ({ ...current, [key]: value }));
 	}
 
-	// A chosen file proves the value it was chosen for, not the next one.
-	function setCertification(key: AuditedCertification, value: string) {
-		setField(key, value);
-		setReportFiles((current) => ({ ...current, [key]: undefined }));
-	}
-
-	function reportState(certification: AuditedCertification) {
+	/** The report behind the certification as drafted, or null without one. */
+	function statedReport(certification: AuditedCertification) {
 		const kind = requiredAuditReport(
 			certification,
 			draftToPublicPolicy(profile),
 		);
+		if (!kind) {
+			return null;
+		}
 		const missing: MissingReport = profileChanges.includes(certification)
 			? "required"
-			: claim.auditReportsMissing.includes(certification)
+			: claim.auditReportsMissing.includes(kind)
 				? "overdue"
 				: "reviewed";
 		return {
 			kind,
 			missing,
 			report: claim.auditReports.find((report) => report.kind === kind),
+			file: reportFiles[kind],
 		};
 	}
 
 	function reportField(certification: AuditedCertification) {
-		const { kind, missing, report } = reportState(certification);
-		if (!kind) {
-			const savedKind = requiredAuditReport(certification, claim.profile);
-			const withdrawn = claim.auditReports.find(
-				(entry) => entry.kind === savedKind,
+		const stated = statedReport(certification);
+		if (stated) {
+			return (
+				<AuditReportField
+					id={`report-${certification}`}
+					kind={stated.kind}
+					claimId={claim.id}
+					report={stated.report}
+					missing={stated.missing}
+					file={stated.file}
+					disabled={saving}
+					onChange={(next) =>
+						setReportFiles((current) => ({ ...current, [stated.kind]: next }))
+					}
+				/>
 			);
-			// Not stated returns a catalogue provider to the status we reviewed.
-			const reverts = policyLocked && profile[certification] === "unknown";
-			return withdrawn && !reverts ? (
-				<p
-					className="text-muted-foreground text-xs break-words"
-					data-testid={`report-${certification}-withdrawn`}
-				>
-					Saving deletes {withdrawn.fileName} from our records.
-				</p>
-			) : null;
 		}
-		return (
-			<AuditReportField
-				id={`report-${certification}`}
-				kind={kind}
-				claimId={claim.id}
-				report={report}
-				missing={missing}
-				file={reportFiles[certification]}
-				disabled={saving}
-				onChange={(next) =>
-					setReportFiles((current) => ({ ...current, [certification]: next }))
-				}
-			/>
+		const savedKind = requiredAuditReport(certification, claim.profile);
+		const withdrawn = claim.auditReports.find(
+			(report) => report.kind === savedKind,
 		);
+		return withdrawn ? (
+			<p
+				className="text-muted-foreground text-xs break-words"
+				data-testid={`report-${certification}-withdrawn`}
+			>
+				{policyLocked && profile[certification] === "unknown"
+					? `Saving goes back to the status we reviewed, and deletes ${withdrawn.fileName} unless it proves that one.`
+					: `Saving deletes ${withdrawn.fileName} from our records.`}
+			</p>
+		) : null;
 	}
 
 	function discard() {
 		setName(baseline.name);
 		setLogoUrl(baseline.logoUrl);
 		setIconUrl(baseline.iconUrl);
-		setProfile(initialProfile);
+		setEdits({});
 		setReportFiles({});
 	}
 
@@ -433,21 +439,23 @@ function BrandEditor({
 				});
 				done.push(isLive ? "Branding filed for review" : "Branding updated");
 			}
-			if (profileDirty || hasReportFiles) {
+			if (profileDirty || newReports.length > 0) {
 				await updateProfile.mutateAsync({
 					params: { path: { id: claim.id } },
 					body: {
 						...profilePatchBody(profile, initialProfile),
-						...(hasReportFiles
-							? { auditReports: await reportUploads(reportFiles) }
+						...(newReports.length > 0
+							? { auditReports: await reportUploads(newReports) }
 							: {}),
 					},
 				});
 				if (profileDirty) {
 					done.push("Public profile updated");
 				}
-				if (hasReportFiles) {
-					done.push("Report attached");
+				if (newReports.length > 0) {
+					done.push(
+						newReports.length > 1 ? "Reports attached" : "Report attached",
+					);
 				}
 			}
 			await invalidate();
@@ -726,7 +734,7 @@ function BrandEditor({
 								label="SOC 2"
 								value={profile.soc2}
 								options={SOC2_OPTIONS}
-								onChange={(value) => setCertification("soc2", value)}
+								onChange={(value) => setField("soc2", value)}
 							/>
 							{reportField("soc2")}
 						</div>
@@ -736,7 +744,7 @@ function BrandEditor({
 								label="ISO 27001 certified"
 								value={profile.iso27001}
 								options={TRI_OPTIONS}
-								onChange={(value) => setCertification("iso27001", value)}
+								onChange={(value) => setField("iso27001", value)}
 							/>
 							{reportField("iso27001")}
 						</div>
@@ -761,7 +769,11 @@ function BrandEditor({
 													: "Branding updates"
 												: null,
 											profileDirty ? "Profile applies immediately" : null,
-											hasReportFiles ? "Report uploads on save" : null,
+											newReports.length > 1
+												? "Reports upload on save"
+												: newReports.length > 0
+													? "Report uploads on save"
+													: null,
 										]
 											.filter(Boolean)
 											.join(" · ")}
@@ -791,7 +803,7 @@ function BrandEditor({
 									<Loader2 className="size-4 animate-spin" aria-hidden />
 								) : null}
 								{saving
-									? hasReportFiles
+									? newReports.length > 0
 										? "Uploading…"
 										: "Saving…"
 									: "Save changes"}

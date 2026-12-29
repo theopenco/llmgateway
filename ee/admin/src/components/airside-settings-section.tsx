@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
 
-import { AuditReportEntry } from "@/components/airside-audit-reports";
+import { AuditReports } from "@/components/airside-audit-reports";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -972,14 +972,10 @@ export function AirsideSettingsSection({
 								))}
 					</SettingRow>
 					<SettingRow label="Audit reports" className="sm:col-span-2">
-						{settings.auditReports.length === 0 ? (
-							"—"
+						{settings.auditReports?.length ? (
+							<AuditReports reports={settings.auditReports} className="mt-1" />
 						) : (
-							<div className="mt-1 space-y-1.5">
-								{settings.auditReports.map((report) => (
-									<AuditReportEntry key={report.id} report={report} />
-								))}
-							</div>
+							"—"
 						)}
 					</SettingRow>
 					<SettingRow label="Branding" className="sm:col-span-2">

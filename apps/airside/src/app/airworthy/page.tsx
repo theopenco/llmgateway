@@ -134,7 +134,7 @@ const STEPS = [
 	{
 		icon: FileSearch,
 		title: "Inspection",
-		body: "We already have the audit reports attached to your profile. Send the rest of the evidence: DPA, terms, registry extract. An LLM Gateway reviewer checks every claim against it and records what was seen.",
+		body: "The reviewer opens the audit reports attached to your profile. Send the rest of the evidence: DPA, terms, registry extract, and any report not on file. Every claim is checked against it, and what was seen is recorded.",
 	},
 	{
 		icon: Stamp,
@@ -160,7 +160,7 @@ const COMPARISON = {
 			values: [
 				"Attached, not reviewed",
 				"The report itself",
-				"Attached and reviewed",
+				"Checked against the document",
 			],
 		},
 		{

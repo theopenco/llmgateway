@@ -5,19 +5,18 @@ import { ExternalLink, FileText, FileWarning } from "lucide-react";
 import { canWrite } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
 import { useAppConfig } from "@/lib/config";
+import { cn } from "@/lib/utils";
 
 import {
 	AUDIT_REPORT_LABELS,
-	type AuditedCertification,
-	requiredAuditReport,
+	type AuditReportKind,
 } from "@llmgateway/shared/airside-audit-reports";
 import { formatBytes } from "@llmgateway/shared/number-format";
 
 import type { paths } from "@/lib/api/v1";
 
-type Carrier =
-	paths["/admin/airside/certifications"]["get"]["responses"]["200"]["content"]["application/json"]["carriers"][number];
-export type AuditReport = Carrier["auditReports"][number];
+type AuditReport =
+	paths["/admin/airside/certifications"]["get"]["responses"]["200"]["content"]["application/json"]["carriers"][number]["auditReports"][number];
 
 function formatDate(iso: string) {
 	return new Date(iso).toLocaleDateString("en-US", {
@@ -102,19 +101,12 @@ export function AuditReportEntry({
 	);
 }
 
-/** A stated certification whose document is not on file. */
-export function MissingAuditReport({
-	certification,
-	profile,
-}: {
-	certification: AuditedCertification;
-	profile: Carrier["profile"];
-}) {
-	const kind = requiredAuditReport(certification, profile);
-	return kind ? (
+/** A document missing behind a certification the carrier states itself. */
+export function MissingAuditReport({ kind }: { kind: AuditReportKind }) {
+	return (
 		<div
 			className="flex items-start gap-1.5 text-xs whitespace-normal text-amber-700 dark:text-amber-400"
-			data-testid={`audit-report-missing-${certification}`}
+			data-testid={`audit-report-missing-${kind}`}
 		>
 			<FileWarning className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
 			<span>
@@ -122,5 +114,39 @@ export function MissingAuditReport({
 				file
 			</span>
 		</div>
-	) : null;
+	);
+}
+
+/**
+ * A carrier's documents, attached and missing. Both lists are absent in answers
+ * of the previous API release, which a rollout can still serve.
+ */
+export function AuditReports({
+	reports = [],
+	missing = [],
+	certifiedAt,
+	className,
+}: {
+	reports?: AuditReport[];
+	missing?: AuditReportKind[];
+	certifiedAt?: string;
+	className?: string;
+}) {
+	if (reports.length + missing.length === 0) {
+		return null;
+	}
+	return (
+		<div className={cn("space-y-1.5", className)}>
+			{reports.map((report) => (
+				<AuditReportEntry
+					key={report.id}
+					report={report}
+					certifiedAt={certifiedAt}
+				/>
+			))}
+			{missing.map((kind) => (
+				<MissingAuditReport key={kind} kind={kind} />
+			))}
+		</div>
+	);
 }
