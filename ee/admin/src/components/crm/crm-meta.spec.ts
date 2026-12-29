@@ -36,6 +36,11 @@ describe("CRM tag edits", () => {
 	);
 
 	it("omits untouched fields on a stale profile save", () => {
+		expect(
+			accountTagChanges(selection("auto", "Airside-Provider"), [
+				"Airside-Provider",
+			]),
+		).toStrictEqual({});
 		const saved = ["gpu", "airside-provider", "sso"];
 		expect(
 			accountTagChanges(selection("airside-provider", "gpu, sso"), saved),

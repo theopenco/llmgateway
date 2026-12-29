@@ -1553,7 +1553,7 @@ function CustomTagsField({
 	value: string;
 	disabled: boolean;
 }) {
-	const [error, setError] = useState("");
+	const [error, setError] = useState(() => customTagError(value));
 	return (
 		<div className="grid content-start gap-1.5">
 			<Label htmlFor="crm-tags" className="text-xs">
@@ -1569,7 +1569,9 @@ function CustomTagsField({
 				aria-describedby={error ? "crm-tags-error" : undefined}
 				onChange={(event) => {
 					const message = customTagError(event.currentTarget.value);
-					event.currentTarget.setCustomValidity(message);
+					event.currentTarget.setCustomValidity(
+						event.currentTarget.value === value ? "" : message,
+					);
 					setError(message);
 				}}
 			/>
