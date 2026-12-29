@@ -190,6 +190,12 @@ export const APP_METADATA: Record<string, AppMetadata> = {
 		category: "coding",
 		Icon: EmpryoIcon,
 	},
+	picasso: {
+		displayName: "Picasso",
+		url: "https://picassohq.com",
+		description: "AI coding agent for the terminal and Mac.",
+		category: "coding",
+	},
 	soulforge: {
 		displayName: "SoulForge",
 		url: "https://soulforge.proxysoul.com/",
