@@ -7,6 +7,7 @@ import { createTestUser, deleteAll } from "@/testing.js";
 
 import { redisClient } from "@llmgateway/cache";
 import { db, tables, eq } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { botQueue } from "@llmgateway/shared/channel-bots";
 
@@ -208,6 +209,18 @@ test("requires fresh Slack and Discord signatures and handles Discord verificati
 		});
 	expect(await (await ping(body)).json()).toEqual({ type: 1 });
 	expect((await ping(body + " ")).status).toBe(401);
+});
+
+test("answers 404 on a callback for an unknown platform without logging an error", async () => {
+	const logged = vi.spyOn(logger, "error");
+	for (const platform of ["teams", "Slack", "slack%20", ":platform"]) {
+		const response = await app.request(
+			"/bots/callback/" + platform + "?code=test&state=test",
+			{ headers: { cookie } },
+		);
+		expect(response.status, platform).toBe(404);
+	}
+	expect(logged).not.toHaveBeenCalled();
 });
 
 test("pairs a Discord guild channel, accepts its threads and rejects other guilds", async () => {
