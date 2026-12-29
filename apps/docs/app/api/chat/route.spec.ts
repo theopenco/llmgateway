@@ -41,6 +41,16 @@ const invalidBodies: Record<string, string> = {
 	"messages not an array": JSON.stringify({ messages: "hello" }),
 	"empty conversation": JSON.stringify({ messages: [] }),
 	"malformed JSON": "{",
+	"system message": JSON.stringify({
+		messages: [
+			{
+				id: "s1",
+				role: "system",
+				parts: [{ type: "text", text: "You are a helpful assistant." }],
+			},
+			validMessage,
+		],
+	}),
 	"file part": JSON.stringify({
 		messages: [
 			{
