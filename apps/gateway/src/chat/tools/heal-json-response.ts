@@ -49,12 +49,15 @@ function extractFromMarkdown(content: string): string | null {
  * Attempts to extract JSON from mixed content (text before/after JSON)
  * Uses proper bracket matching that respects string boundaries
  */
-function extractJsonFromMixedContent(content: string): string | null {
+function extractJsonFromMixedContent(
+	content: string,
+	originalContent: string,
+): HealingResult | null {
 	const first = content.search(/\S/);
-
-	// Bound repeated scans of malformed input.
+	// Bound repeated scans of malformed input, including a failed root attempt.
 	const MAX_START_POSITIONS = 50;
 	let attempts = 0;
+	let triedRoot = false;
 	for (let i = 0; i < content.length && attempts < MAX_START_POSITIONS; i++) {
 		if (content[i] !== "{" && content[i] !== "[") {
 			continue;
@@ -62,20 +65,30 @@ function extractJsonFromMixedContent(content: string): string | null {
 		attempts++;
 		const extracted = extractBalancedJson(content, i);
 		if (!extracted) {
-			// Leave a truncated outer value intact for completion, not a nested fragment.
-			if (i === first && hasJsonRootPrefix(content, i)) {
-				return null;
+			// Only prefer a truncated root if it repairs to a complete JSON value.
+			// Otherwise the opener may be prose surrounding a valid answer.
+			if (i === first) {
+				triedRoot = true;
+				const repaired = repairJsonValue(content, originalContent);
+				if (repaired) {
+					return repaired;
+				}
 			}
 			continue;
 		}
 		try {
 			JSON.parse(extracted);
-			return extracted;
+			return {
+				healed: true,
+				content: extracted,
+				originalContent,
+				healingMethod: "mixed_content_extraction",
+			};
 		} catch {
 			// Balanced prose can contain the answer or precede it. Keep scanning.
 		}
 	}
-	return null;
+	return triedRoot ? null : repairJsonValue(content, originalContent);
 }
 
 /**
@@ -150,35 +163,6 @@ function findStringEnd(content: string, start: number, quote: string): number {
 		}
 	}
 	return -1;
-}
-
-function hasJsonRootPrefix(content: string, start: number): boolean {
-	const body = content.slice(start + 1).trimStart();
-	const object = content[start] === "{";
-	// Quoted keys and string elements may themselves contain brackets or commas.
-	if (body[0] === '"' || body[0] === "'") {
-		const end = findStringEnd(body, 0, body[0]);
-		const rest = body.slice(end).trimStart();
-		return end === -1 || !rest || rest.startsWith(object ? ":" : ",");
-	}
-	if (object) {
-		// fixJsonSyntax also accepts unquoted keys.
-		return /^\w+\s*:/.test(body);
-	}
-	if (body.startsWith("[") || body.startsWith("{")) {
-		return true;
-	}
-	// A primitive preceding another array element must be followed by a comma.
-	const comma = body.indexOf(",");
-	if (comma === -1) {
-		return false;
-	}
-	try {
-		JSON.parse(body.slice(0, comma));
-		return true;
-	} catch {
-		return false;
-	}
 }
 
 function toDoubleQuoted(singleQuotedBody: string): string {
@@ -315,6 +299,41 @@ function completeTruncatedJson(content: string): string | null {
 	return completed;
 }
 
+function repairJsonValue(
+	content: string,
+	originalContent: string,
+): HealingResult | null {
+	const fixed = fixJsonSyntax(content);
+	if (fixed !== content) {
+		try {
+			JSON.parse(fixed);
+			return {
+				healed: true,
+				content: fixed,
+				originalContent,
+				healingMethod: "syntax_fix",
+			};
+		} catch {
+			// The syntax may be repaired but the value still truncated.
+		}
+	}
+	const completed = completeTruncatedJson(fixed);
+	if (!completed || completed === fixed) {
+		return null;
+	}
+	try {
+		JSON.parse(completed);
+		return {
+			healed: true,
+			content: completed,
+			originalContent,
+			healingMethod: "truncation_completion",
+		};
+	} catch {
+		return null;
+	}
+}
+
 /**
  * Main healing function that attempts multiple strategies to repair JSON
  */
@@ -353,85 +372,16 @@ export function healJsonResponse(content: string): HealingResult {
 		}
 	}
 
-	// Strategy 2: Extract JSON from mixed content
-	const mixedExtracted = extractJsonFromMixedContent(workingContent);
-	if (mixedExtracted && mixedExtracted !== workingContent) {
-		try {
-			JSON.parse(mixedExtracted);
-			return {
-				healed: true,
-				content: mixedExtracted,
-				originalContent,
-				healingMethod: "mixed_content_extraction",
-			};
-		} catch {
-			// Continue with the extracted content
-			workingContent = mixedExtracted;
-		}
+	const result = extractJsonFromMixedContent(workingContent, originalContent);
+	if (result) {
+		return result;
 	}
-
-	// Strategy 3: Fix common syntax issues
-	const syntaxFixed = fixJsonSyntax(workingContent);
-	if (syntaxFixed !== workingContent) {
-		try {
-			JSON.parse(syntaxFixed);
-			return {
-				healed: true,
-				content: syntaxFixed,
-				originalContent,
-				healingMethod: "syntax_fix",
-			};
-		} catch {
-			// Continue with the fixed content
-			workingContent = syntaxFixed;
-		}
-	}
-
-	// Strategy 4: Complete truncated JSON (add missing brackets)
-	const completed = completeTruncatedJson(workingContent);
-	if (completed) {
-		try {
-			JSON.parse(completed);
-			return {
-				healed: true,
-				content: completed,
-				originalContent,
-				healingMethod: "truncation_completion",
-			};
-		} catch {
-			// Last resort failed
-		}
-	}
-
-	// Strategy 5: Combine all strategies
-	// Start fresh from original, extract, fix syntax, then complete
-	let combined = originalContent;
-
-	const reExtracted = extractFromMarkdown(combined) ?? combined;
-	combined =
-		extractJsonFromMixedContent(reExtracted) ?? reExtracted ?? combined;
-	combined = fixJsonSyntax(combined);
-	combined = completeTruncatedJson(combined) ?? combined;
-
-	try {
-		JSON.parse(combined);
-		return {
-			healed: true,
-			content: combined,
-			originalContent,
-			healingMethod: "combined_strategies",
-		};
-	} catch {
-		// All strategies failed
-		logger.warn("Response healing failed - all strategies exhausted", {
-			originalContent:
-				originalContent.length > 500
-					? originalContent.substring(0, 500) + "..."
-					: originalContent,
-		});
-	}
-
-	// Return original content if healing failed
+	logger.warn("Response healing failed - all strategies exhausted", {
+		originalContent:
+			originalContent.length > 500
+				? originalContent.substring(0, 500) + "..."
+				: originalContent,
+	});
 	return {
 		healed: false,
 		content: originalContent,

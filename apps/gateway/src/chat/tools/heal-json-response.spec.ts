@@ -80,6 +80,10 @@ describe("healJsonResponse", () => {
 		it.each([
 			'[Result: {"a":1}]',
 			'[Result: {"a":1}',
+			'{Result: here is {"a":1}',
+			'{"label": prose before {"a":1}',
+			'[true, here is {"a":1}',
+			'[{not JSON} then {"a":1}',
 			' {Result is {"a":1}',
 			'[2026 report: {"a":1}',
 			'["label" says {"a":1}',
@@ -91,7 +95,7 @@ describe("healJsonResponse", () => {
 		});
 
 		it("should consider the 50th candidate but not the 51st", () => {
-			const prefix = "[Note]".repeat(49);
+			const prefix = "{Result: prose " + "[Note]".repeat(48);
 			expect(healJsonResponse(prefix + '{"ok":true}').content).toBe(
 				'{"ok":true}',
 			);
