@@ -1,3 +1,7 @@
+import { unsuppressTracing } from "@opentelemetry/core";
+
+import type { Context } from "@opentelemetry/api";
+
 const callbackQuery = /(\/bots\/callback\/(?:slack|discord))\?\S*/;
 
 export function redactBotCallback(value: string) {
@@ -16,4 +20,10 @@ export function isBotWebhook({
 			(path.startsWith("/commands/") || path.startsWith("/services/"))) ||
 		(origin === "https://discord.com" && path.startsWith("/api/v10/webhooks/"))
 	);
+}
+
+export function manualSpanContext(path: string, parent: Context) {
+	return path.startsWith("/bots/callback/")
+		? unsuppressTracing(parent)
+		: parent;
 }

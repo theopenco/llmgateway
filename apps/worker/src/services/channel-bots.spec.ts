@@ -535,16 +535,21 @@ test.each([
 	},
 );
 
-test.each([200, 404])(
-	"allows a Discord acknowledgment race, then retires HTTP %i",
-	async (status) => {
+test.each([
+	{ statuses: [404, 200], attempts: 2 },
+	{ statuses: [404, 404], attempts: 2 },
+	{ statuses: [503, 404, 200], attempts: 3 },
+])(
+	"gives the first Discord 404 one retry for $statuses",
+	async ({ statuses, attempts }) => {
 		const { id, key, busy } = await queueSavedReply("discord");
 		const send = vi
 			.spyOn(globalThis, "fetch")
-			.mockResolvedValueOnce(new Response(null, { status: 404 }))
-			.mockResolvedValueOnce(new Response(null, { status }));
+			.mockImplementation(
+				async () => new Response(null, { status: statuses.shift() ?? 400 }),
+			);
 		expect(await consumeBotCommand("test:" + id)).toBe(true);
-		expect(send).toHaveBeenCalledTimes(2);
+		expect(send).toHaveBeenCalledTimes(attempts);
 		expect(await redisClient.mget(key, busy)).toEqual([null, null]);
 		expect(await redisClient.llen(botQueue)).toBe(0);
 	},

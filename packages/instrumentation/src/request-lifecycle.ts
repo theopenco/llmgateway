@@ -1,9 +1,9 @@
-import { trace, SpanKind, SpanStatusCode } from "@opentelemetry/api";
+import { trace, SpanKind, SpanStatusCode, context } from "@opentelemetry/api";
 import { createMiddleware } from "hono/factory";
 
 import { getClientIpFromContext } from "@llmgateway/shared/client-ip";
 
-import { redactBotCallback } from "./bot-urls.js";
+import { redactBotCallback, manualSpanContext } from "./bot-urls.js";
 import { clientIpMissingTotal } from "./metrics.js";
 
 import type { Attributes } from "@opentelemetry/api";
@@ -35,10 +35,14 @@ export function createRequestLifecycleMiddleware(
 			"lifecycle.start_time": startTime,
 		};
 
-		const span = tracer.startSpan(`${method} ${path} - lifecycle`, {
-			kind: SpanKind.INTERNAL,
-			attributes,
-		});
+		const span = tracer.startSpan(
+			`${method} ${path} - lifecycle`,
+			{
+				kind: SpanKind.INTERNAL,
+				attributes,
+			},
+			manualSpanContext(path, context.active()),
+		);
 
 		try {
 			await next();

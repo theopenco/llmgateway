@@ -462,10 +462,9 @@ async function sendReply(reply: BotJob["reply"], text: string) {
 				blocks: [{ type: "section", text: section }],
 			}
 		: { content, allowed_mentions: { parse: [] }, flags: 4 };
-	for (const wait of [0, 750, 2500]) {
-		if (wait) {
-			await delay(wait);
-		}
+	const retries = [750, 2500];
+	let awaitingDiscordAck = !slack;
+	while (true) {
 		const result = await fetch(url, {
 			method: slack ? "POST" : "PATCH",
 			headers: { "Content-Type": "application/json" },
@@ -473,26 +472,32 @@ async function sendReply(reply: BotJob["reply"], text: string) {
 			redirect: "error",
 			signal: AbortSignal.timeout(8000),
 		}).catch(() => null);
-		if (!result) {
-			continue;
-		}
-		await result.body?.cancel();
-		if (result.ok) {
+		await result?.body?.cancel();
+		if (result?.ok) {
 			return;
 		}
-		const awaitingDiscordAck = !slack && wait === 0 && result.status === 404;
-		if (awaitingDiscordAck) {
+		if (awaitingDiscordAck && result?.status === 404) {
+			awaitingDiscordAck = false;
+			await delay(750);
 			continue;
 		}
-		if (result.status < 500 && ![408, 425, 429].includes(result.status)) {
+		if (
+			result &&
+			result.status < 500 &&
+			![408, 425, 429].includes(result.status)
+		) {
 			logger.warn("Channel bot reply rejected", {
 				platform: reply.platform,
 				status: result.status,
 			});
 			return;
 		}
+		const wait = retries.shift();
+		if (wait === undefined) {
+			throw new Error("Could not deliver bot reply");
+		}
+		await delay(wait);
 	}
-	throw new Error("Could not deliver bot reply");
 }
 
 async function answer(job: BotJob) {
