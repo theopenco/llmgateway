@@ -230,14 +230,17 @@ describe("image edits check the caller before loading input images", () => {
 		test.each(["hybrid", "api-keys"] as const)(
 			"accepts an Airside-only provider for a bare image model in %s mode",
 			async (mode) => {
-				await setUp(mode, "anthropic");
-				const model = "gemini-3-pro-image";
+				await setUp(mode, "google-ai-studio");
+				const model = "gpt-image-2";
 				const parseResult = parseModelInput(model);
 				const info = resolveModelInfo(parseResult.requestedModel, undefined);
-				const listing = {
-					...info.activeProviders[0]!,
-					providerId: "anthropic" as const,
-				};
+				const listing = resolveModelInfo(
+					"gemini-3-pro-image",
+					"google-ai-studio",
+				).activeProviders.find((p) => p.providerId === "google-ai-studio")!;
+				expect(
+					info.activeProviders.some((p) => p.providerId === listing.providerId),
+				).toBe(false);
 				const providers = [...info.activeProviders, listing];
 				vi.spyOn(airside, "resolveAirsideModel").mockResolvedValue({
 					parseResult,
@@ -249,7 +252,8 @@ describe("image edits check the caller before loading input images", () => {
 					},
 					pricingMappings: [listing],
 				});
-				await editImage(withKey, model);
+				const res = await editImage(withKey, model);
+				expect(res.status, await res.text()).toBe(200);
 				expect(fetched).toContain(IMAGE_URL);
 			},
 		);
