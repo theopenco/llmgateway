@@ -1216,11 +1216,11 @@ describe("speech", () => {
 				"deepinfra",
 			);
 			const mp3 = Buffer.from("ID3\u0004\u0000\u0000deepinfra-audio", "latin1");
-			const spy = vi
-				.spyOn(globalThis, "fetch")
-				.mockResolvedValueOnce(
-					new Response(mp3, { headers: { "Content-Type": "audio/mpeg" } }),
-				);
+			const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				new Response(mp3, {
+					headers: { "Content-Type": "application/octet-stream" },
+				}),
+			);
 			try {
 				const input = "Hello from DeepInfra";
 				const res = await deepInfraSpeechRequest({

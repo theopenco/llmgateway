@@ -213,12 +213,17 @@ describe("MCP endpoint", () => {
 		params: { name: "list-models", arguments: { limit: 5 } },
 	};
 
-	function rpc(method: string, params?: Record<string, unknown>) {
+	function rpc(
+		method: string,
+		params?: Record<string, unknown>,
+		accept = "application/json",
+	) {
 		return app.request("/mcp", {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
 				Authorization: "Bearer real-token",
+				Accept: accept,
 			},
 			body: JSON.stringify({
 				jsonrpc: "2.0",
@@ -229,64 +234,149 @@ describe("MCP endpoint", () => {
 		});
 	}
 
-	test("returns playable audio, starts a video and reads the job under the same key", async () => {
-		await seedActiveKey();
-		const fetcher = vi
-			.spyOn(globalThis, "fetch")
-			.mockResolvedValueOnce(
-				new Response(new Uint8Array([1, 2, 3]), {
-					headers: { "content-type": "audio/mpeg" },
-				}),
-			)
-			.mockResolvedValueOnce(
-				Response.json({ id: "video_123", status: "queued" }),
-			)
-			.mockResolvedValueOnce(
-				Response.json({
-					id: "video_123",
-					status: "completed",
-					content: [{ url: "https://example.com/clip" }],
-				}),
-			);
-		const call = async (name: string, args: Record<string, unknown>) =>
-			(await (await rpc("tools/call", { name, arguments: args })).json())
-				.result;
-		expect(
-			(await call("generate-audio", { model: "speech", input: "Hello" }))
-				.content,
-		).toEqual([{ type: "audio", data: "AQID", mimeType: "audio/mpeg" }]);
-		expect(
-			JSON.parse(
+	test.each(["application/json", "application/json, text/event-stream"])(
+		"returns playable audio, starts a video and reads the job under the same key (%s)",
+		async (accept) => {
+			await seedActiveKey();
+			const fetcher = vi
+				.spyOn(globalThis, "fetch")
+				.mockResolvedValueOnce(
+					new Response(new Uint8Array([1, 2, 3]), {
+						headers: { "content-type": "audio/mpeg" },
+					}),
+				)
+				.mockResolvedValueOnce(
+					Response.json({ id: "video_123", status: "queued" }),
+				)
+				.mockResolvedValueOnce(
+					Response.json({
+						id: "video_123",
+						status: "completed",
+						content: [{ url: "https://example.com/clip" }],
+					}),
+				);
+			const call = async (name: string, args: Record<string, unknown>) =>
 				(
-					await call("generate-video", {
-						model: "video",
-						prompt: "Wave",
-						seconds: 5,
-					})
-				).content[0].text,
-			),
-		).toMatchObject({ status: "queued" });
-		expect(
-			JSON.parse(
-				(await call("get-video", { video_id: "video_123" })).content[0].text,
-			),
-		).toMatchObject({
-			status: "completed",
-			content: [{ url: "https://example.com/clip" }],
-		});
-		expect(
-			fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname),
-		).toEqual(["/v1/audio/speech", "/v1/videos", "/v1/videos/video_123"]);
-		for (const [, init] of fetcher.mock.calls) {
+					await (
+						await rpc("tools/call", { name, arguments: args }, accept)
+					).json()
+				).result;
 			expect(
-				new Headers(init?.headers).get("Authorization") === "Bearer real-token",
-			).toBe(true);
-			expect(init?.redirect).toBe("error");
-		}
-		expect((await call("get-video", { video_id: "../other" })).isError).toBe(
-			true,
+				(await call("generate-audio", { model: "speech", input: "Hello" }))
+					.content,
+			).toEqual([{ type: "audio", data: "AQID", mimeType: "audio/mpeg" }]);
+			expect(
+				JSON.parse(
+					(
+						await call("generate-video", {
+							model: "video",
+							prompt: "Wave",
+							seconds: 5,
+						})
+					).content[0].text,
+				),
+			).toMatchObject({ status: "queued" });
+			expect(
+				JSON.parse(
+					(await call("get-video", { video_id: "video_123" })).content[0].text,
+				),
+			).toMatchObject({
+				status: "completed",
+				content: [{ url: "https://example.com/clip" }],
+			});
+			expect(
+				fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname),
+			).toEqual(["/v1/audio/speech", "/v1/videos", "/v1/videos/video_123"]);
+			for (const [, init] of fetcher.mock.calls) {
+				expect(
+					new Headers(init?.headers).get("Authorization") ===
+						"Bearer real-token",
+				).toBe(true);
+				expect(init?.redirect).toBe("error");
+			}
+			expect((await call("get-video", { video_id: "../other" })).isError).toBe(
+				true,
+			);
+			expect(fetcher).toHaveBeenCalledTimes(3);
+		},
+	);
+	test("recovers a lost submission with the same key without generating twice", async () => {
+		await seedActiveKey();
+		const submit = vi
+			.spyOn(globalThis, "fetch")
+			.mockRejectedValueOnce(new Error("lost response"));
+		const body = await (
+			await rpc("tools/call", {
+				name: "generate-video",
+				arguments: { model: "video", seconds: 5, prompt: "Wave" },
+			})
+		).json();
+		const recovery = new Headers(submit.mock.calls[0]?.[1]?.headers).get(
+			"x-request-id",
 		);
-		expect(fetcher).toHaveBeenCalledTimes(3);
+		expect(recovery).toMatch(/^mcp-video-/);
+		expect(body.result.isError).toBe(true);
+		expect(body.result.content[0].text).toContain("Do not resubmit");
+		expect(body.result.content[0].text).toContain(recovery);
+		const poll = async () =>
+			await (
+				await rpc("tools/call", {
+					name: "get-video",
+					arguments: { video_id: recovery },
+				})
+			).json();
+		await db.insert(tables.apiKey).values({
+			id: "different-key",
+			...hashApiKeyForStorage("other-token"),
+			projectId: "project-id",
+			createdBy: "user-id",
+			description: "Other",
+		});
+		const video = {
+			projectId: "project-id",
+			organizationId: "org-id",
+			requestId: recovery!,
+			upstreamId: "test",
+			mode: "credits" as const,
+			usedMode: "credits" as const,
+			model: "video",
+			usedProvider: "demo",
+			usedModel: "video",
+			prompt: "Wave",
+		};
+		await db
+			.insert(tables.videoJob)
+			.values({ ...video, id: "other-video", apiKeyId: "different-key" });
+		expect((await poll()).result.isError).toBe(true);
+		expect(submit).toHaveBeenCalledOnce();
+		await db
+			.insert(tables.videoJob)
+			.values({ ...video, id: "video_123", apiKeyId: "token-id" });
+		submit.mockResolvedValueOnce(
+			Response.json({ id: "video_123", status: "queued" }),
+		);
+		expect((await poll()).result.content[0].text).toContain("video_123");
+		expect(submit).toHaveBeenLastCalledWith(
+			"https://gateway.example.com/v1/videos/video_123",
+			expect.objectContaining({ method: "GET" }),
+		);
+	});
+	test("retains intentional indentation in text answers", async () => {
+		await seedActiveKey();
+		const value = "    return 42\n";
+		vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			Response.json({ choices: [{ message: { content: value } }] }),
+		);
+		const json = await (
+			await rpc("tools/call", {
+				name: "chat",
+				arguments: {
+					model: "text",
+					messages: [{ role: "user", content: "Code" }],
+				},
+			})
+		).json();
+		expect(json.result.content[0].text).toBe(value);
 	});
 	const paths: Record<string, string> = {
 		"generate-audio": "audio/speech",

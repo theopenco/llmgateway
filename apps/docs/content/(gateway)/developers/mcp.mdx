@@ -8,14 +8,14 @@ import { Step, Steps } from "fumadocs-ui/components/steps";
 import { Callout } from "fumadocs-ui/components/callout";
 import { Tabs, Tab } from "fumadocs-ui/components/tabs";
 
-Connect your AI assistant to LLM Gateway to inspect your usage and costs, discover your most-used models, providers and coding apps, and generate text, images, audio or video. The same API key connects all of these tools.
+Connect your AI assistant to LLM Gateway to inspect your usage and costs, discover your most-used models, providers and coding apps, and generate text, images, audio or video. Use a project key with access to the models you need.
 
 <Callout type="info">
 	**Using DevPass?** This integration also works with a
 	[DevPass](https://devpass.llmgateway.io) plan key. Use canonical model IDs
 	without a provider prefix (`model-id` instead of `provider/model-id`) —
 	provider-pinned routing is not available on coding plans; the gateway picks
-	the provider for you.
+	the provider for you. Coding plans do not include audio or video generation.
 </Callout>
 
 ## Video walkthrough
@@ -166,7 +166,7 @@ Pass `model` and `input`. The result is an MCP audio block with base64 `data` an
 
 ### `generate-video`
 
-Create one billable [video job](/features/video-generation). Supply `model`, `prompt` and a positive integer `seconds`. Add `size` if the model needs it. Use a supported duration and resolution. The text block contains JSON with the job `id` and `status`. Submitting again starts another job.
+Create one billable [video job](/features/video-generation). Supply `model`, `prompt` and a positive integer `seconds`. Add `size` if the model needs it. Use a supported duration and resolution. The text block contains JSON with the job `id` and `status`. Submitting again starts another job. If the gateway loses the submission response, the error includes a recovery ID beginning with `mcp-video-`. Pass it to `get-video` with the original key within 24 hours. A job may still be created and charged, so do not resubmit blindly.
 
 ```json
 {
