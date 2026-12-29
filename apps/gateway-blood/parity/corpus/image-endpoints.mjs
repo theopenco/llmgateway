@@ -426,6 +426,22 @@ for (const [name, headers] of Object.entries({
 		expect: 400,
 		upstream: silence(),
 	});
+	edit(
+		`caller/${name}`,
+		{ images: [picture(`${HOST}/in.png`)] },
+		{ headers, expect: 401, upstream: silence() },
+	);
+}
+for (const [tenant, expect] of Object.entries({
+	keyoff: 401,
+	projectdeleted: 410,
+	orgdeleted: 410,
+})) {
+	edit(
+		`caller/${tenant}`,
+		{ images: [picture(`${HOST}/in.png`)] },
+		{ tenant, expect, upstream: silence() },
+	);
 }
 for (const tenant of [
 	"dev_fresh",

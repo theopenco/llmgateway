@@ -58,6 +58,11 @@ pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, kind: gateway.i
         .Right(found) => found,
     }
 
+    // Whoever asks is checked before the pictures are read (`assertCallerMayEdit`). No model that draws is free.
+    if kind is .Edit {
+        let key = gateway.door.key_of(mut d, c)?
+        let _ = gateway.door.payer_of(mut d, c, key)?
+    }
     find_caller(mut d, mut c, mut who)?
     if who is .Somebody(caller) && caller.organization is .Some(organization) { gateway.svc_account.assert_no_coding_plan(organization, "Image generation is")? }
     let checked = gateway.images_request.check(mut ask, d.catalogue, began_ms)
