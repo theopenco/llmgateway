@@ -6,6 +6,10 @@ import Link from "next/link";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 
+import {
+	AuditReportEntry,
+	MissingAuditReport,
+} from "@/components/airside-audit-reports";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -41,6 +45,7 @@ import { useApi } from "@/lib/fetch-client";
 import { cn } from "@/lib/utils";
 
 import { countryCodeToFlag } from "@llmgateway/models";
+import { requiredAuditReport } from "@llmgateway/shared/airside-audit-reports";
 import { AirworthyStamp, CarrierMark } from "@llmgateway/shared/components";
 
 import type { paths } from "@/lib/api/v1";
@@ -231,6 +236,55 @@ function ClaimSummary({ carrier }: { carrier: Carrier }) {
 	);
 }
 
+/** The documents behind the carrier's SOC 2 and ISO 27001 claims. */
+function CarrierReports({ carrier }: { carrier: Carrier }) {
+	return (
+		<div className="mt-2 max-w-md space-y-1.5 empty:hidden">
+			{carrier.auditReports.map((report) => (
+				<AuditReportEntry
+					key={report.id}
+					report={report}
+					certifiedAt={carrier.certification?.issuedAt}
+				/>
+			))}
+			{carrier.auditReportsMissing.map((certification) => (
+				<MissingAuditReport
+					key={certification}
+					certification={certification}
+					profile={carrier.profile}
+				/>
+			))}
+		</div>
+	);
+}
+
+/** What the reviewer opens to check one claim, if the claim has a document. */
+function ClaimReport({
+	carrier,
+	claim,
+}: {
+	carrier: Carrier;
+	claim: AttestedKey;
+}) {
+	if (claim !== "soc2" && claim !== "iso27001") {
+		return null;
+	}
+	const kind = requiredAuditReport(claim, carrier.profile);
+	const report = carrier.auditReports.find((entry) => entry.kind === kind);
+	return (
+		<div className="mt-1.5">
+			{report ? (
+				<AuditReportEntry
+					report={report}
+					certifiedAt={carrier.certification?.issuedAt}
+				/>
+			) : (
+				<MissingAuditReport certification={claim} profile={carrier.profile} />
+			)}
+		</div>
+	);
+}
+
 function formatDate(iso: string) {
 	return new Date(iso).toLocaleDateString("en-US", {
 		day: "numeric",
@@ -323,6 +377,10 @@ export function AirsideCertificationClient() {
 		return tally;
 	}, [carriers]);
 
+	const missingReports = carriers.filter(
+		({ carrier }) => carrier.auditReportsMissing.length > 0,
+	).length;
+
 	const attestable = certifying
 		? CLAIM_ORDER.filter((key) => certifying.profile[key] !== null)
 		: [];
@@ -403,8 +461,12 @@ export function AirsideCertificationClient() {
 				<CardHeader>
 					<CardTitle>Carriers</CardTitle>
 					<CardDescription>
-						Every active Airside carrier and the claims on its public profile.
-						Red claims changed since the certificate was issued.
+						Every active Airside carrier, the claims on its public profile and
+						the audit reports it attached. Red claims changed since the
+						certificate was issued.
+						{missingReports > 0
+							? ` ${missingReports} ${missingReports === 1 ? "carrier states" : "carriers state"} SOC 2 or ISO 27001 without a report on file.`
+							: ""}
 					</CardDescription>
 				</CardHeader>
 				<CardContent>
@@ -466,8 +528,9 @@ export function AirsideCertificationClient() {
 										<TableCell>
 											<StandingBadge standing={standing} />
 										</TableCell>
-										<TableCell>
+										<TableCell className="min-w-80">
 											<ClaimSummary carrier={carrier} />
+											<CarrierReports carrier={carrier} />
 										</TableCell>
 										<TableCell className="whitespace-nowrap">
 											{carrier.certification ? (
@@ -586,6 +649,7 @@ export function AirsideCertificationClient() {
 											<p className="text-muted-foreground text-xs">
 												{CLAIM_EVIDENCE[key]}
 											</p>
+											<ClaimReport carrier={certifying} claim={key} />
 										</div>
 									</label>
 								))
@@ -623,6 +687,9 @@ export function AirsideCertificationClient() {
 									body: {
 										reviewNote: reviewNote.trim(),
 										attested: reviewedClaims(certifying.profile),
+										auditReportIds: certifying.auditReports.map(
+											(report) => report.id,
+										),
 									},
 								});
 							}}

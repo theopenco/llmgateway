@@ -14,6 +14,7 @@ import {
 import { Fragment, useState } from "react";
 import { toast } from "sonner";
 
+import { AuditReportEntry } from "@/components/airside-audit-reports";
 import { AirsideListingsTable } from "@/components/airside-listings-table";
 import {
 	ModelVerificationDialog,
@@ -537,6 +538,11 @@ export function AirsideFilingsClient() {
 													{claim.customName}
 												</div>
 											) : null}
+											<div className="mt-2 space-y-1.5 font-sans empty:hidden">
+												{claim.auditReports.map((report) => (
+													<AuditReportEntry key={report.id} report={report} />
+												))}
+											</div>
 										</TableCell>
 										<TableCell className="font-mono text-xs">
 											{claim.matchedDomain}
