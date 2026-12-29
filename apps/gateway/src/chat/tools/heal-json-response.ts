@@ -184,6 +184,18 @@ function findStringEnd(content: string, start: number, quote: string): number {
 	return -1;
 }
 
+function scanBareKey(content: string, start: number) {
+	let end = start;
+	while (end < content.length && WORD_CHAR.test(content[end])) {
+		end++;
+	}
+	let after = end;
+	while (after < content.length && WHITESPACE.test(content[after])) {
+		after++;
+	}
+	return { end, after };
+}
+
 // Only used once, after repair fails. Read through the entire leading container:
 // a valid child followed by prose is not evidence of a truncated JSON response.
 function isJsonRootPrefix(content: string): boolean {
@@ -202,16 +214,23 @@ function isJsonRootPrefix(content: string): boolean {
 			continue;
 		}
 		if (nextToken === "delimiter") {
-			if (char !== "," || !closer) {
+			if (char === "," && closer) {
+				nextToken = closer === "}" ? "key" : "value";
+				continue;
+			}
+			// A second object key can signal a missing comma. Recognize it
+			// without inserting punctuation or changing the returned content.
+			if (closer !== "}") {
 				return false;
 			}
-			nextToken = closer === "}" ? "key" : "value";
-		} else if (nextToken === "colon") {
+			nextToken = "key";
+		}
+		if (nextToken === "colon") {
 			if (char !== ":") {
 				return false;
 			}
 			nextToken = "value";
-		} else if (char === '"') {
+		} else if (char === '"' || char === "'") {
 			const end = findStringEnd(content, i, char);
 			if (end === -1) {
 				return true;
@@ -219,7 +238,20 @@ function isJsonRootPrefix(content: string): boolean {
 			i = end - 1;
 			nextToken = nextToken === "key" ? "colon" : "delimiter";
 		} else if (nextToken === "key") {
-			return false;
+			// fixJsonSyntax only quotes a bare key once its colon arrives.
+			if (!WORD_CHAR.test(char)) {
+				return false;
+			}
+			const { after } = scanBareKey(content, i);
+			// A closed label like {Note} is prose, not a cut-off key.
+			if (after === content.length) {
+				return true;
+			}
+			if (content[after] !== ":") {
+				return false;
+			}
+			i = after;
+			nextToken = "value";
 		} else if (char === "{" || char === "[") {
 			closers.push(char === "{" ? "}" : "]");
 			nextToken = char === "{" ? "key" : "value";
@@ -231,7 +263,8 @@ function isJsonRootPrefix(content: string): boolean {
 			if (start === i) {
 				return false;
 			}
-			const token = content.slice(start, i);
+			// Recognize mis-cased literals without rewriting them.
+			const token = content.slice(start, i).toLowerCase();
 			if (
 				!/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(
 					token,
@@ -303,14 +336,7 @@ function fixJsonSyntax(content: string): string {
 			WORD_CHAR.test(char) &&
 			(lastSignificant === "{" || lastSignificant === ",")
 		) {
-			let end = i;
-			while (end < content.length && WORD_CHAR.test(content[end])) {
-				end++;
-			}
-			let after = end;
-			while (after < content.length && WHITESPACE.test(content[after])) {
-				after++;
-			}
+			const { end, after } = scanBareKey(content, i);
 			const word = content.slice(i, end);
 			fixed += content[after] === ":" ? `"${word}"` : word;
 			lastSignificant = content[end - 1];

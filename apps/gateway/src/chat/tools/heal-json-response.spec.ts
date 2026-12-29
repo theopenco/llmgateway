@@ -316,6 +316,10 @@ describe("healJsonResponse", () => {
 		});
 
 		it.each([
+			'{user:{"name":"a"},items',
+			`{"user":{"name":"a"},'items':'ab`,
+			'{"user":{"name":"a"},"ok":True}',
+			'{"user":{"name":"a"} "items":[1,2]}',
 			'{"items[0]":"a","n":',
 			'{"user":{"name":"a"},"items":',
 			'{"user":{"name":"a"},"items":[1,2],"n',
