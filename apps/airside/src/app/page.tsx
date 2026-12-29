@@ -124,6 +124,11 @@ const FAQ: {
 		a: "Yes. Preflight, benchmarks, load tests and scheduled checks when enabled consume real usage on the same provider-key account as live traffic. We record those requests as gateway inference and bill our operator project, so the usage is included on both sides for accounting, billing and reconciliation. Your agreed carrier billing mode does not change.",
 	},
 	{
+		id: "certifications",
+		q: "Can we show our SOC 2 and ISO 27001 status?",
+		a: "Yes, with proof. Attach the SOC 2 report or ISO 27001 certificate as a PDF and the status goes on your provider page and counts for customers whose policies require it. Only your crew and LLM Gateway can open the file. No report yet? List without it and add it later. GDPR and HIPAA are your own statement.",
+	},
+	{
 		id: "multiple-carriers",
 		q: "Can we run more than one carrier?",
 		a: "Yes. A company can hold multiple providers — regional deployments, a fast-inference brand and a budget brand — all under one operations console.",
