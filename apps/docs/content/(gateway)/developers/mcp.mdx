@@ -181,7 +181,7 @@ Create one billable [video job](/features/video-generation). Supply `model`, `pr
 
 ### `get-video`
 
-Check the job with the original key. When `status` is `completed`, open the temporary `content[0].url`. Keep that link private.
+Ordinary job IDs use the [video API](/features/video-generation#retrieve-job-status) project scope. Recovery IDs require the key that submitted the job. Checking a job does not spend credits, so reaching a positive spending limit does not block the read. When `status` is `completed`, open the temporary `content[0].url`. Keep that link private.
 
 ```json
 { "name": "get-video", "arguments": { "video_id": "VIDEO_ID" } }

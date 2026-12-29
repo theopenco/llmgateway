@@ -1513,8 +1513,16 @@ async function requireRequestContext(
 	// Teams page; fails open on read errors) before the per-key usage limits, so a
 	// member who is over budget is denied even if the key itself is within limits.
 	await assertMemberProjectAccess(apiKey, baseProject.organizationId);
-	await assertMemberWithinBudget(apiKey.createdBy, baseProject.organizationId);
-	assertApiKeyWithinUsageLimits(apiKey);
+	const free =
+		!enforceProjectBudget &&
+		!apiKey.endUserSession &&
+		[apiKey.usageLimit, apiKey.periodUsageLimit].every(
+			(limit) => limit === null || limit === undefined || Number(limit) > 0,
+		);
+	await assertMemberWithinBudget(apiKey.createdBy, baseProject.organizationId, {
+		free,
+	});
+	assertApiKeyWithinUsageLimits(apiKey, { free });
 	if (enforceProjectBudget) {
 		await assertProjectWithinBudget(baseProject, apiKey);
 	}

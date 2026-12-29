@@ -361,6 +361,56 @@ describe("MCP endpoint", () => {
 			expect.objectContaining({ method: "GET" }),
 		);
 	});
+	test.each(["video_123", "mcp-video-00000000-1111-4222-8333-444444444444"])(
+		"reads %s through the video route after a positive spend limit is reached",
+		async (videoId) => {
+			await seedActiveKey();
+			await db
+				.update(tables.apiKey)
+				.set({ usage: "5", usageLimit: "5" })
+				.where(eq(tables.apiKey.id, "token-id"));
+			await db.insert(tables.videoJob).values({
+				id: "video_123",
+				apiKeyId: "token-id",
+				projectId: "project-id",
+				organizationId: "org-id",
+				requestId: videoId,
+				upstreamId: "demo",
+				mode: "credits",
+				usedMode: "credits",
+				model: "video",
+				usedProvider: "openai",
+				usedModel: "video",
+				prompt: "Wave",
+			});
+			const upstream = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(
+					async (input, init) =>
+						await app.request(new URL(String(input)).pathname, init),
+				);
+			const request = async () =>
+				await (
+					await rpc("tools/call", {
+						name: "get-video",
+						arguments: { video_id: videoId },
+					})
+				).json();
+			const result = await request();
+			expect(result.result.isError).not.toBe(true);
+			expect(JSON.parse(result.result.content[0].text)).toMatchObject({
+				id: "video_123",
+				status: "queued",
+			});
+			expect(upstream).toHaveBeenCalledOnce();
+			await db
+				.update(tables.apiKey)
+				.set({ usageLimit: "0" })
+				.where(eq(tables.apiKey.id, "token-id"));
+			await clearCache();
+			expect((await request()).result.isError).toBe(true);
+		},
+	);
 	test("retains intentional indentation in text answers", async () => {
 		await seedActiveKey();
 		const value = "    return 42\n";

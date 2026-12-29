@@ -51,10 +51,12 @@ export function registerMediaTools(
 	key: Pick<ApiKey, "id" | "projectId">,
 ) {
 	async function request(path: string, body?: object): Promise<CallToolResult> {
+		const signal = AbortSignal.timeout(115_000);
 		let recovery: string | undefined;
 		try {
 			if (body) {
 				await assertGenerationAllowed();
+				signal.throwIfAborted();
 			}
 			const url = getMcpGatewayUrl() + "/v1/" + path;
 			if (path === "videos" && body) {
@@ -65,7 +67,7 @@ export function registerMediaTools(
 				headers: recovery ? { ...headers, "x-request-id": recovery } : headers,
 				body: body ? JSON.stringify(body) : undefined,
 				redirect: "error",
-				signal: AbortSignal.timeout(115_000),
+				signal,
 			});
 			if (!response.ok) {
 				if (recovery && (response.status >= 500 || response.status === 408)) {
@@ -189,7 +191,7 @@ export function registerMediaTools(
 		"get-video",
 		{
 			description:
-				"Read an existing video job with the same key. Completed jobs include a temporary content URL.",
+				"Read a video job in the connected project. Only the original key can use recovery IDs. Completed jobs include a temporary content URL.",
 			inputSchema: job,
 			annotations: { readOnlyHint: true, idempotentHint: true },
 		},
