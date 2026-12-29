@@ -306,13 +306,20 @@ export function accountTagChanges(data: FormData, saved?: string[]) {
 	return changes;
 }
 
-export function AccountTypeField({ tags }: { tags?: string[] }) {
+export function AccountTypeField({
+	tags,
+	disabled,
+}: {
+	tags?: string[];
+	disabled?: boolean;
+}) {
 	const initial = typeSelection(tags);
 	return (
 		<label className="grid gap-1.5 text-sm font-medium">
 			Account type
 			<select
 				name="accountType"
+				disabled={disabled}
 				className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm font-normal shadow-xs focus-visible:ring-2 focus-visible:ring-ring"
 				key={initial}
 				defaultValue={initial}

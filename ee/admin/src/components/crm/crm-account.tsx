@@ -1100,7 +1100,12 @@ function ProfilePanel({
 	const field = (k: keyof typeof form, label: string, placeholder?: string) => (
 		<div className="grid gap-1.5">
 			<Label className="text-xs">{label}</Label>
-			<Input value={form[k]} onChange={set(k)} placeholder={placeholder} />
+			<Input
+				value={form[k]}
+				onChange={set(k)}
+				placeholder={placeholder}
+				disabled={m.update.isPending}
+			/>
 		</div>
 	);
 	return (
@@ -1108,6 +1113,9 @@ function ProfilePanel({
 			className="grid gap-4 rounded-xl border border-border/70 bg-card p-4 md:grid-cols-2"
 			onSubmit={(e) => {
 				e.preventDefault();
+				if (m.update.isPending) {
+					return;
+				}
 				const body = {
 					...Object.fromEntries(
 						Object.entries(form)
@@ -1144,13 +1152,17 @@ function ProfilePanel({
 				"Competing / incumbent",
 				"Portkey, LiteLLM, in-house…",
 			)}
-			<AccountTypeField tags={detail.account.tags} />
+			<AccountTypeField
+				tags={detail.account.tags}
+				disabled={m.update.isPending}
+			/>
 			<div className="grid content-start gap-1.5">
 				<Label htmlFor="crm-tags" className="text-xs">
 					Tags (comma separated)
 				</Label>
 				<Input
 					key={savedTags}
+					disabled={m.update.isPending}
 					id="crm-tags"
 					name="tags"
 					defaultValue={savedTags}
@@ -1160,6 +1172,7 @@ function ProfilePanel({
 			<div className="grid gap-1.5 md:col-span-2">
 				<Label className="text-xs">Account notes</Label>
 				<Textarea
+					disabled={m.update.isPending}
 					value={form.notes}
 					onChange={set("notes")}
 					className="min-h-[96px]"
