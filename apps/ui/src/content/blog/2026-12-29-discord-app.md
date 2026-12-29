@@ -6,8 +6,8 @@ title: "Make a Trailer With the Discord App"
 summary: "Use the LLM Gateway Discord app to sketch a scene, record a voice line and start a video job. Choose models and pay with your own project credits."
 categories: ["Guides", "Integrations"]
 faqs:
-  - question: "Can I choose a different model for each Discord command?"
-    answer: "Yes. Add --model and a supported model ID before the prompt. Choose a video model that supports five-second clips."
+  - question: "Which Discord commands let me choose a model?"
+    answer: "Use --model before the prompt with ask, image, audio or video. Choose a video model that supports five-second clips. Usage, credits and status do not call a model."
   - question: "Does the Discord app read my server history?"
     answer: "No. It receives the slash command, not the conversation. Include the context you want the model to use."
   - question: "Do I have to pay for a video again to check its status?"
@@ -25,6 +25,8 @@ A five-second trailer needs a setting, a line of dialogue and a camera move. Giv
 With the **LLM Gateway** Discord app, one person installs the app in a channel. Each creator links a different project key. Commands return private replies, so you can decide which drafts to share.
 
 ## Add the Discord app to your server
+
+Check [Slack and Discord](/bots) first. If Discord says **not configured**, installation isn’t available on this deployment yet. You don’t need a key until the app is installed.
 
 Choose [Add to Discord](/integrations/discord). Select a server where you can install apps and a channel for commands. Already have the app? Go straight to [Slack and Discord](/bots), choose **Discord**, enter a dedicated [project key](https://docs.llmgateway.io/learn/api-keys) with a spending limit, and create a link code.
 

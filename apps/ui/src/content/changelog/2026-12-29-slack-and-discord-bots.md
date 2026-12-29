@@ -15,6 +15,8 @@ image:
 
 Sharing a bot used to mean deciding whose API key everyone would use. The **Slack bot and Discord app** let the installer choose a channel and each member link their own project. Slash command replies are private.
 
+**Availability:** The bot software ships with LLM Gateway. Hosted installs require platform approval and configuration. Check [Slack and Discord](https://llmgateway.io/bots) for availability. Self-hosting? Follow the [app setup guide](https://github.com/theopenco/llmgateway/blob/main/docs/channel-bots/README.md).
+
 ## Ask from a channel
 
 [Connect a channel](https://llmgateway.io/bots), then create a one-time link code on LLM Gateway. Choose your platform. In Slack, run the copied command. In Discord, select `/llmgateway` and paste the copied text in **prompt**. The code expires in five minutes. Never paste the API key into chat.
