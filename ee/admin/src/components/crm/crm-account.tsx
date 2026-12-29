@@ -69,6 +69,7 @@ import {
 	AccountTypeField,
 	otherTags,
 	accountTagChanges,
+	customTagError,
 } from "./crm-meta";
 
 type Person = CrmAccountDetail["people"][number];
@@ -1156,19 +1157,11 @@ function ProfilePanel({
 				tags={detail.account.tags}
 				disabled={m.update.isPending}
 			/>
-			<div className="grid content-start gap-1.5">
-				<Label htmlFor="crm-tags" className="text-xs">
-					Tags (comma separated)
-				</Label>
-				<Input
-					key={savedTags}
-					disabled={m.update.isPending}
-					id="crm-tags"
-					name="tags"
-					defaultValue={savedTags}
-					placeholder="self-host, sso"
-				/>
-			</div>
+			<CustomTagsField
+				key={savedTags}
+				value={savedTags}
+				disabled={m.update.isPending}
+			/>
 			<div className="grid gap-1.5 md:col-span-2">
 				<Label className="text-xs">Account notes</Label>
 				<Textarea
@@ -1549,6 +1542,46 @@ export function CrmAccountView({ id }: { id: string }) {
 				onOpenChange={setContactOpen}
 				m={m}
 			/>
+		</div>
+	);
+}
+
+function CustomTagsField({
+	value,
+	disabled,
+}: {
+	value: string;
+	disabled: boolean;
+}) {
+	const [error, setError] = useState("");
+	return (
+		<div className="grid content-start gap-1.5">
+			<Label htmlFor="crm-tags" className="text-xs">
+				Tags (comma separated)
+			</Label>
+			<Input
+				disabled={disabled}
+				id="crm-tags"
+				name="tags"
+				defaultValue={value}
+				placeholder="self-host, sso"
+				aria-invalid={Boolean(error)}
+				aria-describedby={error ? "crm-tags-error" : undefined}
+				onChange={(event) => {
+					const message = customTagError(event.currentTarget.value);
+					event.currentTarget.setCustomValidity(message);
+					setError(message);
+				}}
+			/>
+			{error && (
+				<p
+					id="crm-tags-error"
+					role="alert"
+					className="text-xs text-destructive"
+				>
+					{error}
+				</p>
+			)}
 		</div>
 	);
 }

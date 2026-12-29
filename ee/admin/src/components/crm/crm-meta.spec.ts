@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { accountTagChanges } from "./crm-meta";
+import { accountTagChanges, customTagError } from "./crm-meta";
 
 function selection(type: string, tags?: string) {
 	const data = new FormData();
@@ -21,6 +21,19 @@ describe("CRM tag edits", () => {
 			accountTypes: ["enterprise-client", "airside-provider"],
 		});
 	});
+
+	it.each(["enterprise-client", "airside-provider"])(
+		"does not silently discard %s from mixed custom tags",
+		(type) => {
+			const text = `  QA, ${type.toUpperCase()} , gpu`;
+			expect(customTagError(text)).toContain("Account type");
+			expect(customTagError(type)).toContain(type);
+			expect(customTagError(`${type}-tools`)).toBe("");
+			expect(accountTagChanges(selection("auto", text), ["qa"])).toStrictEqual({
+				customTags: ["qa", type, "gpu"],
+			});
+		},
+	);
 
 	it("omits untouched fields on a stale profile save", () => {
 		const saved = ["gpu", "airside-provider", "sso"];
