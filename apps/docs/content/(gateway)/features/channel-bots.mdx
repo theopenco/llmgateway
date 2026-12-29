@@ -31,6 +31,8 @@ The bots call the [MCP server](/developers/mcp) with the linked key. Model reque
 
 Use a regular key you created in a standard LLM Gateway organization. DevPass and Lounge plan keys are not supported by the bots. The app encrypts the linked key and queues one command at a time per linked member, encrypted for up to 15 minutes. It cannot be used with a zero data retention policy. Slack and Discord apply their own privacy and retention policies.
 
+The app keeps the encrypted key until you unlink, disconnect the channel, disable, delete or roll the key. The worker also removes links for inactive and expired keys during its periodic cleanup. Unused link codes expire after five minutes. If a key, team or member has IP restrictions, the worker must be allowed to call the gateway. Chat services cannot provide your device’s IP address.
+
 Open inline image and audio results within ten minutes while signed in to the linked LLM Gateway account. The app temporarily stores these files encrypted. A model may return an image URL directly. Treat video and provider links as private: anyone with the URL may be able to open them until they expire.
 
 ## Send Airside alerts to a channel

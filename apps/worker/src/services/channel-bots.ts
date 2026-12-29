@@ -61,6 +61,37 @@ const jobSchema = z.object({
 const fallback =
 	"Request failed. Check your key, model and limits in LLM Gateway.";
 
+class CommandRefused extends Error {}
+
+function commandMode(input: string) {
+	const command =
+		/^(ask|image|audio|video|status|usage|credits)(?:\s+|$)/i.exec(input);
+	if (command) {
+		return {
+			mode: command[1].toLowerCase(),
+			rest: input.slice(command[0].length),
+		};
+	}
+	if (
+		/^(?:how many credits (?:do (?:I|we) have|are left)|what(?:'s| is) (?:my|our) credit balance)\??$/i.test(
+			input,
+		)
+	) {
+		return { mode: "credits", rest: "" };
+	}
+	if (
+		/^(?:what(?:'s| is) (?:my|our) usage|how many (?:requests|tokens) (?:did (?:I|we) (?:make|use)|have (?:I|we) (?:made|used)))(?: (?:today|yesterday|this week))?\??$/i.test(
+			input,
+		)
+	) {
+		return { mode: "usage", rest: input };
+	}
+	return { mode: "ask", rest: input };
+}
+function isReadOnly(input: string) {
+	return ["usage", "credits", "status"].includes(commandMode(input).mode);
+}
+
 async function mcp(
 	token: string,
 	platform: string,
@@ -94,13 +125,39 @@ async function mcp(
 	});
 	if (!response.ok) {
 		await response.body?.cancel();
+		if (response.status === 401 || response.status === 403) {
+			throw new CommandRefused(
+				"Access denied. Check your linked key and IP restrictions.",
+			);
+		}
+		if (
+			response.status >= 400 &&
+			response.status < 500 &&
+			response.status !== 408
+		) {
+			throw new CommandRefused(
+				"Request rejected (" +
+					response.status +
+					"). Check permissions and limits.",
+			);
+		}
 		throw new Error("MCP unavailable");
 	}
 	const { result } = resultSchema.parse(await response.json());
-	if (result.isError) {
-		throw new Error("Tool failed");
-	}
 	const text = result.content.find((part) => part.type === "text")?.text ?? "";
+	if (result.isError) {
+		const uncertain =
+			/^Could not complete the media request|^Error: (?:5\d\d|408)\b|^Media request failed \((?:5\d\d|408)\)|timeout|timed out|fetch failed/i.test(
+				text,
+			);
+		if (uncertain) {
+			throw new Error("MCP outcome unknown");
+		}
+		const safeText = text.replaceAll(token, "[hidden]").slice(0, 400);
+		throw new CommandRefused(
+			safeText || "Request rejected. Check your key, model and parameters.",
+		);
+	}
 	return {
 		text,
 		file: result.content.find(
@@ -175,19 +232,32 @@ export async function answerBotCommand(
 	userId: string,
 	platform: string,
 ) {
+	try {
+		return await runBotCommand(input, token, userId, platform);
+	} catch (error) {
+		if (error instanceof CommandRefused) {
+			return error.message;
+		}
+		logger.warn("Channel bot tool unavailable", {
+			platform,
+			mode: commandMode(input).mode,
+		});
+		return isReadOnly(input)
+			? "Could not read this information. Check your key and try again."
+			: "Could not confirm the result. Generation may still finish and be charged. Check activity before trying again.";
+	}
+}
+
+async function runBotCommand(
+	input: string,
+	token: string,
+	userId: string,
+	platform: string,
+) {
 	const call = async (name: string, args: Record<string, unknown>) =>
 		await mcp(token, platform, name, args);
-	const command =
-		/^(ask|image|audio|video|status|usage|credits)(?:\s+|$)/i.exec(input);
-	const mode = command?.[1].toLowerCase();
-	const rest = input.slice(command?.[0].length ?? 0);
-	if (
-		mode === "credits" ||
-		(!mode &&
-			/^(?:how many credits (?:do (?:I|we) have|are left)|what(?:'s| is) (?:my|our) credit balance)\??$/i.test(
-				input,
-			))
-	) {
+	const { mode, rest } = commandMode(input);
+	if (mode === "credits") {
 		const { text } = await call("get-account", {});
 		const { creditsBalanceUsd } = z
 			.object({ creditsBalanceUsd: z.number().nullable() })
@@ -196,13 +266,7 @@ export async function answerBotCommand(
 			? "Only an organization owner or admin can see the credit balance."
 			: "Organization credits: " + costs.format(creditsBalanceUsd);
 	}
-	if (
-		mode === "usage" ||
-		(!mode &&
-			/^(?:what(?:'s| is) (?:my|our) usage|how many (?:requests|tokens) (?:did (?:I|we) (?:make|use)|have (?:I|we) (?:made|used)))(?: (?:today|yesterday|this week))?\??$/i.test(
-				input,
-			))
-	) {
+	if (mode === "usage") {
 		const range = dateRange(input);
 		const group = input
 			.match(/\bby\s+(model|app|provider|api_key)\b/i)?.[1]
@@ -423,8 +487,9 @@ export async function consumeBotCommand(consumerId: string) {
 	const started = await redisClient.set(key + ":started", "1", "EX", 900, "NX");
 	let text: string;
 	if (!started) {
-		text =
-			"Processing was interrupted. A generation may have finished and been charged. Check activity before trying again.";
+		text = isReadOnly(job.input)
+			? "The read was interrupted. Try again."
+			: "Processing was interrupted. A generation may have finished and been charged. Check activity before trying again.";
 	} else if (Date.now() - job.queuedAt > 600_000) {
 		text = "The command expired before it ran. No request was sent.";
 	} else {
@@ -432,7 +497,7 @@ export async function consumeBotCommand(consumerId: string) {
 			logger.warn("Channel bot request failed", {
 				platform: job.reply.platform,
 			});
-			return "Could not confirm the result. Generation may still finish and be charged. Check activity before trying again.";
+			return "Could not check your connection. Try again.";
 		});
 	}
 	try {

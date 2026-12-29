@@ -11,6 +11,7 @@ import { z } from "zod";
 
 import { redisClient } from "@llmgateway/cache";
 import { and, db, eq, tables } from "@llmgateway/db";
+import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
 import {
 	botJob,
 	botLinkContext,
@@ -84,14 +85,37 @@ async function pair(code: string, botId: string, actorId: string) {
 		id,
 		botLinkContext(botId, actorId, userId, apiKeyId),
 	);
-	await db
-		.insert(links)
-		.values({ id, botId, actorId, userId, apiKeyId, encryptedToken })
-		.onConflictDoUpdate({
-			target: [links.botId, links.actorId],
-			set: { id, userId, apiKeyId, encryptedToken, createdAt: new Date() },
-		});
-	return "Linked your project key to your account in this channel. Try /llmgateway credits.";
+	return await db.transaction(async (tx) => {
+		const [key] = await tx
+			.select({
+				hash: tables.apiKey.tokenHash,
+				expiresAt: tables.apiKey.expiresAt,
+			})
+			.from(tables.apiKey)
+			.where(
+				and(
+					eq(tables.apiKey.id, apiKeyId),
+					eq(tables.apiKey.createdBy, userId),
+					eq(tables.apiKey.status, "active"),
+				),
+			)
+			.for("update");
+		if (
+			!key?.hash ||
+			!getApiKeyFingerprints(token).includes(key.hash) ||
+			(key.expiresAt && key.expiresAt <= new Date())
+		) {
+			return "Key changed or expired. Create another link code.";
+		}
+		await tx
+			.insert(links)
+			.values({ id, botId, actorId, userId, apiKeyId, encryptedToken })
+			.onConflictDoUpdate({
+				target: [links.botId, links.actorId],
+				set: { id, userId, apiKeyId, encryptedToken, createdAt: new Date() },
+			});
+		return "Linked your project key to your account in this channel. Try /llmgateway credits.";
+	});
 }
 interface Command {
 	teamId: string;

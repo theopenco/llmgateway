@@ -53,9 +53,11 @@ The organization **Settings → Compliance** page lists active, unexpired keys w
 
 <Callout type="warning">
 	API keys are shown in full only once during creation. Make sure to copy and
-	store them securely. New and rolled secrets are stored only as keyed
-	HMAC-SHA-256 fingerprints, and authentication compares the fingerprint of the
-	presented secret.
+	store them securely. Authentication compares keyed HMAC-SHA-256 fingerprints.
+	[Batches](/features/batch) and [channel bots](/features/channel-bots) also
+	keep encrypted copies while they need to make requests for you. Unlink the bot
+	or disable, delete or roll the key to remove the linked copy. The worker also
+	clears expired keys.
 </Callout>
 
 ### Programmatically

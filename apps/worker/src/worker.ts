@@ -3890,6 +3890,24 @@ async function disableExpiredApiKeys(): Promise<void> {
 			)
 			.returning({ id: tables.apiKey.id });
 
+		await db.delete(tables.channelBotLink).where(
+			inArray(
+				tables.channelBotLink.apiKeyId,
+				db
+					.select({ id: tables.apiKey.id })
+					.from(tables.apiKey)
+					.innerJoin(
+						tables.channelBotLink,
+						eq(tables.apiKey.id, tables.channelBotLink.apiKeyId),
+					)
+					.where(
+						or(
+							ne(tables.apiKey.status, "active"),
+							lte(tables.apiKey.expiresAt, new Date()),
+						),
+					),
+			),
+		);
 		if (expired.length > 0) {
 			logger.info(`Disabled ${expired.length} expired API key(s)`);
 		}

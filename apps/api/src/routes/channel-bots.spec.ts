@@ -267,3 +267,27 @@ test("pairs a Discord guild channel, accepts its threads and rejects other guild
 	});
 	expect(await redisClient.llen(botQueue)).toBe(1);
 });
+
+test("rolling a project key removes linked copies and invalidates outstanding link codes", async () => {
+	await db.insert(tables.channelBot).values({
+		platform: "slack",
+		teamId: "T1",
+		channelId: "C1",
+		ownerId: "test-user-id",
+		label: "Test",
+		encryptedWebhook: "unused",
+	});
+	const create = async () =>
+		(await (await post("pair", { token: "test-token" })).json()).code;
+	await command("link " + (await create()));
+	const pending = await create();
+	expect(await db.query.channelBotLink.findFirst()).toBeDefined();
+	const response = await app.request("/keys/api/key/roll", {
+		method: "POST",
+		headers: { cookie },
+	});
+	expect(response.status).toBe(200);
+	expect(await db.query.channelBotLink.findFirst()).toBeUndefined();
+	await command("link " + pending);
+	expect(await db.query.channelBotLink.findFirst()).toBeUndefined();
+});

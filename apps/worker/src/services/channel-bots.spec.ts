@@ -180,3 +180,29 @@ test.each(["expired", "interrupted"])(
 		expect(await redisClient.get("channel-bot:busy:" + linkId)).toBeNull();
 	},
 );
+
+test("distinguishes refusals and read errors from uncertain generation outcomes", async () => {
+	const mock = vi.spyOn(globalThis, "fetch");
+	const ask = (input: string) =>
+		answerBotCommand(input, "test-token", userId, "discord");
+	const failure = (text: string) =>
+		Response.json({
+			result: { isError: true, content: [{ type: "text", text }] },
+		});
+	mock.mockResolvedValueOnce(failure("Error: 400 - Model not found"));
+	expect(await ask("ask --model wrong Hi")).toContain("Model not found");
+	mock.mockResolvedValueOnce(failure("Unsupported duration"));
+	expect(await ask("video Test")).toContain("Unsupported duration");
+	mock.mockResolvedValueOnce(new Response(null, { status: 403 }));
+	expect(await ask("credits")).not.toContain("charged");
+	mock.mockRejectedValueOnce(new Error("offline"));
+	expect(await ask("usage")).not.toContain("charged");
+	mock.mockRejectedValueOnce(new Error("timeout"));
+	expect(await ask("image Test")).toContain("charged");
+	mock.mockResolvedValueOnce(
+		failure(
+			"Could not complete the media request. Check your key, limits and job status.",
+		),
+	);
+	expect(await ask("audio Test")).toContain("charged");
+});
