@@ -16,7 +16,13 @@ const botAnswer = z.object({
 	shared: z
 		.object({ id: z.string(), mimeType: z.string(), inbox: z.string() })
 		.optional(),
-	video: z.object({ id: z.string(), title: z.string() }).optional(),
+	video: z
+		.object({
+			id: z.string(),
+			title: z.string(),
+			finishedAt: z.number().optional(),
+		})
+		.optional(),
 });
 export type BotAnswer = z.infer<typeof botAnswer>;
 export type BotFile = NonNullable<BotAnswer["file"]>;

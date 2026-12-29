@@ -2,16 +2,26 @@ import { unsuppressTracing } from "@opentelemetry/core";
 
 import type { Context } from "@opentelemetry/api";
 
-const credentialQuery =
-	/(\/bots\/callback\/[^?\s]*|\/v1\/videos\/[^?\s]+\/content)\?\S*/;
-const credentialPath = /^\/(?:bots\/callback\/|v1\/videos\/.+\/content$)/;
-
-export function redactCredentialQuery(value: string) {
-	return value.replace(credentialQuery, "$1");
+function isCredentialPath(path: string) {
+	return (
+		path.includes("/bots/callback/") ||
+		(path.endsWith("/content") && /\/v1\/video(?:s|-assets)\//.test(path))
+	);
 }
 
-export function hasCredentialQuery(path = "") {
-	return path.startsWith("/bots/callback/") || credentialQuery.test(path);
+export function redactCredentialQuery(value: string) {
+	const query = value.indexOf("?");
+	return query >= 0 && isCredentialPath(value.slice(0, query))
+		? value.slice(0, query) + value.slice(query).replace(/^\S+/, "")
+		: value;
+}
+
+export function hasCredentialQuery(url = "") {
+	const [path, query] = url.split("?", 2);
+	return (
+		path.startsWith("/bots/callback/") ||
+		(query !== undefined && isCredentialPath(path))
+	);
 }
 
 export function isCredentialUrl({
@@ -32,5 +42,5 @@ export function isCredentialUrl({
 }
 
 export function manualSpanContext(path: string, parent: Context) {
-	return credentialPath.test(path) ? unsuppressTracing(parent) : parent;
+	return isCredentialPath(path) ? unsuppressTracing(parent) : parent;
 }

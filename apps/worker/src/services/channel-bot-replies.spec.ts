@@ -582,6 +582,37 @@ test("sends a video once when its status was requested again", async () => {
 	expect(await redisClient.zcard(videos)).toBe(0);
 });
 
+test("ends the wait when a finished video never gets a file", async () => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	const queue = await connect(discordReply);
+	await queue("video Waves");
+	const { sent } = network({
+		"generate-video": () => video("queued"),
+		"get-video": () => video("completed"),
+	});
+	await consumeBotCommand("media");
+	expect(await nextCheck()).toBe(true);
+	vi.setSystemTime(Date.now() + 100_000);
+	expect(await deliverBotVideo()).toBe(true);
+	expect(sent).toHaveLength(1);
+	vi.setSystemTime(Date.now() + 30_000);
+	expect(await deliverBotVideo()).toBe(true);
+	expect(message(sent[1]).content).toContain("finished without a file");
+	expect(await redisClient.zcard(videos)).toBe(0);
+});
+
+test("explains a generated file that cannot be delivered", async () => {
+	const queue = await connect(discordReply);
+	await queue("image A lighthouse");
+	const { sent } = network({
+		"generate-image": () => [
+			{ type: "image", mimeType: "image/tiff", data: "AAAA" },
+		],
+	});
+	expect(await consumeBotCommand("media")).toBe(true);
+	expect(message(sent[0]).content).toContain("can’t be delivered here");
+});
+
 test("links to a video that is too large to attach", async () => {
 	mockClip({ "Content-Length": String(21 * 1024 * 1024) });
 	const queue = await connect(discordReply);

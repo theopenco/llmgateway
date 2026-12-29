@@ -88,7 +88,8 @@ const fallback =
 	"The model returned no usable output. The request may have been charged. Check activity before retrying.";
 const botVideos = "channel-bot:videos";
 const videoPollMs = 10_000;
-const videoLeaseMs = 300_000;
+const videoLeaseMs = 30_000;
+const videoFileGraceMs = 120_000;
 const videoWindowMs = { discord: 14 * 60_000, slack: 29 * 60_000 };
 
 class CommandRefused extends Error {}
@@ -269,7 +270,11 @@ function videoAnswer(text: string, title: string): BotAnswer {
 	return ["queued", "in_progress", "completed"].includes(status)
 		? {
 				result: state + "\nThis reply updates when the video is ready.",
-				video: { id, title },
+				video: {
+					id,
+					title,
+					finishedAt: status === "completed" ? Date.now() : undefined,
+				},
 			}
 		: { result: state };
 }
@@ -279,7 +284,12 @@ async function storeMedia(
 	userId: string,
 	title: string,
 ): Promise<BotAnswer> {
-	const media = botMedia.parse(file);
+	const { data: media } = botMedia.safeParse(file);
+	if (!media) {
+		throw new CommandRefused(
+			"This file can’t be delivered here. It’s over 12 MB or in an unsupported format. The request may have been charged. Check activity.",
+		);
+	}
 	const id = randomUUID();
 	const context = botMediaContext(userId);
 	await storageRedisClient.set(
@@ -662,6 +672,15 @@ async function nextVideoAnswer(
 	if (answer && !answer.video) {
 		return answer;
 	}
+	const finishedAt = video.finishedAt ?? answer?.video?.finishedAt;
+	if (finishedAt && Date.now() - finishedAt >= videoFileGraceMs) {
+		return {
+			result: `Video ${video.id} finished without a file. A safety check may have blocked it.`,
+		};
+	}
+	if (finishedAt !== video.finishedAt) {
+		await saveBotJob(id, { ...job, video: { ...video, finishedAt } });
+	}
 	const command =
 		platform === "discord"
 			? "Select /llmgateway and enter status "
@@ -687,23 +706,32 @@ export async function deliverBotVideo() {
 	if (typeof id !== "string") {
 		return false;
 	}
-	const checkAgain = async () =>
-		await redisClient.zadd(botVideos, "XX", Date.now() + videoPollMs, id);
-	const job = await readBotJob(id);
-	if (job?.video) {
-		const { video } = job;
-		const answer = await nextVideoAnswer(id, job, video);
-		if (!answer) {
-			await checkAgain();
-			return true;
-		}
-		try {
+	const checkIn = async (delay: number) =>
+		await redisClient.zadd(botVideos, "XX", Date.now() + delay, id);
+	const lease = setInterval(() => {
+		void checkIn(videoLeaseMs).catch(() =>
+			logger.warn("Bot video lease not renewed"),
+		);
+	}, 10_000);
+	let finished = false;
+	try {
+		const job = await readBotJob(id);
+		if (job?.video) {
+			const { video } = job;
+			const answer = await nextVideoAnswer(id, job, video);
+			if (!answer) {
+				return true;
+			}
 			await deliverReply(id, { ...job, ...answer, video });
-		} catch (error) {
-			await checkAgain();
-			throw error;
+		}
+		finished = true;
+		return true;
+	} finally {
+		clearInterval(lease);
+		if (finished) {
+			await redisClient.multi().zrem(botVideos, id).del(botJobKey(id)).exec();
+		} else {
+			await checkIn(videoPollMs);
 		}
 	}
-	await redisClient.multi().zrem(botVideos, id).del(botJobKey(id)).exec();
-	return true;
 }

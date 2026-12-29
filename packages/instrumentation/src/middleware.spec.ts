@@ -28,7 +28,10 @@ describe("bot delivery telemetry", () => {
 		["https://discord.com/api/v10/webhooks/123/fixture", true],
 		["https://files.slack.com/upload/v1/fixture", true],
 		["https://example.com/v1/videos/logs/1/content?token=fixture", true],
+		["https://example.com/v1/video-assets/jobs/1/content?token=fixture", true],
 		["https://example.com/v1/videos/1", false],
+		["https://example.com/v1/videos/1/content", false],
+		["https://example.com/v1/files/1/content?token=fixture", false],
 		["https://slack.com/api/files.completeUploadExternal", false],
 		["https://discord.com/api/v10/oauth2/token", false],
 		["https://example.com/api/v10/webhooks/123/fixture", false],
@@ -87,6 +90,7 @@ describe("TracingMiddleware with Force Trace Header", () => {
 		"/bots/callback/slack/",
 		"/bots/callback/unknown",
 		"/v1/videos/logs/1/content",
+		"/v1/video-assets/jobs/1/content",
 	])("keeps %s query parameters out of telemetry", async (path) => {
 		mockTracer.startSpan = vi.fn(() => mockSpan);
 		app.use(path, createRequestLifecycleMiddleware({ serviceName: "test" }));
