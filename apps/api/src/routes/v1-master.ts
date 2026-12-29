@@ -125,6 +125,7 @@ import {
 	getApiKeyCurrentPeriodState,
 	shortid,
 	tables,
+	deleteStoredApiKeyCredentials,
 } from "@llmgateway/db";
 import { accountBlockMessage } from "@llmgateway/shared/account-block";
 import {
@@ -962,6 +963,9 @@ v1Master.openapi(updateApiKey, async (c) => {
 		}
 	}
 
+	if (reactivating) {
+		await deleteStoredApiKeyCredentials([id]);
+	}
 	const [updated] = await cdb
 		.update(tables.apiKey)
 		.set(setPayload)
@@ -978,6 +982,9 @@ v1Master.openapi(updateApiKey, async (c) => {
 		throw await apiKeyChangedOrMissingError(id);
 	}
 
+	if (updates.status === "inactive") {
+		await deleteStoredApiKeyCredentials([id]);
+	}
 	const statusChanged =
 		updates.status !== undefined && updates.status !== existing.status;
 	const descriptionChanged =
@@ -1196,6 +1203,7 @@ v1Master.openapi(deleteApiKey, async (c) => {
 		.update(tables.apiKey)
 		.set({ status: "deleted" })
 		.where(eq(tables.apiKey.id, id));
+	await deleteStoredApiKeyCredentials([id]);
 
 	await logAuditEvent({
 		organizationId: existing.project.organizationId,

@@ -88,10 +88,38 @@ function commandMode(input: string) {
 	) {
 		return { mode: "usage", rest: input };
 	}
+	const query = input
+		.toLowerCase()
+		.replaceAll("’", "'")
+		.replace(/\s+/g, " ")
+		.replace(/[?.!]$/, "")
+		.replace(
+			/ (?:today|yesterday|(?:this|last) (?:week|month)|(?:in |over )?(?:the )?(?:last|past) \d{1,3} days?)$/,
+			"",
+		);
+	const ranked =
+		query.match(
+			/^(?:which|what) (models?|providers?|apps?) (?:handled|served|received|had) (?:the )?most (?:of (?:the |our |my )?)?requests$/,
+		) ??
+		query.match(
+			/^(?:which|what) (models?|providers?|apps?) (?:did|do) (?:i|we) use (?:the )?most$/,
+		) ??
+		query.match(
+			/^what(?: was| is| are| were|'s) (?:our|my|the) most[- ]used (models?|providers?|apps?)$/,
+		);
+	if (ranked) {
+		return {
+			mode: "ranking",
+			rest: ranked[1].replace(/s$/, ""),
+			limit: ranked[1].endsWith("s") ? 5 : 1,
+		};
+	}
 	return { mode: "ask", rest: input };
 }
 function isReadOnly(input: string) {
-	return ["usage", "credits", "status"].includes(commandMode(input).mode);
+	return ["usage", "ranking", "credits", "status"].includes(
+		commandMode(input).mode,
+	);
 }
 
 async function mcp(
@@ -220,7 +248,19 @@ async function storeMedia(file: unknown, userId: string) {
 function dateRange(input: string) {
 	const days = input.match(/\b(\d{1,3})\s*(?:d|days?)\b/i)?.[1];
 	const today = new Date();
-	const daysBack = /yesterday/i.test(input) ? 1 : 0;
+	if (/\b(?:last|this) month\b/i.test(input)) {
+		if (/\blast month\b/i.test(input)) {
+			today.setUTCDate(0);
+		}
+		const to = today.toISOString().slice(0, 10);
+		today.setUTCDate(1);
+		return { from: today.toISOString().slice(0, 10), to };
+	}
+	const daysBack = /\blast week\b/i.test(input)
+		? today.getUTCDay() || 7
+		: /yesterday/i.test(input)
+			? 1
+			: 0;
 	today.setUTCDate(today.getUTCDate() - daysBack);
 	const to = today.toISOString().slice(0, 10);
 	const count = days
@@ -264,7 +304,7 @@ async function runBotCommand(
 ) {
 	const call = async (name: string, args: Record<string, unknown>) =>
 		await mcp(token, platform, name, args);
-	const { mode, rest } = commandMode(input);
+	const { mode, rest, limit } = commandMode(input);
 	if (mode === "credits") {
 		const { text } = await call("get-account", {});
 		const { creditsBalanceUsd } = z
@@ -274,14 +314,24 @@ async function runBotCommand(
 			? "Only an organization owner or admin can see the credit balance."
 			: "Organization credits: " + costs.format(creditsBalanceUsd);
 	}
-	if (mode === "usage") {
+	if (mode === "usage" || mode === "ranking") {
 		const range = dateRange(input);
-		const group = input
-			.match(/\bby\s+(model|app|provider|api_key)\b/i)?.[1]
-			.toLowerCase();
+		const group =
+			mode === "ranking"
+				? rest
+				: input
+						.match(/\bby\s+(model|app|provider|api_key)\b/i)?.[1]
+						.toLowerCase();
 		const { text } = await call(
 			group ? "get-usage-breakdown" : "get-usage",
-			group ? { ...range, group_by: group, limit: 5 } : range,
+			group
+				? {
+						...range,
+						group_by: group,
+						sort_by: "requests",
+						limit: limit ?? 5,
+					}
+				: range,
 		);
 		const report = JSON.parse(text);
 		const label =

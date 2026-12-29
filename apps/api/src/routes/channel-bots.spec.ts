@@ -6,7 +6,7 @@ import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { redisClient } from "@llmgateway/cache";
-import { db, tables } from "@llmgateway/db";
+import { db, tables, eq } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { botQueue } from "@llmgateway/shared/channel-bots";
 
@@ -307,3 +307,48 @@ test("rolling a project key removes linked copies and invalidates outstanding li
 	await command("link " + pending);
 	expect(await db.query.channelBotLink.findFirst()).toBeUndefined();
 });
+
+test.each(["organization", "key"])(
+	"checks a changed %s ZDR policy before queueing a linked message",
+	async (scope) => {
+		await db.insert(tables.channelBot).values({
+			platform: "slack",
+			teamId: "T1",
+			channelId: "C1",
+			ownerId: "test-user-id",
+			label: "Test",
+			encryptedWebhook: "unused",
+		});
+		const { code } = await (
+			await post("pair", { platform: "slack", token: "test-token" })
+		).json();
+		await command("link " + code);
+		const pending = await (
+			await post("pair", { platform: "slack", token: "test-token" })
+		).json();
+		const update = {
+			providerCompliancePolicy: { enabled: true, zeroDataRetention: true },
+		};
+		if (scope === "key") {
+			await db
+				.update(tables.apiKey)
+				.set(update)
+				.where(eq(tables.apiKey.id, "key"));
+		} else {
+			await db
+				.update(tables.organization)
+				.set(update)
+				.where(eq(tables.organization.id, "org"));
+		}
+		const rejected = await (
+			await command("link " + pending.code, "second")
+		).json();
+		expect(rejected.text).toMatch(/retention/i);
+		expect(
+			await db.query.channelBotLink.findFirst({ where: { actorId: "second" } }),
+		).toBeUndefined();
+		const reply = await (await command("a private question")).json();
+		expect(reply.text).toMatch(/retention/i);
+		expect(await redisClient.llen(botQueue)).toBe(0);
+	},
+);

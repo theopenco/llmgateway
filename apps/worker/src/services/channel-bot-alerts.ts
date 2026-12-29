@@ -78,6 +78,20 @@ async function notify(
 			],
 		};
 	}
+	const current = await db.query.channelBot.findFirst({
+		where: {
+			id: bot.id,
+			ownerId: bot.ownerId,
+			platform: bot.platform,
+			teamId: bot.teamId,
+			channelId: bot.channelId,
+			alertProviderId: hits[0].providerId,
+		},
+		columns: { encryptedWebhook: true },
+	});
+	if (current?.encryptedWebhook !== bot.encryptedWebhook) {
+		return false;
+	}
 	const response = await fetch(url, {
 		...settings,
 		method: "POST",
@@ -88,6 +102,7 @@ async function notify(
 	if (!response.ok) {
 		throw new Error("Alert not delivered");
 	}
+	return true;
 }
 export async function deliverBotAlerts(rows?: MappingErrorCounts[]) {
 	const channels = await db.query.channelBot.findMany({
@@ -127,8 +142,8 @@ export async function deliverBotAlerts(rows?: MappingErrorCounts[]) {
 					break;
 				}
 			}
-			if (fresh.length) {
-				await notify(bot, fresh);
+			if (fresh.length && !(await notify(bot, fresh))) {
+				await redisClient.del(...reserved);
 			}
 		} catch {
 			if (reserved.length) {

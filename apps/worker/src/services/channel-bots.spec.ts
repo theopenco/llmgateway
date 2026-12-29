@@ -64,6 +64,105 @@ test("sends questions, billing reads and generation only to the requested MCP to
 	expect(fetcher).toHaveBeenCalledTimes(7);
 });
 
+test.each([
+	"Which model handled most of the requests this week?",
+	"Which model handled the most requests this week?",
+	"What was our most used model this week?",
+])("answers %s from scoped analytics without a model call", async (input) => {
+	const upstream = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+		Response.json({
+			result: {
+				content: [
+					{
+						type: "text",
+						text: JSON.stringify({
+							scope: { type: "member" },
+							from: "2026-12-23",
+							to: "2026-12-29",
+							rows: [
+								{
+									name: "Demo model",
+									requestCount: 14,
+									totalTokens: 21,
+									creditsCostUsd: 0,
+									byokCostUsd: 0,
+								},
+							],
+						}),
+					},
+				],
+			},
+		}),
+	);
+	const answer = await answerBotCommand(input, "test-token", userId, "slack");
+	expect(upstream).toHaveBeenCalledOnce();
+	const { params } = JSON.parse(String(upstream.mock.calls[0][1]?.body));
+	expect(params).toMatchObject({
+		name: "get-usage-breakdown",
+		arguments: { group_by: "model", limit: 1, sort_by: "requests" },
+	});
+	expect(
+		Date.parse(params.arguments.to) - Date.parse(params.arguments.from),
+	).toBe(518400000);
+	expect(answer).toContain("Demo model");
+	expect(answer).toContain("14 requests");
+});
+
+test.each([
+	["What are our most used models?", "model", 5, "2026-11-30", "2026-12-29"],
+	[
+		"Which model did we use most last week?",
+		"model",
+		1,
+		"2026-12-21",
+		"2026-12-27",
+	],
+	["What’s my most used app this month?", "app", 1, "2026-12-01", "2026-12-29"],
+	[
+		"Which provider handled the most requests last month?",
+		"provider",
+		1,
+		"2026-11-01",
+		"2026-11-30",
+	],
+] as const)(
+	"reads the right period and ranking for %s",
+	async (input, group, limit, from, to) => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(new Date("2026-12-29T11:15:00Z"));
+		try {
+			const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				Response.json({
+					result: {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({
+									scope: { type: "project" },
+									from,
+									to,
+									rows: [],
+								}),
+							},
+						],
+					},
+				}),
+			);
+			expect(
+				await answerBotCommand(input, "test-token", userId, "discord"),
+			).toContain("No usage");
+			expect(
+				JSON.parse(String(fetcher.mock.calls[0][1]?.body)).params,
+			).toMatchObject({
+				name: "get-usage-breakdown",
+				arguments: { group_by: group, limit, from, to, sort_by: "requests" },
+			});
+		} finally {
+			vi.useRealTimers();
+		}
+	},
+);
+
 test("only sends matching, qualifying mappings to a current Airside member, once per cooldown", async () => {
 	await db.insert(tables.user).values({
 		id: userId,
@@ -129,11 +228,44 @@ test("only sends matching, qualifying mappings to a current Airside member, once
 	expect(body).toContain("100/250");
 	expect(body).not.toContain("secret");
 	expect(body).not.toContain("too-few");
+	const second = { ...bot, channelId: "C2", id: crypto.randomUUID() };
+	const webhook = encryptProviderKey(
+		JSON.stringify({
+			platform: "slack",
+			url: "https://hooks.slack.com/services/T1/second",
+		}),
+		second.id,
+		botHookContext(second),
+	);
+	await db
+		.insert(tables.channelBot)
+		.values({ ...second, encryptedWebhook: webhook });
+	send.mockImplementationOnce(async () => {
+		await db
+			.update(tables.channelBot)
+			.set({ alertProviderId: null })
+			.where(eq(tables.channelBot.id, second.id));
+		return new Response("ok");
+	});
+	await deliverBotAlerts([{ ...row, mappingId: "changed" }]);
+	expect(send).toHaveBeenCalledTimes(2);
+	await db
+		.update(tables.channelBot)
+		.set({ alertProviderId: second.alertProviderId })
+		.where(eq(tables.channelBot.id, second.id));
+	send.mockImplementationOnce(async () => {
+		await db
+			.delete(tables.channelBot)
+			.where(eq(tables.channelBot.id, second.id));
+		return new Response("ok");
+	});
+	await deliverBotAlerts([{ ...row, mappingId: "removed" }]);
+	expect(send).toHaveBeenCalledTimes(3);
 	await db
 		.delete(tables.providerCompanyMember)
 		.where(eq(tables.providerCompanyMember.userId, userId));
 	await deliverBotAlerts([{ ...row, mappingId: "fresh" }]);
-	expect(send).toHaveBeenCalledTimes(1);
+	expect(send).toHaveBeenCalledTimes(3);
 });
 
 test.each(["expired", "interrupted"])(
