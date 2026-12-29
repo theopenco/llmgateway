@@ -49,6 +49,11 @@ import {
 	STAGES,
 	stageLabel,
 	trendPct,
+	ACCOUNT_TYPES,
+	AccountTypeChips,
+	AccountTypeField,
+	selectedTypes,
+	typeLabels,
 } from "./crm-meta";
 
 type View = "board" | "table";
@@ -166,7 +171,10 @@ function BoardCard({
 				/>
 			</div>
 			<div className="mt-3 flex items-center justify-between gap-2">
-				<SegmentChip segment={account.segment} />
+				<div className="flex flex-wrap items-center gap-1">
+					<SegmentChip segment={account.segment} />
+					<AccountTypeChips account={account} />
+				</div>
 				<span className="font-mono text-xs font-medium tabular-nums">
 					{money(account.dealValue)}
 				</span>
@@ -264,6 +272,7 @@ function AccountsTable({ accounts }: { accounts: CrmAccount[] }) {
 				<thead>
 					<tr className="border-b border-border/70 text-left text-[11px] uppercase tracking-[0.1em] text-muted-foreground">
 						<th className="px-4 py-3 font-medium">Company</th>
+						<th className="px-3 py-3 font-medium">Account type</th>
 						<th className="px-3 py-3 font-medium">Segment</th>
 						<th className="px-3 py-3 font-medium">Stage</th>
 						<th className="px-3 py-3 font-medium">Score</th>
@@ -295,6 +304,15 @@ function AccountsTable({ accounts }: { accounts: CrmAccount[] }) {
 												: ""}
 										</p>
 									</div>
+								</div>
+							</td>
+							<td className="px-3 py-3">
+								<div className="flex flex-col items-start gap-1">
+									{a.accountTypes?.length ? (
+										<AccountTypeChips account={a} />
+									) : (
+										"—"
+									)}
 								</div>
 							</td>
 							<td className="px-3 py-3">
@@ -378,7 +396,7 @@ function AccountsTable({ accounts }: { accounts: CrmAccount[] }) {
 					{accounts.length === 0 ? (
 						<tr>
 							<td
-								colSpan={9}
+								colSpan={10}
 								className="px-4 py-16 text-center text-sm text-muted-foreground"
 							>
 								No accounts match these filters.
@@ -400,12 +418,21 @@ function NewAccountDialog({
 }) {
 	const $api = useApi();
 	const router = useRouter();
+	const queryClient = useQueryClient();
 	const [domain, setDomain] = useState("");
 	const [name, setName] = useState("");
 	const [deal, setDeal] = useState("");
 	const create = $api.useMutation("post", "/admin/crm/accounts", {
 		onSuccess: (data) => {
 			onOpenChange(false);
+			void queryClient.invalidateQueries({
+				queryKey: $api.queryOptions("get", "/admin/crm/accounts").queryKey,
+			});
+			void queryClient.invalidateQueries({
+				queryKey: $api.queryOptions("get", "/admin/crm/accounts/{id}", {
+					params: { path: { id: data.id } },
+				}).queryKey,
+			});
 			router.push(accountHref(data.id));
 		},
 		onError: () => toast.error("Could not create the account"),
@@ -414,11 +441,10 @@ function NewAccountDialog({
 		<Dialog open={open} onOpenChange={onOpenChange}>
 			<DialogContent>
 				<DialogHeader>
-					<DialogTitle>Track a new prospect</DialogTitle>
+					<DialogTitle>New account</DialogTitle>
 					<DialogDescription>
-						For outbound or referral deals that never filled the contact form.
-						It merges automatically once someone from that domain signs up or
-						reaches out.
+						Track a company by domain. Matching signups and inquiries merge into
+						the same account.
 					</DialogDescription>
 				</DialogHeader>
 				<form
@@ -429,6 +455,7 @@ function NewAccountDialog({
 							body: {
 								domain,
 								name,
+								accountTypes: selectedTypes(e.currentTarget),
 								dealValue: deal ? Number(deal) : undefined,
 							},
 						});
@@ -465,6 +492,7 @@ function NewAccountDialog({
 							onChange={(e) => setDeal(e.target.value)}
 						/>
 					</div>
+					<AccountTypeField />
 					<DialogFooter>
 						<Button
 							type="button"
@@ -487,6 +515,7 @@ function exportCsv(accounts: CrmAccount[]) {
 	const header = [
 		"Company",
 		"Domain",
+		"Account type",
 		"Segment",
 		"Stage",
 		"Score",
@@ -506,6 +535,7 @@ function exportCsv(accounts: CrmAccount[]) {
 		[
 			a.name,
 			a.domain,
+			typeLabels(a),
 			a.segment,
 			a.stage,
 			a.score.score,
@@ -535,6 +565,7 @@ export function CrmOverview() {
 	const [view, setView] = useState<View>("board");
 	const [segment, setSegment] = useState<CrmSegment | "all">("all");
 	const [search, setSearch] = useState("");
+	const [accountType, setAccountType] = useState("all");
 	const [newOpen, setNewOpen] = useState(false);
 	const listOptions = $api.queryOptions("get", "/admin/crm/accounts");
 	const { data, isLoading } = $api.useQuery("get", "/admin/crm/accounts");
@@ -549,14 +580,19 @@ export function CrmOverview() {
 		return (data?.accounts ?? []).filter(
 			(a) =>
 				(segment === "all" || a.segment === segment) &&
+				(accountType === "all" ||
+					(accountType === "untyped"
+						? !a.accountTypes?.length
+						: a.accountTypes?.some((type) => type === accountType))) &&
 				(!q ||
 					a.name.toLowerCase().includes(q) ||
 					a.domain?.includes(q) ||
 					a.primaryContact?.email.includes(q) ||
 					a.primaryContact?.name?.toLowerCase().includes(q) ||
-					a.tags.some((t) => t.includes(q))),
+					typeLabels(a).toLowerCase().includes(q) ||
+					a.tags.some((t) => t.toLowerCase().includes(q))),
 		);
-	}, [data, segment, search]);
+	}, [data, segment, accountType, search]);
 
 	const moveStage = (id: string, stage: CrmStage) => {
 		const current = data?.accounts.find((a) => a.id === id);
@@ -604,8 +640,8 @@ export function CrmOverview() {
 						Accounts
 					</h1>
 					<p className="mt-1 max-w-xl text-sm text-muted-foreground">
-						Customers, trials and everyone who reached out, merged per company
-						by email domain.
+						Enterprise clients, Airside providers and prospects, grouped by
+						company domain.
 					</p>
 				</div>
 				<div className="flex flex-wrap items-center gap-2">
@@ -703,7 +739,7 @@ export function CrmOverview() {
 				)}
 			</section>
 
-			<div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+			<div className="flex flex-wrap items-center justify-between gap-3">
 				<div className="flex flex-wrap items-center gap-1.5">
 					<button
 						type="button"
@@ -736,14 +772,28 @@ export function CrmOverview() {
 						</button>
 					))}
 				</div>
-				<div className="flex items-center gap-2">
-					<div className="relative">
+				<div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+					<select
+						aria-label="Filter by account type"
+						value={accountType}
+						onChange={(e) => setAccountType(e.target.value)}
+						className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs shadow-xs focus-visible:ring-2 focus-visible:ring-ring sm:w-auto"
+					>
+						<option value="all">All account types</option>
+						{ACCOUNT_TYPES.map(({ value, label }) => (
+							<option key={value} value={value}>
+								{label}
+							</option>
+						))}
+						<option value="untyped">Unclassified</option>
+					</select>
+					<div className="relative min-w-0 flex-1 sm:flex-none">
 						<Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
 						<Input
 							value={search}
 							onChange={(e) => setSearch(e.target.value)}
 							placeholder="Company, person, domain, tag…"
-							className="h-8 w-64 pl-8 text-xs"
+							className="h-8 w-full pl-8 text-xs sm:w-64"
 						/>
 					</div>
 					<div className="flex rounded-lg border border-border/70 p-0.5">
@@ -781,7 +831,7 @@ export function CrmOverview() {
 				<AccountsTable accounts={accounts} />
 			)}
 
-			<NewAccountDialog open={newOpen} onOpenChange={setNewOpen} />
+			{newOpen && <NewAccountDialog open={newOpen} onOpenChange={setNewOpen} />}
 		</div>
 	);
 }

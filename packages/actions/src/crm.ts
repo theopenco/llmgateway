@@ -17,6 +17,12 @@ import {
 } from "@llmgateway/db";
 import { addWorkingDays } from "@llmgateway/shared/working-days";
 
+export const CRM_ACCOUNT_TYPES = [
+	"enterprise-client",
+	"airside-provider",
+] as const;
+export type CrmAccountType = (typeof CRM_ACCOUNT_TYPES)[number];
+
 export type CrmSegment = "customer" | "trial" | "lead" | "prospect";
 
 const FREE_MAIL_DOMAINS = new Set([
@@ -757,6 +763,7 @@ export interface CrmAccountSummary {
 	dealValue: number | null;
 	closeDate: string | null;
 	tags: string[];
+	accountTypes: CrmAccountType[];
 	orgs: {
 		id: string;
 		name: string;
@@ -788,8 +795,19 @@ export function summarizeAccount(
 	usage: Map<string, OrgUsage>,
 	activity: Map<string, ActivityStats>,
 	now: Date,
+	airsideDomains: ReadonlySet<string>,
 ): CrmAccountSummary {
 	const segment = segmentOf(e, now);
+	const tags = e.crm?.tags ?? [];
+	const accountTypes = CRM_ACCOUNT_TYPES.filter((type) => tags.includes(type));
+	if (!accountTypes.length) {
+		if (segment === "customer") {
+			accountTypes.push("enterprise-client");
+		}
+		if (e.domain && airsideDomains.has(e.domain)) {
+			accountTypes.push("airside-provider");
+		}
+	}
 	const acts = activity.get(e.id);
 	const orgUsage = e.orgs.map((o) => usage.get(o.id));
 	const spend30d = orgUsage.reduce((s, u) => s + (u?.spend30d ?? 0), 0);
@@ -860,7 +878,8 @@ export function summarizeAccount(
 		ownerEmail: e.crm?.ownerEmail ?? null,
 		dealValue: e.crm?.dealValue ? Number(e.crm.dealValue) : null,
 		closeDate: e.crm?.closeDate?.toISOString() ?? null,
-		tags: e.crm?.tags ?? [],
+		tags,
+		accountTypes,
 		orgs: e.orgs.map((o) => ({
 			id: o.id,
 			name: o.name,
@@ -973,16 +992,23 @@ export async function loadSummaries(now: Date = new Date()) {
 		book = await loadCrmBook(now);
 	}
 	const entries = [...book.values()];
-	const [usage, activity] = await Promise.all([
+	const [usage, activity, claims] = await Promise.all([
 		loadOrgUsage(
 			entries.flatMap((e) => e.orgs.map((o) => o.id)),
 			now,
 		),
 		loadActivityStats(now),
+		db
+			.selectDistinct({ domain: tables.providerClaim.matchedDomain })
+			.from(tables.providerClaim)
+			.where(eq(tables.providerClaim.status, "active")),
 	]);
+	const airsideDomains = new Set(claims.map((claim) => claim.domain));
 	return {
 		book,
 		usage,
-		summaries: entries.map((e) => summarizeAccount(e, usage, activity, now)),
+		summaries: entries.map((e) =>
+			summarizeAccount(e, usage, activity, now, airsideDomains),
+		),
 	};
 }

@@ -65,6 +65,10 @@ import {
 	shortDate,
 	STAGES,
 	trendPct,
+	AccountTypeChips,
+	AccountTypeField,
+	otherTags,
+	selectedTypes,
 } from "./crm-meta";
 
 type Person = CrmAccountDetail["people"][number];
@@ -1084,7 +1088,7 @@ function ProfilePanel({
 		linkedinUrl: p.linkedinUrl ?? "",
 		useCase: p.useCase ?? "",
 		competitors: p.competitors ?? "",
-		tags: detail.account.tags.join(", "),
+		tags: otherTags(detail.account.tags).join(", "),
 		notes: p.notes ?? "",
 		lostReason: p.lostReason ?? "",
 	};
@@ -1112,10 +1116,15 @@ function ProfilePanel({
 							...Object.fromEntries(
 								Object.entries(rest).map(([k, v]) => [k, v.trim() || null]),
 							),
-							tags: tags
-								.split(",")
-								.map((t) => t.trim().toLowerCase())
-								.filter(Boolean),
+							tags: [
+								...selectedTypes(e.currentTarget),
+								...otherTags(
+									tags
+										.split(",")
+										.map((t) => t.trim().toLowerCase())
+										.filter(Boolean),
+								),
+							],
 						},
 					},
 					{ onSuccess: () => toast.success("Company profile saved") },
@@ -1134,9 +1143,8 @@ function ProfilePanel({
 				"Competing / incumbent",
 				"Portkey, LiteLLM, in-house…",
 			)}
-			<div className="md:col-span-2">
-				{field("tags", "Tags (comma separated)", "self-host, sso")}
-			</div>
+			<AccountTypeField tags={detail.account.tags} />
+			<div>{field("tags", "Tags (comma separated)", "self-host, sso")}</div>
 			<div className="grid gap-1.5 md:col-span-2">
 				<Label className="text-xs">Account notes</Label>
 				<Textarea
@@ -1241,6 +1249,7 @@ export function CrmAccountView({ id }: { id: string }) {
 								{a.name}
 							</h1>
 							<SegmentChip segment={a.segment} />
+							<AccountTypeChips account={a} />
 						</div>
 						<div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
 							{a.domain ? (
@@ -1266,7 +1275,7 @@ export function CrmAccountView({ id }: { id: string }) {
 							{data.profile.headquarters ? (
 								<span>{data.profile.headquarters}</span>
 							) : null}
-							{a.tags.map((t) => (
+							{otherTags(a.tags).map((t) => (
 								<span
 									key={t}
 									className="rounded bg-muted px-1.5 py-px font-mono text-[10px]"
@@ -1307,7 +1316,7 @@ export function CrmAccountView({ id }: { id: string }) {
 
 			<div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1fr)_380px]">
 				<Tabs defaultValue="activity" className="min-w-0">
-					<TabsList>
+					<TabsList className="h-auto max-w-full flex-wrap [&>button]:h-8">
 						<TabsTrigger value="activity">Activity</TabsTrigger>
 						<TabsTrigger value="people">
 							People · {data.people.length}
@@ -1365,7 +1374,7 @@ export function CrmAccountView({ id }: { id: string }) {
 					</TabsContent>
 					<TabsContent value="profile" className="mt-4">
 						<ProfilePanel
-							key={JSON.stringify(data.profile)}
+							key={JSON.stringify([data.profile, a.tags])}
 							detail={data}
 							m={m}
 						/>
