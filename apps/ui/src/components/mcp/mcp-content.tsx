@@ -93,6 +93,31 @@ const tools: Tool[] = [
 }`,
 	},
 	{
+		name: "generate-audio",
+		description:
+			"Create speech or prompt-driven audio. The response includes the audio and MIME type.",
+		icon: MessageSquare,
+		parameters: ["model", "input", "voice", "instructions", "response_format"],
+		example: '{"model":"AUDIO_MODEL_ID","input":"Welcome aboard."}',
+	},
+	{
+		name: "generate-video",
+		description:
+			"Start a video job and keep its ID. Use a duration supported by the selected model.",
+		icon: Sparkles,
+		parameters: ["model", "prompt", "seconds", "size"],
+		example:
+			'{"model":"VIDEO_MODEL_ID","prompt":"A slow pan across the dunes","seconds":5}',
+	},
+	{
+		name: "get-video",
+		description:
+			"Check a video job and retrieve the temporary link when it finishes.",
+		icon: Server,
+		parameters: ["video_id"],
+		example: '{"video_id":"VIDEO_ID"}',
+	},
+	{
 		name: "generate-image",
 		description:
 			"Generate images from text prompts using AI image models like Qwen Image. Returns images directly in the response.",
@@ -249,6 +274,15 @@ Send messages to any LLM model.
 }
 \`\`\`
 
+### generate-audio
+Generate an audio block with model and input. Optional voice, instructions and response_format depend on the model.
+
+### generate-video
+Submit model, prompt, seconds and optional size once. Keep the returned job id.
+
+### get-video
+Pass video_id with the original key. Read status and the temporary URL from content when completed.
+
 ### generate-image
 Generate images from text prompts.
 
@@ -378,8 +412,9 @@ export function McpContent() {
 						},
 						{
 							icon: Image,
-							title: "Image Generation",
-							description: "Generate images directly from your AI assistant",
+							title: "Media Generation",
+							description:
+								"Generate images, audio and video from your AI assistant",
 						},
 						{
 							icon: BarChart3,
