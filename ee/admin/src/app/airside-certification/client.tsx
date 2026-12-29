@@ -260,7 +260,8 @@ function ClaimReport({
 					report={report}
 					certifiedAt={carrier.certification?.issuedAt}
 				/>
-			) : carrier.auditReportsMissing.includes(kind) ? (
+			) : carrier.kind === "custom" ||
+			  carrier.auditReportsMissing.includes(kind) ? (
 				<MissingAuditReport kind={kind} />
 			) : (
 				<p className="text-muted-foreground text-xs">

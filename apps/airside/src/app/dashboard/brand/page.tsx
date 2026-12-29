@@ -356,8 +356,11 @@ function BrandEditor({
 	const isLive = claim.status === "active";
 	const policyLocked = claim.kind === "catalogue";
 
+	// Setting a field back to its saved value is no edit.
 	function setField(key: ProfileKey, value: string) {
-		setEdits((current) => ({ ...current, [key]: value }));
+		setEdits(({ [key]: _previous, ...others }) =>
+			value === initialProfile[key] ? others : { ...others, [key]: value },
+		);
 	}
 
 	/** The report behind the certification as drafted, or null without one. */
