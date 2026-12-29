@@ -7,6 +7,9 @@ import { spendDailyKey } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
+import { parseModelInput } from "./chat/tools/parse-model-input.js";
+import * as airside from "./chat/tools/resolve-airside-model.js";
+import { resolveModelInfo } from "./chat/tools/resolve-model-info.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import {
 	sdkToken,
@@ -18,7 +21,10 @@ const png = Buffer.from([
 	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
 ]);
 
-function editImage(headers: Record<string, string>) {
+function editImage(
+	headers: Record<string, string>,
+	model = "google-ai-studio/gemini-3-pro-image",
+) {
 	return app.request("/v1/images/edits", {
 		method: "POST",
 		headers: {
@@ -27,7 +33,7 @@ function editImage(headers: Record<string, string>) {
 			...headers,
 		},
 		body: JSON.stringify({
-			model: "google-ai-studio/gemini-3-pro-image",
+			model,
 			prompt: "A blue circle",
 			images: [{ image_url: IMAGE_URL }],
 		}),
@@ -217,6 +223,33 @@ describe("image edits check the caller before loading input images", () => {
 				const res = await editImage(withKey);
 
 				expect(res.status, await res.text()).toBe(200);
+				expect(fetched).toContain(IMAGE_URL);
+			},
+		);
+
+		test.each(["hybrid", "api-keys"] as const)(
+			"accepts an Airside-only provider for a bare image model in %s mode",
+			async (mode) => {
+				await setUp(mode, "anthropic");
+				const model = "gemini-3-pro-image";
+				const parseResult = parseModelInput(model);
+				const info = resolveModelInfo(parseResult.requestedModel, undefined);
+				const listing = {
+					...info.activeProviders[0]!,
+					providerId: "anthropic" as const,
+				};
+				const providers = [...info.activeProviders, listing];
+				vi.spyOn(airside, "resolveAirsideModel").mockResolvedValue({
+					parseResult,
+					modelInfoResult: {
+						...info,
+						modelInfo: { ...info.modelInfo, providers },
+						activeProviders: providers,
+						allModelProviders: providers,
+					},
+					pricingMappings: [listing],
+				});
+				await editImage(withKey, model);
 				expect(fetched).toContain(IMAGE_URL);
 			},
 		);

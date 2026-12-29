@@ -13,6 +13,7 @@ import {
 	extractCustomHeaders,
 	forwardedCustomHeaders,
 } from "@/chat/tools/extract-custom-headers.js";
+import { resolveAirsideModel } from "@/chat/tools/resolve-airside-model.js";
 import { getAvailableCredits } from "@/chat/tools/resolve-provider-context.js";
 import {
 	assertApiKeyWithinUsageLimits,
@@ -718,17 +719,22 @@ async function assertEditCanBePaid(
 		wallet,
 	}: Awaited<ReturnType<typeof assertCallerMayEdit>>,
 ): Promise<void> {
-	const { modelId } = parseImageModel(model);
-	const modelInfo = models.find((m) => m.id === modelId);
-	const providerIds =
-		modelInfo && modelId !== "auto" && modelId !== "custom"
-			? new Set<string>(modelInfo.providers.map((p) => p.providerId))
-			: undefined;
-	const hasOwnKey =
-		project.mode !== "credits" &&
-		(await findActiveProviderKeys(project.organizationId)).some(
-			(key) => !providerIds || providerIds.has(key.provider),
-		);
+	const keys =
+		project.mode === "credits"
+			? []
+			: await findActiveProviderKeys(project.organizationId);
+	let hasOwnKey = keys.length > 0;
+	if (hasOwnKey) {
+		const { modelId } = parseImageModel(model);
+		const modelInfo = models.find((m) => m.id === modelId);
+		if (modelInfo && modelId !== "auto" && modelId !== "custom") {
+			const airside = await resolveAirsideModel(model);
+			const candidates =
+				airside?.modelInfoResult.activeProviders ?? modelInfo.providers;
+			const providerIds = new Set<string>(candidates.map((p) => p.providerId));
+			hasOwnKey = keys.some((key) => providerIds.has(key.provider));
+		}
+	}
 
 	if (!hasOwnKey) {
 		if (project.mode === "api-keys") {
