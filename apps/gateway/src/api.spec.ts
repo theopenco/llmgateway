@@ -6619,6 +6619,7 @@ describe("api", () => {
 	});
 
 	test("/v1/images/edits client-error log omits payload when retention is disabled", async () => {
+		await harness.setProjectMode("credits");
 		await db
 			.update(tables.organization)
 			.set({ retentionLevel: "none" })
@@ -6650,6 +6651,7 @@ describe("api", () => {
 		});
 
 		expect(res.status).toBe(400);
+		expect(await res.text()).toContain("Image size");
 
 		const log = await waitForLogByRequestId(requestId);
 		// The client-error log is still recorded...
