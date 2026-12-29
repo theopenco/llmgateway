@@ -132,7 +132,10 @@ channelBots.openapi(
 	},
 );
 channelBots.get("/callback/:platform", async (c) => {
-	const platform = botPlatform.parse(c.req.param("platform"));
+	const { data: platform } = botPlatform.safeParse(c.req.param("platform"));
+	if (!platform) {
+		throw new HTTPException(404, { message: "Unknown bot platform." });
+	}
 	const result = await finishBotInstall(
 		platform,
 		c.get("session")!.id,
