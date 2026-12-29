@@ -245,7 +245,8 @@ async function storeMedia(file: unknown, userId: string) {
 	);
 }
 
-function dateRange(input: string) {
+function dateRange(question: string) {
+	const input = question.replace(/\s+/g, " ");
 	const days = input.match(/\b(\d{1,3})\s*(?:d|days?)\b/i)?.[1];
 	const today = new Date();
 	if (/\b(?:last|this) month\b/i.test(input)) {

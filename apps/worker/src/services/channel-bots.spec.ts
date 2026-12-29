@@ -111,6 +111,20 @@ test.each([
 test.each([
 	["What are our most used models?", "model", 5, "2026-11-30", "2026-12-29"],
 	[
+		"Which model did we use most last  week?",
+		"model",
+		1,
+		"2026-12-21",
+		"2026-12-27",
+	],
+	[
+		"Which provider handled the most requests last  month?",
+		"provider",
+		1,
+		"2026-11-01",
+		"2026-11-30",
+	],
+	[
 		"Which model handled the most requests in the last week?",
 		"model",
 		1,
@@ -261,11 +275,13 @@ test("only sends matching, qualifying mappings to a current Airside member, once
 	await db
 		.insert(tables.channelBot)
 		.values({ ...second, encryptedWebhook: webhook });
-	send.mockImplementationOnce(async () => {
+	const remaining = (url: unknown) =>
+		String(url).endsWith("/second") ? bot.id : second.id;
+	send.mockImplementationOnce(async (url) => {
 		await db
 			.update(tables.channelBot)
 			.set({ alertProviderId: null })
-			.where(eq(tables.channelBot.id, second.id));
+			.where(eq(tables.channelBot.id, remaining(url)));
 		return new Response("ok");
 	});
 	await deliverBotAlerts([{ ...row, mappingId: "changed" }]);
@@ -273,11 +289,11 @@ test("only sends matching, qualifying mappings to a current Airside member, once
 	await db
 		.update(tables.channelBot)
 		.set({ alertProviderId: second.alertProviderId })
-		.where(eq(tables.channelBot.id, second.id));
-	send.mockImplementationOnce(async () => {
+		.where(eq(tables.channelBot.ownerId, userId));
+	send.mockImplementationOnce(async (url) => {
 		await db
 			.delete(tables.channelBot)
-			.where(eq(tables.channelBot.id, second.id));
+			.where(eq(tables.channelBot.id, remaining(url)));
 		return new Response("ok");
 	});
 	await deliverBotAlerts([{ ...row, mappingId: "removed" }]);
