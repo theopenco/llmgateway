@@ -6578,8 +6578,9 @@ function hasSchemaDictionary(schema: unknown): boolean {
 	}
 	const node = schema as Record<string, unknown>;
 	if (
-		node.additionalProperties &&
-		typeof node.additionalProperties === "object"
+		node.additionalProperties === true ||
+		(node.additionalProperties !== null &&
+			typeof node.additionalProperties === "object")
 	) {
 		return true;
 	}

@@ -192,3 +192,15 @@ describe("Bedrock Messages dictionary output", () => {
 		expect(body.output_config.format.type).toBe("json_schema");
 	});
 });
+
+test("preserves unrestricted Bedrock dictionary keys", async () => {
+	const requested = { type: "object", additionalProperties: true };
+	const body = await prepare(
+		"aws-bedrock",
+		"claude-sonnet-5-5",
+		requested,
+		false,
+	);
+	expect(body.output_config?.format).toBeUndefined();
+	expect(body.messages.at(-1).content).toContain(JSON.stringify(requested));
+});
