@@ -1,9 +1,16 @@
 import { HTTPException } from "hono/http-exception";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { findAirsidePairsByBareName } from "@/lib/cached-queries.js";
+import {
+	findAirsidePairsByBareName,
+	findAirsideCustomProvider,
+} from "@/lib/cached-queries.js";
+
+import { getVirtualModelTarget } from "@llmgateway/models";
 
 import { resolveAirsideModel } from "./resolve-airside-model.js";
+
+import type { AirsideListedModel } from "@/lib/cached-queries.js";
 
 vi.mock("@/lib/cached-queries.js", () => ({
 	findAirsideCustomProvider: vi.fn(),
@@ -92,4 +99,53 @@ describe("resolveAirsideModel for a mapping with a replacement", () => {
 			'Model hy4-flash has been deactivated and is no longer available. Use "hy4.1-flash" instead.',
 		);
 	});
+});
+
+describe("virtual alias with only Airside mappings", () => {
+	const alias = "deepseek-v4.1-flash-abliterated-latest";
+	const canonical = "deepseek-v4.1-flash-1214-abliterated";
+	const mappings = [
+		{ providerId: "morph", externalId: "morph-cut", inputPrice: "0.1e-6" },
+		{
+			providerId: "consensusprotocol",
+			externalId: "consensus-cut",
+			inputPrice: "0.2e-6",
+		},
+	];
+
+	it.each([undefined, "morph", "consensusprotocol"])(
+		"routes through the dated listings with provider %s",
+		async (provider) => {
+			expect(getVirtualModelTarget(alias)?.providers).toEqual([]);
+			vi.mocked(findAirsideCustomProvider).mockImplementation(
+				async (providerId) => ({
+					providerId,
+					name: providerId,
+					baseUrl: "https://example.invalid",
+				}),
+			);
+			vi.mocked(findAirsidePairsByBareName).mockImplementation(async (id) => ({
+				listings:
+					id === canonical
+						? mappings.map(
+								(mapping) =>
+									({
+										model: { id: canonical },
+										mapping: { ...mapping, modelId: canonical },
+									}) as AirsideListedModel,
+							)
+						: [],
+				unlisted: [],
+			}));
+			const resolved = await resolveAirsideModel(
+				provider ? `${provider}/${alias}` : alias,
+			);
+			expect(resolved?.parseResult).toMatchObject({
+				requestedModel: canonical,
+				requestedProvider: provider,
+			});
+			expect(resolved?.modelInfoResult.activeProviders).toMatchObject(mappings);
+			expect(resolved?.pricingMappings).toMatchObject(mappings);
+		},
+	);
 });
