@@ -123,6 +123,13 @@ describe("healJsonResponse", () => {
 			expect(healJsonResponse(prefix + '[Note]{"ok":true}').healed).toBe(false);
 		});
 
+		it.each([
+			['The "emoji" map is {":smile:":"x"}', '{":smile:":"x"}'],
+			['The "result" is {":a":1}', '{":a":1}'],
+		])("should preserve a colon-prefixed key in %s", (input, expected) => {
+			expect(healJsonResponse(input).content).toBe(expected);
+		});
+
 		it("should extract JSON from surrounding text", () => {
 			const input =
 				'The response is: {"status": "success", "code": 200} as expected.';

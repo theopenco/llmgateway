@@ -67,34 +67,35 @@ function extractJsonFromMixedContent(
 	const MAX_START_POSITIONS = 50;
 	let attempts = 0;
 	let triedRoot = false;
+	let labelEnd = 0;
 	// Keep lookahead linear and independent for each quote style.
 	const scannedUntil: Record<string, number> = { "'": 0, '"': 0 };
 	for (let i = 0; i < content.length && attempts < MAX_START_POSITIONS; i++) {
-		// Even a prose wrapper can have a quoted label that looks like JSON.
 		const quote = content[i];
 		if (startsJsonString(content, i) && i >= scannedUntil[quote]) {
 			const end = findStringEnd(content, i, quote);
-			if (end === -1) {
-				scannedUntil[quote] = content.length;
-			} else {
-				// Only a following colon confirms a label. Otherwise the last
-				// quote may itself open one, and the other quote style is unrelated.
-				scannedUntil[quote] = end - 1;
+			scannedUntil[quote] = end === -1 ? content.length : end - 1;
+			if (end !== -1) {
 				let after = end;
 				while (after < content.length && WHITESPACE.test(content[after])) {
 					after++;
 				}
 				if (content[after] === ":") {
-					i = end - 1;
-					continue;
+					labelEnd = Math.max(labelEnd, end);
 				}
 			}
+			continue;
 		}
 		if (content[i] !== "{" && content[i] !== "[") {
 			continue;
 		}
 		attempts++;
 		const extracted = extractBalancedJson(content, i);
+		// Ignore only candidates wholly inside a quoted label. A real object
+		// can span an apparent label boundary when its first key starts with ':'.
+		if (extracted && i + extracted.length < labelEnd) {
+			continue;
+		}
 		if (extracted && isValidJson(extracted)) {
 			return {
 				healed: true,
