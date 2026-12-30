@@ -4542,6 +4542,7 @@ export const errorAlertExcludedLog = snakeCase.table(
 	{
 		logId: text().primaryKey().notNull(),
 		createdAt: timestamp().notNull().defaultNow(),
+		usedModel: text().notNull(),
 	},
 	(table) => [
 		index("error_alert_excluded_log_created_at_idx").on(table.createdAt),

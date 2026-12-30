@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "857f4c86-6eac-45a0-9df1-f30423670941",
+  "id": "abeded03-26f7-445d-88fe-0f695ac2ad2b",
   "prevIds": [
     "57c7fe41-221e-4e8f-9e5c-b1e6bda133b3",
     "088830c8-e0f3-4bfa-aaf3-ee93876df2f5"
@@ -121,6 +121,22 @@
         "notNull": true,
         "dimensions": 0,
         "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "error_alert_excluded_log",
+        "name": "used_model",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
         "generated": null,
         "identity": null,
         "entityType": "columns"

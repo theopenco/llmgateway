@@ -18,6 +18,7 @@ import type { ErrorAlertExclusionState } from "@llmgateway/shared";
  * `ERROR_ALERT_EXCLUSIONS_ENABLED` is the operator's word that every worker in
  * every region is on this release; one on another Redis is not visible here. An
  * older one that is visible, during a rollout or after a rollback, refuses too.
+ * See docs/error-alert-exclusions.md for turning it on and rolling back.
  */
 async function assertWorkersRecordExclusions(): Promise<void> {
 	if (process.env.ERROR_ALERT_EXCLUSIONS_ENABLED !== "true") {

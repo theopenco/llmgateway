@@ -1,13 +1,14 @@
 import {
 	and,
+	asc,
 	db,
 	eq,
 	errorAlertExcludedLog,
 	gte,
+	inArray,
 	log,
 	lt,
 	modelProviderMapping,
-	modelProviderMappingHistory,
 	sql,
 } from "@llmgateway/db";
 import { isErrorAlertExcluded } from "@llmgateway/shared";
@@ -22,12 +23,13 @@ import type { LogInsertData } from "@llmgateway/db";
 import type { ErrorAlertExclusion } from "@llmgateway/shared";
 
 const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+// The widest alert window.
+const MAX_WINDOW_MS = 24 * HOUR_MS;
 // A log is recorded this long before it is stored at most.
 const RECORD_LEAD_MS = 10 * MINUTE_MS;
 // Must stay well below ERROR_ALERT_EXCLUSION_LEAD_MS, see there.
 const PERIODS_TTL_MS = 2_000;
-// The widest alert window is a day.
-const RETENTION_MS = 2 * 24 * 60 * MINUTE_MS;
 
 let periodsRead: {
 	at: number;
@@ -57,12 +59,13 @@ async function readPeriods() {
 }
 
 /**
- * Records which of these logs the admin error-rate alerts leave out. Runs before
- * the logs are stored, so an alert never counts one it cannot leave out.
+ * Records which of these logs the admin error-rate alerts leave out. Commit it
+ * before the logs are stored, and do not store them when it fails: then every
+ * snapshot that shows a log also shows whether it is left out.
  */
 export async function recordAlertExcludedLogs(
 	rows: LogInsertData[],
-	queuedAt: Map<LogInsertData, number>,
+	queuedAt: Map<LogInsertData, number> = new Map(),
 ): Promise<void> {
 	const byKey = await readPeriods();
 	if (byKey.size === 0) {
@@ -73,7 +76,7 @@ export async function recordAlertExcludedLogs(
 		return row.id &&
 			periods &&
 			isErrorAlertExcluded(periods, queuedAt.get(row) ?? Date.now())
-			? [{ logId: row.id }]
+			? [{ logId: row.id, usedModel: row.usedModel }]
 			: [];
 	});
 	if (excluded.length > 0) {
@@ -88,167 +91,244 @@ export async function recordAlertExcludedLogs(
 	}
 }
 
-export async function cleanupAlertExcludedLogs(): Promise<void> {
-	await db
-		.delete(errorAlertExcludedLog)
-		.where(
-			lt(errorAlertExcludedLog.createdAt, new Date(Date.now() - RETENTION_MS)),
-		);
+const RETENTION_MS = 2 * MAX_WINDOW_MS;
+const CLEANUP_BATCH_SIZE = 5_000;
+const CLEANUP_MAX_BATCHES = 40;
+
+/** Deletes rows no window reaches, a bounded number per call. */
+export async function cleanupAlertExcludedLogs(
+	batchSize = CLEANUP_BATCH_SIZE,
+	maxBatches = CLEANUP_MAX_BATCHES,
+): Promise<void> {
+	const cutoff = new Date(Date.now() - RETENTION_MS);
+	for (let batch = 0; batch < maxBatches; batch++) {
+		const deleted = await db
+			.delete(errorAlertExcludedLog)
+			.where(
+				inArray(
+					errorAlertExcludedLog.logId,
+					db
+						.select({ logId: errorAlertExcludedLog.logId })
+						.from(errorAlertExcludedLog)
+						.where(lt(errorAlertExcludedLog.createdAt, cutoff))
+						.orderBy(asc(errorAlertExcludedLog.createdAt))
+						.limit(batchSize),
+				),
+			);
+		if ((deleted.rowCount ?? 0) < batchSize) {
+			return;
+		}
+	}
 }
 
-export interface AlertExcludedCounts {
-	modelId: string;
-	providerId: string;
-	logsCount: number;
-	clientErrorsCount: number;
-	gatewayErrorsCount: number;
-	upstreamErrorsCount: number;
-	retriedGatewayErrorsCount: number;
-	retriedUpstreamErrorsCount: number;
-}
+const COUNT_FIELDS = [
+	"logsCount",
+	"cachedCount",
+	"clientErrorsCount",
+	"gatewayErrorsCount",
+	"upstreamErrorsCount",
+	"retriedGatewayErrorsCount",
+	"retriedUpstreamErrorsCount",
+] as const;
+type AlertCounts = Record<(typeof COUNT_FIELDS)[number], number>;
 
 /**
- * Per minute, what excluded logs contribute to the mapping history: the same
- * rows the rollup counts, and only where it wrote the mapping's minute.
+ * Counts per minute and used model of the logs the mapping history counts,
+ * minus the excluded ones. One statement reads both, so they always match.
  */
-async function readExcludedMinutes(from: Date) {
-	const model = sql`split_part(${log.usedModel}, '/', 2)`;
+async function readMinutes(usedModels: string[], from: Date, to: Date | null) {
 	const minute = sql`date_trunc('minute', ${log.createdAt})`;
-	const modelId = sql<string>`split_part(${model}, ':', 1)`;
-	const region = sql<string | null>`nullif(split_part(${model}, ':', 2), '')`;
 	const count = (condition: ReturnType<typeof sql>) =>
-		sql<number>`(count(*) filter (where ${condition}))::int`;
-	const reason = (value: string) =>
-		sql`${log.unifiedFinishReason} = ${sql.raw(`'${value}'`)}`;
+		sql`count(*) filter (where ${condition})`.mapWith(Number);
+	const gatewayError = sql`${log.unifiedFinishReason} = 'gateway_error'`;
+	const upstreamError = sql`${log.unifiedFinishReason} = 'upstream_error'`;
 	const retried = sql`${log.retried} = true`;
-	const excluded = db
+	return await db
 		.select({
-			minute: minute.as("minute"),
-			modelId: modelId.as("excluded_model_id"),
-			providerId: sql<string>`${log.usedProvider}`.as("excluded_provider_id"),
-			region: region.as("excluded_region"),
-			logsCount: sql<number>`count(*)::int`.as("excluded_logs"),
-			clientErrorsCount: count(reason("client_error")).as("excluded_client"),
-			gatewayErrorsCount: count(reason("gateway_error")).as("excluded_gateway"),
-			upstreamErrorsCount: count(reason("upstream_error")).as(
-				"excluded_upstream",
+			minute: sql`extract(epoch from ${minute}) * 1000`.mapWith(Number),
+			usedModel: log.usedModel,
+			logsCount: sql`count(*)`.mapWith(Number),
+			cachedCount: count(sql`${log.cached} = true`),
+			clientErrorsCount: count(
+				sql`${log.unifiedFinishReason} = 'client_error'`,
 			),
-			retriedGatewayErrorsCount: count(
-				sql`${retried} and ${reason("gateway_error")}`,
-			).as("excluded_retried_gateway"),
-			retriedUpstreamErrorsCount: count(
-				sql`${retried} and ${reason("upstream_error")}`,
-			).as("excluded_retried_upstream"),
+			gatewayErrorsCount: count(gatewayError),
+			upstreamErrorsCount: count(upstreamError),
+			retriedGatewayErrorsCount: count(sql`${retried} and ${gatewayError}`),
+			retriedUpstreamErrorsCount: count(sql`${retried} and ${upstreamError}`),
 		})
-		.from(errorAlertExcludedLog)
-		.innerJoin(log, eq(log.id, errorAlertExcludedLog.logId))
+		.from(log)
 		.where(
 			and(
-				gte(
-					errorAlertExcludedLog.createdAt,
-					new Date(from.getTime() - RECORD_LEAD_MS),
-				),
+				inArray(log.usedModel, usedModels),
 				gte(log.createdAt, from),
+				to ? lt(log.createdAt, to) : undefined,
 				eq(log.usedMode, "credits"),
 				excludeRecoveredSameProviderRegionRetry(),
 				excludeAirsideInference(),
 				excludeGatewayContentFilterBlocks(),
+				sql`not exists (select 1 from ${errorAlertExcludedLog} where ${errorAlertExcludedLog.logId} = ${log.id})`,
 			),
 		)
-		.groupBy(minute, modelId, log.usedProvider, region)
-		.as("excluded");
-	return await db
-		.select({
-			minute: sql`extract(epoch from ${excluded.minute}) * 1000`.mapWith(
-				Number,
-			),
-			modelId: excluded.modelId,
-			providerId: excluded.providerId,
-			logsCount: excluded.logsCount,
-			clientErrorsCount: excluded.clientErrorsCount,
-			gatewayErrorsCount: excluded.gatewayErrorsCount,
-			upstreamErrorsCount: excluded.upstreamErrorsCount,
-			retriedGatewayErrorsCount: excluded.retriedGatewayErrorsCount,
-			retriedUpstreamErrorsCount: excluded.retriedUpstreamErrorsCount,
-		})
-		.from(excluded)
-		.innerJoin(
-			modelProviderMapping,
-			and(
-				eq(modelProviderMapping.modelId, excluded.modelId),
-				eq(modelProviderMapping.providerId, excluded.providerId),
-				sql`${modelProviderMapping.region} is not distinct from ${excluded.region}`,
-			),
-		)
-		.innerJoin(
-			modelProviderMappingHistory,
-			and(
-				eq(
-					modelProviderMappingHistory.modelProviderMappingId,
-					modelProviderMapping.id,
-				),
-				eq(modelProviderMappingHistory.minuteTimestamp, excluded.minute),
-				eq(modelProviderMappingHistory.usedMode, "credits"),
-			),
-		);
+		.groupBy(minute, log.usedModel);
 }
 
 // Rows of a minute can still be committed for a moment after it closed.
 const SETTLE_MS = 5 * MINUTE_MS;
+// Longest stretch of `log` one statement reads.
+const READ_CHUNK_MS = HOUR_MS;
 
-// Closed minutes do not change, so each is read once per process. A check then
-// reads the last minutes only, whatever the window.
-let minutesRead: {
+interface AffectedMapping {
+	lastExcludedAt: number;
+	/** Minutes from here on are read... */
 	from: number;
+	/** ...and those before here are final. */
 	settledUntil: number;
-	rows: Awaited<ReturnType<typeof readExcludedMinutes>>;
-} | null = null;
+	minutes: Map<number, AlertCounts>;
+}
+
+// Per process, keyed by `provider/model`. Closed minutes are read once, so a
+// check reads the last minutes only, whatever the window.
+let affected = new Map<string, AffectedMapping>();
+let affectedReadAt: number | null = null;
 
 /** Forget what was read (tests). */
 export function resetAlertExclusionCaches() {
 	periodsRead = null;
-	minutesRead = null;
+	affected = new Map();
+	affectedReadAt = null;
 }
 
-/** Excluded counts since `windowStart`, a minute boundary, per provider and model. */
-export async function queryAlertExcludedCounts(
+/** Finds the mappings an excluded log was served by within the widest window. */
+async function refreshAffected(now: number) {
+	const oldest = now - MAX_WINDOW_MS - RECORD_LEAD_MS;
+	const since = Math.max(
+		oldest,
+		affectedReadAt === null ? oldest : affectedReadAt - RECORD_LEAD_MS,
+	);
+	const rows = await db
+		.select({
+			usedModel: errorAlertExcludedLog.usedModel,
+			lastExcludedAt: sql`max(${errorAlertExcludedLog.createdAt})`.mapWith(
+				errorAlertExcludedLog.createdAt,
+			),
+		})
+		.from(errorAlertExcludedLog)
+		.where(gte(errorAlertExcludedLog.createdAt, new Date(since)))
+		.groupBy(errorAlertExcludedLog.usedModel);
+	for (const row of rows) {
+		const mapping = row.usedModel.split(":")[0];
+		const known = affected.get(mapping);
+		const lastExcludedAt = row.lastExcludedAt.getTime();
+		affected.set(mapping, {
+			...(known ?? { from: Infinity, settledUntil: 0, minutes: new Map() }),
+			lastExcludedAt: Math.max(known?.lastExcludedAt ?? 0, lastExcludedAt),
+		});
+	}
+	for (const [mapping, { lastExcludedAt }] of affected) {
+		if (lastExcludedAt < oldest) {
+			affected.delete(mapping);
+		}
+	}
+	affectedReadAt = now;
+}
+
+/**
+ * Counts since `windowStart`, a minute boundary, without excluded logs, keyed by
+ * `provider/model`. Only for mappings that served an excluded log; every other
+ * mapping's history already is its answer. Read from `log` rather than
+ * subtracted from the history: the history lags by seconds and can be replayed
+ * or backfilled later, so a difference of the two would mix two points in time.
+ */
+export async function queryCountsWithoutExcluded(
 	windowStart: Date,
 	now = new Date(),
-): Promise<AlertExcludedCounts[]> {
-	const start = windowStart.getTime();
-	const known = minutesRead && minutesRead.from <= start ? minutesRead : null;
-	const oldest = now.getTime() - RETENTION_MS;
-	const readFrom = known ? Math.max(known.settledUntil, oldest) : start;
-	const fresh = await readExcludedMinutes(new Date(readFrom));
-	const rows = [
-		...(known?.rows.filter(
-			({ minute }) => minute < readFrom && minute >= oldest,
-		) ?? []),
-		...fresh,
-	];
-	const settled = now.getTime() - SETTLE_MS;
-	minutesRead = {
-		from: Math.max(known?.from ?? start, oldest),
-		settledUntil: settled - (settled % MINUTE_MS),
-		rows,
-	};
-	const totals = new Map<string, AlertExcludedCounts>();
-	for (const { minute, ...row } of rows) {
-		if (minute < start) {
-			continue;
-		}
-		const key = `${row.modelId}|${row.providerId}`;
-		const total = totals.get(key);
-		if (!total) {
-			totals.set(key, row);
-			continue;
-		}
-		total.logsCount += row.logsCount;
-		total.clientErrorsCount += row.clientErrorsCount;
-		total.gatewayErrorsCount += row.gatewayErrorsCount;
-		total.upstreamErrorsCount += row.upstreamErrorsCount;
-		total.retriedGatewayErrorsCount += row.retriedGatewayErrorsCount;
-		total.retriedUpstreamErrorsCount += row.retriedUpstreamErrorsCount;
+): Promise<Map<string, AlertCounts>> {
+	await refreshAffected(now.getTime());
+	if (affected.size === 0) {
+		return new Map();
 	}
-	return [...totals.values()];
+	const start = windowStart.getTime();
+	// The region-less root and each region the catalogue has, like the history.
+	const regions = await db
+		.select({
+			mapping: sql<string>`concat(${modelProviderMapping.providerId}, '/', ${modelProviderMapping.modelId})`,
+			region: modelProviderMapping.region,
+		})
+		.from(modelProviderMapping)
+		.where(
+			inArray(
+				modelProviderMapping.modelId,
+				[...affected.keys()].map((mapping) => mapping.split("/")[1]),
+			),
+		);
+	const end = now.getTime();
+	const oldest = Math.floor((end - MAX_WINDOW_MS) / MINUTE_MS) * MINUTE_MS;
+	const readFrom = new Map<string, number>();
+	for (const [mapping, state] of affected) {
+		const from = state.from <= start ? state.settledUntil : start;
+		readFrom.set(mapping, Math.max(from, oldest));
+		if (from === start) {
+			// Nothing counts as read should this read fail half-way.
+			state.from = Infinity;
+		}
+		for (const minute of state.minutes.keys()) {
+			if (minute >= from || minute < oldest) {
+				state.minutes.delete(minute);
+			}
+		}
+	}
+	for (
+		let chunk = Math.min(...readFrom.values());
+		chunk <= end;
+		chunk += READ_CHUNK_MS
+	) {
+		const next = chunk + READ_CHUNK_MS;
+		const usedModels = regions.flatMap(({ mapping, region }) =>
+			(readFrom.get(mapping) ?? Infinity) < next
+				? [region ? `${mapping}:${region}` : mapping]
+				: [],
+		);
+		if (usedModels.length === 0) {
+			continue;
+		}
+		const rows = await readMinutes(
+			usedModels,
+			new Date(chunk),
+			next > end ? null : new Date(next),
+		);
+		for (const { minute, usedModel, ...counts } of rows) {
+			const mapping = usedModel.split(":")[0];
+			if (minute < readFrom.get(mapping)!) {
+				continue;
+			}
+			const { minutes } = affected.get(mapping)!;
+			const sum = minutes.get(minute);
+			if (!sum) {
+				minutes.set(minute, counts);
+				continue;
+			}
+			for (const field of COUNT_FIELDS) {
+				sum[field] += counts[field];
+			}
+		}
+	}
+	const settled = end - SETTLE_MS;
+	const result = new Map<string, AlertCounts>();
+	for (const [mapping, state] of affected) {
+		state.from = Math.min(state.from, start);
+		state.settledUntil = settled - (settled % MINUTE_MS);
+		const total = Object.fromEntries(
+			COUNT_FIELDS.map((field) => [field, 0]),
+		) as AlertCounts;
+		for (const [minute, counts] of state.minutes) {
+			if (minute >= start) {
+				for (const field of COUNT_FIELDS) {
+					total[field] += counts[field];
+				}
+			}
+		}
+		result.set(mapping, total);
+	}
+	return result;
 }

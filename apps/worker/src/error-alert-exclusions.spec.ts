@@ -19,13 +19,18 @@ import {
 	modelProviderMappingHistory,
 	tables,
 } from "@llmgateway/db";
-import { withErrorAlertExclusion } from "@llmgateway/shared";
+import {
+	MODEL_ERROR_RATE_ALERTS_SETTING_ID,
+	withErrorAlertExclusion,
+} from "@llmgateway/shared";
 
 import {
 	cleanupAlertExcludedLogs,
 	resetAlertExclusionCaches,
 } from "./services/error-alert-exclusions.js";
 import {
+	checkModelErrorRateAlerts,
+	cooldownKey,
 	queryAdminAlertCounts,
 	queryMappingErrorCounts,
 } from "./services/model-error-rate-alerts.js";
@@ -34,7 +39,7 @@ import {
 	calculateMinutelyHistory,
 	resetMinuteWriteCache,
 } from "./services/stats-calculator.js";
-import { processLogQueue } from "./worker.js";
+import { logInsertCircuit, processLogQueue } from "./worker.js";
 
 import type * as Shutdown from "./shutdown.js";
 import type { QueuedLogData } from "@llmgateway/db";
@@ -241,11 +246,8 @@ describe("error alert exclusions through the log queue", () => {
 				.where(eq(modelProviderMappingHistory.id, row.id));
 		}
 		expect(await recorded()).toHaveLength(2);
-		expect((await alertCounts())!.upstreamErrorsCount).toBeLessThanOrEqual(1);
-		// The next rollup of the minute restores the total, and nothing was lost.
-		resetMinuteWriteCache();
-		await rollUp();
-		expect(await allCounts()).toMatchObject({ upstreamErrorsCount: 3 });
+		// The older snapshot is what dashboards show until the next rollup.
+		expect(await allCounts()).toMatchObject({ upstreamErrorsCount: 2 });
 		expect(await alertCounts()).toMatchObject({
 			logsCount: 1,
 			upstreamErrorsCount: 1,
@@ -286,6 +288,7 @@ describe("error alert exclusions through the log queue", () => {
 		await redisClient.del(queueHeartbeatKey(LOG_QUEUE, "eae-dead"));
 		await db.insert(errorAlertExcludedLog).values({
 			logId: id,
+			usedModel: `${providerId}/${modelId}`,
 			createdAt: ago(24 * 60 * 60),
 		});
 		await recoverAbandonedClaims(LOG_QUEUE);
@@ -298,36 +301,166 @@ describe("error alert exclusions through the log queue", () => {
 		expect(await alertCounts()).toMatchObject({ logsCount: 0 });
 	});
 
-	it("reads closed minutes once and drops rows no alert can reach", async () => {
+	it("reads closed minutes once and re-reads them for a wider window", async () => {
 		await publish(muted, ago(120).getTime());
+		await publish(plain, ago(120).getTime());
 		await processLogQueue();
 		await rollUp();
-		await db.insert(errorAlertExcludedLog).values({
-			logId: "expired",
-			createdAt: ago(49 * 60 * 60),
-		});
 		const later = new Date(now() + 1_200_000);
-		expect(pick(await queryAdminAlertCounts(60, later))).toMatchObject({
-			logsCount: 0,
-		});
-		await db
-			.delete(errorAlertExcludedLog)
-			.where(eq(errorAlertExcludedLog.logId, logIds[0]));
+		const counts = async (windowMinutes: number) =>
+			pick(await queryAdminAlertCounts(windowMinutes, later))?.logsCount;
+		expect(await counts(60)).toBe(1);
 		// Closed long before `later`: answered from what was read.
-		expect(pick(await queryAdminAlertCounts(60, later))).toMatchObject({
-			logsCount: 0,
-		});
-		expect(await recorded()).toEqual(["expired"]);
-		await cleanupAlertExcludedLogs();
-		expect(await recorded()).toEqual([]);
+		await db.delete(tables.log).where(eq(tables.log.id, logIds[1]));
+		expect(await counts(60)).toBe(1);
+		expect(await counts(90)).toBe(0);
 	});
 
-	it("stores logs even when exclusions cannot be recorded", async () => {
+	it("deletes rows no window reaches in bounded batches", async () => {
+		await db.insert(errorAlertExcludedLog).values([
+			...["a", "b", "c"].map((logId) => ({
+				logId,
+				usedModel: "x/y",
+				createdAt: ago(49 * 3600),
+			})),
+			{ logId: "kept", usedModel: "x/y", createdAt: ago(47 * 3600) },
+		]);
+		await cleanupAlertExcludedLogs(1, 2);
+		expect(await recorded()).toHaveLength(2);
+		await cleanupAlertExcludedLogs(1, 5);
+		expect(await recorded()).toEqual(["kept"]);
+	});
+
+	it("keeps the batch queued when exclusions cannot be recorded", async () => {
 		const id = await publish(muted, ago(120).getTime());
-		vi.spyOn(db.query.providerKey, "findMany").mockRejectedValue(
-			new Error("exclusions unavailable"),
-		);
+		const read = vi
+			.spyOn(db.query.providerKey, "findMany")
+			.mockRejectedValue(new Error("exclusions unavailable"));
+		expect(await processLogQueue()).toBe(0);
+		// Not stored unmarked, and not lost.
+		expect(await db.query.log.findFirst({ where: { id } })).toBeUndefined();
+		read.mockRestore();
+		logInsertCircuit.consecutiveFailures = 0;
+		logInsertCircuit.nextAttemptAt = 0;
 		expect(await processLogQueue()).toBe(1);
-		expect(await db.query.log.findFirst({ where: { id } })).toBeDefined();
+		expect(await recorded()).toEqual([id]);
+	});
+
+	describe("around a threshold", () => {
+		const fetchMock = vi.fn(async () => new Response(null, { status: 204 }));
+		const rule = {
+			id: "eae",
+			label: "eae",
+			enabled: true,
+			windowMinutes: 5,
+			minRequests: 20,
+			errorRatePercent: 20,
+			includeRetriedErrors: true,
+			cooldownMinutes: 1,
+		};
+
+		beforeEach(async () => {
+			await redisClient.del(cooldownKey(rule.id, "eae-root"));
+			vi.stubGlobal("fetch", fetchMock);
+			vi.stubEnv("MODEL_ERROR_RATE_DISCORD_URL", "https://discord.test/hook");
+			await db.insert(tables.systemSetting).values({
+				id: MODEL_ERROR_RATE_ALERTS_SETTING_ID,
+				enabled: true,
+				value: JSON.stringify({ enabled: true, rules: [rule] }),
+			});
+		});
+
+		afterEach(async () => {
+			fetchMock.mockClear();
+			vi.unstubAllGlobals();
+			vi.unstubAllEnvs();
+			await redisClient.del(cooldownKey(rule.id, "eae-root"));
+			await db
+				.delete(tables.systemSetting)
+				.where(eq(tables.systemSetting.id, MODEL_ERROR_RATE_ALERTS_SETTING_ID));
+		});
+
+		async function add(key: string, successes: number, errors: number) {
+			for (let index = 0; index < successes + errors; index++) {
+				await publish(
+					key,
+					ago(50).getTime(),
+					index < successes
+						? { hasError: false, unifiedFinishReason: "completed" }
+						: {},
+				);
+			}
+			expect(await processLogQueue()).toBe(successes + errors);
+		}
+		async function alerted() {
+			await checkModelErrorRateAlerts();
+			const calls = fetchMock.mock.calls as unknown as [string, RequestInit][];
+			return calls.map(
+				([, init]) =>
+					JSON.parse(String(init.body)).embeds[0].fields[0].value.split(
+						" requests",
+					)[0],
+			);
+		}
+
+		it("raises no alert when excluded successes are not rolled up yet", async () => {
+			// 3 of 20, 15%.
+			await add(plain, 17, 3);
+			await add(counted, 1, 0);
+			await rollUp();
+			// Subtracted from the older rollup, these would make it 3 of 10.
+			await add(counted, 10, 0);
+			expect(await alertCounts()).toMatchObject({
+				logsCount: 20,
+				upstreamErrorsCount: 3,
+			});
+			expect(await alerted()).toEqual([]);
+		});
+
+		it("still alerts when excluded errors are not rolled up yet", async () => {
+			// 4 of 20: exactly the rate and the request minimum.
+			await add(plain, 16, 4);
+			await add(counted, 1, 0);
+			await rollUp();
+			await add(counted, 0, 10);
+			expect(await alerted()).toEqual(["**20.0%** · 4/20"]);
+		});
+
+		it("stays exact while the rollup is ahead, behind, gone and backfilled", async () => {
+			await add(plain, 17, 3);
+			await add(counted, 0, 30);
+			await rollUp();
+			const exact = { logsCount: 20, upstreamErrorsCount: 3 };
+			expect(await alertCounts()).toMatchObject(exact);
+			const rows = await db
+				.select()
+				.from(modelProviderMappingHistory)
+				.where(eq(modelProviderMappingHistory.modelId, modelId));
+			const history = eq(modelProviderMappingHistory.modelId, modelId);
+			await db
+				.update(modelProviderMappingHistory)
+				.set({ logsCount: 1, upstreamErrorsCount: 0 })
+				.where(history);
+			expect(await alertCounts()).toMatchObject(exact);
+			// A process that has read the minutes sees them backfilled much later.
+			const later = new Date(now() + 1_200_000);
+			const laterCounts = async () =>
+				pick(await queryAdminAlertCounts(60, later));
+			expect(await laterCounts()).toMatchObject(exact);
+			await db.delete(modelProviderMappingHistory).where(history);
+			expect(await laterCounts()).toBeUndefined();
+			await db.insert(modelProviderMappingHistory).values(rows);
+			expect(await laterCounts()).toMatchObject(exact);
+			expect(await alerted()).toEqual([]);
+		});
+
+		it("needs the minimum of requests that are not excluded", async () => {
+			await add(plain, 0, 19);
+			await add(counted, 0, 5);
+			await rollUp();
+			expect(await alerted()).toEqual([]);
+			await add(plain, 0, 1);
+			expect(await alerted()).toEqual(["**100.0%** · 20/20"]);
+		});
 	});
 });

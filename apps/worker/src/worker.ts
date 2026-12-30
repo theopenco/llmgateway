@@ -2995,19 +2995,8 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			refused = [];
 			try {
 				const insertStart = Date.now();
-				try {
-					await recordAlertExcludedLogs(logData, queuedAtByRow);
-				} catch (error) {
-					// Retried with the batch, but no log waits for good on what only
-					// the error-rate alerts read.
-					if (attempt < MAX_RETRIES) {
-						throw error;
-					}
-					logger.error(
-						"Storing logs without their error-alert exclusions",
-						error instanceof Error ? error : new Error(String(error)),
-					);
-				}
+				// Fails and is retried like the insert: the batch stays queued.
+				await recordAlertExcludedLogs(logData, queuedAtByRow);
 				// A retry or redelivery after a failed chunk skips the rows of the
 				// chunks before it, whose ids are stored.
 				let insertedCount = 0;
@@ -3796,7 +3785,12 @@ async function runModelHistoryRetentionLoop() {
 	try {
 		while (!isStopRequested()) {
 			try {
-				await cleanupAlertExcludedLogs();
+				await cleanupAlertExcludedLogs().catch((error: unknown) => {
+					logger.error(
+						"Error cleaning up alert-excluded logs",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				});
 
 				// Retry capped recovery and diagnostics before allowing minute pruning.
 				hourlyBackfillComplete =

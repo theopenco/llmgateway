@@ -101,6 +101,7 @@ import {
 } from "@llmgateway/shared/video-job-errors";
 import { getVideoOutputTokenPrice } from "@llmgateway/shared/video-token-pricing";
 
+import { recordAlertExcludedLogs } from "./error-alert-exclusions.js";
 import { readMp4DurationSeconds } from "./mp4-duration.js";
 
 const VIDEO_JOB_MAX_BILLING_DEFERRALS = 12;
@@ -1885,6 +1886,7 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 
 			// Strip request/response payload fields for orgs that don't retain data,
 			// keeping the video log consistent with every other endpoint's policy.
+			await recordAlertExcludedLogs([logValues]);
 			await tx
 				.insert(tables.log)
 				.values(

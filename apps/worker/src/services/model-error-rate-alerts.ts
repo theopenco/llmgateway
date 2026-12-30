@@ -24,9 +24,8 @@ import {
 } from "@llmgateway/shared";
 import { formatAlertWindow } from "@llmgateway/shared/provider-issue-alerts";
 
-import { queryAlertExcludedCounts } from "./error-alert-exclusions.js";
+import { queryCountsWithoutExcluded } from "./error-alert-exclusions.js";
 
-import type { AlertExcludedCounts } from "./error-alert-exclusions.js";
 import type {
 	DiscordWebhookPayload,
 	ModelErrorRateAlertRule,
@@ -324,34 +323,15 @@ export async function queryAdminAlertCounts(
 	now = new Date(),
 ): Promise<MappingErrorCounts[]> {
 	const rows = await queryMappingErrorCounts(windowMinutes, { now });
-	// Read second: a request stored in between is then left out early, not
-	// counted without being left out.
-	const excluded = await queryAlertExcludedCounts(
+	// Read second, so a mapping the history shows excluded logs of is known.
+	const withoutExcluded = await queryCountsWithoutExcluded(
 		alertWindowStart(windowMinutes, now),
 		now,
 	);
-	const byMapping = new Map(
-		excluded.map((counts) => [
-			`${counts.modelId}|${counts.providerId}`,
-			counts,
-		]),
-	);
-	return rows.map((row) => {
-		const less = byMapping.get(`${row.modelId}|${row.providerId}`);
-		const left = (field: keyof typeof row & keyof AlertExcludedCounts) =>
-			Math.max(Number(row[field]) - Number(less?.[field] ?? 0), 0);
-		return less
-			? {
-					...row,
-					logsCount: left("logsCount"),
-					clientErrorsCount: left("clientErrorsCount"),
-					gatewayErrorsCount: left("gatewayErrorsCount"),
-					upstreamErrorsCount: left("upstreamErrorsCount"),
-					retriedGatewayErrorsCount: left("retriedGatewayErrorsCount"),
-					retriedUpstreamErrorsCount: left("retriedUpstreamErrorsCount"),
-				}
-			: row;
-	});
+	return rows.map((row) => ({
+		...row,
+		...withoutExcluded.get(`${row.providerId}/${row.modelId}`),
+	}));
 }
 
 async function alertRule(
