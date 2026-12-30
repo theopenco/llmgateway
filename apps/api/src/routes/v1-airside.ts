@@ -1502,16 +1502,12 @@ const listIncidentErrors = endpoint(
 		operationId: "airside_incidents_errors_list",
 		summary: "List incident errors",
 		description:
-			"The most frequent errors behind your incidents, with an excerpt of your API's response and the models each one hit. Errors about a credential come without the excerpt. Limited to 10 requests per minute for your company.",
+			"The errors behind your incidents, by status and classification, with their counts, their times and the models each one hit. Without your API's error texts: they can hold customer content, and you find them in your own logs. Limited to 10 requests per minute for your company.",
 		request: {
 			query: z.object({
 				...incidentQuery,
 				includeRetried: booleanQuery.openapi({
 					description: "`false` leaves out attempts we retried.",
-				}),
-				groupSimilar: booleanQuery.openapi({
-					description:
-						"`false` keeps errors apart that differ only by IDs, times or numbers.",
 				}),
 			}),
 		},
@@ -1527,7 +1523,9 @@ v1Airside.openapi(listIncidentErrors, async (c) => {
 	return c.json(
 		publicIncidentErrors(
 			query.window,
-			await queryCompanyIncidentErrors(providerCompanyId, query),
+			await queryCompanyIncidentErrors(providerCompanyId, query, {
+				withTexts: false,
+			}),
 		),
 	);
 });

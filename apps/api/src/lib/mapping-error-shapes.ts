@@ -640,12 +640,15 @@ export async function queryIncidentErrorTypes({
 	extraClauses,
 	bucketSeconds,
 	groupSimilar = true,
+	withTexts = true,
 }: {
 	mappings: { providerId: string; usedModel: string }[];
 	windowInterval: SQL;
 	extraClauses: SQL[];
 	bucketSeconds?: number;
 	groupSimilar?: boolean;
+	/** False reads and groups by status and classification only. */
+	withTexts?: boolean;
 }): Promise<z.infer<typeof incidentErrorTypesSchema>> {
 	const sampleLimit = INCIDENT_ERRORS_LOG_LIMIT;
 	// Unbucketed, every row falls into one constant bucket.
@@ -681,10 +684,14 @@ export async function queryIncidentErrorTypes({
 		recent_errors AS (
 			SELECT mappings.used_provider,
 				mappings.used_model,
-				sampled.error_details->>'statusCode' AS status_code,
-				COALESCE(sampled.error_details->>'statusText', NULLIF(sampled.finish_reason, sampled.classification)) AS status_text,
+								sampled.error_details->>'statusCode' AS status_code,
+				${
+					withTexts
+						? sql`COALESCE(sampled.error_details->>'statusText', NULLIF(sampled.finish_reason, sampled.classification)) AS status_text,
 				LEFT(sampled.error_details->>'responseText', 2000) AS response_text,
-				sampled.error_details->>'cause' AS cause,
+				sampled.error_details->>'cause' AS cause`
+						: sql`NULL::text AS status_text, NULL::text AS response_text, NULL::text AS cause`
+				},
 				sampled.classification,
 				sampled.streamed,
 				sampled.bucket

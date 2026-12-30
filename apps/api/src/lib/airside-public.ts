@@ -109,6 +109,19 @@ const checkStatus = z.enum([
 	"skipped",
 ]);
 
+const NAMES_CREDENTIAL =
+	/api[\s_-]?key|credential|bearer|unauthori[sz]ed|authenticat|(invalid|incorrect|wrong|unknown|expired)\b.{0,20}\b(key|token)\b/i;
+const CREDENTIAL_REFUSED =
+	"Your API refused our credential. Your own logs hold its answer.";
+
+/**
+ * The outcome of one of our test requests may quote the provider's answer. The
+ * request is ours, so it holds no customer content, but an answer about a
+ * credential can quote that.
+ */
+const testOutcome = <T extends string | null | undefined>(text: T) =>
+	text && NAMES_CREDENTIAL.test(text) ? CREDENTIAL_REFUSED : text;
+
 export const publicPreflightSchema = z.object({
 	id: z.string(),
 	status: z.enum(["queued", "running", "passed", "failed"]),
@@ -153,23 +166,21 @@ export function publicPreflight(
 		id: run.id,
 		status: run.status,
 		checks: run.checks.map((check) => ({
-			...pick(check, [
-				"id",
-				"label",
-				"status",
-				"feedback",
-				"warning",
-				"optionalWarnings",
-			]),
+			...pick(check, ["id", "label", "status", "optionalWarnings"]),
+			...("feedback" in check ? { feedback: testOutcome(check.feedback) } : {}),
+			...("warning" in check ? { warning: testOutcome(check.warning) } : {}),
 			...(check.probes
 				? {
-						probes: check.probes.map((probe) =>
-							pick(probe, ["label", "status", "feedback", "inconclusive"]),
-						),
+						probes: check.probes.map((probe) => ({
+							...pick(probe, ["label", "status", "inconclusive"]),
+							...("feedback" in probe
+								? { feedback: testOutcome(probe.feedback) }
+								: {}),
+						})),
 					}
 				: {}),
 		})),
-		summary: run.summary,
+		summary: testOutcome(run.summary),
 		demotedCapabilities: run.demotedCapabilities,
 		createdAt: run.createdAt,
 		startedAt: run.startedAt,
@@ -743,9 +754,10 @@ export function publicModel(
 			inForce: imageLimit.inForce,
 			source: imageLimit.source === "admin" ? "llm_gateway" : imageLimit.source,
 			carrier: imageLimit.carrier,
-			test:
-				imageLimit.test &&
-				pick(imageLimit.test, ["value", "status", "error", "completedAt"]),
+			test: imageLimit.test && {
+				...pick(imageLimit.test, ["value", "status", "completedAt"]),
+				error: testOutcome(imageLimit.test.error),
+			},
 		},
 		pricing: model.currentPricing ? publicPricing(model.currentPricing) : null,
 		pendingFiling: model.pendingFiling

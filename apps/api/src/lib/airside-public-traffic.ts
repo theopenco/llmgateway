@@ -1,3 +1,5 @@
+import { STATUS_CODES } from "node:http";
+
 import { z } from "@hono/zod-openapi";
 import { Decimal } from "decimal.js";
 
@@ -165,19 +167,31 @@ export const publicIncidentErrorsSchema = z.object({
 	errors: z.array(
 		z.object({
 			statusCode: z.number().nullable().openapi({
-				description: "The HTTP status your API answered with.",
-			}),
-			statusText: z.string().nullable(),
-			responseText: z.string().nullable().openapi({
 				description:
-					"The start of your API's answer. Null if it was about a credential.",
+					"The HTTP status your API answered with. Null if it gave none, for example after a timeout.",
 			}),
-			cause: z.string().nullable(),
+			statusPhrase: z.string().nullable().openapi({
+				description: "The standard phrase for the status, not your API's text.",
+				example: "Service Unavailable",
+			}),
 			classification: z.string().nullable(),
 			count,
 			streamedCount: count.openapi({
 				description: "How many of `count` were streaming requests.",
 			}),
+			timeline: z
+				.array(
+					z.object({
+						startedAt: z.string().openapi({
+							description: "Start of the interval.",
+						}),
+						count,
+					}),
+				)
+				.openapi({
+					description:
+						"When they happened, oldest first. Intervals without an error are left out.",
+				}),
 			models: z.array(
 				z.object({ ...modelFields, count, streamedCount: count }),
 			),
@@ -194,12 +208,9 @@ export const publicIncidentErrorsSchema = z.object({
 	}),
 });
 
-const NAMES_CREDENTIAL =
-	/api[\s_-]?key|credential|bearer|(invalid|expired) token|unauthori[sz]ed|authenticat/i;
-
 /**
- * Error shapes without the text of an answer about a credential: providers
- * quote the key they refuse, and that key is ours or a customer's.
+ * Errors by status and time. Never with a provider's text: it can quote the
+ * customer's prompt, or a key.
  */
 export function publicIncidentErrors(
 	window: z.infer<typeof publicIncidentsWindowSchema>,
@@ -208,18 +219,18 @@ export function publicIncidentErrors(
 	return {
 		window,
 		errors: report.errors.map((error) => {
-			const withheld =
-				error.statusCode === 401 ||
-				error.statusCode === 403 ||
-				NAMES_CREDENTIAL.test(`${error.responseText} ${error.cause}`);
+			// Stored as 0 when the provider never answered.
+			const statusCode = error.statusCode || null;
 			return {
-				statusCode: error.statusCode,
-				statusText: error.statusText,
-				responseText: withheld ? null : error.responseText,
-				cause: withheld ? null : error.cause,
+				statusCode,
+				statusPhrase: (statusCode && STATUS_CODES[statusCode]) || null,
 				classification: error.classification,
 				count: error.count,
 				streamedCount: error.streamedCount,
+				timeline: (error.buckets ?? []).map(({ start, count }) => ({
+					startedAt: new Date(start).toISOString(),
+					count,
+				})),
 				models: error.models.map((model) => ({
 					providerId: model.providerId,
 					modelId: model.modelId,

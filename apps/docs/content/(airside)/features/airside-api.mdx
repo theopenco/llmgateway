@@ -140,7 +140,7 @@ A model or price change under review shows as `pendingFiling` on the model. A la
 
 ### Pages
 
-Lists take `limit` (1 to 100, default 50) and `cursor`. Pass `pagination.nextCursor` as `cursor` until `hasMore` is `false`.
+`/models`, `/models/{id}/preflights`, `/filings`, `/approval-history` and `/payouts` come in pages. They take `limit` (1 to 100, default 50) and `cursor`; the other lists come whole. Pass `pagination.nextCursor` as `cursor` until `hasMore` is `false`.
 
 ```json
 {
@@ -209,6 +209,10 @@ Branch on `code`: it is stable. `message` says the same in words, and its wordin
 | 429    | `rate_limit_exceeded`         | Too many requests; wait for `Retry-After` seconds                            |
 | 500    | `internal_error`              | Our fault; retry later                                                       |
 | 503    | `temporarily_unavailable`     | We cannot check or do this now; retry shortly                                |
+
+## Incident errors
+
+[`/incidents/errors`](/airside_incidents_errors_list) returns the status, our classification, counts and times, but not the error text your API sent: it can hold customer content, and you find it in your own logs.
 
 ## Limits
 

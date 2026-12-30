@@ -491,18 +491,19 @@ query region?: string
 query window?: string {"enum":["1h","4h","24h","3d"],"default":"24h"}
 query includeByok?: string {"enum":["true","false"]}
 query includeRetried?: string {"enum":["true","false"]}
-query groupSimilar?: string {"enum":["true","false"]}
 200 application/json: object
 200 application/json.window: string {"enum":["1h","4h","24h","3d"]}
 200 application/json.errors: array
 200 application/json.errors[]: object
 200 application/json.errors[].statusCode: number | null
-200 application/json.errors[].statusText: string | null
-200 application/json.errors[].responseText: string | null
-200 application/json.errors[].cause: string | null
+200 application/json.errors[].statusPhrase: string | null
 200 application/json.errors[].classification: string | null
 200 application/json.errors[].count: integer
 200 application/json.errors[].streamedCount: integer
+200 application/json.errors[].timeline: array
+200 application/json.errors[].timeline[]: object
+200 application/json.errors[].timeline[].startedAt: string
+200 application/json.errors[].timeline[].count: integer
 200 application/json.errors[].models: array
 200 application/json.errors[].models[]: object
 200 application/json.errors[].models[].providerId: string

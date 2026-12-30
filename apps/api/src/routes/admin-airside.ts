@@ -3042,6 +3042,8 @@ adminAirside.openapi(updateClaimSettings, async (c) => {
 		...(body.autoApproveApiFares !== undefined
 			? { autoApproveApiFares: body.autoApproveApiFares }
 			: {}),
+		// Cleared together, so turning the first on again does not revive it.
+		...(body.autoApproveFares === false ? { autoApproveApiFares: false } : {}),
 	};
 	if (Object.keys(changes).length === 0) {
 		return c.json({ claim: await serializeAdminClaim(claim) });

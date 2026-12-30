@@ -3,11 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { redisClient } from "@/auth/config.js";
 import { app } from "@/index.js";
 import { AIRSIDE_ERRORS } from "@/lib/airside-errors.js";
-import {
-	publicIncidentErrors,
-	publicIncidents,
-	publicStats,
-} from "@/lib/airside-public-traffic.js";
+import { publicIncidents, publicStats } from "@/lib/airside-public-traffic.js";
 import { publicApproval, publicProvider } from "@/lib/airside-public.js";
 import { resolveVerificationCredential } from "@/lib/model-verification.js";
 import { AIRSIDE_API_PATH, v1Airside } from "@/routes/v1-airside.js";
@@ -292,6 +288,7 @@ describe("every operation of the public Airside API", () => {
 			}
 			for (const trace of [
 				other.id,
+				other.providerId,
 				other.listingId,
 				other.draftId,
 				other.modelId,
@@ -666,7 +663,10 @@ describe("changes through the public Airside API", () => {
 			const { claim } = await admin(
 				"PATCH",
 				`/claims/${own.claimId}/settings`,
-				{ autoApproveFares: first, autoApproveApiFares: api },
+				{
+					...(first ? { autoApproveFares: true } : {}),
+					autoApproveApiFares: api,
+				},
 			);
 			expect(claim).toMatchObject({
 				autoApproveFares: first,
@@ -716,6 +716,30 @@ describe("changes through the public Airside API", () => {
 			).toBe(inConsole);
 		},
 	);
+
+	it("turns the API switch off together with the first one", async () => {
+		await setAutoApprove(own);
+		const save = async (body: object) => {
+			const res = await app.request(
+				`/admin/airside/claims/${own.claimId}/settings`,
+				{
+					method: "PATCH",
+					headers: { Cookie: cookie, "Content-Type": "application/json" },
+					body: JSON.stringify(body),
+				},
+			);
+			expect(res.status).toBe(200);
+			return (await res.json()).claim;
+		};
+		expect(await save({ autoApproveFares: false })).toMatchObject({
+			autoApproveFares: false,
+			autoApproveApiFares: false,
+		});
+		expect(await save({ autoApproveFares: true })).toMatchObject({
+			autoApproveFares: true,
+			autoApproveApiFares: false,
+		});
+	});
 
 	it("records who of us changed the switches, for our admins only", async () => {
 		const res = await app.request(
@@ -1438,35 +1462,123 @@ describe("changes through the public Airside API", () => {
 		expect(stats.models).toHaveLength(3);
 	});
 
-	it("withholds what a provider says about a credential", () => {
-		const error = {
-			statusText: null,
-			classification: "gateway_error",
-			count: 1,
-			streamedCount: 0,
-			models: [],
-		};
-		const { errors } = publicIncidentErrors("24h", {
-			sampledErrors: 3,
-			sampleLimit: 100,
-			cappedMappings: 0,
-			errors: [
-				{ ...error, statusCode: 401, responseText: "no: ab***yz", cause: "x" },
-				{
-					...error,
-					statusCode: 400,
-					responseText: "Incorrect API key provided: ab***yz",
-					cause: null,
+	it("never repeats a prompt or key from a provider's error answer", async () => {
+		const prompt = "My patient Jane Roe, born 1981";
+		const key = "ab12***yz89";
+		const quoted = `Incorrect API key provided: ${key}. Message: ${prompt}`;
+		const hour = new Date();
+		hour.setMinutes(0, 0, 0);
+		const usedModel = `mistral/${own.modelId}`;
+		await seedTraffic(own.providerId, hour, [usedModel]);
+		await db.insert(tables.log).values(
+			[
+				{ statusCode: 500, reason: "upstream_error" },
+				{ statusCode: 500, reason: "upstream_error" },
+				{ statusCode: 401, reason: "gateway_error" },
+				{ statusCode: 0, reason: "upstream_error" },
+			].map(({ statusCode, reason }, index) => ({
+				requestId: `failed-${index}`,
+				organizationId: "test-org-id",
+				projectId: "test-project-id",
+				apiKeyId: "test-api-key-id",
+				duration: 1,
+				requestedModel: usedModel,
+				requestedProvider: "mistral",
+				usedModel,
+				usedProvider: "mistral",
+				responseSize: 0,
+				hasError: true,
+				mode: "credits" as const,
+				usedMode: "credits" as const,
+				finishReason: `${reason} ${quoted}`,
+				unifiedFinishReason: reason,
+				errorDetails: {
+					statusCode,
+					statusText: `${quoted} ${index}`,
+					responseText: JSON.stringify({ error: `${quoted} ${index}` }),
+					cause: `${quoted} ${index}`,
 				},
-				{ ...error, statusCode: 500, responseText: "Overloaded", cause: null },
-			],
+			})),
+		);
+		await db
+			.update(tables.providerModelVerification)
+			.set({
+				status: "failed",
+				summary: quoted,
+				checks: [
+					{
+						id: "basic",
+						label: "Basic completion",
+						status: "failed",
+						feedback: quoted,
+						warning: quoted,
+						probes: [{ label: "Once", status: "failed", feedback: quoted }],
+					},
+				],
+			})
+			.where(eq(tables.providerModelVerification.id, own.preflightId));
+		await call(token, "patch", `/models/${own.listingId}`, { maxRpm: 60 });
+
+		const res = await call(token, "get", "/incidents/errors?window=24h");
+		expect(res.status).toBe(200);
+		const { errors } = await res.json();
+		expect(errors).toHaveLength(3);
+		expect(errors[0]).toMatchObject({
+			statusCode: 500,
+			statusPhrase: "Internal Server Error",
+			classification: "upstream_error",
+			count: 2,
+			timeline: [{ startedAt: expect.any(String), count: 2 }],
+			models: [{ modelId: own.modelId, count: 2 }],
 		});
-		expect(errors.map(({ responseText }) => responseText)).toEqual([
-			null,
-			null,
-			"Overloaded",
-		]);
-		expect(errors[0].cause).toBeNull();
+		expect(errors.slice(1)).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					statusCode: 401,
+					statusPhrase: "Unauthorized",
+				}),
+				expect.objectContaining({ statusCode: null, statusPhrase: null }),
+			]),
+		);
+
+		const idOf = (operation: string) => {
+			if (operation.includes("payouts")) {
+				return own.payoutId;
+			}
+			if (operation.includes("filings")) {
+				return own.liveFilingId;
+			}
+			return operation === "airside_preflights_retrieve"
+				? own.preflightId
+				: own.listingId;
+		};
+		const answers = [
+			JSON.stringify(await db.query.providerCompanyApiWrite.findMany()),
+		];
+		for (const { id, method, path } of operations) {
+			if (method !== "get") {
+				continue;
+			}
+			const answer = await call(
+				token,
+				"get",
+				path.replace("{providerId}", own.providerId).replace("{id}", idOf(id)),
+			);
+			expect(answer.status, path).toBe(200);
+			answers.push(await answer.text());
+		}
+		for (const answer of answers) {
+			expect(answer).not.toContain(prompt);
+			expect(answer).not.toContain(key);
+		}
+		const { preflight } = await (
+			await call(token, "get", `/preflights/${own.preflightId}`)
+		).json();
+		expect(preflight.checks[0]).toMatchObject({
+			status: "failed",
+			feedback:
+				"Your API refused our credential. Your own logs hold its answer.",
+		});
 	});
 
 	it("keeps keys, bank details and upstream credentials out of answers and logs", async () => {

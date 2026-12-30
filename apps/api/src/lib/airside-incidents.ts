@@ -84,13 +84,17 @@ export async function queryCompanyIncidentErrors(
 		includeRetried?: "true" | "false";
 		groupSimilar?: "true" | "false";
 	},
+	{ withTexts = true }: { withTexts?: boolean } = {},
 ) {
 	const providerIds = await resolveIncidentProviderIds(
 		providerCompanyId,
 		query.providerId,
 	);
-	const { hours: windowHours, interval: windowInterval } =
-		resolveMappingErrorWindow(query.window, "24h");
+	const {
+		hours: windowHours,
+		interval: windowInterval,
+		bucketSeconds,
+	} = resolveMappingErrorWindow(query.window, "24h");
 	return await queryIncidentErrorTypes({
 		mappings: await companyMappings(providerIds, windowHours, query),
 		windowInterval,
@@ -99,6 +103,8 @@ export async function queryCompanyIncidentErrors(
 			byokClauseFor(query.includeByok),
 			query.includeRetried === "false" ? notRetriedClause : sql``,
 		],
-		groupSimilar: query.groupSimilar !== "false",
+		groupSimilar: withTexts && query.groupSimilar !== "false",
+		// The public API tells when errors happened instead of what they said.
+		...(withTexts ? {} : { withTexts, bucketSeconds }),
 	});
 }
