@@ -18,14 +18,14 @@ Open-source flagships now carry serious production workloads, which makes the pe
 
 ## Six Models, 30% Off Until September 9
 
-| Model                                                                       | Context | Input $/M | Output $/M |
-| --------------------------------------------------------------------------- | ------- | --------- | ---------- |
-| [gpt-oss-120b](https://llmgateway.io/models/gpt-oss-120b/runware)           | 131K    | $0.032    | $0.14      |
-| [Gemma 4 31B IT](https://llmgateway.io/models/gemma-4-31b-it/runware)       | 262K    | $0.102    | $0.297     |
-| [DeepSeek V4 Pro](https://llmgateway.io/models/deepseek-v4-pro/runware)     | 1M      | $0.961    | $1.922     |
-| [DeepSeek V4 Flash](https://llmgateway.io/models/deepseek-v4-flash/runware) | 1M      | $0.076    | $0.153     |
-| [Kimi K2.6](https://llmgateway.io/models/kimi-k2.6/runware)                 | 262K    | $0.60     | $3.05      |
-| [GLM 5.2](https://llmgateway.io/models/glm-5.2/runware)                     | 1M      | $0.80     | $2.55      |
+| Model                                          | Context | Input $/M | Output $/M |
+| ---------------------------------------------- | ------- | --------- | ---------- |
+| [gpt-oss-120b](/models/gpt-oss-120b)           | 131K    | $0.032    | $0.14      |
+| [Gemma 4 31B IT](/models/gemma-4-31b-it)       | 262K    | $0.102    | $0.297     |
+| [DeepSeek V4 Pro](/models/deepseek-v4-pro)     | 1M      | $0.961    | $1.922     |
+| [DeepSeek V4 Flash](/models/deepseek-v4-flash) | 1M      | $0.076    | $0.153     |
+| [Kimi K2.6](/models/kimi-k2.6)                 | 262K    | $0.60     | $3.05      |
+| [GLM 5.2](/models/glm-5.2)                     | 1M      | $0.80     | $2.55      |
 
 Those are the list prices — the 30% comes off on top at billing time. gpt-oss-120b, already one of the cheapest ways to run a 120B model, lands at about **$0.022/M input** during the promo.
 

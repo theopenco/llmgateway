@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 
 import { expect, test } from "@playwright/test";
 
-import type { Page } from "@playwright/test";
+import type { APIRequestContext, Page } from "@playwright/test";
 
 const docs = process.env.DOCS_URL ?? "http://localhost:3005";
 const code = process.env.CODE_URL ?? "http://localhost:3004";
@@ -41,6 +41,14 @@ test("titles that name the brand do not repeat it and stay in the snippet budget
 		`${lounge}/compare/claude`,
 		`${lounge}/decisions`,
 		`${airside}/airworthy`,
+		"/rankings",
+		"/blog/gpt-6-3-astra-pricing",
+		"/blog/opencode-litellm",
+		"/blog/omniroute-vs-openrouter",
+		"/blog/opencode-go-pricing",
+		"/blog/best-ai-coding-plans",
+		"/blog/openrouter-alternatives",
+		"/blog/litellm-alternatives",
 	]) {
 		const { title } = await head(page, url);
 		expect(title.length, url).toBeLessThanOrEqual(60);
@@ -199,6 +207,172 @@ test.describe("Search indexing", () => {
 			.allTextContents();
 		return scripts.flatMap<Record<string, unknown>>((text) => JSON.parse(text));
 	}
+
+	async function sitemapPaths(request: APIRequestContext, prefix: string) {
+		const xml = await (await request.get("/sitemap.xml")).text();
+		return Array.from(xml.matchAll(/<loc>([^<]+)<\/loc>/g), ([, url]) =>
+			decodeURIComponent(new URL(url).pathname),
+		).filter((path) => path.startsWith(prefix));
+	}
+
+	async function linkedPaths(page: Page, url: string) {
+		await page.goto(url);
+		return await page
+			.locator("main a[href]")
+			.evaluateAll((anchors: HTMLAnchorElement[]) =>
+				anchors.map((a) => decodeURIComponent(a.pathname)),
+			);
+	}
+
+	test("the provider directory and its model cards are crawlable links", async ({
+		page,
+	}) => {
+		const linked = await linkedPaths(page, "/providers");
+		const directory = (await structuredData(page)).find(
+			(node) => node["@type"] === "CollectionPage",
+		) as { mainEntity: { itemListElement: { url: string }[] } };
+		const listed = directory.mainEntity.itemListElement.map(
+			(item) => new URL(item.url).pathname,
+		);
+		expect(listed.length).toBeGreaterThan(0);
+		expect(linked).toEqual(expect.arrayContaining(listed));
+		const models = await linkedPaths(page, "/providers/anthropic");
+		expect(
+			models.some((path) => path.startsWith("/models/claude-")),
+		).toBeTruthy();
+	});
+
+	test("the sitemap covers the provider directory and no placeholder", async ({
+		page,
+		request,
+	}) => {
+		const paths = await sitemapPaths(request, "/providers/");
+		const linked = await linkedPaths(page, "/providers");
+		expect(paths).toEqual(
+			expect.arrayContaining(
+				linked.filter((path) => /^\/providers\/./.test(path)),
+			),
+		);
+		// Not in the directory, but their pages stay up.
+		for (const path of ["/providers/nebius", "/providers/quartz"]) {
+			expect(paths).toContain(path);
+			const response = await request.get(path, { maxRedirects: 0 });
+			expect(response.status(), path).toBe(200);
+		}
+		expect(paths).not.toContain("/providers/custom");
+		expect(paths).not.toContain("/providers/llmgateway");
+	});
+
+	test("the Astra price article and the spec comparison link to each other", async ({
+		page,
+	}) => {
+		const article = "/blog/gpt-6-3-astra-pricing";
+		const comparison = "/models/compare/gpt-6.3-astra-vs-gpt-6.2-sol";
+		expect(await linkedPaths(page, article)).toContain(comparison);
+		expect(await linkedPaths(page, comparison)).toContain(article);
+	});
+
+	test("every comparison in the sitemap is linked from the hub", async ({
+		page,
+		request,
+	}) => {
+		const paths = await sitemapPaths(request, "/models/compare/");
+		expect(paths.length).toBeGreaterThan(0);
+		expect(await linkedPaths(page, "/models/compare")).toEqual(
+			expect.arrayContaining(paths),
+		);
+	});
+
+	test("changelog entries link to the entries around them", async ({
+		page,
+	}) => {
+		const linked = await linkedPaths(page, "/changelog/claude-4-1-models");
+		expect(
+			linked.filter((path) => /^\/changelog\/(?!tag\/)[^/]+$/.test(path))
+				.length,
+		).toBeGreaterThanOrEqual(2);
+	});
+
+	test("retired pages redirect permanently to a useful page", async ({
+		page,
+		request,
+	}) => {
+		for (const [from, to] of [
+			["/providers/llmgateway", "/providers"],
+			["/providers/custom", "/features/custom-providers"],
+			["/models/claude-opus-4-1", "/models/claude-opus-4-1-20250805"],
+			["/models/seedream-4.5", "/models/seedream-4-5"],
+			["/models/glm-4.7-flash", "/models/glm-4.7-flashx"],
+			["/models/qwen3-coder", "/models/qwen3-coder-flash"],
+			["/models/qwen3-coder-next", "/models/qwen3-coder-flash"],
+			["/models/qwen3-coder-next/uptime", "/models/qwen3-coder-flash"],
+			[
+				"/blog/claude-fable-5-access-suspended",
+				"/changelog/claude-fable-5-access-suspended",
+			],
+		] as const) {
+			const redirect = await request.get(from, { maxRedirects: 0 });
+			expect(redirect.status(), from).toBe(308);
+			expect(
+				new URL(redirect.headers().location, redirect.url()).pathname,
+			).toBe(to);
+			const target = await request.get(to, { maxRedirects: 0 });
+			expect(target.status(), to).toBe(200);
+		}
+		for (const path of [
+			"/models/glm-4.7-flashx",
+			"/models/qwen3-coder-flash",
+		]) {
+			await page.goto(path);
+			await expect(page.getByText("Model Deactivated"), path).toHaveCount(0);
+			await expect(page.getByText("Live uptime").first(), path).toBeVisible();
+		}
+	});
+
+	test("country pages, their links and the sitemap show the same live countries", async ({
+		page,
+		request,
+	}) => {
+		const paths = await sitemapPaths(request, "/providers/country/");
+		expect(paths).toContain("/providers/country/us");
+		const linked = await linkedPaths(page, "/providers");
+		expect(
+			new Set(linked.filter((path) => path.startsWith("/providers/country/"))),
+		).toEqual(new Set(paths));
+		for (const path of paths) {
+			const response = await request.get(path, { maxRedirects: 0 });
+			expect(response.status(), path).toBe(200);
+		}
+		const empty = await request.get("/providers/country/aq", {
+			maxRedirects: 0,
+		});
+		expect(empty.status()).toBe(307);
+		expect(empty.headers().location).toBe("/providers");
+		for (const code of [
+			"uk",
+			"su",
+			"an",
+			"ic",
+			"zz",
+			"eu",
+			"qq",
+			"ß",
+			"ıe",
+			"uſ",
+		]) {
+			const unknown = await request.get(
+				`/providers/country/${encodeURIComponent(code)}`,
+			);
+			expect(unknown.status(), code).toBe(404);
+		}
+	});
+
+	test("API endpoints named in an article are not links", async ({ page }) => {
+		await page.goto("/blog/getting-started-in-5-minutes");
+		await expect(
+			page.locator('a[href^="https://api.llmgateway.io/v1"]'),
+		).toHaveCount(0);
+	});
 
 	test("the usage dataset identifies its license", async ({ page }) => {
 		await page.goto("/state-of-ai/2026");

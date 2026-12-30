@@ -6,6 +6,7 @@ import Footer from "@/components/landing/footer";
 import { Navbar } from "@/components/landing/navbar";
 import { NewModelsSignup } from "@/components/timeline/new-models-signup";
 import { ModelCard } from "@/components/timeline/timeline-parts";
+import { publicModelIds } from "@/lib/airside-model-fallback";
 import { Badge } from "@/lib/components/badge";
 import { Button } from "@/lib/components/button";
 import { fetchModels } from "@/lib/fetch-models";
@@ -27,7 +28,7 @@ import {
 	modelsReleasedWithin,
 } from "@/lib/timeline-data";
 
-import type { TimelineMonthSummary } from "@/lib/timeline-data";
+import type { TimelineModel, TimelineMonthSummary } from "@/lib/timeline-data";
 import type { Metadata } from "next";
 
 const BASE_URL = "https://llmgateway.io";
@@ -59,7 +60,10 @@ function buildMonthMeta(month: TimelineMonthSummary | null): {
 
 export async function generateMetadata(): Promise<Metadata> {
 	const models = await fetchModels();
-	const month = getMonthSummary(buildTimelineModels(models), new Date());
+	const month = getMonthSummary(
+		buildTimelineModels(models, publicModelIds(models)),
+		new Date(),
+	);
 	const { title, description } = buildMonthMeta(month);
 
 	return {
@@ -82,10 +86,23 @@ export async function generateMetadata(): Promise<Metadata> {
 	};
 }
 
+function ReleaseName({ model }: { model: TimelineModel }) {
+	return model.hasPage ? (
+		<Link
+			href={`/models/${encodeURIComponent(model.id)}`}
+			className="text-sm font-medium hover:text-primary"
+		>
+			{model.name}
+		</Link>
+	) : (
+		<span className="text-sm font-medium">{model.name}</span>
+	);
+}
+
 export default async function TimelinePage() {
 	const models = await fetchModels();
 
-	const timelineModels = buildTimelineModels(models);
+	const timelineModels = buildTimelineModels(models, publicModelIds(models));
 	const stats = buildTimelineStats(timelineModels, models);
 	const faqs = buildTimelineFaqs(timelineModels, stats);
 	const yearSummaries = getYearSummaries(timelineModels);
@@ -286,12 +303,7 @@ export default async function TimelinePage() {
 											key={model.id}
 											className="flex items-baseline justify-between gap-4 px-4 py-3"
 										>
-											<Link
-												href={`/models/${encodeURIComponent(model.id)}`}
-												className="text-sm font-medium hover:text-primary"
-											>
-												{model.name}
-											</Link>
+											<ReleaseName model={model} />
 											<span className="shrink-0 text-xs text-muted-foreground">
 												{model.providerName} ·{" "}
 												<time dateTime={isoDate(model.releasedAt)}>
@@ -339,12 +351,7 @@ export default async function TimelinePage() {
 											key={model.id}
 											className="flex items-baseline justify-between gap-4 px-4 py-3"
 										>
-											<Link
-												href={`/models/${encodeURIComponent(model.id)}`}
-												className="text-sm font-medium hover:text-primary"
-											>
-												{model.name}
-											</Link>
+											<ReleaseName model={model} />
 											<span className="shrink-0 text-xs text-muted-foreground">
 												{model.providerName} ·{" "}
 												<time dateTime={isoDate(model.releasedAt)}>

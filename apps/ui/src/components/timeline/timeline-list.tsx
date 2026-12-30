@@ -293,13 +293,15 @@ export function TimelineList({ models, latestReleasedAt }: TimelineListProps) {
 										)}
 									</TableCell>
 									<TableCell className="text-right">
-										<Link
-											href={`/models/${encodeURIComponent(model.id)}`}
-											className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-										>
-											View
-											<ArrowUpRight className="h-3 w-3" />
-										</Link>
+										{model.hasPage ? (
+											<Link
+												href={`/models/${encodeURIComponent(model.id)}`}
+												className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+											>
+												View
+												<ArrowUpRight className="h-3 w-3" />
+											</Link>
+										) : null}
 									</TableCell>
 								</TableRow>
 							))}

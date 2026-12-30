@@ -6,6 +6,7 @@ import { Navbar } from "@/components/landing/navbar";
 import { CiteThis } from "@/components/seo/cite-this";
 import { JsonLd } from "@/components/seo/json-ld";
 import { fetchPublicApps } from "@/lib/fetch-models";
+import { pageTitle } from "@/lib/page-title";
 import { fetchServerData } from "@/lib/server-api";
 
 import {
@@ -31,26 +32,33 @@ const RankingsContent = dynamic(() =>
 
 export const revalidate = 300;
 
-const title = "LLM Rankings — Top Models by Real Usage";
 const description =
 	"Live LLM rankings from real traffic routed through LLM Gateway: top models and apps by token volume, usage trends, and family market share.";
 
-export const metadata: Metadata = {
-	title,
-	description,
-	alternates: { canonical: "https://llmgateway.io/rankings" },
-	openGraph: {
-		title,
+export function generateMetadata(): Metadata {
+	const month = new Date().toLocaleDateString("en-US", {
+		year: "numeric",
+		month: "long",
+		timeZone: "UTC",
+	});
+	const title = `LLM Rankings: Top Models by Usage, ${month}`;
+	return {
+		title: pageTitle(title),
 		description,
-		type: "website",
-		url: "https://llmgateway.io/rankings",
-	},
-	twitter: {
-		card: "summary_large_image",
-		title,
-		description,
-	},
-};
+		alternates: { canonical: "https://llmgateway.io/rankings" },
+		openGraph: {
+			title,
+			description,
+			type: "website",
+			url: "https://llmgateway.io/rankings",
+		},
+		twitter: {
+			card: "summary_large_image",
+			title,
+			description,
+		},
+	};
+}
 
 export default async function RankingsPage() {
 	const knownProviderIds = new Set<string>(

@@ -16,6 +16,8 @@ export interface TimelineModel {
 	/** ISO timestamp the model was added to LLM Gateway (clamped to launch). */
 	addedAt: string | null;
 	significant: boolean;
+	/** False once the model page is gone; the release stays without a link. */
+	hasPage: boolean;
 }
 
 export interface TimelineStats {
@@ -78,7 +80,10 @@ function clampAdded(createdAt: string | null): string | null {
  * provider release date. Runs on the server so the JSON-LD and the initial HTML
  * are built from the exact same data.
  */
-export function buildTimelineModels(models: ApiModel[]): TimelineModel[] {
+export function buildTimelineModels(
+	models: ApiModel[],
+	pageIds: ReadonlySet<string>,
+): TimelineModel[] {
 	return models
 		.filter((model) => model.status !== "inactive")
 		.map((model) => {
@@ -93,6 +98,7 @@ export function buildTimelineModels(models: ApiModel[]): TimelineModel[] {
 					: null,
 				addedAt: clampAdded(model.createdAt ?? null),
 				significant: isSignificant(String(model.id), name),
+				hasPage: pageIds.has(String(model.id)),
 			};
 		})
 		.sort((a, b) => {
