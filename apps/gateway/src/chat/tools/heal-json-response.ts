@@ -227,6 +227,11 @@ function leadingJsonEnd(content: string): number {
 		} else if (char === '"' || char === "'") {
 			const end = findStringEnd(content, i, char);
 			if (end === -1) {
+				// An unmatched apostrophe before the first token may introduce prose.
+				// Once a member has started, keep protecting the truncated root.
+				if (char === "'" && !content.slice(first + 1, i).trim()) {
+					return 0;
+				}
 				return content.length;
 			}
 			i = end - 1;
@@ -449,14 +454,18 @@ export function healJsonResponse(content: string): HealingResult {
 	// A plausible leading container owns its children. Only search prose
 	// outside it; never replace an unrecoverable root with a nested fragment.
 	const rootEnd = leadingJsonEnd(workingContent);
-	let remainder = "";
 	let mixedExtracted: string | null = null;
 	if (rootEnd) {
-		remainder = workingContent.slice(rootEnd);
-		workingContent = workingContent.slice(0, rootEnd).trim();
-		if (remainder && isValidJson(workingContent)) {
-			mixedExtracted = workingContent;
+		const remainder = workingContent.slice(rootEnd);
+		const root = workingContent.slice(0, rootEnd).trim();
+		// A valid first value wins. Before repairing a malformed prefix,
+		// look for a complete independent answer after it.
+		if (root !== workingContent && isValidJson(root)) {
+			mixedExtracted = root;
+		} else if (remainder) {
+			mixedExtracted = extractJsonFromMixedContent(remainder);
 		}
+		workingContent = root;
 	} else {
 		mixedExtracted = extractJsonFromMixedContent(workingContent);
 	}
@@ -501,17 +510,6 @@ export function healJsonResponse(content: string): HealingResult {
 		}
 	}
 
-	if (remainder) {
-		const later = extractJsonFromMixedContent(remainder);
-		if (later) {
-			return {
-				healed: true,
-				content: later,
-				originalContent,
-				healingMethod: "mixed_content_extraction",
-			};
-		}
-	}
 	logger.warn("Response healing failed - all strategies exhausted", {
 		originalContent:
 			originalContent.length > 500

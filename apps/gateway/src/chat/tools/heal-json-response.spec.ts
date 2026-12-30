@@ -70,6 +70,9 @@ describe("healJsonResponse", () => {
 	describe("mixed content extraction", () => {
 		it.each([
 			"[Note]",
+			"['Note']",
+			"{'note':'x'}",
+			"[1,2,]",
 			"[Editor's note]",
 			`{'note':'a}b',"user":{"name":"x"},"ok":True}`,
 			"  {Note}",
@@ -86,6 +89,7 @@ describe("healJsonResponse", () => {
 
 		it.each([
 			'[Result: {"a":1}]',
+			`['Tis the answer: {"a":1}]`,
 			`[Here's the answer: {"a":1}]`,
 			'[{"a":1} is the answer]',
 			'[{"a":1} is the answer',
@@ -122,6 +126,16 @@ describe("healJsonResponse", () => {
 		])("should preserve a colon-prefixed key in %s", (input, expected) => {
 			expect(healJsonResponse(input).content).toBe(expected);
 		});
+
+		it.each(["\uFEFF{}", "\u00a0{}"])(
+			"keeps mixed extraction for %j",
+			(input) => {
+				expect(healJsonResponse(input)).toMatchObject({
+					healingMethod: "mixed_content_extraction",
+					content: "{}",
+				});
+			},
+		);
 
 		it("should extract JSON from surrounding text", () => {
 			const input =
