@@ -75,10 +75,11 @@ function FareEditor({
 	const modelId = modelSetting?.modelId;
 	const testScope = modelId ? `${providerId}-${modelId}` : providerId;
 
+	const pendingId = setting.pendingFiling?.id;
 	useEffect(() => {
 		setDiscount(setting.discountPercent);
 		setMargin(setting.marginPercent);
-	}, [setting.discountPercent, setting.marginPercent]);
+	}, [setting.discountPercent, setting.marginPercent, pendingId]);
 
 	const update = api.useMutation(
 		"put",

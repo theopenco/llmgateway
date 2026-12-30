@@ -40,7 +40,6 @@ import { PROVIDER_UNAVAILABLE_MESSAGE } from "./chat/tools/resolve-platform-cred
 import {
 	findAirsideModel,
 	findAirsideRoutingAdjustment,
-	findRoutingScoreAdjustment,
 } from "./lib/cached-queries.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import {
@@ -1425,33 +1424,6 @@ describe("airside-listed models", () => {
 		},
 	);
 
-	test("keeps a carrier boosted when a large margin meets a multiplier", async () => {
-		await db.insert(tables.providerCompany).values({
-			id: "margin-company",
-			name: "Margin Company",
-		});
-		await db.insert(tables.providerRoutingSettings).values(
-			["plain-margin", "small-boost", "large-boost"].map((providerId) => ({
-				providerCompanyId: "margin-company",
-				providerId,
-				discountPercent: "0",
-				marginPercent: "0.9",
-			})),
-		);
-		await db.insert(tables.routingScoreMultiplier).values([
-			{ provider: "small-boost", scoreMultiplier: "-0.2" },
-			{ provider: "large-boost", scoreMultiplier: "-0.4" },
-		]);
-		await clearCache();
-
-		const adjustment = async (providerId: string) =>
-			Number(await findRoutingScoreAdjustment(providerId, "gpt-5.6-luna"));
-		await expect(adjustment("plain-margin")).resolves.toBeCloseTo(-0.7);
-		await expect(adjustment("small-boost")).resolves.toBeCloseTo(-0.9);
-		// Election ignores anything below -1, which would drop both boosts.
-		await expect(adjustment("large-boost")).resolves.toBe(-1);
-	});
-
 	async function setRoutingUptime(
 		modelId: string,
 		providerId: string,
@@ -1802,6 +1774,43 @@ describe("airside-listed models", () => {
 		expect(secondLog?.usedProvider).toBe("acme-sky");
 		expect(secondLog?.routingMetadata?.selectionReason).toBe("session-sticky");
 	});
+
+	test.each(["0", "-0.4"])(
+		"elects a pricier carrier that accepts a 0.9 margin (multiplier %s)",
+		async (scoreMultiplier) => {
+			const token = `airside-margin${scoreMultiplier}`;
+			await setupCustomCarrier(token);
+			await setupCustomCarrier(`${token}-pricier`, {
+				providerId: "acme-cloud",
+			});
+			await materializeTestMapping({
+				providerId: "acme-cloud",
+				modelId: "sky-large",
+				apiFormat: "openai-chat-completions",
+				inputPrice: "6e-6",
+				outputPrice: "18e-6",
+				contextSize: 64000,
+			});
+			await setRoutingUptime("sky-large", "acme-sky", 100);
+			await setRoutingUptime("sky-large", "acme-cloud", 100);
+			await db.insert(tables.providerRoutingSettings).values({
+				providerCompanyId: `${token}-pricier-company`,
+				providerId: "acme-cloud",
+				marginPercent: "0.9",
+			});
+			await db
+				.insert(tables.routingScoreMultiplier)
+				.values({ provider: "acme-cloud", scoreMultiplier });
+			await clearCache();
+
+			const res = await carrierRequest(token, "sky-large");
+			expect(res.status, await res.text()).toBe(200);
+			const log = await waitForLogByRequestId(`${token}-request`);
+			expect(log?.usedProvider).toBe("acme-cloud");
+			// Developers still pay the filed price.
+			expect(Number(log?.inputCost)).toBeCloseTo(0.006, 6);
+		},
+	);
 
 	test("bare-id routing skips a listing far below the model's context window", async () => {
 		const token = "airside-context-tier";

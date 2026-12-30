@@ -49,6 +49,9 @@ test "a large margin on top of a multiplier stops at free" {
         let found = gateway.scores.routing_adjustment(multipliers.root(), margins.root(), "p", "m", 0)
         assert (found - want).abs() < 0.000001
     }
+    let none = std.json.Doc.parse("[]")?
+    let broken = std.json.Doc.parse("[[null,\"0\",\"NaN\"]]")?
+    assert gateway.scores.routing_adjustment(none.root(), broken.root(), "p", "m", 0).is_nan()
 }
 
 test "the log snapshot prefers the settings of the model" {
