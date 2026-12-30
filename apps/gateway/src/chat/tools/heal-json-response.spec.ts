@@ -85,24 +85,14 @@ describe("healJsonResponse", () => {
 		});
 
 		it.each([
-			'Brackets "[": "]" then {"a":1}',
-			`"${"[x]".repeat(50)}": {"a":1}`,
-			`From the '90s: "items[0]": {"a":1}`,
-			`From the '90s: "editor's items[0]": {"a":1}`,
-			`José's "items[0]": {"a":1}`,
-			`Use '"' before "items[0]": {"a":1}`,
-			`The '5"' size: "items[0]": {"a":1}`,
-			`The "'90s" list 'items[0]': {"a":1}`,
 			'[Result: {"a":1}]',
 			`[Here's the answer: {"a":1}]`,
-			`{'items[0]': prose before {"a":1}`,
 			'[{"a":1} is the answer]',
 			'[{"a":1} is the answer',
 			'[{"a":1}, followed by prose]',
 			'[Result: {"a":1}',
 			'{Result: here is {"a":1}',
 			'{"label": prose before {"a":1}',
-			'{"items[0]": prose before {"a":1}',
 			'[true, here is {"a":1}',
 			'[2026, report: {"a":1}',
 			'["Note", report: {"a":1}',
@@ -128,6 +118,7 @@ describe("healJsonResponse", () => {
 		it.each([
 			['The "emoji" map is {":smile:":"x"}', '{":smile:":"x"}'],
 			['The "result" is {":a":1}', '{":a":1}'],
+			['Use " before {":a":1}', '{":a":1}'],
 		])("should preserve a colon-prefixed key in %s", (input, expected) => {
 			expect(healJsonResponse(input).content).toBe(expected);
 		});

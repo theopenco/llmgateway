@@ -58,71 +58,41 @@ function isValidJson(value: string): boolean {
  * Attempts to extract JSON from mixed content (text before/after JSON)
  * Uses proper bracket matching that respects string boundaries
  */
-function extractJsonFromMixedContent(
-	content: string,
-	originalContent: string,
-): HealingResult | null {
-	const first = content.search(/\S/);
-	// Bound repeated scans of malformed input, including a failed root attempt.
+function extractJsonFromMixedContent(content: string): string | null {
+	// Find potential JSON start positions (all { and [)
+	// Limit to first 50 positions to avoid O(n²) worst case on large inputs
+	const startPositions: number[] = [];
 	const MAX_START_POSITIONS = 50;
-	let attempts = 0;
-	let triedRoot = false;
-	// Only a standalone quoted token followed by a colon is a label.
-	// Keep lookahead linear even when a prose quote has no matching end.
-	const scannedUntil: Record<string, number> = { "'": 0, '"': 0 };
-	for (let i = 0; i < content.length && attempts < MAX_START_POSITIONS; i++) {
-		const char = content[i];
-		if (char === '"' || char === "'") {
-			if (
-				i < scannedUntil[char] ||
-				(i > 0 && /[\p{L}\p{N}_'"]/u.test(content[i - 1]))
-			) {
+
+	for (
+		let i = 0;
+		i < content.length && startPositions.length < MAX_START_POSITIONS;
+		i++
+	) {
+		if (content[i] === "{" || content[i] === "[") {
+			startPositions.push(i);
+		}
+	}
+
+	if (startPositions.length === 0) {
+		return null;
+	}
+
+	// Try each potential start position
+	for (const start of startPositions) {
+		const extracted = extractBalancedJson(content, start);
+		if (extracted) {
+			try {
+				JSON.parse(extracted);
+				return extracted;
+			} catch {
+				// Try next start position
 				continue;
-			}
-			const end = findStringEnd(content, i, char);
-			scannedUntil[char] = end === -1 ? content.length : end;
-			if (end !== -1) {
-				let after = end;
-				while (after < content.length && WHITESPACE.test(content[after])) {
-					after++;
-				}
-				if (content[after] === ":") {
-					i = after;
-				}
-			}
-			continue;
-		}
-		if (char !== "{" && char !== "[") {
-			continue;
-		}
-		attempts++;
-		const extracted = extractBalancedJson(content, i);
-		if (extracted && isValidJson(extracted)) {
-			return {
-				healed: true,
-				content: extracted,
-				originalContent,
-				healingMethod: "mixed_content_extraction",
-			};
-		}
-		if (i === first) {
-			triedRoot = true;
-			const root = extracted ?? content;
-			const fixed = fixJsonSyntax(root);
-			const repaired = repairJsonValue(root, originalContent, fixed);
-			if (repaired) {
-				return repaired;
-			}
-			if (isJsonRootPrefix(fixed)) {
-				// Suppress children, but keep looking outside the damaged root.
-				if (!extracted) {
-					return null;
-				}
-				i += extracted.length - 1;
 			}
 		}
 	}
-	return triedRoot ? null : repairJsonValue(content, originalContent);
+
+	return null;
 }
 
 /**
@@ -137,18 +107,28 @@ function extractBalancedJson(content: string, start: number): string | null {
 
 	// Use a stack to track nested structures properly
 	const stack: string[] = [];
+	let inString = false;
+	let escapeNext = false;
+
 	for (let i = start; i < content.length; i++) {
 		const char = content[i];
-		if (char === "\\") {
-			i++;
+
+		if (escapeNext) {
+			escapeNext = false;
 			continue;
 		}
-		if (startsJsonString(content, i)) {
-			const end = findStringEnd(content, i, char);
-			if (end === -1) {
-				return null;
-			}
-			i = end - 1;
+
+		if (char === "\\") {
+			escapeNext = true;
+			continue;
+		}
+
+		if (char === '"') {
+			inString = !inString;
+			continue;
+		}
+
+		if (inString) {
 			continue;
 		}
 
@@ -189,17 +169,6 @@ function findStringEnd(content: string, start: number, quote: string): number {
 	return -1;
 }
 
-function startsJsonString(content: string, index: number): boolean {
-	if (content[index] === '"') {
-		return true;
-	}
-	// Apostrophes in words like "here's" do not delimit a string.
-	return (
-		content[index] === "'" &&
-		(index === 0 || !WORD_CHAR.test(content[index - 1]))
-	);
-}
-
 function scanBareKey(content: string, start: number) {
 	let end = start;
 	while (end < content.length && WORD_CHAR.test(content[end])) {
@@ -212,12 +181,16 @@ function scanBareKey(content: string, start: number) {
 	return { end, after };
 }
 
-// Only used once, after repair fails. Read through the entire leading container:
-// a valid child followed by prose is not evidence of a truncated JSON response.
-function isJsonRootPrefix(content: string): boolean {
+// Return zero for prose, the exclusive end for a leading container, or EOF
+// for a plausible truncated root. Stop at the root boundary; never parse prose.
+function leadingJsonEnd(content: string): number {
+	const first = content.search(/\S/);
+	if (content[first] !== "{" && content[first] !== "[") {
+		return 0;
+	}
 	const closers: string[] = [];
 	let nextToken: "key" | "colon" | "value" | "delimiter" = "value";
-	for (let i = 0; i < content.length; i++) {
+	for (let i = first; i < content.length; i++) {
 		const char = content[i];
 		if (WHITESPACE.test(char)) {
 			continue;
@@ -226,6 +199,9 @@ function isJsonRootPrefix(content: string): boolean {
 		if (char === closer) {
 			// Also protect damaged objects closed immediately after a missing value.
 			closers.pop();
+			if (!closers.length) {
+				return i + 1;
+			}
 			nextToken = "delimiter";
 			continue;
 		}
@@ -240,33 +216,33 @@ function isJsonRootPrefix(content: string): boolean {
 			} else if (closer === "]" && (char === "{" || char === "[")) {
 				nextToken = "value";
 			} else {
-				return false;
+				return 0;
 			}
 		}
 		if (nextToken === "colon") {
 			if (char !== ":") {
-				return false;
+				return 0;
 			}
 			nextToken = "value";
 		} else if (char === '"' || char === "'") {
 			const end = findStringEnd(content, i, char);
 			if (end === -1) {
-				return true;
+				return content.length;
 			}
 			i = end - 1;
 			nextToken = nextToken === "key" ? "colon" : "delimiter";
 		} else if (nextToken === "key") {
 			// fixJsonSyntax only quotes a bare key once its colon arrives.
 			if (!WORD_CHAR.test(char)) {
-				return false;
+				return 0;
 			}
 			const { after } = scanBareKey(content, i);
 			// A closed label like {Note} is prose, not a cut-off key.
 			if (after === content.length) {
-				return true;
+				return content.length;
 			}
 			if (content[after] !== ":") {
-				return false;
+				return 0;
 			}
 			i = after;
 			nextToken = "value";
@@ -279,7 +255,7 @@ function isJsonRootPrefix(content: string): boolean {
 				i++;
 			}
 			if (start === i) {
-				return false;
+				return 0;
 			}
 			// Recognize mis-cased literals without rewriting them.
 			const token = content.slice(start, i).toLowerCase();
@@ -289,17 +265,17 @@ function isJsonRootPrefix(content: string): boolean {
 				)
 			) {
 				// At EOF a literal or number may end midway through a token.
-				return (
+				const partial =
 					i === content.length &&
 					(["true", "false", "null"].some((word) => word.startsWith(token)) ||
-						isValidJson(token + "0"))
-				);
+						isValidJson(token + "0"));
+				return partial ? content.length : 0;
 			}
 			i--;
 			nextToken = "delimiter";
 		}
 	}
-	return true;
+	return content.length;
 }
 
 function toDoubleQuoted(singleQuotedBody: string): string {
@@ -432,31 +408,6 @@ function completeTruncatedJson(content: string): string {
 	return completed;
 }
 
-function repairJsonValue(
-	content: string,
-	originalContent: string,
-	fixed = fixJsonSyntax(content),
-): HealingResult | null {
-	if (fixed !== content && isValidJson(fixed)) {
-		return {
-			healed: true,
-			content: fixed,
-			originalContent,
-			healingMethod: "syntax_fix",
-		};
-	}
-	const completed = completeTruncatedJson(fixed);
-	if (completed === fixed || !isValidJson(completed)) {
-		return null;
-	}
-	return {
-		healed: true,
-		content: completed,
-		originalContent,
-		healingMethod: "truncation_completion",
-	};
-}
-
 /**
  * Main healing function that attempts multiple strategies to repair JSON
  */
@@ -495,9 +446,71 @@ export function healJsonResponse(content: string): HealingResult {
 		}
 	}
 
-	const result = extractJsonFromMixedContent(workingContent, originalContent);
-	if (result) {
-		return result;
+	// A plausible leading container owns its children. Only search prose
+	// outside it; never replace an unrecoverable root with a nested fragment.
+	const rootEnd = leadingJsonEnd(workingContent);
+	let remainder = "";
+	let mixedExtracted: string | null = null;
+	if (rootEnd) {
+		remainder = workingContent.slice(rootEnd);
+		workingContent = workingContent.slice(0, rootEnd).trim();
+		if (remainder && isValidJson(workingContent)) {
+			mixedExtracted = workingContent;
+		}
+	} else {
+		mixedExtracted = extractJsonFromMixedContent(workingContent);
+	}
+	if (mixedExtracted) {
+		return {
+			healed: true,
+			content: mixedExtracted,
+			originalContent,
+			healingMethod: "mixed_content_extraction",
+		};
+	}
+	// Strategy 3: Fix common syntax issues
+	const syntaxFixed = fixJsonSyntax(workingContent);
+	if (syntaxFixed !== workingContent) {
+		try {
+			JSON.parse(syntaxFixed);
+			return {
+				healed: true,
+				content: syntaxFixed,
+				originalContent,
+				healingMethod: "syntax_fix",
+			};
+		} catch {
+			// Continue with the fixed content
+			workingContent = syntaxFixed;
+		}
+	}
+
+	// Strategy 4: Complete truncated JSON (add missing brackets)
+	const completed = completeTruncatedJson(workingContent);
+	if (completed) {
+		try {
+			JSON.parse(completed);
+			return {
+				healed: true,
+				content: completed,
+				originalContent,
+				healingMethod: "truncation_completion",
+			};
+		} catch {
+			// Last resort failed
+		}
+	}
+
+	if (remainder) {
+		const later = extractJsonFromMixedContent(remainder);
+		if (later) {
+			return {
+				healed: true,
+				content: later,
+				originalContent,
+				healingMethod: "mixed_content_extraction",
+			};
+		}
 	}
 	logger.warn("Response healing failed - all strategies exhausted", {
 		originalContent:
