@@ -70,7 +70,7 @@ export function PartnerBoard({ name, providerId, models }: PartnerBoardProps) {
 													: "—"}
 											</span>
 											<span className="flex items-center justify-end gap-2 text-xs font-medium">
-												<span className="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400">
+												<span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
 													<span className="size-1.5 rounded-full bg-emerald-500" />
 													Live
 												</span>
@@ -84,7 +84,7 @@ export function PartnerBoard({ name, providerId, models }: PartnerBoardProps) {
 					</div>
 				) : (
 					<div className="mx-auto flex max-w-2xl flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-muted/30 px-6 py-10 text-center">
-						<span className="inline-flex items-center gap-1.5 font-mono text-xs uppercase tracking-widest text-amber-600 dark:text-amber-400">
+						<span className="inline-flex items-center gap-1.5 font-mono text-xs uppercase tracking-widest text-amber-700 dark:text-amber-400">
 							<span className="size-1.5 rounded-full bg-amber-500" />
 							Boarding
 						</span>

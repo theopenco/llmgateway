@@ -3,7 +3,7 @@ id: "155"
 slug: "corvex-on-llm-gateway"
 date: "2026-12-30"
 title: "Corvex Joins LLM Gateway"
-summary: "Corvex serves open-weight models from its own GPUs in the United States, with SOC 2 Type II, HIPAA and zero data retention. Pin it with the corvex-ai/ prefix and keep the API key you already use."
+summary: "Corvex serves open-weight models from its own US GPUs, with SOC 2 Type II, HIPAA and zero data retention. Pin it with the corvex-ai/ prefix and keep your API key."
 tags: ["llmgateway", "airside"]
 image:
   src: "/changelog/corvex-on-llm-gateway.png"
@@ -17,13 +17,13 @@ An open-weight model is easy to pick and hard to get through a security review. 
 
 ## Bring these to your security review
 
-| Question                  | Corvex                                                                                  |
-| ------------------------- | --------------------------------------------------------------------------------------- |
-| Which audit?              | **SOC 2 Type II**                                                                       |
-| Can it support HIPAA?     | **Yes.** Corvex signs a Business Associate Agreement (BAA) with customers that need one |
-| What does it keep?        | **Zero data retention.** By default, prompts and completions are not logged or stored   |
-| Does it train on my data? | **No**                                                                                  |
-| Where does it run?        | On GPUs that Corvex owns and manages in the United States                               |
+| Question                  | Corvex                                                                                |
+| ------------------------- | ------------------------------------------------------------------------------------- |
+| Which audit?              | **SOC 2 Type II**                                                                     |
+| Can it support HIPAA?     | **Yes.** Business Associate Agreements (BAAs) are available from Corvex               |
+| What does it keep?        | **Zero data retention.** By default, prompts and completions are not logged or stored |
+| Does it train on my data? | **No**                                                                                |
+| Where does it run?        | On GPUs that Corvex owns and manages in the United States                             |
 
 Corvex states these on its Airside profile, and its controls and audits are in its [Trust Center](https://trust.corvex.ai). A BAA with Corvex covers Corvex, so [talk to us](https://llmgateway.io/enterprise#contact) before you send protected health information through LLM Gateway.
 
@@ -43,7 +43,7 @@ curl https://api.llmgateway.io/v1/chat/completions \
 ```
 
 - **Keep `X-No-Fallback: true`** when compliance is the reason you picked Corvex. The request goes to Corvex or fails. Without the header, another provider can serve it when Corvex can't.
-- **Use the bare model ID** to let Corvex compete with every other provider on price, uptime, throughput and latency.
+- **Use the bare model ID** to let Corvex compete with the model's other providers on price, uptime, throughput and latency. DevPass plans always work this way: pinning a provider needs a pay-as-you-go key.
 - **Set it once for everyone.** On the **Enterprise plan**, a [compliance policy](https://docs.llmgateway.io/features/compliance) can require SOC 2 Type 2 or no training on prompts. The gateway blocks any request it can't place with a provider that meets it.
 
 ## Listed through Airside

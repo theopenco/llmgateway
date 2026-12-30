@@ -51,7 +51,7 @@ export function ListedThroughAirside({
 						>
 							<div className="flex items-center justify-between">
 								<step.icon className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
-								<span className="font-mono text-xs tabular-nums text-muted-foreground/60">
+								<span className="font-mono text-xs tabular-nums text-muted-foreground">
 									0{index + 1}
 								</span>
 							</div>

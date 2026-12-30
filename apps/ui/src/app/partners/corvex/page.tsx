@@ -32,7 +32,7 @@ const TRUST_CENTER = "https://trust.corvex.ai";
 
 const title = "Corvex: SOC 2 Type II and HIPAA Inference";
 const description =
-	"Corvex runs open-weight models on its own GPUs in the United States, with SOC 2 Type II, HIPAA and zero data retention. Call it through LLM Gateway with one API key.";
+	"Corvex runs open-weight models on its own US GPUs, with SOC 2 Type II, HIPAA and zero data retention. Call it through LLM Gateway with one API key.";
 
 export const metadata: Metadata = {
 	title,
@@ -55,6 +55,7 @@ function getCertifications(provider: ApiProvider | undefined) {
 	const policy = provider?.airsideProfile?.dataPolicy;
 	return [
 		{
+			id: "soc2",
 			stated: policy?.soc2 === 2,
 			name: "SOC 2",
 			qualifier: "Type II",
@@ -62,6 +63,7 @@ function getCertifications(provider: ApiProvider | undefined) {
 				"An independent auditor tested how Corvex's security controls performed over a period of time.",
 		},
 		{
+			id: "iso27001",
 			stated: policy?.iso27001 === true,
 			name: "ISO 27001",
 			qualifier: "Certified",
@@ -69,11 +71,12 @@ function getCertifications(provider: ApiProvider | undefined) {
 				"Corvex's information security management system is certified to the international standard.",
 		},
 		{
+			id: "hipaa",
 			stated: policy?.hipaa === true,
 			name: "HIPAA",
 			qualifier: "BAA available",
 			blurb:
-				"Corvex's safeguards were assessed against the HIPAA Security Rule, and it signs a Business Associate Agreement with customers that need one.",
+				"Corvex's safeguards were assessed against the HIPAA Security Rule. Business Associate Agreements are available.",
 		},
 	].filter((certification) => certification.stated);
 }
@@ -167,7 +170,10 @@ export default async function CorvexPartnerPage() {
 								aria-hidden
 								className="pointer-events-none absolute inset-0 bg-[radial-gradient(60%_70%_at_100%_0%,rgba(0,161,232,0.28)_0%,transparent_60%),radial-gradient(50%_50%_at_0%_100%,rgba(0,101,171,0.18)_0%,transparent_60%)]"
 							/>
-							<CorvexMark className="pointer-events-none absolute right-[-10%] -bottom-16 w-[58%] text-white opacity-[0.07]" />
+							<CorvexMark
+								gradientId="corvex-card"
+								className="pointer-events-none absolute right-[-10%] -bottom-16 w-[58%] text-white opacity-[0.07]"
+							/>
 
 							<div className="relative grid gap-10 p-8 md:p-12 lg:grid-cols-[1.05fr_1fr] lg:gap-14">
 								<div className="space-y-6">
@@ -231,6 +237,7 @@ export default async function CorvexPartnerPage() {
 									providerId={CORVEX_ID}
 									modelId={exampleModelId}
 									prompt="Summarize this contract."
+									exclusive
 								/>
 							</div>
 						</div>
@@ -253,10 +260,13 @@ export default async function CorvexPartnerPage() {
 							<ul className="mx-auto grid max-w-5xl grid-cols-[repeat(auto-fit,minmax(min(100%,19rem),1fr))] gap-4">
 								{certifications.map((certification) => (
 									<li
-										key={certification.name}
+										key={certification.id}
 										className="relative overflow-hidden rounded-3xl border border-border/60 bg-card p-6 before:absolute before:inset-x-0 before:top-0 before:h-1 before:bg-linear-to-r before:from-[#0065ab] before:to-[#5ecae4] md:p-8"
 									>
-										<CorvexMark className="pointer-events-none absolute -right-8 -bottom-10 w-44 opacity-[0.06]" />
+										<CorvexMark
+											gradientId={`corvex-${certification.id}`}
+											className="pointer-events-none absolute -right-8 -bottom-10 w-44 opacity-[0.06]"
+										/>
 										<h3 className="font-display text-4xl font-bold tracking-tight md:text-5xl">
 											{certification.name}{" "}
 											<span className="mt-1 block text-xl text-[#0065ab] md:text-2xl dark:text-(--partner-accent)">
@@ -304,7 +314,8 @@ export default async function CorvexPartnerPage() {
 									href="https://docs.llmgateway.io/features/compliance"
 									className="inline-flex items-center gap-1.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground"
 								>
-									Enterprise: route only to providers that meet your policy
+									Enterprise: require SOC 2 Type 2 or no training on every
+									request
 									<ArrowRight className="h-3.5 w-3.5" />
 								</a>
 							</div>

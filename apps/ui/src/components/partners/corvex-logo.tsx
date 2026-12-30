@@ -30,7 +30,10 @@ export function CorvexLogo(props: SVGProps<SVGSVGElement>) {
 	);
 }
 
-export function CorvexMark(props: SVGProps<SVGSVGElement>) {
+export function CorvexMark({
+	gradientId = "corvex-mark",
+	...props
+}: SVGProps<SVGSVGElement> & { gradientId?: string }) {
 	return (
 		<svg
 			aria-hidden="true"
@@ -40,9 +43,9 @@ export function CorvexMark(props: SVGProps<SVGSVGElement>) {
 			viewBox="37 17 266 156"
 		>
 			<path d="M37 47H88L170 129L252 47H303L170 173L37 47Z" />
-			<path d="M97 17H243L170 86L97 17Z" fill="url(#corvex-mark)" />
+			<path d="M97 17H243L170 86L97 17Z" fill={`url(#${gradientId})`} />
 			<defs>
-				<linearGradient id="corvex-mark" x1="0" y1="0" x2="1" y2="0">
+				<linearGradient id={gradientId} x1="0" y1="0" x2="1" y2="0">
 					<stop offset="0" stopColor="#1B74D2" />
 					<stop offset="0.55" stopColor="#0E9BD8" />
 					<stop offset="1" stopColor="#08B9DC" />
