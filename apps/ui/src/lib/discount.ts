@@ -20,7 +20,14 @@ export function findEffectiveProviderDiscount(
 	modelId: string,
 ): DiscountData | null {
 	modelId = getVirtualModelTarget(modelId)?.id ?? modelId;
-	const valid = discounts.filter((d) => isValidDiscount(d.discountPercent));
+	// The API filters expired discounts, but cached responses (React.cache +
+	// revalidate) can retain one past its expiry; never advertise those.
+	const now = Date.now();
+	const valid = discounts.filter(
+		(d) =>
+			isValidDiscount(d.discountPercent) &&
+			(d.expiresAt === null || new Date(d.expiresAt).getTime() > now),
+	);
 	// Precedence: provider+model > provider > model > fully global
 	const providerModel = valid.find(
 		(d) => d.provider === providerId && d.model === modelId,

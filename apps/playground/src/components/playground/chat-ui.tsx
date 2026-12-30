@@ -326,6 +326,7 @@ interface ChatUIProps {
 	interrupted?: boolean;
 	finishReason?: string | null;
 	floatingInput?: boolean;
+	speechKey: string;
 	isTemporaryChat?: boolean;
 	forkChat?: () => void | Promise<void>;
 	isForkingChat?: boolean;
@@ -1437,6 +1438,7 @@ export const ChatUI = ({
 	interrupted = false,
 	finishReason = null,
 	floatingInput = false,
+	speechKey,
 	isTemporaryChat = false,
 	forkChat,
 	isForkingChat = false,
@@ -2352,6 +2354,7 @@ export const ChatUI = ({
 							)}
 							{!isOcr && (
 								<PromptInputSpeechButton
+									key={speechKey}
 									onTranscriptionChange={setText}
 									textareaRef={textareaRef}
 								/>

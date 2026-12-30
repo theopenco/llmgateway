@@ -17,8 +17,6 @@ import {
 	useSaveGuardrailConfig,
 	useUpdateGuardrailRule,
 } from "@/hooks/useGuardrails";
-import { useTeamMembers } from "@/hooks/useTeam";
-import { useUser } from "@/hooks/useUser";
 import { Alert, AlertDescription, AlertTitle } from "@/lib/components/alert";
 import { Badge } from "@/lib/components/badge";
 import { Button } from "@/lib/components/button";
@@ -44,7 +42,6 @@ import { Textarea } from "@/lib/components/textarea";
 import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
-import { listDecisionModels } from "@llmgateway/models";
 import {
 	canManageProject,
 	isOrganizationAdmin,
@@ -55,6 +52,7 @@ import type {
 	GuardrailRule,
 	GuardrailsScope,
 } from "@/hooks/useGuardrails";
+import type { DecisionModelOption } from "@llmgateway/models";
 
 type SystemRulesConfig = NonNullable<GuardrailConfig["systemRules"]>;
 type SystemRuleKey = keyof SystemRulesConfig;
@@ -378,7 +376,6 @@ interface DraftConfig {
 }
 
 const DEFAULT_CLASSIFIER_MODEL = "jev-1.14.0";
-const DECISION_MODELS = listDecisionModels();
 
 const DEFAULT_MAX_FILE_SIZE_MB = 10;
 const MIN_MAX_FILE_SIZE_MB = 1;
@@ -424,17 +421,22 @@ function toDraft(config: GuardrailConfig | null): DraftConfig {
 	};
 }
 
-export function GuardrailsSettings({ scope }: { scope: GuardrailsScope }) {
+export function GuardrailsSettings({
+	scope,
+	decisionModels,
+}: {
+	scope: GuardrailsScope;
+	decisionModels: DecisionModelOption[];
+}) {
 	const api = useApi();
+	// A fresh observer refetches /orgs on mount once the layout's cached copy
+	// goes stale, so a changed role shows up on navigation (as the team-list
+	// fetch this replaced did).
+	api.useQuery("get", "/orgs", {});
 	const { selectedOrganization } = useDashboardNavigation();
-	const { user } = useUser();
-	const { data: teamData, isLoading: isLoadingTeam } = useTeamMembers(
-		scope.organizationId,
-	);
-
-	const currentUserRole = teamData?.members.find(
-		(member) => member.userId === user?.id,
-	)?.role;
+	// The caller's own org role, already populated by GET /orgs. Fetching the
+	// whole team list for it held every guardrails query behind that request.
+	const currentUserRole = selectedOrganization?.role;
 	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "guardrails");
 	const canManageGuardrails =
 		isEnterprise &&
@@ -479,7 +481,7 @@ export function GuardrailsSettings({ scope }: { scope: GuardrailsScope }) {
 		return <ContactSalesCard />;
 	}
 
-	if (isLoadingTeam || !currentUserRole) {
+	if (!currentUserRole) {
 		return (
 			<div className="flex items-center justify-center py-12">
 				<div className="animate-spin h-8 w-8 border-4 border-primary border-t-transparent rounded-full" />
@@ -537,6 +539,7 @@ export function GuardrailsSettings({ scope }: { scope: GuardrailsScope }) {
 			organizationConfig={inheritedQuery.data?.config ?? null}
 			organizationRules={inheritedQuery.data?.rules ?? []}
 			projectName={projectName}
+			decisionModels={decisionModels}
 		/>
 	);
 }
@@ -548,6 +551,7 @@ function GuardrailsForm({
 	organizationConfig,
 	organizationRules,
 	projectName,
+	decisionModels,
 }: {
 	scope: GuardrailsScope;
 	config: GuardrailConfig | null;
@@ -555,6 +559,7 @@ function GuardrailsForm({
 	organizationConfig: GuardrailConfig | null;
 	organizationRules: GuardrailRule[];
 	projectName: string | null;
+	decisionModels: DecisionModelOption[];
 }) {
 	const { selectedOrganization } = useDashboardNavigation();
 	const organizationGuardrails = isOrganizationAdmin(
@@ -946,14 +951,14 @@ function GuardrailsForm({
 										<SelectValue />
 									</SelectTrigger>
 									<SelectContent>
-										{DECISION_MODELS.some(
+										{decisionModels.some(
 											(model) => model.id === shown.classifierModel,
 										) ? null : (
 											<SelectItem value={shown.classifierModel}>
 												{shown.classifierModel}
 											</SelectItem>
 										)}
-										{DECISION_MODELS.map((model) => (
+										{decisionModels.map((model) => (
 											<SelectItem key={model.id} value={model.id}>
 												{model.name}
 											</SelectItem>

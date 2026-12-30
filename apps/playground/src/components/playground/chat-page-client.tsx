@@ -15,6 +15,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 
+import { dictationKey } from "@/components/ai-elements/dictation";
 // Removed API key manager for playground; we rely on server-set cookie
 import { ModelSelector } from "@/components/model-selector";
 import { AuthDialog } from "@/components/playground/auth-dialog";
@@ -661,7 +662,8 @@ function useLoungeChat({
 		}
 	}, [end, panel, isShown]);
 	const busy = syncInput ? active.size > 0 : active.has(panel);
-	const chat = useChat({ chat: session.chat });
+	// Batch stream chunks: unthrottled, every chunk re-renders the page.
+	const chat = useChat({ chat: session.chat, throttle: 50 });
 
 	// The session outlives this component, so it reports to whichever render
 	// showed it last.
@@ -874,6 +876,9 @@ export default function ChatPageClient({
 		document: OcrDocument;
 	}>();
 	const [showTopUp, setShowTopUp] = useState(false);
+	// Mounted on first open and kept mounted, so the Stripe chunk is only
+	// fetched when the dialog is actually used (see credits-display.tsx).
+	const [topUpMounted, setTopUpMounted] = useState(false);
 	const [isTemporaryChat, setIsTemporaryChat] = useState(false);
 	// A model the chat cannot serve, offered in the studio that can.
 	const [pendingStudio, setPendingStudio] = useState<{
@@ -963,6 +968,7 @@ export default function ChatPageClient({
 	const turns = useLoungeTurns();
 
 	const {
+		id: sessionId,
 		messages,
 		setMessages,
 		sendMessage,
@@ -1851,6 +1857,7 @@ export default function ChatPageClient({
 				isOrganizationAdmin(billingOrganization?.role) &&
 				Number(billingOrganization?.credits) <= 0
 			) {
+				setTopUpMounted(true);
 				setShowTopUp(true);
 				return false;
 			}
@@ -2707,6 +2714,8 @@ export default function ChatPageClient({
 		router.push(params.toString() ? `/?${params.toString()}` : "/");
 	};
 
+	const speechKey = dictationKey(sessionId, currentChatId, isTemporaryChat);
+
 	return (
 		<SidebarProvider>
 			<a
@@ -2939,6 +2948,7 @@ export default function ChatPageClient({
 								)}
 								<div className="min-h-0 flex-1">
 									<ChatUI
+										speechKey={speechKey}
 										models={models}
 										savedMessages={
 											isTemporaryChat ? undefined : currentChatData?.messages
@@ -3029,6 +3039,7 @@ export default function ChatPageClient({
 										>
 											<div className="flex flex-col min-w-0 h-full min-h-0">
 												<ExtraChatPanel
+													speechKey={speechKey}
 													heroSuggestions={
 														initialComparisonPanels[index]?.heroSuggestions
 													}
@@ -3095,11 +3106,13 @@ export default function ChatPageClient({
 					</section>
 				</main>
 			</div>
-			<TopUpCreditsDialog
-				open={showTopUp}
-				onOpenChange={setShowTopUp}
-				organizationId={selectedOrganization?.id ?? chatOrg?.id}
-			/>
+			{topUpMounted && (
+				<TopUpCreditsDialog
+					open={showTopUp}
+					onOpenChange={setShowTopUp}
+					organizationId={selectedOrganization?.id ?? chatOrg?.id}
+				/>
+			)}
 			<AuthDialog open={showAuthDialog} returnUrl={returnUrl} />
 			<Dialog
 				open={pendingStudio !== null}
@@ -3177,6 +3190,7 @@ interface ExtraChatPanelProps {
 	onModelChange?: (model: string) => void;
 	/** Offers the studio for a model the chat cannot serve; true if offered. */
 	offerStudio?: (modelId: string) => boolean;
+	speechKey: string;
 	resetToken: number;
 	primaryChatId: string | null;
 	primaryChatIdRef: React.RefObject<string | null>;
@@ -3213,6 +3227,7 @@ function ExtraChatPanel({
 	onRegisterStop,
 	onModelChange,
 	offerStudio,
+	speechKey,
 	resetToken,
 	primaryChatId,
 	primaryChatIdRef,
@@ -3964,6 +3979,7 @@ function ExtraChatPanel({
 			</div>
 			<div className="flex-1 min-h-0">
 				<ChatUI
+					speechKey={speechKey}
 					models={models}
 					savedMessages={comparisonChatData?.messages}
 					heroSuggestions={heroSuggestions}
