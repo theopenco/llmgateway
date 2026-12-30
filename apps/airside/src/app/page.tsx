@@ -319,7 +319,7 @@ export default function LandingPage() {
 							</p>
 							<p className="text-muted-foreground mt-3">
 								That means the controls in this console are not cosmetic:
-								cutting a fare, filing a lower tariff, or accepting a smaller
+								cutting a fare, filing a lower tariff, or accepting a higher
 								landing fee measurably moves traffic to your gates.
 							</p>
 						</div>
