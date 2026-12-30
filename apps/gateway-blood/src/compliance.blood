@@ -349,7 +349,7 @@ priv fn apply(mut facts: Facts, change: Override) {
 
 /// `getDataPolicyComplianceFailures`.
 priv fn data_failures(data: Option<DataPolicy>, headquarters: Option<str>, policy: Policy, mut out: Vec<str>) {
-    let known = data ?? DataPolicy {}
+    let known = data.clone() ?? DataPolicy {}
     let soc2 = known.soc2 ?? 0
     let keeps = known.prompt_logging != .Some(false)
     if policy.soc2 && soc2 == 0 { out.push("requireSoc2") }

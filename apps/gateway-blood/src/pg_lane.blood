@@ -137,11 +137,12 @@ priv const MOST_IDLE_NS: u64 = 300_000_000_000
 /// Runs queries until the queue closes, connecting on first use and again after a failure. Like the pool of
 /// node-postgres, all lanes but the first few let go of a connection nobody uses.
 pub fn work(w: gateway.desk.World, lane: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
-    run(w, lane, w.cfg, w.queries, w.boxes, w.steps, w.lanes)
+    // A TLS connection is only valid inside the `provide` that opened it, so this one spans the life of the lane.
+    provide { tls.Unaudited, crypto.Unaudited } { run(w, lane, w.cfg, w.queries, w.boxes, w.steps, w.lanes) }
 }
 
 priv fn run(w: gateway.desk.World, lane: u64, cfg: gateway.config.Config, jobs: std.sync.Channel<Query>, boxes: [Mailbox], steps: [std.sync.Channel<Query>], lanes: Lanes)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls, crypto.Crypto }
 {
     let idle_ns = if lane < cfg.database.least { MOST_IDLE_NS } else { std.num.min(cfg.database.idle_ms * 1_000_000, MOST_IDLE_NS) }
     let held: Option<Query> = .None
@@ -219,7 +220,7 @@ priv const THINKS_NS: u64 = 60_000_000_000
 
 /// Runs the statements of the transaction `first` has opened, until one ends it. A thread that gave up waiting, or lost the
 /// connection, still sends the end of its transaction, so there can be words left of one that is over.
-priv fn follow(mut conn: pg.Conn, first: Query, boxes: [Mailbox], steps: [std.sync.Channel<Query>], lane: u64, w: gateway.desk.World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn follow(mut conn: pg.Conn, first: Query, boxes: [Mailbox], steps: [std.sync.Channel<Query>], lane: u64, w: gateway.desk.World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } {
     if !(first.kind is .Begin) || lane >= steps.len() { return }
     while !conn.is_closed() && !(conn.tx_status() is .Idle) {
         match move steps[lane].recv_timeout(THINKS_NS) {
@@ -230,7 +231,7 @@ priv fn follow(mut conn: pg.Conn, first: Query, boxes: [Mailbox], steps: [std.sy
 }
 
 /// Whether the connection still works. What changes a row is sent once, so that has to be known before.
-priv fn is_alive(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } { (try conn.simple_query("select 1")).is_ok() }
+priv fn is_alive(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } { (try conn.simple_query("select 1")).is_ok() }
 
 /// Looks addresses up until the queue closes.
 pub fn look_up(names: std.sync.Channel<Lookup>, boxes: [Mailbox]) needs { std.sys.Dns, std.sys.Clock } {
@@ -246,7 +247,7 @@ pub fn answer_address(lookup: Lookup, boxes: [Mailbox]) needs { std.sys.Dns, std
 }
 
 priv fn open(cfg: gateway.config.Config) -> pg.Conn
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { gateway.config.Startup }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } fails { gateway.config.Startup }
 {
     try {
         let rules = cfg.database
@@ -283,7 +284,7 @@ priv fn open(cfg: gateway.config.Config) -> pg.Conn
 
 /// Runs one statement and delivers what comes of it. False, with nothing delivered, when the connection was lost
 /// and `may_repeat`.
-priv fn answer(mut conn: pg.Conn, job: Query, boxes: [Mailbox], may_repeat: bool, lane: u64, w: gateway.desk.World) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn answer(mut conn: pg.Conn, job: Query, boxes: [Mailbox], may_repeat: bool, lane: u64, w: gateway.desk.World) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } {
     let style = w.cfg.journal
     // The time it has waited for this connection counts, as it does for whoever asks the pool of node-postgres.
     let waited = if job.asked_ns > 0 { std.sys.Clock.now().saturating_sub(job.asked_ns) } else { 0 }

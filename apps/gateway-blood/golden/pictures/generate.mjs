@@ -2,7 +2,7 @@
 import { writeFileSync } from "node:fs";
 
 import { makeJpegs } from "./jpegs.mjs";
-import { make, makeBroken, makeWithProfiles } from "./make.mjs";
+import { make, makeBroken, makeUnhashed, makeWithProfiles } from "./make.mjs";
 import { profiles, withProfile } from "./profiles.mjs";
 
 const { WT, GOLDEN_OUT } = process.env;
@@ -80,3 +80,8 @@ write("jpegs");
 const { "gamma-1": _, "table-2": __, ...wide } = small.rgb;
 await makeWithProfiles(add, { wide }, withProfile, [[30, 20]]);
 write("pngs-wide");
+// What TypeScript says of these does not count: it hashes TIFF.
+await makeUnhashed(async (name, bytes) => {
+	cases.push({ name, bytes: bytes.toString("base64") });
+});
+write("pictures-unhashed");

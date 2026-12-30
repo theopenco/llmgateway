@@ -121,7 +121,7 @@ priv fn push_audio(mut out: std.bytes.Bytes, audio: [u8]) {
     let _ = std.enc.base64_encode_into(audio, .Standard, mut out.slice_mut(from, from + size))
 }
 
-priv fn chosen_mime(o: Options) -> Option<str> { if o.file is .Some(file) { mime_of(.Some(file.mime), .Some(file.name)) } else { mime_of(.None, o.url) } }
+priv fn chosen_mime(o: Options) -> Option<str> { if o.file is .Some(file) { mime_of(.Some(file.mime.clone()), .Some(file.name.clone())) } else { mime_of(.None, o.url) } }
 
 priv fn language_of(o: Options) -> str { o.language.clone() ?? "" }
 

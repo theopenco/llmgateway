@@ -15,6 +15,7 @@ priv enum Kind { Grey, WideGrey, Wide, Colour }
 /// `computeImagePdq` without its queue. `inks` is the profile for CMYK without one of its own, as the catalogue has it.
 pub fn hash(bytes: [u8], inks: str = "") -> gateway.pdq.Hash fails { NotReadable } {
     if std.bytes.starts_with(bytes, b"\xff\xd8") { return hash_of_jpeg(bytes, inks)? }
+    if !has_hash(bytes) { fail NotReadable {} }
     let picture = try { image.decode(bytes, caps())? } catch { _ => without_end(bytes)? }
     let (w, h) = (picture.w.to_u64(), picture.h.to_u64())
     // From here on only what is hashed counts, so a picture is made small before its colours are looked at.
@@ -28,6 +29,16 @@ pub fn hash(bytes: [u8], inks: str = "") -> gateway.pdq.Hash fails { NotReadable
     }
     let luma = if kind == .Grey { first_of(pixels) } else { gateway.pdq.luma_of_rgb(pixels, 4) }
     if is_large { gateway.pdq.of_luma(move luma, REFERENCE_SIDE, REFERENCE_SIDE) } else { gateway.pdq.of_luma(move luma, h, w) }
+}
+
+/// Whether pictures of this format are hashed. Blood's package decodes more with every version, and what it learns must not
+/// give pictures a hash that had none: TIFF, TGA, a BMP with a mask for alpha (6).
+priv fn has_hash(bytes: [u8]) -> bool {
+    if std.bytes.starts_with(bytes, b"BM") {
+        return bytes.len() < 34 || std.bytes.load_u32_le(bytes, 14) == 12 || std.bytes.load_u32_le(bytes, 30) != 6
+    }
+    let known: [str; 5] = ["GIF", "RIFF", "qoif", "P3", "P6"]
+    std.bytes.starts_with(bytes, b"\x89PNG") || known.any({ start => std.bytes.starts_with(bytes, start) })
 }
 
 /// `sharp` turns 16 bits into Display P3 and then takes the upper eight as they are.
