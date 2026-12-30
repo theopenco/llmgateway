@@ -256,7 +256,8 @@ test.describe("Search indexing", () => {
 		// Not in the directory, but their pages stay up.
 		for (const path of ["/providers/nebius", "/providers/quartz"]) {
 			expect(paths).toContain(path);
-			expect((await request.get(path)).status(), path).toBe(200);
+			const response = await request.get(path, { maxRedirects: 0 });
+			expect(response.status(), path).toBe(200);
 		}
 		expect(paths).not.toContain("/providers/custom");
 		expect(paths).not.toContain("/providers/llmgateway");

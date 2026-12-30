@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { models, type ModelDefinition } from "@llmgateway/models";
+import {
+	getVirtualModelTarget,
+	models,
+	type ModelDefinition,
+} from "@llmgateway/models";
 
 import {
 	removedModelRedirects,
@@ -10,6 +14,9 @@ import {
 const catalogue = new Map<string, ModelDefinition>(
 	models.map((model) => [model.id, model as ModelDefinition]),
 );
+
+// Directories, for removed models without a close successor.
+const directories = new Set(["/models", "/models/text-to-image"]);
 
 describe("model redirects", () => {
 	it("send a renamed model to its current id", () => {
@@ -22,15 +29,17 @@ describe("model redirects", () => {
 	// retires a target fails here instead of an unrelated build on that day.
 	it("send a removed model to itself or to a model that still has a provider", () => {
 		for (const [from, target] of Object.entries(removedModelRedirects)) {
+			if (directories.has(target)) {
+				continue;
+			}
 			const id = target.replace("/models/", "");
-			const model = catalogue.get(id);
-			const sameModel =
-				from.endsWith("-free") && id.startsWith(from.replace(/-free$/, ""));
-			if (!model || sameModel) {
+			const model = catalogue.get(id) ?? getVirtualModelTarget(id);
+			expect(model, `${from} -> ${target}`).toBeDefined();
+			if (from.endsWith("-free") && id.startsWith(from.replace(/-free$/, ""))) {
 				continue;
 			}
 			expect(
-				model.providers.some((mapping) => !mapping.deactivatedAt),
+				model?.providers.some((mapping) => !mapping.deactivatedAt),
 				`${from} -> ${target}`,
 			).toBe(true);
 		}

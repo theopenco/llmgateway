@@ -79,6 +79,8 @@ For scripts or a project-specific configuration, set your key:
 export LLMGATEWAY_API_KEY="your_api_key"
 ```
 
+If OpenCode 2 was already running, its background server doesn't know the key yet. Restart it from the same terminal with `opencode service restart`.
+
 Add an `opencode.json` in the project root:
 
 ```json

@@ -20,8 +20,6 @@ faqs:
     answer: "Claude Pro, Max and Ultra include it. DevPass, OpenCode Go, Vercel Token Pass, Kimi Code, MiniMax M Plan, the GLM Coding Plan and Alibaba's plans can also be used from Claude Code through an Anthropic-compatible endpoint."
   - question: "Is a coding plan cheaper than paying per token?"
     answer: "For daily agent work, usually. Among plans that publish a dollar allowance, usage ranges from at most 0.7 times the monthly price at Augment, after its fee, to 20 times on single open models at OpenCode Go and Vercel Token Pass. If you only code with an agent a few days a month, an API key with a spending limit can cost less."
-  - question: "Do unused limits roll over?"
-    answer: "On most plans, no. GitHub Copilot credits and Augment usage expire at the end of the period, and rolling five-hour or weekly windows reset by themselves. DevPass carries unused allowance over at renewal, up to half of a month's allowance."
 ---
 
 Every AI coding plan now counts usage in its own unit. Claude sells multiples of Pro, Copilot sells credits, Codex estimates messages and OpenCode Go meters dollars. The monthly price tells you little until you know what's behind it and when it resets.

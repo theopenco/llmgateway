@@ -8,7 +8,7 @@ categories: ["Guides"]
 model: "gpt-6.3-astra"
 faqs:
   - question: "How much does GPT-6.3 Astra cost?"
-    answer: "At OpenAI's Standard rate, $8 per 1M input tokens, $0.40 per 1M cached input tokens and $40 per 1M output tokens. Above 272,000 input tokens, the whole request is billed at $16, $0.80 and $60. Batch costs half and Fast mode twice as much. Prices were read on December 30, 2026."
+    answer: "At OpenAI's Standard rate, $8 per 1M input tokens, $0.40 per 1M cached input tokens and $40 per 1M output tokens. Above 272,000 input tokens, the whole request is billed at $16, $0.80 and $60. OpenAI's own Batch API costs half and Fast mode twice as much. Prices were read on December 30, 2026."
   - question: "Is GPT-6.3 Astra more expensive than GPT-6.2 Sol?"
     answer: "Per token, yes: four times as much on input, cached input and output at the Standard rate. Per task, it depends on the effort you set. In Artificial Analysis's index, Astra at medium effort and Sol at max effort both scored 54, at $1.20 and $1.14 per task."
   - question: "Does GPT-6.3 Astra use up Codex limits faster than GPT-6.2 Sol?"
@@ -36,9 +36,9 @@ The API prices below are OpenAI's Standard rates, read on December 30, 2026 from
 | Cache write, 12 hours            | $20.00        | $5.00       |
 | Output                           | $40.00        | $10.00      |
 
-Batch requests cost half of that on both models, and Fast mode, called Priority until July 2026, costs double. Sol also has an Ultrafast mode at three times the Standard rate through February 28, 2027, and six times from March 1. Astra doesn't.
+OpenAI's own Batch API costs half of that on both models. LLM Gateway's [batch endpoint](https://docs.llmgateway.io/features/batch) has no such discount. Fast mode, called Priority until July 2026, costs double on both. Sol also has an Ultrafast mode at three times the Standard rate through February 28, 2027, and six times from March 1. Astra doesn't.
 
-Caching can matter more than the mode. Take a coding agent that sends 100,000 input tokens, 80,000 of them cached, and gets 2,000 tokens back. On Astra that turn costs $0.27 if none of the 20,000 new tokens are written to the cache, and $0.31 if all of them are, at the default 30 minutes. With no cache hit, it costs $0.88 or $1.08. A 12-hour write raises the higher figures to $0.51 and $2.08, so save it for instructions you reuse all day.
+Caching can matter more than the mode. Take a coding agent that sends 100,000 input tokens, 80,000 of them cached, and gets 2,000 tokens back. On Astra that turn costs $0.27 if none of the 20,000 new tokens are written to the cache, and $0.31 if all of them are, at the default 30 minutes. With no cache hit, it costs $0.88 or $1.08. A 12-hour write raises the higher figures to $0.51 and $2.08, so save it for instructions you reuse all day. OpenAI offers it in its Responses API. LLM Gateway's chat endpoint accepts only the 30-minute write.
 
 ### The jump at 272,000 tokens
 
@@ -97,7 +97,7 @@ This page is about price. For context windows, capabilities and the cost of both
 
 ## Run the same task on both
 
-The quickest way to settle it is your own prompt. Both models sit behind one endpoint on LLM Gateway, so only `model` and `reasoning_effort` change. The `openai/` prefix keeps routing on OpenAI, so another provider's price can't skew the test. Export `LLM_GATEWAY_API_KEY`, save this as `compare.sh` and run it with `bash compare.sh`:
+The quickest way to settle it is your own prompt. Both models sit behind one endpoint on LLM Gateway, so only `model` and `reasoning_effort` change. The `openai/` prefix keeps routing on OpenAI, so another provider's price can't skew the test. Pinning a provider needs a pay-as-you-go key; DevPass keys get a 403. Export that key as `LLM_GATEWAY_API_KEY`, save this as `compare.sh` and run it with `bash compare.sh`:
 
 ```bash
 set -eo pipefail

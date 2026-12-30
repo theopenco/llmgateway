@@ -11,8 +11,6 @@ faqs:
     answer: "Go costs $10 per month, Go Plus $40 per month and Go Teams $20 per member per month, before tax. Paying for 3, 6 or 12 months of Go or Go Plus is 5%, 7.5% or 10% cheaper. Checked on December 30, 2026."
   - question: "What are OpenCode Go's usage limits?"
     answer: "The paid models share one monthly allowance. You can use at most 20% of it in 5 hours and 50% in a week. What it covers depends on the model: if you use only one, the $10 plan covers up to $200 a month on GLM-5.3, $100 on DeepSeek V4.1 Flash and $15 on models such as Kimi K3, Grok 4.7 and GPT-6 Luna."
-  - question: "What is the difference between OpenCode Go and Go Plus?"
-    answer: "The models are the same. Go Plus costs four times as much and raises each model's monthly limit by two to four times. On models with a $15 limit you get four times the usage, so the price per unit is equal. On GLM-5.3 and DeepSeek V4.1 Flash you only get twice the usage."
   - question: "Does OpenCode Go include Claude or GPT models?"
     answer: "Only small ones, such as Claude Haiku 5.5 and GPT-6 Luna, as of December 30, 2026. Claude Opus, Claude Sonnet and GPT Sol are not on Go. OpenCode sells them pay-as-you-go as Console models, which used to be called Zen."
   - question: "What happens when I reach an OpenCode Go limit?"
@@ -93,7 +91,7 @@ So Go Plus buys room rather than a discount. Take it when you hit the five-hour 
 
 **[Console models](https://opencode.ai/docs/console/models/)**, which used to be called OpenCode Zen, are the pay-as-you-go option from the same team. They include the models Go leaves out, including Claude Opus, Claude Sonnet and GPT Sol. There's no monthly fee, but each card top-up costs 4.6% plus $0.31. Our [Go vs Zen breakdown](/blog/devpass-vs-opencode-go-vs-zen) compares the two per model.
 
-**[DevPass](https://devpass.llmgateway.io)** is our own plan, so weigh this part accordingly. It turns every $1 into $2 of usage on every coding model: $58 on Lite ($29), $158 on Pro ($79) and $358 on Max ($179). Daily caps apply, and premium models such as Claude Opus and Kimi K3 have a weekly cap as well.
+**[DevPass](https://devpass.llmgateway.io)** is our own plan, so weigh this part accordingly. It turns every $1 into $2 of usage on every coding model: $58 on Lite ($29), $158 on Pro ($79) and $358 on Max ($179). Daily caps apply. Premium models such as Claude Opus and Kimi K3 also have a weekly cap, so if you use only those, a month covers at most about half of Lite's allowance, 60% of Pro's and 75% of Max's.
 
 Go's $10 plan ranges from $1.50 to $20 of usage per $1, so the better deal depends on the model:
 
