@@ -1,0 +1,2500 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`the contract of the public Airside API > 'DELETE /models/{id}' 1`] = `
+"airside_models_delete (read_write)
+path id: string
+200 application/json: object
+200 application/json.status: string {"enum":["deleted","delisted"]}"
+`;
+
+exports[`the contract of the public Airside API > 'DELETE /models/{id}/regions/{region}' 1`] = `
+"airside_models_regions_delete (read_write)
+path id: string
+path region: string
+200 application/json: object
+200 application/json.model: object
+200 application/json.model.id: string
+200 application/json.model.modelId: string
+200 application/json.model.providerId: string
+200 application/json.model.externalId: string
+200 application/json.model.apiFormat: string {"enum":["provider-native","openai-chat-completions","openai-responses","google-vertex"]}
+200 application/json.model.decisions: boolean
+200 application/json.model.displayName: string | null
+200 application/json.model.description: string | null
+200 application/json.model.quantization: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.family: string | null
+200 application/json.model.contextSize: number | null
+200 application/json.model.maxOutput: number | null
+200 application/json.model.streaming: boolean
+200 application/json.model.vision: boolean
+200 application/json.model.audio: boolean
+200 application/json.model.tools: boolean
+200 application/json.model.supportedToolChoices: array | null
+200 application/json.model.supportedToolChoices[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.requiresBase64Images: boolean
+200 application/json.model.jsonOutput: boolean
+200 application/json.model.jsonOutputSchema: boolean
+200 application/json.model.reasoning: boolean
+200 application/json.model.reasoningMaxTokens: boolean
+200 application/json.model.reasoningEfforts: array | null
+200 application/json.model.reasoningEfforts[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.webSearch: boolean
+200 application/json.model.webSearchFormat: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.maxRpm: number | null
+200 application/json.model.maxRpd: number | null
+200 application/json.model.rateLimitScope: string {"enum":["global","per_org"]}
+200 application/json.model.rateLimitMode: string {"enum":["strict","soft"]}
+200 application/json.model.status: string {"enum":["draft","active","rejected","delisted"]}
+200 application/json.model.pausedAt: string | null
+200 application/json.model.delistedAt: string | null
+200 application/json.model.relistRequestedAt: string | null
+200 application/json.model.relistReviewedAt: string | null
+200 application/json.model.relistReviewNote: string | null
+200 application/json.model.createdAt: string
+200 application/json.model.updatedAt: string
+200 application/json.model.delistReason: string | null {"enum":["removed","claim_revoked","llm_gateway",null]}
+200 application/json.model.imageLimit: object
+200 application/json.model.imageLimit.inForce: number | null
+200 application/json.model.imageLimit.source: string | null {"enum":["catalogue","llm_gateway","carrier",null]}
+200 application/json.model.imageLimit.carrier: number | null
+200 application/json.model.imageLimit.test: object | null
+200 application/json.model.imageLimit.test.value: number
+200 application/json.model.imageLimit.test.status: string {"enum":["pending","verified","failed"]}
+200 application/json.model.imageLimit.test.error: string | null
+200 application/json.model.imageLimit.test.completedAt: string | null
+200 application/json.model.pricing: object | null
+200 application/json.model.pricing.inputPerMillion: string
+200 application/json.model.pricing.outputPerMillion: string
+200 application/json.model.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pricing.perRequest: string | null
+200 application/json.model.pricing.regions: array
+200 application/json.model.pricing.regions[]: object
+200 application/json.model.pricing.regions[].region: string
+200 application/json.model.pricing.regions[].inputPerMillion: string
+200 application/json.model.pricing.regions[].outputPerMillion: string
+200 application/json.model.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling: object | null
+200 application/json.model.pendingFiling.id: string
+200 application/json.model.pendingFiling.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+200 application/json.model.pendingFiling.providerId: string
+200 application/json.model.pendingFiling.listingId: string | null
+200 application/json.model.pendingFiling.modelId: string | null
+200 application/json.model.pendingFiling.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+200 application/json.model.pendingFiling.filedBy: string {"enum":["carrier","llm_gateway"]}
+200 application/json.model.pendingFiling.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+200 application/json.model.pendingFiling.pricing: object | null
+200 application/json.model.pendingFiling.pricing.inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.perRequest: string | null
+200 application/json.model.pendingFiling.pricing.regions: array
+200 application/json.model.pendingFiling.pricing.regions[]: object
+200 application/json.model.pendingFiling.pricing.regions[].region: string
+200 application/json.model.pendingFiling.pricing.regions[].inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling.changes: object | null
+200 application/json.model.pendingFiling.changes.displayName?: string | null
+200 application/json.model.pendingFiling.changes.description?: string | null
+200 application/json.model.pendingFiling.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.pendingFiling.changes.family?: string | null
+200 application/json.model.pendingFiling.changes.contextSize?: number | null
+200 application/json.model.pendingFiling.changes.maxOutput?: number | null
+200 application/json.model.pendingFiling.changes.streaming?: boolean
+200 application/json.model.pendingFiling.changes.vision?: boolean
+200 application/json.model.pendingFiling.changes.audio?: boolean
+200 application/json.model.pendingFiling.changes.tools?: boolean
+200 application/json.model.pendingFiling.changes.supportedToolChoices?: array | null
+200 application/json.model.pendingFiling.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.pendingFiling.changes.requiresBase64Images?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutput?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutputSchema?: boolean
+200 application/json.model.pendingFiling.changes.reasoning?: boolean
+200 application/json.model.pendingFiling.changes.reasoningMaxTokens?: boolean
+200 application/json.model.pendingFiling.changes.reasoningEfforts?: array | null
+200 application/json.model.pendingFiling.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.pendingFiling.changes.webSearch?: boolean
+200 application/json.model.pendingFiling.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.pendingFiling.changes.maxRpm?: number | null
+200 application/json.model.pendingFiling.changes.maxRpd?: number | null
+200 application/json.model.pendingFiling.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+200 application/json.model.pendingFiling.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+200 application/json.model.pendingFiling.landingFee: number | null
+200 application/json.model.pendingFiling.trafficDiscount: number | null
+200 application/json.model.pendingFiling.note: string | null
+200 application/json.model.pendingFiling.reviewNote: string | null
+200 application/json.model.pendingFiling.createdAt: string
+200 application/json.model.pendingFiling.reviewedAt: string | null
+200 application/json.model.latestPreflight: object | null
+200 application/json.model.latestPreflight.id: string
+200 application/json.model.latestPreflight.status: string {"enum":["queued","running","passed","failed"]}
+200 application/json.model.latestPreflight.checks: array
+200 application/json.model.latestPreflight.checks[]: object
+200 application/json.model.latestPreflight.checks[].id: string
+200 application/json.model.latestPreflight.checks[].label: string
+200 application/json.model.latestPreflight.checks[].status: string {"enum":["queued","running","passed","failed","skipped"]}
+200 application/json.model.latestPreflight.checks[].feedback?: string
+200 application/json.model.latestPreflight.checks[].warning?: string
+200 application/json.model.latestPreflight.checks[].optionalWarnings?: array
+200 application/json.model.latestPreflight.checks[].optionalWarnings?[]: string
+200 application/json.model.latestPreflight.checks[].probes?: array
+200 application/json.model.latestPreflight.checks[].probes?[]: object
+200 application/json.model.latestPreflight.checks[].probes?[].label: string
+200 application/json.model.latestPreflight.checks[].probes?[].status: string {"enum":["passed","failed"]}
+200 application/json.model.latestPreflight.checks[].probes?[].feedback?: string
+200 application/json.model.latestPreflight.checks[].probes?[].inconclusive?: boolean
+200 application/json.model.latestPreflight.summary: string | null
+200 application/json.model.latestPreflight.demotedCapabilities: array | null
+200 application/json.model.latestPreflight.demotedCapabilities[]: string
+200 application/json.model.latestPreflight.createdAt: string
+200 application/json.model.latestPreflight.startedAt: string | null
+200 application/json.model.latestPreflight.completedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'DELETE /models/{id}/relist' 1`] = `
+"airside_models_relist_delete (read_write)
+path id: string
+200 application/json: object
+200 application/json.model: object
+200 application/json.model.id: string
+200 application/json.model.modelId: string
+200 application/json.model.providerId: string
+200 application/json.model.externalId: string
+200 application/json.model.apiFormat: string {"enum":["provider-native","openai-chat-completions","openai-responses","google-vertex"]}
+200 application/json.model.decisions: boolean
+200 application/json.model.displayName: string | null
+200 application/json.model.description: string | null
+200 application/json.model.quantization: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.family: string | null
+200 application/json.model.contextSize: number | null
+200 application/json.model.maxOutput: number | null
+200 application/json.model.streaming: boolean
+200 application/json.model.vision: boolean
+200 application/json.model.audio: boolean
+200 application/json.model.tools: boolean
+200 application/json.model.supportedToolChoices: array | null
+200 application/json.model.supportedToolChoices[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.requiresBase64Images: boolean
+200 application/json.model.jsonOutput: boolean
+200 application/json.model.jsonOutputSchema: boolean
+200 application/json.model.reasoning: boolean
+200 application/json.model.reasoningMaxTokens: boolean
+200 application/json.model.reasoningEfforts: array | null
+200 application/json.model.reasoningEfforts[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.webSearch: boolean
+200 application/json.model.webSearchFormat: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.maxRpm: number | null
+200 application/json.model.maxRpd: number | null
+200 application/json.model.rateLimitScope: string {"enum":["global","per_org"]}
+200 application/json.model.rateLimitMode: string {"enum":["strict","soft"]}
+200 application/json.model.status: string {"enum":["draft","active","rejected","delisted"]}
+200 application/json.model.pausedAt: string | null
+200 application/json.model.delistedAt: string | null
+200 application/json.model.relistRequestedAt: string | null
+200 application/json.model.relistReviewedAt: string | null
+200 application/json.model.relistReviewNote: string | null
+200 application/json.model.createdAt: string
+200 application/json.model.updatedAt: string
+200 application/json.model.delistReason: string | null {"enum":["removed","claim_revoked","llm_gateway",null]}
+200 application/json.model.imageLimit: object
+200 application/json.model.imageLimit.inForce: number | null
+200 application/json.model.imageLimit.source: string | null {"enum":["catalogue","llm_gateway","carrier",null]}
+200 application/json.model.imageLimit.carrier: number | null
+200 application/json.model.imageLimit.test: object | null
+200 application/json.model.imageLimit.test.value: number
+200 application/json.model.imageLimit.test.status: string {"enum":["pending","verified","failed"]}
+200 application/json.model.imageLimit.test.error: string | null
+200 application/json.model.imageLimit.test.completedAt: string | null
+200 application/json.model.pricing: object | null
+200 application/json.model.pricing.inputPerMillion: string
+200 application/json.model.pricing.outputPerMillion: string
+200 application/json.model.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pricing.perRequest: string | null
+200 application/json.model.pricing.regions: array
+200 application/json.model.pricing.regions[]: object
+200 application/json.model.pricing.regions[].region: string
+200 application/json.model.pricing.regions[].inputPerMillion: string
+200 application/json.model.pricing.regions[].outputPerMillion: string
+200 application/json.model.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling: object | null
+200 application/json.model.pendingFiling.id: string
+200 application/json.model.pendingFiling.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+200 application/json.model.pendingFiling.providerId: string
+200 application/json.model.pendingFiling.listingId: string | null
+200 application/json.model.pendingFiling.modelId: string | null
+200 application/json.model.pendingFiling.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+200 application/json.model.pendingFiling.filedBy: string {"enum":["carrier","llm_gateway"]}
+200 application/json.model.pendingFiling.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+200 application/json.model.pendingFiling.pricing: object | null
+200 application/json.model.pendingFiling.pricing.inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.perRequest: string | null
+200 application/json.model.pendingFiling.pricing.regions: array
+200 application/json.model.pendingFiling.pricing.regions[]: object
+200 application/json.model.pendingFiling.pricing.regions[].region: string
+200 application/json.model.pendingFiling.pricing.regions[].inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling.changes: object | null
+200 application/json.model.pendingFiling.changes.displayName?: string | null
+200 application/json.model.pendingFiling.changes.description?: string | null
+200 application/json.model.pendingFiling.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.pendingFiling.changes.family?: string | null
+200 application/json.model.pendingFiling.changes.contextSize?: number | null
+200 application/json.model.pendingFiling.changes.maxOutput?: number | null
+200 application/json.model.pendingFiling.changes.streaming?: boolean
+200 application/json.model.pendingFiling.changes.vision?: boolean
+200 application/json.model.pendingFiling.changes.audio?: boolean
+200 application/json.model.pendingFiling.changes.tools?: boolean
+200 application/json.model.pendingFiling.changes.supportedToolChoices?: array | null
+200 application/json.model.pendingFiling.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.pendingFiling.changes.requiresBase64Images?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutput?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutputSchema?: boolean
+200 application/json.model.pendingFiling.changes.reasoning?: boolean
+200 application/json.model.pendingFiling.changes.reasoningMaxTokens?: boolean
+200 application/json.model.pendingFiling.changes.reasoningEfforts?: array | null
+200 application/json.model.pendingFiling.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.pendingFiling.changes.webSearch?: boolean
+200 application/json.model.pendingFiling.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.pendingFiling.changes.maxRpm?: number | null
+200 application/json.model.pendingFiling.changes.maxRpd?: number | null
+200 application/json.model.pendingFiling.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+200 application/json.model.pendingFiling.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+200 application/json.model.pendingFiling.landingFee: number | null
+200 application/json.model.pendingFiling.trafficDiscount: number | null
+200 application/json.model.pendingFiling.note: string | null
+200 application/json.model.pendingFiling.reviewNote: string | null
+200 application/json.model.pendingFiling.createdAt: string
+200 application/json.model.pendingFiling.reviewedAt: string | null
+200 application/json.model.latestPreflight: object | null
+200 application/json.model.latestPreflight.id: string
+200 application/json.model.latestPreflight.status: string {"enum":["queued","running","passed","failed"]}
+200 application/json.model.latestPreflight.checks: array
+200 application/json.model.latestPreflight.checks[]: object
+200 application/json.model.latestPreflight.checks[].id: string
+200 application/json.model.latestPreflight.checks[].label: string
+200 application/json.model.latestPreflight.checks[].status: string {"enum":["queued","running","passed","failed","skipped"]}
+200 application/json.model.latestPreflight.checks[].feedback?: string
+200 application/json.model.latestPreflight.checks[].warning?: string
+200 application/json.model.latestPreflight.checks[].optionalWarnings?: array
+200 application/json.model.latestPreflight.checks[].optionalWarnings?[]: string
+200 application/json.model.latestPreflight.checks[].probes?: array
+200 application/json.model.latestPreflight.checks[].probes?[]: object
+200 application/json.model.latestPreflight.checks[].probes?[].label: string
+200 application/json.model.latestPreflight.checks[].probes?[].status: string {"enum":["passed","failed"]}
+200 application/json.model.latestPreflight.checks[].probes?[].feedback?: string
+200 application/json.model.latestPreflight.checks[].probes?[].inconclusive?: boolean
+200 application/json.model.latestPreflight.summary: string | null
+200 application/json.model.latestPreflight.demotedCapabilities: array | null
+200 application/json.model.latestPreflight.demotedCapabilities[]: string
+200 application/json.model.latestPreflight.createdAt: string
+200 application/json.model.latestPreflight.startedAt: string | null
+200 application/json.model.latestPreflight.completedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'GET /approval-history' 1`] = `
+"airside_approval_history_list (read)
+query type?: string {"enum":["claim","claim_revocation","new_model","prices","model_details","landing_fee","branding","delisting","relisting","certification","provider_key","provider_settings","company_settings","ownership"]}
+query status?: string {"enum":["pending","approved","rejected","withdrawn","revoked","closed"]}
+query from?: string {"maxLength":40,"format":"date-time"}
+query to?: string {"maxLength":40,"format":"date-time"}
+query limit?: integer {"minimum":1,"maximum":100,"default":50}
+query cursor?: string {"maxLength":500}
+200 application/json: object
+200 application/json.approvals: array
+200 application/json.approvals[]: object
+200 application/json.approvals[].id: string
+200 application/json.approvals[].filingId: string | null
+200 application/json.approvals[].type: string {"enum":["claim","claim_revocation","new_model","prices","model_details","landing_fee","branding","delisting","relisting","certification","provider_key","provider_settings","company_settings","ownership"]}
+200 application/json.approvals[].status: string {"enum":["pending","approved","rejected","withdrawn","revoked","closed"]}
+200 application/json.approvals[].providerId: string | null
+200 application/json.approvals[].modelId: string | null
+200 application/json.approvals[].requestedAt: string | null
+200 application/json.approvals[].requestedBy: string | null
+200 application/json.approvals[].requestedApiKey: string | null
+200 application/json.approvals[].decidedAt: string | null
+200 application/json.approvals[].decidedBy: string | null
+200 application/json.approvals[].decidedApiKey: string | null
+200 application/json.approvals[].decisionMode: string | null {"enum":["manual","automatic","withdrawn",null]}
+200 application/json.approvals[].oldValue: object | null {"additionalProperties":{"nullable":true}}
+200 application/json.approvals[].newValue: object | null {"additionalProperties":{"nullable":true}}
+200 application/json.approvals[].note: string | null
+200 application/json.approvals[].reviewNote: string | null
+200 application/json.recordedSince: string | null
+200 application/json.pagination: object
+200 application/json.pagination.nextCursor: string | null
+200 application/json.pagination.hasMore: boolean
+200 application/json.pagination.limit: integer"
+`;
+
+exports[`the contract of the public Airside API > 'GET /filings' 1`] = `
+"airside_filings_list (read)
+query status?: string {"enum":["pending","approved","rejected","withdrawn"]}
+query type?: string {"enum":["new_model","prices","model_details","landing_fee"]}
+query listingId?: string
+query limit?: integer {"minimum":1,"maximum":100,"default":50}
+query cursor?: string {"maxLength":500}
+200 application/json: object
+200 application/json.filings: array
+200 application/json.filings[]: object
+200 application/json.filings[].id: string
+200 application/json.filings[].type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+200 application/json.filings[].providerId: string
+200 application/json.filings[].listingId: string | null
+200 application/json.filings[].modelId: string | null
+200 application/json.filings[].status: string {"enum":["pending","approved","rejected","withdrawn"]}
+200 application/json.filings[].filedBy: string {"enum":["carrier","llm_gateway"]}
+200 application/json.filings[].statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+200 application/json.filings[].pricing: object | null
+200 application/json.filings[].pricing.inputPerMillion: string
+200 application/json.filings[].pricing.outputPerMillion: string
+200 application/json.filings[].pricing.cachedInputPerMillion: string | null
+200 application/json.filings[].pricing.perRequest: string | null
+200 application/json.filings[].pricing.regions: array
+200 application/json.filings[].pricing.regions[]: object
+200 application/json.filings[].pricing.regions[].region: string
+200 application/json.filings[].pricing.regions[].inputPerMillion: string
+200 application/json.filings[].pricing.regions[].outputPerMillion: string
+200 application/json.filings[].pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.filings[].pricing.regions[].perRequest: string | null
+200 application/json.filings[].changes: object | null
+200 application/json.filings[].changes.displayName?: string | null
+200 application/json.filings[].changes.description?: string | null
+200 application/json.filings[].changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.filings[].changes.family?: string | null
+200 application/json.filings[].changes.contextSize?: number | null
+200 application/json.filings[].changes.maxOutput?: number | null
+200 application/json.filings[].changes.streaming?: boolean
+200 application/json.filings[].changes.vision?: boolean
+200 application/json.filings[].changes.audio?: boolean
+200 application/json.filings[].changes.tools?: boolean
+200 application/json.filings[].changes.supportedToolChoices?: array | null
+200 application/json.filings[].changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+200 application/json.filings[].changes.requiresBase64Images?: boolean
+200 application/json.filings[].changes.jsonOutput?: boolean
+200 application/json.filings[].changes.jsonOutputSchema?: boolean
+200 application/json.filings[].changes.reasoning?: boolean
+200 application/json.filings[].changes.reasoningMaxTokens?: boolean
+200 application/json.filings[].changes.reasoningEfforts?: array | null
+200 application/json.filings[].changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.filings[].changes.webSearch?: boolean
+200 application/json.filings[].changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.filings[].changes.maxRpm?: number | null
+200 application/json.filings[].changes.maxRpd?: number | null
+200 application/json.filings[].changes.rateLimitScope?: string {"enum":["global","per_org"]}
+200 application/json.filings[].changes.rateLimitMode?: string {"enum":["strict","soft"]}
+200 application/json.filings[].landingFee: number | null
+200 application/json.filings[].trafficDiscount: number | null
+200 application/json.filings[].note: string | null
+200 application/json.filings[].reviewNote: string | null
+200 application/json.filings[].createdAt: string
+200 application/json.filings[].reviewedAt: string | null
+200 application/json.pagination: object
+200 application/json.pagination.nextCursor: string | null
+200 application/json.pagination.hasMore: boolean
+200 application/json.pagination.limit: integer"
+`;
+
+exports[`the contract of the public Airside API > 'GET /filings/{id}' 1`] = `
+"airside_filings_retrieve (read)
+path id: string
+200 application/json: object
+200 application/json.filing: object
+200 application/json.filing.id: string
+200 application/json.filing.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+200 application/json.filing.providerId: string
+200 application/json.filing.listingId: string | null
+200 application/json.filing.modelId: string | null
+200 application/json.filing.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+200 application/json.filing.filedBy: string {"enum":["carrier","llm_gateway"]}
+200 application/json.filing.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+200 application/json.filing.pricing: object | null
+200 application/json.filing.pricing.inputPerMillion: string
+200 application/json.filing.pricing.outputPerMillion: string
+200 application/json.filing.pricing.cachedInputPerMillion: string | null
+200 application/json.filing.pricing.perRequest: string | null
+200 application/json.filing.pricing.regions: array
+200 application/json.filing.pricing.regions[]: object
+200 application/json.filing.pricing.regions[].region: string
+200 application/json.filing.pricing.regions[].inputPerMillion: string
+200 application/json.filing.pricing.regions[].outputPerMillion: string
+200 application/json.filing.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.filing.pricing.regions[].perRequest: string | null
+200 application/json.filing.changes: object | null
+200 application/json.filing.changes.displayName?: string | null
+200 application/json.filing.changes.description?: string | null
+200 application/json.filing.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.filing.changes.family?: string | null
+200 application/json.filing.changes.contextSize?: number | null
+200 application/json.filing.changes.maxOutput?: number | null
+200 application/json.filing.changes.streaming?: boolean
+200 application/json.filing.changes.vision?: boolean
+200 application/json.filing.changes.audio?: boolean
+200 application/json.filing.changes.tools?: boolean
+200 application/json.filing.changes.supportedToolChoices?: array | null
+200 application/json.filing.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+200 application/json.filing.changes.requiresBase64Images?: boolean
+200 application/json.filing.changes.jsonOutput?: boolean
+200 application/json.filing.changes.jsonOutputSchema?: boolean
+200 application/json.filing.changes.reasoning?: boolean
+200 application/json.filing.changes.reasoningMaxTokens?: boolean
+200 application/json.filing.changes.reasoningEfforts?: array | null
+200 application/json.filing.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.filing.changes.webSearch?: boolean
+200 application/json.filing.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.filing.changes.maxRpm?: number | null
+200 application/json.filing.changes.maxRpd?: number | null
+200 application/json.filing.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+200 application/json.filing.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+200 application/json.filing.landingFee: number | null
+200 application/json.filing.trafficDiscount: number | null
+200 application/json.filing.note: string | null
+200 application/json.filing.reviewNote: string | null
+200 application/json.filing.createdAt: string
+200 application/json.filing.reviewedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'GET /incidents' 1`] = `
+"airside_incidents_list (read)
+query providerId?: string
+query modelId?: string
+query region?: string
+query window?: string {"enum":["1h","4h","24h","3d"],"default":"24h"}
+query includeByok?: string {"enum":["true","false"]}
+200 application/json: object
+200 application/json.window: string {"enum":["1h","4h","24h","3d"]}
+200 application/json.providerIds: array
+200 application/json.providerIds[]: string
+200 application/json.models: array
+200 application/json.models[]: object
+200 application/json.models[].providerId: string
+200 application/json.models[].modelId: string
+200 application/json.models[].region: string | null
+200 application/json.models[].requestCount: integer
+200 application/json.models[].errorCount: integer
+200 application/json.models[].upstreamErrorCount: integer
+200 application/json.models[].gatewayErrorCount: integer
+200 application/json.models[].errorRate: number"
+`;
+
+exports[`the contract of the public Airside API > 'GET /incidents/errors' 1`] = `
+"airside_incidents_errors_list (read)
+query providerId?: string
+query modelId?: string
+query region?: string
+query window?: string {"enum":["1h","4h","24h","3d"],"default":"24h"}
+query includeByok?: string {"enum":["true","false"]}
+query includeRetried?: string {"enum":["true","false"]}
+200 application/json: object
+200 application/json.window: string {"enum":["1h","4h","24h","3d"]}
+200 application/json.errors: array
+200 application/json.errors[]: object
+200 application/json.errors[].statusCode: number | null
+200 application/json.errors[].statusPhrase: string | null
+200 application/json.errors[].classification: string | null
+200 application/json.errors[].count: integer
+200 application/json.errors[].streamedCount: integer
+200 application/json.errors[].timeline: array
+200 application/json.errors[].timeline[]: object
+200 application/json.errors[].timeline[].startedAt: string
+200 application/json.errors[].timeline[].count: integer
+200 application/json.errors[].models: array
+200 application/json.errors[].models[]: object
+200 application/json.errors[].models[].providerId: string
+200 application/json.errors[].models[].modelId: string
+200 application/json.errors[].models[].region: string | null
+200 application/json.errors[].models[].count: integer
+200 application/json.errors[].models[].streamedCount: integer
+200 application/json.sampledErrors: integer
+200 application/json.sampleLimit: integer
+200 application/json.cappedModels: integer"
+`;
+
+exports[`the contract of the public Airside API > 'GET /key' 1`] = `
+"airside_key_retrieve (read)
+200 application/json: object
+200 application/json.key: object
+200 application/json.key.name: string
+200 application/json.key.access: string {"enum":["read","read_write"]}
+200 application/json.key.expiresAt: string | null
+200 application/json.company: object
+200 application/json.company.name: string"
+`;
+
+exports[`the contract of the public Airside API > 'GET /landing-fees' 1`] = `
+"airside_landing_fees_list (read)
+200 application/json: object
+200 application/json.defaultLandingFee: number
+200 application/json.providers: array
+200 application/json.providers[]: object
+200 application/json.providers[].providerId: string
+200 application/json.providers[].landingFee: number
+200 application/json.providers[].trafficDiscount: number
+200 application/json.providers[].routingAdjustment: number
+200 application/json.providers[].updatedAt: string | null
+200 application/json.providers[].pendingFiling: object | null
+200 application/json.providers[].pendingFiling.id: string
+200 application/json.providers[].pendingFiling.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+200 application/json.providers[].pendingFiling.providerId: string
+200 application/json.providers[].pendingFiling.listingId: string | null
+200 application/json.providers[].pendingFiling.modelId: string | null
+200 application/json.providers[].pendingFiling.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+200 application/json.providers[].pendingFiling.filedBy: string {"enum":["carrier","llm_gateway"]}
+200 application/json.providers[].pendingFiling.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+200 application/json.providers[].pendingFiling.pricing: object | null
+200 application/json.providers[].pendingFiling.pricing.inputPerMillion: string
+200 application/json.providers[].pendingFiling.pricing.outputPerMillion: string
+200 application/json.providers[].pendingFiling.pricing.cachedInputPerMillion: string | null
+200 application/json.providers[].pendingFiling.pricing.perRequest: string | null
+200 application/json.providers[].pendingFiling.pricing.regions: array
+200 application/json.providers[].pendingFiling.pricing.regions[]: object
+200 application/json.providers[].pendingFiling.pricing.regions[].region: string
+200 application/json.providers[].pendingFiling.pricing.regions[].inputPerMillion: string
+200 application/json.providers[].pendingFiling.pricing.regions[].outputPerMillion: string
+200 application/json.providers[].pendingFiling.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.providers[].pendingFiling.pricing.regions[].perRequest: string | null
+200 application/json.providers[].pendingFiling.changes: object | null
+200 application/json.providers[].pendingFiling.changes.displayName?: string | null
+200 application/json.providers[].pendingFiling.changes.description?: string | null
+200 application/json.providers[].pendingFiling.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.providers[].pendingFiling.changes.family?: string | null
+200 application/json.providers[].pendingFiling.changes.contextSize?: number | null
+200 application/json.providers[].pendingFiling.changes.maxOutput?: number | null
+200 application/json.providers[].pendingFiling.changes.streaming?: boolean
+200 application/json.providers[].pendingFiling.changes.vision?: boolean
+200 application/json.providers[].pendingFiling.changes.audio?: boolean
+200 application/json.providers[].pendingFiling.changes.tools?: boolean
+200 application/json.providers[].pendingFiling.changes.supportedToolChoices?: array | null
+200 application/json.providers[].pendingFiling.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+200 application/json.providers[].pendingFiling.changes.requiresBase64Images?: boolean
+200 application/json.providers[].pendingFiling.changes.jsonOutput?: boolean
+200 application/json.providers[].pendingFiling.changes.jsonOutputSchema?: boolean
+200 application/json.providers[].pendingFiling.changes.reasoning?: boolean
+200 application/json.providers[].pendingFiling.changes.reasoningMaxTokens?: boolean
+200 application/json.providers[].pendingFiling.changes.reasoningEfforts?: array | null
+200 application/json.providers[].pendingFiling.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.providers[].pendingFiling.changes.webSearch?: boolean
+200 application/json.providers[].pendingFiling.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.providers[].pendingFiling.changes.maxRpm?: number | null
+200 application/json.providers[].pendingFiling.changes.maxRpd?: number | null
+200 application/json.providers[].pendingFiling.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+200 application/json.providers[].pendingFiling.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+200 application/json.providers[].pendingFiling.landingFee: number | null
+200 application/json.providers[].pendingFiling.trafficDiscount: number | null
+200 application/json.providers[].pendingFiling.note: string | null
+200 application/json.providers[].pendingFiling.reviewNote: string | null
+200 application/json.providers[].pendingFiling.createdAt: string
+200 application/json.providers[].pendingFiling.reviewedAt: string | null
+200 application/json.providers[].models: array
+200 application/json.providers[].models[]: object
+200 application/json.providers[].models[].modelId: string
+200 application/json.providers[].models[].overridden: boolean
+200 application/json.providers[].models[].landingFee: number
+200 application/json.providers[].models[].trafficDiscount: number
+200 application/json.providers[].models[].routingAdjustment: number
+200 application/json.providers[].models[].updatedAt: string | null
+200 application/json.providers[].models[].pendingFiling: object | null
+200 application/json.providers[].models[].pendingFiling.id: string
+200 application/json.providers[].models[].pendingFiling.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+200 application/json.providers[].models[].pendingFiling.providerId: string
+200 application/json.providers[].models[].pendingFiling.listingId: string | null
+200 application/json.providers[].models[].pendingFiling.modelId: string | null
+200 application/json.providers[].models[].pendingFiling.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+200 application/json.providers[].models[].pendingFiling.filedBy: string {"enum":["carrier","llm_gateway"]}
+200 application/json.providers[].models[].pendingFiling.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+200 application/json.providers[].models[].pendingFiling.pricing: object | null
+200 application/json.providers[].models[].pendingFiling.pricing.inputPerMillion: string
+200 application/json.providers[].models[].pendingFiling.pricing.outputPerMillion: string
+200 application/json.providers[].models[].pendingFiling.pricing.cachedInputPerMillion: string | null
+200 application/json.providers[].models[].pendingFiling.pricing.perRequest: string | null
+200 application/json.providers[].models[].pendingFiling.pricing.regions: array
+200 application/json.providers[].models[].pendingFiling.pricing.regions[]: object
+200 application/json.providers[].models[].pendingFiling.pricing.regions[].region: string
+200 application/json.providers[].models[].pendingFiling.pricing.regions[].inputPerMillion: string
+200 application/json.providers[].models[].pendingFiling.pricing.regions[].outputPerMillion: string
+200 application/json.providers[].models[].pendingFiling.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.providers[].models[].pendingFiling.pricing.regions[].perRequest: string | null
+200 application/json.providers[].models[].pendingFiling.changes: object | null
+200 application/json.providers[].models[].pendingFiling.changes.displayName?: string | null
+200 application/json.providers[].models[].pendingFiling.changes.description?: string | null
+200 application/json.providers[].models[].pendingFiling.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.providers[].models[].pendingFiling.changes.family?: string | null
+200 application/json.providers[].models[].pendingFiling.changes.contextSize?: number | null
+200 application/json.providers[].models[].pendingFiling.changes.maxOutput?: number | null
+200 application/json.providers[].models[].pendingFiling.changes.streaming?: boolean
+200 application/json.providers[].models[].pendingFiling.changes.vision?: boolean
+200 application/json.providers[].models[].pendingFiling.changes.audio?: boolean
+200 application/json.providers[].models[].pendingFiling.changes.tools?: boolean
+200 application/json.providers[].models[].pendingFiling.changes.supportedToolChoices?: array | null
+200 application/json.providers[].models[].pendingFiling.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+200 application/json.providers[].models[].pendingFiling.changes.requiresBase64Images?: boolean
+200 application/json.providers[].models[].pendingFiling.changes.jsonOutput?: boolean
+200 application/json.providers[].models[].pendingFiling.changes.jsonOutputSchema?: boolean
+200 application/json.providers[].models[].pendingFiling.changes.reasoning?: boolean
+200 application/json.providers[].models[].pendingFiling.changes.reasoningMaxTokens?: boolean
+200 application/json.providers[].models[].pendingFiling.changes.reasoningEfforts?: array | null
+200 application/json.providers[].models[].pendingFiling.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.providers[].models[].pendingFiling.changes.webSearch?: boolean
+200 application/json.providers[].models[].pendingFiling.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.providers[].models[].pendingFiling.changes.maxRpm?: number | null
+200 application/json.providers[].models[].pendingFiling.changes.maxRpd?: number | null
+200 application/json.providers[].models[].pendingFiling.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+200 application/json.providers[].models[].pendingFiling.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+200 application/json.providers[].models[].pendingFiling.landingFee: number | null
+200 application/json.providers[].models[].pendingFiling.trafficDiscount: number | null
+200 application/json.providers[].models[].pendingFiling.note: string | null
+200 application/json.providers[].models[].pendingFiling.reviewNote: string | null
+200 application/json.providers[].models[].pendingFiling.createdAt: string
+200 application/json.providers[].models[].pendingFiling.reviewedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'GET /models' 1`] = `
+"airside_models_list (read)
+query providerId?: string
+query status?: string {"enum":["draft","active","rejected","delisted"]}
+query limit?: integer {"minimum":1,"maximum":100,"default":50}
+query cursor?: string {"maxLength":500}
+200 application/json: object
+200 application/json.models: array
+200 application/json.models[]: object
+200 application/json.models[].id: string
+200 application/json.models[].modelId: string
+200 application/json.models[].providerId: string
+200 application/json.models[].externalId: string
+200 application/json.models[].apiFormat: string {"enum":["provider-native","openai-chat-completions","openai-responses","google-vertex"]}
+200 application/json.models[].decisions: boolean
+200 application/json.models[].displayName: string | null
+200 application/json.models[].description: string | null
+200 application/json.models[].quantization: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.models[].family: string | null
+200 application/json.models[].contextSize: number | null
+200 application/json.models[].maxOutput: number | null
+200 application/json.models[].streaming: boolean
+200 application/json.models[].vision: boolean
+200 application/json.models[].audio: boolean
+200 application/json.models[].tools: boolean
+200 application/json.models[].supportedToolChoices: array | null
+200 application/json.models[].supportedToolChoices[]: string {"enum":["auto","none","required","function"]}
+200 application/json.models[].requiresBase64Images: boolean
+200 application/json.models[].jsonOutput: boolean
+200 application/json.models[].jsonOutputSchema: boolean
+200 application/json.models[].reasoning: boolean
+200 application/json.models[].reasoningMaxTokens: boolean
+200 application/json.models[].reasoningEfforts: array | null
+200 application/json.models[].reasoningEfforts[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.models[].webSearch: boolean
+200 application/json.models[].webSearchFormat: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.models[].maxRpm: number | null
+200 application/json.models[].maxRpd: number | null
+200 application/json.models[].rateLimitScope: string {"enum":["global","per_org"]}
+200 application/json.models[].rateLimitMode: string {"enum":["strict","soft"]}
+200 application/json.models[].status: string {"enum":["draft","active","rejected","delisted"]}
+200 application/json.models[].pausedAt: string | null
+200 application/json.models[].delistedAt: string | null
+200 application/json.models[].relistRequestedAt: string | null
+200 application/json.models[].relistReviewedAt: string | null
+200 application/json.models[].relistReviewNote: string | null
+200 application/json.models[].createdAt: string
+200 application/json.models[].updatedAt: string
+200 application/json.models[].delistReason: string | null {"enum":["removed","claim_revoked","llm_gateway",null]}
+200 application/json.models[].imageLimit: object
+200 application/json.models[].imageLimit.inForce: number | null
+200 application/json.models[].imageLimit.source: string | null {"enum":["catalogue","llm_gateway","carrier",null]}
+200 application/json.models[].imageLimit.carrier: number | null
+200 application/json.models[].imageLimit.test: object | null
+200 application/json.models[].imageLimit.test.value: number
+200 application/json.models[].imageLimit.test.status: string {"enum":["pending","verified","failed"]}
+200 application/json.models[].imageLimit.test.error: string | null
+200 application/json.models[].imageLimit.test.completedAt: string | null
+200 application/json.models[].pricing: object | null
+200 application/json.models[].pricing.inputPerMillion: string
+200 application/json.models[].pricing.outputPerMillion: string
+200 application/json.models[].pricing.cachedInputPerMillion: string | null
+200 application/json.models[].pricing.perRequest: string | null
+200 application/json.models[].pricing.regions: array
+200 application/json.models[].pricing.regions[]: object
+200 application/json.models[].pricing.regions[].region: string
+200 application/json.models[].pricing.regions[].inputPerMillion: string
+200 application/json.models[].pricing.regions[].outputPerMillion: string
+200 application/json.models[].pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.models[].pricing.regions[].perRequest: string | null
+200 application/json.models[].pendingFiling: object | null
+200 application/json.models[].pendingFiling.id: string
+200 application/json.models[].pendingFiling.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+200 application/json.models[].pendingFiling.providerId: string
+200 application/json.models[].pendingFiling.listingId: string | null
+200 application/json.models[].pendingFiling.modelId: string | null
+200 application/json.models[].pendingFiling.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+200 application/json.models[].pendingFiling.filedBy: string {"enum":["carrier","llm_gateway"]}
+200 application/json.models[].pendingFiling.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+200 application/json.models[].pendingFiling.pricing: object | null
+200 application/json.models[].pendingFiling.pricing.inputPerMillion: string
+200 application/json.models[].pendingFiling.pricing.outputPerMillion: string
+200 application/json.models[].pendingFiling.pricing.cachedInputPerMillion: string | null
+200 application/json.models[].pendingFiling.pricing.perRequest: string | null
+200 application/json.models[].pendingFiling.pricing.regions: array
+200 application/json.models[].pendingFiling.pricing.regions[]: object
+200 application/json.models[].pendingFiling.pricing.regions[].region: string
+200 application/json.models[].pendingFiling.pricing.regions[].inputPerMillion: string
+200 application/json.models[].pendingFiling.pricing.regions[].outputPerMillion: string
+200 application/json.models[].pendingFiling.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.models[].pendingFiling.pricing.regions[].perRequest: string | null
+200 application/json.models[].pendingFiling.changes: object | null
+200 application/json.models[].pendingFiling.changes.displayName?: string | null
+200 application/json.models[].pendingFiling.changes.description?: string | null
+200 application/json.models[].pendingFiling.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.models[].pendingFiling.changes.family?: string | null
+200 application/json.models[].pendingFiling.changes.contextSize?: number | null
+200 application/json.models[].pendingFiling.changes.maxOutput?: number | null
+200 application/json.models[].pendingFiling.changes.streaming?: boolean
+200 application/json.models[].pendingFiling.changes.vision?: boolean
+200 application/json.models[].pendingFiling.changes.audio?: boolean
+200 application/json.models[].pendingFiling.changes.tools?: boolean
+200 application/json.models[].pendingFiling.changes.supportedToolChoices?: array | null
+200 application/json.models[].pendingFiling.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+200 application/json.models[].pendingFiling.changes.requiresBase64Images?: boolean
+200 application/json.models[].pendingFiling.changes.jsonOutput?: boolean
+200 application/json.models[].pendingFiling.changes.jsonOutputSchema?: boolean
+200 application/json.models[].pendingFiling.changes.reasoning?: boolean
+200 application/json.models[].pendingFiling.changes.reasoningMaxTokens?: boolean
+200 application/json.models[].pendingFiling.changes.reasoningEfforts?: array | null
+200 application/json.models[].pendingFiling.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.models[].pendingFiling.changes.webSearch?: boolean
+200 application/json.models[].pendingFiling.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.models[].pendingFiling.changes.maxRpm?: number | null
+200 application/json.models[].pendingFiling.changes.maxRpd?: number | null
+200 application/json.models[].pendingFiling.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+200 application/json.models[].pendingFiling.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+200 application/json.models[].pendingFiling.landingFee: number | null
+200 application/json.models[].pendingFiling.trafficDiscount: number | null
+200 application/json.models[].pendingFiling.note: string | null
+200 application/json.models[].pendingFiling.reviewNote: string | null
+200 application/json.models[].pendingFiling.createdAt: string
+200 application/json.models[].pendingFiling.reviewedAt: string | null
+200 application/json.models[].latestPreflight: object | null
+200 application/json.models[].latestPreflight.id: string
+200 application/json.models[].latestPreflight.status: string {"enum":["queued","running","passed","failed"]}
+200 application/json.models[].latestPreflight.checks: array
+200 application/json.models[].latestPreflight.checks[]: object
+200 application/json.models[].latestPreflight.checks[].id: string
+200 application/json.models[].latestPreflight.checks[].label: string
+200 application/json.models[].latestPreflight.checks[].status: string {"enum":["queued","running","passed","failed","skipped"]}
+200 application/json.models[].latestPreflight.checks[].feedback?: string
+200 application/json.models[].latestPreflight.checks[].warning?: string
+200 application/json.models[].latestPreflight.checks[].optionalWarnings?: array
+200 application/json.models[].latestPreflight.checks[].optionalWarnings?[]: string
+200 application/json.models[].latestPreflight.checks[].probes?: array
+200 application/json.models[].latestPreflight.checks[].probes?[]: object
+200 application/json.models[].latestPreflight.checks[].probes?[].label: string
+200 application/json.models[].latestPreflight.checks[].probes?[].status: string {"enum":["passed","failed"]}
+200 application/json.models[].latestPreflight.checks[].probes?[].feedback?: string
+200 application/json.models[].latestPreflight.checks[].probes?[].inconclusive?: boolean
+200 application/json.models[].latestPreflight.summary: string | null
+200 application/json.models[].latestPreflight.demotedCapabilities: array | null
+200 application/json.models[].latestPreflight.demotedCapabilities[]: string
+200 application/json.models[].latestPreflight.createdAt: string
+200 application/json.models[].latestPreflight.startedAt: string | null
+200 application/json.models[].latestPreflight.completedAt: string | null
+200 application/json.pagination: object
+200 application/json.pagination.nextCursor: string | null
+200 application/json.pagination.hasMore: boolean
+200 application/json.pagination.limit: integer"
+`;
+
+exports[`the contract of the public Airside API > 'GET /models/{id}' 1`] = `
+"airside_models_retrieve (read)
+path id: string
+200 application/json: object
+200 application/json.model: object
+200 application/json.model.id: string
+200 application/json.model.modelId: string
+200 application/json.model.providerId: string
+200 application/json.model.externalId: string
+200 application/json.model.apiFormat: string {"enum":["provider-native","openai-chat-completions","openai-responses","google-vertex"]}
+200 application/json.model.decisions: boolean
+200 application/json.model.displayName: string | null
+200 application/json.model.description: string | null
+200 application/json.model.quantization: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.family: string | null
+200 application/json.model.contextSize: number | null
+200 application/json.model.maxOutput: number | null
+200 application/json.model.streaming: boolean
+200 application/json.model.vision: boolean
+200 application/json.model.audio: boolean
+200 application/json.model.tools: boolean
+200 application/json.model.supportedToolChoices: array | null
+200 application/json.model.supportedToolChoices[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.requiresBase64Images: boolean
+200 application/json.model.jsonOutput: boolean
+200 application/json.model.jsonOutputSchema: boolean
+200 application/json.model.reasoning: boolean
+200 application/json.model.reasoningMaxTokens: boolean
+200 application/json.model.reasoningEfforts: array | null
+200 application/json.model.reasoningEfforts[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.webSearch: boolean
+200 application/json.model.webSearchFormat: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.maxRpm: number | null
+200 application/json.model.maxRpd: number | null
+200 application/json.model.rateLimitScope: string {"enum":["global","per_org"]}
+200 application/json.model.rateLimitMode: string {"enum":["strict","soft"]}
+200 application/json.model.status: string {"enum":["draft","active","rejected","delisted"]}
+200 application/json.model.pausedAt: string | null
+200 application/json.model.delistedAt: string | null
+200 application/json.model.relistRequestedAt: string | null
+200 application/json.model.relistReviewedAt: string | null
+200 application/json.model.relistReviewNote: string | null
+200 application/json.model.createdAt: string
+200 application/json.model.updatedAt: string
+200 application/json.model.delistReason: string | null {"enum":["removed","claim_revoked","llm_gateway",null]}
+200 application/json.model.imageLimit: object
+200 application/json.model.imageLimit.inForce: number | null
+200 application/json.model.imageLimit.source: string | null {"enum":["catalogue","llm_gateway","carrier",null]}
+200 application/json.model.imageLimit.carrier: number | null
+200 application/json.model.imageLimit.test: object | null
+200 application/json.model.imageLimit.test.value: number
+200 application/json.model.imageLimit.test.status: string {"enum":["pending","verified","failed"]}
+200 application/json.model.imageLimit.test.error: string | null
+200 application/json.model.imageLimit.test.completedAt: string | null
+200 application/json.model.pricing: object | null
+200 application/json.model.pricing.inputPerMillion: string
+200 application/json.model.pricing.outputPerMillion: string
+200 application/json.model.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pricing.perRequest: string | null
+200 application/json.model.pricing.regions: array
+200 application/json.model.pricing.regions[]: object
+200 application/json.model.pricing.regions[].region: string
+200 application/json.model.pricing.regions[].inputPerMillion: string
+200 application/json.model.pricing.regions[].outputPerMillion: string
+200 application/json.model.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling: object | null
+200 application/json.model.pendingFiling.id: string
+200 application/json.model.pendingFiling.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+200 application/json.model.pendingFiling.providerId: string
+200 application/json.model.pendingFiling.listingId: string | null
+200 application/json.model.pendingFiling.modelId: string | null
+200 application/json.model.pendingFiling.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+200 application/json.model.pendingFiling.filedBy: string {"enum":["carrier","llm_gateway"]}
+200 application/json.model.pendingFiling.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+200 application/json.model.pendingFiling.pricing: object | null
+200 application/json.model.pendingFiling.pricing.inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.perRequest: string | null
+200 application/json.model.pendingFiling.pricing.regions: array
+200 application/json.model.pendingFiling.pricing.regions[]: object
+200 application/json.model.pendingFiling.pricing.regions[].region: string
+200 application/json.model.pendingFiling.pricing.regions[].inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling.changes: object | null
+200 application/json.model.pendingFiling.changes.displayName?: string | null
+200 application/json.model.pendingFiling.changes.description?: string | null
+200 application/json.model.pendingFiling.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.pendingFiling.changes.family?: string | null
+200 application/json.model.pendingFiling.changes.contextSize?: number | null
+200 application/json.model.pendingFiling.changes.maxOutput?: number | null
+200 application/json.model.pendingFiling.changes.streaming?: boolean
+200 application/json.model.pendingFiling.changes.vision?: boolean
+200 application/json.model.pendingFiling.changes.audio?: boolean
+200 application/json.model.pendingFiling.changes.tools?: boolean
+200 application/json.model.pendingFiling.changes.supportedToolChoices?: array | null
+200 application/json.model.pendingFiling.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.pendingFiling.changes.requiresBase64Images?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutput?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutputSchema?: boolean
+200 application/json.model.pendingFiling.changes.reasoning?: boolean
+200 application/json.model.pendingFiling.changes.reasoningMaxTokens?: boolean
+200 application/json.model.pendingFiling.changes.reasoningEfforts?: array | null
+200 application/json.model.pendingFiling.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.pendingFiling.changes.webSearch?: boolean
+200 application/json.model.pendingFiling.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.pendingFiling.changes.maxRpm?: number | null
+200 application/json.model.pendingFiling.changes.maxRpd?: number | null
+200 application/json.model.pendingFiling.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+200 application/json.model.pendingFiling.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+200 application/json.model.pendingFiling.landingFee: number | null
+200 application/json.model.pendingFiling.trafficDiscount: number | null
+200 application/json.model.pendingFiling.note: string | null
+200 application/json.model.pendingFiling.reviewNote: string | null
+200 application/json.model.pendingFiling.createdAt: string
+200 application/json.model.pendingFiling.reviewedAt: string | null
+200 application/json.model.latestPreflight: object | null
+200 application/json.model.latestPreflight.id: string
+200 application/json.model.latestPreflight.status: string {"enum":["queued","running","passed","failed"]}
+200 application/json.model.latestPreflight.checks: array
+200 application/json.model.latestPreflight.checks[]: object
+200 application/json.model.latestPreflight.checks[].id: string
+200 application/json.model.latestPreflight.checks[].label: string
+200 application/json.model.latestPreflight.checks[].status: string {"enum":["queued","running","passed","failed","skipped"]}
+200 application/json.model.latestPreflight.checks[].feedback?: string
+200 application/json.model.latestPreflight.checks[].warning?: string
+200 application/json.model.latestPreflight.checks[].optionalWarnings?: array
+200 application/json.model.latestPreflight.checks[].optionalWarnings?[]: string
+200 application/json.model.latestPreflight.checks[].probes?: array
+200 application/json.model.latestPreflight.checks[].probes?[]: object
+200 application/json.model.latestPreflight.checks[].probes?[].label: string
+200 application/json.model.latestPreflight.checks[].probes?[].status: string {"enum":["passed","failed"]}
+200 application/json.model.latestPreflight.checks[].probes?[].feedback?: string
+200 application/json.model.latestPreflight.checks[].probes?[].inconclusive?: boolean
+200 application/json.model.latestPreflight.summary: string | null
+200 application/json.model.latestPreflight.demotedCapabilities: array | null
+200 application/json.model.latestPreflight.demotedCapabilities[]: string
+200 application/json.model.latestPreflight.createdAt: string
+200 application/json.model.latestPreflight.startedAt: string | null
+200 application/json.model.latestPreflight.completedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'GET /models/{id}/preflights' 1`] = `
+"airside_models_preflights_list (read)
+path id: string
+query limit?: integer {"minimum":1,"maximum":100,"default":50}
+query cursor?: string {"maxLength":500}
+200 application/json: object
+200 application/json.preflights: array
+200 application/json.preflights[]: object
+200 application/json.preflights[].id: string
+200 application/json.preflights[].status: string {"enum":["queued","running","passed","failed"]}
+200 application/json.preflights[].checks: array
+200 application/json.preflights[].checks[]: object
+200 application/json.preflights[].checks[].id: string
+200 application/json.preflights[].checks[].label: string
+200 application/json.preflights[].checks[].status: string {"enum":["queued","running","passed","failed","skipped"]}
+200 application/json.preflights[].checks[].feedback?: string
+200 application/json.preflights[].checks[].warning?: string
+200 application/json.preflights[].checks[].optionalWarnings?: array
+200 application/json.preflights[].checks[].optionalWarnings?[]: string
+200 application/json.preflights[].checks[].probes?: array
+200 application/json.preflights[].checks[].probes?[]: object
+200 application/json.preflights[].checks[].probes?[].label: string
+200 application/json.preflights[].checks[].probes?[].status: string {"enum":["passed","failed"]}
+200 application/json.preflights[].checks[].probes?[].feedback?: string
+200 application/json.preflights[].checks[].probes?[].inconclusive?: boolean
+200 application/json.preflights[].summary: string | null
+200 application/json.preflights[].demotedCapabilities: array | null
+200 application/json.preflights[].demotedCapabilities[]: string
+200 application/json.preflights[].createdAt: string
+200 application/json.preflights[].startedAt: string | null
+200 application/json.preflights[].completedAt: string | null
+200 application/json.preflights[].startedBy: string {"enum":["carrier","llm_gateway"]}
+200 application/json.pagination: object
+200 application/json.pagination.nextCursor: string | null
+200 application/json.pagination.hasMore: boolean
+200 application/json.pagination.limit: integer"
+`;
+
+exports[`the contract of the public Airside API > 'GET /payouts' 1`] = `
+"airside_payouts_list (read)
+query limit?: integer {"minimum":1,"maximum":100,"default":50}
+query cursor?: string {"maxLength":500}
+200 application/json: object
+200 application/json.payouts: array
+200 application/json.payouts[]: object
+200 application/json.payouts[].id: string
+200 application/json.payouts[].providerId: string
+200 application/json.payouts[].providerName: string
+200 application/json.payouts[].periodStart: string
+200 application/json.payouts[].periodEnd: string
+200 application/json.payouts[].requestCount: number
+200 application/json.payouts[].grossAmount: string
+200 application/json.payouts[].gatewayFeeAmount: string
+200 application/json.payouts[].adjustmentAmount: string
+200 application/json.payouts[].adjustmentNote: string | null
+200 application/json.payouts[].payoutAmount: string
+200 application/json.payouts[].status: string {"enum":["draft","approved","paid"]}
+200 application/json.payouts[].computedAt: string
+200 application/json.payouts[].approvedAt: string | null
+200 application/json.payouts[].paidAt: string | null
+200 application/json.pagination: object
+200 application/json.pagination.nextCursor: string | null
+200 application/json.pagination.hasMore: boolean
+200 application/json.pagination.limit: integer"
+`;
+
+exports[`the contract of the public Airside API > 'GET /payouts/{id}' 1`] = `
+"airside_payouts_retrieve (read)
+path id: string
+200 application/json: object
+200 application/json.payout: object
+200 application/json.payout.id: string
+200 application/json.payout.providerId: string
+200 application/json.payout.providerName: string
+200 application/json.payout.periodStart: string
+200 application/json.payout.periodEnd: string
+200 application/json.payout.requestCount: number
+200 application/json.payout.grossAmount: string
+200 application/json.payout.gatewayFeeAmount: string
+200 application/json.payout.adjustmentAmount: string
+200 application/json.payout.adjustmentNote: string | null
+200 application/json.payout.payoutAmount: string
+200 application/json.payout.status: string {"enum":["draft","approved","paid"]}
+200 application/json.payout.computedAt: string
+200 application/json.payout.approvedAt: string | null
+200 application/json.payout.paidAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'GET /payouts/{id}/report' 1`] = `
+"airside_payouts_report (read)
+path id: string
+200 text/csv: string"
+`;
+
+exports[`the contract of the public Airside API > 'GET /preflights/{id}' 1`] = `
+"airside_preflights_retrieve (read)
+path id: string
+200 application/json: object
+200 application/json.preflight: object
+200 application/json.preflight.id: string
+200 application/json.preflight.status: string {"enum":["queued","running","passed","failed"]}
+200 application/json.preflight.checks: array
+200 application/json.preflight.checks[]: object
+200 application/json.preflight.checks[].id: string
+200 application/json.preflight.checks[].label: string
+200 application/json.preflight.checks[].status: string {"enum":["queued","running","passed","failed","skipped"]}
+200 application/json.preflight.checks[].feedback?: string
+200 application/json.preflight.checks[].warning?: string
+200 application/json.preflight.checks[].optionalWarnings?: array
+200 application/json.preflight.checks[].optionalWarnings?[]: string
+200 application/json.preflight.checks[].probes?: array
+200 application/json.preflight.checks[].probes?[]: object
+200 application/json.preflight.checks[].probes?[].label: string
+200 application/json.preflight.checks[].probes?[].status: string {"enum":["passed","failed"]}
+200 application/json.preflight.checks[].probes?[].feedback?: string
+200 application/json.preflight.checks[].probes?[].inconclusive?: boolean
+200 application/json.preflight.summary: string | null
+200 application/json.preflight.demotedCapabilities: array | null
+200 application/json.preflight.demotedCapabilities[]: string
+200 application/json.preflight.createdAt: string
+200 application/json.preflight.startedAt: string | null
+200 application/json.preflight.completedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'GET /providers' 1`] = `
+"airside_providers_list (read)
+200 application/json: object
+200 application/json.providers: array
+200 application/json.providers[]: object
+200 application/json.providers[].id: string
+200 application/json.providers[].name: string
+200 application/json.providers[].kind: string {"enum":["catalogue","custom"]}
+200 application/json.providers[].status: string {"enum":["pending","active","rejected"]}
+200 application/json.providers[].reviewNote: string | null
+200 application/json.providers[].baseUrl: string | null
+200 application/json.providers[].billingMode: string {"enum":["payg","postpaid","payout"]}
+200 application/json.providers[].autoApprovesPrices: boolean
+200 application/json.providers[].autoApprovesApiPrices: boolean
+200 application/json.providers[].profile: object
+200 application/json.providers[].profile.website: string | null
+200 application/json.providers[].profile.privacyPolicyUrl: string | null
+200 application/json.providers[].profile.termsUrl: string | null
+200 application/json.providers[].profile.statusPageUrl: string | null
+200 application/json.providers[].profile.legalEntity: string | null
+200 application/json.providers[].profile.headquarters: string | null
+200 application/json.providers[].profile.apiTraining: boolean | null
+200 application/json.providers[].profile.promptLogging: boolean | null
+200 application/json.providers[].profile.retentionPeriod: string | null
+200 application/json.providers[].profile.gdpr: boolean | null
+200 application/json.providers[].profile.soc2: any {"anyOf":[{"type":"number","enum":[0]},{"type":"number","enum":[1]},{"type":"number","enum":[2]},{"nullable":true}]}
+200 application/json.providers[].profile.iso27001: boolean | null
+200 application/json.providers[].profile.hipaa: boolean | null
+200 application/json.providers[].missingProfileFields: array
+200 application/json.providers[].missingProfileFields[]: string
+200 application/json.providers[].profileUpdatedAt: string | null
+200 application/json.providers[].createdAt: string"
+`;
+
+exports[`the contract of the public Airside API > 'GET /providers/{providerId}' 1`] = `
+"airside_providers_retrieve (read)
+path providerId: string
+200 application/json: object
+200 application/json.provider: object
+200 application/json.provider.id: string
+200 application/json.provider.name: string
+200 application/json.provider.kind: string {"enum":["catalogue","custom"]}
+200 application/json.provider.status: string {"enum":["pending","active","rejected"]}
+200 application/json.provider.reviewNote: string | null
+200 application/json.provider.baseUrl: string | null
+200 application/json.provider.billingMode: string {"enum":["payg","postpaid","payout"]}
+200 application/json.provider.autoApprovesPrices: boolean
+200 application/json.provider.autoApprovesApiPrices: boolean
+200 application/json.provider.profile: object
+200 application/json.provider.profile.website: string | null
+200 application/json.provider.profile.privacyPolicyUrl: string | null
+200 application/json.provider.profile.termsUrl: string | null
+200 application/json.provider.profile.statusPageUrl: string | null
+200 application/json.provider.profile.legalEntity: string | null
+200 application/json.provider.profile.headquarters: string | null
+200 application/json.provider.profile.apiTraining: boolean | null
+200 application/json.provider.profile.promptLogging: boolean | null
+200 application/json.provider.profile.retentionPeriod: string | null
+200 application/json.provider.profile.gdpr: boolean | null
+200 application/json.provider.profile.soc2: any {"anyOf":[{"type":"number","enum":[0]},{"type":"number","enum":[1]},{"type":"number","enum":[2]},{"nullable":true}]}
+200 application/json.provider.profile.iso27001: boolean | null
+200 application/json.provider.profile.hipaa: boolean | null
+200 application/json.provider.missingProfileFields: array
+200 application/json.provider.missingProfileFields[]: string
+200 application/json.provider.profileUpdatedAt: string | null
+200 application/json.provider.createdAt: string"
+`;
+
+exports[`the contract of the public Airside API > 'GET /stats' 1`] = `
+"airside_stats_retrieve (read)
+query providerId?: string
+query window?: string {"enum":["24h","3d","7d","30d","90d"],"default":"30d"}
+200 application/json: object
+200 application/json.window: string {"enum":["24h","3d","7d","30d","90d"]}
+200 application/json.providerIds: array
+200 application/json.providerIds[]: string
+200 application/json.totals: object
+200 application/json.totals.requestCount: integer
+200 application/json.totals.errorCount: integer
+200 application/json.totals.cacheCount: integer
+200 application/json.totals.inputTokens: integer
+200 application/json.totals.outputTokens: integer
+200 application/json.totals.totalTokens: integer
+200 application/json.totals.billedAmount: string
+200 application/json.models: array
+200 application/json.models[]: object
+200 application/json.models[].providerId: string
+200 application/json.models[].modelId: string
+200 application/json.models[].region: string | null
+200 application/json.models[].requestCount: integer
+200 application/json.models[].errorCount: integer
+200 application/json.models[].inputTokens: integer
+200 application/json.models[].outputTokens: integer
+200 application/json.models[].billedAmount: string
+200 application/json.daily: array
+200 application/json.daily[]: object
+200 application/json.daily[].day: string
+200 application/json.daily[].requestCount: integer
+200 application/json.daily[].errorCount: integer
+200 application/json.daily[].outputTokens: integer
+200 application/json.daily[].billedAmount: string"
+`;
+
+exports[`the contract of the public Airside API > 'PATCH /models/{id}' 1`] = `
+"airside_models_update (read_write)
+path id: string
+header idempotency-key?: string {"minLength":1,"maxLength":255}
+body application/json: object {"additionalProperties":false}
+body application/json.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+body application/json.displayName?: string | null {"maxLength":200}
+body application/json.description?: string | null {"maxLength":2000}
+body application/json.family?: string {"minLength":1,"maxLength":100}
+body application/json.contextSize?: integer | null {"minimum":0,"exclusiveMinimum":true,"maximum":2147483647}
+body application/json.maxOutput?: integer | null {"minimum":0,"exclusiveMinimum":true,"maximum":2147483647}
+body application/json.streaming?: boolean
+body application/json.vision?: boolean
+body application/json.audio?: boolean
+body application/json.tools?: boolean
+body application/json.supportedToolChoices?: array | null {"maxItems":4}
+body application/json.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+body application/json.requiresBase64Images?: boolean
+body application/json.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+body application/json.jsonOutput?: boolean
+body application/json.jsonOutputSchema?: boolean
+body application/json.reasoning?: boolean
+body application/json.reasoningMaxTokens?: boolean
+body application/json.webSearch?: boolean
+body application/json.reasoningEfforts?: array | null {"maxItems":7}
+body application/json.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+body application/json.maxRpm?: integer | null {"minimum":0,"exclusiveMinimum":true,"maximum":2147483647}
+body application/json.maxRpd?: integer | null {"minimum":0,"exclusiveMinimum":true,"maximum":2147483647}
+body application/json.rateLimitScope?: string {"enum":["global","per_org"]}
+body application/json.rateLimitMode?: string {"enum":["strict","soft"]}
+200 application/json: object
+200 application/json.model: object
+200 application/json.model.id: string
+200 application/json.model.modelId: string
+200 application/json.model.providerId: string
+200 application/json.model.externalId: string
+200 application/json.model.apiFormat: string {"enum":["provider-native","openai-chat-completions","openai-responses","google-vertex"]}
+200 application/json.model.decisions: boolean
+200 application/json.model.displayName: string | null
+200 application/json.model.description: string | null
+200 application/json.model.quantization: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.family: string | null
+200 application/json.model.contextSize: number | null
+200 application/json.model.maxOutput: number | null
+200 application/json.model.streaming: boolean
+200 application/json.model.vision: boolean
+200 application/json.model.audio: boolean
+200 application/json.model.tools: boolean
+200 application/json.model.supportedToolChoices: array | null
+200 application/json.model.supportedToolChoices[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.requiresBase64Images: boolean
+200 application/json.model.jsonOutput: boolean
+200 application/json.model.jsonOutputSchema: boolean
+200 application/json.model.reasoning: boolean
+200 application/json.model.reasoningMaxTokens: boolean
+200 application/json.model.reasoningEfforts: array | null
+200 application/json.model.reasoningEfforts[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.webSearch: boolean
+200 application/json.model.webSearchFormat: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.maxRpm: number | null
+200 application/json.model.maxRpd: number | null
+200 application/json.model.rateLimitScope: string {"enum":["global","per_org"]}
+200 application/json.model.rateLimitMode: string {"enum":["strict","soft"]}
+200 application/json.model.status: string {"enum":["draft","active","rejected","delisted"]}
+200 application/json.model.pausedAt: string | null
+200 application/json.model.delistedAt: string | null
+200 application/json.model.relistRequestedAt: string | null
+200 application/json.model.relistReviewedAt: string | null
+200 application/json.model.relistReviewNote: string | null
+200 application/json.model.createdAt: string
+200 application/json.model.updatedAt: string
+200 application/json.model.delistReason: string | null {"enum":["removed","claim_revoked","llm_gateway",null]}
+200 application/json.model.imageLimit: object
+200 application/json.model.imageLimit.inForce: number | null
+200 application/json.model.imageLimit.source: string | null {"enum":["catalogue","llm_gateway","carrier",null]}
+200 application/json.model.imageLimit.carrier: number | null
+200 application/json.model.imageLimit.test: object | null
+200 application/json.model.imageLimit.test.value: number
+200 application/json.model.imageLimit.test.status: string {"enum":["pending","verified","failed"]}
+200 application/json.model.imageLimit.test.error: string | null
+200 application/json.model.imageLimit.test.completedAt: string | null
+200 application/json.model.pricing: object | null
+200 application/json.model.pricing.inputPerMillion: string
+200 application/json.model.pricing.outputPerMillion: string
+200 application/json.model.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pricing.perRequest: string | null
+200 application/json.model.pricing.regions: array
+200 application/json.model.pricing.regions[]: object
+200 application/json.model.pricing.regions[].region: string
+200 application/json.model.pricing.regions[].inputPerMillion: string
+200 application/json.model.pricing.regions[].outputPerMillion: string
+200 application/json.model.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling: object | null
+200 application/json.model.pendingFiling.id: string
+200 application/json.model.pendingFiling.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+200 application/json.model.pendingFiling.providerId: string
+200 application/json.model.pendingFiling.listingId: string | null
+200 application/json.model.pendingFiling.modelId: string | null
+200 application/json.model.pendingFiling.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+200 application/json.model.pendingFiling.filedBy: string {"enum":["carrier","llm_gateway"]}
+200 application/json.model.pendingFiling.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+200 application/json.model.pendingFiling.pricing: object | null
+200 application/json.model.pendingFiling.pricing.inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.perRequest: string | null
+200 application/json.model.pendingFiling.pricing.regions: array
+200 application/json.model.pendingFiling.pricing.regions[]: object
+200 application/json.model.pendingFiling.pricing.regions[].region: string
+200 application/json.model.pendingFiling.pricing.regions[].inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling.changes: object | null
+200 application/json.model.pendingFiling.changes.displayName?: string | null
+200 application/json.model.pendingFiling.changes.description?: string | null
+200 application/json.model.pendingFiling.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.pendingFiling.changes.family?: string | null
+200 application/json.model.pendingFiling.changes.contextSize?: number | null
+200 application/json.model.pendingFiling.changes.maxOutput?: number | null
+200 application/json.model.pendingFiling.changes.streaming?: boolean
+200 application/json.model.pendingFiling.changes.vision?: boolean
+200 application/json.model.pendingFiling.changes.audio?: boolean
+200 application/json.model.pendingFiling.changes.tools?: boolean
+200 application/json.model.pendingFiling.changes.supportedToolChoices?: array | null
+200 application/json.model.pendingFiling.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.pendingFiling.changes.requiresBase64Images?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutput?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutputSchema?: boolean
+200 application/json.model.pendingFiling.changes.reasoning?: boolean
+200 application/json.model.pendingFiling.changes.reasoningMaxTokens?: boolean
+200 application/json.model.pendingFiling.changes.reasoningEfforts?: array | null
+200 application/json.model.pendingFiling.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.pendingFiling.changes.webSearch?: boolean
+200 application/json.model.pendingFiling.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.pendingFiling.changes.maxRpm?: number | null
+200 application/json.model.pendingFiling.changes.maxRpd?: number | null
+200 application/json.model.pendingFiling.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+200 application/json.model.pendingFiling.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+200 application/json.model.pendingFiling.landingFee: number | null
+200 application/json.model.pendingFiling.trafficDiscount: number | null
+200 application/json.model.pendingFiling.note: string | null
+200 application/json.model.pendingFiling.reviewNote: string | null
+200 application/json.model.pendingFiling.createdAt: string
+200 application/json.model.pendingFiling.reviewedAt: string | null
+200 application/json.model.latestPreflight: object | null
+200 application/json.model.latestPreflight.id: string
+200 application/json.model.latestPreflight.status: string {"enum":["queued","running","passed","failed"]}
+200 application/json.model.latestPreflight.checks: array
+200 application/json.model.latestPreflight.checks[]: object
+200 application/json.model.latestPreflight.checks[].id: string
+200 application/json.model.latestPreflight.checks[].label: string
+200 application/json.model.latestPreflight.checks[].status: string {"enum":["queued","running","passed","failed","skipped"]}
+200 application/json.model.latestPreflight.checks[].feedback?: string
+200 application/json.model.latestPreflight.checks[].warning?: string
+200 application/json.model.latestPreflight.checks[].optionalWarnings?: array
+200 application/json.model.latestPreflight.checks[].optionalWarnings?[]: string
+200 application/json.model.latestPreflight.checks[].probes?: array
+200 application/json.model.latestPreflight.checks[].probes?[]: object
+200 application/json.model.latestPreflight.checks[].probes?[].label: string
+200 application/json.model.latestPreflight.checks[].probes?[].status: string {"enum":["passed","failed"]}
+200 application/json.model.latestPreflight.checks[].probes?[].feedback?: string
+200 application/json.model.latestPreflight.checks[].probes?[].inconclusive?: boolean
+200 application/json.model.latestPreflight.summary: string | null
+200 application/json.model.latestPreflight.demotedCapabilities: array | null
+200 application/json.model.latestPreflight.demotedCapabilities[]: string
+200 application/json.model.latestPreflight.createdAt: string
+200 application/json.model.latestPreflight.startedAt: string | null
+200 application/json.model.latestPreflight.completedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'POST /models' 1`] = `
+"airside_models_create (read_write)
+header idempotency-key?: string {"minLength":1,"maxLength":255}
+body application/json: object {"additionalProperties":false}
+body application/json.providerId: string
+body application/json.externalId?: string {"minLength":1,"maxLength":200}
+body application/json.apiFormat?: string {"enum":["provider-native","openai-chat-completions","openai-responses","google-vertex"]}
+body application/json.decisions?: boolean
+body application/json.displayName?: string {"maxLength":200}
+body application/json.description?: string {"maxLength":2000}
+body application/json.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+body application/json.family: string {"minLength":1,"maxLength":100}
+body application/json.contextSize?: integer {"minimum":0,"exclusiveMinimum":true,"maximum":2147483647}
+body application/json.maxOutput?: integer {"minimum":0,"exclusiveMinimum":true,"maximum":2147483647}
+body application/json.streaming?: boolean
+body application/json.vision?: boolean
+body application/json.audio?: boolean
+body application/json.tools?: boolean
+body application/json.supportedToolChoices?: array | null {"maxItems":4}
+body application/json.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+body application/json.requiresBase64Images?: boolean
+body application/json.jsonOutput?: boolean
+body application/json.jsonOutputSchema?: boolean
+body application/json.reasoning?: boolean
+body application/json.reasoningMaxTokens?: boolean
+body application/json.reasoningEfforts?: array | null {"maxItems":7}
+body application/json.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+body application/json.webSearch?: boolean
+body application/json.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+body application/json.maxRpm?: integer {"minimum":0,"exclusiveMinimum":true,"maximum":2147483647}
+body application/json.maxRpd?: integer {"minimum":0,"exclusiveMinimum":true,"maximum":2147483647}
+body application/json.rateLimitScope?: string {"enum":["global","per_org"]}
+body application/json.rateLimitMode?: string {"enum":["strict","soft"]}
+body application/json.note?: string {"maxLength":1000}
+body application/json.preflightId: string
+body application/json.modelId: string {"minLength":1,"maxLength":200}
+body application/json.pricing: object {"additionalProperties":false}
+body application/json.pricing.inputPerMillion: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.pricing.outputPerMillion: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.pricing.cachedInputPerMillion?: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.pricing.perRequest?: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.pricing.regions?: array {"maxItems":10}
+body application/json.pricing.regions?[]: object {"additionalProperties":false}
+body application/json.pricing.regions?[].region: string {"pattern":"^[a-z0-9][a-z0-9-]{0,31}$"}
+body application/json.pricing.regions?[].inputPerMillion: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.pricing.regions?[].outputPerMillion: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.pricing.regions?[].cachedInputPerMillion?: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.pricing.regions?[].perRequest?: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+201 application/json: object
+201 application/json.model: object
+201 application/json.model.id: string
+201 application/json.model.modelId: string
+201 application/json.model.providerId: string
+201 application/json.model.externalId: string
+201 application/json.model.apiFormat: string {"enum":["provider-native","openai-chat-completions","openai-responses","google-vertex"]}
+201 application/json.model.decisions: boolean
+201 application/json.model.displayName: string | null
+201 application/json.model.description: string | null
+201 application/json.model.quantization: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+201 application/json.model.family: string | null
+201 application/json.model.contextSize: number | null
+201 application/json.model.maxOutput: number | null
+201 application/json.model.streaming: boolean
+201 application/json.model.vision: boolean
+201 application/json.model.audio: boolean
+201 application/json.model.tools: boolean
+201 application/json.model.supportedToolChoices: array | null
+201 application/json.model.supportedToolChoices[]: string {"enum":["auto","none","required","function"]}
+201 application/json.model.requiresBase64Images: boolean
+201 application/json.model.jsonOutput: boolean
+201 application/json.model.jsonOutputSchema: boolean
+201 application/json.model.reasoning: boolean
+201 application/json.model.reasoningMaxTokens: boolean
+201 application/json.model.reasoningEfforts: array | null
+201 application/json.model.reasoningEfforts[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+201 application/json.model.webSearch: boolean
+201 application/json.model.webSearchFormat: string | null {"enum":["web_search_options","web_search_tool",null]}
+201 application/json.model.maxRpm: number | null
+201 application/json.model.maxRpd: number | null
+201 application/json.model.rateLimitScope: string {"enum":["global","per_org"]}
+201 application/json.model.rateLimitMode: string {"enum":["strict","soft"]}
+201 application/json.model.status: string {"enum":["draft","active","rejected","delisted"]}
+201 application/json.model.pausedAt: string | null
+201 application/json.model.delistedAt: string | null
+201 application/json.model.relistRequestedAt: string | null
+201 application/json.model.relistReviewedAt: string | null
+201 application/json.model.relistReviewNote: string | null
+201 application/json.model.createdAt: string
+201 application/json.model.updatedAt: string
+201 application/json.model.delistReason: string | null {"enum":["removed","claim_revoked","llm_gateway",null]}
+201 application/json.model.imageLimit: object
+201 application/json.model.imageLimit.inForce: number | null
+201 application/json.model.imageLimit.source: string | null {"enum":["catalogue","llm_gateway","carrier",null]}
+201 application/json.model.imageLimit.carrier: number | null
+201 application/json.model.imageLimit.test: object | null
+201 application/json.model.imageLimit.test.value: number
+201 application/json.model.imageLimit.test.status: string {"enum":["pending","verified","failed"]}
+201 application/json.model.imageLimit.test.error: string | null
+201 application/json.model.imageLimit.test.completedAt: string | null
+201 application/json.model.pricing: object | null
+201 application/json.model.pricing.inputPerMillion: string
+201 application/json.model.pricing.outputPerMillion: string
+201 application/json.model.pricing.cachedInputPerMillion: string | null
+201 application/json.model.pricing.perRequest: string | null
+201 application/json.model.pricing.regions: array
+201 application/json.model.pricing.regions[]: object
+201 application/json.model.pricing.regions[].region: string
+201 application/json.model.pricing.regions[].inputPerMillion: string
+201 application/json.model.pricing.regions[].outputPerMillion: string
+201 application/json.model.pricing.regions[].cachedInputPerMillion: string | null
+201 application/json.model.pricing.regions[].perRequest: string | null
+201 application/json.model.pendingFiling: object | null
+201 application/json.model.pendingFiling.id: string
+201 application/json.model.pendingFiling.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+201 application/json.model.pendingFiling.providerId: string
+201 application/json.model.pendingFiling.listingId: string | null
+201 application/json.model.pendingFiling.modelId: string | null
+201 application/json.model.pendingFiling.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+201 application/json.model.pendingFiling.filedBy: string {"enum":["carrier","llm_gateway"]}
+201 application/json.model.pendingFiling.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+201 application/json.model.pendingFiling.pricing: object | null
+201 application/json.model.pendingFiling.pricing.inputPerMillion: string
+201 application/json.model.pendingFiling.pricing.outputPerMillion: string
+201 application/json.model.pendingFiling.pricing.cachedInputPerMillion: string | null
+201 application/json.model.pendingFiling.pricing.perRequest: string | null
+201 application/json.model.pendingFiling.pricing.regions: array
+201 application/json.model.pendingFiling.pricing.regions[]: object
+201 application/json.model.pendingFiling.pricing.regions[].region: string
+201 application/json.model.pendingFiling.pricing.regions[].inputPerMillion: string
+201 application/json.model.pendingFiling.pricing.regions[].outputPerMillion: string
+201 application/json.model.pendingFiling.pricing.regions[].cachedInputPerMillion: string | null
+201 application/json.model.pendingFiling.pricing.regions[].perRequest: string | null
+201 application/json.model.pendingFiling.changes: object | null
+201 application/json.model.pendingFiling.changes.displayName?: string | null
+201 application/json.model.pendingFiling.changes.description?: string | null
+201 application/json.model.pendingFiling.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+201 application/json.model.pendingFiling.changes.family?: string | null
+201 application/json.model.pendingFiling.changes.contextSize?: number | null
+201 application/json.model.pendingFiling.changes.maxOutput?: number | null
+201 application/json.model.pendingFiling.changes.streaming?: boolean
+201 application/json.model.pendingFiling.changes.vision?: boolean
+201 application/json.model.pendingFiling.changes.audio?: boolean
+201 application/json.model.pendingFiling.changes.tools?: boolean
+201 application/json.model.pendingFiling.changes.supportedToolChoices?: array | null
+201 application/json.model.pendingFiling.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+201 application/json.model.pendingFiling.changes.requiresBase64Images?: boolean
+201 application/json.model.pendingFiling.changes.jsonOutput?: boolean
+201 application/json.model.pendingFiling.changes.jsonOutputSchema?: boolean
+201 application/json.model.pendingFiling.changes.reasoning?: boolean
+201 application/json.model.pendingFiling.changes.reasoningMaxTokens?: boolean
+201 application/json.model.pendingFiling.changes.reasoningEfforts?: array | null
+201 application/json.model.pendingFiling.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+201 application/json.model.pendingFiling.changes.webSearch?: boolean
+201 application/json.model.pendingFiling.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+201 application/json.model.pendingFiling.changes.maxRpm?: number | null
+201 application/json.model.pendingFiling.changes.maxRpd?: number | null
+201 application/json.model.pendingFiling.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+201 application/json.model.pendingFiling.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+201 application/json.model.pendingFiling.landingFee: number | null
+201 application/json.model.pendingFiling.trafficDiscount: number | null
+201 application/json.model.pendingFiling.note: string | null
+201 application/json.model.pendingFiling.reviewNote: string | null
+201 application/json.model.pendingFiling.createdAt: string
+201 application/json.model.pendingFiling.reviewedAt: string | null
+201 application/json.model.latestPreflight: object | null
+201 application/json.model.latestPreflight.id: string
+201 application/json.model.latestPreflight.status: string {"enum":["queued","running","passed","failed"]}
+201 application/json.model.latestPreflight.checks: array
+201 application/json.model.latestPreflight.checks[]: object
+201 application/json.model.latestPreflight.checks[].id: string
+201 application/json.model.latestPreflight.checks[].label: string
+201 application/json.model.latestPreflight.checks[].status: string {"enum":["queued","running","passed","failed","skipped"]}
+201 application/json.model.latestPreflight.checks[].feedback?: string
+201 application/json.model.latestPreflight.checks[].warning?: string
+201 application/json.model.latestPreflight.checks[].optionalWarnings?: array
+201 application/json.model.latestPreflight.checks[].optionalWarnings?[]: string
+201 application/json.model.latestPreflight.checks[].probes?: array
+201 application/json.model.latestPreflight.checks[].probes?[]: object
+201 application/json.model.latestPreflight.checks[].probes?[].label: string
+201 application/json.model.latestPreflight.checks[].probes?[].status: string {"enum":["passed","failed"]}
+201 application/json.model.latestPreflight.checks[].probes?[].feedback?: string
+201 application/json.model.latestPreflight.checks[].probes?[].inconclusive?: boolean
+201 application/json.model.latestPreflight.summary: string | null
+201 application/json.model.latestPreflight.demotedCapabilities: array | null
+201 application/json.model.latestPreflight.demotedCapabilities[]: string
+201 application/json.model.latestPreflight.createdAt: string
+201 application/json.model.latestPreflight.startedAt: string | null
+201 application/json.model.latestPreflight.completedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'POST /models/{id}/pause' 1`] = `
+"airside_models_pause (read_write)
+path id: string
+header idempotency-key?: string {"minLength":1,"maxLength":255}
+200 application/json: object
+200 application/json.model: object
+200 application/json.model.id: string
+200 application/json.model.modelId: string
+200 application/json.model.providerId: string
+200 application/json.model.externalId: string
+200 application/json.model.apiFormat: string {"enum":["provider-native","openai-chat-completions","openai-responses","google-vertex"]}
+200 application/json.model.decisions: boolean
+200 application/json.model.displayName: string | null
+200 application/json.model.description: string | null
+200 application/json.model.quantization: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.family: string | null
+200 application/json.model.contextSize: number | null
+200 application/json.model.maxOutput: number | null
+200 application/json.model.streaming: boolean
+200 application/json.model.vision: boolean
+200 application/json.model.audio: boolean
+200 application/json.model.tools: boolean
+200 application/json.model.supportedToolChoices: array | null
+200 application/json.model.supportedToolChoices[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.requiresBase64Images: boolean
+200 application/json.model.jsonOutput: boolean
+200 application/json.model.jsonOutputSchema: boolean
+200 application/json.model.reasoning: boolean
+200 application/json.model.reasoningMaxTokens: boolean
+200 application/json.model.reasoningEfforts: array | null
+200 application/json.model.reasoningEfforts[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.webSearch: boolean
+200 application/json.model.webSearchFormat: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.maxRpm: number | null
+200 application/json.model.maxRpd: number | null
+200 application/json.model.rateLimitScope: string {"enum":["global","per_org"]}
+200 application/json.model.rateLimitMode: string {"enum":["strict","soft"]}
+200 application/json.model.status: string {"enum":["draft","active","rejected","delisted"]}
+200 application/json.model.pausedAt: string | null
+200 application/json.model.delistedAt: string | null
+200 application/json.model.relistRequestedAt: string | null
+200 application/json.model.relistReviewedAt: string | null
+200 application/json.model.relistReviewNote: string | null
+200 application/json.model.createdAt: string
+200 application/json.model.updatedAt: string
+200 application/json.model.delistReason: string | null {"enum":["removed","claim_revoked","llm_gateway",null]}
+200 application/json.model.imageLimit: object
+200 application/json.model.imageLimit.inForce: number | null
+200 application/json.model.imageLimit.source: string | null {"enum":["catalogue","llm_gateway","carrier",null]}
+200 application/json.model.imageLimit.carrier: number | null
+200 application/json.model.imageLimit.test: object | null
+200 application/json.model.imageLimit.test.value: number
+200 application/json.model.imageLimit.test.status: string {"enum":["pending","verified","failed"]}
+200 application/json.model.imageLimit.test.error: string | null
+200 application/json.model.imageLimit.test.completedAt: string | null
+200 application/json.model.pricing: object | null
+200 application/json.model.pricing.inputPerMillion: string
+200 application/json.model.pricing.outputPerMillion: string
+200 application/json.model.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pricing.perRequest: string | null
+200 application/json.model.pricing.regions: array
+200 application/json.model.pricing.regions[]: object
+200 application/json.model.pricing.regions[].region: string
+200 application/json.model.pricing.regions[].inputPerMillion: string
+200 application/json.model.pricing.regions[].outputPerMillion: string
+200 application/json.model.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling: object | null
+200 application/json.model.pendingFiling.id: string
+200 application/json.model.pendingFiling.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+200 application/json.model.pendingFiling.providerId: string
+200 application/json.model.pendingFiling.listingId: string | null
+200 application/json.model.pendingFiling.modelId: string | null
+200 application/json.model.pendingFiling.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+200 application/json.model.pendingFiling.filedBy: string {"enum":["carrier","llm_gateway"]}
+200 application/json.model.pendingFiling.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+200 application/json.model.pendingFiling.pricing: object | null
+200 application/json.model.pendingFiling.pricing.inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.perRequest: string | null
+200 application/json.model.pendingFiling.pricing.regions: array
+200 application/json.model.pendingFiling.pricing.regions[]: object
+200 application/json.model.pendingFiling.pricing.regions[].region: string
+200 application/json.model.pendingFiling.pricing.regions[].inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling.changes: object | null
+200 application/json.model.pendingFiling.changes.displayName?: string | null
+200 application/json.model.pendingFiling.changes.description?: string | null
+200 application/json.model.pendingFiling.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.pendingFiling.changes.family?: string | null
+200 application/json.model.pendingFiling.changes.contextSize?: number | null
+200 application/json.model.pendingFiling.changes.maxOutput?: number | null
+200 application/json.model.pendingFiling.changes.streaming?: boolean
+200 application/json.model.pendingFiling.changes.vision?: boolean
+200 application/json.model.pendingFiling.changes.audio?: boolean
+200 application/json.model.pendingFiling.changes.tools?: boolean
+200 application/json.model.pendingFiling.changes.supportedToolChoices?: array | null
+200 application/json.model.pendingFiling.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.pendingFiling.changes.requiresBase64Images?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutput?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutputSchema?: boolean
+200 application/json.model.pendingFiling.changes.reasoning?: boolean
+200 application/json.model.pendingFiling.changes.reasoningMaxTokens?: boolean
+200 application/json.model.pendingFiling.changes.reasoningEfforts?: array | null
+200 application/json.model.pendingFiling.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.pendingFiling.changes.webSearch?: boolean
+200 application/json.model.pendingFiling.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.pendingFiling.changes.maxRpm?: number | null
+200 application/json.model.pendingFiling.changes.maxRpd?: number | null
+200 application/json.model.pendingFiling.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+200 application/json.model.pendingFiling.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+200 application/json.model.pendingFiling.landingFee: number | null
+200 application/json.model.pendingFiling.trafficDiscount: number | null
+200 application/json.model.pendingFiling.note: string | null
+200 application/json.model.pendingFiling.reviewNote: string | null
+200 application/json.model.pendingFiling.createdAt: string
+200 application/json.model.pendingFiling.reviewedAt: string | null
+200 application/json.model.latestPreflight: object | null
+200 application/json.model.latestPreflight.id: string
+200 application/json.model.latestPreflight.status: string {"enum":["queued","running","passed","failed"]}
+200 application/json.model.latestPreflight.checks: array
+200 application/json.model.latestPreflight.checks[]: object
+200 application/json.model.latestPreflight.checks[].id: string
+200 application/json.model.latestPreflight.checks[].label: string
+200 application/json.model.latestPreflight.checks[].status: string {"enum":["queued","running","passed","failed","skipped"]}
+200 application/json.model.latestPreflight.checks[].feedback?: string
+200 application/json.model.latestPreflight.checks[].warning?: string
+200 application/json.model.latestPreflight.checks[].optionalWarnings?: array
+200 application/json.model.latestPreflight.checks[].optionalWarnings?[]: string
+200 application/json.model.latestPreflight.checks[].probes?: array
+200 application/json.model.latestPreflight.checks[].probes?[]: object
+200 application/json.model.latestPreflight.checks[].probes?[].label: string
+200 application/json.model.latestPreflight.checks[].probes?[].status: string {"enum":["passed","failed"]}
+200 application/json.model.latestPreflight.checks[].probes?[].feedback?: string
+200 application/json.model.latestPreflight.checks[].probes?[].inconclusive?: boolean
+200 application/json.model.latestPreflight.summary: string | null
+200 application/json.model.latestPreflight.demotedCapabilities: array | null
+200 application/json.model.latestPreflight.demotedCapabilities[]: string
+200 application/json.model.latestPreflight.createdAt: string
+200 application/json.model.latestPreflight.startedAt: string | null
+200 application/json.model.latestPreflight.completedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'POST /models/{id}/preflights' 1`] = `
+"airside_models_preflights_create (read_write)
+path id: string
+header idempotency-key?: string {"minLength":1,"maxLength":255}
+body application/json: object {"additionalProperties":false}
+body application/json.proposed?: object {"additionalProperties":false}
+body application/json.proposed?.streaming?: boolean
+body application/json.proposed?.vision?: boolean
+body application/json.proposed?.audio?: boolean
+body application/json.proposed?.tools?: boolean
+body application/json.proposed?.supportedToolChoices?: array | null {"maxItems":4}
+body application/json.proposed?.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+body application/json.proposed?.requiresBase64Images?: boolean
+body application/json.proposed?.jsonOutput?: boolean
+body application/json.proposed?.jsonOutputSchema?: boolean
+body application/json.proposed?.reasoning?: boolean
+body application/json.proposed?.reasoningMaxTokens?: boolean
+body application/json.proposed?.reasoningEfforts?: array | null {"maxItems":7}
+body application/json.proposed?.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+body application/json.proposed?.webSearch?: boolean
+body application/json.proposed?.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+body application/json.proposed?.contextSize?: integer | null {"minimum":0,"exclusiveMinimum":true,"maximum":2147483647}
+body application/json.proposed?.maxOutput?: integer | null {"minimum":0,"exclusiveMinimum":true,"maximum":2147483647}
+202 application/json: object
+202 application/json.preflight: object
+202 application/json.preflight.id: string
+202 application/json.preflight.status: string {"enum":["queued","running","passed","failed"]}
+202 application/json.preflight.checks: array
+202 application/json.preflight.checks[]: object
+202 application/json.preflight.checks[].id: string
+202 application/json.preflight.checks[].label: string
+202 application/json.preflight.checks[].status: string {"enum":["queued","running","passed","failed","skipped"]}
+202 application/json.preflight.checks[].feedback?: string
+202 application/json.preflight.checks[].warning?: string
+202 application/json.preflight.checks[].optionalWarnings?: array
+202 application/json.preflight.checks[].optionalWarnings?[]: string
+202 application/json.preflight.checks[].probes?: array
+202 application/json.preflight.checks[].probes?[]: object
+202 application/json.preflight.checks[].probes?[].label: string
+202 application/json.preflight.checks[].probes?[].status: string {"enum":["passed","failed"]}
+202 application/json.preflight.checks[].probes?[].feedback?: string
+202 application/json.preflight.checks[].probes?[].inconclusive?: boolean
+202 application/json.preflight.summary: string | null
+202 application/json.preflight.demotedCapabilities: array | null
+202 application/json.preflight.demotedCapabilities[]: string
+202 application/json.preflight.createdAt: string
+202 application/json.preflight.startedAt: string | null
+202 application/json.preflight.completedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'POST /models/{id}/price-filings' 1`] = `
+"airside_models_price_filings_create (read_write)
+path id: string
+header idempotency-key?: string {"minLength":1,"maxLength":255}
+body application/json: object {"additionalProperties":false}
+body application/json.inputPerMillion: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.outputPerMillion: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.cachedInputPerMillion?: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.perRequest?: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.regions?: array {"maxItems":10}
+body application/json.regions?[]: object {"additionalProperties":false}
+body application/json.regions?[].region: string {"pattern":"^[a-z0-9][a-z0-9-]{0,31}$"}
+body application/json.regions?[].inputPerMillion: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.regions?[].outputPerMillion: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.regions?[].cachedInputPerMillion?: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.regions?[].perRequest?: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.note?: string {"maxLength":1000}
+201 application/json: object
+201 application/json.filing: object
+201 application/json.filing.id: string
+201 application/json.filing.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+201 application/json.filing.providerId: string
+201 application/json.filing.listingId: string | null
+201 application/json.filing.modelId: string | null
+201 application/json.filing.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+201 application/json.filing.filedBy: string {"enum":["carrier","llm_gateway"]}
+201 application/json.filing.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+201 application/json.filing.pricing: object | null
+201 application/json.filing.pricing.inputPerMillion: string
+201 application/json.filing.pricing.outputPerMillion: string
+201 application/json.filing.pricing.cachedInputPerMillion: string | null
+201 application/json.filing.pricing.perRequest: string | null
+201 application/json.filing.pricing.regions: array
+201 application/json.filing.pricing.regions[]: object
+201 application/json.filing.pricing.regions[].region: string
+201 application/json.filing.pricing.regions[].inputPerMillion: string
+201 application/json.filing.pricing.regions[].outputPerMillion: string
+201 application/json.filing.pricing.regions[].cachedInputPerMillion: string | null
+201 application/json.filing.pricing.regions[].perRequest: string | null
+201 application/json.filing.changes: object | null
+201 application/json.filing.changes.displayName?: string | null
+201 application/json.filing.changes.description?: string | null
+201 application/json.filing.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+201 application/json.filing.changes.family?: string | null
+201 application/json.filing.changes.contextSize?: number | null
+201 application/json.filing.changes.maxOutput?: number | null
+201 application/json.filing.changes.streaming?: boolean
+201 application/json.filing.changes.vision?: boolean
+201 application/json.filing.changes.audio?: boolean
+201 application/json.filing.changes.tools?: boolean
+201 application/json.filing.changes.supportedToolChoices?: array | null
+201 application/json.filing.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+201 application/json.filing.changes.requiresBase64Images?: boolean
+201 application/json.filing.changes.jsonOutput?: boolean
+201 application/json.filing.changes.jsonOutputSchema?: boolean
+201 application/json.filing.changes.reasoning?: boolean
+201 application/json.filing.changes.reasoningMaxTokens?: boolean
+201 application/json.filing.changes.reasoningEfforts?: array | null
+201 application/json.filing.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+201 application/json.filing.changes.webSearch?: boolean
+201 application/json.filing.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+201 application/json.filing.changes.maxRpm?: number | null
+201 application/json.filing.changes.maxRpd?: number | null
+201 application/json.filing.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+201 application/json.filing.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+201 application/json.filing.landingFee: number | null
+201 application/json.filing.trafficDiscount: number | null
+201 application/json.filing.note: string | null
+201 application/json.filing.reviewNote: string | null
+201 application/json.filing.createdAt: string
+201 application/json.filing.reviewedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'POST /models/{id}/relist' 1`] = `
+"airside_models_relist_create (read_write)
+path id: string
+header idempotency-key?: string {"minLength":1,"maxLength":255}
+200 application/json: object
+200 application/json.model: object
+200 application/json.model.id: string
+200 application/json.model.modelId: string
+200 application/json.model.providerId: string
+200 application/json.model.externalId: string
+200 application/json.model.apiFormat: string {"enum":["provider-native","openai-chat-completions","openai-responses","google-vertex"]}
+200 application/json.model.decisions: boolean
+200 application/json.model.displayName: string | null
+200 application/json.model.description: string | null
+200 application/json.model.quantization: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.family: string | null
+200 application/json.model.contextSize: number | null
+200 application/json.model.maxOutput: number | null
+200 application/json.model.streaming: boolean
+200 application/json.model.vision: boolean
+200 application/json.model.audio: boolean
+200 application/json.model.tools: boolean
+200 application/json.model.supportedToolChoices: array | null
+200 application/json.model.supportedToolChoices[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.requiresBase64Images: boolean
+200 application/json.model.jsonOutput: boolean
+200 application/json.model.jsonOutputSchema: boolean
+200 application/json.model.reasoning: boolean
+200 application/json.model.reasoningMaxTokens: boolean
+200 application/json.model.reasoningEfforts: array | null
+200 application/json.model.reasoningEfforts[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.webSearch: boolean
+200 application/json.model.webSearchFormat: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.maxRpm: number | null
+200 application/json.model.maxRpd: number | null
+200 application/json.model.rateLimitScope: string {"enum":["global","per_org"]}
+200 application/json.model.rateLimitMode: string {"enum":["strict","soft"]}
+200 application/json.model.status: string {"enum":["draft","active","rejected","delisted"]}
+200 application/json.model.pausedAt: string | null
+200 application/json.model.delistedAt: string | null
+200 application/json.model.relistRequestedAt: string | null
+200 application/json.model.relistReviewedAt: string | null
+200 application/json.model.relistReviewNote: string | null
+200 application/json.model.createdAt: string
+200 application/json.model.updatedAt: string
+200 application/json.model.delistReason: string | null {"enum":["removed","claim_revoked","llm_gateway",null]}
+200 application/json.model.imageLimit: object
+200 application/json.model.imageLimit.inForce: number | null
+200 application/json.model.imageLimit.source: string | null {"enum":["catalogue","llm_gateway","carrier",null]}
+200 application/json.model.imageLimit.carrier: number | null
+200 application/json.model.imageLimit.test: object | null
+200 application/json.model.imageLimit.test.value: number
+200 application/json.model.imageLimit.test.status: string {"enum":["pending","verified","failed"]}
+200 application/json.model.imageLimit.test.error: string | null
+200 application/json.model.imageLimit.test.completedAt: string | null
+200 application/json.model.pricing: object | null
+200 application/json.model.pricing.inputPerMillion: string
+200 application/json.model.pricing.outputPerMillion: string
+200 application/json.model.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pricing.perRequest: string | null
+200 application/json.model.pricing.regions: array
+200 application/json.model.pricing.regions[]: object
+200 application/json.model.pricing.regions[].region: string
+200 application/json.model.pricing.regions[].inputPerMillion: string
+200 application/json.model.pricing.regions[].outputPerMillion: string
+200 application/json.model.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling: object | null
+200 application/json.model.pendingFiling.id: string
+200 application/json.model.pendingFiling.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+200 application/json.model.pendingFiling.providerId: string
+200 application/json.model.pendingFiling.listingId: string | null
+200 application/json.model.pendingFiling.modelId: string | null
+200 application/json.model.pendingFiling.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+200 application/json.model.pendingFiling.filedBy: string {"enum":["carrier","llm_gateway"]}
+200 application/json.model.pendingFiling.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+200 application/json.model.pendingFiling.pricing: object | null
+200 application/json.model.pendingFiling.pricing.inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.perRequest: string | null
+200 application/json.model.pendingFiling.pricing.regions: array
+200 application/json.model.pendingFiling.pricing.regions[]: object
+200 application/json.model.pendingFiling.pricing.regions[].region: string
+200 application/json.model.pendingFiling.pricing.regions[].inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling.changes: object | null
+200 application/json.model.pendingFiling.changes.displayName?: string | null
+200 application/json.model.pendingFiling.changes.description?: string | null
+200 application/json.model.pendingFiling.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.pendingFiling.changes.family?: string | null
+200 application/json.model.pendingFiling.changes.contextSize?: number | null
+200 application/json.model.pendingFiling.changes.maxOutput?: number | null
+200 application/json.model.pendingFiling.changes.streaming?: boolean
+200 application/json.model.pendingFiling.changes.vision?: boolean
+200 application/json.model.pendingFiling.changes.audio?: boolean
+200 application/json.model.pendingFiling.changes.tools?: boolean
+200 application/json.model.pendingFiling.changes.supportedToolChoices?: array | null
+200 application/json.model.pendingFiling.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.pendingFiling.changes.requiresBase64Images?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutput?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutputSchema?: boolean
+200 application/json.model.pendingFiling.changes.reasoning?: boolean
+200 application/json.model.pendingFiling.changes.reasoningMaxTokens?: boolean
+200 application/json.model.pendingFiling.changes.reasoningEfforts?: array | null
+200 application/json.model.pendingFiling.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.pendingFiling.changes.webSearch?: boolean
+200 application/json.model.pendingFiling.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.pendingFiling.changes.maxRpm?: number | null
+200 application/json.model.pendingFiling.changes.maxRpd?: number | null
+200 application/json.model.pendingFiling.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+200 application/json.model.pendingFiling.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+200 application/json.model.pendingFiling.landingFee: number | null
+200 application/json.model.pendingFiling.trafficDiscount: number | null
+200 application/json.model.pendingFiling.note: string | null
+200 application/json.model.pendingFiling.reviewNote: string | null
+200 application/json.model.pendingFiling.createdAt: string
+200 application/json.model.pendingFiling.reviewedAt: string | null
+200 application/json.model.latestPreflight: object | null
+200 application/json.model.latestPreflight.id: string
+200 application/json.model.latestPreflight.status: string {"enum":["queued","running","passed","failed"]}
+200 application/json.model.latestPreflight.checks: array
+200 application/json.model.latestPreflight.checks[]: object
+200 application/json.model.latestPreflight.checks[].id: string
+200 application/json.model.latestPreflight.checks[].label: string
+200 application/json.model.latestPreflight.checks[].status: string {"enum":["queued","running","passed","failed","skipped"]}
+200 application/json.model.latestPreflight.checks[].feedback?: string
+200 application/json.model.latestPreflight.checks[].warning?: string
+200 application/json.model.latestPreflight.checks[].optionalWarnings?: array
+200 application/json.model.latestPreflight.checks[].optionalWarnings?[]: string
+200 application/json.model.latestPreflight.checks[].probes?: array
+200 application/json.model.latestPreflight.checks[].probes?[]: object
+200 application/json.model.latestPreflight.checks[].probes?[].label: string
+200 application/json.model.latestPreflight.checks[].probes?[].status: string {"enum":["passed","failed"]}
+200 application/json.model.latestPreflight.checks[].probes?[].feedback?: string
+200 application/json.model.latestPreflight.checks[].probes?[].inconclusive?: boolean
+200 application/json.model.latestPreflight.summary: string | null
+200 application/json.model.latestPreflight.demotedCapabilities: array | null
+200 application/json.model.latestPreflight.demotedCapabilities[]: string
+200 application/json.model.latestPreflight.createdAt: string
+200 application/json.model.latestPreflight.startedAt: string | null
+200 application/json.model.latestPreflight.completedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'POST /models/{id}/resume' 1`] = `
+"airside_models_resume (read_write)
+path id: string
+header idempotency-key?: string {"minLength":1,"maxLength":255}
+200 application/json: object
+200 application/json.model: object
+200 application/json.model.id: string
+200 application/json.model.modelId: string
+200 application/json.model.providerId: string
+200 application/json.model.externalId: string
+200 application/json.model.apiFormat: string {"enum":["provider-native","openai-chat-completions","openai-responses","google-vertex"]}
+200 application/json.model.decisions: boolean
+200 application/json.model.displayName: string | null
+200 application/json.model.description: string | null
+200 application/json.model.quantization: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.family: string | null
+200 application/json.model.contextSize: number | null
+200 application/json.model.maxOutput: number | null
+200 application/json.model.streaming: boolean
+200 application/json.model.vision: boolean
+200 application/json.model.audio: boolean
+200 application/json.model.tools: boolean
+200 application/json.model.supportedToolChoices: array | null
+200 application/json.model.supportedToolChoices[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.requiresBase64Images: boolean
+200 application/json.model.jsonOutput: boolean
+200 application/json.model.jsonOutputSchema: boolean
+200 application/json.model.reasoning: boolean
+200 application/json.model.reasoningMaxTokens: boolean
+200 application/json.model.reasoningEfforts: array | null
+200 application/json.model.reasoningEfforts[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.webSearch: boolean
+200 application/json.model.webSearchFormat: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.maxRpm: number | null
+200 application/json.model.maxRpd: number | null
+200 application/json.model.rateLimitScope: string {"enum":["global","per_org"]}
+200 application/json.model.rateLimitMode: string {"enum":["strict","soft"]}
+200 application/json.model.status: string {"enum":["draft","active","rejected","delisted"]}
+200 application/json.model.pausedAt: string | null
+200 application/json.model.delistedAt: string | null
+200 application/json.model.relistRequestedAt: string | null
+200 application/json.model.relistReviewedAt: string | null
+200 application/json.model.relistReviewNote: string | null
+200 application/json.model.createdAt: string
+200 application/json.model.updatedAt: string
+200 application/json.model.delistReason: string | null {"enum":["removed","claim_revoked","llm_gateway",null]}
+200 application/json.model.imageLimit: object
+200 application/json.model.imageLimit.inForce: number | null
+200 application/json.model.imageLimit.source: string | null {"enum":["catalogue","llm_gateway","carrier",null]}
+200 application/json.model.imageLimit.carrier: number | null
+200 application/json.model.imageLimit.test: object | null
+200 application/json.model.imageLimit.test.value: number
+200 application/json.model.imageLimit.test.status: string {"enum":["pending","verified","failed"]}
+200 application/json.model.imageLimit.test.error: string | null
+200 application/json.model.imageLimit.test.completedAt: string | null
+200 application/json.model.pricing: object | null
+200 application/json.model.pricing.inputPerMillion: string
+200 application/json.model.pricing.outputPerMillion: string
+200 application/json.model.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pricing.perRequest: string | null
+200 application/json.model.pricing.regions: array
+200 application/json.model.pricing.regions[]: object
+200 application/json.model.pricing.regions[].region: string
+200 application/json.model.pricing.regions[].inputPerMillion: string
+200 application/json.model.pricing.regions[].outputPerMillion: string
+200 application/json.model.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling: object | null
+200 application/json.model.pendingFiling.id: string
+200 application/json.model.pendingFiling.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+200 application/json.model.pendingFiling.providerId: string
+200 application/json.model.pendingFiling.listingId: string | null
+200 application/json.model.pendingFiling.modelId: string | null
+200 application/json.model.pendingFiling.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+200 application/json.model.pendingFiling.filedBy: string {"enum":["carrier","llm_gateway"]}
+200 application/json.model.pendingFiling.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+200 application/json.model.pendingFiling.pricing: object | null
+200 application/json.model.pendingFiling.pricing.inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.perRequest: string | null
+200 application/json.model.pendingFiling.pricing.regions: array
+200 application/json.model.pendingFiling.pricing.regions[]: object
+200 application/json.model.pendingFiling.pricing.regions[].region: string
+200 application/json.model.pendingFiling.pricing.regions[].inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling.changes: object | null
+200 application/json.model.pendingFiling.changes.displayName?: string | null
+200 application/json.model.pendingFiling.changes.description?: string | null
+200 application/json.model.pendingFiling.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.pendingFiling.changes.family?: string | null
+200 application/json.model.pendingFiling.changes.contextSize?: number | null
+200 application/json.model.pendingFiling.changes.maxOutput?: number | null
+200 application/json.model.pendingFiling.changes.streaming?: boolean
+200 application/json.model.pendingFiling.changes.vision?: boolean
+200 application/json.model.pendingFiling.changes.audio?: boolean
+200 application/json.model.pendingFiling.changes.tools?: boolean
+200 application/json.model.pendingFiling.changes.supportedToolChoices?: array | null
+200 application/json.model.pendingFiling.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.pendingFiling.changes.requiresBase64Images?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutput?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutputSchema?: boolean
+200 application/json.model.pendingFiling.changes.reasoning?: boolean
+200 application/json.model.pendingFiling.changes.reasoningMaxTokens?: boolean
+200 application/json.model.pendingFiling.changes.reasoningEfforts?: array | null
+200 application/json.model.pendingFiling.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.pendingFiling.changes.webSearch?: boolean
+200 application/json.model.pendingFiling.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.pendingFiling.changes.maxRpm?: number | null
+200 application/json.model.pendingFiling.changes.maxRpd?: number | null
+200 application/json.model.pendingFiling.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+200 application/json.model.pendingFiling.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+200 application/json.model.pendingFiling.landingFee: number | null
+200 application/json.model.pendingFiling.trafficDiscount: number | null
+200 application/json.model.pendingFiling.note: string | null
+200 application/json.model.pendingFiling.reviewNote: string | null
+200 application/json.model.pendingFiling.createdAt: string
+200 application/json.model.pendingFiling.reviewedAt: string | null
+200 application/json.model.latestPreflight: object | null
+200 application/json.model.latestPreflight.id: string
+200 application/json.model.latestPreflight.status: string {"enum":["queued","running","passed","failed"]}
+200 application/json.model.latestPreflight.checks: array
+200 application/json.model.latestPreflight.checks[]: object
+200 application/json.model.latestPreflight.checks[].id: string
+200 application/json.model.latestPreflight.checks[].label: string
+200 application/json.model.latestPreflight.checks[].status: string {"enum":["queued","running","passed","failed","skipped"]}
+200 application/json.model.latestPreflight.checks[].feedback?: string
+200 application/json.model.latestPreflight.checks[].warning?: string
+200 application/json.model.latestPreflight.checks[].optionalWarnings?: array
+200 application/json.model.latestPreflight.checks[].optionalWarnings?[]: string
+200 application/json.model.latestPreflight.checks[].probes?: array
+200 application/json.model.latestPreflight.checks[].probes?[]: object
+200 application/json.model.latestPreflight.checks[].probes?[].label: string
+200 application/json.model.latestPreflight.checks[].probes?[].status: string {"enum":["passed","failed"]}
+200 application/json.model.latestPreflight.checks[].probes?[].feedback?: string
+200 application/json.model.latestPreflight.checks[].probes?[].inconclusive?: boolean
+200 application/json.model.latestPreflight.summary: string | null
+200 application/json.model.latestPreflight.demotedCapabilities: array | null
+200 application/json.model.latestPreflight.demotedCapabilities[]: string
+200 application/json.model.latestPreflight.createdAt: string
+200 application/json.model.latestPreflight.startedAt: string | null
+200 application/json.model.latestPreflight.completedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'POST /preflights' 1`] = `
+"airside_preflights_create (read_write)
+header idempotency-key?: string {"minLength":1,"maxLength":255}
+body application/json: object {"additionalProperties":false}
+body application/json.providerId: string
+body application/json.externalId?: string {"minLength":1,"maxLength":200}
+body application/json.apiFormat?: string {"enum":["provider-native","openai-chat-completions","openai-responses","google-vertex"]}
+body application/json.decisions?: boolean
+body application/json.streaming?: boolean
+body application/json.vision?: boolean
+body application/json.audio?: boolean
+body application/json.tools?: boolean
+body application/json.supportedToolChoices?: array | null {"maxItems":4}
+body application/json.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+body application/json.requiresBase64Images?: boolean
+body application/json.jsonOutput?: boolean
+body application/json.jsonOutputSchema?: boolean
+body application/json.reasoning?: boolean
+body application/json.reasoningMaxTokens?: boolean
+body application/json.reasoningEfforts?: array | null {"maxItems":7}
+body application/json.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+body application/json.webSearch?: boolean
+body application/json.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+body application/json.contextSize?: integer | null {"minimum":0,"exclusiveMinimum":true,"maximum":2147483647}
+body application/json.maxOutput?: integer | null {"minimum":0,"exclusiveMinimum":true,"maximum":2147483647}
+body application/json.modelId: string {"minLength":1,"maxLength":200}
+body application/json.pricing: object {"additionalProperties":false}
+body application/json.pricing.inputPerMillion: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.pricing.outputPerMillion: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.pricing.cachedInputPerMillion?: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.pricing.perRequest?: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.pricing.regions?: array {"maxItems":10}
+body application/json.pricing.regions?[]: object {"additionalProperties":false}
+body application/json.pricing.regions?[].region: string {"pattern":"^[a-z0-9][a-z0-9-]{0,31}$"}
+body application/json.pricing.regions?[].inputPerMillion: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.pricing.regions?[].outputPerMillion: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.pricing.regions?[].cachedInputPerMillion?: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+body application/json.pricing.regions?[].perRequest?: string {"maxLength":40,"pattern":"^\\\\d+(\\\\.\\\\d+)?([eE][+-]?\\\\d{1,2})?$"}
+202 application/json: object
+202 application/json.preflight: object
+202 application/json.preflight.id: string
+202 application/json.preflight.status: string {"enum":["queued","running","passed","failed"]}
+202 application/json.preflight.checks: array
+202 application/json.preflight.checks[]: object
+202 application/json.preflight.checks[].id: string
+202 application/json.preflight.checks[].label: string
+202 application/json.preflight.checks[].status: string {"enum":["queued","running","passed","failed","skipped"]}
+202 application/json.preflight.checks[].feedback?: string
+202 application/json.preflight.checks[].warning?: string
+202 application/json.preflight.checks[].optionalWarnings?: array
+202 application/json.preflight.checks[].optionalWarnings?[]: string
+202 application/json.preflight.checks[].probes?: array
+202 application/json.preflight.checks[].probes?[]: object
+202 application/json.preflight.checks[].probes?[].label: string
+202 application/json.preflight.checks[].probes?[].status: string {"enum":["passed","failed"]}
+202 application/json.preflight.checks[].probes?[].feedback?: string
+202 application/json.preflight.checks[].probes?[].inconclusive?: boolean
+202 application/json.preflight.summary: string | null
+202 application/json.preflight.demotedCapabilities: array | null
+202 application/json.preflight.demotedCapabilities[]: string
+202 application/json.preflight.createdAt: string
+202 application/json.preflight.startedAt: string | null
+202 application/json.preflight.completedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'POST /providers/{providerId}/landing-…' 1`] = `
+"airside_landing_fee_filings_create (read_write)
+path providerId: string
+header idempotency-key?: string {"minLength":1,"maxLength":255}
+body application/json: object {"additionalProperties":false}
+body application/json.landingFee: number {"minimum":0.05,"maximum":0.9}
+body application/json.trafficDiscount: number {"minimum":0,"maximum":0.5}
+body application/json.modelId?: string | null {"minLength":1,"maxLength":200}
+201 application/json: object
+201 application/json.filing: object
+201 application/json.filing.id: string
+201 application/json.filing.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+201 application/json.filing.providerId: string
+201 application/json.filing.listingId: string | null
+201 application/json.filing.modelId: string | null
+201 application/json.filing.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+201 application/json.filing.filedBy: string {"enum":["carrier","llm_gateway"]}
+201 application/json.filing.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+201 application/json.filing.pricing: object | null
+201 application/json.filing.pricing.inputPerMillion: string
+201 application/json.filing.pricing.outputPerMillion: string
+201 application/json.filing.pricing.cachedInputPerMillion: string | null
+201 application/json.filing.pricing.perRequest: string | null
+201 application/json.filing.pricing.regions: array
+201 application/json.filing.pricing.regions[]: object
+201 application/json.filing.pricing.regions[].region: string
+201 application/json.filing.pricing.regions[].inputPerMillion: string
+201 application/json.filing.pricing.regions[].outputPerMillion: string
+201 application/json.filing.pricing.regions[].cachedInputPerMillion: string | null
+201 application/json.filing.pricing.regions[].perRequest: string | null
+201 application/json.filing.changes: object | null
+201 application/json.filing.changes.displayName?: string | null
+201 application/json.filing.changes.description?: string | null
+201 application/json.filing.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+201 application/json.filing.changes.family?: string | null
+201 application/json.filing.changes.contextSize?: number | null
+201 application/json.filing.changes.maxOutput?: number | null
+201 application/json.filing.changes.streaming?: boolean
+201 application/json.filing.changes.vision?: boolean
+201 application/json.filing.changes.audio?: boolean
+201 application/json.filing.changes.tools?: boolean
+201 application/json.filing.changes.supportedToolChoices?: array | null
+201 application/json.filing.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+201 application/json.filing.changes.requiresBase64Images?: boolean
+201 application/json.filing.changes.jsonOutput?: boolean
+201 application/json.filing.changes.jsonOutputSchema?: boolean
+201 application/json.filing.changes.reasoning?: boolean
+201 application/json.filing.changes.reasoningMaxTokens?: boolean
+201 application/json.filing.changes.reasoningEfforts?: array | null
+201 application/json.filing.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+201 application/json.filing.changes.webSearch?: boolean
+201 application/json.filing.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+201 application/json.filing.changes.maxRpm?: number | null
+201 application/json.filing.changes.maxRpd?: number | null
+201 application/json.filing.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+201 application/json.filing.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+201 application/json.filing.landingFee: number | null
+201 application/json.filing.trafficDiscount: number | null
+201 application/json.filing.note: string | null
+201 application/json.filing.reviewNote: string | null
+201 application/json.filing.createdAt: string
+201 application/json.filing.reviewedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > 'PUT /models/{id}/image-limit' 1`] = `
+"airside_models_image_limit_update (read_write)
+path id: string
+body application/json: object {"additionalProperties":false}
+body application/json.maxChatInputImages: integer | null {"minimum":0,"exclusiveMinimum":true,"maximum":100}
+200 application/json: object
+200 application/json.model: object
+200 application/json.model.id: string
+200 application/json.model.modelId: string
+200 application/json.model.providerId: string
+200 application/json.model.externalId: string
+200 application/json.model.apiFormat: string {"enum":["provider-native","openai-chat-completions","openai-responses","google-vertex"]}
+200 application/json.model.decisions: boolean
+200 application/json.model.displayName: string | null
+200 application/json.model.description: string | null
+200 application/json.model.quantization: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.family: string | null
+200 application/json.model.contextSize: number | null
+200 application/json.model.maxOutput: number | null
+200 application/json.model.streaming: boolean
+200 application/json.model.vision: boolean
+200 application/json.model.audio: boolean
+200 application/json.model.tools: boolean
+200 application/json.model.supportedToolChoices: array | null
+200 application/json.model.supportedToolChoices[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.requiresBase64Images: boolean
+200 application/json.model.jsonOutput: boolean
+200 application/json.model.jsonOutputSchema: boolean
+200 application/json.model.reasoning: boolean
+200 application/json.model.reasoningMaxTokens: boolean
+200 application/json.model.reasoningEfforts: array | null
+200 application/json.model.reasoningEfforts[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.webSearch: boolean
+200 application/json.model.webSearchFormat: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.maxRpm: number | null
+200 application/json.model.maxRpd: number | null
+200 application/json.model.rateLimitScope: string {"enum":["global","per_org"]}
+200 application/json.model.rateLimitMode: string {"enum":["strict","soft"]}
+200 application/json.model.status: string {"enum":["draft","active","rejected","delisted"]}
+200 application/json.model.pausedAt: string | null
+200 application/json.model.delistedAt: string | null
+200 application/json.model.relistRequestedAt: string | null
+200 application/json.model.relistReviewedAt: string | null
+200 application/json.model.relistReviewNote: string | null
+200 application/json.model.createdAt: string
+200 application/json.model.updatedAt: string
+200 application/json.model.delistReason: string | null {"enum":["removed","claim_revoked","llm_gateway",null]}
+200 application/json.model.imageLimit: object
+200 application/json.model.imageLimit.inForce: number | null
+200 application/json.model.imageLimit.source: string | null {"enum":["catalogue","llm_gateway","carrier",null]}
+200 application/json.model.imageLimit.carrier: number | null
+200 application/json.model.imageLimit.test: object | null
+200 application/json.model.imageLimit.test.value: number
+200 application/json.model.imageLimit.test.status: string {"enum":["pending","verified","failed"]}
+200 application/json.model.imageLimit.test.error: string | null
+200 application/json.model.imageLimit.test.completedAt: string | null
+200 application/json.model.pricing: object | null
+200 application/json.model.pricing.inputPerMillion: string
+200 application/json.model.pricing.outputPerMillion: string
+200 application/json.model.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pricing.perRequest: string | null
+200 application/json.model.pricing.regions: array
+200 application/json.model.pricing.regions[]: object
+200 application/json.model.pricing.regions[].region: string
+200 application/json.model.pricing.regions[].inputPerMillion: string
+200 application/json.model.pricing.regions[].outputPerMillion: string
+200 application/json.model.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling: object | null
+200 application/json.model.pendingFiling.id: string
+200 application/json.model.pendingFiling.type: string {"enum":["new_model","prices","model_details","landing_fee"]}
+200 application/json.model.pendingFiling.providerId: string
+200 application/json.model.pendingFiling.listingId: string | null
+200 application/json.model.pendingFiling.modelId: string | null
+200 application/json.model.pendingFiling.status: string {"enum":["pending","approved","rejected","withdrawn"]}
+200 application/json.model.pendingFiling.filedBy: string {"enum":["carrier","llm_gateway"]}
+200 application/json.model.pendingFiling.statusReason: string {"enum":["review_required","automatic_approval","reviewed","withdrawn"]}
+200 application/json.model.pendingFiling.pricing: object | null
+200 application/json.model.pendingFiling.pricing.inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.perRequest: string | null
+200 application/json.model.pendingFiling.pricing.regions: array
+200 application/json.model.pendingFiling.pricing.regions[]: object
+200 application/json.model.pendingFiling.pricing.regions[].region: string
+200 application/json.model.pendingFiling.pricing.regions[].inputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].outputPerMillion: string
+200 application/json.model.pendingFiling.pricing.regions[].cachedInputPerMillion: string | null
+200 application/json.model.pendingFiling.pricing.regions[].perRequest: string | null
+200 application/json.model.pendingFiling.changes: object | null
+200 application/json.model.pendingFiling.changes.displayName?: string | null
+200 application/json.model.pendingFiling.changes.description?: string | null
+200 application/json.model.pendingFiling.changes.quantization?: string | null {"enum":["int4","int8","fp4","fp6","fp8","fp16","bf16","fp32",null]}
+200 application/json.model.pendingFiling.changes.family?: string | null
+200 application/json.model.pendingFiling.changes.contextSize?: number | null
+200 application/json.model.pendingFiling.changes.maxOutput?: number | null
+200 application/json.model.pendingFiling.changes.streaming?: boolean
+200 application/json.model.pendingFiling.changes.vision?: boolean
+200 application/json.model.pendingFiling.changes.audio?: boolean
+200 application/json.model.pendingFiling.changes.tools?: boolean
+200 application/json.model.pendingFiling.changes.supportedToolChoices?: array | null
+200 application/json.model.pendingFiling.changes.supportedToolChoices?[]: string {"enum":["auto","none","required","function"]}
+200 application/json.model.pendingFiling.changes.requiresBase64Images?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutput?: boolean
+200 application/json.model.pendingFiling.changes.jsonOutputSchema?: boolean
+200 application/json.model.pendingFiling.changes.reasoning?: boolean
+200 application/json.model.pendingFiling.changes.reasoningMaxTokens?: boolean
+200 application/json.model.pendingFiling.changes.reasoningEfforts?: array | null
+200 application/json.model.pendingFiling.changes.reasoningEfforts?[]: string {"enum":["none","minimal","low","medium","high","xhigh","max"]}
+200 application/json.model.pendingFiling.changes.webSearch?: boolean
+200 application/json.model.pendingFiling.changes.webSearchFormat?: string | null {"enum":["web_search_options","web_search_tool",null]}
+200 application/json.model.pendingFiling.changes.maxRpm?: number | null
+200 application/json.model.pendingFiling.changes.maxRpd?: number | null
+200 application/json.model.pendingFiling.changes.rateLimitScope?: string {"enum":["global","per_org"]}
+200 application/json.model.pendingFiling.changes.rateLimitMode?: string {"enum":["strict","soft"]}
+200 application/json.model.pendingFiling.landingFee: number | null
+200 application/json.model.pendingFiling.trafficDiscount: number | null
+200 application/json.model.pendingFiling.note: string | null
+200 application/json.model.pendingFiling.reviewNote: string | null
+200 application/json.model.pendingFiling.createdAt: string
+200 application/json.model.pendingFiling.reviewedAt: string | null
+200 application/json.model.latestPreflight: object | null
+200 application/json.model.latestPreflight.id: string
+200 application/json.model.latestPreflight.status: string {"enum":["queued","running","passed","failed"]}
+200 application/json.model.latestPreflight.checks: array
+200 application/json.model.latestPreflight.checks[]: object
+200 application/json.model.latestPreflight.checks[].id: string
+200 application/json.model.latestPreflight.checks[].label: string
+200 application/json.model.latestPreflight.checks[].status: string {"enum":["queued","running","passed","failed","skipped"]}
+200 application/json.model.latestPreflight.checks[].feedback?: string
+200 application/json.model.latestPreflight.checks[].warning?: string
+200 application/json.model.latestPreflight.checks[].optionalWarnings?: array
+200 application/json.model.latestPreflight.checks[].optionalWarnings?[]: string
+200 application/json.model.latestPreflight.checks[].probes?: array
+200 application/json.model.latestPreflight.checks[].probes?[]: object
+200 application/json.model.latestPreflight.checks[].probes?[].label: string
+200 application/json.model.latestPreflight.checks[].probes?[].status: string {"enum":["passed","failed"]}
+200 application/json.model.latestPreflight.checks[].probes?[].feedback?: string
+200 application/json.model.latestPreflight.checks[].probes?[].inconclusive?: boolean
+200 application/json.model.latestPreflight.summary: string | null
+200 application/json.model.latestPreflight.demotedCapabilities: array | null
+200 application/json.model.latestPreflight.demotedCapabilities[]: string
+200 application/json.model.latestPreflight.createdAt: string
+200 application/json.model.latestPreflight.startedAt: string | null
+200 application/json.model.latestPreflight.completedAt: string | null"
+`;
+
+exports[`the contract of the public Airside API > keeps its reason codes and lists them all in the docs 1`] = `
+{
+  "already_paused": 409,
+  "api_key_expired": 401,
+  "conflict": 409,
+  "filing_pending": 409,
+  "idempotency_in_progress": 409,
+  "idempotency_key_reused": 422,
+  "internal_error": 500,
+  "invalid_api_key": 401,
+  "invalid_request": 400,
+  "key_creator_not_owner": 403,
+  "limit_set_by_catalogue": 409,
+  "model_delisted": 409,
+  "model_exists": 409,
+  "model_in_catalogue": 409,
+  "model_kind_mismatch": 409,
+  "model_not_active": 409,
+  "model_not_allowed": 409,
+  "model_not_delisted": 409,
+  "no_active_provider": 403,
+  "no_approved_prices": 409,
+  "no_change": 400,
+  "no_relist_request": 409,
+  "not_found": 404,
+  "not_paused": 409,
+  "permission_denied": 403,
+  "preflight_mismatch": 409,
+  "preflight_required": 409,
+  "preflight_running": 409,
+  "preflight_used": 409,
+  "provider_credential_missing": 400,
+  "provider_not_active": 403,
+  "rate_limit_exceeded": 429,
+  "read_only_key": 403,
+  "relist_pending": 409,
+  "request_too_large": 413,
+  "temporarily_unavailable": 503,
+}
+`;
+
+exports[`the contract of the public Airside API > offers these operations and no other 1`] = `
+[
+  "DELETE /models/{id}",
+  "DELETE /models/{id}/regions/{region}",
+  "DELETE /models/{id}/relist",
+  "GET /approval-history",
+  "GET /filings",
+  "GET /filings/{id}",
+  "GET /incidents",
+  "GET /incidents/errors",
+  "GET /key",
+  "GET /landing-fees",
+  "GET /models",
+  "GET /models/{id}",
+  "GET /models/{id}/preflights",
+  "GET /payouts",
+  "GET /payouts/{id}",
+  "GET /payouts/{id}/report",
+  "GET /preflights/{id}",
+  "GET /providers",
+  "GET /providers/{providerId}",
+  "GET /stats",
+  "PATCH /models/{id}",
+  "POST /models",
+  "POST /models/{id}/pause",
+  "POST /models/{id}/preflights",
+  "POST /models/{id}/price-filings",
+  "POST /models/{id}/relist",
+  "POST /models/{id}/resume",
+  "POST /preflights",
+  "POST /providers/{providerId}/landing-fee-filings",
+  "PUT /models/{id}/image-limit",
+]
+`;
+
+exports[`the contract of the public Airside API > refuses in one shape 1`] = `
+"400 application/json: object
+400 application/json.error: boolean {"enum":[true]}
+400 application/json.status: integer
+400 application/json.code: string
+400 application/json.message: string
+400 application/json.requestId: string
+401 application/json: object
+401 application/json.error: boolean {"enum":[true]}
+401 application/json.status: integer
+401 application/json.code: string
+401 application/json.message: string
+401 application/json.requestId: string
+403 application/json: object
+403 application/json.error: boolean {"enum":[true]}
+403 application/json.status: integer
+403 application/json.code: string
+403 application/json.message: string
+403 application/json.requestId: string
+404 application/json: object
+404 application/json.error: boolean {"enum":[true]}
+404 application/json.status: integer
+404 application/json.code: string
+404 application/json.message: string
+404 application/json.requestId: string
+409 application/json: object
+409 application/json.error: boolean {"enum":[true]}
+409 application/json.status: integer
+409 application/json.code: string
+409 application/json.message: string
+409 application/json.requestId: string
+429 application/json: object
+429 application/json.error: boolean {"enum":[true]}
+429 application/json.status: integer
+429 application/json.code: string
+429 application/json.message: string
+429 application/json.requestId: string
+503 application/json: object
+503 application/json.error: boolean {"enum":[true]}
+503 application/json.status: integer
+503 application/json.code: string
+503 application/json.message: string
+503 application/json.requestId: string"
+`;

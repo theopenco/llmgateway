@@ -1,5 +1,7 @@
 content/(gateway)/(api)/
+content/(airside)/(api)/
 .content-collections
 .next
 .source
 openapi.json
+airside-openapi.json

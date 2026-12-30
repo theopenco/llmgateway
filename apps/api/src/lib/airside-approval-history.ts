@@ -1,6 +1,7 @@
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { AirsideError } from "@/lib/airside-errors.js";
 import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 
 import { db, sql } from "@llmgateway/db";
@@ -35,19 +36,23 @@ const status = z.enum([
 	"closed",
 ]);
 const dateTime = z.iso.datetime();
+/** Postgres has no year zero and takes no endless fractions. */
+const queryTime = dateTime
+	.max(40)
+	.refine((value) => !value.startsWith("0000"), "Invalid year");
 const decisionMode = z.enum(["manual", "automatic", "withdrawn"]);
 const values = z.record(z.string(), z.unknown()).nullable();
 
 export const approvalHistoryQuery = z.object({
 	type: approvalHistoryType.optional(),
 	status: status.optional(),
-	from: dateTime.optional(),
-	to: dateTime.optional(),
+	from: queryTime.optional(),
+	to: queryTime.optional(),
 	limit: z.coerce.number().int().min(1).max(100).optional(),
 	cursor: z.string().max(512).optional(),
 });
 
-const approvalHistoryItem = z.object({
+export const approvalHistoryItem = z.object({
 	id: z.string(),
 	type: approvalHistoryType,
 	status,
@@ -55,8 +60,11 @@ const approvalHistoryItem = z.object({
 	modelName: z.string().nullable(),
 	requestedAt: dateTime.nullable(),
 	requestedBy: z.string().nullable(),
+	// The name of the Airside API key it was filed with.
+	requestedApiKey: z.string().nullable(),
 	decidedAt: dateTime.nullable(),
 	decidedBy: z.string().nullable(),
+	decidedApiKey: z.string().nullable(),
 	decisionMode: decisionMode.nullable(),
 	oldValue: values,
 	newValue: values,
@@ -71,7 +79,7 @@ export const approvalHistoryPage = z.object({
 });
 
 type Item = z.infer<typeof approvalHistoryItem>;
-type HistoryRow = Omit<Item, "requestedBy" | "decidedBy"> & {
+type HistoryRow = Omit<Item, "requestedBy" | "decidedBy" | "decidedApiKey"> & {
 	requestedName: string | null;
 	requestedEmail: string | null;
 	platformRequest: boolean;
@@ -79,10 +87,11 @@ type HistoryRow = Omit<Item, "requestedBy" | "decidedBy"> & {
 	withdrawnName: string | null;
 	withdrawnEmail: string | null;
 	platformWithdrawal: boolean;
+	withdrawnApiKey: string | null;
 	sortAt: string;
 };
 
-const cursorSchema = z.tuple([dateTime, z.string().min(1).max(200)]);
+const cursorSchema = z.tuple([queryTime, z.string().regex(/^[\w:.-]{1,200}$/)]);
 
 function parseCursor(cursor: string) {
 	try {
@@ -108,9 +117,11 @@ export async function listAirsideApprovalHistory(
 	}: z.infer<typeof approvalHistoryQuery> = {},
 ): Promise<z.infer<typeof approvalHistoryPage>> {
 	if (from && to && Date.parse(from) >= Date.parse(to)) {
-		throw new HTTPException(400, {
-			message: "The filing period must end after it starts.",
-		});
+		throw new AirsideError(
+			"invalid_request",
+			"`to` must be later than `from`.",
+			"The filing period must end after it starts.",
+		);
 	}
 	const after = cursor ? parseCursor(cursor) : null;
 	const [result, coverage] = await Promise.all([
@@ -124,7 +135,7 @@ export async function listAirsideApprovalHistory(
 				LEFT JOIN (${staleApprovalHistory(providerCompanyId)}) stale ON stale.id = h.id
 				WHERE h.provider_company_id = ${providerCompanyId}
 			), history (id, type, status, provider_id, model_name, requested_at, requested_by,
-				platform_request, decided_at, decision_mode, old_value, new_value, note, sort_at, withdrawn_by, platform_withdrawal, request_note, from_models_endpoint) AS (
+				platform_request, decided_at, decision_mode, old_value, new_value, note, sort_at, withdrawn_by, platform_withdrawal, request_note, from_models_endpoint, requested_key, withdrawn_key) AS (
 				SELECT CASE WHEN type = 'claim' THEN 'claim:' || subject_id
 						WHEN split_part(id, ':', 1) IN ('price', 'relist', 'delist', 'key', 'branding') THEN id
 						ELSE 'history:' || id END,
@@ -133,7 +144,7 @@ export async function listAirsideApprovalHistory(
 					coalesce(requested_at,
 						CASE WHEN id LIKE 'branding:%' THEN (SELECT created_at FROM provider_claim
 							WHERE provider_claim.id = added.subject_id AND provider_claim.provider_company_id = added.provider_company_id) END,
-						decided_at, created_at), withdrawn_by, withdrawn_by_platform, request_note, false FROM added
+						decided_at, created_at), withdrawn_by, withdrawn_by_platform, request_note, false, requested_via_api_key_id, withdrawn_via_api_key_id FROM added
 				UNION ALL
 				SELECT 'price:' || p.id,
 					CASE p.kind WHEN 'initial' THEN 'listing' WHEN 'metadata' THEN 'metadata' ELSE 'price' END,
@@ -150,7 +161,8 @@ export async function listAirsideApprovalHistory(
 					CASE WHEN p.status = 'rejected' AND (p.carrier_withdrawal IS NOT NULL OR (p.review_note = 'Model delisted' AND p.reviewed_by IS NULL)) THEN NULL ELSE p.review_note END,
 					p.created_at, p.carrier_withdrawal->>'userId', coalesce((p.carrier_withdrawal->>'platform')::boolean, false), p.note,
 					coalesce(p.from_models_endpoint, p.auto_approved AND p.requested_by IS NULL AND p.requested_by_platform IS NULL
-						AND p.note = ${"Price published on the carrier's /v1/models."}, false)
+						AND p.note = ${"Price published on the carrier's /v1/models."}, false),
+					p.requested_via_api_key_id, p.carrier_withdrawal->>'apiKeyId'
 				FROM provider_price_filing p
 				JOIN provider_draft_model m ON m.id = p.draft_model_id AND m.provider_company_id = p.provider_company_id
 				WHERE p.provider_company_id = ${providerCompanyId}
@@ -165,7 +177,8 @@ export async function listAirsideApprovalHistory(
 						THEN jsonb_strip_nulls(jsonb_build_object('landingFee', previous_margin_percent::text, 'trafficDiscount', previous_discount_percent::text)) END,
 					jsonb_build_object('landingFee', margin_percent::text, 'trafficDiscount', discount_percent::text, 'clearsOverride', clears_override),
 					CASE WHEN status = 'rejected' AND (carrier_withdrawal IS NOT NULL OR (review_note = 'Model delisted' AND reviewed_by IS NULL)) THEN NULL ELSE review_note END,
-					created_at, carrier_withdrawal->>'userId', coalesce((carrier_withdrawal->>'platform')::boolean, false), NULL, false
+					created_at, carrier_withdrawal->>'userId', coalesce((carrier_withdrawal->>'platform')::boolean, false), NULL, false,
+					requested_via_api_key_id, carrier_withdrawal->>'apiKeyId'
 				FROM provider_routing_filing WHERE provider_company_id = ${providerCompanyId}
 				UNION ALL
 				SELECT 'claim:' || id, 'claim',
@@ -175,33 +188,33 @@ export async function listAirsideApprovalHistory(
 					CASE WHEN status <> 'revoked' THEN reviewed_at END,
 					CASE WHEN status <> 'pending' THEN 'manual' END,
 					NULL, jsonb_build_object('registration', kind, 'status', 'active'),
-					CASE WHEN status <> 'revoked' THEN review_note END, created_at, NULL, false, NULL, false
+					CASE WHEN status <> 'revoked' THEN review_note END, created_at, NULL, false, NULL, false, NULL, NULL
 				FROM provider_claim
 				WHERE provider_company_id = ${providerCompanyId}
 					AND NOT EXISTS (SELECT 1 FROM added a WHERE a.type = 'claim' AND a.subject_id = provider_claim.id)
 				UNION ALL
 				SELECT 'claim-revoked:' || c.id, 'claim_revocation', 'revoked', c.provider_id, NULL, NULL, NULL, true,
 					c.revoked_at, 'manual', jsonb_build_object('status', 'active'), jsonb_build_object('status', 'revoked'),
-					NULL, c.revoked_at, NULL, false, NULL, false
+					NULL, c.revoked_at, NULL, false, NULL, false, NULL, NULL
 				FROM provider_claim c WHERE c.provider_company_id = ${providerCompanyId} AND c.revoked_at IS NOT NULL
 					AND NOT EXISTS (SELECT 1 FROM added a WHERE a.type = 'claim_revocation' AND a.subject_id = c.id)
 				UNION ALL
 				SELECT 'certificate:' || cert.id, 'certification', 'approved', cert.provider_id, NULL, NULL, NULL, true,
 					cert.issued_at, 'manual', NULL, jsonb_build_object('certificate', cert.certificate_number,
-						'expiresAt', to_char(cert.expires_at, ${utc})), NULL, cert.issued_at, NULL, false, NULL, false
+						'expiresAt', to_char(cert.expires_at, ${utc})), NULL, cert.issued_at, NULL, false, NULL, false, NULL, NULL
 				FROM provider_certification cert JOIN provider_claim c ON c.id = cert.provider_claim_id
 				WHERE c.provider_company_id = ${providerCompanyId}
 				UNION ALL
 				SELECT 'certificate-revoked:' || cert.id, 'certification', 'revoked', cert.provider_id, NULL, NULL, NULL, true,
 					cert.revoked_at, 'manual', jsonb_build_object('certificate', cert.certificate_number),
-					jsonb_build_object('status', 'revoked'), NULL, cert.revoked_at, NULL, false, NULL, false
+					jsonb_build_object('status', 'revoked'), NULL, cert.revoked_at, NULL, false, NULL, false, NULL, NULL
 				FROM provider_certification cert JOIN provider_claim c ON c.id = cert.provider_claim_id
 				WHERE c.provider_company_id = ${providerCompanyId} AND cert.revoked_at IS NOT NULL
 				UNION ALL
 				SELECT 'delist:' || m.id || ':' || floor(extract(epoch FROM m.delisted_at) * 1000)::bigint, 'delisting', 'approved', m.provider_id, m.model_name,
 					NULL, NULL, m.delist_reason IS DISTINCT FROM 'removed', m.delisted_at,
 					CASE WHEN m.delist_reason = 'removed' THEN 'automatic' ELSE 'manual' END,
-					NULL, jsonb_build_object('status', 'delisted'), NULL, m.delisted_at, NULL, false, NULL, false
+					NULL, jsonb_build_object('status', 'delisted'), NULL, m.delisted_at, NULL, false, NULL, false, NULL, NULL
 				FROM provider_draft_model m WHERE m.provider_company_id = ${providerCompanyId} AND m.delisted_at IS NOT NULL
 					AND NOT EXISTS (SELECT 1 FROM added a WHERE a.type = 'delisting' AND a.subject_id = m.id AND date_trunc('milliseconds', a.decided_at) = date_trunc('milliseconds', m.delisted_at))
 				UNION ALL
@@ -209,7 +222,7 @@ export async function listAirsideApprovalHistory(
 					m.provider_id, m.model_name, m.relist_requested_at, NULL, false, m.relist_reviewed_at,
 					CASE WHEN m.relist_requested_at IS NULL THEN 'manual' END,
 					jsonb_build_object('status', 'delisted'), jsonb_build_object('status', 'active'), m.relist_review_note,
-					coalesce(m.relist_requested_at, m.relist_reviewed_at), NULL, false, NULL, false
+					coalesce(m.relist_requested_at, m.relist_reviewed_at), NULL, false, NULL, false, NULL, NULL
 				FROM provider_draft_model m WHERE m.provider_company_id = ${providerCompanyId}
 					AND (m.relist_requested_at IS NOT NULL OR m.relist_reviewed_at IS NOT NULL)
 					AND NOT EXISTS (SELECT 1 FROM added a WHERE a.type = 'relisting' AND a.subject_id = m.id
@@ -219,13 +232,13 @@ export async function listAirsideApprovalHistory(
 				SELECT ${pendingLegacyBrandingId}, 'branding', 'pending', c.provider_id, NULL, NULL, NULL, false, NULL, NULL,
 					NULL, jsonb_strip_nulls(jsonb_build_object('name', c.pending_branding->>'name',
 						'logo', CASE WHEN c.pending_branding ? 'logoUrl' THEN 'Changed' END,
-						'icon', CASE WHEN c.pending_branding ? 'iconUrl' THEN 'Changed' END)), NULL, c.created_at, NULL, false, NULL, false
+						'icon', CASE WHEN c.pending_branding ? 'iconUrl' THEN 'Changed' END)), NULL, c.created_at, NULL, false, NULL, false, NULL, NULL
 				FROM provider_claim c WHERE c.provider_company_id = ${providerCompanyId} AND c.pending_branding IS NOT NULL
 					AND NOT EXISTS (SELECT 1 FROM added a WHERE a.type = 'branding' AND a.subject_id = c.id AND a.outcome = 'pending')
 				UNION ALL
 				SELECT 'key:' || k.id, 'provider_key', 'pending', c.provider_id, NULL, k.created_at, NULL, false, NULL, NULL,
 					jsonb_build_object('key', CASE WHEN c.provider_key_id IS NULL THEN 'Not configured' ELSE 'Configured' END),
-					jsonb_build_object('key', 'New credential'), NULL, k.created_at, NULL, false, NULL, false
+					jsonb_build_object('key', 'New credential'), NULL, k.created_at, NULL, false, NULL, false, NULL, NULL
 				FROM provider_claim c JOIN provider_key k ON k.id = c.pending_provider_key_id
 				WHERE c.provider_company_id = ${providerCompanyId}
 					AND NOT EXISTS (SELECT 1 FROM added a WHERE a.type = 'provider_key' AND a.subject_id = k.id AND a.outcome = 'pending')
@@ -235,8 +248,11 @@ export async function listAirsideApprovalHistory(
 				h.platform_request AS "platformRequest", to_char(h.decided_at, ${utc}) AS "decidedAt", h.decision_mode AS "decisionMode",
 				h.old_value AS "oldValue", h.new_value AS "newValue", h.note, h.request_note AS "requestNote",
 				h.from_models_endpoint AS "fromModelsEndpoint", to_char(date_trunc('milliseconds', h.sort_at), ${utc}) AS "sortAt",
-				h.platform_withdrawal AS "platformWithdrawal", w.name AS "withdrawnName", w.email AS "withdrawnEmail"
+				h.platform_withdrawal AS "platformWithdrawal", w.name AS "withdrawnName", w.email AS "withdrawnEmail",
+				rk.name AS "requestedApiKey", wk.name AS "withdrawnApiKey"
 			FROM history h LEFT JOIN "user" u ON u.id = h.requested_by LEFT JOIN "user" w ON w.id = h.withdrawn_by
+				LEFT JOIN provider_company_api_key rk ON rk.id = h.requested_key AND rk.provider_company_id = ${providerCompanyId}
+				LEFT JOIN provider_company_api_key wk ON wk.id = h.withdrawn_key AND wk.provider_company_id = ${providerCompanyId}
 			WHERE true
 				${type ? sql`AND h.type = ${type}` : sql``}
 				${status ? sql`AND h.status = ${status}` : sql``}
@@ -266,6 +282,7 @@ export async function listAirsideApprovalHistory(
 				withdrawnName,
 				withdrawnEmail,
 				platformWithdrawal,
+				withdrawnApiKey,
 				sortAt: _sortAt,
 				...item
 			}) => ({
@@ -279,6 +296,8 @@ export async function listAirsideApprovalHistory(
 						: item.decisionMode === "withdrawn"
 							? displayActor(withdrawnName, withdrawnEmail, platformWithdrawal)
 							: null,
+				decidedApiKey:
+					item.decisionMode === "withdrawn" ? withdrawnApiKey : null,
 			}),
 		),
 		nextCursor:

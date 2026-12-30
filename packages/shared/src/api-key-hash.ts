@@ -14,6 +14,9 @@ export const GATEWAY_API_KEY_PREFIX_DEV = "llmgdev_";
 export const MASTER_KEY_PREFIX_PROD = "llmgmk_";
 export const MASTER_KEY_PREFIX_DEV = "llmgmkdev_";
 
+export const AIRSIDE_API_KEY_PREFIX_PROD = "llmgair_";
+export const AIRSIDE_API_KEY_PREFIX_DEV = "llmgairdev_";
+
 /**
  * Returns the gateway secret keyring, newest first.
  *
@@ -23,13 +26,13 @@ export const MASTER_KEY_PREFIX_DEV = "llmgmkdev_";
  * so ciphertexts written under a previous secret stay decryptable during a
  * rotation (rotate by prepending the new secret, keep the old one until all
  * provider-key and Airside bank account ciphertexts are re-encrypted, every API
- * key, master key and SCIM token hashed with it is rolled, and every flagged
- * payload it encrypted has expired — up to a year after an NCMEC report — then
- * drop it).
+ * key, master key, Airside API key and SCIM token hashed with it is rolled, and
+ * every flagged payload it encrypted has expired — up to a year after an NCMEC
+ * report — then drop it).
  *
- * Gateway API-key, master-key, and SCIM authentication check every keyring
- * entry. Only log.usedApiKeyHash uses the current secret alone; historical log
- * fingerprints are not used for authentication.
+ * Gateway API-key, master-key, Airside API-key and SCIM authentication check
+ * every keyring entry. Only log.usedApiKeyHash uses the current secret alone;
+ * historical log fingerprints are not used for authentication.
  *
  * The keyring also hashes the mailboxes and directory ids of removed members
  * (getMailboxHashes, getExternalIdHashes). These hashes cannot be renewed: once
@@ -114,6 +117,12 @@ export function getMasterKeyPrefix(): string {
 	return process.env.NODE_ENV === "development"
 		? MASTER_KEY_PREFIX_DEV
 		: MASTER_KEY_PREFIX_PROD;
+}
+
+export function getAirsideApiKeyPrefix(): string {
+	return process.env.NODE_ENV === "development"
+		? AIRSIDE_API_KEY_PREFIX_DEV
+		: AIRSIDE_API_KEY_PREFIX_PROD;
 }
 
 export function getGatewayApiKeyPrefix(): string {

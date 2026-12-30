@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 
-import { and, eq, tables, sql } from "@llmgateway/db";
+import { and, db, desc, eq, tables, sql } from "@llmgateway/db";
 import { getProviderDefinition } from "@llmgateway/models";
 
 import {
@@ -31,9 +31,19 @@ interface Outcome {
 	decisionMode: "manual" | "automatic" | "withdrawn";
 	note?: string | null;
 	withdrawnBy?: string;
+	withdrawnViaApiKeyId?: string | null;
 }
 
-export async function platformActor(tx: HistoryWrite, id?: string | null) {
+/** Whoever files or takes back something: a member, maybe through an API key. */
+export interface AirsideRequester {
+	userId: string;
+	apiKeyId?: string | null;
+}
+
+export async function platformActor(
+	tx: Pick<HistoryWrite, "select">,
+	id?: string | null,
+) {
 	if (!id) {
 		return false;
 	}
@@ -44,6 +54,18 @@ export async function platformActor(tx: HistoryWrite, id?: string | null) {
 		.limit(1)
 		.$withCache(false);
 	return Boolean(actor && isAdminAllowlistedEmail(actor.email));
+}
+
+/** The requester columns every filing carries. */
+export async function requesterFields(
+	tx: Pick<HistoryWrite, "select">,
+	{ userId, apiKeyId = null }: AirsideRequester,
+) {
+	return {
+		requestedBy: userId,
+		requestedByPlatform: await platformActor(tx, userId),
+		requestedViaApiKeyId: apiKeyId,
+	};
 }
 
 export async function recordApproval(
@@ -155,6 +177,7 @@ export async function recordAdminChange(
 	subject: Subject,
 	oldValue: Snapshot,
 	newValue: Snapshot,
+	decidedByUserId: string | null = null,
 ) {
 	const changes = Object.keys(newValue).filter(
 		(key) => JSON.stringify(oldValue[key]) !== JSON.stringify(newValue[key]),
@@ -167,6 +190,7 @@ export async function recordAdminChange(
 		status: "approved",
 		requestedByPlatform: true,
 		decidedAt: new Date(),
+		decidedByUserId,
 		decisionMode: "manual",
 		oldValue: Object.fromEntries(changes.map((key) => [key, oldValue[key]])),
 		newValue: Object.fromEntries(changes.map((key) => [key, newValue[key]])),
@@ -286,7 +310,7 @@ export async function archivePriceFiling(
 		"providerId" | "modelName"
 	>,
 	filing: typeof tables.providerPriceFiling.$inferSelect,
-	withdrawnBy: string,
+	requester: AirsideRequester,
 ) {
 	const withdrawing = filing.status === "pending";
 	await recordApproval(tx, {
@@ -295,6 +319,7 @@ export async function archivePriceFiling(
 		providerId: model.providerId,
 		modelName: model.modelName,
 		subjectId: filing.id,
+		listingId: filing.draftModelId,
 		type:
 			filing.kind === "initial"
 				? "listing"
@@ -306,7 +331,9 @@ export async function archivePriceFiling(
 		requestedBy:
 			filing.requestedByPlatform === false ? filing.requestedBy : null,
 		requestedByPlatform: filing.requestedByPlatform ?? false,
-		withdrawnBy: withdrawing ? withdrawnBy : null,
+		requestedViaApiKeyId: filing.requestedViaApiKeyId,
+		withdrawnBy: withdrawing ? requester.userId : null,
+		withdrawnViaApiKeyId: withdrawing ? requester.apiKeyId : null,
 		decidedAt: withdrawing ? new Date() : filing.reviewedAt,
 		decisionMode: withdrawing
 			? "withdrawn"
@@ -416,15 +443,21 @@ export async function recordBrandingRequest(
 export async function recordRelistRequest(
 	tx: CatalogueTransaction,
 	model: typeof tables.providerDraftModel.$inferSelect,
+	requester: AirsideRequester,
 ) {
 	const { subject, prior } = relistHistory(model);
-	await recordApproval(tx, { ...subject, ...prior, status: "pending" });
+	await recordApproval(tx, {
+		...subject,
+		...prior,
+		...(await requesterFields(tx, requester)),
+		status: "pending",
+	});
 }
 
 export async function archiveListingFilings(
 	tx: CatalogueTransaction,
 	model: typeof tables.providerDraftModel.$inferSelect,
-	withdrawnBy: string,
+	requester: AirsideRequester,
 ) {
 	const filings = await tx
 		.select()
@@ -433,7 +466,7 @@ export async function archiveListingFilings(
 		.for("update")
 		.$withCache(false);
 	for (const filing of filings) {
-		await archivePriceFiling(tx, model, filing, withdrawnBy);
+		await archivePriceFiling(tx, model, filing, requester);
 	}
 }
 
@@ -452,4 +485,29 @@ export async function syncInitialFilingMetadata(
 				eq(filing.status, "pending"),
 			),
 		);
+}
+
+/** Who of us last changed whether a carrier's fares skip review. Admins only. */
+export async function latestApprovalChange(
+	providerCompanyId: string,
+	claimId: string,
+) {
+	const t = tables.providerApprovalHistory;
+	const [row] = await db
+		.select({ email: tables.user.email, createdAt: t.createdAt })
+		.from(t)
+		.leftJoin(tables.user, eq(tables.user.id, t.decidedByUserId))
+		.where(
+			and(
+				eq(t.providerCompanyId, providerCompanyId),
+				eq(t.type, "carrier_settings"),
+				eq(t.subjectId, claimId),
+				sql`${t.newValue} ?| array['automaticFareApproval', 'automaticApiFareApproval']`,
+			),
+		)
+		.orderBy(desc(t.createdAt))
+		.limit(1);
+	return row
+		? { email: row.email, changedAt: row.createdAt.toISOString() }
+		: null;
 }

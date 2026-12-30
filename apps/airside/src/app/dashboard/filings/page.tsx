@@ -125,6 +125,14 @@ function Values({
 	);
 }
 
+function ApiKeyName({ name }: { name: string | null }) {
+	return name ? (
+		<span className="text-muted-foreground block text-xs [overflow-wrap:anywhere]">
+			With the API key “{name}”
+		</span>
+	) : null;
+}
+
 function HistoryEntry({ filing }: { filing: Filing }) {
 	const { label, variant } = STATUSES[filing.status];
 	return (
@@ -160,6 +168,7 @@ function HistoryEntry({ filing }: { filing: Filing }) {
 								{filing.requestedBy}
 							</span>
 						)}
+						<ApiKeyName name={filing.requestedApiKey} />
 					</dd>
 				</div>
 				<div>
@@ -175,6 +184,7 @@ function HistoryEntry({ filing }: { filing: Filing }) {
 						{filing.decidedBy && (
 							<span className="block">{filing.decidedBy}</span>
 						)}
+						<ApiKeyName name={filing.decidedApiKey} />
 					</dd>
 				</div>
 			</dl>
@@ -265,6 +275,7 @@ function CompanyHistory({ companyId }: { companyId: string }) {
 					"Model",
 					"Requested at (UTC)",
 					"Requested by",
+					"Requested with API key",
 					"Request note",
 					"Previous value (JSON)",
 					"Requested or applied value (JSON)",
@@ -272,6 +283,7 @@ function CompanyHistory({ companyId }: { companyId: string }) {
 					"Decision mode",
 					"Decided at (UTC)",
 					"Decided by",
+					"Decided with API key",
 					"Decision note",
 				]),
 			];
@@ -299,6 +311,7 @@ function CompanyHistory({ companyId }: { companyId: string }) {
 							item.modelName,
 							item.requestedAt,
 							item.requestedBy,
+							item.requestedApiKey,
 							item.requestNote,
 							item.oldValue ? JSON.stringify(item.oldValue) : null,
 							item.newValue ? JSON.stringify(item.newValue) : null,
@@ -306,6 +319,7 @@ function CompanyHistory({ companyId }: { companyId: string }) {
 							item.decisionMode,
 							item.decidedAt,
 							item.decidedBy,
+							item.decidedApiKey,
 							item.note,
 						]),
 					);

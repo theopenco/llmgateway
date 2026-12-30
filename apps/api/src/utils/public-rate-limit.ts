@@ -14,7 +14,7 @@ local count = redis.call('incr', KEYS[1])
 if count == 1 or redis.call('ttl', KEYS[1]) < 0 then
 	redis.call('expire', KEYS[1], ARGV[1])
 end
-return count
+return {count, redis.call('ttl', KEYS[1])}
 `;
 
 const RELEASE_RATE_LIMIT = `
@@ -26,6 +26,38 @@ return 1
 
 export type RateLimitState = "allowed" | "limited" | "unavailable";
 
+export interface RateLimitWindow {
+	state: RateLimitState;
+	remaining: number;
+	/** Seconds until the window resets. */
+	reset: number;
+}
+
+/** Consumes one slot of a fixed Redis window and reports what is left of it. */
+export async function consumeRateLimitWindow(
+	key: string,
+	max: number,
+	windowSeconds: number,
+): Promise<RateLimitWindow> {
+	try {
+		const [count, ttl] = (await redisClient.eval(
+			CONSUME_RATE_LIMIT,
+			1,
+			key,
+			String(windowSeconds),
+		)) as [number, number];
+		return {
+			state: count <= max ? "allowed" : "limited",
+			remaining: Math.max(0, max - count),
+			reset: Math.max(1, ttl),
+		};
+	} catch (error) {
+		// A Redis error carries the command, whose key can hold an address.
+		logger.error("Public rate limit check failed", errorForLog(error));
+		return { state: "unavailable", remaining: max, reset: windowSeconds };
+	}
+}
+
 /**
  * Consumes one slot of a fixed Redis window and tells a Redis failure apart
  * from a decision, for callers that must refuse rather than fail open.
@@ -35,19 +67,7 @@ export async function tryConsumeRateLimit(
 	max: number,
 	windowSeconds: number,
 ): Promise<RateLimitState> {
-	try {
-		const count = await redisClient.eval(
-			CONSUME_RATE_LIMIT,
-			1,
-			key,
-			String(windowSeconds),
-		);
-		return Number(count) <= max ? "allowed" : "limited";
-	} catch (error) {
-		// A Redis error carries the command, whose key can hold an address.
-		logger.error("Public rate limit check failed", errorForLog(error));
-		return "unavailable";
-	}
+	return (await consumeRateLimitWindow(key, max, windowSeconds)).state;
 }
 
 /**

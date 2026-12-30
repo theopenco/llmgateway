@@ -793,6 +793,9 @@ importers:
       ai:
         specifier: 7.0.96
         version: 7.0.96(zod@4.6.7)
+      api:
+        specifier: workspace:*
+        version: link:../api
       babel-plugin-react-compiler:
         specifier: 1.0.0
         version: 1.0.0

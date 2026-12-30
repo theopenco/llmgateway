@@ -9,6 +9,8 @@
 # generated api reference docs (pnpm gen-docs)
 /content/(gateway)/(api)/*.mdx
 !/content/(gateway)/(api)/index.mdx
+/content/(airside)/(api)/*.mdx
+/airside-openapi.json
 
 # page modification dates derived from Git history (pnpm gen-docs)
 /lib/content-modified.json

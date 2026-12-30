@@ -48,7 +48,9 @@ export async function generateMetadata({
 	// unique against the matching /features page.
 	const sectionQualifier =
 		"_openapi" in page.data
-			? "API Reference"
+			? page.path.startsWith("(airside)/")
+				? "Airside API Reference"
+				: "API Reference"
 			: page.url.startsWith("/learn/")
 				? "Dashboard Guide"
 				: undefined;

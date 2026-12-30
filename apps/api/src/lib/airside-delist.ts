@@ -1,5 +1,3 @@
-import { HTTPException } from "hono/http-exception";
-
 import { dematerializeAirsideModel } from "@llmgateway/actions";
 import { and, eq, tables } from "@llmgateway/db";
 
@@ -8,6 +6,7 @@ import {
 	platformActor,
 	settleApprovalHistory,
 } from "./airside-approval-records.js";
+import { AirsideError } from "./airside-errors.js";
 
 import type { CatalogueTransaction } from "@llmgateway/actions";
 
@@ -26,6 +25,7 @@ export async function delistAirsideListing(
 	},
 	reason: "removed" | "admin",
 	reviewedBy: string | null = null,
+	apiKeyId: string | null = null,
 ): Promise<void> {
 	const reviewNote =
 		reason === "admin" ? "Model delisted by LLM Gateway" : "Model delisted";
@@ -40,9 +40,11 @@ export async function delistAirsideListing(
 		return;
 	}
 	if (current?.status !== "active") {
-		throw new HTTPException(409, {
-			message: "Only listings in service can be delisted.",
-		});
+		throw new AirsideError(
+			"model_not_active",
+			"Only an active model can be delisted.",
+			"Only listings in service can be delisted.",
+		);
 	}
 	await settleApprovalHistory(tx, {
 		providerCompanyId: model.providerCompanyId,
@@ -61,7 +63,9 @@ export async function delistAirsideListing(
 		.where(eq(listing.id, model.id));
 	const staff = reason === "admin" || (await platformActor(tx, reviewedBy));
 	const carrierWithdrawal =
-		reason === "removed" ? { userId: reviewedBy, platform: staff } : null;
+		reason === "removed"
+			? { userId: reviewedBy, platform: staff, apiKeyId }
+			: null;
 	await recordApproval(tx, {
 		providerCompanyId: model.providerCompanyId,
 		providerId: model.providerId,
@@ -71,6 +75,7 @@ export async function delistAirsideListing(
 		status: "approved",
 		requestedByPlatform: staff,
 		requestedBy: reason === "removed" ? reviewedBy : null,
+		requestedViaApiKeyId: apiKeyId,
 		requestedAt: reason === "removed" ? now : null,
 		decidedAt: now,
 		decisionMode: reason === "admin" ? "manual" : "automatic",
