@@ -2448,9 +2448,10 @@ mockOpenAIServer.post(
 	async (c) => {
 		const body = await c.req.json();
 		// An image model: replay the recorded answer named in the prompt, with
-		// inline pictures and, after ":fail", the first one missing.
+		// inline pictures. After ":fail" the first image failed and is not counted,
+		// after ":lost" it is missing but counted.
 		const prompt: string = body.input?.messages?.[0]?.content?.at(-1)?.text;
-		const batch = /MOCK_IMAGE_BATCH:([\w.-]+)(:fail)?/.exec(prompt ?? "");
+		const batch = /MOCK_IMAGE_BATCH:([\w.-]+)(:fail|:lost)?/.exec(prompt ?? "");
 		if (batch) {
 			dashScopeImageRequests.push(body);
 			const answer = JSON.parse(
@@ -2464,7 +2465,11 @@ mockOpenAIServer.post(
 			)[batch[1]];
 			if (batch[2]) {
 				answer.output.choices[0].message.content.shift();
-				answer.usage.output_image_count &&= answer.usage.output_image_count - 1;
+			}
+			if (batch[2] === ":fail") {
+				answer.usage[
+					"image_count" in answer.usage ? "image_count" : "output_image_count"
+				] -= 1;
 			}
 			for (const choice of answer.output.choices) {
 				for (const item of choice.message.content) {

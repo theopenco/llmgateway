@@ -8180,7 +8180,7 @@ describe("prepareRequestBody - Alibaba Wan 2.7 image size", () => {
 		},
 	];
 
-	test.each(["4K", "4096x4096", "3000x2000"])(
+	test.each(["4K", "4096x4096", "3000x2000", "3000X2000", "3000*2000"])(
 		"rejects %s with an input image",
 		async (size) => {
 			await expect(prepareWanImageRequest(editContent, size)).rejects.toThrow(

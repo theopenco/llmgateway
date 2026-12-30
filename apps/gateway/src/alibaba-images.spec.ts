@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
@@ -8,6 +8,7 @@ import { waitForLogs } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 describe("alibaba images", () => {
@@ -49,19 +50,23 @@ describe("alibaba images", () => {
 	}
 
 	test.each([
-		["qwen-image-3.5", "qwen-image-3.5-n2", 2, 0.024],
-		["qwen-image-3.5", "qwen-image-3.5-n6", 6, 0.072],
-		["qwen-image-3.5", "qwen-image-3.5-n6:fail", 5, 0.06],
-		["qwen-image-3.0", "qwen-image-3.0-n2", 2, 0.06],
-		["qwen-image-2.1-turbo", "qwen-image-2.1-turbo-n2", 2, 0.032],
-		["wan-2-7-image", "wan2.7-image-n2", 2, 0.06],
-		["wan-2-7-image", "wan2.7-image-n2:fail", 1, 0.03],
-	])("%s returns and bills %s", async (model, batch, images, cost) => {
+		["qwen-image-3.5", "qwen-image-3.5-n2", 2, 2, 0.024],
+		["qwen-image-3.5", "qwen-image-3.5-n6", 6, 6, 0.072],
+		["qwen-image-3.5", "qwen-image-3.5-n2:fail", 2, 1, 0.012],
+		["qwen-image-3.5", "qwen-image-3.5-n6:fail", 6, 5, 0.06],
+		["qwen-image-3.5", "qwen-image-3.5-n2:lost", 2, 1, 0.012],
+		["qwen-image-3.0", "qwen-image-3.0-n2", 2, 2, 0.06],
+		["qwen-image-2.1-turbo", "qwen-image-2.1-turbo-n2", 2, 2, 0.032],
+		["wan-2-7-image", "wan2.7-image-n2", 2, 2, 0.06],
+		["wan-2-7-image", "wan2.7-image-n2:fail", 2, 1, 0.03],
+		["wan-2-7-image", "wan2.7-image-n2:lost", 2, 1, 0.03],
+	])("%s returns and bills %s", async (model, batch, n, images, cost) => {
+		const warn = vi.spyOn(logger, "warn");
 		const { status, json } = await post("/v1/images/generations", {
 			model: `alibaba/${model}`,
 			prompt: `MOCK_IMAGE_BATCH:${batch}`,
 			size: "1024x1024",
-			n: images,
+			n,
 		});
 		expect(status).toBe(200);
 		expect(json.data).toHaveLength(images);
@@ -70,8 +75,22 @@ describe("alibaba images", () => {
 		expect(Number(log.cost)).toBeCloseTo(cost, 10);
 		// Asked for variations in the prompt too, each image becomes a collage.
 		const [sent] = takeDashScopeImageRequests();
-		expect(sent.parameters.n).toBe(images);
+		expect(sent.parameters.n).toBe(n);
 		expect(JSON.stringify(sent.input)).not.toContain("variations");
+		const counts = warn.mock.calls
+			.filter(([message]) => message.startsWith("Delivered images differ"))
+			.map(([, fields]) => fields);
+		warn.mockRestore();
+		expect(counts).toEqual(
+			batch.endsWith(":lost")
+				? [
+						expect.objectContaining({
+							reportedImages: n,
+							deliveredImages: images,
+						}),
+					]
+				: [],
+		);
 	});
 
 	test.each([
@@ -107,6 +126,9 @@ describe("alibaba images", () => {
 
 	test.each([
 		["images", { n: 7 }, 1, "at most 6 images per request"],
+		["halves", { n: 1.5 }, 1, "n=1.5 is not supported"],
+		["zeros", { n: 0 }, 1, "n=0 is not supported"],
+		["negatives", { n: -1 }, 1, "n=-1 is not supported"],
 		["references", {}, 11, "accepts at most 10 input images"],
 		["pixels", { image_size: "4096x4096" }, 1, "262144 to 6553600 pixels"],
 	])("refuses too many %s in chat", async (_, image_config, count, reason) => {

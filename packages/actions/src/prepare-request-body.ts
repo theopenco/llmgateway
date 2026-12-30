@@ -2027,7 +2027,7 @@ function exceedsWanEditPixelLimit(imageSize: string): boolean {
 	if (imageSize.toUpperCase() === "4K") {
 		return true;
 	}
-	const match = /^(\d+)[x*](\d+)$/.exec(imageSize);
+	const match = /^(\d+)[x*](\d+)$/i.exec(imageSize);
 	return (
 		match !== null && Number(match[1]) * Number(match[2]) > WAN_EDIT_MAX_PIXELS
 	);
@@ -2044,6 +2044,9 @@ function alibabaImageRefusal(
 	const { maxImagesPerRequest, maxInputImages, imagePixelLimits } =
 		mapping ?? {};
 	const { image_size: size, n, output_format: format } = config;
+	if (n !== undefined && (!Number.isInteger(n) || n < 1)) {
+		return `${model} takes a whole number of images from 1; n=${n} is not supported`;
+	}
 	if (n && maxImagesPerRequest !== undefined && n > maxImagesPerRequest) {
 		return `${model} generates at most ${maxImagesPerRequest} images per request; n=${n} is not supported`;
 	}

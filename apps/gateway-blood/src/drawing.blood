@@ -425,6 +425,11 @@ pub fn give_up(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
 
 /// Takes the answer, and goes for the pictures it only points to.
 pub fn take_answer(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move answer: gateway.image_answer.Answer) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
+    if answer.reported is .Some(reported) && reported != answer.pictures.len().to_f64() {
+        let route = r.routes[c.attempt.route]
+        let line = gateway.journal.warn("Delivered images differ from the reported count").text("usedProvider", route.provider_id).text("usedModel", route.model.id)
+        gateway.chat_journal.tell(mut r, c, line.number("reportedImages", reported).count("deliveredImages", answer.pictures.len()))
+    }
     c.drawing.served_size = answer.served_size.clone()
     c.drawing.author = answer.svg_author.clone()
     c.drawing.pictures = answer.pictures.clone()

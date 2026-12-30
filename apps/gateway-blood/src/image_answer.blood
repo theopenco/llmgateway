@@ -22,6 +22,8 @@ pub struct Answer {
     pub svg_author: Option<SvgAuthor> = .None,
     /// The tier Alibaba drew in, such as `2K`, by which it is billed.
     pub served_size: Option<str> = .None,
+    /// How many pictures Alibaba says it drew. Billing counts [[pictures]].
+    pub reported: Option<f64> = .None,
     /// The id and `created` as JSON where the client gets the provider's.
     pub id: Option<str> = .None,
     pub created: Option<str> = .None,
@@ -315,6 +317,7 @@ priv fn finish(mut answer: Answer, is_blocked: bool, label: str) {
 priv fn alibaba(root: std.json.DocNode, choices: std.json.DocNode, label: str) -> Answer fails { gateway.completion.Fault } {
     let answer = Answer {
         served_size: if root.get("usage") is .Some(usage) && text(usage, "output_image_type") is .Some(kind) { size_in(kind) } else { .None }
+        reported: if root.get("usage") is .Some(usage) { reported_in(usage) } else { .None }
         id: if gateway.completion.present(root, "request_id") is .Some(id) { .Some(gateway.completion.printed(id)) } else { .None }
     }
     // Asked for several, the Qwen models put every picture into one choice, Wan answers with one choice for each.
@@ -347,6 +350,14 @@ priv fn alibaba(root: std.json.DocNode, choices: std.json.DocNode, label: str) -
     answer.content = .Some(label.clone())
     answer.usage = zero_usage()
     answer
+}
+
+/// Qwen Image 3 says `output_image_count`, the others `image_count`.
+priv fn reported_in(usage: std.json.DocNode) -> Option<f64> {
+    for name in ["output_image_count", "image_count"] {
+        if gateway.completion.present(usage, name) is .Some(count) { return count.as_f64() }
+    }
+    .None
 }
 
 /// `/_(\d+k)$/i` of `qima_output_2k`, in capitals.
