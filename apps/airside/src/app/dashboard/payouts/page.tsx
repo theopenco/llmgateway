@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { toast } from "sonner";
 
+import { BillingDetailsCard } from "@/components/dashboard/BillingDetailsCard";
 import { useCompany } from "@/components/dashboard/company-context";
 import { QueryError } from "@/components/dashboard/IncidentsTable";
 import { RelativeDate } from "@/components/RelativeDate";
@@ -184,6 +185,8 @@ export default function PayoutsPage() {
 				</h1>
 			</div>
 
+			<BillingDetailsCard company={company} />
+
 			<Card>
 				<CardHeader>
 					<CardTitle className="font-display">Monthly statements</CardTitle>
@@ -191,8 +194,8 @@ export default function PayoutsPage() {
 						On the 1st we consolidate the previous month: the traffic billed at
 						your prices, less the gateway fee you accepted. A preview stays
 						subject to manual adjustments until we approve it; we then pay it
-						out by wire and mark it paid. Download a statement&apos;s CSV for a
-						per-model breakdown of requests and tokens to reconcile it.
+						out by ACH or wire and mark it paid. Download a statement&apos;s CSV
+						for a per-model breakdown of requests and tokens to reconcile it.
 					</CardDescription>
 				</CardHeader>
 				<CardContent>

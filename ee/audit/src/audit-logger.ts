@@ -1,5 +1,6 @@
 import {
 	auditLog,
+	type AirsideBillingDetailsAuditMetadata,
 	type AbuseReportAuditMetadata,
 	db,
 	platformAuditLog,
@@ -60,7 +61,8 @@ export interface LogPlatformAuditEventParams {
 		| AbuseReportAuditMetadata
 		| ContentFilterSettingsAuditMetadata
 		| BloodGatewaySettingsAuditMetadata
-		| ProviderKeyAudienceAuditMetadata;
+		| ProviderKeyAudienceAuditMetadata
+		| AirsideBillingDetailsAuditMetadata;
 }
 
 /**

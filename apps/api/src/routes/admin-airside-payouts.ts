@@ -4,6 +4,11 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	airsideBillingDetailsSchema,
+	decryptAccountNumber,
+	serializeBillingDetails,
+} from "@/lib/airside-billing-details.js";
+import {
 	carrierNames,
 	payoutStatementSchema,
 	serializePayoutStatement,
@@ -11,6 +16,7 @@ import {
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
+import { logPlatformAuditEvent } from "@llmgateway/audit";
 import {
 	and,
 	db,
@@ -29,6 +35,7 @@ import {
 	AIRSIDE_STATEMENT_BILLING_MODES,
 	type AirsidePayoutStatus,
 } from "@llmgateway/shared/airside-billing";
+import { AIRSIDE_ACCOUNT_NUMBER_KINDS } from "@llmgateway/shared/airside-billing-details";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -135,6 +142,101 @@ async function transition(
 	const [serialized] = await serializeAdminStatements([row]);
 	return serialized;
 }
+
+const listBillingDetails = createRoute({
+	method: "get",
+	path: "/airside/billing-details",
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						billingDetails: z.array(
+							airsideBillingDetailsSchema.extend({
+								company: z.object({ id: z.string(), name: z.string() }),
+								// Null when that account was deleted.
+								updatedByEmail: z.string().nullable(),
+							}),
+						),
+					}),
+				},
+			},
+			description:
+				"Billing details of every company that submitted them, account numbers reduced to their last 4 characters.",
+		},
+	},
+});
+
+adminAirsidePayouts.openapi(listBillingDetails, async (c) => {
+	const details = tables.providerCompanyBillingDetails;
+	const rows = await db
+		.select({
+			details,
+			companyName: tables.providerCompany.name,
+			updatedByEmail: tables.user.email,
+		})
+		.from(details)
+		.innerJoin(
+			tables.providerCompany,
+			eq(tables.providerCompany.id, details.providerCompanyId),
+		)
+		.leftJoin(tables.user, eq(tables.user.id, details.updatedBy));
+	c.header("Cache-Control", "private, no-store");
+	return c.json({
+		billingDetails: rows.map((row) => ({
+			...serializeBillingDetails(row.details),
+			company: { id: row.details.providerCompanyId, name: row.companyName },
+			updatedByEmail: row.updatedByEmail,
+		})),
+	});
+});
+
+// A POST, so the read-only viewer and support roles are refused.
+const revealBillingAccountNumber = createRoute({
+	method: "post",
+	path: "/airside/billing-details/{companyId}/reveal",
+	request: { params: z.object({ companyId: z.string() }) },
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						accountNumber: z.string(),
+						accountNumberKind: z.enum(AIRSIDE_ACCOUNT_NUMBER_KINDS),
+					}),
+				},
+			},
+			description:
+				"The company's full account number or IBAN. Every call is recorded in the platform audit log.",
+		},
+	},
+});
+
+adminAirsidePayouts.openapi(revealBillingAccountNumber, async (c) => {
+	const user = c.get("user");
+	if (!user) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+	const { companyId } = c.req.valid("param");
+	const row = await db.query.providerCompanyBillingDetails.findFirst({
+		where: { providerCompanyId: { eq: companyId } },
+	});
+	if (!row) {
+		throw new HTTPException(404, { message: "Billing details not submitted" });
+	}
+	await logPlatformAuditEvent({
+		userId: user.id,
+		action: "airside_billing_details.reveal",
+		resourceType: "provider_company_billing_details",
+		resourceId: row.id,
+		metadata: { actorEmail: user.email, providerCompanyId: companyId },
+	});
+	c.header("Cache-Control", "private, no-store");
+	return c.json({
+		accountNumber: decryptAccountNumber(row),
+		accountNumberKind: row.accountNumberKind,
+	});
+});
 
 const listPayouts = createRoute({
 	method: "get",

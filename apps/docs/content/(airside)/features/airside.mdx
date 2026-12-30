@@ -236,8 +236,18 @@ Approved listings are genuinely routable. A request for `<provider>/<model>` tha
 LLM Gateway settles the traffic it sends you under one of three billing modes. The mode is not self-serve: we discuss it with you and set it up together before your carrier goes live. **Settings → Billing** shows the mode in place; contact us to change it. In every mode we reconcile your charges against our own traffic records each month.
 
 1. **Pay-as-you-go** — we open an account on your platform with a card on auto top-up, so usage is charged as it happens.
-2. **Payout** — you issue us an API key and invoice us on the 1st for the previous month. We pay out your earnings by USD wire, weekly or monthly.
+2. **Payout** — you issue us an API key and invoice us on the 1st for the previous month. We pay out your earnings in USD by ACH or wire, weekly or monthly.
 3. **Post-billing** — we open an account on your platform and you switch it to post-paid. You invoice us on the 1st for the previous month and we pay once a month.
+
+#### Billing details
+
+Company owners submit where we pay them on the **Payouts** page under **Billing details**: the legal entity name and address, and a US dollar bank account.
+
+- **ACH** — account holder, bank name, 9-digit routing number, account number, and whether the account is checking or savings. US bank accounts only.
+- **Wire to a US bank** — account holder, bank name, wire routing number and account number.
+- **Wire to a bank outside the US** — account holder, bank name and address, SWIFT/BIC, an IBAN or account number, and an intermediary bank if yours requires one.
+
+Only owners can view, add or change them; members see whether they are on file. Account numbers and IBANs are encrypted, and after saving only their last 4 characters are shown. To change anything else, leave the number empty and the one on file is kept.
 
 #### Payout statements
 
@@ -250,7 +260,7 @@ On the **Payout** mode, the **Payouts** page shows one statement per carrier and
 
 **CSV** on a statement downloads its per-model breakdown — requests, cache hits, input, cached input, cache-write, output and reasoning tokens, billed amount and gateway fee — covering the same traffic as the statement, so you can reconcile it against your own records. It is recomputed from current data on each download.
 
-A new statement is a **Preview**: it keeps updating as late traffic is aggregated and stays subject to manual adjustments. About a day after the month closes we review and approve it; the amounts are then final unless we reopen it to correct an error, which returns it to Preview. After we send the wire it shows **Paid** with the payment date and reference.
+A new statement is a **Preview**: it keeps updating as late traffic is aggregated and stays subject to manual adjustments. About a day after the month closes we review and approve it; the amounts are then final unless we reopen it to correct an error, which returns it to Preview. After we send the payment it shows **Paid** with the payment date and reference.
 
 ## Traffic
 

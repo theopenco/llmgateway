@@ -13,6 +13,10 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useMemo, useState } from "react";
 
 import {
+	AirsideBillingDetailsCell,
+	useAirsideBillingDetails,
+} from "@/components/airside-billing-details";
+import {
 	credentialErrorRate,
 	formatErrorPercent,
 	toneForFraction,
@@ -281,6 +285,7 @@ function CarrierTable({
 	onSort: (key: SortKey) => void;
 }) {
 	const head = { sort, onSort };
+	const billing = useAirsideBillingDetails();
 	return (
 		<Table>
 			<TableHeader>
@@ -288,6 +293,7 @@ function CarrierTable({
 					<SortableHead label="Company" sortKey="name" align="left" {...head} />
 					<TableHead>Status</TableHead>
 					<TableHead>Billing</TableHead>
+					{showMargin && <TableHead>Billing details</TableHead>}
 					<TableHead>Key added by</TableHead>
 					<SortableHead
 						label="Mappings"
@@ -343,6 +349,14 @@ function CarrierTable({
 						>
 							{AIRSIDE_BILLING_MODE_LABELS[carrier.billingMode]}
 						</TableCell>
+						{showMargin && (
+							<TableCell>
+								<AirsideBillingDetailsCell
+									companyId={carrier.company.id}
+									billing={billing}
+								/>
+							</TableCell>
+						)}
 						<TableCell>
 							<KeySourceCell carrier={carrier} />
 						</TableCell>
