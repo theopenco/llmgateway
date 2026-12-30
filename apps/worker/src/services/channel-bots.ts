@@ -12,6 +12,7 @@ import {
 } from "@llmgateway/cache";
 import { db } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { models, type ModelDefinition } from "@llmgateway/models";
 import { mcpUsageBreakdownSchema } from "@llmgateway/shared";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
 import {
@@ -69,6 +70,31 @@ function shortTitle(text: string) {
 	return text.length > 100
 		? text.slice(0, 100).replace(/\s+\S*$/, "") + "…"
 		: text;
+}
+function modelMappings(model: string) {
+	const id = model.slice(model.lastIndexOf("/") + 1);
+	return (
+		(models as readonly ModelDefinition[]).find(
+			(item) => item.id === id || item.aliases?.includes(id),
+		)?.providers ?? []
+	);
+}
+function videoSeconds(model: string) {
+	const lengths = modelMappings(model).flatMap(
+		(mapping) => mapping.supportedVideoDurationsSeconds ?? [],
+	);
+	return lengths.reduce(
+		(best, length) =>
+			Math.abs(length - 5) < Math.abs(best - 5) ? length : best,
+		lengths[0] ?? 5,
+	);
+}
+function smallestLargeSize(model: string) {
+	const mapping = modelMappings(model).find(
+		({ supportedImageResolutions }) =>
+			supportedImageResolutions && !supportedImageResolutions.includes("1K"),
+	);
+	return mapping?.supportedImageSizes?.[0];
 }
 function countRequests(count: number) {
 	return (
@@ -481,17 +507,22 @@ async function runBotCommand(
 	}
 	const title = shortTitle(prompt.replace(/\s+/g, " "));
 	if (mode === "video") {
+		const videoModel = model ?? "seedance-2-0";
 		const { text } = await call("generate-video", {
 			prompt,
-			model: model ?? "seedance-2-0",
-			seconds: 5,
+			model: videoModel,
+			seconds: videoSeconds(videoModel),
 		});
 		return videoAnswer(text, title);
 	}
 	if (mode === "image" || mode === "audio") {
 		const { file, text } =
 			mode === "image"
-				? await call("generate-image", { model, prompt })
+				? await call("generate-image", {
+						model,
+						prompt,
+						size: model && smallestLargeSize(model),
+					})
 				: await call("generate-audio", {
 						model: model ?? "gemini-3.8-flash-tts",
 						input: prompt,
