@@ -20,22 +20,17 @@ export function staleApprovalHistory(
 	subject?: { type: string; subjectId: string },
 ) {
 	// Older pods decide on the live rows without writing approval history.
-	const relistRejected = sql`h.type = 'relisting' AND m.relist_reviewed_at >= h.requested_at`;
 	return sql`
 		SELECT h.id,
 			CASE
 				WHEN h.type = 'branding' AND ${liveBranding} @> h.new_value THEN 'approved'
-				WHEN h.type = 'branding' AND c.pending_branding IS NULL THEN 'rejected'
 				WHEN h.type = 'relisting' AND m.status = 'active' THEN 'approved'
-				WHEN ${relistRejected} THEN 'rejected'
 				WHEN h.type = 'provider_key' AND EXISTS (
 					SELECT 1 FROM provider_claim key_claim WHERE key_claim.provider_company_id = h.provider_company_id
 						AND key_claim.provider_id = h.provider_id AND key_claim.provider_key_id = h.subject_id
 				) THEN 'approved'
 				ELSE 'closed'
-			END AS status,
-			CASE WHEN ${relistRejected} THEN m.relist_reviewed_at END AS decided_at,
-			CASE WHEN ${relistRejected} THEN m.relist_review_note END AS note
+			END AS status
 		FROM provider_approval_history h
 		LEFT JOIN provider_claim c ON h.type = 'branding' AND c.id = h.subject_id AND c.provider_company_id = h.provider_company_id
 		LEFT JOIN provider_draft_model m ON h.type = 'relisting' AND m.id = h.subject_id AND m.provider_company_id = h.provider_company_id

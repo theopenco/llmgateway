@@ -117,9 +117,9 @@ export async function listAirsideApprovalHistory(
 		db.execute<HistoryRow>(sql`
 			WITH added AS (
 				SELECT h.*, coalesce(stale.status, h.status) AS outcome,
-					coalesce(stale.decided_at, h.decided_at) AS outcome_at,
-					coalesce(stale.note, h.note) AS outcome_note,
-					CASE WHEN stale.status IN ('approved', 'rejected') THEN 'manual' ELSE h.decision_mode END AS outcome_mode
+					CASE WHEN stale.id IS NULL THEN h.decided_at END AS outcome_at,
+					CASE WHEN stale.id IS NULL THEN h.note END AS outcome_note,
+					CASE WHEN stale.status = 'approved' THEN 'manual' ELSE h.decision_mode END AS outcome_mode
 				FROM provider_approval_history h
 				LEFT JOIN (${staleApprovalHistory(providerCompanyId)}) stale ON stale.id = h.id
 				WHERE h.provider_company_id = ${providerCompanyId}

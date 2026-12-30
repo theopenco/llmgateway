@@ -13,6 +13,7 @@ import {
 	relistHistory,
 	settleApprovalHistory,
 	settleLinkedKeyHistory,
+	carrierBrandName,
 } from "@/lib/airside-approval-records.js";
 import {
 	adminAuditReportsByClaim,
@@ -3060,7 +3061,7 @@ adminAirside.openapi(updateClaimSettings, async (c) => {
 			.returning();
 		const branding = (row: typeof before) =>
 			brandingSnapshot({
-				name: row.customName ?? row.providerId,
+				name: carrierBrandName(row),
 				logoUrl: row.logoUrl,
 				iconUrl: row.iconUrl,
 			});

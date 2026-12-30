@@ -6901,6 +6901,92 @@ describe("airside provider portal", () => {
 		);
 	});
 
+	it("uses the catalogue brand name in carrier and admin history", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const claim = await claimProvider(cookie, company.id);
+		await activateClaim();
+		const filed = await app.request(
+			`/airside/claims/${claim.id}`,
+			json(cookie, { name: "Carrier proposal" }, "PATCH"),
+		);
+		expect(filed.status).toBe(200);
+		expect(
+			await historyItems(cookie, company.id, "&type=branding&status=pending"),
+		).toEqual([
+			expect.objectContaining({
+				oldValue: { name: "Mistral AI" },
+				newValue: { name: "Carrier proposal" },
+			}),
+		]);
+		const rename = (name: string) =>
+			app.request(
+				`/admin/airside/claims/${claim.id}/settings`,
+				json(cookie, { name }, "PATCH"),
+			);
+		expect((await rename("First rename")).status).toBe(200);
+		expect((await rename("Second rename")).status).toBe(200);
+		expect(
+			await historyItems(cookie, company.id, "&type=branding&status=approved"),
+		).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					oldValue: { name: "Mistral AI" },
+					newValue: { name: "First rename" },
+				}),
+				expect.objectContaining({
+					oldValue: { name: "First rename" },
+					newValue: { name: "Second rename" },
+				}),
+			]),
+		);
+	});
+
+	it("closes a tracked branding request when later old-pod decisions erase its outcome", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const claim = await claimProvider(cookie, company.id);
+		await activateClaim();
+		const file = (name: string) =>
+			app.request(
+				`/airside/claims/${claim.id}`,
+				json(cookie, { name }, "PATCH"),
+			);
+		expect((await file("Tracked name")).status).toBe(200);
+		const [tracked] = await historyItems(
+			cookie,
+			company.id,
+			"&type=branding&status=pending",
+		);
+		const claims = tables.providerClaim;
+		const oldApprove = (name: string) =>
+			db
+				.update(claims)
+				.set({ customName: name, pendingBranding: null })
+				.where(eq(claims.id, claim.id));
+		await oldApprove("Tracked name");
+		await db
+			.update(claims)
+			.set({ pendingBranding: { name: "Later legacy name" } })
+			.where(eq(claims.id, claim.id));
+		await oldApprove("Later legacy name");
+		const closed = expect.objectContaining({
+			id: tracked.id,
+			status: "closed",
+			decidedAt: null,
+			decidedBy: null,
+			note: null,
+		});
+		expect(await historyItems(cookie, company.id, "&type=branding")).toEqual([
+			closed,
+		]);
+		expect((await file("Forward rollout name")).status).toBe(200);
+		expect(
+			await historyItems(cookie, company.id, "&type=branding&status=closed"),
+		).toEqual([closed]);
+	});
+
 	it("reconciles an approval written by an old branding reviewer before a new request", async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
 		await setUserEmail("ops@mistral.ai");
@@ -7094,88 +7180,111 @@ describe("airside provider portal", () => {
 		).toContainEqual(expect.objectContaining({ id: pending.id }));
 	});
 
-	it("reconciles legacy relist decisions made during a rollback on the next rollout", async () => {
-		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
-		await setUserEmail("ops@mistral.ai");
-		const company = await createCompany(cookie);
-		await claimProvider(cookie, company.id);
-		await activateClaim();
-		const created = await createModel(cookie, company.id);
-		const { model } = await created.json();
-		expect(
-			(
-				await app.request(
-					`/admin/airside/filings/${model.pendingFiling.id}/approve`,
-					json(cookie),
-				)
-			).status,
-		).toBe(200);
-		expect(
-			(
-				await app.request(`/airside/models/${model.id}`, {
-					method: "DELETE",
-					headers: { Cookie: cookie },
-				})
-			).status,
-		).toBe(200);
-		await passPreflight(model.id);
-		const file = () =>
-			app.request(`/airside/models/${model.id}/relist`, json(cookie));
-		expect((await file()).status).toBe(200);
-		const [before] = await historyItems(
-			cookie,
-			company.id,
-			"&type=relisting&status=pending",
-		);
-		const listing = tables.providerDraftModel;
-		const rejectOnPreviousRelease = (note: string, time: Date) =>
-			db
-				.update(listing)
-				.set({
-					relistRequestedAt: null,
-					relistRequestedBy: null,
-					relistReviewedAt: time,
-					relistReviewNote: note,
-				})
-				.where(eq(listing.id, model.id));
-		// Roll back. Both an earlier tracked request and a request created during rollback are decided by the old writer.
-		const oldDecision = new Date(Date.now() + 1000);
-		await rejectOnPreviousRelease(
-			"First decision during rollback",
-			oldDecision,
-		);
-		expect(
-			await historyItems(cookie, company.id, "&type=relisting&status=pending"),
-		).toEqual([]);
-		expect(
-			await historyItems(cookie, company.id, "&type=relisting&status=rejected"),
-		).toEqual([
-			expect.objectContaining({
+	it.each([false, true])(
+		"reconciles legacy relist rejection on rollout (with a later legacy request: %s)",
+		async (laterRequest) => {
+			process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+			await setUserEmail("ops@mistral.ai");
+			const company = await createCompany(cookie);
+			await claimProvider(cookie, company.id);
+			await activateClaim();
+			const created = await createModel(cookie, company.id);
+			const { model } = await created.json();
+			expect(
+				(
+					await app.request(
+						`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+						json(cookie),
+					)
+				).status,
+			).toBe(200);
+			expect(
+				(
+					await app.request(`/airside/models/${model.id}`, {
+						method: "DELETE",
+						headers: { Cookie: cookie },
+					})
+				).status,
+			).toBe(200);
+			await passPreflight(model.id);
+			const file = () =>
+				app.request(`/airside/models/${model.id}/relist`, json(cookie));
+			expect((await file()).status).toBe(200);
+			const [before] = await historyItems(
+				cookie,
+				company.id,
+				"&type=relisting&status=pending",
+			);
+			const listing = tables.providerDraftModel;
+			const rejectOnPreviousRelease = (note: string, time: Date) =>
+				db
+					.update(listing)
+					.set({
+						relistRequestedAt: null,
+						relistRequestedBy: null,
+						relistReviewedAt: time,
+						relistReviewNote: note,
+					})
+					.where(eq(listing.id, model.id));
+			const firstDecisionAt = new Date(Date.now() + 1000);
+			await rejectOnPreviousRelease(
+				"First decision during rollback",
+				firstDecisionAt,
+			);
+			let latestDecisionAt = firstDecisionAt;
+			let latestNote = "First decision during rollback";
+			if (laterRequest) {
+				await db
+					.update(listing)
+					.set({
+						relistRequestedAt: new Date(firstDecisionAt.getTime() + 1),
+						relistRequestedBy: "test-user-id",
+						relistReviewedAt: null,
+						relistReviewNote: null,
+					})
+					.where(eq(listing.id, model.id));
+				latestDecisionAt = new Date(firstDecisionAt.getTime() + 2);
+				latestNote = "Second decision during rollback";
+				await rejectOnPreviousRelease(latestNote, latestDecisionAt);
+			}
+			const closed = expect.objectContaining({
 				id: before.id,
-				note: "First decision during rollback",
-				decidedAt: expect.any(String),
-			}),
-		]);
-		// Roll forward, capturing that decision without adding a duplicate legacy record.
-		expect((await file()).status).toBe(200);
-		const records = await historyItems(cookie, company.id, "&type=relisting");
-		expect(records).toHaveLength(2);
-		expect(records).toEqual(
-			expect.arrayContaining([
-				expect.objectContaining({ id: before.id, status: "rejected" }),
-				expect.objectContaining({ status: "pending" }),
-			]),
-		);
-		// A later legacy-only revision can be archived without colliding with an earlier revision.
-		await rejectOnPreviousRelease(
-			"Another decision",
-			new Date(Date.now() + 2000),
-		);
-		expect((await file()).status).toBe(200);
-		expect(
-			await historyItems(cookie, company.id, "&type=relisting&status=rejected"),
-		).toHaveLength(2);
-	});
+				status: "closed",
+				decidedAt: null,
+				decidedBy: null,
+				note: null,
+			});
+			expect(
+				await historyItems(
+					cookie,
+					company.id,
+					"&type=relisting&status=pending",
+				),
+			).toEqual([]);
+			expect(
+				await historyItems(cookie, company.id, "&type=relisting&status=closed"),
+			).toEqual([closed]);
+			const [legacy] = await historyItems(
+				cookie,
+				company.id,
+				"&type=relisting&status=rejected",
+			);
+			expect(legacy).toMatchObject({ requestedAt: null, note: latestNote });
+			expect(Date.parse(legacy.decidedAt)).toBe(latestDecisionAt.getTime());
+			expect(legacy.id).not.toBe(before.id);
+			// Filing again snapshots the latest legacy rejection without attaching it to the tracked request.
+			expect((await file()).status).toBe(200);
+			const records = await historyItems(cookie, company.id, "&type=relisting");
+			expect(records).toHaveLength(3);
+			expect(records).toEqual(
+				expect.arrayContaining([
+					closed,
+					legacy,
+					expect.objectContaining({ status: "pending" }),
+				]),
+			);
+		},
+	);
 
 	it("files branding edits on a live claim for review", async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";

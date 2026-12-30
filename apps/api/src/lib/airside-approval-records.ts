@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 
 import { and, eq, tables, sql } from "@llmgateway/db";
+import { getProviderDefinition } from "@llmgateway/models";
 
 import {
 	legacyListingEventId,
@@ -73,8 +74,8 @@ export async function settleApprovalHistory(
 ) {
 	await tx.execute(sql`
 		UPDATE provider_approval_history h
-		SET status = stale.status, decided_at = stale.decided_at, note = stale.note,
-			decision_mode = CASE WHEN stale.status IN ('approved', 'rejected') THEN 'manual' END
+		SET status = stale.status, decided_at = NULL, note = NULL,
+			decision_mode = CASE WHEN stale.status = 'approved' THEN 'manual' END
 		FROM (${staleApprovalHistory(subject.providerCompanyId, subject)}) stale
 		WHERE h.id = stale.id AND h.status = 'pending'
 	`);
@@ -190,6 +191,19 @@ function imageReference(data: string | null) {
 		: null;
 }
 
+export function carrierBrandName(
+	claim: Pick<
+		typeof tables.providerClaim.$inferSelect,
+		"customName" | "providerId"
+	>,
+) {
+	return (
+		claim.customName ??
+		getProviderDefinition(claim.providerId)?.name ??
+		claim.providerId
+	);
+}
+
 export function brandingHistory(
 	claim: Pick<
 		typeof tables.providerClaim.$inferSelect,
@@ -210,9 +224,7 @@ export function brandingHistory(
 			type: "branding" as const,
 		},
 		oldValue: brandingSnapshot({
-			...(pending.name !== undefined
-				? { name: claim.customName ?? claim.providerId }
-				: {}),
+			...(pending.name !== undefined ? { name: carrierBrandName(claim) } : {}),
 			...(pending.logoUrl !== undefined ? { logoUrl: claim.logoUrl } : {}),
 			...(pending.iconUrl !== undefined ? { iconUrl: claim.iconUrl } : {}),
 		}),
