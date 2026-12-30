@@ -17,6 +17,7 @@ import {
 	MODEL_WINDOW_HOURS,
 } from "@/lib/model-performance.js";
 import { loadPublicDiscounts } from "@/lib/public-discounts.js";
+import { getPublicProviderIds } from "@/lib/public-providers.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import {
@@ -1207,11 +1208,3 @@ internalModels.openapi(getProviderFacts, async (c) => {
 		})),
 	});
 });
-function getPublicProviderIds(
-	claims: readonly { providerId: string }[],
-): Set<string> {
-	return new Set([
-		...providerDefinitions.map((provider) => provider.id),
-		...claims.map((claim) => claim.providerId),
-	]);
-}

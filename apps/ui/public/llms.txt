@@ -13,7 +13,7 @@
 ## Key pages
 
 - [Models](https://llmgateway.io/models): Full catalog of supported LLMs with pricing, context windows, and capabilities.
-- [LLM Rankings](https://llmgateway.io/rankings): Which models developers actually run in production — live token volume, trends, and provider market share over 24h/7d/30d windows.
+- [LLM Rankings](https://llmgateway.io/rankings): Which models developers actually run in production — live token volume, trends, and family market share over 24 hours, 7, 30, 60, and 90 days, this year, and last year.
 - [The State of AI Usage in 2026](https://llmgateway.io/state-of-ai/2026): Aggregated production traffic from December 2025 through December 27, 2026 (partial final month) as shares and ratios, with monthly data tables: open-weight share of tokens and requests, share by model creator, who hosts open-weight models, coding-agent traffic, cached input and model turnover.
 - [Model release timeline](https://llmgateway.io/timeline): When each LLM was released by its provider and when it was added to LLM Gateway — a reference for AI model release dates.
 - [Pricing](https://llmgateway.io/pricing): Per-token at provider rates. Credit purchases add 5%. The 1.5% non-US card fee applies to direct top-ups, not hosted Stripe Checkout; Bring-Your-Own-Keys is free; enterprise plans available.

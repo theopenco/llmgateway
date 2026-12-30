@@ -459,6 +459,11 @@
 			"import": "./dist/working-days.js",
 			"default": "./dist/working-days.js"
 		},
+		"./ranking-period": {
+			"types": "./dist/ranking-period.d.ts",
+			"import": "./dist/ranking-period.js",
+			"default": "./dist/ranking-period.js"
+		},
 		"./number-format": {
 			"types": "./dist/number-format.d.ts",
 			"import": "./dist/number-format.js",

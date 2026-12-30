@@ -40,6 +40,11 @@ export function getNavGroups(uiUrl: string): NavGroup[] {
 				{ href: "/dashboard/fleet", label: "Fleet", icon: Plane },
 				{ href: "/dashboard/traffic", label: "Traffic", icon: Activity },
 				{
+					href: "/dashboard/rankings",
+					label: "Open-weight rankings",
+					icon: Trophy,
+				},
+				{
 					href: "/dashboard/incidents",
 					label: "Incidents",
 					icon: TriangleAlert,

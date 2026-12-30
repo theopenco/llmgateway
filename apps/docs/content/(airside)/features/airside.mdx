@@ -51,6 +51,12 @@ GDPR and HIPAA have no auditor's document to attach, so you declare them yoursel
 - **Catalogue providers:** a certification LLM Gateway already reviewed needs no report. You can still attach one, for example before an [Airworthy](https://airside.llmgateway.io/airworthy) inspection.
 - **Stated earlier:** a certification saved before reports were required stays on your profile, and the console asks for the missing report.
 
+## Open-weight rankings
+
+Members of a carrier company with an approved provider can open **Open-weight rankings** in the dashboard. The leaderboard shows public token totals for open-weight models and each listed provider’s share of that model’s attributed traffic, rounded to whole percentages. Select **Not in my fleet** to find popular models your company does not list. Provider-level counts, prices, spend, and customer or app data are not shown.
+
+Choose a rolling period or a UTC calendar year. When the hourly history starts after the selected period begins, the dashboard shows the available start date.
+
 ## Listing your fleet
 
 Once your claim is active, register models under **Fleet**: model name, display name, description, family, context size, max output, capability flags (streaming, vision, audio input, tools, JSON output, reasoning), the supported `reasoning_effort` tiers, the `tool_choice` modes your endpoint accepts, and optionally the weight **quantization** you serve (`int4`, `int8`, `fp4`, `fp6`, `fp8`, `fp16`, `bf16`, or `fp32`). Approved quantization shows on the Fleet card and the public model card. If your API expects a different id than the one developers use, set the **upstream model ID**; like the upstream API, it is fixed once the model is listed. Virtual aliases such as `*-latest` cannot be listed: list the dated model they point to instead.
