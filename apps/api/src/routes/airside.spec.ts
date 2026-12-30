@@ -2365,6 +2365,103 @@ describe("airside provider portal", () => {
 		expect((await deleted.json()).status).toBe("deleted");
 	});
 
+	it("accepts and refuses the same price formats on every pricing route", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const created = await createModel(cookie, company.id);
+		expect(created.status, await created.clone().text()).toBe(201);
+		const { model } = await created.json();
+		const clearFilings = () =>
+			db
+				.delete(tables.providerPriceFiling)
+				.where(eq(tables.providerPriceFiling.draftModelId, model.id));
+		const fare = { inputPrice: "2e-6", outputPrice: "6e-6" };
+		const file = (pricing: Record<string, unknown>) =>
+			app.request(
+				`/airside/models/${model.id}/price-filings`,
+				json(cookie, pricing),
+			);
+
+		for (const price of [
+			"0",
+			"0.01",
+			"1E-7",
+			"0.055e-6",
+			"0.0000021899999999999998",
+			"1.234567890123456789012345e-19",
+			"1e-99",
+			`0.${"1".repeat(38)}`,
+		]) {
+			await clearFilings();
+			const res = await file({
+				...fare,
+				inputPrice: price,
+				regionPrices: [{ region: "eu", ...fare, inputPrice: price }],
+			});
+			expect(res.status, price).toBe(201);
+			expect((await res.json()).filing).toMatchObject({
+				inputPrice: price,
+				regionPrices: [expect.objectContaining({ inputPrice: price })],
+			});
+		}
+
+		const accepted: string[] = [];
+		for (const [price, message] of [
+			["1e-100", "exponent of at most two digits"],
+			["1e+100", "exponent of at most two digits"],
+			["1".repeat(41), "at most 40 characters"],
+			[`0.${"1".repeat(39)}`, "at most 40 characters"],
+		]) {
+			const pricings = [
+				"inputPrice",
+				"outputPrice",
+				"cachedInputPrice",
+				"requestPrice",
+			].flatMap((field) => [
+				{ ...fare, [field]: price },
+				{
+					...fare,
+					regionPrices: [{ region: "eu", ...fare, [field]: price }],
+				},
+			]);
+			for (const pricing of pricings) {
+				await clearFilings();
+				const responses = {
+					filing: await file(pricing),
+					listing: await app.request(
+						"/airside/models",
+						json(cookie, {
+							verificationId: "unused",
+							providerCompanyId: company.id,
+							providerId: "mistral",
+							modelName: "mistral-price-format",
+							family: "mistral",
+							pricing,
+						}),
+					),
+					verification: await app.request(
+						"/airside/model-verifications",
+						json(cookie, {
+							providerCompanyId: company.id,
+							providerId: "mistral",
+							modelName: "mistral-price-format",
+							pricing,
+						}),
+					),
+				};
+				for (const [route, res] of Object.entries(responses)) {
+					const text = await res.text();
+					if (res.status !== 400 || !text.includes(message)) {
+						accepted.push(`${route} ${res.status} ${JSON.stringify(pricing)}`);
+					}
+				}
+			}
+		}
+		expect(accepted).toEqual([]);
+	});
+
 	it("requires a claimed provider to list models", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);

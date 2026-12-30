@@ -270,13 +270,16 @@ const INVITE_EMAIL_TIMEOUT_MS = 10_000;
 
 // Plain decimal or scientific notation only — Number("") and Number("0x1F")
 // would otherwise slip through as 0 / 31.
-const PRICE_PATTERN = /^\d+(\.\d+)?([eE][+-]?\d+)?$/;
+const PRICE_PATTERN = /^\d+(\.\d+)?([eE][+-]?\d{1,2})?$/;
+const PRICE_MAX_LENGTH = 40;
 
 const priceValue = z
 	.string()
-	.refine((v) => PRICE_PATTERN.test(v) && Number.isFinite(Number(v)), {
-		message: "Price must be a non-negative decimal number string",
-	});
+	.max(PRICE_MAX_LENGTH, `Price must be at most ${PRICE_MAX_LENGTH} characters`)
+	.regex(
+		PRICE_PATTERN,
+		"Price must be a non-negative decimal number string with an exponent of at most two digits",
+	);
 
 const reasoningEffortsValue = z.array(z.enum(REASONING_EFFORT_VALUES)).max(7);
 const providerApiFormatValue = z.enum(PROVIDER_API_FORMATS);

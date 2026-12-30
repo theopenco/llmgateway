@@ -38,23 +38,20 @@ export interface PublishedPrices {
 const FETCH_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 // Same shape the Airside portal accepts: plain decimal or scientific notation.
-const PRICE_PATTERN = /^\d+(\.\d+)?([eE][+-]?\d+)?$/;
+const PRICE_PATTERN = /^\d+(\.\d+)?([eE][+-]?\d{1,2})?$/;
+const PRICE_MAX_LENGTH = 40;
 
 export const MODELS_ENDPOINT_FILING_NOTE =
 	"Price published on the carrier's /v1/models.";
 
 function parsePrice(value: unknown): string | undefined {
-	if (typeof value === "number") {
-		return Number.isFinite(value) && value >= 0
-			? new Decimal(value).toString()
-			: undefined;
-	}
-	if (typeof value !== "string") {
+	if (typeof value !== "number" && typeof value !== "string") {
 		return undefined;
 	}
-	const trimmed = value.trim();
-	return PRICE_PATTERN.test(trimmed) && Number.isFinite(Number(trimmed))
-		? trimmed
+	const price =
+		typeof value === "number" ? new Decimal(value).toString() : value.trim();
+	return price.length <= PRICE_MAX_LENGTH && PRICE_PATTERN.test(price)
+		? price
 		: undefined;
 }
 

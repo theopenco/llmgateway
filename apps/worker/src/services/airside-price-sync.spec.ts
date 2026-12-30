@@ -35,6 +35,12 @@ describe("parsePublishedPrices", () => {
 					id: "bad-optional",
 					pricing: { prompt: "1e-6", completion: "2e-6", request: "free" },
 				},
+				{ id: "exponent", pricing: { prompt: "1e-100", completion: "2e-6" } },
+				{ id: "number", pricing: { prompt: 1e-100, completion: "2e-6" } },
+				{
+					id: "length",
+					pricing: { prompt: `0.${"1".repeat(39)}`, completion: "2e-6" },
+				},
 				{ pricing: { prompt: "1e-6", completion: "2e-6" } },
 			],
 		});
