@@ -31,7 +31,13 @@ interface ErrorAlertExclusionState {
 	errorAlertExclusions: ErrorAlertExclusion[] | null;
 }
 
-/** Turns the exclusion on or off at `at`, keeping the earlier periods. */
+// Minute history is kept 30 days, so no older period can be asked for again.
+const ERROR_ALERT_EXCLUSION_RETENTION_MS = 30 * 24 * HOUR_MS;
+
+/**
+ * Turns the exclusion on or off at `at`, keeping the earlier periods for as
+ * long as a minute they cover can be replayed.
+ */
 export function withErrorAlertExclusion(
 	current: ErrorAlertExclusionState,
 	exclude: boolean,
@@ -44,7 +50,10 @@ export function withErrorAlertExclusion(
 		};
 	}
 	const now = at.toISOString();
-	const periods = current.errorAlertExclusions ?? [];
+	const oldest = at.getTime() - ERROR_ALERT_EXCLUSION_RETENTION_MS;
+	const periods = (current.errorAlertExclusions ?? []).filter(
+		(period) => period.until === null || Date.parse(period.until) > oldest,
+	);
 	return {
 		excludeFromErrorAlerts: exclude,
 		errorAlertExclusions: exclude

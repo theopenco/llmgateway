@@ -45,6 +45,7 @@ import {
 	backfillHourlyHistoryIfNeeded,
 	resetMinuteWriteCache,
 	ensureMappingHistoryCutover,
+	reconcileAlertExclusions,
 	repairLegacyMinutesAfterCutover,
 } from "./stats-calculator.js";
 
@@ -1428,6 +1429,89 @@ describe("stats-calculator", () => {
 					expect(await rootRow()).toMatchObject(replayed);
 				},
 			);
+
+			/** A worker without exclusion counts finalizes the minute at `when`. */
+			async function oldWorkerWrites(when: Date, minuteTimestamp = minute) {
+				await db
+					.update(modelProviderMappingHistory)
+					.set(nothingExcluded)
+					.where(
+						eq(modelProviderMappingHistory.minuteTimestamp, minuteTimestamp),
+					);
+				await db
+					.update(aggregationProgress)
+					.set({ refreshedAt: when, finalizedAt: when })
+					.where(
+						and(
+							eq(aggregationProgress.job, "minute-usage"),
+							eq(aggregationProgress.bucketTimestamp, minuteTimestamp),
+						),
+					);
+			}
+
+			it("recounts a minute an older worker finalized last", async () => {
+				await toggle(true, at("00:00.000"));
+				await calculateMinutelyHistory();
+				expect(await reconcileAlertExclusions()).toBe(true);
+				await oldWorkerWrites(at("30:05.000"));
+				vi.setSystemTime(at("30:20.000"));
+
+				// Finalized, so recovery leaves it alone.
+				expect(await backfillHistoryIfNeeded()).toBe(true);
+				expect(await rootRow()).toMatchObject(nothingExcluded);
+
+				expect(await reconcileAlertExclusions()).toBe(true);
+				expect(await rootRow()).toMatchObject({
+					...totals,
+					...toggledExcluded,
+				});
+
+				// Nothing is left to do, and a second older write is caught again.
+				const insert = vi.spyOn(db, "insert");
+				expect(await reconcileAlertExclusions()).toBe(true);
+				expect(insert).not.toHaveBeenCalled();
+				insert.mockRestore();
+				await oldWorkerWrites(at("30:30.000"));
+				vi.setSystemTime(at("30:40.000"));
+				await reconcileAlertExclusions();
+				expect(await rootRow()).toMatchObject(toggledExcluded);
+			});
+
+			it("recounts before it judges, in bounded steps", async () => {
+				await toggle(true, at("00:00.000"));
+				const earlier = at("28:00.000");
+				await db.insert(log).values(
+					entry("earlier", "alert-toggled", {
+						createdAt: at("28:05.000"),
+						unifiedFinishReason: "upstream_error",
+					}),
+				);
+				vi.setSystemTime(at("29:01.000"));
+				await calculateMinutelyHistory();
+				vi.setSystemTime(mockDate);
+				await calculateMinutelyHistory();
+				await oldWorkerWrites(at("30:05.000"), earlier);
+				await oldWorkerWrites(at("30:05.000"));
+				vi.setSystemTime(at("30:20.000"));
+
+				expect(await reconcileAlertExclusions(1)).toBe(false);
+				expect((await rootRow(earlier)).alertExcludedLogsCount).toBe(1);
+				expect((await rootRow()).alertExcludedLogsCount).toBe(0);
+				expect(await reconcileAlertExclusions(1)).toBe(true);
+				expect((await rootRow()).alertExcludedLogsCount).toBe(5);
+			});
+
+			it("recounts nothing without exclusions or before the first one", async () => {
+				await calculateMinutelyHistory();
+				await oldWorkerWrites(at("30:05.000"));
+				vi.setSystemTime(at("30:20.000"));
+				const insert = vi.spyOn(db, "insert");
+				expect(await reconcileAlertExclusions()).toBe(true);
+				await toggle(true, at("30:10.000"));
+				expect(await reconcileAlertExclusions()).toBe(true);
+				expect(insert).not.toHaveBeenCalled();
+				insert.mockRestore();
+			});
 
 			it("splits the minute of a change by each request's time", async () => {
 				const current = at("30:00.000");

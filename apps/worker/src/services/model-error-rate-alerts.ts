@@ -24,6 +24,8 @@ import {
 } from "@llmgateway/shared";
 import { formatAlertWindow } from "@llmgateway/shared/provider-issue-alerts";
 
+import { reconcileAlertExclusions } from "./stats-calculator.js";
+
 import type {
 	DiscordWebhookPayload,
 	ModelErrorRateAlertRule,
@@ -399,6 +401,14 @@ export async function checkModelErrorRateAlerts(): Promise<void> {
 	if (!webhookUrl) {
 		logger.warn(
 			"Model error-rate alerts are enabled but MODEL_ERROR_RATE_DISCORD_URL is not set",
+		);
+		return;
+	}
+
+	// Judged on incomplete counts, an excluded credential's failures would alert.
+	if (!(await reconcileAlertExclusions())) {
+		logger.info(
+			"Model error-rate alerts wait until alert exclusions are recounted",
 		);
 		return;
 	}

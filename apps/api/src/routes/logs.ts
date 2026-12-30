@@ -58,18 +58,21 @@ type LogRecord = Omit<
 	| "gatewayContentFilterEvaluation"
 	| "gatewayContentFilterResponse"
 	| "internalContentFilter"
+	| "queuedAt"
 >;
 
 // internalErrorDetails holds the raw upstream error for stealth providers.
 // The gateway content filter columns hold our moderation verdicts (scores,
 // classifier rules and prompt fingerprints), the admin-set pin and exemption
-// state, and whether the filter flagged the request. None may leave the
-// internal admin surface, so strip them from the public logs endpoints.
+// state, and whether the filter flagged the request. queuedAt is worker
+// bookkeeping. None may leave the internal admin surface, so strip them from
+// the public logs endpoints.
 const {
 	internalErrorDetails: _internalErrorDetails,
 	gatewayContentFilterEvaluation: _gatewayContentFilterEvaluation,
 	gatewayContentFilterResponse: _gatewayContentFilterResponse,
 	internalContentFilter: _internalContentFilter,
+	queuedAt: _queuedAt,
 	...publicLogColumns
 } = getTableColumns(tables.log);
 

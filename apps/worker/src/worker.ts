@@ -2871,6 +2871,7 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			const { enqueuedAt, ...queuedData } = row;
 			if (typeof enqueuedAt === "number") {
 				enqueuedAts.push(enqueuedAt);
+				queuedData.queuedAt = new Date(enqueuedAt);
 			}
 			const isTooLarge = messageBytes[index] > QUEUE_ITEM_MAX_BYTES;
 			const data = fitLogColumns(

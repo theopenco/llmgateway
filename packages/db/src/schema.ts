@@ -2813,8 +2813,8 @@ export const providerKey = snakeCase.table(
 		// Metrics, routing and billing ignore it.
 		excludeFromErrorAlerts: boolean().notNull().default(false),
 		// When the flag above was on, oldest period first. The minute rollup
-		// decides per log row from these, so replaying a minute after the flag
-		// changed gives the same answer. NULL = never on. Write both through
+		// decides from these by when a request was logged (`log.queuedAt`), so
+		// replaying a minute after the flag changed gives the same answer. NULL = never on. Write both through
 		// `withErrorAlertExclusion`.
 		errorAlertExclusions: jsonb().$type<ErrorAlertExclusion[]>(),
 		// Managed only: filed by an Airside carrier itself rather than added by
@@ -3414,6 +3414,11 @@ export const log = snakeCase.table(
 			pricing?: Record<string, string>;
 			status?: string;
 		}>(),
+		// When the gateway put the row on the log queue. createdAt is when the
+		// worker stored it, which is later by however long the queue was. NULL
+		// for rows that did not come through the queue. Internal: only the alert
+		// exclusions read it.
+		queuedAt: timestamp(),
 	},
 	(table) => [
 		index("log_project_id_created_at_idx").on(table.projectId, table.createdAt),

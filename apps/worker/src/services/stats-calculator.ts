@@ -38,6 +38,7 @@ import {
 	type TierRoutingMetricColumn,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { MODEL_ERROR_RATE_ALERTS_MAX_WINDOW_MINUTES } from "@llmgateway/shared";
 import { getLogRetentionCutoff } from "@llmgateway/shared/log-retention";
 
 import { calculateContentFilterErrorStatsForHour } from "./content-filter-error-stats-aggregator.js";
@@ -212,15 +213,8 @@ const ALERT_EXCLUDED_COLUMNS = [
 ] as const;
 type AlertExcludedColumn = (typeof ALERT_EXCLUDED_COLUMNS)[number];
 
-/**
- * The counts logged from `start` until `end` while the credential serving them
- * was excluded from error alerts. Decided by each row's own time rather than by
- * the current setting, so a minute can be replayed at any later point.
- */
-async function alertExcludedCountsSql(
-	start: Date,
-	end: Date,
-): Promise<Record<AlertExcludedColumn, SQL.Aliased<number>>> {
+/** Every period in which a managed credential was excluded from error alerts. */
+async function findAlertExclusions() {
 	// Any status: a key turned off since keeps its requests excluded.
 	const keys = await db.query.providerKey.findMany({
 		where: {
@@ -229,23 +223,36 @@ async function alertExcludedCountsSql(
 		},
 		columns: { id: true, errorAlertExclusions: true },
 	});
+	return keys.flatMap(({ id, errorAlertExclusions }) =>
+		(errorAlertExclusions ?? []).map((period) => ({
+			providerKeyId: id,
+			...period,
+		})),
+	);
+}
+type AlertExclusions = Awaited<ReturnType<typeof findAlertExclusions>>;
+
+/**
+ * The counts logged while the credential serving them was excluded from error
+ * alerts, for rows stored before `end`. Decided by when the gateway logged each
+ * request, not by the current setting or by when the worker got to storing it,
+ * so neither a replay nor a backed-up queue changes the answer.
+ */
+function alertExcludedCountsSql(
+	exclusions: AlertExclusions,
+	end: Date,
+): Record<AlertExcludedColumn, SQL.Aliased<number>> {
+	const loggedAt = sql`coalesce(${log.queuedAt}, ${log.createdAt})`;
 	const served = or(
-		...keys.flatMap(({ id, errorAlertExclusions }) =>
-			(errorAlertExclusions ?? []).flatMap((period) => {
-				const from = new Date(period.from);
-				const until = period.until ? new Date(period.until) : null;
-				if (from >= end || (until && until <= start)) {
-					return [];
-				}
-				return [
-					and(
-						eq(log.providerKeyId, id),
-						gte(log.createdAt, from),
-						until ? lt(log.createdAt, until) : undefined,
-					),
-				];
-			}),
-		),
+		...exclusions
+			.filter(({ from }) => new Date(from) < end)
+			.map(({ providerKeyId, from, until }) =>
+				and(
+					eq(log.providerKeyId, providerKeyId),
+					sql`${loggedAt} >= ${from}::timestamp`,
+					until ? sql`${loggedAt} < ${until}::timestamp` : undefined,
+				),
+			),
 	);
 	const count = (column: AlertExcludedColumn, condition?: SQL) =>
 		(served
@@ -1085,6 +1092,7 @@ async function calculateHistoryForMinute(
 			activeMappings: 0,
 			inactiveMappings: 0,
 			exactLayout: false,
+			alertExclusionsCounted: false,
 		};
 	}
 	const writeCache = options.incremental
@@ -1097,6 +1105,8 @@ async function calculateHistoryForMinute(
 
 	const minuteEnd = new Date(roundedTargetMinute.getTime() + ONE_MINUTE_MS);
 	const database = db;
+
+	const alertExclusions = await findAlertExclusions();
 
 	// Get logs from the specified minute and normalize them back into the
 	// (base model, provider, region) tuple used by model_provider_mapping.
@@ -1251,7 +1261,7 @@ async function calculateHistoryForMinute(
 					"serviceTierUnconfirmedCount",
 				),
 			...performanceSamplesSql(),
-			...(await alertExcludedCountsSql(roundedTargetMinute, minuteEnd)),
+			...alertExcludedCountsSql(alertExclusions, minuteEnd),
 			...tierRoutingMetricsSql(),
 		})
 		.from(log)
@@ -1512,18 +1522,23 @@ async function calculateHistoryForMinute(
 		activeMappings: activeMappingIds.size,
 		inactiveMappings: allMappings.length - activeMappingIds.size,
 		exactLayout,
+		alertExclusionsCounted: alertExclusions.length > 0,
 	};
 }
 
 // Marks a minute this version wrote in the exact mapping-history layout.
 const EXACT_LAYOUT_JOB = "mapping-exact-layout";
+// Marks a minute whose alert-excluded counts were computed. Written only while
+// some credential has exclusion periods.
+const ALERT_EXCLUSIONS_JOB = "mapping-alert-exclusions";
 
+type MinuteMarkerJob = typeof EXACT_LAYOUT_JOB | typeof ALERT_EXCLUSIONS_JOB;
 type AggregationJob =
 	| "minute-usage"
 	| "hourly-usage"
 	| "routing"
 	| "content-filter"
-	| typeof EXACT_LAYOUT_JOB;
+	| MinuteMarkerJob;
 
 async function beginProgress(job: AggregationJob, bucket: Date) {
 	await db
@@ -1614,15 +1629,26 @@ async function refreshMinute(minute: Date, incremental = false) {
 			const modelResult = await calculateModelHistoryForMinute(minute, {
 				incremental,
 			});
-			// Exact-layout minutes stamp their progress and marker with the start
-			// of this refresh. A pre-change worker writing the minute any time
+			// Marked minutes stamp their progress and markers with the start of
+			// this refresh. A pre-change worker writing the minute any time
 			// after that, even before this refresh records its progress, leaves
 			// the progress newer than the marker (see
-			// repairLegacyMinutesAfterCutover).
-			const stamp = mappingResult.exactLayout ? startedAt : undefined;
-			await recordProgress("minute-usage", minute, !incremental, stamp);
-			if (stamp) {
-				await recordProgress(EXACT_LAYOUT_JOB, minute, true, stamp);
+			// repairLegacyMinutesAfterCutover and reconcileAlertExclusions).
+			const markers: MinuteMarkerJob[] = [];
+			if (mappingResult.exactLayout) {
+				markers.push(EXACT_LAYOUT_JOB);
+			}
+			if (mappingResult.alertExclusionsCounted) {
+				markers.push(ALERT_EXCLUSIONS_JOB);
+			}
+			await recordProgress(
+				"minute-usage",
+				minute,
+				!incremental,
+				markers.length > 0 ? startedAt : undefined,
+			);
+			for (const marker of markers) {
+				await recordProgress(marker, minute, true, startedAt);
 			}
 			return { mappingResult, modelResult };
 		},
@@ -1748,6 +1774,96 @@ export async function backfillHistoryIfNeeded(maxBuckets = 1440) {
 }
 
 /**
+ * Minutes from `from` through `through` last written without the `job` marker, oldest
+ * first. Drops the markers before `from`.
+ */
+async function findUnmarkedMinutes(
+	job: MinuteMarkerJob,
+	from: Date,
+	through: Date,
+	limit: number,
+): Promise<{ minute: Date }[]> {
+	await db
+		.delete(aggregationProgress)
+		.where(
+			and(
+				eq(aggregationProgress.job, job),
+				lt(aggregationProgress.bucketTimestamp, from),
+			),
+		);
+	const marker = aliasedTable(aggregationProgress, "minute_marker");
+	return await db
+		.select({ minute: aggregationProgress.bucketTimestamp })
+		.from(aggregationProgress)
+		.leftJoin(
+			marker,
+			and(
+				eq(marker.job, job),
+				eq(marker.bucketTimestamp, aggregationProgress.bucketTimestamp),
+			),
+		)
+		.where(
+			and(
+				eq(aggregationProgress.job, "minute-usage"),
+				gte(aggregationProgress.bucketTimestamp, from),
+				lte(aggregationProgress.bucketTimestamp, through),
+				isNotNull(aggregationProgress.refreshedAt),
+				or(
+					isNull(marker.refreshedAt),
+					lt(marker.refreshedAt, aggregationProgress.refreshedAt),
+				),
+			),
+		)
+		.orderBy(asc(aggregationProgress.bucketTimestamp))
+		.limit(limit);
+}
+
+const RECONCILE_MAX_MINUTES = 120;
+
+/**
+ * Recounts minutes a worker without alert exclusions wrote last: old pods still
+ * running in a rollout, or a revert followed by a re-land. They record the same
+ * progress but leave the excluded counts at zero. Looks only at minutes the
+ * widest alert rule can read and no earlier than the first exclusion, so it
+ * reads no `log` rows unless such a minute exists.
+ * Returns false when more than `maxMinutes` were found and some are left.
+ */
+export async function reconcileAlertExclusions(
+	maxMinutes = RECONCILE_MAX_MINUTES,
+): Promise<boolean> {
+	const exclusions = await findAlertExclusions();
+	if (exclusions.length === 0) {
+		return true;
+	}
+	const windowMs = MODEL_ERROR_RATE_ALERTS_MAX_WINDOW_MINUTES * ONE_MINUTE_MS;
+	const from = roundToMinuteStart(
+		new Date(
+			Math.max(
+				Date.now() - windowMs,
+				Math.min(...exclusions.map((period) => Date.parse(period.from))),
+			),
+		),
+	);
+	const currentMinute = getCurrentMinuteStart();
+	const stale = await findUnmarkedMinutes(
+		ALERT_EXCLUSIONS_JOB,
+		from,
+		currentMinute,
+		maxMinutes + 1,
+	);
+	const minutes = stale.slice(0, maxMinutes);
+	for (const { minute } of minutes) {
+		await refreshMinute(minute, minute >= currentMinute);
+	}
+	if (minutes.length > 0) {
+		logger.info(
+			`Recounted alert exclusions for ${minutes.length} history minutes`,
+		);
+	}
+	return stale.length <= maxMinutes;
+}
+
+/**
  * Rewrites, from `log`, minutes at or after the cutover that a pre-change
  * worker wrote last, in the legacy layout: a rollout still running old pods
  * past the cutover, or a revert followed by a re-land. Each minute this version
@@ -1769,39 +1885,12 @@ export async function repairLegacyMinutesAfterCutover(maxBuckets: number) {
 	const retained =
 		Math.ceil(getLogRetentionCutoff().getTime() / ONE_HOUR_MS) * ONE_HOUR_MS;
 	const from = new Date(Math.max(cutover.getTime(), retained));
-	await db
-		.delete(aggregationProgress)
-		.where(
-			and(
-				eq(aggregationProgress.job, EXACT_LAYOUT_JOB),
-				lt(aggregationProgress.bucketTimestamp, from),
-			),
-		);
-	const marker = aliasedTable(aggregationProgress, "exact_layout_marker");
-	const stale = await db
-		.select({ minute: aggregationProgress.bucketTimestamp })
-		.from(aggregationProgress)
-		.leftJoin(
-			marker,
-			and(
-				eq(marker.job, EXACT_LAYOUT_JOB),
-				eq(marker.bucketTimestamp, aggregationProgress.bucketTimestamp),
-			),
-		)
-		.where(
-			and(
-				eq(aggregationProgress.job, "minute-usage"),
-				gte(aggregationProgress.bucketTimestamp, from),
-				lte(aggregationProgress.bucketTimestamp, getPreviousMinuteStart()),
-				isNotNull(aggregationProgress.refreshedAt),
-				or(
-					isNull(marker.refreshedAt),
-					lt(marker.refreshedAt, aggregationProgress.refreshedAt),
-				),
-			),
-		)
-		.orderBy(asc(aggregationProgress.bucketTimestamp))
-		.limit(maxBuckets);
+	const stale = await findUnmarkedMinutes(
+		EXACT_LAYOUT_JOB,
+		from,
+		getPreviousMinuteStart(),
+		maxBuckets,
+	);
 	for (const { minute } of stale) {
 		await refreshMinute(minute);
 	}
