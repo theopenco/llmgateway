@@ -90,6 +90,9 @@ describe("healJsonResponse", () => {
 		it.each([
 			'[Result: {"a":1}]',
 			`['Tis the answer: {"a":1}]`,
+			`['Tis the answer: {"a":1}`,
+			`{'Tis the answer: {"a":1}}`,
+			`{'Tis the answer: {"a":1}`,
 			`['Tis the answer: {"a":1}] per users'`,
 			`[['Tis the answer: {"a":1}]]`,
 			`[Here's the answer: {"a":1}]`,

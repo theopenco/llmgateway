@@ -227,6 +227,11 @@ function leadingJsonEnd(content: string): number {
 			nextToken = "value";
 		} else if (char === '"' || char === "'") {
 			const end = findStringEnd(content, i, char);
+			// A leading unmatched apostrophe can introduce prose even when
+			// the outer bracket or brace is missing.
+			if (char === "'" && end === -1 && !content.slice(first + 1, i).trim()) {
+				return 0;
+			}
 			// An apostrophe can start prose inside brackets. If no array element
 			// precedes it and the apparent string consumes the closing brackets,
 			// use the normal mixed-content scan instead of inventing an array.
