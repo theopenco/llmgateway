@@ -739,6 +739,10 @@ export const relations = defineRelations(schema, (r) => ({
 		}),
 	},
 	providerCompany: {
+		billingDetails: r.one.providerCompanyBillingDetails({
+			from: r.providerCompany.id,
+			to: r.providerCompanyBillingDetails.providerCompanyId,
+		}),
 		members: r.many.providerCompanyMember({
 			from: r.providerCompany.id,
 			to: r.providerCompanyMember.providerCompanyId,

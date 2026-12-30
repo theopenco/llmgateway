@@ -76,6 +76,11 @@
 			"import": "./dist/airside-billing.js",
 			"default": "./dist/airside-billing.js"
 		},
+		"./airside-billing-details": {
+			"types": "./dist/airside-billing-details.d.ts",
+			"import": "./dist/airside-billing-details.js",
+			"default": "./dist/airside-billing-details.js"
+		},
 		"./airside-fares": {
 			"types": "./dist/airside-fares.d.ts",
 			"import": "./dist/airside-fares.js",

@@ -109,7 +109,7 @@ const FAQ: {
 		a: "We agree one of three billing modes with you and set it up together before your carrier goes live — it is not something you pick in the console. Settings → Billing shows the mode in place; contact us to change it. In every mode we reconcile your charges against our own traffic records each month, including Airside automated test usage.",
 		points: [
 			"Pay-as-you-go: we open an account on your platform with a card on auto top-up, so usage is charged as it happens.",
-			"Payout: you issue us an API key and invoice us on the 1st for the previous month. We pay out your earnings by USD wire, weekly or monthly.",
+			"Payout: you issue us an API key and invoice us on the 1st for the previous month. We pay out your earnings in USD by ACH or wire, weekly or monthly.",
 			"Post-billing: we open an account on your platform and you switch it to post-paid. You invoice us on the 1st for the previous month and we pay once a month.",
 		],
 	},
