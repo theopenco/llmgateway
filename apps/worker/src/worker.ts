@@ -1236,6 +1236,7 @@ export async function cleanupExpiredLogData(): Promise<void> {
 							organizationNotOnLegalHold(log.organizationId),
 						),
 					)
+					.orderBy(log.createdAt)
 					.limit(CLEANUP_BATCH_SIZE)
 					.for("update", { skipLocked: true });
 
