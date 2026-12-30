@@ -39,7 +39,7 @@ import {
 	encryptProviderKeyForStorage,
 	recordVideoJobSpend,
 } from "@llmgateway/actions";
-import { redisClient } from "@llmgateway/cache";
+import { PENDING_ALERT_LOGS_KEY, redisClient } from "@llmgateway/cache";
 import { cdb, db, eq, tables, pool } from "@llmgateway/db";
 import { models } from "@llmgateway/models";
 import {
@@ -367,6 +367,56 @@ describe("videos", () => {
 		expect(logs[0].errorDetails?.statusCode).toBe(400);
 		expect(logs[0].errorDetails?.responseText).toContain("Image size");
 		expect(logs[0].usedProvider).toBe("bytedance");
+	});
+
+	test("notes the managed credential of a rejected submission for error alerts", async () => {
+		const id = "managed-key-video-rejected";
+		await harness.setProjectMode("credits");
+		await redisClient.del(PENDING_ALERT_LOGS_KEY);
+		await db.insert(tables.apiKey).values({
+			id: "token-id-video-rejected",
+			...hashApiKeyForStorage("real-token-video-rejected"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+		await cdb.insert(tables.providerKey).values({
+			id,
+			...encryptProviderKeyForStorage("sk-bytedance-key", id, null),
+			provider: "bytedance",
+			managed: true,
+			organizationId: null,
+			config: { baseUrl: mockServerUrl },
+		});
+		const res = await app.request("/v1/videos", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-video-rejected",
+			},
+			body: JSON.stringify({
+				model: "seedance-2-0",
+				prompt: "Animate this product reference image",
+				size: "1280x720",
+				seconds: 5,
+				reference_images: [
+					{
+						image_url: `data:image/png;base64,${"A".repeat(28 * 1024 * 1024)}`,
+					},
+				],
+			}),
+		});
+		expect(res.status).toBe(400);
+		const [stored] = await db.query.log.findMany();
+		// Its own metrics still do not count the attempt.
+		expect(stored.providerKeyId).toBeNull();
+		const noted = await redisClient.hgetall(PENDING_ALERT_LOGS_KEY);
+		expect(JSON.parse(noted[stored.id])).toMatchObject({
+			logId: stored.id,
+			usedModel: stored.usedModel,
+			providerKeyId: id,
+		});
+		await redisClient.del(PENDING_ALERT_LOGS_KEY);
 	});
 
 	test("/v1/videos rejects non-https reference audios", async () => {

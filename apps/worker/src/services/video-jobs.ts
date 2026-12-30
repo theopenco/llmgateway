@@ -17,7 +17,7 @@ import {
 	storedVideoEnvSources,
 	recordVideoJobSpend,
 } from "@llmgateway/actions";
-import { redisClient } from "@llmgateway/cache";
+import { deferAlertExclusion, redisClient } from "@llmgateway/cache";
 import {
 	and,
 	asc,
@@ -101,7 +101,6 @@ import {
 } from "@llmgateway/shared/video-job-errors";
 import { getVideoOutputTokenPrice } from "@llmgateway/shared/video-token-pricing";
 
-import { recordAlertExcludedLogs } from "./error-alert-exclusions.js";
 import { readMp4DurationSeconds } from "./mp4-duration.js";
 
 const VIDEO_JOB_MAX_BILLING_DEFERRALS = 12;
@@ -1886,7 +1885,16 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 
 			// Strip request/response payload fields for orgs that don't retain data,
 			// keeping the video log consistent with every other endpoint's policy.
-			await recordAlertExcludedLogs([logValues]);
+			if (logValues.providerKeyId) {
+				await deferAlertExclusion([
+					{
+						logId,
+						usedModel: logValues.usedModel,
+						providerKeyId: logValues.providerKeyId,
+						queuedAt: Date.now(),
+					},
+				]);
+			}
 			await tx
 				.insert(tables.log)
 				.values(

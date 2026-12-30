@@ -9,8 +9,13 @@ The log consumer records each excluded log in `error_alert_excluded_log` before
 it stores the log. For a mapping that served one, the error-rate check counts
 `log` directly; every other mapping uses the mapping history as before.
 
-Realtime session usage is stored by the gateway itself and always counts, as do
-video submissions a provider rejects, which are logged without a credential.
+Logs and billing never wait for this. If a log cannot be recorded within two
+seconds, its id goes to a Redis hash (`error_alert_pending_logs_*`) and the log is
+stored. Realtime responses and video jobs, which do not pass the log queue, always
+go there. Workers record what is in it every 30 seconds and before each check. The
+error-rate alerts of the admin wait, with an error in the worker's log, while an
+excluded log is still to be recorded. Only if Redis fails as well does an excluded
+log count.
 
 Only workers of a release with this feature record and honour exclusions, so it
 is off until `ERROR_ALERT_EXCLUSIONS_ENABLED=true` is set on the API. The API

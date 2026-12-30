@@ -38,9 +38,6 @@ export interface ErrorAlertExclusionState {
  */
 export const ERROR_ALERT_EXCLUSION_LEAD_MS = 10_000;
 
-// Longer than a log row waits in the queue.
-const ERROR_ALERT_EXCLUSION_RETENTION_MS = 7 * 24 * HOUR_MS;
-
 /** Whether a request queued at `at` (epoch ms) falls in one of the periods. */
 export function isErrorAlertExcluded(
 	periods: ErrorAlertExclusion[],
@@ -52,7 +49,10 @@ export function isErrorAlertExcluded(
 	);
 }
 
-/** Turns the exclusion on or off from `at` on, keeping the earlier periods. */
+/**
+ * Turns the exclusion on or off from `at` on. Earlier periods stay for good: a
+ * queued log has no expiry, and an admin adds one per change at most.
+ */
 export function withErrorAlertExclusion(
 	current: ErrorAlertExclusionState,
 	exclude: boolean,
@@ -65,10 +65,7 @@ export function withErrorAlertExclusion(
 		};
 	}
 	const now = at.toISOString();
-	const oldest = at.getTime() - ERROR_ALERT_EXCLUSION_RETENTION_MS;
-	const periods = (current.errorAlertExclusions ?? []).filter(
-		(period) => period.until === null || Date.parse(period.until) > oldest,
-	);
+	const periods = current.errorAlertExclusions ?? [];
 	return {
 		excludeFromErrorAlerts: exclude,
 		errorAlertExclusions: exclude

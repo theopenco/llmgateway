@@ -120,6 +120,7 @@ import {
 } from "./services/daily-model-verifications.js";
 import {
 	cleanupAlertExcludedLogs,
+	drainPendingAlertLogs,
 	recordAlertExcludedLogs,
 } from "./services/error-alert-exclusions.js";
 import { checkFailingCredentialAlerts } from "./services/failing-credential-alerts.js";
@@ -2776,6 +2777,14 @@ export async function recoverAbandonedLogBatches(
 		return 0;
 	}
 	nextLogQueueRecoveryAt = now + LOG_QUEUE_RECOVERY_INTERVAL_MS;
+	// Here because every log consumer drains its own Redis. Not awaited: nothing
+	// in this loop depends on it.
+	void drainPendingAlertLogs().catch((error: unknown) => {
+		logger.warn(
+			"Could not record pending error-alert exclusions",
+			error instanceof Error ? error : new Error(String(error)),
+		);
+	});
 	const recovered = await recoverAbandonedClaims(LOG_QUEUE);
 	if (recovered > 0) {
 		logger.warn(
@@ -2995,8 +3004,9 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			refused = [];
 			try {
 				const insertStart = Date.now();
-				// Fails and is retried like the insert: the batch stays queued.
-				await recordAlertExcludedLogs(logData, queuedAtByRow);
+				if (attempt === 0) {
+					await recordAlertExcludedLogs(logData, queuedAtByRow);
+				}
 				// A retry or redelivery after a failed chunk skips the rows of the
 				// chunks before it, whose ids are stored.
 				let insertedCount = 0;

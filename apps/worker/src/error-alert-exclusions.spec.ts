@@ -4,7 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
 	claimFromQueue,
+	deferAlertExclusion,
 	LOG_QUEUE,
+	PENDING_ALERT_LOGS_KEY,
 	publishToQueue,
 	queueHeartbeatKey,
 	queueProcessingKey,
@@ -17,6 +19,7 @@ import {
 	errorAlertExcludedLog,
 	inArray,
 	modelProviderMappingHistory,
+	sql,
 	tables,
 } from "@llmgateway/db";
 import {
@@ -26,6 +29,7 @@ import {
 
 import {
 	cleanupAlertExcludedLogs,
+	drainPendingAlertLogs,
 	resetAlertExclusionCaches,
 } from "./services/error-alert-exclusions.js";
 import {
@@ -66,7 +70,7 @@ describe("error alert exclusions through the log queue", () => {
 
 	async function cleanup() {
 		vi.restoreAllMocks();
-		await redisClient.del(LOG_QUEUE);
+		await redisClient.del(LOG_QUEUE, PENDING_ALERT_LOGS_KEY);
 		await db.delete(errorAlertExcludedLog);
 		if (logIds.length > 0) {
 			await db.delete(tables.log).where(inArray(tables.log.id, logIds));
@@ -331,19 +335,213 @@ describe("error alert exclusions through the log queue", () => {
 		expect(await recorded()).toEqual(["kept"]);
 	});
 
-	it("keeps the batch queued when exclusions cannot be recorded", async () => {
+	it("does not delete a row renewed while the cleanup waits for it", async () => {
+		await db.insert(errorAlertExcludedLog).values({
+			logId: "renewed",
+			usedModel: "x/y",
+			createdAt: ago(49 * 3600),
+		});
+		let cleanup: Promise<void> | undefined;
+		await db.transaction(async (tx) => {
+			await tx
+				.update(errorAlertExcludedLog)
+				.set({ createdAt: new Date() })
+				.where(eq(errorAlertExcludedLog.logId, "renewed"));
+			cleanup = cleanupAlertExcludedLogs();
+			await vi.waitFor(async () => {
+				// Not in the transaction, which would keep its first answer.
+				const { rows } = await db.execute<{ waiting: number }>(
+					sql`select 1 as waiting from pg_stat_activity where wait_event_type = 'Lock' and query like 'delete from "error_alert_excluded_log"%'`,
+				);
+				expect(rows).toHaveLength(1);
+			});
+		});
+		await cleanup;
+		expect(await recorded()).toEqual(["renewed"]);
+	});
+
+	it("records a log queued twice in one batch", async () => {
 		const id = await publish(muted, ago(120).getTime());
-		const read = vi
-			.spyOn(db.query.providerKey, "findMany")
-			.mockRejectedValue(new Error("exclusions unavailable"));
-		expect(await processLogQueue()).toBe(0);
-		// Not stored unmarked, and not lost.
-		expect(await db.query.log.findFirst({ where: { id } })).toBeUndefined();
-		read.mockRestore();
-		logInsertCircuit.consecutiveFailures = 0;
-		logInsertCircuit.nextAttemptAt = 0;
-		expect(await processLogQueue()).toBe(1);
+		await publish(muted, ago(120).getTime(), { id });
+		await publish(plain, ago(120).getTime());
+		expect(await processLogQueue()).toBe(3);
+		await rollUp();
 		expect(await recorded()).toEqual([id]);
+		expect(await redisClient.hlen(PENDING_ALERT_LOGS_KEY)).toBe(0);
+		expect(await alertCounts()).toMatchObject({ logsCount: 1 });
+	});
+
+	/** Makes Postgres refuse, or hold up, every write to the exclusions table. */
+	async function breakWrites(kind: "refuse" | "hang") {
+		await db.execute(
+			sql.raw(
+				`create or replace function eae_break() returns trigger language plpgsql as $$ begin ${
+					kind === "refuse"
+						? "raise exception 'exclusions are broken'"
+						: "perform pg_sleep(30)"
+				}; return new; end $$`,
+			),
+		);
+		await db.execute(
+			sql`create trigger eae_break before insert on error_alert_excluded_log for each row execute function eae_break()`,
+		);
+	}
+	async function repairWrites() {
+		await db.execute(
+			sql`drop trigger if exists eae_break on error_alert_excluded_log`,
+		);
+		await db.execute(sql`drop function if exists eae_break`);
+	}
+
+	it.each(["refuse", "hang"] as const)(
+		"stores a mixed batch at once when exclusion writes %s, and alerts wait",
+		async (kind) => {
+			const excluded = await publish(muted, ago(120).getTime());
+			const normal = await publish(plain, ago(120).getTime());
+			await breakWrites(kind);
+			try {
+				const startedAt = now();
+				expect(await processLogQueue()).toBe(2);
+				expect(now() - startedAt).toBeLessThan(5_000);
+				// Nothing about it slows down or stops the queue.
+				expect(logInsertCircuit.consecutiveFailures).toBe(0);
+				expect(await redisClient.llen(LOG_QUEUE)).toBe(0);
+				const stored = await db.query.log.findMany({
+					where: { id: { in: logIds } },
+					columns: { id: true, processedAt: true },
+				});
+				expect(stored.map(({ id }) => id).sort()).toEqual(
+					[excluded, normal].sort(),
+				);
+				// The next batch does not even try.
+				const next = await publish(muted, ago(120).getTime());
+				const again = now();
+				expect(await processLogQueue()).toBe(1);
+				expect(now() - again).toBeLessThan(1_500);
+
+				await rollUp();
+				await expect(alertCounts()).rejects.toThrow();
+				expect(await allCounts()).toMatchObject({ logsCount: 3 });
+
+				await repairWrites();
+				expect(await alertCounts()).toMatchObject({ logsCount: 1 });
+				expect((await recorded()).sort()).toEqual([excluded, next].sort());
+				expect(await redisClient.hlen(PENDING_ALERT_LOGS_KEY)).toBe(0);
+			} finally {
+				await repairWrites();
+			}
+		},
+		20_000,
+	);
+
+	it("decides later when the exclusion periods cannot be read", async () => {
+		const excluded = await publish(muted, ago(120).getTime());
+		await publish(muted, ago(50).getTime());
+		await db.transaction(async (tx) => {
+			await tx.execute(sql`lock table provider_key in access exclusive mode`);
+			expect(await processLogQueue()).toBe(2);
+		});
+		expect(await redisClient.hlen(PENDING_ALERT_LOGS_KEY)).toBe(2);
+		await drainPendingAlertLogs();
+		expect(await recorded()).toEqual([excluded]);
+		expect(await redisClient.hlen(PENDING_ALERT_LOGS_KEY)).toBe(0);
+	});
+
+	it("stores logs when neither Postgres nor Redis takes the exclusion", async () => {
+		const id = await publish(muted, ago(120).getTime());
+		await breakWrites("refuse");
+		const hlen = vi
+			.spyOn(redisClient, "hlen")
+			.mockRejectedValue(new Error("redis down"));
+		try {
+			expect(await processLogQueue()).toBe(1);
+		} finally {
+			hlen.mockRestore();
+			await repairWrites();
+		}
+		expect(await db.query.log.findFirst({ where: { id } })).toBeDefined();
+	});
+
+	it("leaves out logs stored without the queue", async () => {
+		const id = randomUUID();
+		logIds.push(id);
+		await deferAlertExclusion([
+			{
+				logId: id,
+				usedModel: `${providerId}/${modelId}`,
+				providerKeyId: counted,
+				queuedAt: now(),
+			},
+		]);
+		await publish(plain, ago(50).getTime());
+		await publish(plain, ago(50).getTime(), { id });
+		await processLogQueue();
+		await rollUp();
+		expect(await alertCounts()).toMatchObject({ logsCount: 1 });
+	});
+
+	it("waits for a transaction that dated its log before a closed minute", async () => {
+		await publish(muted, ago(120).getTime());
+		await publish(plain, ago(120).getTime());
+		await processLogQueue();
+		await rollUp();
+		const later = new Date(now() + 1_200_000);
+		const counts = async () =>
+			pick(await queryAdminAlertCounts(60, later))?.logsCount;
+		const [template] = await db
+			.select()
+			.from(tables.log)
+			.where(eq(tables.log.id, logIds[1]));
+		const lateId = randomUUID();
+		logIds.push(lateId);
+		await db.transaction(async (tx) => {
+			await tx.insert(tables.log).values({
+				...template,
+				id: lateId,
+				createdAt: new Date(),
+			});
+			expect(await counts()).toBe(1);
+		});
+		expect(await counts()).toBe(2);
+	});
+
+	it("keeps the requests of a region removed from the catalogue", async () => {
+		const usedModel = `${providerId}/${modelId}:eu`;
+		await publish(counted, ago(50).getTime());
+		await publish(plain, ago(50).getTime());
+		await publish(plain, ago(50).getTime(), {
+			usedModel,
+			hasError: false,
+			unifiedFinishReason: "completed",
+		});
+		await processLogQueue();
+		await rollUp();
+		await db
+			.delete(tables.modelProviderMapping)
+			.where(eq(tables.modelProviderMapping.id, "eae-eu"));
+		expect(await alertCounts()).toMatchObject({
+			logsCount: 2,
+			upstreamErrorsCount: 1,
+		});
+	});
+
+	it("does nothing while no credential was ever excluded", async () => {
+		await db
+			.update(tables.providerKey)
+			.set({ excludeFromErrorAlerts: false, errorAlertExclusions: null });
+		resetAlertExclusionCaches();
+		const insert = vi.spyOn(db, "insert");
+		const execute = vi.spyOn(db, "execute");
+		await publish(muted, ago(120).getTime());
+		await publish(plain, ago(120).getTime());
+		expect(await processLogQueue()).toBe(2);
+		expect(insert).toHaveBeenCalledTimes(1);
+		expect(insert).toHaveBeenCalledWith(tables.log);
+		await rollUp();
+		expect(await alertCounts()).toEqual(await allCounts());
+		expect(execute).not.toHaveBeenCalled();
+		expect(await recorded()).toEqual([]);
+		expect(await redisClient.hlen(PENDING_ALERT_LOGS_KEY)).toBe(0);
 	});
 
 	describe("around a threshold", () => {
