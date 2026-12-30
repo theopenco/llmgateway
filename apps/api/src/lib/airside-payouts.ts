@@ -1,8 +1,17 @@
 import { Decimal } from "decimal.js";
+import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import { inArray, db, tables } from "@llmgateway/db";
+import {
+	airsideCarrierTrafficByModel,
+	db,
+	desc,
+	eq,
+	inArray,
+	tables,
+} from "@llmgateway/db";
 import { providers as catalogueProviders } from "@llmgateway/models";
+import { buildCsv } from "@llmgateway/shared";
 import {
 	AIRSIDE_PAYOUT_STATUSES,
 	airsidePayoutAmount,
@@ -91,5 +100,99 @@ export function serializePayoutStatement(
 		approvedAt: row.approvedAt?.toISOString() ?? null,
 		paidAt: row.paidAt?.toISOString() ?? null,
 		paymentReference: row.paymentReference,
+	};
+}
+
+/**
+ * Carriers of the company on the payout mode. Postpaid carriers also get
+ * statements, but those only track the carrier's invoice for our admins.
+ */
+export async function payoutCarrierIds(providerCompanyId: string) {
+	const claims = await db.query.providerClaim.findMany({
+		where: {
+			providerCompanyId: { eq: providerCompanyId },
+			billingMode: { eq: "payout" },
+			status: { in: ["active", "revoked"] },
+		},
+		columns: { providerId: true },
+	});
+	return new Set(claims.map((claim) => claim.providerId));
+}
+
+/** The company's payout statements, newest first. */
+export async function findPayoutStatements(
+	providerCompanyId: string,
+	ids?: string[],
+) {
+	const carrierIds = await payoutCarrierIds(providerCompanyId);
+	const allRows = await db
+		.select()
+		.from(tables.airsidePayoutStatement)
+		.where(
+			eq(tables.airsidePayoutStatement.providerCompanyId, providerCompanyId),
+		)
+		.orderBy(
+			desc(tables.airsidePayoutStatement.periodStart),
+			tables.airsidePayoutStatement.providerId,
+		);
+	const rows = allRows.filter(
+		(row) => carrierIds.has(row.providerId) && (!ids || ids.includes(row.id)),
+	);
+	const names = await carrierNames(rows);
+	return rows.map((row) => serializePayoutStatement(row, names));
+}
+
+const PAYOUT_REPORT_CSV_HEADERS = [
+	"period",
+	"provider",
+	"model",
+	"requests",
+	"cache_hits",
+	"input_tokens",
+	"cached_input_tokens",
+	"cache_write_tokens",
+	"output_tokens",
+	"reasoning_tokens",
+	"billed_usd",
+	"gateway_fee_usd",
+] as const;
+
+/** Traffic behind a statement as CSV, recomputed from the current rollups. */
+export async function buildPayoutReport(providerCompanyId: string, id: string) {
+	const row = await db.query.airsidePayoutStatement.findFirst({
+		where: { id: { eq: id }, providerCompanyId: { eq: providerCompanyId } },
+	});
+	if (
+		!row ||
+		!(await payoutCarrierIds(providerCompanyId)).has(row.providerId)
+	) {
+		throw new HTTPException(404, { message: "Statement not found" });
+	}
+	const models = await airsideCarrierTrafficByModel(
+		row.providerId,
+		row.periodStart,
+		row.periodEnd,
+	);
+	const period = row.periodStart.toISOString().slice(0, 7);
+	const body = buildCsv(
+		PAYOUT_REPORT_CSV_HEADERS,
+		models.map((model) => [
+			period,
+			row.providerId,
+			model.model,
+			model.requestCount,
+			model.cacheHitCount,
+			model.inputTokens,
+			model.cachedInputTokens,
+			model.cacheWriteTokens,
+			model.outputTokens,
+			model.reasoningTokens,
+			model.grossAmount,
+			model.gatewayFeeAmount,
+		]),
+	);
+	return {
+		csv: `${body}\n`,
+		filename: `airside-payout-${row.providerId}-${period}.csv`,
 	};
 }
