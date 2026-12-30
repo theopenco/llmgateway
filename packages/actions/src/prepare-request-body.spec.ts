@@ -7999,18 +7999,18 @@ describe("prepareRequestBody - Claude thinking budget fits maxOutput", () => {
 	});
 });
 
-describe("prepareRequestBody - Alibaba Qwen image background", () => {
+describe("prepareRequestBody - Alibaba Qwen image", () => {
 	async function prepareQwenImageRequest(
 		model: string,
-		prompt: string,
-		background: string,
+		content: BaseMessage["content"],
+		image_config: { [key: string]: string | number },
 	) {
 		return (await prepareRequestBody(
 			"alibaba",
 			model,
 			null,
 			model,
-			[{ role: "user", content: prompt }],
+			[{ role: "user", content }],
 			false,
 			undefined,
 			undefined,
@@ -8026,18 +8026,17 @@ describe("prepareRequestBody - Alibaba Qwen image background", () => {
 			20,
 			null,
 			undefined,
-			{ background },
+			image_config,
 			undefined,
 			true,
 		)) as any;
 	}
 
 	test("asks for alpha and says so in the prompt", async () => {
-		const body = await prepareQwenImageRequest(
-			"qwen-image-3.5",
-			"A fox icon",
-			"transparent",
-		);
+		const body = await prepareQwenImageRequest("qwen-image-3.5", "A fox icon", {
+			background: "transparent",
+			output_format: "png",
+		});
 		expect(body.parameters.force_rgba).toBe(true);
 		expect(body.input.messages[0].content).toEqual([
 			{ text: "A fox icon\n\nBackground: transparent." },
@@ -8046,11 +8045,9 @@ describe("prepareRequestBody - Alibaba Qwen image background", () => {
 
 	test("does not repeat the hint image edits add", async () => {
 		const prompt = "Cut out the fox\n\nBackground: transparent.";
-		const body = await prepareQwenImageRequest(
-			"qwen-image-3.5",
-			prompt,
-			"transparent",
-		);
+		const body = await prepareQwenImageRequest("qwen-image-3.5", prompt, {
+			background: "transparent",
+		});
 		expect(body.input.messages[0].content).toEqual([{ text: prompt }]);
 	});
 
@@ -8059,10 +8056,83 @@ describe("prepareRequestBody - Alibaba Qwen image background", () => {
 		["qwen-image-3.5", "auto"],
 		["qwen-image-3.0", "transparent"],
 	])("leaves %s alone for %s", async (model, background) => {
-		const body = await prepareQwenImageRequest(model, "A fox", background);
+		const body = await prepareQwenImageRequest(model, "A fox", { background });
 		expect(body.parameters).not.toHaveProperty("force_rgba");
 		expect(body.input.messages[0].content).toEqual([{ text: "A fox" }]);
 	});
+
+	const references = (count: number): BaseMessage["content"] => [
+		{ type: "text", text: "Combine them" },
+		...Array.from({ length: count }, (_, index) => ({
+			type: "image_url" as const,
+			image_url: { url: `https://example.com/${index}.png` },
+		})),
+	];
+
+	test.each([
+		["1024x1024", "1024*1024"],
+		["1024X1024", "1024*1024"],
+		["1024*1024", "1024*1024"],
+		["512x512", "512*512"],
+		["2560x2560", "2560*2560"],
+		["5792x724", "5792*724"],
+		["auto", undefined],
+	])("sends size %s as %s", async (image_size, size) => {
+		const body = await prepareQwenImageRequest("qwen-image-3.5", "A fox", {
+			image_size,
+			n: 6,
+		});
+		expect(body.parameters.size).toBe(size);
+		expect(body.parameters.n).toBe(6);
+	});
+
+	test.each([
+		["4096x4096", "262144 to 6553600 pixels in total"],
+		["480x480", "262144 to 6553600 pixels in total"],
+		["5400x600", "aspect ratios from 1:8 to 8:1"],
+		["600x5400", "aspect ratios from 1:8 to 8:1"],
+		["1K", "takes WIDTHxHEIGHT"],
+	])("refuses size %s", async (image_size, reason) => {
+		await expect(
+			prepareQwenImageRequest("qwen-image-3.5", "A fox", { image_size }),
+		).rejects.toThrow(reason);
+	});
+
+	test("refuses more images than one request draws", async () => {
+		await expect(
+			prepareQwenImageRequest("qwen-image-3.5", "A fox", { n: 7 }),
+		).rejects.toThrow("generates at most 6 images per request; n=7");
+	});
+
+	test("refuses more references than the model takes", async () => {
+		const body = await prepareQwenImageRequest(
+			"qwen-image-3.5",
+			references(10),
+			{},
+		);
+		expect(body.input.messages[0].content).toHaveLength(11);
+		await expect(
+			prepareQwenImageRequest("qwen-image-3.5", references(11), {}),
+		).rejects.toThrow("qwen-image-3.5 accepts at most 10 input images");
+	});
+
+	test.each(["jpeg", "webp"])(
+		"refuses transparent %s output",
+		async (output_format) => {
+			await expect(
+				prepareQwenImageRequest("qwen-image-3.5", "A fox", {
+					background: "transparent",
+					output_format,
+				}),
+			).rejects.toThrow("returns transparent images as PNG");
+			await expect(
+				prepareQwenImageRequest("qwen-image-3.0", "A fox", {
+					background: "transparent",
+					output_format,
+				}),
+			).resolves.toBeDefined();
+		},
+	);
 });
 
 describe("prepareRequestBody - Alibaba Wan 2.7 image size", () => {

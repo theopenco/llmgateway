@@ -147,6 +147,9 @@ const FLUX_31_IMAGE_ASPECT_RATIOS: AspectRatio[] = [
 	"21:9",
 ];
 
+// Images offered for a model whose requests are split into one per image.
+const SPLIT_IMAGE_COUNT = 4;
+
 export function getModelImageConfig(model: string) {
 	const lower = model.toLowerCase();
 
@@ -265,7 +268,22 @@ export function getModelImageConfig(model: string) {
 		: undefined;
 
 	const maxInputImages =
-		catalogueMaxInputImages(model) ?? getMaxInputImages(lower);
+		catalogueLimit(model, "maxInputImages") ?? getMaxInputImages(lower);
+
+	// Images one request can ask for. The studio and chat send one request per
+	// image unless `batchesImages`, so a smaller limit does not cap the count.
+	const maxImagesPerRequest = catalogueLimit(model, "maxImagesPerRequest");
+	const maxImageCount = Math.max(
+		SPLIT_IMAGE_COUNT,
+		maxImagesPerRequest ?? SPLIT_IMAGE_COUNT,
+	);
+
+	// One request for the whole batch bills each reference image once.
+	const batchesImages = isQwenImage35;
+
+	// An attached picture is always one to edit, never one to ask about, so the
+	// chosen size and count apply.
+	const attachmentsAreEdits = isQwenImage35;
 
 	// Whether the caller can choose SVG over a raster image.
 	const supportsSvgOutput =
@@ -295,9 +313,107 @@ export function getModelImageConfig(model: string) {
 		availableModerations,
 		defaultModeration,
 		maxInputImages,
+		maxImageCount,
+		maxImagesPerCall: batchesImages ? maxImagesPerRequest : undefined,
+		attachmentsAreEdits,
 		supportedAspectRatios,
 		supportsSvgOutput,
 		svgOnly,
+	};
+}
+
+const TIER_PIXELS: Record<string, number> = {
+	"0.5K": 512 ** 2,
+	"1K": 1024 ** 2,
+	"1.5K": 1536 ** 2,
+	"2K": 2048 ** 2,
+	"4K": 4096 ** 2,
+	"8K": 8192 ** 2,
+};
+
+const COMMON_ASPECT_RATIOS: AspectRatio[] = [
+	"1:1",
+	"16:9",
+	"9:16",
+	"4:3",
+	"3:4",
+	"3:2",
+	"2:3",
+	"5:4",
+	"4:5",
+	"21:9",
+];
+
+function parseSides(text: string, sign: string): [number, number] | undefined {
+	const [width, height] = text.toLowerCase().split(sign).map(Number);
+	return width > 0 && height > 0 ? [width, height] : undefined;
+}
+
+function nearest<T>(options: readonly T[], distance: (option: T) => number): T {
+	return options.reduce((best, option) =>
+		distance(option) < distance(best) ? option : best,
+	);
+}
+
+/**
+ * The size settings of one model in the terms of another, for models compared
+ * with one choice: the same shape first, then the nearest amount of pixels.
+ */
+export function imageSizeForModel(
+	model: string,
+	size: string,
+	aspectRatio: AspectRatio = "auto",
+): { image_size?: string; aspect_ratio?: AspectRatio } {
+	const config = getModelImageConfig(model);
+	const availableSizes: readonly string[] = config.availableSizes;
+	const ratio = aspectRatio === "auto" ? {} : { aspect_ratio: aspectRatio };
+	if (size === "auto") {
+		return config.usesPixelDimensions ? {} : ratio;
+	}
+	const sides = parseSides(size, "x");
+	if (config.usesPixelDimensions) {
+		if (availableSizes.includes(size)) {
+			return { image_size: size };
+		}
+		const [width, height] = sides ?? parseSides(aspectRatio, ":") ?? [1, 1];
+		const shape = Math.log(width / height);
+		const area = Math.log(
+			sides ? width * height : (TIER_PIXELS[size] ?? TIER_PIXELS["1K"]),
+		);
+		return {
+			image_size: nearest(
+				availableSizes.filter((option) => option !== "auto"),
+				(option) => {
+					const [w, h] = parseSides(option, "x") ?? [1, 1];
+					// The shape weighs ten times as much as the area.
+					const shapeGap = 10 * Math.abs(Math.log(w / h) - shape);
+					return shapeGap + Math.abs(Math.log(w * h) - area);
+				},
+			),
+		};
+	}
+	const pixels = sides ? sides[0] * sides[1] : TIER_PIXELS[size];
+	const tier =
+		availableSizes.includes(size) || pixels === undefined
+			? size
+			: nearest(availableSizes, (option) =>
+					Math.abs(Math.log((TIER_PIXELS[option] ?? 1) / pixels)),
+				);
+	if (!sides) {
+		return { ...ratio, image_size: tier };
+	}
+	const shape = Math.log(sides[0] / sides[1]);
+	return {
+		aspect_ratio: nearest(
+			COMMON_ASPECT_RATIOS.filter(
+				(option) => config.supportedAspectRatios?.includes(option) ?? true,
+			),
+			(option) => {
+				const [w, h] = parseSides(option, ":") ?? [1, 1];
+				return Math.abs(Math.log(w / h) - shape);
+			},
+		),
+		image_size: tier,
 	};
 }
 
@@ -328,9 +444,12 @@ function everyMappingDeclares(
 }
 
 // The catalogue's limit, lowest across the mappings a request can route to.
-function catalogueMaxInputImages(model: string): number | undefined {
+function catalogueLimit(
+	model: string,
+	limit: "maxInputImages" | "maxImagesPerRequest",
+): number | undefined {
 	const limits = activeImageMappings(model)
-		.map((p) => p.maxInputImages)
+		.map((p) => p[limit])
 		.filter((limit): limit is number => limit !== undefined);
 	return limits.length > 0 ? Math.min(...limits) : undefined;
 }

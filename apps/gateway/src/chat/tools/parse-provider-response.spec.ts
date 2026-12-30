@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { describe, it, expect, vi } from "vitest";
 
 import { anthropicThinkingBlocksFor } from "@llmgateway/actions";
@@ -1613,6 +1615,58 @@ describe("parseProviderResponse", () => {
 
 			expect(result.content).toBe(content);
 		});
+	});
+
+	describe("alibaba image batches", () => {
+		// Answers recorded from DashScope, with the signed image URLs replaced.
+		const batches: Record<string, any> = JSON.parse(
+			readFileSync(
+				new URL(
+					"../../test-fixtures/dashscope-batch-images.json",
+					import.meta.url,
+				),
+				"utf8",
+			),
+		);
+		const urls = (json: any) =>
+			parseProviderResponse("alibaba", "image-model", json).images.map(
+				(image) => image.image_url.url,
+			);
+
+		it.each([
+			["qwen-image-3.5-n2", 2, 1],
+			["qwen-image-3.5-n6", 6, 1],
+			["qwen-image-3.0-n2", 2, 1],
+			["qwen-image-2.1-turbo-n2", 2, 1],
+			["wan2.7-image-n2", 2, 2],
+		])("returns every image of %s", (name, count, choices) => {
+			const json = batches[name];
+			expect(json.output.choices).toHaveLength(choices);
+			expect(urls(json)).toEqual(
+				Array.from(
+					{ length: count },
+					(_, index) => `https://dashscope.example/${name}-${index + 1}.png`,
+				),
+			);
+		});
+
+		it.each(["qwen-image-3.5-n6", "wan2.7-image-n2"])(
+			"returns the rest of %s when its first image fails",
+			(name) => {
+				const json = structuredClone(batches[name]);
+				const all = urls(json);
+				const [first] = json.output.choices;
+				first.message.content.shift();
+				if (first.message.content.length === 0) {
+					first.finish_reason = "failed";
+				}
+				const result = parseProviderResponse("alibaba", "image-model", json);
+				expect(result.images.map((image) => image.image_url.url)).toEqual(
+					all.slice(1),
+				);
+				expect(result.finishReason).toBe("stop");
+			},
+		);
 	});
 
 	describe("alibaba finish reason mapping", () => {

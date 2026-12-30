@@ -94,12 +94,13 @@ export function formatImageCost(cost: number): string {
 export function studioRate(
 	models: ApiModel[],
 	selected: string[],
-	size?: string,
+	sizeOf?: string | ((selection: string) => string),
 	count = 1,
 	quality?: string,
 ) {
 	let total = new Decimal(0);
 	for (const selection of selected) {
+		const size = typeof sizeOf === "function" ? sizeOf(selection) : sizeOf;
 		const [provider, id] = selection.includes("/")
 			? selection.split("/")
 			: [undefined, selection];

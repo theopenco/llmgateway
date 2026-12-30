@@ -6,6 +6,7 @@ export {
 	generatedImageMediaType,
 	getModelImageConfig,
 	GPT_IMAGE_SIZES,
+	imageSizeForModel,
 	type AspectRatio,
 } from "@llmgateway/shared/image-generation-config";
 

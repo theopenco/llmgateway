@@ -5,6 +5,7 @@ import { models } from "@llmgateway/models";
 import {
 	FAL_IMAGE_SIZES,
 	getModelImageConfig,
+	imageSizeForModel,
 	isFalImageModel,
 } from "./image-generation-config.js";
 
@@ -116,6 +117,45 @@ describe("getModelImageConfig", () => {
 			expect(config.availableSizes).toEqual(mapping?.supportedImageSizes);
 			expect(config.defaultSize).toBe("1024x1024");
 			expect(config.maxInputImages).toBe(10);
+			expect(config.maxImageCount).toBe(mapping?.maxImagesPerRequest);
+			expect(config.maxImagesPerCall).toBe(mapping?.maxImagesPerRequest);
+			expect(config.attachmentsAreEdits).toBe(true);
+		}
+	});
+	it.each([
+		["gemini-nano-banana-3", "1024x1024", "auto", "1K", "1:1"],
+		["gemini-nano-banana-3", "1536x1024", "auto", "1K", "3:2"],
+		["gemini-nano-banana-3", "928x1664", "auto", "1K", "9:16"],
+		["gemini-nano-banana-3", "2688x1536", "auto", "2K", "16:9"],
+		["gemini-nano-banana-3", "2K", "3:2", "2K", "3:2"],
+		["wan-2-7-image", "8K", "auto", "2K", undefined],
+		["qwen-image-3.5", "1K", "auto", "1024x1024", undefined],
+		["qwen-image-3.5", "1K", "16:9", "1664x928", undefined],
+		["qwen-image-3.5", "2K", "9:16", "1536x2688", undefined],
+		["qwen-image-3.5", "4K", "1:1", "2048x2048", undefined],
+		["qwen-image-3.5", "2560x1440", "auto", "2688x1536", undefined],
+		["qwen-image-3.5", "1536x1024", "auto", "1536x1024", undefined],
+		["qwen-image-3.5", "auto", "auto", undefined, undefined],
+	] as const)(
+		"sizes %s for %s at %s",
+		(model, size, aspectRatio, image_size, aspect_ratio) => {
+			expect(imageSizeForModel(model, size, aspectRatio)).toEqual({
+				...(image_size && { image_size }),
+				...(aspect_ratio && { aspect_ratio }),
+			});
+		},
+	);
+	it("offers four images where the catalogue has no higher limit", () => {
+		for (const model of [
+			"gemini-3-pro-image",
+			"seedream-5-5",
+			"wan-2-7-image",
+			"unknown-image",
+		]) {
+			const config = getModelImageConfig(model);
+			expect(config.maxImageCount).toBe(4);
+			expect(config.maxImagesPerCall).toBeUndefined();
+			expect(config.attachmentsAreEdits).toBe(false);
 		}
 	});
 	it("offers Wan 2.7 Image resolution tiers and 9 input images", () => {

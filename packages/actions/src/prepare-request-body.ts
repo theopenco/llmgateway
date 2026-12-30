@@ -2033,6 +2033,45 @@ function exceedsWanEditPixelLimit(imageSize: string): boolean {
 	);
 }
 
+/** Why Alibaba cannot draw this, from the limits the mapping declares. */
+function alibabaImageRefusal(
+	model: string,
+	mapping: ProviderModelMapping | undefined,
+	config: { image_size?: string; n?: number; output_format?: string },
+	inputImageCount: number,
+	forcesAlpha: boolean,
+): string | undefined {
+	const { maxImagesPerRequest, maxInputImages, imagePixelLimits } =
+		mapping ?? {};
+	const { image_size: size, n, output_format: format } = config;
+	if (n && maxImagesPerRequest !== undefined && n > maxImagesPerRequest) {
+		return `${model} generates at most ${maxImagesPerRequest} images per request; n=${n} is not supported`;
+	}
+	if (maxInputImages !== undefined && inputImageCount > maxInputImages) {
+		return `${model} accepts at most ${maxInputImages} input images`;
+	}
+	if (forcesAlpha && format && format !== "png") {
+		return `${model} returns transparent images as PNG; output_format "${format}" is not supported with background "transparent"`;
+	}
+	if (!imagePixelLimits || !size || size === "auto") {
+		return undefined;
+	}
+	const pixels = /^(\d+)[x*](\d+)$/i.exec(size);
+	if (!pixels) {
+		return `Unsupported image_size "${size}". ${model} takes WIDTHxHEIGHT`;
+	}
+	const { minPixels, maxPixels, maxAspectRatio } = imagePixelLimits;
+	const width = Number(pixels[1]);
+	const height = Number(pixels[2]);
+	if (width * height < minPixels || width * height > maxPixels) {
+		return `Unsupported image_size "${size}". ${model} takes ${minPixels} to ${maxPixels} pixels in total`;
+	}
+	if (Math.max(width, height) > Math.min(width, height) * maxAspectRatio) {
+		return `Unsupported image_size "${size}". ${model} takes aspect ratios from 1:${maxAspectRatio} to ${maxAspectRatio}:1`;
+	}
+	return undefined;
+}
+
 function extractLastUserPromptAndImages(messages: BaseMessage[]): {
 	prompt: string;
 	imageUrls: string[];
@@ -2824,6 +2863,16 @@ export async function prepareRequestBody(
 		const forcesAlpha =
 			providerMappingForOptions?.supportsTransparentBackground === true &&
 			image_config?.background === "transparent";
+		const refusal = alibabaImageRefusal(
+			usedInternalModel,
+			providerMappingForOptions,
+			image_config ?? {},
+			imageUrls.length,
+			forcesAlpha,
+		);
+		if (refusal) {
+			throw new RequestError(refusal);
+		}
 		const transparencyHint = "Background: transparent.";
 		alibabaContent.push({
 			text:
@@ -2863,10 +2912,10 @@ export async function prepareRequestBody(
 			);
 		}
 
-		// Map image_size to Alibaba format (uses * instead of x)
-		if (image_config?.image_size) {
+		// Alibaba wants WIDTH*HEIGHT and picks a size itself when none is sent.
+		if (image_config?.image_size && image_config.image_size !== "auto") {
 			alibabaImageRequest.parameters.size = image_config.image_size.replace(
-				"x",
+				/x/i,
 				"*",
 			);
 		}

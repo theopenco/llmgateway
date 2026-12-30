@@ -533,6 +533,37 @@ describe("MCP endpoint", () => {
 		},
 	);
 
+	test("takes as many images as the model draws in one request", async () => {
+		await seedActiveKey();
+		vi.stubEnv("MCP_GATEWAY_URL", "https://mcp.example.com");
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async () => Response.json({ choices: [] }));
+		const draw = async (model: string, n: number) => {
+			const body = await (
+				await rpc("tools/call", {
+					name: "generate-image",
+					arguments: { prompt: "a blue circle", model, n },
+				})
+			).json();
+			return body.result;
+		};
+
+		expect((await draw("qwen-image-3.5", 6)).isError).not.toBe(true);
+		expect(JSON.parse(String(fetchSpy.mock.lastCall?.[1]?.body))).toMatchObject(
+			{ model: "qwen-image-3.5", image_config: { n: 6 } },
+		);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+		const refused = await draw("alibaba/qwen-image-3.5", 7);
+		expect(refused.isError).toBe(true);
+		expect(refused.content[0].text).toContain(
+			"n 7 is unsupported (at most 6 per request)",
+		);
+		expect((await draw("wan-2-7-image", 5)).isError).toBe(true);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+	});
+
 	test("rejects non-HTTPS or invalid API URLs before analytics requests", async () => {
 		await seedActiveKey();
 		const fetchSpy = vi

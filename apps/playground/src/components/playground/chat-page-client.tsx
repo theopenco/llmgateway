@@ -864,7 +864,11 @@ export default function ChatPageClient({
 		const config = getModelImageConfig(getInitialModel());
 		return config.defaultModeration ?? "auto";
 	});
-	const [imageCount, setImageCount] = useState<1 | 2 | 3 | 4>(1);
+	const [chosenImageCount, setImageCount] = useState(1);
+	const imageCount = Math.min(
+		chosenImageCount,
+		getModelImageConfig(selectedModel).maxImageCount,
+	);
 	const [webSearchEnabled, setWebSearchEnabled] = useState(enableWebSearch);
 	const [activeSkills, setActiveSkills] = useState<Skill[]>([]);
 	const [isLoading, setIsLoading] = useState(false);
@@ -1165,12 +1169,13 @@ export default function ChatPageClient({
 			options?: any,
 			connectors = connectorData?.connectors,
 		) => {
+			const { usesPixelDimensions, svgOnly, attachmentsAreEdits } =
+				getModelImageConfig(selectedModel);
+
 			// Only use image gen when the model supports it AND user didn't attach images for vision
 			const useImageGen =
-				supportsImageGen && !(supportsImages && hasImageAttachments);
-
-			const { usesPixelDimensions, svgOnly } =
-				getModelImageConfig(selectedModel);
+				supportsImageGen &&
+				(attachmentsAreEdits || !(supportsImages && hasImageAttachments));
 
 			// Always forward the user's quality choice (including "auto") so it
 			// surfaces in the activity log; the gateway treats "auto" as a no-op
@@ -3290,7 +3295,11 @@ function ExtraChatPanel({
 		const config = getModelImageConfig(initialModel);
 		return config.defaultModeration ?? "auto";
 	});
-	const [imageCount, setImageCount] = useState<1 | 2 | 3 | 4>(1);
+	const [chosenImageCount, setImageCount] = useState(1);
+	const imageCount = Math.min(
+		chosenImageCount,
+		getModelImageConfig(selectedModel).maxImageCount,
+	);
 	const [webSearchEnabled, setWebSearchEnabled] = useState(false);
 	const [activeSkills, setActiveSkills] = useState<Skill[]>([]);
 
@@ -3569,12 +3578,13 @@ function ExtraChatPanel({
 
 	const buildRequestOptions = useCallback(
 		(hasImageAttachments: boolean, options?: any) => {
+			const { usesPixelDimensions, svgOnly, attachmentsAreEdits } =
+				getModelImageConfig(selectedModel);
+
 			// Only use image gen when the model supports it AND user didn't attach images for vision
 			const useImageGen =
-				supportsImageGen && !(supportsImages && hasImageAttachments);
-
-			const { usesPixelDimensions, svgOnly } =
-				getModelImageConfig(selectedModel);
+				supportsImageGen &&
+				(attachmentsAreEdits || !(supportsImages && hasImageAttachments));
 
 			// Always forward the user's quality choice (including "auto") so it
 			// surfaces in the activity log; the gateway treats "auto" as a no-op

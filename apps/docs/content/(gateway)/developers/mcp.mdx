@@ -196,7 +196,7 @@ Generate images from text prompts using AI image models.
 - `prompt` (string) - Text description of the image to generate
 - `model` (string, optional) - Image model (default: `"qwen-image-3.0"`)
 - `size` (string, optional) - Image size (default: `"1024x1024"`)
-- `n` (number, optional) - Number of images (1-4, default: 1)
+- `n` (number, optional) - Number of images (default: 1). The most one request takes is the model's `max_images_per_request` in [`GET /v1/models`](/v1_models)
 
 **Example:**
 
