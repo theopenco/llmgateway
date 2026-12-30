@@ -161,17 +161,42 @@ const COUNT_FIELDS: readonly CountField[] = [
 	"retriedUpstreamErrorsCount",
 ];
 
+/** Share of a count served by credentials excluded from error alerts. */
+const ALERT_EXCLUDED_FIELDS = {
+	logsCount: "alertExcludedLogsCount",
+	clientErrorsCount: "alertExcludedClientErrorsCount",
+	gatewayErrorsCount: "alertExcludedGatewayErrorsCount",
+	upstreamErrorsCount: "alertExcludedUpstreamErrorsCount",
+	retriedGatewayErrorsCount: "alertExcludedRetriedGatewayErrorsCount",
+	retriedUpstreamErrorsCount: "alertExcludedRetriedUpstreamErrorsCount",
+} as const satisfies Partial<
+	Record<CountField, keyof typeof modelProviderMappingHistory.$inferSelect>
+>;
+
+function alertExcludedField(field: CountField) {
+	return field === "cachedCount" ? undefined : ALERT_EXCLUDED_FIELDS[field];
+}
+
 /**
  * Credit-traffic error counts over the last `windowMinutes`, per active
  * mapping, or per provider and model when `rollUpRegions` is set. Each
  * request is counted once, in either history layout.
+ *
+ * `withoutExcludedCredentials` leaves requests served by credentials excluded
+ * from error alerts out of every count but `cachedCount`. Only the admin
+ * alerts set it: carriers and customers still hear about those failures.
  */
 export async function queryMappingErrorCounts(
 	windowMinutes: number,
 	{
 		now = new Date(),
 		rollUpRegions = true,
-	}: { now?: Date; rollUpRegions?: boolean } = {},
+		withoutExcludedCredentials = false,
+	}: {
+		now?: Date;
+		rollUpRegions?: boolean;
+		withoutExcludedCredentials?: boolean;
+	} = {},
 ): Promise<MappingErrorCounts[]> {
 	const mph = modelProviderMappingHistory;
 	const rootMapping = aliasedTable(modelProviderMapping, "root_mapping");
@@ -190,9 +215,15 @@ export async function queryMappingErrorCounts(
 	const countSums = (only?: SQL) => {
 		const sums = {} as Record<CountField, SQL<string>>;
 		for (const field of COUNT_FIELDS) {
-			const value = only
-				? sql`case when ${only} then ${mph[field]} else 0 end`
+			const excluded = withoutExcludedCredentials
+				? alertExcludedField(field)
+				: undefined;
+			const counted = excluded
+				? sql`${mph[field]} - ${mph[excluded]}`
 				: sql`${mph[field]}`;
+			const value = only
+				? sql`case when ${only} then ${counted} else 0 end`
+				: counted;
 			sums[field] = sql<string>`coalesce(sum(${value}), 0)::bigint`;
 		}
 		return sums;
@@ -312,7 +343,9 @@ async function alertRule(
 ): Promise<void> {
 	const hits = findMappingsOverThreshold(
 		rule,
-		await queryMappingErrorCounts(rule.windowMinutes),
+		await queryMappingErrorCounts(rule.windowMinutes, {
+			withoutExcludedCredentials: true,
+		}),
 	);
 	if (hits.length === 0) {
 		return;

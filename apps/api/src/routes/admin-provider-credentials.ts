@@ -255,6 +255,8 @@ const credentialSchema = z.object({
 	modelSyncEnabled: z.boolean(),
 	/** Whether requests served by this credential send the organization's safety identifier upstream. */
 	forwardSafetyIdentifier: z.boolean(),
+	/** Whether its requests are left out of failing-credential notices and model error-rate alerts. */
+	excludeFromErrorAlerts: z.boolean(),
 	/** Request and token caps; the credential leaves rotation while at one. */
 	...providerKeyRateLimitsOutputShape,
 	/**
@@ -688,6 +690,7 @@ function toCredential(row: CredentialRow, context: CredentialContext) {
 		allowedModels: row.allowedModels,
 		modelSyncEnabled: row.modelSyncEnabled,
 		forwardSafetyIdentifier: row.forwardSafetyIdentifier,
+		excludeFromErrorAlerts: row.excludeFromErrorAlerts,
 		...pickProviderKeyRateLimits(row),
 		dedicatedOrganizations: (row.dedicatedOrganizationIds ?? []).map(
 			(id) =>
@@ -1329,14 +1332,18 @@ const listFailingCredentials = createRoute({
 				},
 			},
 			description:
-				"Active managed credentials failing nearly every request in the recent window, worst first.",
+				"Active managed credentials failing nearly every request in the recent window, worst first. Leaves out those excluded from error alerts.",
 		},
 	},
 });
 
 adminProviderCredentials.openapi(listFailingCredentials, async (c) => {
 	const rows = await db.query.providerKey.findMany({
-		where: { managed: { eq: true }, status: { eq: "active" } },
+		where: {
+			managed: { eq: true },
+			status: { eq: "active" },
+			excludeFromErrorAlerts: { eq: false },
+		},
 	});
 	const stats = await getRecentCredentialStats(
 		rows.map((row) => row.id),
@@ -2667,6 +2674,7 @@ const createCredential = createRoute({
 						allowedModels: allowedModelsSchema,
 						modelSyncEnabled: z.boolean().optional(),
 						forwardSafetyIdentifier: z.boolean().optional(),
+						excludeFromErrorAlerts: z.boolean().optional(),
 						...providerKeyRateLimitsInputShape,
 						skipValidation: z.boolean().optional(),
 						/** Organizations this credential is dedicated to; empty or null = shared. */
@@ -2832,6 +2840,7 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 				allowedModels,
 				modelSyncEnabled: body.modelSyncEnabled ?? true,
 				forwardSafetyIdentifier: body.forwardSafetyIdentifier ?? true,
+				excludeFromErrorAlerts: body.excludeFromErrorAlerts ?? false,
 				...providerKeyRateLimitUpdates(body),
 			})
 			.returning();
@@ -2910,6 +2919,7 @@ const updateCredential = createRoute({
 						allowedModelsBase: allowedModelsSchema,
 						modelSyncEnabled: z.boolean().optional(),
 						forwardSafetyIdentifier: z.boolean().optional(),
+						excludeFromErrorAlerts: z.boolean().optional(),
 						...providerKeyRateLimitsInputShape,
 						skipValidation: z.boolean().optional(),
 						/** Organizations this credential is dedicated to; empty or null = shared. */
@@ -3148,6 +3158,9 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	}
 	if (body.forwardSafetyIdentifier !== undefined) {
 		updates.forwardSafetyIdentifier = body.forwardSafetyIdentifier;
+	}
+	if (body.excludeFromErrorAlerts !== undefined) {
+		updates.excludeFromErrorAlerts = body.excludeFromErrorAlerts;
 	}
 
 	// Reactivating an over-limit credential without raising or clearing the

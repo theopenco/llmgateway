@@ -246,6 +246,42 @@ describe("checkModelErrorRateAlerts", () => {
 		expect(body.embeds[0].fields[0].value).toContain("**50.0%** · 20/40");
 	});
 
+	it("subtracts requests on excluded credentials from both sides of the rate", async () => {
+		const exclude = async (counts: Record<string, number>) =>
+			await db
+				.update(modelProviderMappingHistory)
+				.set(counts)
+				.where(eq(modelProviderMappingHistory.usedMode, "credits"));
+		await saveSetting(true);
+		// 5 of 25 are left: below the 30% threshold.
+		await exclude({
+			alertExcludedLogsCount: 15,
+			alertExcludedUpstreamErrorsCount: 15,
+		});
+		await checkModelErrorRateAlerts();
+		expect(fetchMock).not.toHaveBeenCalled();
+
+		// A healthy excluded credential does not dilute the rate either: 20 of 25.
+		await exclude({
+			alertExcludedLogsCount: 15,
+			alertExcludedUpstreamErrorsCount: 0,
+		});
+		await checkModelErrorRateAlerts();
+		const [, init] = fetchMock.mock.calls[0] as unknown as [
+			string,
+			RequestInit,
+		];
+		expect(JSON.parse(String(init.body)).embeds[0].fields[0].value).toContain(
+			"**80.0%** · 20/25",
+		);
+		// Carrier and customer alerts read the full counts.
+		expect(
+			(await queryMappingErrorCounts(5)).find(
+				(row) => row.mappingId === mappingId,
+			),
+		).toMatchObject({ logsCount: 40, upstreamErrorsCount: 20 });
+	});
+
 	it("sums regional mappings onto their region-less root", async () => {
 		const regionalId = "mer-alert-mapping-eu";
 		// Deactivated inside the window: its traffic still belongs to the root.

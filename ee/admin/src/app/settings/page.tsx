@@ -101,7 +101,8 @@ export default async function SettingsPage() {
 						Posts to Discord when a model/provider mapping&apos;s gateway and
 						upstream error rate over a rule&apos;s window reaches its threshold.
 						Credit traffic only, checked every minute; each mapping alerts once
-						per cooldown. Needs MODEL_ERROR_RATE_DISCORD_URL on the worker.
+						per cooldown. Requests on credentials excluded from error alerts are
+						not counted. Needs MODEL_ERROR_RATE_DISCORD_URL on the worker.
 					</CardDescription>
 				</CardHeader>
 				<CardContent>

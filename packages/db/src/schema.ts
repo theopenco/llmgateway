@@ -2807,6 +2807,10 @@ export const providerKey = snakeCase.table(
 		// several credentials and the token itself is masked, so this is the
 		// only way to tell them apart.
 		comment: text(),
+		// Managed only: when true, requests this credential serves count toward
+		// neither the failing-credential notices nor the model error-rate alerts.
+		// Metrics, routing and billing ignore it.
+		excludeFromErrorAlerts: boolean().notNull().default(false),
 		// Managed only: filed by an Airside carrier itself rather than added by
 		// an admin. Carrier keys bill the carrier's own upstream account.
 		carrierSubmitted: boolean().notNull().default(false),
@@ -4584,6 +4588,15 @@ export const modelProviderMappingHistory = snakeCase.table(
 		// elsewhere, so error-rate alerts can ignore failures callers never saw.
 		retriedGatewayErrorsCount: integer().notNull().default(0),
 		retriedUpstreamErrorsCount: integer().notNull().default(0),
+		// The part of the counts above that credentials with
+		// `excludeFromErrorAlerts` served when the minute was rolled up. Only the
+		// admin error-rate alerts read these, to subtract them.
+		alertExcludedLogsCount: integer().notNull().default(0),
+		alertExcludedClientErrorsCount: integer().notNull().default(0),
+		alertExcludedGatewayErrorsCount: integer().notNull().default(0),
+		alertExcludedUpstreamErrorsCount: integer().notNull().default(0),
+		alertExcludedRetriedGatewayErrorsCount: integer().notNull().default(0),
+		alertExcludedRetriedUpstreamErrorsCount: integer().notNull().default(0),
 		completedCount: integer().notNull().default(0),
 		lengthLimitCount: integer().notNull().default(0),
 		contentFilterCount: integer().notNull().default(0),

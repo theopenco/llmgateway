@@ -202,8 +202,78 @@ function performanceSamplesSql() {
 	};
 }
 
+const ALERT_EXCLUDED_COLUMNS = [
+	"alertExcludedLogsCount",
+	"alertExcludedClientErrorsCount",
+	"alertExcludedGatewayErrorsCount",
+	"alertExcludedUpstreamErrorsCount",
+	"alertExcludedRetriedGatewayErrorsCount",
+	"alertExcludedRetriedUpstreamErrorsCount",
+] as const;
+type AlertExcludedColumn = (typeof ALERT_EXCLUDED_COLUMNS)[number];
+
+/** The counts served by credentials an admin excluded from error alerts. */
+async function alertExcludedCountsSql(): Promise<
+	Record<AlertExcludedColumn, SQL.Aliased<number>>
+> {
+	// Any status: a key turned off mid-minute keeps its requests excluded.
+	const keys = await db.query.providerKey.findMany({
+		where: { managed: { eq: true }, excludeFromErrorAlerts: { eq: true } },
+		columns: { id: true },
+	});
+	const served = keys.length
+		? inArray(
+				log.providerKeyId,
+				keys.map((key) => key.id),
+			)
+		: undefined;
+	const count = (column: AlertExcludedColumn, condition?: SQL) =>
+		(served
+			? sql<number>`(count(*) filter (where ${and(served, condition)}))::int`
+			: sql<number>`0::int`
+		).as(column);
+	const gatewayError = sql`${log.unifiedFinishReason} = 'gateway_error'`;
+	const upstreamError = sql`${log.unifiedFinishReason} = 'upstream_error'`;
+	const retried = sql`${log.retried} = true`;
+	return {
+		alertExcludedLogsCount: count("alertExcludedLogsCount"),
+		alertExcludedClientErrorsCount: count(
+			"alertExcludedClientErrorsCount",
+			sql`${log.unifiedFinishReason} = 'client_error'`,
+		),
+		alertExcludedGatewayErrorsCount: count(
+			"alertExcludedGatewayErrorsCount",
+			gatewayError,
+		),
+		alertExcludedUpstreamErrorsCount: count(
+			"alertExcludedUpstreamErrorsCount",
+			upstreamError,
+		),
+		alertExcludedRetriedGatewayErrorsCount: count(
+			"alertExcludedRetriedGatewayErrorsCount",
+			and(retried, gatewayError),
+		),
+		alertExcludedRetriedUpstreamErrorsCount: count(
+			"alertExcludedRetriedUpstreamErrorsCount",
+			and(retried, upstreamError),
+		),
+	};
+}
+
+function pickAlertExcludedCounts(
+	stat?: MappingMinuteStats,
+): Record<AlertExcludedColumn, number> {
+	const counts = {} as Record<AlertExcludedColumn, number>;
+	for (const column of ALERT_EXCLUDED_COLUMNS) {
+		counts[column] = stat?.[column] ?? 0;
+	}
+	return counts;
+}
+
 interface MappingMinuteStats extends Record<
-	TierRoutingMetricColumn | (typeof PERFORMANCE_COLUMNS)[number],
+	| TierRoutingMetricColumn
+	| (typeof PERFORMANCE_COLUMNS)[number]
+	| AlertExcludedColumn,
 	number
 > {
 	modelId: string | null;
@@ -299,6 +369,7 @@ function createEmptyMappingMinuteStats(
 		responseCount: 0,
 		throughputDurationMs: 0,
 		throughputOutputTokens: 0,
+		...pickAlertExcludedCounts(),
 		...emptyTierRoutingMetrics(),
 	};
 }
@@ -344,6 +415,9 @@ function mergeMappingMinuteStats(
 	target.serviceTierServedCount += source.serviceTierServedCount;
 	target.serviceTierUnconfirmedCount += source.serviceTierUnconfirmedCount;
 	for (const column of PERFORMANCE_COLUMNS) {
+		target[column] += source[column];
+	}
+	for (const column of ALERT_EXCLUDED_COLUMNS) {
 		target[column] += source[column];
 	}
 	for (const column of TIER_ROUTING_METRIC_COLUMNS) {
@@ -467,12 +541,13 @@ const MAPPING_HOURLY_METRIC_COLUMNS = [
 	...PERFORMANCE_COLUMNS,
 ] as const;
 
-// Only the minute mapping history tracks retried errors (error-rate alerts)
-// and the per-tier routing slices.
+// Only the minute mapping history tracks retried errors and alert-excluded
+// counts (error-rate alerts) and the per-tier routing slices.
 const MAPPING_HISTORY_METRIC_COLUMNS = [
 	...MAPPING_HOURLY_METRIC_COLUMNS,
 	"retriedGatewayErrorsCount",
 	"retriedUpstreamErrorsCount",
+	...ALERT_EXCLUDED_COLUMNS,
 	...TIER_ROUTING_METRIC_COLUMNS,
 ] as const;
 
@@ -1156,6 +1231,7 @@ async function calculateHistoryForMinute(
 					"serviceTierUnconfirmedCount",
 				),
 			...performanceSamplesSql(),
+			...(await alertExcludedCountsSql()),
 			...tierRoutingMetricsSql(),
 		})
 		.from(log)
@@ -1337,6 +1413,7 @@ async function calculateHistoryForMinute(
 				responseCount: stat?.responseCount ?? 0,
 				throughputDurationMs: stat?.throughputDurationMs ?? 0,
 				throughputOutputTokens: stat?.throughputOutputTokens ?? 0,
+				...pickAlertExcludedCounts(stat),
 				...pickTierRoutingMetrics(stat),
 			});
 		}

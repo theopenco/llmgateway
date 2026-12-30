@@ -17,6 +17,7 @@ import {
 	organization,
 	project,
 	apiKey,
+	providerKey,
 	eq,
 	and,
 	inArray,
@@ -1228,6 +1229,115 @@ describe("stats-calculator", () => {
 				.from(systemSetting)
 				.where(eq(systemSetting.id, MAPPING_HISTORY_CUTOVER_SETTING_ID));
 			expect(setting?.value).toBe("2024-01-01T15:00:00.000Z");
+		});
+
+		it("counts the share served by credentials excluded from error alerts", async () => {
+			const minute = new Date("2024-01-01T12:29:00.000Z");
+			const keyIds = ["alert-counted", "alert-excluded"];
+			await db.insert(providerKey).values(
+				keyIds.map((id) => ({
+					id,
+					provider: "openai",
+					managed: true,
+					tokenCiphertext: "test",
+					tokenMasked: "test",
+					tokenHash: id,
+					excludeFromErrorAlerts: id === "alert-excluded",
+				})),
+			);
+			const entry = (
+				id: string,
+				providerKeyId: string | null,
+				fields: Partial<typeof log.$inferInsert> = {},
+			) => ({
+				id,
+				requestId: id,
+				organizationId: "org-1",
+				projectId: "proj-1",
+				apiKeyId: "key-1",
+				providerKeyId,
+				duration: 100,
+				requestedModel: "gpt-4",
+				usedModel: "openai/gpt-4",
+				usedProvider: "openai",
+				responseSize: 0,
+				hasError: Boolean(
+					fields.unifiedFinishReason &&
+					fields.unifiedFinishReason !== "completed",
+				),
+				unifiedFinishReason: "completed",
+				mode: "credits" as const,
+				usedMode: "credits" as const,
+				createdAt: new Date(minute.getTime() + 5000),
+				...fields,
+			});
+			await db.insert(log).values([
+				entry("env-ok", null),
+				entry("counted-ok", "alert-counted"),
+				entry("counted-failed", "alert-counted", {
+					unifiedFinishReason: "upstream_error",
+				}),
+				entry("excluded-ok", "alert-excluded"),
+				entry("excluded-client", "alert-excluded", {
+					unifiedFinishReason: "client_error",
+				}),
+				entry("excluded-gateway", "alert-excluded", {
+					unifiedFinishReason: "gateway_error",
+				}),
+				entry("excluded-retried", "alert-excluded", {
+					unifiedFinishReason: "upstream_error",
+					retried: true,
+					retriedByLogId: "elsewhere",
+				}),
+			]);
+			const history = async () => {
+				await calculateMinutelyHistory();
+				const [row] = await db
+					.select()
+					.from(modelProviderMappingHistory)
+					.where(
+						and(
+							eq(
+								modelProviderMappingHistory.modelProviderMappingId,
+								"mapping-1",
+							),
+							eq(modelProviderMappingHistory.minuteTimestamp, minute),
+							eq(modelProviderMappingHistory.usedMode, "credits"),
+						),
+					);
+				return row;
+			};
+			// The full counts, which every dashboard and routing read, stay.
+			const totals = {
+				logsCount: 7,
+				errorsCount: 4,
+				clientErrorsCount: 1,
+				gatewayErrorsCount: 1,
+				upstreamErrorsCount: 2,
+				retriedUpstreamErrorsCount: 1,
+			};
+			try {
+				expect(await history()).toMatchObject({
+					...totals,
+					alertExcludedLogsCount: 4,
+					alertExcludedClientErrorsCount: 1,
+					alertExcludedGatewayErrorsCount: 1,
+					alertExcludedUpstreamErrorsCount: 1,
+					alertExcludedRetriedGatewayErrorsCount: 0,
+					alertExcludedRetriedUpstreamErrorsCount: 1,
+				});
+				await db
+					.update(providerKey)
+					.set({ excludeFromErrorAlerts: false })
+					.where(eq(providerKey.id, "alert-excluded"));
+				expect(await history()).toMatchObject({
+					...totals,
+					alertExcludedLogsCount: 0,
+					alertExcludedUpstreamErrorsCount: 0,
+				});
+			} finally {
+				await db.delete(providerKey).where(inArray(providerKey.id, keyIds));
+			}
 		});
 
 		it("should exclude same-provider recovered retries from health stats", async () => {
