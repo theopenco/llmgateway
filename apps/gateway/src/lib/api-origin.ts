@@ -11,6 +11,7 @@ import type { Context } from "hono";
 export const API_ORIGIN_HEADER = "x-internal-api-origin";
 const CLIENT_CACHE_MARKERS_HEADER = "x-internal-client-cache-markers";
 const DETACHED_HEADER = "x-internal-detached";
+const MOST_IMAGES_HEADER = "x-internal-most-images";
 
 /**
  * Proves the header was set by this process on an internal re-dispatch rather
@@ -41,6 +42,8 @@ export function internalApiOriginHeaders(
 		 * takes its own concurrency slot instead of riding on the caller's.
 		 */
 		detached?: boolean;
+		/** The caller hands out no more images than this and drops the others. */
+		mostImages?: number;
 	},
 ): Record<string, string> {
 	return {
@@ -49,6 +52,9 @@ export function internalApiOriginHeaders(
 			[CLIENT_CACHE_MARKERS_HEADER]: "true",
 		}),
 		...(options?.detached && { [DETACHED_HEADER]: "true" }),
+		...(options?.mostImages !== undefined && {
+			[MOST_IMAGES_HEADER]: String(options.mostImages),
+		}),
 	};
 }
 
@@ -101,6 +107,14 @@ export function resolveChatApiOrigin(c: Context): ApiOrigin {
  */
 export function isDetachedInternalRequest(c: Pick<Context, "req">): boolean {
 	return isInternalApiOrigin(c) && c.req.header(DETACHED_HEADER) === "true";
+}
+
+/** How many of the generated images a trusted internal caller hands out. */
+export function mostDeliveredImages(c: Pick<Context, "req">): number {
+	const most = isInternalApiOrigin(c)
+		? c.req.header(MOST_IMAGES_HEADER)
+		: undefined;
+	return most === undefined ? Infinity : Number(most);
 }
 
 /** Keeps marker presence across native request lowering without trusting client headers. */

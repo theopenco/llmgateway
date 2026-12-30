@@ -10,6 +10,8 @@ pub struct Inner {
     pub is_detached: bool = false,
     /// Its caller passes no signal: when the client leaves the chat runs to its end all the same.
     pub outlives_client: bool = false,
+    /// Its caller hands out no more pictures than this and drops the others.
+    pub most_images: Option<u64> = .None,
     /// Id of the log row, for a caller that names its answer by it (`responses-context.ts`).
     pub log_id: Option<str> = .None,
     /// The trace of the request it is made for, [[Call.trace_id]]. [[ride]] fills it in.

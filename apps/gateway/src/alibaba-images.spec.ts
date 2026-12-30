@@ -61,7 +61,6 @@ describe("alibaba images", () => {
 		["wan-2-7-image", "wan2.7-image-n2:fail", 2, 1, 0.03],
 		["wan-2-7-image", "wan2.7-image-n2:lost", 2, 1, 0.03],
 	])("%s returns and bills %s", async (model, batch, n, images, cost) => {
-		const warn = vi.spyOn(logger, "warn");
 		const { status, json } = await post("/v1/images/generations", {
 			model: `alibaba/${model}`,
 			prompt: `MOCK_IMAGE_BATCH:${batch}`,
@@ -77,19 +76,67 @@ describe("alibaba images", () => {
 		const [sent] = takeDashScopeImageRequests();
 		expect(sent.parameters.n).toBe(n);
 		expect(JSON.stringify(sent.input)).not.toContain("variations");
-		const counts = warn.mock.calls
-			.filter(([message]) => message.startsWith("Delivered images differ"))
-			.map(([, fields]) => fields);
+	});
+
+	test.each([
+		["generations", "wan2.7-image-n2", 1, 0.03],
+		["edits", "wan2.7-image-n2", undefined, 0.03],
+		["generations", "qwen-image-3.5-n6", 2, 0.024],
+	])(
+		"/v1/images/%s bills no image of %s beyond n",
+		async (endpoint, batch, n, cost) => {
+			const { status, json } = await post(`/v1/images/${endpoint}`, {
+				model: batch.startsWith("wan")
+					? "alibaba/wan-2-7-image"
+					: "alibaba/qwen-image-3.5",
+				prompt: `MOCK_IMAGE_BATCH:${batch}`,
+				size: "1024x1024",
+				n,
+				...(endpoint === "edits" && {
+					images: [{ image_url: readFixtureImageDataUrl() }],
+				}),
+			});
+			expect(status).toBe(200);
+			expect(json.data).toHaveLength(n ?? 1);
+			expect(json.usage.cost).toBeCloseTo(cost, 10);
+			const [log] = await waitForLogs(1);
+			expect(Number(log.cost)).toBeCloseTo(cost, 10);
+		},
+	);
+
+	test("chat returns and bills every image, asked for or not", async () => {
+		const { status, json } = await post("/v1/chat/completions", {
+			model: "alibaba/wan-2-7-image",
+			messages: [{ role: "user", content: "MOCK_IMAGE_BATCH:wan2.7-image-n2" }],
+			image_config: { n: 1 },
+		});
+		expect(status).toBe(200);
+		expect(json.choices[0].message.images).toHaveLength(2);
+		const [log] = await waitForLogs(1);
+		expect(Number(log.cost)).toBeCloseTo(0.06, 10);
+	});
+
+	test.each([
+		["qwen-image-3.5-n2", 2, []],
+		["qwen-image-3.5-n2:fail", 2, []],
+		["qwen-image-3.5-n2:lost", 2, [{ reportedImages: 2, deliveredImages: 1 }]],
+		["wan2.7-image-n2:lost", 2, [{ reportedImages: 2, deliveredImages: 1 }]],
+		["wan2.7-image-n2", 1, [{ returnedImages: 2, deliveredImages: 1 }]],
+	])("warns about the counts of %s for n: %i", async (batch, n, counts) => {
+		const warn = vi.spyOn(logger, "warn");
+		await post("/v1/images/generations", {
+			model: batch.startsWith("wan")
+				? "alibaba/wan-2-7-image"
+				: "alibaba/qwen-image-3.5",
+			prompt: `MOCK_IMAGE_BATCH:${batch}`,
+			n,
+		});
+		const warned = warn.mock.calls
+			.map(([, fields]) => fields as Record<string, unknown> | undefined)
+			.filter((fields) => fields?.deliveredImages !== undefined);
 		warn.mockRestore();
-		expect(counts).toEqual(
-			batch.endsWith(":lost")
-				? [
-						expect.objectContaining({
-							reportedImages: n,
-							deliveredImages: images,
-						}),
-					]
-				: [],
+		expect(warned).toEqual(
+			counts.map((count) => expect.objectContaining(count)),
 		);
 	});
 

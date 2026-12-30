@@ -84,7 +84,7 @@ pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, kind: gateway.i
     }
     let body = gateway.images_request.chat_body(ask, d.catalogue.images, pictures, began_ms)
     let retains = if who is .Somebody(caller) { caller.retains } else { false }
-    let chat = asked(mut d, mut c, move body, retains)?
+    let chat = asked(mut d, mut c, move body, ask.count().to_u64(), retains)?
     let model: str = told.model ?? ""
     let drawn = drawn_in(mut d, c, chat, model)?
     if drawn.is_empty() {
@@ -271,12 +271,12 @@ priv fn trace_of(d: gateway.desk.Desk, c: gateway.desk.Call) -> gateway.trace.Tr
 // The chat
 
 /// `forwardToChatCompletions`.
-priv fn asked(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move body: std.bytes.Bytes, retains: bool) -> gateway.value.Value
+priv fn asked(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move body: std.bytes.Bytes, most: u64, retains: bool) -> gateway.value.Value
     needs { gateway.desk.Host }
     fails { gateway.auth.Refusal, gateway.desk.Left }
 {
     let headers = inner_headers(mut d, mut c)
-    let inner = gateway.desk.Inner { origin: "images", outlives_client: true, trace_id: .Some(c.trace_id.clone()) }
+    let inner = gateway.desk.Inner { origin: "images", outlives_client: true, most_images: .Some(most), trace_id: .Some(c.trace_id.clone()) }
     let res = gateway.desk.chat(mut d, move headers, move body, inner) catch {
         gateway.desk.Left {} => fail gateway.desk.Left {},
         _ => fail gateway.refuse.unexpected(),
