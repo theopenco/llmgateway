@@ -10,7 +10,7 @@ export const alt = "LLM Gateway: Corvex on LLM Gateway";
 
 export default function Image() {
 	return socialCard({
-		eyebrow: "SOC 2 Type II / HIPAA",
+		eyebrow: "Open-weight models on US GPUs",
 		title: "Corvex on",
 		accent: "LLM Gateway",
 		art: "chip",

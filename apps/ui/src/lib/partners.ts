@@ -165,15 +165,19 @@ export function getPartnerSchemas({
 	];
 }
 
+export function hasZeroRetention(provider: ApiProvider | undefined): boolean {
+	return /^(0 days|zero data retention)$/i.test(
+		provider?.airsideProfile?.dataPolicy?.retentionPeriod ?? "",
+	);
+}
+
 export function getPolicyChips(
 	provider: ApiProvider | undefined,
 ): PartnerTrustChip[] {
 	const policy = provider?.airsideProfile?.dataPolicy;
 	const labels = [
 		policy?.apiTraining === false ? "No training on API data" : null,
-		/^(0 days|zero data retention)$/i.test(policy?.retentionPeriod ?? "")
-			? "Zero data retention"
-			: null,
+		hasZeroRetention(provider) ? "Zero data retention" : null,
 		policy?.soc2 ? `SOC 2 Type ${policy.soc2 === 2 ? "II" : "I"}` : null,
 		policy?.iso27001 ? "ISO 27001" : null,
 		policy?.hipaa ? "HIPAA" : null,

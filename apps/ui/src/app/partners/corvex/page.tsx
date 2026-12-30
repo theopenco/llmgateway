@@ -17,7 +17,14 @@ import { PartnerBoard } from "@/components/partners/partner-board";
 import { PartnerRequestCard } from "@/components/partners/partner-request-card";
 import { JsonLd } from "@/components/seo/json-ld";
 import { Badge } from "@/lib/components/badge";
-import { getPartner, getPartnerSchemas, getPolicyChips } from "@/lib/partners";
+import { fetchProviders } from "@/lib/fetch-models";
+import { pageTitle } from "@/lib/page-title";
+import {
+	getPartner,
+	getPartnerSchemas,
+	getPolicyChips,
+	hasZeroRetention,
+} from "@/lib/partners";
 
 import type { ApiProvider } from "@/lib/fetch-models";
 import type { Metadata } from "next";
@@ -30,35 +37,19 @@ const CORVEX_ID = "corvex-ai";
 const CORVEX_WEBSITE = "https://www.corvex.ai/token-factory";
 const TRUST_CENTER = "https://trust.corvex.ai";
 
-const title = "Corvex: SOC 2 Type II and HIPAA Inference";
-const description =
-	"Corvex runs open-weight models on its own US GPUs, with SOC 2 Type II, HIPAA and zero data retention. Call it through LLM Gateway with one API key.";
+const claimList = new Intl.ListFormat("en-GB");
 
-export const metadata: Metadata = {
-	title,
-	description,
-	alternates: { canonical: "/partners/corvex" },
-	openGraph: {
-		title,
-		description,
-		type: "website",
-		url: `${BASE_URL}/partners/corvex`,
-	},
-	twitter: {
-		card: "summary_large_image",
-		title,
-		description,
-	},
-};
-
-function getCertifications(provider: ApiProvider | undefined) {
+/** Everything the page says about compliance, read from the Airside profile. */
+function getCompliance(provider: ApiProvider | undefined) {
 	const policy = provider?.airsideProfile?.dataPolicy;
-	return [
+	const zeroRetention = hasZeroRetention(provider);
+	const certifications = [
 		{
 			id: "soc2",
 			stated: policy?.soc2 === 2,
 			name: "SOC 2",
 			qualifier: "Type II",
+			claim: "SOC 2 Type II",
 			blurb:
 				"An independent auditor tested how Corvex's security controls performed over a period of time.",
 		},
@@ -67,6 +58,7 @@ function getCertifications(provider: ApiProvider | undefined) {
 			stated: policy?.iso27001 === true,
 			name: "ISO 27001",
 			qualifier: "Certified",
+			claim: "ISO 27001",
 			blurb:
 				"Corvex's information security management system is certified to the international standard.",
 		},
@@ -75,32 +67,72 @@ function getCertifications(provider: ApiProvider | undefined) {
 			stated: policy?.hipaa === true,
 			name: "HIPAA",
 			qualifier: "BAA available",
+			claim: "HIPAA",
 			blurb:
 				"Corvex's safeguards were assessed against the HIPAA Security Rule. Business Associate Agreements are available.",
 		},
 	].filter((certification) => certification.stated);
+	const dataHandling = [
+		{
+			icon: EyeOff,
+			stated: zeroRetention,
+			title: "Zero data retention",
+			blurb:
+				"Prompts and completions are processed in memory. By default Corvex does not log or store them.",
+		},
+		{
+			icon: BrainCog,
+			stated: policy?.apiTraining === false,
+			title: "No training on your data",
+			blurb:
+				"Corvex never trains on prompts or responses, and never forwards them to the model's developer.",
+		},
+		{
+			icon: Server,
+			stated: true,
+			title: "US hardware, run by Corvex",
+			blurb:
+				"Inference runs on GPUs that Corvex owns and manages in the United States.",
+		},
+	].filter((item) => item.stated);
+	const claims = certifications.map((certification) => certification.claim);
+	return {
+		certifications,
+		dataHandling,
+		headline: claimList.format(claims),
+		withClaims:
+			claims.length > 0
+				? `, with ${claimList.format([...claims, ...(zeroRetention ? ["zero data retention"] : [])])}`
+				: "",
+	};
 }
 
-const dataHandling = [
-	{
-		icon: EyeOff,
-		title: "Zero data retention",
-		blurb:
-			"Prompts and completions are processed in memory. By default Corvex does not log or store them.",
-	},
-	{
-		icon: BrainCog,
-		title: "No training on your data",
-		blurb:
-			"Corvex never trains on prompts or responses, and never forwards them to the model's developer.",
-	},
-	{
-		icon: Server,
-		title: "US hardware, run by Corvex",
-		blurb:
-			"Inference runs on GPUs that Corvex owns and manages in the United States.",
-	},
-];
+export async function generateMetadata(): Promise<Metadata> {
+	const providers = await fetchProviders();
+	const { headline, withClaims } = getCompliance(
+		providers.find((provider) => provider.id === CORVEX_ID),
+	);
+	const title = headline
+		? `Corvex: ${headline} Inference`
+		: "Corvex on LLM Gateway";
+	const description = `Corvex runs open-weight models on its own US GPUs${withClaims}. Call it through LLM Gateway with one API key.`;
+	return {
+		title: pageTitle(title),
+		description,
+		alternates: { canonical: "/partners/corvex" },
+		openGraph: {
+			title,
+			description,
+			type: "website",
+			url: `${BASE_URL}/partners/corvex`,
+		},
+		twitter: {
+			card: "summary_large_image",
+			title,
+			description,
+		},
+	};
+}
 
 export default async function CorvexPartnerPage() {
 	const {
@@ -110,7 +142,7 @@ export default async function CorvexPartnerPage() {
 	} = await getPartner(CORVEX_ID);
 	const isLive = models.length > 0;
 	const trustChips = getPolicyChips(corvex);
-	const certifications = getCertifications(corvex);
+	const { certifications, dataHandling, withClaims } = getCompliance(corvex);
 
 	return (
 		<>
@@ -156,8 +188,8 @@ export default async function CorvexPartnerPage() {
 							</h1>
 							<p className="mx-auto max-w-2xl text-balance text-sm text-muted-foreground md:text-base">
 								Corvex runs open-weight models on its own GPUs in the United
-								States, with SOC 2 Type II, HIPAA and zero data retention behind
-								them. You call them with the API key you already use.
+								States{withClaims}. You call them with the API key you already
+								use.
 							</p>
 						</div>
 					</div>

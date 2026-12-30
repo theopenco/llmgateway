@@ -37,7 +37,7 @@ const BASE_URL = "https://llmgateway.io";
 
 const title = "Partners — Infrastructure Behind LLM Gateway";
 const description =
-	"Meet the inference partners powering LLM Gateway: launch partner SCX.ai in Sydney, Morph for coding agents, and Corvex with SOC 2 Type II and HIPAA on US GPUs.";
+	"Meet the inference partners powering LLM Gateway: launch partner SCX.ai in Sydney, Morph for coding agents, and Corvex for open models on US GPUs.";
 
 export const metadata: Metadata = {
 	title,
@@ -146,6 +146,9 @@ export default async function PartnersPage() {
 		turboChipLabels.has(chip.label),
 	);
 	const morph = apiProviders.find((p) => p.id === "morph");
+	const corvexChips = getPolicyChips(
+		apiProviders.find((p) => p.id === "corvex-ai"),
+	);
 	const scxWebsite = scxGp?.airsideProfile?.website ?? scxGp?.website ?? null;
 	const scxLogo = scxGp?.airsideLogoUrl ?? scxTurbo?.airsideLogoUrl ?? null;
 	const tokensByModelId = new Map<string, number>(
@@ -547,14 +550,24 @@ export default async function PartnersPage() {
 								aria-hidden
 								className="pointer-events-none absolute inset-0 bg-[radial-gradient(50%_90%_at_100%_50%,rgba(0,161,232,0.26)_0%,transparent_70%)]"
 							/>
-							<CorvexMark className="pointer-events-none absolute top-1/2 right-44 w-72 -translate-y-1/2 opacity-[0.08]" />
+							<CorvexMark className="pointer-events-none absolute top-1/2 right-44 hidden w-72 -translate-y-1/2 opacity-[0.08] md:block" />
 							<div className="relative space-y-4">
 								<CorvexLogo className="h-5 w-auto max-w-full" />
 								<p className="max-w-xl text-sm leading-relaxed text-white/70 md:text-base">
-									Open-weight models on GPUs that Corvex owns and runs in the
-									United States, with SOC 2 Type II, HIPAA and zero data
-									retention.
+									Open-weight models for teams with a security review to pass,
+									on GPUs that Corvex owns and runs in the United States.
 								</p>
+								<ul className="flex flex-wrap gap-2">
+									{corvexChips.map((chip) => (
+										<li
+											key={chip.label}
+											className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3 py-1 text-xs text-white/80"
+										>
+											<chip.icon className="h-3 w-3 text-[#5ecae4]" />
+											{chip.label}
+										</li>
+									))}
+								</ul>
 							</div>
 							<span className="relative inline-flex shrink-0 items-center gap-1.5 text-sm font-medium text-[#5ecae4] transition-transform group-hover:translate-x-0.5">
 								Meet Corvex
