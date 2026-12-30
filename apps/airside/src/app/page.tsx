@@ -319,8 +319,9 @@ export default function LandingPage() {
 							</p>
 							<p className="text-muted-foreground mt-3">
 								That means the controls in this console are not cosmetic:
-								cutting a fare, filing a lower tariff, or accepting a higher
-								landing fee measurably moves traffic to your gates.
+								cutting a fare, offering a discount, or accepting a higher
+								landing fee lowers the price you compete at. That improves your
+								score, but it does not guarantee traffic.
 							</p>
 						</div>
 						<div className="border-border bg-card rounded-xl border p-6">
