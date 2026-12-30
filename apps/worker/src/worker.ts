@@ -1161,6 +1161,8 @@ export async function cleanupExpiredLogData(): Promise<void> {
 						gatewayContentFilterResponse: null,
 						responsesApiData: null,
 						routingMetadata: null,
+						errorDetails: null,
+						internalErrorDetails: null,
 						dataRetentionCleanedUp: true,
 					})
 					// Use `= ANY($1)` with a single array parameter instead of
@@ -1206,6 +1208,72 @@ export async function cleanupExpiredLogData(): Promise<void> {
 		if (totalCleaned > 0) {
 			logger.info(
 				`Total cleaned up verbose data from ${totalCleaned} logs (older than ${LOG_RETENTION_DAYS} days)`,
+			);
+		}
+
+		// Backfill: rows already cleaned before error details were included.
+		let hasMoreErrorDetails = true;
+		let totalErrorDetailsCleaned = 0;
+		while (hasMoreErrorDetails && !isStopRequested()) {
+			const batchResult = await db.transaction(async (tx) => {
+				await tx.execute(sql`SET LOCAL random_page_cost = 1.1`);
+
+				const recordsToClean = await tx
+					.select({ id: log.id })
+					.from(log)
+					.where(
+						and(
+							lt(log.createdAt, cutoffDate),
+							sql`${log.dataRetentionCleanedUp} = true`,
+							or(
+								isNotNull(log.errorDetails),
+								isNotNull(log.internalErrorDetails),
+							),
+							excludeLegalHoldOrganizations(
+								log.organizationId,
+								heldOrganizationIds,
+							),
+							organizationNotOnLegalHold(log.organizationId),
+						),
+					)
+					.limit(CLEANUP_BATCH_SIZE)
+					.for("update", { skipLocked: true });
+
+				if (recordsToClean.length === 0) {
+					return 0;
+				}
+
+				const idsToClean = recordsToClean.map((r) => r.id);
+				await tx
+					.update(log)
+					.set({
+						errorDetails: null,
+						internalErrorDetails: null,
+					})
+					.where(
+						and(
+							sql`${log.id} = ANY(${sql.param(idsToClean)}::text[])`,
+							organizationNotOnLegalHold(log.organizationId),
+						),
+					);
+
+				return recordsToClean.length;
+			});
+
+			totalErrorDetailsCleaned += batchResult;
+			if (batchResult < CLEANUP_BATCH_SIZE) {
+				hasMoreErrorDetails = false;
+			}
+			if (batchResult > 0) {
+				logger.info(
+					`Cleaned up error details from ${batchResult} logs in batch`,
+				);
+			}
+		}
+
+		if (totalErrorDetailsCleaned > 0) {
+			logger.info(
+				`Total cleaned up error details from ${totalErrorDetailsCleaned} logs (older than ${LOG_RETENTION_DAYS} days)`,
 			);
 		}
 

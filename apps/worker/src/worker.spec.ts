@@ -860,6 +860,16 @@ describe("worker", () => {
 					messages: [{ role: "user", content: "hello" }],
 					rawRequest: { input: "hello" },
 					upstreamResponse: { output: "response content" },
+					errorDetails: {
+						statusCode: 400,
+						statusText: "Bad Request",
+						responseText: "prompt leaked in error",
+					},
+					internalErrorDetails: {
+						statusCode: 400,
+						statusText: "Bad Request",
+						responseText: "internal provider detail",
+					},
 					userAgent: "test-user-agent",
 					routingMetadata: {
 						selectedProvider: "openai",
@@ -927,6 +937,8 @@ describe("worker", () => {
 			expect(cleanedLog?.upstreamResponse).toBeNull();
 			expect(cleanedLog?.userAgent).toBeNull();
 			expect(cleanedLog?.gatewayContentFilterResponse).toBeNull();
+			expect(cleanedLog?.errorDetails).toBeNull();
+			expect(cleanedLog?.internalErrorDetails).toBeNull();
 			// Nulling the whole column is what clears the classifier verdicts too.
 			expect(cleanedLog?.routingMetadata).toBeNull();
 			expect(cleanedLog?.dataRetentionCleanedUp).toBe(true);
@@ -935,6 +947,10 @@ describe("worker", () => {
 				where: { id: { eq: "retention-recent-log" } },
 			});
 			expect(recentLog?.routingMetadata).toEqual(expiredLog.routingMetadata);
+			expect(recentLog?.errorDetails).toEqual(expiredLog.errorDetails);
+			expect(recentLog?.internalErrorDetails).toEqual(
+				expiredLog.internalErrorDetails,
+			);
 			expect(recentLog?.dataRetentionCleanedUp).toBe(false);
 		});
 
@@ -1025,6 +1041,168 @@ describe("worker", () => {
 				where: { id: { eq: "retention-held-log" } },
 			});
 			expect(stillHeld?.content).toBe("response content");
+		});
+
+		test("backfills error details for rows already cleaned up", async () => {
+			process.env.ENABLE_DATA_RETENTION_CLEANUP = "true";
+			const DAY_MS = 24 * 60 * 60 * 1000;
+			const oldCreatedAt = new Date(Date.now() - 31 * DAY_MS);
+
+			await db.insert(tables.user).values({
+				id: "retention-backfill-user",
+				email: "backfill@example.com",
+				name: "Backfill User",
+			});
+			await db.insert(tables.organization).values({
+				id: "retention-backfill-org",
+				name: "Backfill Org",
+				billingEmail: "backfill@example.com",
+			});
+			await db.insert(tables.project).values({
+				id: "retention-backfill-project",
+				organizationId: "retention-backfill-org",
+				name: "Backfill Project",
+				mode: "credits",
+			});
+			await db.insert(tables.apiKey).values({
+				id: "retention-backfill-key",
+				projectId: "retention-backfill-project",
+				tokenHash: "retention-backfill-token",
+				tokenMasked: "retention-backfill-token",
+				description: "Backfill Key",
+				createdBy: "retention-backfill-user",
+			});
+
+			const errorDetails = {
+				statusCode: 500,
+				statusText: "Error",
+				responseText: "provider leaked prompt",
+			};
+
+			await db.insert(tables.log).values([
+				{
+					id: "retention-backfill-log",
+					requestId: "retention-backfill-request",
+					createdAt: oldCreatedAt,
+					updatedAt: oldCreatedAt,
+					organizationId: "retention-backfill-org",
+					projectId: "retention-backfill-project",
+					apiKeyId: "retention-backfill-key",
+					duration: 100,
+					requestedModel: "openai/gpt-4o-mini",
+					usedModel: "gpt-4o-mini",
+					usedProvider: "openai",
+					responseSize: 100,
+					hasError: true,
+					errorDetails,
+					internalErrorDetails: errorDetails,
+					dataRetentionCleanedUp: true,
+					mode: "credits",
+					usedMode: "credits",
+				},
+				{
+					id: "retention-backfill-recent",
+					requestId: "retention-backfill-recent-request",
+					createdAt: new Date(),
+					updatedAt: new Date(),
+					organizationId: "retention-backfill-org",
+					projectId: "retention-backfill-project",
+					apiKeyId: "retention-backfill-key",
+					duration: 100,
+					requestedModel: "openai/gpt-4o-mini",
+					usedModel: "gpt-4o-mini",
+					usedProvider: "openai",
+					responseSize: 100,
+					hasError: true,
+					errorDetails,
+					internalErrorDetails: errorDetails,
+					dataRetentionCleanedUp: true,
+					mode: "credits",
+					usedMode: "credits",
+				},
+			]);
+
+			await cleanupExpiredLogData();
+
+			const cleaned = await db.query.log.findFirst({
+				where: { id: { eq: "retention-backfill-log" } },
+			});
+			expect(cleaned?.errorDetails).toBeNull();
+			expect(cleaned?.internalErrorDetails).toBeNull();
+			expect(cleaned?.dataRetentionCleanedUp).toBe(true);
+
+			const recent = await db.query.log.findFirst({
+				where: { id: { eq: "retention-backfill-recent" } },
+			});
+			expect(recent?.errorDetails).toEqual(errorDetails);
+			expect(recent?.internalErrorDetails).toEqual(errorDetails);
+		});
+
+		test("backfill respects legal hold for already cleaned rows", async () => {
+			process.env.ENABLE_DATA_RETENTION_CLEANUP = "true";
+			const DAY_MS = 24 * 60 * 60 * 1000;
+			const now = Date.now();
+			const oldCreatedAt = new Date(now - 31 * DAY_MS);
+			const errorDetails = {
+				statusCode: 502,
+				statusText: "Bad Gateway",
+				responseText: "sensitive upstream detail",
+			};
+
+			await db.insert(tables.user).values({
+				id: "retention-backfill-held-user",
+				email: "held-backfill@example.com",
+				name: "Held Backfill User",
+			});
+			await db.insert(tables.organization).values({
+				id: "retention-backfill-held-org",
+				name: "Held Backfill Org",
+				billingEmail: "held-backfill@example.com",
+				legalHoldUntil: new Date(now + DAY_MS),
+			});
+			await db.insert(tables.project).values({
+				id: "retention-backfill-held-project",
+				organizationId: "retention-backfill-held-org",
+				name: "Held Backfill Project",
+				mode: "credits",
+			});
+			await db.insert(tables.apiKey).values({
+				id: "retention-backfill-held-key",
+				projectId: "retention-backfill-held-project",
+				tokenHash: "retention-backfill-held-token",
+				tokenMasked: "retention-backfill-held-token",
+				description: "Held Backfill Key",
+				createdBy: "retention-backfill-held-user",
+			});
+			await db.insert(tables.log).values({
+				id: "retention-backfill-held-log",
+				requestId: "retention-backfill-held-request",
+				createdAt: oldCreatedAt,
+				updatedAt: oldCreatedAt,
+				organizationId: "retention-backfill-held-org",
+				projectId: "retention-backfill-held-project",
+				apiKeyId: "retention-backfill-held-key",
+				duration: 100,
+				requestedModel: "openai/gpt-4o-mini",
+				usedModel: "gpt-4o-mini",
+				usedProvider: "openai",
+				responseSize: 100,
+				hasError: true,
+				errorDetails,
+				internalErrorDetails: errorDetails,
+				dataRetentionCleanedUp: true,
+				mode: "credits",
+				usedMode: "credits",
+			});
+
+			await cleanupExpiredLogData();
+
+			const held = await db.query.log.findFirst({
+				where: { id: { eq: "retention-backfill-held-log" } },
+			});
+			expect(held?.errorDetails).toEqual(errorDetails);
+			expect(held?.internalErrorDetails).toEqual(errorDetails);
+			expect(held?.dataRetentionCleanedUp).toBe(true);
 		});
 	});
 
