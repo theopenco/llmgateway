@@ -201,7 +201,13 @@ export default function ImagePageClient({
 		const config = getModelImageConfig(primaryModel);
 		return config.defaultModeration ?? "auto";
 	});
-	const [imageCount, setImageCount] = useState<1 | 2 | 3 | 4>(1);
+	const [chosenImageCount, setImageCount] = useState(1);
+	const maxImageCount = Math.min(
+		...(selectedModels.length > 0 ? selectedModels : [""]).map(
+			(model) => getModelImageConfig(model.split(":")[0]).maxImageCount,
+		),
+	);
+	const imageCount = Math.min(chosenImageCount, maxImageCount);
 	const [imageFormat, setImageFormatState] =
 		useState<ImageOutputFormat>("image");
 	// Read server-side from the cookie so the toggle hydrates in its saved state.
@@ -1014,6 +1020,7 @@ export default function ImagePageClient({
 							setImageModeration={setImageModeration}
 							imageCount={imageCount}
 							setImageCount={setImageCount}
+							maxImageCount={maxImageCount}
 							imageFormat={imageFormat}
 							supportsSvgOutput={supportsSvgOutput}
 							setImageFormat={setImageFormat}

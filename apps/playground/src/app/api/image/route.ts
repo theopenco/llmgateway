@@ -4,6 +4,7 @@ import { getUser } from "@/lib/getUser";
 import {
 	describeImageGenerationError,
 	generatedImageMediaType,
+	getModelImageConfig,
 } from "@/lib/image-gen";
 import { missingKeyMessage, resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
@@ -141,6 +142,7 @@ export async function POST(req: Request) {
 						}
 					: prompt,
 			n: image_config?.n ?? 1,
+			maxImagesPerCall: getModelImageConfig(selectedModel).maxImagesPerCall,
 			...(image_config?.image_size
 				? { size: image_config.image_size as `${number}x${number}` }
 				: {}),

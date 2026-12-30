@@ -366,6 +366,7 @@ function sizeToAspectRatio(size: string): string | undefined {
 function buildImagePrompt(
 	request: ImageGenerationsRequest,
 	backgroundInPrompt: boolean,
+	countInPrompt: boolean,
 ): string {
 	let prompt = `Generate an image based on the following description: ${request.prompt}`;
 
@@ -387,7 +388,7 @@ function buildImagePrompt(
 		prompt += `\n\nBackground: ${request.background}.`;
 	}
 
-	if (request.n && request.n > 1) {
+	if (countInPrompt && request.n && request.n > 1) {
 		prompt += `\n\nGenerate ${request.n} different variations of this image.`;
 	}
 
@@ -1202,6 +1203,7 @@ images.openapi(generations, async (c): Promise<any> => {
 	const chatPrompt = buildImagePrompt(
 		request,
 		everyMappingDeclares(model, "svgOnly"),
+		countGoesInPrompt(model),
 	);
 	const aspectRatio =
 		request.aspect_ratio ??
@@ -1524,6 +1526,16 @@ function isMetaImagesApiMapping(mapping: ProviderModelMapping): boolean {
 	);
 }
 
+function activeMappings(model: string): ProviderModelMapping[] {
+	const { providerId, modelId } = parseImageModelRef(model);
+	const now = new Date();
+	return providerMappings(modelId).filter(
+		(p) =>
+			(!providerId || p.providerId === providerId) &&
+			(!p.deactivatedAt || p.deactivatedAt > now),
+	);
+}
+
 // Whether every active mapping the request can route to handles the output
 // encoding (format and compression) outside the prompt. Such a model would
 // otherwise read the hint as part of the image description.
@@ -1531,13 +1543,7 @@ function routesOnlyToOutputEncodingFields(model: string): boolean {
 	if (routesOnlyToNativeOutputOptionProviders(model)) {
 		return true;
 	}
-	const { providerId, modelId } = parseImageModelRef(model);
-	const now = new Date();
-	const mappings = providerMappings(modelId).filter(
-		(p) =>
-			(!providerId || p.providerId === providerId) &&
-			(!p.deactivatedAt || p.deactivatedAt > now),
-	);
+	const mappings = activeMappings(model);
 	return (
 		mappings.length > 0 &&
 		mappings.every(
@@ -1548,10 +1554,20 @@ function routesOnlyToOutputEncodingFields(model: string): boolean {
 	);
 }
 
+// Alibaba draws `n` separate images. A prompt that also asks for `n` variations
+// makes each of them a collage.
+function countGoesInPrompt(model: string): boolean {
+	const mappings = activeMappings(model);
+	return (
+		mappings.length === 0 || mappings.some((p) => p.providerId !== "alibaba")
+	);
+}
+
 function buildEditPrompt(
 	request: ImageEditsRequest,
 	nativeOutputOptions: boolean,
 	outputEncodingFields: boolean,
+	countInPrompt: boolean,
 ): string {
 	let prompt = `Edit the provided image(s) based on the following description: ${request.prompt}`;
 
@@ -1579,7 +1595,7 @@ function buildEditPrompt(
 		prompt += `\n\nOutput compression: ${request.output_compression}.`;
 	}
 
-	if (request.n && request.n > 1) {
+	if (countInPrompt && request.n && request.n > 1) {
 		prompt += `\n\nGenerate ${request.n} different variations of this edit.`;
 	}
 
@@ -1843,6 +1859,7 @@ async function processImageEdit(
 		request,
 		routesOnlyToNativeOutputOptionProviders(model),
 		routesOnlyToOutputEncodingFields(model),
+		countGoesInPrompt(model),
 	);
 	contentParts.push({
 		type: "text",

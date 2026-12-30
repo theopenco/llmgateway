@@ -311,6 +311,7 @@ priv fn ask_media(mut d: gateway.desk.Desk, caller: Caller, ask: gateway.mcp.Ask
 /// Has the chat of a tool answered by the gateway, as any client would. That counts against every limit the key has.
 priv fn ask_chat(mut d: gateway.desk.Desk, caller: Caller, ask: gateway.mcp.Ask, until_ns: Option<u64>) -> Option<gateway.value.Value> needs { gateway.desk.Host } {
     if obstacle(mut d, caller) is .Some(why) { return .Some(broken_off(d, ask.tool, why)) }
+    if gateway.mcp.too_many(ask, d.catalogue.images, gateway.desk.now_ms(d)) is .Some(why) { return .Some(broken_off(d, ask.tool, why)) }
     let place: str = match d.cfg.mcp.chats {
         .At(url) => url.clone(),
         .Nobody(why) => return .Some(broken_off(d, ask.tool, why)),

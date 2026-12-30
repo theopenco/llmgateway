@@ -116,6 +116,22 @@ describe("getModelImageConfig", () => {
 			expect(config.availableSizes).toEqual(mapping?.supportedImageSizes);
 			expect(config.defaultSize).toBe("1024x1024");
 			expect(config.maxInputImages).toBe(10);
+			expect(config.maxImageCount).toBe(mapping?.maxImagesPerRequest);
+			expect(config.maxImagesPerCall).toBe(mapping?.maxImagesPerRequest);
+			expect(config.attachmentsAreEdits).toBe(true);
+		}
+	});
+	it("offers four images where the catalogue has no higher limit", () => {
+		for (const model of [
+			"gemini-3-pro-image",
+			"seedream-5-5",
+			"wan-2-7-image",
+			"unknown-image",
+		]) {
+			const config = getModelImageConfig(model);
+			expect(config.maxImageCount).toBe(4);
+			expect(config.maxImagesPerCall).toBeUndefined();
+			expect(config.attachmentsAreEdits).toBe(false);
 		}
 	});
 	it("offers Wan 2.7 Image resolution tiers and 9 input images", () => {

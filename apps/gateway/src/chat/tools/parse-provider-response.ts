@@ -858,9 +858,14 @@ export function parseProviderResponse(
 			const alibabaChoices = json.output?.choices;
 			if (alibabaChoices && Array.isArray(alibabaChoices)) {
 				const messageContent = alibabaChoices[0]?.message?.content;
-				if (Array.isArray(messageContent)) {
-					// Extract images from content array
-					const imageItems = messageContent.filter((item: any) => item.image);
+				// With n > 1 the Qwen models put every image into one choice, Wan
+				// answers with one choice per image. A failed one carries no image.
+				const imageItemsOf = (choice: any): any[] =>
+					Array.isArray(choice?.message?.content)
+						? choice.message.content.filter((item: any) => item?.image)
+						: [];
+				const imageItems = alibabaChoices.flatMap(imageItemsOf);
+				if (imageItems.length > 0 || Array.isArray(messageContent)) {
 					if (imageItems.length > 0) {
 						images = imageItems.map((item: any): ImageObject => ({
 							type: "image_url",
@@ -869,7 +874,9 @@ export function parseProviderResponse(
 							},
 						}));
 						content = imageLabel;
-						finishReason = alibabaChoices[0]?.finish_reason ?? "stop";
+						finishReason =
+							alibabaChoices.find((choice) => imageItemsOf(choice).length > 0)
+								?.finish_reason ?? "stop";
 						// DashScope image generation uses different usage format
 						promptTokens = 0;
 						completionTokens = 0;

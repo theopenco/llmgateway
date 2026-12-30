@@ -147,6 +147,9 @@ const FLUX_31_IMAGE_ASPECT_RATIOS: AspectRatio[] = [
 	"21:9",
 ];
 
+// Images offered for a model whose requests are split into one per image.
+const SPLIT_IMAGE_COUNT = 4;
+
 export function getModelImageConfig(model: string) {
 	const lower = model.toLowerCase();
 
@@ -265,7 +268,22 @@ export function getModelImageConfig(model: string) {
 		: undefined;
 
 	const maxInputImages =
-		catalogueMaxInputImages(model) ?? getMaxInputImages(lower);
+		catalogueLimit(model, "maxInputImages") ?? getMaxInputImages(lower);
+
+	// Images one request can ask for. The studio and chat send one request per
+	// image unless `batchesImages`, so a smaller limit does not cap the count.
+	const maxImagesPerRequest = catalogueLimit(model, "maxImagesPerRequest");
+	const maxImageCount = Math.max(
+		SPLIT_IMAGE_COUNT,
+		maxImagesPerRequest ?? SPLIT_IMAGE_COUNT,
+	);
+
+	// One request for the whole batch bills each reference image once.
+	const batchesImages = isQwenImage35;
+
+	// An attached picture is always one to edit, never one to ask about, so the
+	// chosen size and count apply.
+	const attachmentsAreEdits = isQwenImage35;
 
 	// Whether the caller can choose SVG over a raster image.
 	const supportsSvgOutput =
@@ -295,6 +313,9 @@ export function getModelImageConfig(model: string) {
 		availableModerations,
 		defaultModeration,
 		maxInputImages,
+		maxImageCount,
+		maxImagesPerCall: batchesImages ? maxImagesPerRequest : undefined,
+		attachmentsAreEdits,
 		supportedAspectRatios,
 		supportsSvgOutput,
 		svgOnly,
@@ -328,9 +349,12 @@ function everyMappingDeclares(
 }
 
 // The catalogue's limit, lowest across the mappings a request can route to.
-function catalogueMaxInputImages(model: string): number | undefined {
+function catalogueLimit(
+	model: string,
+	limit: "maxInputImages" | "maxImagesPerRequest",
+): number | undefined {
 	const limits = activeImageMappings(model)
-		.map((p) => p.maxInputImages)
+		.map((p) => p[limit])
 		.filter((limit): limit is number => limit !== undefined);
 	return limits.length > 0 ? Math.min(...limits) : undefined;
 }

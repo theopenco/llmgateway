@@ -93,6 +93,24 @@ const ANSWERS = {
 		dash([{ image: "https://a.example/q.png" }], "length", {
 			output_image_type: "x2k",
 		}),
+		// Qwen puts every picture into one choice, Wan has a choice for each.
+		dash(
+			[1, 2, 3].map((n) => ({ image: `https://a.example/${n}.png` })),
+			"stop",
+		),
+		{
+			output: {
+				choices: [
+					{ finish_reason: "failed", message: { content: [{ text: "no" }] } },
+					...[1, 2].map((n) => ({
+						finish_reason: "stop",
+						message: { content: [{ image: `https://a.example/${n}.png` }] },
+					})),
+					{ finish_reason: "failed", message: {} },
+				],
+			},
+			request_id: "r-2",
+		},
 		dash([{ text: "only " }, { text: "words" }], "stop"),
 		dash([], "stop"),
 		dash("text", "stop"),
