@@ -397,7 +397,7 @@ priv fn add_customs(mut book: Book, caller: Caller, wish: Wish) -> Vec<u64> {
         for i in 0..caller.keys.len() { if caller.keys[i].id == id { at = i } }
         let .Some(key) = caller.keys.get_view(at) else { continue }
         if key.provider != "custom" || (key.name ?? "").is_empty() { continue }
-        if wish.no_training && !(training_of(if key.attestation is .Some(said) { .Some(said.0) } else { .None }) is .Some(false)) { continue }
+        if wish.no_training && !(training_of(if key.attestation is .Some(said) { .Some(said.0.clone()) } else { .None }) is .Some(false)) { continue }
         let place = book.add(custom_model(cells))
         book.items.push(Item { model: place, spots: spots_of(book.model(place), place) })
         used.push(at)

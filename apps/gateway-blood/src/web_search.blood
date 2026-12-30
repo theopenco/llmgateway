@@ -207,7 +207,7 @@ priv fn is_among(host: str, domains: Vec<str>) -> bool {
     for domain in domains {
         let trimmed = gateway.safety_text.trim(domain)
         let bare: str = "$trimmed"
-        if bare.starts_with(".") { bare = bare[1..] }
+        if bare.starts_with(".") { bare = bare[1..].clone() }
         let .Some(parsed) = gateway.url.parse("http://$bare") else { continue }
         let name = parsed.hostname()
         if !name.is_empty() && (host == name || host.ends_with(".$name")) { return true }

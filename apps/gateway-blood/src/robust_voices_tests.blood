@@ -22,7 +22,7 @@ priv fn made_up(mut m: gateway.robust.Maker, job: gateway.realtime.Job) -> gatew
     }
 }
 
-priv fn stir<K: gateway.realtime.Kind>(mut m: gateway.robust.Maker, record: std.json.DocNode, texts: std.json.DocNode, open: fn(gateway.realtime.About, mut gateway.realtime.Turn) -> K) fails { Broken } {
+priv fn stir<K: gateway.realtime.Kind + std.Storable>(mut m: gateway.robust.Maker, record: std.json.DocNode, texts: std.json.DocNode, open: fn(gateway.realtime.About, mut gateway.realtime.Turn) -> K) fails { Broken } {
     let kind = named(record, "kind")?.as_str() ?? ""
     let given = named(record, "options")?
     let written: str = if given.get("t").is_some() { words(given, texts)? } else { "{}" }
@@ -78,7 +78,7 @@ priv fn stir<K: gateway.realtime.Kind>(mut m: gateway.robust.Maker, record: std.
         }
         now += 20
         let next = gateway.realtime.Turn.new(now, client, provider, chance.clone())
-        K.on(mut k, about, event, mut next)
+        gateway.realtime.Kind.on<K>(mut k, about, event, mut next)
         client = next.client
         provider = next.provider
         acts = std.mem.take(mut next.acts)
@@ -86,7 +86,7 @@ priv fn stir<K: gateway.realtime.Kind>(mut m: gateway.robust.Maker, record: std.
     }
 }
 
-priv fn stir_all<K: gateway.realtime.Kind>(kind: str, open: fn(gateway.realtime.About, mut gateway.realtime.Turn) -> K) needs { std.sys.Host } fails { Broken, std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn stir_all<K: gateway.realtime.Kind + std.Storable>(kind: str, open: fn(gateway.realtime.About, mut gateway.realtime.Turn) -> K) needs { std.sys.Host } fails { Broken, std.sys.IoError, std.Malformed, std.json.Bad } {
     let m = gateway.robust.maker(300)
     let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/voices-$kind.json")?)?
     let texts = named(doc.root(), "texts")?

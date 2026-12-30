@@ -14,7 +14,7 @@ that a new catalogue field is noticed before it is served without.
 
 ## Run it
 
-Needs macOS or Linux (there with Clang 16 or newer), Blood 0.0.23, and `apps/gateway` built. The target
+Needs macOS or Linux (there with Clang 16 or newer), Blood 0.0.28, and `apps/gateway` built. The target
 `gateway-blood` of `infra/split.dockerfile` builds an image.
 
 ```sh
@@ -167,8 +167,8 @@ Nothing here follows `main` by itself. For a commit that touches `apps/gateway` 
   P-521 are not spoken, and sessions are not resumed. Errors of OpenSSL are logged without the thread and source line
   they begin and end with.
 - No certificate is trusted that Node.js refuses (`dev/tls/certificates.mjs`), but a few it takes are not: those with their
-  host only in the common name, with a wildcard for a part of a label (`a*.example.com`) or one that stands for an `xn--` label,
-  those whose key may not sign, and an authority's own that a server shows as its certificate.
+  host only in the common name or with a wildcard for a part of a label (`a*.example.com`), those whose key may not sign, and
+  an authority's own that a server shows as its certificate.
 - A request with a body of up to 64 KB starts once that is complete. TypeScript counts it against the limits as soon as its
   head is there, as happens here with larger ones.
 - A client that sends its body slowly or does not take its answer keeps a thread, where the request does not count among the

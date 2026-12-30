@@ -18,12 +18,13 @@ Package {
         Dep { name: "brotli", source: .Blood }
         Dep { name: "decimal", source: .Blood }
         Dep { name: "uint", source: .Blood }
+        Dep { name: "crypto", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         Dep { name: "regex", source: .Blood }
         Dep { name: "image", source: .Blood }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
     ]
 }

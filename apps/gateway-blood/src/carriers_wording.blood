@@ -99,7 +99,7 @@ priv fn remade(book: gateway.wording.Book, maker: Maker, kin: Kin, root: Option<
         said: own.clone(),
         searches: !(side is .Usual),
     }
-    let known = root ?? mapping.clone()
+    let known = root.clone() ?? mapping.clone()
     let zones = gateway.wording.list_in(own, "serviceTierRegions") ?? []
     let has_regions = if gateway.value.get(before, "regions") is .Some(.List(list)) { !list.is_empty() } else { false }
     // `getSupportedServiceTiers` asks the catalogue for the region.
