@@ -161,7 +161,7 @@ describe("organization timeseries", () => {
 			expect.arrayContaining([
 				{ key: "llama:8b", label: "llama:8b" },
 				{ key: "llama:70b", label: "llama:70b" },
-				{ key: "", label: "unknown" },
+				{ key: "unknown", label: "unknown" },
 			]),
 		);
 	});

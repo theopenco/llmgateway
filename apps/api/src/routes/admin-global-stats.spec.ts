@@ -673,6 +673,11 @@ describe("admin — global stats mode/kind dimensions", () => {
 			expect(
 				provider.breakdown.find((row) => row.key === "second"),
 			).toMatchObject({ requestCount: 7, cost: 0.875 });
+			const mapping = await fetchStats(cookie, { modelView: "mapping" });
+			expect(
+				mapping.breakdown.find((row) => row.key === "second/coarse-model"),
+			).toMatchObject({ requestCount: 7, cost: 0.875 });
+			expect(mapping.totals).toEqual(canonical.totals);
 			expect(provider.totals).toEqual(canonical.totals);
 		} finally {
 			await db

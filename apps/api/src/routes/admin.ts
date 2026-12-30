@@ -2503,11 +2503,7 @@ admin.openapi(getGlobalStats, async (c) => {
 	const breakdownColumn = byKeyGroup
 		? keyStats.providerKeyId
 		: groupBy === "model"
-			? modelView === "canonical"
-				? modelBreakdownSql(modelTable, "canonical")
-				: modelView === "provider"
-					? sql<string>`COALESCE(NULLIF(${modelTable.usedProvider}, ''), 'unknown')`
-					: modelTable.usedModel
+			? modelBreakdownSql(modelTable, modelView)
 			: groupBy === "mode"
 				? sourceTable.usedMode
 				: groupBy === "kind"

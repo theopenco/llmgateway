@@ -15,6 +15,8 @@ describe("modelViewKey", () => {
 		["openai/gpt-4o", "openai", "gpt-4o", "openai/gpt-4o"],
 		["alibaba/qwen-plus:sg", "alibaba", "qwen-plus", "alibaba/qwen-plus:sg"],
 		["gpt-4o", "openai", "gpt-4o", "openai/gpt-4o"],
+		["gpt-4o", "azure", "gpt-4o", "azure/gpt-4o"],
+		["gpt-4o", "", "gpt-4o", "gpt-4o"],
 		// A custom provider's colon belongs to the model id, not to a region.
 		["ollama/llama3:8b", "custom", "llama3:8b", "ollama/llama3:8b"],
 		["router/meta/llama", "custom", "meta/llama", "router/meta/llama"],

@@ -14,7 +14,9 @@ import {
 import { useUsageMode } from "@/components/shared/usage-mode-selector";
 import {
 	toApiGroupBy,
-	mergeModelBreakdown,
+	pickBreakdown,
+	type BreakdownItem,
+	type BreakdownSource,
 	type ModelUsageGroupBy,
 } from "@/components/usage/group-by";
 import { PromptCacheRatePanel } from "@/components/usage/prompt-cache-rate-panel";
@@ -55,42 +57,6 @@ import type {
 	ActivityUserUsage,
 } from "@/types/activity";
 import type { TooltipProps } from "recharts";
-
-interface BreakdownSource {
-	modelBreakdown: ActivityModelUsage[];
-	apiKeyBreakdown: ActivityApiKeyUsage[];
-	userBreakdown: ActivityUserUsage[];
-}
-
-interface BreakdownItem {
-	id: string;
-	label?: string;
-	requestCount: number;
-	totalTokens: number;
-	cost: number;
-}
-
-// Pick the breakdown for the requested dimension, normalizing each dimension's
-// display field (model id / key description / member name) into `label`.
-function pickBreakdown(
-	day: BreakdownSource,
-	groupBy: ModelUsageGroupBy,
-): BreakdownItem[] {
-	switch (groupBy) {
-		case "apiKey":
-			return day.apiKeyBreakdown.map((item) => ({
-				...item,
-				label: item.description,
-			}));
-		case "user":
-			return day.userBreakdown.map((item) => ({ ...item, label: item.name }));
-		case "mapping":
-			return day.modelBreakdown;
-		case "model":
-		default:
-			return mergeModelBreakdown(day.modelBreakdown, "canonical");
-	}
-}
 
 const DIMENSION_LABELS: Record<
 	ModelUsageGroupBy,

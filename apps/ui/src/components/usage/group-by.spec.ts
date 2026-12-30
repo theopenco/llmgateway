@@ -4,6 +4,7 @@ import {
 	isModelGroupBy,
 	mergeModelBreakdown,
 	parseGroupBy,
+	pickBreakdown,
 	resolveGroupBy,
 	shouldStripApiKeyId,
 	toApiGroupBy,
@@ -135,6 +136,32 @@ describe("mergeModelBreakdown", () => {
 			["unknown", "unknown", 4],
 		]);
 	});
+
+	test.each(["model", "mapping"] as const)(
+		"keeps the bucket total when providers share a bare id (%s)",
+		(groupBy) => {
+			const items = pickBreakdown(
+				{
+					modelBreakdown: [
+						row("gpt-5", "openai", 1),
+						row("gpt-5", "azure", 2),
+						row("openai/gpt-5", "openai", 4),
+						row("unknown", "llmgateway", 8),
+					],
+					apiKeyBreakdown: [],
+					userBreakdown: [],
+				},
+				groupBy,
+			);
+			// The chart stores one value per id, so a repeated id would lose usage.
+			const byId = Object.fromEntries(items.map((i) => [i.id, i.cost]));
+			expect(byId).toEqual(
+				groupBy === "model"
+					? { "gpt-5": 7, unknown: 8 }
+					: { "openai/gpt-5": 5, "azure/gpt-5": 2, unknown: 8 },
+			);
+		},
+	);
 
 	test("does not mutate the input rows", () => {
 		mergeModelBreakdown(rows, "canonical");

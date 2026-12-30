@@ -4,7 +4,7 @@ import {
 	models,
 	resolveUsedModelFamily,
 } from "@llmgateway/models";
-import { usedModelBaseId } from "@llmgateway/shared";
+import { modelViewKey } from "@llmgateway/shared/model-view";
 
 import type { SQLWrapper } from "@llmgateway/db";
 
@@ -22,30 +22,35 @@ export function modelBreakdownKey(
 	if (view === "provider") {
 		return usedProvider || "unknown";
 	}
-	if (view === "canonical") {
-		return usedModelBaseId(usedModel, usedProvider) || "unknown";
-	}
 	if (view === "family") {
 		const family = resolveUsedModelFamily(usedModel);
 		return family ? modelFamilyLabel(family) : "Unknown family";
 	}
-	return usedModel || "unknown";
+	return modelViewKey(usedModel, usedProvider, view);
 }
+/**
+ * SQL twin of modelBreakdownKey: the same row must get the same key on both
+ * sides, or charts disagree and a filter built from one misses the other.
+ */
 export function modelBreakdownSql(
-	table: { usedModel: SQLWrapper; usedProvider: SQLWrapper },
+	{
+		usedModel,
+		usedProvider,
+	}: { usedModel: SQLWrapper; usedProvider: SQLWrapper },
 	view: AdminModelView,
 ) {
-	if (view === "mapping") {
-		return sql<string>`${table.usedModel}`;
-	}
 	if (view === "provider") {
-		return sql<string>`coalesce(nullif(${table.usedProvider}, ''), 'unknown')`;
+		return sql<string>`coalesce(nullif(${usedProvider}, ''), 'unknown')`;
 	}
-	const withoutProvider = sql<string>`regexp_replace(${table.usedModel}, '^[^/]*/', '')`;
+	const withoutProvider = sql<string>`regexp_replace(${usedModel}, '^[^/]*/', '')`;
 	const withoutRegion = sql<string>`split_part(${withoutProvider}, ':', 1)`;
 	if (view === "family") {
 		return sql<string>`coalesce(${familyLabels}::jsonb ->> ${withoutRegion}, 'Unknown family')`;
 	}
-	// Mirrors usedModelBaseId: a custom provider's model id may contain a colon.
-	return sql<string>`case when ${table.usedProvider} = 'custom' then ${withoutProvider} else ${withoutRegion} end`;
+	const known =
+		view === "canonical"
+			? // A custom provider's model id may contain a colon.
+				sql`when ${usedProvider} = 'custom' then ${withoutProvider} else ${withoutRegion}`
+			: sql`when ${usedModel} like '%/%' or ${usedProvider} = '' then ${usedModel} else ${usedProvider} || '/' || ${usedModel}`;
+	return sql<string>`case when ${usedModel} in ('', 'unknown') then 'unknown' ${known} end`;
 }

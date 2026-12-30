@@ -1,6 +1,10 @@
 import { modelViewKey } from "@llmgateway/shared/model-view";
 
-import type { ActivityModelUsage } from "@/types/activity";
+import type {
+	ActivityApiKeyUsage,
+	ActivityModelUsage,
+	ActivityUserUsage,
+} from "@/types/activity";
 import type { ModelView } from "@llmgateway/shared/model-view";
 
 export type GroupBy = "model" | "apiKey" | "user";
@@ -98,4 +102,42 @@ export function mergeModelBreakdown(
 		...row,
 		provider: [...providers.get(row.id)!].sort().join(", "),
 	}));
+}
+
+export interface BreakdownSource {
+	modelBreakdown: ActivityModelUsage[];
+	apiKeyBreakdown: ActivityApiKeyUsage[];
+	userBreakdown: ActivityUserUsage[];
+}
+
+export interface BreakdownItem {
+	id: string;
+	label?: string;
+	requestCount: number;
+	totalTokens: number;
+	cost: number;
+}
+
+/**
+ * One entry per series of the bucket, with each dimension's display field
+ * (key description / member name) as `label`. Ids are unique within a bucket.
+ */
+export function pickBreakdown(
+	day: BreakdownSource,
+	groupBy: ModelUsageGroupBy,
+): BreakdownItem[] {
+	switch (groupBy) {
+		case "apiKey":
+			return day.apiKeyBreakdown.map((item) => ({
+				...item,
+				label: item.description,
+			}));
+		case "user":
+			return day.userBreakdown.map((item) => ({ ...item, label: item.name }));
+		default:
+			return mergeModelBreakdown(
+				day.modelBreakdown,
+				groupBy === "mapping" ? "mapping" : "canonical",
+			);
+	}
 }
