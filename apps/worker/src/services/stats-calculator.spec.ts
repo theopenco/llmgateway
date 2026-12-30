@@ -1234,6 +1234,15 @@ describe("stats-calculator", () => {
 		it("counts the share served by credentials excluded from error alerts", async () => {
 			const minute = new Date("2024-01-01T12:29:00.000Z");
 			const keyIds = ["alert-counted", "alert-excluded"];
+			// Before the cutover its traffic is merged into the root row as well.
+			await db.insert(modelProviderMapping).values({
+				id: "mapping-1-eu",
+				modelId: "gpt-4",
+				providerId: "openai",
+				externalId: "gpt-4",
+				region: "eu",
+				status: "active",
+			});
 			await db.insert(providerKey).values(
 				keyIds.map((id) => ({
 					id,
@@ -1278,6 +1287,9 @@ describe("stats-calculator", () => {
 					unifiedFinishReason: "upstream_error",
 				}),
 				entry("excluded-ok", "alert-excluded"),
+				entry("excluded-regional", "alert-excluded", {
+					usedModel: "openai/gpt-4:eu",
+				}),
 				entry("excluded-client", "alert-excluded", {
 					unifiedFinishReason: "client_error",
 				}),
@@ -1309,7 +1321,7 @@ describe("stats-calculator", () => {
 			};
 			// The full counts, which every dashboard and routing read, stay.
 			const totals = {
-				logsCount: 7,
+				logsCount: 8,
 				errorsCount: 4,
 				clientErrorsCount: 1,
 				gatewayErrorsCount: 1,
@@ -1319,7 +1331,7 @@ describe("stats-calculator", () => {
 			try {
 				expect(await history()).toMatchObject({
 					...totals,
-					alertExcludedLogsCount: 4,
+					alertExcludedLogsCount: 5,
 					alertExcludedClientErrorsCount: 1,
 					alertExcludedGatewayErrorsCount: 1,
 					alertExcludedUpstreamErrorsCount: 1,
