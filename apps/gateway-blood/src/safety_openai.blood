@@ -72,7 +72,7 @@ pub fn moderate(mut d: gateway.desk.Desk, about: About, input: Input, until_ns: 
     let model = d.catalogue.moderation.openai_model.clone()
     let probed: Map<str, Option<str>> = Map.new<str, Option<str>>()
     let picked = pick(mut d, about, model, spreads, input, [], until_ns, mut probed) catch {
-        gateway.safety_keys.Missing { message, code } => return ending(gateway.safety_calls.thrown(.OpenAi, .Some(input.kind()), false, .Some(code), message)),
+        gateway.safety_keys.Missing { message, code } => return ending(gateway.safety_calls.thrown(.OpenAi, .Some(input.kind()), false, code, message)),
     }
     if picked is .Known(said) { return said.clone() }
     let .Use { key, write_key } = picked else { return ending(gateway.safety_calls.timed_out(.OpenAi, .Some(input.kind()))) }

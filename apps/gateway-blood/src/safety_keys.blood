@@ -14,7 +14,7 @@ pub struct Key {
 }
 
 /// There is no key for the call.
-pub struct Missing { pub message: str, pub code: str = "no_credential" }
+pub struct Missing { pub message: str, pub code: Option<str> = .Some("no_credential") }
 
 /// What calls remember for each other.
 pub struct Memory {
@@ -124,8 +124,8 @@ priv fn looks_for(mut d: gateway.desk.Desk, provider: str, organization_id: str)
 pub fn resolve(mut d: gateway.desk.Desk, wanted: Wanted) -> Key needs { gateway.desk.Host } fails { Missing } {
     find(mut d, wanted) catch {
         Missing { message, code } => fail Missing { message, code },
-        gateway.auth.Refusal { message, .. } => fail Missing { message, code: "unexpected" },
-        gateway.desk.Unavailable {} => fail Missing { message: "The keys of ${wanted.provider} cannot be read", code: "unexpected" },
+        gateway.auth.Refusal { message, .. } => fail Missing { message, code: .None },
+        gateway.desk.Unavailable {} => fail Missing { message: "The keys of ${wanted.provider} cannot be read", code: .None },
     }
 }
 
@@ -169,8 +169,9 @@ priv fn find(mut d: gateway.desk.Desk, wanted: Wanted) -> Key needs { gateway.de
             }
         }
         if !has_shared {
-            if count == 0 { fail Missing { message: "No API key set in environment for provider: $provider" } }
-            let credential = gateway.svc_keys.get_provider_env(d, provider, .Default, "")?
+            let credential = gateway.svc_keys.get_provider_env(d, provider, .Default, "") catch {
+                gateway.auth.Refusal { message, .. } => fail Missing { message, code: if count == 0 { .Some("no_credential") } else { .None } },
+            }
             return Key { id: "env:${credential.index}", url: url_of(d, wanted, credential), credential }
         }
     }

@@ -20,7 +20,6 @@ import {
 	reportContentFilterCredentialResult,
 	resolveContentFilterCredential,
 	type ContentFilterCredential,
-	MissingContentFilterCredentialError,
 } from "./content-filter-credential.js";
 import {
 	classifyContentFilterError,
@@ -1127,6 +1126,7 @@ export async function checkOpenAIContentFilter(
 	let cacheMisses = 0;
 	let textCheck: ContentFilterTextCheck | undefined;
 	const failedInputs = new Map<unknown, "text" | "image">();
+	const earlierPictureErrors: ContentFilterModerationError[] = [];
 	const noteFailure = (error: unknown, kind: "text" | "image") =>
 		failedInputs.set(error, kind);
 	if (expectedText === 0) {
@@ -1167,6 +1167,10 @@ export async function checkOpenAIContentFilter(
 									moderationError,
 								]),
 							};
+						})
+						.then((result) => {
+							earlierPictureErrors.push(...result.response.errors);
+							return result;
 						});
 				}
 				const result = await observeModeration(
@@ -1276,7 +1280,7 @@ export async function checkOpenAIContentFilter(
 			error,
 			failedInputs.get(error),
 		);
-		logModerationError(context, [moderationError]);
+		logModerationError(context, [...earlierPictureErrors, moderationError]);
 
 		// Out of budget: the check's results are dropped, the text's included.
 		// `textCheck` still tells a text that was scored from one that was not.
@@ -1383,14 +1387,7 @@ function classifyOpenAIModerationError(
 	error: unknown,
 	inputType?: "text" | "image",
 ): ContentFilterModerationError {
-	const result = classifyContentFilterError({
-		source: "openai",
-		inputType,
-		error,
-	});
-	return error instanceof MissingContentFilterCredentialError
-		? { ...result, code: "no_credential" }
-		: result;
+	return classifyContentFilterError({ source: "openai", inputType, error });
 }
 type ModerationSelection =
 	| { cached: OpenAIContentFilterRequestResult }

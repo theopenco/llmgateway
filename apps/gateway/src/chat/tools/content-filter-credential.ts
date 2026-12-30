@@ -305,18 +305,23 @@ export async function resolveContentFilterCredential(
 			}
 		}
 		if (readsEnvironment) {
-			if (envCount === 0) {
-				throw new MissingContentFilterCredentialError(
-					`No API key set in environment for provider: ${provider}`,
+			try {
+				return envCredential(
+					getProviderEnv(provider, { advanceRoundRobin: false }),
 				);
+			} catch (error) {
+				if (envCount === 0 && error instanceof Error) {
+					Object.assign(error, { code: "no_credential" });
+				}
+				throw error;
 			}
-			return envCredential(
-				getProviderEnv(provider, { advanceRoundRobin: false }),
-			);
 		}
 	}
-	throw new MissingContentFilterCredentialError(
-		`No managed credential available for provider: ${provider} (content filter)`,
+	throw Object.assign(
+		new Error(
+			`No managed credential available for provider: ${provider} (content filter)`,
+		),
+		{ code: "no_credential" },
 	);
 }
 
@@ -429,4 +434,3 @@ export async function hasContentFilterCredential(
 	}
 	return getEnvKeyCount(getProviderEnvVar(provider)) > 0;
 }
-export class MissingContentFilterCredentialError extends Error {}

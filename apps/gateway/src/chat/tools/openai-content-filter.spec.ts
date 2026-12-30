@@ -14,7 +14,10 @@ import { redisClient } from "@llmgateway/cache";
 import { contentFilterModerationOutcomeTotal } from "@llmgateway/instrumentation/metrics";
 import { logger } from "@llmgateway/logger";
 
-import { resetContentFilterCredentialCooldowns } from "./content-filter-credential.js";
+import {
+	resetContentFilterCredentialCooldowns,
+	resolveContentFilterCredential,
+} from "./content-filter-credential.js";
 import {
 	MODERATION_CACHE_TTL_SECONDS,
 	moderationCacheKey,
@@ -1254,6 +1257,18 @@ describe("checkOpenAIContentFilter", () => {
 
 	it("logs missing moderation credentials through the shared logger", async () => {
 		delete process.env.LLM_OPENAI_API_KEY;
+		await expect(
+			resolveContentFilterCredential(
+				"openai",
+				"/v1/moderations",
+				"omni-moderation-latest",
+				"org-id",
+			),
+		).rejects.toMatchObject({
+			status: 500,
+			message: "No API key set in environment for provider: openai",
+			code: "no_credential",
+		});
 		const loggerErrorSpy = vi
 			.spyOn(logger, "error")
 			.mockImplementation(() => {});
@@ -1854,6 +1869,65 @@ describe("moderation throughput", () => {
 						},
 					}),
 				]),
+			);
+		});
+
+		it("logs an earlier rejected picture when the text check times out", async () => {
+			const error = vi.spyOn(logger, "error").mockImplementation(() => {});
+			const deadline = new AbortController();
+			const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+			vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
+				ms === 60_000 ? deadline.signal : realTimeout(ms),
+			);
+			contentFilterModerationOutcomeTotal.reset();
+			vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+				if (typeof bodyInput(init)[0] !== "string") {
+					return Response.json(
+						{ error: { code: "invalid_api_key" } },
+						{ status: 401 },
+					);
+				}
+				await vi.waitFor(async () =>
+					expect(
+						(await contentFilterModerationOutcomeTotal.get()).values,
+					).toEqual([
+						expect.objectContaining({
+							labels: {
+								input_type: "image",
+								outcome: "no_verdict",
+								reason: "credential_rejected",
+							},
+						}),
+					]),
+				);
+				const timeout = new DOMException("timed out", "TimeoutError");
+				deadline.abort(timeout);
+				throw timeout;
+			});
+			const result = await checkOpenAIContentFilter(
+				[
+					picture("earlier rejected picture"),
+					{ role: "user", content: "timed out text" },
+				],
+				CONTEXT,
+			);
+			expect(result.flagged).toBe(false);
+			expect(result.errors).toEqual([
+				expect.objectContaining({ kind: "timeout" }),
+			]);
+			expect(error).toHaveBeenCalledWith(
+				"gateway_content_filter_error",
+				expect.objectContaining({
+					reasons: [
+						{
+							reason: "credential_rejected",
+							inputType: "image",
+							status: 401,
+							code: "invalid_api_key",
+						},
+						{ reason: "timeout", inputType: "text", code: "timeout" },
+					],
+				}),
 			);
 		});
 
