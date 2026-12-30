@@ -9,8 +9,6 @@ categories: ["Engineering"]
 
 [Artex](https://github.com/BaaRai/ARTEX) is an open-source, self-hosted AI penetration testing tool. You give it a goal and a scope. One AI agent plans the work, and others carry it out with real security tools. It works with different language models and can attach the recorded web traffic to what it reports.
 
-It is an offensive security tool, meant only for systems you own or have permission to test. Microsoft has [documented attackers abusing it](https://www.microsoft.com/en-us/security/blog/2026/11/25/what-defenders-need-to-know-artex-agentic-ai-framework-threat-actors-abuse/).
-
 ## What Artex reported about LLM Gateway
 
 Artex reported two observations about **LLM Gateway**:
