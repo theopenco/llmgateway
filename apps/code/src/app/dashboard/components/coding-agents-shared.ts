@@ -15,8 +15,10 @@ import {
 	OpenCodeIcon,
 	SoulForgeIcon,
 } from "@llmgateway/shared/components";
+import { modelViewKey } from "@llmgateway/shared/model-view";
 
 import type { paths } from "@/lib/api/v1";
+import type { ModelView } from "@llmgateway/shared/model-view";
 import type { ComponentType, SVGProps } from "react";
 
 export { formatCompactNumber as formatTokens } from "@llmgateway/shared/number-format";
@@ -190,13 +192,19 @@ export function formatLastActive(date: Date): string {
 	return date.toLocaleDateString();
 }
 
-export function computeModelBreakdown(logs: ApiLog[]): ModelUsage[] {
+export function computeModelBreakdown(
+	logs: ApiLog[],
+	view: ModelView,
+): ModelUsage[] {
 	const map = new Map<string, ModelUsage>();
 	for (const log of logs) {
-		const id = log.usedModel || log.requestedModel || "unknown";
 		const provider = log.usedProvider || log.requestedProvider || "—";
-		const key = `${provider}|${id}`;
-		let entry = map.get(key);
+		const id = modelViewKey(
+			log.usedModel || log.requestedModel || "unknown",
+			provider,
+			view,
+		);
+		let entry = map.get(id);
 		if (!entry) {
 			entry = {
 				id,
@@ -208,7 +216,9 @@ export function computeModelBreakdown(logs: ApiLog[]): ModelUsage[] {
 				cost: 0,
 				cachedInputCost: 0,
 			};
-			map.set(key, entry);
+			map.set(id, entry);
+		} else if (!entry.provider.split(", ").includes(provider)) {
+			entry.provider += `, ${provider}`;
 		}
 		entry.requestCount += log.retriedByLogId ? 0 : 1;
 		entry.promptTokens += Number(log.promptTokens ?? 0);
@@ -255,7 +265,7 @@ export function computeAgentStats(logs: ApiLog[]): AgentStats[] {
 			totalCompletionTokens,
 			lastActive: new Date(lastActiveMs),
 			logs: agentLogs,
-			modelBreakdown: computeModelBreakdown(agentLogs),
+			modelBreakdown: computeModelBreakdown(agentLogs, "canonical"),
 		});
 	}
 	return stats.sort((a, b) => b.totalCost - a.totalCost);

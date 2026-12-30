@@ -87,6 +87,7 @@ import { cn } from "@/lib/utils";
 import { modelFamilyLabel } from "@llmgateway/models";
 import { formatDateTime } from "@llmgateway/shared";
 import { detectCsvFormat } from "@llmgateway/shared";
+import { useModelView } from "@llmgateway/shared/model-view-client";
 import { formatCompactNumber } from "@llmgateway/shared/number-format";
 
 import type { ChartConfig } from "@/components/ui/chart";
@@ -211,10 +212,10 @@ function parseMetric(value: string | null): TimeseriesMetric {
 		: "cost";
 }
 
-function parseModelView(value: string | null): ModelView {
+function parseModelView(value: string | null, preferred: ModelView): ModelView {
 	return VALID_MODEL_VIEWS.includes(value as ModelView)
 		? (value as ModelView)
-		: "mapping";
+		: preferred;
 }
 
 function parseBreakdown(value: string | null): boolean {
@@ -408,7 +409,8 @@ export function GlobalStatsClient({
 			? "model"
 			: requestedGroupBy;
 	const chartMetric = parseMetric(searchParams.get("metric"));
-	const modelView = parseModelView(searchParams.get("modelView"));
+	const { view, setView } = useModelView();
+	const modelView = parseModelView(searchParams.get("modelView"), view);
 	// Families live in the model catalogue, not in the rollups: ask for
 	// mapping-keyed rows (serving provider + canonical id) and summarize them in
 	// the browser, so no new aggregation is needed.
@@ -452,12 +454,15 @@ export function GlobalStatsClient({
 	const setBreakdown = useCallback(
 		(option: BreakdownOption) => {
 			setBreakdownPage(1);
+			if (option.modelView && option.modelView !== "provider") {
+				setView(option.modelView);
+			}
 			updateParams({
 				groupBy: option.groupBy,
 				...(option.modelView ? { modelView: option.modelView } : {}),
 			});
 		},
-		[updateParams],
+		[updateParams, setView],
 	);
 	const setChartMetric = useCallback(
 		(value: TimeseriesMetric) => {

@@ -127,6 +127,44 @@ describe("organization timeseries", () => {
 				.series[0].key,
 		).toBe("provider/model:region");
 	});
+	it("ranks canonical models by their summed mappings and keeps every row", async () => {
+		const usage = (usedProvider: string, usedModel: string, cost: number) => ({
+			projectId: "cache-project",
+			hourTimestamp: startDate,
+			usedModel,
+			usedProvider,
+			requestCount: 1,
+			totalTokens: "10",
+			cost,
+		});
+		await db
+			.insert(tables.projectHourlyModelStats)
+			.values([
+				...Array.from({ length: 10 }, (_, i) => usage("p", `p/solo-${i}`, 10)),
+				usage("a", "a/split", 6),
+				usage("b", "b/split:eu", 6),
+				usage("custom", "local/llama:8b", 0.1),
+				usage("custom", "local/llama:70b", 0.2),
+				usage("llmgateway", "", 0.3),
+			]);
+		const [canonical, mapping] = await Promise.all(
+			(["canonical", "mapping"] as const).map((modelView) =>
+				getOrganizationTimeseries({ ...args, modelView }),
+			),
+		);
+		expect(canonical.series[0].key).toBe("split");
+		expect(mapping.series.map((s) => s.key)).not.toContain("a/split");
+		expect(canonical.points.map((p) => p.totals)).toEqual(
+			mapping.points.map((p) => p.totals),
+		);
+		expect(canonical.filters.models).toEqual(
+			expect.arrayContaining([
+				{ key: "llama:8b", label: "llama:8b" },
+				{ key: "llama:70b", label: "llama:70b" },
+				{ key: "unknown", label: "unknown" },
+			]),
+		);
+	});
 	it("honors local dates and marks only the current bucket incomplete", async () => {
 		const result = await getOrganizationTimeseries({
 			...args,

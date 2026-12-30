@@ -59,6 +59,7 @@ function mappingProvider(mappingKey: string): string {
 function rekey(
 	mappingKey: string,
 	view: GlobalStatsFamilyView,
+	canonicalKeys: ReadonlyMap<string, string>,
 ): { key: string; label: string } {
 	switch (view) {
 		case "family": {
@@ -66,7 +67,8 @@ function rekey(
 			return { key: family, label: familyLabel(family) };
 		}
 		case "canonical": {
-			const canonical = canonicalUsedModelId(mappingKey);
+			const canonical =
+				canonicalKeys.get(mappingKey) ?? canonicalUsedModelId(mappingKey);
 			return { key: canonical, label: canonical };
 		}
 		case "provider": {
@@ -125,7 +127,9 @@ export function summarizeGlobalStatsByFamily({
 	family,
 	view,
 }: {
-	breakdown: readonly GlobalStatsCsvBreakdownItem[];
+	breakdown: readonly (GlobalStatsCsvBreakdownItem & {
+		canonicalKey?: string;
+	})[];
 	timeseries: readonly GlobalStatsCsvTimeseriesPoint[];
 	timeseriesBreakdown: readonly GlobalStatsFamilyBucketPoint[];
 	totals: GlobalStatsCsvMetrics;
@@ -134,6 +138,12 @@ export function summarizeGlobalStatsByFamily({
 }): GlobalStatsFamilySummary {
 	const keep = (mappingKey: string) =>
 		family === null || mappingFamily(mappingKey) === family;
+	const canonicalKeys = new Map(
+		breakdown.map((row) => [
+			row.key,
+			row.canonicalKey ?? canonicalUsedModelId(row.key),
+		]),
+	);
 
 	const breakdownBuckets = new Map<
 		string,
@@ -143,7 +153,7 @@ export function summarizeGlobalStatsByFamily({
 		if (!keep(row.key)) {
 			continue;
 		}
-		const { key, label } = rekey(row.key, view);
+		const { key, label } = rekey(row.key, view, canonicalKeys);
 		let bucket = breakdownBuckets.get(key);
 		if (!bucket) {
 			bucket = {
@@ -170,7 +180,7 @@ export function summarizeGlobalStatsByFamily({
 		if (!keep(point.key)) {
 			continue;
 		}
-		const { key, label } = rekey(point.key, view);
+		const { key, label } = rekey(point.key, view, canonicalKeys);
 		const id = `${point.date}\u0000${key}`;
 		let bucket = bucketPoints.get(id);
 		if (!bucket) {

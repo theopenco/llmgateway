@@ -2,12 +2,13 @@ import { describe, expect, test } from "vitest";
 
 import {
 	isModelGroupBy,
+	mergeModelBreakdown,
 	parseGroupBy,
-	parseModelUsageGroupBy,
+	pickBreakdown,
 	resolveGroupBy,
 	shouldStripApiKeyId,
 	toApiGroupBy,
-	toCanonicalModelBreakdown,
+	withModelView,
 } from "./group-by.js";
 
 import type { ActivityModelUsage } from "@/types/activity";
@@ -91,11 +92,11 @@ describe("shouldStripApiKeyId", () => {
 });
 
 describe("model views", () => {
-	test("only the Model Usage page parses mapping", () => {
-		expect(parseGroupBy("mapping")).toBe("model");
-		expect(parseModelUsageGroupBy("mapping")).toBe("mapping");
-		expect(parseModelUsageGroupBy("apiKey")).toBe("apiKey");
-		expect(parseModelUsageGroupBy(null)).toBe("model");
+	test("the shared view only changes the model breakdown", () => {
+		expect(withModelView("model", "canonical")).toBe("model");
+		expect(withModelView("model", "mapping")).toBe("mapping");
+		expect(withModelView("apiKey", "mapping")).toBe("apiKey");
+		expect(withModelView("user", "mapping")).toBe("user");
 	});
 
 	test("mapping is a model view queried as the model breakdown", () => {
@@ -106,26 +107,64 @@ describe("model views", () => {
 	});
 });
 
-describe("toCanonicalModelBreakdown", () => {
-	test("merges provider mappings and variants into the canonical model", () => {
-		const merged = toCanonicalModelBreakdown([
-			row("anthropic/claude-5", "anthropic", 1),
-			row("gpt-5", "openai", 2),
-			row("aws-bedrock/claude-5:thinking", "aws-bedrock", 3),
-			row("unknown", "unknown", 4),
-		]);
+describe("mergeModelBreakdown", () => {
+	const rows = [
+		row("anthropic/claude-5", "anthropic", 1),
+		row("gpt-5", "openai", 2),
+		row("aws-bedrock/claude-5:us", "aws-bedrock", 3),
+		row("unknown", "unknown", 4),
+		row("anthropic/claude-5", "anthropic", 5),
+	];
+
+	test("merges providers and regions into the canonical model", () => {
+		const merged = mergeModelBreakdown(rows, "canonical");
 		expect(merged.map((r) => [r.id, r.provider, r.requestCount])).toEqual([
-			["claude-5", "anthropic", 4],
+			["claude-5", "anthropic, aws-bedrock", 9],
 			["gpt-5", "openai", 2],
 			["unknown", "unknown", 4],
 		]);
-		expect(merged[0].cost).toBe(4);
-		expect(merged[0].apiKeysCost).toBe(4);
+		expect(merged[0].cost).toBe(9);
+		expect(merged[0].apiKeysCost).toBe(9);
 	});
 
+	test("keeps mappings apart while summing their buckets", () => {
+		const merged = mergeModelBreakdown(rows, "mapping");
+		expect(merged.map((r) => [r.id, r.provider, r.requestCount])).toEqual([
+			["anthropic/claude-5", "anthropic", 6],
+			["openai/gpt-5", "openai", 2],
+			["aws-bedrock/claude-5:us", "aws-bedrock", 3],
+			["unknown", "unknown", 4],
+		]);
+	});
+
+	test.each(["model", "mapping"] as const)(
+		"keeps the bucket total when providers share a bare id (%s)",
+		(groupBy) => {
+			const items = pickBreakdown(
+				{
+					modelBreakdown: [
+						row("gpt-5", "openai", 1),
+						row("gpt-5", "azure", 2),
+						row("openai/gpt-5", "openai", 4),
+						row("unknown", "llmgateway", 8),
+					],
+					apiKeyBreakdown: [],
+					userBreakdown: [],
+				},
+				groupBy,
+			);
+			// The chart stores one value per id, so a repeated id would lose usage.
+			const byId = Object.fromEntries(items.map((i) => [i.id, i.cost]));
+			expect(byId).toEqual(
+				groupBy === "model"
+					? { "gpt-5": 7, unknown: 8 }
+					: { "openai/gpt-5": 5, "azure/gpt-5": 2, unknown: 8 },
+			);
+		},
+	);
+
 	test("does not mutate the input rows", () => {
-		const input = [row("a/x", "a", 1), row("b/x", "b", 2)];
-		toCanonicalModelBreakdown(input);
-		expect(input[0].requestCount).toBe(1);
+		mergeModelBreakdown(rows, "canonical");
+		expect(rows[0].requestCount).toBe(1);
 	});
 });

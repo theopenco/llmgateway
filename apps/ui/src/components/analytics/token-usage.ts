@@ -3,6 +3,7 @@ import { modelKey } from "@/components/analytics/chart-helpers";
 import { splitCost } from "@llmgateway/shared/cost-breakdown";
 
 import type { DailyActivity } from "@/types/activity";
+import type { ModelView } from "@llmgateway/shared/model-view";
 
 /**
  * Tokens and spend per token type. `input` is fresh input only: the rollups'
@@ -80,14 +81,15 @@ export function addTokenUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
 
 /**
  * Same breakdown narrowed to one model. Several rows can share a display key
- * (the same model served from two regions), so the matches are summed.
+ * (one model served by several providers or regions), so the matches are summed.
  */
 export function modelTokenBreakdown(
 	day: DailyActivity,
 	model: string,
+	view: ModelView,
 ): TokenUsage {
 	return day.modelBreakdown
-		.filter((entry) => modelKey(entry, "mapping") === model)
+		.filter((entry) => modelKey(entry, view) === model)
 		.reduce(
 			(sum, entry) => addTokenUsage(sum, tokenBreakdown(entry)),
 			EMPTY_TOKEN_USAGE,
