@@ -63,10 +63,12 @@ export AIRSIDE_PORT=3107
 
 # URLs the services hand to each other / render into pages
 export API_URL=http://localhost:4102
+export API_BACKEND_URL=http://localhost:4102
 export UI_URL=http://localhost:3102
 export APP_URL=http://localhost:3102
 export GATEWAY_URL=http://localhost:4101
 export PLAYGROUND_URL=http://localhost:3103
+export CODE_URL=http://localhost:3104
 export DOCS_URL=http://localhost:3105
 export ADMIN_URL=http://localhost:3106
 export AIRSIDE_URL=http://localhost:3107
@@ -78,19 +80,22 @@ with `set -a && source .envrc && set +a`.
 
 ## Start
 
-In a fresh worktree run `pnpm install` first, with the pinned pnpm
-(`packageManager` in `package.json`).
+In a fresh worktree, use the [pinned tools](../../../.tool-versions) and run
+`pnpm install`. Create the local `.env` as in [Develop locally](../../../README.md#develop-locally),
+using this stack’s ports and URLs. Keep the `.envrc` exports above active.
+Build the core packages before seeding: `pnpm seed` runs `packages/db/dist/seed.js`.
 
 ```bash
 docker compose -p "llmgateway${STACK_SUFFIX}" ps      # must list only your containers, or none
 docker compose -p "llmgateway${STACK_SUFFIX}" up -d   # containers postgres-tel-aviv, …
 pnpm wait-for-services
+pnpm build:core
 pnpm push-test     # test database, for pnpm test:unit
 pnpm push-dev      # dev database, for dev servers
 pnpm seed          # dev database
 ```
 
-`pnpm setup` (and `pnpm setup:db`) runs a bare `docker compose down -v` first,
+`pnpm run setup` (and `pnpm setup:db`) runs a bare `docker compose down -v` first,
 deleting every Postgres and Redis volume in the compose project. Run it only
 with `COMPOSE_PROJECT_NAME` exported for your own stack.
 
