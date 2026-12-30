@@ -466,7 +466,7 @@ priv fn openai_reason(error: gateway.safety_verdict.Failed) -> str {
 }
 
 priv fn diagnostics_json(errors: Vec<gateway.safety_verdict.Failed>) -> str {
-    let codes = ["invalid_api_key","invalid_image","invalid_image_format","invalid_image_url","image_too_large","invalid_request_error","rate_limit_exceeded","insufficient_quota","permission_denied","account_deactivated","billing_hard_limit_reached","ECONNRESET","ECONNREFUSED","ENOTFOUND","ETIMEDOUT","EAI_AGAIN","UND_ERR_CONNECT_TIMEOUT"]
+    let codes: Vec<str> = ["invalid_api_key","invalid_image","invalid_image_format","invalid_image_url","image_too_large","invalid_request_error","rate_limit_exceeded","insufficient_quota","permission_denied","account_deactivated","billing_hard_limit_reached","ECONNRESET","ECONNREFUSED","ENOTFOUND","ETIMEDOUT","EAI_AGAIN","UND_ERR_CONNECT_TIMEOUT"]
     let seen: Vec<str> = []
     for error in errors {
         let reason = openai_reason(error)
@@ -503,7 +503,7 @@ priv fn log_openai_failures(d: gateway.desk.Desk, about: gateway.safety_openai.A
 }
 
 test "OpenAI failure diagnostics distinguish rate limits, bad images and rejected credentials" {
-    let errors = [
+    let errors: Vec<gateway.safety_verdict.Failed> = [
         gateway.safety_calls.refused(.OpenAi, .Some("image"), 429, r#"{"error":{"code":"rate_limit_exceeded"}}"#),
         gateway.safety_calls.refused(.OpenAi, .Some("text"), 401, r#"{"error":{"code":"invalid_api_key"}}"#),
         gateway.safety_calls.refused(.OpenAi, .Some("image"), 400, r#"{"error":{"code":"untrusted value"}}"#),
