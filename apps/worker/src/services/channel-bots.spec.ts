@@ -631,6 +631,32 @@ test.each([
 	},
 );
 
+test("counts one request as one and groups large numbers", async () => {
+	const row = {
+		name: "Demo model",
+		requestCount: 1,
+		totalTokens: 1,
+		creditsCostUsd: 0.03,
+		byokCostUsd: 0,
+	};
+	const report = {
+		scope: { type: "project" },
+		from: "2026-12-29",
+		to: "2026-12-29",
+		rows: [row],
+		totals: { ...row, requestCount: 1204, totalTokens: 98765 },
+	};
+	vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+		Response.json({
+			result: { content: [{ type: "text", text: JSON.stringify(report) }] },
+		}),
+	);
+	expect(await ask("usage today by model")).toContain(
+		"Demo model: 1 request · $0.03 credits",
+	);
+	expect(await ask("usage today")).toContain("1,204 requests · 98,765 tokens");
+});
+
 test.each([
 	[0, 50, "0 of 50 requests"],
 	[12, 50, "12 of 50 requests"],

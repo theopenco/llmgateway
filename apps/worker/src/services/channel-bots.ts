@@ -65,6 +65,11 @@ const costs = new Intl.NumberFormat("en-US", {
 	currency: "USD",
 	maximumFractionDigits: 6,
 });
+function countRequests(count: number) {
+	return (
+		count.toLocaleString("en-US") + (count === 1 ? " request" : " requests")
+	);
+}
 const totals = z.object({
 	requestCount: z.number(),
 	totalTokens: z.number(),
@@ -435,7 +440,7 @@ async function runBotCommand(
 						? row.name.replace(/[\\`*_~|[\]<>]/g, "\\$&")
 						: row.name;
 				lines.push(
-					`${name}: ${row.requestCount} requests · ${costs.format(row.creditsCostUsd)} credits`,
+					`${name}: ${countRequests(row.requestCount)} · ${costs.format(row.creditsCostUsd)} credits`,
 				);
 			}
 			return lines.join("\n");
@@ -444,9 +449,9 @@ async function runBotCommand(
 		return (
 			label +
 			"\n" +
-			total.requestCount +
-			" requests · " +
-			total.totalTokens +
+			countRequests(total.requestCount) +
+			" · " +
+			total.totalTokens.toLocaleString("en-US") +
 			" tokens\n" +
 			costs.format(total.creditsCostUsd) +
 			" credits · " +
