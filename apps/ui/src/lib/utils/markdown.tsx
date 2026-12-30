@@ -18,6 +18,29 @@ function MarkdownTable(props: React.ComponentPropsWithoutRef<"table">) {
 	);
 }
 
+const API_ORIGIN = "https://api.llmgateway.io/";
+const LINK_CLASS =
+	"text-primary hover:text-primary/80 underline underline-offset-4 transition-colors";
+
+const CODE_CLASS =
+	"bg-muted text-foreground px-1.5 py-0.5 rounded text-sm font-mono border border-border break-words";
+
+function MarkdownLink({
+	children,
+	...props
+}: React.ComponentPropsWithoutRef<"a">) {
+	// Markdown turns a bare endpoint in prose into a link. Endpoints answer a
+	// browser or crawler with a 404, so show them as code.
+	if (props.href?.startsWith(API_ORIGIN) && String(children) === props.href) {
+		return <code className={CODE_CLASS}>{children}</code>;
+	}
+	return (
+		<a {...props} className={LINK_CLASS}>
+			{children}
+		</a>
+	);
+}
+
 export interface ChangelogFrontmatter {
 	id: string;
 	slug: string;
@@ -94,8 +117,7 @@ export function getMarkdownOptions() {
 			},
 			code: {
 				props: {
-					className:
-						"bg-muted text-foreground px-1.5 py-0.5 rounded text-sm font-mono border border-border break-words",
+					className: CODE_CLASS,
 				},
 			},
 			pre: {
@@ -108,10 +130,7 @@ export function getMarkdownOptions() {
 				},
 			},
 			a: {
-				props: {
-					className:
-						"text-primary hover:text-primary/80 underline underline-offset-4 transition-colors",
-				},
+				component: MarkdownLink,
 			},
 			hr: {
 				props: {

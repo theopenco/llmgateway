@@ -18,7 +18,7 @@ import {
 	canonicalComparisonSlug,
 	comparisonPath,
 	featuredComparisons,
-	featuredComparisonsForModel,
+	comparisonsForModel,
 	formatReleaseDate,
 	formatUsd,
 	parseComparisonSlug,
@@ -159,11 +159,11 @@ export default async function ModelPairComparisonPage({ params }: PageProps) {
 	const url = `${BASE_URL}${comparisonPath(slug)}`;
 	const tiered = left.tiered || right.tiered;
 	const related = [
-		...featuredComparisonsForModel(left.id).map((item) => ({
+		...comparisonsForModel(left.id).map((item) => ({
 			...item,
 			base: left,
 		})),
-		...featuredComparisonsForModel(right.id).map((item) => ({
+		...comparisonsForModel(right.id).map((item) => ({
 			...item,
 			base: right,
 		})),

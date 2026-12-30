@@ -112,6 +112,12 @@ const nextConfig: NextConfig = {
 			"/blog/ai-gateway-fees-compared-14": "/blog/ai-gateway-fees-compared",
 			"/blog/ai-gateway-pricing-fees-markups-compared-2026":
 				"/blog/ai-gateway-fees-compared",
+			"/blog/claude-fable-5-access-suspended":
+				"/changelog/claude-fable-5-access-suspended",
+			// Neither is a provider anyone can pick: one is the gateway itself, the
+			// other stands for an organization's own endpoint.
+			"/providers/llmgateway": "/providers",
+			"/providers/custom": "/features/custom-providers",
 			"/changelog/pro-features-are-now-free":
 				"/changelog/pro-features-now-free",
 			"/changelog/v1-0": "/changelog/gateway-v1-launch",

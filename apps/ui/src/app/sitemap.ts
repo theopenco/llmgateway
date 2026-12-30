@@ -9,7 +9,10 @@ import {
 	indexableComparisonSlugs,
 } from "@/lib/model-comparisons";
 import { isRedirectedModelId } from "@/lib/model-redirects";
-import { listedProviders } from "@/lib/providers-catalog";
+import {
+	listedProviders,
+	publicProviderDefinitions,
+} from "@/lib/providers-catalog";
 import { slugify } from "@/lib/slugify";
 import { STATE_OF_AI_2026_UPDATED } from "@/lib/state-of-ai-2026";
 import { USAGE_REPORT_PATH, usageReportYears } from "@/lib/usage-report";
@@ -569,13 +572,13 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 	}
 
 	// Provider pages
-	const providerPages: MetadataRoute.Sitemap = providerDefinitions
-		.filter((provider) => provider.name !== "LLM Gateway")
-		.map((provider) => ({
+	const providerPages: MetadataRoute.Sitemap = publicProviderDefinitions.map(
+		(provider) => ({
 			url: `${baseUrl}/providers/${provider.id}`,
 			changeFrequency: "weekly",
 			priority: 0.8,
-		}));
+		}),
+	);
 	for (const provider of apiProviders) {
 		if (
 			staticProviderIds.has(provider.id) ||

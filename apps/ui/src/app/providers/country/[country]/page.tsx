@@ -1,4 +1,4 @@
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 
 import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
@@ -11,7 +11,7 @@ import {
 	uploadedMarksByProvider,
 } from "@/lib/providers-catalog";
 
-import { getProviderCountries } from "@llmgateway/models";
+import { countryName, getProviderCountries } from "@llmgateway/models";
 
 import type { Metadata } from "next";
 
@@ -22,6 +22,18 @@ interface CountryPageProps {
 function findCountry(code: string) {
 	return getProviderCountries().find(
 		(country) => country.code.toLowerCase() === code.toLowerCase(),
+	);
+}
+
+// Region codes that have a name without being a country.
+const NON_COUNTRY_CODES = new Set(["EU", "EZ", "QO", "UN", "XA", "XB", "ZZ"]);
+
+function isCountryCode(value: string) {
+	const code = value.toUpperCase();
+	return (
+		/^[A-Z]{2}$/.test(code) &&
+		!NON_COUNTRY_CODES.has(code) &&
+		countryName(code) !== code
 	);
 }
 
@@ -43,6 +55,11 @@ export default async function ProviderCountryPage({
 	const country = findCountry(countryParam);
 
 	if (!country) {
+		// A country's page leaves with its last provider and may come back, so
+		// send visitors to the directory without a permanent redirect.
+		if (isCountryCode(countryParam)) {
+			redirect("/providers");
+		}
 		notFound();
 	}
 

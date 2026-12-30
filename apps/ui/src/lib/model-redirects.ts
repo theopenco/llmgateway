@@ -3,6 +3,8 @@
 export const renamedModelRedirects: Record<string, string> = {
 	"qwen37-max": "qwen3.7-max",
 	"seedream-4.0": "seedream-4-0",
+	"seedream-4.5": "seedream-4-5",
+	"claude-opus-4-1": "claude-opus-4-1-20250805",
 	"grok-4-fast": "grok-4-fast-reasoning",
 	"grok-4-1-fast": "grok-4-1-fast-reasoning",
 	"glm-5-2": "glm-5.2",
@@ -24,6 +26,10 @@ export const removedModelRedirects: Record<string, string> = {
 	"mistral-7b-instruct-together": "/models",
 	"mixtral-8x7b-instruct-together": "/models",
 	"nemotron-nano-9b-v2": "/models",
+	"glm-4.7-flash": "/models/glm-4.7-flash-free",
+	"qwen3-coder": "/models/qwen3-coder-plus",
+	"qwen3-coder-next": "/models/qwen3-coder-plus",
+	"reve-create": "/models/text-to-image",
 	// Old spelling of a retired id; its successor has fewer provider pages.
 	"deepseek-v4-1-flash": "/models/deepseek-v4.1-flash-latest",
 };

@@ -449,7 +449,16 @@ export function ProvidersGrid({
 
 									<div className="space-y-2">
 										<div className="flex flex-wrap items-center gap-2">
-											<CardTitle className="text-xl">{provider.name}</CardTitle>
+											<CardTitle className="text-xl">
+												<Link
+													href={`/providers/${provider.id}`}
+													prefetch={false}
+													onClick={(e) => e.stopPropagation()}
+													className="hover:underline"
+												>
+													{provider.name}
+												</Link>
+											</CardTitle>
 										</div>
 										<CardDescription className="line-clamp-2 leading-relaxed">
 											{provider.description}

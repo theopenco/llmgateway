@@ -204,6 +204,7 @@ export function ProviderModelsGrid({ models }: ProviderModelsGridProps) {
 						goToModel={() =>
 							router.push(`/models/${encodeURIComponent(model.id)}`)
 						}
+						href={`/models/${encodeURIComponent(model.id)}`}
 						formatPrice={formatPrice}
 					/>
 				))}
