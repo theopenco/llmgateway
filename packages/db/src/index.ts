@@ -17,7 +17,7 @@ export * from "./discount-helpers.js";
 export * from "./email-recipients.js";
 export * from "./credit-alerts.js";
 export * from "./channel-bots.js";
-export * from "./airside-routing.js";
+export * from "@llmgateway/shared/airside-fares";
 export * from "./airside-payouts.js";
 export * from "./airside-catalogue-metadata.js";
 export * from "./routing-score-multiplier.js";
