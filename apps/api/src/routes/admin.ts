@@ -20,6 +20,7 @@ import {
 import { approveHighRiskUser } from "@/lib/account-risk.js";
 import {
 	modelBreakdownKey,
+	topMappingByCost,
 	modelBreakdownSql,
 } from "@/lib/admin-model-breakdown.js";
 import {
@@ -3631,13 +3632,11 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 			discountSavings = Number(totals.discountSavings) || 0;
 		}
 
-		for (const row of modelRows) {
-			const rowCost = Number(row.totalCost) || 0;
-			if (rowCost > mostUsedModelCost) {
-				mostUsedModelCost = rowCost;
-				mostUsedModel = row.usedModel;
-				mostUsedProvider = row.usedProvider;
-			}
+		const top = topMappingByCost(modelRows);
+		if (top) {
+			mostUsedModel = top.model;
+			mostUsedProvider = top.provider;
+			mostUsedModelCost = top.cost;
 		}
 	}
 
@@ -4431,13 +4430,11 @@ admin.openapi(getProjectMetrics, async (c) => {
 		discountSavings = Number(totals.discountSavings) || 0;
 	}
 
-	for (const row of modelRows) {
-		const rowCost = Number(row.totalCost) || 0;
-		if (rowCost > mostUsedModelCost) {
-			mostUsedModelCost = rowCost;
-			mostUsedModel = row.usedModel;
-			mostUsedProvider = row.usedProvider;
-		}
+	const top = topMappingByCost(modelRows);
+	if (top) {
+		mostUsedModel = top.model;
+		mostUsedProvider = top.provider;
+		mostUsedModelCost = top.cost;
 	}
 
 	return c.json({

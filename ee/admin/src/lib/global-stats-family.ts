@@ -1,10 +1,11 @@
 import { Decimal } from "decimal.js";
 
 import {
-	canonicalUsedModelId,
 	modelFamilyLabel,
+	providers,
 	resolveUsedModelFamily,
 } from "@llmgateway/models";
+import { modelViewKey } from "@llmgateway/shared/model-view";
 
 import {
 	GLOBAL_STATS_METRIC_COLUMNS,
@@ -15,6 +16,8 @@ import {
 
 /** Bucket for models the catalogue no longer knows (removed ids). */
 export const UNKNOWN_FAMILY = "unknown";
+
+const catalogueProviders = new Set<string>(providers.map(({ id }) => id));
 
 /** Which dimension mapping-keyed rows are re-summarized into. */
 export type GlobalStatsFamilyView =
@@ -66,7 +69,13 @@ function rekey(
 			return { key: family, label: familyLabel(family) };
 		}
 		case "canonical": {
-			const canonical = canonicalUsedModelId(mappingKey);
+			const provider = mappingProvider(mappingKey);
+			// Custom providers log their own name, which no catalogue provider has.
+			const canonical = modelViewKey(
+				mappingKey,
+				catalogueProviders.has(provider) ? provider : "custom",
+				"canonical",
+			);
 			return { key: canonical, label: canonical };
 		}
 		case "provider": {

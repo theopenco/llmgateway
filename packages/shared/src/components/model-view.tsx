@@ -15,9 +15,12 @@ const ModelViewContext = createContext<{
 /** Pass the cookie value the server read, so the first paint is already right. */
 export function ModelViewProvider({
 	initialView,
+	persist = true,
 	children,
 }: {
 	initialView: ModelView;
+	/** Off for demos, whose choice must not become the visitor's preference. */
+	persist?: boolean;
 	children: ReactNode;
 }) {
 	const [view, setValue] = useState(initialView);
@@ -26,10 +29,13 @@ export function ModelViewProvider({
 			view,
 			setView: (next: ModelView) => {
 				setValue(next);
+				if (!persist) {
+					return;
+				}
 				document.cookie = `${MODEL_VIEW_COOKIE_NAME}=${next}; path=/; max-age=31536000; samesite=lax`;
 			},
 		}),
-		[view],
+		[view, persist],
 	);
 	return <ModelViewContext value={value}>{children}</ModelViewContext>;
 }

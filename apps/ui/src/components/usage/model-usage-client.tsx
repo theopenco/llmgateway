@@ -134,26 +134,32 @@ export function ModelUsageClient({ projectId }: ModelUsageClientProps) {
 	const apiKeyFilterDisabled = !isModelGroupBy(groupBy);
 	const effectiveApiKeyId = apiKeyFilterDisabled ? undefined : apiKeyId;
 
+	// DeveloperRouteGuard sends developers to /me; a rewrite here would undo that.
+	const isDeveloper = selectedOrganization?.role === "developer";
+
 	// Links from before the shared switch asked for mappings with groupBy.
 	useEffect(() => {
-		if (searchParams.get("groupBy") !== "mapping") {
+		if (isDeveloper || searchParams.get("groupBy") !== "mapping") {
 			return;
 		}
 		setModelView("mapping");
 		const params = new URLSearchParams(searchParams);
 		params.delete("groupBy");
 		router.replace(`${buildUrl("model-usage")}?${params.toString()}`);
-	}, [searchParams, router, buildUrl, setModelView]);
+	}, [isDeveloper, searchParams, router, buildUrl, setModelView]);
 
 	// Normalize stale URLs: a non-model groupBy should never coexist with apiKeyId.
 	useEffect(() => {
-		if (!shouldStripApiKeyId(groupBy, searchParams.has("apiKeyId"))) {
+		if (
+			isDeveloper ||
+			!shouldStripApiKeyId(groupBy, searchParams.has("apiKeyId"))
+		) {
 			return;
 		}
 		const params = new URLSearchParams(searchParams);
 		params.delete("apiKeyId");
 		router.replace(`${buildUrl("model-usage")}?${params.toString()}`);
-	}, [groupBy, searchParams, router, buildUrl]);
+	}, [isDeveloper, groupBy, searchParams, router, buildUrl]);
 
 	return (
 		<div className="flex flex-col">

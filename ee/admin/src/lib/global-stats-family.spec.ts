@@ -173,4 +173,43 @@ describe("summarizeGlobalStatsByFamily", () => {
 			summary.breakdown.map((item) => [item.key, item.requestCount]),
 		).toEqual([[claude, 15]]);
 	});
+
+	test("keeps a custom provider's colon ids apart but folds regions", () => {
+		const keys = [
+			`ollama/${gpt}:8b`,
+			`ollama/${gpt}:70b`,
+			`openai/${gpt}`,
+			`azure/${gpt}:eu`,
+		];
+		const summary = summarizeGlobalStatsByFamily({
+			breakdown: keys.map((key) => ({
+				...metrics,
+				key,
+				label: key,
+				requestCount: 1,
+			})),
+			timeseries,
+			timeseriesBreakdown: keys.map((key) => ({
+				date: "2026-09-01",
+				key,
+				label: key,
+				requestCount: 1,
+				cost: 0,
+				totalTokens: 0,
+			})),
+			totals,
+			family: "openai",
+			view: "canonical",
+		});
+		const expected = [
+			[gpt, 2],
+			[`${gpt}:70b`, 1],
+			[`${gpt}:8b`, 1],
+		];
+		for (const rows of [summary.breakdown, summary.timeseriesBreakdown]) {
+			expect(rows.map((row) => [row.key, row.requestCount]).sort()).toEqual(
+				expected,
+			);
+		}
+	});
 });

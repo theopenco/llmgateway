@@ -1,6 +1,5 @@
 "use client";
 
-import { keepPreviousData } from "@tanstack/react-query";
 import { Coins, Zap, Hash } from "lucide-react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -285,7 +284,11 @@ export function OrgAnalyticsClient() {
 		},
 		{
 			enabled: !!organizationId && isEnterprise && isAdmin,
-			placeholderData: keepPreviousData,
+			// Another view's rows would offer filter keys that match nothing here.
+			placeholderData: (previous, previousQuery) =>
+				previousQuery?.queryKey[2].params.query.modelView === modelView
+					? previous
+					: undefined,
 		},
 	);
 

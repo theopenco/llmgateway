@@ -28,6 +28,32 @@ export function modelBreakdownKey(
 	}
 	return modelViewKey(usedModel, usedProvider, view);
 }
+
+/** The mapping with the highest cost, or null when nothing was spent. */
+export function topMappingByCost(
+	rows: { usedModel: string; usedProvider: string; totalCost: number }[],
+): { model: string; provider: string; cost: number } | null {
+	const byMapping = new Map<
+		string,
+		{ model: string; provider: string; cost: number }
+	>();
+	let top: { model: string; provider: string; cost: number } | null = null;
+	for (const { usedModel, usedProvider, totalCost } of rows) {
+		const model = modelBreakdownKey(usedModel, usedProvider, "mapping");
+		const entry = byMapping.get(model) ?? {
+			model,
+			provider: usedProvider,
+			cost: 0,
+		};
+		entry.cost += Number(totalCost) || 0;
+		byMapping.set(model, entry);
+		if (entry.cost > (top?.cost ?? 0)) {
+			top = entry;
+		}
+	}
+	return top;
+}
+
 /**
  * SQL twin of modelBreakdownKey: the same row must get the same key on both
  * sides, or charts disagree and a filter built from one misses the other.
