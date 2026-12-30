@@ -1554,12 +1554,13 @@ function routesOnlyToOutputEncodingFields(model: string): boolean {
 	);
 }
 
-// Alibaba draws `n` separate images. A prompt that also asks for `n` variations
-// makes each of them a collage.
+// Mappings that declare `maxImagesPerRequest` are sent `n` as a field. A prompt
+// that also asks for `n` variations makes each image a collage of them.
 function countGoesInPrompt(model: string): boolean {
 	const mappings = activeMappings(model);
 	return (
-		mappings.length === 0 || mappings.some((p) => p.providerId !== "alibaba")
+		mappings.length === 0 ||
+		mappings.some((p) => p.maxImagesPerRequest === undefined)
 	);
 }
 

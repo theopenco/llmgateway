@@ -40,6 +40,7 @@ import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { toGeneratedImage } from "@/lib/image-download";
 import {
 	getModelImageConfig,
+	imageSizeForModel,
 	historyImage,
 	historyInputImage,
 	ImageGenerationError,
@@ -561,6 +562,16 @@ export default function ImagePageClient({
 	const requestedSize = generationConfig.usesPixelDimensions
 		? alibabaImageSize
 		: imageSize;
+	// Compared models share the primary's size, each in its own terms.
+	const sizeSettingsFor = useCallback(
+		(model: string) =>
+			imageSizeForModel(
+				model,
+				requestedSize,
+				generationConfig.usesPixelDimensions ? "auto" : imageAspectRatio,
+			),
+		[requestedSize, generationConfig.usesPixelDimensions, imageAspectRatio],
+	);
 	const requestedQuality =
 		generationConfig.supportsQuality && imageQuality ? imageQuality : undefined;
 	const generateImages = useCallback(
@@ -618,7 +629,7 @@ export default function ImagePageClient({
 				models: modelsToGenerate.map((modelId) => ({
 					modelId,
 					modelName: getModelName(modelId),
-					imageSize: requestedSize,
+					imageSize: sizeSettingsFor(modelId).image_size ?? requestedSize,
 					images: [],
 					imageCount: getModelImageConfig(modelId).svgOnly ? 1 : imageCount,
 					isLoading: true,
@@ -642,9 +653,6 @@ export default function ImagePageClient({
 				!!imageModeration &&
 				imageModeration !== "auto";
 			const imageConfigBody = {
-				...(!config.usesPixelDimensions &&
-					imageAspectRatio !== "auto" && { aspect_ratio: imageAspectRatio }),
-				...(requestedSize !== "auto" && { image_size: requestedSize }),
 				...(requestedQuality && { image_quality: requestedQuality }),
 				...(includeModeration && { moderation: imageModeration }),
 				n: imageCount,
@@ -664,12 +672,10 @@ export default function ImagePageClient({
 						imageFormat === "svg" &&
 						inputImages.length === 0 &&
 						slotConfig.supportsSvgOutput;
-					// Compared models share the primary's size, and Arrow rejects tiers.
-					const rejectsSharedSize =
-						slotConfig.svgOnly &&
-						!(slotConfig.availableSizes as readonly string[]).includes(
-							requestedSize,
-						);
+					const imageConfig = {
+						...imageConfigBody,
+						...sizeSettingsFor(modelId),
+					};
 					try {
 						const response = await fetch("/api/image", {
 							method: "POST",
@@ -682,12 +688,8 @@ export default function ImagePageClient({
 								prompt: currentPrompt,
 								model: modelId,
 								image_config: useSvg
-									? { ...imageConfigBody, output_format: "svg", n: 1 }
-									: {
-											...imageConfigBody,
-											...(rejectsSharedSize && { image_size: undefined }),
-											n: result.imageCount,
-										},
+									? { ...imageConfig, output_format: "svg", n: 1 }
+									: { ...imageConfig, n: result.imageCount },
 								...(useFlex ? { service_tier: "flex" } : {}),
 								...(inputImages.length > 0
 									? {
@@ -818,6 +820,7 @@ export default function ImagePageClient({
 			imageAspectRatio,
 			requestedQuality,
 			requestedSize,
+			sizeSettingsFor,
 			imageModeration,
 			imageCount,
 			imageFormat,
@@ -1000,7 +1003,8 @@ export default function ImagePageClient({
 											comparisonMode
 												? selectedModels
 												: selectedModels.slice(0, 1),
-											requestedSize,
+											(model) =>
+												sizeSettingsFor(model).image_size ?? requestedSize,
 											imageCount,
 											requestedQuality,
 										)

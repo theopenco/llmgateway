@@ -446,10 +446,11 @@ pub fn chat_body(ask: Ask, images: gateway.images_catalogue.Images, pictures: Ve
     out
 }
 
-/// `countGoesInPrompt`: Alibaba draws as many pictures as asked. When the prompt asks for as many variations too, each is a collage.
+/// `countGoesInPrompt`: a mapping with a limit is sent the count as a field. When the prompt asks for as many variations too, each
+/// picture is a collage of them.
 priv fn tells_count(model: str, images: gateway.images_catalogue.Images, now_ms: i64) -> bool {
     let mappings = images.active(gateway.images_catalogue.wanted(model), now_ms)
-    mappings.is_empty() || mappings.any({ m => m.provider != "alibaba" })
+    mappings.is_empty() || mappings.any({ m => m.most.is_none() })
 }
 
 /// `buildImagePrompt`.
