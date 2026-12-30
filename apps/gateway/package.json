@@ -50,7 +50,7 @@
 		"tiktoken": "1.0.22",
 		"undici": "8.12.3",
 		"worker": "workspace:*",
-		"ws": "8.23.0",
+		"ws": "8.23.2",
 		"zod": "4.6.7",
 		"zod-openapi": "^6.0.2"
 	},
