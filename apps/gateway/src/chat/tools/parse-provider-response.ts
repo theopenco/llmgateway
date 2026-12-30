@@ -865,6 +865,20 @@ export function parseProviderResponse(
 						? choice.message.content.filter((item: any) => item?.image)
 						: [];
 				const imageItems = alibabaChoices.flatMap(imageItemsOf);
+				// Billing counts the images the answer holds, not the reported ones.
+				const reportedImages =
+					json.usage?.output_image_count ?? json.usage?.image_count;
+				if (
+					typeof reportedImages === "number" &&
+					reportedImages !== imageItems.length
+				) {
+					logger.warn("Delivered images differ from the reported count", {
+						usedProvider,
+						usedModel,
+						reportedImages,
+						deliveredImages: imageItems.length,
+					});
+				}
 				if (imageItems.length > 0 || Array.isArray(messageContent)) {
 					if (imageItems.length > 0) {
 						images = imageItems.map((item: any): ImageObject => ({

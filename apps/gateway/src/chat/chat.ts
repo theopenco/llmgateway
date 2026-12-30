@@ -26,6 +26,7 @@ import {
 import {
 	hasInternalClientCacheMarkers,
 	isInternalApiOrigin,
+	mostDeliveredImages,
 	resolveChatApiOrigin,
 } from "@/lib/api-origin.js";
 import {
@@ -18226,8 +18227,21 @@ chat.openapi(completions, async (c) => {
 	// Generated images are screened like inputs before they are returned. A
 	// blocked or unscreenable image is withheld; the generation is still billed.
 	let generatedImagesWithheld = false;
-	// Billing counts what the provider generated, withheld or not.
-	const generatedImageCount = convertedImages?.length ?? 0;
+	// Billing counts what the provider generated, withheld or not, but no image
+	// that the images endpoints drop because it was not asked for.
+	const returnedImageCount = convertedImages?.length ?? 0;
+	const generatedImageCount = Math.min(
+		returnedImageCount,
+		mostDeliveredImages(c),
+	);
+	if (generatedImageCount < returnedImageCount) {
+		logger.warn("Provider returned more images than requested", {
+			usedProvider,
+			usedModel: usedInternalModel,
+			returnedImages: returnedImageCount,
+			deliveredImages: generatedImageCount,
+		});
+	}
 	if (convertedImages && convertedImages.length > 0) {
 		recordImageHashes({
 			messages: [{ role: "assistant", content: convertedImages }],

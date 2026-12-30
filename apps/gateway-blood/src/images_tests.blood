@@ -107,6 +107,14 @@ priv fn is_same(expected: Option<view str>, got: Option<str>) -> bool {
     std.enc.hex_str(digest[..4]) == known[1..]
 }
 
+test "pictures beyond those asked for are not billed" {
+    let one: Option<gateway.desk.Inner> = .Some(gateway.desk.Inner { origin: "images", most_images: .Some(1) })
+    std.test.assert_eq("two for one", gateway.drawing.delivered(2, one), 1)
+    std.test.assert_eq("one for one", gateway.drawing.delivered(1, one), 1)
+    std.test.assert_eq("none for one", gateway.drawing.delivered(0, one), 0)
+    std.test.assert_eq("two in a chat", gateway.drawing.delivered(2, .None), 2)
+}
+
 test "requests to the image endpoints come to what TypeScript makes of them" {
     provide { std.sys.Host } { check_all()? }
 }

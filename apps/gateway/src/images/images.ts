@@ -532,7 +532,10 @@ async function extractImagesFromChatResponse(
 	return imageObjects;
 }
 
-function forwardHeaders(c: Context): Record<string, string> {
+function forwardHeaders(
+	c: Context,
+	mostImages: number,
+): Record<string, string> {
 	const noFallbackHeader =
 		c.req.raw.headers.get("x-no-fallback") ??
 		c.req.raw.headers.get("X-No-Fallback");
@@ -547,7 +550,7 @@ function forwardHeaders(c: Context): Record<string, string> {
 		"x-debug": c.req.header("x-debug") ?? "",
 		...(noFallbackHeader !== null ? { "x-no-fallback": noFallbackHeader } : {}),
 		"HTTP-Referer": c.req.header("HTTP-Referer") ?? "",
-		...internalApiOriginHeaders("images"),
+		...internalApiOriginHeaders("images", { mostImages }),
 		...internalPrincipalHeaders(c.req.raw.headers),
 		...forwardedCustomHeaders(c.req.raw.headers),
 	};
@@ -1028,6 +1031,7 @@ function assertImageModel(model: string): void {
 async function forwardToChatCompletions(
 	c: Context,
 	chatRequest: Record<string, unknown>,
+	mostImages: number,
 	retainPayloadLogs: boolean,
 ): Promise<any> {
 	// The chat handler hands its result over in-process instead of
@@ -1038,7 +1042,7 @@ async function forwardToChatCompletions(
 	try {
 		response = await app.request("/v1/chat/completions", {
 			method: "POST",
-			headers: { ...forwardHeaders(c), ...slot.headers },
+			headers: { ...forwardHeaders(c, mostImages), ...slot.headers },
 			body: JSON.stringify(chatRequest),
 		});
 	} finally {
@@ -1275,6 +1279,7 @@ images.openapi(generations, async (c): Promise<any> => {
 	const chatResponse = await forwardToChatCompletions(
 		c,
 		chatRequest,
+		request.n,
 		retainPayloadLogs,
 	);
 
@@ -1942,6 +1947,7 @@ async function processImageEdit(
 	const chatResponse = await forwardToChatCompletions(
 		c,
 		chatRequest,
+		request.n ?? 1,
 		retainPayloadLogs,
 	);
 

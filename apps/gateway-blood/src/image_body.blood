@@ -303,6 +303,9 @@ pub fn refusal(traits: Traits, ask: Ask, terms: Terms) -> Option<str> {
 /// `alibabaImageRefusal`.
 priv fn alibaba_refusal(traits: Traits, ask: Ask, model_id: str) -> Option<str> {
     let config = ask.config
+    if config.count is .Some(count) && (count < 1.0 || count != count.floor()) {
+        return .Some("$model_id takes a whole number of images from 1; n=${number_text(count)} is not supported")
+    }
     if traits.most_drawn is .Some(most) && counted(config.count) is .Some(count) && count > most.to_f64() {
         return .Some("$model_id generates at most $most images per request; n=${number_text(count)} is not supported")
     }
@@ -326,7 +329,7 @@ priv fn forces_alpha(traits: Traits, config: Config) -> bool { traits.forces_alp
 
 priv fn is_past_2k(size: str) -> bool {
     if std.text.upper(size) == "4K" { return true }
-    let .Some((width, height)) = pixels(size, false, false) else { return false }
+    let .Some((width, height)) = pixels(size, false, true) else { return false }
     width * height > 2048.0 * 2048.0
 }
 
