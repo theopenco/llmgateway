@@ -29,6 +29,10 @@ import { useUser } from "@/hooks/useUser";
 import { useApi, useFetchClient } from "@/lib/fetch-client";
 
 import { Time, buildAgentLogsCsv } from "@llmgateway/shared";
+import {
+	ModelViewSelector,
+	useModelView,
+} from "@llmgateway/shared/model-view-client";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
 type ModelSortColumn =
@@ -133,8 +137,11 @@ function ModelUsageBreakdown({ models }: { models: ModelUsage[] }) {
 
 	return (
 		<div className="overflow-hidden rounded-xl border">
-			<div className="border-b bg-muted/30 px-4 py-2.5 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+			<div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/30 px-4 py-2 text-xs font-medium uppercase tracking-wider text-muted-foreground">
 				Model usage
+				<span className="normal-case tracking-normal">
+					<ModelViewSelector />
+				</span>
 			</div>
 			{models.length === 0 ? (
 				<div className="px-4 py-6 text-center text-sm text-muted-foreground">
@@ -419,9 +426,10 @@ function AgentDetailBody({
 		() => attempts.filter((log) => !log.retriedByLogId),
 		[attempts],
 	);
+	const { view: modelView } = useModelView();
 	const modelBreakdown = useMemo(
-		() => computeModelBreakdown(attempts),
-		[attempts],
+		() => computeModelBreakdown(attempts, modelView),
+		[attempts, modelView],
 	);
 
 	const sentinelRef = useRef<HTMLDivElement | null>(null);

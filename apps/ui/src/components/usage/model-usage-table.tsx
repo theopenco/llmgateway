@@ -22,9 +22,12 @@ import { useApi } from "@/lib/fetch-client";
 import { applyUsageMode } from "@/lib/usage-mode";
 
 import { useDisplayTimeZone } from "@llmgateway/shared";
+import { useModelView } from "@llmgateway/shared/model-view-client";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
-import type { ActivityModelUsage, ActivitT } from "@/types/activity";
+import { mergeModelBreakdown } from "./group-by";
+
+import type { ActivitT } from "@/types/activity";
 
 type SortColumn = "id" | "provider" | "requestCount" | "totalTokens";
 type SortDirection = "asc" | "desc";
@@ -45,6 +48,7 @@ export function ModelUsageTable({
 	const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
 	const { selectedProject } = useDashboardState();
 	const usageMode = useUsageMode();
+	const { view: modelView } = useModelView();
 
 	const { timeZone: displayTimeZone } = useDisplayTimeZone();
 	const { from, to } = getDateRangeFromParams(searchParams, displayTimeZone);
@@ -135,32 +139,14 @@ export function ModelUsageTable({
 		);
 	}
 
-	const modelMap = new Map<string, ActivityModelUsage>();
+	const models = mergeModelBreakdown(
+		data.activity.flatMap((day) =>
+			day.modelBreakdown.map((model) => applyUsageMode(model, usageMode)),
+		),
+		modelView,
+	);
 
-	data.activity.forEach((day) => {
-		day.modelBreakdown.forEach((rawModel) => {
-			const model = applyUsageMode(rawModel, usageMode);
-			const key = `${model.provider}|${model.id}`;
-			if (modelMap.has(key)) {
-				const existing = modelMap.get(key)!;
-				existing.requestCount += model.requestCount;
-				existing.inputTokens += model.inputTokens;
-				existing.outputTokens += model.outputTokens;
-				existing.totalTokens += model.totalTokens;
-				existing.cost += model.cost;
-				existing.cachedTokens += model.cachedTokens;
-				existing.cacheWriteTokens += model.cacheWriteTokens;
-				existing.inputCost += model.inputCost;
-				existing.outputCost += model.outputCost;
-				existing.cachedInputCost += model.cachedInputCost;
-				existing.cacheWriteInputCost += model.cacheWriteInputCost;
-			} else {
-				modelMap.set(key, { ...model });
-			}
-		});
-	});
-
-	const sortedModels = Array.from(modelMap.values()).sort((a, b) => {
+	const sortedModels = models.sort((a, b) => {
 		const aValue = a[sortColumn];
 		const bValue = b[sortColumn];
 
@@ -191,7 +177,7 @@ export function ModelUsageTable({
 								onClick={() => handleSort("id")}
 								className="flex items-center p-0 h-auto font-semibold"
 							>
-								Model
+								{modelView === "mapping" ? "Mapping" : "Model"}
 								{getSortIcon("id")}
 							</Button>
 						</TableHead>
@@ -201,7 +187,7 @@ export function ModelUsageTable({
 								onClick={() => handleSort("provider")}
 								className="flex items-center p-0 h-auto font-semibold"
 							>
-								Provider
+								{modelView === "mapping" ? "Provider" : "Providers"}
 								{getSortIcon("provider")}
 							</Button>
 						</TableHead>

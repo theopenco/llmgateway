@@ -105,6 +105,19 @@ describe("getModelImageConfig", () => {
 			expect(config.defaultSize).toBe("1024x1024");
 		}
 	});
+	it("offers the catalogue's Qwen Image 3.5 size presets", () => {
+		const mapping = models
+			.find((model) => model.id === "qwen-image-3.5")
+			?.providers.find((p) => p.providerId === "alibaba") as
+			ProviderModelMapping | undefined;
+		for (const model of ["qwen-image-3.5", "alibaba/qwen-image-3.5"]) {
+			const config = getModelImageConfig(model);
+			expect(config.usesPixelDimensions).toBe(true);
+			expect(config.availableSizes).toEqual(mapping?.supportedImageSizes);
+			expect(config.defaultSize).toBe("1024x1024");
+			expect(config.maxInputImages).toBe(10);
+		}
+	});
 	it("offers Wan 2.7 Image resolution tiers and 9 input images", () => {
 		for (const model of ["wan-2-7-image", "alibaba/wan-2-7-image"]) {
 			const config = getModelImageConfig(model);

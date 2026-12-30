@@ -35,3 +35,19 @@ export function regionFromUsedModel(
 	}
 	return parseUsedModel(usedModel, usedProvider).region;
 }
+
+/**
+ * Canonical model id behind a `usedModel` value, without provider and region.
+ * Custom providers have no regions, so a colon in their model ids is part of
+ * the id ("llama3:8b" and "llama3:70b" are different models): pass the row's
+ * `usedProvider` to keep it.
+ */
+export function usedModelBaseId(
+	usedModel: string,
+	usedProvider?: string | null,
+): string {
+	const withoutProvider = usedModel.slice(usedModel.indexOf("/") + 1);
+	return usedProvider === "custom"
+		? withoutProvider
+		: withoutProvider.split(":")[0];
+}

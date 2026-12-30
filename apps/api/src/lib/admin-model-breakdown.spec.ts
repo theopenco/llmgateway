@@ -106,6 +106,32 @@ describe("admin model breakdowns", () => {
 		});
 		expect(filtered.points[0].totals.requestCount).toBe(24);
 	});
+	it("ranks the most used mapping after merging bare and prefixed ids", async () => {
+		await db.insert(tables.projectHourlyModelStats).values(
+			[
+				{ usedModel: "merged-model", usedProvider: "openai", cost: 0.7 },
+				{ usedModel: "openai/merged-model", usedProvider: "openai", cost: 0.6 },
+				{ usedModel: "merged-model", usedProvider: "azure", cost: 0.9 },
+			].map((row) => ({
+				...row,
+				projectId: "breakdown-project",
+				hourTimestamp: hour,
+			})),
+		);
+		const base = "/admin/organizations/breakdown-org";
+		for (const path of [base, base + "/projects/breakdown-project/metrics"]) {
+			const res = await app.request(path + "?window=1d", {
+				headers: { Cookie: cookie },
+			});
+			expect(res.status).toBe(200);
+			const metrics = await res.json();
+			expect(metrics).toMatchObject({
+				mostUsedModel: "openai/merged-model",
+				mostUsedProvider: "openai",
+			});
+			expect(metrics.mostUsedModelCost).toBeCloseTo(1.3);
+		}
+	});
 	it.each(["provider", "family"] as const)(
 		"accepts %s on org ranking and both time-series paths",
 		async (modelView) => {

@@ -8,6 +8,12 @@ import { getSessionAdminRole } from "@/lib/get-admin-role";
 import { Providers } from "@/lib/providers";
 import { hasSessionCookie } from "@/lib/session-cookie";
 
+import {
+	MODEL_VIEW_COOKIE_NAME,
+	parseModelView,
+} from "@llmgateway/shared/model-view";
+import { ModelViewProvider } from "@llmgateway/shared/model-view-client";
+
 import "./globals.css";
 
 import type { Metadata } from "next";
@@ -60,8 +66,9 @@ export default async function RootLayout({
 	const config = getConfig();
 	const signedIn = await hasSessionCookie();
 	const adminRole = signedIn ? await getSessionAdminRole() : null;
+	const cookieStore = await cookies();
 	const defaultSidebarOpen =
-		(await cookies()).get("sidebar_state")?.value !== "false";
+		cookieStore.get("sidebar_state")?.value !== "false";
 
 	return (
 		<html
@@ -76,7 +83,13 @@ export default async function RootLayout({
 							signedIn={signedIn}
 							defaultSidebarOpen={defaultSidebarOpen}
 						>
-							{children}
+							<ModelViewProvider
+								initialView={parseModelView(
+									cookieStore.get(MODEL_VIEW_COOKIE_NAME)?.value,
+								)}
+							>
+								{children}
+							</ModelViewProvider>
 						</AdminShell>
 					</AdminRoleProvider>
 				</Providers>
