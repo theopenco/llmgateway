@@ -135,6 +135,12 @@ describe("Airside API keys in the console", () => {
 		expect(answers.map(({ status }) => status).sort()).toEqual([201, 409, 409]);
 	});
 
+	it("creates no key for somebody who stops being an owner meanwhile", async () => {
+		await setRole("member");
+		await expect(seedAirsideKey(own)).rejects.toThrow(/owners/);
+		expect(await db.query.providerCompanyApiKey.findMany()).toEqual([]);
+	});
+
 	it("needs an approved provider and a future expiry", async () => {
 		const past = await call("POST", keysOf(own), {
 			...NEW_KEY,

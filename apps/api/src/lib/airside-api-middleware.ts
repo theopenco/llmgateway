@@ -9,7 +9,10 @@ import {
 	authenticateAirsideKey,
 } from "@/lib/airside-api-keys.js";
 import { errorClass, loggableError } from "@/lib/log-safe.js";
-import { consumeRateLimitWindow } from "@/utils/public-rate-limit.js";
+import {
+	consumeRateLimitWindow,
+	releaseRateLimit,
+} from "@/utils/public-rate-limit.js";
 
 import { db, eq, shortid, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -67,15 +70,39 @@ export function airsideErrorCode(status: number): string {
 	return STATUS_CODES[status] ?? "internal_error";
 }
 
+class RateLimitedError extends HTTPException {
+	public readonly retryAfter: number;
+
+	public constructor(retryAfter: number) {
+		super(429, {
+			message: `Rate limit exceeded. Retry after ${retryAfter} seconds.`,
+		});
+		this.retryAfter = retryAfter;
+	}
+}
+
+/** For limits that count over a day without a fixed end, like image tests. */
+const DEFAULT_RETRY_AFTER_SECONDS = 3600;
+
 /** The one error shape of the public Airside API. */
 export function airsideApiErrorResponse(error: Error, c: Context): Response {
-	const requestId = c.get("airsideRequestId") ?? "";
+	const requestId = setRequestId(c);
 	const known = error instanceof HTTPException;
 	const status = known ? error.status : 500;
 	if (status >= 500) {
 		logger.error("Airside API request failed", loggableError(error), {
 			requestId,
 		});
+	}
+	if (status === 429) {
+		c.header(
+			"Retry-After",
+			String(
+				error instanceof RateLimitedError
+					? error.retryAfter
+					: DEFAULT_RETRY_AFTER_SECONDS,
+			),
+		);
 	}
 	return c.json(
 		{
@@ -102,17 +129,50 @@ export function airsideActor(c: Context): AirsideActor {
 	return actor;
 }
 
+/** A caller can put any text where an ID belongs. */
+const MAX_LOGGED_ID = 100;
+
 /** Adds to the write log entry of this request. */
 export function noteWrite(c: Context, note: AirsideWriteNote): void {
-	c.set("airsideWrite", { ...c.get("airsideWrite"), ...note });
+	const resourceId = note.resourceId?.slice(0, MAX_LOGGED_ID);
+	c.set("airsideWrite", {
+		...c.get("airsideWrite"),
+		...note,
+		...(resourceId ? { resourceId } : {}),
+	});
+}
+
+/** The request's ID, set once. A request may fail before the router sees it. */
+function setRequestId(c: Context): string {
+	const requestId = c.get("airsideRequestId") ?? `req_${shortid()}`;
+	c.set("airsideRequestId", requestId);
+	c.header("X-Request-Id", requestId);
+	c.header("Cache-Control", "no-store");
+	return requestId;
 }
 
 export const airsideRequestId = createMiddleware<ServerTypes>(
 	async (c, next) => {
-		const requestId = `req_${shortid()}`;
-		c.set("airsideRequestId", requestId);
-		c.header("X-Request-Id", requestId);
-		c.header("Cache-Control", "no-store");
+		setRequestId(c);
+		await next();
+	},
+);
+
+/**
+ * Refuses a body that is not JSON. Routes whose fields are all optional would
+ * otherwise read it as `{}` and answer as if nothing was sent.
+ */
+export const airsideJsonBody = createMiddleware<ServerTypes>(
+	async (c, next) => {
+		if (
+			!isRead(c) &&
+			!/^application\/json\b/i.test(c.req.header("Content-Type") ?? "") &&
+			(await c.req.text()).length > 0
+		) {
+			throw new HTTPException(400, {
+				message: "Send the body as JSON with Content-Type: application/json.",
+			});
+		}
 		await next();
 	},
 );
@@ -143,18 +203,26 @@ function isRead(c: Context): boolean {
 	return c.req.method === "GET" || c.req.method === "HEAD";
 }
 
+const rateLimitKey = (bucket: string) => `airside_api:${bucket}`;
+
 async function consume(
 	c: Context,
 	bucket: string,
 	limit: number,
 	window: number,
+	{ failClosed = false }: { failClosed?: boolean } = {},
 ): Promise<void> {
 	const { state, remaining, reset } = await consumeRateLimitWindow(
-		`airside_api:${bucket}`,
+		rateLimitKey(bucket),
 		limit,
 		window,
 	);
 	if (state === "unavailable") {
+		if (failClosed) {
+			throw new HTTPException(503, {
+				message: "This cannot be checked now. Retry shortly.",
+			});
+		}
 		return;
 	}
 	for (const [name, value] of Object.entries(
@@ -163,10 +231,7 @@ async function consume(
 		c.header(name, value);
 	}
 	if (state === "limited") {
-		c.header("Retry-After", String(reset));
-		throw new HTTPException(429, {
-			message: `Rate limit exceeded. Retry after ${reset} seconds.`,
-		});
+		throw new RateLimitedError(reset);
 	}
 }
 
@@ -192,16 +257,25 @@ export async function limitErrorDetails(c: Context): Promise<void> {
 		`errors:${airsideActor(c).providerCompanyId}`,
 		AIRSIDE_API_LIMITS.errorDetailsPerMinute,
 		MINUTE_SECONDS,
+		{ failClosed: true },
 	);
 }
 
-export async function limitPreflights(c: Context): Promise<void> {
-	await consume(
-		c,
-		`preflights:${airsideActor(c).providerCompanyId}`,
-		AIRSIDE_API_LIMITS.preflightsPerDay,
-		DAY_SECONDS,
-	);
+/** Queues a preflight within the daily limit; a refused one does not count. */
+export async function withPreflightLimit<T>(
+	c: Context,
+	queue: () => Promise<T>,
+): Promise<T> {
+	const bucket = `preflights:${airsideActor(c).providerCompanyId}`;
+	await consume(c, bucket, AIRSIDE_API_LIMITS.preflightsPerDay, DAY_SECONDS, {
+		failClosed: true,
+	});
+	try {
+		return await queue();
+	} catch (error) {
+		await releaseRateLimit(rateLimitKey(bucket));
+		throw error;
+	}
 }
 
 interface StoredAnswer {

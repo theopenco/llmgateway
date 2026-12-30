@@ -12,8 +12,8 @@ export interface KeysetRow {
 }
 
 const cursorSchema = z.tuple([
-	z.string().regex(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?$/),
-	z.string().min(1).max(100),
+	z.string().regex(/^[1-9]\d{3}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?$/),
+	z.string().regex(/^[\w-]{1,100}$/),
 ]);
 
 function isRealTime(at: string): boolean {

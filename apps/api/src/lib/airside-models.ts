@@ -31,6 +31,7 @@ import {
 	type AirsideModelMetadataInput,
 	diffMetadataChanges,
 	pickMetadataChanges,
+	positiveInteger,
 	quantizationValue,
 	REASONING_EFFORT_VALUES,
 	supportedToolChoicesValue,
@@ -103,8 +104,8 @@ export const verificationMappingSchema = z.object({
 	reasoningEfforts: reasoningEffortsValue.nullish(),
 	webSearch: z.boolean().optional(),
 	webSearchFormat: webSearchFormatValue.nullish(),
-	contextSize: z.number().int().positive().nullish(),
-	maxOutput: z.number().int().positive().nullish(),
+	contextSize: positiveInteger.nullish(),
+	maxOutput: positiveInteger.nullish(),
 	// Set when the listing declares a cached input price.
 	promptCaching: z.boolean().optional(),
 });
@@ -124,8 +125,8 @@ export const proposedCapabilitiesSchema = z.object({
 	reasoningEfforts: reasoningEffortsValue.nullish(),
 	webSearch: z.boolean().optional(),
 	webSearchFormat: webSearchFormatValue.nullish(),
-	contextSize: z.number().int().positive().nullish(),
-	maxOutput: z.number().int().positive().nullish(),
+	contextSize: positiveInteger.nullish(),
+	maxOutput: positiveInteger.nullish(),
 });
 
 /** A new listing, submitted with the preflight it passed. */
@@ -145,8 +146,8 @@ export const createListingSchema = z
 		description: z.string().max(2000).optional(),
 		quantization: quantizationValue.nullish(),
 		family: z.string().min(1).max(100),
-		contextSize: z.number().int().positive().optional(),
-		maxOutput: z.number().int().positive().optional(),
+		contextSize: positiveInteger.optional(),
+		maxOutput: positiveInteger.optional(),
 		streaming: z.boolean().optional(),
 		vision: z.boolean().optional(),
 		audio: z.boolean().optional(),
@@ -160,8 +161,8 @@ export const createListingSchema = z
 		reasoningEfforts: reasoningEffortsValue.nullish(),
 		webSearch: z.boolean().optional(),
 		webSearchFormat: webSearchFormatValue.nullish(),
-		maxRpm: z.number().int().positive().optional(),
-		maxRpd: z.number().int().positive().optional(),
+		maxRpm: positiveInteger.optional(),
+		maxRpd: positiveInteger.optional(),
 		rateLimitScope: z.enum(["global", "per_org"]).optional(),
 		rateLimitMode: z.enum(["strict", "soft"]).optional(),
 		pricing: pricingSchema,

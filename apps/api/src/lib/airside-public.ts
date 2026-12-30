@@ -8,10 +8,9 @@ import {
 	serializeClaimProfile,
 } from "@/lib/airside-profile.js";
 
-import { AIRSIDE_BILLING_MODES } from "@llmgateway/shared/airside-billing";
 import {
+	AIRSIDE_BILLING_MODES,
 	perMillionToPerToken,
-	perTokenToPerMillion,
 } from "@llmgateway/shared/airside-billing";
 
 import {
@@ -27,6 +26,7 @@ import { modelVerificationSchema } from "./model-verification.js";
 import type { routingFilingSchema } from "./airside-filings.js";
 import type { PayoutStatement } from "@/lib/airside-payouts.js";
 import type { queryRoutingSettings } from "@/lib/airside-routing.js";
+import type { incidentErrorTypesSchema } from "@/lib/mapping-error-shapes.js";
 import type { tables } from "@llmgateway/db";
 
 /**
@@ -108,9 +108,28 @@ const pricingOutputSchema = z.object({
 	regions: z.array(z.object({ region: z.string(), ...priceFields })),
 });
 
-function perMillion(price: string): string {
-	return new Decimal(perTokenToPerMillion(price)).toFixed();
+const TOKENS_PER_MILLION = 1_000_000;
+const PRICE_DECIMALS = 20;
+/** Longer than any price that can be filed; anything beyond loses precision. */
+const EXACT_PRICE_LENGTH = 64;
+const Price = Decimal.clone({ precision: EXACT_PRICE_LENGTH + 16 });
+
+/**
+ * Writes a stored price out in full. The column is text, and prices from before
+ * today's input limits can be any length or have any exponent, which would take
+ * megabytes to write out. A number has a limited size, so those go through one.
+ */
+function plainDecimal(price: string, scale = 1): string {
+	const approximate = Number(price);
+	const isExact =
+		price.length <= EXACT_PRICE_LENGTH && Number.isFinite(approximate);
+	return new Price(isExact ? price : Math.min(approximate, Number.MAX_VALUE))
+		.times(scale)
+		.toDecimalPlaces(PRICE_DECIMALS)
+		.toFixed();
 }
+
+const perMillion = (price: string) => plainDecimal(price, TOKENS_PER_MILLION);
 
 function publicPrices(prices: {
 	inputPrice: string;
@@ -124,9 +143,7 @@ function publicPrices(prices: {
 		cachedInputPerMillion: prices.cachedInputPrice
 			? perMillion(prices.cachedInputPrice)
 			: null,
-		perRequest: prices.requestPrice
-			? new Decimal(prices.requestPrice).toFixed()
-			: null,
+		perRequest: prices.requestPrice ? plainDecimal(prices.requestPrice) : null,
 	};
 }
 
@@ -189,6 +206,9 @@ export const publicFilingSchema = z.object({
 			"The public model ID. Null for a landing fee that covers the whole provider.",
 	}),
 	status: z.enum(["pending", "approved", "rejected"]),
+	filedBy: z.enum(["carrier", "llm_gateway"]).openapi({
+		description: "`llm_gateway` is a landing fee that we set for you.",
+	}),
 	autoApproved: z.boolean().openapi({
 		description: "Applied without review, because the provider is trusted to.",
 	}),
@@ -226,6 +246,7 @@ export function publicPriceFiling(
 		listingId: filing.draftModelId,
 		modelId: listing.modelName,
 		status: filing.status,
+		filedBy: "carrier",
 		autoApproved: filing.autoApproved,
 		pricing: details ? null : publicPricing(filing),
 		changes: details ? filing.metadata : null,
@@ -248,6 +269,7 @@ export function publicRoutingFiling(
 		listingId: null,
 		modelId: filing.modelId,
 		status: filing.status,
+		filedBy: filing.initiatedBy === "admin" ? "llm_gateway" : "carrier",
 		autoApproved: filing.autoApproved,
 		pricing: null,
 		changes: null,
@@ -261,13 +283,45 @@ export function publicRoutingFiling(
 }
 
 export const publicModelSchema = modelSchema
-	.omit({
-		providerCompanyId: true,
-		modelName: true,
-		currentPricing: true,
-		pendingFiling: true,
-		latestVerification: true,
-		inferenceProof: true,
+	.pick({
+		id: true,
+		providerId: true,
+		externalId: true,
+		apiFormat: true,
+		decisions: true,
+		displayName: true,
+		description: true,
+		quantization: true,
+		family: true,
+		contextSize: true,
+		maxOutput: true,
+		streaming: true,
+		vision: true,
+		audio: true,
+		tools: true,
+		supportedToolChoices: true,
+		requiresBase64Images: true,
+		jsonOutput: true,
+		jsonOutputSchema: true,
+		reasoning: true,
+		reasoningMaxTokens: true,
+		reasoningEfforts: true,
+		webSearch: true,
+		webSearchFormat: true,
+		imageLimit: true,
+		maxRpm: true,
+		maxRpd: true,
+		rateLimitScope: true,
+		rateLimitMode: true,
+		status: true,
+		pausedAt: true,
+		delistedAt: true,
+		delistReason: true,
+		relistRequestedAt: true,
+		relistReviewedAt: true,
+		relistReviewNote: true,
+		createdAt: true,
+		updatedAt: true,
 	})
 	.extend({
 		id: z.string().openapi({ description: "ID of the listing." }),
@@ -287,27 +341,19 @@ export const publicModelSchema = modelSchema
 		latestPreflight: modelVerificationSchema.nullable(),
 	});
 
-export function publicModel({
-	providerCompanyId: _companyId,
-	modelName,
-	currentPricing,
-	pendingFiling,
-	latestVerification,
-	inferenceProof: _proof,
-	...model
-}: z.infer<typeof modelSchema>): z.infer<typeof publicModelSchema> {
-	return {
+export function publicModel(
+	model: z.infer<typeof modelSchema>,
+): z.infer<typeof publicModelSchema> {
+	// Parsing drops every field that is not part of the public model.
+	return publicModelSchema.parse({
 		...model,
-		modelId: modelName,
-		pricing: currentPricing ? publicPricing(currentPricing) : null,
-		pendingFiling: pendingFiling
-			? publicPriceFiling(pendingFiling, {
-					providerId: model.providerId,
-					modelName,
-				})
+		modelId: model.modelName,
+		pricing: model.currentPricing ? publicPricing(model.currentPricing) : null,
+		pendingFiling: model.pendingFiling
+			? publicPriceFiling(model.pendingFiling, model)
 			: null,
-		latestPreflight: latestVerification,
-	};
+		latestPreflight: model.latestVerification,
+	});
 }
 
 export const publicProviderSchema = z.object({
@@ -426,14 +472,49 @@ export function publicLandingFees({
 	};
 }
 
-/** The wire reference is free text from our admins, so it stays in the console. */
-export const publicPayoutSchema = payoutStatementSchema.omit({
-	paymentReference: true,
+/** Without the wire reference: it is free text from our admins. */
+export const publicPayoutSchema = payoutStatementSchema.pick({
+	id: true,
+	providerId: true,
+	providerName: true,
+	periodStart: true,
+	periodEnd: true,
+	requestCount: true,
+	grossAmount: true,
+	gatewayFeeAmount: true,
+	adjustmentAmount: true,
+	adjustmentNote: true,
+	payoutAmount: true,
+	status: true,
+	computedAt: true,
+	approvedAt: true,
+	paidAt: true,
 });
 
-export function publicPayout({
-	paymentReference: _reference,
-	...statement
-}: PayoutStatement): z.infer<typeof publicPayoutSchema> {
-	return statement;
+export function publicPayout(
+	statement: PayoutStatement,
+): z.infer<typeof publicPayoutSchema> {
+	return publicPayoutSchema.parse(statement);
+}
+
+const NAMES_CREDENTIAL =
+	/api[\s_-]?key|credential|bearer|(invalid|expired) token|unauthori[sz]ed|authenticat/i;
+
+/**
+ * Error shapes without the text of an answer about a credential: providers
+ * quote the key they refuse, and that key is ours or a customer's.
+ */
+export function publicIncidentErrors(
+	report: z.infer<typeof incidentErrorTypesSchema>,
+): z.infer<typeof incidentErrorTypesSchema> {
+	return {
+		...report,
+		errors: report.errors.map((error) =>
+			error.statusCode === 401 ||
+			error.statusCode === 403 ||
+			NAMES_CREDENTIAL.test(`${error.responseText} ${error.cause}`)
+				? { ...error, responseText: null, cause: null }
+				: error,
+		),
+	};
 }

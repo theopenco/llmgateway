@@ -16,11 +16,13 @@ import {
 import { and, cdb, computeAirsideAdjustment, eq, tables } from "@llmgateway/db";
 
 // Plain decimal or scientific notation only — Number("") and Number("0x1F")
-// would otherwise slip through as 0 / 31.
-export const PRICE_PATTERN = /^\d+(\.\d+)?([eE][+-]?\d+)?$/;
+// would otherwise slip through as 0 / 31. The exponent is short, so no price
+// takes long to write out in full.
+const PRICE_PATTERN = /^\d+(\.\d+)?([eE][+-]?\d{1,2})?$/;
 
 export const priceValue = z
 	.string()
+	.max(40)
 	.refine((v) => PRICE_PATTERN.test(v) && Number.isFinite(Number(v)), {
 		message: "Price must be a non-negative decimal number string",
 	});

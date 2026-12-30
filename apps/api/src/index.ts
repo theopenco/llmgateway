@@ -8,6 +8,7 @@ import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { airsideApiErrorResponse } from "@/lib/airside-api-middleware.js";
 import {
 	AdminOnlyHTTPException,
 	errorClass,
@@ -160,6 +161,10 @@ app.use("*", requestBodyMiddleware);
 app.use("*", (c, next) => withRefusedUrlContext({ route: c.req.path }, next));
 
 app.onError((error, c) => {
+	if (/^\/v1\/airside(\/|$)/.test(c.req.path)) {
+		return airsideApiErrorResponse(error, c);
+	}
+
 	if (error instanceof HTTPException) {
 		const status = error.status;
 

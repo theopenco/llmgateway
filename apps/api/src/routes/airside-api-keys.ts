@@ -8,6 +8,7 @@ import {
 	requireVerifiedUser,
 } from "@/lib/airside-access.js";
 import {
+	AIRSIDE_KEYS_OWNERS_ONLY,
 	airsideKeyAccessSchema,
 	airsideKeySchema,
 	createAirsideKey,
@@ -23,8 +24,6 @@ import type { ServerTypes } from "@/vars.js";
 
 /** Console side of the public Airside API: a company's owners manage its keys. */
 export const airsideApiKeys = new OpenAPIHono<ServerTypes>();
-
-const OWNERS_ONLY = "Only company owners can manage API keys.";
 
 const listKeys = createRoute({
 	method: "get",
@@ -48,7 +47,7 @@ const listKeys = createRoute({
 airsideApiKeys.openapi(listKeys, async (c) => {
 	const user = requireUser(c.get("user"));
 	const { id } = c.req.valid("param");
-	await requireCompanyOwnership(user.id, id, OWNERS_ONLY);
+	await requireCompanyOwnership(user.id, id, AIRSIDE_KEYS_OWNERS_ONLY);
 	return c.json({
 		apiKeys: await listAirsideKeys(id),
 		limit: MAX_AIRSIDE_API_KEYS,
@@ -96,7 +95,7 @@ airsideApiKeys.openapi(createKey, async (c) => {
 	const user = requireVerifiedUser(c.get("user"));
 	const { id } = c.req.valid("param");
 	const { name, access, expiresAt } = c.req.valid("json");
-	await requireCompanyOwnership(user.id, id, OWNERS_ONLY);
+	await requireCompanyOwnership(user.id, id, AIRSIDE_KEYS_OWNERS_ONLY);
 	const claim = await db.query.providerClaim.findFirst({
 		where: { providerCompanyId: { eq: id }, status: { eq: "active" } },
 		columns: { id: true },
@@ -136,7 +135,7 @@ const revokeKey = createRoute({
 airsideApiKeys.openapi(revokeKey, async (c) => {
 	const user = requireUser(c.get("user"));
 	const { id, keyId } = c.req.valid("param");
-	await requireCompanyOwnership(user.id, id, OWNERS_ONLY);
+	await requireCompanyOwnership(user.id, id, AIRSIDE_KEYS_OWNERS_ONLY);
 	if (!(await revokeAirsideKey(id, keyId, user.id))) {
 		throw new HTTPException(404, { message: "API key not found" });
 	}

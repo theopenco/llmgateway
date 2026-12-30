@@ -3,7 +3,8 @@
 	"extends": ["//"],
 	"tasks": {
 		"build": {
-			"inputs": ["$TURBO_DEFAULT$", "lib/content-modified.json"]
+			"inputs": ["$TURBO_DEFAULT$", "lib/content-modified.json"],
+			"outputs": ["$TURBO_EXTENDS$", "airside-openapi.json"]
 		}
 	}
 }

@@ -97,13 +97,13 @@ Send the key as `Authorization: Bearer <key>`. It belongs to one company, so no 
 | Pause, resume, delist, drop a region        | At once                                                                                                          |
 | Image limit                                 | Once its test passes                                                                                             |
 
-A change under review shows as `pendingFiling` on the model and in [`/filings`](/airside_filings_list), with our note once it is decided. A model can have one filing under review at a time.
+A model or price change under review shows as `pendingFiling` on the model. A landing fee under review shows in [`/landing-fees`](/airside_landing_fees_list). Both are in [`/filings`](/airside_filings_list), with our note once decided. A relist request sets `relistRequestedAt` on the model instead. A model can have one filing under review at a time.
 
 ## Add a model
 
 1. [Run a preflight](/airside_preflights_create) with the capabilities and prices you plan to list. It sends real requests to your API.
 2. Poll [`GET /preflights/{id}`](/airside_preflights_retrieve) until `status` is `passed`.
-3. [Submit the model](/airside_models_create) with the preflight's `id` and exactly the same capabilities. The model starts as a `draft` and becomes `active` when we approve it.
+3. [Submit the model](/airside_models_create) with the preflight's `id` and exactly the same capabilities. If you file a cached input price, the preflight needs one too. The model starts as a `draft` and becomes `active` when we approve it.
 
 ## Conventions
 
@@ -160,12 +160,13 @@ Every error has the same shape:
 
 ## Limits
 
-| Limit                                             | Value          | Counted per |
-| ------------------------------------------------- | -------------- | ----------- |
-| Reads                                             | 120 per minute | Key         |
-| Writes                                            | 30 per minute  | Key         |
-| [Incident errors](/airside_incidents_errors_list) | 10 per minute  | Company     |
-| Preflights                                        | 100 per day    | Company     |
+| Limit                                             | Value                              | Counted per |
+| ------------------------------------------------- | ---------------------------------- | ----------- |
+| Reads                                             | 120 per minute                     | Key         |
+| Writes                                            | 30 per minute                      | Key         |
+| [Incident errors](/airside_incidents_errors_list) | 10 per minute                      | Company     |
+| Preflights                                        | 100 per day                        | Company     |
+| Image limit tests                                 | 5 per day for a model, 20 in total | Company     |
 
 Answers carry `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset` (seconds). After a `429`, wait for `Retry-After` seconds.
 

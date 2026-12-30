@@ -27,6 +27,9 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 /** Usable keys a company may hold; revoked and expired ones do not count. */
 export const MAX_AIRSIDE_API_KEYS = 10;
 
+export const AIRSIDE_KEYS_OWNERS_ONLY =
+	"Only company owners can manage API keys.";
+
 const LAST_USED_RESOLUTION_MS = 60_000;
 
 export const airsideKeyAccessSchema = z.enum(["read", "read_write"]);
@@ -168,6 +171,14 @@ async function touchLastUsed({ id }: Pick<KeyRow, "id">): Promise<void> {
 	}
 }
 
+async function lockCompany(tx: Pick<typeof db, "select">, id: string) {
+	await tx
+		.select({ id: tables.providerCompany.id })
+		.from(tables.providerCompany)
+		.where(eq(tables.providerCompany.id, id))
+		.for("update");
+}
+
 /** Creates a key. `token` is returned here once and never stored. */
 export async function createAirsideKey(input: {
 	providerCompanyId: string;
@@ -180,11 +191,21 @@ export async function createAirsideKey(input: {
 	const token = getAirsideApiKeyPrefix() + shortid(40);
 	const row = await db.transaction(async (tx) => {
 		// Creations take turns, so two at once cannot pass the limit together.
-		await tx
-			.select({ id: tables.providerCompany.id })
-			.from(tables.providerCompany)
-			.where(eq(tables.providerCompany.id, providerCompanyId))
-			.for("update");
+		await lockCompany(tx, providerCompanyId);
+		// Ownership may have moved since the caller was checked.
+		const [owner] = await tx
+			.select({ id: tables.providerCompanyMember.id })
+			.from(tables.providerCompanyMember)
+			.where(
+				and(
+					eq(tables.providerCompanyMember.providerCompanyId, providerCompanyId),
+					eq(tables.providerCompanyMember.userId, userId),
+					eq(tables.providerCompanyMember.role, "owner"),
+				),
+			);
+		if (!owner) {
+			throw new HTTPException(403, { message: AIRSIDE_KEYS_OWNERS_ONLY });
+		}
 		const usable = await tx.$count(
 			tables.providerCompanyApiKey,
 			and(
@@ -239,16 +260,18 @@ export async function revokeAirsideKey(
 
 /**
  * Revokes the keys of everyone but `ownerId` as ownership moves, so a former
- * owner's key does not work again if they ever own the company again.
+ * owner's key does not work again if they ever own the company again. Call it
+ * before the roles change: it holds back keys being created meanwhile.
  */
 export async function revokeFormerOwnersKeys(
-	tx: Pick<typeof db, "update">,
+	tx: Pick<typeof db, "select" | "update">,
 	{
 		providerCompanyId,
 		ownerId,
 		revokedBy,
 	}: { providerCompanyId: string; ownerId: string; revokedBy: string | null },
 ): Promise<void> {
+	await lockCompany(tx, providerCompanyId);
 	await tx
 		.update(tables.providerCompanyApiKey)
 		.set({ revokedAt: new Date(), revokedBy })

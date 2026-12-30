@@ -7,15 +7,15 @@ import { getActiveClaimedProviderIds } from "@/lib/airside-access.js";
 import { airsideKeyAccessSchema } from "@/lib/airside-api-keys.js";
 import {
 	airsideActor,
-	airsideApiErrorResponse,
 	airsideIdempotency,
+	airsideJsonBody,
 	airsideKeyAuth,
 	airsideKeyRateLimit,
 	airsideRequestId,
 	airsideWriteLog,
 	limitErrorDetails,
-	limitPreflights,
 	noteWrite,
+	withPreflightLimit,
 } from "@/lib/airside-api-middleware.js";
 import {
 	fileListingPrices,
@@ -44,7 +44,6 @@ import {
 	removeListingRegion,
 	requestRelist,
 	serializeModel,
-	serializeModelById,
 	setListingPaused,
 	updateListing,
 	updateListingImageLimit,
@@ -63,6 +62,7 @@ import {
 	landingFeesSchema,
 	pricingInputSchema,
 	publicFilingSchema,
+	publicIncidentErrors,
 	publicLandingFees,
 	publicModel,
 	publicModelSchema,
@@ -161,10 +161,10 @@ v1Airside.openAPIRegistry.registerComponent(
 		description: "An Airside API key, created by an owner under API keys.",
 	},
 );
-v1Airside.onError(airsideApiErrorResponse);
 v1Airside.use("*", airsideRequestId);
 v1Airside.use("*", airsideKeyAuth);
 v1Airside.use("*", airsideKeyRateLimit);
+v1Airside.use("*", airsideJsonBody);
 v1Airside.use("*", airsideIdempotency);
 v1Airside.use("*", airsideWriteLog(operationOf));
 
@@ -456,19 +456,20 @@ const createPreflight = endpoint(
 v1Airside.openapi(createPreflight, async (c) => {
 	const { providerCompanyId, userId } = airsideActor(c);
 	const { modelId, pricing, ...body } = c.req.valid("json");
+	await requireActiveProvider(providerCompanyId, body.providerId);
 	noteWrite(c, {
 		changes: { model: { new: `${body.providerId}/${modelId}` } },
 	});
-	await requireActiveProvider(providerCompanyId, body.providerId);
-	await limitPreflights(c);
 	const filedPrices = toFiledPrices(pricing);
-	const preflight = await queueNewListingPreflight(userId, {
-		...body,
-		providerCompanyId,
-		modelName: modelId,
-		pricing: filedPrices,
-		promptCaching: declaresPromptCaching(filedPrices),
-	});
+	const preflight = await withPreflightLimit(c, () =>
+		queueNewListingPreflight(userId, {
+			...body,
+			providerCompanyId,
+			modelName: modelId,
+			pricing: filedPrices,
+			promptCaching: declaresPromptCaching(filedPrices),
+		}),
+	);
 	noteWrite(c, { resourceId: preflight.id });
 	return c.json({ preflight }, 202);
 });
@@ -504,6 +505,14 @@ v1Airside.openapi(getPreflight, async (c) => {
 // ---------------------------------------------------------------------------
 
 const modelResponse = z.object({ model: publicModelSchema });
+
+async function findPricedListing(providerCompanyId: string, id: string) {
+	const [listing] = await findCompanyListings(providerCompanyId, [id]);
+	if (!listing) {
+		throw new HTTPException(404, { message: "Model not found" });
+	}
+	return listing;
+}
 
 const listModels = endpoint(
 	{
@@ -580,11 +589,11 @@ const getModel = endpoint(
 );
 
 v1Airside.openapi(getModel, async (c) => {
-	const listing = await findListing(
-		c.req.valid("param").id,
+	const listing = await findPricedListing(
 		airsideActor(c).providerCompanyId,
+		c.req.valid("param").id,
 	);
-	return c.json({ model: publicModel(await serializeModelById(listing)) });
+	return c.json({ model: publicModel(serializeModel(listing)) });
 });
 
 const newModelBody = createListingSchema
@@ -597,7 +606,7 @@ const newModelBody = createListingSchema
 	.extend({
 		preflightId: z.string().openapi({
 			description:
-				"A preflight that passed with exactly these capabilities and prices.",
+				"A preflight that passed with exactly these capabilities. If you file a cached input price, the preflight must have had one too.",
 		}),
 		modelId: createListingSchema.shape.modelName.openapi({
 			description:
@@ -633,6 +642,7 @@ const createModel = endpoint(
 v1Airside.openapi(createModel, async (c) => {
 	const { providerCompanyId, userId } = airsideActor(c);
 	const { modelId, preflightId, pricing, ...body } = c.req.valid("json");
+	await requireActiveProvider(providerCompanyId, body.providerId);
 	const filedPrices = toFiledPrices(pricing);
 	noteWrite(c, {
 		changes: {
@@ -640,7 +650,6 @@ v1Airside.openapi(createModel, async (c) => {
 			prices: { new: publicPricing(filedPrices) },
 		},
 	});
-	await requireActiveProvider(providerCompanyId, body.providerId);
 	const model = await createListing(userId, {
 		...body,
 		providerCompanyId,
@@ -674,19 +683,24 @@ v1Airside.openapi(updateModel, async (c) => {
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
 	noteWrite(c, { resourceId: id });
-	const listing = await findListing(id, providerCompanyId);
-	noteWrite(c, {
-		changes: Object.fromEntries(
-			Object.entries(
-				diffMetadataChanges(listing, pickMetadataChanges(body)),
-			).map(([field, value]) => [
-				field,
-				{ old: listing[field as keyof typeof listing], new: value },
-			]),
-		),
-	});
+	const listing = await findPricedListing(providerCompanyId, id);
+	const changes = Object.entries(
+		diffMetadataChanges(listing, pickMetadataChanges(body)),
+	).map(([field, value]) => [
+		field,
+		{ old: listing[field as keyof typeof listing], new: value },
+	]);
+	noteWrite(c, { changes: Object.fromEntries(changes) });
+	const open = serializeModel(listing).pendingFiling;
 	const model = await updateListing(userId, listing, body);
-	noteWrite(c, { filingId: model.pendingFiling?.id });
+	if (changes.length > 0 && model.status === "active") {
+		noteWrite(c, { filingId: model.pendingFiling?.id });
+	} else if (open && !model.pendingFiling) {
+		noteWrite(c, {
+			filingId: open.id,
+			changes: { filing: { old: "pending", new: "withdrawn" } },
+		});
+	}
 	return c.json({ model: publicModel(model) });
 });
 
@@ -933,11 +947,10 @@ v1Airside.openapi(createModelPreflight, async (c) => {
 		...(proposed ? { changes: { proposed: { new: proposed } } } : {}),
 	});
 	const listing = await findListing(id, providerCompanyId);
-	await limitPreflights(c);
-	return c.json(
-		{ preflight: await queueListingPreflight(userId, listing, proposed) },
-		202,
+	const preflight = await withPreflightLimit(c, () =>
+		queueListingPreflight(userId, listing, proposed),
 	);
+	return c.json({ preflight }, 202);
 });
 
 // ---------------------------------------------------------------------------
@@ -981,8 +994,8 @@ v1Airside.openapi(createPriceFiling, async (c) => {
 	const { id } = c.req.valid("param");
 	const { note, ...pricing } = c.req.valid("json");
 	noteWrite(c, { resourceId: id });
-	const listing = await findListing(id, providerCompanyId);
-	const { currentPricing } = await serializeModelById(listing);
+	const listing = await findPricedListing(providerCompanyId, id);
+	const { currentPricing } = serializeModel(listing);
 	const filedPrices = toFiledPrices(pricing);
 	noteWrite(c, {
 		changes: {
@@ -1146,7 +1159,7 @@ const listFilings = endpoint(
 		operationId: "airside_filings_list",
 		summary: "List filings",
 		description:
-			"Every change you filed, newest first, with its status and our review note.",
+			"Every filing for your models, prices and landing fees, newest first, with its status and our review note.",
 		request: {
 			query: z.object({
 				status: z.enum(["pending", "approved", "rejected"]).optional(),
@@ -1320,7 +1333,7 @@ const listIncidentErrors = endpoint(
 		operationId: "airside_incidents_errors_list",
 		summary: "List incident errors",
 		description:
-			"The most frequent errors behind your incidents, with an excerpt of your API's response and the models each one hit. Limited to 10 requests per minute for your company.",
+			"The most frequent errors behind your incidents, with an excerpt of your API's response and the models each one hit. Errors about a credential come without the excerpt. Limited to 10 requests per minute for your company.",
 		request: {
 			query: z.object({
 				...incidentQuery,
@@ -1341,9 +1354,11 @@ const listIncidentErrors = endpoint(
 v1Airside.openapi(listIncidentErrors, async (c) => {
 	await limitErrorDetails(c);
 	return c.json(
-		await queryCompanyIncidentErrors(
-			airsideActor(c).providerCompanyId,
-			c.req.valid("query"),
+		publicIncidentErrors(
+			await queryCompanyIncidentErrors(
+				airsideActor(c).providerCompanyId,
+				c.req.valid("query"),
+			),
 		),
 	);
 });

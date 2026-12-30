@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { redisClient } from "@/auth/config.js";
 import { app } from "@/index.js";
+import { publicIncidentErrors } from "@/lib/airside-public.js";
 import { resolveVerificationCredential } from "@/lib/model-verification.js";
 import { AIRSIDE_API_PATH, v1Airside } from "@/routes/v1-airside.js";
 import {
@@ -14,7 +15,7 @@ import {
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as discordUtils from "@/utils/discord.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 const OWNER_ID = "test-user-id";
@@ -70,6 +71,10 @@ afterEach(async () => {
 	vi.unstubAllEnvs();
 	await deleteAll();
 });
+
+/** The largest number, which stands for every stored price beyond it. */
+const HUGEST = `17976931348623157${"0".repeat(292)}`;
+const HUGEST_PER_MILLION = `${HUGEST}000000`;
 
 const PRICES = { inputPerMillion: "0.4", outputPerMillion: "1.2" };
 
@@ -873,6 +878,224 @@ describe("changes through the public Airside API", () => {
 		expect(fees.filings).toHaveLength(3);
 		const broken = await call(token, "get", "/filings?cursor=nope");
 		expect(broken.status).toBe(400);
+	});
+
+	it.each([
+		[
+			"a price that takes megabytes to write out",
+			{ inputPerMillion: "1e-10000000" },
+		],
+		["a price without end", { inputPerMillion: "1".repeat(41) }],
+		["an infinite price", { inputPerMillion: "1e999" }],
+		["a negative price", { inputPerMillion: "-1" }],
+	])("refuses %s", async (_, price) => {
+		const res = await call(
+			token,
+			"post",
+			`/models/${own.listingId}/price-filings`,
+			{ ...PRICES, ...price },
+		);
+		expect(res.status).toBe(400);
+	});
+
+	it.each([
+		["a tiny exponent", "1e-100000000", "0", "0"],
+		["a huge exponent", "1e100000000", HUGEST, HUGEST_PER_MILLION],
+		["endless digits", "1".repeat(200_000), HUGEST, HUGEST_PER_MILLION],
+		["endless decimals", `0.5${"0".repeat(200_000)}1`, "0.5", "500000"],
+	])(
+		"reads a price stored with %s in normal time and memory",
+		async (_, stored, perRequest, perMillion) => {
+			const prices = {
+				inputPrice: stored,
+				outputPrice: stored,
+				cachedInputPrice: stored,
+				requestPrice: stored,
+			};
+			for (const id of [own.liveFilingId, own.draftFilingId]) {
+				await db
+					.update(tables.providerPriceFiling)
+					.set({ ...prices, regionPrices: [{ region: "eu", ...prices }] })
+					.where(eq(tables.providerPriceFiling.id, id));
+			}
+			await db
+				.update(tables.providerModelVerification)
+				.set({
+					target: sql`${tables.providerModelVerification.target} || ${JSON.stringify({ pricing: prices })}::jsonb`,
+				})
+				.where(eq(tables.providerModelVerification.id, own.preflightId));
+
+			const cpu = process.cpuUsage();
+			const peakKb = process.resourceUsage().maxRSS;
+			const read = async (path: string) => {
+				const res = await call(token, "get", path);
+				const text = await res.text();
+				expect(res.status, path).toBe(200);
+				expect(text.length, path).toBeLessThan(50_000);
+				return JSON.parse(text);
+			};
+			const shown = {
+				inputPerMillion: perMillion,
+				outputPerMillion: perMillion,
+				cachedInputPerMillion: perMillion,
+				perRequest,
+			};
+			const pricing = { ...shown, regions: [{ region: "eu", ...shown }] };
+
+			const { models } = await read("/models");
+			const byId = (id: string) =>
+				models.find((model: { id: string }) => model.id === id);
+			expect(byId(own.listingId).pricing).toEqual(pricing);
+			expect(byId(own.draftId).pendingFiling.pricing).toEqual(pricing);
+			const { model } = await read(`/models/${own.listingId}`);
+			expect(model.pricing).toEqual(pricing);
+			const draft = await read(`/models/${own.draftId}`);
+			expect(draft.model.pendingFiling.pricing).toEqual(pricing);
+			const { filings } = await read("/filings");
+			expect(filings).toHaveLength(2);
+			for (const filing of filings) {
+				expect(filing.pricing).toEqual(pricing);
+			}
+			const { filing } = await read(`/filings/${own.liveFilingId}`);
+			expect(filing.pricing).toEqual(pricing);
+			await read(`/models/${own.listingId}/preflights`);
+			await read(`/preflights/${own.preflightId}`);
+
+			expect(process.cpuUsage(cpu).user).toBeLessThan(5_000_000);
+			expect(process.resourceUsage().maxRSS - peakKb).toBeLessThan(200_000);
+		},
+	);
+
+	it("shows a filed price to its last digit", async () => {
+		const price = "0.12345678901234567891";
+		const res = await call(
+			token,
+			"post",
+			`/models/${own.listingId}/price-filings`,
+			{ ...PRICES, inputPerMillion: price },
+		);
+		expect(res.status).toBe(201);
+		expect((await res.json()).filing.pricing.inputPerMillion).toBe(price);
+	});
+
+	it("refuses numbers its columns cannot hold", async () => {
+		const res = await call(token, "patch", `/models/${own.draftId}`, {
+			maxRpm: 3_000_000_000,
+		});
+		expect(res.status).toBe(400);
+	});
+
+	it.each([
+		["year zero", ["0000-01-01 00:00:00", "a"]],
+		["a day that does not exist", ["2026-02-30 00:00:00", "a"]],
+		["a NUL character", ["2026-01-01 00:00:00", "a\u0000"]],
+		["another shape", { at: 1 }],
+	])("refuses a cursor with %s", async (_, cursor) => {
+		const encoded = Buffer.from(JSON.stringify(cursor)).toString("base64url");
+		for (const path of ["/models", "/filings", "/payouts"]) {
+			const res = await call(token, "get", `${path}?cursor=${encoded}`);
+			expect(res.status).toBe(400);
+			expect(await res.json()).toMatchObject({ code: "invalid_request" });
+		}
+	});
+
+	it("keeps its error shape for bodies refused before the route", async () => {
+		const path = `/models/${own.listingId}`;
+		const headers = {
+			Authorization: `Bearer ${token}`,
+			"Content-Type": "application/json",
+		};
+		const send = (body: string, type = "application/json") =>
+			app.request(`${AIRSIDE_API_PATH}${path}`, {
+				method: "PATCH",
+				headers: { ...headers, "Content-Type": type },
+				body,
+			});
+		const cases: [Response, number, string][] = [
+			[
+				await send(JSON.stringify({ description: "x".repeat(1024 * 1024) })),
+				413,
+				"request_too_large",
+			],
+			[
+				await send(JSON.stringify({ description: "a\u0000" })),
+				400,
+				"invalid_request",
+			],
+			[await send("{"), 400, "invalid_request"],
+			[await send('{"maxRpm":60}', "text/plain"), 400, "invalid_request"],
+			[
+				await app.request(`${AIRSIDE_API_PATH}/models/%00`, { headers }),
+				400,
+				"invalid_request",
+			],
+		];
+		for (const [res, status, code] of cases) {
+			expect(res.status).toBe(status);
+			expect(await res.json()).toMatchObject({
+				error: true,
+				status,
+				code,
+				requestId: res.headers.get("x-request-id"),
+			});
+		}
+	});
+
+	it("counts only preflights that were queued against the daily limit", async () => {
+		const start = () =>
+			call(token, "post", `/models/${own.listingId}/preflights`, {});
+		expect((await start()).status).toBe(202);
+		expect((await start()).status).toBe(409);
+		expect(await redisClient.get(`airside_api:preflights:${own.id}`)).toBe("1");
+	});
+
+	it("logs the filing a change made or took back, and no other", async () => {
+		await call(token, "patch", `/models/${own.draftId}`, { maxRpm: 60 });
+		expect((await newestWrite()).filingId).toBeNull();
+
+		const path = `/models/${own.listingId}`;
+		const filed = await (
+			await call(token, "patch", path, { maxRpm: 60 })
+		).json();
+		const { id } = filed.model.pendingFiling;
+		await call(token, "patch", path, {});
+		expect(await newestWrite()).toMatchObject({ filingId: null, changes: {} });
+		await call(token, "patch", path, { maxRpm: null });
+		expect(await newestWrite()).toMatchObject({
+			filingId: id,
+			changes: { filing: { old: "pending", new: "withdrawn" } },
+		});
+	});
+
+	it("withholds what a provider says about a credential", () => {
+		const error = {
+			statusText: null,
+			classification: "gateway_error",
+			count: 1,
+			streamedCount: 0,
+			models: [],
+		};
+		const { errors } = publicIncidentErrors({
+			sampledErrors: 3,
+			sampleLimit: 100,
+			cappedMappings: 0,
+			errors: [
+				{ ...error, statusCode: 401, responseText: "no: ab***yz", cause: "x" },
+				{
+					...error,
+					statusCode: 400,
+					responseText: "Incorrect API key provided: ab***yz",
+					cause: null,
+				},
+				{ ...error, statusCode: 500, responseText: "Overloaded", cause: null },
+			],
+		});
+		expect(errors.map(({ responseText }) => responseText)).toEqual([
+			null,
+			null,
+			"Overloaded",
+		]);
+		expect(errors[0].cause).toBeNull();
 	});
 
 	it("keeps keys, bank details and upstream credentials out of answers and logs", async () => {

@@ -4,6 +4,7 @@ import { z } from "zod";
 
 import {
 	airsideCarrierTrafficByModel,
+	and,
 	db,
 	desc,
 	eq,
@@ -124,20 +125,24 @@ export async function findPayoutStatements(
 	providerCompanyId: string,
 	ids?: string[],
 ) {
+	if (ids?.length === 0) {
+		return [];
+	}
 	const carrierIds = await payoutCarrierIds(providerCompanyId);
 	const allRows = await db
 		.select()
 		.from(tables.airsidePayoutStatement)
 		.where(
-			eq(tables.airsidePayoutStatement.providerCompanyId, providerCompanyId),
+			and(
+				eq(tables.airsidePayoutStatement.providerCompanyId, providerCompanyId),
+				ids ? inArray(tables.airsidePayoutStatement.id, ids) : undefined,
+			),
 		)
 		.orderBy(
 			desc(tables.airsidePayoutStatement.periodStart),
 			tables.airsidePayoutStatement.providerId,
 		);
-	const rows = allRows.filter(
-		(row) => carrierIds.has(row.providerId) && (!ids || ids.includes(row.id)),
-	);
+	const rows = allRows.filter((row) => carrierIds.has(row.providerId));
 	const names = await carrierNames(rows);
 	return rows.map((row) => serializePayoutStatement(row, names));
 }
