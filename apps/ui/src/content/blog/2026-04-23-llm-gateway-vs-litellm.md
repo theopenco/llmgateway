@@ -2,6 +2,7 @@
 id: blog-llm-gateway-vs-litellm
 slug: llm-gateway-vs-litellm
 date: 2026-04-23
+updatedAt: "2026-12-30"
 title: "LLM Gateway vs LiteLLM: An Honest Comparison"
 summary: "A straightforward comparison of LLM Gateway and LiteLLM — features, operational cost, and trade-offs — so you can pick the right one for your stack."
 categories: ["Guides"]

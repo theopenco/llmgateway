@@ -11,7 +11,7 @@ faqs:
   - question: "Can OpenRouter be self-hosted like OmniRoute?"
     answer: "We found no self-hosted version in OpenRouter's documentation on December 30, 2026. OmniRoute is self-hosted only. If you want both options from one project, LiteLLM and LLM Gateway can each be self-hosted, and LLM Gateway is also offered as a hosted service."
   - question: "Can I use my Claude or Gemini subscription in OmniRoute?"
-    answer: "Check the provider's terms first. Google says using Gemini CLI or Antigravity logins in third-party software violates its terms and can lead to suspension; only AI Ultra has a separate sign-in for participating apps. Anthropic does not permit third-party developers to route requests through Free, Pro, Max or Ultra plan credentials on behalf of their users. An API key avoids that login question, but each provider's API terms still apply."
+    answer: "Check the provider's terms first. Google says using Gemini CLI or Antigravity logins in third-party software violates its terms and can lead to suspension. AI Ultra has a separate Google sign-in for participating apps. Anthropic does not permit third-party developers to route requests through Free, Pro, Max or Ultra plan credentials on behalf of their users. An API key issued for that use avoids the login question, but each provider's API terms still apply."
   - question: "What is the difference between OmniRoute and FreeLLMAPI?"
     answer: "Both are MIT-licensed routers you run yourself, with one OpenAI-compatible endpoint. FreeLLMAPI focuses on free tiers and describes itself as for personal experimentation only. OmniRoute also covers paid API keys, subscriptions and team budgets."
 image:
@@ -29,16 +29,16 @@ We make **LLM Gateway**, which competes with both in different ways. It gets one
 
 ## OmniRoute vs OpenRouter at a glance
 
-|                   | [OmniRoute](https://github.com/cheaper-inference/OmniRoute) | [OpenRouter](https://openrouter.ai/pricing)                                         |
-| ----------------- | ----------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| What it is        | Open-source gateway and dashboard you run (MIT)             | Hosted API                                                                          |
-| Whose accounts    | Yours: API keys, free tiers, subscription logins            | OpenRouter's, or your own provider keys                                             |
-| Price             | Free software, plus whatever each provider charges          | Provider prices, plus 5.5% on card credit purchases ($0.80 min.), 8% on Business    |
-| Your own keys     | No fee                                                      | No fee up to $25,000 of usage a month, then 5%                                      |
-| Free models       | Depends on the accounts you connect                         | 25+ models by its pricing page, 50 requests a day, or 1,000 after buying 10 credits |
-| API formats       | OpenAI chat, OpenAI Responses, Anthropic                    | OpenAI chat, OpenAI Responses, Anthropic                                            |
-| Prompt storage    | On your machine; the chosen provider still receives them    | Not stored unless you opt in, with exceptions for abuse checks                      |
-| Uptime commitment | None, you operate it                                        | Contractual SLA on the Enterprise plan                                              |
+|                   | [OmniRoute](https://github.com/cheaper-inference/OmniRoute) | [OpenRouter](https://openrouter.ai/pricing)                                                                                                                                        |
+| ----------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| What it is        | Open-source gateway and dashboard you run (MIT)             | Hosted API                                                                                                                                                                         |
+| Whose accounts    | Yours: API keys, free tiers, subscription logins            | OpenRouter's, or your own provider keys                                                                                                                                            |
+| Price             | Free software, plus whatever each provider charges          | Provider prices. Buying credits by card adds 5.5% ($0.80 min.) on Standard and 8% on Business. Enterprise is negotiated.                                                           |
+| Your own keys     | You pay your provider, no extra fee                         | You pay your provider. OpenRouter adds nothing up to $25,000 of list-price usage a month on Standard and Business, then 5%. Enterprise is custom.                                  |
+| Free models       | Depends on the accounts you connect                         | 25+ models by its pricing page. 50 requests a day, or 1,000 after buying 10 credits.                                                                                               |
+| API formats       | OpenAI chat, OpenAI Responses, Anthropic                    | OpenAI chat, OpenAI Responses, Anthropic                                                                                                                                           |
+| Prompt storage    | On your machine; the chosen provider still receives them    | OpenRouter stores none unless you opt in, with [exceptions for abuse checks](https://openrouter.ai/docs/guides/privacy/data-collection). The provider's own retention is separate. |
+| Uptime commitment | None, you operate it                                        | Contractual SLA on the Enterprise plan                                                                                                                                             |
 
 Neither lists a token markup. With OpenRouter you pay for the billing relationship. With OmniRoute you pay in setup and upkeep.
 
@@ -60,9 +60,9 @@ curl -s http://127.0.0.1:20128/v1/chat/completions \
 
 The answer was an error: `This model has no executable targets`. The same README warns further down that a fresh install can have no eligible free targets. The free capacity starts once you sign up with providers and connect the accounts one by one.
 
-The size of that capacity is also smaller than the headline. OmniRoute's own [free tier guide](https://github.com/cheaper-inference/OmniRoute/blob/main/docs/reference/FREE_TIERS.md) puts the real figure at about 135 million tokens a month and says 94.2% of the larger number comes from offers that no longer exist. Credit to the maintainers for writing that down.
+The size of that capacity is also smaller than the headline. OmniRoute's own [free tier audit](https://github.com/cheaper-inference/OmniRoute/blob/main/docs/reference/FREE_TIERS.md) from November 23, 2026 puts the usable figure at about 135 million tokens a month, spread over separate accounts at each provider. It says 94.2% of the larger number comes from offers that no longer exist. We quote that audit and didn't recheck each provider. Credit to the maintainers for writing it down.
 
-Keep the API key requirement on for real use. We turned it off for a throwaway container that only listened on localhost.
+Give the container a few seconds to start before you send the request. Keep the API key requirement on for real use. We turned it off for a throwaway container that only listened on localhost.
 
 ## Account risk is the part people skip
 
@@ -72,7 +72,7 @@ OmniRoute can log in with consumer subscriptions, and this is where the two prod
 - **Anthropic:** its [legal page for Claude Code](https://code.claude.com/docs/en/legal-and-compliance) does not permit third-party developers to route requests through Free, Pro, Max or Ultra credentials on behalf of their users.
 - **OpenAI:** there's an official [sign-in for open-source, locally hosted apps](https://developers.openai.com/siwc/token-sharing-open-source), in preview. OmniRoute lists it as a separate provider from its browser-session login for ChatGPT. Use the official one.
 
-OmniRoute is open about this. Its [security docs](https://github.com/cheaper-inference/OmniRoute/blob/main/docs/security/STEALTH_GUIDE.md) say that some logins aren't authorized for router use and that several Google Ultra accounts have been banned. Plain API keys avoid the login problem, but some providers restrict resale or sharing there too, so read the terms of each one.
+OmniRoute is open about this. Its [security docs](https://github.com/cheaper-inference/OmniRoute/blob/main/docs/security/STEALTH_GUIDE.md) say that some logins aren't authorized for router use and that several Google Ultra accounts have been banned. Connect only credentials the provider allows in third-party software, such as an API key it issued for that purpose. Some providers also restrict resale or sharing of API access, so read the terms of each one.
 
 ## Security and upkeep
 
@@ -82,7 +82,7 @@ A local gateway holds every credential you give it, so patching it is your job. 
 - Keep the dashboard login and the API key requirement on.
 - Pin a version and watch the releases.
 
-With OpenRouter that work belongs to the vendor, along with your prompts in transit. Stripe [announced the acquisition of OpenRouter](/blog/stripe-openrouter-acquisition) in August 2026.
+With OpenRouter that work belongs to the vendor, along with your prompts in transit. OpenRouter [announced in August 2026](https://openrouter.ai/blog/announcements/openrouter-is-joining-stripe/) that it's joining Stripe. We have [a post on what that changes](/blog/stripe-openrouter-acquisition).
 
 ## Where FreeLLMAPI and LiteLLM fit
 
@@ -98,12 +98,12 @@ With OpenRouter that work belongs to the vendor, along with your prompts in tran
 
 ### If it's for a product
 
-Personal quotas aren't a base for something your customers use. That's the case LLM Gateway is for: a hosted endpoint with failover between providers, a cost record for every request and [spending limits on each key](/blog/llm-budget-limits). Tokens are billed at provider rates with a 5% fee on credit purchases (6.5% with a card issued outside the US), and your own provider keys carry no fee at any volume. It's [open source](/open-source), so you can run it yourself if hosted isn't an option.
+Personal quotas aren't a base for something your customers use. That's the case LLM Gateway is for: a hosted endpoint with failover between providers, a cost record for every request and [spending limits on each key](/blog/llm-budget-limits). Tokens are billed at provider rates with a [5% fee on credit purchases](https://docs.llmgateway.io/learn/billing), plus 1.5% on direct top-ups with a card issued outside the US. With your own provider keys, LLM Gateway adds no fee at any volume. It's [open source](/open-source), so you can run it yourself if hosted isn't an option.
 
 OpenRouter still has the larger catalogue. The [LLM Gateway vs OpenRouter](/blog/llm-gateway-vs-openrouter) comparison goes into where each one wins.
 
 ---
 
 - **[Compare 10 OpenRouter alternatives](/blog/openrouter-alternatives)**
-- **[Find the cheapest provider for a model](/models/cheapest)**
+- **[See how routing and failover work](https://docs.llmgateway.io/features/routing)**
 - **[Try LLM Gateway free](https://llmgateway.io/signup)**

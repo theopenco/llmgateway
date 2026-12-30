@@ -30,9 +30,14 @@ This walkthrough was verified with OpenCode 1.18.27, including a file edit and a
 Use the&nbsp;[OpenCode download page](https://opencode.ai/download) for your platform, or install the CLI:
 
 ```bash
-pnpm add -g opencode-ai      # OpenCode 1
-pnpm add -g @opencode/cli    # or OpenCode 2
+pnpm add -g @opencode/cli
 opencode --version
+```
+
+That installs OpenCode 2. If you need OpenCode 1, install this package instead. Both use the command `opencode`, so keep only one of them:
+
+```bash
+pnpm add -g opencode-ai
 ```
 
 ## Connect your API key
@@ -54,7 +59,12 @@ OpenCode has no account you need before you can use it. `opencode auth login` co
 ```bash
 opencode auth login    # choose a provider, then enter its key
 opencode auth list     # see which providers are connected
-opencode auth logout   # remove a saved credential
+```
+
+To remove a saved credential:
+
+```bash
+opencode auth logout
 ```
 
 A key in an environment variable works without logging in. If OpenCode finds `LLMGATEWAY_API_KEY`, `opencode auth list` shows LLM Gateway as connected through the environment.
@@ -110,9 +120,10 @@ opencode run --model llmgateway/deepseek-v4-flash "Explain this project"
 Use `/models` in the terminal, or list the provider's available IDs:
 
 ```bash
-opencode models llmgateway   # OpenCode 1
-opencode models              # OpenCode 2 lists every provider
+opencode models
 ```
+
+OpenCode 1 can filter the list with `opencode models llmgateway`.
 
 Copy an exact ID from that output into the `model` field or the `--model` option. Canonical IDs let the gateway choose the upstream provider; provider-prefixed IDs select a specific deployment when your account supports pinned routing.
 

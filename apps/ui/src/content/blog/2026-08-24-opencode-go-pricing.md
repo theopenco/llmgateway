@@ -4,7 +4,7 @@ slug: "opencode-go-pricing"
 date: "2026-08-24"
 updatedAt: "2026-12-30"
 title: "OpenCode Go Pricing: Plans, Limits and Models"
-summary: "OpenCode Go costs $10 a month, Go Plus $40, Go Teams $20 per member. See each model's monthly limit, the 5-hour and weekly caps, and when Go Plus pays off."
+summary: "OpenCode Go costs $10 a month, Go Plus $40, Go Teams $20 per member. See how far that goes per model, the 5-hour and weekly caps, and when Go Plus pays off."
 categories: ["Guides"]
 faqs:
   - question: "How much does OpenCode Go cost?"
@@ -14,9 +14,9 @@ faqs:
   - question: "What is the difference between OpenCode Go and Go Plus?"
     answer: "The models are the same. Go Plus costs four times as much and raises each model's monthly limit by two to four times. On models with a $15 limit you get four times the usage, so the price per unit is equal. On GLM-5.3 and DeepSeek V4.1 Flash you only get twice the usage."
   - question: "Does OpenCode Go include Claude or GPT models?"
-    answer: "Only the smallest ones: Claude Haiku 5.5, GPT-6 Luna and GPT-5.6 Luna. Claude Opus, Claude Sonnet and GPT Sol are not on Go. OpenCode sells them pay-as-you-go through Zen."
+    answer: "Only small ones, such as Claude Haiku 5.5 and GPT-6 Luna, as of December 30, 2026. Claude Opus, Claude Sonnet and GPT Sol are not on Go. OpenCode sells them pay-as-you-go as Console models, which used to be called Zen."
   - question: "What happens when I reach an OpenCode Go limit?"
-    answer: "You can wait for the limit to reset, use one of Go's free models, or turn on Use balance to continue from your prepaid balance. Switching to another paid model doesn't help, because all paid models share one allowance."
+    answer: "You can wait for the limit to reset, use one of Go's free models, or turn on Use balance to continue from your prepaid balance. On Go Teams, Use balance is on from the start. Switching to another paid model doesn't help, because all paid models share one allowance."
 image:
   src: "/blog/opencode-go-pricing.png"
   alt: "A circuit board with a glowing price meter on the central chip surrounded by model icons, representing OpenCode Go's dollar-metered pricing"
@@ -26,7 +26,7 @@ image:
 
 OpenCode itself is free and open source. What you pay for is model access, and OpenCode Go is the subscription for that. The plan price is simple. The part that surprises people is that $10 buys up to $200 of usage on one model and $15 on another.
 
-This page has the current plans, the limit for every paid chat model and the point where Go Plus starts to make sense. The numbers come from OpenCode's [Go docs](https://opencode.ai/docs/go/) and its [live model list](https://opencode.ai/inference/go/v1/models), read on December 30, 2026.
+This page has the current plans, what the limits mean on typical models and the point where Go Plus starts to make sense. The numbers come from OpenCode's [Go docs](https://opencode.ai/docs/go/) and its [live model list](https://opencode.ai/inference/go/v1/models), read on December 30, 2026.
 
 ## OpenCode Go plans and prices
 
@@ -38,7 +38,9 @@ This page has the current plans, the limit for every paid chat model and the poi
 
 Go and Go Plus also come in longer terms: 5% off for 3 months, 7.5% for 6 and 10% for 12. A year of Go is $108. Go Teams is monthly only, and tax is extra on all of them.
 
-Go isn't tied to OpenCode the agent. The docs list Claude Code, Codex, Pi and others as working clients. The docs ask clients to send a stable session ID with each conversation.
+**Check one setting on Go Teams.** Use balance starts switched on there, so once a member reaches a limit, requests are paid from the workspace balance. Turn it off on the Go subscription page if you don't want paid overflow. On Go and Go Plus it's off until you enable it.
+
+Go isn't tied to OpenCode the agent. The docs list Claude Code, Codex, Pi and others as working clients, and ask each client to send a stable session ID per conversation.
 
 ## How the limits work
 
@@ -53,60 +55,30 @@ On the $10 plan, you can use $3 of Kimi K3 in a five-hour window and $7.50 in a 
 
 ## OpenCode Go limits by model
 
-This is how much usage each plan covers in a month if you use only that model. Prices are per 1M tokens.
+OpenCode's Console lists the current [limit](https://opencode.ai/console/go#limits) and [token price](https://opencode.ai/console/go#pricing) of every model. Both can change without notice, so check there before you subscribe.
 
-| Model                       | Go   | Go Plus | Input  | Output |
-| --------------------------- | ---- | ------- | ------ | ------ |
-| GLM-5.3                     | $200 | $400    | $1.40  | $4.40  |
-| DeepSeek V4.1 Flash 1214 \* | $100 | $200    | $0.15  | $0.60  |
-| Hy4.1 flash                 | $100 | $200    | $0.07  | $0.281 |
-| LongCat-2.5                 | $60  | $240    | $0.30  | $1.20  |
-| Muse Ember 1.1              | $60  | $240    | $0.07  | $0.35  |
-| SubQ Savant 1.4 and 1.5     | $60  | $240    | $0.10  | $0.50  |
-| GLM-5.3-Flash               | $60  | $180    | $0.15  | $0.50  |
-| MiniMax M3                  | $60  | $180    | $0.30  | $1.20  |
-| Qwen3.7 Plus                | $60  | $180    | $0.40  | $1.60  |
-| Kimi K3.1 Pro               | $60  | $120    | $2.00  | $10.00 |
-| MiMo-V2.6-Flash             | $60  | $120    | $0.14  | $0.28  |
-| Qwen3.8 Flash               | $30  | $90     | $0.15  | $0.47  |
-| MiniMax M3.1 Flash          | $20  | $80     | $0.15  | $0.60  |
-| Kimi K3                     | $15  | $60     | $3.00  | $15.00 |
-| Kimi K3.2 Flash             | $15  | $60     | $0.30  | $1.20  |
-| GLM-5.4                     | $15  | $60     | $1.40  | $4.40  |
-| Qwen4 Max                   | $15  | $60     | $1.50  | $4.50  |
-| Qwen3.8 Max                 | $15  | $60     | $2.00  | $6.00  |
-| Grok 4.7                    | $15  | $60     | $2.00  | $6.00  |
-| Gemini 4 Argon              | $15  | $60     | $4.00  | $20.00 |
-| Claude Haiku 5.5            | $15  | $60     | $0.10  | $0.50  |
-| GPT-6 Luna                  | $15  | $60     | $0.10  | $0.50  |
-| GPT-5.6 Luna                | $15  | $60     | $0.20  | $1.20  |
-| DeepSeek V4 Pro \*          | $15  | $60     | $0.66  | $1.98  |
-| MiMo-V2.6-Pro               | $15  | $60     | $0.435 | $0.87  |
-| MiniMax M4                  | $15  | $60     | $0.80  | $3.10  |
-| Hy4                         | $15  | $60     | $0.834 | $2.501 |
-| Step 5                      | $15  | $60     | $1.00  | $2.70  |
+These examples show the spread. Each row assumes that you use only that model and send three uncached input tokens for every output token. Prices are per 1M tokens, read on December 30, 2026.
 
-\* DeepSeek models cost twice as much on weekdays from 01:00 to 04:00 and 06:00 to 10:00 UTC.
+| Example                       | Limit on Go | On Go Plus | Input / output | Tokens a month on Go | On Go Plus  |
+| ----------------------------- | ----------- | ---------- | -------------- | -------------------- | ----------- |
+| GLM-5.3                       | $200        | $400       | $1.40 / $4.40  | 93 million           | 186 million |
+| GLM-5.3 Fast                  | $20         | $80        | $2.80 / $8.80  | 4.7 million          | 19 million  |
+| DeepSeek V4.1 Flash, off-peak | $100        | $200       | $0.15 / $0.60  | 381 million          | 762 million |
+| DeepSeek V4.1 Flash, peak     | $100        | $200       | $0.30 / $1.20  | 190 million          | 381 million |
+| GLM-5.3-Flash                 | $60         | $180       | $0.15 / $0.50  | 253 million          | 758 million |
+| Kimi K3.1 Pro                 | $60         | $120       | $2.00 / $10.00 | 15 million           | 30 million  |
+| Claude Haiku 5.5              | $15         | $60        | $0.10 / $0.50  | 75 million           | 300 million |
+| Qwen3.8 Max                   | $15         | $60        | $2.00 / $6.00  | 5 million            | 20 million  |
+| Kimi K3                       | $15         | $60        | $3.00 / $15.00 | 2.5 million          | 10 million  |
 
-A few models charge more for long prompts: Grok 4.7, Claude Haiku 5.5, MiniMax M3, Qwen3.7 Plus and both GPT Luna models. The faster variants of GLM-5.3, Kimi K3.1 Pro and DeepSeek V4.1 Flash have a $20 limit on Go and $80 on Go Plus. Two models, Beam Contributor and Iceman Contributor Free, are free and train on your data.
+Coding agents reuse much of their context, and cached input is cheaper, so real sessions go further than these numbers.
 
-DeepSeek V4.1 Flash, DeepSeek V4 Pro and LongCat-2.5 can be blocked at first. If so, a workspace admin has to select **Global** under Settings › Privacy › Regions. Muse Ember 1.1 is limited to the regions Meta permits.
+Four things move a model's price or access:
 
-### What that means in tokens
-
-With three uncached input tokens for every output token, a month on the $10 plan covers roughly:
-
-| If you use only…    | Tokens a month on Go | On Go Plus  |
-| ------------------- | -------------------- | ----------- |
-| DeepSeek V4.1 Flash | 381 million          | 762 million |
-| GLM-5.3-Flash       | 253 million          | 758 million |
-| GLM-5.3             | 93 million           | 186 million |
-| Claude Haiku 5.5    | 75 million           | 300 million |
-| Kimi K3.1 Pro       | 15 million           | 30 million  |
-| Qwen3.8 Max         | 5 million            | 20 million  |
-| Kimi K3             | 2.5 million          | 10 million  |
-
-Coding agents reuse most of their context, and cached input is far cheaper, so real sessions go further. The order of the list stays about the same.
+- **Time of day:** DeepSeek models cost twice as much on weekdays from 01:00 to 04:00 and 06:00 to 10:00 UTC.
+- **Speed:** the fast versions of GLM-5.3, Kimi K3.1 Pro and DeepSeek V4.1 Flash cost twice as much per token and have a lower limit, $20 on Go and $80 on Go Plus.
+- **Long prompts:** some models charge more. Claude Haiku 5.5 costs five times as much above 100,000 input tokens, and MiniMax M3 twice as much above 512,000.
+- **Region:** DeepSeek V4.1 Flash, DeepSeek V4 Pro and LongCat-2.5 can be blocked at first. If so, a workspace admin has to select **Global** under Settings › Privacy › Regions.
 
 ## Go vs Go Plus
 
@@ -117,18 +89,18 @@ Go Plus costs four times as much. Whether you get four times the usage depends o
 
 So Go Plus buys room rather than a discount. Take it when you hit the five-hour or weekly cap most weeks. If you only run over now and then, turn on Use balance instead: the upgrade costs $30 a month, and a small overflow costs less than that.
 
-## Go vs Zen vs DevPass
+## Go vs Console models vs DevPass
 
-**OpenCode Zen** is the pay-as-you-go option from the same team. It has the models Go leaves out, including Claude Opus, Claude Sonnet and GPT Sol. There's no monthly fee, but each card top-up costs 4.6% plus $0.31. Our [Go vs Zen breakdown](/blog/devpass-vs-opencode-go-vs-zen) compares the two per model.
+**[Console models](https://opencode.ai/docs/console/models/)**, which used to be called OpenCode Zen, are the pay-as-you-go option from the same team. They include the models Go leaves out, including Claude Opus, Claude Sonnet and GPT Sol. There's no monthly fee, but each card top-up costs 4.6% plus $0.31. Our [Go vs Zen breakdown](/blog/devpass-vs-opencode-go-vs-zen) compares the two per model.
 
 **[DevPass](https://devpass.llmgateway.io)** is our own plan, so weigh this part accordingly. It turns every $1 into $2 of usage on every coding model: $58 on Lite ($29), $158 on Pro ($79) and $358 on Max ($179). Daily caps apply, and premium models such as Claude Opus and Kimi K3 have a weekly cap as well.
 
 Go's $10 plan ranges from $1.50 to $20 of usage per $1, so the better deal depends on the model:
 
 - **Take Go** if you mostly use GLM-5.3, DeepSeek V4.1 Flash or GLM-5.3-Flash. Per dollar, no DevPass plan matches the $10 plan there.
-- **Take DevPass** if you need Claude Opus, Claude Sonnet or GPT Sol in a subscription, or if you mostly use Qwen3.8 Max, where it buys about 73% more tokens per dollar.
+- **Take DevPass** if you need Claude Opus, Claude Sonnet or GPT Sol in a subscription, or if you mostly use Qwen3.8 Max, where it buys about 73% more tokens per dollar. That figure compares three uncached input tokens per output token at our cheapest provider, with prices from December 25, 2026.
 
-The [DevPass vs OpenCode Go comparison](https://devpass.llmgateway.io/compare/opencode-go) has the token calculation behind that.
+The [DevPass vs OpenCode Go comparison](https://devpass.llmgateway.io/compare/opencode-go) has the calculation behind that, and shows where Go wins.
 
 <BlogCta variant="devpass" location="mid_article" />
 

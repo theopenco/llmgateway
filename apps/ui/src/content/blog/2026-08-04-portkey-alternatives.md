@@ -2,6 +2,7 @@
 id: "blog-portkey-alternatives"
 slug: "portkey-alternatives"
 date: "2026-08-04"
+updatedAt: "2026-12-30"
 title: "8 Best Portkey Alternatives in 2026 (Compared)"
 summary: "The 8 best Portkey alternatives in 2026, compared honestly — open-source gateways, managed routers, and VPC platforms — with fees, self-hosting, governance, and who each option genuinely fits after the Palo Alto Networks acquisition."
 categories: ["Guides"]
@@ -23,7 +24,7 @@ image:
 
 Portkey earned its place in a lot of AI stacks: deep request tracing, guardrails, budgets, and compliance controls, wrapped around a capable gateway. Gateway 2.0 even open-sourced most of the governance and observability stack under MIT in March 2026.
 
-Then Palo Alto Networks acquired Portkey in May 2026 and folded it into Prisma AIRS. For some buyers that's reassurance; for many teams it's the trigger for a vendor review — a developer tool becoming a line item in a large security vendor's portfolio changes the roadmap, the sales motion, and the exit cost. Add the usage-based pricing (Production from $49/month plus $9 per 100k logs, which compounds exactly when your traffic does) and the fact that persistent storage and compliance features still require their cloud, and "Portkey alternatives" became one of the most-searched gateway queries of the summer.
+Then Palo Alto Networks acquired Portkey in May 2026 and folded it into Prisma AIRS. For some buyers that's reassurance; for many teams it's the trigger for a vendor review — a developer tool becoming a line item in a large security vendor's portfolio changes the roadmap, the sales motion, and the exit cost. Add that Portkey's public pricing page was gone when we checked on December 30, 2026, and the fact that persistent storage and compliance features still require their cloud, and "Portkey alternatives" became one of the most-searched gateway queries of the summer.
 
 We compared the 8 best Portkey alternatives in 2026 on what actually differs: cost on top of provider prices, self-hosting, governance depth, and who each option genuinely fits. We build one of them, so we're biased — but we'll tell you where each option wins.
 
@@ -32,7 +33,7 @@ We compared the 8 best Portkey alternatives in 2026 on what actually differs: co
 The reasons are consistent:
 
 - **The acquisition changed the calculus.** Buying from Prisma AIRS means enterprise security procurement, not a developer-tool signup — and a roadmap now set inside a security portfolio.
-- **Log fees scale with success.** $9 per 100k logs is invisible in a prototype and very visible in an agent loop pushing millions of requests a month.
+- **You need a quote.** Portkey's public pricing page no longer exists, so you can't compare costs without talking to sales.
 - **The open-source core isn't the whole product.** Gateway 2.0's MIT release was real, but persistent storage and compliance features stay in their cloud — the parts compliance teams adopted Portkey for.
 - **Some teams just need routing.** Portkey is governance-first; if what you need is one API for many models with failover, you're paying for a platform you don't use.
 
@@ -47,22 +48,22 @@ If none of that bothers you, Portkey remains a mature product. If it does, here 
 
 ## Comparison Table
 
-| Alternative       | Open source  | Self-host | Managed cloud | BYOK fee         | Gateway fee            | Best for                |
-| ----------------- | ------------ | --------- | ------------- | ---------------- | ---------------------- | ----------------------- |
-| LLM Gateway       | Yes (AGPLv3) | Yes       | Yes           | 0%               | 5% on credits          | Best overall            |
-| Kong AI Gateway   | Partial      | Yes       | Yes           | No billing       | OSS free; Konnect paid | Kong platform teams     |
-| TrueFoundry       | No           | Yes (VPC) | Yes           | 0%               | Enterprise quote       | VPC-only enterprises    |
-| LiteLLM           | Yes          | Yes       | No            | 0%               | Free (you run it)      | Python-first self-host  |
-| Bifrost           | Yes          | Yes       | No            | 0%               | Free (you run it)      | High-throughput proxy   |
-| Vercel AI Gateway | No           | No        | Yes           | 0%               | None on tokens         | AI SDK teams            |
-| Cloudflare AI GW  | No           | No        | Yes           | No billing       | Free core              | Cloudflare shops        |
-| OpenRouter        | No           | No        | Yes           | $25K/mo, then 5% | 5.5% on credits        | Largest managed catalog |
+| Alternative       | Open source  | Self-host | Managed cloud | BYOK fee                                    | Gateway fee                          | Best for                |
+| ----------------- | ------------ | --------- | ------------- | ------------------------------------------- | ------------------------------------ | ----------------------- |
+| LLM Gateway       | Yes (AGPLv3) | Yes       | Yes           | 0%                                          | 5% on credits                        | Best overall            |
+| Kong AI Gateway   | Partial      | Yes       | Yes           | No billing                                  | OSS free; Konnect paid               | Kong platform teams     |
+| TrueFoundry       | No           | Yes (VPC) | Yes           | 0%                                          | Enterprise quote                     | VPC-only enterprises    |
+| LiteLLM           | Yes          | Yes       | No            | 0%                                          | Free (you run it)                    | Self-hosting teams      |
+| Bifrost           | Yes          | Yes       | No            | 0%                                          | Free (you run it)                    | High-throughput proxy   |
+| Vercel AI Gateway | No           | No        | Yes           | 0%                                          | None on tokens                       | AI SDK teams            |
+| Cloudflare AI GW  | No           | No        | Yes           | No billing                                  | Free core                            | Cloudflare shops        |
+| OpenRouter        | No           | No        | Yes           | 0% to $25K/mo, then 5% (Standard, Business) | 5.5% on card credits, 8% on Business | Largest managed catalog |
 
 ## 1. LLM Gateway
 
 **Best overall. Open source, self-hostable, governance without per-log fees.**
 
-[LLM Gateway](https://llmgateway.io) is an open-source (AGPLv3) gateway that routes to 200+ models across 40+ providers through one OpenAI-compatible endpoint — available as a managed cloud or fully self-hosted, same codebase. Where Portkey leads with observability and wraps a gateway around it, LLM Gateway leads with routing and builds the governance in.
+[LLM Gateway](https://llmgateway.io) is an open-source (AGPLv3) gateway that routes to 300+ models across 40+ providers through one OpenAI-compatible endpoint — available as a managed cloud or fully self-hosted, same codebase. Where Portkey leads with observability and wraps a gateway around it, LLM Gateway leads with routing and builds the governance in.
 
 **What sets it apart:**
 
@@ -143,7 +144,7 @@ TrueFoundry ships an AI gateway as part of its ML platform, deployed Kubernetes-
 
 **The default open-source proxy, if you'll operate it.**
 
-LiteLLM is an open-source Python proxy speaking the OpenAI format to 100+ providers, with virtual keys, budgets, and spend tracking — a real subset of Portkey's governance, at the price of running it yourself.
+LiteLLM is an open-source proxy and Python SDK speaking the OpenAI format to 100+ providers, with virtual keys, budgets, and spend tracking — a real subset of Portkey's governance, at the price of running it yourself.
 
 **Strengths:**
 
@@ -155,11 +156,11 @@ LiteLLM is an open-source Python proxy speaking the OpenAI format to 100+ provid
 
 - You become the platform team for the proxy plus its Redis and Postgres dependencies
 - SSO, audit logs, and admin controls sit behind the paid enterprise tier
-- Python runtime becomes the bottleneck at high request volumes
+- A [compromised release](/blog/litellm-compromised-again) reached PyPI and Docker in October 2026, so pin versions
 
 **Pricing:** Free and open source; paid enterprise tier for governance features.
 
-**Best for:** Python-first teams staffed to run their own gateway. See [LiteLLM alternatives](/blog/litellm-alternatives) if the ops load is the concern.
+**Best for:** Teams staffed to run their own gateway. See [LiteLLM alternatives](/blog/litellm-alternatives) if the ops load is the concern.
 
 ---
 
@@ -239,21 +240,21 @@ Cloudflare AI Gateway proxies LLM requests through Cloudflare's edge with cachin
 
 **The largest managed catalog, if governance isn't the point.**
 
-OpenRouter is the best-known managed router: one key, roughly 400+ models across 70+ providers. It sits at the opposite pole from Portkey — maximal model access, minimal governance — which is exactly right for some teams leaving a platform they never fully used.
+OpenRouter is the best-known managed router: one key, more than 800 models from over 100 providers by its [pricing page](https://openrouter.ai/pricing). It sits at the opposite pole from Portkey — maximal model access, minimal governance — which is exactly right for some teams leaving a platform they never fully used.
 
 **Strengths:**
 
 - The largest model catalog in the space, zero deployment
 - Response caching and request-level analytics
-- BYOK supported (free up to $25,000 of usage a month, then 5%)
+- BYOK supported (on Standard and Business free up to $25,000 of list-price usage a month, then 5%; Enterprise is custom)
 
 **Weaknesses:**
 
-- 5.5% fee on credit purchases
+- 5.5% fee on card credit purchases, 8% on the Business plan
 - Cloud-only, no self-hosting — a hard stop for the compliance teams Portkey serves
 - Governance and audit depth arrive late and gated
 
-**Pricing:** Pay-as-you-go with a 5.5% fee on credits; BYOK free up to a monthly cap, then 5%.
+**Pricing:** Pay-as-you-go. Credits bought by card cost 5.5% extra on Standard and 8% on Business.
 
 **Best for:** Teams that want maximum model choice and accept a managed-only, governance-light router. See our [OpenRouter alternatives](/blog/openrouter-alternatives) list for that side of the market.
 

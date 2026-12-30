@@ -8,13 +8,13 @@ categories: ["Guides"]
 model: "gpt-6.3-astra"
 faqs:
   - question: "How much does GPT-6.3 Astra cost?"
-    answer: "The API price is $8 per 1M input tokens, $0.40 per 1M cached input tokens and $40 per 1M output tokens. Above 272,000 input tokens, the whole request is billed at $16, $0.80 and $60. Prices were read on December 30, 2026."
+    answer: "At OpenAI's Standard rate, $8 per 1M input tokens, $0.40 per 1M cached input tokens and $40 per 1M output tokens. Above 272,000 input tokens, the whole request is billed at $16, $0.80 and $60. Batch costs half and Fast mode twice as much. Prices were read on December 30, 2026."
   - question: "Is GPT-6.3 Astra more expensive than GPT-6.2 Sol?"
-    answer: "Per token, yes: exactly four times on input, cached input and output. Per task, it depends on the effort you set. In Artificial Analysis's index, Astra at medium effort and Sol at max effort both scored 54, at $1.20 and $1.14 per task."
+    answer: "Per token, yes: four times as much on input, cached input and output at the Standard rate. Per task, it depends on the effort you set. In Artificial Analysis's index, Astra at medium effort and Sol at max effort both scored 54, at $1.20 and $1.14 per task."
   - question: "Does GPT-6.3 Astra use up Codex limits faster than GPT-6.2 Sol?"
-    answer: "In credits per token, four times as fast: 200 input and 1,000 output credits per 1M tokens, against 50 and 250 for Sol. OpenAI still estimates a similar number of local messages per five hours on Plus, 18 to 150 for Astra and 17 to 180 for Sol, and says these ranges are not fixed limits."
+    answer: "In credits per token at Standard speed, four times as fast: 200 input and 1,000 output credits per 1M tokens, against 50 and 250 for Sol. OpenAI still estimates a similar number of local messages per five hours on Plus, 18 to 150 for Astra and 17 to 180 for Sol, and says these ranges are not fixed limits."
   - question: "Can I use GPT-6.3 Astra on the free ChatGPT plan?"
-    answer: "No. OpenAI lists Astra for Plus, Pro, Business, Enterprise and Edu, in ChatGPT and in Codex. Free and Go get GPT-6 Luna in Codex."
+    answer: "No. OpenAI lists Astra for Plus, Pro, Business, Enterprise and Edu, in ChatGPT and in Codex. In Codex, Free and Go get GPT-6 Luna."
 image:
   src: "/blog/gpt-6-3-astra-pricing.png"
   alt: "GPT-6.3 Astra price guide by LLM Gateway"
@@ -24,31 +24,33 @@ image:
 
 GPT-6.3 Astra has one price on the API, another unit in Codex and a third number that decides your bill: how many tokens it needs to finish the job. The first is easy to look up. The other two explain why a model that costs four times as much per token as GPT-6.2 Sol sometimes costs about the same per task.
 
-All prices below were read on December 30, 2026 from OpenAI's [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) and [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol) model pages. **LLM Gateway** charges the same token rates when OpenAI serves the request. Some US regions of AWS cost 10% more.
+The API prices below are OpenAI's Standard rates, read on December 30, 2026 from OpenAI's [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) and [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol) model pages. **LLM Gateway** charges the same token rates when OpenAI serves the request. Some US regions of AWS cost 10% more.
 
 ## GPT-6.3 Astra price on the API
 
-| USD per 1M tokens    | GPT-6.3 Astra | GPT-6.2 Sol |
-| -------------------- | ------------- | ----------- |
-| Input                | $8.00         | $2.00       |
-| Cached input         | $0.40         | $0.10       |
-| Cache write (30 min) | $10.00        | $2.50       |
-| Output               | $40.00        | $10.00      |
+| Standard rate, USD per 1M tokens | GPT-6.3 Astra | GPT-6.2 Sol |
+| -------------------------------- | ------------- | ----------- |
+| Input                            | $8.00         | $2.00       |
+| Cached input                     | $0.40         | $0.10       |
+| Cache write, 30 minutes          | $10.00        | $2.50       |
+| Cache write, 12 hours            | $20.00        | $5.00       |
+| Output                           | $40.00        | $10.00      |
 
-Two modes change these rates for both models. OpenAI's Batch API halves them. Fast mode, which was called Priority until July 2026, doubles them.
+Batch requests cost half of that on both models, and Fast mode, called Priority until July 2026, costs double. Sol also has an Ultrafast mode at three times the Standard rate through February 28, 2027, and six times from March 1. Astra doesn't.
 
-Caching matters more than either. A coding agent that sends 100,000 input tokens with 80,000 of them cached, and gets 2,000 tokens back, pays $0.27 to $0.31 on Astra. The higher figure applies when the 20,000 new tokens are written to the cache. Without any cache hit, the same turn costs $0.88 to $1.08.
+Caching can matter more than the mode. Take a coding agent that sends 100,000 input tokens, 80,000 of them cached, and gets 2,000 tokens back. On Astra that turn costs $0.27 if none of the 20,000 new tokens are written to the cache, and $0.31 if all of them are, at the default 30 minutes. With no cache hit, it costs $0.88 or $1.08. A 12-hour write raises the higher figures to $0.51 and $2.08, so save it for instructions you reuse all day.
 
 ### The jump at 272,000 tokens
 
 Once a request goes above 272,000 input tokens, the higher rate applies to **all** of it, including the part below the line:
 
-| USD per 1M tokens | Up to 272K input | Above 272K input |
-| ----------------- | ---------------- | ---------------- |
-| Input             | $8.00            | $16.00           |
-| Cached input      | $0.40            | $0.80            |
-| Cache write       | $10.00           | $20.00           |
-| Output            | $40.00           | $60.00           |
+| Astra, Standard rate per 1M tokens | Up to 272K input | Above 272K input |
+| ---------------------------------- | ---------------- | ---------------- |
+| Input                              | $8.00            | $16.00           |
+| Cached input                       | $0.40            | $0.80            |
+| Cache write, 30 minutes            | $10.00           | $20.00           |
+| Cache write, 12 hours              | $20.00           | $40.00           |
+| Output                             | $40.00           | $60.00           |
 
 With no cache reads or writes and 4,000 output tokens, a request at 272,000 input tokens costs $2.34. One token more and it costs $4.59. If your agent compacts its history, set the threshold below that line.
 
@@ -72,7 +74,7 @@ These are weighted averages from one index of nine evaluations, read on December
 
 ## How much of your Codex plan it uses
 
-Codex counts [credits](https://learn.chatgpt.com/docs/pricing) instead of dollars, and the same 4× shows up:
+Codex counts [credits](https://learn.chatgpt.com/docs/pricing) instead of dollars, and the same 4× shows up. These are the rates at Standard speed. Fast uses two credits for every one on both models:
 
 |                                               | GPT-6.3 Astra | GPT-6.2 Sol |
 | --------------------------------------------- | ------------- | ----------- |
@@ -89,16 +91,18 @@ Pro plans have no five-hour limit at the moment, but weekly limits may apply. Fr
 
 - **Start with Sol at high** for edits, tests, migrations with clear rules and anything a script can verify.
 - **Move to Astra at medium** when Sol needs max effort to get there. The cost is about the same and you wait less.
-- **Keep Astra at max for the few jobs** where being wrong is expensive. It costs 8× as much per task as Sol at max.
+- **Keep Astra at max for the few jobs** where being wrong is expensive. It costs about 8× as much per task as Sol at max.
 
-The [full spec comparison](/models/compare/gpt-6.3-astra-vs-gpt-6.2-sol) has context windows, capabilities and the cost of both at monthly volumes.
+This page is about price. For context windows, capabilities and the cost of both at monthly volumes, open the [GPT-6.3 Astra vs GPT-6.2 Sol spec comparison](/models/compare/gpt-6.3-astra-vs-gpt-6.2-sol).
 
 ## Run the same task on both
 
-The quickest way to settle it is your own prompt. Both models sit behind one endpoint on LLM Gateway, so only `model` and `reasoning_effort` change. Save this as `compare.sh` and run it with `bash`:
+The quickest way to settle it is your own prompt. Both models sit behind one endpoint on LLM Gateway, so only `model` and `reasoning_effort` change. The `openai/` prefix keeps routing on OpenAI, so another provider's price can't skew the test. Export `LLM_GATEWAY_API_KEY`, save this as `compare.sh` and run it with `bash compare.sh`:
 
 ```bash
-for run in "gpt-6.2-sol max" "gpt-6.3-astra medium"; do
+set -eo pipefail
+
+for run in "openai/gpt-6.2-sol max" "openai/gpt-6.3-astra medium"; do
   read -r model effort <<< "$run"
   jq -n --arg model "$model" --arg effort "$effort" '{
     model: $model,
@@ -110,16 +114,22 @@ for run in "gpt-6.2-sol max" "gpt-6.3-astra medium"; do
   }' | curl -fsS https://api.llmgateway.io/v1/chat/completions \
     -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
     -H "Content-Type: application/json" \
-    --data-binary @- | jq '{model, usage}'
+    --data-binary @- | jq '{
+      model,
+      answer: .choices[0].message.content,
+      output_tokens: .usage.completion_tokens,
+      cost_usd: .usage.cost
+    }'
 done
 ```
 
-Compare `completion_tokens` in the two answers, then read what each request cost in your dashboard. Swap in a prompt from your own backlog before you decide anything.
+Read the two answers first, then compare `output_tokens` and `cost_usd`. Swap in a prompt from your own backlog before you decide anything.
 
-Tokens are billed at the list prices above. Credit purchases carry a 5% platform fee, plus 1.5% for cards issued outside the US, and [your own OpenAI key](https://docs.llmgateway.io/learn/provider-keys) carries none.
+Tokens are billed at the Standard rates above. Buying credits adds a [5% platform fee](https://docs.llmgateway.io/learn/billing), and a direct top-up with a card issued outside the US adds another 1.5%. With [your own OpenAI key](https://docs.llmgateway.io/learn/provider-keys), LLM Gateway charges no fee.
 
 ---
 
 - **[Try LLM Gateway free](https://llmgateway.io/signup)**
 - **[See GPT-6.3 Astra providers and live uptime](/models/gpt-6.3-astra)**
-- **[Estimate a monthly bill with the token cost calculator](/token-cost-calculator)**
+- **[Set reasoning effort per request](https://docs.llmgateway.io/features/reasoning)**
+- **[Compare 14 AI coding plans](/blog/best-ai-coding-plans)**

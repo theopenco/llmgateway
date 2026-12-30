@@ -110,7 +110,7 @@ OpenRouter is the zero-infrastructure route: one API key, more than 800 models f
 **Weaknesses:**
 
 - Not open source and no self-hosting — a hard stop for some LiteLLM users
-- 5.5% fee on card credit purchases (8% on Business); your own keys are free up to $25,000 of usage a month, then 5%
+- 5.5% fee on card credit purchases (8% on Business); your own keys are free up to $25,000 of list-price usage a month on both plans, then 5%
 - Response caching is still in beta
 
 **Pricing:** Pay-as-you-go with a 5.5% fee on card credit purchases.

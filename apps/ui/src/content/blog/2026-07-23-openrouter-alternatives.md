@@ -12,7 +12,7 @@ faqs:
   - question: "Is there an open-source alternative to OpenRouter?"
     answer: "Yes — several. LLM Gateway (AGPLv3) is the most complete, shipping the dashboard, caching, analytics, and routing, not just a proxy. LiteLLM and Bifrost are solid open-source proxies you operate yourself. See the full [open-source OpenRouter alternatives](/blog/open-source-openrouter-alternatives) list."
   - question: "Why do developers switch away from OpenRouter?"
-    answer: "Four reasons come up most: the 5.5% fee on card credit purchases, the 5% fee on your own keys above $25,000 of usage a month, no self-hosted version, and added latency in interactive apps."
+    answer: "Four reasons come up most: the 5.5% fee on card credit purchases (8% on Business), the 5% fee on your own keys above $25,000 of list-price usage a month, no self-hosted version, and added latency in interactive apps."
   - question: "How hard is it to migrate from OpenRouter?"
     answer: "Usually minutes. OpenRouter and its alternatives expose OpenAI-compatible endpoints, so the change is a base URL and API key, plus model-name prefixes in some cases. The [migration guide](https://docs.llmgateway.io/migrations/openrouter) covers the details."
 image:
@@ -24,7 +24,7 @@ image:
 
 OpenRouter makes multi-model access easy: one API key, more than 800 models from over 100 providers and nothing to deploy. For prototyping, it's hard to beat.
 
-Three things send teams looking for something else. Card credit purchases carry [a 5.5% fee](https://openrouter.ai/pricing), with a minimum of $0.80, or 8% on the Business plan. Your own provider keys are free up to $25,000 of usage a month and cost 5% above that. And every request goes through a cloud you can't host yourself, which rules it out for some compliance teams.
+Three things send teams looking for something else. Card credit purchases carry [a 5.5% fee](https://openrouter.ai/pricing), with a minimum of $0.80, or 8% on the Business plan. On both plans, your own provider keys are free up to $25,000 of list-price usage a month and cost 5% above that. And every request goes through a cloud you can't host yourself, which rules it out for some compliance teams.
 
 We compared ten alternatives on what differs between them: the cost on top of provider prices, self-hosting, routing and failover, and who each one suits. One of them, LLM Gateway, is ours. OpenRouter's numbers were checked on December 30, 2026.
 

@@ -2,7 +2,7 @@
 id: "blog-ai-gateway-fees-compared"
 slug: "ai-gateway-fees-compared"
 date: "2026-06-23"
-updatedAt: "2026-08-05"
+updatedAt: "2026-12-30"
 title: "AI Gateway Pricing: Fees & Markups Compared (2026)"
 summary: "AI gateway pricing hides in two places — the platform fee on credits and the markup on tokens. Here's what OpenRouter, Vercel, Cloudflare, Portkey, LiteLLM, and LLM Gateway actually charge, and how to pay the least."
 categories: ["Guides"]
@@ -35,15 +35,15 @@ The healthiest pricing model is **zero token markup** plus a transparent, predic
 
 ## What each gateway charges
 
-| Gateway               | Token markup | Platform / subscription fee                    | Bring your own keys      | Self-host     |
-| --------------------- | ------------ | ---------------------------------------------- | ------------------------ | ------------- |
-| **LLM Gateway**       | None         | 5% on credits (+1.5% on international cards)   | Free                     | Free (AGPLv3) |
-| OpenRouter            | None         | 5.5% on card credits ($0.80 min; 5% crypto)    | Free to $25K/mo, then 5% | No            |
-| Vercel AI Gateway     | None         | Pay-as-you-go credits + payment fees           | Free (paid tier)         | No            |
-| Cloudflare AI Gateway | None         | Free direct; +5% if you use Unified Billing    | Yes                      | No            |
-| Eden AI               | None         | 5.5% on credits                                | Yes                      | No            |
-| Portkey               | None         | Free tier; Production $49/mo (+$9/100k logs)   | Yes                      | Partial       |
-| LiteLLM               | None         | Free (you pay infra); Enterprise from ~$250/mo | Yes                      | Yes           |
+| Gateway               | Token markup | Platform / subscription fee                                         | Bring your own keys                                                      | Self-host     |
+| --------------------- | ------------ | ------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------------- |
+| **LLM Gateway**       | None         | 5% on credits (+1.5% on direct top-ups with non-US cards)           | Free                                                                     | Free (AGPLv3) |
+| OpenRouter            | None         | Standard: 5.5% on card credits ($0.80 min; 5% crypto). Business: 8% | Standard and Business: free to $25K of list-price usage a month, then 5% | No            |
+| Vercel AI Gateway     | None         | Pay-as-you-go credits + payment fees                                | Free (paid tier)                                                         | No            |
+| Cloudflare AI Gateway | None         | Free direct; +5% if you use Unified Billing                         | Yes                                                                      | No            |
+| Eden AI               | None         | 5.5% on credits                                                     | Yes                                                                      | No            |
+| Portkey               | None         | No public price since it became part of Prisma AIRS; ask sales      | Yes                                                                      | Partial       |
+| LiteLLM               | None         | Free (you pay infra); Enterprise by quote                           | Yes                                                                      | Yes           |
 
 The good news: in 2026, **none of the major gateways mark up tokens** — they all pass provider rates through. The competition has moved to the platform fee, BYOK terms, and whether you can self-host to pay nothing at all.
 
@@ -54,14 +54,14 @@ The good news: in 2026, **none of the major gateways mark up tokens** — they a
 A few line items are easy to miss when you're comparing:
 
 - **Payment-processing fees.** Several gateways (Vercel, OpenRouter, Cloudflare's Unified Billing) pass through card-processing costs on top of, or as part of, the platform fee. On small top-ups these can dominate — OpenRouter's $0.80 minimum is 8% on a $10 purchase.
-- **Log-retention and seat tiers.** Observability-led gateways meter on logs or seats. Portkey's Production plan includes 100k logs/month, then bills $9 per additional 100k. Budget for the volume you'll actually generate.
+- **Log-retention and seat tiers.** Observability-led gateways can meter on logs or seats. Ask for those terms in the quote and budget for the volume you'll actually generate.
 - **Self-host infrastructure.** "Free and open source" still costs the servers, Redis, and on-call time to run it. That's real money — it's just yours to control.
 
 ## How to pay the least
 
 Three levers, in order of impact:
 
-1. **Bring your own keys.** If you already have provider accounts or volume discounts, BYOK lets you pay the provider directly. With LLM Gateway that's a 0% platform fee; with OpenRouter it's free up to $25,000 of list-price usage a month, then 5%.
+1. **Bring your own keys.** If you already have provider accounts or volume discounts, BYOK lets you pay the provider directly. With LLM Gateway that's a 0% platform fee; with OpenRouter's Standard and Business plans it's free up to $25,000 of list-price usage a month, then 5%.
 2. **Self-host.** If data residency or absolute cost control matters, run the gateway yourself. LLM Gateway is AGPLv3 and self-hostable end to end; LiteLLM is a self-hosted proxy. Both drop your platform fee to zero.
 3. **Cache and route.** The cheapest token is the one you never send. Built-in response caching makes repeat requests free, and routing simple requests to budget models keeps your blended cost down. Run your real traffic through the [Token Cost Calculator](/token-cost-calculator) before you commit.
 
