@@ -547,7 +547,7 @@ export default async function PartnersPage() {
 								aria-hidden
 								className="pointer-events-none absolute inset-0 bg-[radial-gradient(50%_90%_at_100%_50%,rgba(0,161,232,0.26)_0%,transparent_70%)]"
 							/>
-							<CorvexMark className="pointer-events-none absolute top-1/2 right-24 w-72 -translate-y-1/2 opacity-[0.08]" />
+							<CorvexMark className="pointer-events-none absolute top-1/2 right-44 w-72 -translate-y-1/2 opacity-[0.08]" />
 							<div className="relative space-y-4">
 								<CorvexLogo className="h-5 w-auto max-w-full" />
 								<p className="max-w-xl text-sm leading-relaxed text-white/70 md:text-base">
