@@ -31,6 +31,21 @@ describe("image rate preview", () => {
 	])("uses the %s %s tier", (size, quality, expected) => {
 		expect(estimateImageCost(mapping, size, quality)?.base).toBe(expected);
 	});
+	it.each([
+		["1024x1024", 0.012],
+		["2048x2048", 0.024],
+	])("prices %s by its area band", (size, expected) => {
+		const byArea = {
+			providerId: "alibaba",
+			status: "active",
+			perImagePrice: { "1K": "0.012", "2K": "0.024", default: "0.024" },
+			perImagePriceByPixels: [
+				{ upToPixels: 2250000, price: "0.012" },
+				{ upToPixels: 6553600, price: "0.024" },
+			],
+		} as unknown as ApiModelProviderMapping;
+		expect(estimateImageCost(byArea, size)?.base).toBe(expected);
+	});
 	it("applies the quality and count to the run", () => {
 		expect(studioRate(models, ["xai/imagine"], "1K", 2, "low")).toBe("$0.080");
 	});
