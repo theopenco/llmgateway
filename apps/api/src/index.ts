@@ -1,9 +1,7 @@
-// eslint-disable-next-line import/order
-import "dotenv/config";
-
 import { swaggerUI } from "@hono/swagger-ui";
 import { OpenAPIHono } from "@hono/zod-openapi";
 import { APICallError, ToolChoiceViolationError } from "ai";
+import "dotenv/config";
 import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
@@ -35,6 +33,7 @@ import { authHandler } from "./auth/handler.js";
 import { EmailNotVerifiedError } from "./lib/unverified-account-gate.js";
 import { requestBodyMiddleware } from "./middleware/request-body.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
+import { mountAirsideMcp } from "./routes/airside-mcp.js";
 import { beacon } from "./routes/beacon.js";
 import { channelCommands } from "./routes/channel-commands.js";
 import { cliSkills } from "./routes/cli-skills.js";
@@ -406,6 +405,7 @@ app.route("/", authHandler);
 app.route("/", emailChange);
 
 app.route("/v1/master", v1Master);
+mountAirsideMcp(app);
 app.route("/v1/airside", v1Airside);
 app.route("/mcp", mcp);
 

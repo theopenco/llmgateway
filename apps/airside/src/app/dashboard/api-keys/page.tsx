@@ -6,6 +6,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { toast } from "sonner";
 
+import { AirsideMcpConnect } from "@/components/dashboard/AirsideMcpConnect";
 import { useCompany } from "@/components/dashboard/company-context";
 import { CreateApiKeyDialog } from "@/components/dashboard/CreateApiKeyDialog";
 import { QueryError } from "@/components/dashboard/IncidentsTable";
@@ -322,6 +323,7 @@ export default function ApiKeysPage() {
 					</CardContent>
 				</Card>
 			)}
+			{hasProvider ? <AirsideMcpConnect /> : null}
 			{canCreate ? (
 				<CreateApiKeyDialog
 					companyId={company.id}
