@@ -6,7 +6,7 @@ title: "Corvex Joins LLM Gateway"
 summary: "Corvex serves open-weight models from its own US GPUs, with SOC 2 Type II, HIPAA and zero data retention. Pin it with the corvex-ai/ prefix and keep your API key."
 tags: ["llmgateway", "airside"]
 image:
-  src: "/changelog/corvex-on-llm-gateway.png"
+  src: "/changelog/corvex-on-llm-gateway.jpg"
   alt: "The LLM Gateway and Corvex logos side by side above the headline Corvex is live on LLM Gateway, with labels for SOC 2 Type II, HIPAA, zero data retention and US GPUs"
   width: 2400
   height: 1260
