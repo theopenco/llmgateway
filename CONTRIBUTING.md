@@ -20,25 +20,9 @@ For anything larger than a small fix, open an issue first so we can agree on the
 
 ## Set up the repo
 
-You need [Node.js and pnpm](.tool-versions) at the pinned versions, and Docker.
+Follow [Develop locally](README.md#develop-locally) for the [Node.js and pnpm versions](.tool-versions), local database settings, setup and smoke checks. **Setup deletes existing Compose data.** See [Local services](README.md#local-services) for ports and the [repository map](README.md#repository-map) for source directories.
 
-```bash
-cp -n .env.example .env   # local configuration
-pnpm install
-pnpm run setup   # starts Postgres and Redis, creates and seeds the database
-pnpm dev         # starts every app and service
-```
-
-`pnpm run setup` runs `docker compose down -v` first, which deletes the local Postgres and Redis data.
-
-| Service   | Port | Service | Port |
-| --------- | ---- | ------- | ---- |
-| Dashboard | 3002 | Admin   | 3006 |
-| Lounge    | 3003 | Airside | 3007 |
-| DevPass   | 3004 | Gateway | 4001 |
-| Docs      | 3005 | API     | 4002 |
-
-See the [repository map](README.md#repository-map) for what lives where.
+Keep `DEV_PLAN_CREDITS_MULTIPLIER=3` active in `.env.example` for self-hosters. Comment it out only in your local `.env` and unset any shell override: [the Stripe tests](apps/api/src/stripe.spec.ts) expect [the code default](packages/shared/src/dev-plans.ts) of 2.
 
 ## Make your change
 
@@ -54,9 +38,11 @@ Run these from the repository root:
 ```bash
 pnpm format       # fix formatting and lint issues
 pnpm lint         # catch what format cannot fix
-pnpm build        # build everything
-pnpm test:unit    # unit tests; needs the Docker services from setup
+pnpm build        # build the workspace
+pnpm test:unit    # build core packages and run Vitest with the local services running
 ```
+
+For a focused check after setup, run `pnpm exec vitest run apps/api/src/stripe.spec.ts`. Use an [isolated stack](.agents/skills/local-stack/SKILL.md) and follow the [testing guide](.agents/skills/testing/SKILL.md) for database-backed tests.
 
 ## Open a pull request
 
