@@ -740,7 +740,7 @@ test.each(["slack", "discord"])(
 				? "Select /llmgateway and enter status "
 				: "Use /llmgateway status ";
 		expect(answer).toContain(instruction + id);
-		expect(await ask("status " + id, platform)).toContain("queued");
+		expect(await ask("status " + id, platform)).toContain("rendering");
 		const calls = fetcher.mock.calls.map(
 			([, request]) => JSON.parse(String(request?.body)).params,
 		);

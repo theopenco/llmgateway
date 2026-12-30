@@ -486,7 +486,7 @@ test("delivers a finished video to the original reply without submitting again",
 		"get-video": () => states.shift()!(),
 	});
 	expect(await consumeBotCommand("media")).toBe(true);
-	expect(message(sent[0]).content).toContain("This reply updates");
+	expect(message(sent[0]).content).toContain("will arrive here");
 	expect(await redisClient.get(busy)).toBeNull();
 	expect(await redisClient.ttl("channel-bot:job:" + id)).toBeGreaterThan(1700);
 	expect(await deliverBotVideo()).toBe(false);

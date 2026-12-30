@@ -272,17 +272,16 @@ function videoAnswer(text: string, title: string): BotAnswer {
 	if (status === "failed" && error?.message) {
 		return { result: "Video failed: " + error.message };
 	}
-	const state = "Video " + id + " · " + status.replaceAll("_", " ");
 	return ["queued", "in_progress", "completed"].includes(status)
 		? {
-				result: state + "\nThis reply updates when the video is ready.",
+				result: `Your video is rendering. It will arrive here when it’s ready.\nVideo ID: ${id}`,
 				video: {
 					id,
 					title,
 					finishedAt: status === "completed" ? Date.now() : undefined,
 				},
 			}
-		: { result: state };
+		: { result: "Video " + id + " · " + status.replaceAll("_", " ") };
 }
 
 async function storeMedia(
