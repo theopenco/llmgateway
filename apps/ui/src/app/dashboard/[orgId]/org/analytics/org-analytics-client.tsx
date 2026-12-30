@@ -3,7 +3,7 @@
 import { keepPreviousData } from "@tanstack/react-query";
 import { Coins, Zap, Hash } from "lucide-react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 import {
 	AnalyticsDateRange,
@@ -46,6 +46,10 @@ import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageMode } from "@/lib/usage-mode";
 
+import {
+	ModelViewSelector,
+	useModelView,
+} from "@llmgateway/shared/model-view-client";
 import { formatNumber } from "@llmgateway/shared/number-format";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import {
@@ -78,7 +82,15 @@ const GROUP_BY_OPTIONS: { value: GroupBy; label: string }[] = [
 	{ value: "user", label: "Breakdown by user" },
 ];
 
-const COPY: Record<GroupBy, { noun: string; overTime: string; top: string }> = {
+const COPY: Record<
+	GroupBy | "mapping",
+	{ noun: string; overTime: string; top: string }
+> = {
+	mapping: {
+		noun: "model mapping",
+		overTime: "Spend across your top model mappings over the selected window",
+		top: "Top provider, model and region mappings by cost across every project",
+	},
 	model: {
 		noun: "model",
 		overTime: "Spend across your top models over the selected window",
@@ -217,6 +229,21 @@ export function OrgAnalyticsClient() {
 		displayTimeZone,
 	);
 
+	const usageMode = useUsageMode();
+	const rangeDays =
+		Math.round((Date.parse(toStr) - Date.parse(fromStr)) / 86_400_000) + 1;
+	const timeseriesControls = useUsageTimeseriesControls(rangeDays);
+	const { style: chartStyle } = useChartStyle();
+	const { view } = useModelView();
+	// The other groupings have no switch, so their model filter stays canonical.
+	const modelView = groupBy === "model" ? view : "canonical";
+	const [filterView, setFilterView] = useState(modelView);
+	if (filterView !== modelView) {
+		// The filter holds an id of the previous view, which matches nothing here.
+		setFilterView(modelView);
+		timeseriesControls.setModel("");
+	}
+
 	const { data, isLoading } = api.useQuery(
 		"get",
 		"/analytics/activity",
@@ -227,6 +254,7 @@ export function OrgAnalyticsClient() {
 					from: fromStr,
 					to: toStr,
 					groupBy,
+					modelView,
 					timezone: displayTimeZone,
 				},
 			},
@@ -238,11 +266,6 @@ export function OrgAnalyticsClient() {
 		},
 	);
 
-	const usageMode = useUsageMode();
-	const rangeDays =
-		Math.round((Date.parse(toStr) - Date.parse(fromStr)) / 86_400_000) + 1;
-	const timeseriesControls = useUsageTimeseriesControls(rangeDays);
-	const { style: chartStyle } = useChartStyle();
 	const timeseries = api.useQuery(
 		"get",
 		"/analytics/activity",
@@ -253,6 +276,7 @@ export function OrgAnalyticsClient() {
 					from: fromStr,
 					to: toStr,
 					groupBy,
+					modelView,
 					timezone: displayTimeZone,
 					...timeseriesControls.query,
 					mode: usageMode,
@@ -318,7 +342,7 @@ export function OrgAnalyticsClient() {
 		{ cost: 0, requestCount: 0, totalTokens: 0 },
 	);
 
-	const copy = COPY[groupBy];
+	const copy = COPY[modelView === "mapping" ? "mapping" : groupBy];
 
 	return (
 		<div className="flex flex-col">
@@ -340,6 +364,7 @@ export function OrgAnalyticsClient() {
 								path="org/analytics"
 							/>
 							<UsageModeSelector />
+							{groupBy === "model" && <ModelViewSelector />}
 						</div>
 					)}
 				</div>
@@ -407,6 +432,7 @@ export function OrgAnalyticsClient() {
 							}}
 							controls={timeseriesControls}
 							groupBy={groupBy}
+							modelLabel={modelView === "mapping" ? "Model Mapping" : "Model"}
 							timeZone={displayTimeZone}
 							mode={usageMode}
 							lineStyle={chartStyle !== "bar"}

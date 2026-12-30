@@ -14,7 +14,7 @@ import {
 import { useUsageMode } from "@/components/shared/usage-mode-selector";
 import {
 	toApiGroupBy,
-	toCanonicalModelBreakdown,
+	mergeModelBreakdown,
 	type ModelUsageGroupBy,
 } from "@/components/usage/group-by";
 import { PromptCacheRatePanel } from "@/components/usage/prompt-cache-rate-panel";
@@ -88,7 +88,7 @@ function pickBreakdown(
 			return day.modelBreakdown;
 		case "model":
 		default:
-			return toCanonicalModelBreakdown(day.modelBreakdown);
+			return mergeModelBreakdown(day.modelBreakdown, "canonical");
 	}
 }
 
@@ -110,23 +110,34 @@ const DIMENSION_LABELS: Record<
 	user: { noun: "user", entity: "User", cardTitle: "User Usage Overview" },
 };
 
-// Helper function to get all unique series (model, api key or member ids) from the data
+function metricValue(item: BreakdownItem, field: BreakdownField): number {
+	switch (field) {
+		case "cost":
+			return item.cost;
+		case "tokens":
+			return item.totalTokens;
+		default:
+			return item.requestCount;
+	}
+}
+
+// Every series (model, api key or member id), largest first, so the collapsed
+// legend names the ones that matter.
 function getUniqueSeries(
 	data: BreakdownSource[],
 	groupBy: ModelUsageGroupBy,
+	field: BreakdownField,
 ): string[] {
-	if (!data || data.length === 0) {
-		return [];
+	const totals = new Map<string, number>();
+	for (const day of data) {
+		for (const item of pickBreakdown(day, groupBy)) {
+			totals.set(
+				item.id,
+				(totals.get(item.id) ?? 0) + metricValue(item, field),
+			);
+		}
 	}
-
-	const all = new Set<string>();
-	data.forEach((day) => {
-		pickBreakdown(day, groupBy).forEach((item) => {
-			all.add(item.id);
-		});
-	});
-
-	return Array.from(all);
+	return [...totals].sort((a, b) => b[1] - a[1]).map(([id]) => id);
 }
 
 // Helper function to generate colors for each series
@@ -509,18 +520,7 @@ export function ActivityChart({
 
 			// Add each series' selected metric as a separate property for stacking
 			pickBreakdown(dayData, groupBy).forEach((item) => {
-				switch (breakdownField) {
-					case "cost":
-						result[item.id] = item.cost;
-						break;
-					case "tokens":
-						result[item.id] = item.totalTokens;
-						break;
-					case "requests":
-					default:
-						result[item.id] = item.requestCount;
-						break;
-				}
+				result[item.id] = metricValue(item, breakdownField);
 			});
 
 			return result;
@@ -541,7 +541,7 @@ export function ActivityChart({
 		};
 	});
 
-	const uniqueSeries = getUniqueSeries(data.activity, groupBy);
+	const uniqueSeries = getUniqueSeries(data.activity, groupBy, breakdownField);
 	const visibleSeries = showAllModels ? uniqueSeries : uniqueSeries.slice(0, 7);
 
 	// Models are keyed by their own id, so only the labelled dimensions need a

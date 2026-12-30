@@ -1,13 +1,13 @@
-import { canonicalUsedModelId } from "@llmgateway/models";
+import { modelViewKey } from "@llmgateway/shared/model-view";
 
 import type { ActivityModelUsage } from "@/types/activity";
+import type { ModelView } from "@llmgateway/shared/model-view";
 
 export type GroupBy = "model" | "apiKey" | "user";
 
 /**
- * Model Usage page dimensions. `model` folds every provider mapping into its
- * canonical model ("aws-bedrock/claude-5" and "anthropic/claude-5" ->
- * "claude-5"); `mapping` keeps each provider mapping as its own series.
+ * Dimensions a Model Usage chart renders: `mapping` is `model` with the shared
+ * model view set to mappings.
  */
 export type ModelUsageGroupBy = GroupBy | "mapping";
 
@@ -15,10 +15,12 @@ export function parseGroupBy(value: string | null): GroupBy {
 	return value === "apiKey" || value === "user" ? value : "model";
 }
 
-export function parseModelUsageGroupBy(
-	value: string | null,
+/** The chart dimension for a page grouping under the shared model view. */
+export function withModelView(
+	groupBy: GroupBy,
+	view: ModelView,
 ): ModelUsageGroupBy {
-	return value === "mapping" ? value : parseGroupBy(value);
+	return groupBy === "model" && view === "mapping" ? "mapping" : groupBy;
 }
 
 /** Whether the dimension is one of the model views (canonical or mapping). */
@@ -58,15 +60,19 @@ export function shouldStripApiKeyId(
 }
 
 /**
- * Merges per-mapping rows into one row per canonical model, keeping the first
- * appearance order. The `provider` of a merged row is that of its first mapping.
+ * Merges breakdown rows (any number of buckets) into one row per model of the
+ * view, keeping the first appearance order. A canonical row served by several
+ * providers lists them all.
  */
-export function toCanonicalModelBreakdown(
+export function mergeModelBreakdown(
 	rows: ActivityModelUsage[],
+	view: ModelView,
 ): ActivityModelUsage[] {
 	const byId = new Map<string, ActivityModelUsage>();
+	const providers = new Map<string, Set<string>>();
 	for (const row of rows) {
-		const id = row.id === "unknown" ? row.id : canonicalUsedModelId(row.id);
+		const id = modelViewKey(row.id, row.provider, view);
+		providers.set(id, (providers.get(id) ?? new Set()).add(row.provider));
 		const existing = byId.get(id);
 		if (!existing) {
 			byId.set(id, { ...row, id });
@@ -88,5 +94,8 @@ export function toCanonicalModelBreakdown(
 		existing.creditsCost += row.creditsCost;
 		existing.apiKeysCost += row.apiKeysCost;
 	}
-	return Array.from(byId.values());
+	return Array.from(byId.values(), (row) => ({
+		...row,
+		provider: [...providers.get(row.id)!].sort().join(", "),
+	}));
 }

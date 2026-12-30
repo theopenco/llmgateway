@@ -33,6 +33,7 @@ import {
 	formatBucketLabelWithZone,
 	useDisplayTimeZone,
 } from "@llmgateway/shared";
+import { useModelView } from "@llmgateway/shared/model-view-client";
 import {
 	formatCompactNumber,
 	formatNumber,
@@ -45,7 +46,6 @@ import {
 	seriesColors,
 	type ActivityRow,
 	type ChartMetric,
-	type ModelView,
 } from "./chart-helpers";
 
 import type { ChartConfig } from "@/lib/components/chart";
@@ -56,27 +56,20 @@ const metricTabs: { key: ChartMetric; label: string }[] = [
 	{ key: "totalTokens", label: "Tokens" },
 ];
 
-const modelViewTabs: { key: ModelView; label: string }[] = [
-	{ key: "mapping", label: "Mappings" },
-	{ key: "canonical", label: "Canonical" },
-];
-
 interface CostByModelOverTimeCardProps {
 	activity: ActivityRow[];
 	loading?: boolean;
-	title?: string;
 	description?: string;
 }
 
 export function CostByModelOverTimeCard({
 	activity,
 	loading = false,
-	title = "Cost by Model Over Time",
-	description = "Compare the top 10 models over the selected window",
+	description = "Compare the top 10 over the selected window",
 }: CostByModelOverTimeCardProps) {
 	const { style } = useChartStyle();
 	const [activeMetric, setActiveMetric] = useState<ChartMetric>("cost");
-	const [modelView, setModelView] = useState<ModelView>("mapping");
+	const { view: modelView } = useModelView();
 	const { timeZone: displayTimeZone } = useDisplayTimeZone();
 
 	const series = useMemo(
@@ -130,7 +123,11 @@ export function CostByModelOverTimeCard({
 		<Card>
 			<CardHeader className="space-y-4 pb-2">
 				<div>
-					<CardTitle className="text-base">{title}</CardTitle>
+					<CardTitle className="text-base">
+						{modelView === "mapping"
+							? "Cost by Model Mapping Over Time"
+							: "Cost by Model Over Time"}
+					</CardTitle>
 					<CardDescription>{description}</CardDescription>
 				</div>
 				<div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
@@ -152,23 +149,6 @@ export function CostByModelOverTimeCard({
 						))}
 					</div>
 					<ChartStyleSelector />
-					<div className="flex items-center gap-1 rounded-md border border-border/60 bg-background p-0.5">
-						{modelViewTabs.map((tab) => (
-							<button
-								key={tab.key}
-								type="button"
-								className={cn(
-									"rounded-sm px-2.5 py-1 text-xs font-medium transition-colors",
-									modelView === tab.key
-										? "bg-primary text-primary-foreground"
-										: "text-muted-foreground hover:text-foreground",
-								)}
-								onClick={() => setModelView(tab.key)}
-							>
-								{tab.label}
-							</button>
-						))}
-					</div>
 				</div>
 			</CardHeader>
 			<CardContent className="px-2 pb-4 sm:px-6">

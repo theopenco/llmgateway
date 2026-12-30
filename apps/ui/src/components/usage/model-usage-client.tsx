@@ -22,29 +22,27 @@ import {
 import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
+import {
+	ModelViewSelector,
+	useModelView,
+} from "@llmgateway/shared/model-view-client";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import {
 	isModelGroupBy,
-	parseModelUsageGroupBy,
+	parseGroupBy,
 	resolveGroupBy,
 	shouldStripApiKeyId,
-	type ModelUsageGroupBy,
+	withModelView,
+	type GroupBy,
 } from "./group-by";
 
 interface ModelUsageClientProps {
 	projectId: string;
 }
 
-const GROUP_BY_LABELS: Record<
-	ModelUsageGroupBy,
-	{ option: string; heading: string }
-> = {
+const GROUP_BY_LABELS: Record<GroupBy, { option: string; heading: string }> = {
 	model: { option: "Breakdown by model", heading: "Usage by model" },
-	mapping: {
-		option: "Breakdown by mapping",
-		heading: "Usage by model mapping",
-	},
 	apiKey: { option: "Breakdown by API key", heading: "Usage by API key" },
 	user: { option: "Breakdown by user", heading: "Usage by user" },
 };
@@ -89,9 +87,11 @@ export function ModelUsageClient({ projectId }: ModelUsageClientProps) {
 
 	// Get groupBy, apiKeyId and timeRange from URL.
 	const groupBy = resolveGroupBy(
-		parseModelUsageGroupBy(searchParams.get("groupBy")),
+		parseGroupBy(searchParams.get("groupBy")),
 		canGroupByUser,
 	);
+	const { view: modelView, setView: setModelView } = useModelView();
+	const chartGroupBy = withModelView(groupBy, modelView);
 	const apiKeyId = searchParams.get("apiKeyId") ?? undefined;
 	const timeRange = (searchParams.get("timeRange") as TimeRangeValue) || "24h";
 
@@ -117,7 +117,7 @@ export function ModelUsageClient({ projectId }: ModelUsageClientProps) {
 		router.push(`${buildUrl("model-usage")}?${params.toString()}`);
 	};
 
-	const updateGroupBy = (newGroupBy: ModelUsageGroupBy) => {
+	const updateGroupBy = (newGroupBy: GroupBy) => {
 		const params = new URLSearchParams(searchParams);
 		if (newGroupBy === "model") {
 			params.delete("groupBy");
@@ -134,6 +134,17 @@ export function ModelUsageClient({ projectId }: ModelUsageClientProps) {
 	const apiKeyFilterDisabled = !isModelGroupBy(groupBy);
 	const effectiveApiKeyId = apiKeyFilterDisabled ? undefined : apiKeyId;
 
+	// Links from before the shared switch asked for mappings with groupBy.
+	useEffect(() => {
+		if (searchParams.get("groupBy") !== "mapping") {
+			return;
+		}
+		setModelView("mapping");
+		const params = new URLSearchParams(searchParams);
+		params.delete("groupBy");
+		router.replace(`${buildUrl("model-usage")}?${params.toString()}`);
+	}, [searchParams, router, buildUrl, setModelView]);
+
 	// Normalize stale URLs: a non-model groupBy should never coexist with apiKeyId.
 	useEffect(() => {
 		if (!shouldStripApiKeyId(groupBy, searchParams.has("apiKeyId"))) {
@@ -149,12 +160,14 @@ export function ModelUsageClient({ projectId }: ModelUsageClientProps) {
 			<div className="flex-1 space-y-4 p-4 pt-6 md:p-8">
 				<div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
 					<h2 className="text-3xl font-bold tracking-tight">
-						{GROUP_BY_LABELS[groupBy].heading}
+						{chartGroupBy === "mapping"
+							? "Usage by model mapping"
+							: GROUP_BY_LABELS[groupBy].heading}
 					</h2>
 					<div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
 						<Select
 							value={groupBy}
-							onValueChange={(v) => updateGroupBy(v as ModelUsageGroupBy)}
+							onValueChange={(v) => updateGroupBy(v as GroupBy)}
 						>
 							<SelectTrigger size="sm" className="w-full sm:w-[220px]">
 								<SelectValue placeholder="Group by" />
@@ -162,9 +175,6 @@ export function ModelUsageClient({ projectId }: ModelUsageClientProps) {
 							<SelectContent>
 								<SelectItem value="model">
 									{GROUP_BY_LABELS.model.option}
-								</SelectItem>
-								<SelectItem value="mapping">
-									{GROUP_BY_LABELS.mapping.option}
 								</SelectItem>
 								<SelectItem value="apiKey">
 									{GROUP_BY_LABELS.apiKey.option}
@@ -197,13 +207,14 @@ export function ModelUsageClient({ projectId }: ModelUsageClientProps) {
 						</Select>
 						<TimeRangePicker value={timeRange} onChange={updateTimeRange} />
 						<UsageModeSelector />
+						{groupBy === "model" && <ModelViewSelector />}
 					</div>
 				</div>
 				<div className="space-y-4">
 					<ActivityChart
 						apiKeyId={effectiveApiKeyId}
 						timeRange={timeRange}
-						groupBy={groupBy}
+						groupBy={chartGroupBy}
 					/>
 				</div>
 			</div>
