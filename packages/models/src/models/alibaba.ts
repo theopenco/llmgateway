@@ -3475,7 +3475,7 @@ export const alibabaModels = [
 				},
 				perImagePriceByPixels: [
 					{ upToPixels: 2250000, price: "0.012" },
-					{ upToPixels: 6553600, price: "0.024" },
+					{ upToPixels: 4200000, price: "0.024" },
 				],
 				perInputImagePrice: "0.008",
 				contextSize: 4500,

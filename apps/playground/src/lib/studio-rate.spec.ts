@@ -41,7 +41,7 @@ describe("image rate preview", () => {
 			perImagePrice: { "1K": "0.012", "2K": "0.024", default: "0.024" },
 			perImagePriceByPixels: [
 				{ upToPixels: 2250000, price: "0.012" },
-				{ upToPixels: 6553600, price: "0.024" },
+				{ upToPixels: 4200000, price: "0.024" },
 			],
 		} as unknown as ApiModelProviderMapping;
 		expect(estimateImageCost(byArea, size)?.base).toBe(expected);
