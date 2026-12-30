@@ -67,8 +67,7 @@ function extractJsonFromMixedContent(
 	const MAX_START_POSITIONS = 50;
 	let attempts = 0;
 	let triedRoot = false;
-	// Scan each quote style at most once per character. An unmatched prose
-	// apostrophe must not hide a later double-quoted label.
+	// Keep lookahead linear and independent for each quote style.
 	const scannedUntil: Record<string, number> = { "'": 0, '"': 0 };
 	for (let i = 0; i < content.length && attempts < MAX_START_POSITIONS; i++) {
 		// Even a prose wrapper can have a quoted label that looks like JSON.
@@ -78,9 +77,9 @@ function extractJsonFromMixedContent(
 			if (end === -1) {
 				scannedUntil[quote] = content.length;
 			} else {
-				// Quotes inside a closed string cannot start another label.
-				scannedUntil["'"] = Math.max(scannedUntil["'"], end);
-				scannedUntil['"'] = Math.max(scannedUntil['"'], end);
+				// Only a following colon confirms a label. Otherwise the last
+				// quote may itself open one, and the other quote style is unrelated.
+				scannedUntil[quote] = end - 1;
 				let after = end;
 				while (after < content.length && WHITESPACE.test(content[after])) {
 					after++;
