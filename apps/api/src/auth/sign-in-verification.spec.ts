@@ -466,10 +466,9 @@ describe("sign-up while verification is required", () => {
 		);
 		expect(response.status).toBe(200);
 		await vi.waitFor(() =>
-			expect(error).toHaveBeenCalledWith(
-				"Failed to send verification email",
-				expect.any(Error),
-			),
+			expect(error).toHaveBeenCalledWith("Verification email not sent", {
+				flow: "sign-up",
+			}),
 		);
 		error.mockRestore();
 	});
@@ -529,20 +528,27 @@ describe("own-domain sign-up", () => {
 		expect(await sessionCount(staffUser!.id)).toBe(0);
 
 		// A request the endpoint rejects is rejected alike for both.
-		const tooShort = async (email: string) => {
+		const attempt = async (email: string, extra: object) => {
 			const response = await post(
 				"/auth/sign-up/email",
-				{ email, password: "short", name: "Someone" },
+				{ email, password, name: "Someone", ...extra },
 				freshIp(),
 			);
 			return { ...answerShape(response), body: await response.json() };
 		};
-		const refusedShort = await tooShort(
-			`outsider-2-${run}@reserved-domain.test`,
-		);
-		expect(refusedShort.status).toBe(400);
-		// `staff` is allowlisted, so this compares refused with allowed.
-		expect(refusedShort).toEqual(await tooShort(staff));
+		for (const rejected of [
+			{ password: "short" },
+			// A field of the account that no request may set.
+			{ newsletterRequestedFor: "somebody@example.com" },
+		]) {
+			const refusedAttempt = await attempt(
+				`outsider-2-${run}@reserved-domain.test`,
+				rejected,
+			);
+			expect(refusedAttempt.status).toBe(400);
+			// `staff` is allowlisted, so this compares refused with allowed.
+			expect(refusedAttempt).toEqual(await attempt(staff, rejected));
+		}
 	});
 
 	test("is off by default, else the cookie domain or the configured list", async () => {

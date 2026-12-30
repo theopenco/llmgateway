@@ -1,0 +1,435 @@
+/// How many tokens a model reads texts as, as far as that is known: with the tokens of [[gateway.tokens]], and for models
+/// whose tokenizer nobody has published the least that public ones find. Mirrors `count-prompt-tokens.ts` and its worker.
+namespace gateway.prompt_count
+
+/// What a model cuts text with.
+@derive(Copy, Eq)
+pub enum Tokenizer {
+    /// The one that counts here.
+    Published,
+    /// One that needs more tokens in most languages.
+    Dense,
+    Other,
+}
+
+/// Which models have which, from the catalogue.
+pub struct Tokenizers {
+    /// How the names begin, if no digit follows.
+    pub published: Vec<str> = [],
+    pub dense: Vec<str> = [],
+}
+
+pub fn Tokenizers.of(all: Tokenizers, model: str) -> Tokenizer {
+    let name: [u8] = model
+    for start in all.published { if model.starts_with(start) && (name.len() == start.len() || name[start.len()] < '0' || name[start.len()] > '9') { return .Published } }
+    if all.dense.contains(model) { .Dense } else { .Other }
+}
+
+@derive(Copy, Eq)
+pub struct Count {
+    /// To price a prompt: a canceled request must not cost more than one that was not.
+    pub least: u64 = 0,
+    /// To tell whether it can reach the least a provider keeps.
+    pub most: u64 = 0,
+}
+
+/// Texts that are counted together, and their UTF-16 units.
+pub struct Group {
+    texts: Vec<Text> = [],
+    pub units: u64 = 0,
+}
+
+/// Halves that belong together are one character in it, the others stand-ins.
+priv struct Text {
+    text: str,
+    units: u64,
+    has_halves: bool,
+}
+
+/// The counts did not come in time.
+pub struct Late {}
+
+/// All counts of a request together.
+priv const WAIT_NS: u64 = 10_000_000_000
+/// More requests than these are not counted at a time.
+priv const MOST_AT_ONCE: u64 = 8
+/// Units that are counted at once, few enough for a text without spaces.
+priv const PIECE: u64 = 512
+/// Bytes that are passed at once on the way to the next piece.
+priv const STRIDE: u64 = 8192
+/// A longer prompt is counted in pieces that are spread over it.
+priv const MOST_COUNTED: u64 = 262_144
+/// What these say of the rest may be too high by so much, or by so many standard deviations, but not without limit: somebody
+/// could make a prompt cheap that way.
+priv const MARGIN: f64 = 0.1
+priv const DEVIATIONS: f64 = 4.0
+priv const MOST_MARGIN: f64 = 0.5
+/// English has five units for a token, other languages have fewer.
+priv const UNITS_PER_TOKEN: u64 = 6
+/// Of the count here, for what a provider adds around text.
+priv const MOST_RATIO: f64 = 1.5
+/// For other tokenizers too.
+priv const MOST_RATIO_OTHERS: f64 = 2.0
+/// What the lowest public tokenizer finds: in ASCII, with accents or in other alphabets, and in Asian scripts or emoji.
+priv const PLAIN: f64 = 0.85
+priv const ACCENTED: f64 = 0.75
+priv const ASIAN: f64 = 0.6
+/// Some tokenizers have one token for a run of a character that is so long.
+priv const RUN: u64 = 16
+
+pub fn Group.add(mut g: Group, move text: str) {
+    if text.is_empty() { return }
+    let has_halves = gateway.halves.has_stand_ins(text)
+    let own: str = if has_halves { text_of(gateway.prompt_usage.units_of(text), true).into_str_lossy() } else { text }
+    let units = if has_halves { gateway.halves.len(own) } else { gateway.js.utf16_len(own) }
+    g.units += units
+    g.texts.push(Text { text: own, units, has_halves })
+}
+
+/// What the threads of the process count with.
+pub struct Counter {
+    /// Read when the first text is counted.
+    table: std.sync.Mutex<Option<std.sync.Shared<gateway.tokens.Table>>>,
+    /// The requests that are being counted.
+    running: std.sync.Atomic<u64>,
+}
+
+pub fn Counter.new() -> Counter { Counter { table: std.sync.Mutex.new<Option<std.sync.Shared<gateway.tokens.Table>>>(.None), running: std.sync.Atomic.new<u64>(0) } }
+
+pub fn Counter.close(move c: Counter) {
+    let Counter { table, .. } = move c
+    if std.sync.Mutex.into_inner(move table) is .Some(held) { held.release() }
+}
+
+/// Whether one more request may be counted. [[Counter.leave]] follows in any case.
+pub fn Counter.enter(c: Counter) -> bool { c.running.fetch_add(1, .AcqRel) < MOST_AT_ONCE }
+
+pub fn Counter.leave(c: Counter) { let _ = c.running.fetch_sub(1, .AcqRel) }
+
+/// The table, for whoever releases it. `.None` when the file cannot be read, the next one tries again.
+pub fn Counter.shared(c: Counter, path: str) -> Option<std.sync.Shared<gateway.tokens.Table>> needs { std.sys.Fs } {
+    c.table.with { mut held =>
+        if held is .None && gateway.tokens.load(path) is .Some(table) {
+            let before = std.mem.replace(mut held, .Some(std.sync.Shared.new<gateway.tokens.Table>(table)))
+            if move before is .Some(old) { old.release() }
+        }
+        if held is .Some(table) { .Some(table.share()) } else { .None }
+    }
+}
+
+/// Counts each group on a thread of the desk, or guesses all of them when that is not possible.
+pub fn run(d: gateway.desk.Desk, groups: Vec<Group>, tokenizer: Tokenizer) -> Vec<Count> needs { gateway.desk.Host } {
+    if groups.all({ group => group.units == 0 }) { return guessed(groups) }
+    let until_ns = gateway.desk.now_ns(d) + WAIT_NS
+    let why = "Too many prompts to count"
+    let counts: Option<Vec<Count>> = .None
+    if d.world.counter.enter() {
+        if d.world.counter.shared(gateway.tokens.path_beside(d.cfg.catalogue_path)) is .Some(table) {
+            why = "Counting tokens timed out"
+            counts = std.sync.Shared.with(table) { t => (try count(t, groups, tokenizer, until_ns)).ok() }
+            table.release()
+        } else {
+            why = "The file with the tokens cannot be read"
+        }
+    }
+    d.world.counter.leave()
+    if counts is .Some(found) { return found }
+    gateway.desk.tell(d, gateway.journal.warn("Failed to count a prompt's tokens").cause(why))
+    guessed(groups)
+}
+
+/// Counts each group.
+pub fn count(table: gateway.tokens.Table, groups: Vec<Group>, tokenizer: Tokenizer, until_ns: u64) -> Vec<Count> needs { std.sys.Clock } fails { Late } {
+    let counts: Vec<Count> = []
+    for group in groups { counts.push(if group.units == 0 { Count {} } else { count_group(table, group, tokenizer, until_ns)? }) }
+    counts
+}
+
+/// The counts when there are none. They are for all groups alike, since their differences are priced.
+pub fn guessed(groups: Vec<Group>) -> Vec<Count> {
+    let counts: Vec<Count> = []
+    for group in groups { counts.push(Count { least: group.units / UNITS_PER_TOKEN, most: group.units }) }
+    counts
+}
+
+priv fn count_group(table: gateway.tokens.Table, group: Group, tokenizer: Tokenizer, until_ns: u64) -> Count needs { std.sys.Clock } fails { Late } {
+    let is_sampled = group.units > MOST_COUNTED
+    let tally = Tally { tokenizer, until_ns }
+    if is_sampled { sample(table, group, mut tally)? } else { for text in group.texts { cut(table, text, mut tally)? } }
+    let units = tally.units.to_f64()
+    let per_counted = group.units.to_f64() / units
+    let ratio = if tokenizer is .Published { MOST_RATIO } else { MOST_RATIO_OTHERS }
+    let most = (tally.all.to_f64() * per_counted * ratio).ceil().to_u64()
+    // Adding fractions can end just below a whole number.
+    if !is_sampled { return Count { least: (tally.least + 0.000001).floor().to_u64(), most } }
+    let margin = tally.least * MARGIN
+    let spread = tally.deviation() * DEVIATIONS
+    if spread > margin { margin = spread }
+    if margin > tally.least * MOST_MARGIN { margin = tally.least * MOST_MARGIN }
+    Count { least: ((tally.least - margin) * per_counted).floor().to_u64(), most }
+}
+
+// ---------------------------------------------------------------------------
+// Pieces
+// ---------------------------------------------------------------------------
+
+/// A place in a text: a byte, and the UTF-16 units before it.
+@derive(Copy)
+priv struct Place {
+    byte: u64 = 0,
+    unit: u64 = 0,
+}
+
+/// The first place from `from` on with `unit` units before it, behind a character that would be cut in two.
+priv fn Text.seek(s: Text, from: Place, unit: u64) -> Place {
+    // Every byte is a unit.
+    if s.units == s.text.len() { return Place { byte: unit, unit } }
+    let bytes: [u8] = s.text
+    let at = from.byte
+    let units = from.unit
+    if !s.has_halves {
+        for step in [STRIDE, PIECE] {
+            while at + step <= bytes.len() && units + step / 3 <= unit {
+                let more = gateway.js.utf16_len(bytes[at..(at + step)])
+                if units + more > unit { break }
+                units += more
+                at += step
+            }
+        }
+        while at < bytes.len() && bytes[at] & 0xc0 == 0x80 { at += 1 }
+    }
+    while units < unit && at < bytes.len() {
+        let c = bytes[at]
+        let width: u64 = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+        units += if width == 4 && !(s.has_halves && is_half(bytes, at)) { 2 } else { 1 }
+        at += width
+    }
+    Place { byte: std.num.min(at, bytes.len()), unit: units }
+}
+
+priv fn is_half(bytes: [u8], at: u64) -> bool { gateway.halves.meant_by(gateway.tokens.char_at(bytes, at).0) is .Some(_) }
+
+/// Counts all of a text in pieces that end in front of a space where there is one.
+priv fn cut(table: gateway.tokens.Table, s: Text, mut tally: Tally) needs { std.sys.Clock } fails { Late } {
+    let bytes: [u8] = s.text
+    let start = Place {}
+    while start.byte < bytes.len() {
+        let end = s.seek(start, std.num.min(s.units, start.unit + PIECE))
+        // A token that is cut in two is up to two more than it was.
+        let extra: u64 = 0
+        if end.byte < bytes.len() {
+            extra = 2
+            // Behind a character of two units the space is no longer in the piece.
+            let at = if end.unit > start.unit + PIECE { end.byte - 1 } else { end.byte }
+            while at > start.byte {
+                if bytes[at] == ' ' && !ends_in_space(bytes[start.byte..at]) {
+                    end = Place { byte: at, unit: start.unit + gateway.halves.len(bytes[start.byte..at]) }
+                    extra = 0
+                    break
+                }
+                at -= 1
+            }
+        }
+        tally.add(table, bytes[start.byte..end.byte], end.unit - start.unit, extra, s.has_halves)?
+        start = end
+    }
+}
+
+/// `/\s$/` as JavaScript has it.
+priv fn ends_in_space(text: [u8]) -> bool {
+    let at = text.len() - 1
+    if text[at] < 128 { return text[at] == ' ' || (text[at] >= 9 && text[at] <= 13) }
+    while at > 0 && text[at] & 0xc0 == 0x80 { at -= 1 }
+    let code = gateway.tokens.char_at(text, at).0
+    code == 0xfeff || (code != 0x85 && std.text.Char.check(code) is .Some(c) && std.text.is_whitespace(c))
+}
+
+/// Between 0 and 1, evenly spread but in no rhythm that a text could have too.
+priv fn spread(index: u64) -> f64 {
+    let x = index.to_f64() * 0.618034
+    x - x.floor()
+}
+
+/// Counts samples of one length, spread over all texts as if they were one: where a short text ends, a sample goes on in the
+/// next, or long ones would count for more.
+priv fn sample(table: gateway.tokens.Table, group: Group, mut tally: Tally) needs { std.sys.Clock } fails { Late } {
+    let gap = (group.units - MOST_COUNTED).to_f64() * (PIECE.to_f64() / MOST_COUNTED.to_f64())
+    let sample_start = (gap * 2.0 * spread(1) / 2.0).floor().to_u64()
+    let text_start: u64 = 0
+    for s in group.texts {
+        let bytes: [u8] = s.text
+        let text_end = text_start + s.units
+        let place = Place {}
+        while sample_start < text_end {
+            let sample_end = sample_start + PIECE
+            let start = s.seek(place, sample_start.saturating_sub(text_start))
+            let end = s.seek(start, std.num.min(s.units, sample_end - text_start))
+            // Both ends can be inside a token.
+            let extra: u64 = (if start.unit > 0 { 1u64 } else { 0u64 }) + (if end.unit < s.units { 2u64 } else { 0u64 })
+            tally.add(table, bytes[start.byte..end.byte], end.unit - start.unit, extra, s.has_halves)?
+            place = end
+            if sample_end > text_end { break }
+            tally.samples.push(tally.leasts.len())
+            sample_start = sample_end + (gap * 2.0 * spread(tally.samples.len() + 1)).floor().to_u64()
+        }
+        text_start = text_end
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Counting
+// ---------------------------------------------------------------------------
+
+/// What the pieces so far come to.
+priv struct Tally {
+    tokenizer: Tokenizer,
+    until_ns: u64,
+    /// What the model reads them as at least, and what is counted here.
+    least: f64 = 0.0,
+    all: u64 = 0,
+    units: u64 = 0,
+    /// The least of each piece and its units, and how many pieces there are at the end of each sample.
+    leasts: Vec<f64> = [],
+    lengths: Vec<u64> = [],
+    samples: Vec<u64> = [],
+    work: gateway.tokens.Work = gateway.tokens.Work.new(),
+}
+
+/// `extra`: the tokens the piece has too many because it begins or ends in a word.
+priv fn Tally.add(mut t: Tally, table: gateway.tokens.Table, piece: [u8], units: u64, extra: u64, has_halves: bool) needs { std.sys.Clock } fails { Late } {
+    if std.sys.Clock.now() >= t.until_ns { fail Late {} }
+    let text = std.bytes.Bytes.new()
+    if has_halves {
+        text.push_bytes(piece)
+        gateway.halves.join(mut text)
+    }
+    let counted = tokens_in(table, if has_halves { text.view_of() } else { piece }, mut t.work)
+    let least = if t.tokenizer is .Published { counted.to_f64() } else { least_of(table, piece, counted, t.tokenizer is .Dense, has_halves, mut t.work) }
+    least -= extra.to_f64()
+    if least < 0.0 { least = 0.0 }
+    t.all += counted
+    t.least += least
+    t.units += units
+    t.leasts.push(least)
+    t.lengths.push(units)
+}
+
+priv fn tokens_in(table: gateway.tokens.Table, text: [u8], mut work: gateway.tokens.Work) -> u64 {
+    table.encode(text, mut work)
+    work.tokens.len()
+}
+
+/// The standard deviation of `least`, were the samples picked by chance.
+priv fn Tally.deviation(t: Tally) -> f64 {
+    let per_unit = t.least / t.units.to_f64()
+    let squares: f64 = 0.0
+    let piece: u64 = 0
+    for end in t.samples {
+        let difference: f64 = 0.0
+        while piece < end {
+            difference += t.leasts[piece] - t.lengths[piece].to_f64() * per_unit
+            piece += 1
+        }
+        squares += difference * difference
+    }
+    squares.sqrt()
+}
+
+/// What a model with another tokenizer reads a piece as at least, of which `counted` tokens are counted here.
+priv fn least_of(table: gateway.tokens.Table, piece: [u8], counted: u64, is_dense: bool, has_halves: bool, mut work: gateway.tokens.Work) -> f64 {
+    // Some tokenizers do this first, so that an accent is no token.
+    let text: Option<std.bytes.Bytes> = if has_halves { .Some(text_of(squeezed_units(gateway.prompt_usage.units_of(piece)), false)) } else { squeezed(piece) }
+    let is_composed = if text is .Some(own) { table.is_composed(own) } else { table.is_composed(piece) }
+    if !is_composed { text = .Some(if text is .Some(own) { table.forms.composed(own) } else { table.forms.composed(piece) }) }
+    let all = if text is .Some(own) { tokens_in(table, own, mut work) } else { counted }
+    if is_dense { return all.to_f64() * PLAIN }
+    if text is .Some(own) { lowest_of(table, own, all, mut work) } else { lowest_of(table, piece, all, mut work) }
+}
+
+/// The same for a text of `all` tokens, by the scripts in it.
+priv fn lowest_of(table: gateway.tokens.Table, text: [u8], all: u64, mut work: gateway.tokens.Work) -> f64 {
+    if std.bytes.is_ascii(text) { return all.to_f64() * PLAIN }
+    let (asian_text, has_accents) = scripts_in(text)
+    let asian = tokens_in(table, asian_text, mut work)
+    all.saturating_sub(asian).to_f64() * (if has_accents { ACCENTED } else { PLAIN }) + asian.to_f64() * ASIAN
+}
+
+/// Everything in Asian scripts and emoji, `/ ?[\u0900-\u1dff\u2c00-\uffff]+/g`, and whether there is something of
+/// `/[\u00c0-\u08ff\u1e00-\u1fff]/`. A character of two units is in the first.
+priv fn scripts_in(text: [u8]) -> (std.bytes.Bytes, bool) {
+    let asian = std.bytes.Bytes.new()
+    let has_accents = false
+    let was_asian = false
+    let at: u64 = 0
+    while at < text.len() {
+        let (code, width) = gateway.tokens.char_at(text, at)
+        let is_asian = (code >= 0x900 && code <= 0x1dff) || code >= 0x2c00
+        if is_asian {
+            if !was_asian && at > 0 && text[at - 1] == ' ' { asian.push_byte(' ') }
+            asian.push_bytes(text[at..(at + width)])
+        }
+        has_accents = has_accents || (code >= 0xc0 && code <= 0x8ff) || (code >= 0x1e00 && code <= 0x1fff)
+        was_asian = is_asian
+        at += width
+    }
+    (asian, has_accents)
+}
+
+/// `replace(/([^])\1{15,}/g, "$1")`, if that changes something. A character of two units is never the same unit twice.
+priv fn squeezed(text: [u8]) -> Option<std.bytes.Bytes> {
+    let out: Option<std.bytes.Bytes> = .None
+    let kept: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let width = gateway.tokens.char_at(text, at).1
+        let end = at + width
+        if width < 4 { while end + width <= text.len() && std.bytes.eq(text[end..(end + width)], text[at..(at + width)]) { end += width } }
+        if end - at >= RUN * width {
+            let more = std.mem.replace(mut out, .None) ?? std.bytes.Bytes.with_capacity(text.len())
+            more.push_bytes(text[kept..(at + width)])
+            out = .Some(move more)
+            kept = end
+        }
+        at = end
+    }
+    let .Some(rest) = move out else { return .None }
+    rest.push_bytes(text[kept..])
+    .Some(rest)
+}
+
+/// The same for a text with halves.
+priv fn squeezed_units(units: Vec<u16>) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(units.len())
+    let at: u64 = 0
+    while at < units.len() {
+        let end = at + 1
+        while end < units.len() && units[end] == units[at] { end += 1 }
+        for _ in 0..(if end - at >= RUN { 1 } else { end - at }) { out.push(units[at]) }
+        at = end
+    }
+    out
+}
+
+/// The text units make. Halves that are alone in it become stand-ins, or U+FFFD as in UTF-8.
+pub fn text_of(units: Vec<u16>, keeps_halves: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    let at: u64 = 0
+    while at < units.len() {
+        let code = units[at].to_u32()
+        at += 1
+        if code >= 0xd800 && code < 0xdc00 && at < units.len() && units[at] >= 0xdc00 && units[at] < 0xe000 {
+            let whole = 0x10000 + ((code - 0xd800) << 10) + (units[at].to_u32() - 0xdc00)
+            if keeps_halves && gateway.halves.meant_by(whole) is .Some(_) {
+                // It would look like the stand-in of a half.
+                let _ = out.push_scalar(gateway.halves.stand_in_for(code))
+                whole = gateway.halves.stand_in_for(units[at].to_u32())
+            }
+            code = whole
+            at += 1
+        } else if code >= 0xd800 && code < 0xe000 {
+            code = if keeps_halves { gateway.halves.stand_in_for(code) } else { 0xfffd }
+        }
+        let _ = out.push_scalar(code)
+    }
+    out
+}

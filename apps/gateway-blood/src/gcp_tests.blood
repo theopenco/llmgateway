@@ -1,0 +1,87 @@
+/// Checks gateway.gcp against testdata/endpoint-gcp.json, which the compiled TypeScript produced.
+namespace gateway.gcp_tests
+
+@derive(Copy)
+priv struct Broken {}
+
+priv fn text(node: std.json.DocNode, field: str) -> str fails { Broken } {
+    if node.get(field) is .Some(value) && value.as_str() is .Some(found) { return found }
+    fail Broken {}
+}
+
+priv fn whole(node: std.json.DocNode, field: str) -> i64 fails { Broken } {
+    if node.get(field) is .Some(value) && value.as_i64() is .Some(found) { return found }
+    fail Broken {}
+}
+
+priv fn list(node: std.json.DocNode, field: str) -> std.json.DocNode from { node } fails { Broken } {
+    if node.get(field) is .Some(value) && value.is_array() { return value }
+    fail Broken {}
+}
+
+/// The service account of a case. The file holds its key without the armour that scanners look for.
+priv fn account_json(case: std.json.DocNode) -> str fails { Broken } {
+    let kind = text(case, "kind")?
+    let pem = "-----BEGIN $kind-----\n${text(case, "der")?}\n-----END $kind-----\n"
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"client_email\":")
+    gateway.js.push_str(mut out, text(case, "email")?)
+    out.push_str(",\"private_key\":")
+    gateway.js.push_str(mut out, pem)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+test "signs what Node signs, for every size and form of key" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse_bytes(std.sys.Fs.read("testdata/endpoint-gcp.json")?)?
+        let cases = list(doc.root(), "tokens")?
+        assert cases.len() >= 5
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let account = gateway.gcp.parse_account(account_json(case)?)?
+            let now = whole(case, "now")?
+            assert gateway.gcp.token_request(account, now)? == text(case, "body")?
+            let key = gateway.gcp.cache_key(account, text(doc.root(), "secret")?)
+            assert key == text(case, "cacheKey")?
+            let token = gateway.gcp.parse_token(200, text(case, "answer")?, now)?
+            let stored = gateway.gcp.store_command(key, token, now)
+            assert stored[2] == text(case, "entry")?
+            assert stored[4] == "${whole(case, "ttl")?}"
+            let .Some(kept) = gateway.gcp.parse_entry(stored[2]) else { fail Broken {} }
+            assert kept.expires_at_ms == token.expires_at_ms && kept.token == token.token
+        }
+    }
+}
+
+test "says what TypeScript says when Google or the account refuses" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse_bytes(std.sys.Fs.read("testdata/endpoint-gcp.json")?)?
+        let cases = list(doc.root(), "refusals")?
+        assert cases.len() >= 5
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let answered = whole(case, "status")?.to_u16()
+            let answer = text(case, "answer")?
+            let found: str = try {
+                gateway.gcp.parse_token(answered, answer, 0)?
+                "none"
+            } catch {
+                gateway.gcp.Rejected { message, status } => "${status ?? 0} $message",
+            }
+            assert found == text(case, "wanted")?
+        }
+        for json in ["", "[]", "null", "{\"client_email\":\"a\"}", "{\"client_email\":\"\",\"private_key\":\"x\"}"] {
+            assert (try gateway.gcp.parse_account(json)) is .Err(_)
+        }
+        let bad = gateway.gcp.ServiceAccount { client_email: "a", private_key: "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----" }
+        assert (try gateway.gcp.token_request(bad, 0)) is .Err(_)
+    }
+}
+
+test "reads the project of a service account" {
+    assert (gateway.gcp.project_of("{\"project_id\":\"p-1\"}") ?? "") == "p-1"
+    for json in ["", "sk-key", "[]", "{}", "{\"project_id\":\"\"}", "{\"project_id\":4}"] {
+        assert gateway.gcp.project_of(json) is .None
+    }
+}

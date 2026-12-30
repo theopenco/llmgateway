@@ -121,6 +121,34 @@ describe("admin provider detail for airside carriers", () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = originalAdminEmails;
 	});
 
+	test("lists the carrier's audit reports without their content", async () => {
+		await db.insert(tables.providerAuditReport).values({
+			id: "airside-detail-report",
+			providerClaimId: CLAIM_ID,
+			kind: "iso27001",
+			fileName: "iso.pdf",
+			size: 4,
+			content: Buffer.from("%PDF"),
+			uploadedBy: "test-user-id",
+		});
+		const response = await app.request(`/admin/providers/${CARRIER_ID}`, {
+			headers: { Cookie: cookie },
+		});
+		const { airside } = (await response.json()) as {
+			airside: { settings: { auditReports: unknown[] } };
+		};
+		expect(airside.settings.auditReports).toEqual([
+			{
+				id: "airside-detail-report",
+				kind: "iso27001",
+				fileName: "iso.pdf",
+				size: 4,
+				uploadedAt: expect.any(String),
+				uploadedByEmail: "admin@example.com",
+			},
+		]);
+	});
+
 	test("exposes the carrier's routing settings alongside its mappings", async () => {
 		await db.insert(tables.providerRoutingSettings).values({
 			id: SETTINGS_ID,
@@ -529,7 +557,9 @@ describe("admin provider detail for airside carriers", () => {
 			expect(response.status).toBe(status);
 			if (status === 409) {
 				expect((await response.json()).message).toContain(
-					"must verify it first",
+					hosted
+						? "The person must verify it first; resetting the password does that too."
+						: "The operator must verify it first.",
 				);
 			}
 			expect(
@@ -539,6 +569,30 @@ describe("admin provider detail for airside carriers", () => {
 			).toHaveLength(status === 200 ? 1 : 0);
 		},
 	);
+
+	test("does not offer a password reset for a blocked next owner", async () => {
+		vi.stubEnv("HOSTED", "true");
+		await db.insert(tables.user).values({
+			id: NEXT_OWNER_USER_ID,
+			name: "Next Owner",
+			email: "next@airside-detail.example",
+			status: "deactivated",
+		});
+
+		const response = await app.request(
+			`/admin/airside/companies/${COMPANY_ID}/owner`,
+			{
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({ email: "next@airside-detail.example" }),
+			},
+		);
+
+		expect(response.status).toBe(409);
+		expect((await response.json()).message).toBe(
+			"The email address of that account is not verified. The person must verify it first.",
+		);
+	});
 
 	test("falls back to the default margin when no routing row exists", async () => {
 		const response = await app.request(`/admin/providers/${CARRIER_ID}`, {

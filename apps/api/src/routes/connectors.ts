@@ -210,6 +210,11 @@ connectors.openapi(
 	}),
 	async (c) => {
 		const { connectorId: id } = c.req.valid("param");
+		if (!connectorAvailable(id)) {
+			throw new HTTPException(404, {
+				message: "This connector is not configured yet",
+			});
+		}
 		const result = await completeConnectorAuthorization({
 			id,
 			userId: c.get("user")!.id,

@@ -10,6 +10,7 @@ vi.mock("@/lib/getUser", () => ({
 	getUser: async () => fixture.user,
 }));
 vi.mock("@/lib/playground-key", () => ({
+	missingKeyMessage: () => "Missing API key",
 	resolvePlaygroundKey: async () => fixture.apiKey,
 }));
 vi.mock("@llmgateway/shared/gateway-url", () => ({

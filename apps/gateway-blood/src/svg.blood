@@ -1,0 +1,152 @@
+/// Drawings a model writes as text, and the canvas it is told to draw on.
+namespace gateway.svg
+
+/// The complete SVG documents in an answer as image data URLs: those in fenced blocks, else those in the text
+/// itself (`extractSvgImages`). A drawing that was cut off yields nothing.
+pub fn pictures_in(answer: str) -> Vec<str> {
+    let urls: Vec<str> = []
+    if !answer.contains("</svg") { return urls }
+    let text = if gateway.halves.has_stand_ins(answer) { gateway.halves.joined(answer) } else { answer.clone() }
+    let documents: Vec<str> = []
+    for block in fenced(text) { push_documents(mut documents, block) }
+    if documents.is_empty() { push_documents(mut documents, text) }
+    for svg in documents { urls.push("data:image/svg+xml;base64,${std.enc.base64_str(svg, .Standard)}") }
+    urls
+}
+
+/// The contents of Markdown fences. Only a line of its own opens or closes one.
+priv fn fenced(text: str) -> Vec<str> {
+    let blocks: Vec<str> = []
+    let bytes: [u8] = text
+    let fence: u64 = 0
+    let from: u64 = 0
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        let line = bytes[at..end]
+        if fence == 0 {
+            fence = opening(line)
+            from = end + 1
+        } else {
+            let ticks = gateway.completion.trimmed(line)
+            if ticks.len() >= fence && ticks_at(ticks) == ticks.len() {
+                if at > from {
+                    let block: view str = text[from..(at - 1)]
+                    blocks.push(block.to_owned())
+                } else {
+                    blocks.push("")
+                }
+                fence = 0
+            }
+        }
+        if end >= bytes.len() { break }
+        at = end + 1
+    }
+    if fence > 0 && from < bytes.len() {
+        let block: view str = text[from..]
+        blocks.push(block.to_owned())
+    }
+    blocks
+}
+
+/// How many backticks open a fence on this line, or 0.
+priv fn opening(line: [u8]) -> u64 {
+    let rest = gateway.completion.trimmed_start(line)
+    let ticks = ticks_at(rest)
+    if ticks < 3 || std.bytes.find_byte(rest, ticks, rest.len(), '`') < rest.len() { 0 } else { ticks }
+}
+
+priv fn ticks_at(s: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s[n] == '`' { n += 1 }
+    n
+}
+
+/// Adds the outermost `<svg>` elements that are closed; nested ones belong to them.
+priv fn push_documents(mut found: Vec<str>, text: str) {
+    let bytes: [u8] = text
+    let depth: u64 = 0
+    let start: u64 = 0
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_byte(bytes, at, bytes.len(), '<')
+        if at >= bytes.len() { break }
+        let rest = bytes[at..]
+        let is_comment = std.bytes.starts_with(rest, b"<!--")
+        if is_comment || opens(rest, b"<![cdata[") {
+            let from = at + (if is_comment { 4u64 } else { 9u64 })
+            let close = std.bytes.find(bytes, from, bytes.len(), if is_comment { b"-->" } else { b"]]>" })
+            if close >= bytes.len() { break }
+            at = close + 3
+            continue
+        }
+        if opens(rest, b"</svg") {
+            let end: u64 = 5
+            while gateway.completion.space_at(rest[end..]) > 0 { end += gateway.completion.space_at(rest[end..]) }
+            if end < rest.len() && rest[end] == '>' {
+                if depth == 1 {
+                    let document: view str = text[start..(at + end + 1)]
+                    found.push(document.to_owned())
+                }
+                depth = depth.saturating_sub(1)
+                at += end + 1
+                continue
+            }
+        } else if opens(rest, b"<svg") && rest.len() > 4 && (rest[4] == '/' || rest[4] == '>' || gateway.completion.space_at(rest[4..]) > 0) {
+            let end = std.bytes.find_byte2(rest, 4, rest.len(), '<', '>')
+            if end < rest.len() && rest[end] == '>' {
+                if rest[end - 1] != '/' {
+                    if depth == 0 { start = at }
+                    depth += 1
+                }
+                at += end + 1
+                continue
+            }
+        }
+        at += 1
+    }
+}
+
+priv fn opens(text: [u8], tag: [u8]) -> bool { text.len() >= tag.len() && gateway.picture.same_letters(text[..tag.len()], tag) }
+
+/// The canvas for a size such as `1024x768` and a ratio such as `16:9` (`svgCanvas`). A ratio that differs from
+/// the size wins and keeps its longer side.
+pub fn canvas(size: Option<str>, ratio: Option<str>) -> Option<(f64, f64)> {
+    let pixels: Option<(f64, f64)> = if size is .Some(asked) { gateway.image_body.pixels(asked, false, true) } else { .None }
+    let (w, h) = ratio_of(ratio) ?? (0.0, 0.0)
+    if w <= 0.0 || h <= 0.0 { return pixels }
+    if pixels is .Some((width, height)) && w * height == h * width { return pixels }
+    let long = if pixels is .Some((width, height)) { width.max(height) } else { 1024.0 }
+    let scale = long / w.max(h)
+    .Some((rounded(w * scale), rounded(h * scale)))
+}
+
+/// `Math.round` of a number that is not negative.
+priv fn rounded(x: f64) -> f64 {
+    let low = x.floor()
+    if x - low >= 0.5 { low + 1.0 } else { low }
+}
+
+priv fn ratio_of(ratio: Option<str>) -> Option<(f64, f64)> {
+    let .Some(text) = ratio else { return .None }
+    let bytes: [u8] = text
+    let mid = std.bytes.find_byte(bytes, 0, bytes.len(), ':')
+    if mid >= bytes.len() || !is_decimal(bytes[..mid]) || !is_decimal(bytes[(mid + 1)..]) { return .None }
+    let w = std.num.parse_f64_bytes(bytes[..mid]) ?? std.f64.INFINITY
+    let h = std.num.parse_f64_bytes(bytes[(mid + 1)..]) ?? std.f64.INFINITY
+    .Some((w, h))
+}
+
+/// `\d+(\.\d+)?`
+priv fn is_decimal(s: [u8]) -> bool {
+    let whole = digits(s)
+    if whole == 0 { return false }
+    if whole == s.len() { return true }
+    s[whole] == '.' && whole + 1 < s.len() && digits(s[(whole + 1)..]) == s.len() - whole - 1
+}
+
+priv fn digits(s: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s[n] >= '0' && s[n] <= '9' { n += 1 }
+    n
+}

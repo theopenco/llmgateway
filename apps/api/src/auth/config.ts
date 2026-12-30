@@ -8,6 +8,7 @@ import { APIError, createAuthMiddleware, getOAuthState } from "better-auth/api";
 import { bearer, deviceAuthorization } from "better-auth/plugins";
 import { Redis } from "ioredis";
 
+import { CONFIRMATION_NOTICE, confirmAddress } from "@/auth/confirm-address.js";
 import { createAuthDatabase } from "@/auth/database.js";
 import {
 	MAX_PASSWORD_LENGTH,
@@ -15,6 +16,14 @@ import {
 } from "@/auth/password-policy.js";
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
+import {
+	getSignInProviderId,
+	requireSignInMethod,
+	serializedDeviceAuthorization,
+	serializedPasskey,
+	serializedSocialSignIn,
+	startedNewSession,
+} from "@/auth/sign-in-methods.js";
 import {
 	signInProtection,
 	signUpHidesExistingAccounts,
@@ -31,9 +40,20 @@ import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import { runInBackground } from "@/lib/background-tasks.js";
 import { skipIfChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
-import { isEmailConfirmed } from "@/lib/email-confirmed.js";
+import {
+	isConfirmedByPasswordReset,
+	isEmailConfirmed,
+} from "@/lib/email-confirmed.js";
 import { getGoogleSignInEmail } from "@/lib/google-sign-in.js";
+import {
+	isProviderSignInPath,
+	rememberProviderSignIn,
+} from "@/lib/recent-provider-sign-in.js";
 import { parseReferralCookie } from "@/lib/referral-cookie.js";
+import {
+	asksForNewsletter,
+	sendRequestedNewsletter,
+} from "@/lib/signup-newsletter.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
 import {
@@ -49,7 +69,7 @@ import { getOrCreateDefaultOrganization } from "@/utils/default-org.js";
 import { notifyUserSignup } from "@/utils/discord.js";
 import { getBlockedSignupEmailDomains } from "@/utils/email-domain-blocking.js";
 import { validateEmail } from "@/utils/email-validation.js";
-import { sendTransactionalEmail } from "@/utils/email.js";
+import { EmailTimeoutError, sendTransactionalEmail } from "@/utils/email.js";
 import { resolveSignupName } from "@/utils/infer-name.js";
 import { getOrCreatePersonalOrg } from "@/utils/personal-org.js";
 import { getCountryFromHeaders } from "@/utils/request-country.js";
@@ -99,8 +119,9 @@ const isHosted = process.env.HOSTED === "true";
 
 // SSO-only enforcement: returns true when the email's domain has an SSO
 // connection marked `enforced`, meaning non-SSO sign-in must be rejected.
-async function isSSOEnforcedForEmail(
+export async function isSSOEnforcedForEmail(
 	email: string | null | undefined,
+	database: Pick<typeof db, "query"> = db,
 ): Promise<boolean> {
 	// Keep enforcement tied to the same flag that surfaces the SSO sign-in entry
 	// point: with SSO_ENABLED off there's no way to sign in via SSO, so blocking
@@ -115,7 +136,7 @@ async function isSSOEnforcedForEmail(
 	}
 	// Only a connection that proved it owns the domain may lock its users out of
 	// password, social and passkey sign-in.
-	const providers = await db.query.ssoProvider.findMany({
+	const providers = await database.query.ssoProvider.findMany({
 		where: { enforced: { eq: true }, domainVerified: { eq: true } },
 		columns: { domain: true, organizationId: true },
 	});
@@ -134,7 +155,7 @@ async function isSSOEnforcedForEmail(
 	// Only an active, enterprise org can enforce SSO. A soft-deleted org can no
 	// longer be managed to turn enforcement off, so a stale enforced row must not
 	// keep blocking a domain's users forever.
-	const orgs = await db.query.organization.findMany({
+	const orgs = await database.query.organization.findMany({
 		where: {
 			id: { in: [...new Set(matching.map((p) => p.organizationId as string))] },
 		},
@@ -348,6 +369,36 @@ export async function checkAndRecordSignupAttempt(
 export const SIGN_IN_DAILY_LIMIT = 100;
 // A sign-up verification mail sent after the answer gives up after this long.
 const BACKGROUND_MAIL_TIMEOUT_MS = 10_000;
+
+/**
+ * Sends a verification link and says whether the mail provider took it. Every
+ * failure logs this one message with the flow it broke, so an outage can be
+ * counted; the address stays out of it. A mail that timed out may still arrive.
+ */
+async function deliverVerificationEmail(
+	flow: "sign-up" | "sign-in" | "resend",
+	message: { to: string; subject: string; text: string },
+): Promise<"sent" | "failed" | "timed-out"> {
+	let result: "failed" | "timed-out" = "failed";
+	try {
+		const sent = await sendTransactionalEmail({
+			...message,
+			timeoutMs: BACKGROUND_MAIL_TIMEOUT_MS,
+			strict: true,
+		});
+		// Other environments only log mail and always report it as not sent.
+		if (sent || process.env.NODE_ENV !== "production") {
+			return "sent";
+		}
+	} catch (error) {
+		// `sendTransactionalEmail` logged the reason.
+		if (error instanceof EmailTimeoutError) {
+			result = "timed-out";
+		}
+	}
+	logger.error("Verification email not sent", { flow });
+	return result;
+}
 const DAY_SECONDS = 24 * 60 * 60;
 
 /**
@@ -870,6 +921,17 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					state: { attributes: { maxAge: 10 * 60 } },
 				},
 			},
+			user: {
+				additionalFields: {
+					newsletterRequestedFor: {
+						type: "string",
+						required: false,
+						// Only the create hook below sets it.
+						input: false,
+						returned: false,
+					},
+				},
+			},
 			databaseHooks: {
 				user: {
 					create: {
@@ -879,24 +941,30 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 						// ID-token sign-in on /sign-in/social. SSO provisioning and
 						// creations outside an auth route are exempt.
 						before: async (
-							_user: unknown,
+							user: { email: string },
 							ctx?: {
 								path?: string;
+								body?: unknown;
 								headers?: Headers;
 								request?: Request;
 							} | null,
 						) => {
+							// Stored with the new account itself, so a taken email costs
+							// and changes nothing.
+							const accepted = asksForNewsletter(ctx?.path, ctx?.body)
+								? { data: { newsletterRequestedFor: user.email } }
+								: undefined;
 							if (
 								process.env.NODE_ENV === "development" ||
 								!isSelfServeSignupMethod(resolveSignupMethod(ctx?.path))
 							) {
-								return;
+								return accepted;
 							}
 							const ipAddress = getClientIpFromHeaders(
 								ctx?.headers ?? ctx?.request?.headers,
 							);
 							if (!ipAddress) {
-								return;
+								return accepted;
 							}
 							const result = await recordAccountCreationForIp(ipAddress);
 							if (!result.allowed) {
@@ -907,6 +975,7 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 								});
 								throw accountCreationLimitError(result.retryAfterSeconds);
 							}
+							return accepted;
 						},
 						// Counted here, not in the browser: the client event is lost
 						// to blockers and OAuth redirects. The user id joins it to the
@@ -993,29 +1062,34 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 				serializedPasswordReset({
 					consumeEmailQuota: consumePasswordResetEmailQuota,
 				}),
+				serializedSocialSignIn(),
 				bearer(),
-				deviceAuthorization({
-					verificationUri: `${uiUrl}/connect/device`,
-					expiresIn: "10m",
-					interval: "5s",
-					validateClient: (clientId) =>
-						["llmgateway-cli", "llmgateway-lounge-ios"].includes(clientId),
-					onDeviceAuthRequest: async () => {
-						await db
-							.delete(tables.deviceCode)
-							.where(lt(tables.deviceCode.expiresAt, new Date()));
-					},
-				}),
-				passkey({
-					rpID: process.env.PASSKEY_RP_ID ?? "localhost",
-					rpName: process.env.PASSKEY_RP_NAME ?? "LLMGateway",
-					// Accept passkey ceremonies from the main dashboard, the DevPass
-					// (code) app, the admin dashboard and the Airside provider portal,
-					// which all share the same registrable rpID. Passkeys are
-					// registered on the main dashboard; listing the other origins lets
-					// users reuse them to sign in there.
-					origin: [uiUrl, codeUrl, adminUrl, airsideUrl],
-				}),
+				serializedDeviceAuthorization(
+					deviceAuthorization({
+						verificationUri: `${uiUrl}/connect/device`,
+						expiresIn: "10m",
+						interval: "5s",
+						validateClient: (clientId) =>
+							["llmgateway-cli", "llmgateway-lounge-ios"].includes(clientId),
+						onDeviceAuthRequest: async () => {
+							await db
+								.delete(tables.deviceCode)
+								.where(lt(tables.deviceCode.expiresAt, new Date()));
+						},
+					}),
+				),
+				serializedPasskey(
+					passkey({
+						rpID: process.env.PASSKEY_RP_ID ?? "localhost",
+						rpName: process.env.PASSKEY_RP_NAME ?? "LLMGateway",
+						// Accept passkey ceremonies from the main dashboard, the DevPass
+						// (code) app, the admin dashboard and the Airside provider portal,
+						// which all share the same registrable rpID. Passkeys are
+						// registered on the main dashboard; listing the other origins lets
+						// users reuse them to sign in there.
+						origin: [uiUrl, codeUrl, adminUrl, airsideUrl],
+					}),
+				),
 				sso({
 					// This app uses a custom organization model (userOrganization),
 					// not Better Auth's organization plugin, so SSO login must not
@@ -1085,17 +1159,29 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					user,
 					url,
 				}: {
-					user: { email: string; name?: string | null };
+					user: { id: string; email: string; name?: string | null };
 					url: string;
 					token: string;
 				}) => {
+					const account = await db.query.user.findFirst({
+						where: { id: user.id },
+						columns: { email: true, emailVerified: true, status: true },
+					});
+					const removalNotice =
+						account && isConfirmedByPasswordReset(account)
+							? `
+
+Setting a new password also confirms this email address. It signs out every device and removes the other sign-in methods of the account: passkeys and linked logins such as Google, GitHub or SSO. You have to add them again afterwards: passkeys in the dashboard, linked logins by signing in with one that uses this email address. If your company's SSO does not accept this email address, an administrator first has to add and verify its domain on the SSO connection.
+
+Your API keys stay active. Review them in the dashboard after you sign in. Also review the members of your organization: people who were added before stay members.`
+							: "";
 					const text = `Hey${user.name ? ` ${user.name}` : ""},
 
 We received a request to reset the password for your LLM Gateway account.
 
 Click the link below to set a new password — it expires in 1 hour:
 
-${url}
+${url}${removalNotice}
 
 If you didn't request this, you can safely ignore this email. Your password won't change.
 
@@ -1167,12 +1253,22 @@ If you didn't request this, you can safely ignore this email. Your password won'
 							},
 							request?: Request,
 						) => {
+							sendRequestedNewsletter(user.id);
+
 							// The email is now proven to belong to this user, so honor any
-							// team invitations that were waiting on the address.
-							await acceptPendingInvitesForUser({
-								id: user.id,
-								email: user.email,
-							});
+							// team invitations that were waiting on the address. The next
+							// sign-in tries again if this fails; the steps below run once.
+							try {
+								await acceptPendingInvitesForUser({
+									id: user.id,
+									email: user.email,
+								});
+							} catch (error) {
+								logger.error(
+									"Accepting invites of a confirmed address failed",
+									error instanceof Error ? error : new Error(String(error)),
+								);
+							}
 
 							// Throwaway accounts are routinely registered from a clean
 							// address and only activated from the abusive one, so the
@@ -1197,7 +1293,7 @@ If you didn't request this, you can safely ignore this email. Your password won'
 								token,
 								url: verificationUrl,
 							}: {
-								user: { email: string; name?: string | null };
+								user: { id: string; email: string; name?: string | null };
 								token: string;
 								url: string;
 							},
@@ -1210,13 +1306,17 @@ If you didn't request this, you can safely ignore this email. Your password won'
 							);
 							const url = `${apiUrl}/auth/verify-email?token=${token}&callbackURL=${encodeURIComponent(callback)}`;
 
+							const path = request ? new URL(request.url).pathname : "";
+							const failed = () =>
+								new APIError("SERVICE_UNAVAILABLE", {
+									message:
+										"We could not send the verification email. Please try again in a few minutes.",
+								});
+
 							// Sign-in protection asks existing accounts to verify before
 							// a session; they get a sign-in mail, not the welcome.
-							if (
-								request &&
-								new URL(request.url).pathname.endsWith("/sign-in/email")
-							) {
-								await sendTransactionalEmail({
+							if (path.endsWith("/sign-in/email")) {
+								const result = await deliverVerificationEmail("sign-in", {
 									to: user.email,
 									subject: "Verify your email to sign in to LLM Gateway",
 									text: `Hey${user.name ? ` ${user.name}` : ""},
@@ -1225,11 +1325,18 @@ Your LLM Gateway account was just signed in to with your password. To finish sig
 
 ${url}
 
+${CONFIRMATION_NOTICE}
+
 If this wasn't you, someone else knows your password. Reset it now at ${uiUrl}/forgot-password; resetting signs out every session.
 
 — The LLM Gateway Team`,
-									strict: true,
 								});
+								if (result === "timed-out") {
+									throw new EmailTimeoutError("Sign-in mail timed out");
+								}
+								if (result === "failed") {
+									throw failed();
+								}
 								return;
 							}
 
@@ -1241,6 +1348,8 @@ First things first, verify your email by clicking the link below:
 
 ${url}
 
+${CONFIRMATION_NOTICE}
+
 Quick question — what made you sign up? We'd love to know what you're building or what caught your eye. Just hit reply and let us know.
 
 Also, if you're interested in free credits to get started, reply to this email and we'll hook you up.
@@ -1250,42 +1359,39 @@ If you didn't create this account, feel free to ignore this.
 Cheers,
 The LLM Gateway Team`.trim();
 
-							const send = (timeoutMs?: number) =>
-								sendTransactionalEmail({
-									to: user.email,
-									subject: "Welcome to LLM Gateway — verify your email",
-									text,
-									timeoutMs,
-								});
-							// While sign-up hides existing accounts, a new email must take
-							// as long as a taken one whatever the mail provider does:
-							// send in the background (shutdown waits for it), with a
-							// timeout, and log a failure.
-							if (
-								request &&
-								new URL(request.url).pathname.endsWith("/sign-up/email") &&
-								(await signUpHidesExistingAccounts(user.email))
-							) {
-								runInBackground("sign-up verification email", () =>
-									send(BACKGROUND_MAIL_TIMEOUT_MS).catch((error: unknown) =>
-										logger.error(
-											"Failed to send verification email",
-											error instanceof Error ? error : new Error(String(error)),
-										),
-									),
-								);
+							const message = {
+								to: user.email,
+								subject: "Welcome to LLM Gateway — verify your email",
+								text,
+							};
+							if (path.endsWith("/sign-up/email")) {
+								// The account exists either way and can ask for another
+								// link, so a refused mail never fails the sign-up. While
+								// sign-up hides existing accounts, a new email must take
+								// as long as a taken one whatever the mail provider does:
+								// send in the background (shutdown waits for it).
+								const send = () => deliverVerificationEmail("sign-up", message);
+								if (await signUpHidesExistingAccounts(user.email)) {
+									runInBackground("sign-up verification email", send);
+								} else {
+									await send();
+								}
 								return;
 							}
-							try {
-								await send();
-							} catch (error) {
-								logger.error(
-									"Failed to send verification email",
-									error instanceof Error ? error : new Error(String(error)),
-								);
-								throw new Error(
-									"Failed to send verification email. Please try again.",
-								);
+							// Only the signed-in owner learns that the mail failed.
+							// Without a session just an existing, unverified address
+							// sends one, so neither the answer nor its delay may
+							// depend on the delivery.
+							const session = request
+								? await apiAuth.api.getSession({ headers: request.headers })
+								: null;
+							const send = () => deliverVerificationEmail("resend", message);
+							if (session?.user.id !== user.id) {
+								runInBackground("verification email", send);
+								return;
+							}
+							if ((await send()) !== "sent") {
+								throw failed();
 							}
 						},
 					}
@@ -1598,6 +1704,7 @@ The LLM Gateway Team`.trim();
 					if (!newSession?.user) {
 						return;
 					}
+					await requireSignInMethod(ctx, newSession);
 
 					const userId = newSession.user.id;
 
@@ -1608,6 +1715,7 @@ The LLM Gateway Team`.trim();
 							blockReason: true,
 							name: true,
 							email: true,
+							newsletterRequestedFor: true,
 						},
 					});
 
@@ -1638,13 +1746,28 @@ The LLM Gateway Team`.trim();
 						);
 					}
 
+					// An account without a password proves itself with this when it
+					// corrects its email address (lib/email-change.ts).
+					const signInProviderId = await getSignInProviderId(ctx);
+					if (
+						!newSession.user.emailVerified &&
+						signInProviderId &&
+						isProviderSignInPath(ctx.path)
+					) {
+						await rememberProviderSignIn(
+							redisClient,
+							newSession.session.id,
+							signInProviderId,
+						);
+					}
+
 					// Audit enterprise SSO sign-ins. These arrive on the plugin's
-					// `/sso/...` callback paths; resolve the org from the SSO provider
-					// whose slug matches one of the user's linked accounts (the same
-					// derivation used for `isSsoUser`). Logged before the org
-					// auto-creation early-returns below so every SSO login is recorded.
-					// The resolved provider is reused below to JIT-join its org and to
-					// decide whether the IdP-asserted email can be trusted.
+					// `/sso/...` callback paths; resolve the org from the connection that
+					// signed the user in, so another linked one cannot stand in for it.
+					// Logged before the org auto-creation early-returns below so every
+					// SSO login is recorded. The resolved provider is reused below to
+					// JIT-join its org and to decide whether the IdP-asserted email can
+					// be trusted.
 					let ssoProvider: {
 						id: string;
 						providerId: string;
@@ -1652,31 +1775,17 @@ The LLM Gateway Team`.trim();
 						domain: string;
 						domainVerified: boolean;
 					} | null = null;
-					if (ctx.path.startsWith("/sso/")) {
-						const linkedAccounts = await db.query.account.findMany({
-							where: { userId: { eq: userId } },
-							columns: { providerId: true },
+					if (ctx.path.startsWith("/sso/") && signInProviderId) {
+						const provider = await db.query.ssoProvider.findFirst({
+							where: { providerId: signInProviderId },
+							columns: {
+								id: true,
+								providerId: true,
+								organizationId: true,
+								domain: true,
+								domainVerified: true,
+							},
 						});
-						// Per-provider callback paths name the provider that signed the
-						// user in; bind to it so another linked connection's org cannot
-						// stand in for the SSO feature check.
-						const callbackProviderId: unknown = ctx.params?.providerId;
-						const providerIds =
-							typeof callbackProviderId === "string"
-								? [callbackProviderId]
-								: linkedAccounts.map((a) => a.providerId);
-						const provider = providerIds.length
-							? await db.query.ssoProvider.findFirst({
-									where: { providerId: { in: providerIds } },
-									columns: {
-										id: true,
-										providerId: true,
-										organizationId: true,
-										domain: true,
-										domainVerified: true,
-									},
-								})
-							: null;
 						ssoProvider = provider ?? null;
 						if (provider?.organizationId) {
 							const organization = await db.query.organization.findFirst({
@@ -1777,20 +1886,36 @@ The LLM Gateway Team`.trim();
 					// email-verified claim. Off-domain emails stay unverified: the IdP
 					// can assert any address, and a verified email would let the real
 					// owner's later social sign-in implicitly link into this account.
+					// An SSO path that only refreshed an earlier session confirms nothing.
 					if (
 						ctx.path.startsWith("/sso/") &&
+						ssoProvider &&
 						ssoEmailTrusted &&
-						!newSession.user.emailVerified
+						!newSession.user.emailVerified &&
+						(await startedNewSession(ctx, newSession.session.token))
 					) {
-						await db
-							.update(tables.user)
-							.set({ emailVerified: true })
-							.where(eq(tables.user.id, userId));
-						newSession.user.emailVerified = true;
+						const { providerId } = ssoProvider;
+						const { email } = newSession.user;
+						const confirmed = await db.transaction(
+							async (tx) =>
+								await confirmAddress(tx, userId, email, {
+									providerId,
+									sessionId: newSession.session.id,
+								}),
+						);
+						if (confirmed) {
+							newSession.user.emailVerified = true;
+							logger.info("Automatically verified email for SSO user", {
+								userId,
+							});
+						}
+					}
 
-						logger.info("Automatically verified email for SSO user", {
-							userId,
-						});
+					// Self-hosted sign-ups, which confirm no address, an address
+					// confirmed just above, and what an earlier confirmation could not
+					// send. An unconfirmed address of a hosted account gets nothing.
+					if (dbUser?.newsletterRequestedFor) {
+						sendRequestedNewsletter(userId);
 					}
 
 					// Auto-accept pending team invites once the email is trustworthy:

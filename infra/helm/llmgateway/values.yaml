@@ -142,10 +142,10 @@ gateway:
   resources:
     requests:
       cpu: 100m
-      memory: 128Mi
+      memory: 256Mi
     limits:
       cpu: 200m
-      memory: 256Mi
+      memory: 512Mi
   config:
     gatewayTimeoutMs: 1500000
     aiStreamingTimeoutMs: 1200000
@@ -372,7 +372,7 @@ worker:
       memory: 128Mi
     limits:
       cpu: 200m
-      memory: 256Mi
+      memory: 512Mi
   config:
     backfillDurationSeconds: 300
     enableDataRetentionCleanup: false

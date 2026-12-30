@@ -1,0 +1,189 @@
+/// Guardrails at work (chat.ts 4130-4233): a thread of the desk reads the rules an organization or a project has written, judges
+/// a chat by them and writes down each that was broken. The rules themselves are in [[gateway.guard]].
+namespace gateway.guard_errand
+
+pub struct Job {
+    pub organization_id: str,
+    pub project_id: str,
+    pub key_id: str,
+    /// The model as rows about broken rules name it.
+    pub model: str,
+    /// The settings that apply, a row of `guardrail_config` as JSON, and whether they are the project's own.
+    pub settings_json: str,
+    pub is_own: bool,
+    pub messages_json: str,
+    /// They hold stand-ins for halves of characters.
+    pub has_halves: bool = false,
+    /// The organization keeps what its requests say.
+    pub retains: bool,
+    /// The head of the request and its trace, for what a classifier is asked in the name of its client.
+    pub head: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub trace: gateway.trace.Trace,
+}
+
+pub enum Outcome {
+    /// The chat goes on, with other messages if the rules hide something in them.
+    Passed(Option<str>),
+    Refused(gateway.auth.Refusal),
+}
+
+pub fn run(mut d: gateway.desk.Desk, job: Job) -> Outcome needs { gateway.desk.Host } {
+    d.trace = job.trace.clone()
+    let query = if job.is_own { gateway.queries.project_guardrail_rules(job.project_id) } else { gateway.queries.organization_guardrail_rules(job.organization_id) }
+    let read: Option<std.json.Doc> = try gateway.desk.rows(mut d, query)
+    let .Some(rows) = read else { return .Refused(gateway.desk.unavailable(d)) }
+    let judged = judge(d, job, custom_rules(rows.root())) catch {
+        gateway.regexp.Exhausted {} | gateway.guard.Odd {} | std.json.Bad { .. } => return .Refused(gateway.refuse.unexpected()),
+    }
+    if !judged.questions.is_empty() { ask(mut d, job, mut judged) }
+    for violation in judged.violations { record(mut d, job, violation) }
+    if judged.is_blocked() { return .Refused(refusal_of(judged.violations)) }
+    let left: Option<str> = if judged.messages is .Some(messages) { .Some(gateway.value.to_json(messages).into_str_lossy()) } else { .None }
+    .Passed(left)
+}
+
+/// `createGuardrailClassifier`: asks `/v1/decisions` of this process with the key of the client, who pays for it and finds it in
+/// the log. Without an answer the rules that ask let everything through.
+priv fn ask(mut d: gateway.desk.Desk, job: Job, mut judged: gateway.guard.Judged) needs { gateway.desk.Host } {
+    let why = "the head of the request is gone"
+    if gateway.desk.call_with(mut d, job.head) is .Some(c) {
+        let body = gateway.guard.ask_body(judged.model, judged.text, judged.questions)
+        let answer = gateway.desk.within(mut d, "/v1/decisions", headers_for(d, c), body, PATIENCE_MS)
+        match gateway.guard.read_answer(answer.status.to_u64(), answer.body, judged.questions.len()) {
+            .Scores(scores) => {
+                gateway.guard.weigh(mut judged, scores)
+                return
+            },
+            .Failed(said) => why = said.clone(),
+        }
+    }
+    let line = gateway.journal.warn("guardrail_classifier_failed").text("organizationId", job.organization_id).text("projectId", job.project_id)
+    gateway.desk.tell(d, line.text("apiKeyId", job.key_id).count("questions", judged.questions.len()).text("error", why))
+}
+
+/// How long a classifier may take.
+priv const PATIENCE_MS: u64 = 30_000
+
+/// Some go empty when the client sent none.
+priv fn headers_for(d: gateway.desk.Desk, c: gateway.desk.Call) -> Vec<gateway.desk.Header> {
+    let list: Vec<gateway.desk.Header> = [
+        gateway.desk.Header { name: "content-type", value: "application/json" },
+        gateway.desk.Header { name: "authorization", value: "Bearer ${gateway.svc_account.parse_api_token(c) ?? ""}" },
+    ]
+    for name in ["user-agent", "x-source", "http-referer"] { list.push(gateway.desk.Header { name: name.clone(), value: gateway.svc_account.header(c, name) ?? "" }) }
+    for header in gateway.svc_account.internal_principal_headers(d, c) { list.push(header.clone()) }
+    for header in gateway.svc_log.forwarded_custom_headers(c) { list.push(header.clone()) }
+    list
+}
+
+priv fn judge(d: gateway.desk.Desk, job: Job, custom: Vec<gateway.guard.CustomRule>) -> gateway.guard.Judged fails { gateway.regexp.Exhausted, gateway.guard.Odd, std.json.Bad } {
+    let .Some(rules) = d.world.guard else { fail gateway.guard.Odd {} }
+    let settings = settings_of(gateway.value.parse(std.bytes.of_str(job.settings_json))?)
+    let messages = if job.has_halves { gateway.value.parse_again(job.messages_json)? } else { gateway.value.parse(std.bytes.of_str(job.messages_json))? }
+    gateway.guard.judge(rules, d.catalogue.guardrails, settings, custom, messages)?
+}
+
+priv fn settings_of(row: gateway.value.Value) -> gateway.guard.Settings {
+    let settings = gateway.guard.Settings { rules: .Null, most_mb: 0.0, file_types: [], classifier_model: "" }
+    let .List(cells) = row else { return settings }
+    let columns = gateway.queries.GUARDRAIL_CONFIG_COLUMNS
+    for i in 0..std.num.min(cells.len(), columns.len()) {
+        let name: str = columns[i]
+        if name == "system_rules" { settings.rules = cells[i].clone() }
+        if name == "max_file_size_mb" && cells[i] is .Number(most) { settings.most_mb = most }
+        if name == "allowed_file_types" && cells[i] is .List(types) { for item in types { if item is .Text(text) { settings.file_types.push(text.clone()) } } }
+        if name == "classifier_model" && cells[i] is .Text(model) { settings.classifier_model = model.clone() }
+    }
+    settings
+}
+
+/// The rules that are switched on, the most important first.
+priv fn custom_rules(rows: std.json.DocNode) -> Vec<gateway.guard.CustomRule> {
+    let out: Vec<gateway.guard.CustomRule> = []
+    let list = rows.elems()
+    while list.next(rows) is .Some(row) {
+        if !(if cell(row, "enabled") is .Some(on) { on.as_bool() ?? false } else { false }) { continue }
+        out.push(gateway.guard.CustomRule {
+            id: text(row, "id"),
+            name: text(row, "name"),
+            kind: text(row, "type"),
+            config: if cell(row, "config") is .Some(found) { gateway.value.from_node(found) } else { .Null },
+            action: text(row, "action"),
+        })
+    }
+    out
+}
+
+priv fn cell(row: std.json.DocNode, name: str) -> Option<std.json.DocNode> from { row } {
+    for i in 0..gateway.queries.GUARDRAIL_RULE_COLUMNS.len() { if gateway.queries.GUARDRAIL_RULE_COLUMNS[i] == name { return row.at(i) } }
+    .None
+}
+
+priv fn text(row: std.json.DocNode, name: str) -> str { if cell(row, name) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+/// `logViolation`. What becomes of the request does not depend on it.
+priv fn record(mut d: gateway.desk.Desk, job: Job, violation: gateway.guard.Violation) needs { gateway.desk.Host } {
+    let action = if violation.action == "block" { "blocked" } else if violation.action == "redact" { "redacted" } else { "warned" }
+    let params: Vec<gateway.queries.Param> = [
+        .Text(gateway.desk.short_id(mut d)), .Text(job.organization_id.clone()), .Text(violation.rule_id.clone()), .Text(violation.rule_name.clone()),
+        .Text(violation.category.clone()), .Text(action.clone()),
+    ]
+    let samples = "default, default"
+    if job.retains {
+        params.push(.Text(gateway.halves.joined(violation.pattern)))
+        samples = "$$${params.len()}, default"
+        if violation.sample is .Some(sample) {
+            params.push(.Text(gateway.halves.joined(sample)))
+            samples = "$$${params.len() - 1}, $$${params.len()}"
+        }
+    }
+    params.push(.Text(job.key_id.clone()))
+    params.push(.Text(job.model.clone()))
+    let last = params.len()
+    let sql = "insert into \"guardrail_violation\" (\"id\", \"organization_id\", \"log_id\", \"rule_id\", \"rule_name\", \"category\", \"action_taken\", \"matched_pattern\", \"matched_content\", \"content_hash\", \"api_key_id\", \"model\", \"created_at\") values ($$1, $$2, default, $$3, $$4, $$5, $$6, $samples, default, $$${last - 1}, $$$last, default)"
+    let changed: Option<u64> = try gateway.desk.execute(mut d, sql, params)
+    if changed is .None { gateway.desk.tell(d, gateway.journal.error("guardrail_violation_log_failed").text("organizationId", job.organization_id).text("ruleId", violation.rule_id).fault("error", "the database does not answer")) }
+}
+
+/// What a blocked request is told and what its row says.
+priv fn refusal_of(violations: Vec<gateway.guard.Violation>) -> gateway.auth.Refusal {
+    let list = std.bytes.Bytes.new()
+    list.push_byte('[')
+    for i in 0..violations.len() {
+        if i > 0 { list.push_byte(',') }
+        list.push_str("{\"rule_id\":")
+        gateway.js.push_str(mut list, violations[i].rule_id)
+        list.push_str(",\"rule_name\":")
+        gateway.js.push_str(mut list, violations[i].rule_name)
+        list.push_str(",\"category\":")
+        gateway.js.push_str(mut list, violations[i].category)
+        list.push_str(",\"action\":")
+        gateway.js.push_str(mut list, violations[i].action)
+        list.push_byte('}')
+    }
+    list.push_byte(']')
+    let shown = list.into_str_lossy()
+    let message = if violations.len() == 1 {
+        "Request blocked by content policy: ${violations[0].rule_name} (rule ${violations[0].rule_id}, category ${violations[0].category})"
+    } else {
+        let categories: Vec<str> = []
+        let rules: Vec<str> = []
+        for violation in violations {
+            if !categories.contains(violation.category) { categories.push(violation.category.clone()) }
+            rules.push(violation.rule_id.clone())
+        }
+        "Request blocked by content policy: ${violations.len()} violations (categories: ${std.text.join(categories, ", ")}; rules: ${std.text.join(rules, ", ")})"
+    }
+    let logged = std.bytes.Bytes.new()
+    logged.push_str("{\"message\":")
+    gateway.js.push_str(mut logged, message)
+    logged.push_str(",\"violations\":$shown}")
+    gateway.auth.Refusal {
+        status: 400,
+        message,
+        kind: .Some("guardrail_violation"),
+        code: .Some("content_policy_violation"),
+        violations: .Some(shown),
+        logged: .Some(gateway.auth.Logged { status_text: "Bad Request", cause: "guardrail_violation", response_text: .Some(logged.into_str_lossy()) }),
+    }
+}

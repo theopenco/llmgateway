@@ -1,0 +1,28 @@
+/// The numbers by which a chat knows its answers apart, see the constants of chat.blood. They are of one type and many hands
+/// add to them, so neither the compiler nor git says a word when two are the same.
+namespace gateway.chat_parts_tests
+
+const TYPE: str = ": u16 = "
+
+test "every kind of answer has a number of its own that fits into the low byte" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("src/chat.blood")?
+        let names: Vec<str> = []
+        let numbers: Vec<u64> = []
+        for line in source.lines() {
+            let bytes: [u8] = line
+            let at = std.bytes.find(bytes, 0, bytes.len(), "const ")
+            let colon = std.bytes.find(bytes, 0, bytes.len(), TYPE)
+            if colon == bytes.len() || at > colon || !(line.starts_with("pub const ") || line.starts_with("priv const ")) { continue }
+            let name = line[(at + 6)..colon].clone()
+            let number = std.num.parse_u64(line[(colon + TYPE.len())..].trim())?
+            // The high byte says about which provider.
+            std.test.assert_eq("$name fits", number <= 255, true)
+            let other = if numbers.find_index({ known => known == number }) is .Some(place) { names[place].clone() } else { "nobody" }
+            std.test.assert_eq("who else than $name is $number", other, "nobody")
+            names.push(name)
+            numbers.push(number)
+        }
+        assert names.len() > 80
+    }
+}

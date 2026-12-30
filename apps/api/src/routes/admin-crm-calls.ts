@@ -12,6 +12,9 @@ import {
 	researchModel,
 	runWebResearch,
 } from "@/lib/crm-integrations.js";
+import { adminMiddleware } from "@/middleware/admin.js";
+import { createRoute } from "@/utils/create-route.js";
+
 import {
 	type CrmAccountSummary,
 	type CrmBookEntry,
@@ -21,10 +24,7 @@ import {
 	loadAccountPeople,
 	loadSummaries,
 	resolveAccountIdForEmail,
-} from "@/lib/crm.js";
-import { adminMiddleware } from "@/middleware/admin.js";
-import { createRoute } from "@/utils/create-route.js";
-
+} from "@llmgateway/actions/crm";
 import { and, db, desc, eq, like, tables } from "@llmgateway/db";
 
 import type { ServerTypes } from "@/vars.js";

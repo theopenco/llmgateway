@@ -101,6 +101,7 @@ function SignupForm() {
 					</h1>
 					<Form {...form}>
 						<form
+							method="post"
 							onSubmit={form.handleSubmit(onSubmit)}
 							className="mt-6 space-y-4"
 						>

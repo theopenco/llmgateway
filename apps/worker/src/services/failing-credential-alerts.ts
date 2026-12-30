@@ -109,7 +109,9 @@ export function buildFailingCredentialsPayload(
 		embeds: [
 			{
 				title: "Failing provider credentials",
-				...(base ? { url: `${base}/provider-credentials?errors=4h` } : {}),
+				...(base
+					? { url: `${base}/provider-credentials?errors=4h&dedicated=1` }
+					: {}),
 				description: lines.join("\n"),
 				color: CRITICAL_COLOR,
 				fields: listed.map((credential) => ({

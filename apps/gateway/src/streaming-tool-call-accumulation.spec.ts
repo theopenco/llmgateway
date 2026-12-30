@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { db, tables } from "@llmgateway/db";
+import { db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
@@ -68,7 +70,134 @@ const OPENAI_USAGE_CHUNK = {
 	usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 },
 };
 
-async function streamChat(model: string): Promise<string> {
+function anthropicSse(events: Record<string, unknown>[]): string {
+	return events
+		.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+		.join("");
+}
+
+function anthropicToolBlock(
+	index: number | string,
+	id: string,
+	fragments: string[],
+) {
+	return [
+		{
+			type: "content_block_start",
+			index,
+			content_block: { type: "tool_use", id, name: "get_weather", input: {} },
+		},
+		...fragments.map((partial_json) => ({
+			type: "content_block_delta",
+			index,
+			delta: { type: "input_json_delta", partial_json },
+		})),
+		{ type: "content_block_stop", index },
+	];
+}
+
+function anthropicMessage(blocks: Record<string, unknown>[]) {
+	return anthropicSse([
+		{
+			type: "message_start",
+			message: {
+				id: "msg_tool",
+				type: "message",
+				role: "assistant",
+				model: "claude-sonnet-4-6",
+				content: [],
+				usage: { input_tokens: 12, output_tokens: 1 },
+			},
+		},
+		...blocks,
+		{
+			type: "message_delta",
+			delta: { stop_reason: "tool_use" },
+			usage: { output_tokens: 8 },
+		},
+		{ type: "message_stop" },
+	]);
+}
+
+function bedrockToolBlock(index: number, id: string, fragments: string[]) {
+	return [
+		buildAwsEventStreamMessage("contentBlockStart", {
+			contentBlockIndex: index,
+			start: { toolUse: { toolUseId: id, name: "get_weather" } },
+		}),
+		...fragments.map((input) =>
+			buildAwsEventStreamMessage("contentBlockDelta", {
+				contentBlockIndex: index,
+				delta: { toolUse: { input } },
+			}),
+		),
+		buildAwsEventStreamMessage("contentBlockStop", {
+			contentBlockIndex: index,
+		}),
+	];
+}
+
+function bedrockMessage(blocks: Uint8Array[]) {
+	return combine([
+		buildAwsEventStreamMessage("messageStart", { role: "assistant" }),
+		...blocks,
+		buildAwsEventStreamMessage("messageStop", { stopReason: "tool_use" }),
+		buildAwsEventStreamMessage("metadata", {
+			usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
+		}),
+	]);
+}
+
+interface ToolCallDelta {
+	index: number;
+	id?: string;
+	type?: string;
+	function: { name?: string; arguments?: string };
+}
+
+function toolCallDeltas(sse: string): ToolCallDelta[] {
+	return extractSseEventData(sse)
+		.filter((event) => event !== "[DONE]")
+		.flatMap(
+			(event) => JSON.parse(event).choices?.[0]?.delta?.tool_calls ?? [],
+		);
+}
+
+/** The chunks OpenAI sends for one call. */
+function openAiDeltas(
+	index: number,
+	id: string,
+	fragments: string[],
+): ToolCallDelta[] {
+	return [
+		{
+			index,
+			id,
+			type: "function",
+			function: { name: "get_weather", arguments: "" },
+		},
+		...fragments.map((args) => ({ index, function: { arguments: args } })),
+	];
+}
+
+/** Appends every string field, as the openai Python package does. */
+function appendDeltas(deltas: ToolCallDelta[]) {
+	const calls = new Map<number, { id: string; name: string; args: string }>();
+	for (const { index, id, function: fn } of deltas) {
+		const call = calls.get(index) ?? { id: "", name: "", args: "" };
+		calls.set(index, {
+			id: call.id + (id ?? ""),
+			name: call.name + (fn.name ?? ""),
+			args: call.args + (fn.arguments ?? ""),
+		});
+	}
+	return [...calls.values()];
+}
+
+async function streamChat(
+	model: string,
+	prompt = "Weather in Paris?",
+): Promise<string> {
 	const res = await app.request("/v1/chat/completions", {
 		method: "POST",
 		headers: {
@@ -78,7 +207,7 @@ async function streamChat(model: string): Promise<string> {
 		},
 		body: JSON.stringify({
 			model,
-			messages: [{ role: "user", content: "Weather in Paris?" }],
+			messages: [{ role: "user", content: prompt }],
 			tools: TOOLS,
 			stream: true,
 		}),
@@ -402,5 +531,207 @@ describe("streaming tool-call accumulation", () => {
 		expect(toolCalls?.[0]?.id).toBe("tooluse_weather");
 		expect(toolCalls?.[0]?.function.name).toBe("get_weather");
 		expect(toolCalls?.[0]?.function.arguments).toBe('{"city":"Paris"}');
+	});
+
+	it.each([0, 1, 5000, "tool-block"])(
+		"logs one Anthropic tool call for content block index %s",
+		async (index) => {
+			await addProviderKey("anthropic");
+			mockUpstream("text/event-stream", () =>
+				anthropicMessage(
+					anthropicToolBlock(index, "toolu_weather", ['{"city":', '"Paris"}']),
+				),
+			);
+
+			const events = extractSseEventData(
+				await streamChat("anthropic/claude-sonnet-4-6"),
+			);
+
+			expect(events.at(-1)).toBe("[DONE]");
+			expect(await loggedToolCalls()).toEqual([
+				{
+					id: "toolu_weather",
+					type: "function",
+					function: { name: "get_weather", arguments: '{"city":"Paris"}' },
+				},
+			]);
+		},
+	);
+
+	it("keeps interleaved Anthropic tool calls apart", async () => {
+		await addProviderKey("anthropic");
+		const rome = anthropicToolBlock(1, "toolu_rome", ['{"city":', '"Rome"}']);
+		const oslo = anthropicToolBlock(2, "toolu_oslo", ['{"city":', '"Oslo"}']);
+		mockUpstream("text/event-stream", () =>
+			anthropicMessage(rome.flatMap((event, i) => [event, oslo[i]])),
+		);
+
+		const deltas = toolCallDeltas(
+			await streamChat("anthropic/claude-sonnet-4-6"),
+		);
+
+		expect(deltas).toHaveLength(6);
+		expect(appendDeltas(deltas)).toEqual([
+			{ id: "toolu_rome", name: "get_weather", args: '{"city":"Rome"}' },
+			{ id: "toolu_oslo", name: "get_weather", args: '{"city":"Oslo"}' },
+		]);
+		const toolCalls = await loggedToolCalls();
+		expect(
+			toolCalls?.map((call) => [call?.id, call?.function.arguments]),
+		).toEqual([
+			["toolu_rome", '{"city":"Rome"}'],
+			["toolu_oslo", '{"city":"Oslo"}'],
+		]);
+	});
+
+	it("logs a repeated Anthropic block start once", async () => {
+		await addProviderKey("anthropic");
+		const block = anthropicToolBlock(0, "toolu_weather", ['{"city":"Paris"}']);
+		mockUpstream("text/event-stream", () =>
+			anthropicMessage([...block, ...block]),
+		);
+
+		await streamChat("anthropic/claude-sonnet-4-6");
+
+		const toolCalls = await loggedToolCalls();
+		expect(toolCalls).toHaveLength(1);
+		expect(toolCalls?.[0]?.function.arguments).toBe('{"city":"Paris"}');
+	});
+
+	const ROME = ["", '{"city":', '"Rome"}'];
+	const OSLO = ["", '{"city":', '"Oslo"}'];
+	const ROME_CALL = {
+		id: "toolu_rome",
+		name: "get_weather",
+		args: '{"city":"Rome"}',
+	};
+	const OSLO_CALL = {
+		id: "toolu_oslo",
+		name: "get_weather",
+		args: '{"city":"Oslo"}',
+	};
+
+	describe.each([
+		{
+			format: "Anthropic",
+			provider: "anthropic",
+			model: "anthropic/claude-sonnet-4-6",
+			contentType: "text/event-stream",
+			body: (blocks: [number, string, string[]][]) =>
+				anthropicMessage(blocks.flatMap((b) => anthropicToolBlock(...b))),
+		},
+		{
+			format: "Bedrock Messages",
+			provider: "aws-bedrock",
+			model: "aws-bedrock/claude-sonnet-4-6",
+			contentType: "text/event-stream",
+			body: (blocks: [number, string, string[]][]) =>
+				anthropicMessage(blocks.flatMap((b) => anthropicToolBlock(...b))),
+		},
+		{
+			format: "Bedrock Converse",
+			provider: "aws-bedrock",
+			model: "aws-bedrock/claude-sonnet-4-5",
+			contentType: "application/vnd.amazon.eventstream",
+			body: (blocks: [number, string, string[]][]) =>
+				bedrockMessage(blocks.flatMap((b) => bedrockToolBlock(...b))),
+		},
+	])(
+		"sends id, type and name once per call from $format",
+		({ provider, model, contentType, body }) => {
+			it.each<{
+				name: string;
+				blocks: [number, string, string[]][];
+				calls: (typeof ROME_CALL)[];
+			}>([
+				{
+					name: "one call",
+					blocks: [[0, "toolu_rome", ROME]],
+					calls: [ROME_CALL],
+				},
+				{
+					name: "two parallel calls",
+					blocks: [
+						[0, "toolu_rome", ROME],
+						[1, "toolu_oslo", OSLO],
+					],
+					calls: [ROME_CALL, OSLO_CALL],
+				},
+				{
+					name: "calls without an opening empty delta",
+					blocks: [
+						[0, "toolu_rome", ROME.slice(1)],
+						[1, "toolu_oslo", OSLO.slice(1)],
+					],
+					calls: [ROME_CALL, OSLO_CALL],
+				},
+				{
+					name: "a call without arguments",
+					blocks: [[0, "toolu_rome", []]],
+					calls: [{ ...ROME_CALL, args: "" }],
+				},
+			])("$name", async ({ blocks, calls }) => {
+				await addProviderKey(provider);
+				mockUpstream(contentType, () => body(blocks));
+
+				const deltas = toolCallDeltas(await streamChat(model));
+
+				expect(deltas).toEqual(blocks.flatMap((b) => openAiDeltas(...b)));
+				expect(appendDeltas(deltas)).toEqual(calls);
+				expect(await loggedToolCalls()).toEqual(
+					calls.map(({ id, name, args }) => ({
+						id,
+						type: "function",
+						function: { name, arguments: args },
+					})),
+				);
+			});
+
+			it("a block start that comes twice", async () => {
+				await addProviderKey(provider);
+				// The second block repeats only the start of the first.
+				mockUpstream(contentType, () =>
+					body([
+						[0, "toolu_rome", []],
+						[0, "toolu_rome", ROME],
+					]),
+				);
+
+				const deltas = toolCallDeltas(await streamChat(model));
+
+				expect(deltas).toEqual(openAiDeltas(0, "toolu_rome", ["", ...ROME]));
+				expect(appendDeltas(deltas)).toEqual([ROME_CALL]);
+				expect(await loggedToolCalls()).toHaveLength(1);
+			});
+		},
+	);
+
+	it("replays a cached stream with id, type and name once per call", async () => {
+		await addProviderKey("anthropic");
+		await db
+			.update(tables.project)
+			.set({ cachingEnabled: true })
+			.where(eq(tables.project.id, "project-id"));
+		mockUpstream("text/event-stream", () =>
+			anthropicMessage([
+				...anthropicToolBlock(0, "toolu_rome", ROME),
+				...anthropicToolBlock(1, "toolu_oslo", OSLO),
+			]),
+		);
+		const prompt = `Weather? ${randomUUID()}`;
+		// The response cache is off under NODE_ENV=test.
+		vi.stubEnv("NODE_ENV", "development");
+		try {
+			await streamChat("anthropic/claude-sonnet-4-6", prompt);
+			const replay = await streamChat("anthropic/claude-sonnet-4-6", prompt);
+
+			expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+			expect(toolCallDeltas(replay)).toEqual([
+				...openAiDeltas(0, "toolu_rome", ROME),
+				...openAiDeltas(1, "toolu_oslo", OSLO),
+			]);
+		} finally {
+			vi.unstubAllEnvs();
+		}
 	});
 });

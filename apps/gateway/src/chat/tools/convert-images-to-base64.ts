@@ -2,6 +2,7 @@ import { raceClientAbort } from "@/lib/client-abort.js";
 
 // Not the package root, which also connects to the database.
 import { sniffRasterImageMimeType } from "@llmgateway/actions/image-format";
+import { logRefusedUrl } from "@llmgateway/actions/refused-url-log";
 import { logger } from "@llmgateway/logger";
 import { isProviderUrlGuardEnabled } from "@llmgateway/shared";
 import {
@@ -74,6 +75,7 @@ async function fetchImageWithRetry(
 					);
 					controller.signal.throwIfAborted();
 				} catch (error) {
+					logRefusedUrl(error);
 					logger.warn("Refusing unsafe image URL from provider response", {
 						url,
 						error: error instanceof Error ? error.message : String(error),
@@ -119,6 +121,7 @@ async function fetchImageWithRetry(
 				await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
 				continue;
 			}
+			logRefusedUrl(error);
 			logger.warn("Error converting image to base64", {
 				url,
 				error: error instanceof Error ? error.message : String(error),

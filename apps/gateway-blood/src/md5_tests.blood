@@ -1,0 +1,28 @@
+namespace gateway.md5_tests
+
+test "in pieces of any size it is the hash of the whole" {
+    let bytes: Vec<u8> = []
+    for i in 0u64..300 { bytes.push((i * 7 % 251).to_u8()) }
+    for size in [0u64, 1, 55, 56, 63, 64, 65, 119, 128, 300] {
+        for piece in [1u64, 7, 64, 100, 300] {
+            let hash = gateway.md5.Md5.new()
+            let at: u64 = 0
+            while at < size {
+                let end = std.num.min(at + piece, size)
+                hash.update(bytes.view_of()[at..end])
+                at = end
+            }
+            assert hash.finish() == std.enc.hex_str(std.crypto.md5(bytes.view_of()[..size]))
+        }
+    }
+}
+
+test "a video in a data URL is told from anything else" {
+    assert gateway.media_hashes.data_of("data:video/mp4;base64,AAAA") is .Some(_)
+    assert gateway.media_hashes.data_of("DATA:Video/MP4;codecs=x;BASE64,AAAA") is .Some((mime, 31)) && mime == "video/mp4"
+    for url in ["data:video/;base64,AAAA", "data:video/mp4,AAAA", "data:image/png;base64,AAAA", "https://films.example/a.mp4", "data:video/mp4", "data:video/mp4 ;base64,AA", ""] {
+        assert gateway.media_hashes.data_of(url) is .None
+    }
+    assert gateway.media_hashes.base64_size("data:video/mp4;base64,AAA=", 22) == 2
+    assert gateway.media_hashes.base64_size("x", 5) == 0
+}

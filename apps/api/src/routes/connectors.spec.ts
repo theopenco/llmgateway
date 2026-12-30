@@ -7,6 +7,7 @@ import { openConnector, sealConnector } from "@/lib/connectors/crypto.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
 import type * as UrlSafety from "@llmgateway/shared/url-safety-node";
@@ -71,6 +72,42 @@ describe("Lounge connector routes", () => {
 		expect(body.connectors).toHaveLength(11);
 		expect(JSON.stringify(body)).not.toContain("fixture-secret");
 	});
+	it("answers 404 on the callback of a connector that is not configured", async () => {
+		vi.stubEnv("LOUNGE_POSTHOG_CLIENT_ID", "");
+		vi.stubEnv("LOUNGE_POSTHOG_CLIENT_SECRET", "");
+		const logError = vi.spyOn(logger, "error");
+		const path = `/posthog/callback?code=code&state=${"s".repeat(43)}`;
+		const response = await request(path);
+		expect(response.status).toBe(404);
+		expect(await response.json()).toMatchObject({
+			message: "This connector is not configured yet",
+		});
+		expect(logError).not.toHaveBeenCalled();
+		expect((await request(path, "GET", undefined, "")).status).toBe(401);
+	});
+	it("still validates the callback of a configured connector", async () => {
+		vi.stubEnv("LOUNGE_POSTHOG_CLIENT_ID", "fixture-client");
+		vi.stubEnv("LOUNGE_POSTHOG_CLIENT_SECRET", "fixture-secret");
+		const path = "/posthog/callback?code=code";
+		expect((await request(path)).status).toBe(400);
+		const expired = await request(`${path}&state=${"s".repeat(43)}`);
+		expect(expired.status).toBe(400);
+		expect(await expired.json()).toMatchObject({
+			message: "Authorization expired or already used. Try connecting again.",
+		});
+	});
+	it("keeps the 503 when another connector action is not configured", async () => {
+		vi.stubEnv("LOUNGE_POSTHOG_CLIENT_ID", "");
+		vi.stubEnv("LOUNGE_POSTHOG_CLIENT_SECRET", "");
+		expect((await request("/posthog/authorize", "POST", {})).status).toBe(503);
+		expect(
+			(
+				await request("/posthog/complete", "POST", {
+					callbackQuery: `code=code&state=${"s".repeat(43)}`,
+				})
+			).status,
+		).toBe(503);
+	});
 	it("blocks existing connections when deployment credentials are removed", async () => {
 		await connect();
 		const state = await begin();
@@ -87,7 +124,7 @@ describe("Lounge connector routes", () => {
 		expect((await request("/gmail/authorize", "POST", {})).status).toBe(503);
 		expect(
 			(await request(`/gmail/callback?state=${state}&code=code`)).status,
-		).toBe(503);
+		).toBe(404);
 		expect((await request("/gmail", "PATCH", { enabled: true })).status).toBe(
 			503,
 		);

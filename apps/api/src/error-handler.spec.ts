@@ -1,8 +1,13 @@
+import { inspect } from "node:util";
+
 import { APICallError, ToolChoiceViolationError } from "ai";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
+
+import { db, sql } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 
 app.get("/test-errors/content-filter", () => {
 	throw new ToolChoiceViolationError({
@@ -43,6 +48,61 @@ app.get("/test-errors/upstream-5xx", () => {
 		responseHeaders: {},
 		responseBody: "",
 		isRetryable: true,
+	});
+});
+
+app.get("/test-errors/query", async () => {
+	await db.execute(sql`select ${"jane@lead.example"}::int`);
+});
+
+app.get("/test-errors/timeout/:id", () => {
+	const error = new Error("The operation timed out");
+	error.name = "TimeoutError";
+	throw error;
+});
+
+describe("global error handler - what it logs", () => {
+	let token: string;
+
+	beforeEach(async () => {
+		token = await createTestUser();
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await deleteAll();
+	});
+
+	test("a failed query is logged without its values", async () => {
+		const log = vi.spyOn(logger, "error").mockImplementation(() => undefined);
+		const res = await app.request("/test-errors/query", {
+			headers: { Cookie: token },
+		});
+		expect(res.status).toBe(500);
+		expect(log).toHaveBeenCalledExactlyOnceWith(
+			"Unhandled error",
+			expect.objectContaining({
+				error: "DrizzleQueryError",
+				code: "22P02",
+				query: "select $1::int",
+			}),
+		);
+		expect(inspect(log.mock.calls, { depth: null })).not.toContain(
+			"jane@lead.example",
+		);
+	});
+
+	test("an address in the path is not logged", async () => {
+		const log = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+		const res = await app.request(
+			"/test-errors/timeout/lead%3Ajane%40lead.example",
+			{ headers: { Cookie: token } },
+		);
+		expect(res.status).toBe(504);
+		expect(log).toHaveBeenCalledExactlyOnceWith(
+			"Request timeout",
+			expect.objectContaining({ path: "/test-errors/timeout/[address]" }),
+		);
 	});
 });
 

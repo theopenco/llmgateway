@@ -8,9 +8,16 @@ import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import {
+	AdminOnlyHTTPException,
+	errorClass,
+	queryErrorForLog,
+	withoutAddresses,
+} from "@/lib/log-safe.js";
 import { createRoute } from "@/utils/create-route.js";
 
-import { db } from "@llmgateway/db";
+import { withRefusedUrlContext } from "@llmgateway/actions";
+import { db, DrizzleQueryError } from "@llmgateway/db";
 import {
 	createHonoRequestLogger,
 	createRequestLifecycleMiddleware,
@@ -25,9 +32,11 @@ import { SIGN_IN_CHALLENGE_HEADER } from "@llmgateway/shared/sign-in-challenge";
 
 import { redisClient } from "./auth/config.js";
 import { authHandler } from "./auth/handler.js";
+import { EmailNotVerifiedError } from "./lib/unverified-account-gate.js";
 import { requestBodyMiddleware } from "./middleware/request-body.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
 import { beacon } from "./routes/beacon.js";
+import { channelCommands } from "./routes/channel-commands.js";
 import { cliSkills } from "./routes/cli-skills.js";
 import { emailChange } from "./routes/email-change.js";
 import { routes } from "./routes/index.js";
@@ -147,13 +156,19 @@ app.use(
 );
 
 app.use("*", requestBodyMiddleware);
+app.use("*", (c, next) => withRefusedUrlContext({ route: c.req.path }, next));
 
 app.onError((error, c) => {
 	if (error instanceof HTTPException) {
 		const status = error.status;
 
 		if (status >= 500) {
-			logger.error("HTTPException", error);
+			logger.error(
+				"HTTPException",
+				error instanceof AdminOnlyHTTPException
+					? { status, error: errorClass(error) }
+					: error,
+			);
 		}
 
 		return c.json(
@@ -161,6 +176,7 @@ app.onError((error, c) => {
 				error: true,
 				status,
 				message: error.message || "An error occurred",
+				...(error instanceof EmailNotVerifiedError && { code: error.code }),
 				...(error.res ? { details: error.res } : {}),
 			},
 			status,
@@ -177,7 +193,7 @@ app.onError((error, c) => {
 			logger.warn("Upstream gateway client error", {
 				status,
 				message: error.message,
-				path: c.req.path,
+				path: withoutAddresses(c.req.path),
 				method: c.req.method,
 			});
 			return c.json(
@@ -192,7 +208,7 @@ app.onError((error, c) => {
 		}
 		logger.error("Upstream gateway error", error, {
 			status,
-			path: c.req.path,
+			path: withoutAddresses(c.req.path),
 			method: c.req.method,
 		});
 		return c.json(
@@ -213,7 +229,7 @@ app.onError((error, c) => {
 	) {
 		logger.warn("Upstream content filter blocked request", {
 			modelId: error.modelId,
-			path: c.req.path,
+			path: withoutAddresses(c.req.path),
 			method: c.req.method,
 		});
 		const text = error.content
@@ -234,7 +250,7 @@ app.onError((error, c) => {
 	if (error instanceof Error && error.name === "TimeoutError") {
 		logger.warn("Request timeout", {
 			message: error.message,
-			path: c.req.path,
+			path: withoutAddresses(c.req.path),
 			method: c.req.method,
 		});
 		return c.json(
@@ -251,7 +267,7 @@ app.onError((error, c) => {
 	if (error instanceof Error && error.name === "AbortError") {
 		logger.info("Request aborted by client", {
 			message: error.message,
-			path: c.req.path,
+			path: withoutAddresses(c.req.path),
 			method: c.req.method,
 		});
 		return c.json(
@@ -267,7 +283,11 @@ app.onError((error, c) => {
 	// For any other errors (non-HTTPException), return 500 Internal Server Error
 	logger.error(
 		"Unhandled error",
-		error instanceof Error ? error : new Error(String(error)),
+		error instanceof DrizzleQueryError
+			? queryErrorForLog(error)
+			: error instanceof Error
+				? error
+				: new Error(String(error)),
 	);
 	return c.json(
 		{
@@ -370,6 +390,7 @@ app.route("/public/growth/resend", publicGrowthResend);
 app.route("/public/chat-support", publicChatSupport);
 app.route("/public/chats/share", publicChatShares);
 app.route("/public/cli-auth", publicCliAuth);
+app.route("/public/bots", channelCommands);
 app.route("/public/apps", publicApps);
 app.route("/public/profile", publicProfile);
 app.route("/public/leaderboard", publicLeaderboard);

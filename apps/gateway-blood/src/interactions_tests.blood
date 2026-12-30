@@ -1,0 +1,121 @@
+/// Golden cases recorded from the TypeScript by `golden/interactions/generate.mjs`.
+namespace gateway.interactions
+
+const GOLDEN: str = "testdata/interactions.json"
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { std.NotFound } {
+    let .Some(value) = node.get(key) else { fail std.NotFound {} }
+    value
+}
+
+/// Fails with the place where two long texts part.
+priv fn check_same(name: str, got: [u8], want: [u8]) needs { std.test.Asserts } {
+    if std.bytes.eq(got, want) { return }
+    let at: u64 = 0
+    while at < got.len() && at < want.len() && got[at] == want[at] { at += 1 }
+    let from = at.saturating_sub(80)
+    let got_near = std.text.from_utf8_lossy(got[from..std.num.min(got.len(), at + 160)])
+    let want_near = std.text.from_utf8_lossy(want[from..std.num.min(want.len(), at + 160)])
+    std.test.assert_eq("$name at $at", got_near, want_near)
+}
+
+priv fn route_for(node: std.json.DocNode) -> gateway.types.Route fails { gateway.catalogue.Invalid, std.NotFound } {
+    gateway.types.Route {
+        model: gateway.types.Model { id: "m", name: "M", family: "google" }
+        mapping: gateway.types.Mapping {
+            provider_id: gateway.catalogue.text(node, "provider")?
+            external_id: gateway.catalogue.text(node, "externalId")?
+            wire: .Google
+            reasoning: true
+            tools: gateway.catalogue.flag(node, "tools")?
+            json_output: gateway.catalogue.flag(node, "jsonOutput")?
+            json_output_schema: gateway.catalogue.flag(node, "jsonOutputSchema")?
+            dropped_parameters: gateway.catalogue.texts(node, "droppedParameters")?
+            google: .Some(gateway.google.parse_traits(field(node, "traits")?)?)
+        }
+        provider_id: gateway.catalogue.text(node, "provider")?
+        label: gateway.catalogue.text(node, "label")?
+    }
+}
+
+test "addresses are the ones TypeScript asks" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let urls = field(doc.root(), "urls")?
+        assert urls.len() >= 50
+        let items = urls.elems()
+        while items.next(urls) is .Some(item) { std.test.assert_eq(text_under(item, "path"), path_of(text_under(item, "path")), text_under(item, "want")) }
+    }
+}
+
+test "bodies of generateContent are translated" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let bodies = field(doc.root(), "bodies")?
+        assert bodies.len() >= 120
+        let items = bodies.elems()
+        while items.next(bodies) is .Some(item) {
+            let body = text_under(item, "body")
+            let out = std.bytes.Bytes.new()
+            push_body(mut out, body, "m\"1", gateway.completion.is_truthy(item.get("stream")), false)
+            check_same(body, out, text_under(item, "want"))
+        }
+    }
+}
+
+test "requests become the bodies TypeScript sends" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let routes = field(doc.root(), "routes")?
+        let requests = field(doc.root(), "requests")?
+        assert requests.len() >= 130
+        let at: u64 = 0
+        let items = requests.elems()
+        while items.next(requests) is .Some(item) {
+            at += 1
+            let .Native(parsed) = gateway.chat_request.parse(text_under(item, "body")) else {
+                std.test.assert_eq("request $at is parsed", false, true)
+                continue
+            }
+            let req = parsed.clone()
+            req.wants_interactions = true
+            req.fits_interactions = true
+            let .Some(node) = routes.at(field(item, "route")?.as_u64() ?? 0) else { continue }
+            let route = route_for(node)?
+            assert takes(req, route)
+            let out = std.bytes.Bytes.new()
+            gateway.google.push_body(mut out, req, route, gateway.types.Outgoing {})
+            if req.has_halves { gateway.halves.unmark(mut out, 0) }
+            check_same("request $at", out, text_under(item, "sent"))
+        }
+    }
+}
+
+test "a request has to want it, to fit, and to go where it is taken" {
+    let .Native(parsed) = gateway.chat_request.parse("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}") else { fail std.NotFound {} }
+    let req = parsed.clone()
+    let route = gateway.types.Route {
+        model: gateway.types.Model { id: "m", name: "M", family: "google" }
+        mapping: gateway.types.Mapping { provider_id: "google-ai-studio", external_id: "x", wire: .Google, google: .Some(gateway.google.Traits { thinking: "", takes_interactions: true }) }
+        provider_id: "google-ai-studio"
+        label: "google-ai-studio/m"
+    }
+    assert !takes(req, route)
+    req.wants_interactions = true
+    assert !takes(req, route)
+    req.fits_interactions = true
+    assert takes(req, route)
+    route.mapping.google = .Some(gateway.google.Traits { thinking: "" })
+    assert !takes(req, route)
+    route.mapping.google = .None
+    assert !takes(req, route)
+}
+
+test "a tier goes behind the rest" {
+    let out = std.bytes.Bytes.new()
+    push_body(mut out, b"{\"contents\":[],\"service_tier\":\"flex\"}", "m", false, false)
+    std.test.assert_eq("body", out.into_str_lossy(), "{\"model\":\"m\",\"input\":[],\"store\":false,\"stream\":false,\"generation_config\":{},\"service_tier\":\"flex\"}")
+}

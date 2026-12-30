@@ -1,0 +1,20 @@
+/// Claude numbers the blocks of its answer, and text and thinking are blocks too. Clients of Chat Completions take the
+/// `index` of a call for its place among the calls, so these are counted alone, from 0 and without gaps. Mirrors
+/// `number-tool-calls.ts`.
+namespace gateway.tool_numbers
+
+pub struct Numbers {
+    /// The call that was begun last in each block. Its place in `ids` is its number.
+    blocks: gateway.places.Places = gateway.places.Places {},
+    /// Empty for a call that came without one.
+    ids: Vec<str> = [],
+}
+
+/// The number of the call in `block`, of which something has come with `id` or without. Another id is another call.
+pub fn Numbers.of(mut n: Numbers, block: str, id: str) -> u64 {
+    if n.blocks.find(block) is .Some(at) && (id.is_empty() || n.ids[at].is_empty() || n.ids[at] == id) { return at }
+    let at = n.ids.len()
+    n.blocks.put(block.clone(), at)
+    n.ids.push(id.clone())
+    at
+}

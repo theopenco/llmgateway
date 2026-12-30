@@ -60,6 +60,20 @@ describe("Airside filing notifications", () => {
 			);
 		},
 	);
+	it("links an audit report to the page it is reviewed on", async () => {
+		await notifyAirsideFiling({
+			kind: "audit-report",
+			id: "claim-test",
+			providerId: "test-carrier",
+			page: "airside-certification",
+		});
+		expect(
+			vi.mocked(postDiscordWebhook).mock.calls[0][1].embeds?.[0],
+		).toMatchObject({
+			title: "Airside filing: Audit report",
+			url: "https://admin.example.com/airside-certification",
+		});
+	});
 	it("does not fall back to the general notification channel", async () => {
 		vi.stubEnv("DISCORD_AIRSIDE_NOTIFICATION_URL", "");
 		vi.stubEnv("DISCORD_NOTIFICATION_URL", "https://discord.test/general");

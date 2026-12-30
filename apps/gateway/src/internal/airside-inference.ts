@@ -13,6 +13,10 @@ import {
 } from "@/chat/tools/extract-sse-event-data.js";
 import { extractTokenUsage } from "@/chat/tools/extract-token-usage.js";
 import { extractToolCalls } from "@/chat/tools/extract-tool-calls.js";
+import {
+	createToolCallNumbering,
+	numberToolCalls,
+} from "@/chat/tools/number-tool-calls.js";
 import { parseTrailingUpstreamError } from "@/chat/tools/parse-trailing-upstream-error.js";
 import { getAvailableCredits } from "@/chat/tools/resolve-provider-context.js";
 import { transformStreamingToOpenai } from "@/chat/tools/transform-streaming-to-openai.js";
@@ -51,6 +55,7 @@ import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
 	AIRSIDE_INFERENCE_LOG_SOURCE,
 	calculateCosts,
+	logRefusedUrl,
 	openAirsideInference,
 	redactToken,
 	getProviderApiTransport,
@@ -69,6 +74,7 @@ import { REQUEST_API_FORMATS } from "@llmgateway/models";
 import {
 	estimateTokensFromText,
 	estimateTokensFromTextLength,
+	isRefusedUrlError,
 } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 import { assertSafeProviderUrl } from "@llmgateway/shared/url-safety-node";
@@ -364,14 +370,16 @@ function capLoggedOutput(text: string): string {
 }
 
 /** Names the provider endpoint as the failing side, not the gateway. */
-function upstreamFailureBody(signal: AbortSignal): string {
+function upstreamFailureBody(signal: AbortSignal, error?: unknown): string {
 	const timedOut =
 		signal.reason instanceof Error && signal.reason.name === "TimeoutError";
 	return JSON.stringify({
 		error: {
 			message: timedOut
 				? `The provider endpoint did not respond within ${UPSTREAM_TIMEOUT_MS / 1000} seconds.`
-				: "The request to the provider endpoint failed.",
+				: isRefusedUrlError(error)
+					? error.message
+					: "The request to the provider endpoint failed.",
 		},
 	});
 }
@@ -866,20 +874,23 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 	} catch (error) {
 		status = signal.aborted ? 504 : 502;
 		failed = true;
+		logRefusedUrl(error);
 		noteUpstreamError(errorText(error));
 		await recordResult();
-		return new Response(upstreamFailureBody(signal), {
+		return new Response(upstreamFailureBody(signal, error), {
 			status,
-			headers: attempted
-				? {
-						"content-type": "application/json",
-						"x-request-id": requestId,
-						"x-airside-inference": signAirsideInferenceResponse(
-							opened.envelope,
-							status,
-						),
-					}
-				: { "content-type": "application/json" },
+			// A refused endpoint is the carrier's to fix, not a gateway outage.
+			headers:
+				attempted || isRefusedUrlError(error)
+					? {
+							"content-type": "application/json",
+							"x-request-id": requestId,
+							"x-airside-inference": signAirsideInferenceResponse(
+								opened.envelope,
+								status,
+							),
+						}
+					: { "content-type": "application/json" },
 		});
 	}
 	const contentType =
@@ -959,6 +970,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		const toolIndices = new Set<number>();
 		const toolSearchState: AnthropicToolSearchState = new Map();
 		const toolCallIndices = new Set<number>();
+		const toolCallNumbering = createToolCallNumbering();
 		const googleToolCallIndices = new Map<number, number>();
 		const googleThoughtSignatureState = new Map<
 			number,
@@ -1023,7 +1035,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 				return;
 			}
 			let parsed: unknown;
-			let transformed: unknown;
+			let transformed: ReturnType<typeof transformStreamingToOpenai>;
 			try {
 				parsed = JSON.parse(data);
 				if (!parsed || typeof parsed !== "object") {
@@ -1044,6 +1056,11 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 						googleThoughtSignatureState,
 						anthropicThinkingText,
 					},
+				);
+				numberToolCalls(
+					usageProvider,
+					transformed?.choices?.[0]?.delta?.tool_calls,
+					toolCallNumbering,
 				);
 			} catch {
 				throw new AirsideInferenceInfrastructureFailure();

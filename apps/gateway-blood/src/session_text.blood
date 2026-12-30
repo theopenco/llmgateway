@@ -1,0 +1,363 @@
+/// What a coding session says that is worth keeping for the next one (`ee/shared-sessions/src/extract.ts`): the developer's own
+/// words among those of the agent, the directory they work in, the files an answer has changed, all of it short and without
+/// credentials. Everything counts in UTF-16 units, as JavaScript does.
+namespace gateway.session_text
+
+pub const MOST_PROMPT: u64 = 2_000
+pub const MOST_ANSWER: u64 = 3_000
+pub const MOST_TITLE: u64 = 200
+priv const MOST_FILES: u64 = 20
+priv const MOST_PATH: u64 = 300
+/// Text beyond this is not looked at, so that one huge message cannot hold a request up.
+priv const MOST_SCANNED: u64 = 200_000
+priv const MOST_REDACTED: u64 = 20_000
+priv const MOST_ARGUMENTS: u64 = 256_000
+/// How many system messages are searched for the directory.
+priv const MOST_SYSTEM: u64 = 8
+
+/// Blocks an agent puts around what the developer typed.
+priv const HARNESS: str = r"<(system-reminder|system_reminder|environment_context|environment_details|user_instructions|turn_aborted|local-command-stdout|local-command-stderr|local-command-caveat|command-name|command-message|command-args|task-notification|ide_selection|ide_opened_file|user_info|project_layout|git_status|attached_files|additional_data|open_and_recently_viewed_files|web_search_results|shared_sessions)(?:\s[^<>]{0,200})?>"
+
+/// How agents say in which directory they work, and whether in any case.
+priv const WORKSPACES: [(str, bool); 6] = [
+    (r"<cwd>\s*([^<\n]+?)\s*<\/cwd>", true),
+    (r"(?:^|\n)[ \t>*-]*(?:Primary |Current )?[Ww]orking [Dd]irectory(?: is)?:[ \t]*([^\n]+)", false),
+    (r"# Current Working Directory \(([^)\n]+)\)", false),
+    (r"(?:^|\n)[ \t>*-]*Workspace Path:[ \t]*([^\n]+)", true),
+    (r"absolute path of the user's workspace is[: \t]*([^\n]+)", true),
+    (r"working in the directory:[ \t]*([^\n]+)", true),
+]
+
+/// The arguments of a tool that name a file.
+priv const PATHS: [str; 13] = [
+    "file_path", "path", "filepath", "filePath", "target_file", "notebook_path", "file", "filename", "absolute_path", "relative_path", "new_path", "old_path",
+    "target_path",
+]
+
+pub struct Patterns {
+    harness: gateway.regexp.Regexp,
+    /// What holds the developer's own words.
+    wrapper: gateway.regexp.Regexp,
+    blank_lines: gateway.regexp.Regexp,
+    /// What an agent writes on the developer's behalf, such as that they broke it off.
+    marker: gateway.regexp.Regexp,
+    workspaces: Vec<gateway.regexp.Regexp>,
+    path_ends: gateway.regexp.Regexp,
+    path_tail: gateway.regexp.Regexp,
+    path: gateway.regexp.Regexp,
+    changes: gateway.regexp.Regexp,
+    /// Also when a command of the shell carries the patch.
+    patched: gateway.regexp.Regexp,
+    private_key: gateway.regexp.Regexp,
+    spaces: gateway.regexp.Regexp,
+    /// What could close the block that stored text is quoted in, or carries weight with an agent.
+    tags: gateway.regexp.Regexp,
+}
+
+pub fn Patterns.new() -> Patterns fails { gateway.regexp.Bad } {
+    let folds = gateway.regexp.Folds.new()
+    let none = gateway.regexp.Flags {}
+    let any_case = gateway.regexp.Flags { ignores_case: true }
+    let workspaces: Vec<gateway.regexp.Regexp> = []
+    for (pattern, is_any) in WORKSPACES { workspaces.push(gateway.regexp.compile(pattern, if is_any { any_case } else { none }, folds)?) }
+    Patterns {
+        harness: gateway.regexp.compile(HARNESS, any_case, folds)?,
+        wrapper: gateway.regexp.compile(r"<\/?(?:task|feedback|user_message|user_query)>", any_case, folds)?,
+        blank_lines: gateway.regexp.compile(r"\n{3,}", none, folds)?,
+        marker: gateway.regexp.compile(r"^\[[^\]\n]{1,120}\]$", none, folds)?,
+        workspaces,
+        path_ends: gateway.regexp.compile(r#"^[`'"]+|[`'".,;]+$"#, none, folds)?,
+        path_tail: gateway.regexp.compile(r"(?<=.)[\\/]+$", none, folds)?,
+        path: gateway.regexp.compile(r"^(?:\/|~|[A-Za-z]:[\\/])", none, folds)?,
+        changes: gateway.regexp.compile("write|edit|patch|replace|create|delete|apply_diff|insert|rename|move", any_case, folds)?,
+        patched: gateway.regexp.compile(r#"\*\*\* (?:(?:Add|Update|Delete) File|Move to): ([^\n'"]+)"#, none, folds)?,
+        private_key: gateway.regexp.compile(r"-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY(?:\s+BLOCK)?-----[\s\S]*?(?:-----END\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY(?:\s+BLOCK)?-----|$)", none, folds)?,
+        spaces: gateway.regexp.compile(r"\s+", none, folds)?,
+        tags: gateway.regexp.compile(r"<(?=\/?\s*(?:shared_sessions|session|system)\b)", any_case, folds)?,
+    }
+}
+
+// Units
+
+priv fn piece(text: [u16], from: u64, to: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(to - from)
+    for unit in text[from..to] { out.push(unit) }
+    out
+}
+
+priv fn start_of(text: [u16], most: u64) -> Vec<u16> { piece(text, 0, std.num.min(text.len(), most)) }
+
+/// `text.replace(pattern, with)` for a pattern with the flag `g`.
+priv fn replaced(text: [u16], pattern: gateway.regexp.Regexp, with: str, mut m: gateway.regexp.Machine) -> Vec<u16> fails { gateway.regexp.Exhausted } {
+    let out: Vec<u16> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    for (from, to) in pattern.find_all(text, mut m)? {
+        for unit in text[at..from] { out.push(unit) }
+        out.append_copy(gateway.regexp.units(with))
+        at = to
+    }
+    for unit in text[at..] { out.push(unit) }
+    out
+}
+
+/// Where a text without the white space around it begins and ends.
+priv fn bounds(text: [u16]) -> (u64, u64) {
+    let from: u64 = 0
+    while from < text.len() && gateway.regexp.is_space(text[from]) { from += 1 }
+    let to = text.len()
+    while to > from && gateway.regexp.is_space(text[to - 1]) { to -= 1 }
+    (from, to)
+}
+
+priv fn trimmed(text: [u16]) -> Vec<u16> {
+    let (from, to) = bounds(text)
+    piece(text, from, to)
+}
+
+priv fn trimmed_end(text: [u16]) -> Vec<u16> {
+    let (_, to) = bounds(text)
+    piece(text, 0, to)
+}
+
+priv fn trimmed_start(text: [u16]) -> Vec<u16> {
+    let (from, _) = bounds(text)
+    piece(text, from, text.len())
+}
+
+/// Where `wanted` comes first from `from` on.
+priv fn place_of(text: [u16], wanted: [u16], from: u64) -> Option<u64> {
+    let at = from
+    while at + wanted.len() <= text.len() {
+        let same: u64 = 0
+        while same < wanted.len() && text[at + same] == wanted[same] { same += 1 }
+        if same == wanted.len() { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// `truncate`.
+pub fn shortened(text: [u16], most: u64) -> Vec<u16> {
+    if text.len() <= most { return piece(text, 0, text.len()) }
+    let out = trimmed_end(text[..(most - 1)])
+    out.push(0x2026)
+    out
+}
+
+/// `truncateMiddle`: the opening and the conclusion of a long answer.
+pub fn shortened_inside(text: [u16], most: u64) -> Vec<u16> {
+    if text.len() <= most { return piece(text, 0, text.len()) }
+    let head = most * 2 / 5
+    let tail = most - head - 3
+    let out = trimmed_end(text[..head])
+    for unit in [10u16, 0x2026u16, 10u16] { out.push(unit) }
+    out.append_copy(trimmed_start(text[(text.len() - tail)..]))
+    out
+}
+
+/// `text.replace(/\s+/g, " ")`.
+pub fn on_one_line(p: Patterns, text: [u16], mut m: gateway.regexp.Machine) -> Vec<u16> fails { gateway.regexp.Exhausted } { replaced(text, p.spaces, " ", mut m)? }
+
+/// Stored text must not close or open again the block it is quoted in.
+pub fn quoted(p: Patterns, text: [u16], mut m: gateway.regexp.Machine) -> Vec<u16> fails { gateway.regexp.Exhausted } { replaced(text, p.tags, "&lt;", mut m)? }
+
+/// `redactForStorage`: what is stored never has a credential in it that the developer pasted. A private key goes to its last
+/// line or to the end of the text.
+pub fn without_secrets(p: Patterns, rules: gateway.guard.Rules, text: [u16], mut m: gateway.regexp.Machine) -> Vec<u16> fails { gateway.regexp.Exhausted } {
+    let bare = replaced(start_of(text, MOST_REDACTED), p.private_key, "[SECRET_REDACTED]", mut m)?
+    rules.without_secrets(bare, mut m)?
+}
+
+/// `digest`: made with the secret of the deployment, so that a stored id gives away nothing about what it names.
+pub fn digest(secret: str, parts: [str]) -> str {
+    let text = std.bytes.Bytes.new()
+    text.push_str("shared-sessions:")
+    for i in 0..parts.len() {
+        if i > 0 { text.push_byte('\n') }
+        text.push_str(parts[i])
+    }
+    gateway.halves.join(mut text)
+    let hash = std.crypto.hmac_sha256(std.bytes.of_str(secret), text)
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0u64..16 { out.push_hex(hash[i].to_u64(), 2, .Lower) }
+    out.into_str_lossy()
+}
+
+/// `sharedSessionId`.
+pub fn session_id(secret: str, owner_id: str, session_id: str) -> str { digest(secret, ["shared-session", owner_id.clone(), session_id.clone()]) }
+
+// Conversations
+
+/// The developer's side of a conversation.
+pub struct Snapshot {
+    /// Tells the thread by the first thing the developer typed in it.
+    pub thread_key: str,
+    /// They have typed more than one message.
+    pub has_more: bool,
+    pub first_prompt: str,
+    pub latest_prompt: str,
+    /// Another one with every message of the developer's, also when they repeat themselves.
+    pub prompt_key: str,
+    pub workspace: Option<str>,
+}
+
+priv fn raw_text(message: gateway.value.Value) -> Vec<u16> {
+    match gateway.value.or_undefined(gateway.value.get(message, "content")) {
+        .Text(text) => gateway.regexp.units(text),
+        .List(parts) => {
+            let whole: Vec<u16> = []
+            for part in parts {
+                if !gateway.value.says(part, "type", "text") { continue }
+                let text = gateway.value.text_at(part, "text") ?? ""
+                if text.is_empty() { continue }
+                if !whole.is_empty() { whole.push(10) }
+                whole.append_copy(gateway.regexp.units(text))
+            }
+            whole
+        },
+        _ => [],
+    }
+}
+
+/// Without the blocks of the agent that are closed. A name that is not closed once is not looked for again, so that this takes
+/// no longer than the text is.
+priv fn without_harness(p: Patterns, text: [u16], mut m: gateway.regexp.Machine) -> Vec<u16> fails { gateway.regexp.Exhausted } {
+    let out: Vec<u16> = Vec.with_capacity(text.len())
+    let kept: u64 = 0
+    let at: u64 = 0
+    let unclosed: Vec<Vec<u16>> = []
+    while p.harness.find(text, at, mut m)? {
+        let (from, to) = m.span() ?? (at, text.len())
+        let (name_from, name_to) = m.span(1) ?? (from, from)
+        at = to
+        let closer: Vec<u16> = ['<', '/']
+        for unit in text[name_from..name_to] { closer.push(unit) }
+        closer.push('>')
+        if unclosed.any({ name => name == closer }) { continue }
+        let .Some(end) = place_of(text, closer, to) else {
+            unclosed.push(closer)
+            continue
+        }
+        for unit in text[kept..from] { out.push(unit) }
+        kept = end + closer.len()
+        at = kept
+    }
+    for unit in text[kept..] { out.push(unit) }
+    out
+}
+
+/// `developerText`: what the developer typed in a message, nothing when the agent wrote all of it.
+priv fn typed(p: Patterns, raw: [u16], mut m: gateway.regexp.Machine) -> Vec<u16> fails { gateway.regexp.Exhausted } {
+    let seen = start_of(raw, MOST_SCANNED)
+    let bare = replaced(without_harness(p, seen, mut m)?, p.wrapper, "", mut m)?
+    let text = trimmed(replaced(bare, p.blank_lines, "\n\n", mut m)?)
+    if p.marker.test(text, mut m)? { [] } else { text }
+}
+
+priv fn as_path(p: Patterns, candidate: [u16], mut m: gateway.regexp.Machine) -> Option<Vec<u16>> fails { gateway.regexp.Exhausted } {
+    let path = replaced(trimmed(candidate), p.path_ends, "", mut m)?
+    if p.path_tail.find(path, 0, mut m)? && m.span() is .Some((from, _)) { path.truncate(from) }
+    if path.is_empty() || path.len() > MOST_PATH || !p.path.test(path, mut m)? { .None } else { .Some(path) }
+}
+
+/// `extractWorkspace`.
+priv fn workspace_in(p: Patterns, texts: Vec<Vec<u16>>, mut m: gateway.regexp.Machine) -> Option<str> fails { gateway.regexp.Exhausted } {
+    for text in texts {
+        let seen = start_of(text, MOST_SCANNED)
+        for pattern in p.workspaces {
+            if !pattern.find(seen, 0, mut m)? { continue }
+            let (from, to) = m.span(1) ?? (0, 0)
+            if as_path(p, seen[from..to], mut m)? is .Some(path) { return .Some(gateway.regexp.text_of(path)) }
+        }
+    }
+    .None
+}
+
+priv fn is_from(message: gateway.value.Value, role: str) -> bool { gateway.value.says(message, "role", role) }
+
+/// `analyzeConversation`: none when the developer has typed nothing.
+pub fn analyze(p: Patterns, secret: str, conversation: gateway.value.Value) -> Option<Snapshot> fails { gateway.regexp.Exhausted } {
+    let .List(messages) = conversation else { return .None }
+    let m = gateway.regexp.Machine.new()
+    let first: Vec<u16> = []
+    let first_at: u64 = 0
+    let seen: Vec<Vec<u16>> = []
+    while first_at < messages.len() {
+        if is_from(messages[first_at], "user") {
+            let raw = raw_text(messages[first_at])
+            first = typed(p, raw, mut m)?
+            seen.push(raw)
+            if !first.is_empty() { break }
+        }
+        first_at += 1
+    }
+    if first.is_empty() { return .None }
+    let latest = first.clone()
+    let latest_at = first_at
+    let at = messages.len()
+    while at > first_at + 1 {
+        at -= 1
+        if !is_from(messages[at], "user") { continue }
+        let text = typed(p, raw_text(messages[at]), mut m)?
+        if text.is_empty() { continue }
+        latest = text
+        latest_at = at
+        break
+    }
+    // Agents say where they work in the system prompt, or in a system message after the first one of the user.
+    let texts: Vec<Vec<u16>> = []
+    for message in messages { if texts.len() < MOST_SYSTEM && is_from(message, "system") { texts.push(raw_text(message)) } }
+    texts.append_move(seen)
+    let first_prompt = gateway.regexp.text_of(first)
+    let latest_prompt = gateway.regexp.text_of(latest)
+    .Some(Snapshot {
+        thread_key: digest(secret, ["thread", first_prompt.clone()]),
+        has_more: latest_at != first_at,
+        prompt_key: digest(secret, ["prompt", "$latest_at", latest_prompt.clone()]),
+        workspace: workspace_in(p, texts, mut m)?,
+        first_prompt,
+        latest_prompt,
+    })
+}
+
+// Files
+
+priv fn add_path(mut files: Vec<str>, candidate: [u16]) {
+    let path = trimmed(candidate)
+    if path.is_empty() || path.len() > MOST_PATH || path.contains(10) { return }
+    let text = gateway.regexp.text_of(path)
+    if !files.contains(text) { files.push(text) }
+}
+
+/// `extractTouchedFiles`: the files an answer has changed, by the tools it called and the patches it wrote.
+pub fn touched(p: Patterns, calls: gateway.value.Value) -> Vec<str> fails { gateway.regexp.Exhausted } {
+    let files: Vec<str> = []
+    let .List(list) = calls else { return files }
+    let m = gateway.regexp.Machine.new()
+    for call in list {
+        let function = gateway.value.or_undefined(gateway.value.get(call, "function"))
+        let arguments = gateway.value.text_at(function, "arguments") ?? ""
+        let is_change = p.changes.test(gateway.regexp.units(gateway.value.text_at(function, "name") ?? ""), mut m)?
+        if arguments.is_empty() || gateway.halves.len(std.bytes.of_str(arguments)) > MOST_ARGUMENTS || !is_change && !arguments.contains("*** ") { continue }
+        let read: Option<gateway.value.Value> = try gateway.value.parse_again(arguments.to_owned())
+        let .Some(.Object(fields)) = read else { continue }
+        for field in fields {
+            let .Text(text) = field.value else { continue }
+            if is_change && PATHS.any({ name => field.key == name }) {
+                add_path(mut files, gateway.regexp.units(text))
+            } else if text.contains("*** ") {
+                let units = gateway.regexp.units(text)
+                let at: u64 = 0
+                while p.patched.find(units, at, mut m)? {
+                    let (_, end) = m.span() ?? (at, units.len())
+                    let (from, to) = m.span(1) ?? (end, end)
+                    add_path(mut files, units[from..to])
+                    at = std.num.max(end, at + 1)
+                }
+            }
+        }
+        if files.len() >= MOST_FILES { break }
+    }
+    files.truncate(MOST_FILES)
+    files
+}

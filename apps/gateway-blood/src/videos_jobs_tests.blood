@@ -1,0 +1,166 @@
+/// Checks gateway.videos_job, gateway.videos_errors, gateway.gcs and gateway.js_date against testdata/videos-jobs.json, which
+/// the compiled TypeScript produced.
+namespace gateway.videos_jobs_tests
+
+priv struct Broken { what: str }
+
+priv fn golden() -> std.json.Doc from {} needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_into(std.sys.Fs.read_text("testdata/videos-jobs.json")?)?
+    doc
+}
+
+priv fn part(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(name) else { fail Broken { what: name.clone() } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, name: str) -> str { maybe(node, name) ?? "" }
+
+priv fn maybe(node: std.json.DocNode, name: str) -> Option<str> { if node.get(name) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn whole(node: std.json.DocNode, name: str) -> Option<i64> { if node.get(name) is .Some(found) { found.as_i64() } else { .None } }
+
+priv fn real(node: std.json.DocNode, name: str) -> Option<f64> { if node.get(name) is .Some(found) { found.as_f64() } else { .None } }
+
+test "texts are read as dates as V8 reads them" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let list = part(doc.root(), "dated")?
+        assert list.len() >= 900
+        let items = list.elems()
+        while items.next(list) is .Some(node) {
+            let given = if node.at(0) is .Some(cell) { cell.as_str() ?? "" } else { "" }
+            let want: Option<i64> = if node.at(1) is .Some(cell) { cell.as_i64() } else { .None }
+            std.test.assert_eq(given, "${gateway.js_date.parse(given) ?? -7}", "${want ?? -7}")
+        }
+    }
+}
+
+test "answers of providers are read as TypeScript reads them" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let list = part(doc.root(), "answers")?
+        assert list.len() >= 130
+        let items = list.elems()
+        while items.next(list) is .Some(node) {
+            let json = text(node, "body")
+            let body = gateway.value.parse(json)?
+            std.test.assert_eq(json, gateway.videos_job.status_of(gateway.value.get(body, "status")), text(node, "status"))
+            std.test.assert_eq(json, gateway.videos_job.progress_of(body).to_i64(), whole(node, "progress") ?? -1)
+            std.test.assert_eq(json, gateway.videos_job.content_url_of(body) ?? "none", maybe(node, "url") ?? "none")
+            std.test.assert_eq(json, gateway.videos_job.storage_uri_of(body) ?? "none", maybe(node, "storage") ?? "none")
+            let times = part(node, "times")?
+            for (at, key) in [(0u64, "completed_at"), (1u64, "expires_at")] {
+                let .Some(cell) = times.at(at) else { fail Broken { what: "times" } }
+                let want = if cell.as_i64() is .Some(ms) { "$ms" } else { cell.as_str() ?? "none" }
+                let found = match gateway.videos_job.moment_of(gateway.value.get(body, key)) {
+                    .None => "none",
+                    .At(ms) => "$ms",
+                    .Beyond => "beyond",
+                }
+                std.test.assert_eq("$json $key", found, want)
+            }
+        }
+    }
+}
+
+test "addresses in buckets are TypeScript's" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let list = part(doc.root(), "uris")?
+        let items = list.elems()
+        while items.next(list) is .Some(node) {
+            let uri = if node.at(0) is .Some(cell) { cell.as_str() ?? "" } else { "" }
+            let want = if node.at(1) is .Some(cell) && cell.is_object() { "${text(cell, "bucket")} ${text(cell, "objectPath")}" } else { "none" }
+            let found = if gateway.gcs.parse_uri(uri) is .Some(object) { "${object.bucket} ${object.path}" } else { "none" }
+            std.test.assert_eq(uri, found, want)
+        }
+        let folders = part(doc.root(), "folders")?
+        let each = folders.elems()
+        while each.next(folders) is .Some(node) {
+            let bucket = text(node, "bucket")
+            let prefix = maybe(node, "prefix")
+            std.test.assert_eq(
+                bucket,
+                gateway.gcs.output_uri(bucket, prefix, text(node, "organizationId"), text(node, "projectId"), text(node, "videoJobId")),
+                text(node, "uri"),
+            )
+            std.test.assert_eq(bucket, gateway.gcs.build_uri(bucket, "${prefix ?? "null"}//x"), text(node, "built"))
+        }
+    }
+}
+
+test "errors are told in TypeScript's words" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let list = part(doc.root(), "errors")?
+        assert list.len() >= 700
+        let items = list.elems()
+        while items.next(list) is .Some(node) {
+            let about = gateway.videos_errors.About { provider: text(node, "usedProvider"), own_key: text(node, "usedMode") == "api-keys" }
+            let cause: gateway.videos_errors.Cause = match text(node, "cause") {
+                "timeout" => .Timeout,
+                "poll_error_limit" => .PollErrorLimit,
+                _ => .Provider,
+            }
+            let json = text(node, "upstream")
+            let upstream = gateway.value.parse(json)?
+            let found: str = "null"
+            if gateway.videos_errors.client_facing(about, text(node, "status"), upstream, cause) is .Some(error) { found = gateway.value.to_json(error).into_str_lossy() }
+            std.test.assert_eq("${about.provider} ${text(node, "status")} ${text(node, "cause")} $json", found, text(node, "error"))
+        }
+    }
+}
+
+test "answers that are over already are stored as TypeScript stores them" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.new()
+        doc.parse_into(std.sys.Fs.read_text("testdata/videos-finished.json")?)?
+        let list = doc.root()
+        assert list.len() >= 900
+        let items = list.elems()
+        while items.next(list) is .Some(three) {
+            let .Some(json) = three.at(0) else { fail Broken { what: "answer" } }
+            let given = json.as_str() ?? ""
+            let answer = gateway.value.parse(given)?
+            let error: str = if gateway.videos_errors.error_in(answer) is .Some(found) { gateway.value.to_json(found).into_str_lossy() } else { "null" }
+            let .Some(reported) = three.at(1) else { fail Broken { what: "error" } }
+            std.test.assert_eq(given, error, reported.as_str() ?? "")
+            let .Some(stored) = three.at(2) else { fail Broken { what: "stored" } }
+            std.test.assert_eq(given, gateway.value.to_json(gateway.videos_call.settled(answer)).into_str_lossy(), stored.as_str() ?? "")
+        }
+    }
+}
+
+test "a stealth provider's errors say nothing" {
+    let upstream = gateway.value.parse(b"{\"error\":{\"code\":\"x\",\"message\":\"y\"}}")?
+    let about = gateway.videos_errors.About { provider: "p", stealth: true, own_key: true }
+    let .Some(error) = gateway.videos_errors.client_facing(about, "queued", upstream, .Provider) else { fail Broken { what: "error" } }
+    assert gateway.value.to_json(error).into_str_lossy() == "{\"message\":\"Upstream provider error (502 Bad Gateway)\"}"
+}
+
+test "a job is shown as TypeScript shows it" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let list = part(doc.root(), "shown")?
+        assert list.len() == 60
+        let items = list.elems()
+        while items.next(list) is .Some(node) {
+            let row = part(node, "row")?
+            let error = std.bytes.Bytes.new()
+            gateway.js.push_node(mut error, part(row, "error")?)
+            let job = gateway.videos_job.Job {
+                id: text(row, "id"), request_id: "", created_ms: whole(row, "createdAt") ?? 0, organization_id: "", project_id: "", api_key_id: "",
+                used_mode: "credits", model: text(row, "model"), used_provider: text(row, "usedProvider"), used_model: "", upstream_id: "",
+                status: text(row, "status"), progress: whole(row, "progress") ?? 0, error: .Some(error.into_str_lossy()),
+                content_type: maybe(row, "contentType"), completed_ms: whole(row, "completedAt"), expires_ms: whole(row, "expiresAt"),
+                cost: real(row, "cost"), video_output_cost: real(row, "videoOutputCost"), image_input_cost: real(row, "imageInputCost"),
+            }
+            let url: Option<str> = if job.status == "completed" { maybe(row, "contentUrl") } else { .None }
+            let out = std.bytes.Bytes.new()
+            gateway.videos_job.push_json(mut out, job, url)
+            std.test.assert_eq(job.id, out.into_str_lossy(), text(node, "json"))
+        }
+    }
+}

@@ -57,6 +57,62 @@ const curl = (path: string, body: string, headers: string[] = []) =>
 
 export const docFeatures: FeatureDefinition[] = [
 	{
+		id: "channel-bots",
+		slug: "channel-bots",
+		title: "Slack and Discord bots",
+		subtitle: "One channel, individual project keys",
+		description:
+			"Ask questions, check usage and generate media with a private slash command.",
+		longDescription:
+			"Install the Slack bot or Discord app in one channel. Each member links their own project, so model permissions, usage scope and spending limits follow the person asking.",
+		icon: MessageSquareCode,
+		category: "build",
+		docsPath: "/features/channel-bots",
+		cta: { label: "Connect a channel", href: "/bots" },
+		visual: {
+			kind: "flow",
+			source: "/llmgateway",
+			hub: "MCP",
+			targets: [
+				{ label: "Ask a model", status: "active" },
+				{ label: "Usage", status: "active" },
+				{ label: "Generate media", status: "active" },
+			],
+			caption: "Private replies to the person who asked",
+		},
+		benefits: [
+			{ title: "Your project", description: "No shared chat key." },
+			{ title: "Private replies", description: "Only you see the response." },
+			{
+				title: "Model choice",
+				description: "Choose the model before your prompt.",
+			},
+			{
+				title: "Airside alerts",
+				description: "Send warnings to a channel you manage.",
+			},
+		],
+		useCases: [
+			{
+				title: "Check costs",
+				description: "Separate credits from provider charges.",
+			},
+			{
+				title: "Create a clip",
+				description: "Start a video and get it when it’s ready.",
+			},
+			{
+				title: "Watch reliability",
+				description: "See high error rates on your own provider.",
+			},
+		],
+		codeExample: {
+			title: "In Slack or Discord",
+			language: "text",
+			code: "/llmgateway usage 7d by model\n/llmgateway image A glass lighthouse at dawn",
+		},
+	},
+	{
 		id: "anthropic-endpoint",
 		slug: "anthropic-endpoint",
 		title: "Anthropic-Compatible API",
@@ -2226,7 +2282,7 @@ npm install @llmgateway/client     # headless / non-React`,
 		description:
 			"The self-serve console where inference providers claim their catalogue entry, file prices, pass preflight checks and get routed traffic.",
 		longDescription:
-			"Airside lets a provider list its fleet, file reviewed prices, set traffic discounts and billing mode, and watch its traffic and incidents. Every listing passes automated preflight checks for usage, streaming and reasoning, and carriers can earn an Airworthy AW-1 certificate that verifies their data handling, jurisdiction and audit claims.",
+			"Airside lets a provider list its fleet, file reviewed prices, set traffic discounts and billing mode, and watch its traffic and incidents. Every listing passes automated preflight checks for usage, streaming and reasoning. Adding a SOC 2 or ISO 27001 claim takes the auditor's document, and carriers can earn an Airworthy AW-1 certificate that verifies their data handling, jurisdiction and audit claims.",
 		icon: PlaneTakeoff,
 		category: "build",
 		docsPath: "/features/airside",

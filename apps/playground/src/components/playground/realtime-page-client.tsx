@@ -55,8 +55,10 @@ import {
 	useUpdateRealtimeHistory,
 } from "@/hooks/usePlaygroundHistory";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { useUser } from "@/hooks/useUser";
 import { deriveCallTitle, formatCallDuration } from "@/lib/call-history";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import {
 	getModelPreferenceCookie,
 	REALTIME_CALL_TRANSCRIPTION_MODEL_COOKIE,
@@ -202,6 +204,7 @@ export default function RealtimePageClient({
 	callTranscriptionDefaults,
 }: RealtimePageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 	const posthog = usePostHog();
 	const pathname = usePathname();
 	const router = useRouter();
@@ -336,9 +339,12 @@ export default function RealtimePageClient({
 		setModelPreferenceCookie(REALTIME_CALL_TRANSCRIPTION_MODEL_COOKIE, value);
 	}, []);
 
-	const onCallError = useCallback((message: string) => {
-		toast.error(message);
-	}, []);
+	const onCallError = useCallback(
+		(message: string) => {
+			toast.error(refusalText(message));
+		},
+		[refusalText],
+	);
 
 	const {
 		status,
@@ -724,11 +730,9 @@ export default function RealtimePageClient({
 				return;
 			}
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
+				const response = await requestEnsuredKey(projectId, {
 					signal: controller.signal,
+					background: true,
 				});
 				if (response.ok && !controller.signal.aborted) {
 					ensuredProjectRef.current = projectId;

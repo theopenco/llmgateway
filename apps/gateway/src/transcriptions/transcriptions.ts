@@ -76,6 +76,7 @@ import {
 	getProviderHeaders,
 	getUpstreamRequestId,
 	createUpstreamClientRequestId,
+	logRefusedUrl,
 	providerKeyLabel,
 	readProviderKey,
 	trimTrailingSlashes,
@@ -83,12 +84,14 @@ import {
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { models as modelDefinitions } from "@llmgateway/models";
-import { NUL_CHARACTER_MESSAGE } from "@llmgateway/shared";
-import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 import {
-	assertSafeUserContentUrl,
-	isTransientHostResolutionError,
-} from "@llmgateway/shared/url-safety-node";
+	isRefusedUrlError,
+	NUL_CHARACTER_MESSAGE,
+	REFUSED_URL_MESSAGE,
+	RefusedUrlError,
+} from "@llmgateway/shared";
+import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
+import { assertSafeUserContentUrl } from "@llmgateway/shared/url-safety-node";
 
 import {
 	buildTranscriptionBody,
@@ -488,20 +491,24 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 		try {
 			// The guard lets data: URLs through; the provider must fetch the URL.
 			if (!/^https?:\/\//i.test(url)) {
-				throw new Error("Content URL must use https");
+				throw new RefusedUrlError({
+					reason: "not https",
+					host: URL.canParse(url) ? new URL(url).hostname : undefined,
+				});
 			}
 			await assertSafeUserContentUrl(url);
 		} catch (error) {
-			// A resolver outage is ours to retry, not the caller's input to fix.
-			if (isTransientHostResolutionError(error)) {
-				throw new HTTPException(503, {
-					message: error instanceof Error ? error.message : String(error),
-				});
+			if (!isRefusedUrlError(error)) {
+				throw error;
 			}
+			logRefusedUrl(error, {
+				organizationId: (await findProjectById(apiKey.projectId))
+					?.organizationId,
+			});
 			return c.json(
 				{
 					error: {
-						message: `Invalid audio URL: ${error instanceof Error ? error.message : String(error)}`,
+						message: REFUSED_URL_MESSAGE,
 						type: "invalid_request_error",
 						param: "url",
 						code: "invalid_url",

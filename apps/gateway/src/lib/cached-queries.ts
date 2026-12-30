@@ -46,6 +46,7 @@ import {
 	getEffectiveRateLimit,
 	addApiKeyPeriodDuration,
 	getHourlyBudgetWindowStart,
+	onlySignsInThroughOwnCompany,
 	organizationCacheTag,
 	organizationTeam as organizationTeamTable,
 	organizationTeamIamRule as organizationTeamIamRuleTable,
@@ -66,6 +67,8 @@ import {
 	userOrganization as userOrganizationTable,
 	userProject as userProjectTable,
 	wallet as walletTable,
+	BLOOD_GATEWAY_CACHE_TAG,
+	BLOOD_GATEWAY_SETTING_ID,
 } from "@llmgateway/db";
 import { managedKeySelectionsTotal } from "@llmgateway/instrumentation/metrics";
 import { logger } from "@llmgateway/logger";
@@ -80,9 +83,16 @@ import {
 	isProviderBaseUrlOverrideAllowed,
 	parseContentFilterSettings,
 	parseEuContentFilterSettings,
+	RESPONSES_ARCHIVE_SETTING_ID,
 	toEuContentFilterSettings,
 } from "@llmgateway/shared";
 import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
+import {
+	parseSettingObject,
+	parseUnverifiedAccountSettings,
+	SIGN_IN_PROTECTION_SETTING_ID,
+	type UnverifiedAccountSettings,
+} from "@llmgateway/shared/unverified-accounts";
 
 import {
 	getApiKeyFingerprint,
@@ -535,6 +545,177 @@ export async function getContentFilterSettings(): Promise<ContentFilterSettings>
 	);
 	// Normalized on every read, whatever the cache holds.
 	return eu ? toEuContentFilterSettings(settings) : settings;
+}
+
+const BLOOD_GATEWAY_ORGANIZATIONS_TTL_SECONDS = 10;
+
+/**
+ * Ids of the organizations whose requests go to the Blood gateway; none while
+ * the master switch is off. The admin API evicts the tag on every change.
+ */
+export async function getBloodGatewayOrganizationIds(): Promise<string[]> {
+	// Without the stale copy others fall back to: the master switch has to win.
+	const rows = await db
+		.select({ id: organizationTable.id })
+		.from(organizationTable)
+		.where(
+			and(
+				eq(organizationTable.bloodGatewayEnabled, true),
+				sql`${organizationTable.status} is distinct from 'deleted'`,
+				sql`not exists (select 1 from ${systemSettingTable} where ${systemSettingTable.id} = ${BLOOD_GATEWAY_SETTING_ID} and not ${systemSettingTable.enabled})`,
+			),
+		)
+		.$withCache({
+			tag: BLOOD_GATEWAY_CACHE_TAG,
+			autoInvalidate: false,
+			config: { ex: BLOOD_GATEWAY_ORGANIZATIONS_TTL_SECONDS },
+		});
+	return rows.map((row) => row.id);
+}
+
+const RESPONSES_ARCHIVE_SETTING_TTL_SECONDS = 60;
+
+/** "never": the switch has not been used, so nothing was ever archived. */
+export type ResponsesArchiveSetting = "never" | "off" | "on";
+
+/**
+ * Whether stored responses move to object storage. Pinned to a fixed TTL like
+ * the content filter settings above, but without their stale fallback: a value
+ * hours old could hide archived responses or upload after a switch-off, so
+ * without the database this throws and the caller picks the safe side.
+ */
+export async function getResponsesArchiveSetting(): Promise<ResponsesArchiveSetting> {
+	const rows = await db
+		.select({ enabled: systemSettingTable.enabled })
+		.from(systemSettingTable)
+		.where(eq(systemSettingTable.id, RESPONSES_ARCHIVE_SETTING_ID))
+		.limit(1)
+		.$withCache({
+			tag: `system-setting:${RESPONSES_ARCHIVE_SETTING_ID}`,
+			autoInvalidate: false,
+			config: { ex: RESPONSES_ARCHIVE_SETTING_TTL_SECONDS },
+		});
+	if (!rows[0]) {
+		return "never";
+	}
+	return rows[0].enabled ? "on" : "off";
+}
+
+const UNVERIFIED_ACCOUNT_SETTINGS_TTL_SECONDS = 60;
+
+/**
+ * What the admin lets unverified accounts do. Pinned to a fixed TTL like the
+ * content filter settings above.
+ */
+export async function getUnverifiedAccountSettings(): Promise<UnverifiedAccountSettings> {
+	return await swrWrap(
+		`systemSetting:${SIGN_IN_PROTECTION_SETTING_ID}:unverified`,
+		[systemSettingTableName],
+		async () => {
+			const rows = await db
+				.select({ value: systemSettingTable.value })
+				.from(systemSettingTable)
+				.where(eq(systemSettingTable.id, SIGN_IN_PROTECTION_SETTING_ID))
+				.limit(1)
+				.$withCache({
+					tag: `system-setting:${SIGN_IN_PROTECTION_SETTING_ID}`,
+					autoInvalidate: false,
+					config: { ex: UNVERIFIED_ACCOUNT_SETTINGS_TTL_SECONDS },
+				});
+			return parseUnverifiedAccountSettings(parseSettingObject(rows[0]?.value));
+		},
+	);
+}
+
+/** Who created an API key, as far as email verification goes (cacheable). */
+export async function findKeyCreatorVerification(
+	userId: string,
+): Promise<Pick<User, "emailVerified" | "createdAt"> | undefined> {
+	const columns = {
+		emailVerified: userTable.emailVerified,
+		createdAt: userTable.createdAt,
+	};
+	const cached = await swrWrap(
+		`userVerification:${userId}`,
+		[userTableName],
+		async () => {
+			const rows = await db
+				.select(columns)
+				.from(userTable)
+				.where(eq(userTable.id, userId))
+				.limit(1);
+			return rows[0];
+		},
+	);
+	if (!cached || cached.emailVerified) {
+		return cached;
+	}
+	// The API verifies emails through the uncached client: read again with a
+	// short TTL, so a key works right after its owner opens the link. No SWR
+	// mirror: in an outage it would serve an old "unverified", while a failed
+	// read lets the request pass.
+	const [fresh] = await readFromPostgres(
+		async () =>
+			await db
+				.select(columns)
+				.from(userTable)
+				.where(eq(userTable.id, userId))
+				.limit(1)
+				.$withCache({
+					tag: `user-verification-fresh:${userId}`,
+					autoInvalidate: false,
+					config: { ex: FRESH_TTL_SECONDS },
+				}),
+	);
+	return fresh;
+}
+
+/**
+ * Whether an account only signs in through its own company, read as fresh as
+ * the unverified state above.
+ */
+export async function isCompanyAccountCached(userId: string): Promise<boolean> {
+	const rows = await readFromPostgres(
+		async () =>
+			await db
+				.select({ id: userTable.id })
+				.from(userTable)
+				.where(and(eq(userTable.id, userId), onlySignsInThroughOwnCompany()))
+				.limit(1)
+				.$withCache({
+					tag: `company-account:${userId}`,
+					autoInvalidate: false,
+					config: { ex: FRESH_TTL_SECONDS },
+				}),
+	);
+	return rows.length > 0;
+}
+
+/** Whether one of an organization's owners has verified their email (cacheable). */
+export async function hasVerifiedOwner(
+	organizationId: string,
+): Promise<boolean> {
+	const rows = await readFromPostgres(
+		async () =>
+			await db
+				.select({ id: userOrganizationTable.id })
+				.from(userOrganizationTable)
+				.innerJoin(userTable, eq(userTable.id, userOrganizationTable.userId))
+				.where(
+					and(
+						eq(userOrganizationTable.organizationId, organizationId),
+						eq(userOrganizationTable.role, "owner"),
+						eq(userTable.emailVerified, true),
+					),
+				)
+				.limit(1)
+				.$withCache({
+					tag: `verified-owner:${organizationId}`,
+					autoInvalidate: false,
+					config: { ex: FRESH_TTL_SECONDS },
+				}),
+	);
+	return rows.length > 0;
 }
 
 /**
@@ -1263,12 +1444,26 @@ export function scopeManagedKeysToOrganization<T extends DedicatedScope>(
 	];
 }
 
+/** Undefined is the kind of an organization without a plan. */
+const MANAGED_KEY_KINDS = [
+	undefined,
+	"enterprise",
+	"plans",
+] as const satisfies readonly (EnvVarVariant | undefined)[];
+
 /** Whether a credential names the organization kinds it serves. */
 export function hasManagedKeyAudience(
 	key: Pick<ProviderKey, "audience">,
 ): boolean {
 	// Optional: rows cached by the previous release lack the field.
 	return Boolean(key.audience?.length);
+}
+
+/** Whether a credential's `audience` leaves a kind out. */
+export function managedKeyExcludesKind(
+	key: Pick<ProviderKey, "audience">,
+): boolean {
+	return MANAGED_KEY_KINDS.some((kind) => !managedKeyAdmitsKind(key, kind));
 }
 
 /**

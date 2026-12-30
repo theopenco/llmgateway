@@ -1,0 +1,81 @@
+/// Segments of a path and questions of a URL as the framework of the TypeScript gateway reads them (`hono/utils/url.ts`).
+/// [[gateway.target]] reads the path before.
+namespace gateway.hono
+
+/// `c.req.param()` of a segment of `Call.path`.
+pub fn param(segment: str) -> str { decoded(segment) }
+
+/// `tryDecode`: every run of `%XX` becomes its characters, unless that is no UTF-8.
+priv fn decoded(text: str) -> str {
+    let bytes: [u8] = text
+    if std.bytes.find_byte(bytes, 0, bytes.len(), '%') == bytes.len() { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < bytes.len() {
+        if escaped(bytes, at) is .None {
+            out.push_byte(bytes[at])
+            at += 1
+            continue
+        }
+        let from = at
+        let run = std.bytes.Bytes.new()
+        while escaped(bytes, at) is .Some(b) {
+            run.push_byte(b)
+            at += 3
+        }
+        if std.bytes.is_valid_utf8(run) { out.push_bytes(run) } else { out.push_bytes(bytes[from..at]) }
+    }
+    out.into_str_lossy()
+}
+
+/// The byte written as `%XX` at `at`.
+priv fn escaped(bytes: [u8], at: u64) -> Option<u8> {
+    if at + 3 > bytes.len() || bytes[at] != '%' { return .None }
+    let high = digit(bytes[at + 1])
+    let low = digit(bytes[at + 2])
+    if high > 15 || low > 15 { return .None }
+    .Some(high * 16 + low)
+}
+
+priv fn digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    255
+}
+
+/// `c.req.queries(name)`: every value of that name. `query` begins with its question mark, or is empty.
+pub fn queries(query: str, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    if query.is_empty() { return found }
+    let bytes: [u8] = query
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), '#')
+    let from: u64 = 1
+    while from <= end {
+        let to = std.bytes.find_byte(bytes, from, end, '&')
+        let equals = std.bytes.find_byte(bytes, from, to, '=')
+        let key: str = query[from..equals].clone()
+        let value: str = query[std.num.min(equals + 1, to)..to].clone()
+        if value_of(key) == name { found.push(value_of(value)) }
+        from = to + 1
+    }
+    found
+}
+
+/// `c.req.query(name)`: the first one.
+pub fn query(query: str, name: str) -> Option<str> {
+    let all = queries(query, name)
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+priv fn value_of(text: str) -> str { decoded(text.replace("+", " ")) }
+
+test "segments and questions are decoded as Hono does it" {
+    assert param("a b%2Fc%2525") == "a b/c%25"
+    assert param("%E4%BD%A0 %E4%BD %zz%") == "\u{4f60} %E4%BD %zz%"
+    assert query("", "limit").is_none()
+    assert query("?limit", "limit") == .Some("")
+    assert query("?x=1&limit=5&limit=6", "limit") == .Some("5")
+    assert query("?l%69mit=a+b%2B", "limit") == .Some("a b+")
+    assert queries("?include[]=a&include%5B%5D=b&include=c", "include[]").len() == 2
+}

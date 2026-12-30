@@ -5,7 +5,7 @@ import {
 	readGatewayResponseBody,
 } from "@/app/api/video/utils";
 import { getUser } from "@/lib/getUser";
-import { resolvePlaygroundKey } from "@/lib/playground-key";
+import { missingKeyMessage, resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 import { transcribesInputNatively } from "@/lib/realtime-transcription";
 
@@ -182,7 +182,10 @@ export async function POST(req: Request) {
 	// Resolved after validation: it can issue a key.
 	const apiKey = await resolvePlaygroundKey(req);
 	if (!apiKey) {
-		return NextResponse.json({ error: "Missing API key" }, { status: 400 });
+		return NextResponse.json(
+			{ error: missingKeyMessage(req) },
+			{ status: 400 },
+		);
 	}
 
 	// Forward the trusted ingress-derived originating IP so mint-time IAM

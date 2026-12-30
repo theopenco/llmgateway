@@ -13,6 +13,7 @@ import {
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { logRefusedUrl } from "@llmgateway/actions";
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
 import {
@@ -42,6 +43,9 @@ export async function connectorFetch(input: string | URL, init?: RequestInit) {
 		signal: init?.signal
 			? AbortSignal.any([init.signal, AbortSignal.timeout(30_000)])
 			: AbortSignal.timeout(30_000),
+	}).catch((error: unknown) => {
+		logRefusedUrl(error);
+		throw error;
 	});
 	return new Response(response.body, {
 		status: response.status,

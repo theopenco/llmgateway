@@ -1,0 +1,382 @@
+/// What a request to an image API costs: `calculateCosts` for mappings that are paid by the picture, by tokens of
+/// pictures, or by the request. It shares the arithmetic of [[gateway.costs]] and is kept apart from the
+/// prices of chats, which have to be computed fast.
+namespace gateway.costs
+
+/// The prices of a mapping of an image API, written by `scripts/export/images.mjs`.
+@derive(Eq)
+pub struct ImagePrices {
+    priv input: Num,
+    priv output: Num,
+    priv cached: Num,
+    priv request: Num,
+    priv content_filter: Num,
+    /// Per token of the pictures that were sent in, and of those among them that were cached.
+    priv read: Option<Num> = .None,
+    priv read_cached: Option<Num> = .None,
+    /// Per token of the pictures that were drawn.
+    priv drawn: Option<Num> = .None,
+    /// Per picture sent in, past the free ones.
+    priv each_read: Option<Num> = .None,
+    priv free_reads: u64 = 0,
+    /// Per picture drawn, by its size, and the highest of these prices.
+    priv each_drawn: SizePrices = SizePrices {},
+    priv dearest: Num,
+    /// Per picture drawn, from the smallest area to the largest.
+    priv areas: Vec<AreaPrice> = [],
+    /// How many tokens a picture counts for, by its size.
+    priv read_tokens: SizeTokens = SizeTokens {},
+    priv drawn_tokens: SizeTokens = SizeTokens {},
+    priv sizes: Sizes = .AsSent,
+    priv holds: Holds = .Never,
+    /// Whether the provider's own counts of tokens for pictures are used.
+    priv is_told: bool = true,
+    priv max_output: u64 = 0,
+}
+
+/// The prices of a listing over `before`, those of the deployment it stands for. What a picture costs is not its to say.
+pub fn ImagePrices.refiled(before: ImagePrices, p: Flat) -> Option<ImagePrices> {
+    let nothing = parse("0")?
+    let input = known(p.input, nothing)?
+    .Some(ImagePrices { input, output: known(p.output, nothing)?, cached: known(p.cached, input)?, request: known(p.request, nothing)?, max_output: p.max_output, ..before.listed() })
+}
+
+/// See [[Prices.listed]].
+pub fn ImagePrices.listed(p: ImagePrices) -> ImagePrices { ImagePrices { holds: .Never, is_told: false, ..p.clone() } }
+
+/// What a size is called in the price list.
+@derive(Copy, Eq)
+priv enum Sizes {
+    AsSent
+    /// `medium/1k`, by quality and resolution.
+    Xai
+    /// `1K`, for pixels too.
+    Tiers
+}
+
+/// Whether the prompt tokens include those of the pictures sent in.
+@derive(Copy, Eq)
+priv enum Holds {
+    Never
+    Always
+    /// If the provider says how many those are.
+    Reported
+}
+
+/// Prices by size, side by side with the sizes they belong to.
+@derive(Eq)
+priv struct SizePrices {
+    sizes: Vec<str> = [],
+    prices: Vec<Num> = [],
+}
+
+@derive(Eq)
+priv struct SizeTokens {
+    sizes: Vec<str> = [],
+    tokens: Vec<u64> = [],
+}
+
+@derive(Eq)
+priv struct AreaPrice {
+    most_pixels: f64,
+    price: Num,
+}
+
+/// The pictures of a request and its answer.
+@derive(Copy)
+pub struct Drawn {
+    pub pictures: u64 = 0,
+    pub sent_in: u64 = 0,
+    /// As asked for, or as the provider says it drew.
+    pub size: Option<view str> = .None,
+    pub quality: Option<view str> = .None,
+    pub content_filtered: bool = false,
+}
+
+/// The tokens of the model that wrote an SVG, at that model's prices and discount.
+pub struct Author {
+    pub input_tokens: f64,
+    pub output_tokens: f64,
+    pub input_price: str,
+    pub output_price: str,
+    pub left: Multiplier,
+}
+
+/// What [[settle]] bills by for a model that draws.
+pub struct Drawing {
+    pub prices: ImagePrices,
+    pub drawn: Drawn,
+    pub size: Option<str> = .None,
+    pub quality: Option<str> = .None,
+    pub author: Option<Author> = .None,
+}
+
+/// [[calculate]] or [[calculate_drawn]], as the model asks for.
+priv fn price_of(prices: Prices, usage: gateway.types.Usage, completion_text: str, discount: Multiplier, exchange: Exchange) -> gateway.types.Costs {
+    let .Some(drawing) = exchange.drawing else { return calculate(prices, usage, exchange.prompt_text, completion_text, discount, exchange.terms, exchange.retain) }
+    drawing.calculate(usage, exchange.prompt_text, completion_text, discount, exchange.retain)
+}
+
+priv fn Drawing.calculate(d: Drawing, usage: gateway.types.Usage, prompt_text: str, completion_text: str, discount: Multiplier, retain: bool, most_written: Option<f64> = .None) -> gateway.types.Costs {
+    let drawn = Drawn {
+        size: if d.size is .Some(size) { .Some(size) } else { .None }
+        quality: if d.quality is .Some(quality) { .Some(quality) } else { .None }
+        ..d.drawn
+    }
+    calculate_drawn(d.prices, usage, prompt_text, completion_text, discount, drawn, d.author.clone(), retain, most_written)
+}
+
+/// [[refused]] for a model that draws.
+pub fn Drawing.refused(d: Drawing, prompt_tokens: u64, discount: Multiplier) -> Settled {
+    let counts = gateway.types.Usage { prompt_tokens: .Some(std.num.max(1u64, prompt_tokens)), completion_tokens: .Some(0) }
+    let costs = d.calculate(counts, "", "", discount, false)
+    let fee = costs.content_filter
+    waive(mut costs)
+    costs.content_filter = fee
+    costs.total = fee
+    Settled { costs, usage: gateway.types.Usage { prompt_tokens: .Some(prompt_tokens) } }
+}
+
+/// [[estimate_max_cost]] for a model that draws: `drawn` holds the most pictures the request can bring.
+pub fn Drawing.most(d: Drawing, prompt_tokens: u64, max_output: f64, discount: Multiplier) -> Option<f64> {
+    let counts = gateway.types.Usage { prompt_tokens: .Some(prompt_tokens), completion_tokens: .Some(max_output.to_u64()) }
+    let total = d.calculate(counts, "", "", discount, false, .Some(max_output)).total?
+    if total > 0.0 { .Some(total) } else { .None }
+}
+
+/// Whether a picture has a price whatever the prompt is.
+pub fn ImagePrices.pays_by_picture(p: ImagePrices) -> bool { !p.each_drawn.sizes.is_empty() || p.drawn is .Some(_) }
+
+/// Whether pictures that are sent in cost something each.
+pub fn ImagePrices.bills_each_read(p: ImagePrices) -> bool { p.each_read is .Some(_) }
+
+/// Port of `calculateCosts` for an image API. The texts and `retain` are those of [[calculate]].
+pub fn calculate_drawn(
+    prices: ImagePrices,
+    usage: gateway.types.Usage,
+    prompt_text: str,
+    completion_text: str,
+    discount: Multiplier,
+    drawn: Drawn,
+    author: Option<Author>,
+    retain: bool,
+    // What the model may write at most, which can be a fraction. It goes before the count in `usage`.
+    most_written: Option<f64> = .None,
+) -> gateway.types.Costs {
+    let prompt = usage.prompt_tokens
+    let completion = usage.completion_tokens
+    let prompt_estimated = (prompt ?? 0) == 0 && !prompt_text.is_empty()
+    if prompt_estimated { prompt = .Some(tokens_of_length(json_length(prompt_text))) }
+    let completion_estimated = (completion ?? 0) == 0 && !completion_text.is_empty()
+    if completion_estimated { completion = .Some(tokens_of_length(gateway.js.utf16_len(completion_text))) }
+    if usage.completion_tokens.is_none() && usage.reasoning_tokens is .Some(reasoning) {
+        completion = .Some((completion ?? 0).saturating_add(reasoning))
+    }
+    if completion_estimated && prices.max_output > 0 && (completion ?? 0) > prices.max_output { completion = .Some(prices.max_output) }
+    let estimated = prompt_estimated || completion_estimated
+    let data_storage = storage_cost(prompt, completion, retain)
+    let pays_by_picture = prices.pays_by_picture() && drawn.pictures > 0
+    if (prompt ?? 0) == 0 && !pays_by_picture && Num.is_zero(prices.request) {
+        return gateway.types.Costs { prompt_tokens: prompt, completion_tokens: completion, estimated, data_storage }
+    }
+    let left = discount.left
+    let prompt_count = prompt ?? 0
+    let written = completion ?? 0
+
+    let is_reported = prices.is_told && prices.read.is_some() && (usage.image_input_tokens ?? 0) > 0
+    let read_tokens: u64 = 0
+    if is_reported {
+        read_tokens = usage.image_input_tokens ?? 0
+    } else if prices.read.is_some() {
+        read_tokens = drawn.sent_in.saturating_mul(tokens_for(prices.read_tokens, drawn.size) ?? LEGACY_READ_TOKENS)
+    }
+    let cached = usage.cached_tokens ?? 0
+    let uncached = prompt_count.saturating_sub(cached)
+    let is_held = match prices.holds {
+        .Never => false,
+        .Always => true,
+        .Reported => is_reported,
+    }
+    let cached_reads: u64 = 0
+    if is_held && prices.read_cached.is_some() && read_tokens > 0 && prompt_count > 0 {
+        let share = read_tokens.to_f64() / prompt_count.to_f64()
+        if share > 1.0 { share = 1.0 }
+        let rounded = (cached.to_f64() * share + 0.5).floor().to_u64()
+        cached_reads = std.num.min(std.num.min(cached, read_tokens), rounded)
+    }
+    let uncached_reads = read_tokens.saturating_sub(cached_reads)
+    let read_cost: Option<Num> = .None
+    if read_tokens > 0 && prices.read is .Some(price) { read_cost = .Some(times(times(Num.whole(uncached_reads), price), left)) }
+    let paid_reads = drawn.sent_in.saturating_sub(prices.free_reads)
+    if paid_reads > 0 && prices.each_read is .Some(price) { read_cost = .Some(plus(read_cost ?? Num {}, times(times(price, Num.whole(paid_reads)), left))) }
+    let texts = if is_held { uncached.saturating_sub(uncached_reads) } else { uncached }
+    let author_input = Num {}
+    let author_output = Num {}
+    if author is .Some(found) {
+        author_input = times(times(Num.from_f64(found.input_tokens), parse(found.input_price) ?? Num {}), found.left.left)
+        author_output = times(times(Num.from_f64(found.output_tokens), parse(found.output_price) ?? Num {}), found.left.left)
+    }
+    let input = plus(plus(times(times(Num.whole(texts), prices.input), left), read_cost ?? Num {}), author_input)
+
+    let drawn_tokens: Option<u64> = .None
+    let drawn_cost: Option<Num> = .None
+    let all_text = most_written ?? written.to_f64()
+    let own_text = all_text
+    if drawn.pictures > 0 && !prices.each_drawn.sizes.is_empty() {
+        drawn_cost = .Some(times(times(price_each(prices, drawn), Num.whole(drawn.pictures)), left))
+    } else if drawn.pictures > 0 && prices.drawn is .Some(price) {
+        let tokens = if prices.is_told { (usage.image_output_tokens ?? 0).to_f64() } else { 0.0 }
+        if tokens == 0.0 {
+            if tokens_for(prices.drawn_tokens, drawn.size) is .Some(each) {
+                tokens = drawn.pictures.saturating_mul(each).to_f64()
+            } else {
+                tokens = if all_text > 0.0 { all_text } else { drawn.pictures.saturating_mul(LEGACY_DRAWN_TOKENS).to_f64() }
+            }
+        }
+        drawn_tokens = .Some(tokens.to_u64())
+        own_text = (all_text - tokens).max(0.0)
+        drawn_cost = .Some(times(times(Num.from_f64(tokens), price), left))
+    }
+    let output = plus(plus(times(times(Num.from_f64(own_text), prices.output), left), drawn_cost ?? Num {}), author_output)
+    let cached_input = Num {}
+    if cached > 0 {
+        let of_reads = times(Num.whole(cached_reads), prices.read_cached ?? prices.cached)
+        cached_input = times(plus(times(Num.whole(cached - cached_reads), prices.cached), of_reads), left)
+    }
+    let request = times(prices.request, left)
+    let content_filter = if drawn.content_filtered { times(prices.content_filter, left) } else { Num {} }
+    let total = plus(plus(plus(plus(input, output), cached_input), request), content_filter)
+    gateway.types.Costs {
+        input: .Some(Num.to_f64(input))
+        output: .Some(Num.to_f64(output))
+        cached_input: .Some(Num.to_f64(cached_input))
+        cache_write_input: .Some(0.0)
+        request: .Some(Num.to_f64(request))
+        web_search: .Some(0.0)
+        content_filter: .Some(Num.to_f64(content_filter))
+        image_input: if read_cost is .Some(cost) { .Some(Num.to_f64(cost)) } else { .None }
+        image_output: if drawn_cost is .Some(cost) { .Some(Num.to_f64(cost)) } else { .None }
+        image_input_tokens: if read_tokens > 0 { .Some(read_tokens) } else { .None }
+        image_output_tokens: drawn_tokens
+        total: .Some(Num.to_f64(total))
+        prompt_tokens: .Some(prompt_count)
+        completion_tokens: .Some(written)
+        estimated
+        discount: discount.discount
+        data_storage
+    }
+}
+
+/// Tokens of a picture whose size nobody counted.
+priv const LEGACY_READ_TOKENS: u64 = 560
+priv const LEGACY_DRAWN_TOKENS: u64 = 1_120
+
+/// The key of a size in a price list (`resolveByResolution`).
+priv fn place_of(keys: Vec<str>, size: Option<view str>) -> Option<u64> {
+    let asked: view str = if size is .Some(found) { found } else { "default" }
+    if index_of(keys, asked) is .Some(at) { return .Some(at) }
+    if size is .Some(found) && found.len() > 0 {
+        let raised = std.text.upper(found)
+        if index_of(keys, raised) is .Some(at) { return .Some(at) }
+        // Google's name for the smallest size.
+        if found == "512" && index_of(keys, "0.5K") is .Some(at) { return .Some(at) }
+    }
+    index_of(keys, "default")
+}
+
+priv fn index_of(keys: Vec<str>, key: str) -> Option<u64> {
+    for at in 0..keys.len() { if keys[at] == key { return .Some(at) } }
+    .None
+}
+
+priv fn tokens_for(list: SizeTokens, size: Option<view str>) -> Option<u64> {
+    let .Some(at) = place_of(list.sizes, size) else { return .None }
+    list.tokens.get_cloned(at)
+}
+
+/// The price of one picture. A size without a price costs as much as the dearest.
+priv fn price_each(prices: ImagePrices, drawn: Drawn) -> Num {
+    let named: str = ""
+    let size = drawn.size
+    match prices.sizes {
+        .AsSent => {},
+        .Xai => {
+            let quality: str = "medium"
+            if drawn.quality is .Some(asked) && (asked == "low" || asked == "high") { quality = asked.to_owned() }
+            let resolution: str = "1k"
+            if drawn.size is .Some(asked) && gateway.image_body.xai_resolution(asked) is .Some(found) { resolution = found }
+            named = "$quality/$resolution"
+        },
+        .Tiers => {
+            size = .None
+            if drawn.size is .Some(asked) && asked.len() > 0 && gateway.image_body.fal_resolution(asked) is .Some(found) { named = found }
+        },
+    }
+    if named.len() > 0 { size = .Some(named) }
+    if size is .Some(asked) && asked.len() > 0 && !asked.contains("*") && gateway.image_body.pixels(asked, false, false) is .Some((width, height)) {
+        for area in prices.areas { if width * height <= area.most_pixels { return area.price } }
+    }
+    let .Some(at) = place_of(prices.each_drawn.sizes, size) else { return prices.dearest }
+    prices.each_drawn.prices.get_cloned(at) ?? prices.dearest
+}
+
+pub fn parse_image_prices(node: std.json.DocNode) -> ImagePrices fails { gateway.catalogue.Invalid } {
+    let prices = ImagePrices {
+        input: amount(node, "input")?
+        output: amount(node, "output")?
+        cached: amount(node, "cached")?
+        request: amount(node, "request")?
+        content_filter: amount(node, "contentFilter")?
+        read: optional_amount(node, "read")?
+        read_cached: optional_amount(node, "readCached")?
+        drawn: optional_amount(node, "drawn")?
+        each_read: optional_amount(node, "eachRead")?
+        free_reads: gateway.catalogue.optional_count(node, "freeReads")? ?? 0
+        dearest: amount(node, "dearest")?
+        read_tokens: size_tokens(node, "readTokens")?
+        drawn_tokens: size_tokens(node, "drawnTokens")?
+        max_output: gateway.catalogue.optional_count(node, "maxOutput")? ?? 0
+        sizes: match gateway.catalogue.text(node, "sizes")? {
+            "xai" => .Xai,
+            "tiers" => .Tiers,
+            _ => .AsSent,
+        }
+        holds: match gateway.catalogue.text(node, "holds")? {
+            "always" => .Always,
+            "reported" => .Reported,
+            _ => .Never,
+        }
+    }
+    if node.get("eachDrawn") is .Some(list) {
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            prices.each_drawn.sizes.push(gateway.catalogue.text(item, "size")?)
+            prices.each_drawn.prices.push(amount(item, "price")?)
+        }
+    }
+    if node.get("areas") is .Some(list) {
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let .Some(most) = item.get("mostPixels") else { fail gateway.catalogue.Invalid { field: "mostPixels" } }
+            prices.areas.push(AreaPrice { most_pixels: most.as_f64() ?? 0.0, price: amount(item, "price")? })
+        }
+    }
+    prices
+}
+
+priv fn optional_amount(node: std.json.DocNode, field: str) -> Option<Num> fails { gateway.catalogue.Invalid } {
+    if node.get(field).is_none() { return .None }
+    .Some(amount(node, field)?)
+}
+
+priv fn size_tokens(node: std.json.DocNode, field: str) -> SizeTokens fails { gateway.catalogue.Invalid } {
+    let found = SizeTokens {}
+    let .Some(list) = node.get(field) else { return found }
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        let .Some(tokens) = gateway.catalogue.optional_count(item, "tokens")? else { fail gateway.catalogue.Invalid { field: "tokens" } }
+        found.sizes.push(gateway.catalogue.text(item, "size")?)
+        found.tokens.push(tokens)
+    }
+    found
+}

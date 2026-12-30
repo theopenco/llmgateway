@@ -1,7 +1,10 @@
+import { assertUserOrganizationCapacity } from "@/lib/user-organization-limit.js";
+
 import { and, db, eq, sql, tables } from "@llmgateway/db";
 import {
 	getEnterpriseLicenseStatus,
 	hasOrganizationEnterpriseAccessForLicense,
+	hasWhiteLabelAccessForLicense,
 	type EnterpriseLicenseStatus,
 } from "@llmgateway/shared/enterprise-license";
 
@@ -107,6 +110,13 @@ async function withSeatLock<T>(
 	});
 }
 
+/**
+ * Every path that adds a user to an existing organization goes through here: it
+ * enforces the user's organization limit and the Enterprise license seats.
+ * Callers check first whether the person may join at all: a confirmed address
+ * where the path needs one, and no open removal. `mutation` checks the removal
+ * again under the lock, so a join refused here never ends one.
+ */
 export async function withEnterpriseSeatForOrganization<T>(
 	organizationId: string,
 	userId: string,
@@ -131,8 +141,8 @@ export async function withEnterpriseSeatForOrganization<T>(
 		},
 		mutation,
 		license,
-		// Before the global seat lock, so waiting on a teardown of this org never
-		// stalls joins to other orgs.
+		// Before the global seat lock, so waiting on a teardown of this org or on
+		// this user's other joins never stalls joins to other orgs.
 		async (tx) => {
 			await lockOrganizationMembership(tx, organizationId);
 			const organization = await tx.query.organization.findFirst({
@@ -141,6 +151,11 @@ export async function withEnterpriseSeatForOrganization<T>(
 			});
 			if (organization?.status === "deleted") {
 				throw new DeletedOrganizationError(organizationId);
+			}
+			// Without white-label access there is no admin dashboard to raise the
+			// limit in, so self-hosted joins stay uncapped.
+			if (hasWhiteLabelAccessForLicense(license)) {
+				await assertUserOrganizationCapacity(tx, userId, organizationId);
 			}
 		},
 	);

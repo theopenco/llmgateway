@@ -1,0 +1,177 @@
+/// Which provider discount a request gets: the port of `resolveEffectiveDiscount`
+/// (packages/db/src/discount-helpers.ts) and of the margin snapshot the log row carries
+/// (`getAirsideRoutingSettings`, packages/db/src/routing-score-multiplier.ts). Rows are the
+/// positional arrays the query cache holds.
+namespace gateway.discounts
+
+/// Positions in a `discount` row.
+priv const ORGANIZATION: u64 = 1
+priv const PROVIDER: u64 = 2
+priv const MODEL: u64 = 3
+priv const PERCENT: u64 = 4
+priv const EXCLUDED: u64 = 5
+priv const EXPIRES: u64 = 6
+
+/// Ranks run from 0, a rule for this organization, provider and model, to 6, a rule for everything.
+priv const NO_RANK: u64 = 7
+
+/// The year after which a JavaScript date is invalid.
+priv const LAST_YEAR: i64 = 275_760
+
+/// The carrier's margin and discount at the time of a request. Both are `None` without a carrier.
+@derive(Copy)
+pub struct Snapshot {
+    pub margin_percent: Option<f64> = .None,
+    pub discount_percent: Option<f64> = .None,
+}
+
+/// The discount for a request. `rows` are `[id, organization_id, provider, model, discount_percent,
+/// excluded_cost_types, expires_at]` from the `discount` table, newest first; `carrier_rows` are
+/// `[id, provider_id, model_id, discount_percent]` from `provider_routing_settings`, which only
+/// count when no discount rule applies. The only cost type a rule can exclude is `web_search`.
+pub fn resolve(
+    rows: std.json.DocNode,
+    carrier_rows: std.json.DocNode,
+    organization_id: str,
+    provider: str,
+    model: str,
+    now_ms: i64,
+) -> gateway.types.Discount {
+    let best = NO_RANK
+    let found = gateway.types.Discount {}
+    let items = rows.elems()
+    while items.next(rows) is .Some(row) {
+        let rank = rank_of(row, organization_id, provider, model)
+        if rank >= best || !applies(row, now_ms) { continue }
+        best = rank
+        found = gateway.types.Discount { percent: text_at(row, PERCENT), spares_search: spares_search(row) }
+    }
+    if best < NO_RANK { return found }
+    carrier_discount(carrier_rows, provider, model)
+}
+
+/// The settings of the carrier behind a provider as the log row records them. `rows` are
+/// `[model_id, discount_percent, margin_percent]` from `provider_routing_settings`.
+pub fn snapshot(rows: std.json.DocNode, model: str) -> Snapshot {
+    let found = Snapshot {}
+    let items = rows.elems()
+    let decided = false
+    while items.next(rows) is .Some(row) {
+        let exact = holds(row, 0, model)
+        if !exact && (decided || !is_null(row, 0)) { continue }
+        found = Snapshot { margin_percent: number_at(row, 2), discount_percent: number_at(row, 1) }
+        if exact { return found }
+        decided = true
+    }
+    found
+}
+
+/// How specific a rule is for this request, or [[NO_RANK]] when it targets another one.
+priv fn rank_of(row: std.json.DocNode, organization_id: str, provider: str, model: str) -> u64 {
+    let everyone = is_null(row, ORGANIZATION)
+    if !everyone && (organization_id.is_empty() || !holds(row, ORGANIZATION, organization_id)) { return NO_RANK }
+    let any_provider = is_null(row, PROVIDER)
+    if !any_provider && !holds(row, PROVIDER, provider) { return NO_RANK }
+    let any_model = is_null(row, MODEL)
+    if !any_model && !holds(row, MODEL, model) { return NO_RANK }
+    // An organization's rule for everything is not one TypeScript looks for.
+    if !everyone && any_provider && any_model { return NO_RANK }
+    let scope: u64 = if everyone { 3 } else { 0 }
+    let target: u64 = if any_provider { if any_model { 3 } else { 2 } } else { if any_model { 1 } else { 0 } }
+    scope + target
+}
+
+priv fn spares_search(row: std.json.DocNode) -> bool {
+    let .Some(list) = row.at(EXCLUDED) else { return false }
+    let items = list.elems()
+    while items.next(list) is .Some(item) { if item.as_str() is .Some("web_search") { return true } }
+    false
+}
+
+priv fn applies(row: std.json.DocNode, now_ms: i64) -> bool {
+    let percent = number_at(row, PERCENT) ?? -1.0
+    if !(percent >= 0.0 && percent <= 1.0) { return false }
+    if is_null(row, EXPIRES) { return true }
+    let .Some(expires) = instant(text_at(row, EXPIRES)) else { return false }
+    expires >= now_ms
+}
+
+priv fn carrier_discount(rows: std.json.DocNode, provider: str, model: str) -> gateway.types.Discount {
+    let percent: str = ""
+    let items = rows.elems()
+    while items.next(rows) is .Some(row) {
+        if !holds(row, 1, provider) { continue }
+        if holds(row, 2, model) {
+            percent = text_at(row, 3)
+            break
+        }
+        if percent.is_empty() && is_null(row, 2) { percent = text_at(row, 3) }
+    }
+    let value = std.num.parse_f64(percent) ?? 0.0
+    if value > 0.0 && value <= 1.0 { gateway.types.Discount { percent } } else { gateway.types.Discount {} }
+}
+
+priv fn is_null(row: std.json.DocNode, index: u64) -> bool {
+    if row.at(index) is .Some(cell) { cell.is_null() } else { true }
+}
+
+priv fn holds(row: std.json.DocNode, index: u64, want: str) -> bool {
+    let .Some(cell) = row.at(index) else { return false }
+    let .Some(bytes) = cell.as_str_bytes() else { return false }
+    let wanted: [u8] = want
+    bytes == wanted
+}
+
+priv fn text_at(row: std.json.DocNode, index: u64) -> str {
+    let .Some(cell) = row.at(index) else { return "" }
+    cell.as_str() ?? ""
+}
+
+/// `Number(cell)` for the decimal text a numeric column holds.
+priv fn number_at(row: std.json.DocNode, index: u64) -> Option<f64> {
+    let .Some(cell) = row.at(index) else { return .None }
+    let .Some(bytes) = cell.as_str_bytes() else { return .None }
+    (try std.num.parse_f64_bytes(bytes)).ok()
+}
+
+/// Milliseconds since 1970 of a Postgres `timestamp` in UTC (`2026-12-23 23:31:16.00547`), cut to
+/// the millisecond as a JavaScript date is. `None` for `infinity`, dates before Christ and anything
+/// else JavaScript reads as no usable date; TypeScript treats those rules as expired.
+priv fn instant(text: str) -> Option<i64> {
+    let bytes: [u8] = text
+    let parts: [i64; 7] = [0; 7]
+    let part: u64 = 0
+    let width: u64 = 0
+    for c in bytes {
+        if c >= '0' && c <= '9' {
+            width += 1
+            // Only the first three digits of the fraction count.
+            if part == 6 && width > 3 { continue }
+            if width > 6 { return .None }
+            parts[part] = parts[part] * 10 + (c - '0').to_i64()
+            continue
+        }
+        let expected: u8 = if part < 2 { '-' } else if part == 2 { ' ' } else if part < 5 { ':' } else { '.' }
+        if part == 6 || c != expected || width == 0 { return .None }
+        part += 1
+        width = 0
+    }
+    if part < 5 || width == 0 || parts[0] > LAST_YEAR { return .None }
+    let fraction = parts[6]
+    if part == 6 {
+        while width < 3 {
+            fraction = fraction * 10
+            width += 1
+        }
+    }
+    let seconds = days_from_civil(parts[0], parts[1], parts[2]) * 86_400 + parts[3] * 3_600 + parts[4] * 60 + parts[5]
+    .Some(seconds * 1_000 + fraction)
+}
+
+/// Days from 1970-01-01 to a Gregorian date, counting years from March.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let day_of_year = (153 * shifted + 2) / 5 + day - 1
+    365 * y + y / 4 - y / 100 + y / 400 + day_of_year - 719_468
+}

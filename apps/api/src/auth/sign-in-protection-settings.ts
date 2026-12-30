@@ -1,7 +1,16 @@
 import { db, eq, tables } from "@llmgateway/db";
+import {
+	DEFAULT_UNVERIFIED_ACCOUNT_SETTINGS,
+	parseSettingObject,
+	parseSince,
+	parseUnverifiedAccountSettings,
+	pickMode,
+	SIGN_IN_PROTECTION_SETTING_ID,
+	type UnverifiedAccountSettings,
+} from "@llmgateway/shared/unverified-accounts";
 
 /** Admin-configurable sign-in protection, edited in the admin dashboard. */
-export const SIGN_IN_PROTECTION_SETTING_ID = "sign_in_protection";
+export { SIGN_IN_PROTECTION_SETTING_ID };
 
 export const ACCOUNT_LIMIT_MODES = ["off", "monitor", "enforce"] as const;
 export const BRAKE_MODES = ["off", "auto", "always"] as const;
@@ -20,8 +29,10 @@ export const VERIFICATION_MODES = ["off", "new", "all"] as const;
  *   network.
  * - `reservedDomains`: refuse email sign-up at the deployment's own domain
  *   unless the address is staff or invited (see signup-domain-guard).
+ * - `unverifiedActions` and `unverifiedKeys`: what an unverified account that
+ *   does have a session or an API key may do. Hosted only.
  */
-export interface SignInProtectionSettings {
+export interface SignInProtectionSettings extends UnverifiedAccountSettings {
 	accountLimit: (typeof ACCOUNT_LIMIT_MODES)[number];
 	brake: (typeof BRAKE_MODES)[number];
 	verification: (typeof VERIFICATION_MODES)[number];
@@ -37,18 +48,8 @@ export const DEFAULT_SIGN_IN_PROTECTION: SignInProtectionSettings = {
 	verificationSince: null,
 	newDeviceAlerts: false,
 	reservedDomains: false,
+	...DEFAULT_UNVERIFIED_ACCOUNT_SETTINGS,
 };
-
-function pick<T extends string>(
-	allowed: readonly T[],
-	value: unknown,
-): T | undefined {
-	const normalized =
-		typeof value === "string" ? value.trim().toLowerCase() : "";
-	return (allowed as readonly string[]).includes(normalized)
-		? (normalized as T)
-		: undefined;
-}
 
 function parseBoolean(value: unknown): boolean | undefined {
 	if (typeof value === "boolean") {
@@ -69,22 +70,24 @@ function parseBoolean(value: unknown): boolean | undefined {
  * `SIGN_IN_ACCOUNT_LIMIT`, `SIGN_IN_BRAKE`, `SIGN_IN_EMAIL_VERIFICATION`,
  * `SIGN_IN_NEW_DEVICE_ALERTS` and `SIGNUP_RESERVED_EMAIL_DOMAINS` (a domain
  * list switches it on, `none` off) override the admin setting, so a
- * deployment without the admin dashboard can switch each measure.
+ * deployment without the admin dashboard can switch each measure. The
+ * unverified-account measures have none: the admin API stores them only where
+ * verification mail can be sent, which the gateway cannot check for itself.
  */
 export function getSignInProtectionEnvOverrides(): Partial<SignInProtectionSettings> {
 	const overrides: Partial<SignInProtectionSettings> = {};
-	const accountLimit = pick(
+	const accountLimit = pickMode(
 		ACCOUNT_LIMIT_MODES,
 		process.env.SIGN_IN_ACCOUNT_LIMIT,
 	);
 	if (accountLimit) {
 		overrides.accountLimit = accountLimit;
 	}
-	const brake = pick(BRAKE_MODES, process.env.SIGN_IN_BRAKE);
+	const brake = pickMode(BRAKE_MODES, process.env.SIGN_IN_BRAKE);
 	if (brake) {
 		overrides.brake = brake;
 	}
-	const verification = pick(
+	const verification = pickMode(
 		VERIFICATION_MODES,
 		process.env.SIGN_IN_EMAIL_VERIFICATION,
 	);
@@ -105,37 +108,23 @@ export function getSignInProtectionEnvOverrides(): Partial<SignInProtectionSetti
 function parseStored(
 	value: string | null | undefined,
 ): SignInProtectionSettings {
-	let raw: Record<string, unknown> = {};
-	if (value) {
-		try {
-			const parsed: unknown = JSON.parse(value);
-			if (parsed && typeof parsed === "object") {
-				raw = parsed as Record<string, unknown>;
-			}
-		} catch {
-			// An unreadable row falls back to the defaults below.
-		}
-	}
-	const since =
-		typeof raw.verificationSince === "string" &&
-		!Number.isNaN(Date.parse(raw.verificationSince))
-			? raw.verificationSince
-			: null;
+	const raw = parseSettingObject(value);
 	return {
 		accountLimit:
-			pick(ACCOUNT_LIMIT_MODES, raw.accountLimit) ??
+			pickMode(ACCOUNT_LIMIT_MODES, raw.accountLimit) ??
 			DEFAULT_SIGN_IN_PROTECTION.accountLimit,
-		brake: pick(BRAKE_MODES, raw.brake) ?? DEFAULT_SIGN_IN_PROTECTION.brake,
+		brake: pickMode(BRAKE_MODES, raw.brake) ?? DEFAULT_SIGN_IN_PROTECTION.brake,
 		verification:
-			pick(VERIFICATION_MODES, raw.verification) ??
+			pickMode(VERIFICATION_MODES, raw.verification) ??
 			DEFAULT_SIGN_IN_PROTECTION.verification,
-		verificationSince: since,
+		verificationSince: parseSince(raw.verificationSince),
 		newDeviceAlerts:
 			parseBoolean(raw.newDeviceAlerts) ??
 			DEFAULT_SIGN_IN_PROTECTION.newDeviceAlerts,
 		reservedDomains:
 			parseBoolean(raw.reservedDomains) ??
 			DEFAULT_SIGN_IN_PROTECTION.reservedDomains,
+		...parseUnverifiedAccountSettings(raw),
 	};
 }
 
@@ -157,15 +146,30 @@ export async function getSignInProtection(): Promise<SignInProtectionSettings> {
 	const overrides = getSignInProtectionEnvOverrides();
 	const effective = { ...(await getStoredSignInProtection()), ...overrides };
 	if (overrides.verification) {
-		const since = process.env.SIGN_IN_EMAIL_VERIFICATION_SINCE?.trim();
-		effective.verificationSince =
-			since && !Number.isNaN(Date.parse(since)) ? since : null;
+		effective.verificationSince = parseSince(
+			process.env.SIGN_IN_EMAIL_VERIFICATION_SINCE,
+		);
 	}
 	return effective;
 }
 
+export type SignInProtectionUpdate = Partial<
+	Omit<SignInProtectionSettings, "verificationSince" | "unverifiedActionsSince">
+>;
+
+/**
+ * `new` covers accounts created from the moment a measure was switched on, so
+ * the start is recorded once and cleared when it is switched off or only
+ * monitored.
+ */
+function sinceSwitchedOn(mode: string, since: string | null): string | null {
+	return mode === "off" || mode === "monitor"
+		? null
+		: (since ?? new Date().toISOString());
+}
+
 export async function setSignInProtection(
-	update: Partial<Omit<SignInProtectionSettings, "verificationSince">>,
+	update: SignInProtectionUpdate,
 ): Promise<SignInProtectionSettings> {
 	// Read, merge and write under a row lock, so overlapping saves of different
 	// switches do not undo each other.
@@ -187,14 +191,14 @@ export async function setSignInProtection(
 			...parseStored(row?.value),
 			...update,
 		};
-		// `new` covers accounts created from the moment verification was
-		// switched on, so the start is recorded once and cleared when it is
-		// switched off.
-		if (next.verification === "off") {
-			next.verificationSince = null;
-		} else if (!next.verificationSince) {
-			next.verificationSince = new Date().toISOString();
-		}
+		next.verificationSince = sinceSwitchedOn(
+			next.verification,
+			next.verificationSince,
+		);
+		next.unverifiedActionsSince = sinceSwitchedOn(
+			next.unverifiedActions,
+			next.unverifiedActionsSince,
+		);
 		await tx
 			.update(tables.systemSetting)
 			.set({

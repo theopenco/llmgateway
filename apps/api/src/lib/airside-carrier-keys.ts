@@ -11,6 +11,8 @@ import {
 import { and, cdb, db, eq, isNull, shortid, tables } from "@llmgateway/db";
 import { maskToken } from "@llmgateway/shared/mask-token";
 
+import { PROVIDER_KEY_VARIANTS } from "./internal-check-coverage.js";
+
 import type { ProviderModelVerificationTarget } from "@llmgateway/db";
 
 type ProviderClaimRow = typeof tables.providerClaim.$inferSelect;
@@ -34,12 +36,8 @@ export async function fileProviderKey(
 ) {
 	const key = storedKey ?? (await storeCarrierProviderKey(tx, claim, apiKey));
 	const id = key.id;
-	if (claim.pendingProviderKeyId) {
-		await tx
-			.update(tables.providerKey)
-			.set({ status: "deleted" })
-			.where(eq(tables.providerKey.id, claim.pendingProviderKeyId));
-	}
+	// The claim before its keys, like an approval: the other way round, the two
+	// can wait for each other.
 	const updated = await tx
 		.update(tables.providerClaim)
 		.set({ pendingProviderKeyId: id })
@@ -57,6 +55,12 @@ export async function fileProviderKey(
 		throw new HTTPException(409, {
 			message: "Your provider key changed in the meantime — reload and retry.",
 		});
+	}
+	if (claim.pendingProviderKeyId) {
+		await tx
+			.update(tables.providerKey)
+			.set({ status: "deleted" })
+			.where(eq(tables.providerKey.id, claim.pendingProviderKeyId));
 	}
 	return {
 		masked: key.tokenMasked ?? "",
@@ -258,6 +262,8 @@ async function storeCarrierProviderKey(
 			status: "inactive",
 			comment: "Submitted by the carrier in Airside",
 			carrierSubmitted: true,
+			// Not in service yet; the approval settles the kinds.
+			audience: [...PROVIDER_KEY_VARIANTS],
 			...encryptProviderKeyForStorage(apiKey, id, null),
 			tokenMasked: maskToken(apiKey, 6, 4),
 		})

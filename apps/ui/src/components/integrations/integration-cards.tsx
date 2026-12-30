@@ -29,6 +29,8 @@ import {
 	VSCodeIcon,
 } from "@llmgateway/shared/components";
 
+import { botMarks } from "./bot-marks";
+
 import type { ComponentType, SVGProps } from "react";
 
 type IconComponent = ComponentType<SVGProps<SVGSVGElement>>;
@@ -43,6 +45,22 @@ interface Integration {
 }
 
 export const integrations: Integration[] = [
+	{
+		name: "Slack bot",
+		description:
+			"Check project usage, choose a model and generate media in a Slack channel.",
+		href: "/integrations/slack",
+		icon: botMarks.slack,
+		comingSoon: false,
+	},
+	{
+		name: "Discord app",
+		description:
+			"Ask questions and make images, audio and video using your own credits.",
+		href: "/integrations/discord",
+		icon: botMarks.discord,
+		comingSoon: false,
+	},
 	{
 		name: "Oh My Pi",
 		description:

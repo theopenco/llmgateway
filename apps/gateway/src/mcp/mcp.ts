@@ -50,6 +50,8 @@ import {
 } from "@llmgateway/models";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
+import { registerMediaTools } from "./media-tools.js";
+
 import type { ApiKey } from "@llmgateway/db";
 import type { Context } from "hono";
 
@@ -213,7 +215,11 @@ function createMcpServer(
 			let errorMessage: string;
 			try {
 				const errorJson = JSON.parse(errorText);
-				errorMessage = errorJson.message ?? errorJson.error ?? errorText;
+				errorMessage =
+					errorJson.message ??
+					errorJson.error?.message ??
+					errorJson.error ??
+					errorText;
 			} catch {
 				errorMessage = errorText;
 			}
@@ -254,8 +260,11 @@ function createMcpServer(
 				const { data } = result;
 
 				// Extract the assistant's response
+				const answer = data.choices?.[0]?.message?.content;
 				const assistantMessage =
-					data.choices?.[0]?.message?.content ?? "No response";
+					typeof answer === "string" && answer.trim()
+						? answer
+						: "The model returned no visible answer. Try another model or a higher output limit.";
 				const usage = data.usage;
 
 				let responseText = assistantMessage;
@@ -872,6 +881,12 @@ function createMcpServer(
 		},
 	);
 
+	registerMediaTools(
+		server,
+		generationHeaders,
+		assertGenerationAllowed,
+		apiKeyRecord,
+	);
 	return server;
 }
 
@@ -1032,10 +1047,11 @@ async function processMcpRequest(
 						},
 					};
 				}
-				const result = await client.callTool({
-					name: params.name,
-					arguments: params.arguments ?? {},
-				});
+				const result = await client.callTool(
+					{ name: params.name, arguments: params.arguments ?? {} },
+					undefined,
+					{ timeout: 125_000 },
+				);
 				return {
 					jsonrpc: "2.0",
 					id: request.id ?? null,

@@ -6,6 +6,7 @@ import { CreditPurchaseBlockToggle } from "@/components/credit-purchase-block-to
 import { DailyVerificationScopeToggle } from "@/components/daily-verification-scope-toggle";
 import { ForceThreeDSecureForm } from "@/components/force-three-d-secure-form";
 import { ModelErrorRateAlertsForm } from "@/components/model-error-rate-alerts-form";
+import { ResponsesArchiveToggle } from "@/components/responses-archive-toggle";
 import { SignInPrompt } from "@/components/sign-in-prompt";
 import { SignInProtectionForm } from "@/components/sign-in-protection-form";
 import { SystemBannerForm } from "@/components/system-banner-form";
@@ -23,6 +24,7 @@ import {
 	getDailyVerificationScope,
 	getForceThreeDSecure,
 	getModelErrorRateAlerts,
+	getResponsesArchive,
 	getSignInProtection,
 	getSystemBanner,
 } from "@/lib/admin-settings";
@@ -36,6 +38,7 @@ export default async function SettingsPage() {
 		systemBanner,
 		modelErrorRateAlerts,
 		dailyVerificationScope,
+		responsesArchive,
 		signInProtection,
 	] = await Promise.all([
 		getCreditPurchaseBlock(),
@@ -45,6 +48,7 @@ export default async function SettingsPage() {
 		getSystemBanner(),
 		getModelErrorRateAlerts(),
 		getDailyVerificationScope(),
+		getResponsesArchive(),
 		getSignInProtection(),
 	]);
 
@@ -56,6 +60,7 @@ export default async function SettingsPage() {
 		systemBanner === null ||
 		modelErrorRateAlerts === null ||
 		dailyVerificationScope === null ||
+		responsesArchive === null ||
 		signInProtection === null
 	) {
 		return <SignInPrompt />;
@@ -123,11 +128,28 @@ export default async function SettingsPage() {
 
 			<Card>
 				<CardHeader>
+					<CardTitle>Stored responses</CardTitle>
+					<CardDescription>
+						Where the Responses API keeps stored responses for their 30 days.
+						Applies to new responses on gateways with
+						RESPONSES_STORAGE_GCS_BUCKET set; the others keep using Redis.
+						Turning it off leaves archived responses readable while the bucket
+						stays configured.
+					</CardDescription>
+				</CardHeader>
+				<CardContent>
+					<ResponsesArchiveToggle enabled={responsesArchive.enabled} />
+				</CardContent>
+			</Card>
+
+			<Card>
+				<CardHeader>
 					<CardTitle>Sign-in protection</CardTitle>
 					<CardDescription>
 						Defences against credential stuffing on email and password sign-in.
 						Devices and addresses that signed in to an account before are never
-						slowed or blocked. Environment variables override each switch.
+						slowed or blocked. Unverified accounts can be held back until they
+						verify their email. Environment variables override most switches.
 					</CardDescription>
 				</CardHeader>
 				<CardContent>

@@ -1,0 +1,124 @@
+/// Lists of the items of a stored response or a conversation, and an input as it is stored. Mirrors
+/// `responses/item-list.ts` and `responses/tools/stored-input.ts`.
+namespace gateway.respond_items
+
+priv const DEFAULT_LIMIT: u64 = 20
+priv const MAX_LIMIT: u64 = 100
+
+/// An item as an entry of a list: with an id and a type, and a message's content as a list of parts.
+pub fn entry(item: gateway.value.Value, move id: str, shows_encrypted: bool) -> gateway.value.Value {
+    let fields: Vec<gateway.value.Field> = if item is .Object(found) {
+        found.clone()
+    } else {
+        [gateway.value.named("role", .Text("user")), gateway.value.named("content", .List([]))]
+    }
+    if gateway.value.get_in(fields, "type") is .None && gateway.value.text_in(fields, "role") is .Some(_) { gateway.value.set(mut fields, "type", .Text("message")) }
+    let kind: str = if gateway.value.text_in(fields, "type") is .Some(name) { name.to_owned() } else { "" }
+    if kind == "message" {
+        let part: Option<gateway.value.Value> = .None
+        if gateway.value.text_in(fields, "content") is .Some(text) {
+            let is_answer = if gateway.value.text_in(fields, "role") is .Some(role) { role == "assistant" } else { false }
+            part = .Some(.Object([
+                gateway.value.named("type", .Text(if is_answer { "output_text" } else { "input_text" })),
+                gateway.value.named("text", .Text(text.to_owned())),
+            ]))
+        }
+        if move part is .Some(only) { gateway.value.set(mut fields, "content", .List([move only])) }
+        let has_status = if gateway.value.get_in(fields, "status") is .Some(status) { !gateway.value.is_nullish(status) } else { false }
+        if !has_status { gateway.value.set(mut fields, "status", .Text("completed")) }
+    }
+    if kind == "reasoning" && !shows_encrypted { gateway.value.drop_key(mut fields, "encrypted_content") }
+    gateway.value.set(mut fields, "id", .Text(move id))
+    .Object(move fields)
+}
+
+/// What a request for a list asks for, as it stands in its query.
+pub struct Asked {
+    pub limit: Option<str> = .None,
+    pub order: Option<str> = .None,
+    pub after: Option<str> = .None,
+}
+
+pub enum Page {
+    /// The answer, a list object.
+    Found(gateway.value.Value),
+    /// The message of a 400.
+    Refused(str),
+}
+
+/// One page of `items`, which come oldest first with ids that are unique. `place` ends the message about an
+/// `after` that is not among them, `noun` names what is missing.
+pub fn page(move items: Vec<gateway.value.Value>, asked: Asked, noun: str, place: str) -> Page {
+    let limit = DEFAULT_LIMIT
+    if asked.limit is .Some(text) {
+        let x = gateway.js.number_of(text)
+        if x.is_nan() || x.floor() != x || x < 1.0 || x > MAX_LIMIT.to_f64() { return .Refused("limit must be an integer between 1 and $MAX_LIMIT") }
+        limit = x.to_u64()
+    }
+    let order: str = if asked.order is .Some(name) { name.clone() } else { "desc" }
+    if order != "asc" && order != "desc" { return .Refused("order must be asc or desc") }
+    if order == "desc" { items.reverse() }
+    let start: u64 = 0
+    if asked.after is .Some(after) {
+        let .Some(at) = items.find_index({ item => gateway.value.says(item, "id", after) }) else { return .Refused("No $noun '$after' $place") }
+        start = at + 1
+    }
+    let end = std.num.min(start + limit, items.len())
+    let has_more = start + limit < items.len()
+    let data: Vec<gateway.value.Value> = []
+    for at in start..end { data.push(std.mem.replace(mut items[at], .Undefined)) }
+    .Found(list(move data, has_more))
+}
+
+/// `{ object: "list", data, first_id, last_id, has_more }`.
+pub fn list(move data: Vec<gateway.value.Value>, has_more: bool) -> gateway.value.Value {
+    let first: gateway.value.Value = if data.get_view(0) is .Some(item) { gateway.value.or_null(gateway.value.get(item, "id")) } else { .Null }
+    let last: gateway.value.Value = if data.len() > 0 && data.get_view(data.len() - 1) is .Some(item) { gateway.value.or_null(gateway.value.get(item, "id")) } else { .Null }
+    .Object([
+        gateway.value.named("object", .Text("list")),
+        gateway.value.named("data", .List(move data)),
+        gateway.value.named("first_id", move first),
+        gateway.value.named("last_id", move last),
+        gateway.value.named("has_more", .Bool(has_more)),
+    ])
+}
+
+/// The input as it is stored. What a content filter stopped keeps its text and never its pictures, which may be
+/// what was stopped.
+pub fn stored(items: Vec<gateway.value.Value>, incomplete_reason: str) -> Vec<gateway.value.Value> {
+    if incomplete_reason != "content_filter" { return items.clone() }
+    let out: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+    for item in items {
+        if !(item is .Object(_)) {
+            out.push(item.clone())
+            continue
+        }
+        let is_picture = gateway.value.says(item, "type", "image_generation_call")
+        let kept: Vec<gateway.value.Field> = []
+        if item is .Object(fields) {
+            for field in fields {
+                if is_picture && field.key == "result" { continue }
+                let holds_parts = !is_picture && (field.key == "content" || field.key == "output")
+                kept.push(gateway.value.Field { key: field.key.clone(), value: if holds_parts { without_pictures(field.value) } else { field.value.clone() } })
+            }
+        }
+        out.push(.Object(move kept))
+    }
+    out
+}
+
+priv fn without_pictures(value: gateway.value.Value) -> gateway.value.Value {
+    if value is .List(parts) {
+        let out: Vec<gateway.value.Value> = Vec.with_capacity(parts.len())
+        for part in parts {
+            if gateway.value.says(part, "type", "input_image") {
+                out.push(.Object([gateway.value.named("type", .Text("input_text")), gateway.value.named("text", .Text("[image removed]"))]))
+            } else {
+                out.push(part.clone())
+            }
+        }
+        .List(move out)
+    } else {
+        value.clone()
+    }
+}

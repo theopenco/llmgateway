@@ -7,10 +7,14 @@ import { Suspense, useEffect, useState } from "react";
 
 import { SignupMethodTracker } from "@/components/signup-method-tracker";
 import { Toaster } from "@/components/ui/sonner";
-import { AppConfigProvider } from "@/lib/config";
+import { useAuthClient } from "@/lib/auth-client";
+import { AppConfigProvider, useAppConfig } from "@/lib/config";
 
 import { TimeZoneProvider } from "@llmgateway/shared";
-import { ProviderMarksProvider } from "@llmgateway/shared/components";
+import {
+	EmailVerificationDialog,
+	ProviderMarksProvider,
+} from "@llmgateway/shared/components";
 import { disablePostHog, initPostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { AppConfig } from "@/lib/config-server";
@@ -23,6 +27,13 @@ interface ProvidersProps {
 	/** Read from the timezone cookie by the root layout, so the first render
 	 *  already uses the user's chosen zone. */
 	timeZone: TimeZonePreference;
+}
+
+function VerifyEmailDialog() {
+	const { apiUrl } = useAppConfig();
+	return (
+		<EmailVerificationDialog authClient={useAuthClient()} apiUrl={apiUrl} />
+	);
 }
 
 export function Providers({ children, config, timeZone }: ProvidersProps) {
@@ -98,6 +109,7 @@ export function Providers({ children, config, timeZone }: ProvidersProps) {
 							<ReactQueryDevtools buttonPosition="top-right" />
 						)}
 					</QueryClientProvider>
+					<VerifyEmailDialog />
 					<Toaster />
 				</ThemeProvider>
 			</AppConfigProvider>

@@ -66,12 +66,14 @@ import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { useUser } from "@/hooks/useUser";
 import { rememberChatPlanChoice } from "@/lib/billing-context";
 import { registry } from "@/lib/canvas/registry-web";
 import { readCanvasStream } from "@/lib/canvas-stream";
 import { playgroundProjectHeaders } from "@/lib/constants";
 import { downloadText } from "@/lib/download-text";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { canvasSuggestions, sampleSuggestions } from "@/lib/hero-suggestions";
 import {
 	CANVAS_MODEL_COOKIE,
@@ -82,6 +84,7 @@ import {
 import { getErrorMessage } from "@/lib/utils";
 
 import { emptySpec, templates } from "@llmgateway/canvas/templates";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { Organization, Project } from "@/lib/types";
@@ -403,6 +406,7 @@ export default function CanvasPageClient({
 	const isMobile = useIsMobile();
 
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 	const refreshCredits = useRefreshCredits();
 	const pathname = usePathname();
 	const router = useRouter();
@@ -444,16 +448,17 @@ export default function CanvasPageClient({
 		}
 	}, [selectedModel]);
 
+	const keyRetried = useRef(false);
 	const keyQuery = useQuery({
 		queryKey: ["canvas-playground-key", selectedProject?.id],
 		enabled: isAuthenticated && !!selectedOrganization && !!selectedProject,
 		staleTime: 0,
 		queryFn: async ({ signal }) => {
-			const response = await fetch("/api/ensure-playground-key", {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({ projectId: selectedProject?.id }),
+			const background = !keyRetried.current;
+			keyRetried.current = false;
+			const response = await requestEnsuredKey(selectedProject?.id ?? "", {
 				signal,
+				background,
 			});
 			if (!response.ok) {
 				throw new Error("Could not prepare your project for generation.");
@@ -540,6 +545,7 @@ export default function CanvasPageClient({
 					}),
 					signal: controller.signal,
 				});
+				await reportEmailNotVerified(response);
 
 				if (!response.ok) {
 					throw new Error(await getResponseErrorMessage(response));
@@ -629,7 +635,10 @@ export default function CanvasPageClient({
 					return;
 				}
 				setFailure({
-					message: err instanceof Error ? err.message : "Generation failed",
+					message:
+						err instanceof Error
+							? refusalText(err.message)
+							: "Generation failed",
 					prompt,
 				});
 			} finally {
@@ -646,6 +655,7 @@ export default function CanvasPageClient({
 			selectedModel,
 			generationReady,
 			refreshCredits,
+			refusalText,
 			selectedProject?.id,
 		],
 	);
@@ -1047,7 +1057,10 @@ export default function CanvasPageClient({
 										<Button
 											variant="outline"
 											size="sm"
-											onClick={() => void keyQuery.refetch()}
+											onClick={() => {
+												keyRetried.current = true;
+												void keyQuery.refetch();
+											}}
 										>
 											Retry
 										</Button>

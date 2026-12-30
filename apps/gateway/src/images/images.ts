@@ -13,20 +13,31 @@ import {
 	extractCustomHeaders,
 	forwardedCustomHeaders,
 } from "@/chat/tools/extract-custom-headers.js";
+import { resolveAirsideModel } from "@/chat/tools/resolve-airside-model.js";
+import { getAvailableCredits } from "@/chat/tools/resolve-provider-context.js";
+import {
+	assertApiKeyWithinUsageLimits,
+	assertMemberProjectAccess,
+	assertMemberWithinBudget,
+	assertProjectWithinBudget,
+} from "@/lib/api-key-usage-limits.js";
 import { internalApiOriginHeaders } from "@/lib/api-origin.js";
 import {
+	findActiveProviderKeys,
 	findApiKeyByToken,
 	findOrganizationById,
 	findProjectById,
 } from "@/lib/cached-queries.js";
 import { getEffectiveRetentionLevel } from "@/lib/compliance.js";
+import { applyEndUserSession } from "@/lib/end-user-session.js";
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
 import { standardErrorResponses } from "@/lib/error-schemas.js";
 import { ExpectedHTTPException } from "@/lib/expected-http-exception.js";
-import { parseApiToken } from "@/lib/extract-api-token.js";
+import { extractApiToken, parseApiToken } from "@/lib/extract-api-token.js";
 import { openInProcessJsonSlot } from "@/lib/in-process-json.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
+import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
 import { resolveRequestId } from "@/lib/request-id.js";
 import {
@@ -35,19 +46,29 @@ import {
 	formSafetyIdentifierFields,
 } from "@/lib/safety-identifier.js";
 import { validateModelOutput } from "@/lib/validate-model-output.js";
+import { assertCreditsAvailable } from "@/speech/speech.js";
 
 import {
 	imageFormatFromBase64,
+	logRefusedUrl,
 	parseDataUrl,
 	processImageUrl,
+	setRefusedUrlOrganization,
 } from "@llmgateway/actions";
 import { logger, toError } from "@llmgateway/logger";
 import { models, providers } from "@llmgateway/models";
-import { GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
+import {
+	assertSafeUserUrl,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+	hasOtherUrlScheme,
+} from "@llmgateway/shared";
 import { parseDynamicRouteModel } from "@llmgateway/shared/dynamic-route";
 
 import { isValidBase64ImageDataUrl } from "./data-url.js";
-import { getImageConstraintError } from "./image-constraints.js";
+import {
+	getImageConstraintError,
+	parseImageModel,
+} from "./image-constraints.js";
 
 import type { ServerTypes } from "@/vars.js";
 import type { ImageFormat } from "@llmgateway/actions";
@@ -630,6 +651,7 @@ async function resolveImageClientErrorLogContext(
 
 	const organization = await findOrganizationById(project.organizationId);
 
+	setRefusedUrlOrganization(project.organizationId);
 	const requestId = resolveRequestId(c);
 
 	return {
@@ -639,6 +661,111 @@ async function resolveImageClientErrorLogContext(
 		requestId,
 		retentionLevel: getEffectiveRetentionLevel(organization, apiKey),
 	};
+}
+
+// Checks the caller in the order of the sibling endpoints, before the request's
+// images are loaded. No image model is free, so the budgets apply without
+// exemption.
+async function assertCallerMayEdit(c: Context) {
+	const apiKey = await findApiKeyByToken(extractApiToken(c));
+	if (!apiKey) {
+		throw new HTTPException(401, {
+			message:
+				"Unauthorized: Invalid LLMGateway API token. The token could not be found. Go to the LLMGateway 'API Keys' page to generate a new token.",
+		});
+	}
+	if (apiKey.status !== "active") {
+		throw new HTTPException(401, {
+			message:
+				"Unauthorized: This LLMGateway API token is not active (it may be disabled or deleted). Go to the LLMGateway 'API Keys' page to generate a new token.",
+		});
+	}
+
+	const project = await findProjectById(apiKey.projectId);
+	if (!project) {
+		throw new HTTPException(500, { message: "Could not find project" });
+	}
+	if (project.status === "deleted") {
+		throw new HTTPException(410, {
+			message: "Project has been archived and is no longer accessible",
+		});
+	}
+	await assertMemberProjectAccess(apiKey, project.organizationId);
+	await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
+	assertApiKeyWithinUsageLimits(apiKey);
+	await assertProjectWithinBudget(project, apiKey);
+
+	const organization = await findOrganizationById(project.organizationId);
+	if (!organization) {
+		throw new HTTPException(500, { message: "Could not find organization" });
+	}
+	assertOrganizationUsable(organization);
+	return {
+		apiKey,
+		...(await applyEndUserSession(c, apiKey, project, organization)),
+	};
+}
+
+// Refuses an edit nobody can pay for, by the rules the chat handler applies to
+// the provider it picks. The provider is not known yet here, so one own key for
+// any provider of the model counts, or any own key when the model is unknown.
+async function assertEditCanBePaid(
+	c: Context,
+	model: string,
+	{
+		apiKey,
+		project,
+		organization,
+		wallet,
+	}: Awaited<ReturnType<typeof assertCallerMayEdit>>,
+): Promise<void> {
+	const keys =
+		project.mode === "credits"
+			? []
+			: await findActiveProviderKeys(project.organizationId);
+	let hasOwnKey = keys.length > 0;
+	if (hasOwnKey) {
+		const { modelId } = parseImageModel(model);
+		const modelInfo = models.find((m) => m.id === modelId);
+		if (modelInfo && modelId !== "auto" && modelId !== "custom") {
+			const airside = await resolveAirsideModel(model);
+			const candidates =
+				airside?.modelInfoResult.activeProviders ?? modelInfo.providers;
+			const providerIds = new Set<string>(candidates.map((p) => p.providerId));
+			hasOwnKey = keys.some((key) => providerIds.has(key.provider));
+		}
+	}
+
+	if (!hasOwnKey) {
+		if (project.mode === "api-keys") {
+			throw new HTTPException(400, {
+				message:
+					"No API key set for a provider of this model. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.",
+			});
+		}
+		const hybrid = project.mode === "hybrid";
+		await assertCreditsAvailable(
+			c,
+			organization,
+			{ free: false },
+			hybrid
+				? "No API key set for provider and organization has insufficient credits"
+				: `Organization ${organization.id} has insufficient credits`,
+			(renewalDate) =>
+				`${hybrid ? "No API key set for provider. " : ""}Dev Plan credit limit reached. Upgrade your plan or wait for renewal on ${renewalDate}.`,
+			wallet !== null,
+		);
+	}
+
+	if (
+		getEffectiveRetentionLevel(organization, apiKey) === "retain" &&
+		getAvailableCredits(organization).totalAvailableCredits <= 0
+	) {
+		throw new HTTPException(402, {
+			message:
+				"Organization has insufficient credits for data retention. Data retention requires credits for storage costs ($0.01 per 1M tokens). Please add credits or disable data retention in organization settings.",
+		});
+	}
 }
 
 // Defense in depth: the chat handler already blocks image-emitting models on
@@ -1599,6 +1726,7 @@ async function processImageEdit(
 		moderation: request.moderation,
 	};
 
+	const caller = await assertCallerMayEdit(c);
 	await assertNotDevPlan(getLogContext);
 
 	// Validate the model before fetching any source images so a request that is
@@ -1643,12 +1771,16 @@ async function processImageEdit(
 			message: "markup requires an OpenAI or Azure image model.",
 		});
 	}
+	await assertEditCanBePaid(c, model, caller);
 
 	const { imageResults, imageCount } = await (async () => {
 		try {
 			const imageUrls: string[] = [];
 			for (const [index, image] of request.images.entries()) {
-				if (!isSupportedInputImageUrl(image.image_url)) {
+				if (
+					!isSupportedInputImageUrl(image.image_url) &&
+					!hasOtherUrlScheme(image.image_url)
+				) {
 					throw new HTTPException(400, {
 						message: `images[${index}].image_url must be an https URL or a base64 data URL`,
 					});
@@ -1660,8 +1792,12 @@ async function processImageEdit(
 			const imageResults = await Promise.all(
 				imageUrls.map(async (url, index) => {
 					try {
+						if (hasOtherUrlScheme(url)) {
+							assertSafeUserUrl(url);
+						}
 						return await processImageUrl(url, isProd);
 					} catch (error) {
+						logRefusedUrl(error);
 						const errorMessage =
 							error instanceof Error
 								? error.message

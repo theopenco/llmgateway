@@ -85,6 +85,7 @@ export const CODING_AGENT_SOURCES = [
 	"mezair",
 	"anvil",
 	"empryo",
+	"picasso",
 	"soulforge",
 	"cline",
 	"codex",

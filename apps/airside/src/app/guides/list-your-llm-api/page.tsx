@@ -36,7 +36,24 @@ export default function ListingGuide() {
 				</p>
 			</section>
 			<section>
-				<h2>2. Match the canonical model ID</h2>
+				<h2>2. Complete your public profile</h2>
+				<p>
+					Under Brand &amp; profile, add your logo, legal entity, headquarters
+					and data policy. Developers read them on your provider page, and
+					companies with a compliance policy only route to providers that meet
+					it.
+				</p>
+				<p className="mt-3">
+					To state SOC 2 or ISO 27001, have the auditor&apos;s document ready as
+					a PDF: the Type I or Type II report, or the certificate. Airside saves
+					the certification only with it attached, and only your crew and LLM
+					Gateway can open the file. Without it, leave the field on Not stated
+					and set it later. If you claim an existing catalogue provider, the
+					status we already reviewed stays without a document.
+				</p>
+			</section>
+			<section>
+				<h2>3. Match the canonical model ID</h2>
 				<p>
 					The canonical model ID identifies the model across providers. The
 					upstream model ID is the identifier your own API accepts. If the model
@@ -52,7 +69,7 @@ export default function ListingGuide() {
 				</p>
 			</section>
 			<section>
-				<h2>3. Declare and verify the deployment</h2>
+				<h2>4. Declare and verify the deployment</h2>
 				<p>
 					Keep Carrier default selected unless this deployment needs a different
 					upstream API format. Enter the context window, output limit,
@@ -87,7 +104,7 @@ export default function ListingGuide() {
 				</p>
 			</section>
 			<section>
-				<h2>4. Review and file prices</h2>
+				<h2>5. Review and file prices</h2>
 				<p>
 					Enter input, output and cached-input prices per million tokens; a
 					per-request charge uses a flat amount. For an existing canonical
@@ -104,7 +121,7 @@ export default function ListingGuide() {
 				</p>
 			</section>
 			<section>
-				<h2>5. Review demand and your routed traffic</h2>
+				<h2>6. Review demand and your routed traffic</h2>
 				<p>
 					The public&nbsp;
 					<a href="https://llmgateway.io/rankings">model rankings</a> show usage

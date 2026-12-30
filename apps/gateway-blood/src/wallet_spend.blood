@@ -1,0 +1,245 @@
+/// What the wallets of end users may still cost (packages/actions/src/wallet-holds.ts, and the wallets in
+/// spend-reservation.ts). A wallet's hash in Redis holds its running requests and videos and the finished ones the
+/// worker has not billed, next to its newest known balance. The organization's hash has one field per wallet with
+/// what that balance does not cover, which every script here works out again.
+namespace gateway.spend
+
+/// Longest wait for a tier, an estimate, a reservation, or the holds of a wallet. After it the request goes on.
+pub const HOLD_TIMEOUT_MS: u64 = 250
+
+/// How long the cost of a finished request waits for the worker.
+priv const UNBILLED_COST_MS: i64 = 600_000
+
+/// How often a wallet's holds are read again until they fit its balance.
+pub const HOLDS_POLL_MS: i64 = 25
+
+/// The wallet that pays, and whose organization pays the rest.
+pub struct Owner {
+    pub wallet_id: str,
+    pub organization_id: str,
+}
+
+/// What a wallet has, as Postgres writes it, and since when.
+pub struct Balance {
+    pub usd: str,
+    /// `walletVersion`: `wallet.updated_at` in milliseconds.
+    pub version: i64,
+}
+
+/// An amount to hold.
+pub struct Amount {
+    pub field: str,
+    pub usd: gateway.decimal.Decimal,
+    /// Without it only a hold that still exists changes, and keeps its end.
+    pub keep_ms: Option<i64> = .None,
+    /// The hold this amount is taken out of, so that it counts once.
+    pub part_of: Option<str> = .None,
+}
+
+/// `WalletHoldChange`.
+pub struct Change {
+    pub balance: Option<Balance> = .None,
+    /// Holds that end.
+    pub ends: Vec<str> = [],
+    pub hold: Option<Amount> = .None,
+}
+
+pub fn wallet_hold_key(wallet_id: str) -> str { "spend_hold:wallet:$wallet_id" }
+
+/// The hold of a finished request's cost, by its log row.
+pub fn unbilled_field(log_id: str) -> str { "log:$log_id" }
+
+pub fn video_field(video_id: str) -> str { "video:$video_id" }
+
+priv const CHANGE_WALLET_HOLDS: str = """
+
+    local change = cjson.decode(ARGV[1])
+    if change.balance then
+      setBalance(KEYS[1], change.balance, change.version)
+    end
+    local ended = 0
+    for _, field in ipairs(change.ends) do
+      ended = ended + redis.call('HDEL', KEYS[1], field)
+    end
+    local hold = change.hold
+    if hold then
+      local stored = redis.call('HGET', KEYS[1], hold.field)
+      local before, expires = nil, nil
+      if stored then
+        before, expires = read(KEYS[1], hold.field, stored)
+      end
+      if hold.keepMs then
+        expires = now + hold.keepMs
+      end
+      if expires then
+        write(KEYS[1], hold.field, hold.amount, expires)
+      end
+      local whole = hold.partOf and redis.call('HGET', KEYS[1], hold.partOf)
+      if whole then
+        local amount, wholeExpires = read(KEYS[1], hold.partOf, whole)
+        if amount then
+          -- Less what an earlier try of the same change has taken out already.
+          local part = hold.amount - (before or 0)
+          write(KEYS[1], hold.partOf, math.max(0, amount - part), wholeExpires)
+        end
+      end
+    end
+    share(KEYS[1], KEYS[2])
+    return ended
+
+    """
+
+/// `toMicros`.
+priv fn whole_micros(usd: gateway.decimal.Decimal) -> f64 { usd.times(gateway.decimal.of(1_000_000.0)).to_places(0).to_f64() }
+
+/// `walletHoldArgs`: the command for a change.
+pub fn change_command(owner: Owner, change: Change) -> Vec<str> {
+    let json = std.bytes.Bytes.with_capacity(128)
+    json.push_byte('{')
+    if change.balance is .Some(balance) {
+        json.push_str("\"balance\":\"${gateway.limits.number_text(whole_micros(gateway.decimal.parse(balance.usd) ?? gateway.decimal.zero()))}\"")
+        json.push_str(",\"version\":\"${balance.version}\",")
+    }
+    json.push_str("\"ends\":[")
+    let first = true
+    for field in change.ends {
+        if !first { json.push_byte(',') }
+        first = false
+        gateway.js.push_str(mut json, field)
+    }
+    json.push_byte(']')
+    if change.hold is .Some(hold) {
+        json.push_str(",\"hold\":{\"field\":")
+        gateway.js.push_str(mut json, hold.field)
+        json.push_str(",\"amount\":${gateway.limits.number_text(whole_micros(hold.usd))}")
+        if hold.keep_ms is .Some(ms) { json.push_str(",\"keepMs\":$ms") }
+        if hold.part_of is .Some(field) {
+            json.push_str(",\"partOf\":")
+            gateway.js.push_str(mut json, field)
+        }
+        json.push_byte('}')
+    }
+    json.push_byte('}')
+    ["eval", "$HOLD_HELPERS$CHANGE_WALLET_HOLDS", "2", wallet_hold_key(owner.wallet_id), hold_key(owner.organization_id), json.into_str_lossy()]
+}
+
+/// `holdUnbilledCost`: keeps the cost of a finished request until the worker bills it. It is taken out of
+/// `running`, the hold of the request.
+pub fn unbilled_command(owner: Owner, log_id: str, usd: f64, running: Option<str>) -> Vec<str> {
+    change_command(owner, Change { hold: .Some(Amount { field: unbilled_field(log_id), usd: gateway.decimal.of(usd), keep_ms: .Some(UNBILLED_COST_MS), part_of: running.clone() }) })
+}
+
+/// What is left of the hold of a wallet's request when the response has ended.
+pub fn release_wallet_command(owner: Owner, field: str) -> Vec<str> { change_command(owner, Change { ends: [field.clone()] }) }
+
+pub fn renew_wallet_command(s: gateway.limits.Settings, owner: Owner, field: str) -> Vec<str> {
+    ["eval", "$HOLD_HELPERS$RENEW_SPEND_HOLD", "2", wallet_hold_key(owner.wallet_id), hold_key(owner.organization_id), field.clone(), "${lease_ms(s)}"]
+}
+
+/// [[reserve_command]] for a request a wallet pays: only caps limit what the wallet cannot cover. `is_held` says that
+/// an earlier hop of the request was admitted already. Its reply has a seventh number, see [[shortfall]].
+pub fn reserve_wallet_command(s: gateway.limits.Settings, tier: gateway.limits.Tier, owner: Owner, balance: Balance, field: str, estimate_usd: f64, is_held: bool, now_ms: i64) -> Vec<str> {
+    [
+        "eval",
+        "$HOLD_HELPERS$RESERVE_SPEND_HOLD",
+        "4",
+        hold_key(owner.organization_id),
+        daily_key(owner.organization_id, now_ms),
+        monthly_key(owner.organization_id, now_ms),
+        wallet_hold_key(owner.wallet_id),
+        field.clone(),
+        gateway.limits.number_text(std.num.max(1.0, js_round(estimate_usd * 1000000.0))),
+        "${lease_ms(s)}",
+        "",
+        if s.spend_caps { micros(tier.daily_cap_usd) } else { "" },
+        if s.spend_caps { micros(tier.monthly_cap_usd) } else { "" },
+        if s.hold_mode is .Enforce { "1" } else { "0" },
+        if is_held { "1" } else { "0" },
+        micros(gateway.js.number_of(balance.usd)),
+        "${balance.version}",
+    ]
+}
+
+/// What the wallet cannot cover of the estimate, in USD. `None` for a reply TypeScript throws on.
+pub fn shortfall(reply: [i64]) -> Option<f64> { if reply.len() < 7 || hold(reply).is_none() { .None } else { .Some(reply[6].to_f64() / 1000000.0) } }
+
+/// The holds of a wallet, as `HGETALL` of [[wallet_hold_key]] answers them.
+pub struct Holdings {
+    pub held: gateway.decimal.Decimal,
+    /// The balance next to them, until when it counts and how new it is.
+    pub stored: Option<Stored> = .None,
+}
+
+pub struct Stored {
+    pub balance: gateway.decimal.Decimal,
+    pub expires_at: f64,
+    pub version: f64,
+}
+
+/// `sumWalletHolds`. `with_videos` counts the videos too, which a video's own check reads from their jobs.
+pub fn holdings(fields: [(str, str)], with_videos: bool, now_ms: i64) -> Holdings {
+    let found = Holdings { held: gateway.decimal.zero() }
+    for (field, value) in fields {
+        let parts = value.split("|")
+        let usd = in_usd(part_at(parts, 0))
+        let expires = part_at(parts, 1)
+        if field == "balance" {
+            if !value.is_empty() { found.stored = .Some(Stored { balance: usd, expires_at: expires, version: part_at(parts, 2) }) }
+        } else if (with_videos || !field.starts_with("video:")) && expires > now_ms.to_f64() {
+            found.held = found.held.plus(usd)
+        }
+    }
+    found
+}
+
+/// `Number(parts[at])`. An organization's field can hold several amounts, joined by commas, a wallet's cannot.
+priv fn part_at(parts: Vec<str>, at: u64) -> f64 { if parts.get_view(at) is .Some(part) { gateway.js.number_of(part) } else { std.f64.NAN } }
+
+priv fn in_usd(amount: f64) -> gateway.decimal.Decimal { gateway.decimal.of(amount).over(gateway.decimal.of(1_000_000.0)) ?? gateway.decimal.zero() }
+
+/// What came of one look at a wallet.
+pub enum Left {
+    /// So much is left besides its holds.
+    Usd(gateway.decimal.Decimal),
+    /// A debit is in the balance, but its hold has not ended yet. Look again after [[HOLDS_POLL_MS]].
+    Again,
+}
+
+/// `getWalletLeftUsd`, one round of it: what a wallet has left besides its holds, never more than its balance. Usage is
+/// debited first and its holds end right after. In between a newer and lower balance already lacks a cost that is still
+/// held, or it was refunded and lacks nothing. Where that decides over `needed`, the caller waits for the holds to
+/// follow, for `left_ms` in all, and then they count as debited.
+pub fn left_of(wallet: Option<Balance>, found: Holdings, needed: gateway.decimal.Decimal, left_ms: i64, now_ms: i64) -> Left {
+    let version: f64 = if wallet is .Some(w) { w.version.to_f64() } else { 0.0 }
+    let balance = gateway.decimal.zero()
+    if wallet is .Some(w) { balance = (gateway.decimal.parse(w.usd) ?? gateway.decimal.zero()).to_places(6) }
+    let before = balance.clone()
+    let is_level = true
+    if found.stored is .Some(stored) {
+        if wallet is .Some(_) && stored.version > version && stored.expires_at > now_ms.to_f64() { balance = stored.balance.clone() }
+        before = larger(balance, stored.balance)
+        is_level = stored.version >= version
+    }
+    let left = smaller(balance, before.minus(found.held))
+    let is_settled = is_level ||
+        left.compare(needed) == .Less ||
+        !(balance.minus(found.held).compare(needed) == .Less) ||
+        left_ms < 2 * HOLDS_POLL_MS
+    if is_settled { .Usd(larger(gateway.decimal.zero(), left)) } else { .Again }
+}
+
+priv fn larger(a: gateway.decimal.Decimal, b: gateway.decimal.Decimal) -> gateway.decimal.Decimal { if a.compare(b) == .Less { b.clone() } else { a.clone() } }
+
+priv fn smaller(a: gateway.decimal.Decimal, b: gateway.decimal.Decimal) -> gateway.decimal.Decimal { if a.compare(b) == .Less { a.clone() } else { b.clone() } }
+
+/// An end user learns only when to try again, not what the organization has or may spend (`endUserLimitError`).
+pub fn end_user_refusal(retry_after: Option<f64>, hit: Option<str>) -> gateway.auth.Refusal {
+    gateway.auth.Refusal {
+        status: 429,
+        message: "This request would exceed a spend limit. Try again later.",
+        limited: if retry_after is .Some(seconds) { .Some(gateway.limits.Limited { retry_after: .Some(seconds) }) } else { .None },
+        hit: hit.clone(),
+    }
+}
+
+pub fn empty_wallet() -> gateway.auth.Refusal { gateway.auth.Refusal { status: 402, message: "End-user wallet has insufficient credits" } }

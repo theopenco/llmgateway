@@ -172,25 +172,28 @@ const CHECK_PROVIDERS: readonly string[] = ["openai", "typesafe"];
 /**
  * Hold until the transaction ends that nobody else changes the credentials or
  * settings `findUncheckedRequestsRisk` and `assertSettingsCoverEveryKind`
- * judge: two saves that are fine alone can leave a gap together. The worker
- * does not take it, a credential at its spend limit is always switched off.
+ * judge: two saves that are fine alone can leave a gap together. For any other
+ * provider it holds its credentials only, which `defaultAudience` judges. The
+ * worker does not take it, a credential at its spend limit is always switched
+ * off.
  */
 export async function lockCheckCoverage(
 	tx: Pick<typeof db, "execute">,
 	provider?: string,
 ): Promise<void> {
-	if (provider === undefined || CHECK_PROVIDERS.includes(provider)) {
-		await tx.execute(
-			sql`SELECT pg_advisory_xact_lock(hashtext('internal-check-coverage'))`,
-		);
-	}
+	const name =
+		provider === undefined || CHECK_PROVIDERS.includes(provider)
+			? "internal-check-coverage"
+			: `provider-credentials:${provider}`;
+	await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${name}))`);
 }
 
 /**
  * Why a credential change must not go through unconfirmed: it takes away the
  * last credential the content filter can check requests with, and the filter
  * fails open. Null when it does not. `next` is the credential after the
- * change, null when it is deleted. Throws a 409 for a change that leaves only
+ * change, null when it is deleted; `replacedId` one the same change retires.
+ * Throws a 409 for a change that leaves only
  * some kinds of organizations unchecked: that one cannot be confirmed.
  */
 export async function findUncheckedRequestsRisk(
@@ -199,13 +202,14 @@ export async function findUncheckedRequestsRisk(
 	provider: string,
 	id: string,
 	next: CoverageKey | null,
+	replacedId?: string | null,
 ): Promise<string | null> {
 	const used: string[] = contentFilterProviders(settings);
 	if (!used.includes(provider)) {
 		return null;
 	}
 	const { keys, hasEnvKey } = await loadCoverage(executor, provider);
-	const others = keys.filter((key) => key.id !== id);
+	const others = keys.filter((key) => key.id !== id && key.id !== replacedId);
 	const { gap, losesAll } = judgeCoverageChange(
 		keys,
 		next ? [...others, next] : others,

@@ -245,6 +245,8 @@ type SerializedOrganizationBase = Omit<
 	// Admin-only referral minimum override; GET /orgs/{id}/referral-stats
 	// reports the resulting eligibility.
 	| "referralUnlocked"
+	// Admin-only opt-in to the Blood gateway.
+	| "bloodGatewayEnabled"
 	// Trust & safety state, admin dashboard only.
 	| "legalHoldUntil"
 	// GET /orgs returns the effective list instead.

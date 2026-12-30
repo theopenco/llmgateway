@@ -84,11 +84,19 @@ describe("getOrganizationBlockReason", () => {
 describe("assertOrganizationUsable", () => {
 	test("throws the matching HTTP exception", () => {
 		expect(() =>
-			assertOrganizationUsable({ status: "active", riskFlagged: false }),
+			assertOrganizationUsable({
+				id: "org-id",
+				status: "active",
+				riskFlagged: false,
+			}),
 		).not.toThrow();
 
 		try {
-			assertOrganizationUsable({ status: "active", riskFlagged: true });
+			assertOrganizationUsable({
+				id: "org-id",
+				status: "active",
+				riskFlagged: true,
+			});
 			expect.unreachable("expected a rejection");
 		} catch (error) {
 			expect(error).toBeInstanceOf(HTTPException);

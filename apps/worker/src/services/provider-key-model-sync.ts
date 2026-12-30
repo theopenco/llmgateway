@@ -18,6 +18,7 @@ import {
 import { logger } from "@llmgateway/logger";
 import {
 	getModelIdsByProvider,
+	getModelIdsByProviderAndKind,
 	MODEL_SYNC_PROVIDERS,
 } from "@llmgateway/shared";
 
@@ -25,6 +26,7 @@ import type {
 	PlatformAuditLogAction,
 	ProviderKeyModelSyncMetadata,
 } from "@llmgateway/db";
+import type { ProviderModelKind } from "@llmgateway/shared";
 
 export const MODEL_SYNC_ACTION =
 	"provider_key.models_synced" satisfies PlatformAuditLogAction;
@@ -37,6 +39,11 @@ const SYNC_INTERVAL_MS = 23 * HOUR;
 // would then read as failures.
 const PROBE_BATCH_SIZE = 5;
 const MAX_ERROR_LENGTH = 300;
+// Enabled by hand only: the sync neither tests nor adds these, whatever the
+// probe could tell about them.
+const MANUAL_MODEL_KINDS = [
+	"rerank",
+] as const satisfies readonly ProviderModelKind[];
 
 type ProviderKeyRow = typeof tables.providerKey.$inferSelect;
 
@@ -60,15 +67,20 @@ async function syncKey(
 		key.config,
 		key.region,
 	);
-	const candidates = (getModelIdsByProvider().get(key.provider) ?? []).filter(
+	const missing = (getModelIdsByProvider().get(key.provider) ?? []).filter(
 		(modelId) =>
 			!allowed.includes(modelId) && !key.modelSyncExcluded?.includes(modelId),
 	);
+	const byKind = getModelIdsByProviderAndKind().get(key.provider);
+	const manual = new Set(
+		MANUAL_MODEL_KINDS.flatMap((kind) => byKind?.[kind] ?? []),
+	);
+	const candidates = missing.filter((modelId) => !manual.has(modelId));
 
 	const added: string[] = [];
 	const failed: ProviderKeyModelSyncMetadata["failed"] = [];
 	let probed = 0;
-	let skipped = 0;
+	let skipped = missing.length - candidates.length;
 	for (let i = 0; i < candidates.length; i += PROBE_BATCH_SIZE) {
 		const results = await Promise.all(
 			candidates.slice(i, i + PROBE_BATCH_SIZE).map((modelId) =>
@@ -156,9 +168,10 @@ async function syncKey(
 
 /**
  * Probes every catalogue model a restricted managed credential with model sync
- * enabled does not allow yet and enables the ones its account now serves. Never removes a model, so a
- * temporary upstream failure cannot shrink a credential. Each credential is
- * synced at most once per interval; returns how many were synced.
+ * enabled does not allow yet and enables the ones its account now serves,
+ * except `MANUAL_MODEL_KINDS`. Never removes a model, so a temporary upstream
+ * failure cannot shrink a credential. Each credential is synced at most once
+ * per interval; returns how many were synced.
  */
 export async function syncProviderKeyModels(
 	options: ProviderKeyModelSyncOptions = {},

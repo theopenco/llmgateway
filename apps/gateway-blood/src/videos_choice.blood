@@ -1,0 +1,135 @@
+/// Which provider makes a video when a model has several: `resolveVideoExecution` and `selectNextProvider`.
+namespace gateway.videos_choice
+
+/// One way to have the model make a video.
+pub struct Maker {
+    pub provider: str,
+    /// The provider's name for the model.
+    pub external_id: str,
+    pub deployment: gateway.videos_catalogue.Deployment,
+    pub retired: bool = false,
+}
+
+/// The makers of a model, in the order of the catalogue.
+pub fn makers_of(model: gateway.types.Model, now_ms: i64) -> Vec<Maker> {
+    let found: Vec<Maker> = []
+    for mapping in model.providers {
+        let .Some(deployment) = mapping.video else { continue }
+        found.push(Maker {
+            provider: mapping.provider_id.clone(),
+            external_id: mapping.external_id.clone(),
+            deployment: deployment.clone(),
+            retired: mapping.deactivated_at_ms is .Some(end) && now_ms > end,
+        })
+    }
+    found
+}
+
+/// Those that staff lets the organization use (`isProviderMappingAllowedByRestriction`).
+pub fn admitted(makers: Vec<Maker>, o: gateway.account.Organization, model: str) -> Vec<Maker> {
+    let .Some(text) = o.access_restriction_json else { return makers.clone() }
+    let doc = std.json.Doc.new()
+    if (try doc.parse_into(text)).is_err() || doc.root().is_null() { return makers.clone() }
+    let found: Vec<Maker> = []
+    for maker in makers { if gateway.iam.restriction_allows(doc.root(), maker.provider, model) { found.push(maker.clone()) } }
+    found
+}
+
+/// `getCandidateVideoProviderMappings`: the ones that still work, and only the provider the client named.
+pub fn candidates(makers: Vec<Maker>, named: Option<str>) -> Vec<Maker> {
+    let found: Vec<Maker> = []
+    for maker in makers {
+        if maker.retired || named is .Some(provider) && provider != maker.provider { continue }
+        found.push(maker.clone())
+    }
+    found
+}
+
+/// What the video costs with a maker as routing weighs it, before any discount.
+pub struct Priced {
+    pub maker: Maker,
+    pub price: gateway.scores.Num,
+}
+
+pub struct Order {
+    /// The best first. The next ones are asked when it fails.
+    pub makers: Vec<Maker>,
+    pub picked: gateway.scores.Picked,
+}
+
+/// `getCheapestFromAvailableProviders`: ranks makers by price and by how they have been doing. `None` when none is stable.
+pub fn rank(mut d: gateway.desk.Desk, organization_id: str, model: str, offers: Vec<Priced>) -> Option<Order> needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let stand_in = gateway.types.Model { id: model.clone(), name: model.clone(), family: "" }
+    let places: Vec<u64> = []
+    for offer in offers {
+        places.push(places.len())
+        let video = offer.maker.deployment
+        stand_in.providers.push(gateway.types.Mapping {
+            provider_id: offer.maker.provider.clone(),
+            external_id: offer.maker.external_id.clone(),
+            routing: .Some(gateway.scores.Facts.fixed(offer.price, !video.unstable, video.caches)),
+        })
+    }
+    let now_ms = gateway.desk.now_ms(d)
+    let history = gateway.desk.rows(mut d, gateway.queries.provider_metrics(model, now_ms))?
+    let metrics = gateway.scores.metrics(history.root(), stand_in, places) catch { std.Malformed { .. } => fail gateway.desk.Unavailable {} }
+    let terms: Vec<gateway.scores.Terms> = []
+    for offer in offers {
+        if offer.maker.deployment.unstable { continue }
+        let provider = offer.maker.provider.clone()
+        let discount = gateway.svc_purse.find_effective_discount(mut d, organization_id, provider, model)
+        let text = gateway.desk.rows_text(mut d, gateway.queries.score_multipliers(provider, model))?
+        let multipliers = std.json.Doc.new()
+        multipliers.parse_into(text) catch { std.json.Bad { .. } => fail gateway.desk.Unavailable {} }
+        let margins = gateway.desk.rows(mut d, gateway.queries.carrier_margins(provider, model))?
+        terms.push(gateway.scores.Terms.of(provider, discount, gateway.scores.routing_adjustment(multipliers.root(), margins.root(), provider, model, now_ms)))
+    }
+    let ask = gateway.scores.Ask { config: gateway.scores.Config { exploration: d.cfg.exploration }, now_ms }
+    let draws = gateway.scores.Draws { seed: gateway.ids.word(mut d.entropy) }
+    let picked = gateway.scores.select(stand_in, places, places, metrics, terms, ask, .None, mut draws)?
+    let makers: Vec<Maker> = []
+    if offers.get_view(picked.at) is .Some(best) { makers.push(best.maker.clone()) }
+    for name in by_score(picked.entries) {
+        for offer in offers {
+            if offer.maker.provider == name && !makers.any({ known => known.provider == name }) { makers.push(offer.maker.clone()) }
+        }
+    }
+    .Some(Order { makers, picked })
+}
+
+/// The providers of a ranking, the lowest score first, equal ones as they were.
+pub fn by_score(entries: Vec<gateway.scores.Entry>) -> Vec<str> {
+    let list: Vec<(str, f64)> = []
+    for entry in entries {
+        let at = list.find_index({ known => known.1 > entry.score }) ?? list.len()
+        let _: Option<()> = try list.insert(at, (entry.provider.clone(), entry.score))
+    }
+    let names: Vec<str> = []
+    for (name, _) in list { names.push(name.clone()) }
+    names
+}
+
+/// `selectNextProvider`: the best one that has not failed yet.
+pub fn next(makers: Vec<Maker>, ranks: Vec<str>, failed: Vec<str>) -> Option<Maker> {
+    for name in ranks {
+        if failed.contains(name) { continue }
+        for maker in makers { if maker.provider == name { return .Some(maker.clone()) } }
+    }
+    .None
+}
+
+priv fn entry(name: str, score: f64) -> gateway.scores.Entry { gateway.scores.Entry { provider: name.clone(), score, price: 1.0, discount: 0.0, shape: .Priced } }
+
+priv fn maker(name: str) -> Maker { Maker { provider: name.clone(), external_id: "m", deployment: gateway.videos_catalogue.Deployment {} } }
+
+test "the best comes first, and the next is the best that has not failed" {
+    let ranks = by_score([entry("a", 0.5), entry("b", 0.1), entry("c", 0.5), entry("d", 0.0)])
+    assert ranks == ["d", "b", "a", "c"]
+    let makers: Vec<Maker> = [maker("a"), maker("b"), maker("c")]
+    let .Some(first) = next(makers, ranks, []) else { fail std.Malformed { at: 0 } }
+    assert first.provider == "b"
+    let .Some(second) = next(makers, ranks, ["b", "a"]) else { fail std.Malformed { at: 1 } }
+    assert second.provider == "c"
+    assert next(makers, ranks, ["a", "b", "c"]) is .None
+    assert candidates([Maker { retired: true, ..maker("a") }, maker("b"), maker("c")], .Some("c")).len() == 1
+}

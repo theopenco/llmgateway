@@ -66,6 +66,7 @@ const internalOrganizationFields = [
 	"safetyIdentifier",
 	"riskFlagged",
 	"referralUnlocked",
+	"bloodGatewayEnabled",
 	"legalHoldUntil",
 	// Served by GET /orgs/{id}/compliance-alerts.
 	"complianceAlertSettings",

@@ -23,12 +23,15 @@ import type { MiddlewareHandler } from "hono";
 // requests are shed immediately with a retryable HTTP 529 so the load balancer
 // gets a fast response instead of a hanging connection. Conservative default;
 // tune from real traffic via the gateway_inflight_requests gauge.
-function getMaxInflight(): number {
+export function getMaxInflight(): number {
 	const parsed = Number(process.env.GATEWAY_MAX_INFLIGHT_REQUESTS);
 	return Number.isFinite(parsed) && parsed > 0 ? parsed : 1000;
 }
 
 let inFlight = 0;
+
+/** Whether the next inference request is shed. */
+export const isPodFull = (): boolean => inFlight >= getMaxInflight();
 
 // Only inference requests are counted and shed: they can hold a connection for
 // the full duration of a model call (minutes for streams), so they are what
@@ -60,7 +63,7 @@ export const backpressureMiddleware: MiddlewareHandler<ServerTypes> = async (
 		return await next();
 	}
 
-	if (inFlight >= getMaxInflight()) {
+	if (isPodFull()) {
 		gatewayRequestsShedTotal.inc({ scope: "pod" });
 		c.header("Retry-After", "1");
 		return renderGatewayError(c, 529, "Gateway overloaded, please retry");

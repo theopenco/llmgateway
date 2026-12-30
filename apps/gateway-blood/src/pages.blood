@@ -1,0 +1,50 @@
+/// The answers that are the same for everybody: the description of the API, its page, and what crawlers and finders of holes
+/// ask for. `scripts/export/pages.mjs` takes them from the handlers of `app.ts`.
+namespace gateway.pages
+
+pub struct Page {
+    path: str,
+    kind: str,
+    lines: str,
+    text: str,
+    /// The date in the text that has to be so many days after today.
+    expires: Option<(str, i64)> = .None,
+}
+
+pub fn parse(list: std.json.DocNode) -> Vec<Page> fails { gateway.catalogue.Invalid } {
+    let found: Vec<Page> = []
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        let date = gateway.catalogue.optional_text(item, "expires")?
+        found.push(Page {
+            path: gateway.catalogue.text(item, "path")?,
+            kind: gateway.catalogue.text(item, "kind")?,
+            lines: gateway.catalogue.text(item, "lines")?,
+            text: gateway.catalogue.text(item, "text")?,
+            expires: if date is .Some(day) { .Some((day.clone(), (gateway.catalogue.optional_count(item, "days")? ?? 0).to_i64())) } else { .None },
+        })
+    }
+    found
+}
+
+/// Whether a path is one of them.
+pub fn is_page(path: str) -> bool { path is "/json" | "/openapi.json" | "/docs" | "/robots.txt" | "/.well-known/security.txt" }
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let .Some(at) = d.catalogue.pages.find_index({ page => page.path == c.path }) else { fail gateway.refuse.unexpected() }
+    let page = d.catalogue.pages[at]
+    let text = text_of(page, gateway.desk.now_ms(d))
+    let kind = page.kind.clone()
+    let lines = page.lines.clone()
+    gateway.desk.send(mut d, mut c, 200, kind, text, lines)
+}
+
+priv fn text_of(page: Page, now_ms: i64) -> str {
+    let .Some(pair) = page.expires else { return page.text.clone() }
+    page.text.replace(pair.0, gateway.queries.iso_time((gateway.limits.utc_day(now_ms) + pair.1) * 86_400_000, "Z"))
+}
+
+test "the date of a page moves with the day" {
+    let page = Page { path: "/", kind: "", lines: "", text: "a\nExpires: 1970-06-30T00:00:00.000Z\nb", expires: .Some(("1970-06-30T00:00:00.000Z", 180)) }
+    assert text_of(page, 1_798_217_135_823) == "a\nExpires: 2027-06-23T00:00:00.000Z\nb"
+}

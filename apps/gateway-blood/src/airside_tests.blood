@@ -1,0 +1,298 @@
+/// Checks the pure modules of the internal endpoint for carriers against testdata/airside.json and testdata/airside-calls.json,
+/// which the compiled TypeScript produced.
+namespace gateway.airside_tests
+
+priv const NOW: i64 = 1_700_000_123_456
+
+priv fn golden(part: str, file: str = "airside") -> Vec<Vec<gateway.value.Value>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all = gateway.value.parse(std.sys.Fs.read_text("testdata/$file.json")?)?
+    let found: Vec<Vec<gateway.value.Value>> = []
+    if gateway.value.get(all, part) is .Some(list) && list is .List(items) { for item in items { if item is .List(cells) { found.push(cells.clone()) } } }
+    found
+}
+
+priv fn text(value: gateway.value.Value) -> str { if value is .Text(found) { found.clone() } else { "" } }
+
+priv fn json(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+/// Counts what differs and prints the first ones.
+priv struct Tally {
+    seen: u64 = 0,
+    wrong: u64 = 0,
+}
+
+priv fn Tally.compare(mut t: Tally, what: str, got: str, wanted: str) needs { std.sys.Stdio } {
+    t.seen += 1
+    if got == wanted { return }
+    t.wrong += 1
+    if t.wrong <= 12 { std.sys.Stdio.eprintln("## $what\nTS    $wanted\nBlood $got") }
+}
+
+priv fn count(name: str, n: Option<f64>) -> gateway.value.Field { gateway.value.named(name, if n is .Some(x) { .Number(x) } else { .Null }) }
+
+priv fn shown(u: gateway.airside_usage.Usage) -> str {
+    json(.Object([
+        count("input", u.input), count("output", u.output), count("cached", u.cached), count("audioInputTokens", u.audio), count("cachedAudioInputTokens", u.cached_audio), count("imageInputTokens", u.images),
+        count("reasoningTokens", u.reasoning), count("cacheWrite", u.written), count("cacheWrite1h", u.written_1h), count("searches", .Some(u.searches)), count("searchEvents", .Some(u.search_events)),
+        count("billedSearches", u.billed_searches), count("completionCharacters", .Some(u.units.to_f64())), gateway.value.named("contentText", .Text(u.content.clone())),
+        gateway.value.named("reasoningText", .Text(u.thoughts.clone())), gateway.value.named("providerError", .Bool(u.failed)),
+    ]))
+}
+
+test "answers and events are counted as TypeScript counts them" {
+    provide { std.sys.Host } {
+        let t = Tally {}
+        for case in golden("usage")? {
+            let probe: Option<f64> = if case[3] is .Number(n) { .Some(n) } else { .None }
+            t.compare("${text(case[1])} ${text(case[2])} ${text(case[0])}", shown(gateway.airside_usage.usage(text(case[0]), text(case[1]), text(case[2]), probe)), json(case[4]))
+        }
+        assert t.seen > 300
+        assert t.wrong == 0
+    }
+}
+
+test "events become the same chunks" {
+    provide { std.sys.Host } {
+        let t = Tally {}
+        for case in golden("streams")? {
+            let provider = text(case[0])
+            let a = gateway.airside_stream.About { provider: provider.clone(), is_known: json(case[1]) == "true", model: "our-model", reasons: json(case[2]) == "true", now_ms: NOW }
+            let state = gateway.airside_stream.State {}
+            let .List(events) = case[3] else { continue }
+            for event in events {
+                let .List(pair) = event else { continue }
+                let ids: Vec<str> = []
+                for _i in 0..gateway.airside_stream.calls_in(pair[0]) { ids.push("x".clone()) }
+                let made: Option<gateway.value.Value> = .None
+                let got = try {
+                    made = gateway.airside_stream.transform(mut state, a, pair[0], mut ids)?
+                    if made is .Some(chunk) { json(chunk) } else { "null" }
+                } catch { gateway.airside_stream.Odd {} => "\"odd\"" }
+                t.compare("$provider ${json(pair[0])}", got, json(pair[1]))
+            }
+        }
+        assert t.seen > 300
+        assert t.wrong == 0
+    }
+}
+
+test "requests are read for what they cost" {
+    provide { std.sys.Host } {
+        let t = Tally {}
+        for case in golden("requests")? {
+            let body = gateway.value.parse(text(case[0]))?
+            let asked = gateway.airside_usage.asked(body)
+            let got: gateway.value.Value = .Object([
+                count("imageCount", .Some(asked.images.to_f64())), gateway.value.named("explicitCacheUsed", .Bool(asked.caches)), count("promptTokens", asked.token_ids),
+            ])
+            t.compare("asked ${text(case[0])}", json(got), json(case[1]))
+            t.compare("text ${text(case[0])}", json(.Text(gateway.airside_usage.text_asked(body))), json(case[2]))
+        }
+        assert t.wrong == 0
+    }
+}
+
+test "the key of a carrier is taken out of its answers" {
+    provide { std.sys.Host } {
+        let t = Tally {}
+        for case in golden("redacted")? {
+            let headers: Vec<(str, str)> = []
+            if case[2] is .Object(fields) { for field in fields { headers.push((field.key.clone(), text(field.value))) } }
+            t.compare(text(case[0]), json(.Text(gateway.airside_usage.redacted(text(case[0]), text(case[1]), headers))), json(case[3]))
+        }
+        assert t.seen > 10
+        assert t.wrong == 0
+    }
+}
+
+test "envelopes open as they do in TypeScript" {
+    provide { std.sys.Host } {
+        let t = Tally {}
+        for case in golden("envelopes")? {
+            let secrets: Vec<str> = []
+            if case[2] is .List(all) { for secret in all { secrets.push(text(secret)) } }
+            let got = try {
+                let opened = gateway.airside_envelope.open(case[0], text(case[1]), secrets, NOW)?
+                "${opened.sign(200)} ${opened.sign(502)} ${json(opened.payload)}"
+            } catch { gateway.airside_envelope.Invalid {} => "invalid" }
+            t.compare(json(case[0]), got, text(case[3]))
+        }
+        assert t.seen > 20
+        assert t.wrong == 0
+    }
+}
+
+priv fn amount(value: gateway.value.Value, key: str) -> Option<f64> { if gateway.value.get(value, key) is .Some(found) && found is .Number(n) { .Some(n) } else { .None } }
+
+priv fn or_null(n: Option<f64>) -> gateway.value.Value { if n is .Some(x) { .Number(x) } else { .Null } }
+
+priv fn pairs(headers: gateway.value.Value) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    if headers is .List(items) { for item in items { if item is .List(pair) && pair.len() == 2 { found.push((text(pair[0]), text(pair[1]))) } } }
+    found
+}
+
+test "calls cost what they cost in TypeScript" {
+    provide { std.sys.Host } {
+        let t = Tally {}
+        for case in golden("costs", "airside-calls")? {
+            let n = case[1].clone()
+            let counts = gateway.airside_costs.Counts {
+                input: amount(n, "input") ?? 0.0, output: amount(n, "output") ?? 0.0, cached: amount(n, "cached"), written: amount(n, "written"), written_1h: amount(n, "written1h"),
+                audio: amount(n, "audio"), cached_audio: amount(n, "cachedAudio"), pictures: (amount(n, "pictures") ?? 0.0).to_u64(), searches: amount(n, "searches") ?? 0.0,
+                caches: gateway.value.get(n, "caches") is .Some(.Bool(true)), is_rejected: gateway.value.get(n, "rejected") is .Some(.Bool(true)),
+            }
+            let discount = gateway.types.Discount { percent: text(case[2]), spares_search: json(case[3]) == "true" }
+            let .Number(now) = case[4] else { continue }
+            let c = gateway.airside_costs.calculate(case[0], counts, discount, now.to_i64())
+            let got: gateway.value.Value = .List([
+                or_null(c.input), or_null(c.output), or_null(c.cached), or_null(c.written), or_null(c.request), or_null(c.web_search), or_null(c.audio), or_null(c.images), or_null(c.total),
+                or_null(c.image_tokens), or_null(c.discount), if c.tier is .Some(name) { .Text(name.clone()) } else { .Null },
+            ])
+            t.compare("${json(case[0])} ${json(n)} ${text(case[2])} $now", json(got), json(case[5]))
+        }
+        assert t.seen == 400
+        assert t.wrong == 0
+    }
+}
+
+test "the same payloads are taken" {
+    provide { std.sys.Host } {
+        let t = Tally {}
+        for case in golden("payloads", "airside-calls")? {
+            let got = try {
+                let ask = gateway.airside_call.read(case[0])?
+                let headers: Vec<gateway.value.Value> = []
+                for (name, value) in ask.headers { headers.push(.List([.Text(name.clone()), .Text(value.clone())])) }
+                json(.List([.Text(ask.provider.clone()), if ask.location is .Some(place) { .Text(place.clone()) } else { .Null }, .Text(ask.transport.clone()), .List(move headers), ask.pricing.clone()]))
+            } catch { gateway.airside_call.Invalid {} => "null" }
+            t.compare(json(case[0]), got, json(case[1]))
+        }
+        assert t.seen > 80
+        assert t.wrong == 0
+    }
+}
+
+test "headers are those of a Headers object" {
+    provide { std.sys.Host } {
+        let t = Tally {}
+        for case in golden("headers", "airside-calls")? {
+            let ask = gateway.airside_call.Ask {
+                run_id: "", key_id: .None, mapping_id: .None, provider: "", fingerprint: .None, model: "", external_id: "", location: .None, decisions: false, streaming: false, reasons: false,
+                transport: "", pricing: .Null, format: .None, endpoint: "", headers: pairs(case[0]), body: "",
+            }
+            let got = try {
+                let sent = ask.sent_headers()?
+                sent.sort_by { a, b => std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)) }
+                let shown: Vec<gateway.value.Value> = []
+                for one in sent { shown.push(.List([.Text(std.text.ascii_lower_str(one.name)), .Text(one.value.clone())])) }
+                json(.List(move shown))
+            } catch { gateway.airside_call.Wrong { message } => json(.Text(message.clone())) }
+            t.compare(json(case[0]), got, json(case[1]))
+        }
+        assert t.seen == 20
+        assert t.wrong == 0
+    }
+}
+
+test "streams are cut into the same frames" {
+    provide { std.sys.Host } {
+        let t = Tally {}
+        for case in golden("frames", "airside-calls")? {
+            let digits = std.bytes.of_str(text(case[0]))
+            let bytes = std.bytes.Bytes.new()
+            for i in 0..digits.len() / 2 { bytes.push_byte((std.enc.hex_nibble(digits[2 * i]) ?? 0) * 16 + (std.enc.hex_nibble(digits[2 * i + 1]) ?? 0)) }
+            let .Number(size) = case[1] else { continue }
+            let frames = gateway.airside_frames.Frames {}
+            let found: Vec<gateway.value.Value> = []
+            let data: Vec<gateway.value.Value> = []
+            let at: u64 = 0
+            while at < bytes.len() {
+                let end = std.num.min(at + size.to_u64(), bytes.len())
+                frames.add(bytes.view_of()[at..end])
+                at = end
+                while frames.next()? is .Some(frame) {
+                    data.push(.Text(gateway.airside_frames.data_of(frame)))
+                    found.push(.Text(frame.clone()))
+                }
+            }
+            if frames.rest() is .Some(frame) {
+                data.push(.Text(gateway.airside_frames.data_of(frame)))
+                found.push(.Text(frame.clone()))
+            }
+            t.compare("${text(case[0])} by $size", json(.List([.List(move found), .List(move data)])), json(.List([case[2].clone(), case[3].clone()])))
+        }
+        assert t.seen == 40
+        assert t.wrong == 0
+    }
+}
+
+test "a probe is bound to its deployment" {
+    provide { std.sys.Host } {
+        for case in golden("fingerprints", "airside-calls")? {
+            let key = case[0].clone()
+            let part = gateway.value.or_null(gateway.value.get(key, "allowedModels"))
+            let deployment = gateway.airside_proof.Deployment {
+                draft_id: "", ends_ms: .None, outputs: "[\"text\"]", key_id: text(gateway.value.or_null(gateway.value.get(key, "id"))), provider: "acme", ciphertext: "c",
+                config: .Some(json(gateway.value.or_null(gateway.value.get(key, "config")))),
+                zone: said(key, "region"),
+                variant: said(key, "variant") ?? "",
+                models: if part is .Null { .None } else { .Some(json(part)) },
+                options: .Some(json(gateway.value.or_null(gateway.value.get(key, "options")))),
+                base_url: if case[1] is .Text(base) { .Some(base.clone()) } else { said(key, "baseUrl") },
+            }
+            std.test.assert_eq("fingerprint", deployment.fingerprint("golden"), text(case[2]))
+        }
+        let scoped: Option<gateway.endpoint.Zones> = .Some(gateway.endpoint.Zones { option: "", default: "home", scoped: true, known: [], needs_workspace: [] })
+        let deployment = gateway.airside_proof.Deployment {
+            draft_id: "", ends_ms: .None, outputs: "[\"text\"]", key_id: "", provider: "", ciphertext: "", config: .None, zone: .None, variant: "", models: .Some("[\"m\"]"), options: .None, base_url: .None,
+        }
+        assert deployment.serves("m", .None)
+        assert !deployment.serves("n", .None)
+        deployment.zone = .Some("home")
+        assert deployment.serves("m", scoped)
+        assert !deployment.serves("m", .None)
+        deployment.zone = .Some("away")
+        assert !deployment.serves("m", scoped)
+        deployment.zone = .None
+        deployment.outputs = "[\"image\"]"
+        assert !deployment.serves("m", .None)
+    }
+}
+
+priv fn said(value: gateway.value.Value, key: str) -> Option<str> { if gateway.value.text_at(value, key) is .Some(found) { .Some(found.to_owned()) } else { .None } }
+
+test "proof handles are the carrier's, and harmless" {
+    let of = gateway.airside_call.proof_id([
+        gateway.desk.Header { name: "x-b-proof-id", value: "second" }, gateway.desk.Header { name: "x-a-proof-id", value: "first" }, gateway.desk.Header { name: "x--proof-id", value: "none" },
+        gateway.desk.Header { name: "x-0-proof-id", value: "not one" },
+    ])
+    assert (of ?? "") == "first"
+    assert gateway.airside_call.is_seed("a".repeat(64)) && !gateway.airside_call.is_seed("A".repeat(64))
+}
+
+priv fn before(cause: gateway.failure.Cause) -> str {
+    gateway.airside_call.words_of(gateway.desk.Failed { cause, peer: gateway.failure.Peer { host: "a.example", address: "192.0.2.1", port: 443 } })
+}
+
+test "failures are named as errors of Node.js" {
+    std.test.assert_eq("nobody there", before(.Refused), "fetch failed: connect ECONNREFUSED 192.0.2.1:443")
+    std.test.assert_eq("no such name", before(.Unresolved), "fetch failed: getaddrinfo ENOTFOUND a.example")
+    std.test.assert_eq("closed", before(.Closed), "fetch failed: other side closed")
+    std.test.assert_eq("no HTTP", before(.Garbled), "fetch failed: Response does not match the HTTP/1.1 protocol (Expected HTTP/, RTSP/ or ICE/)")
+    std.test.assert_eq("too late for the head", before(.TimedOut), "This operation was aborted")
+    std.test.assert_eq("too late for the rest", gateway.airside_call.words_of(gateway.desk.Failed { cause: .TimedOut, in_body: true }), "The operation was aborted due to timeout")
+    std.test.assert_eq("cut off", gateway.airside_call.words_of(gateway.desk.Failed { cause: .Closed, in_body: true }), "terminated: other side closed")
+    assert gateway.airside_call.failure_body(true).contains("did not respond within 300 seconds")
+}
+
+test "the hours of a proof" {
+    provide { std.sys.Host } {
+        for case in golden("windows")? {
+            let .Number(at) = case[0] else { continue }
+            let w = gateway.airside_envelope.window(at.to_i64())
+            let got: gateway.value.Value = .List([.Number(w.size.to_f64()), .Number(w.starts_ms.to_f64()), .Number(w.ends_ms.to_f64())])
+            std.test.assert_eq("window $at", json(got), json(case[1]))
+        }
+    }
+}

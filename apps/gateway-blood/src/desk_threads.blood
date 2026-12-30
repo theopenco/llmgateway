@@ -1,0 +1,90 @@
+/// How the threads of the process come to life and end. All of them exist from the start but most of those for requests and
+/// errands, see `desk_crew`.
+namespace gateway.desk
+
+/// Starts every thread: `lanes` connections to Postgres, `names` that ask DNS and more of
+/// them for the hosts of callers, the loops of realtime sessions, those with a
+/// seat, and the reactors, which come last because they bring the clients. False when the system does not give enough.
+pub fn start_threads(world: std.sync.Shared<World>, lanes: u64, names: u64, reactors: u64, is_guarded: bool) -> bool needs { Host } {
+    let places: Vec<Place> = []
+    std.sync.Shared.with(world) { w =>
+        for i in 0..lanes { places.push(.Lane(i)) }
+        for _i in 0..names { places.push(.Names) }
+        for _i in 0..STRANGE_LANES { places.push(.StrangeNames) }
+        for i in 0..w.threads.loops { places.push(.Loop(i)) }
+        let before = places.len()
+        for seat in w.hosts.seats() { places.push(.Seat(seat)) }
+        for seat in w.runners.seats() { places.push(.Seat(seat)) }
+        for seat in w.threads.requests + w.threads.errands..w.threads.all() { places.push(.Seat(seat)) }
+        places.push(.Recruiter)
+        // Counted before the first of them starts, so that nobody takes the process for empty meanwhile.
+        w.seated.store(places.len() - before, .Release)
+        w.alive.store(places.len(), .Release)
+        w.reacting.store(reactors, .Release)
+        for i in 0..reactors { places.push(.Reactor(i)) }
+    }
+    for place in places { if !start_one(world, place, is_guarded) { return false } }
+    true
+}
+
+/// Starts one thread, which has been counted before.
+pub fn start_one(world: std.sync.Shared<World>, place: Place, is_guarded: bool) -> bool needs { Host } {
+    match move std.hot.try_box_new_shared<Chair>(move Chair { world: world.share(), place, is_guarded }) {
+        .Ok(chair) => {
+            if gateway.threads.start(chair) { return true }
+            if std.hot.try_box_into_inner<Chair>(chair) is .Some(left) {
+                let Chair { world: held, .. } = move left
+                part_from(move held)
+            }
+        },
+        .Err(left) => {
+            let Chair { world: held, .. } = move left
+            part_from(move held)
+        },
+    }
+    false
+}
+
+/// Whether every reactor has ended, and whether every other thread has.
+pub fn World.is_quiet(w: World) -> bool { w.reacting.load(.Acquire) == 0 }
+
+pub fn World.is_empty(w: World) -> bool { w.alive.load(.Acquire) == 0 }
+
+/// The first function of every thread.
+@c_fn("gateway_thread")
+priv fn live(chair: u64) -> u64 {
+    provide { Host, std.os.Libc } {
+        if std.hot.try_box_into_inner<Chair>(chair) is .Some(taken) {
+            let Chair { world, place, is_guarded } = move taken
+            if place is .Recruiter {
+                recruit(world, is_guarded)
+            } else if is_guarded {
+                provide { Entry, Shelter.Library } { occupy(world, place) }
+            } else {
+                provide { Shelter.Direct } { occupy(world, place) }
+            }
+            std.sync.Shared.with(world) { w => w.part_with(place) }
+            part_from(move world)
+        }
+    }
+    0
+}
+
+/// Counts out a thread that has ended. Those with a seat end once the last reactor has nothing more to ask, the lanes after
+/// them.
+pub fn World.part_with(w: World, place: Place) {
+    if place is .Reactor(_) {
+        if w.reacting.fetch_sub(1, .AcqRel) == 1 {
+            // A closed channel still hands out what is in it.
+            w.say_farewell()
+            w.finish()
+        }
+        return
+    }
+    if place is .Seat(_) | .Recruiter && w.seated.fetch_sub(1, .AcqRel) == 1 {
+        w.queries.close()
+        w.names.close()
+        w.strange_names.close()
+    }
+    let _ = w.alive.fetch_sub(1, .AcqRel)
+}

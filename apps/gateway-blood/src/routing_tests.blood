@@ -1,0 +1,35 @@
+/// Checks gateway.routing against testdata/routing-settings.json, which the compiled TypeScript produced.
+namespace gateway.routing_tests
+
+priv fn told(r: gateway.routing.Routing) -> str {
+    let k = r.ranking
+    let out = std.bytes.Bytes.new()
+    for n in [
+        k.price, k.image_price, k.uptime, k.throughput, k.latency, k.cache, k.cache_tokens, r.hit_rate ?? 0.1, r.output_ratio ?? 0.2, k.uptime_penalty, k.default_uptime,
+        k.default_latency, k.default_throughput, r.exploration ?? 0.01, (r.retries ?? 2).to_f64(), k.low_uptime, (r.whole_ms ?? 0).to_f64(), (r.streaming_ms ?? 0).to_f64(),
+        (r.plain_ms ?? 0).to_f64(), if r.sticky.is_on { 1.0 } else { 0.0 }, r.sticky.seconds.to_f64(), r.sticky.uptime, r.sticky.margin, if r.session.is_on { 1.0 } else { 0.0 },
+        r.session.seconds.to_f64(), k.session_uptime, gateway.routing.priority_of(r.priorities, "openai"), gateway.routing.priority_of(r.priorities, "unheard"),
+        if r.fixes_hit_rate { 1.0 } else { 0.0 }, if r.fixes_output_ratio { 1.0 } else { 0.0 },
+    ] {
+        out.push_byte(if out.len() == 0 { '[' } else { ',' })
+        gateway.js.push_number(mut out, n)
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+test "the routing settings of a project mean what they do in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/routing-settings.json")?)?
+        assert doc.root().len() >= 300
+        let items = doc.root().elems()
+        while items.next(doc.root()) is .Some(case) {
+            let what = std.text.from_utf8_lossy(case.raw_bytes())
+            let .Some(row) = case.get("row") else { fail std.NotFound {} }
+            let .Some(says) = case.get("says") else { fail std.NotFound {} }
+            let found = gateway.routing.read(row, gateway.queries.ROUTING_CONFIG_COLUMNS)
+            std.test.assert_eq(what, told(found), std.text.from_utf8_lossy(says.raw_bytes()))
+            std.test.assert_eq(what, found.history.key(), if case.get("history") is .Some(key) { key.as_str() ?? "" } else { "" })
+        }
+    }
+}

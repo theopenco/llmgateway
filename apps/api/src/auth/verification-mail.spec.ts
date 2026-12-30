@@ -1,0 +1,239 @@
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { redisClient } from "@/auth/config.js";
+import { setSignInProtection } from "@/auth/sign-in-protection-settings.js";
+import { drainBackgroundTasks } from "@/lib/background-tasks.js";
+import {
+	codeOf,
+	createUnverifiedUser,
+	openSession,
+	send,
+	TEST_PASSWORD,
+} from "@/testing-unverified.js";
+import { deleteAll } from "@/testing.js";
+import { EmailTimeoutError } from "@/utils/email.js";
+
+import { db } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
+
+vi.hoisted(() => {
+	process.env.HOSTED = "true";
+});
+
+const provider = vi.hoisted(() => ({ send: vi.fn() }));
+
+// Fails at the provider's client, below everything that could hide it.
+vi.mock("@llmgateway/shared/email", async (importOriginal) => ({
+	...(await importOriginal<object>()),
+	getResendClient: () => ({ emails: provider }),
+}));
+
+// Not a reserved domain, which production mail skips.
+let email: string;
+const NOT_SENT = "Verification email not sent";
+
+const refuseMail = () =>
+	provider.send.mockResolvedValue({
+		data: null,
+		error: { name: "daily_quota_exceeded", message: "quota" },
+	});
+
+const resend = async (address: string, headers?: Record<string, string>) =>
+	await send(
+		"POST",
+		"/auth/send-verification-email",
+		{ email: address, callbackURL: "/dashboard" },
+		headers,
+	);
+
+describe("verification mail", () => {
+	let session: Awaited<ReturnType<typeof openSession>>;
+	let error: ReturnType<typeof vi.spyOn>;
+
+	const notSent = () =>
+		error.mock.calls.filter(([message]: unknown[]) => message === NOT_SENT);
+
+	beforeEach(async () => {
+		await deleteAll();
+		// Mail quotas in Redis outlive a test.
+		email = `unverified-${crypto.randomUUID()}@mail-test.dev`;
+		await createUnverifiedUser("unverified", email);
+		session = await openSession(email);
+		provider.send.mockReset().mockResolvedValue({ data: { id: "mail" } });
+		error = vi.spyOn(logger, "error").mockImplementation(() => undefined);
+		vi.stubEnv("NODE_ENV", "production");
+		vi.stubEnv("RESEND_API_KEY", "test");
+		vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", "test-hash-value");
+	});
+
+	afterEach(async () => {
+		await drainBackgroundTasks(3000);
+		error.mockRestore();
+		vi.unstubAllEnvs();
+		await deleteAll();
+	});
+
+	test.each(["cookie", "bearer"] as const)(
+		"tells the signed-in owner that it was not sent (%s)",
+		async (way) => {
+			expect((await resend(email, session[way])).status).toBe(200);
+			expect(notSent()).toEqual([]);
+
+			refuseMail();
+			const refused = await resend(email, session[way]);
+			expect(refused.status).toBe(503);
+			expect(await refused.json()).toMatchObject({
+				message: expect.stringContaining("could not send"),
+			});
+			expect(notSent()).toEqual([[NOT_SENT, { flow: "resend" }]]);
+		},
+	);
+
+	test("counts a provider that does not answer as not sent", async () => {
+		provider.send.mockRejectedValue(new Error("connection reset"));
+		expect((await resend(email, session.cookie)).status).toBe(503);
+	});
+
+	test("answers a visitor the same for every address, and only logs", async () => {
+		await createUnverifiedUser("verified", "verified@mail-test.dev", {
+			verified: true,
+		});
+		refuseMail();
+		const answers = [];
+		for (const address of [
+			email,
+			"verified@mail-test.dev",
+			"nobody@mail-test.dev",
+		]) {
+			const response = await resend(address);
+			answers.push([response.status, await response.text()]);
+		}
+		expect(answers[0][0]).toBe(200);
+		expect(answers[1]).toEqual(answers[0]);
+		expect(answers[2]).toEqual(answers[0]);
+		await drainBackgroundTasks(3000);
+		expect(notSent()).toEqual([[NOT_SENT, { flow: "resend" }]]);
+	});
+
+	test("a visitor's answer does not wait for the provider", async () => {
+		let release: () => void = () => undefined;
+		provider.send.mockReturnValue(
+			new Promise((resolve) => {
+				release = () => resolve({ data: { id: "mail" } });
+			}),
+		);
+		expect((await resend(email)).status).toBe(200);
+		release();
+	});
+
+	test.each(["off", "all"] as const)(
+		"does not break sign-up (sign-in verification %s)",
+		async (verification) => {
+			await setSignInProtection({ verification });
+			refuseMail();
+			const response = await send(
+				"POST",
+				"/auth/sign-up/email",
+				{
+					email: "new@mail-test.dev",
+					password: TEST_PASSWORD,
+					name: "New User",
+				},
+				// Sign-ups are limited per address.
+				{
+					"x-forwarded-for":
+						verification === "off" ? "198.18.7.1" : "198.18.7.2",
+				},
+			);
+			expect(response.status).toBe(200);
+			expect(
+				await db.query.user.findFirst({
+					where: { email: { eq: "new@mail-test.dev" } },
+				}),
+			).toBeDefined();
+			await drainBackgroundTasks(3000);
+			expect(notSent()).toEqual([[NOT_SENT, { flow: "sign-up" }]]);
+		},
+	);
+
+	test("sign-in does not claim a link that was not sent", async () => {
+		await setSignInProtection({ verification: "all" });
+		const signIn = async () =>
+			await send("POST", "/auth/sign-in/email", {
+				email,
+				password: TEST_PASSWORD,
+			});
+		const sent = await signIn();
+		expect(sent.status).toBe(403);
+		expect((await sent.clone().json()).message).toContain("We sent");
+		expect(await codeOf(sent)).toBe("EMAIL_NOT_VERIFIED");
+
+		refuseMail();
+		// Past the three mails an hour: only delivered ones count.
+		for (let attempt = 0; attempt < 4; attempt++) {
+			const refused = await signIn();
+			expect(refused.status).toBe(403);
+			expect((await refused.clone().json()).message).toContain(
+				"could not send",
+			);
+			expect(await codeOf(refused)).toBe("EMAIL_NOT_VERIFIED");
+		}
+		expect(notSent()).toHaveLength(4);
+		expect(notSent()[0]).toEqual([NOT_SENT, { flow: "sign-in" }]);
+	});
+
+	test("sign-in does not claim a new link when none was attempted", async () => {
+		await setSignInProtection({ verification: "all" });
+		const messages = [];
+		for (let attempt = 0; attempt < 4; attempt++) {
+			const response = await send("POST", "/auth/sign-in/email", {
+				email,
+				password: TEST_PASSWORD,
+			});
+			expect(response.status).toBe(403);
+			messages.push((await response.json()).message);
+		}
+		expect(provider.send).toHaveBeenCalledTimes(3);
+		expect(messages[2]).toContain("We sent");
+		expect(messages[3]).not.toContain("We sent");
+		expect(messages[3]).toContain("latest link in your inbox");
+	});
+
+	test("a mail the provider may still deliver counts against the limit", async () => {
+		await setSignInProtection({ verification: "all" });
+		provider.send.mockRejectedValue(new EmailTimeoutError("no answer in time"));
+		for (let attempt = 0; attempt < 5; attempt++) {
+			const response = await send("POST", "/auth/sign-in/email", {
+				email,
+				password: TEST_PASSWORD,
+			});
+			expect(response.status).toBe(403);
+			expect((await response.json()).message).not.toContain("We sent");
+		}
+		expect(provider.send).toHaveBeenCalledTimes(3);
+		// The signed-in owner asking for a link still gets a clean answer.
+		expect((await resend(email, session.cookie)).status).toBe(503);
+	});
+
+	test("a refused mail gives nothing back to the next hour's quota", async () => {
+		await setSignInProtection({ verification: "all" });
+		const signIn = async () =>
+			await send("POST", "/auth/sign-in/email", {
+				email,
+				password: TEST_PASSWORD,
+			});
+		const before = await redisClient.keys("auth:sign-in:verification-email:*");
+		await signIn();
+		const [quota] = (
+			await redisClient.keys("auth:sign-in:verification-email:*")
+		).filter((key) => !before.includes(key));
+		// The hour ends while the provider is still answering.
+		await redisClient.expire(quota, 5);
+		provider.send.mockImplementation(async () => {
+			await redisClient.set(quota, 1, "EX", 60 * 60);
+			return { data: null, error: { name: "quota", message: "quota" } };
+		});
+		await signIn();
+		expect(await redisClient.get(quota)).toBe("1");
+	});
+});

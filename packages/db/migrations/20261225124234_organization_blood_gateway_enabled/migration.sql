@@ -1,0 +1,1 @@
+ALTER TABLE "organization" ADD COLUMN "blood_gateway_enabled" boolean DEFAULT false NOT NULL;

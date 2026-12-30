@@ -3,10 +3,13 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import { platformSecretAuth } from "@/lib/platform-secret-auth.js";
+import { toRefusedUrlResponse } from "@/lib/refused-url.js";
+import { assertKeyCreatorMayAct } from "@/lib/unverified-account-gate.js";
 import { createRoute } from "@/utils/create-route.js";
 
+import { setRefusedUrlOrganization } from "@llmgateway/actions";
 import { db, eq, shortid, tables } from "@llmgateway/db";
-import { assertSafeWebhookUrl } from "@llmgateway/shared";
+import { assertSafeUserUrl } from "@llmgateway/shared";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -17,22 +20,22 @@ import type { ServerTypes } from "@/vars.js";
  */
 export const platformWebhooks = new OpenAPIHono<ServerTypes>();
 
-platformWebhooks.use("*", platformSecretAuth);
-
 // Webhook endpoints are project-level config shared across modes (the rows have
 // no live/test mode and deliveries go to the developer's real consumers), so a
 // test key must not list/create/delete them — otherwise a sandbox key could
 // disrupt live event delivery. Reject test mode outright.
-platformWebhooks.use("*", async (c, next) => {
-	const platformKey = c.get("platformKey");
-	if (platformKey?.mode === "test") {
-		throw new HTTPException(403, {
-			message:
-				"Webhook endpoints cannot be managed with a test secret key. Use a live secret key.",
-		});
-	}
-	await next();
-});
+platformWebhooks.use(
+	"*",
+	platformSecretAuth(async (c, platformKey) => {
+		await assertKeyCreatorMayAct(c, platformKey);
+		if (platformKey.mode === "test") {
+			throw new HTTPException(403, {
+				message:
+					"Webhook endpoints cannot be managed with a test secret key. Use a live secret key.",
+			});
+		}
+	}),
+);
 
 const KNOWN_EVENTS = ["wallet.credited", "wallet.low_balance"] as const;
 
@@ -79,15 +82,14 @@ platformWebhooks.openapi(createEndpoint, async (c) => {
 	}
 
 	const { url, enabledEvents } = c.req.valid("json");
+	setRefusedUrlOrganization(platformKey.organizationId);
 
 	// SSRF guard: reject non-https and private/reserved/internal destinations
 	// up-front (the worker re-validates + resolves DNS at delivery time).
 	try {
-		assertSafeWebhookUrl(url);
-	} catch (err) {
-		throw new HTTPException(400, {
-			message: err instanceof Error ? err.message : "Invalid webhook URL",
-		});
+		assertSafeUserUrl(url);
+	} catch (error) {
+		throw toRefusedUrlResponse(error);
 	}
 
 	const secret = `whsec_${shortid(40)}`;

@@ -42,6 +42,8 @@ import {
 } from "./provider-key/crypto.js";
 import { redactToken } from "./provider-key/redact.js";
 import { readProbeText } from "./read-probe-text.js";
+import { logRefusedUrl } from "./refused-url-log.js";
+import { requestProviderUrl } from "./request-provider-url.js";
 import { RED_IMAGE_DATA_URL, RED_IMAGE_URL } from "./verification-image.js";
 import {
 	promptTokensShowSearchContext,
@@ -1495,6 +1497,7 @@ async function attemptCheck(
 		} catch (error) {
 			const timedOut = isTimeoutError(error);
 			const configuration = error instanceof ProviderConfigError;
+			logRefusedUrl(error);
 			if (timedOut && attempt < CHECK_TIMEOUT_ATTEMPTS) {
 				await onTimeout?.(attempt);
 				continue;
@@ -1954,13 +1957,16 @@ async function executeCheck(
 			definition.id === "reasoning_budget" ? 256 : undefined,
 		);
 	context.secrets.add(requestToken);
-	const response = await (options.fetchImplementation ?? fetch)(endpoint, {
+	const init: RequestInit = {
 		method: "POST",
 		redirect: "error",
 		headers,
 		body: payload instanceof FormData ? payload : JSON.stringify(payload),
 		signal: AbortSignal.timeout(checkTimeoutMs(definition)),
-	});
+	};
+	const response = await requestProviderUrl(endpoint, options.baseUrl, (send) =>
+		(options.fetchImplementation ?? send)(endpoint, init),
+	);
 	const bodyText = await readProbeText(response);
 	if (!response.ok) {
 		return {
@@ -2236,6 +2242,7 @@ async function runPostQuantumTlsCheck(
 				break;
 		}
 	} catch (error) {
+		logRefusedUrl(error);
 		failure = redactSecrets(
 			(error instanceof Error
 				? error.message

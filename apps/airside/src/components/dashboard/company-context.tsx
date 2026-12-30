@@ -51,6 +51,13 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
 			);
 			return {
 				...company,
+				// The previous API release, still answering during a rollout, sends
+				// claims without their audit reports.
+				claims: company.claims.map((claim) => ({
+					...claim,
+					auditReports: claim.auditReports ?? [],
+					auditReportsMissing: claim.auditReportsMissing ?? [],
+				})),
 				displayName:
 					activeClaims.length === 1
 						? activeClaims[0].providerName

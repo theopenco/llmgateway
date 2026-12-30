@@ -10,10 +10,20 @@
 			"import": "./dist/index.js",
 			"default": "./dist/index.js"
 		},
+		"./crm": {
+			"types": "./dist/crm.d.ts",
+			"import": "./dist/crm.js",
+			"default": "./dist/crm.js"
+		},
 		"./image-format": {
 			"types": "./dist/image-format.d.ts",
 			"import": "./dist/image-format.js",
 			"default": "./dist/image-format.js"
+		},
+		"./refused-url-log": {
+			"types": "./dist/refused-url-log.d.ts",
+			"import": "./dist/refused-url-log.js",
+			"default": "./dist/refused-url-log.js"
 		}
 	},
 	"module": "./dist/index.js",

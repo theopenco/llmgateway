@@ -1,26 +1,16 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
 import { z } from "zod";
 
+import { sendNewsletterConfirmation } from "@/lib/newsletter-confirmation.js";
 import {
-	NEWSLETTER_CONFIRM_SUBJECT,
-	buildNewsletterConfirmUrl,
-	generateNewsletterConfirmEmailHtml,
-	signNewsletterToken,
 	subscribeToNewsletter,
 	verifyNewsletterToken,
 } from "@/lib/newsletter.js";
 import { createRoute } from "@/utils/create-route.js";
-import { EmailTimeoutError, sendTransactionalEmail } from "@/utils/email.js";
-import {
-	consumeRateLimit,
-	releaseRateLimit,
-	tryConsumeRateLimit,
-	type RateLimitState,
-} from "@/utils/public-rate-limit.js";
+import { consumeRateLimit } from "@/utils/public-rate-limit.js";
 
 import { logger, toError } from "@llmgateway/logger";
 import { getClientIpFromContext } from "@llmgateway/shared/client-ip";
-import { normalizeEmailForComparison } from "@llmgateway/shared/email-comparison";
 import { normalizeEmail } from "@llmgateway/shared/email-unsubscribe";
 
 import type { ServerTypes } from "@/vars.js";
@@ -30,12 +20,6 @@ export const publicNewsletter = new OpenAPIHono<ServerTypes>();
 const HOUR_SECONDS = 60 * 60;
 const SIGNUPS_PER_IP_PER_HOUR = 5;
 const CONFIRMS_PER_IP_PER_HOUR = 20;
-const SEND_TIMEOUT_MS = 10_000;
-// How many confirmation emails one mailbox can be sent.
-const CONFIRMATION_CAPS = [
-	{ window: "hour", max: 2, seconds: HOUR_SECONDS },
-	{ window: "day", max: 3, seconds: 24 * HOUR_SECONDS },
-] as const;
 
 const resultSchema = z.object({
 	success: z.boolean(),
@@ -46,34 +30,6 @@ const jsonResult = (description: string) => ({
 	content: { "application/json": { schema: resultSchema } },
 	description,
 });
-
-/**
- * Spellings that reach one mailbox share its caps: plus-addresses anywhere,
- * and on Gmail the dots and the googlemail.com domain.
- */
-function confirmationCapKey(window: string, email: string): string {
-	return `newsletter_confirmation:${window}:${normalizeEmailForComparison(email)}`;
-}
-
-async function reserveConfirmation(email: string): Promise<RateLimitState> {
-	for (const cap of CONFIRMATION_CAPS) {
-		const state = await tryConsumeRateLimit(
-			confirmationCapKey(cap.window, email),
-			cap.max,
-			cap.seconds,
-		);
-		if (state !== "allowed") {
-			return state;
-		}
-	}
-	return "allowed";
-}
-
-async function releaseConfirmation(email: string): Promise<void> {
-	for (const cap of CONFIRMATION_CAPS) {
-		await releaseRateLimit(confirmationCapKey(cap.window, email));
-	}
-}
 
 const subscribeRoute = createRoute({
 	method: "post",
@@ -151,32 +107,13 @@ publicNewsletter.openapi(subscribeRoute, async (c) => {
 			500,
 		);
 
-	// The form must not become a way to fill someone's inbox, so nothing is
-	// mailed when the caps cannot be checked either.
-	const reservation = await reserveConfirmation(email);
-	if (reservation === "unavailable") {
-		return failed();
-	}
-	if (reservation === "allowed") {
-		try {
-			await sendTransactionalEmail({
-				to: email,
-				subject: NEWSLETTER_CONFIRM_SUBJECT,
-				html: generateNewsletterConfirmEmailHtml(
-					buildNewsletterConfirmUrl(signNewsletterToken(email)),
-				),
-				strict: true,
-				timeoutMs: SEND_TIMEOUT_MS,
-			});
-		} catch (error) {
-			// An email that never left must not count against the mailbox. After
-			// a timeout it may still arrive, so that one keeps its slot.
-			if (!(error instanceof EmailTimeoutError)) {
-				await releaseConfirmation(email);
-			}
-			logger.error("Failed to send newsletter confirmation", toError(error));
+	try {
+		if ((await sendNewsletterConfirmation(email)) === "unavailable") {
 			return failed();
 		}
+	} catch (error) {
+		logger.error("Failed to send newsletter confirmation", toError(error));
+		return failed();
 	}
 
 	return c.json(

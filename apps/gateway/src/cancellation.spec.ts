@@ -15,6 +15,7 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { randomToken } from "@llmgateway/shared/random";
 
 import { app } from "./app.js";
+import { waitForPendingWork } from "./lib/pending-work.js";
 import {
 	resetMockCheckpoints,
 	startMockServer,
@@ -178,6 +179,85 @@ describe("client cancellation logging", () => {
 		controller.abort();
 		await pending.catch(() => {});
 		await expectCanceledLog(requestId);
+	}, 15000);
+
+	// /v1/messages and /v1/responses run the chat handler through an in-process
+	// app.request() hop; the caller's disconnect must reach that inner request.
+	test.each(["/v1/messages", "/v1/responses"] as const)(
+		"disconnect mid-stream on %s cancels the inner chat request",
+		async (path) => {
+			const requestId = crypto.randomUUID();
+			const controller = new AbortController();
+			const stalled = waitForMockCheckpoint("TRIGGER_STALLED_STREAM");
+			const content = `TRIGGER_STALLED_STREAM ${randomToken()}`;
+			const pending = fetch(`${gatewayUrl}${path}`, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+					"x-request-id": requestId,
+				},
+				body: JSON.stringify(
+					path === "/v1/messages"
+						? {
+								model: "llmgateway/custom",
+								stream: true,
+								max_tokens: 100,
+								messages: [{ role: "user", content }],
+							}
+						: { model: "llmgateway/custom", stream: true, input: content },
+				),
+				signal: controller.signal,
+			});
+			await stalled;
+			await settle();
+			controller.abort();
+			await pending.catch(() => {});
+			await expectCanceledLog(requestId);
+		},
+		15000,
+	);
+
+	test("a /v1/responses stream canceled by the client is not stored", async () => {
+		const requestId = crypto.randomUUID();
+		const controller = new AbortController();
+		const res = await fetch(`${gatewayUrl}/v1/responses`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+				"x-request-id": requestId,
+			},
+			body: JSON.stringify({
+				model: "llmgateway/custom",
+				stream: true,
+				input: `TRIGGER_STALLED_STREAM ${randomToken()}`,
+			}),
+			signal: controller.signal,
+		});
+		const reader = res.body!.getReader();
+		const decoder = new TextDecoder();
+		let text = "";
+		let responseId: string | undefined;
+		while (!responseId) {
+			const { done, value } = await reader.read();
+			if (done) {
+				break;
+			}
+			text += decoder.decode(value, { stream: true });
+			responseId = /"id":"(resp_[^"]+)"/.exec(text)?.[1];
+		}
+		expect(responseId).toBeDefined();
+		controller.abort();
+		await reader.read().catch(() => {});
+		await expectCanceledLog(requestId);
+		// Storage runs in the outer stream callback, after the inner log row.
+		expect(await waitForPendingWork(5000)).toBe(0);
+
+		const stored = await fetch(`${gatewayUrl}/v1/responses/${responseId}`, {
+			headers: { Authorization: "Bearer real-token" },
+		});
+		expect(stored.status).toBe(404);
 	}, 15000);
 
 	test.each([

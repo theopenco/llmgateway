@@ -3,6 +3,8 @@ export * from "./airside-gateway-inference.js";
 export * from "./airside-proof-deployment.js";
 export * from "./anthropic-thinking.js";
 export * from "./anthropic-tool-search.js";
+export * from "./google-interactions.js";
+export * from "./mid-conversation-tools.js";
 export * from "./transform-anthropic-messages.js";
 export * from "./parse-data-url.js";
 export * from "./parse-tool-call-arguments.js";
@@ -45,8 +47,11 @@ export * from "./decision-verification.js";
 export * from "./model-verification.js";
 export { MAX_VERIFIED_CHAT_IMAGES } from "./verification-image.js";
 export * from "./provider-api-format.js";
+export * from "./rerank-request.js";
 export * from "./web-search-format.js";
 
+export * from "./refused-url-log.js";
+export { getProviderFetch } from "./request-provider-url.js";
 export { fetchNoRedirect, RedirectError } from "./fetch-no-redirect.js";
 
 export * from "./notification-access.js";

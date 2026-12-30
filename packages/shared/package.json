@@ -26,6 +26,16 @@
 			"import": "./dist/account-block.js",
 			"default": "./dist/account-block.js"
 		},
+		"./unverified-accounts": {
+			"types": "./dist/unverified-accounts.d.ts",
+			"import": "./dist/unverified-accounts.js",
+			"default": "./dist/unverified-accounts.js"
+		},
+		"./unverified-accounts-client": {
+			"types": "./dist/unverified-accounts-client.d.ts",
+			"import": "./dist/unverified-accounts-client.js",
+			"default": "./dist/unverified-accounts-client.js"
+		},
 		"./sign-in-challenge": {
 			"types": "./dist/sign-in-challenge.d.ts",
 			"import": "./dist/sign-in-challenge.js",
@@ -55,6 +65,11 @@
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js",
 			"default": "./dist/index.js"
+		},
+		"./airside-audit-reports": {
+			"types": "./dist/airside-audit-reports.d.ts",
+			"import": "./dist/airside-audit-reports.js",
+			"default": "./dist/airside-audit-reports.js"
 		},
 		"./airside-billing": {
 			"types": "./dist/airside-billing.d.ts",
@@ -175,6 +190,11 @@
 			"import": "./dist/provider-issue-alerts.js",
 			"default": "./dist/provider-issue-alerts.js"
 		},
+		"./email-address": {
+			"types": "./dist/email-address.d.ts",
+			"import": "./dist/email-address.js",
+			"default": "./dist/email-address.js"
+		},
 		"./email-unsubscribe": {
 			"types": "./dist/email-unsubscribe.d.ts",
 			"import": "./dist/email-unsubscribe.js",
@@ -209,6 +229,11 @@
 			"types": "./dist/flagged-payload-crypto.d.ts",
 			"import": "./dist/flagged-payload-crypto.js",
 			"default": "./dist/flagged-payload-crypto.js"
+		},
+		"./channel-bots": {
+			"types": "./dist/channel-bots.d.ts",
+			"import": "./dist/channel-bots.js",
+			"default": "./dist/channel-bots.js"
 		},
 		"./provider-key-crypto": {
 			"types": "./dist/provider-key-crypto.d.ts",
@@ -298,6 +323,11 @@
 			"types": "./dist/url-safety-node.d.ts",
 			"import": "./dist/url-safety-node.js",
 			"default": "./dist/url-safety-node.js"
+		},
+		"./fake-network": {
+			"types": "./dist/fake-network.d.ts",
+			"import": "./dist/fake-network.js",
+			"default": "./dist/fake-network.js"
 		},
 		"./limit-response": {
 			"types": "./dist/limit-response.d.ts",
@@ -453,6 +483,21 @@
 			"types": "./dist/provider-cache-settings.d.ts",
 			"import": "./dist/provider-cache-settings.js",
 			"default": "./dist/provider-cache-settings.js"
+		},
+		"./analytics-proxy": {
+			"types": "./dist/analytics-proxy.d.ts",
+			"import": "./dist/analytics-proxy.js",
+			"default": "./dist/analytics-proxy.js"
+		},
+		"./page-address": {
+			"types": "./dist/page-address.d.ts",
+			"import": "./dist/page-address.js",
+			"default": "./dist/page-address.js"
+		},
+		"./posthog-page-address": {
+			"types": "./dist/posthog-page-address.d.ts",
+			"import": "./dist/posthog-page-address.js",
+			"default": "./dist/posthog-page-address.js"
 		},
 		"./posthog-lazy": {
 			"types": "./dist/posthog-lazy.d.ts",

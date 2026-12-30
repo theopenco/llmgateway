@@ -14,6 +14,11 @@ import {
 	type MicrophoneCaptureHandles,
 } from "@/lib/realtime-audio";
 
+import {
+	reportEmailNotVerified,
+	reportRefusalMessage,
+} from "@llmgateway/shared/unverified-accounts-client";
+
 export type RealtimeCallStatus =
 	| "idle"
 	| "preparing-audio"
@@ -571,6 +576,7 @@ export function useRealtimeCall({
 						typeof error?.message === "string"
 							? error.message
 							: "The realtime session reported an error.";
+					reportRefusalMessage(message);
 					onCallErrorRef.current?.(message);
 					break;
 				}
@@ -640,6 +646,7 @@ export function useRealtimeCall({
 							: {}),
 					}),
 				});
+				await reportEmailNotVerified(response);
 				if (!response.ok) {
 					const data = (await response.json().catch(() => null)) as {
 						error?: string;

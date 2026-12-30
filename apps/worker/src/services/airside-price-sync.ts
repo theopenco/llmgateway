@@ -6,6 +6,7 @@ import {
 	autoApprovedFilingFields,
 	getOpenAiV1Prefix,
 	getProviderDefaultBaseUrl,
+	logRefusedUrl,
 	readProviderKey,
 	updateAirsideMappingPrices,
 } from "@llmgateway/actions";
@@ -394,6 +395,7 @@ export async function syncAirsideCarrierPrices(
 			}
 		} catch (error) {
 			// One carrier's endpoint must not stall the rest.
+			logRefusedUrl(error, { route: "airside price sync" });
 			logger.warn("Airside price sync failed for a carrier", {
 				providerId: claim.providerId,
 				error: error instanceof Error ? error.message : String(error),

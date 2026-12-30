@@ -65,6 +65,11 @@ import {
 	providerKeyReportFilename,
 } from "@/lib/provider-key-insights-csv";
 import { formatUsd } from "@/lib/provider-key-spend";
+import {
+	parseUnstableErrorScope,
+	UNSTABLE_ERROR_SCOPE_DEFAULT,
+	UNSTABLE_ERROR_SCOPE_OPTIONS,
+} from "@/lib/unstable-mappings-params";
 import { cn } from "@/lib/utils";
 
 import {
@@ -79,6 +84,7 @@ import {
 import type { RecentCredentialStats } from "@/components/provider-key-error-rate-cell";
 import type { ChartConfig } from "@/components/ui/chart";
 import type { paths } from "@/lib/api/v1";
+import type { UnstableErrorScope } from "@/lib/unstable-mappings-params";
 import type { ReactNode } from "react";
 
 type SpendWindow =
@@ -120,6 +126,26 @@ const ERROR_TYPES_WINDOWS: { key: ErrorTypesWindow; label: string }[] = [
 ];
 
 const DEFAULT_ERROR_TYPES_WINDOW: ErrorTypesWindow = "24h";
+
+const ERROR_SCOPE_COPY: Record<
+	UnstableErrorScope,
+	{ description: string; empty: string }
+> = {
+	non_client: {
+		description: INCIDENT_BREAKDOWN_DESCRIPTION,
+		empty: "No upstream or gateway errors in this window.",
+	},
+	all: {
+		description:
+			"Upstream, gateway and client errors. Client errors are the caller's mistake: they are not retried and do not count toward the error rate above. Canceled and content-filtered requests are excluded.",
+		empty: "No errors in this window.",
+	},
+	client: {
+		description:
+			"Only client errors: the caller's mistake, not retried and not counted toward the error rate above.",
+		empty: "No client errors in this window.",
+	},
+};
 
 const SORTS: { key: BreakdownSort; label: string }[] = [
 	{ key: "cost", label: "Cost" },
@@ -249,6 +275,9 @@ export function ProviderKeyInsights({
 	);
 	const includeRetried = searchParams.get("retried") !== "0";
 	const groupSimilar = searchParams.get("groupSimilar") !== "false";
+	const errorScope = parseUnstableErrorScope(
+		searchParams.get("errorScope") ?? undefined,
+	);
 	const [chartType, setChartType] = useState<ChartType>("bar");
 	const [sort, setSort] = useState<BreakdownSort>("cost");
 	const $api = useApi();
@@ -297,6 +326,7 @@ export function ProviderKeyInsights({
 					window: errorTypesWindow,
 					includeRetried: includeRetried ? "true" : "false",
 					groupSimilar: groupSimilar ? "true" : "false",
+					errorScope,
 				},
 			},
 		},
@@ -429,6 +459,7 @@ export function ProviderKeyInsights({
 								window: errorTypesWindow,
 								includeRetried,
 								groupSimilar,
+								errorScope: errorTypes.data.errorScope,
 								sampledErrors: errorTypes.data.sampledErrors,
 								errors: errorTypes.data.errors,
 							}
@@ -764,9 +795,16 @@ export function ProviderKeyInsights({
 
 			<ProviderKeyErrorTypes
 				query={errorTypes}
+				byok={!key.managed}
 				window={errorTypesWindow}
 				includeRetried={includeRetried}
 				groupSimilar={groupSimilar}
+				errorScope={errorScope}
+				onErrorScopeChange={(next) =>
+					setParams({
+						errorScope: next === UNSTABLE_ERROR_SCOPE_DEFAULT ? null : next,
+					})
+				}
 				onGroupSimilarChange={(next) =>
 					setParams({ groupSimilar: next ? null : "false" })
 				}
@@ -919,29 +957,39 @@ export function ProviderKeyInsights({
  */
 function ProviderKeyErrorTypes({
 	query,
+	byok,
 	window,
 	includeRetried,
 	groupSimilar,
+	errorScope,
 	onWindowChange,
 	onIncludeRetriedChange,
 	onGroupSimilarChange,
+	onErrorScopeChange,
 }: {
 	query: {
 		data?: ErrorTypesData;
 		isError: boolean;
 		isPlaceholderData: boolean;
 	};
+	byok: boolean;
 	window: ErrorTypesWindow;
 	includeRetried: boolean;
 	onWindowChange: (window: ErrorTypesWindow) => void;
 	onIncludeRetriedChange: (includeRetried: boolean) => void;
 	groupSimilar: boolean;
 	onGroupSimilarChange: (groupSimilar: boolean) => void;
+	errorScope: UnstableErrorScope;
+	onErrorScopeChange: (errorScope: UnstableErrorScope) => void;
 }) {
 	const { data, isError, isPlaceholderData } = query;
+	// Describe the rows on screen, which lag the selection while it loads.
+	const shownScope = data?.errorScope ?? errorScope;
 
 	let body: ReactNode;
-	if (!data) {
+	// An empty placeholder belongs to the previous selection, so it must not claim
+	// the new one has no errors.
+	if (!data || (isPlaceholderData && data.errors.length === 0)) {
 		body = isError ? (
 			<p role="alert" className="py-8 text-center text-sm text-destructive">
 				Couldn&apos;t load errors.
@@ -956,7 +1004,7 @@ function ProviderKeyErrorTypes({
 	} else if (data.errors.length === 0) {
 		body = (
 			<p className="py-8 text-center text-sm text-muted-foreground">
-				No upstream or gateway errors in this window.
+				{ERROR_SCOPE_COPY[shownScope].empty}
 			</p>
 		);
 	} else {
@@ -986,6 +1034,8 @@ function ProviderKeyErrorTypes({
 							key={errorTypeKey(error)}
 							error={error}
 							timeline={data.timeline}
+							includeByok={byok}
+							errorScope={shownScope}
 						/>
 					))}
 				</ul>
@@ -1000,9 +1050,9 @@ function ProviderKeyErrorTypes({
 					<div>
 						<CardTitle>Error details</CardTitle>
 						<CardDescription className="mt-1 max-w-3xl">
-							{INCIDENT_BREAKDOWN_DESCRIPTION} The gateway&apos;s own calls are
-							not listed here; content filter calls that failed after retries
-							are under{" "}
+							{ERROR_SCOPE_COPY[shownScope].description} The gateway&apos;s own
+							calls are not listed here; content filter calls that failed after
+							retries are under{" "}
 							<Link href="/content-filter/errors" className="underline">
 								content filter errors
 							</Link>
@@ -1010,6 +1060,23 @@ function ProviderKeyErrorTypes({
 						</CardDescription>
 					</div>
 					<div className="flex flex-wrap items-center gap-2">
+						<div
+							className="flex flex-wrap items-center gap-1"
+							role="group"
+							aria-label="Error classes"
+						>
+							{UNSTABLE_ERROR_SCOPE_OPTIONS.map((option) => (
+								<Button
+									key={option.value}
+									variant={errorScope === option.value ? "secondary" : "ghost"}
+									size="sm"
+									aria-pressed={errorScope === option.value}
+									onClick={() => onErrorScopeChange(option.value)}
+								>
+									{option.label}
+								</Button>
+							))}
+						</div>
 						<Button
 							variant={includeRetried ? "secondary" : "ghost"}
 							size="sm"

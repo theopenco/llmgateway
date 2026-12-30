@@ -1,7 +1,7 @@
 import { redisClient } from "@/auth/config.js";
 import { errorForLog } from "@/utils/error-for-log.js";
 
-import { logger, toError } from "@llmgateway/logger";
+import { logger } from "@llmgateway/logger";
 
 // Increment and expiry must land together. A plain INCR followed by a separate
 // EXPIRE can leave the counter with no TTL if the connection drops between the
@@ -71,6 +71,6 @@ export async function releaseRateLimit(key: string): Promise<void> {
 	try {
 		await redisClient.eval(RELEASE_RATE_LIMIT, 1, key);
 	} catch (error) {
-		logger.error("Public rate limit release failed", toError(error));
+		logger.error("Public rate limit release failed", errorForLog(error));
 	}
 }

@@ -1,0 +1,88 @@
+---
+title: Brand & profile
+description: Set how developers see your carrier, and attach the reports behind your SOC 2 and ISO 27001 status
+icon: Palette
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+import { ThemedImage } from "@/components/themed-image";
+
+Brand & profile is where a carrier on [Airside](/features/airside) edits what
+developers see before they route traffic to it: name, logo, links, company, data
+policy and certifications. The preview beside the form shows your provider page,
+model cards and directory card as you type.
+
+<ThemedImage
+	alt="Brand & profile"
+	basePath="/learn/airside-brand-profile"
+	width={1440}
+	height={1988}
+/>
+
+## When a change goes live
+
+| Change                      | Carrier under review | Live carrier                 |
+| --------------------------- | -------------------- | ---------------------------- |
+| Display name, logo, icon    | On approval          | After the LLM Gateway review |
+| Everything else on the page | On approval          | As soon as you save          |
+
+## Public profile
+
+| Field                                                     | Notes                                                                                                 |
+| --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| **Website**, **Privacy policy URL**, **Terms of use URL** | Required. Full `http(s)` links.                                                                       |
+| **Status page**, **Legal entity**, **Headquarters**       | Recommended. Organizations can restrict routing by headquarters.                                      |
+| **Trains on API data**, **Logs prompts**, **Retention**   | Your data policy. For a catalogue provider these show the policy LLM Gateway reviewed and are locked. |
+| **GDPR compliant**, **HIPAA compliant**                   | Your own statement. HIPAA is shown on your page only; no routing policy reads it.                     |
+| **SOC 2**, **ISO 27001 certified**                        | Need the auditor's document. See below.                                                               |
+
+[Compliance policies](/features/compliance) read the data policy and
+certifications, so an unstated one keeps you out of traffic that requires it. For
+a catalogue provider, **Not stated** keeps the certification LLM Gateway reviewed,
+which needs no document.
+
+## Attaching an audit report
+
+Pick **Type I**, **Type II** or, for ISO 27001, **Yes**. A row for the document
+appears under the field, and **Save changes** stays off until you attach it.
+
+<ThemedImage
+	alt="SOC 2 Type II selected, waiting for its report"
+	basePath="/learn/airside-brand-profile-report"
+	width={1440}
+	height={900}
+/>
+
+1. Click **Attach PDF**, or drop the file on the row. Use the SOC 2 report of the
+   type you picked, or the ISO 27001 certificate: one PDF, up to 10 MB, without a
+   password.
+2. Click **Save changes**. The report uploads with the rest of your edits, and the
+   certification goes live with them.
+
+<Callout type="info">
+	No report yet? Leave the field on **Not stated** and save the rest. Set it
+	once you have the report.
+</Callout>
+
+Your crew and LLM Gateway's admins can open the file from its name. It never
+appears on your provider page.
+
+## Replacing or withdrawing a report
+
+- **Replace** swaps in a newer report, for example after a yearly SOC 2 renewal.
+  The previous file is deleted when you save.
+- Moving from Type I to Type II needs the Type II report.
+- Setting the field to **None** or **No** deletes the report when you save. So does
+  **Not stated**, except on a catalogue provider whose reviewed certification the
+  report proves. The page names the file before you save.
+
+If you stated a certification before reports were required, it stays on your
+profile. The page marks the missing document, and a reminder shows on the console
+until you attach it.
+
+## Airworthy certification
+
+Attached reports are part of the evidence for
+[Airworthy](https://airside.llmgateway.io/airworthy), the certificate LLM Gateway
+issues after checking your claims. Replacing a report leaves a valid certificate
+in place. Changing the certification itself takes the stamp off your page.

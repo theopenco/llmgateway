@@ -1,0 +1,158 @@
+/// `POST /v1/realtime/client_secrets` (`realtime/client-secrets-route.ts`): makes a short-lived secret with which a browser
+/// opens a session. Everything a session would be refused for is checked here already, and again when it opens.
+namespace gateway.realtime_mint
+
+/// The body, once the schema has taken it.
+pub struct Body {
+    pub is_transcription: bool = false,
+    pub model: str = "",
+    pub instructions: Option<str> = .None,
+    pub voice: Option<str> = .None,
+    pub transcription_model: Option<str> = .None,
+    pub seconds: Option<f64> = .None,
+    pub safety_identifier: Option<str> = .None,
+}
+
+priv fn inside(value: Option<view gateway.value.Value>, key: str) -> Option<view gateway.value.Value> from { value } { if value is .Some(found) { gateway.value.get(found, key) } else { .None } }
+
+priv fn text_of(value: Option<view gateway.value.Value>) -> Option<str> { if value is .Some(.Text(text)) { .Some(text.clone()) } else { .None } }
+
+/// The body, or the first complaint of the schema with where it is.
+pub fn read(body: gateway.value.Value) -> Result<Body, str> {
+    let .Ok(schema) = try gateway.zod.Schema.load(gateway.realtime_secrets_schema.BODY) else { return .Err("malformed body") }
+    let parsed = gateway.zod.parse(schema, body, gateway.zod.no_hooks())
+    if parsed.issues.get_view(0) is .Some(issue) { return .Err("${issue.dotted()}: ${issue.message}") }
+    let session = gateway.value.get(parsed.value, "session")
+    let audio = inside(session, "audio")
+    let transcription_model = text_of(inside(inside(inside(audio, "input"), "transcription"), "model"))
+    let after = gateway.value.get(parsed.value, "expires_after")
+    let seconds: Option<f64> = if inside(after, "seconds") is .Some(.Number(n)) { .Some(n) } else { .None }
+    let safety_identifier = text_of(gateway.value.get(parsed.value, "safety_identifier"))
+    if (text_of(inside(session, "type")) ?? "") == "transcription" {
+        return .Ok(Body { is_transcription: true, model: transcription_model ?? "", seconds, safety_identifier })
+    }
+    .Ok(Body {
+        model: text_of(inside(session, "model")) ?? "", instructions: text_of(inside(session, "instructions")), voice: text_of(inside(inside(audio, "output"), "voice")),
+        transcription_model, seconds, safety_identifier,
+    })
+}
+
+priv const MOST_INSTRUCTION_TOKENS: u64 = 16_384
+
+/// `estimateTokensFromText`.
+priv fn tokens_in(text: str) -> u64 {
+    let units = gateway.halves.len(text)
+    if units == 0 { 0 } else { std.num.max((units + 2) / 4, 1) }
+}
+
+priv fn refused(status: u16, code: str, message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status, code: .Some(code.clone()), message: message.clone() } }
+
+/// `errorResponse`. The route words its errors itself, so they are not those of other endpoints.
+pub fn error_body(refusal: gateway.auth.Refusal) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"error\":{\"message\":")
+    gateway.value.push(mut out, .Text(refusal.message.clone()))
+    out.push_str(if refusal.status >= 500 { ",\"type\":\"api_error\"" } else { ",\"type\":\"invalid_request_error\"" })
+    out.push_str(",\"param\":null,\"code\":")
+    let code: str = if refusal.code is .Some(named) { named.clone() } else { "" }
+    gateway.value.push(mut out, .Text(move code))
+    out.push_str("}}")
+    gateway.value.settle(mut out, 0)
+    out
+}
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left } {
+    let bytes = gateway.desk.body(mut d, mut c)?
+    let body = ordered(d, bytes) catch { refusal => return answer(mut d, mut c, refusal) }
+    // These two are refused in the words of every endpoint.
+    let token = gateway.svc_account.extract_api_token(c)?
+    let source = gateway.svc_account.validate_source(gateway.svc_account.header(c, "x-source"), gateway.svc_account.header(c, "http-referer"))?
+    let made = mint(mut d, body, token, source, c.client_ip) catch {
+        gateway.desk.Unavailable {} => fail gateway.desk.Unavailable {},
+        refusal => return answer(mut d, mut c, refusal),
+    }
+    gateway.desk.send_json(mut d, mut c, 200, made)
+}
+
+priv fn answer(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, refusal: gateway.auth.Refusal) needs { gateway.desk.Host } {
+    let wait: str = if refusal.limited is .Some(limited) && limited.retry_after is .Some(seconds) { "retry-after: ${gateway.limits.number_text(seconds)}\r\n" } else { "" }
+    gateway.desk.send_json(mut d, mut c, refusal.status, error_body(refusal), wait)
+}
+
+/// What the body asks for, if secrets are given out at all.
+pub fn ordered(d: gateway.desk.Desk, bytes: [u8]) -> Body fails { gateway.auth.Refusal } {
+    if !d.cfg.realtime.mints() { fail refused(503, "realtime_disabled", "Realtime sessions are not enabled on this deployment.") }
+    let .Ok(json) = try gateway.value.parse(bytes) else { fail refused(400, "invalid_json", "Request body must be JSON.") }
+    match read(json) {
+        .Ok(body) => body.clone(),
+        .Err(message) => fail refused(400, "invalid_request", "Invalid client secret request: $message"),
+    }
+}
+
+/// Checks the session, makes its secret and answers what the client gets.
+pub fn mint(
+    mut d: gateway.desk.Desk, body: Body, token: str, source: Option<str>, client_ip: Option<str>,
+) -> std.bytes.Bytes needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let wish = gateway.realtime_preflight.Wish {
+        token: .Some(token.clone()), model: .Some(body.model.clone()), client_ip: client_ip.clone(), takes_turn: false,
+        intent: if body.is_transcription { .Some("transcription") } else { .None },
+    }
+    let admission = gateway.realtime_preflight.run(mut d, wish)?
+    let model = admission.own.label()
+    let transcription_model: Option<str> = .None
+    if !body.is_transcription {
+        // The name of a model that only writes down opens a session of that kind, which has to be asked for as one.
+        if !(admission.kind is .Realtime) {
+            fail refused(400, "model_not_found", "Realtime model not found: ${body.model}. Use session.type \"transcription\" for transcription models.")
+        }
+        transcription_model = transcriber(d, body, admission)?
+        check_instructions(body, admission)?
+        check_voice(body, admission.own)?
+    }
+    let record = gateway.realtime_secrets.Record {
+        token: token.clone(), model: model.clone(), is_transcription: body.is_transcription, transcription_model, instructions: body.instructions.clone(),
+        voice: body.voice.clone(), source: source.clone(), safety_identifier: body.safety_identifier.clone(),
+    }
+    let seconds = gateway.realtime_secrets.lifetime(body.seconds)
+    let (secret, expires_at) = gateway.realtime_secrets.create(mut d, move record, seconds)?
+    let line = gateway.journal.info("Realtime client secret minted").text("organizationId", admission.organization.id).text("model", admission.own.model)
+    gateway.desk.tell(d, line.text("sessionType", if body.is_transcription { "transcription" } else { "realtime" }).count("ttlSeconds", seconds))
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"value\":\"$secret\",\"expires_at\":$expires_at,\"session\":")
+    out.push_str(if body.is_transcription { "{\"type\":\"transcription\",\"audio\":{\"input\":{\"transcription\":{\"model\":" } else { "{\"type\":\"realtime\",\"model\":" })
+    gateway.js.push_str(mut out, model)
+    out.push_str(if body.is_transcription { "}}}}}" } else { "}}" })
+    out
+}
+
+/// The transcription model the secret allows, by its full name.
+priv fn transcriber(
+    d: gateway.desk.Desk, body: Body, admission: gateway.realtime_preflight.Admission,
+) -> Option<str> needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let .Some(name) = body.transcription_model else { return .None }
+    let .Some(at) = gateway.realtime_catalog.find_transcriber(d.catalogue.realtime, name, admission.own.provider_id, gateway.desk.now_ms(d)) else {
+        fail refused(400, "transcription_model_not_supported", "Transcription model not supported for realtime sessions: $name")
+    }
+    let entry = d.catalogue.realtime[at].clone()
+    if !admission.allowed_transcribers.contains(entry.model) {
+        fail refused(403, "transcription_model_not_allowed", "This API key is not allowed to use the transcription model ${entry.model}.")
+    }
+    .Some(entry.label())
+}
+
+priv fn check_instructions(body: Body, admission: gateway.realtime_preflight.Admission) fails { gateway.auth.Refusal } {
+    let .Some(instructions) = body.instructions else { return }
+    if gateway.account.policies(admission.organization, admission.key).keeps_nothing() {
+        fail refused(400, "zdr_storage_conflict", "Pinned realtime session instructions are unavailable while zero data retention is active. Omit session.instructions.")
+    }
+    let tokens = tokens_in(instructions)
+    if tokens > MOST_INSTRUCTION_TOKENS {
+        fail refused(400, "instructions_too_large", "Session instructions are too large for a realtime session: roughly $tokens tokens, limit $MOST_INSTRUCTION_TOKENS.")
+    }
+}
+
+priv fn check_voice(body: Body, own: gateway.realtime_catalog.Entry) fails { gateway.auth.Refusal } {
+    let .Some(voice) = body.voice else { return }
+    if own.voices.is_empty() || own.voices.contains(voice) { return }
+    fail refused(400, "voice_not_supported", "Unsupported voice '$voice' for model ${own.model}. Supported voices: ${std.text.join(own.voices, ", ")}.")
+}

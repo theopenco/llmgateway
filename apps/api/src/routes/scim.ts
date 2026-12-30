@@ -20,7 +20,11 @@ import {
 	type Account,
 	type Person,
 } from "@/lib/member-removals.js";
-import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
+import {
+	licenseSeatDetail,
+	notifyOrgLimit,
+	userOrganizationDetail,
+} from "@/lib/org-limit-alerts.js";
 import {
 	evictMemberAccess,
 	revokeMemberApiKeys,
@@ -33,6 +37,11 @@ import {
 	acceptOrganizationInvites,
 	acceptPendingInvitesForUser,
 } from "@/lib/team-invites.js";
+import {
+	CANNOT_BE_ADDED_MESSAGE,
+	CANNOT_BE_ADDED_REASON,
+	UserOrganizationLimitError,
+} from "@/lib/user-organization-limit.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import {
@@ -49,6 +58,7 @@ import { logger } from "@llmgateway/logger";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
+import type { ServerTypes } from "@/vars.js";
 import type { Context } from "hono";
 
 /**
@@ -77,7 +87,7 @@ const SCIM_CONTENT_TYPE = "application/scim+json";
 const apiUrl = getApiBaseUrl();
 
 interface ScimVars {
-	Variables: {
+	Variables: Pick<ServerTypes["Variables"], "recheckSignIn"> & {
 		scimOrgId: string;
 		// The admin who issued the SCIM token; used as the audit-log actor for
 		// IdP-initiated syncs. Nullable (the token's `createdBy` is `set null` on
@@ -146,12 +156,17 @@ async function rejectProvisioning(
 	c: Context<ScimVars>,
 	user: { id?: string; email: string },
 	operation: "create" | "activate",
-	error: EnterpriseSeatLimitError | null,
+	error: EnterpriseSeatLimitError | UserOrganizationLimitError | null,
 	reason:
 		| "seat_limit"
+		| "organization_limit"
 		| "already_provisioned"
 		| "email_unverified"
-		| "removed_member" = error ? "seat_limit" : "already_provisioned",
+		| "removed_member" = error instanceof EnterpriseSeatLimitError
+		? "seat_limit"
+		: error
+			? "organization_limit"
+			: "already_provisioned",
 	audited = true,
 ): Promise<Response> {
 	logger.warn("SCIM: user provisioning rejected", {
@@ -159,9 +174,22 @@ async function rejectProvisioning(
 		userId: user.id,
 		operation,
 		reason,
-		...(error ? { maxSeats: error.maxSeats, seatsUsed: error.seatsUsed } : {}),
+		...(error instanceof EnterpriseSeatLimitError
+			? { maxSeats: error.maxSeats, seatsUsed: error.seatsUsed }
+			: {}),
+		...(error instanceof UserOrganizationLimitError
+			? { limit: error.limit, organizationCount: error.organizationCount }
+			: {}),
 	});
-	if (error) {
+	if (error instanceof UserOrganizationLimitError) {
+		await notifyOrgLimit(c.get("scimOrgId"), {
+			limit: "user_organizations",
+			source: "scim",
+			userId: error.userId,
+			email: user.email,
+			detail: userOrganizationDetail(error),
+		});
+	} else if (error) {
 		await notifyOrgLimit(c.get("scimOrgId"), {
 			limit: "seats",
 			source: "scim",
@@ -174,20 +202,50 @@ async function rejectProvisioning(
 			resourceType: "scim_user",
 			resourceId: user.id,
 			targetUser: user,
-			metadata: { resourceName: user.email, operation, reason },
+			metadata: {
+				resourceName: user.email,
+				operation,
+				reason:
+					reason === "organization_limit" ? CANNOT_BE_ADDED_REASON : reason,
+			},
 		});
+	}
+	if (error instanceof UserOrganizationLimitError) {
+		// No scimType: "tooMany" would name the reason.
+		return scimError(409, CANNOT_BE_ADDED_MESSAGE);
 	}
 	if (error) {
 		return scimError(409, error.message, "tooMany");
+	}
+	if (reason === "email_unverified") {
+		return scimError(409, await unconfirmedAddressAdvice(user.id));
 	}
 	return scimError(
 		409,
 		reason === "removed_member"
 			? "This person was removed on the Team page. Invite them there to add them again."
-			: reason === "email_unverified"
-				? "The email address of the existing account is not confirmed. See https://docs.llmgateway.io/features/sso/okta#troubleshooting"
-				: "User already provisioned in this organization",
+			: "User already provisioned in this organization",
 	);
+}
+
+async function unconfirmedAddressAdvice(
+	userId: string | undefined,
+): Promise<string> {
+	const problem = "The email address of the existing account is not confirmed";
+	const isHosted = process.env.HOSTED === "true";
+	const user = userId
+		? await db.query.user.findFirst({
+				where: { id: { eq: userId } },
+				columns: { status: true },
+			})
+		: undefined;
+	if (user?.status !== "active") {
+		return `${problem}, and a password reset does not confirm it. Contact ${isHosted ? "support" : "the operator"}, then retry.`;
+	}
+	const operator = isHosted
+		? ""
+		: " If the address is on an admin list or the deployment sends no email, the operator verifies it instead.";
+	return `${problem}. Ask the person to reset their password, then retry.${operator}`;
 }
 
 // Someone removed on the Team page is not added again by a directory sync that
@@ -221,7 +279,10 @@ async function rejectFailedJoin(
 	operation: "create" | "activate",
 	error: unknown,
 ): Promise<Response> {
-	if (error instanceof EnterpriseSeatLimitError) {
+	if (
+		error instanceof EnterpriseSeatLimitError ||
+		error instanceof UserOrganizationLimitError
+	) {
 		return await rejectProvisioning(c, user, operation, error);
 	}
 	if (error instanceof MemberRemovedError) {
@@ -322,13 +383,13 @@ function scimJson(body: unknown, status = 200) {
 }
 
 // Bearer-token auth: resolve the org (and optional linked SSO provider) that
-// scopes every request.
-scim.use("/*", async (c, next) => {
+// scopes every request, or the answer for a token that may not act.
+async function signIn(c: Context) {
 	const header = c.req.header("Authorization");
 	const token = header?.replace(/^Bearer\s+/i, "").trim();
 
 	if (!token) {
-		return scimError(401, "SCIM token is required");
+		return { refusal: scimError(401, "SCIM token is required") };
 	}
 
 	const row = await db.query.scimToken.findFirst({
@@ -344,7 +405,7 @@ scim.use("/*", async (c, next) => {
 	});
 
 	if (!row) {
-		return scimError(401, "Invalid SCIM token");
+		return { refusal: scimError(401, "Invalid SCIM token") };
 	}
 
 	const organization = await db.query.organization.findFirst({
@@ -356,16 +417,27 @@ scim.use("/*", async (c, next) => {
 		organization.status === "deleted" ||
 		!hasOrganizationEnterpriseFeature(organization, "sso")
 	) {
-		return scimError(403, "SCIM is not included in your enterprise plan");
+		return {
+			refusal: scimError(403, "SCIM is not included in your enterprise plan"),
+		};
+	}
+	return { token: row };
+}
+
+scim.use("/*", async (c, next) => {
+	const { refusal, token } = await signIn(c);
+	if (refusal) {
+		return refusal;
 	}
 
-	c.set("scimOrgId", row.organizationId);
-	c.set("scimActorUserId", row.createdBy);
+	c.set("scimOrgId", token.organizationId);
+	c.set("scimActorUserId", token.createdBy);
+	c.set("recheckSignIn", () => signIn(c));
 
 	// Best-effort last-used tracking; never block the request on it.
 	db.update(tables.scimToken)
 		.set({ lastUsedAt: new Date() })
-		.where(eq(tables.scimToken.id, row.id))
+		.where(eq(tables.scimToken.id, token.id))
 		.catch((error: unknown) => {
 			logger.warn("failed to update scim token lastUsedAt", {
 				error: error instanceof Error ? error.message : String(error),

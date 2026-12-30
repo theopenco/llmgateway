@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
+import { extractSseEventData } from "@/chat/tools/extract-sse-event-data.js";
 import {
 	airsideInferenceUsage,
 	dispatchProofAttempt,
@@ -22,7 +23,7 @@ import {
 	providerVerificationCredentialFingerprint,
 } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
-import { resolvePathRateLimit } from "@llmgateway/shared";
+import { REFUSED_URL_MESSAGE, resolvePathRateLimit } from "@llmgateway/shared";
 import {
 	hashApiKeyForStorage,
 	getApiKeyFingerprint,
@@ -756,7 +757,7 @@ describe("signed exact Airside inference", () => {
 		});
 	});
 
-	test("rejects private upstream destinations without a provider marker", async () => {
+	test("signs the refusal of an upstream URL, without a request", async () => {
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "false");
 		const calls = installUpstream(() => Response.json({}));
 		const response = await request(
@@ -766,7 +767,10 @@ describe("signed exact Airside inference", () => {
 			),
 		);
 		expect(response.status).toBe(502);
-		expect(response.headers.has("x-airside-inference")).toBe(false);
+		expect(response.headers.has("x-airside-inference")).toBe(true);
+		expect(await response.json()).toEqual({
+			error: { message: REFUSED_URL_MESSAGE },
+		});
 		expect(calls).toHaveLength(0);
 	});
 
@@ -982,6 +986,75 @@ describe("signed exact Airside inference", () => {
 			expect(calls).toHaveLength(1);
 		},
 	);
+
+	test("numbers Claude tool calls from 0 after a text block", async () => {
+		await db
+			.update(tables.providerKey)
+			.set({ provider: "anthropic" })
+			.where(eq(tables.providerKey.id, payload.providerKeyId!));
+		const toolUse = (index: number) => [
+			{
+				type: "content_block_start",
+				index,
+				content_block: { type: "tool_use", id: `toolu_${index}`, name: "look" },
+			},
+			{
+				type: "content_block_delta",
+				index,
+				delta: { type: "input_json_delta", partial_json: "{}" },
+			},
+		];
+		const frames = [
+			{
+				type: "content_block_delta",
+				index: 0,
+				delta: { type: "text_delta", text: "Let me look." },
+			},
+			...toolUse(1),
+			...toolUse(2),
+			{
+				type: "message_delta",
+				delta: { stop_reason: "tool_use" },
+				usage: { input_tokens: 12, output_tokens: 4 },
+			},
+		];
+		installUpstream(
+			() =>
+				new Response(
+					frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(""),
+					{ headers: { "content-type": "text/event-stream" } },
+				),
+		);
+		const response = await createAirsideGatewayFetch({
+			...payload,
+			target: {
+				...payload.target,
+				providerId: "anthropic",
+				apiFormat: "provider-native",
+			},
+			responseFormat: "openai-chat-completions",
+		})(payload.endpoint, {
+			method: "POST",
+			headers: payload.headers,
+			body: payload.body,
+		});
+		const toolCalls = extractSseEventData(await response.text())
+			.filter((data) => data !== "[DONE]")
+			.flatMap(
+				(data) => JSON.parse(data).choices?.[0]?.delta?.tool_calls ?? [],
+			);
+		expect(
+			toolCalls.map(({ index, id }: { index: number; id?: string }) => [
+				index,
+				id,
+			]),
+		).toEqual([
+			[0, "toolu_1"],
+			[0, undefined],
+			[1, "toolu_2"],
+			[1, undefined],
+		]);
+	});
 
 	test("bills unbounded context tier and peak rates from the signed snapshot", async () => {
 		installUpstream(() =>

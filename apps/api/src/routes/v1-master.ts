@@ -55,6 +55,7 @@ import {
 	assertCanManageCompliancePolicy,
 	assertApiKeyComplianceWritesEnabled,
 } from "@/lib/provider-compliance-policy.js";
+import { assertKeyCreatorMayAct } from "@/lib/unverified-account-gate.js";
 import {
 	getUsageReport,
 	USAGE_DIMENSIONS,
@@ -110,7 +111,11 @@ import {
 	zdrProviderCachingConflictMessage,
 } from "@/utils/zdr-settings.js";
 
-import { encryptProviderKey, readProviderKey } from "@llmgateway/actions";
+import {
+	encryptProviderKey,
+	readProviderKey,
+	setRefusedUrlOrganization,
+} from "@llmgateway/actions";
 import { logAuditEvent } from "@llmgateway/audit";
 import {
 	and,
@@ -120,6 +125,7 @@ import {
 	getApiKeyCurrentPeriodState,
 	shortid,
 	tables,
+	deleteStoredApiKeyCredentials,
 } from "@llmgateway/db";
 import { accountBlockMessage } from "@llmgateway/shared/account-block";
 import {
@@ -131,6 +137,7 @@ import { maskToken } from "@llmgateway/shared/mask-token";
 
 import type { ServerTypes } from "@/vars.js";
 import type { ProviderCompliancePolicy } from "@llmgateway/models";
+import type { Context } from "hono";
 
 export const v1Master = new OpenAPIHono<ServerTypes>();
 
@@ -147,7 +154,8 @@ declare module "hono" {
 	}
 }
 
-v1Master.use("*", async (c, next) => {
+/** The caller's master key. Throws the answer for a key that may not act. */
+async function signIn(c: Context): Promise<AuthenticatedMasterKey> {
 	const authHeader = c.req.header("Authorization");
 	if (!authHeader || !authHeader.startsWith("Bearer ")) {
 		throw new HTTPException(401, {
@@ -203,17 +211,29 @@ v1Master.use("*", async (c, next) => {
 		});
 	}
 
-	c.set("masterKey", {
+	await assertKeyCreatorMayAct(c, row);
+
+	return {
 		id: row.id,
 		organizationId: row.organizationId,
 		createdBy: row.createdBy,
 		issuerRole: issuer.role,
+	};
+}
+
+v1Master.use("*", async (c, next) => {
+	const masterKey = await signIn(c);
+	c.set("masterKey", masterKey);
+	c.set("recheckSignIn", async () => {
+		// The route reads it after the body, so it sees the issuer's current role.
+		c.set("masterKey", await signIn(c));
+		return {};
 	});
 
 	void db
 		.update(tables.masterKey)
 		.set({ lastUsedAt: new Date() })
-		.where(eq(tables.masterKey.id, row.id))
+		.where(eq(tables.masterKey.id, masterKey.id))
 		.catch(() => {
 			// best-effort; don't fail the request if the touch fails
 		});
@@ -943,22 +963,27 @@ v1Master.openapi(updateApiKey, async (c) => {
 		}
 	}
 
-	const [updated] = await cdb
-		.update(tables.apiKey)
-		.set(setPayload)
-		.where(
-			and(
-				eq(tables.apiKey.id, id),
-				updates.status === "active"
-					? apiKeyActivationGuard(existing, !expiresAtProvided)
-					: undefined,
-			),
-		)
-		.returning();
+	const updated = await cdb.transaction(async (tx) => {
+		const [key] = await tx
+			.update(tables.apiKey)
+			.set(setPayload)
+			.where(
+				and(
+					eq(tables.apiKey.id, id),
+					updates.status === "active"
+						? apiKeyActivationGuard(existing, !expiresAtProvided)
+						: undefined,
+				),
+			)
+			.returning();
+		if (key && (reactivating || updates.status === "inactive")) {
+			await deleteStoredApiKeyCredentials([id], tx);
+		}
+		return key;
+	});
 	if (!updated) {
 		throw await apiKeyChangedOrMissingError(id);
 	}
-
 	const statusChanged =
 		updates.status !== undefined && updates.status !== existing.status;
 	const descriptionChanged =
@@ -1173,10 +1198,13 @@ v1Master.openapi(deleteApiKey, async (c) => {
 		});
 	}
 
-	await cdb
-		.update(tables.apiKey)
-		.set({ status: "deleted" })
-		.where(eq(tables.apiKey.id, id));
+	await cdb.transaction(async (tx) => {
+		await tx
+			.update(tables.apiKey)
+			.set({ status: "deleted" })
+			.where(eq(tables.apiKey.id, id));
+		await deleteStoredApiKeyCredentials([id], tx);
+	});
 
 	await logAuditEvent({
 		organizationId: existing.project.organizationId,
@@ -2231,6 +2259,7 @@ v1Master.openapi(createCustomProvider, async (c) => {
 		complianceAttestation,
 	} = c.req.valid("json");
 
+	setRefusedUrlOrganization(masterKey.organizationId);
 	await assertProviderBaseUrlAllowed(baseUrl);
 	await assertCustomProviderNameAvailable(masterKey.organizationId, name);
 
@@ -2399,6 +2428,7 @@ v1Master.openapi(updateCustomProvider, async (c) => {
 	);
 
 	if (baseUrl !== undefined) {
+		setRefusedUrlOrganization(masterKey.organizationId);
 		await assertProviderBaseUrlAllowed(baseUrl);
 	}
 

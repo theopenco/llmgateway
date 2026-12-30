@@ -114,6 +114,22 @@ data: {"id":"chatcmpl-123","object":"chat.completion.chunk","choices":[...],"usa
 data: [DONE]
 ```
 
+## Canceled Requests
+
+When you cancel a chat, messages or responses request, the gateway stops the provider call and bills what the provider had processed: the prompt and the output delivered so far. A request canceled before the provider was called is free.
+
+Token counts the provider reported are used as they are. What it had not reported before the cancel, in full or in part, the gateway estimates, and it marks the cost of the log as estimated. A prompt without a reported count is priced from the last turn of the same conversation, sent with the same tools and response format:
+
+- What that turn left in the provider's prompt cache costs the cached input price. The rest is new input.
+- Without an earlier turn, the system prompt and tools cost the cached input price if another request of your organization sent the same ones, in any session. The rest is new input.
+- If the gateway cannot look up the earlier turn, everything the provider can cache costs the cached input price.
+- A canceled turn counts as an earlier turn too: canceling the same prompt again costs the cached input price for the part the provider can cache. A prompt without such a part is new input each time, for example one well below the model's cache minimum, or without a cache marker where the provider needs one.
+- New input costs the cache write price where the request makes the provider write a cache, else the input price.
+
+Estimated prompt text is counted with OpenAI's public tokenizer. For models that do not use it, the count is lowered to the least that public tokenizers of other models find in such text. Very long prompts are counted in part. Images sent as data are counted by their size, remote images and files by a fixed estimate; files added after the earlier turn are not counted. If counting fails or takes too long, the text is estimated at 6 characters per token. Output the provider did not count is estimated at 4.
+
+For this, the gateway keeps the token counts of a turn, never its text, for about as long as the provider usually keeps its cache: 5 to 60 minutes. A prompt sent again later than that is new input.
+
 ## Every Endpoint
 
 Every billed reply carries `usage.cost`, what the request was billed in USD, with `usage.cost_details` breaking it down; `cost_details.total_cost` equals `cost`. There is nothing to opt into.
@@ -136,7 +152,7 @@ Every billed reply carries `usage.cost`, what the request was billed in USD, wit
 
 Speech returned as binary audio (the default) has no body to carry a cost. Request `stream_format: "sse"` to receive the audio as `speech.audio.delta` events followed by `speech.audio.done` with its usage and cost; this works for every speech model.
 
-A video job reports `usage` once it reached a terminal status and was billed: a job that failed, was canceled or expired reports a cost of `0`. If a terminal job has no `usage` yet, poll again.
+A video job reports `usage` once it reached a terminal status and was billed: a job that failed, was canceled or expired reports a cost of `0`. So does an xAI job that completed with an error or without a video, if xAI reports a cost of zero for it. If a terminal job has no `usage` yet, poll again.
 
 ## Example: Tracking Costs in Code
 

@@ -823,6 +823,8 @@ describe("provider errors late in the stream but before any output", () => {
 				...reportedBill,
 				completionTokens: String(output),
 				totalTokens: String(102_005 + output),
+				// The text after the running count is estimated.
+				estimatedCost: true,
 			});
 			expect(log.cachedInputCost).toBeCloseTo(0.05, 10);
 			const outputCost = output * outputPrice;

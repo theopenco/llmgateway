@@ -1,0 +1,49 @@
+/// How much the bodies of requests weigh, as `middleware/request-body-metrics.ts` counts them: each from the moment the limits
+/// have let its request through until the answer is out or the client gone, and then once more by its size.
+namespace gateway.body_count
+
+pub struct Size {
+    /// What the limits of its path are called, see [[gateway.gates.Gate]], or `other`.
+    pub endpoint: str,
+    /// Without its compression once it is read. Before that as long as it is said to be, or as much as has come.
+    pub bytes: u64,
+    /// It is too large, or not packed the way it says.
+    pub is_refused: bool = false,
+}
+
+/// There is so much more to work on, or less.
+pub fn underway(by: f64) -> gateway.metrics.Event { .More { name: .BodiesInflight, values: "", by } }
+
+/// The body turns out to have `bytes`.
+pub fn Size.becomes(mut s: Size, bytes: u64) -> gateway.metrics.Event {
+    let by = bytes.to_f64() - s.bytes.to_f64()
+    s.bytes = bytes
+    underway(by)
+}
+
+/// The request is over.
+pub fn Size.over(s: Size, is_answered: bool) -> Vec<gateway.metrics.Event> {
+    let result: str = if s.is_refused { "refused" } else if is_answered { "answered" } else { "canceled" }
+    [underway(-s.bytes.to_f64()), .Value { name: .Bodies, values: gateway.metrics.all_of([s.endpoint, result]), value: s.bytes.to_f64() }]
+}
+
+/// Begins to count the body of the chat in flight `f`, once.
+pub fn begin(mut r: gateway.server.Reactor, f: u64, bytes: u64) {
+    if r.flights[f].size is .Some(_) { return }
+    r.flights[f].size = .Some(Size { endpoint: gateway.chat.PATH_KEY.clone(), bytes })
+    r.counted.push(underway(bytes.to_f64()))
+}
+
+/// The same body has `bytes`, or is not read any further.
+pub fn note(mut r: gateway.server.Reactor, f: u64, bytes: u64, is_refused: bool = false) {
+    let .Some(size) = std.mem.take(mut r.flights[f].size) else { return }
+    if size.bytes != bytes { r.counted.push(size.becomes(bytes)) }
+    size.is_refused = is_refused
+    r.flights[f].size = .Some(size)
+}
+
+/// Flight `f` is over, or its client gone. Only the first word counts.
+pub fn end(mut r: gateway.server.Reactor, f: u64, is_answered: bool) {
+    let .Some(size) = std.mem.take(mut r.flights[f].size) else { return }
+    for event in move size.over(is_answered) { r.counted.push(event) }
+}

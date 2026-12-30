@@ -50,7 +50,7 @@ import {
 	apiKeyPeriodDurationUnits,
 	cdb,
 	db,
-	deleteBatchCredentialsForApiKeys,
+	deleteStoredApiKeyCredentials,
 	eq,
 	getApiKeyCurrentPeriodState,
 	isValidApiKeyPeriodDuration,
@@ -2065,7 +2065,7 @@ keysApi.openapi(bulkAction, async (c) => {
 		}
 		eligible = eligible.filter(({ apiKey }) => updatedIds.has(apiKey.id));
 		if (targetStatus !== "active") {
-			await deleteBatchCredentialsForApiKeys(
+			await deleteStoredApiKeyCredentials(
 				eligible.map((entry) => entry.apiKey.id),
 			);
 		}
@@ -2281,7 +2281,7 @@ keysApi.openapi(deleteKey, async (c) => {
 			status: "deleted",
 		})
 		.where(eq(tables.apiKey.id, id));
-	await deleteBatchCredentialsForApiKeys([id]);
+	await deleteStoredApiKeyCredentials([id]);
 
 	await logAuditEvent({
 		organizationId: projectOrgId,
@@ -2509,7 +2509,7 @@ keysApi.openapi(updateStatus, async (c) => {
 		throw await apiKeyChangedOrMissingError(id);
 	}
 	if (status !== undefined && status !== "active") {
-		await deleteBatchCredentialsForApiKeys([id]);
+		await deleteStoredApiKeyCredentials([id]);
 	}
 
 	const statusChanged = status !== undefined && apiKey.status !== status;

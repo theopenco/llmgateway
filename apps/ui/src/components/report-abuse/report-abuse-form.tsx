@@ -148,6 +148,7 @@ export function ReportAbuseForm() {
 	return (
 		<Form {...form}>
 			<form
+				method="post"
 				onSubmit={form.handleSubmit(onSubmit)}
 				className="space-y-6"
 				noValidate

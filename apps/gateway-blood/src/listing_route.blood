@@ -1,0 +1,85 @@
+/// `GET /v1/models` and what else asks which models a caller can use: reads what [[gateway.listing]] needs.
+namespace gateway.listing_route
+
+/// The filters, in the order of the schema.
+priv const FILTERS: [str; 5] = ["include_restricted", "include_deactivated", "exclude_deprecated", "no_training", "mapped"]
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let pairs = gateway.query.pairs(c.query)
+    let repeated: Vec<str> = []
+    let on: Vec<bool> = []
+    for name in FILTERS {
+        let values = gateway.query.all(pairs, name)
+        if values.len() > 1 { repeated.push(name.clone()) }
+        on.push(values.len() == 1 && values[0] == "true")
+    }
+    if !repeated.is_empty() {
+        gateway.desk.send_json(mut d, mut c, 400, complaint(repeated))
+        return
+    }
+    let wish = gateway.listing.Wish { restricted: on[0], deactivated: on[1], current: on[2], no_training: on[3], mapped: on[4] }
+    c.lines.push("vary: Authorization, x-api-key\r\n")
+    let reader = gateway.svc_account.get_models_access(mut d, mut c)?
+    let now = gateway.desk.now_ms(d)
+    let organization = if reader is .Some(found) { found.organization.id.clone() } else { "" }
+    let (discounts, carrier_discounts) = discounts_of(mut d, organization)
+    let claims = gateway.svc_account.get_effective_providers(mut d)?
+    let carriers = gateway.desk.rows_text(mut d, gateway.queries.airside_pairs())?
+    let caller: Option<gateway.listing.Caller> = if wish.restricted {
+        .None
+    } else if reader is .Some(found) {
+        .Some(caller_of(mut d, found)?)
+    } else {
+        .None
+    }
+    let page = gateway.listing.models(gateway.listing.Sources {
+        catalogue: d.catalogue,
+        caller: if caller is .Some(found) { .Some(found) } else { .None },
+        organization_id: organization,
+        claims,
+        carriers,
+        discounts,
+        carrier_discounts,
+        is_eu: d.cfg.is_eu,
+        now_ms: now,
+    }, wish)
+    let .Some(body) = page else { fail gateway.auth.Refusal { status: 500, message: "Internal server error" } }
+    gateway.desk.send_json(mut d, mut c, 200, body)
+}
+
+/// What the middleware of `@hono/zod-openapi` answers to filters that are there more than once.
+priv fn complaint(names: Vec<str>) -> std.bytes.Bytes {
+    let issues: Vec<gateway.value.Value> = []
+    for name in names {
+        issues.push(.Object([
+            gateway.value.named("expected", .Text("string")),
+            gateway.value.named("code", .Text("invalid_type")),
+            gateway.value.named("path", .List([.Text(name.clone())])),
+            gateway.value.named("message", .Text("Invalid input: expected string, received array")),
+        ]))
+    }
+    let words = gateway.zod.indented(gateway.value.to_json(.List(issues))).into_str_lossy()
+    let error: gateway.value.Value = .Object([gateway.value.named("name", .Text("ZodError")), gateway.value.named("message", .Text(words))])
+    gateway.value.to_json(.Object([gateway.value.named("success", .Bool(false)), gateway.value.named("error", error)]))
+}
+
+/// The rows `loadDiscountResolver` reads. Without all of them prices are shown without discounts.
+priv fn discounts_of(mut d: gateway.desk.Desk, organization_id: str) -> (str, str) needs { gateway.desk.Host } {
+    try {
+        let rows = gateway.desk.rows_text(mut d, gateway.queries.listed_discounts(organization_id))?
+        (rows, gateway.desk.rows_text(mut d, gateway.queries.listed_carrier_discounts(organization_id))?)
+    } catch {
+        gateway.desk.Unavailable {} => {
+            gateway.desk.tell(d, gateway.journal.error("Error loading discount resolver:").cause("the database does not answer"))
+            ("[]", "[]")
+        },
+    }
+}
+
+/// What an organization brings along: `filterAccessibleModels` reads it in this order.
+pub fn caller_of(mut d: gateway.desk.Desk, reader: gateway.svc_account.Reader) -> gateway.listing.Caller needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let claims = if gateway.svc_account.get_active_compliance_policy(reader.organization, reader.key).is_open() { gateway.compliance.Claims.none() } else { gateway.svc_account.get_effective_providers(mut d)? }
+    let keys = gateway.svc_keys.find_active_provider_keys(mut d, reader.organization.id)?
+    let customs = if gateway.listing.has_customs(reader) { gateway.desk.rows_text(mut d, gateway.queries.custom_models(reader.organization.id))? } else { "[]" }
+    gateway.listing.Caller { reader: reader.clone(), claims, keys, customs }
+}

@@ -118,6 +118,7 @@ function forwardedHeaders(c: Context<ServerTypes>): Record<string, string> {
 	const optional = [
 		"x-no-fallback",
 		"x-no-cache",
+		"x-google-interactions",
 		"x-session-id",
 		"x-session-affinity",
 		"session_id",
@@ -623,18 +624,44 @@ responses.post("/", async (c) => {
 
 	// Clients using the Responses tool registry (Codex 0.144+) declare their
 	// tools as an `additional_tools` input item instead of the top-level `tools`
-	// array. Lift them out before the input becomes chat messages.
+	// array. Every tool goes on the chat request's `tools`; the message a later
+	// item follows names the ones it adds, so providers that can add tools
+	// mid-conversation do so in place. The items stay in the stored input.
 	const additionalTools = extractAdditionalTools(inputItems);
-	inputItems = additionalTools.items;
 	const toolRegistry = additionalTools.registry;
+	const declaredToolNames = new Set(
+		(req.tools ?? []).flatMap((tool: Record<string, unknown>) =>
+			tool.type === "function" && typeof tool.name === "string"
+				? [tool.name]
+				: [],
+		),
+	);
 	if (additionalTools.tools.length > 0) {
-		req.tools = [...(req.tools ?? []), ...additionalTools.tools];
+		req.tools = [
+			...(req.tools ?? []),
+			...additionalTools.tools.filter(
+				(tool) => !declaredToolNames.has(tool.name as string),
+			),
+		];
+		// The declared function wins, so its calls come back as plain calls.
+		declaredToolNames.forEach((name) => {
+			toolRegistry.customNames.delete(name);
+			toolRegistry.namespaces.delete(name);
+		});
+	}
+	if (req.conversation) {
+		// A conversation does not store these items, so clients resend them and
+		// their position moves each turn. Up front, the prefix stays stable.
+		additionalTools.tools.forEach((tool) =>
+			declaredToolNames.add(tool.name as string),
+		);
 	}
 
 	// Convert Responses API input to chat completions messages
 	const messages = convertResponsesInputToMessages(
 		inputItems as Parameters<typeof convertResponsesInputToMessages>[0],
 		req.instructions,
+		declaredToolNames,
 	);
 
 	// Convert tools format: Responses API has name/description/parameters at top level,
@@ -905,7 +932,15 @@ responses.post("/", async (c) => {
 	// storeResponse(), not the log entry.
 	let response: Response;
 	try {
-		response = await requestChatCompletion(internalHeaders, chatRequest, logId);
+		// The client's disconnect cancels the upstream call in the chat handler.
+		response = await requestChatCompletion(
+			internalHeaders,
+			chatRequest,
+			logId,
+			{
+				signal: c.req.raw.signal,
+			},
+		);
 	} catch (error) {
 		await settleConversationTurn(null);
 		throw error;
@@ -1005,6 +1040,8 @@ responses.post("/", async (c) => {
 			// `{ error }` payload followed by [DONE]; track the event name so the
 			// failure ends this stream as response.failed, not response.completed.
 			let currentEventType: string | null = null;
+			// The client left and the chat handler stopped the provider.
+			let canceled = false;
 			let terminalSent = false;
 			const sendFailed = async (error?: ResponsesError) => {
 				terminalSent = true;
@@ -1029,10 +1066,18 @@ responses.post("/", async (c) => {
 				if (!line.startsWith("data: ")) {
 					return false;
 				}
+				if (currentEventType === "canceled") {
+					canceled = true;
+					return false;
+				}
 				const data = line.slice(6).trim();
 
 				if (data === "[DONE]") {
 					terminalSent = true;
+					// Partial output is neither stored nor appended.
+					if (canceled) {
+						return true;
+					}
 					await sendCreated();
 					// Send completion events
 					const completionEvents = createCompletionEvents(

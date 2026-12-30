@@ -24,6 +24,16 @@ export class CodedHTTPException extends HTTPException {
 	}
 }
 
+/** Stored responses exist but could not be read; the caller can retry. */
+export class StoredResponsesUnavailableError extends CodedHTTPException {
+	public constructor() {
+		super(503, {
+			message: "Stored responses are temporarily unavailable. Please retry.",
+			code: "storage_unavailable",
+		});
+	}
+}
+
 /** When to try again if `cause` is an unavailable database. */
 export function getRetryAfter(cause: unknown): string | undefined {
 	return cause instanceof DbCircuitOpenError
@@ -212,7 +222,14 @@ export function renderGatewayError(
 ) {
 	const jsonStatus = status as ContentfulStatusCode;
 	if (c.req.path.startsWith("/v1/messages")) {
-		return c.json(buildAnthropicErrorBody({ message, status }), jsonStatus);
+		return c.json(
+			buildAnthropicErrorBody({
+				message,
+				status,
+				...(code && { details: { error_code: code } }),
+			}),
+			jsonStatus,
+		);
 	}
 	return c.json(buildOpenAIErrorBody({ message, status, code }), jsonStatus);
 }

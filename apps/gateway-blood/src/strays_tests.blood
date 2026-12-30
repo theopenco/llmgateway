@@ -1,0 +1,60 @@
+// Shares the namespace of strays.blood to see the text a mapping is read from.
+namespace gateway.strays
+
+priv fn field(node: std.json.DocNode, key: str) -> str { if node.get(key) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+/// Replays what the exporter says of single regions, recorded by `golden/strays/generate.mjs`.
+test "providers are asked in regions of others as the exporter says of each region" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/strays.json")?)?
+        let root = doc.root()
+        let .Some(list) = root.get("strays") else { fail std.NotFound {} }
+        let .Some(cases) = root.get("cases") else { fail std.NotFound {} }
+        assert cases.len() >= 60
+        let strays = parse(list)
+        let wrong: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let (model, provider, place) = (field(case, "model"), field(case, "provider"), field(case, "region"))
+            let name: str = "$provider/$model:$place"
+            let .Some(node) = case.get("mapping") else { fail std.NotFound {} }
+            let .Object(wanted) = gateway.value.parse(node.raw_bytes())? else { fail std.NotFound {} }
+            let text: str = told(strays, model, provider, place) ?? "{}"
+            let said = gateway.value.parse(std.bytes.of_str(text).view_of())?
+            for one in wanted {
+                let got: str = if gateway.value.get(said, one.key) is .Some(value) { gateway.value.to_json(value).into_str_lossy() } else { "nothing" }
+                let want: str = gateway.value.to_json(one.value).into_str_lossy()
+                if got == want { continue }
+                wrong += 1
+                std.sys.Stdio.eprintln("## $name ${one.key}\nexporter $want\nBlood    $got")
+            }
+            let count: u64 = if said is .Object(fields) { fields.len() } else { 0 }
+            let is_read = if read(text, place) is .Some(mapping) { mapping.is_stray && mapping.location == .Some(place.clone()) } else { false }
+            if count == wanted.len() && is_read { continue }
+            wrong += 1
+            std.sys.Stdio.eprintln("## $name: $count fields for ${wanted.len()}, read: $is_read\n$text")
+        }
+        assert wrong == 0
+    }
+}
+
+test "every provider of the catalogue can be asked in a region of others" {
+    provide { std.sys.Host } {
+        let catalogue = gateway.catalogue.parse(std.bytes.of_str(std.sys.Fs.read_text("catalogue.json")?))?
+        let places = ["mars", "eu", "us-east-1", "singapore"]
+        let checked: u64 = 0
+        for model in catalogue.models {
+            for mapping in model.providers {
+                // Models for other endpoints take no chats, and the gateway's own are not asked themselves.
+                if catalogue.strays.lookup_str(model.id) is .None || mapping.provider_id == "llmgateway" || gateway.choose.is_retired(mapping, std.sys.Clock.wall().ns / 1_000_000) { continue }
+                for place in places {
+                    let is_known = if told(catalogue.strays, model.id, mapping.provider_id, place) is .Some(text) { read(text, place) is .Some(_) } else { false }
+                    if !is_known { std.sys.Stdio.eprintln("## ${mapping.provider_id}/${model.id}:$place") }
+                    assert is_known
+                    checked += 1
+                }
+            }
+        }
+        assert checked > 1000
+    }
+}

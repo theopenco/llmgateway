@@ -1,0 +1,73 @@
+/// Which paths ask for a video, and when one has to be looked at before it is served.
+namespace gateway.videos_read_tests
+
+test "paths and the ids in them" {
+    let known: [(str, gateway.videos_read.What, str); 5] = [
+        ("/v1/videos/abc", .State, "abc"), ("/v1/videos/logs", .State, "logs"), ("/v1/videos/a%20b/content", .Content, "a%20b"),
+        ("/v1/videos/logs/xyz/content", .LogContent, "xyz"), ("/v1/video-assets/jobs/abc/content", .AssetContent, "abc"),
+    ]
+    for (path, what, id) in known {
+        let .Some(found) = gateway.videos_read.asked(path) else {
+            assert false
+            continue
+        }
+        assert found.what == what && found.id == id
+    }
+    let others: [str; 13] = [
+        "", "/", "/v1/videos", "/v1/videos/", "/v1/videos/abc/", "/v1/videos//content", "/v1/videos/abc/other", "/v1/videos/logs/xyz", "/v1/videos/logs//content",
+        "/v1/videos/abc/def/content", "/v1/video-assets/abc/content", "/v2/videos/abc", "x/v1/videos/abc",
+    ]
+    for path in others { assert gateway.videos_read.asked(path) is .None }
+}
+
+test "settings TypeScript cannot parse screen no videos" {
+    for settings in ["", "null", "[]", "{}", "{\"videoSafety\":{\"enabled\":1}}", "{\"videoSafety\":{\"enabled\":true},\"storeVideoHashes\":\"yes\"}", "{\"imageSafety\":{\"enabled\":true}}"] {
+        let found = gateway.safety_plan.settings(.Some(settings.clone()), false)
+        assert !found.video_safety.is_on(false) && !found.store_video_hashes
+    }
+    let found = gateway.safety_plan.settings(.Some("{\"videoSafety\":{\"enabled\":true,\"enforce\":true,\"failMode\":\"closed_low_trust\"},\"storeVideoHashes\":true}"), false)
+    assert found.video_safety.is_on(false) && !found.video_safety.is_on(true) && found.video_safety.enforce && found.store_video_hashes
+}
+
+test "a decision that was kept counts, a failure only where failures let videos through" {
+    let cases: [(str, Option<gateway.videos_screen.Verdict>, Option<gateway.videos_screen.Verdict>); 5] = [
+        ("other", .None, .None), ("failed_closed", .None, .None), ("block", .Some(.Block), .Some(.Block)), ("allow", .Some(.Allow), .Some(.Allow)),
+        ("failed_open", .Some(.FailedOpen), .None),
+    ]
+    for (word, open, closed) in cases {
+        let kept = gateway.videos_screen.read(word)
+        assert gateway.videos_screen.settled(.Open, kept) == open
+        assert gateway.videos_screen.settled(.Closed, kept) == closed
+        assert gateway.videos_screen.settled(.ClosedLowTrust, kept) == closed
+    }
+}
+
+test "what the service decided is kept, not what was done about it" {
+    let cases: [(gateway.media_safety.Outcome, gateway.videos_screen.Verdict); 6] = [
+        (gateway.media_safety.Outcome { action: .Blocked, flagged: true, is_block: true }, .Block),
+        (gateway.media_safety.Outcome { action: .Logged, flagged: true, is_block: true }, .Block),
+        (gateway.media_safety.Outcome { action: .Logged, flagged: true }, .Allow),
+        (gateway.media_safety.Outcome { action: .Passed }, .Allow),
+        (gateway.media_safety.Outcome { action: .FailedOpen }, .FailedOpen),
+        (gateway.media_safety.Outcome { action: .FailedClosed }, .FailedClosed),
+    ]
+    for (outcome, verdict) in cases { assert gateway.videos_screen.verdict_of(outcome) == verdict }
+}
+
+test "one scan answers all who ask for its video" {
+    let m = gateway.videos_screen.Memory.new()
+    assert m.join("a", .Some(1))
+    assert !m.join("a", .Some(2))
+    assert !m.join("a", .None)
+    assert m.join("b", .Some(3))
+    assert m.take(1) is .None
+    assert m.settle("a", .Block) == [1, 2]
+    assert m.take(1) == .Some(.Block) && m.take(1) is .None
+    assert m.take(3) is .None
+    // Seat 2 never came for its answer. What it hears next is about the video it asks for then.
+    assert m.join("a", .Some(2))
+    assert m.take(2) is .None
+    assert m.settle("a", .Allow) == [2]
+    assert m.take(2) == .Some(.Allow)
+    assert m.settle("a", .Allow).is_empty()
+}

@@ -13,6 +13,11 @@ import {
 	type MicrophoneCaptureHandles,
 } from "@/lib/realtime-audio";
 
+import {
+	reportEmailNotVerified,
+	reportRefusalMessage,
+} from "@llmgateway/shared/unverified-accounts-client";
+
 import type {
 	RealtimeCallStatus,
 	RealtimeTranscriptEntry,
@@ -426,6 +431,7 @@ export function useGeminiRealtimeCall({
 			// with a real Gemini upstream error frame.
 			const gatewayError = asObject(message.llmgatewayError);
 			if (gatewayError) {
+				reportRefusalMessage(gatewayError.message);
 				onCallErrorRef.current?.(
 					typeof gatewayError.message === "string"
 						? gatewayError.message
@@ -593,6 +599,7 @@ export function useGeminiRealtimeCall({
 					},
 					body: JSON.stringify({ model: currentModel }),
 				});
+				await reportEmailNotVerified(response);
 				if (!response.ok) {
 					const data = (await response.json().catch(() => null)) as {
 						error?: string;

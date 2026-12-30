@@ -12,6 +12,7 @@ import {
 	isPayableOrganization,
 	listActiveDataStreams,
 	loadActiveDataStream,
+	logRefusedUrl,
 	type MarginPayout,
 	releaseTopUpReservation,
 	reserveMarginPayout,
@@ -74,7 +75,6 @@ import { recordLogPersistLag } from "@llmgateway/instrumentation";
 import { logger } from "@llmgateway/logger";
 import { hasErrorCode, isGatewayWebSearch } from "@llmgateway/models";
 import {
-	assertSafeWebhookUrl,
 	calculateFees,
 	getRemainingDailyAllowance,
 	getRemainingPremiumWeeklyAllowance,
@@ -86,6 +86,7 @@ import {
 	usedModelBaseId,
 	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
+import { botQueue } from "@llmgateway/shared/channel-bots";
 import {
 	getLogRetentionCutoff,
 	LOG_RETENTION_DAYS,
@@ -105,6 +106,8 @@ import {
 	runBatchLoopIteration,
 } from "./services/batches.js";
 import { processNextBenchmarkRun } from "./services/benchmark-runs.js";
+import { deliverBotAlerts } from "./services/channel-bot-alerts.js";
+import { consumeBotCommand, deliverBotVideo } from "./services/channel-bots.js";
 import { processChildSafetyReviewEmails } from "./services/child-safety-review-emails.js";
 import {
 	paysOutsideStripe,
@@ -163,6 +166,7 @@ import {
 import { checkProviderCostAlerts } from "./services/provider-cost-alerts.js";
 import { syncProviderKeyModels } from "./services/provider-key-model-sync.js";
 import { tearDownPendingProviderKeys } from "./services/provider-key-teardown.js";
+import { purgeDeletedProjectResponses } from "./services/responses-archive-purge.js";
 import { runRoutingBaselineBackfillStep } from "./services/routing-baseline-backfill.js";
 import {
 	cleanupExpiredSignInRecords,
@@ -224,6 +228,8 @@ const alertTable = tables.creditBalanceAlert;
 // Provider-key statuses that can still spend, so the spend fuse covers them.
 const SPEND_FUSE_STATUSES = ["active", "pending_deletion"] as const;
 const DATA_RETENTION_LOCK_KEY = "data_retention_cleanup";
+const RESPONSES_PURGE_LOCK_KEY = "responses_archive_purge";
+const RESPONSES_PURGE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const MODEL_HISTORY_RETENTION_LOCK_KEY = "model_history_retention_cleanup";
 const END_USER_SESSION_CLEANUP_LOCK_KEY = "end_user_session_cleanup";
 const API_KEY_EXPIRATION_LOCK_KEY = "api_key_expiration";
@@ -3686,6 +3692,7 @@ async function runGlobalStatsLoop() {
 async function runDataRetentionLoop() {
 	activeLoops++;
 	const interval = (process.env.NODE_ENV === "production" ? 300 : 60) * 1000; // 5 minutes in prod, 1 minute in dev
+	let nextResponsesPurgeAt = 0;
 	logger.info(
 		`Starting data retention loop (interval: ${interval / 1000} seconds)...`,
 	);
@@ -3722,6 +3729,21 @@ async function runDataRetentionLoop() {
 				} catch (error) {
 					logger.error(
 						"Error deleting expired sign-in records",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
+					// Lists the bucket once per deleted project, so once a day is enough.
+					if (
+						Date.now() >= nextResponsesPurgeAt &&
+						(await acquireLock(RESPONSES_PURGE_LOCK_KEY))
+					) {
+						await purgeDeletedProjectResponses(new Date(), isStopRequested);
+						nextResponsesPurgeAt = Date.now() + RESPONSES_PURGE_INTERVAL_MS;
+					}
+				} catch (error) {
+					logger.error(
+						"Error purging stored responses of deleted projects",
 						error instanceof Error ? error : new Error(String(error)),
 					);
 				}
@@ -3868,6 +3890,24 @@ async function disableExpiredApiKeys(): Promise<void> {
 			)
 			.returning({ id: tables.apiKey.id });
 
+		await db.delete(tables.channelBotLink).where(
+			inArray(
+				tables.channelBotLink.apiKeyId,
+				db
+					.select({ id: tables.apiKey.id })
+					.from(tables.apiKey)
+					.innerJoin(
+						tables.channelBotLink,
+						eq(tables.apiKey.id, tables.channelBotLink.apiKeyId),
+					)
+					.where(
+						or(
+							ne(tables.apiKey.status, "active"),
+							lte(tables.apiKey.expiresAt, new Date()),
+						),
+					),
+			),
+		);
 		if (expired.length > 0) {
 			logger.info(`Disabled ${expired.length} expired API key(s)`);
 		}
@@ -4128,11 +4168,7 @@ export async function processWebhookDeliveries(): Promise<void> {
 
 			const attempts = delivery.attempts + 1;
 			try {
-				// SSRF guard at delivery time: https + literal checks here, then
-				// fetchSafeUserUrl rejects private/reserved addresses when the socket
-				// connects (no DNS rebinding window) and refuses redirects.
-				assertSafeWebhookUrl(delivery.endpoint.url);
-
+				// Checks the URL now and its address when the socket connects.
 				const res = await fetchSafeUserUrl(delivery.endpoint.url, {
 					method: "POST",
 					headers: {
@@ -4164,6 +4200,10 @@ export async function processWebhookDeliveries(): Promise<void> {
 					);
 				}
 			} catch (err) {
+				logRefusedUrl(err, {
+					organizationId: delivery.endpoint.organizationId,
+					route: "webhook delivery",
+				});
 				await scheduleWebhookRetry(
 					delivery.id,
 					attempts,
@@ -4464,6 +4504,48 @@ async function runNotificationsLoop() {
 	}
 }
 
+async function runChannelBotLoop(index: number) {
+	activeLoops++;
+	const consumer = queueConsumerId(index);
+	let nextRecovery = 0;
+	try {
+		while (!isStopRequested()) {
+			try {
+				if (index === 0 && Date.now() >= nextRecovery) {
+					await recoverAbandonedClaims(botQueue);
+					nextRecovery = Date.now() + 30_000;
+				}
+				if (!(await consumeBotCommand(consumer))) {
+					await interruptibleSleep(1000);
+				}
+			} catch {
+				logger.warn("Channel bot processing failed");
+				await interruptibleSleep(5000);
+			}
+		}
+	} finally {
+		activeLoops--;
+	}
+}
+
+async function runChannelBotVideoLoop() {
+	activeLoops++;
+	try {
+		while (!isStopRequested()) {
+			try {
+				if (!(await deliverBotVideo())) {
+					await interruptibleSleep(1000);
+				}
+			} catch {
+				logger.warn("Channel bot video delivery failed");
+				await interruptibleSleep(1000);
+			}
+		}
+	} finally {
+		activeLoops--;
+	}
+}
+
 async function runModelErrorRateAlertsLoop() {
 	activeLoops++;
 	const interval = 60 * 1000;
@@ -4484,6 +4566,9 @@ async function runModelErrorRateAlertsLoop() {
 								error instanceof Error ? error : new Error(String(error)),
 							);
 						});
+						await deliverBotAlerts().catch(() =>
+							logger.warn("Airside channel alert check failed"),
+						);
 						await checkModelErrorRateAlerts();
 						await checkFailingCredentialAlerts();
 					} finally {
@@ -4905,6 +4990,11 @@ export async function startWorker() {
 	void runMarginPayoutLoop();
 	void runNotificationsLoop();
 	void runModelErrorRateAlertsLoop();
+	for (let worker = 0; worker < 4; worker++) {
+		void runChannelBotLoop(worker);
+	}
+	void runChannelBotVideoLoop();
+	void runChannelBotVideoLoop();
 	void runAirsidePayoutsLoop();
 	void runAirsidePriceSyncLoop();
 	void runDataStreamsLoop();

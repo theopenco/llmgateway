@@ -1,0 +1,293 @@
+/// Sessions as chats read and write them in the storage Redis (`ee/shared-sessions/src/store.ts` and `session.ts`): what a new
+/// one starts with, which stays the same for as long as it is pinned, and what each answer adds. The scripts are those of
+/// TypeScript byte for byte, because the two share the data.
+namespace gateway.shared_sessions
+
+priv const DAY_SECONDS: i64 = 86_400
+/// The words of other sessions must not outlive them, so this is not renewed.
+priv const PIN_SECONDS: i64 = 7_200
+
+/// A request of a coding agent in a project that shares its sessions.
+pub struct Request {
+    pub organization_id: str,
+    pub project_id: str,
+    /// Whoever made the key: the session is theirs.
+    pub owner_id: str,
+    pub key_id: str,
+    pub session_id: str,
+    pub agent: str,
+    pub settings: Settings,
+}
+
+/// What it adds to its session once it is answered.
+pub struct Record {
+    pub request: Request,
+    pub snapshot: gateway.session_text.Snapshot,
+    /// `provider/model`, with `:region` if there is one, as logged.
+    pub used_model: str,
+    pub content: str,
+    /// The tools it called, as JSON.
+    pub calls_json: Option<str>,
+    /// The answer ended by itself.
+    pub is_complete: bool,
+}
+
+priv const RECORD: str = """
+
+local function drop(projectIndex, sessionBase, memberIndexBase, contextBase, id)
+	local meta = sessionBase .. id .. ':meta'
+	local owner = redis.call('HGET', meta, 'ownerId')
+	redis.call('DEL', meta, sessionBase .. id .. ':turns', sessionBase .. id .. ':files', contextBase .. id)
+	redis.call('ZREM', projectIndex, id)
+	if owner then
+		redis.call('ZREM', memberIndexBase .. owner, id)
+	end
+end
+local ttl = tonumber(ARGV[4])
+local saved = tonumber(redis.call('HGET', KEYS[6], 'ttl'))
+if saved == 0 then
+	return 0
+end
+if saved and saved < ttl then
+	ttl = saved
+end
+local thread = redis.call('HGET', KEYS[1], 'thread')
+if thread and thread ~= ARGV[1] and ARGV[2] ~= '1' then
+	return 0
+end
+if not thread then
+	redis.call('HSET', KEYS[1], 'startedAt', ARGV[3], 'sessionId', ARGV[15], 'ownerId', ARGV[16])
+end
+redis.call('HSET', KEYS[1], 'thread', ARGV[1], 'updatedAt', ARGV[3], 'apiKeyId', ARGV[17], 'agent', ARGV[18], 'model', ARGV[19])
+if ARGV[20] ~= '' then
+	redis.call('HSET', KEYS[1], 'workspace', ARGV[20])
+end
+redis.call('HINCRBY', KEYS[1], 'requests', 1)
+if redis.call('HGET', KEYS[1], 'promptKey') ~= ARGV[6] then
+	redis.call('HSET', KEYS[1], 'promptKey', ARGV[6])
+	redis.call('HSETNX', KEYS[1], 'title', ARGV[8])
+	redis.call('HINCRBY', KEYS[1], 'turns', 1)
+	redis.call('RPUSH', KEYS[2], ARGV[7])
+end
+if ARGV[10] ~= '' and redis.call('HGET', KEYS[1], 'answerKey') ~= ARGV[9] then
+	redis.call('HSET', KEYS[1], 'answerKey', ARGV[9])
+	redis.call('RPUSH', KEYS[2], ARGV[10])
+end
+redis.call('LTRIM', KEYS[2], -tonumber(ARGV[11]), -1)
+for i = 25, #ARGV do
+	redis.call('ZADD', KEYS[3], ARGV[3], ARGV[i])
+end
+redis.call('ZREMRANGEBYRANK', KEYS[3], 0, -(tonumber(ARGV[12]) + 1))
+redis.call('ZADD', KEYS[4], ARGV[3], ARGV[5])
+redis.call('ZADD', KEYS[5], ARGV[3], ARGV[5])
+local function trim(index, max)
+	local extra = redis.call('ZCARD', index) - max
+	if extra > 0 then
+		for _, id in ipairs(redis.call('ZRANGE', index, 0, extra - 1)) do
+			drop(KEYS[4], ARGV[21], ARGV[22], ARGV[23], id)
+			redis.call('ZREM', index, id)
+		end
+	end
+end
+trim(KEYS[4], tonumber(ARGV[13]))
+trim(KEYS[5], tonumber(ARGV[14]))
+for i = 1, 3 do
+	redis.call('EXPIRE', KEYS[i], ttl)
+end
+redis.call('EXPIRE', KEYS[4], ARGV[24])
+redis.call('EXPIRE', KEYS[5], ARGV[24])
+return 1
+
+"""
+
+priv const READ_PIN: str = """
+
+local pin = redis.call('GET', KEYS[1])
+if pin then
+	local ok, stored = pcall(cjson.decode, pin)
+	if ok and type(stored) == 'table' and type(stored.q) == 'table' then
+		for _, quote in ipairs(stored.q) do
+			local id, startedAt = string.match(quote, '^(.*):(%d+)$$')
+			if not id or redis.call('HGET', ARGV[1] .. id .. ':meta', 'startedAt') ~= startedAt then
+				redis.call('DEL', KEYS[1])
+				pin = false
+				break
+			end
+		end
+	end
+end
+local policy = redis.call('HMGET', KEYS[2], 'g', 'scope', 'ttl')
+return { pin, policy[1], policy[2], policy[3] }
+
+"""
+
+priv const WRITE_PIN: str = """
+
+if (redis.call('HGET', KEYS[2], 'g') or '') ~= ARGV[1] then
+	return false
+end
+local existing = redis.call('GET', KEYS[1])
+if existing then
+	local ok, stored = pcall(cjson.decode, existing)
+	if ok and type(stored) == 'table' and stored.g == ARGV[1] and stored.s == ARGV[2] then
+		return existing
+	end
+end
+redis.call('SET', KEYS[1], ARGV[3], 'EX', ARGV[4])
+return ARGV[3]
+
+"""
+
+priv fn pin_key(project_id: str, id: str) -> str { "shared_sessions:ctx:$project_id:$id" }
+
+/// The settings saved last, which may be newer than those a request started with.
+priv fn policy_key(project_id: str) -> str { "shared_sessions:policy:$project_id" }
+
+/// `parsePin`: what is pinned, if it was made for these settings.
+priv fn pinned(reply: gateway.desk.Reply, generation: str, scope: Scope) -> Option<gateway.session_context.Context> {
+    let json = reply.text()?
+    let value = gateway.value.parse(json) catch { std.json.Bad { .. } => return .None }
+    if !gateway.value.says(value, "g", generation) || !gateway.value.says(value, "s", scope.name()) { return .None }
+    let text = gateway.value.text_at(value, "text")?
+    let .Some(.Number(count)) = gateway.value.get(value, "n") else { return .None }
+    .Some(gateway.session_context.Context { text: text.to_owned(), count })
+}
+
+/// The secret of the digests: the newest one of the gateway.
+pub fn secret_of(d: gateway.desk.Desk) -> str needs { gateway.desk.Host } {
+    let .Some(secret) = d.cfg.hash_secrets.get_view(0) else { return "" }
+    secret.to_owned()
+}
+
+/// `resolveSharedSessionContext`: what the session starts with. Made for its first request and pinned, so that every later turn
+/// sends the same words and the provider finds them in its cache.
+pub fn context_for(mut d: gateway.desk.Desk, request: Request, workspace: Option<str>) -> Option<gateway.session_context.Context>
+    needs { gateway.desk.Host }
+    fails { gateway.desk.Unavailable, gateway.regexp.Exhausted }
+{
+    let now = gateway.desk.now_ms(d).to_f64()
+    let id = gateway.session_text.session_id(secret_of(d), request.owner_id, request.session_id)
+    let keys = [pin_key(request.project_id, id), policy_key(request.project_id)]
+    let read = one(gateway.desk.storage_batch(mut d, [["eval", READ_PIN, "2", keys[0].clone(), keys[1].clone(), base_of(request.project_id)]])?)?
+    let .List(found) = read else { fail gateway.desk.Unavailable {} }
+    if found.len() < 4 { fail gateway.desk.Unavailable {} }
+    let generation = found[1].text() ?? ""
+    let scope = request.settings.scope
+    // The project has other settings by now than those the request started with.
+    if (found[3].text() ?? "") == "0" || (if found[2].text() is .Some(saved) { saved != scope.name() } else { false }) { return .None }
+    if pinned(found[0], generation, scope) is .Some(context) { return worth(context) }
+    if !is_confirmed(mut d, request.project_id, request.owner_id, request.organization_id) { return .None }
+    let keeps_ms = (request.settings.days * DAY_SECONDS * 1_000).to_f64()
+    let all = recent(mut d, request.project_id, if scope is .Member { request.owner_id } else { "" }, gateway.session_context.CANDIDATES, gateway.session_context.TURNS)?
+    let sessions = gateway.session_context.chosen(all.filter { session => session.updated_ms + keeps_ms > now }, id, workspace)
+    let context = match d.world.session_text {
+        .Some(patterns) => gateway.session_context.render(patterns, d.catalogue.mcp.agents, sessions, request.owner_id)? ?? gateway.session_context.Context {},
+        .None => gateway.session_context.Context {},
+    }
+    let ends = std.f64.INFINITY
+    let pin = std.bytes.Bytes.new()
+    pin.push_str("{\"g\":")
+    gateway.js.push_str(mut pin, generation)
+    pin.push_str(",\"s\":\"${scope.name()}\",\"q\":[")
+    for i in 0..std.num.min(sessions.len(), context.count.to_u64()) {
+        ends = std.num.min(ends, sessions[i].updated_ms + keeps_ms)
+        if i > 0 { pin.push_byte(',') }
+        pin.push_str("\"${sessions[i].id}:")
+        gateway.js.push_number(mut pin, sessions[i].started_ms)
+        pin.push_byte('"')
+    }
+    pin.push_str("],\"text\":")
+    gateway.js.push_str(mut pin, context.text)
+    pin.push_str(",\"n\":")
+    gateway.js.push_number(mut pin, context.count)
+    pin.push_byte('}')
+    gateway.value.settle(mut pin, 0)
+    // Never longer than a session it quotes is kept.
+    let left = ((ends - now) / 1000.0).floor()
+    let seconds: i64 = if left >= PIN_SECONDS.to_f64() { PIN_SECONDS } else if left < 1.0 { 1 } else { left.to_i64() }
+    let written = one(gateway.desk.storage_batch(mut d, [
+        ["eval", WRITE_PIN, "2", keys[0].clone(), keys[1].clone(), generation.clone(), scope.name(), pin.into_str_lossy(), "$seconds"],
+    ])?)?
+    worth(pinned(written, generation, scope)?)
+}
+
+/// An empty one is a good pin: there was nothing to share when the session began.
+priv fn worth(context: gateway.session_context.Context) -> Option<gateway.session_context.Context> { if context.text.is_empty() { .None } else { .Some(context.clone()) } }
+
+priv fn one(move replies: Vec<gateway.desk.Reply>) -> gateway.desk.Reply fails { gateway.desk.Unavailable } {
+    let .Some(reply) = replies.get_view(0) else { fail gateway.desk.Unavailable {} }
+    whole(reply.to_owned())?
+}
+
+/// `loggedModelId`.
+priv fn model_in(used: str) -> str {
+    let from = (used.find("/") ?? std.u64.MAX).wrapping_add(1)
+    let to = used.find_from(":", from) ?? used.len()
+    let name: view str = used[from..to]
+    name.to_owned()
+}
+
+/// `captureSharedSessionTurn`: stores what a served request adds to its session.
+pub fn record(mut d: gateway.desk.Desk, given: Record) needs { gateway.desk.Host } {
+    let command = record_command(d, given) catch { gateway.regexp.Exhausted {} => {
+        gateway.desk.tell(d, gateway.journal.error("Failed to record shared session turn").cause("an expression takes too long").text("projectId", given.request.project_id))
+        return
+    } }
+    if command.is_empty() { return }
+    let replies: Option<Vec<gateway.desk.Reply>> = try gateway.desk.storage_batch(mut d, [command])
+    let is_lost = if replies is .Some(list) { list.any { reply => reply is .Error(_) } } else { true }
+    if is_lost { gateway.desk.tell(d, gateway.journal.error("Failed to record shared session turn").cause(gateway.desk.REDIS_AWAY).text("projectId", given.request.project_id)) }
+}
+
+priv fn stored(units: [u16]) -> str { gateway.halves.joined(gateway.regexp.text_of(units)) }
+
+priv fn turn_json(kind: str, text: [u16], now: i64) -> str {
+    let entry = gateway.value.Value.Object([
+        gateway.value.named("k", .Text(kind.clone())), gateway.value.named("t", .Text(gateway.regexp.text_of(text))), gateway.value.named("at", .Number(now.to_f64())),
+    ])
+    gateway.value.to_json(entry).into_str_lossy()
+}
+
+priv fn record_command(d: gateway.desk.Desk, given: Record) -> Vec<str> needs { gateway.desk.Host } fails { gateway.regexp.Exhausted } {
+    let .Some(patterns) = d.world.session_text else { return [] }
+    let .Some(rules) = d.world.guard else { return [] }
+    let request = given.request
+    let project = request.project_id
+    let now = gateway.desk.now_ms(d)
+    let secret = secret_of(d)
+    let id = gateway.session_text.session_id(secret, request.owner_id, request.session_id)
+    let m = gateway.regexp.Machine.new()
+    let calls: gateway.value.Value = if given.calls_json is .Some(json) { gateway.value.parse_again(json) ?? .Null } else { .Null }
+    let has_calls = if calls is .List(list) { list.any { call => gateway.value.is_truthy(call) } } else { false }
+    let files = gateway.session_text.touched(patterns, calls)?
+    let prompt = gateway.session_text.shortened(gateway.session_text.without_secrets(patterns, rules, gateway.regexp.units(given.snapshot.latest_prompt), mut m)?, gateway.session_text.MOST_PROMPT)
+    let opening = gateway.session_text.without_secrets(patterns, rules, gateway.regexp.units(given.snapshot.first_prompt), mut m)?
+    let title = gateway.session_text.shortened(gateway.session_text.on_one_line(patterns, opening, mut m)?, gateway.session_text.MOST_TITLE)
+    let answer: Vec<u16> = []
+    if given.is_complete && !has_calls {
+        let said: str = gateway.safety_text.trim(given.content).to_owned()
+        let kept = gateway.session_text.without_secrets(patterns, rules, gateway.regexp.units(said), mut m)?
+        answer = gateway.session_text.shortened_inside(kept, gateway.session_text.MOST_ANSWER)
+    }
+    let answer_text = gateway.regexp.text_of(answer)
+    let base = base_of(project)
+    let command: Vec<str> = [
+        "eval", RECORD, "6", "$base$id:meta", "$base$id:turns", "$base$id:files", "shared_sessions:idx:p:$project", "shared_sessions:idx:m:$project:${request.owner_id}",
+        policy_key(project), given.snapshot.thread_key.clone(), if given.snapshot.has_more { "1" } else { "0" }, "$now", "${request.settings.days * DAY_SECONDS}", id,
+        given.snapshot.prompt_key.clone(), turn_json("p", prompt, now), stored(title),
+        if answer.is_empty() { "" } else { gateway.session_text.digest(secret, ["answer", given.snapshot.prompt_key.clone(), answer_text]) },
+        if answer.is_empty() { "" } else { turn_json("a", answer, now) }, "$MOST_TURNS", "$MOST_SESSION_FILES", "$MOST_PROJECT_SESSIONS", "$MOST_MEMBER_SESSIONS",
+        gateway.halves.joined(gateway.halves.first_units(request.session_id, MOST_SHOWN_ID)), request.owner_id.clone(), request.key_id.clone(), request.agent.clone(),
+        model_in(given.used_model), gateway.halves.joined(given.snapshot.workspace.clone() ?? ""), base, "shared_sessions:idx:m:$project:", pin_key(project, ""), "$POLICY_SECONDS",
+    ]
+    for file in files { command.push(gateway.halves.joined(file)) }
+    command
+}
+
+priv const MOST_SESSION_FILES: u64 = 40
+priv const MOST_PROJECT_SESSIONS: u64 = 1_000
+priv const MOST_MEMBER_SESSIONS: u64 = 200
+/// How much of the id an agent sent is kept to show it. The digest is of all of it.
+priv const MOST_SHOWN_ID: u64 = 256
+/// Longer than any session, so that the indexes always list all that is stored.
+priv const POLICY_SECONDS: i64 = 2_678_400

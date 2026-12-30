@@ -1366,6 +1366,7 @@ mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 			}
 
 			if (hasUserMessageTrigger(chatMessages, "TRIGGER_STALLED_STREAM")) {
+				notifyMockCheckpoint("TRIGGER_STALLED_STREAM");
 				await delay(4000);
 				return;
 			}
@@ -4140,7 +4141,7 @@ mockOpenAIServer.post("/model/:model/converse", async (c) => {
 	if (userMessage.includes("TRIGGER_BEDROCK_HEADER_ERROR")) {
 		c.header(
 			"x-amzn-errormessage",
-			"The provided model identifier is invalid for this account.",
+			"The text field in the ContentBlock object is blank.",
 		);
 		c.header("x-amzn-errortype", "ValidationException");
 		c.status(400);
@@ -4170,7 +4171,7 @@ mockOpenAIServer.post("/model/:model/converse-stream", async (c) => {
 	if (userMessage.includes("TRIGGER_BEDROCK_HEADER_ERROR")) {
 		c.header(
 			"x-amzn-errormessage",
-			"The provided model identifier is invalid for this account.",
+			"The text field in the ContentBlock object is blank.",
 		);
 		c.header("x-amzn-errortype", "ValidationException");
 		c.status(400);

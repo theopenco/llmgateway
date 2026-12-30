@@ -23,6 +23,7 @@ import {
 	useImageHistory,
 	useSaveImageHistory,
 } from "@/hooks/usePlaygroundHistory";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import {
 	useStudioSelection,
 	replaceStudioItem,
@@ -35,6 +36,7 @@ import {
 	isInsufficientCreditsError,
 	organizationCreditErrorMessage,
 } from "@/lib/credit-error";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { toGeneratedImage } from "@/lib/image-download";
 import {
 	getModelImageConfig,
@@ -62,6 +64,7 @@ import { studioRate } from "@/lib/studio-rate";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportRefusalMessage } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { AspectRatio, GalleryImage, GalleryItem } from "@/lib/image-gen";
@@ -99,6 +102,7 @@ export default function ImagePageClient({
 	initialServiceTierPreference,
 }: ImagePageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 
 	const posthog = usePostHog();
 	const config = useAppConfig();
@@ -366,6 +370,19 @@ export default function ImagePageClient({
 	// Ensure playground key
 
 	const generationIdRef = useRef(0);
+	const formSelection = [
+		selectedProject?.id,
+		imageFormat,
+		...selectedModels,
+	].join();
+	/** The media as shown, which a late refusal must not mix with older ones. */
+	const mediaRef = useRef({ selection: formSelection, empty: true });
+	useEffect(() => {
+		mediaRef.current = {
+			selection: formSelection,
+			empty: inputImages.length === 0,
+		};
+	}, [formSelection, inputImages]);
 	const ensuredProjectRef = useRef<string | null>(null);
 	useEffect(() => {
 		if (!isAuthenticated || !selectedProject) {
@@ -381,10 +398,8 @@ export default function ImagePageClient({
 				return;
 			}
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
+				const response = await requestEnsuredKey(projectId, {
+					background: true,
 				});
 				if (response.ok && selectedProject.id === projectId) {
 					ensuredProjectRef.current = projectId;
@@ -627,6 +642,7 @@ export default function ImagePageClient({
 			};
 
 			const generationId = ++generationIdRef.current;
+			let refused = false;
 			const models = await Promise.all(
 				modelsToGenerate.map(async (modelId, slot) => {
 					const result = { ...placeholderItem.models[slot], isLoading: false };
@@ -680,6 +696,7 @@ export default function ImagePageClient({
 							generatedImages = await readImageGenerationResponse(response);
 						} catch (error) {
 							if (error instanceof ImageGenerationError) {
+								refused = reportRefusalMessage(error.message) || refused;
 								throw new Error(
 									isChatPlanContext &&
 										isInsufficientCreditsError(error.status, error.message)
@@ -706,7 +723,7 @@ export default function ImagePageClient({
 								? error.message
 								: "Image generation failed";
 						if (generationIdRef.current === generationId) {
-							toast.error(result.error);
+							toast.error(refusalText(result.error));
 						}
 					}
 					setActiveItems((current) =>
@@ -729,6 +746,10 @@ export default function ImagePageClient({
 				setIsGenerating(false);
 				if (!delivered) {
 					setPrompt((current) => current || currentPrompt);
+					const media = mediaRef.current;
+					if (refused && media.empty && media.selection === formSelection) {
+						setInputImages(inputImages);
+					}
 				}
 			}
 			if (!delivered) {
@@ -800,6 +821,8 @@ export default function ImagePageClient({
 			selectedOrganization?.id,
 			selectedOrganization?.role,
 			selectedProject?.id,
+			formSelection,
+			refusalText,
 			isChatPlanContext,
 			chatPlanSubscribed,
 		],

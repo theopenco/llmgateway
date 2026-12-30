@@ -6,6 +6,7 @@ import { HTTPException } from "hono/http-exception";
 import { FileExtractError } from "@/lib/file-extract-error.js";
 import { extractFileText } from "@/lib/file-extract.js";
 import { chunkText, cosineSimilarity, embedTexts } from "@/lib/rag.js";
+import { getActiveUserOrganizationIds } from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
 import { buildOrgHistoryFilter } from "@/utils/org-history-filter.js";
 import {
@@ -338,6 +339,15 @@ chatProjects.openapi(createProject, async (c) => {
 	}
 
 	const body = c.req.valid("json");
+
+	if (
+		body.organizationId &&
+		!(await getActiveUserOrganizationIds(user.id)).includes(body.organizationId)
+	) {
+		throw new HTTPException(403, {
+			message: "You do not have access to this organization",
+		});
+	}
 
 	const [created] = await db
 		.insert(tables.chatProject)

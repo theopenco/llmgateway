@@ -1,0 +1,33 @@
+/// A program for golden/pictures/live.mjs, which hashes the same files in TypeScript and compares: it takes one path a line
+/// and answers hash, quality and milliseconds. The gateway does not contain it.
+namespace gateway.pixels_probe
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.sys.Host } {
+        try {
+            run()?
+            0
+        } catch {
+            std.sys.IoError { .. } => 1,
+            std.Malformed { .. } => 1,
+        }
+    }
+}
+
+priv fn run() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    // The first line is the file with the profile for CMYK, as the catalogue has it.
+    let inks: Option<str> = .None
+    for path in std.sys.Stdio.read_all_bytes(std.u32.MAX.to_u64())?.to_str()?.lines() {
+        let .Some(profile) = inks else {
+            inks = .Some(std.sys.Fs.read_text(path)?)
+            continue
+        }
+        let bytes = std.sys.Fs.read(path)?
+        let began = std.sys.Clock.now()
+        let said = try {
+            let found = gateway.pixels.hash(bytes, profile)?
+            "${found.hash} ${found.quality}"
+        } catch { gateway.pixels.NotReadable {} => "unreadable 0" }
+        std.sys.Stdio.write_out("$said ${(std.sys.Clock.now() - began) / 1_000_000}\n")?
+    }
+}

@@ -1,0 +1,192 @@
+namespace gateway.desk
+
+/// What an endpoint hears of a request the internal classifier judges with `answer`: what its client is told, whether the
+/// request is cleared, and how many cases are left.
+priv fn judged_with(answer: str, enforces: bool) -> (str, bool, u64) needs { Host, std.os.Libc, std.tasks.Tasks, Shelter } {
+    let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+    let .Ok(listener) = opened else { return ("cannot listen", false, 0) }
+    let cfg = settings()
+    cfg.filter.internal_url = .Some("http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}/")
+    let shared: std.sync.Shared<World> = std.sync.Shared.new<World>(World.new(cfg, gateway.video_source.settings { _ => .None }, gateway.catalogue.Catalogue.of([], [], []), gateway.route.Table {}, ONE_EACH, -1))
+    let found = std.sync.Shared.with(shared) { w =>
+        scope {
+            let asked = fork { answer_once(listener, "HTTP/1.1 200 OK\r\nContent-Length: ${answer.len()}\r\n\r\n$answer") }
+            let sitting = fork { occupy(shared, .Seat(1)) }
+            let said = ask_filter(w, enforces)
+            let _ = asked.join_ok()
+            w.finish()
+            sitting.join_ok()
+            (said.0, said.1, w.state.cases.with { mut cases => cases.len() })
+        }
+    }
+    std.sync.Shared.release_with(move shared) { move w => w.close() }
+    std.sys.Net.close_quiet(move listener)
+    found
+}
+
+priv fn ask_filter(w: World, enforces: bool) -> (str, bool) needs { Host } {
+    let .Some(d) = Desk.open(w, 0) else { return ("no desk", false) }
+    let sent = "POST / HTTP/1.1\r\nHost: a\r\n\r\n"
+    let .Whole { head, .. } = gateway.heads.read(sent) else { return ("no head", false) }
+    let c = Call { method: "POST", path: "/", query: "", headers: [], trace_id: "", started_ms: 0, lines: "", head }
+    let judged = gateway.svc_safety.start(mut d, c, gateway.safety_plan.Settings {
+        providers: ["p"],
+        enforce: enforces,
+        classifier: .Internal,
+        review: gateway.safety_plan.Review { enabled: false, auto_suspend: false },
+        low_trust: gateway.safety_plan.LowTrust { enabled: false },
+    }, gateway.svc_safety.Inquiry {
+        organization: gateway.account.Organization { id: "org", content_filter_tier_override: .Some(0) },
+        key: gateway.account.Key { id: "key", project_id: "project" },
+        organization_id: "org",
+        provider: "p",
+        messages: .List([.Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .Text("hello"))])]),
+        request_id: "request",
+        endpoint: "embeddings",
+        model: "m",
+    })
+    let is_cleared = gateway.svc_safety.is_cleared(judged)
+    clean_up(mut d)
+    (if judged.message is .Some(text) { "blocked: ${!text.is_empty()}" } else { "goes on" }, is_cleared)
+}
+
+test "an endpoint waits for a verdict that can block, and for no other" {
+    provide { Host, std.os.Libc, std.tasks.PoolTasks, Shelter.Direct } {
+        assert judged_with("{\"block\":true,\"score\":0.97,\"reasons\":[\"minor_content\"],\"tags\":[\"csam\"]}", true) == ("blocked: true", false, 0)
+        assert judged_with("{\"block\":false,\"tags\":[]}", true) == ("goes on", true, 0)
+        assert judged_with("nonsense", true) == ("goes on", false, 0)
+        // Nothing is known of it yet when it goes on.
+        assert judged_with("{\"block\":true,\"tags\":[\"csam\"]}", false) == ("goes on", false, 0)
+    }
+}
+
+/// A task that is over at once, because its time is up.
+priv fn late_call() -> gateway.tasks.Task {
+    .Classify { url: "http://127.0.0.1:1/", prompt: "", trace: gateway.trace.Trace { id: "", is_sampled: false }, until_ns: 0 }
+}
+
+priv fn late_calls(n: u64) -> Vec<gateway.tasks.Task> {
+    let list: Vec<gateway.tasks.Task> = []
+    for _i in 0..n { list.push(late_call()) }
+    list
+}
+
+priv fn count_late(answers: Vec<gateway.tasks.Answer>) -> u64 { answers.filter({ answer => answer is .Classified(.TimedOut) }).len() }
+
+test "a thread does all of its tasks itself when no other is free" {
+    provide { Host } {
+        let w = world(Threads { requests: 1, errands: 1, later: 1 })
+        let done = do_alone(w) ?? 0
+        let left = w.common.with { mut c => c.batches.len() }
+        w.close()
+        assert done == 20
+        assert left == 0
+    }
+}
+
+priv fn do_alone(w: World) -> u64 needs { Host } fails { Left } {
+    let .Some(d) = Desk.open(w, 0) else { return 0 }
+    count_late(all_of(mut d, late_calls(20))?)
+}
+
+test "a request that ends inside a task of its own does not call off the next one on its thread" {
+    provide { Host } {
+        let w = world(Threads { requests: 1, errands: 1, later: 1 })
+        let is_left = is_unwanted_after_leaving(w)
+        let left = w.common.with { mut c => c.batches.len() }
+        w.close()
+        assert !is_left
+        assert left == 0
+    }
+}
+
+priv fn is_unwanted_after_leaving(w: World) -> bool needs { Host } {
+    let .Some(d) = Desk.open(w, 0) else { return true }
+    let batch = hand_out(mut d, late_calls(2))
+    let _ = look_at(w, d.seat, batch, 0, true)
+    clean_up(mut d)
+    is_unwanted(d)
+}
+
+test "threads share the tasks of others, and nothing is left behind" {
+    provide { Host, std.os.Libc, std.tasks.PoolTasks, Shelter.Direct } {
+        let shared: std.sync.Shared<World> = std.sync.Shared.new<World>(world(Threads { requests: 1, errands: 2, later: 1 }))
+        let (done, left) = std.sync.Shared.with(shared) { w =>
+            scope {
+                let first = fork { occupy(shared, .Seat(1)) }
+                let second = fork { occupy(shared, .Seat(2)) }
+                let done: u64 = 0
+                for _i in 0..50 { done += do_alone(w) ?? 0 }
+                w.finish()
+                first.join_ok()
+                second.join_ok()
+                (done, w.common.with { mut c => c.batches.len() })
+            }
+        }
+        std.sync.Shared.release_with(move shared) { move w => w.close() }
+        assert done == 1000
+        assert left == 0
+    }
+}
+
+test "a chain of models is counted once, unless that failed" {
+    let cases = gateway.safety_cases.Cases.new()
+    assert cases.count_chain("a", 1_000, 500)
+    assert !cases.count_chain("a", 1_400, 500)
+    assert cases.count_chain("b", 1_400, 500)
+    cases.uncount_chain("a")
+    assert cases.count_chain("a", 1_450, 500)
+    // Nothing is kept for longer than a chain can last.
+    assert cases.count_chain("b", 1_900, i64.MAX)
+    assert !cases.count_chain("b", 9_000_000, 500)
+}
+
+test "rows wait for the verdict, and the last of both sides clears the table" {
+    let cases = gateway.safety_cases.Cases.new()
+    let number = gateway.safety_cases.Number { from: 1, n: 7 }
+    let row = gateway.safety_cases.Row { json: std.bytes.Bytes.new(), retains: true }
+    let notes = gateway.safety_cases.Notes { is_filtered: true, evaluation: .Some("{}") }
+    let filter = gateway.safety_cases.Parts { filter: true }
+    // The row first.
+    assert cases.leave(number, row.clone()) is .None
+    assert cases.begin(number, 3)
+    assert cases.settle(number, notes).len() == 1
+    assert cases.leave(number, row.clone()) is .Some(known) && known.is_filtered
+    cases.close(number, filter)
+    assert cases.len() == 0
+    // The request is over before anybody has begun.
+    cases.close(number, filter)
+    assert cases.begin(number, 3)
+    assert cases.settle(number, notes).is_empty()
+    assert cases.len() == 0
+    // Its client leaves while it waits for the verdict.
+    assert cases.begin(number, 3)
+    assert cases.drop(number, filter) == .Some(3)
+    assert cases.settle(number, notes).is_empty()
+    assert cases.len() == 0
+    assert cases.drop(number, filter) is .None
+    assert !cases.begin(number, 3)
+    let _ = cases.settle(number, notes)
+    assert cases.len() == 0
+}
+
+test "a row waits for the filter and for both scans of pictures" {
+    let cases = gateway.safety_cases.Cases.new()
+    let number = gateway.safety_cases.Number { from: 1, n: 8 }
+    let all = gateway.safety_cases.Parts { filter: true, pictures: true, drawn: true }
+    let row = gateway.safety_cases.Row { json: std.bytes.Bytes.new(), retains: true, awaits: all }
+    let early = gateway.safety_cases.Row { json: std.bytes.Bytes.new(), retains: true, awaits: gateway.safety_cases.Parts { pictures: true } }
+    assert cases.leave(number, row.clone()) is .None && cases.leave(number, early.clone()) is .None
+    assert !cases.are_cleared(number)
+    let first = cases.see(number, false, gateway.safety_cases.Seen { hides: true })
+    assert first.len() == 1 && first[0].1.hides_pictures && !first[0].1.is_filtered
+    assert !cases.are_cleared(number)
+    assert cases.settle(number, gateway.safety_cases.Notes { is_filtered: true }).is_empty()
+    cases.close(number, all)
+    assert cases.len() == 1
+    let last = cases.see(number, true, gateway.safety_cases.Seen { is_passed: true })
+    assert last.len() == 1 && last[0].1.hides_pictures && last[0].1.is_filtered && !last[0].1.hides_drawn
+    assert cases.len() == 0
+    let _ = cases.see(number, false, gateway.safety_cases.Seen { is_passed: true })
+    assert cases.are_cleared(number)
+}

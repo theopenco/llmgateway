@@ -1,0 +1,76 @@
+/// Threads for requests and for errands. A few of each exist from the start. When something comes and nobody of the kind is
+/// free, one more thread is started for good, up to as many as the settings allow, so an idle gateway stays small.
+namespace gateway.desk
+
+/// How many of each kind there are at the start.
+priv const FIRST: u64 = 16
+
+/// All threads of a kind.
+pub struct Crew {
+    /// The seat of the first of them, and how many there may be.
+    first_seat: u64,
+    most: u64,
+    /// Those that wait for work, less the work nobody has taken yet.
+    free: std.sync.Atomic<i64>,
+    /// How many have their thread, or get it in a moment.
+    count: std.sync.Atomic<u64>,
+}
+
+pub fn Crew.new(first_seat: u64, most: u64) -> Crew {
+    Crew { first_seat, most, free: std.sync.Atomic.new<i64>(0), count: std.sync.Atomic.new<u64>(std.num.min(FIRST, most)) }
+}
+
+/// The seats taken at the start.
+pub fn Crew.seats(c: Crew) -> Vec<u64> {
+    let seats: Vec<u64> = []
+    for i in 0..c.count.load(.Acquire) { seats.push(c.first_seat + i) }
+    seats
+}
+
+/// One of them waits for the next piece of work.
+pub fn Crew.wait(c: Crew) { let _ = c.free.fetch_add(1, .AcqRel) }
+
+/// Asks for one more thread when nobody is free for what is about to come.
+priv fn World.call(w: World, crew: Crew) {
+    if crew.free.fetch_sub(1, .AcqRel) > 0 { return }
+    let n = crew.count.fetch_add(1, .AcqRel)
+    if n < crew.most { let _ = w.wanted.send(crew.first_seat + n) } else { let _ = crew.count.fetch_sub(1, .AcqRel) }
+}
+
+/// Gives one of the threads for requests a client.
+pub fn World.receive(w: World, move visit: Visit) {
+    w.call(w.hosts)
+    let _ = w.visits.send(move visit)
+}
+
+/// Gives one of the threads for errands something to do.
+pub fn World.give(w: World, move errand: gateway.errands.Errand) {
+    w.call(w.runners)
+    let _ = w.errands.send(std.Box.new(errand))
+}
+
+/// Starts the threads that are asked for, until the process ends. When the system has none left, those that are there do the
+/// work, and it is tried again.
+pub fn recruit(world: std.sync.Shared<World>, is_guarded: bool) needs { Host } {
+    let has_said = false
+    loop {
+        let wanted: Option<u64> = std.sync.Shared.with(world) { w => (try w.wanted.recv()).ok() }
+        let .Some(seat) = wanted else { return }
+        std.sync.Shared.with(world) { w =>
+            let _ = w.seated.fetch_add(1, .AcqRel)
+            let _ = w.alive.fetch_add(1, .AcqRel)
+        }
+        while !start_one(world, .Seat(seat), is_guarded) {
+            if !has_said {
+                has_said = true
+                std.sync.Shared.with(world) { w => gateway.journal.write(w.cfg.journal, gateway.journal.warn("The system gives this process no more threads").count("threads", w.alive.load(.Acquire))) }
+            }
+            let is_late = std.sync.Shared.with(world) { w => w.is_closing() }
+            if is_late {
+                std.sync.Shared.with(world) { w => w.part_with(.Seat(seat)) }
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+}

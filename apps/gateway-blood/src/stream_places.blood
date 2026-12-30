@@ -1,0 +1,36 @@
+/// Finds the calls of a stream by what they are called, and choices something was noted of.
+namespace gateway.stream
+
+/// Where calls are: by their ids the first of its name, by their indexes the last.
+priv struct Calls {
+    ids: gateway.places.Places = gateway.places.Places {},
+    indexes: gateway.places.Places = gateway.places.Places {},
+    known: u64 = 0,
+}
+
+/// What an index is known by, if it can be the same as another.
+priv fn name_of(index: Index) -> Option<str> {
+    match index {
+        .At(place) => if place.is_nan() { .None } else { .Some(gateway.places.of_number(place)) },
+        .Null => .Some("null"),
+        .Absent => .None,
+    }
+}
+
+/// The call a piece belongs to. A provider may use an index again, so the latest call wins.
+priv fn place_of_call(mut s: Stream, id: str, index: Index, name: str) -> Option<u64> {
+    if id.is_empty() && index == .Absent { return if name.is_empty() && !s.calls.is_empty() { .Some(s.calls.len() - 1) } else { .None } }
+    for at in s.places.known..s.calls.len() {
+        let called = std.text.from_utf8_lossy(s.calls[at].id)
+        if !called.is_empty() && s.places.ids.find(called) is .None { s.places.ids.put(called, at) }
+        if name_of(s.calls[at].index) is .Some(place) { s.places.indexes.put(place, at) }
+    }
+    s.places.known = s.calls.len()
+    if !id.is_empty() { return s.places.ids.find(id) }
+    if name_of(index) is .Some(place) { s.places.indexes.find(place) } else { .None }
+}
+
+/// Notes `index` among `choices`. One that is an object is not even the same as its like, so there is no use in keeping it.
+priv fn note_choice(mut choices: gateway.places.Places, index: f64) { if !index.is_nan() { let _ = choices.adds(gateway.places.of_number(index)) } }
+
+priv fn is_noted(choices: gateway.places.Places, index: f64) -> bool { !index.is_nan() && choices.find(gateway.places.of_number(index)).is_some() }

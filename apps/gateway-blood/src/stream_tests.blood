@@ -1,0 +1,363 @@
+/// Golden cases recorded from the TypeScript gateway by `golden/transform/generate.mjs`.
+namespace gateway.stream_tests
+
+const GOLDEN: str = "testdata/transform-streams.json"
+
+/// The clock TypeScript used for the event ids it made up itself: the digits after `chatcmpl-` in
+/// the last event that has them.
+priv fn clock_of(client: str) -> i64 {
+    let bytes: [u8] = client
+    let .Some(at) = std.bytes.rfind(bytes, b"\"chatcmpl-1798") else { return 0 }
+    std.num.parse_i64(client[(at + 10)..(at + 23)]) ?? 0
+}
+
+/// Blood stamps every made-up id of a stream with the same time; TypeScript's may differ by a
+/// millisecond, so the comparison replaces them all by the last one.
+priv fn with_one_clock(client: str, now_ms: i64) -> str {
+    let parts = client.split("\"chatcmpl-1798")
+    let out: str = parts[0].clone()
+    for i in 1..parts.len() {
+        let tail: view str = parts[i][9..]
+        out.push("\"chatcmpl-$now_ms$tail")
+    }
+    out
+}
+
+priv struct Run {
+    client: std.bytes.Bytes,
+    last: gateway.stream.Progress,
+    saw_first: bool,
+    stream: gateway.stream.Stream,
+}
+
+/// Feeds `upstream` in the given pieces and stops at the first answer that is not "read on".
+priv fn run(upstream: [u8], cuts: [u64], estimate: u64, now_ms: i64) -> Run {
+    let out = std.bytes.Bytes.new()
+    let s = gateway.stream.Stream.new("openai/gpt-4o-mini", estimate)
+    s.now_ms = now_ms
+    let last: gateway.stream.Progress = .More
+    let saw_first = false
+    let from: u64 = 0
+    for i in 0..(cuts.len() + 1) {
+        let to = if i < cuts.len() { cuts[i] } else { upstream.len() }
+        last = gateway.stream.feed(mut s, upstream[from..to], mut out)
+        if last is .FirstToken { saw_first = true }
+        from = to
+        if !(last is .More | .FirstToken) { break }
+    }
+    if last is .More | .FirstToken { last = gateway.stream.end(mut s, mut out) }
+    Run { client: move out, last, saw_first, stream: move s }
+}
+
+priv fn stream_case(cases: std.json.DocNode, name: str) -> std.json.DocNode from { cases } fails { std.NotFound } {
+    let items = cases.elems()
+    while items.next(cases) is .Some(item) {
+        if gateway.completion_tests.text(item, "name") == name { return item }
+    }
+    fail std.NotFound {}
+}
+
+priv fn finished(mut ran: Run, log: std.json.DocNode, now_ms: i64) {
+    let meta = gateway.completion_tests.meta_of(log, "")
+    gateway.stream.finish(mut ran.stream, meta, gateway.completion_tests.costs_of(log), now_ms, mut ran.client)
+}
+
+priv fn check_case(item: std.json.DocNode, cuts: [u64], estimate: u64) needs { std.test.Asserts } fails { std.NotFound } {
+    let name = gateway.completion_tests.text(item, "name")
+    let .Some(log) = item.get("log") else { fail std.NotFound {} }
+    let want = gateway.completion_tests.text(item, "client")
+    let now_ms = clock_of(want)
+    let ran = run(gateway.completion_tests.text(item, "upstream"), cuts, estimate, now_ms)
+    gateway.completion_tests.check_same("$name: progress", "${ran.last}", "Progress.Done")
+    finished(mut ran, log, now_ms)
+    gateway.completion_tests.check_same(name, ran.client, with_one_clock(want, now_ms))
+    let s = ran.stream
+    std.test.assert_eq("$name: prompt", s.usage.prompt_tokens, gateway.completion_tests.tokens(log, "promptTokens"))
+    std.test.assert_eq("$name: completion", s.usage.completion_tokens, gateway.completion_tests.tokens(log, "completionTokens"))
+    std.test.assert_eq("$name: total", s.usage.total_tokens, gateway.completion_tests.tokens(log, "totalTokens"))
+    std.test.assert_eq("$name: reasoning", s.usage.reasoning_tokens, gateway.completion_tests.tokens(log, "reasoningTokens"))
+    std.test.assert_eq("$name: cached", s.usage.cached_tokens, gateway.completion_tests.tokens(log, "cachedTokens"))
+    std.test.assert_eq("$name: finish", s.finish_reason, gateway.completion_tests.optional_text(log, "finishReason"))
+    gateway.completion_tests.check_same("$name: unified", gateway.stream.judge(s, 200, "p", "m", now_ms, true).unified, gateway.completion_tests.text(log, "unifiedFinishReason"))
+    gateway.completion_tests.check_same("$name: content", gateway.stream.logged_content(s), gateway.completion_tests.text(log, "content"))
+    std.test.assert_eq("$name: size", Option.Some(gateway.stream.response_size(s).to_f64()), gateway.completion_tests.number(log, "responseSize"))
+}
+
+test "client streams match TypeScript byte for byte" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let .Some(cases) = root.get("streams") else { fail std.NotFound {} }
+        assert cases.len() >= 55
+        let estimate = gateway.completion.count(root, "promptTokensEstimate")? ?? 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) { check_case(item, [], estimate)? }
+    }
+}
+
+test "the split points of a stream do not change it" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let .Some(cases) = root.get("streams") else { fail std.NotFound {} }
+        let estimate = gateway.completion.count(root, "promptTokensEstimate")? ?? 0
+        for name in ["unicode", "crlf", "comments", "bom", "obfuscation", "multi line", "pretty printed", "no done or newline"] {
+            let item = stream_case(cases, name)?
+            let size = gateway.completion_tests.text(item, "upstream").len()
+            for cut in 0..size { check_case(item, [cut], estimate)? }
+        }
+    }
+}
+
+test "one byte at a time gives the same stream" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let .Some(cases) = root.get("streams") else { fail std.NotFound {} }
+        let estimate = gateway.completion.count(root, "promptTokensEstimate")? ?? 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let size = gateway.completion_tests.text(item, "upstream").len()
+            if size > 20000 { continue }
+            let cuts: Vec<u64> = []
+            for cut in 1..size { cuts.push(cut) }
+            check_case(item, cuts, estimate)?
+        }
+    }
+}
+
+test "streams TypeScript treats specially stop with a reason" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let .Some(cases) = doc.root().get("failures") else { fail std.NotFound {} }
+        assert cases.len() >= 11
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let name = gateway.completion_tests.text(item, "name")
+            let upstream = gateway.completion_tests.text(item, "upstream")
+            let whole = run(upstream, [], 7, 1)
+            // Only a stream that begins with the error may go elsewhere.
+            let expected = if whole.stream.rejection is .Some(_) { "Progress.Rejected" } else { "Progress.Failed" }
+            gateway.completion_tests.check_same(name, "${whole.last}", expected)
+            std.test.assert_eq(name, whole.stream.rejection is .Some(_), name == "error first")
+            let .Some(fault) = whole.stream.fault else { fail std.NotFound {} }
+            gateway.completion_tests.check_same(name, "$fault", "Fault.${gateway.completion_tests.text(item, "reason")}")
+        }
+    }
+}
+
+test "a stream that breaks after output ends with TypeScript's error event" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let .Some(cases) = doc.root().get("failures") else { fail std.NotFound {} }
+        for name in ["empty stop", "empty no finish", "finish error", "malformed", "malformed at end", "bare word", "cut off", "cut mid event"] {
+            let item = stream_case(cases, name)?
+            let upstream = gateway.completion_tests.text(item, "upstream")
+            // The first event arrives alone, so the client already has it when the rest goes wrong.
+            let ran = run(upstream, [upstream.find("\n\n")? + 2], 7, 1)
+            gateway.completion_tests.check_same(name, "${ran.last}", "Progress.Failed")
+            gateway.stream.push_failure(mut ran.stream, mut ran.client, false, true)
+            gateway.completion_tests.check_same(name, ran.client, gateway.completion_tests.text(item, "client"))
+        }
+    }
+}
+
+test "the first text is reported once" {
+    let role = "data: {\"id\":\"a\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"}}]}\n\n"
+    let word = "data: {\"id\":\"a\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}\n\n"
+    let s = gateway.stream.Stream.new("p/m", 1)
+    let out = std.bytes.Bytes.new()
+    assert gateway.stream.feed(mut s, role, mut out) == .More
+    assert gateway.stream.feed(mut s, word, mut out) == .FirstToken
+    assert gateway.stream.feed(mut s, word, mut out) == .More
+    assert gateway.stream.feed(mut s, "data: [DONE]\n\n", mut out) == .Done
+    let len = out.len()
+    assert gateway.stream.feed(mut s, word, mut out) == .More && out.len() == len
+    assert s.first_token
+    assert gateway.stream.feed(mut s, word, mut out) == .More
+    assert gateway.stream.logged_content(s) == "xx"
+}
+
+test "an event of many chunks arrives whole" {
+    let word = "0123456789abcdef"
+    let upstream = std.bytes.Bytes.new()
+    upstream.push_str("data: {\"id\":\"a\",\"created\":1,\"choices\":[{\"delta\":{\"content\":\"")
+    for _i in 0..12_000 { upstream.push_str(word) }
+    upstream.push_str("\"}}]}\n\ndata: [DONE]\n\n")
+    let cuts: Vec<u64> = []
+    let at: u64 = 1000
+    while at < upstream.len() {
+        cuts.push(at)
+        at += 1000
+    }
+    let ran = run(upstream, cuts, 1, 1)
+    assert ran.last == .Done
+    assert gateway.stream.response_size(ran.stream) == 192_000
+    assert ran.stream.usage.completion_tokens == .Some(48_000)
+}
+
+test "streams and replies can be stored with a request" {
+    let streams: Vec<gateway.stream.Stream> = []
+    streams.push(gateway.stream.Stream.new("p/m", 1))
+    assert streams.len() == 1
+    let replies: Vec<gateway.completion.Reply> = []
+    replies.push(gateway.completion.read("{\"choices\":[{\"message\":{\"content\":\"x\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}", gateway.types.Traits {})?)
+    assert replies.len() == 1
+}
+
+test "bytes that are none of Amazon's frames end a framed stream" {
+    for upstream in ["no frames at all, only words", "\u{0}\u{0}\u{0}"] {
+        let s = gateway.stream.Stream.new("aws-bedrock/m", 1)
+        s.wire = .Converse
+        s.framed = true
+        // Ten bytes: more of them than may wait are still no frames.
+        s.buffer_mb = 0.00001
+        let out = std.bytes.Bytes.new()
+        let last = gateway.stream.feed(mut s, upstream, mut out)
+        if last is .More { last = gateway.stream.end(mut s, mut out) }
+        assert last == .Failed && out.is_empty()
+        gateway.stream.push_failure(mut s, mut out, false, true)
+        let message = "Upstream sent a malformed AWS EventStream frame"
+        gateway.completion_tests.check_same(upstream, out, "event: error\ndata: {\"error\":{\"message\":\"$message\",\"type\":\"upstream_error\",\"code\":\"malformed_event_stream\",\"param\":null,\"responseText\":\"$message\"}}\nid: 0\n\nevent: done\ndata: [DONE]\nid: 1\n\n")
+        let verdict = gateway.stream.judge(s, 200, "aws-bedrock", "m", 1, true)
+        assert verdict.failed && verdict.unbilled && verdict.finish_reason == .Some("upstream_error")
+        assert verdict.trouble is .Some(trouble) && trouble.status == 502 && trouble.status_text == "Malformed Event Stream"
+    }
+}
+
+test "text that is not UTF-8 is mended" {
+    let bad: [u8; 40] = b"data: {\"choices\":[{\"delta\":{\"content\":\"\xff"
+    let upstream = std.bytes.Bytes.new()
+    upstream.push_bytes(bad)
+    upstream.push_str("\"}}]}\n\ndata: [DONE]\n\n")
+    let ran = run(upstream, [], 1, 1)
+    assert ran.last == .Done
+    assert gateway.stream.logged_content(ran.stream) == "\u{fffd}"
+}
+
+test "an odd count does not end a stream" {
+    let counts: Vec<(str, str, u64)> = [("12.5", "12.5", 13), ("-1", "-1", 9), ("1e30", "1e+30", 9_007_199_254_740_991), ("0", "0", 9)]
+    for (count, sent, billed) in counts {
+        let upstream = "data: {\"id\":\"c\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"c\",\"choices\":[],\"usage\":{\"prompt_tokens\":$count,\"completion_tokens\":3,\"prompt_tokens_details\":[]}}\n\ndata: [DONE]\n\n"
+        let ran = run(upstream, [], 9, 1)
+        assert ran.last == .Done
+        assert std.text.from_utf8_lossy(ran.client).contains("\"usage\":{\"prompt_tokens\":$sent,")
+        assert ran.stream.usage.prompt_tokens == .Some(billed)
+    }
+    for usage in ["[]", "7", "{\"prompt_tokens\":true,\"completion_tokens\":{}}"] {
+        let ran = run("data: {\"id\":\"c\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}],\"usage\":$usage}\n\ndata: [DONE]\n\n", [], 9, 1)
+        assert ran.last == .Done
+        assert ran.stream.usage.prompt_tokens == .Some(9)
+    }
+}
+
+test "a choice and a call keep an index that is a text" {
+    let upstream = "data: {\"id\":\"c\",\"choices\":[{\"index\":\"0\",\"delta\":{\"tool_calls\":[{\"index\":\"1\",\"id\":\"t\",\"function\":{\"name\":\"f\",\"arguments\":\"{\"}}]}}]}\n\ndata: {\"id\":\"c\",\"choices\":[{\"index\":\"0\",\"delta\":{\"tool_calls\":[{\"index\":\"1\",\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    let ran = run(upstream, [], 1, 1)
+    assert ran.last == .Done
+    let client = std.text.from_utf8_lossy(ran.client)
+    assert client.contains("\"index\":\"0\"") && client.contains("\"index\":\"1\"")
+    assert (gateway.stream.tool_calls(ran.stream) ?? "").contains("\"arguments\":\"{}\"")
+}
+
+test "half a character is written as JavaScript does after any number of plain events" {
+    let upstream: str = ""
+    for text in ["a", "b", "c", "x\\udfffy", "d"] { upstream.push("data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"$text\"},\"finish_reason\":null}]}\n\n") }
+    upstream.push("data: [DONE]\n\n")
+    let ran = run(upstream, [], 1, 1)
+    assert ran.last == .Done
+    assert std.text.from_utf8_lossy(ran.client).contains("\"content\":\"x\\udfffy\"")
+}
+
+test "half a character in a thought stays one when its signature comes" {
+    let s = gateway.stream.Stream.new("anthropic/claude", 1)
+    s.wire = .Anthropic
+    let out = std.bytes.Bytes.new()
+    for event in [
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"x\\udfffy\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"zz\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+    ] {
+        let _ = gateway.stream.feed(mut s, "data: $event\n\n", mut out)
+    }
+    assert std.bytes.find(out, 0, out.len(), b"\xf4\x8d") == out.len()
+    assert std.text.from_utf8_lossy(out).contains("\"text\":\"x\\udfffy\",\"signature\"")
+}
+
+/// The upstream bytes of a 200-token answer, one event per token, as OpenAI pads them or not.
+pub fn sample(padded: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..200 {
+        out.push_str("data: {\"id\":\"chatcmpl-bench0001\",\"created\":1766500000,\"model\":\"gpt-4o-mini-2024-07-18\",\"service_tier\":\"default\",\"system_fingerprint\":\"fp_bench\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" tok")
+        out.push_u64(i)
+        out.push_str("\"},\"logprobs\":null,\"finish_reason\":null}]")
+        if padded {
+            out.push_str(",\"usage\":null,\"obfuscation\":\"")
+            for _j in 0..(i % 9) { out.push_byte('x') }
+            out.push_byte('"')
+        }
+        out.push_str("}\n\n")
+    }
+    out
+}
+
+/// Heap allocations while feeding `upstream` one event at a time, after the first few events.
+priv fn allocations(upstream: [u8]) -> u64 {
+    let s = gateway.stream.Stream.new("openai/gpt-4o-mini", 7)
+    s.content.reserve(4096)
+    let out = std.bytes.Bytes.with_capacity(262_144)
+    let from: u64 = 0
+    let events: u64 = 0
+    let before: u64 = 0
+    while from < upstream.len() {
+        let to = std.bytes.find(upstream, from, upstream.len(), b"\n\n") + 2
+        let _ = gateway.stream.feed(mut s, upstream[from..to], mut out)
+        from = to
+        events += 1
+        if events == 4 { before = std.perf.heap_allocs() }
+    }
+    std.perf.heap_allocs() - before
+}
+
+test "a warm stream does not allocate per event" {
+    assert allocations(sample(false)) == 0
+    assert allocations(sample(true)) == 0
+}
+
+/// One 200-token stream, an event per chunk: divide by 200 for the time per event.
+pub fn bench_feed_200_tokens(mut b: std.perf.Bencher) -> u64 {
+    bench(mut b, sample(false))
+}
+
+/// The same with OpenAI's `obfuscation` padding on every event.
+pub fn bench_feed_200_padded_tokens(mut b: std.perf.Bencher) -> u64 {
+    bench(mut b, sample(true))
+}
+
+priv fn bench(mut b: std.perf.Bencher, upstream: [u8]) -> u64 {
+    let ends: Vec<u64> = []
+    let from: u64 = 0
+    while from < upstream.len() {
+        from = std.bytes.find(upstream, from, upstream.len(), b"\n\n") + 2
+        ends.push(from)
+    }
+    let out = std.bytes.Bytes.with_capacity(262_144)
+    let total: u64 = 0
+    while b.step() {
+        let s = gateway.stream.Stream.new("openai/gpt-4o-mini", 7)
+        out.clear()
+        let start: u64 = 0
+        for stop in ends {
+            let _ = gateway.stream.feed(mut s, upstream[start..stop], mut out)
+            start = stop
+        }
+        total = total.wrapping_add(out.len())
+    }
+    total
+}

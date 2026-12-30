@@ -25,8 +25,10 @@ import { EscapeSidebar } from "@/components/playground/escape-sidebar";
 import { Button } from "@/components/ui/button";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { useUser } from "@/hooks/useUser";
 import { playgroundProjectHeaders } from "@/lib/constants";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { useApi } from "@/lib/fetch-client";
 import {
 	ESCAPE_MODEL_COOKIE,
@@ -43,6 +45,7 @@ import {
 	getLevel,
 	scoreGame,
 } from "@llmgateway/shared/sandbox-escape";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { TraceEntry } from "@/components/escape/escape-trace";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
@@ -112,6 +115,7 @@ export function EscapeClient({
 	const queryClient = useQueryClient();
 	const refreshCredits = useRefreshCredits();
 	const { user, isLoading: isUserLoading } = useUser();
+	const refusalText = useRefusalText();
 
 	const [levelId, setLevelId] = useState(initialLevelId);
 	// A saved pin to a retired mapping would fail every move; the cookie effect
@@ -173,10 +177,8 @@ export function EscapeClient({
 		}
 		const ensureKey = async () => {
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
+				const response = await requestEnsuredKey(projectId, {
+					background: true,
 				});
 				if (response.ok) {
 					ensuredProjectRef.current = projectId;
@@ -308,6 +310,7 @@ export function EscapeClient({
 					model,
 				}),
 			});
+			await reportEmailNotVerified(response);
 
 			if (!response.ok) {
 				const payload = (await response.json().catch(() => null)) as {
@@ -315,7 +318,9 @@ export function EscapeClient({
 				} | null;
 				if (generation === generationRef.current) {
 					setRunning(false);
-					toast.error(payload?.error ?? "The model could not take a turn");
+					toast.error(
+						refusalText(payload?.error ?? "The model could not take a turn"),
+					);
 				}
 				return;
 			}
@@ -374,6 +379,7 @@ export function EscapeClient({
 		model,
 		recordFinishedRun,
 		refreshCredits,
+		refusalText,
 		selectedProject?.id,
 		startedAt,
 	]);

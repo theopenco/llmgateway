@@ -5,6 +5,8 @@ import { apiAuth } from "@/auth/config.js";
 import { app } from "@/index.js";
 import { resolveVerificationCredential } from "@/lib/model-verification.js";
 import { resetModelSearchRowsMemo } from "@/routes/internal-models.js";
+import { whileSwitchingOff } from "@/testing-credential-lock.js";
+import { buildPdf } from "@/testing-pdf.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as discordUtils from "@/utils/discord.js";
 import * as emailUtils from "@/utils/email.js";
@@ -36,6 +38,7 @@ import {
 	type ToolChoiceMode,
 	type WebSearchFormat,
 } from "@llmgateway/models";
+import { REFUSED_URL_MESSAGE } from "@llmgateway/shared";
 
 import type { ProviderModelVerificationCheck } from "@llmgateway/db";
 
@@ -44,7 +47,7 @@ import type { ProviderModelVerificationCheck } from "@llmgateway/db";
 // unpublished record looks like to the resolver.
 const txtRecords = new Map<string, string[][]>();
 // getaddrinfo code every A/AAAA lookup fails with; tests swap it to exercise
-// the guard's "missing record" vs "resolver outage" paths.
+// the guard's "missing record" and "resolver outage" paths.
 let lookupErrorCode = "ENOTFOUND";
 
 vi.mock("node:dns/promises", () => ({
@@ -252,6 +255,10 @@ async function createSecondUser(email: string) {
 		password:
 			"c11ef27a7f9264be08db228ebb650888:a4d985a9c6bd98608237fd507534424950aa7fc255930d972242b81cbe78594f8568feb0d067e95ddf7be242ad3e9d013f695f4414fce68bfff091079f1dc460",
 	});
+	return await signInSecondUser(email);
+}
+
+async function signInSecondUser(email: string) {
 	const auth = await app.request("/auth/sign-in/email", {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
@@ -633,6 +640,15 @@ describe("airside provider portal", () => {
 					"mistral",
 					"acme-sky",
 					"retired-catalogue",
+					"kinds-alone",
+					"kinds-old",
+					"kinds-stray",
+					"kinds-replaced",
+					"kinds-replaced-list",
+					"kinds-picked",
+					"kinds-locked",
+					"kinds-relinked",
+					"kinds-discarded",
 				]),
 			);
 		await deleteAll();
@@ -864,7 +880,16 @@ describe("airside provider portal", () => {
 				await (await app.request("/internal/provider-facts")).json()
 			).providers.find((p: { id: string }) => p.id === "mistral");
 
-		const declared = await patch({ soc2: 1, iso27001: false });
+		const declared = await patch({
+			soc2: 1,
+			iso27001: false,
+			auditReports: {
+				soc2_type1: {
+					fileName: "type-1.pdf",
+					contentBase64: buildPdf([["Type I"]]).toString("base64"),
+				},
+			},
+		});
 		expect(declared.status).toBe(200);
 		expect((await declared.json()).claim.profile).toEqual({
 			...reviewed,
@@ -1395,6 +1420,45 @@ describe("airside provider portal", () => {
 			expect(serialized).not.toHaveProperty(field);
 		}
 		expect(JSON.stringify(listed)).not.toContain("obsolete-");
+	});
+
+	it("approves a first model while its provider gets a credential from an admin", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const { id } = await claimProvider(cookie, company.id);
+		await activateClaim();
+		const { model } = await (await createModel(cookie, company.id)).json();
+		const claim = await db.query.providerClaim.findFirst({
+			where: { id: { eq: id } },
+		});
+		// The fixture links the key: put it back to await the approval.
+		const pendingId = claim!.providerKeyId!;
+		await db
+			.update(tables.providerClaim)
+			.set({ providerKeyId: null, pendingProviderKeyId: pendingId })
+			.where(eq(tables.providerClaim.id, id));
+		const approved = await whileSwitchingOff(
+			claim!.providerId,
+			pendingId,
+			async () =>
+				await app.request(
+					`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+					json(cookie),
+				),
+			// Adding one links it to the claim last: the approval must not hold
+			// the claim while it waits, or neither gets on.
+			async (tx) =>
+				await tx
+					.select({ id: tables.providerClaim.id })
+					.from(tables.providerClaim)
+					.where(eq(tables.providerClaim.id, id))
+					.for("update", { noWait: true }),
+		);
+		expect(approved.status).toBe(200);
+		expect(
+			await db.query.providerClaim.findFirst({ where: { id: { eq: id } } }),
+		).toMatchObject({ providerKeyId: pendingId, pendingProviderKeyId: null });
 	});
 
 	it("approves descriptive and narrowing metadata after credential rotation without a new proof", async () => {
@@ -4608,6 +4672,146 @@ describe("airside provider portal", () => {
 		expect(again.status).toBe(409);
 	});
 
+	it("approves a carrier's key without taking kinds from unconverted ones", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
+		const company = await createCompany(cookie);
+		const everyKind = ["default", "enterprise", "plans"] as const;
+		type Audience = (typeof everyKind)[number][] | null;
+		const approve = async (
+			providerId: string,
+			others: { status?: "active" | "inactive"; audience: Audience }[],
+			options: {
+				submitted?: Audience;
+				replaced?: Audience;
+				switchingOff?: string;
+				/** What the save that holds the lock does to the claim or its key. */
+				meanwhile?: Parameters<typeof whileSwitchingOff>[3];
+			} = {},
+		) => {
+			await db
+				.insert(tables.provider)
+				.values({ id: providerId, name: "Test Carrier", description: "" });
+			const row = (
+				id: string,
+				values: Partial<typeof tables.providerKey.$inferInsert>,
+			) => ({
+				id,
+				provider: providerId,
+				managed: true,
+				...encryptProviderKeyForStorage("managed-provider-test-key", id, null),
+				...values,
+			});
+			const pendingId = `${providerId}-pending`;
+			const replacedId =
+				options.replaced === undefined ? null : `${providerId}-replaced`;
+			await db.insert(tables.providerKey).values([
+				row(pendingId, {
+					status: "inactive",
+					carrierSubmitted: true,
+					audience: options.submitted ?? [...everyKind],
+				}),
+				...others.map((values, index) => row(`${providerId}-${index}`, values)),
+				...(replacedId
+					? [row(replacedId, { audience: options.replaced })]
+					: []),
+			]);
+			const [claim] = await db
+				.insert(tables.providerClaim)
+				.values({
+					providerCompanyId: company.id,
+					providerId,
+					kind: "catalogue",
+					status: "active",
+					matchedDomain: "example.com",
+					customBaseUrl: "https://carrier.example.com",
+					providerKeyId: replacedId,
+					pendingProviderKeyId: pendingId,
+				})
+				.returning();
+			const send = async () =>
+				await app.request(
+					`/admin/airside/claims/${claim.id}/provider-key/approve`,
+					json(cookie, {}),
+				);
+			const res = options.switchingOff
+				? await whileSwitchingOff(
+						providerId,
+						options.switchingOff,
+						send,
+						options.meanwhile,
+					)
+				: await send();
+			if (options.meanwhile) {
+				return res.status;
+			}
+			expect(res.status).toBe(200);
+			const key = await db.query.providerKey.findFirst({
+				where: { id: { eq: pendingId } },
+			});
+			expect(key?.status).toBe("active");
+			return key?.audience;
+		};
+		expect(await approve("kinds-alone", [])).toEqual(everyKind);
+		expect(await approve("kinds-old", [{ audience: null }])).toBeNull();
+		expect(
+			await approve("kinds-stray", [
+				{ audience: null },
+				{ audience: [...everyKind] },
+			]),
+		).toEqual(everyKind);
+		// The key it replaces does not count, whichever rule that one followed.
+		expect(await approve("kinds-replaced", [], { replaced: null })).toEqual(
+			everyKind,
+		);
+		expect(
+			await approve("kinds-replaced-list", [{ audience: null }], {
+				replaced: [...everyKind],
+			}),
+		).toBeNull();
+		// Kinds an admin picked before the approval stay.
+		expect(
+			await approve("kinds-picked", [{ audience: null }], {
+				submitted: ["default"],
+			}),
+		).toEqual(["default"]);
+		// Another save switches the list off, and is not committed yet.
+		expect(
+			await approve(
+				"kinds-locked",
+				[{ audience: null }, { audience: [...everyKind] }],
+				{ switchingOff: "kinds-locked-1" },
+			),
+		).toBeNull();
+		// An admin sets another key meanwhile: approving would leave that one in
+		// service, unlinked and counted.
+		expect(
+			await approve(
+				"kinds-relinked",
+				[{ audience: null }, { audience: [...everyKind] }],
+				{
+					replaced: [...everyKind],
+					switchingOff: "kinds-relinked-replaced",
+					meanwhile: async (tx) =>
+						await tx
+							.update(tables.providerClaim)
+							.set({ providerKeyId: "kinds-relinked-1" })
+							.where(eq(tables.providerClaim.providerId, "kinds-relinked")),
+				},
+			),
+		).toBe(409);
+		// Or deletes the filed key: approving would put it back into service.
+		expect(
+			await approve("kinds-discarded", [{ audience: null }], {
+				switchingOff: "kinds-discarded-0",
+				meanwhile: async (tx) =>
+					await tx
+						.update(tables.providerKey)
+						.set({ status: "deleted" })
+						.where(eq(tables.providerKey.id, "kinds-discarded-pending")),
+			}),
+		).toBe(409);
+	});
+
 	it("preserves catalogue-owned credentials and identity after removal and revocation", async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
 		const company = await createCompany(cookie);
@@ -6499,7 +6703,7 @@ describe("airside provider portal", () => {
 				...carrierProfile,
 				headquarters: "DE",
 				apiTraining: false,
-				soc2: 2,
+				soc2: 0,
 			},
 		});
 		expect(created.status).toBe(201);
@@ -6508,7 +6712,7 @@ describe("airside provider portal", () => {
 			...carrierProfile,
 			headquarters: "DE",
 			apiTraining: false,
-			soc2: 2,
+			soc2: 0,
 			statusPageUrl: null,
 		});
 		expect(claim.profileMissing).toEqual([]);
@@ -6521,7 +6725,7 @@ describe("airside provider portal", () => {
 			privacyPolicyUrl: carrierProfile.privacyPolicyUrl,
 			termsUrl: carrierProfile.termsUrl,
 			headquarters: "DE",
-			soc2: 2,
+			soc2: 0,
 		});
 	});
 
@@ -7236,6 +7440,108 @@ describe("airside provider portal", () => {
 		expect(remaining.map((k) => k.id)).toEqual([pending.id]);
 	});
 
+	it.each([
+		{
+			first: "approval",
+			approval: 200,
+			filing: 409,
+			after: { serving: "deleted", filed: "active", refiled: "deleted" },
+			linked: "filed",
+			pending: null,
+		},
+		{
+			first: "filing",
+			approval: 409,
+			filing: 200,
+			after: { serving: "active", filed: "deleted", refiled: "inactive" },
+			linked: "serving",
+			pending: "refiled",
+		},
+	])(
+		"refuses the later one when a key is approved while the carrier files another ($first first)",
+		async ({ first, approval, filing, after, linked, pending }) => {
+			const { company, claim } = await approvedCarrier();
+			stubCarrierUpstream(
+				new Set(["sk-sky-serving", "sk-sky-filed", "sk-sky-refiled"]),
+			);
+			const file = async (apiKey: string) =>
+				await app.request(
+					`/airside/claims/${claim.id}/provider-key`,
+					json(cookie, { apiKey }, "PUT"),
+				);
+			const approve = async () =>
+				await app.request(
+					`/admin/airside/claims/${claim.id}/provider-key/approve`,
+					json(cookie),
+				);
+			const { model } = await (
+				await createModel(
+					cookie,
+					company.id,
+					sky("sky-large", "sk-sky-serving"),
+				)
+			).json();
+			await app.request(
+				`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+				json(cookie),
+			);
+			expect((await file("sk-sky-filed")).status).toBe(200);
+
+			// Both queue for the claim, in this order, until it is let go.
+			const { running } = await db.transaction(async (tx) => {
+				await tx
+					.select({ id: tables.providerClaim.id })
+					.from(tables.providerClaim)
+					.where(eq(tables.providerClaim.id, claim.id))
+					.for("update")
+					.$withCache(false);
+				const waiting = async (count: number) =>
+					await vi.waitUntil(
+						async () => {
+							// Not on `tx`: a transaction keeps the first list it reads.
+							const { rows } = await db.execute<{ pid: number }>(
+								sql`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+							);
+							return rows.length === count;
+						},
+						{ timeout: 5000, interval: 20 },
+					);
+				const refile = async () => await file("sk-sky-refiled");
+				const approving = first === "approval" ? approve() : undefined;
+				const filingAgain = first === "filing" ? refile() : undefined;
+				await waiting(1);
+				const both = [approving ?? approve(), filingAgain ?? refile()];
+				await waiting(2);
+				// Wrapped, so the transaction does not wait for them.
+				return { running: both };
+			});
+			const responses = await Promise.all(running);
+			expect(responses.map((response) => response.status)).toEqual([
+				approval,
+				filing,
+			]);
+
+			const keys = await db.query.providerKey.findMany({
+				where: { provider: { eq: "acme-sky" } },
+			});
+			const byName = new Map(
+				keys.map((key) => [readProviderKey(key).replace("sk-sky-", ""), key]),
+			);
+			expect(
+				Object.fromEntries(
+					[...byName].map(([name, key]) => [name, key.status]),
+				),
+			).toEqual(after);
+			const saved = await db.query.providerClaim.findFirst({
+				where: { id: { eq: claim.id } },
+			});
+			expect(saved).toMatchObject({
+				providerKeyId: byName.get(linked)!.id,
+				pendingProviderKeyId: pending ? byName.get(pending)!.id : null,
+			});
+		},
+	);
+
 	it("smoke-tests a replacement provider key against a listing in service", async () => {
 		const { company, claim } = await approvedCarrier();
 		const upstream = stubCarrierUpstream(
@@ -7435,21 +7741,21 @@ describe("airside provider portal", () => {
 		try {
 			const res = await registerCarrier(cookie, company.id);
 			expect(res.status).toBe(400);
-			expect((await res.json()).message).toContain("could not be resolved");
+			expect((await res.json()).message).toBe(REFUSED_URL_MESSAGE);
 		} finally {
 			vi.unstubAllEnvs();
 		}
 	});
 
-	it("reports a resolver outage as 503, not as the registrant's mistake", async () => {
+	it("answers a resolver outage like any other refused base URL", async () => {
 		await setUserEmail("ops@acme-sky.ai");
 		const company = await createCompany(cookie, "Acme Sky");
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "false");
 		lookupErrorCode = "EAI_AGAIN";
 		try {
 			const res = await registerCarrier(cookie, company.id);
-			expect(res.status).toBe(503);
-			expect((await res.json()).message).toContain("Try again shortly");
+			expect(res.status).toBe(400);
+			expect((await res.json()).message).toBe(REFUSED_URL_MESSAGE);
 		} finally {
 			lookupErrorCode = "ENOTFOUND";
 			vi.unstubAllEnvs();
@@ -7674,9 +7980,9 @@ describe("airside provider portal", () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
 		const teammateCookie = await createSecondUser("pilot@mistral.ai");
-		const teammateCompanies = async () => {
+		const teammateCompanies = async (session: string) => {
 			const response = await app.request("/airside/companies", {
-				headers: { Cookie: teammateCookie },
+				headers: { Cookie: session },
 			});
 			return ((await response.json()) as { companies: unknown[] }).companies;
 		};
@@ -7699,11 +8005,11 @@ describe("airside provider portal", () => {
 			expect.objectContaining({
 				to: "pilot@mistral.ai",
 				text: expect.stringMatching(
-					/Sign in and verify your email[^]*\/login[^]*Reset its password first[^]*\/forgot-password/,
+					/Sign in and verify your email[^]*\/login[^]*Reset its password, which also verifies your email[^]*\/forgot-password/,
 				),
 			}),
 		);
-		expect(await teammateCompanies()).toHaveLength(0);
+		expect(await teammateCompanies(teammateCookie)).toHaveLength(0);
 
 		const { secret } = await apiAuth.$context;
 		const token = await createEmailVerificationToken(
@@ -7712,7 +8018,32 @@ describe("airside provider portal", () => {
 		);
 		const confirmed = await app.request(`/auth/verify-email?token=${token}`);
 		expect(confirmed.status).toBe(200);
-		expect(await teammateCompanies()).toHaveLength(1);
+		const signedInAgain = await signInSecondUser("pilot@mistral.ai");
+		expect(await teammateCompanies(signedInAgain)).toHaveLength(1);
+	});
+
+	it("does not promise a blocked account that a reset verifies it", async () => {
+		vi.stubEnv("HOSTED", "true");
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await createSecondUser("pilot@mistral.ai");
+		await db
+			.update(tables.user)
+			.set({ emailVerified: false, status: "deactivated" })
+			.where(eq(tables.user.email, "pilot@mistral.ai"));
+
+		const invited = await app.request(
+			`/airside/companies/${company.id}/members`,
+			json(cookie, { email: "pilot@mistral.ai" }),
+		);
+
+		expect(invited.status).toBe(201);
+		expect(emailUtils.sendTransactionalEmail).toHaveBeenCalledWith(
+			expect.objectContaining({
+				to: "pilot@mistral.ai",
+				text: expect.stringContaining("Reset its password, then sign in:"),
+			}),
+		);
 	});
 
 	describe("crew invites on a self-hosted install", () => {
@@ -7747,6 +8078,10 @@ describe("airside provider portal", () => {
 			const { member, invite } = await invited.json();
 			expect(member?.email).toBe(joins ? email : undefined);
 			expect(invite?.email).toBe(joins ? undefined : email);
+			const mail = vi.mocked(emailUtils.sendTransactionalEmail).mock
+				.lastCall?.[0].text;
+			expect(mail?.includes("Reset its password, then sign in")).toBe(!joins);
+			expect(mail).not.toContain("also verifies");
 		});
 
 		it.each([

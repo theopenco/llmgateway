@@ -1,0 +1,99 @@
+/// The credential a finished video is fetched with: the one that created it, since many providers show a video to nobody
+/// else (`resolveVideoJobProviderContext` in `videos.ts`, without its half for rendering drafts again).
+namespace gateway.videos_access
+
+pub struct Access {
+    pub base_url: str,
+    pub token: str,
+    /// The organization may have chosen the address, so it is checked.
+    pub is_own: bool,
+}
+
+priv const GONE: str = "The credential that created this draft is unavailable"
+
+priv fn refuse(status: u16, message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status, message: message.clone() } }
+
+priv fn base_or_default(d: gateway.desk.Desk, own: Option<str>, provider: str) -> Option<str> {
+    if own is .Some(_) { return own.clone() }
+    if d.catalogue.provider(provider) is .Some(known) { known.video_base.clone() } else { .None }
+}
+
+pub fn access_of(mut d: gateway.desk.Desk, job: gateway.videos_job.Job, row: std.json.DocNode) -> Access
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let provider = job.used_provider.clone()
+    let created = gateway.videos_job.created(row)
+    let binding = gateway.videos_pin.binding_of(created, provider, job.model)
+    if job.used_mode == "api-keys" { return own_key(mut d, job, binding)? }
+    if job.managed_provider_key_id is .Some(id) && !id.is_empty() { return managed_key(mut d, job, id, binding)? }
+    let sources: gateway.videos_pin.Sources = if gateway.videos_pin.sources_of(created) is .Some(noted) {
+        noted
+    } else {
+        let organization = gateway.svc_account.find_organization_by_id(mut d, job.organization_id)?
+        let variant: gateway.credentials.Variant = if organization is .Some(o) { gateway.svc_account.get_licensed_organization_env_variant(d, o) } else { .Default }
+        gateway.videos_pin.Sources { key: variant, base_url: variant }
+    }
+    if binding is .Some(pinned) { return pinned_key(d, provider, sources, pinned)? }
+    let credential = if job.config_index is .Some(index) {
+        gateway.svc_keys.get_provider_env_at(d, provider, sources.key, index)?
+    } else {
+        gateway.svc_keys.get_provider_env(d, provider, sources.key, job.used_model)?
+    }
+    let .Some(base_url) = base_or_default(d, env_base(d, provider, sources, credential.index), provider) else {
+        fail refuse(500, "Base URL environment variable is required for $provider provider")
+    }
+    Access { base_url, token: credential.key, is_own: false }
+}
+
+/// One of the organization's keys: the one that made the video, or the first while that is not asked for.
+priv fn own_key(mut d: gateway.desk.Desk, job: gateway.videos_job.Job, binding: Option<gateway.videos_pin.Binding>) -> Access
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let provider = job.used_provider.clone()
+    let keys = gateway.svc_keys.list_eligible_provider_keys(mut d, job.organization_id, provider) { _ => true }?
+    let creating = keys.find_index { key => job.provider_key_id == .Some(key.id.clone()) }
+    if binding is .Some(_) && creating is .None { fail refuse(400, "The API key that created this draft is unavailable") }
+    let .Some(key) = keys.get_view(creating ?? 0) else { fail refuse(400, "No API key set for provider: $provider") }
+    let base_url = base_or_default(d, key.base_url.clone(), provider) ?? ""
+    if base_url.is_empty() { fail refuse(400, "No base URL set for provider: $provider") }
+    let token = gateway.svc_keys.read_provider_key(d, key)?.key
+    if binding is .Some(pinned) && !pinned.fits(provider, base_url, token, .Some(key.id.clone()), d.cfg.hash_secrets) { fail refuse(400, GONE) }
+    Access { base_url, token, is_own: true }
+}
+
+/// A stored key of the platform.
+priv fn managed_key(mut d: gateway.desk.Desk, job: gateway.videos_job.Job, id: str, binding: Option<gateway.videos_pin.Binding>) -> Access
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let provider = job.used_provider.clone()
+    let rows = gateway.credentials.parse_rows(gateway.desk.rows(mut d, gateway.queries.managed_provider_key(id))?.root()) ?? []
+    let .Some(key) = rows.get_view(0) else { fail refuse(500, "The managed credential that created this $provider job no longer exists") }
+    let base_url = base_or_default(d, gateway.credentials.entry(key.config, "baseUrl"), provider) ?? ""
+    if base_url.is_empty() { fail refuse(500, "No base URL set for provider: $provider") }
+    let token = gateway.svc_keys.read_provider_key(d, key)?.key
+    if binding is .Some(pinned) && (key.provider != provider || !pinned.fits(provider, base_url, token, .Some(key.id.clone()), d.cfg.hash_secrets)) { fail refuse(400, GONE) }
+    Access { base_url, token, is_own: false }
+}
+
+/// `resolvePinnedVideoEnvCredential`: the key of the environment whose fingerprint the job has kept, wherever in the list it
+/// is now.
+priv fn pinned_key(d: gateway.desk.Desk, provider: str, sources: gateway.videos_pin.Sources, pinned: gateway.videos_pin.Binding) -> Access fails { gateway.auth.Refusal } {
+    let index: u64 = 0
+    while (try gateway.svc_keys.get_provider_env_at(d, provider, sources.key, index)) is .Ok(credential) {
+        let base_url = base_or_default(d, env_base(d, provider, sources, index), provider) ?? ""
+        if !base_url.is_empty() && pinned.fits(provider, base_url, credential.key, .None, d.cfg.hash_secrets) { return Access { base_url, token: credential.key.clone(), is_own: false } }
+        index += 1
+    }
+    fail refuse(400, GONE)
+}
+
+/// The base URL the environment names for the key at `index`.
+priv fn env_base(d: gateway.desk.Desk, provider: str, sources: gateway.videos_pin.Sources, index: u64) -> Option<str> {
+    let .Some(known) = d.catalogue.provider(provider) else { return .None }
+    let .Some(access) = known.credentials else { return .None }
+    let .Some(name) = gateway.credentials.entry(access.variables, "baseUrl") else { return .None }
+    d.cfg.environment.entry(name, sources.base_url, index)
+}

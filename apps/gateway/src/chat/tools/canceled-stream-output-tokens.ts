@@ -79,7 +79,7 @@ export function measureStreamedOutput(stream: {
 	/** With refusals. */
 	text: string;
 	reasoning: string;
-	/** Sparse, and a call can start without its function, name or arguments. */
+	/** A call can start without its function, name or arguments. */
 	toolCalls:
 		| readonly (
 				| { function?: { name?: string | null; arguments?: string | null } }

@@ -13,13 +13,19 @@ import {
 	PLAYGROUND_KEY_COOKIE_MAX_AGE,
 	PLAYGROUND_KEY_COOKIE_NAME,
 } from "@llmgateway/shared/playground-key-cookie";
+import {
+	EMAIL_NOT_VERIFIED_CODE,
+	EMAIL_NOT_VERIFIED_MESSAGE,
+} from "@llmgateway/shared/unverified-accounts";
+import { readErrorCode } from "@llmgateway/shared/unverified-accounts-client";
 
 type CookieStore = Awaited<ReturnType<typeof cookies>>;
 
 const SESSION_COOKIE = "better-auth.session_token";
 
 export type EnsuredPlaygroundKey =
-	{ ok: true; token: string; maxAge: number } | { ok: false; status: number };
+	| { ok: true; token: string; maxAge: number }
+	| { ok: false; status: number; code?: string };
 
 const ENSURE_TIMEOUT_MS = 10_000;
 
@@ -89,17 +95,18 @@ async function requestPlaygroundKey(
 				signal: AbortSignal.timeout(ENSURE_TIMEOUT_MS),
 			},
 		);
+		if (!response.ok) {
+			const { status } = response;
+			return {
+				ok: false,
+				status: status >= 400 && status < 500 ? status : 502,
+				code: await readErrorCode(response),
+			};
+		}
 	} catch (error) {
 		// The request answers "Missing API key" instead of failing outright.
 		console.error("Failed to reach the API to issue a Lounge key", error);
 		return { ok: false, status: 502 };
-	}
-	if (!response.ok) {
-		return {
-			ok: false,
-			status:
-				response.status >= 400 && response.status < 500 ? response.status : 502,
-		};
 	}
 	const data = (await response.json()) as {
 		token?: string;
@@ -136,6 +143,16 @@ export function setPlaygroundKeyCookies(
 	cookieStore.set(PLAYGROUND_KEY_COOKIE_NAME, token, options);
 }
 
+// Requests whose key the API refused because the email is not verified.
+const unverifiedRequests = new WeakSet<Request>();
+
+/** What to answer when {@link resolvePlaygroundKey} found no key. */
+export function missingKeyMessage(req: Request): string {
+	return unverifiedRequests.has(req)
+		? EMAIL_NOT_VERIFIED_MESSAGE
+		: "Missing API key";
+}
+
 /**
  * The gateway key for a Lounge request. A request naming its project gets
  * that project's key, issued on first use, so another tab working in a
@@ -157,6 +174,9 @@ export async function resolvePlaygroundKey(
 		projectId,
 	);
 	if (!ensured.ok) {
+		if (ensured.code === EMAIL_NOT_VERIFIED_CODE) {
+			unverifiedRequests.add(req);
+		}
 		return undefined;
 	}
 	setPlaygroundKeyCookies(

@@ -12,16 +12,20 @@ import { GroupChatUI } from "@/components/playground/group-chat-ui";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { useUser } from "@/hooks/useUser";
 import { playgroundProjectHeaders } from "@/lib/constants";
 import { readCouncil } from "@/lib/council-session";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { mapModels } from "@/lib/mapmodels";
 import { isGroupChatModel } from "@/lib/model-studio";
 import { shouldDisableFallback } from "@/lib/no-fallback";
+import { getErrorMessage } from "@/lib/utils";
 
 import { getProviderIcon } from "@llmgateway/shared/components";
 import { councilInstruction } from "@llmgateway/shared/council";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportRefusalMessage } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { GroupMessage } from "@/lib/council-session";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
@@ -108,6 +112,7 @@ function Council({
 	const [storageFailed, setStorageFailed] = useState(false);
 	const [isStreaming, setIsStreaming] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const refusalText = useRefusalText();
 	const [initialPrompt, setInitialPrompt] = useState(restored?.topic ?? "");
 	const turnsPerRound = 5;
 	const turnCounterRef = useRef(Math.max(0, messages.length - 1));
@@ -169,7 +174,10 @@ function Council({
 		// Batch stream chunks: unthrottled, every chunk re-renders the page.
 		throttle: 50,
 		onError: (e) => {
-			setError(e.message);
+			// A refusal before the reply arrives as the route's JSON answer.
+			const message = getErrorMessage(e);
+			setError(refusalText(message));
+			reportRefusalMessage(message);
 			stoppedRef.current = true;
 		},
 		onFinish: ({ message, isAbort }) => {
@@ -247,11 +255,7 @@ function Council({
 		try {
 			// Refreshes this project's key when another browser rotated it; the
 			// server keeps the key and every seat below names the project.
-			const ensured = await fetch("/api/ensure-playground-key", {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({ projectId: selectedProject.id }),
-			});
+			const ensured = await requestEnsuredKey(selectedProject.id);
 			if (!ensured.ok) {
 				throw new Error(
 					"Could not prepare this organization for chat. Please try again.",

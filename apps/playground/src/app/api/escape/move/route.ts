@@ -1,7 +1,7 @@
 import { generateText } from "ai";
 
 import { getUser } from "@/lib/getUser";
-import { resolvePlaygroundKey } from "@/lib/playground-key";
+import { missingKeyMessage, resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 
 import { createLLMGateway } from "@llmgateway/ai-sdk-provider";
@@ -108,7 +108,7 @@ export async function POST(req: Request) {
 	const apiKey = headerApiKey || (await resolvePlaygroundKey(req));
 
 	if (!apiKey) {
-		return badRequest("Missing API key");
+		return badRequest(missingKeyMessage(req));
 	}
 
 	const llmgateway = createLLMGateway({

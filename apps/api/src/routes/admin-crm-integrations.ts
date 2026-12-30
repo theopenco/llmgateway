@@ -15,13 +15,34 @@ import {
 	listGmailThreads,
 	readOAuthState,
 	sealCredentials,
-	sendGmail,
 	upsertMeetingActivity,
 } from "@/lib/crm-integrations.js";
-import { isFreeMailDomain, loadAccountPeople, loadCrmBook } from "@/lib/crm.js";
+import {
+	canUseMailbox,
+	logCrmMail,
+	sendCrmMail,
+	SENT_NOT_LOGGED,
+} from "@/lib/crm-mail.js";
+import { errorClass, withoutAddresses } from "@/lib/log-safe.js";
+import {
+	draftShownFromToken,
+	enforceSendGuards,
+	issueDraftToken,
+	outreachAccountFromEntry,
+	resolveOutreachAccounts,
+	type SendGuardInput,
+	sendGuardFields,
+	shownSenders,
+	withOutreachLock,
+} from "@/lib/outreach-guard.js";
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
+import {
+	isFreeMailDomain,
+	loadAccountPeople,
+	loadCrmBook,
+} from "@llmgateway/actions/crm";
 import {
 	CRM_INTEGRATION_PROVIDERS,
 	db,
@@ -31,6 +52,7 @@ import {
 	tables,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { mailboxKey } from "@llmgateway/shared/email-address";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -92,10 +114,6 @@ function serializeIntegration(
 		calendar: row.provider === "gmail" && hasCalendarAccess(row),
 		createdAt: row.createdAt.toISOString(),
 	};
-}
-
-function canUse(row: CrmIntegrationRow, userId: string): boolean {
-	return row.shared || row.userId === userId;
 }
 
 const listIntegrations = createRoute({
@@ -233,7 +251,7 @@ adminCrmIntegrations.openapi(gmailCallback, async (c) => {
 		);
 		if (!(err instanceof HTTPException)) {
 			logger.error("CRM Gmail callback failed", {
-				error: err instanceof Error ? err.message : String(err),
+				error: errorClass(err),
 			});
 		}
 	}
@@ -336,6 +354,8 @@ const threadSummarySchema = z.object({
 	snippet: z.string(),
 	lastAt: z.string(),
 	lastFrom: addressSchema.nullable(),
+	// The last message is an auto-reply or bounce.
+	lastAutomated: z.boolean(),
 	participants: z.array(addressSchema),
 	messageCount: z.number(),
 	unread: z.boolean(),
@@ -377,6 +397,9 @@ const listAccountMail = createRoute({
 						.object({
 							threads: z.array(threadSummarySchema),
 							mailboxes: z.array(mailboxSchema),
+							// Vouches for the newest thread shown; pass it back on
+							// send. Null when no thread loaded or a mailbox failed.
+							draftToken: z.string().nullable(),
 							errors: z.array(
 								z.object({ mailbox: z.string(), message: z.string() }),
 							),
@@ -417,12 +440,30 @@ adminCrmIntegrations.openapi(listAccountMail, async (c) => {
 	const threads = results
 		.flat()
 		.sort((a, b) => b.lastAt.localeCompare(a.lastAt));
+	const ownMailboxes = new Set(
+		integrations.map((row) => row.accountEmail.toLowerCase()),
+	);
 	return c.json({
 		threads,
+		// Each listed thread shows its last message; mail a failed mailbox holds
+		// was never shown, so nothing is vouched for then.
+		draftToken:
+			errors.length > 0
+				? null
+				: issueDraftToken(
+						shownSenders(
+							threads.map((t) => ({
+								from: t.lastFrom,
+								date: t.lastAt,
+								automated: t.lastAutomated,
+							})),
+							ownMailboxes,
+						),
+					),
 		mailboxes: integrations.map((row) => ({
 			id: row.id,
 			email: row.accountEmail,
-			canSend: canUse(row, userId),
+			canSend: canUseMailbox(row, userId),
 		})),
 		errors,
 	});
@@ -440,6 +481,8 @@ const messageSchema = z.object({
 	text: z.string(),
 	unread: z.boolean(),
 	attachments: z.array(z.string()),
+	// An auto-reply or bounce, not a person writing.
+	automated: z.boolean(),
 });
 
 const getThread = createRoute({
@@ -453,7 +496,13 @@ const getThread = createRoute({
 			content: {
 				"application/json": {
 					schema: z
-						.object({ mailbox: z.string(), messages: z.array(messageSchema) })
+						.object({
+							mailbox: z.string(),
+							messages: z.array(messageSchema),
+							// Vouches for the thread's newest message; pass it back
+							// on reply.
+							draftToken: z.string().nullable(),
+						})
 						.openapi({}),
 				},
 			},
@@ -470,8 +519,19 @@ adminCrmIntegrations.openapi(getThread, async (c) => {
 	if (!row) {
 		throw new HTTPException(404, { message: "Mailbox not found" });
 	}
-	const messages = await getGmailThread(row, threadId);
-	return c.json({ mailbox: row.accountEmail, messages });
+	const [messages, integrations] = await Promise.all([
+		getGmailThread(row, threadId),
+		db.query.crmIntegration.findMany({ where: { provider: "gmail" } }),
+	]);
+	const ownMailboxes = new Set(
+		integrations.map((i) => i.accountEmail.toLowerCase()),
+	);
+	return c.json({
+		mailbox: row.accountEmail,
+		messages,
+		// Vouches for each sender's newest message in this thread, nothing else.
+		draftToken: issueDraftToken(shownSenders(messages, ownMailboxes)),
+	});
 });
 
 const activitySchema = z.object({
@@ -489,24 +549,28 @@ const sendMail = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						integrationId: z.string().min(1),
-						to: z.array(z.string().email()).min(1).max(20),
-						cc: z.array(z.string().email()).max(20).optional(),
-						subject: z.string().min(1).max(500),
-						text: z.string().min(1).max(50_000),
-						threadId: z.string().max(64).optional(),
-						inReplyTo: z
-							.string()
-							.max(2000)
-							.regex(/^[^\r\n]*$/)
-							.optional(),
-						references: z
-							.string()
-							.max(8000)
-							.regex(/^[^\r\n]*$/)
-							.optional(),
-					}),
+					schema: z
+						.object({
+							integrationId: z.string().min(1),
+							to: z.array(z.string().email()).min(1).max(20),
+							cc: z.array(z.string().email()).max(20).optional(),
+							subject: z.string().min(1).max(500),
+							text: z.string().min(1).max(50_000),
+							threadId: z.string().max(64).optional(),
+							inReplyTo: z
+								.string()
+								.max(2000)
+								.regex(/^[^\r\n]*$/)
+								.optional(),
+							references: z
+								.string()
+								.max(8000)
+								.regex(/^[^\r\n]*$/)
+								.optional(),
+							...sendGuardFields,
+						})
+						// No Bcc or other unknown recipient field slips past the guard.
+						.strict(),
 				},
 			},
 		},
@@ -519,7 +583,10 @@ const sendMail = createRoute({
 						.object({
 							threadId: z.string(),
 							messageId: z.string(),
-							activity: activitySchema,
+							// Null when the email went out but the CRM feed write
+							// failed; `warning` then says so.
+							activity: activitySchema.nullable(),
+							warning: z.string().nullable(),
 						})
 						.openapi({}),
 				},
@@ -542,7 +609,7 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 	if (!row) {
 		throw new HTTPException(404, { message: "Mailbox not found" });
 	}
-	if (!canUse(row, user.id)) {
+	if (!canUseMailbox(row, user.id)) {
 		throw new HTTPException(403, {
 			message: `${row.accountEmail} is a private mailbox. Ask its owner to share it or connect your own.`,
 		});
@@ -551,41 +618,113 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 		email: email.toLowerCase(),
 		name: people.find((p) => p.email === email.toLowerCase())?.name ?? null,
 	});
-	const sent = await sendGmail(row, {
-		from: { email: row.accountEmail, name: row.displayName },
-		to: body.to.map(named),
-		cc: (body.cc ?? []).map(named),
-		subject: body.subject,
-		text: body.text,
-		threadId: body.threadId,
-		inReplyTo: body.inReplyTo,
-		references: body.references,
-	});
-	await db
-		.insert(tables.crmAccount)
-		.values({ id: entry.id })
-		.onConflictDoNothing();
-	const [activity] = await db
-		.insert(tables.crmActivity)
-		.values({
-			accountId: entry.id,
-			kind: "email",
-			subject: body.subject,
-			body: `${body.threadId ? "Replied" : "Sent"} from ${row.accountEmail} to ${body.to.join(", ")}\n\n${body.text}`,
-			contactEmail: body.to[0]!.toLowerCase(),
-			authorEmail: user.email,
-			externalRef: `gmail:${sent.id}`,
-		})
-		.returning();
+	const to = body.to.map(named);
+	const cc = (body.cc ?? []).map(named);
+	const recipients = [...to, ...cc].map((a) => a.email);
+	const account = outreachAccountFromEntry(entry, people);
+	const known = new Set(people.map((p) => mailboxKey(p.email)));
+	const ofAccount = (email: string) =>
+		known.has(mailboxKey(email)) ||
+		(!!account.domain && email.toLowerCase().endsWith(`@${account.domain}`));
+	// A reply must be in a thread with this account's people, or any thread id
+	// would turn new outreach into a "reply".
+	const thread = body.threadId ? await getGmailThread(row, body.threadId) : [];
+	if (
+		body.threadId &&
+		!thread.some((m) =>
+			[m.from, ...m.to, ...m.cc].some((a) => !!a && ofAccount(a.email)),
+		)
+	) {
+		throw new HTTPException(409, {
+			message: `This thread is not with ${account.name}. Reply from the account the thread belongs to, or start a new email.`,
+		});
+	}
+	const shown = draftShownFromToken(body.draftToken);
+	const participants = new Set(
+		thread
+			.flatMap((m) => [m.from, ...m.to, ...m.cc])
+			.flatMap((a) => (a ? [mailboxKey(a.email)] : [])),
+	);
+	// One check per recipient, against every account they belong to. In a
+	// reply, people at this account or on the thread are being answered;
+	// anyone else is new outreach.
+	const book = await loadCrmBook();
+	const checks: SendGuardInput[] = [];
+	for (const email of recipients) {
+		const others = (
+			await resolveOutreachAccounts(email, null, new Date(), book)
+		).filter((a) => a.id !== entry.id);
+		const answered =
+			!!body.threadId &&
+			(ofAccount(email) || participants.has(mailboxKey(email)));
+		checks.push({
+			recipients: [email],
+			accounts: [...(ofAccount(email) ? [account] : []), ...others],
+			purpose: answered ? "reply" : "outreach",
+			shown,
+		});
+	}
+	const { sent, activity } = await withOutreachLock(
+		recipients,
+		[entry.id, ...checks.flatMap((check) => check.accounts.map((a) => a.id))],
+		async (renewLock) => {
+			// Every recipient's reasons together, so a 409 lists them all and an
+			// unsubscribe anywhere stops the send before any override note.
+			await enforceSendGuards(checks, {
+				override: body.override,
+				actorEmail: user.email,
+				channel: `CRM mail from ${row.accountEmail}`,
+				noteOn: { accountId: entry.id },
+			});
+			await renewLock();
+			const sent = await sendCrmMail(
+				row,
+				{
+					from: { email: row.accountEmail, name: row.displayName },
+					to,
+					cc,
+					subject: body.subject,
+					text: body.text,
+					threadId: body.threadId,
+					inReplyTo: body.inReplyTo,
+					references: body.references,
+				},
+				{ accountId: entry.id, authorEmail: user.email },
+			);
+			const activity = await logCrmMail({
+				accountId: entry.id,
+				mailbox: row.accountEmail,
+				messageId: sent.id,
+				to,
+				cc,
+				subject: body.subject,
+				text: body.text,
+				reply: !!body.threadId,
+				authorEmail: user.email,
+			}).catch((error: unknown) => {
+				// The email is out; failing the request would invite a resend.
+				logger.error("CRM mail sent but not logged on its account", {
+					accountId: withoutAddresses(entry.id),
+					messageId: sent.id,
+					error: errorClass(error),
+				});
+				return null;
+			});
+			return { sent, activity };
+		},
+	);
 	return c.json({
 		threadId: sent.threadId,
 		messageId: sent.id,
-		activity: {
-			id: activity!.id,
-			kind: activity!.kind,
-			subject: activity!.subject,
-			createdAt: activity!.createdAt.toISOString(),
-		},
+		activity: activity
+			? {
+					id: activity.id,
+					kind: activity.kind,
+					subject: activity.subject,
+					createdAt: activity.createdAt.toISOString(),
+				}
+			: null,
+		warning: activity ? null : SENT_NOT_LOGGED,
 	});
 });
 

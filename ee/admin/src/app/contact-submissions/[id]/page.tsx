@@ -210,6 +210,7 @@ export default async function ContactSubmissionDetailPage({
 						country={data.country}
 						size={data.size}
 						message={data.message}
+						draftToken={data.draftToken}
 					/>
 				</AdminOnly>
 			</div>

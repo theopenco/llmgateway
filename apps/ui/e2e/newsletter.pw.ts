@@ -148,3 +148,36 @@ test("the confirm page without a token sends nothing", async ({ page }) => {
 	await expect(page.getByRole("link", { name: "Sign up again" })).toBeVisible();
 	expect(requests).toEqual([]);
 });
+
+for (const ticked of [true, false]) {
+	test(`creating an account leaves the newsletter to the API (ticked: ${ticked})`, async ({
+		page,
+	}) => {
+		const requests = await stubNewsletterApi(page, subscribed);
+		let body: Record<string, unknown> = {};
+		await page.route("**/auth/sign-up/email", async (route) => {
+			body = route.request().postDataJSON();
+			await route.fulfill({
+				json: {
+					token: null,
+					user: { id: "signup-fixture", email: "demo@example.test" },
+				},
+			});
+		});
+
+		await page.goto("/signup");
+		await page.getByRole("switch").setChecked(ticked);
+		await page.getByLabel("Email", { exact: true }).fill("demo@example.test");
+		await page
+			.locator('input[type="password"]')
+			.fill("test-password-for-signup");
+		await page.getByRole("button", { name: "Start free", exact: true }).click();
+
+		await expect(
+			page.getByText("Account created", { exact: true }),
+		).toBeVisible();
+		expect(body.newsletter).toBe(ticked);
+		await page.waitForLoadState("networkidle");
+		expect(requests).toEqual([]);
+	});
+}

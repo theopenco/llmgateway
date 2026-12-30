@@ -1,0 +1,185 @@
+/// Guardrails against the compiled TypeScript, as golden/safety/guardrails.mjs recorded it in testdata/guardrails.json.
+namespace gateway.guards_tests
+
+priv struct Broken { what: str }
+
+priv fn field(value: gateway.value.Value, key: str) -> gateway.value.Value { if gateway.value.get(value, key) is .Some(found) { found.to_owned() } else { .Undefined } }
+
+priv fn text(value: gateway.value.Value, key: str) -> str { if gateway.value.text_at(value, key) is .Some(found) { found.to_owned() } else { "" } }
+
+priv fn list(value: gateway.value.Value) -> Vec<gateway.value.Value> { if value is .List(items) { items.clone() } else { [] } }
+
+priv fn number(value: gateway.value.Value) -> Option<f64> { if value is .Number(x) { .Some(x) } else { .None } }
+
+priv fn is_yes(value: gateway.value.Value) -> bool { value is .Bool(true) }
+
+priv fn json(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+/// The recorded file with its long runs written out.
+priv fn golden() -> gateway.value.Value needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } { written_out("testdata/guardrails.json")? }
+
+pub fn written_out(path: str) -> gateway.value.Value needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let given = std.sys.Fs.read(path)?
+    let out = std.bytes.Bytes.new()
+    let mark: [u8] = b"\\u0001"
+    let at: u64 = 0
+    loop {
+        let from = std.bytes.find(given, at, given.len(), mark)
+        out.push_bytes(given.view_of()[at..from])
+        if from == given.len() { break }
+        let to = std.bytes.find(given, from + 6, given.len(), mark)
+        let letter: u64 = if given[from + 6] < 128 { 1 } else { 2 }
+        let count: u64 = 0
+        for b in given.view_of()[(from + 6 + letter)..to] { count = count * 10 + (b - '0').to_u64() }
+        for _i in 0..count { out.push_bytes(given.view_of()[(from + 6)..(from + 6 + letter)]) }
+        at = to + 6
+    }
+    gateway.value.parse(out)?
+}
+
+/// What TypeScript wrote down, from the catalogue.
+priv fn texts() -> gateway.guard.Texts needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let node = field(gateway.value.parse(std.sys.Fs.read("catalogue.json")?)?, "guardrails")
+    let found = gateway.guard.Texts { injection: text(node, "injection"), jailbreak: text(node, "jailbreak") }
+    for pair in list(field(node, "harmful")) {
+        let both = list(pair)
+        if both.len() == 2 && both[0] is .Text(name) && both[1] is .Text(question) { found.harmful.push((name.clone(), question.clone())) }
+    }
+    for code in list(field(node, "letters")) { found.letters.push((number(code) ?? 0.0).to_u32()) }
+    found
+}
+
+priv fn violation(v: gateway.guard.Violation) -> gateway.value.Value {
+    let fields = [
+        gateway.value.named("ruleId", .Text(v.rule_id.clone())),
+        gateway.value.named("ruleName", .Text(v.rule_name.clone())),
+        gateway.value.named("category", .Text(v.category.clone())),
+        gateway.value.named("action", .Text(v.action.clone())),
+        gateway.value.named("matchedPattern", .Text(v.pattern.clone())),
+    ].to_vec()
+    if v.sample is .Some(sample) { fields.push(gateway.value.named("matchedContent", .Text(sample.clone()))) }
+    .Object(fields)
+}
+
+/// A case as TypeScript reported it: whether it is blocked, by what, what is left of the messages and what was asked.
+priv fn outcome(rules: gateway.guard.Rules, texts: gateway.guard.Texts, one: gateway.value.Value) -> str {
+    let given = field(one, "settings")
+    // What the generator leaves out is as it usually is.
+    let types: Vec<str> = if field(given, "allowedFileTypes") is .Undefined { ["image/jpeg", "image/png", "image/gif", "image/webp"] } else { [] }
+    for item in list(field(given, "allowedFileTypes")) { if item is .Text(name) { types.push(name.clone()) } }
+    let settings = gateway.guard.Settings { rules: field(given, "systemRules"), most_mb: number(field(given, "maxFileSizeMb")) ?? 10.0, file_types: types, classifier_model: "" }
+    let custom: Vec<gateway.guard.CustomRule> = []
+    for rule in list(field(one, "custom")) {
+        custom.push(gateway.guard.CustomRule { id: text(rule, "id"), name: text(rule, "name"), kind: text(rule, "type"), config: field(rule, "config"), action: text(rule, "action") })
+    }
+    let judged = gateway.guard.judge(rules, texts, settings, custom, field(one, "messages")) catch { _ => return "threw" }
+    let asked: gateway.value.Value = .Undefined
+    if !judged.questions.is_empty() {
+        let questions: Vec<gateway.value.Value> = []
+        for question in judged.questions { questions.push(.List([.Text(question.id.clone()), .Text(question.instructions.clone())])) }
+        asked = .Object([gateway.value.named("text", .Text(judged.text.clone())), gateway.value.named("questions", .List(questions))])
+        let scores: Vec<Option<f64>> = []
+        for score in list(field(one, "scores")) { scores.push(number(score)) }
+        // Who gets no answer says so by leaving the scores out.
+        gateway.guard.weigh(mut judged, scores)
+    }
+    let left: gateway.value.Value = if judged.messages is .Some(messages) { messages.clone() } else { .Undefined }
+    let violations: Vec<gateway.value.Value> = []
+    for v in judged.violations { violations.push(violation(v)) }
+    json(.Object([
+        gateway.value.named("blocked", .Bool(judged.is_blocked())),
+        gateway.value.named("violations", .List(violations)),
+        gateway.value.named("left", left),
+        gateway.value.named("asked", asked),
+    ]))
+}
+
+test "guardrails say what TypeScript says" {
+    provide { std.sys.Host } {
+        let rules = gateway.guard.Rules.new()?
+        let known = texts()?
+        let wrong: Vec<str> = []
+        let cases = list(field(golden()?, "cases"))
+        for one in cases {
+            let want = if is_yes(field(one, "threw")) {
+                "threw"
+            } else {
+                json(.Object([
+                    gateway.value.named("blocked", field(one, "blocked")),
+                    gateway.value.named("violations", field(one, "violations")),
+                    gateway.value.named("left", field(one, "left")),
+                    gateway.value.named("asked", field(one, "asked")),
+                ]))
+            }
+            let got = outcome(rules, known, one)
+            if got != want {
+                let about = json(one)
+                wrong.push("got ${gateway.halves.first_units(got, 900)}\nnot ${gateway.halves.first_units(want, 900)}\nfor ${gateway.halves.first_units(about, 700)}")
+            }
+        }
+        assert cases.len() > 300
+        let first = if wrong.is_empty() { "" } else { wrong[0].clone() }
+        std.test.assert_eq_str("${wrong.len()} differ", first, "")
+    }
+}
+
+/// The usual rules over 64 KB of ordinary text.
+pub fn bench_usual_rules(mut b: std.perf.Bencher) -> u64 {
+    let rules = gateway.guard.Rules.new() catch { gateway.regexp.Bad {} => return 0 }
+    let content = ""
+    while content.len() < 65_536 { content.push("The quick brown fox, version 1.2.3 of 2024-05-06, jumps over the lazy dog at foo.bar_baz(42). ") }
+    let messages: gateway.value.Value = .List([.Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .Text(content))])])
+    let settings = gateway.guard.Settings { rules: .Null, most_mb: 10.0, file_types: [], classifier_model: "" }
+    let total: u64 = 0
+    while b.step() {
+        let judged = gateway.guard.judge(rules, gateway.guard.Texts {}, settings, [], messages) catch { _ => return total }
+        total += judged.violations.len() + 1
+    }
+    total
+}
+
+test "patterns of customers are taken when TypeScript takes them" {
+    provide { std.sys.Host } {
+        let folds = gateway.regexp.Folds.new()
+        let wrong: Vec<str> = []
+        for one in list(field(golden()?, "risks")) {
+            let pair = list(one)
+            if pair.len() == 2 && pair[0] is .Text(pattern) {
+                let taken = gateway.regexp.compile_of_customer(gateway.regexp.units(pattern), gateway.regexp.Flags { ignores_case: true }, folds) is .Some(_)
+                if taken != is_yes(pair[1]) { wrong.push("$pattern: $taken") }
+            }
+        }
+        std.test.assert_eq_str("taken", std.text.join(wrong, "\n"), "")
+    }
+}
+
+test "the classifier is asked and understood as by TypeScript" {
+    provide { std.sys.Host } {
+        let rules = gateway.guard.Rules.new()?
+        let recorded = golden()?
+        // Two rules that only ask.
+        let custom: Vec<gateway.guard.CustomRule> = []
+        for question in list(field(recorded, "questions")) {
+            let pair = list(question)
+            custom.push(gateway.guard.CustomRule { id: json(pair[0]), name: "", kind: "classifier", config: .Object([gateway.value.named("instructions", pair[1].clone())]), action: "block" })
+        }
+        let off = gateway.value.parse(b"{\"prompt_injection\":{\"enabled\":false},\"jailbreak\":{\"enabled\":false}}")?
+        let judged = gateway.guard.judge(rules, gateway.guard.Texts {}, gateway.guard.Settings { rules: off, most_mb: 1.0, file_types: [], classifier_model: "" }, custom, gateway.value.parse(b"[{\"role\":\"user\",\"content\":\"x\"}]")?) catch { _ => fail Broken { what: "judge" } }
+        for call in list(field(recorded, "calls")) {
+            let sent = list(field(call, "sent"))
+            let body = gateway.guard.ask_body("judge-1", "user: \"Hi\" \u{10d83d}", judged.questions).into_str_lossy()
+            std.test.assert_eq_str("body", body, if sent[1] is .Text(want) { want } else { "" })
+            let status = (number(field(call, "status")) ?? 0.0).to_u64()
+            let got = match gateway.guard.read_answer(status, std.bytes.of_str(text(call, "text")), judged.questions.len()) {
+                .Failed(why) => why,
+                .Scores(scores) => {
+                    let out: Vec<gateway.value.Value> = []
+                    for score in scores { out.push(if score is .Some(x) { .Number(x) } else { .Null }) }
+                    json(.List(out))
+                },
+            }
+            let why = text(call, "error")
+            std.test.assert_eq_str(text(call, "text"), got, if why.is_empty() { json(field(call, "scores")) } else { why })
+        }
+    }
+}

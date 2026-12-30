@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 
 import { MARKDOWN_PAGES } from "@/lib/markdown-pages";
 
+import { analyticsProxyHeaders } from "@llmgateway/shared/analytics-proxy";
+
 import type { NextRequest } from "next/server";
 
 /**
@@ -44,6 +46,12 @@ function markdownPreferred(accept: string | null): boolean {
 
 export function proxy(request: NextRequest) {
 	const { pathname, searchParams } = request.nextUrl;
+
+	if (pathname.startsWith("/ingest/")) {
+		return NextResponse.next({
+			request: { headers: analyticsProxyHeaders(request.headers) },
+		});
+	}
 
 	// Better Auth appends `?error=<code>` (and sometimes `?error_description=`)
 	// to the post-OAuth callback URL when a social sign-in fails (e.g.
@@ -117,6 +125,7 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-	// All pages except Next internals, API proxies, and static files (dots).
-	matcher: ["/((?!_next/|api/|ingest/|.*\\..*).*)"],
+	// All pages except Next internals, API proxies, and static files (dots),
+	// plus analytics.
+	matcher: ["/((?!_next/|api/|ingest/|.*\\..*).*)", "/ingest/:path*"],
 };

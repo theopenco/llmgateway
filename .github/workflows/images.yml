@@ -19,9 +19,23 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Without these, Git waits for as long as a stalled server keeps the connection
+# open. With them it gives up after 60 seconds of near silence. Of 9,449 successful
+# checkouts in four weeks, all but four took less than 60 seconds in total.
+# The checkouts for the image builds still have a retry: the action itself repeats
+# only `git fetch`, not the file download after it in a checkout with a filter.
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
+# Limits on the short steps are well above their longest normal run; the build steps
+# explain their own. Steps that move tags or start another workflow have none, and
+# neither do their jobs: a cut could leave them half done. `publish-helm` has none
+# either, since no other job waits for it.
 jobs:
   setup:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     outputs:
@@ -29,6 +43,26 @@ jobs:
       short_sha: ${{ steps.set-tag.outputs.SHORT_SHA }}
     steps:
       - name: Checkout
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/checkout@v7.0.1
+
+      # A checkout cut off by its limit leaves `git` running. If that finishes during
+      # the retry, it takes over the index lock and the retry fails.
+      - name: Stop the leftover checkout before the retry
+        if: steps.checkout.outcome == 'failure'
+        run: |
+          for pid in $(pgrep '^git'); do
+            if [ "/proc/$pid/cwd" -ef . ]; then
+              kill -KILL "$pid" || true
+            fi
+          done
+          sleep 1
+
+      - name: Retry checkout
+        if: steps.checkout.outcome == 'failure'
+        timeout-minutes: 5
         uses: actions/checkout@v7.0.1
 
       - name: Set image tag
@@ -56,6 +90,8 @@ jobs:
       (github.event_name != 'pull_request' && needs.setup.result == 'success') ||
       (github.event_name == 'pull_request')
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    # Last net, for what no step limit covers. The step limits add up to 77 minutes.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +111,31 @@ jobs:
           echo "CACHE_REF=ghcr.io/${{ github.repository }}-${{ matrix.app }}:buildcache-${platform//\//-}" >> $GITHUB_ENV
 
       - name: Checkout
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/checkout@v7.0.1
+        with:
+          # Docs modification dates come from Git history, which the Docker
+          # build context excludes.
+          fetch-depth: ${{ matrix.app == 'docs' && '0' || '1' }}
+          filter: ${{ matrix.app == 'docs' && 'blob:none' || '' }}
+
+      # A checkout cut off by its limit leaves `git` running. If that finishes during
+      # the retry, it takes over the index lock and the retry fails.
+      - name: Stop the leftover checkout before the retry
+        if: steps.checkout.outcome == 'failure'
+        run: |
+          for pid in $(pgrep '^git'); do
+            if [ "/proc/$pid/cwd" -ef . ]; then
+              kill -KILL "$pid" || true
+            fi
+          done
+          sleep 1
+
+      - name: Retry checkout
+        if: steps.checkout.outcome == 'failure'
+        timeout-minutes: 5
         uses: actions/checkout@v7.0.1
         with:
           # Docs modification dates come from Git history, which the Docker
@@ -84,9 +145,11 @@ jobs:
 
       - name: Generate docs modification dates
         if: matrix.app == 'docs'
+        timeout-minutes: 5
         run: node apps/docs/scripts/update-content-modified.mjs
 
       - name: Set up Docker Buildx
+        timeout-minutes: 10
         uses: docker/setup-buildx-action@v4.4.1
         with:
           # The runner is discarded after the job; removing the builder costs up to a minute.
@@ -94,6 +157,7 @@ jobs:
 
       - name: Login to GitHub Container Registry (main branch only)
         if: github.event_name != 'pull_request'
+        timeout-minutes: 5
         uses: docker/login-action@v4.7.0
         with:
           registry: ghcr.io
@@ -102,6 +166,7 @@ jobs:
 
       - name: Docker meta
         id: meta
+        timeout-minutes: 5
         uses: docker/metadata-action@v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}-${{ matrix.app }}
@@ -110,6 +175,7 @@ jobs:
         # Fork PRs get no OIDC token; they fall back to building cold.
         if: vars.TURBO_TEAM != ''
         continue-on-error: true
+        timeout-minutes: 5
         uses: vercel/setup-turborepo-remote-cache-action@v1.1.0
         with:
           team: ${{ vars.TURBO_TEAM }}
@@ -117,6 +183,9 @@ jobs:
       - name: Build and conditionally push by digest
         id: build
         continue-on-error: true
+        # A registry upload can hang without an error; the limit fails the step so
+        # the retry below runs. Builds without a stall took at most 12m06s.
+        timeout-minutes: 15
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -134,9 +203,36 @@ jobs:
           build-args: |
             APP_VERSION=${{ github.event_name == 'pull_request' && 'pr-test' || needs.setup.outputs.image_tag }}
 
+      - name: Stop the leftover build before the retry
+        if: steps.build.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          # A build step that hits its limit leaves its Buildx client running. That
+          # client keeps upload slots and RUN steps busy, and the retry waits on them.
+          client="^([^ ]*/)?docker(-buildx)? buildx build .*$RUNNER_TEMP/docker-actions-toolkit-"
+          pkill -TERM -f "$client" || true
+          for _ in {1..10}; do
+            pgrep -f "$client" > /dev/null || break
+            sleep 1
+          done
+          pkill -KILL -f "$client" || true
+
+          # A build record stays "Running" until BuildKit has ended its transfers.
+          end=$((SECONDS + 60))
+          while ((SECONDS < end)); do
+            if status=$(timeout 10 docker buildx history ls --format '{{.Status}}') && [[ "$status" != *Running* ]]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::warning::The builder has not let go of the first build; the retry may have to wait for it."
+
       - name: Retry build without layer cache
         id: retry
         if: steps.build.outcome == 'failure'
+        # Same limit as the first build. After it the job fails and can be re-run.
+        timeout-minutes: 15
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -162,6 +258,7 @@ jobs:
 
       - name: Upload digest (main branch only)
         if: github.event_name != 'pull_request'
+        timeout-minutes: 5
         uses: actions/upload-artifact@v7
         with:
           name: digests-${{ matrix.app }}-${{ env.PLATFORM_PAIR }}
@@ -176,6 +273,8 @@ jobs:
       - build-split
     if: needs.setup.result == 'success' && github.event_name != 'pull_request'
     strategy:
+      # One app's failure must not cancel another app's push halfway.
+      fail-fast: false
       matrix:
         app: [api, gateway, playground, ui, docs, worker, admin, code, airside]
     permissions:
@@ -183,6 +282,7 @@ jobs:
       packages: write
     steps:
       - name: Download digests
+        timeout-minutes: 10
         uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
@@ -190,6 +290,7 @@ jobs:
           merge-multiple: true
 
       - name: Login to GitHub Container Registry
+        timeout-minutes: 5
         uses: docker/login-action@v4.7.0
         with:
           registry: ghcr.io
@@ -197,6 +298,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
+        timeout-minutes: 10
         uses: docker/setup-buildx-action@v4.4.1
         with:
           # The runner is discarded after the job; removing the builder costs up to a minute.
@@ -204,6 +306,7 @@ jobs:
 
       - name: Docker meta
         id: meta
+        timeout-minutes: 5
         uses: docker/metadata-action@v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}-${{ matrix.app }}
@@ -218,6 +321,7 @@ jobs:
             $(printf 'ghcr.io/${{ github.repository }}-${{ matrix.app }}@sha256:%s ' *)
 
       - name: Inspect image
+        timeout-minutes: 5
         run: |
           docker buildx imagetools inspect ghcr.io/${{ github.repository }}-${{ matrix.app }}:${{ needs.setup.outputs.image_tag }}
 
@@ -227,6 +331,8 @@ jobs:
       (github.event_name != 'pull_request' && needs.setup.result == 'success') ||
       (github.event_name == 'pull_request')
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    # Last net, for what no step limit covers. The step limits add up to 77 minutes.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -245,6 +351,31 @@ jobs:
           echo "CACHE_REF=ghcr.io/${{ github.repository }}-unified:buildcache-${platform//\//-}" >> $GITHUB_ENV
 
       - name: Checkout
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/checkout@v7.0.1
+        with:
+          # Docs modification dates come from Git history, which the Docker
+          # build context excludes.
+          fetch-depth: 0
+          filter: blob:none
+
+      # A checkout cut off by its limit leaves `git` running. If that finishes during
+      # the retry, it takes over the index lock and the retry fails.
+      - name: Stop the leftover checkout before the retry
+        if: steps.checkout.outcome == 'failure'
+        run: |
+          for pid in $(pgrep '^git'); do
+            if [ "/proc/$pid/cwd" -ef . ]; then
+              kill -KILL "$pid" || true
+            fi
+          done
+          sleep 1
+
+      - name: Retry checkout
+        if: steps.checkout.outcome == 'failure'
+        timeout-minutes: 5
         uses: actions/checkout@v7.0.1
         with:
           # Docs modification dates come from Git history, which the Docker
@@ -253,9 +384,11 @@ jobs:
           filter: blob:none
 
       - name: Generate docs modification dates
+        timeout-minutes: 5
         run: node apps/docs/scripts/update-content-modified.mjs
 
       - name: Set up Docker Buildx
+        timeout-minutes: 10
         uses: docker/setup-buildx-action@v4.4.1
         with:
           # The runner is discarded after the job; removing the builder costs up to a minute.
@@ -263,6 +396,7 @@ jobs:
 
       - name: Login to GitHub Container Registry (main branch only)
         if: github.event_name != 'pull_request'
+        timeout-minutes: 5
         uses: docker/login-action@v4.7.0
         with:
           registry: ghcr.io
@@ -271,6 +405,7 @@ jobs:
 
       - name: Docker meta
         id: meta
+        timeout-minutes: 5
         uses: docker/metadata-action@v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}-unified
@@ -279,6 +414,7 @@ jobs:
         # Fork PRs get no OIDC token; they fall back to building cold.
         if: vars.TURBO_TEAM != ''
         continue-on-error: true
+        timeout-minutes: 5
         uses: vercel/setup-turborepo-remote-cache-action@v1.1.0
         with:
           team: ${{ vars.TURBO_TEAM }}
@@ -286,6 +422,9 @@ jobs:
       - name: Build and conditionally push by digest
         id: build
         continue-on-error: true
+        # A registry upload can hang without an error; the limit fails the step so
+        # the retry below runs. Builds without a stall took at most 13m16s.
+        timeout-minutes: 15
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -302,9 +441,36 @@ jobs:
           build-args: |
             APP_VERSION=${{ github.event_name == 'pull_request' && 'pr-test' || needs.setup.outputs.image_tag }}
 
+      - name: Stop the leftover build before the retry
+        if: steps.build.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          # A build step that hits its limit leaves its Buildx client running. That
+          # client keeps upload slots and RUN steps busy, and the retry waits on them.
+          client="^([^ ]*/)?docker(-buildx)? buildx build .*$RUNNER_TEMP/docker-actions-toolkit-"
+          pkill -TERM -f "$client" || true
+          for _ in {1..10}; do
+            pgrep -f "$client" > /dev/null || break
+            sleep 1
+          done
+          pkill -KILL -f "$client" || true
+
+          # A build record stays "Running" until BuildKit has ended its transfers.
+          end=$((SECONDS + 60))
+          while ((SECONDS < end)); do
+            if status=$(timeout 10 docker buildx history ls --format '{{.Status}}') && [[ "$status" != *Running* ]]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::warning::The builder has not let go of the first build; the retry may have to wait for it."
+
       - name: Retry build without layer cache
         id: retry
         if: steps.build.outcome == 'failure'
+        # Same limit as the first build. After it the job fails and can be re-run.
+        timeout-minutes: 15
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -329,6 +495,7 @@ jobs:
 
       - name: Upload digest (main branch only)
         if: github.event_name != 'pull_request'
+        timeout-minutes: 5
         uses: actions/upload-artifact@v7
         with:
           name: digests-unified-${{ env.PLATFORM_PAIR }}
@@ -347,6 +514,7 @@ jobs:
       packages: write
     steps:
       - name: Download digests
+        timeout-minutes: 10
         uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
@@ -354,6 +522,7 @@ jobs:
           merge-multiple: true
 
       - name: Login to GitHub Container Registry
+        timeout-minutes: 5
         uses: docker/login-action@v4.7.0
         with:
           registry: ghcr.io
@@ -361,6 +530,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
+        timeout-minutes: 10
         uses: docker/setup-buildx-action@v4.4.1
         with:
           # The runner is discarded after the job; removing the builder costs up to a minute.
@@ -368,6 +538,7 @@ jobs:
 
       - name: Docker meta
         id: meta
+        timeout-minutes: 5
         uses: docker/metadata-action@v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}-unified
@@ -382,6 +553,7 @@ jobs:
             $(printf 'ghcr.io/${{ github.repository }}-unified@sha256:%s ' *)
 
       - name: Inspect image
+        timeout-minutes: 5
         run: |
           docker buildx imagetools inspect ghcr.io/${{ github.repository }}-unified:${{ needs.setup.outputs.image_tag }}
 

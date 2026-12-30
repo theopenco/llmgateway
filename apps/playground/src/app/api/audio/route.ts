@@ -2,7 +2,7 @@ import { EventSourceParserStream } from "eventsource-parser/stream";
 import { NextResponse } from "next/server";
 
 import { getUser } from "@/lib/getUser";
-import { resolvePlaygroundKey } from "@/lib/playground-key";
+import { missingKeyMessage, resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 
 import { getModelAudioConfig } from "@llmgateway/shared/audio-generation-config";
@@ -77,7 +77,10 @@ export async function POST(req: Request) {
 	// Resolved after validation: it can issue a key.
 	const apiKey = await resolvePlaygroundKey(req);
 	if (!apiKey) {
-		return NextResponse.json({ error: "Missing API key" }, { status: 400 });
+		return NextResponse.json(
+			{ error: missingKeyMessage(req) },
+			{ status: 400 },
+		);
 	}
 
 	const noFallback = req.headers.get("x-no-fallback");

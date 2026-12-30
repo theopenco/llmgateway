@@ -1,0 +1,31 @@
+namespace gateway.media_tests
+
+test "how pictures and videos are screened is read from the settings" {
+    let env = gateway.safety_plan.environment { name => if name == "LLM_MODERATION_URL" { .Some(" http://moderation.test// ") } else { .None } }
+    assert env.moderation_url == .Some("http://moderation.test")
+    assert gateway.safety_plan.environment({ _ => .Some("  ") }).moderation_url is .None
+
+    let stored = "{\"imageSafety\":{\"enabled\":true,\"enforce\":true,\"failMode\":\"closed_low_trust\",\"timeoutMs\":900},\"videoSafety\":{\"enabled\":true},\"storeImageHashes\":true}"
+    let rules = gateway.safety_plan.settings(.Some(stored.clone()), true)
+    assert rules.image_safety.is_on(false) && !rules.image_safety.is_on(true)
+    assert rules.image_safety.enforce && !rules.image_safety.sends_files
+    assert rules.image_safety.fail_mode == .ClosedLowTrust && rules.image_safety.timeout_ms == 900
+    assert rules.video_safety.is_on(false) && rules.video_safety.sends_files && rules.video_safety.timeout_ms == 20_000
+    assert rules.store_image_hashes && !rules.store_video_hashes
+
+    let plain = gateway.safety_plan.settings(.None, true)
+    assert !plain.image_safety.is_on(false) && !plain.video_safety.is_on(false) && !plain.store_image_hashes
+    assert !gateway.safety_plan.eu_settings(.Some(stored), true).store_image_hashes
+}
+
+test "pictures and videos are found where the messages have them" {
+    let messages = "[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://pictures.example/a.png\"}},{\"type\":\"text\",\"text\":\"?\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AAAA\"}},{\"type\":\"file\",\"file\":{\"file_data\":\"data:video/mp4;base64,AAAA\"}},{\"type\":\"file\",\"file\":{\"file_data\":\"data:application/pdf;base64,AAAA\"}}]},{\"role\":\"tool\",\"content\":\"x\",\"anthropic_native_blocks\":[{\"type\":\"tool_result\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"data\":\"BBBB\"}}]}]}]"
+    let read = gateway.value.parse(messages)?
+    let pictures = gateway.flagged.pictures_in(read)
+    assert pictures.len() == 3 && pictures.len() == gateway.flagged.count_images(read)
+    assert pictures[0] is .Url(url) && url == "https://pictures.example/a.png"
+    assert pictures[1] is .Data { mime, .. } && mime == "image/png"
+    assert pictures[2] is .Data { mime, .. } && mime == "application/octet-stream"
+    assert gateway.media_hashes.films_in(read).len() == 1
+    assert gateway.flagged.is_inline(" data:image/png;base64,AAAA") && !gateway.flagged.is_inline("https://pictures.example/a.png")
+}

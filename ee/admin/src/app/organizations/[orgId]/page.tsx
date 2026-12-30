@@ -4,6 +4,7 @@ import {
 	ChevronDown,
 	ChevronLeft,
 	ChevronRight,
+	Droplet,
 	ExternalLink,
 	FolderOpen,
 	Key,
@@ -24,6 +25,7 @@ import { notFound } from "next/navigation";
 
 import { AccountRiskAlert } from "@/components/account-risk-alert";
 import { BlockOrgButton } from "@/components/block-org-button";
+import { BloodGatewayOptInField } from "@/components/blood-gateway-controls";
 import { ChildSafetyTiers } from "@/components/child-safety-tiers";
 import { EnterpriseDealDialog } from "@/components/enterprise-deal-dialog";
 import { GiftCreditsDialog } from "@/components/gift-credits-dialog";
@@ -502,6 +504,14 @@ export default async function OrganizationPage({
 										<Badge variant="destructive">High risk — review</Badge>
 									</Link>
 								) : null}
+								{org.bloodGatewayEnabled ? (
+									<Badge variant="outline" asChild>
+										<Link href="/blood-gateway">
+											<Droplet />
+											Blood gateway
+										</Link>
+									</Badge>
+								) : null}
 								{onLegalHold && org.legalHoldUntil ? (
 									<Badge variant="destructive">
 										Legal hold until {formatDate(org.legalHoldUntil)}
@@ -651,6 +661,10 @@ export default async function OrganizationPage({
 											requestLogExportEnabled={
 												org.requestLogExportEnabled ?? false
 											}
+										/>
+										<BloodGatewayOptInField
+											orgId={orgId}
+											enabled={org.bloodGatewayEnabled ?? false}
 										/>
 									</div>
 								</div>

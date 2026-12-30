@@ -1,5 +1,5 @@
 import { getUser } from "@/lib/getUser";
-import { resolvePlaygroundKey } from "@/lib/playground-key";
+import { missingKeyMessage, resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
@@ -68,7 +68,7 @@ export async function POST(req: Request) {
 		headerApiKey ??
 		nonEmpty(await resolvePlaygroundKey(req));
 	if (!finalApiKey) {
-		return jsonResponse({ error: "Missing API key" }, 400);
+		return jsonResponse({ error: missingKeyMessage(req) }, 400);
 	}
 
 	let upstream: Response;

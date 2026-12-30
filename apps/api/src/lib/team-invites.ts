@@ -12,10 +12,15 @@ import {
 	readAuditedHistory,
 	type Account,
 } from "@/lib/member-removals.js";
-import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
+import {
+	licenseSeatDetail,
+	notifyOrgLimit,
+	userOrganizationDetail,
+} from "@/lib/org-limit-alerts.js";
 import { resolveSeatLimit } from "@/lib/seat-limit.js";
 import { isEmailOnOrganizationDomains } from "@/lib/sso-domains.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
+import { UserOrganizationLimitError } from "@/lib/user-organization-limit.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import {
@@ -90,6 +95,8 @@ export async function acceptPendingInvitesForUser(
 		with: {
 			organization: true,
 		},
+		// Oldest first, so the user's organization limit cuts off the newest.
+		orderBy: { createdAt: "asc" },
 	});
 
 	const now = new Date();
@@ -261,6 +268,28 @@ export async function acceptPendingInvitesForUser(
 					limit: "seats",
 					source: "invite",
 					detail: licenseSeatDetail(error),
+				});
+				continue;
+			}
+			if (error instanceof UserOrganizationLimitError) {
+				// Left pending: retried on the user's next sign-in, once they left an
+				// organization or an admin raised their limit.
+				logger.warn(
+					"Skipping team invite acceptance: user at organization limit",
+					{
+						inviteId: invite.id,
+						organizationId: invite.organizationId,
+						userId: user.id,
+						limit: error.limit,
+						organizationCount: error.organizationCount,
+					},
+				);
+				await notifyOrgLimit(invite.organizationId, {
+					limit: "user_organizations",
+					source: "invite",
+					userId: user.id,
+					email,
+					detail: userOrganizationDetail(error),
 				});
 				continue;
 			}

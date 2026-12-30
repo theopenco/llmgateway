@@ -180,7 +180,10 @@ const logSchema = z.object({
 	projectName: z.string().nullable().optional(),
 	apiKeyId: z.string(),
 	apiKeyName: z.string().nullable().optional(),
-	providerKeyId: z.string().nullable().optional(),
+	providerKeyId: z.string().nullable().optional().openapi({
+		description:
+			"Your own provider key that served the request, or null when it ran on an LLM Gateway key",
+	}),
 	duration: z.number(),
 	requestedModel: z.string(),
 	requestedProvider: z.string().nullable(),
@@ -650,19 +653,15 @@ logs.openapi(get, async (c) => {
 			},
 		});
 
-		if (!providerKey) {
+		// A platform key has no owning organization and answers like a missing one.
+		if (!providerKey?.organizationId) {
 			throw new HTTPException(404, {
 				message: "Provider key not found",
 			});
 		}
 
 		// Check if the provider key belongs to one of the user's organizations.
-		// Platform-managed credentials have no owning organization, so they are
-		// never accessible here.
-		if (
-			!providerKey.organizationId ||
-			!organizationIds.includes(providerKey.organizationId)
-		) {
+		if (!organizationIds.includes(providerKey.organizationId)) {
 			throw new HTTPException(403, {
 				message: "You don't have access to this provider key",
 			});

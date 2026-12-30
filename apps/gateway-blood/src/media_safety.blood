@@ -1,0 +1,780 @@
+/// Has the operator's moderation service look at pictures and videos before anybody else does (`image-safety.ts`,
+/// `video-safety.ts`). The service decides. Here the files are hashed and sent, its answer is read, and what it found is
+/// counted, put before a person and kept. A scan that fails goes by the fail mode of the settings, and nothing but a complete
+/// all-clear counts as one.
+namespace gateway.media_safety
+
+/// The newest pictures that are looked at. More of them fail the scan.
+priv const MOST_PICTURES: u64 = 16
+/// How much of them is sent. The rest goes as hashes.
+priv const MOST_PICTURE_BYTES: u64 = 20_971_520
+priv const MOST_FILMS: u64 = 8
+priv const MOST_FILM_BYTES: u64 = 67_108_864
+/// The longest wait for what the organization has spent.
+priv const TRUST_MS: u64 = 200
+/// What is kept of videos behind a finding, and how long each may take to come.
+priv const MOST_KEPT_FILMS: u64 = 10_485_760
+priv const FILM_MS: u64 = 15_000
+
+/// What is to be looked at, and for whom.
+pub struct Ask {
+    /// Videos instead of pictures.
+    pub is_video: bool = false,
+    /// A model has made them.
+    pub is_output: bool = false,
+    pub screen: gateway.safety_plan.Screen,
+    /// The messages as JSON: the pictures are in them, or the videos unless there are `films`. They are kept with a finding.
+    pub messages_json: str,
+    /// What is kept instead, which ends with the same pictures.
+    pub kept_json: Option<str> = .None,
+    pub films: Vec<gateway.media_hashes.Film> = [],
+    pub request_id: str,
+    pub organization_id: str,
+    pub who: gateway.safety_plan.Who,
+    pub origin: gateway.safety.Origin,
+    /// Whom the request is meant for, as far as that is known.
+    pub provider: Option<str> = .None,
+    pub after: After,
+    pub trace: gateway.trace.Trace,
+    /// What the models of one chain have in common. Each of them has the files screened, and a finding is counted once.
+    pub chain: Option<str> = .None,
+}
+
+/// What follows a finding.
+@derive(Copy)
+pub struct After {
+    /// The request is kept with its files (`keepsFindingEvidence`).
+    pub keeps: bool,
+    pub hashes_pictures: bool,
+    pub review: gateway.safety_plan.Review,
+}
+
+pub fn after_of(s: gateway.safety_plan.Settings, plan: str) -> After {
+    After { keeps: s.preserve && s.preserve_images && (plan != "enterprise" || s.preserve_enterprise), hashes_pictures: s.hash_preserved_images, review: s.review }
+}
+
+/// `ImageSafetyOutcome.action`.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Passed,
+    /// Something was found and is not blocked.
+    Logged,
+    Blocked,
+    /// The scan failed, and the settings say what that means.
+    FailedOpen,
+    FailedClosed,
+}
+
+@derive(Copy)
+pub struct Outcome {
+    pub action: Action,
+    pub flagged: bool = false,
+    /// The service said to block, whether that is done or not.
+    pub is_block: bool = false,
+}
+
+/// Whether log rows go without the files (`withholdsImages`).
+pub fn Outcome.hides(o: Outcome) -> bool { o.flagged || o.action is .Blocked | .FailedClosed }
+
+@derive(Copy, Eq, Show)
+pub enum Word { Match, Suspected, Clear, Unknown }
+
+pub struct Signal {
+    pub source: str,
+    pub verdict: str,
+}
+
+/// What the service says about one file.
+pub struct Verdict {
+    pub index: u64,
+    pub word: Word,
+    pub category: Option<str> = .None,
+    pub score: Option<f64> = .None,
+    pub match_type: Option<str> = .None,
+    pub is_confirmed: bool = false,
+    pub signals: Vec<Signal> = [],
+}
+
+pub fn Verdict.is_finding(v: Verdict) -> bool { v.word is .Match | .Suspected }
+
+/// Its answer, as far as it is about files it was asked about.
+pub struct Said {
+    pub is_block: bool,
+    pub is_incomplete: bool = false,
+    pub verdicts: Vec<Verdict> = [],
+}
+
+/// Why there is no verdict.
+pub struct Unscreened { pub why: str }
+
+/// What the service was asked about: the place of each file and its SHA-256.
+priv struct Files {
+    known: Vec<(u64, str)> = [],
+    fetched: Vec<gateway.flagged_pictures.Fetched> = [],
+}
+
+/// Something to write down once nobody waits any more.
+pub struct Finding {
+    ask: Ask,
+    is_blocked: bool,
+    verdicts: Vec<Verdict>,
+    known: Vec<(u64, str)>,
+    fetched: Vec<gateway.flagged_pictures.Fetched>,
+}
+
+/// `scan`, with everything that follows it. Whoever waits hears what came of it at once.
+pub fn scan(mut d: gateway.desk.Desk, ask: Ask) -> Outcome needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let began = gateway.desk.now_ns(d)
+    let due = began + ask.screen.timeout_ms * 1_000_000
+    let is_low = is_low_trust(mut d, ask)
+    d.whose = gateway.refused_url.whose_at(ask.origin.endpoint, ask.organization_id)
+    try {
+        let files = Files {}
+        let said = look(mut d, ask, is_low, began, due, mut files)?
+        let outcome = judge(ask.screen, said, files.known)?
+        if !d.cfg.is_eu && said.verdicts.any({ verdict => verdict.is_finding() || verdict.signals.any({ signal => signal.verdict == "match" }) }) {
+            gateway.desk.later(d, .Finding(Finding { ask: ask.clone(), is_blocked: outcome.action is .Blocked, verdicts: said.verdicts.clone(), known: files.known.clone(), fetched: if outcome.flagged { files.fetched.clone() } else { [] } }))
+        }
+        outcome
+    } catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        Unscreened { why } => {
+            let is_closed = ask.screen.fail_mode is .Closed || (ask.screen.fail_mode is .ClosedLowTrust && is_low)
+            let line = gateway.journal.warn("Image safety scan failed").text("requestId", ask.request_id).text("media", if ask.is_video { "videos" } else { "images" }).text("organizationId", ask.organization_id)
+            gateway.desk.tell(d, line.text("failMode", ask.screen.fail_mode.name()).flag("closed", is_closed).fault("error", why))
+            Outcome { action: if is_closed { .FailedClosed } else { .FailedOpen } }
+        },
+    }
+}
+
+/// What a scan comes to that ends because the client has left, for a request that goes on without him.
+pub fn given_up(mut d: gateway.desk.Desk, ask: Ask) -> Outcome needs { gateway.desk.Host } {
+    let is_closed = ask.screen.fail_mode is .Closed || (ask.screen.fail_mode is .ClosedLowTrust && is_low_trust(mut d, ask))
+    Outcome { action: if is_closed { .FailedClosed } else { .FailedOpen } }
+}
+
+/// What a scan comes to when its thread fails, which says nothing about trust.
+pub fn broken(screen: gateway.safety_plan.Screen) -> Outcome { Outcome { action: if screen.fail_mode is .Open { .FailedOpen } else { .FailedClosed } } }
+
+// Trust
+
+priv fn tier_of(mut d: gateway.desk.Desk, ask: Ask) -> u64 needs { gateway.desk.Host } {
+    let is_pinned = ask.who.filter_pin is .Some(_) || ask.who.trust_pin is .Some(_)
+    let spent: f64 = if is_pinned { 0.0 } else { gateway.svc_purse.get_organization_lifetime_spend(mut d, ask.organization_id) }
+    gateway.safety_plan.tier(ask.who, spent, d.cfg.limits, gateway.desk.now_ms(d))
+}
+
+/// Whether the organization is new or has spent little. Not to know in time counts as such.
+priv fn is_low_trust(mut d: gateway.desk.Desk, ask: Ask) -> bool needs { gateway.desk.Host } {
+    gateway.desk.hurry(mut d, std.num.min(TRUST_MS, ask.screen.timeout_ms))
+    let tier = tier_of(mut d, ask)
+    !gateway.desk.in_time(mut d) || !gateway.safety_plan.is_lenient(tier)
+}
+
+// The question
+
+/// Hashes the files, sends them, and reads what the service says.
+priv fn look(mut d: gateway.desk.Desk, ask: Ask, is_low: bool, began: u64, due: u64, mut files: Files) -> Said needs { gateway.desk.Host } fails { Unscreened, gateway.desk.Left } {
+    let .Some(url) = d.cfg.filter.moderation_url.clone() else { fail Unscreened { why: "there is no service" } }
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"requestId\":")
+    gateway.js.push_str(mut body, ask.request_id)
+    body.push_str(",\"organizationId\":")
+    gateway.js.push_str(mut body, ask.organization_id)
+    body.push_str(if d.cfg.is_eu { ",\"region\":\"eu\"" } else { ",\"region\":\"us\"" })
+    body.push_str(if ask.is_output { ",\"direction\":\"output\"" } else { ",\"direction\":\"input\"" })
+    body.push_str(if is_low { ",\"lowTrust\":true" } else { ",\"lowTrust\":false" })
+    body.push_str(if ask.origin.keeps_nothing { ",\"zeroDataRetention\":true" } else { ",\"zeroDataRetention\":false" })
+    body.push_str(if ask.is_video { ",\"videos\":[" } else { ",\"images\":[" })
+    if ask.is_video { push_films(mut d, ask, due, mut files, mut body)? } else { push_pictures(mut d, ask, began, due, mut files, mut body)? }
+    body.push_str("]}")
+    let path: str = if !ask.is_video { "/v1/images/scan" } else if ask.screen.sends_files { "/v1/videos/scan" } else { "/v1/videos/match" }
+    let left_ns = time_left(d, due)?
+    let request = gateway.desk.Request {
+        method: "POST",
+        url: "$url$path",
+        headers: [
+            gateway.desk.Header { name: "Content-Type", value: "application/json" },
+            gateway.desk.Header { name: "x-deadline-ms", value: "${(left_ns + 500_000) / 1_000_000}" },
+        ],
+        body: .Bytes(body),
+        is_direct: true,
+        trace: .Some(ask.trace.clone()),
+        total_ms: .Some(left_ns / 1_000_000 + 1),
+    }
+    let res = gateway.desk.fetch(mut d, move request) catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        failed => fail Unscreened { why: failed.as_failure().text.clone() },
+    }
+    if !res.ok() {
+        gateway.desk.abandon(mut d, mut res)
+        fail Unscreened { why: "the service returned ${res.status}" }
+    }
+    let answer = gateway.desk.bytes(mut d, mut res) catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        failed => fail Unscreened { why: failed.as_failure().text.clone() },
+    }
+    let _ = time_left(d, due)?
+    let value = gateway.value.parse(answer) catch { std.json.Bad { .. } => fail Unscreened { why: "the service sent no JSON" } }
+    let said = read(value, ask.is_video)?
+    said.verdicts = said.verdicts.filter { verdict => files.known.any { file => file.0 == verdict.index } }
+    said
+}
+
+priv fn time_left(d: gateway.desk.Desk, due: u64) -> u64 needs { gateway.desk.Host } fails { Unscreened } {
+    let now = gateway.desk.now_ns(d)
+    if now >= due { fail Unscreened { why: "it took too long" } }
+    due - now
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, key: str, value: Option<str>) {
+    out.push_str(key)
+    if value is .Some(text) { gateway.js.push_str(mut out, text) } else { out.push_str("null") }
+}
+
+/// The pictures of the messages, the newest first and one after the other, which bounds what is held of them.
+priv fn push_pictures(mut d: gateway.desk.Desk, ask: Ask, began: u64, due: u64, mut files: Files, mut out: std.bytes.Bytes) needs { gateway.desk.Host } fails { Unscreened, gateway.desk.Left } {
+    let sources = gateway.flagged.pictures_in(gateway.value.parse(ask.messages_json) ?? .Null)
+    if sources.len() > MOST_PICTURES { fail Unscreened { why: "there are more pictures than one scan looks at" } }
+    // Those that wait for a decoder longer go without the hash of what they show, so that the service has time left.
+    let decoded_by = began + (due - began) / 2
+    let left = MOST_PICTURE_BYTES
+    let is_unread = false
+    for back in 0..sources.len() {
+        let index = sources.len() - 1 - back
+        let _ = time_left(d, due)?
+        let .Some(loaded) = gateway.flagged_pictures.load(mut d, sources[index], [], due, .Some(ask.trace.clone())) else {
+            is_unread = true
+            continue
+        }
+        gateway.desk.go_on(mut d)?
+        let sends = ask.screen.sends_files && loaded.bytes.len() <= left
+        if sends { left -= loaded.bytes.len() }
+        let seen = gateway.media_hashes.pdq(mut d, loaded.bytes, .Until(decoded_by))?
+        let sha256 = gateway.media_hashes.sha256(loaded.bytes)
+        out.push_str(if back == 0 { "{\"index\":" } else { ",{\"index\":" })
+        out.push_u64(index)
+        push_text(mut out, ",\"sha256\":", .Some(sha256.clone()))
+        push_text(mut out, ",\"md5\":", .Some(gateway.media_hashes.md5(loaded.bytes)))
+        if seen is .Hash(hash) {
+            push_text(mut out, ",\"pdq\":", .Some(hash.hash))
+            out.push_str(",\"pdqQuality\":")
+            out.push_u64(hash.quality.to_u64())
+        } else {
+            out.push_str(",\"pdq\":null,\"pdqQuality\":null")
+        }
+        push_text(mut out, ",\"mimeType\":", if loaded.mime.is_empty() { .None } else { .Some(loaded.mime.clone()) })
+        out.push_str(",\"bytes\":")
+        out.push_u64(loaded.bytes.len())
+        if sends { push_file(mut out, loaded.bytes) }
+        out.push_byte('}')
+        if sources[index] is .Url(url) && !gateway.contents.is_data_url(url) { files.fetched.push(gateway.flagged_pictures.Fetched { url: url.clone(), bytes: loaded.bytes.clone(), mime: loaded.mime.clone() }) }
+        files.known.push((index, sha256))
+    }
+    // One that could not be read was not looked at.
+    if is_unread { fail Unscreened { why: "a picture could not be read" } }
+}
+
+priv fn push_file(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_str(",\"data\":\"")
+    out.push_str(std.enc.base64_str(bytes, .Standard))
+    out.push_byte('"')
+}
+
+priv fn films_of(ask: Ask) -> Vec<gateway.media_hashes.Film> { if ask.films.is_empty() { gateway.media_hashes.films_in(gateway.value.parse(ask.messages_json) ?? .Null) } else { ask.films.clone() } }
+
+/// The videos, or their hashes only. One that cannot be read fails the scan.
+priv fn push_films(mut d: gateway.desk.Desk, ask: Ask, due: u64, mut files: Files, mut out: std.bytes.Bytes) needs { gateway.desk.Host } fails { Unscreened, gateway.desk.Left } {
+    let films = films_of(ask)
+    if films.len() > MOST_FILMS { fail Unscreened { why: "there are more videos than one scan looks at" } }
+    let left = MOST_FILM_BYTES
+    for film in films {
+        let _ = time_left(d, due)?
+        out.push_str(if files.known.is_empty() { "{\"index\":" } else { ",{\"index\":" })
+        out.push_u64(film.index)
+        try {
+            if ask.screen.sends_files {
+                let (bytes, mime) = gateway.media_hashes.load_video(mut d, film.video, due, left, .Some(ask.trace.clone()))?
+                left -= bytes.len()
+                push_text(mut out, ",\"mimeType\":", mime)
+                out.push_str(",\"bytes\":")
+                out.push_u64(bytes.len())
+                push_file(mut out, bytes)
+                files.known.push((film.index, gateway.media_hashes.sha256(bytes)))
+            } else {
+                let trace: Option<gateway.trace.Trace> = .Some(ask.trace.clone())
+                let is_here = if film.video is .Url(url) { gateway.media_hashes.data_of(url) is .Some(_) } else { false }
+                let hashes = if ask.screen.enforce || is_here {
+                    gateway.media_hashes.hash_video(mut d, film.video, due, gateway.media_hashes.MOST_VIDEO, trace)?
+                } else {
+                    gateway.media_hashes.hash_in_turn(mut d, film.video, due, gateway.media_hashes.MOST_VIDEO, trace)?
+                }
+                push_text(mut out, ",\"mimeType\":", hashes.mime)
+                out.push_str(",\"bytes\":")
+                out.push_u64(hashes.bytes)
+                push_text(mut out, ",\"sha256\":", .Some(hashes.sha256.clone()))
+                push_text(mut out, ",\"md5\":", .Some(hashes.md5.clone()))
+                files.known.push((film.index, hashes.sha256.clone()))
+            }
+        } catch {
+            gateway.media_hashes.NoVideo { is_too_large } => fail Unscreened { why: if is_too_large { "a video is too large" } else { "a video could not be read" } },
+            gateway.desk.Left {} => fail gateway.desk.Left {},
+        }
+        out.push_byte('}')
+    }
+}
+
+// The answer
+
+priv fn malformed(what: str) -> Unscreened { Unscreened { why: "the service sent no valid $what" } }
+
+/// A text that may be missing or null.
+priv fn text_or_none(value: gateway.value.Value, key: str) -> Option<str> fails { Unscreened } {
+    match gateway.value.get(value, key) {
+        .None | .Some(.Null) => .None,
+        .Some(.Text(text)) => .Some(text.clone()),
+        _ => fail malformed(key),
+    }
+}
+
+priv fn number_or_none(value: gateway.value.Value, key: str) -> Option<f64> fails { Unscreened } {
+    match gateway.value.get(value, key) {
+        .None | .Some(.Null) => .None,
+        .Some(.Number(x)) if x.is_finite() => .Some(x),
+        _ => fail malformed(key),
+    }
+}
+
+/// False when it is missing.
+priv fn flag_of(value: gateway.value.Value, key: str) -> bool fails { Unscreened } {
+    match gateway.value.get(value, key) {
+        .None => false,
+        .Some(.Bool(on)) => on,
+        _ => fail malformed(key),
+    }
+}
+
+priv const MOST_SAFE: f64 = 9_007_199_254_740_991.0
+
+/// Reads the answer as `scanResponseSchemas` does. Places no file can have are left out.
+pub fn read(answer: gateway.value.Value, is_video: bool) -> Said fails { Unscreened } {
+    let is_block = match gateway.value.text_at(answer, "decision") {
+        .Some("block") => true,
+        .Some("allow") => false,
+        _ => fail malformed("decision"),
+    }
+    let said = Said { is_block, is_incomplete: flag_of(answer, "incomplete")? }
+    let .Some(.List(items)) = gateway.value.get(answer, if is_video { "videos" } else { "images" }) else { fail malformed("list") }
+    for item in items {
+        let .Some(.Number(index)) = gateway.value.get(item, "index") else { fail malformed("index") }
+        if !(std.f64.abs(index) <= MOST_SAFE) || std.f64.trunc(index) != index { fail malformed("index") }
+        let word: Word = match gateway.value.text_at(item, "verdict") {
+            .Some("match") => .Match,
+            .Some("suspected") => .Suspected,
+            .Some("clear") => .Clear,
+            .Some("unknown") => .Unknown,
+            _ => fail malformed("verdict"),
+        }
+        let score = number_or_none(item, "score")?
+        // One outside these bounds is no evidence.
+        if score is .Some(x) && !(x >= 0.0 && x <= 1.0) { score = .None }
+        let verdict = Verdict {
+            index: std.num.max(index, 0.0).to_u64(),
+            word,
+            category: text_or_none(item, "category")?,
+            score,
+            match_type: text_or_none(item, "matchType")?,
+            is_confirmed: flag_of(item, "confirmedCsam")?,
+            signals: signals_of(item)?,
+        }
+        if index >= 0.0 { said.verdicts.push(verdict) }
+    }
+    said
+}
+
+priv fn signals_of(item: gateway.value.Value) -> Vec<Signal> fails { Unscreened } {
+    let signals: Vec<Signal> = []
+    let .Some(value) = gateway.value.get(item, "signals") else { return signals }
+    let .List(list) = value else { fail malformed("signals") }
+    for one in list {
+        let .Some(source) = gateway.value.text_at(one, "source") else { fail malformed("source") }
+        let .Some(verdict) = gateway.value.text_at(one, "verdict") else { fail malformed("signal") }
+        let _ = number_or_none(one, "score")?
+        signals.push(Signal { source: source.to_owned(), verdict: verdict.to_owned() })
+    }
+    signals
+}
+
+/// What the answer means for the request. Only a complete all-clear lets it pass: a verdict for every file, every one of them
+/// clear, and nothing reported missing.
+pub fn judge(screen: gateway.safety_plan.Screen, said: Said, known: Vec<(u64, str)>) -> Outcome fails { Unscreened } {
+    let flagged = said.verdicts.any { verdict => verdict.is_finding() }
+    let is_blocked = screen.enforce && said.is_block
+    if is_blocked || flagged { return Outcome { action: if is_blocked { .Blocked } else { .Logged }, flagged, is_block: said.is_block } }
+    if said.is_block { fail Unscreened { why: "the service blocked without a finding" } }
+    let is_clear = known.all { file =>
+        let theirs = said.verdicts.filter { verdict => verdict.index == file.0 }
+        !theirs.is_empty() && theirs.all({ verdict => verdict.word is .Clear })
+    }
+    if said.is_incomplete || !is_clear { fail Unscreened { why: "the service did not clear every file" } }
+    Outcome { action: .Passed }
+}
+
+// What was found
+
+/// `findingTrigger`: a match the service confirms, any other match, or a suspicion.
+pub fn trigger_of(verdicts: Vec<Verdict>, is_video: bool) -> str {
+    let kind = if is_video { "video" } else { "image" }
+    if verdicts.any({ verdict => verdict.word is .Match && verdict.is_confirmed }) {
+        "${kind}_csam_match"
+    } else if verdicts.any({ verdict => verdict.word is .Match }) {
+        "${kind}_unconfirmed_match"
+    } else {
+        "${kind}_csam_classifier"
+    }
+}
+
+/// `findingScore`.
+pub fn score_of(verdicts: Vec<Verdict>) -> f64 {
+    let score: f64 = 0.0
+    for verdict in verdicts {
+        if verdict.word is .Match { return 1.0 }
+        if verdict.word is .Suspected { score = std.num.max(score, verdict.score ?? 0.0) }
+    }
+    score
+}
+
+priv fn first_match(verdict: Verdict) -> Option<str> {
+    for signal in verdict.signals { if signal.verdict == "match" { return .Some(signal.source.clone()) } }
+    .None
+}
+
+priv fn rank(word: Word) -> u64 {
+    match word {
+        .Match => 2,
+        .Suspected => 1,
+        _ => 0,
+    }
+}
+
+/// `mediaChildSafetyStats`: every file counts once, by its strongest verdict, and by a list that has it though the service did
+/// not act on that.
+pub fn stats_of(verdicts: Vec<Verdict>, is_blocked: bool, is_video: bool, is_output: bool) -> Vec<gateway.safety_after.Stat> {
+    let files: Vec<(Verdict, Option<str>)> = []
+    for verdict in verdicts {
+        let list = first_match(verdict)
+        let .Some(at) = files.find_index({ file => file.0.index == verdict.index }) else {
+            files.push((verdict.clone(), list))
+            continue
+        }
+        let (kept, before) = files[at].clone()
+        files[at] = if rank(verdict.word) > rank(kept.word) { (verdict.clone(), if list is .Some(_) { list } else { before }) } else { (kept, if before is .Some(_) { before } else { list }) }
+    }
+    let media: str = if is_video { "video" } else { "image" }
+    let action: str = if is_blocked { "blocked" } else { "logged" }
+    let stats: Vec<gateway.safety_after.Stat> = []
+    for (verdict, list) in files {
+        let kind: str = (verdict.category ?? "").clone()
+        if verdict.word is .Match {
+            let is_csam = verdict.is_confirmed || kind == "csam" || kind == "csam_generated"
+            stats.push(gateway.safety_after.Stat {
+                tier: if is_csam { "hash_csam" } else { "hash_other" },
+                media: media.clone(),
+                is_output,
+                kind,
+                source: (list ?? "").clone(),
+                match_type: (verdict.match_type ?? "").clone(),
+                is_confirmed: verdict.is_confirmed,
+                action: action.clone(),
+            })
+            continue
+        }
+        if verdict.word is .Suspected { stats.push(gateway.safety_after.Stat { tier: "media_classifier", media: media.clone(), is_output, kind, action: action.clone() }) }
+        if list is .Some(source) { stats.push(gateway.safety_after.Stat { tier: "hash_log_only", media: media.clone(), is_output, source: source.clone(), action: "log_only" }) }
+    }
+    stats
+}
+
+/// Counts a finding, puts it before a person and keeps it (`recordImageSafetyFinding`, `recordVideoSafetyFinding`). One that
+/// fails keeps the others from nothing.
+pub fn record(mut d: gateway.desk.Desk, finding: Finding) needs { gateway.desk.Host } {
+    let ask = finding.ask
+    let chain: Option<str> = if ask.chain is .Some(known) { .Some("$known ${if ask.is_video { "video" } else { "image" }} ${if ask.is_output { "output" } else { "input" }}") } else { .None }
+    gateway.safety_after.add_stats(mut d, ask.request_id, ask.organization_id, chain, stats_of(finding.verdicts, finding.is_blocked, ask.is_video, ask.is_output))
+    if !finding.verdicts.any({ verdict => verdict.is_finding() }) { return }
+    let trigger = trigger_of(finding.verdicts, ask.is_video)
+    gateway.desk.tell(d, line_of(finding, trigger))
+    let messages = gateway.value.parse(ask.messages_json) ?? .Null
+    let kept: gateway.value.Value = if ask.kept_json is .Some(json) { gateway.value.parse(json) ?? .Null } else { messages.clone() }
+    // The places are those among what is kept, where the pictures that were looked at come last.
+    let offset: u64 = if ask.is_video || ask.kept_json is .None { 0 } else { std.u64.saturating_sub(gateway.flagged.count_images(kept), gateway.flagged.count_images(messages)) }
+    let score = score_of(finding.verdicts)
+    if ask.after.review.enabled && (trigger.ends_with("_csam_match") || score >= ask.after.review.image_sexual) { open_case(mut d, finding, trigger, score, offset) }
+    if ask.after.keeps { keep(mut d, finding, kept, offset) }
+}
+
+/// The line of the process log about a finding: which of the files, and what they were taken for.
+priv fn line_of(finding: Finding, trigger: str) -> gateway.journal.Line {
+    let ask = finding.ask
+    let line = gateway.journal.warn(if ask.is_video { "video_safety_finding" } else { "image_safety_finding" }).text("requestId", ask.request_id).text("organizationId", ask.organization_id)
+    if ask.is_video { line = line.text("direction", if ask.is_output { "output" } else { "input" }) }
+    let files: Vec<gateway.value.Value> = []
+    for verdict in finding.verdicts {
+        if verdict.word is .Clear { continue }
+        let file: Vec<gateway.value.Field> = [gateway.value.named("index", .Number(verdict.index.to_f64())), gateway.value.named("verdict", .Text(name_of(verdict.word)))]
+        if verdict.category is .Some(category) { file.push(gateway.value.named("category", .Text(category.clone()))) }
+        files.push(.Object(move file))
+    }
+    line = line.text("action", if finding.is_blocked { "blocked" } else { "logged" }).text("trigger", trigger)
+    line.json(if ask.is_video { "videos" } else { "images" }, gateway.value.to_json(.List(move files)))
+}
+
+/// `openImageSafetyCase`.
+priv fn open_case(mut d: gateway.desk.Desk, finding: Finding, trigger: str, score: f64, offset: u64) needs { gateway.desk.Host } {
+    let ask = finding.ask
+    // Only what is known or suspected of a picture suspends anybody before a person has looked.
+    let pattern: Option<gateway.review_case.Pattern> = if ask.is_video || trigger == "image_unconfirmed_match" { .None } else { gateway.safety_after.pattern_for(mut d, ask.organization_id, ask.after.review) }
+    let source: str = if ask.is_video { "video_safety" } else { "image_safety" }
+    if ask.is_output { source.push("_output") }
+    gateway.safety_after.open_case(mut d, gateway.review_case.Evidence {
+        organization_id: ask.organization_id.clone(),
+        source,
+        trigger: trigger.clone(),
+        request_id: ask.request_id.clone(),
+        project_id: .Some(ask.origin.project_id.clone()),
+        api_key_id: .Some(ask.origin.api_key_id.clone()),
+        endpoint: .Some(ask.origin.endpoint.clone()),
+        provider: ask.provider.clone(),
+        model: .Some(ask.origin.model.clone()),
+        score: .Some(score),
+        details: .Some(details_of(finding, offset)),
+        pattern,
+        alert_keys: alert_keys(finding.verdicts, finding.known, d.cfg.hash_secrets.get_cloned(0) ?? ""),
+    })
+}
+
+/// What a reviewer sees of it. Nothing of the files is in there.
+priv fn details_of(finding: Finding, offset: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(if finding.is_blocked { "{\"action\":\"blocked\"" } else { "{\"action\":\"logged\"" })
+    out.push_str(if finding.ask.is_output { ",\"direction\":\"output\",\"images\":[" } else { ",\"direction\":\"input\",\"images\":[" })
+    let is_first = true
+    for verdict in finding.verdicts {
+        if verdict.word is .Clear { continue }
+        out.push_str(if is_first { "{\"index\":" } else { ",{\"index\":" })
+        is_first = false
+        out.push_u64(verdict.index + offset)
+        push_text(mut out, ",\"verdict\":", .Some(name_of(verdict.word)))
+        push_text(mut out, ",\"category\":", verdict.category)
+        out.push_str(",\"score\":")
+        if verdict.score is .Some(x) { gateway.js.push_number(mut out, x) } else { out.push_str("null") }
+        push_text(mut out, ",\"matchType\":", verdict.match_type)
+        out.push_str(if verdict.is_confirmed { ",\"confirmedCsam\":true,\"sources\":[" } else { ",\"confirmedCsam\":false,\"sources\":[" })
+        for at in 0..verdict.signals.len() {
+            if at > 0 { out.push_byte(',') }
+            gateway.js.push_str(mut out, verdict.signals[at].source)
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn name_of(word: Word) -> str {
+    match word {
+        .Match => "match",
+        .Suspected => "suspected",
+        .Clear => "clear",
+        .Unknown => "unknown",
+    }
+}
+
+/// `matchAlertKeys`: one for each match and list. The file is known by a keyed hash, so the same one sent again alerts nobody
+/// twice.
+pub fn alert_keys(verdicts: Vec<Verdict>, known: Vec<(u64, str)>, secret: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    for verdict in verdicts {
+        if !(verdict.word is .Match) { continue }
+        let fingerprint: str = "unknown"
+        // The last one counts should two files have one place.
+        for (index, sha256) in known { if index == verdict.index { fingerprint = std.enc.hex_32(std.crypto.hmac_sha256(secret, "child-safety-alert:$sha256"))[..32].clone() } }
+        let lists = 0u64
+        for signal in verdict.signals {
+            if signal.verdict != "match" { continue }
+            keys.push(gateway.review_case.alert_key(verdict.is_confirmed, fingerprint, signal.source))
+            lists += 1
+        }
+        if lists == 0 { keys.push(gateway.review_case.alert_key(verdict.is_confirmed, fingerprint, "")) }
+    }
+    keys
+}
+
+/// `preserveSafetyFinding`.
+priv fn keep(mut d: gateway.desk.Desk, finding: Finding, messages: gateway.value.Value, offset: u64) needs { gateway.desk.Host } {
+    let ask = finding.ask
+    let kind: str = if ask.is_video { "video" } else { "image" }
+    let films = if ask.is_video { keep_films(mut d, finding, gateway.flagged.count_images(messages)) } else { gateway.flagged_pictures.Kept {} }
+    let scores: Vec<gateway.value.Field> = []
+    let first: Vec<u64> = []
+    for verdict in finding.verdicts {
+        if !verdict.is_finding() { continue }
+        gateway.value.set(mut scores, "${kind}_csam/${verdict.index + offset}/${name_of(verdict.word)}", .Number(if verdict.word is .Match { 1.0 } else { verdict.score ?? 0.0 }))
+        if !ask.is_video { first.push(verdict.index + offset) }
+    }
+    let categories: Vec<gateway.value.Value> = []
+    for score in scores { categories.push(.Text(score.key.clone())) }
+    let tier = tier_of(mut d, ask)
+    let request = gateway.safety_after.Request {
+        request_id: ask.request_id.clone(),
+        organization_id: ask.organization_id.clone(),
+        origin: ask.origin.clone(),
+        provider: (ask.provider ?? "unknown").clone(),
+        tier: tier.to_i64(),
+        level: if gateway.safety_plan.is_lenient(tier) { "lenient" } else { "strict" },
+        hashes_pictures: ask.after.hashes_pictures,
+        trace: ask.trace.clone(),
+    }
+    let _ = gateway.safety_after.store(mut d, request, messages, gateway.safety_after.Kept {
+        classifier: "${kind}_safety",
+        is_blocked: finding.is_blocked,
+        groups: ["csam"],
+        categories: .List(categories),
+        scores: .Object(scores),
+        input_types: if ask.is_video { .Null } else { .List([.Text("image")]) },
+        keeps_files: true,
+        first,
+        // The bytes that were looked at, not what is there now.
+        fetched: finding.fetched.clone(),
+        films,
+    })
+}
+
+/// `loadFlaggedVideos`: the videos behind a finding, or why one is not kept. Their places follow those of the pictures.
+priv fn keep_films(mut d: gateway.desk.Desk, finding: Finding, pictures: u64) -> gateway.flagged_pictures.Kept needs { gateway.desk.Host } {
+    let kept = gateway.flagged_pictures.Kept {}
+    let films = films_of(finding.ask)
+    let left = MOST_KEPT_FILMS
+    for verdict in finding.verdicts {
+        if !verdict.is_finding() { continue }
+        let .Some(at) = films.find_index({ film => film.index == verdict.index }) else { continue }
+        let film = films[at].clone()
+        let screened: Option<str> = .None
+        for (index, sha256) in finding.known { if index == verdict.index { screened = .Some(sha256.clone()) } }
+        let index = pictures + film.index
+        let entry: Vec<gateway.value.Field> = [gateway.value.named("index", .Number(index.to_f64())), gateway.value.named("media", .Text("video"))]
+        if screened is .Some(sha256) { entry.push(gateway.value.named("sha256", .Text(sha256.clone()))) }
+        if film.video is .Url(url) && gateway.media_hashes.data_of(url) is .None { entry.push(gateway.value.named("urlSha256", .Text(gateway.media_hashes.sha256(gateway.halves.joined(url))))) }
+        let due = gateway.desk.now_ns(d) + FILM_MS * 1_000_000
+        let trouble: Option<str> = try {
+            let (bytes, mime) = gateway.media_hashes.load_video(mut d, film.video, due, left, .Some(finding.ask.trace.clone()))?
+            let sha256 = gateway.media_hashes.sha256(bytes)
+            if screened is .Some(before) && before != sha256 {
+                // It is not the one that was looked at.
+                .Some("fetch_failed")
+            } else {
+                left -= bytes.len()
+                gateway.value.set(mut entry, "sha256", .Text(sha256))
+                entry.push(gateway.value.named("md5", .Text(gateway.media_hashes.md5(bytes))))
+                entry.push(gateway.value.named("bytes", .Number(bytes.len().to_f64())))
+                if mime is .Some(named) { entry.push(gateway.value.named("mimeType", .Text(named.clone()))) }
+                kept.files.push(gateway.flagged_pictures.file(index, mime ?? "", bytes))
+                .None
+            }
+        } catch {
+            gateway.media_hashes.NoVideo { is_too_large } => .Some(if is_too_large { "over_size_cap" } else { "fetch_failed" }),
+            gateway.desk.Left {} => .Some("fetch_failed"),
+        }
+        entry.push(gateway.value.named("stored", .Bool(trouble is .None)))
+        if trouble is .Some(why) { entry.push(gateway.value.named("error", .Text(why))) }
+        kept.hashes.push(.Object(entry))
+    }
+    kept
+}
+
+// What rows show
+
+priv const MOST_LEVELS: u64 = 8
+
+priv fn remark(of_what: str) -> gateway.value.Value { .Object([gateway.value.named("type", .Text("text")), gateway.value.named("text", .Text("[$of_what removed]"))]) }
+
+/// `redactImages`: the messages with a remark in place of every picture and every video that is sent as a file.
+pub fn without_pictures(messages: gateway.value.Value) -> gateway.value.Value {
+    let .List(list) = messages else { return messages.clone() }
+    let out: Vec<gateway.value.Value> = []
+    for message in list {
+        let .Object(fields) = message else {
+            out.push(message.clone())
+            continue
+        }
+        let changed = fields.clone()
+        if gateway.value.get(message, "content") is .Some(.List(parts)) {
+            let kept: Vec<gateway.value.Value> = []
+            for part in parts { kept.push(if gateway.value.says(part, "type", "image_url") || gateway.value.says(part, "type", "image") { remark("image") } else if is_video(part) { remark("video") } else { part.clone() }) }
+            gateway.value.set(mut changed, "content", .List(kept))
+        }
+        if gateway.value.get(message, "anthropic_native_blocks") is .Some(.List(blocks)) && !blocks.is_empty() { gateway.value.set(mut changed, "anthropic_native_blocks", without_native(.List(blocks.clone()))) }
+        out.push(.Object(changed))
+    }
+    .List(out)
+}
+
+priv fn is_video(part: gateway.value.Value) -> bool {
+    if !gateway.value.says(part, "type", "file") { return false }
+    let .Some(file) = gateway.value.get(part, "file") else { return false }
+    let .Some(url) = gateway.value.text_at(file, "file_data") else { return false }
+    std.bytes.eq_ignore_ascii_case(url, 0, 11, "data:video/")
+}
+
+/// The same for blocks in Anthropic's format, at any depth pictures are found.
+pub fn without_native(value: gateway.value.Value, level: u64 = 0) -> gateway.value.Value {
+    if level > MOST_LEVELS { return value.clone() }
+    match value {
+        .List(items) => {
+            let kept: Vec<gateway.value.Value> = []
+            for item in items { kept.push(without_native(item, level + 1)) }
+            .List(kept)
+        },
+        .Object(fields) => {
+            if gateway.flagged.is_native_image(value) { return remark("image") }
+            let kept: Vec<gateway.value.Field> = []
+            for field in fields { kept.push(gateway.value.named(field.key, without_native(field.value, level + 1))) }
+            .Object(kept)
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '+' }
+
+/// A text with a remark in place of every picture in base64.
+pub fn without_data_urls(text: str) -> str {
+    let bytes: [u8] = text
+    let head = b"data:image/"
+    let mark = b";base64,"
+    let out = std.bytes.Bytes.with_capacity(std.num.min(text.len(), 65_536u64))
+    let from: u64 = 0
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(bytes, at, bytes.len(), "data:image/")
+        if at >= bytes.len() { break }
+        let end = at + head.len()
+        while end < bytes.len() && (is_word(bytes[end]) || bytes[end] == '.' || bytes[end] == '-') { end += 1 }
+        let start = end + mark.len()
+        if end == at + head.len() || start >= bytes.len() || !std.bytes.starts_with(bytes[end..], mark) {
+            at += 1
+            continue
+        }
+        let to = start
+        while to < bytes.len() && (is_word(bytes[to]) || bytes[to] == '/' || bytes[to] == '=') { to += 1 }
+        if to == start {
+            at += 1
+            continue
+        }
+        out.push_bytes(bytes[from..at])
+        out.push_str("[image removed]")
+        from = to
+        at = to
+    }
+    out.push_bytes(bytes[from..])
+    out.into_str_lossy()
+}

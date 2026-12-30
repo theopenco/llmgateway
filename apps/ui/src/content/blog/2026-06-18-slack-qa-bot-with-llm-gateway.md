@@ -17,6 +17,8 @@ image:
   height: 928
 ---
 
+Want private slash commands without hosting a bot? [Connect the official Slack bot](/integrations/slack). This guide is for teams building a custom app with mentions and thread history.
+
 Most teams already live in Slack. So when someone has a question — "what's the difference between TCP and UDP?", "summarize this thread for me", "what changed in the latest Next.js release?" — the lowest-friction place to ask it is the channel they're already typing in, not a separate tab.
 
 We built a [Slack Q&A bot template](https://github.com/theopenco/llmgateway-templates/tree/main/templates/slack-qa-bot) for exactly that. Mention it, open its assistant pane, or DM it, and it streams an answer back, remembers the thread, and cites its sources. It's open source, and because it routes through LLM Gateway, you can point it at any of 200+ models with a single API key.

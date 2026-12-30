@@ -42,6 +42,7 @@ describe("isRecognizedCodingAgent", () => {
 		expect(isRecognizedCodingAgent("foundry-toolkit")).toBe(true);
 		expect(isRecognizedCodingAgent("mezair")).toBe(true);
 		expect(isRecognizedCodingAgent("anvil")).toBe(true);
+		expect(isRecognizedCodingAgent("picasso")).toBe(true);
 		expect(isRecognizedCodingAgent("windows-ai-studio")).toBe(true);
 		// Detection never infers this one from a User-Agent, but callers that opt
 		// in explicitly are still recognized.

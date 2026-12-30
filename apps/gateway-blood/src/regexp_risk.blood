@@ -1,0 +1,339 @@
+/// Which patterns of customers are not run because they could take forever (`rules/safe-regex.ts`). What is refused here
+/// never matches anything, so this has to refuse exactly what TypeScript refuses, however its reasons look.
+namespace gateway.regexp
+
+priv const MOST_UNITS: u64 = 1000
+priv const MOST_BROAD: f64 = 1.0
+priv const MOST_VARIABLE: f64 = 3.0
+
+/// `compileUserRegex`: nothing for a pattern that is none or could go back and forth without end.
+pub fn compile_of_customer(pattern: [u16], flags: Flags, folds: Folds) -> Option<Regexp> {
+    if pattern.len() == 0 || pattern.len() > MOST_UNITS { return .None }
+    let re = compile_units(pattern, flags, folds) catch { Bad {} => return .None }
+    if is_risky(pattern, folds) { .None } else { .Some(re) }
+}
+
+priv struct Quantifier {
+    len: u64,
+    is_unbounded: bool,
+    min: f64,
+    max: f64,
+    is_variable: bool,
+}
+
+@derive(Copy)
+priv struct Tally {
+    unbounded: f64 = 0.0,
+    broad: f64 = 0.0,
+    choices: f64 = 0.0,
+}
+
+priv struct Group {
+    tally: Tally = Tally {},
+    /// The highest counts of the branches before.
+    widest: Tally = Tally {},
+    has_broad: bool = false,
+    /// What each branch says when it is only text.
+    branches: Vec<Option<Vec<u16>>> = [],
+    branch: Option<Vec<u16>> = .Some([]),
+    chars: Mask = Mask {},
+    unbounded_chars: Mask = Mask {},
+    is_look: bool = false,
+    /// Runs without an end that could still take the next unit: when the group began, now, and where its branches end.
+    entry: Vec<Mask> = [],
+    runs: Vec<Mask> = [],
+    exits: Vec<Mask> = [],
+}
+
+priv struct Atom {
+    len: u64,
+    /// The text it stands for, unless it is more than that.
+    text: Option<Vec<u16>> = .None,
+    chars: Mask,
+    is_broad: bool = false,
+}
+
+priv fn Group.new(entry: Vec<Mask>, is_look: bool) -> Group { Group { is_look, entry: entry.clone(), runs: entry.clone() } }
+
+priv fn Group.end_branch(mut g: Group) {
+    g.widest = Tally {
+        unbounded: std.f64.maximum(g.widest.unbounded, g.tally.unbounded),
+        broad: std.f64.maximum(g.widest.broad, g.tally.broad),
+        choices: std.f64.maximum(g.widest.choices, g.tally.choices),
+    }
+    g.tally = Tally {}
+    g.branches.push(std.mem.replace(mut g.branch, .Some([])))
+    for run in g.runs { g.exits.push(run) }
+    g.runs = g.entry.clone()
+}
+
+priv fn overlap(runs: Vec<Mask>, chars: Mask) -> bool { runs.any { run => run.meets(chars) } }
+
+priv fn is_nothing(chars: Mask) -> bool { chars.low == 0 && chars.high == 0 && !chars.others }
+
+/// `backtrackingRisk`.
+priv fn is_risky(pattern: [u16], folds: Folds) -> bool {
+    let stack: Vec<Group> = [Group.new([], false)]
+    let index: u64 = 0
+    while index < pattern.len() {
+        let c = pattern[index]
+        let top = stack.len() - 1
+        if c == '(' {
+            stack[top].branch = .None
+            let entry = stack[top].runs.clone()
+            stack.push(Group.new(entry, is_look(pattern[index..])))
+            index += opening_len(pattern, index)
+            continue
+        }
+        if c == '|' {
+            stack[top].end_branch()
+            index += 1
+            continue
+        }
+        if c == ')' && top > 0 {
+            let .Some(group) = stack.try_pop() else { return true }
+            group.end_branch()
+            let quantifier = quantifier_at(pattern, index + 1)
+            if closes_risky(group, mut stack[top - 1], quantifier) { return true }
+            index += 1 + (if quantifier is .Some(found) { found.len } else { 0 })
+            continue
+        }
+        let atom = atom_at(pattern, index, folds)
+        index += atom.len
+        let quantifier = quantifier_at(pattern, index)
+        if quantifier is .Some(found) { index += found.len }
+        if adds_risk(mut stack[top], atom, quantifier) { return true }
+    }
+    stack[0].end_branch()
+    stack[0].widest.broad > MOST_BROAD
+}
+
+/// Takes one atom into its group. True when what repeats it could take what a run before it takes as well.
+priv fn adds_risk(mut group: Group, atom: Atom, quantifier: Option<Quantifier>) -> bool {
+    group.has_broad = group.has_broad || atom.is_broad
+    group.chars = group.chars.or(atom.chars)
+    if quantifier is .Some(found) {
+        group.branch = .None
+        if found.is_unbounded {
+            if overlap(group.runs, atom.chars) { return true }
+            group.tally.unbounded += 1.0
+            if atom.is_broad { group.tally.broad += 1.0 }
+            group.unbounded_chars = group.unbounded_chars.or(atom.chars)
+        } else if found.is_variable && found.max > 1.0 {
+            group.tally.choices += 1.0
+        }
+    } else if group.branch is .Some(said) {
+        group.branch = if atom.text is .Some(text) {
+            let more = said.clone()
+            for unit in text { more.push(unit) }
+            .Some(more)
+        } else {
+            .None
+        }
+    }
+    let (is_needed, is_unbounded) = if quantifier is .Some(found) { (found.min > 0.0, found.is_unbounded) } else { (true, false) }
+    if !is_nothing(atom.chars) && is_needed { group.runs.retain { run => run.meets(atom.chars) } }
+    if is_unbounded && !is_nothing(atom.chars) { group.runs.push(atom.chars) }
+    false
+}
+
+/// Ends `group` with what repeats it, and tells its parent what is in it. True when it could take too long.
+priv fn closes_risky(group: Group, mut parent: Group, quantifier: Option<Quantifier>) -> bool {
+    let choices = group.widest.choices + (if may_overlap(group.branches) { 1.0 } else { 0.0 })
+    let unbounded = group.widest.unbounded
+    let (is_unbounded, is_variable, is_optional, repeats): (bool, bool, bool, f64) = if quantifier is .Some(found) {
+        (found.is_unbounded, found.is_variable, found.min == 0.0, if found.is_unbounded { 1.0 } else { found.max })
+    } else {
+        (false, false, false, 1.0)
+    }
+    if is_unbounded && (unbounded > 0.0 || choices > 0.0) { return true }
+    if repeats > 1.0 && (unbounded + choices) * repeats > MOST_VARIABLE { return true }
+    if repeats > 1.0 && overlap(group.exits, group.unbounded_chars) || is_unbounded && overlap(parent.runs, group.chars) { return true }
+    if !group.is_look {
+        let runs: Vec<Mask> = if is_optional { parent.runs.clone() } else { [] }
+        for run in group.exits { add_once(mut runs, run) }
+        if is_unbounded { add_once(mut runs, group.chars) }
+        parent.runs = runs
+    }
+    parent.tally.unbounded += unbounded * repeats + (if is_unbounded { 1.0 } else { 0.0 })
+    parent.tally.broad += group.widest.broad * repeats + (if is_unbounded && group.has_broad { 1.0 } else { 0.0 })
+    parent.tally.choices += choices * repeats + (if is_variable && repeats > 1.0 { 1.0 } else { 0.0 })
+    parent.has_broad = parent.has_broad || group.has_broad
+    parent.chars = parent.chars.or(group.chars)
+    parent.unbounded_chars = parent.unbounded_chars.or(group.unbounded_chars)
+    if is_unbounded { parent.unbounded_chars = parent.unbounded_chars.or(group.chars) }
+    false
+}
+
+priv fn add_once(mut runs: Vec<Mask>, run: Mask) {
+    if !runs.any({ known => known.low == run.low && known.high == run.high && known.others == run.others }) { runs.push(run) }
+}
+
+/// `alternativesOverlap`: whether one branch could match what another does.
+priv fn may_overlap(branches: Vec<Option<Vec<u16>>>) -> bool {
+    if branches.len() < 2 { return false }
+    for i in 0..branches.len() {
+        let .Some(branch) = branches[i] else { return true }
+        for j in 0..branches.len() {
+            if i != j && branches[j] is .Some(other) && other.len() >= branch.len() && std.slice.eq(other.view_of()[..branch.len()], branch.view_of()) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_look(rest: [u16]) -> bool {
+    if rest.len() < 3 || rest[1] != '?' { return false }
+    let at: u64 = if rest[2] == '<' { 3 } else { 2 }
+    at < rest.len() && (rest[at] == '=' || rest[at] == '!')
+}
+
+/// How long `(`, `(?:`, `(?=` or `(?<name>` is.
+priv fn opening_len(pattern: [u16], index: u64) -> u64 {
+    if index + 1 >= pattern.len() || pattern[index + 1] != '?' { return 1 }
+    if index + 2 >= pattern.len() || pattern[index + 2] != '<' { return 3 }
+    if index + 3 < pattern.len() && (pattern[index + 3] == '=' || pattern[index + 3] == '!') { return 4 }
+    for at in index..pattern.len() { if pattern[at] == '>' { return at - index + 1 } }
+    3
+}
+
+priv fn quantifier_at(pattern: [u16], index: u64) -> Option<Quantifier> {
+    if index >= pattern.len() { return .None }
+    let c = pattern[index]
+    let is_followed = index + 1 < pattern.len() && pattern[index + 1] == '?'
+    let lazy: u64 = if is_followed { 1 } else { 0 }
+    if c == '+' || c == '*' {
+        return .Some(Quantifier { len: 1 + lazy, is_unbounded: true, min: if c == '+' { 1.0 } else { 0.0 }, max: std.f64.INFINITY, is_variable: true })
+    }
+    if c == '?' { return .Some(Quantifier { len: 1 + lazy, is_unbounded: false, min: 0.0, max: 1.0, is_variable: true }) }
+    if c != '{' { return .None }
+    let .Some((min, after_min)) = digits_at(pattern, index + 1) else { return .None }
+    let at = after_min
+    let max = min
+    let is_unbounded = false
+    if at < pattern.len() && pattern[at] == ',' {
+        at += 1
+        if digits_at(pattern, at) is .Some((most, after_max)) {
+            max = most
+            at = after_max
+        } else {
+            max = std.f64.INFINITY
+            is_unbounded = true
+        }
+    }
+    if at >= pattern.len() || pattern[at] != '}' { return .None }
+    at += 1
+    if at < pattern.len() && pattern[at] == '?' { at += 1 }
+    .Some(Quantifier { len: at - index, is_unbounded, min, max, is_variable: max > min })
+}
+
+priv fn digits_at(pattern: [u16], from: u64) -> Option<(f64, u64)> {
+    let at = from
+    while at < pattern.len() && pattern[at] >= '0' && pattern[at] <= '9' { at += 1 }
+    if at == from { .None } else { .Some((gateway.js.number_of(text_of(pattern[from..at])), at)) }
+}
+
+/// `readAtom` with `atomChars`: an escape, a class or one unit.
+priv fn atom_at(pattern: [u16], index: u64, folds: Folds) -> Atom {
+    let c = pattern[index]
+    if c == '\\' {
+        if index + 1 >= pattern.len() { return literal(2, []) }
+        let next = pattern[index + 1]
+        let meant: u16 = match next {
+            'f' => 12,
+            'n' => 10,
+            'r' => 13,
+            't' => 9,
+            'v' => 11,
+            _ => next,
+        }
+        if meant != next || !is_word(next) || next == '_' { return literal(2, [meant]) }
+        if next == 'b' || next == 'B' { return Atom { len: 2, chars: Mask {} } }
+        let is_broad = is_broad(next)
+        if next == 'k' || next >= '1' && next <= '9' { return Atom { len: 2, chars: ANYTHING, is_broad } }
+        return Atom { len: 2, chars: chars_of(pattern[index..(index + 2)], folds), is_broad }
+    }
+    if c == '[' {
+        let end = index + 1
+        let is_wide = end < pattern.len() && pattern[end] == '^'
+        while end < pattern.len() && pattern[end] != ']' {
+            if pattern[end] == '\\' {
+                is_wide = is_wide || end + 1 < pattern.len() && is_broad(pattern[end + 1])
+                end += 1
+            }
+            end += 1
+        }
+        end = std.num.min(end + 1, pattern.len())
+        return Atom { len: end - index, chars: chars_of(pattern[index..end], folds), is_broad: is_wide }
+    }
+    if c == '.' { return Atom { len: 1, chars: chars_of(pattern[index..(index + 1)], folds), is_broad: true } }
+    if c == '^' || c == '$' { return Atom { len: 1, chars: Mask {} } }
+    literal(1, lowered(c))
+}
+
+priv fn is_broad(letter: u16) -> bool { letter == 'S' || letter == 'W' || letter == 'D' }
+
+/// Text, whose units may come in either case.
+priv fn literal(len: u64, move text: Vec<u16>) -> Atom {
+    if text.is_empty() { return Atom { len, chars: Mask {}, text: .Some(text) } }
+    let chars = bit_of(lowered(text[0])[0]).or(bit_of(first_upper(text[0])))
+    Atom { len, chars, text: .Some(text) }
+}
+
+priv fn bit_of(unit: u16) -> Mask {
+    if unit < 64 { Mask { low: 1u64 << unit.to_u64() } } else if unit < 128 { Mask { high: 1u64 << (unit.to_u64() - 64) } } else { Mask { others: true } }
+}
+
+/// `toLowerCase` of one unit.
+priv fn lowered(unit: u16) -> Vec<u16> {
+    if unit == 0x130 { return ['i', 0x307] }
+    if unit >= 0xd800 && unit <= 0xdfff { return [unit] }
+    let lower: u32 = std.text.lower_char(std.text.Char(unit.to_u32()))
+    [if lower > 0xffff { unit } else { lower.to_u16() }]
+}
+
+/// The first unit of `toUpperCase`, of which only matters which one of ASCII it is.
+priv fn first_upper(unit: u16) -> u16 {
+    match unit {
+        0xdf | 0xfb05 | 0xfb06 => 'S',
+        0x1f0 => 'J',
+        0x1e96 => 'H',
+        0x1e97 => 'T',
+        0x1e98 => 'W',
+        0x1e99 => 'Y',
+        0x1e9a => 'A',
+        _ if unit >= 0xfb00 && unit <= 0xfb04 => 'F',
+        _ if unit >= 0xd800 && unit <= 0xdfff => unit,
+        _ => {
+            let upper: u32 = std.text.upper_char(std.text.Char(unit.to_u32()))
+            if upper > 0xffff { unit } else { upper.to_u16() }
+        },
+    }
+}
+
+/// A few of the units outside ASCII, by which TypeScript finds out whether a class has any.
+priv const SAMPLES: [u16; 7] = [0xa0, 0xe9, 0x130, 0x2028, 0x3000, 0x4e2d, 0xffff]
+
+/// The units that match a class or an escape alone, in either case.
+priv fn chars_of(source: [u16], folds: Folds) -> Mask {
+    let p = Reader { text: source, flags: Flags { ignores_case: true } }
+    let node = p.atom(folds) catch { Bad {} => return ANYTHING }
+    let has_others = source.any { unit => unit >= 128 } || source.len() > 1 && has_code(source)
+    // What reads as more than one unit matches none.
+    if p.at != source.len() { return Mask { others: has_others } }
+    let mask = match p.nodes[node.to_u64()] {
+        .Unit(unit) => bit_of(unit),
+        .Set(index) => {
+            let set = p.sets[index.to_u64()]
+            Mask { low: set.low, high: set.high, others: SAMPLES.any({ sample => set.has(sample) }) }
+        },
+        _ => ANYTHING,
+    }
+    mask.others = mask.others || has_others
+    mask
+}
+
+/// Whether `\u` or `\x` is in it.
+priv fn has_code(source: [u16]) -> bool {
+    for i in 1..source.len() { if source[i - 1] == '\\' && (source[i] == 'u' || source[i] == 'x') { return true } }
+    false
+}

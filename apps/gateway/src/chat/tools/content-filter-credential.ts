@@ -7,7 +7,7 @@ import {
 import {
 	findManagedProviderKey,
 	findOrganizationCachedById,
-	hasManagedKeyAudience,
+	managedKeyExcludesKind,
 	hasManagedProviderCredential,
 	isInternalOnlyManagedKey,
 	listManagedProviderKeys,
@@ -111,7 +111,7 @@ async function findInternalCallKind(
 	keys: ManagedKeyRow[],
 	organizationId: string,
 ): Promise<EnvVarVariant | undefined> {
-	return keys.some(hasManagedKeyAudience)
+	return keys.some(managedKeyExcludesKind)
 		? getLicensedOrganizationEnvVariant(
 				await findOrganizationCachedById(organizationId),
 			)
@@ -159,7 +159,7 @@ export async function resolveContentFilterCredential(
 		listInternalCallKeys(provider),
 	]);
 	const hasInternalOnly = internalCallKeys.some(isInternalOnlyManagedKey);
-	const knowsKind = internalCallKeys.some(hasManagedKeyAudience);
+	const knowsKind = internalCallKeys.some(managedKeyExcludesKind);
 	const onBehalfOf = await findInternalCallKind(
 		internalCallKeys,
 		organizationId,
@@ -184,7 +184,7 @@ export async function resolveContentFilterCredential(
 			// The keys are read again here: one that gained an audience since the
 			// kind was looked up cannot be judged, so it waits for the next call.
 			filter: (key) =>
-				(knowsKind || !hasManagedKeyAudience(key)) && (filter?.(key) ?? true),
+				(knowsKind || !managedKeyExcludesKind(key)) && (filter?.(key) ?? true),
 		});
 		return (
 			managedKey && {
@@ -406,7 +406,7 @@ export async function hasContentFilterCredential(
 	]);
 	if (hasShared || keys.some(isInternalOnlyManagedKey)) {
 		return (
-			!keys.some(hasManagedKeyAudience) ||
+			!keys.some(managedKeyExcludesKind) ||
 			narrowManagedKeysToVariant(
 				keys,
 				undefined,

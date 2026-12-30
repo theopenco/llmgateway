@@ -3,8 +3,11 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
+import { useRefusalText } from "@/hooks/useRefusalText";
 import { useApi } from "@/lib/fetch-client";
 import { getErrorMessage } from "@/lib/utils";
+
+import { reportRefusalMessage } from "@llmgateway/shared/unverified-accounts-client";
 
 export const PROJECT_NAME_MAX = 100;
 export const PROJECT_DESCRIPTION_MAX = 2000;
@@ -121,13 +124,16 @@ export function useDeleteChatProject() {
 export function useUploadProjectFile() {
 	const api = useApi();
 	const invalidate = useInvalidateProjects();
+	const refusalText = useRefusalText();
 
 	return api.useMutation("post", "/chat-projects/{id}/files", {
 		onSuccess: (_data, variables) => {
 			invalidate(variables.params?.path?.id);
 		},
 		onError: (error) => {
-			toast.error(getErrorMessage(error));
+			const message = getErrorMessage(error);
+			reportRefusalMessage(message);
+			toast.error(refusalText(message));
 		},
 	});
 }

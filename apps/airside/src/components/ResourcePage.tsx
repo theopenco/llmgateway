@@ -19,6 +19,7 @@ export function ResourcePage({
 		throw new Error(`Unknown resource: ${path}`);
 	}
 	const isTool = path.startsWith("/tools/");
+	const modified = "modified" in resource ? resource.modified : undefined;
 	const url = `https://airside.llmgateway.io${path}`;
 	const breadcrumb = {
 		"@type": "BreadcrumbList",
@@ -56,7 +57,7 @@ export function ResourcePage({
 						name: "LLM Gateway",
 						url: "https://llmgateway.io",
 					},
-					dateModified: "2026-09-11",
+					dateModified: modified,
 				}),
 	};
 	const schema = {
@@ -91,11 +92,15 @@ export function ResourcePage({
 				<p className="text-muted-foreground mt-5 max-w-2xl text-lg">
 					{resource.description}
 				</p>
-				{!isTool && (
+				{modified ? (
 					<p className="text-muted-foreground mt-4 text-sm">
-						By LLM Gateway · Updated September 11, 2026
+						By LLM Gateway · Updated{" "}
+						{new Date(modified).toLocaleDateString("en-US", {
+							dateStyle: "long",
+							timeZone: "UTC",
+						})}
 					</p>
-				)}
+				) : null}
 				<article className="mt-10 space-y-8 [&_h2]:mb-3 [&_h2]:text-2xl [&_h2]:font-semibold [&_h3]:mb-2 [&_h3]:font-semibold [&_p]:leading-relaxed [&_li]:leading-relaxed [&_a]:underline [&_a]:underline-offset-4">
 					{children}
 				</article>

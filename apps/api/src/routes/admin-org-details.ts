@@ -4,6 +4,7 @@ import Stripe from "stripe";
 import { z } from "zod";
 
 import { signInAddresses } from "@/lib/sign-in-addresses.js";
+import { adminAuditMetadata } from "@/lib/user-organization-limit.js";
 import { adminMiddleware, getAdminRole } from "@/middleware/admin.js";
 import { getStripe } from "@/routes/payments.js";
 import { createRoute } from "@/utils/create-route.js";
@@ -183,7 +184,7 @@ adminOrgDetails.openapi(getOrganizationAuditLogs, async (c) => {
 			action: log.action,
 			resourceType: log.resourceType,
 			resourceId: log.resourceId,
-			metadata: log.metadata,
+			metadata: adminAuditMetadata(log.metadata),
 			user: log.userEmail
 				? {
 						id: log.userId,

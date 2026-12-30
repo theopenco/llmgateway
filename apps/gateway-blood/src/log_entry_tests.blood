@@ -1,0 +1,712 @@
+namespace gateway.log_entry_tests
+
+/// Written by golden/costs/golden-rows.mjs from rows the TypeScript gateway pushed.
+const GOLDEN: str = "testdata/costs-rows.json"
+
+priv struct Broken {
+    what: str,
+}
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: "missing $key" } }
+    found
+}
+
+priv fn at(node: std.json.DocNode, index: u64) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.at(index) else { fail Broken { what: "missing element $index" } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> str fails { Broken } { field(node, key)?.as_str() ?? "" }
+
+priv fn flag(node: std.json.DocNode, key: str) -> bool fails { Broken } { field(node, key)?.as_bool() ?? false }
+
+priv fn count(node: std.json.DocNode, key: str) -> i64 fails { Broken } { field(node, key)?.as_i64() ?? 0 }
+
+/// The JSON row Blood writes for one golden case. Ids and times come from the row TypeScript wrote.
+priv fn write(golden: std.json.DocNode, row: std.json.DocNode) -> str fails { Broken } {
+    let quote = field(golden, "quote")?
+    let mapping = gateway.types.Mapping {
+        provider_id: "openai"
+        external_id: "x"
+        input_price: at(quote, 0)?.as_str()
+        output_price: at(quote, 1)?.as_str()
+        cached_input_price: at(quote, 2)?.as_str()
+        request_price: at(quote, 3)?.as_str()
+        max_output: at(quote, 4)?.as_u64()
+        context_size: at(quote, 5)?.as_u64()
+    }
+    let .Some(prices) = gateway.costs.Prices.from_mapping(mapping) else { fail Broken { what: "price" } }
+    let .Some(discount) = gateway.costs.Multiplier.from_discount(gateway.types.Discount { percent: "0.10" }) else {
+        fail Broken { what: "discount" }
+    }
+    let reported = field(golden, "usage")?
+    let usage = gateway.types.Usage {
+        prompt_tokens: at(reported, 0)?.as_u64()
+        completion_tokens: at(reported, 1)?.as_u64()
+        total_tokens: at(reported, 2)?.as_u64()
+        reasoning_tokens: at(reported, 3)?.as_u64()
+        cached_tokens: at(reported, 4)?.as_u64()
+    }
+    let streamed = flag(golden, "streamed")?
+    let retain = flag(golden, "retain")?
+    let prompt_text = text(golden, "promptText")?
+    let content = text(golden, "content")?
+    let settled = gateway.costs.settle(prices, usage, discount, gateway.costs.Exchange {
+        prompt_tokens_estimate: field(golden, "promptEstimate")?.as_u64() ?? 0
+        prompt_text: prompt_text
+        completion_text: content
+        tool_text: ""
+        ending: match text(golden, "ending")? {
+            "finished" => .Finished,
+            "unfinished" => .Unfinished,
+            "failed" => .Failed,
+            _ => .Whole,
+        }
+        retain
+    })
+    // The provider had counted nothing yet when the clients of these left.
+    if flag(golden, "canceled")? { settled.costs.estimated = true }
+    let details = field(golden, "failure")?
+    let status_text: str = ""
+    let response_text: str = ""
+    let status: u64 = 0
+    if !details.is_null() {
+        gateway.costs.waive(mut settled.costs)
+        status_text = text(details, "statusText")?
+        response_text = text(details, "responseText")?
+        status = field(details, "statusCode")?.as_u64() ?? 0
+    }
+    let failure: Option<gateway.log_entry.Failure> = if details.is_null() {
+        .None
+    } else {
+        .Some(gateway.log_entry.Failure { status_code: status, status_text: status_text, response_text: response_text })
+    }
+    let params = field(golden, "params")?
+    let id = text(row, "id")?
+    let request_id = text(row, "requestId")?
+    let client_request_id = text(row, "upstreamClientRequestId")?
+    let organization_id = text(row, "organizationId")?
+    let project_id = text(row, "projectId")?
+    let api_key_id = text(row, "apiKeyId")?
+    let used_model = text(row, "usedModel")?
+    let used_model_mapping = text(row, "usedModelMapping")?
+    let requested_model = text(golden, "requestedModel")?
+    let messages = text(golden, "messages")?
+    let routing = text(golden, "routing")?
+    let trace_id = text(row, "traceId")?
+    let user_agent = text(row, "userAgent")?
+    let finish = text(golden, "finish")?
+    let size = if streamed { gateway.js.utf16_len(content) } else { count(row, "responseSize")?.to_u64() }
+    let entry = gateway.log_entry.Entry {
+        streamed
+        canceled: flag(golden, "canceled")?
+        retain
+        id: id
+        request_id: request_id
+        upstream_client_request_id: .Some(client_request_id)
+        organization_id: organization_id
+        project_id: project_id
+        api_key_id: api_key_id
+        used_model: used_model
+        used_model_mapping: used_model_mapping
+        used_provider: "openai"
+        requested_model: requested_model
+        requested_provider: if field(golden, "requestedProvider")?.is_null() { .None } else { .Some("openai") }
+        messages_json: messages
+        temperature: at(params, 0)?.as_f64()
+        max_tokens: at(params, 1)?.as_f64()
+        top_p: at(params, 2)?.as_f64()
+        frequency_penalty: at(params, 3)?.as_f64()
+        presence_penalty: at(params, 4)?.as_f64()
+        project_mode: "hybrid"
+        routing_json: routing
+        trace_id: .Some(trace_id)
+        user_agent: .Some(user_agent)
+        duration_ms: count(row, "duration")?
+        time_to_first_token_ms: field(row, "timeToFirstToken")?.as_i64()
+        response_size: size
+        content: content
+        finish_reason: if field(golden, "finish")?.is_null() { .None } else { .Some(finish) }
+        settled: settled
+        failure
+        inference_location: .Some("global")
+        enqueued_at_ms: count(row, "enqueuedAt")?
+    }
+    let out = std.bytes.Bytes.new()
+    gateway.log_entry.push(mut out, entry)
+    out.to_str() ?? ""
+}
+
+/// The end of a row, where counts and costs are, to keep a failure readable.
+priv fn tail(row: str) -> str {
+    let from = (try row.find("\"responseSize\"")).ok() ?? 0
+    row[from..]
+}
+
+test "every captured row is reproduced byte for byte" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let rows = field(doc.root(), "rows")?
+        let checked: u64 = 0
+        let items = rows.elems()
+        while items.next(rows) is .Some(golden) {
+            let want = text(golden, "row")?
+            let row = std.json.Doc.parse(want)?
+            let got = write(golden, row.root())?
+            if got != want { std.test.assert_eq("${text(golden, "name")?}: ${tail(got)}", tail(got), tail(want)) }
+            checked += 1
+        }
+        assert checked == 78
+    }
+}
+
+test "finish reasons unify like TypeScript for every provider" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let reasons = field(doc.root(), "reasons")?
+        let checked: u64 = 0
+        let items = reasons.elems()
+        while items.next(reasons) is .Some(item) {
+            let provider = at(item, 0)?.as_str() ?? ""
+            let reason = at(item, 1)?.as_str() ?? ""
+            let got = gateway.log_entry.unified_finish_reason(reason, provider)
+            let want = at(item, 2)?.as_str() ?? ""
+            if got != want { std.test.assert_eq("$provider $reason", got.to_owned(), want) }
+            checked += 1
+        }
+        assert checked == 457
+    }
+}
+
+/// Written by golden/costs/capture-ends.mjs: rows of every way a request can end, over all the APIs.
+const ENDS: str = "testdata/log-ends.json"
+
+/// The texts of a row, owned.
+priv struct Texts {
+    request_id: str,
+    organization_id: str,
+    project_id: str,
+    api_key_id: str,
+    id: str,
+    mode: str,
+    used_model: str,
+    used_provider: str,
+    requested_model: str,
+    mapping: Option<str>,
+    requested_provider: Option<str>,
+    provider_key_id: Option<str>,
+    client_request_id: Option<str>,
+    upstream_request_id: Option<str>,
+    requested_tier: Option<str>,
+    used_tier: Option<str>,
+    messages: str,
+    tools: Option<str>,
+    tool_choice: Option<str>,
+    tool_results: Option<str>,
+    effort: Option<str>,
+    response_format: Option<str>,
+    source: Option<str>,
+    headers: Option<str>,
+    identifier: Option<str>,
+    session_id: Option<str>,
+    routing: str,
+    plugin_results: Option<str>,
+    trace_id: Option<str>,
+    user_agent: Option<str>,
+    content: str,
+    reasoning: Option<str>,
+    finish_reason: Option<str>,
+    unified: str,
+    location: Option<str>,
+    category: Option<str>,
+    retried_by: Option<str>,
+}
+
+priv fn maybe(row: std.json.DocNode, key: str) -> Option<str> {
+    if row.get(key) is .Some(found) { found.as_str() } else { .None }
+}
+
+/// The JSON of a field that is set.
+priv fn json(row: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(found) = row.get(key) else { return .None }
+    if found.is_null() { .None } else { .Some(std.bytes.to_str(found.raw_bytes()) ?? "") }
+}
+
+priv fn texts_of(row: std.json.DocNode) -> Texts {
+    Texts {
+        request_id: maybe(row, "requestId") ?? "",
+        organization_id: maybe(row, "organizationId") ?? "",
+        project_id: maybe(row, "projectId") ?? "",
+        api_key_id: maybe(row, "apiKeyId") ?? "",
+        id: maybe(row, "id") ?? "",
+        mode: maybe(row, "mode") ?? "",
+        used_model: maybe(row, "usedModel") ?? "",
+        used_provider: maybe(row, "usedProvider") ?? "",
+        requested_model: maybe(row, "requestedModel") ?? "",
+        mapping: maybe(row, "usedModelMapping"),
+        requested_provider: maybe(row, "requestedProvider"),
+        provider_key_id: maybe(row, "providerKeyId"),
+        client_request_id: maybe(row, "upstreamClientRequestId"),
+        upstream_request_id: maybe(row, "upstreamRequestId"),
+        requested_tier: maybe(row, "requestedServiceTier"),
+        used_tier: maybe(row, "usedServiceTier"),
+        messages: json(row, "messages") ?? "[\"not logged\"]",
+        tools: json(row, "tools"),
+        tool_choice: json(row, "toolChoice"),
+        tool_results: json(row, "toolResults"),
+        effort: maybe(row, "reasoningEffort"),
+        response_format: json(row, "responseFormat"),
+        source: maybe(row, "source"),
+        headers: json(row, "customHeaders"),
+        identifier: if row.get("params") is .Some(params) { maybe(params, "safety_identifier") } else { .None },
+        session_id: maybe(row, "sessionId"),
+        routing: json(row, "routingMetadata") ?? "null",
+        plugin_results: json(row, "pluginResults"),
+        trace_id: maybe(row, "traceId"),
+        user_agent: maybe(row, "userAgent"),
+        content: maybe(row, "content") ?? "",
+        reasoning: maybe(row, "reasoningContent"),
+        finish_reason: maybe(row, "finishReason"),
+        unified: maybe(row, "unifiedFinishReason") ?? "",
+        location: maybe(row, "inferenceLocation"),
+        category: maybe(row, "errorCategory"),
+        retried_by: maybe(row, "retriedByLogId"),
+    }
+}
+
+priv fn opt(value: Option<str>) -> Option<view str> from { value } {
+    if value is .Some(found) { .Some(found) } else { .None }
+}
+
+/// `errorDetails` of a row, or of what it was cut from.
+priv struct Details {
+    known: bool = false,
+    status_code: u64 = 0,
+    status_text: str = "",
+    response_text: str = "",
+    cause: Option<str> = .None,
+    message: Option<str> = .None,
+}
+
+priv fn details_of(golden: std.json.DocNode, row: std.json.DocNode, key: str) -> Details {
+    let .Some(found) = row.get(key) else { return Details {} }
+    if found.is_null() { return Details {} }
+    let status_code: u64 = 0
+    if found.get("statusCode") is .Some(status) { status_code = status.as_u64() ?? 0 }
+    let details = Details {
+        known: true,
+        status_code,
+        status_text: maybe(found, "statusText") ?? "",
+        response_text: maybe(found, "responseText") ?? "",
+        cause: maybe(found, "cause"),
+        message: maybe(found, "message"),
+    }
+    if maybe(golden, "body") is .Some(body) { details.response_text = body }
+    if details.message.is_some() && maybe(golden, "message") is .Some(message) { details.message = .Some(message) }
+    details
+}
+
+priv fn failure_of(d: Details) -> Option<gateway.log_entry.Failure> from { d } {
+    if !d.known { return .None }
+    .Some(gateway.log_entry.Failure {
+        status_code: d.status_code
+        status_text: d.status_text
+        response_text: d.response_text
+        cause: opt(d.cause)
+        message: opt(d.message)
+    })
+}
+
+/// What the request costs and what is counted, from the prices and from what the provider reported.
+priv fn price(golden: std.json.DocNode, row: std.json.DocNode, kind: str) -> gateway.costs.Settled fails { Broken, gateway.catalogue.Invalid } {
+    let .Some(quote) = golden.get("prices") else { return gateway.costs.Settled.nothing() }
+    let prices = gateway.costs.parse_prices(quote)?
+    let percent = "0"
+    if row.get("discount") is .Some(discount) && !discount.is_null() { percent = std.bytes.to_str(discount.raw_bytes()) ?? "0" }
+    let .Some(discount) = gateway.costs.Multiplier.from_discount(gateway.types.Discount { percent }) else { fail Broken { what: "discount" } }
+    let terms = field(golden, "terms")?
+    let tier = at(terms, 0)?.as_str() ?? ""
+    let known = gateway.costs.Terms {
+        now_ms: count(row, "enqueuedAt")?
+        service_tier: if tier.is_empty() { .None } else { .Some(tier) }
+        explicit_cache: at(terms, 1)?.as_bool() ?? false
+        content_filtered: at(terms, 2)?.as_bool() ?? false
+    }
+    let estimate = field(golden, "estimate")?.as_u64() ?? 0
+    if kind == "status" { return gateway.costs.refused(prices, estimate, discount, known) }
+    let retain = !field(row, "messages")?.is_null()
+    let usage = gateway.types.Usage { prompt_tokens: .Some(estimate), completion_tokens: .Some(0) }
+    if kind == "answer" {
+        let n = field(golden, "counts")?
+        let reported = [std.Option<u64>.None; 8]
+        for i in 0..8 {
+            if n.at(i) is .Some(cell) { reported[i] = cell.as_u64() }
+        }
+        usage = gateway.types.Usage {
+            prompt_tokens: reported[0]
+            completion_tokens: reported[1]
+            total_tokens: reported[2]
+            reasoning_tokens: reported[3]
+            cached_tokens: reported[4]
+            cache_write_tokens: reported[5]
+            cache_write_1h_tokens: reported[6]
+            cache_write_5m_tokens: reported[7]
+        }
+    }
+    let streamed = flag(row, "streamed")?
+    let failed = !field(row, "errorDetails")?.is_null()
+    let said = text(golden, "text")?
+    let tools = if failed || kind == "canceled" { "" } else { text(golden, "tools")? }
+    let prompt = text(golden, "promptText")?
+    let settled = gateway.costs.settle(prices, usage, discount, gateway.costs.Exchange {
+        prompt_tokens_estimate: estimate
+        prompt_text: prompt
+        completion_text: said
+        tool_text: tools
+        ending: if !streamed || kind == "canceled" { .Whole } else if text(golden, "finish")?.is_empty() { .Unfinished } else { .Finished }
+        retain
+        terms: known
+        sums_total: flag(golden, "sums")?
+    })
+    if failed || flag(golden, "free")? { gateway.costs.waive(mut settled.costs) }
+    if kind == "canceled" { settled.costs.estimated = true }
+    settled
+}
+
+priv fn number(row: std.json.DocNode, key: str) -> Option<f64> {
+    if row.get(key) is .Some(found) { found.as_f64() } else { .None }
+}
+
+priv fn time(row: std.json.DocNode, key: str) -> Option<i64> {
+    if row.get(key) is .Some(found) { found.as_i64() } else { .None }
+}
+
+priv fn write_refusal(golden: std.json.DocNode, row: std.json.DocNode, kind: str) -> str fails { Broken } {
+    let t = texts_of(row)
+    let d = details_of(golden, row, "errorDetails")
+    let cause = d.cause ?? ""
+    let r = gateway.log_entry.Rejection {
+        retain: !field(row, "messages")?.is_null()
+        id: t.id
+        request_id: t.request_id
+        organization_id: t.organization_id
+        project_id: t.project_id
+        api_key_id: t.api_key_id
+        requested_model: t.requested_model
+        requested_provider: opt(t.requested_provider)
+        messages_json: t.messages
+        tools_json: opt(t.tools)
+        temperature: number(row, "temperature")
+        response_format_json: opt(t.response_format)
+        project_mode: t.mode
+        safety_identifier: opt(t.identifier)
+        session_id: opt(t.session_id)
+        requested_service_tier: opt(t.requested_tier)
+        trace_id: opt(t.trace_id)
+        user_agent: opt(t.user_agent)
+        streamed: flag(row, "streamed")?
+        status_code: d.status_code
+        response_text: d.response_text
+        cause: cause
+        inference_location: opt(t.location)
+        enqueued_at_ms: count(row, "enqueuedAt")?
+    }
+    let out = std.bytes.Bytes.new()
+    if kind == "rejection" {
+        gateway.log_entry.push_rejection(mut out, r)
+    } else {
+        let sent = field(golden, "sent")?
+        let model = text(sent, "model")?
+        let messages = text(sent, "messages")?
+        let user = maybe(sent, "user")
+        r.requested_model = model
+        r.messages_json = messages
+        r.safety_identifier = opt(user)
+        gateway.log_entry.push_client_error(mut out, r)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn write_end(golden: std.json.DocNode, row: std.json.DocNode, kind: str) -> str fails { Broken, gateway.catalogue.Invalid } {
+    let t = texts_of(row)
+    let settled = price(golden, row, kind)?
+    let details = details_of(golden, row, "errorDetails")
+    let hidden = details_of(golden, row, "internalErrorDetails")
+    let baseline: Option<gateway.costs.Baseline> = .None
+    if maybe(row, "routingBaselineModel") is .Some(model) {
+        baseline = .Some(gateway.costs.Baseline { model, cost: number(row, "routingBaselineCost") ?? 0.0 })
+    }
+    let mapping = t.mapping ?? ""
+    let reason = t.finish_reason ?? ""
+    let e = gateway.log_entry.Entry {
+        streamed: flag(row, "streamed")?
+        canceled: flag(row, "canceled")?
+        retain: !field(row, "messages")?.is_null()
+        id: t.id
+        request_id: t.request_id
+        upstream_client_request_id: opt(t.client_request_id)
+        upstream_request_id: opt(t.upstream_request_id)
+        requested_service_tier: opt(t.requested_tier)
+        used_service_tier: opt(t.used_tier)
+        baseline: if baseline is .Some(known) { .Some(known) } else { .None }
+        organization_id: t.organization_id
+        project_id: t.project_id
+        api_key_id: t.api_key_id
+        own_key: text(row, "usedMode")? == "api-keys"
+        provider_key_id: opt(t.provider_key_id)
+        used_model: t.used_model
+        used_model_mapping: mapping
+        used_provider: t.used_provider
+        requested_model: t.requested_model
+        requested_provider: opt(t.requested_provider)
+        messages_json: t.messages
+        tools_json: opt(t.tools)
+        tool_choice_json: opt(t.tool_choice)
+        tool_results_json: opt(t.tool_results)
+        temperature: number(row, "temperature")
+        max_tokens: number(row, "maxTokens")
+        reasoning_effort: opt(t.effort)
+        response_format_json: opt(t.response_format)
+        project_mode: t.mode
+        source: opt(t.source)
+        custom_headers_json: opt(t.headers)
+        safety_identifier: opt(t.identifier)
+        session_id: opt(t.session_id)
+        routing_json: t.routing
+        plugin_results_json: opt(t.plugin_results)
+        trace_id: opt(t.trace_id)
+        user_agent: opt(t.user_agent)
+        duration_ms: count(row, "duration")?
+        time_to_first_token_ms: time(row, "timeToFirstToken")
+        time_to_first_reasoning_token_ms: time(row, "timeToFirstReasoningToken")
+        response_size: count(row, "responseSize")?.to_u64()
+        content: t.content
+        reasoning: opt(t.reasoning)
+        finish_reason: opt(t.finish_reason)
+        settled: settled
+        failure: failure_of(details)
+        failed_as: opt(t.finish_reason)
+        hidden_failure: failure_of(hidden)
+        inference_location: opt(t.location)
+        carrier: gateway.discounts.Snapshot {
+            margin_percent: number(row, "providerMarginPercent")
+            discount_percent: number(row, "providerDiscountPercent")
+        }
+        enqueued_at_ms: count(row, "enqueuedAt")?
+    }
+    let out = std.bytes.Bytes.new()
+    match kind {
+        "answer" => gateway.log_entry.push(mut out, e),
+        "canceled" => gateway.log_entry.push_canceled(mut out, e),
+        _ => gateway.log_entry.push_attempt(mut out, e, gateway.log_entry.Attempt {
+            stage: match kind { "opening" => .Opening, "status" => .Status, _ => .Body },
+            finish_reason: reason,
+            retried_by: opt(t.retried_by),
+        }),
+    }
+    out.to_str() ?? ""
+}
+
+/// The row from the first difference on, with some of what stands before it.
+priv fn from_difference(row: str, other: str) -> str {
+    let a: [u8] = row
+    let b: [u8] = other
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    let from = row.floor_char_boundary(same.saturating_sub(40))
+    let until = row.floor_char_boundary(std.num.min(row.len(), same + 160))
+    row[from..until]
+}
+
+test "a request leaves TypeScript's row however it ends" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(ENDS)?)?
+        let wrong: str = ""
+        let rows = doc.root()
+        let checked: u64 = 0
+        let items = rows.elems()
+        while items.next(rows) is .Some(golden) {
+            let want = text(golden, "row")?
+            let row = std.json.Doc.parse(want)?
+            let kind = text(golden, "kind")?
+            let got = if kind == "client error" || kind == "rejection" || kind == "invalid" {
+                write_refusal(golden, row.root(), kind)?
+            } else {
+                write_end(golden, row.root(), kind)?
+            }
+            if got != want {
+                wrong.push("${text(golden, "name")?} ($kind): ${from_difference(got, want)}\n  instead of ${from_difference(want, got)}\n")
+            }
+            checked += 1
+        }
+        std.test.assert_eq(wrong, wrong.is_empty(), true)
+        assert checked == 92
+    }
+}
+
+priv fn settled() -> gateway.costs.Settled {
+    gateway.costs.Settled {
+        costs: gateway.types.Costs {
+            input: .Some(0.000003645)
+            output: .Some(0.00000864)
+            cached_input: .Some(0.0)
+            cache_write_input: .Some(0.0)
+            request: .Some(0.0)
+            web_search: .Some(0.0)
+            content_filter: .Some(0.0)
+            total: .Some(0.000012285)
+            prompt_tokens: .Some(27)
+            completion_tokens: .Some(16)
+            discount: .Some(0.1)
+            data_storage: "0.00000043"
+        }
+        usage: gateway.types.Usage {
+            prompt_tokens: .Some(27)
+            completion_tokens: .Some(16)
+            total_tokens: .Some(43)
+            reasoning_tokens: .Some(0)
+            cached_tokens: .Some(0)
+        }
+        total_is_text: true
+    }
+}
+
+priv fn sample(settled: gateway.costs.Settled) -> gateway.log_entry.Entry {
+    gateway.log_entry.Entry {
+        streamed: true
+        retain: true
+        id: "LLajA3cpSv4uP90sX2W8"
+        request_id: "GcPrlnqF7TEDmHe93PXuS3GaX0A775S4mBCKA6Uj"
+        upstream_client_request_id: .Some("lgr_aa4Pcdinb6Z24CZyXeuw")
+        organization_id: "test-org-id"
+        project_id: "test-project-id"
+        api_key_id: "test-api-key-id"
+        used_model: "openai/gpt-4o-mini"
+        used_model_mapping: "gpt-4o-mini"
+        used_provider: "openai"
+        requested_model: "openai/gpt-4o-mini"
+        requested_provider: .Some("openai")
+        messages_json: "[{\"role\":\"user\",\"content\":\"Say hello in one sentence.\"}]"
+        project_mode: "hybrid"
+        routing_json: "{\"availableProviders\":[\"openai\"],\"selectedProvider\":\"openai\"}"
+        trace_id: .Some("308a2a59dd8456645f89cf65bf5a727a")
+        user_agent: .Some("curl/8.7.1")
+        duration_ms: 7
+        time_to_first_token_ms: .Some(3)
+        response_size: 87
+        content: "The quick brown fox jumps over the lazy dog while the gateway counts every single token"
+        finish_reason: .Some("stop")
+        settled: settled
+        inference_location: .Some("global")
+        enqueued_at_ms: 1798065577276
+    }
+}
+
+test "optional fields print as null and carrier settings as numbers" {
+    let done = settled()
+    let entry = sample(done)
+    entry.trace_id = .None
+    entry.user_agent = .None
+    entry.upstream_request_id = .Some("req_1")
+    entry.inference_location = .None
+    entry.carrier = gateway.discounts.Snapshot { margin_percent: .Some(0.25), discount_percent: .Some(0.05) }
+    let out = std.bytes.Bytes.new()
+    gateway.log_entry.push(mut out, entry)
+    let row = out.to_str()?
+    assert row.contains("\"upstreamRequestId\":\"req_1\"")
+    assert row.contains("\"traceId\":null,\"userAgent\":null")
+    assert row.ends_with("\"inferenceLocation\":null,\"errorCategory\":null,\"providerMarginPercent\":0.25,\"providerDiscountPercent\":0.05,\"enqueuedAt\":1798065577276}")
+}
+
+test "what only some rows have stands where createLogEntry puts it" {
+    let done = settled()
+    let entry = sample(done)
+    entry.tools_json = .Some("[1]")
+    entry.tool_choice_json = .Some("\"auto\"")
+    entry.safety_identifier = .Some("somebody")
+    entry.extras = gateway.log_entry.Extras {
+        api_origin: .Some("messages"),
+        end_user_session_id: .Some("session"),
+        end_customer_wallet_id: .Some("wallet"),
+        gateway_region: .Some("eu"),
+        image_config_json: .Some("{\"image_size\":\"0.5K\",\"markup\":true}"),
+        raw_request_json: .Some("{\"user\":\"somebody\"}"),
+        raw_response_json: .Some("{\"b\":2}"),
+        upstream_request_json: .Some("{\"c\":3}"),
+        upstream_response_json: .Some("{\"d\":4}"),
+        plugins_json: .Some("[\"response-healing\"]"),
+        filter_response_json: .Some("[{\"flagged\":true}]"),
+        filter_evaluation_json: .Some("{\"violation\":true}"),
+        is_filtered: true,
+    }
+    let out = std.bytes.Bytes.new()
+    gateway.log_entry.push(mut out, entry)
+    let row = out.to_str()?
+    // The rows of other endpoints are proven against TypeScript, so this one has to have the same middle.
+    let providers = gateway.log_row.Providers {}
+    providers.half_sizes.insert("openai/gpt-4o-mini")
+    let made = gateway.log_row.create(providers, gateway.source.Agents {}, gateway.log_row.Options {
+        request_id: entry.request_id.to_owned(),
+        organization_id: "test-org-id",
+        project_id: "test-project-id",
+        mode: "hybrid",
+        api_key_id: "test-api-key-id",
+        end_user_session_id: .Some("session"),
+        end_customer_wallet_id: .Some("wallet"),
+        used_model: "openai/gpt-4o-mini",
+        used_model_mapping: .Some("gpt-4o-mini"),
+        used_provider: "openai",
+        requested_model: "openai/gpt-4o-mini",
+        requested_provider: .Some("openai"),
+        messages: gateway.value.parse(entry.messages_json)?,
+        tools: gateway.value.parse(b"[1]")?,
+        tool_choice: .Text("auto"),
+        api_origin: .Some("messages"),
+        debug_mode: true,
+        user_agent: .Some("curl/8.7.1"),
+        image_config: gateway.value.parse(b"{\"markup\":{\"image_url\":\"x\"},\"image_size\":\"512\"}")?,
+        routing_metadata: gateway.value.parse(entry.routing_json)?,
+        raw_request: gateway.value.parse(b"{\"user\":\"somebody\"}")?,
+        raw_response: gateway.value.parse(b"{\"b\":2}")?,
+        upstream_request: gateway.value.parse(b"{\"c\":3}")?,
+        upstream_response: gateway.value.parse(b"{\"d\":4}")?,
+        plugins: ["response-healing"],
+        gateway_content_filter_response: gateway.value.parse(b"[{\"flagged\":true}]")?,
+        trace_id: .Some("308a2a59dd8456645f89cf65bf5a727a"),
+    })
+    let whole = gateway.value.to_json(.Object(move made)).to_str()?
+    let from = row.find("\"requestId\"")?
+    let until = row.find(",\"id\":")?
+    std.test.assert_eq("middle", row[from..until], whole[1..(whole.len() - 1)])
+    assert row.contains("\"promptLabel\":null,\"internalContentFilter\":true,\"gatewayContentFilterEvaluation\":{\"violation\":true}")
+    assert row.contains(",\"gatewayRegion\":\"eu\",\"inferenceLocation\"")
+    entry.retain = false
+    out.clear()
+    gateway.log_entry.push(mut out, entry)
+    assert out.to_str()?.contains("\"rawRequest\":null,\"rawResponse\":null,\"upstreamRequest\":null,\"upstreamResponse\":null,\"plugins\":[")
+}
+
+test "only printing fractions allocates" {
+    let done = settled()
+    let entry = sample(done)
+    let out = std.bytes.Bytes.with_capacity(8192)
+    let before = std.perf.heap_allocs()
+    gateway.log_entry.push(mut out, entry)
+    // `gateway.js.push_number` takes one scratch buffer for each of the four non-zero numbers.
+    assert std.perf.heap_allocs() - before <= 4
+}
+
+/// One row into a reused buffer.
+pub fn bench_push(mut b: std.perf.Bencher) -> u64 {
+    let done = settled()
+    let entry = sample(done)
+    let out = std.bytes.Bytes.with_capacity(8192)
+    let seen: u64 = 0
+    while b.step() {
+        out.clear()
+        gateway.log_entry.push(mut out, entry)
+        seen = seen.wrapping_add(out.len())
+    }
+    seen
+}

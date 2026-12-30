@@ -11,6 +11,7 @@ import { z } from "zod";
 
 import { findApiKeyByToken } from "@/lib/cached-queries.js";
 import { parseBearerToken } from "@/lib/extract-api-token.js";
+import { assertKeyCreatorVerified } from "@/lib/unverified-account.js";
 
 import { redisClient } from "@llmgateway/cache";
 import { getApiKeyHashSecrets } from "@llmgateway/shared/api-key-hash";
@@ -626,6 +627,7 @@ async function oauthRegisterHandler(c: Context): Promise<Response> {
 			"API key required. Provide your LLM Gateway API key in the request body as 'api_key' or in Authorization header.",
 		);
 	}
+	await assertKeyCreatorVerified(apiKey, c.req.path);
 	if (!(await isUsableApiKey(apiKey))) {
 		return oauthError(
 			c,

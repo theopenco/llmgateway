@@ -13,6 +13,7 @@ import {
 	airsideInferencePricing,
 	environmentVerificationCredentialFingerprint,
 	syncAirsideModelMetadata,
+	withRefusedUrlContext,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import { and, asc, cdb, db, eq, lt, tables, sql } from "@llmgateway/db";
@@ -629,7 +630,7 @@ export async function processNextModelVerification(
 				infrastructureError = error;
 			},
 		});
-		const result = await runner({
+		const options: RunModelVerificationOptions = {
 			target: job.target,
 			token,
 			baseUrl: credential.baseUrl,
@@ -660,7 +661,11 @@ export async function processNextModelVerification(
 					throw new StaleModelVerificationAttemptError();
 				}
 			},
-		});
+		};
+		const result = await withRefusedUrlContext(
+			{ route: "model verification" },
+			() => runner(options),
+		);
 		if (!infrastructureError) {
 			try {
 				const current = await resolveCredential(job);

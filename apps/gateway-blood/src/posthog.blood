@@ -1,0 +1,136 @@
+/// Events for PostHog (`posthog.ts`): a subscriber was turned away by the weekly or the daily cap of a plan. They wait as in
+/// `posthog-node`, until there are 20 of them or the first has waited ten seconds.
+namespace gateway.posthog
+
+priv const MOST_WAITING: u64 = 1_000
+priv const MOST_AT_ONCE: u64 = 100
+priv const ENOUGH: u64 = 20
+priv const REST_NS: u64 = 10_000_000_000
+priv const PATIENCE_MS: u64 = 10_000
+/// How often a batch is sent again, and what lies between two tries.
+priv const RETRIES: u64 = 3
+priv const PAUSE_MS: u64 = 3_000
+
+/// Who `posthog-node` says it is.
+priv const LIBRARY: str = "posthog-node"
+priv const VERSION: str = "5.10.4"
+
+/// Empty when no events are wanted.
+pub struct Settings {
+    pub key: str = "",
+    pub host: str = "",
+}
+
+pub fn settings(get: str -> Option<str>) -> Settings {
+    let key = get("POSTHOG_KEY") ?? ""
+    let host = get("POSTHOG_HOST") ?? ""
+    if key.is_empty() || host.is_empty() { return Settings {} }
+    while host.ends_with("/") { host = host[..(host.len() - 1)].clone() }
+    Settings { key, host }
+}
+
+/// The events that wait, each as JSON.
+pub struct Tray {
+    priv waiting: Vec<str> = [],
+    priv since_ns: u64 = 0,
+    /// The trace of the first of them, which the call that sends them belongs to.
+    priv trace: gateway.trace.Trace = gateway.trace.Trace { id: "", is_sampled: false },
+}
+
+pub fn Tray.new() -> Tray { Tray {} }
+
+/// A cap has turned a request of `organization_id` away. `model` for the weekly one, which only some models count for.
+pub fn event(organization_id: str, plan: str, model: Option<str>, ms_until_reset: i64, id: str, now_ms: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"type\":\"capture\",\"event\":\"${if model is .Some(_) { "devpass_premium_cap_rejected" } else { "devpass_daily_cap_rejected" }}\",\"properties\":{\"devPlan\":")
+    gateway.js.push_str(mut out, plan)
+    if model is .Some(name) {
+        out.push_str(",\"model\":")
+        gateway.js.push_str(mut out, name)
+    }
+    out.push_str(",\"msUntilReset\":$ms_until_reset,\"organization\":")
+    gateway.js.push_str(mut out, organization_id)
+    out.push_str(",\"$$process_person_profile\":false,\"$$groups\":{\"organization\":")
+    gateway.js.push_str(mut out, organization_id)
+    out.push_str("},\"$$lib\":\"$LIBRARY\",\"$$lib_version\":\"$VERSION\",\"$$geoip_disable\":true},\"library\":\"$LIBRARY\",\"library_version\":\"$VERSION\",\"timestamp\":\"${gateway.queries.iso_time(now_ms, "Z")}\",\"uuid\":\"$id\",\"distinct_id\":")
+    gateway.js.push_str(mut out, organization_id)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// An event and the trace of the request it is about.
+pub struct Happening {
+    pub event: str,
+    pub trace: gateway.trace.Trace,
+}
+
+pub fn keep(w: gateway.desk.World, happening: Happening, now_ns: u64) {
+    let event = happening.event
+    let is_enough = w.events.with { mut t =>
+        if t.waiting.is_empty() {
+            t.since_ns = now_ns
+            t.trace = happening.trace.clone()
+        }
+        // The oldest make room.
+        if t.waiting.len() >= MOST_WAITING { let _ = try t.waiting.remove(0) }
+        t.waiting.push(event.clone())
+        t.waiting.len() == ENOUGH
+    }
+    if is_enough { w.send_later(.Events) }
+}
+
+/// Has the events sent when the first of them has waited long enough. The warden asks once a second.
+pub fn look_after(w: gateway.desk.World, now_ns: u64) {
+    let is_due = w.events.with { mut t =>
+        let is_due = !t.waiting.is_empty() && now_ns >= t.since_ns + REST_NS
+        if is_due { t.since_ns = now_ns }
+        is_due
+    }
+    if is_due { w.send_later(.Events) }
+}
+
+/// Sends all that wait.
+pub fn flush(mut d: gateway.desk.Desk) needs { gateway.desk.Host } {
+    d.trace = d.world.events.with { mut t => t.trace.clone() }
+    loop {
+        let batch: Vec<str> = d.world.events.with { mut t =>
+            let n = std.num.min(t.waiting.len(), MOST_AT_ONCE)
+            let batch = t.waiting[..n].to_vec()
+            t.waiting = t.waiting[n..].to_vec()
+            batch
+        }
+        if batch.is_empty() { return }
+        send(mut d, batch)
+    }
+}
+
+priv fn send(mut d: gateway.desk.Desk, batch: Vec<str>) needs { gateway.desk.Host } {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"api_key\":")
+    gateway.js.push_str(mut body, d.cfg.posthog.key)
+    body.push_str(",\"batch\":[")
+    for i in 0..batch.len() {
+        if i > 0 { body.push_byte(',') }
+        body.push_str(batch[i])
+    }
+    body.push_str("],\"sent_at\":\"${gateway.queries.iso_time(gateway.desk.now_ms(d), "Z")}\"}")
+    for turn in 0..(RETRIES + 1) {
+        if turn > 0 && (try gateway.desk.pause(mut d, PAUSE_MS)).is_err() { return }
+        let request = gateway.desk.Request {
+            method: "POST",
+            url: "${d.cfg.posthog.host}/batch/",
+            headers: [gateway.desk.Header { name: "user-agent", value: "$LIBRARY/$VERSION" }, gateway.desk.Header { name: "content-type", value: "application/json" }],
+            body: .Bytes(body.clone()),
+            is_direct: true,
+            total_ms: .Some(PATIENCE_MS),
+            heeds_client: false,
+        }
+        let sent: Option<gateway.desk.Response> = try gateway.desk.fetch(mut d, move request)
+        let .Some(res) = move sent else { continue }
+        let answer = res
+        let is_well = answer.ok()
+        let is_too_large = answer.status == 413
+        let _read: Option<str> = try gateway.desk.text(mut d, mut answer)
+        if is_well || is_too_large { return }
+    }
+}

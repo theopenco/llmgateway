@@ -4,6 +4,7 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import { platformSecretAuth } from "@/lib/platform-secret-auth.js";
+import { assertKeyCreatorMayAct } from "@/lib/unverified-account-gate.js";
 import { getStripe } from "@/routes/payments.js";
 import { createRoute } from "@/utils/create-route.js";
 
@@ -26,44 +27,36 @@ import type { ServerTypes } from "@/vars.js";
  */
 export const platformConnect = new OpenAPIHono<ServerTypes>();
 
-platformConnect.use("*", platformSecretAuth);
-
-// Connect onboarding and payouts move real money on the live platform account,
-// and test-mode top-ups never accrue payable margin. Reject test keys outright
-// so a sandbox key can't touch live Connect state or payouts.
-platformConnect.use("*", async (c, next) => {
-	const platformKey = c.get("platformKey");
-	if (platformKey?.mode === "test") {
-		throw new HTTPException(403, {
-			message:
-				"Connect onboarding and payouts are not available in test mode. Use a live secret key.",
+platformConnect.use(
+	"*",
+	platformSecretAuth(async (c, platformKey) => {
+		await assertKeyCreatorMayAct(c, platformKey);
+		// Connect onboarding and payouts move real money on the live platform
+		// account, and test-mode top-ups never accrue payable margin. Reject test
+		// keys outright so a sandbox key can't touch live Connect state or payouts.
+		if (platformKey.mode === "test") {
+			throw new HTTPException(403, {
+				message:
+					"Connect onboarding and payouts are not available in test mode. Use a live secret key.",
+			});
+		}
+		// The payout destination and the accrued margin belong to the organization,
+		// while platform keys are project-scoped. Require the key's creator to still
+		// be an organization owner or admin, matching org billing access.
+		const membership = await db.query.userOrganization.findFirst({
+			where: {
+				userId: { eq: platformKey.createdBy },
+				organizationId: { eq: platformKey.organizationId },
+			},
 		});
-	}
-	await next();
-});
-
-// The payout destination and the accrued margin belong to the organization,
-// while platform keys are project-scoped. Require the key's creator to still be
-// an organization owner or admin, matching org billing access.
-platformConnect.use("*", async (c, next) => {
-	const platformKey = c.get("platformKey");
-	if (!platformKey) {
-		throw new HTTPException(401, { message: "Unauthorized" });
-	}
-	const membership = await db.query.userOrganization.findFirst({
-		where: {
-			userId: { eq: platformKey.createdBy },
-			organizationId: { eq: platformKey.organizationId },
-		},
-	});
-	if (!isOrganizationAdmin(membership?.role)) {
-		throw new HTTPException(403, {
-			message:
-				"Connect onboarding and payouts require a secret key created by an organization owner or admin.",
-		});
-	}
-	await next();
-});
+		if (!isOrganizationAdmin(membership?.role)) {
+			throw new HTTPException(403, {
+				message:
+					"Connect onboarding and payouts require a secret key created by an organization owner or admin.",
+			});
+		}
+	}),
+);
 
 /** Minimum balance (USD) before a payout can be requested. */
 const MIN_PAYOUT_AMOUNT = 1;

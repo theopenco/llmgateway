@@ -225,6 +225,13 @@ export const CODING_AGENTS: CodingAgentDefinition[] = [
 		],
 	},
 	{
+		id: "picasso",
+		label: "Picasso",
+		xSourceValues: ["picasso"],
+		// Anchored: Android's Picasso image library shares the name.
+		userAgentPatterns: [/^picasso\//i],
+	},
+	{
 		id: "openai-sdk",
 		label: "OpenAI SDK",
 		xSourceValues: ["openai-sdk"],

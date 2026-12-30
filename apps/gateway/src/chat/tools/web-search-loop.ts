@@ -179,6 +179,7 @@ const PASSED_HEADERS = [
 	"session-id",
 	"x-no-fallback",
 	"x-no-cache",
+	"x-google-interactions",
 ];
 
 /**

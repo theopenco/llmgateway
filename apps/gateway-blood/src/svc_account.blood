@@ -1,0 +1,413 @@
+/// Who sends a request and what they may do: the helpers of TypeScript every endpoint asks in its own order. Each asks
+/// Redis and Postgres the same things in the same order. What it decides stands in pure modules that chats use as well:
+/// [[gateway.account]], [[gateway.budget]], [[gateway.iam]], [[gateway.compliance]], [[gateway.licence]], [[gateway.eu]].
+namespace gateway.svc_account
+
+/// The value of a header as `Headers.get` has it: a name that comes twice has both values.
+pub fn header(c: gateway.desk.Call, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for one in c.headers {
+        if one.name.len() != name.len() || !std.bytes.eq_ignore_ascii_case(one.name, 0, name.len(), name) { continue }
+        found = if found is .Some(before) { .Some("$before, ${one.value}") } else { .Some(one.value.clone()) }
+    }
+    found
+}
+
+// The key
+
+/// `parseApiToken`.
+pub fn parse_api_token(c: gateway.desk.Call) -> Option<str> {
+    let authorization = header(c, "authorization")
+    let x_api_key = header(c, "x-api-key")
+    gateway.auth.token_from(bytes_of(authorization), bytes_of(x_api_key))
+}
+
+priv fn bytes_of(text: Option<str>) -> Option<[u8]> from { text } { if text is .Some(found) { .Some(found) } else { .None } }
+
+/// `extractApiToken`.
+pub fn extract_api_token(c: gateway.desk.Call) -> str fails { gateway.auth.Refusal } {
+    let .Some(token) = parse_api_token(c) else { fail gateway.refuse.no_key() }
+    token
+}
+
+/// `findApiKeyByToken`: the key, or the one a session of an end user stands for. `None` for a token nobody has. The key
+/// can be in any state.
+pub fn find_api_key_by_token(mut d: gateway.desk.Desk, token: str) -> Option<gateway.account.Key> needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let hashes: Vec<str> = []
+    for secret in d.cfg.hash_secrets { hashes.push(gateway.auth.fingerprint(token, secret)) }
+    let found = gateway.account.key(gateway.desk.rows(mut d, gateway.queries.api_key(hashes))?.root())
+    // A copy of the row can be older than the statement that leaves these out.
+    if found is .Some(key) && key.key_type != "platform_publishable" { return .Some(key.clone()) }
+    if !token.starts_with("es_") { return .None }
+    gateway.account.session_key(gateway.desk.rows(mut d, gateway.queries.end_user_session(hashes))?.root())
+}
+
+/// `assertApiKeyNotExpired`.
+pub fn assert_api_key_not_expired(d: gateway.desk.Desk, key: gateway.account.Key) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    raise(gateway.account.expired(key, gateway.desk.now_ms(d)))?
+}
+
+/// `assertApiKeyWithinUsageLimits`. `is_free` is for a request that costs nothing whoever serves it.
+pub fn assert_api_key_within_usage_limits(d: gateway.desk.Desk, key: gateway.account.Key, is_free: bool = false) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    raise(gateway.account.beyond_limits(key, is_free, gateway.desk.now_ms(d)))?
+}
+
+/// Ends the caller with the refusal, if there is one.
+pub fn raise(refusal: Option<gateway.auth.Refusal>) fails { gateway.auth.Refusal } {
+    if refusal is .Some(found) { fail found.clone() }
+}
+
+// The project and its members
+
+/// `findProjectById`.
+pub fn find_project_by_id(mut d: gateway.desk.Desk, id: str) -> Option<gateway.account.Project> needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    gateway.account.project(gateway.desk.rows(mut d, gateway.queries.project(id))?.root())
+}
+
+/// `assertProjectWithinBudget`. A read that fails lets the request through.
+pub fn assert_project_within_budget(mut d: gateway.desk.Desk, project: gateway.account.Project, key: gateway.account.Key, is_free: bool = false) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    if is_free || key.key_type == "end_user_customer" { return }
+    let budget = project.budget()
+    if budget.is_open() { return }
+    let now = gateway.desk.now_ms(d)
+    try {
+        if gateway.budget.asks_total(budget) {
+            let rows = gateway.desk.rows(mut d, gateway.queries.project_spend(project.id))?
+            raise(gateway.budget.project_total_refusal(budget, gateway.budget.spent(rows.root())))?
+        }
+        if gateway.budget.asks_period(budget) is .Some(span) {
+            let rows = gateway.desk.rows(mut d, gateway.queries.project_period_spend(project.id, span, now))?
+            raise(gateway.budget.project_period_refusal(budget, gateway.budget.spent(rows.root())))?
+        }
+    } catch {
+        gateway.desk.Unavailable {} => gateway.desk.tell(d, gateway.journal.error("project budget check unavailable, allowing request").cause("the database does not answer").text("projectId", project.id)),
+        refusal => fail refusal,
+    }
+}
+
+/// `assertMemberProjectAccess`: whoever made the key still has to reach its project.
+pub fn assert_member_project_access(mut d: gateway.desk.Desk, key: gateway.account.Key, organization_id: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    if key.key_type != "user" { return }
+    let allowed: bool = member_has_effective_project_access(mut d, key.created_by, organization_id, key.project_id) catch {
+        gateway.desk.Unavailable {} => {
+            let line = gateway.journal.error("member project access check unavailable, refusing request").cause("the database does not answer")
+            gateway.desk.tell(d, line.text("userId", key.created_by).text("organizationId", organization_id).text("projectId", key.project_id))
+            fail refused(503, "Unable to verify this API key's project access. Please retry shortly.")
+        },
+    }
+    if !allowed { fail refused(403, "This API key's creator no longer has access to the key's project.") }
+}
+
+/// `memberHasEffectiveProjectAccess`: members bound to projects need the project for themselves and, in a team, for
+/// the team.
+pub fn member_has_effective_project_access(mut d: gateway.desk.Desk, user_id: str, organization_id: str, project_id: str) -> bool needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let rows = gateway.desk.rows(mut d, gateway.queries.member_access(user_id, organization_id, project_id))?
+    if rows.root().at(0).is_none() { return false }
+    let .Some(member) = gateway.rows.scoped_member(rows.root()) else { return true }
+    if gateway.desk.rows(mut d, gateway.queries.member_grant(member.id, project_id))?.root().at(0).is_none() { return false }
+    let team = member.team_id.clone() ?? ""
+    if team.is_empty() { return true }
+    gateway.desk.rows(mut d, gateway.queries.team_grant(team, project_id))?.root().at(0).is_some()
+}
+
+/// `assertMemberWithinBudget`. A read that fails lets the request through.
+pub fn assert_member_within_budget(mut d: gateway.desk.Desk, user_id: str, organization_id: str, is_free: bool = false) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    if is_free { return }
+    let now = gateway.desk.now_ms(d)
+    try {
+        check_member_budget(mut d, user_id, organization_id, now)?
+    } catch {
+        gateway.desk.Unavailable {} => gateway.desk.tell(d, gateway.journal.error("member budget check unavailable, allowing request").cause("the database does not answer").text("userId", user_id).text("organizationId", organization_id)),
+        refusal => fail refusal,
+    }
+}
+
+priv fn check_member_budget(mut d: gateway.desk.Desk, user_id: str, organization_id: str, now: i64) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let found = rows_text(mut d, gateway.queries.member_budget(user_id, organization_id))?
+    if found == "[]" { return }
+    let organization = find_organization_by_id(mut d, organization_id)?
+    let defaults = if organization is .Some(o) { o.developer_budget } else { gateway.budget.Budget {} }
+    let member = std.json.Doc.new()
+    member.parse_into(found) catch { std.json.Bad { .. } => fail gateway.desk.Unavailable {} }
+    let .Some(row) = member.root().at(0) else { return }
+    let policies = gateway.account.member_policies(row, defaults)
+    if policies.is_empty() { return }
+    let keys = gateway.budget.keys(gateway.desk.rows(mut d, gateway.queries.member_keys(user_id, organization_id))?.root())
+    for policy in policies {
+        raise(gateway.budget.member_total_refusal(policy, keys.used))?
+        let .Some(span) = gateway.budget.asks_period(policy.budget) else { continue }
+        if keys.ids.is_empty() { continue }
+        let rows = gateway.desk.rows(mut d, gateway.queries.member_period_spend(organization_id, user_id, keys.ids, span, now))?
+        raise(gateway.budget.member_period_refusal(policy, gateway.budget.spent(rows.root())))?
+    }
+}
+
+// The organization
+
+/// `findOrganizationById`: read again when no money is left on a row that may be a minute old.
+pub fn find_organization_by_id(mut d: gateway.desk.Desk, id: str) -> Option<gateway.account.Organization> needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let found = find_organization_cached_by_id(mut d, id)?
+    if found is .Some(o) && o.looks_empty() {
+        return gateway.account.organization(gateway.desk.rows(mut d, gateway.queries.organization_fresh(id))?.root())
+    }
+    found
+}
+
+/// `findOrganizationCachedById`, for questions that are not about money.
+pub fn find_organization_cached_by_id(mut d: gateway.desk.Desk, id: str) -> Option<gateway.account.Organization> needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    gateway.account.organization(gateway.desk.rows(mut d, gateway.queries.organization(id))?.root())
+}
+
+/// `assertOrganizationUsable`.
+pub fn assert_organization_usable(mut d: gateway.desk.Desk, o: gateway.account.Organization) fails { gateway.auth.Refusal } {
+    d.whose.organization_id = o.id.clone()
+    raise(gateway.account.blocked(o))?
+}
+
+/// The refusal of coding plans at endpoints they do not include; `what` begins it: `Embeddings are`.
+pub fn assert_no_coding_plan(o: gateway.account.Organization, what: str) fails { gateway.auth.Refusal } { raise(gateway.account.no_coding_plan(o, what))? }
+
+/// `getLicensedOrganizationEnvVariant`.
+pub fn get_licensed_organization_env_variant(d: gateway.desk.Desk, o: gateway.account.Organization) -> gateway.credentials.Variant needs { gateway.desk.Host } {
+    gateway.account.variant(o, licence(d))
+}
+
+/// `hasOrganizationEnterpriseFeature`. The names are in [[gateway.licence.FEATURES]].
+pub fn has_organization_enterprise_feature(d: gateway.desk.Desk, o: gateway.account.Organization, feature: str) -> bool needs { gateway.desk.Host } {
+    licence(d).grants(o.id, o.plan, o.enterprise_features, d.cfg.hosted, feature)
+}
+
+/// `getEnterpriseLicenseStatus`.
+pub fn licence(d: gateway.desk.Desk) -> gateway.licence.Status needs { gateway.desk.Host } { d.cfg.licence.at(gateway.desk.now_ms(d)) }
+
+// Sessions of end users
+
+/// `findWalletById`: read again when nothing is left in a row that may be a minute old.
+pub fn find_wallet_by_id(mut d: gateway.desk.Desk, id: str) -> Option<gateway.account.Wallet> needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let found = gateway.account.wallet(gateway.desk.rows(mut d, gateway.queries.wallet(id))?.root())
+    if found is .Some(w) && gateway.account.amount(w.balance) <= 0.0 {
+        return gateway.account.wallet(gateway.desk.rows(mut d, gateway.queries.wallet_fresh(id))?.root())
+    }
+    found
+}
+
+/// `loadEndUserWallet`: `None` for a key that is no session.
+pub fn load_end_user_wallet(mut d: gateway.desk.Desk, key: gateway.account.Key) -> Option<gateway.account.Wallet> needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let .Some(session) = key.session else { return .None }
+    raise(gateway.account.session_refusal(session, gateway.desk.now_ms(d)))?
+    let found = find_wallet_by_id(mut d, session.wallet_id)?
+    let is_active = if found is .Some(w) { w.status == "active" } else { false }
+    if !is_active { fail gateway.account.no_wallet() }
+    found
+}
+
+/// Who pays, after [[apply_end_user_session]].
+pub struct Payer {
+    pub project: gateway.account.Project,
+    pub organization: gateway.account.Organization,
+    /// Set for the session of an end user.
+    pub wallet: Option<gateway.account.Wallet>,
+}
+
+/// `applyEndUserSession`: an end user pays from their wallet and never with the developer's keys. For any other key
+/// project and organization stay as they are.
+pub fn apply_end_user_session(mut d: gateway.desk.Desk, c: gateway.desk.Call, key: gateway.account.Key, project: gateway.account.Project, organization: gateway.account.Organization) -> Payer needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let .Some(wallet) = load_end_user_wallet(mut d, key)? else { return Payer { project: project.clone(), organization: organization.clone(), wallet: .None } }
+    assert_origin_allowed(c, project)?
+    Payer {
+        project: gateway.account.with_credits_mode(project),
+        organization: gateway.account.with_wallet_credits(organization, wallet),
+        wallet: .Some(wallet.clone()),
+    }
+}
+
+/// `assertOriginAllowed`.
+pub fn assert_origin_allowed(c: gateway.desk.Call, project: gateway.account.Project) fails { gateway.auth.Refusal } {
+    raise(gateway.account.wrong_origin(header(c, "origin"), project))?
+}
+
+/// `assertTestWalletModelAllowed` for a model of the catalogue; any other is not free.
+pub fn assert_test_wallet_model_allowed(d: gateway.desk.Desk, wallet: Option<gateway.account.Wallet>, model: str) fails { gateway.auth.Refusal } {
+    let is_free = if d.catalogue.model(model) is .Some(known) { known.free_of_charge } else { false }
+    raise(gateway.account.test_wallet_refusal(wallet, is_free))?
+}
+
+// Models and providers
+
+/// `findRequestIamRules`.
+pub fn find_request_iam_rules(mut d: gateway.desk.Desk, key: gateway.account.Key, organization_id: str) -> gateway.account.Rules needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let rules = gateway.account.Rules { key: rows_text(mut d, gateway.queries.api_key_iam_rules(key.id))? }
+    if key.key_type != "user" { return rules }
+    rules.member = rows_text(mut d, gateway.queries.member_iam_rules(key.created_by, organization_id))?
+    rules.team = rows_text(mut d, gateway.queries.team_iam_rules(key.created_by, organization_id))?
+    rules
+}
+
+priv fn rows_text(mut d: gateway.desk.Desk, query: gateway.queries.Query) -> str needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let doc = gateway.desk.rows(mut d, query)?
+    std.text.from_utf8_lossy(doc.root().raw_bytes())
+}
+
+/// `validateRequestModelAccess`: the providers that may serve the model, or why it may not be used. `organization` says
+/// what staff has restricted, `organization_id` whose rules count.
+pub fn validate_request_model_access(mut d: gateway.desk.Desk, key: gateway.account.Key, organization_id: str, organization: gateway.account.Organization, wish: gateway.account.Wish) -> gateway.iam.Access needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let early = gateway.account.access_without_rules(d.catalogue, key, organization, wish)
+    if early is .Some(verdict) { return verdict.clone() }
+    let rules = find_request_iam_rules(mut d, key, organization_id)?
+    gateway.account.access(d.catalogue, organization, rules, wish)
+}
+
+/// [[validate_request_model_access]] with `throwIamException`: every endpoint that needs no list of providers.
+pub fn assert_request_model_access(mut d: gateway.desk.Desk, key: gateway.account.Key, organization_id: str, organization: gateway.account.Organization, wish: gateway.account.Wish) -> Vec<str> needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    match validate_request_model_access(mut d, key, organization_id, organization, wish)? {
+        .Allowed(providers) => providers.clone(),
+        .Denied(reason) => fail gateway.iam.refusal(reason),
+    }
+}
+
+/// `getActiveCompliancePolicy`.
+pub fn get_active_compliance_policy(o: gateway.account.Organization, key: gateway.account.Key) -> gateway.compliance.Active { gateway.account.policies(o, key) }
+
+/// `getEffectiveRetentionLevel`: whether the payloads of the request are kept.
+pub fn retains(d: gateway.desk.Desk, o: gateway.account.Organization, key: gateway.account.Key) -> bool {
+    gateway.compliance.retains(o.retention_level, gateway.account.policies(o, key), d.cfg.is_eu)
+}
+
+/// `getEffectiveProviders`, as far as policies ask. Read it only when there is a policy.
+pub fn get_effective_providers(mut d: gateway.desk.Desk) -> gateway.compliance.Claims needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    gateway.compliance.parse_claims(gateway.desk.rows(mut d, gateway.queries.provider_claims())?.root())
+}
+
+/// What [[assert_provider_compliant]] is about.
+pub struct Choice {
+    pub provider: str,
+    /// The model in the catalogue.
+    pub model: str,
+    /// The name the provider has for it, when `model` is no name of the catalogue.
+    pub external_id: Option<str> = .None,
+    /// The model as the caller wrote it, for the record.
+    pub requested: Option<str> = .None,
+}
+
+/// `assertProviderCompliant`: the policies of the organization and the key have to admit the provider and the model. A
+/// refusal is recorded for the organization to see.
+pub fn assert_provider_compliant(mut d: gateway.desk.Desk, o: gateway.account.Organization, organization_id: str, key: gateway.account.Key, choice: Choice) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let active = gateway.account.policies(o, key)
+    if active.is_open() { return }
+    let claims = get_effective_providers(mut d)?
+    let question = gateway.compliance.question(d.catalogue, claims, choice.provider, choice.model, choice.external_id)
+    if gateway.compliance.admits_provider(active, question) && gateway.compliance.admits_model(active, question) { return }
+    log_compliance_block(mut d, organization_id, .Some(key.id.clone()), choice.requested)
+    fail refused(403, gateway.compliance.block_message(choice.model, .None))
+}
+
+/// `logComplianceBlock`. When it cannot be recorded, the request is refused all the same.
+pub fn log_compliance_block(mut d: gateway.desk.Desk, organization_id: str, key_id: Option<str>, model: Option<str>) needs { gateway.desk.Host } {
+    let id = gateway.desk.short_id(mut d)
+    let params: Vec<gateway.queries.Param> = [
+        .Text(id), .Text(organization_id.clone()), .Text("provider_compliance"), .Text("Provider compliance policy"),
+        .Text("provider_compliance"), .Text("blocked"),
+    ]
+    let known = "default, default, default"
+    // What is not known keeps the default of its column, as with drizzle.
+    for value in [key_id.clone(), model.clone()] {
+        if value is .Some(text) {
+            params.push(.Text(text.clone()))
+            known.push(", $$${params.len()}")
+        } else {
+            known.push(", default")
+        }
+    }
+    let sql = "insert into \"guardrail_violation\" (\"id\", \"organization_id\", \"log_id\", \"rule_id\", \"rule_name\", \"category\", \"action_taken\", \"matched_pattern\", \"matched_content\", \"content_hash\", \"api_key_id\", \"model\", \"created_at\") values ($$1, $$2, default, $$3, $$4, $$5, $$6, $known, default)"
+    let changed: Option<u64> = try gateway.desk.execute(mut d, sql, params)
+    if changed is .None {
+        let line = gateway.journal.error("Failed to log provider compliance violation").fault("error", "the database does not answer").text("organizationId", organization_id)
+        gateway.desk.tell(d, line.maybe("apiKeyId", key_id).maybe("model", model))
+    }
+}
+
+/// `assertEuResidentCandidate` without a key: `region` is that of the deployment.
+pub fn assert_eu_resident_candidate(d: gateway.desk.Desk, model: str, provider: str, region_name: Option<str> = .None, is_custom: bool = false) fails { gateway.auth.Refusal } {
+    if !d.cfg.is_eu { return }
+    let admitted = if d.catalogue.provider(provider) is .Some(known) { gateway.eu.admits(known.eu, provider, region_name, is_custom) } else { false }
+    if !admitted { fail gateway.eu.no_deployment(model) }
+}
+
+// Headers
+
+/// `validateSource`: the tool that sends the request, from `x-source` or else `HTTP-Referer`.
+pub fn validate_source(source: Option<str>, referer: Option<str>) -> Option<str> fails { gateway.auth.Refusal } {
+    if source is .Some(text) && !text.is_empty() {
+        let .Some(name) = gateway.source.normalized(text) else { fail gateway.refuse.bad_source() }
+        return .Some(name)
+    }
+    if referer is .Some(text) && !text.is_empty() { return gateway.source.normalized(text) }
+    .None
+}
+
+/// `internalPrincipalHeaders`: what a call to this same gateway needs to be judged like the request it is made for.
+pub fn internal_principal_headers(d: gateway.desk.Desk, c: gateway.desk.Call) -> Vec<gateway.desk.Header> {
+    let found: Vec<gateway.desk.Header> = []
+    if header(c, d.cfg.client_ip_header) is .Some(ip) && !ip.is_empty() { found.push(gateway.desk.Header { name: d.cfg.client_ip_header.clone(), value: ip.clone() }) }
+    if header(c, "origin") is .Some(origin) { found.push(gateway.desk.Header { name: "Origin", value: origin.clone() }) }
+    found
+}
+
+/// `forwardedSafetyIdentifier`: `None` when the platform's key says that its provider may not see it. Callers leave it out
+/// for customers' own keys.
+pub fn forwarded_safety_identifier(key: Option<gateway.credentials.KeyRow>, safety_identifier: str) -> Option<str> {
+    if key is .Some(row) && row.managed && !row.forwards_safety_identifier { .None } else { .Some(safety_identifier.clone()) }
+}
+
+// Reads that are no inference
+
+/// Whom `/v1/models` and the like answer (`getModelsAccess`).
+pub struct Reader {
+    pub key: gateway.account.Key,
+    pub project: gateway.account.Project,
+    pub organization: gateway.account.Organization,
+    pub wallet: Option<gateway.account.Wallet>,
+    pub rules: gateway.account.Rules,
+    pub client_ip: Option<str>,
+}
+
+/// `getModelsAccess`. `None` for a caller who sends no key at all. Whatever the answer is, nobody may keep it.
+pub fn get_models_access(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, supplied: Option<str> = .None) -> Option<Reader> needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    if (supplied ?? "").is_empty() && header(c, "authorization").is_none() && header(c, "x-api-key").is_none() { return .None }
+    c.lines.push("cache-control: private, no-store\r\n")
+    let token = if supplied is .Some(given) { given.clone() } else { extract_api_token(c)? }
+    let key = present(find_api_key_by_token(mut d, token)?, 401, "Invalid or inactive API key")?
+    if key.status != "active" { fail refused(401, "Invalid or inactive API key") }
+    if key.key_type != "user" && key.session is .None { fail refused(403, "Model discovery requires a regular API key or end-user session") }
+    if key.expires_at_ms is .Some(at) && at <= gateway.desk.now_ms(d) { fail refused(401, "API key has expired") }
+    let project = present(find_project_by_id(mut d, key.project_id)?, 500, "Could not find project")?
+    if project.status == "deleted" { fail refused(410, "Project has been archived") }
+    let organization = present(find_organization_by_id(mut d, project.organization_id)?, 500, "Could not find organization")?
+    assert_organization_usable(mut d, organization)?
+    assert_member_project_access(mut d, key, organization.id)?
+    let wallet = load_end_user_wallet(mut d, key)?
+    if wallet.is_some() { assert_origin_allowed(c, project)? }
+    let rules = find_request_iam_rules(mut d, key, organization.id)?
+    .Some(Reader { key, project, organization, wallet, rules, client_ip: c.client_ip.clone() })
+}
+
+/// `getAuthenticatedReadAccess`: a member's own key, whatever is left of its limits, from an address its rules allow.
+pub fn get_authenticated_read_access(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, supplied: Option<str> = .None) -> Reader needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let token = if supplied is .Some(given) { given.clone() } else { extract_api_token(c)? }
+    let key = present(find_api_key_by_token(mut d, token)?, 401, "Invalid API key")?
+    if key.status != "active" { fail refused(401, "Invalid API key") }
+    if key.key_type != "user" || key.session.is_some() { fail refused(403, "This endpoint requires a regular API key") }
+    let reader = present(get_models_access(mut d, mut c, .Some(token))?, 401, "No API key provided")?
+    if !reader.rules.admit_address(reader.client_ip) { fail refused(403, "Access denied by an IP restriction") }
+    reader
+}
+
+/// What was found, or a refusal when there is nothing: `if (!found) throw new HTTPException(status, …)`.
+pub fn present<T>(move found: Option<T>, status: u16, message: str) -> T fails { gateway.auth.Refusal } {
+    match move found {
+        .Some(it) => it,
+        .None => fail refused(status, message),
+    }
+}
+
+priv fn refused(status: u16, message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status, message: message.clone() } }

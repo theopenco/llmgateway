@@ -238,7 +238,7 @@ export function buildProviderCostAlertPayload(
 					`Unusual upstream cost: ${anomaly.providerId}`,
 					DISCORD_TITLE_LIMIT,
 				),
-				...(base ? { url: `${base}/provider-credentials` } : {}),
+				...(base ? { url: `${base}/provider-credentials?dedicated=1` } : {}),
 				description: `${usd(anomaly.windowCostUsd)} over the last 60 minutes (${usd(anomaly.hourCostUsd)} since ${hourStart.toISOString().slice(11, 16)} UTC), ${ratio}. A typical daily peak is ${usd(anomaly.peakUsd)}/h; the alert threshold is ${usd(anomaly.thresholdUsd)}.`,
 				color: CRITICAL_COLOR,
 				// Discord rejects the whole post over an empty or oversized field.

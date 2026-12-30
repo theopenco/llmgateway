@@ -5,6 +5,12 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	adminAuditReportsByClaim,
+	adminAuditReportSchema,
+	auditReportKindSchema,
+	missingAuditReports,
+} from "@/lib/airside-audit-reports.js";
+import {
 	ICON_MAX_BYTES,
 	imageDataUrl,
 	LOGO_MAX_BYTES,
@@ -22,7 +28,10 @@ import {
 } from "@/lib/airside-metadata.js";
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import { relistAirsideListing } from "@/lib/airside-relist.js";
-import { isEmailConfirmed } from "@/lib/email-confirmed.js";
+import {
+	isConfirmedByPasswordReset,
+	isEmailConfirmed,
+} from "@/lib/email-confirmed.js";
 import {
 	buildErrorMessageMatchExpr,
 	buildIgnoredErrorsClause,
@@ -30,6 +39,8 @@ import {
 	errorScopeSchema,
 	listIgnoredErrorMatchers,
 } from "@/lib/error-filters.js";
+import { lockCheckCoverage } from "@/lib/internal-check-coverage.js";
+import { defaultAudience, picksNoKinds } from "@/lib/managed-key-kinds.js";
 import {
 	incidentErrorTypesSchema,
 	incidentsResponseSchema,
@@ -86,6 +97,7 @@ import {
 	inArray,
 	isNotNull,
 	isNull,
+	isRemovedProviderKeyStatus,
 	ne,
 	REMOVED_PROVIDER_KEY_STATUSES,
 	sql,
@@ -641,6 +653,8 @@ adminAirside.openapi(approveFiling, async (c) => {
 				.where(eq(tables.providerDraftModel.id, filing.draftModelId))
 				.$withCache(false);
 			if (draft) {
+				// Before the claim, the order adding a credential takes.
+				await lockCheckCoverage(tx, draft.providerId);
 				await tx
 					.select({ id: tables.providerClaim.id })
 					.from(tables.providerClaim)
@@ -850,6 +864,10 @@ const adminClaimSchema = z.object({
 	// replacement awaiting approval here.
 	providerKey: carrierKeySchema.nullable(),
 	pendingProviderKey: carrierKeySchema.nullable(),
+	// The auditor's documents behind the certifications the carrier states, and
+	// the ones missing.
+	auditReports: z.array(adminAuditReportSchema),
+	auditReportsMissing: z.array(auditReportKindSchema),
 	company: z.object({
 		id: z.string(),
 		name: z.string(),
@@ -880,7 +898,7 @@ async function serializeAdminClaims(rows: ClaimWithRelations[]) {
 			),
 		),
 	];
-	const [claimers, domains, keys] = await Promise.all([
+	const [claimers, domains, keys, auditReports] = await Promise.all([
 		claimerIds.length > 0
 			? db.query.user.findMany({
 					where: { id: { in: claimerIds } },
@@ -902,6 +920,7 @@ async function serializeAdminClaims(rows: ClaimWithRelations[]) {
 					columns: { id: true, tokenMasked: true, createdAt: true },
 				})
 			: [],
+		adminAuditReportsByClaim(rows.map((row) => row.id)),
 	]);
 	const emailByUser = new Map(claimers.map((user) => [user.id, user.email]));
 	const domainsByCompany = new Map<string, typeof domains>();
@@ -946,6 +965,11 @@ async function serializeAdminClaims(rows: ClaimWithRelations[]) {
 		autoApproveFares: row.autoApproveFares,
 		providerKey: keySummary(row.providerKeyId),
 		pendingProviderKey: keySummary(row.pendingProviderKeyId),
+		auditReports: auditReports.get(row.id) ?? [],
+		auditReportsMissing: missingAuditReports(
+			row,
+			auditReports.get(row.id) ?? [],
+		),
 		company: {
 			id: row.providerCompany.id,
 			name: row.providerCompany.name,
@@ -1148,6 +1172,7 @@ async function promotePendingProviderKey(
 	claim: typeof tables.providerClaim.$inferSelect,
 	pendingId: string,
 ) {
+	await lockCheckCoverage(tx, claim.providerId);
 	const updated = await tx
 		.update(tables.providerClaim)
 		.set({ providerKeyId: pendingId, pendingProviderKeyId: null })
@@ -1155,6 +1180,9 @@ async function promotePendingProviderKey(
 			and(
 				eq(tables.providerClaim.id, claim.id),
 				eq(tables.providerClaim.pendingProviderKeyId, pendingId),
+				claim.providerKeyId
+					? eq(tables.providerClaim.providerKeyId, claim.providerKeyId)
+					: isNull(tables.providerClaim.providerKeyId),
 			),
 		)
 		.returning({ id: tables.providerClaim.id });
@@ -1163,16 +1191,35 @@ async function promotePendingProviderKey(
 			message: "The provider key changed in the meantime — reload.",
 		});
 	}
-	await tx
-		.update(tables.providerKey)
-		.set({ status: "active" })
-		.where(eq(tables.providerKey.id, pendingId));
+	// Retired first, so the kinds below are judged without it.
 	if (claim.providerKeyId) {
 		await tx
 			.update(tables.providerKey)
 			.set({ status: "deleted" })
 			.where(eq(tables.providerKey.id, claim.providerKeyId));
 	}
+	const [pending] = await tx
+		.select()
+		.from(tables.providerKey)
+		.where(eq(tables.providerKey.id, pendingId))
+		.for("update")
+		.$withCache(false);
+	if (!pending || isRemovedProviderKeyStatus(pending.status)) {
+		throw new HTTPException(409, {
+			message: "The provider key was deleted in the meantime — reload.",
+		});
+	}
+	// A carrier picks no kinds, so its key gets the default of the provider as
+	// it is now. Kinds an admin picked meanwhile stay.
+	await tx
+		.update(tables.providerKey)
+		.set({
+			status: "active",
+			...(picksNoKinds(pending)
+				? { audience: await defaultAudience(tx, claim.providerId, pendingId) }
+				: {}),
+		})
+		.where(eq(tables.providerKey.id, pendingId));
 }
 
 const approveClaim = createRoute({
@@ -2879,7 +2926,7 @@ adminAirside.openapi(transferCompanyOwnership, async (c) => {
 	}
 	const nextOwner = await db.query.user.findFirst({
 		where: { email: { eq: email } },
-		columns: { id: true, email: true, emailVerified: true },
+		columns: { id: true, email: true, emailVerified: true, status: true },
 	});
 	if (!nextOwner) {
 		throw new HTTPException(404, {
@@ -2890,7 +2937,9 @@ adminAirside.openapi(transferCompanyOwnership, async (c) => {
 	if (!isEmailConfirmed(nextOwner)) {
 		throw new HTTPException(409, {
 			message:
-				"The email address of that account is not verified. The person must verify it first; anyone who does not remember the account resets its password before that.",
+				process.env.HOSTED === "true"
+					? `The email address of that account is not verified. The person must verify it first${isConfirmedByPasswordReset(nextOwner) ? "; resetting the password does that too" : ""}.`
+					: "The email address of that account is on an admin list and not verified. The operator must verify it first.",
 		});
 	}
 	await db.transaction(async (tx) => {
