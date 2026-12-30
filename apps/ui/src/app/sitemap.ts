@@ -151,6 +151,11 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 			priority: 0.7,
 		},
 		{
+			url: `${baseUrl}/partners/corvex`,
+			changeFrequency: "monthly",
+			priority: 0.7,
+		},
+		{
 			url: `${baseUrl}/enterprise`,
 			changeFrequency: "monthly",
 			priority: 0.8,
