@@ -701,8 +701,12 @@ pub fn routing_adjustment(rows: std.json.DocNode, margin_rows: std.json.DocNode,
     let settings = gateway.discounts.snapshot(margin_rows, model)
     if settings.margin_percent is .Some(margin) {
         let change = 1.0 + 0.2 - margin - 1.0
+        // Like NaN in TypeScript, which the ranking ignores.
+        if change.is_nan() { return change }
         change = least(0.9, most(-0.9, change))
-        found += (change * 10000.0 + 0.5).floor() / 10000.0
+        let sum = found + (change * 10000.0 + 0.5).floor() / 10000.0
+        // A margin and a valid multiplier stop at free. Anything lower would count as neither.
+        found = if found >= -1.0 { most(-1.0, sum) } else { sum }
     }
     found
 }

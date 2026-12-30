@@ -1,6 +1,6 @@
 # Airside by LLM Gateway
 
-Last updated: 2026-12-29
+Last updated: 2026-12-30
 
 > Airside is the self-service provider portal for LLM Gateway. LLM API providers can verify their domain, submit models and pricing for approval, and track routed traffic. Providers control their routing discount and the gateway margin they accept.
 
@@ -19,7 +19,7 @@ Last updated: 2026-12-29
 - Listing on llmgateway.io costs a one-time, non-refundable $5,000 fee per provider company, charged via Stripe before a claim is approved. Providers we already work with can skip it with an invite code entered during onboarding. Self-hosted deployments without a configured fee list for free.
 - There is no recurring platform fee and no minimum volume. You share margin only on traffic you actually win.
 - A listing covers your team: owners can invite up to 10 crew members to the console.
-- You set the gateway margin you accept and an optional routing discount; changes are filed for review and change how your models are scored once approved.
+- You set the gateway margin you accept, from 5% to 90% with 20% as the standard, and an optional routing discount of up to 50%; changes are filed for review and change how your models are scored once approved.
 - You keep your billed traffic less the gateway margin you accept. The console reports traffic, not amounts owed; settlement is governed by a separate written agreement.
 - Machine-readable summary: https://airside.llmgateway.io/pricing.md
 
@@ -43,6 +43,7 @@ Last updated: 2026-12-29
 - Docs: https://docs.llmgateway.io
 - Airside feature docs: https://docs.llmgateway.io/features/airside
 - Brand & profile guide: https://docs.llmgateway.io/learn/airside-brand-profile
+- Fares guide: https://docs.llmgateway.io/learn/airside-fares
 
 ## Airworthy certification
 

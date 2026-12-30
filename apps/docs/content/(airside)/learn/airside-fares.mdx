@@ -1,0 +1,68 @@
+---
+title: Airside Fares
+description: Set the traffic discount and landing fee that decide how your carrier competes for routed requests
+icon: Tag
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+import { ThemedImage } from "@/components/themed-image";
+
+The Fares page is where a claimed carrier sets the two numbers that move its price in the [routing election](/features/routing): the discount developers get, and the share of billed traffic LLM Gateway keeps. Prices per token are filed for each model under [Fleet](/learn/airside-fleet).
+
+<ThemedImage
+	alt="Airside Fares"
+	basePath="/learn/airside-fares"
+	width={1440}
+	height={900}
+/>
+
+## The two knobs
+
+| Knob                             | Range                  | Who gets the difference                                     |
+| -------------------------------- | ---------------------- | ----------------------------------------------------------- |
+| **Traffic discount**             | 0–50%                  | Developers. Their price drops and your model cards show it. |
+| **Landing fee (gateway margin)** | 5–90%, 20% is standard | LLM Gateway. Developers pay the same and you keep the rest. |
+
+Move a slider to see the result before you file it. **You keep** is your share of billed traffic, and **net adjustment** is how much cheaper or more expensive the election treats you.
+
+## What each setting does
+
+The election compares effective prices:
+
+```text
+effective price = filed price × (1 − discount) × (1 + 0.20 − landing fee)
+```
+
+For one dollar of traffic at your filed price, with no other discount or platform routing adjustment:
+
+| Discount | Landing fee | You compete at | Developer pays | You keep |
+| -------- | ----------- | -------------- | -------------- | -------- |
+| 0%       | 5%          | $1.15          | $1.00          | $0.95    |
+| 0%       | 20%         | $1.00          | $1.00          | $0.80    |
+| 0%       | 50%         | $0.70          | $1.00          | $0.50    |
+| 0%       | 90%         | $0.30          | $1.00          | $0.10    |
+| 10%      | 20%         | $0.90          | $0.90          | $0.72    |
+
+<Callout type="warning">
+	At a 90% landing fee you keep 10% of your billed traffic. Check that this
+	covers your cost per token before you file it.
+</Callout>
+
+An explicit customer or platform discount replaces yours for the traffic it covers. Price is one factor: uptime, throughput and latency are scored too, so a high landing fee does not rescue an unstable deployment.
+
+## Filing a fare change
+
+1. Move the sliders on the carrier card, or on a model under **Per-model overrides**. A model without fares of its own inherits the carrier's.
+2. Click **File fare change**. The card shows **Fare change awaiting approval** and its sliders lock. Your live fares stay in effect.
+3. Once the LLM Gateway team approves it, the change reaches routing within minutes. **Filings** keeps the history, including any review note.
+
+<ThemedImage
+	alt="A fare change awaiting approval"
+	basePath="/learn/airside-fares-pending"
+	width={1440}
+	height={900}
+/>
+
+With [automatic fare approval](/features/airside#automatic-fare-approval), a change applies as soon as you file it.
+
+The landing fee is charged at the rate in effect when each request was served, so a change never alters past traffic. Carriers on the Payout mode see it as **Gateway fee** on their [payout statements](/features/airside#payout-statements).

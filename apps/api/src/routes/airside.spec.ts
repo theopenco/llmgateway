@@ -5184,19 +5184,24 @@ describe("airside provider portal", () => {
 		});
 
 		// Out-of-bounds margins are rejected outright.
-		const outOfBounds = await app.request(
-			"/airside/routing-settings/mistral",
-			json(
-				cookie,
-				{
-					providerCompanyId: company.id,
-					discountPercent: 0,
-					marginPercent: 0.9,
-				},
-				"PUT",
-			),
-		);
-		expect(outOfBounds.status).toBe(400);
+		const fileMargin = async (marginPercent: number) =>
+			await app.request(
+				"/airside/routing-settings/mistral",
+				json(
+					cookie,
+					{ providerCompanyId: company.id, discountPercent: 0, marginPercent },
+					"PUT",
+				),
+			);
+		expect((await fileMargin(0.04)).status).toBe(400);
+		expect((await fileMargin(0.91)).status).toBe(400);
+
+		const highest = await fileMargin(0.9);
+		expect(highest.status).toBe(201);
+		expect((await highest.json()).filing).toMatchObject({
+			marginPercent: 0.9,
+			routingAdjustment: -0.7,
+		});
 	});
 
 	it("publishes only approved Airside discounts across catalogue and detail feeds", async () => {

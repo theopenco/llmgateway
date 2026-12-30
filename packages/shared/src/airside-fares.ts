@@ -1,17 +1,17 @@
 /**
- * Airside carrier routing economics, shared by the API (carrier-facing
- * settings) and the gateway (routing election). Deliberately separate from
- * `routing_score_multiplier`: that table is the admin-only prioritization
- * knob, while `provider_routing_settings` carries the carrier's accepted
- * gateway margin and traffic discount — clean percentages that also drive
- * spend reporting.
+ * Airside carrier routing economics, shared by the console (sliders and
+ * preview), the API (filing limits) and the gateway (routing election).
+ * Deliberately separate from `routing_score_multiplier`: that table is the
+ * admin-only prioritization knob, while `provider_routing_settings` carries the
+ * carrier's accepted gateway margin and traffic discount — clean percentages
+ * that also drive spend reporting.
  */
 
 // The gateway's standard margin. A carrier that accepts a larger margin or
 // offers a discount is boosted in routing (and vice versa).
 export const AIRSIDE_BASELINE_MARGIN = 0.2;
 export const AIRSIDE_MARGIN_MIN = 0.05;
-export const AIRSIDE_MARGIN_MAX = 0.5;
+export const AIRSIDE_MARGIN_MAX = 0.9;
 export const AIRSIDE_DISCOUNT_MAX = 0.5;
 
 function clampAdjustment(value: number): number {

@@ -41,6 +41,19 @@ test "the cached fixture rows give openai ten percent" {
     assert gateway.discounts.resolve(rows.root(), none.root(), "test-org-id", "mistral", "x", 0).percent == "0"
 }
 
+test "a large margin on top of a multiplier stops at free" {
+    let margins = std.json.Doc.parse("[[null,\"0\",\"0.9\"]]")?
+    let wanted: [(str, f64); 4] = [("0", -0.7), ("-0.2", -0.9), ("-0.4", -1.0), ("-2", -2.7)]
+    for (multiplier, want) in wanted {
+        let multipliers = std.json.Doc.parse("[[\"id\",\"p\",null,\"$multiplier\",null]]")?
+        let found = gateway.scores.routing_adjustment(multipliers.root(), margins.root(), "p", "m", 0)
+        assert (found - want).abs() < 0.000001
+    }
+    let none = std.json.Doc.parse("[]")?
+    let broken = std.json.Doc.parse("[[null,\"0\",\"NaN\"]]")?
+    assert gateway.scores.routing_adjustment(none.root(), broken.root(), "p", "m", 0).is_nan()
+}
+
 test "the log snapshot prefers the settings of the model" {
     let rows = std.json.Doc.parse("[[null,\"0.1\",\"0.25\"],[\"other\",\"1\",\"1\"],[\"m\",\"0.05\",\"0.2\"]]")?
     let exact = gateway.discounts.snapshot(rows.root(), "m")

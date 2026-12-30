@@ -22,6 +22,12 @@ import { useApi } from "@/lib/fetch-client";
 import { formatPercent } from "@/lib/format";
 import { useInvalidateFleet } from "@/lib/use-invalidate-fleet";
 
+import {
+	AIRSIDE_DISCOUNT_MAX,
+	AIRSIDE_MARGIN_MAX,
+	AIRSIDE_MARGIN_MIN,
+	computeAirsideAdjustment,
+} from "@llmgateway/shared/airside-fares";
 import { DEFAULT_ROUTING_WEIGHTS } from "@llmgateway/shared/routing-defaults";
 
 import type { paths } from "@/lib/api/v1";
@@ -69,10 +75,11 @@ function FareEditor({
 	const modelId = modelSetting?.modelId;
 	const testScope = modelId ? `${providerId}-${modelId}` : providerId;
 
+	const pendingId = setting.pendingFiling?.id;
 	useEffect(() => {
 		setDiscount(setting.discountPercent);
 		setMargin(setting.marginPercent);
-	}, [setting.discountPercent, setting.marginPercent]);
+	}, [setting.discountPercent, setting.marginPercent, pendingId]);
 
 	const update = api.useMutation(
 		"put",
@@ -100,8 +107,7 @@ function FareEditor({
 	);
 
 	const pending = setting.pendingFiling;
-	const adjustedPrice = (1 - discount) * (1 + baselineMargin - margin);
-	const adjustment = adjustedPrice - 1;
+	const adjustment = computeAirsideAdjustment(discount, margin);
 	const dirty =
 		discount !== setting.discountPercent || margin !== setting.marginPercent;
 
@@ -159,7 +165,7 @@ function FareEditor({
 					aria-label="Traffic discount"
 					value={[discount * 100]}
 					min={0}
-					max={50}
+					max={AIRSIDE_DISCOUNT_MAX * 100}
 					step={1}
 					disabled={!!pending}
 					data-testid={
@@ -188,8 +194,8 @@ function FareEditor({
 				<Slider
 					aria-label="Landing fee (gateway margin)"
 					value={[margin * 100]}
-					min={5}
-					max={50}
+					min={AIRSIDE_MARGIN_MIN * 100}
+					max={AIRSIDE_MARGIN_MAX * 100}
 					step={1}
 					disabled={!!pending}
 					data-testid={modelId ? `margin-slider-${modelId}` : "margin-slider"}
@@ -197,8 +203,9 @@ function FareEditor({
 				/>
 				<p className="text-muted-foreground mt-1.5 text-xs">
 					The gateway's cut of your billed traffic (standard{" "}
-					{formatPercent(baselineMargin)}). Accepting more than standard boosts
-					your routing; less costs you routing priority.
+					{formatPercent(baselineMargin)}). You keep {formatPercent(1 - margin)}
+					. Accepting more than standard boosts your routing; less costs you
+					routing priority.
 				</p>
 			</div>
 
@@ -208,8 +215,8 @@ function FareEditor({
 					<span
 						className={adjustment < 0 ? "text-signal" : "text-muted-foreground"}
 					>
-						{adjustment >= 0 ? "+" : ""}
-						{(adjustment * 100).toFixed(0)}%
+						{adjustment < 0 ? "-" : "+"}
+						{formatPercent(Math.abs(adjustment))}
 					</span>
 				</p>
 				<Button

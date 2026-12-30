@@ -1775,6 +1775,43 @@ describe("airside-listed models", () => {
 		expect(secondLog?.routingMetadata?.selectionReason).toBe("session-sticky");
 	});
 
+	test.each(["0", "-0.4"])(
+		"elects a pricier carrier that accepts a 0.9 margin (multiplier %s)",
+		async (scoreMultiplier) => {
+			const token = `airside-margin${scoreMultiplier}`;
+			await setupCustomCarrier(token);
+			await setupCustomCarrier(`${token}-pricier`, {
+				providerId: "acme-cloud",
+			});
+			await materializeTestMapping({
+				providerId: "acme-cloud",
+				modelId: "sky-large",
+				apiFormat: "openai-chat-completions",
+				inputPrice: "6e-6",
+				outputPrice: "18e-6",
+				contextSize: 64000,
+			});
+			await setRoutingUptime("sky-large", "acme-sky", 100);
+			await setRoutingUptime("sky-large", "acme-cloud", 100);
+			await db.insert(tables.providerRoutingSettings).values({
+				providerCompanyId: `${token}-pricier-company`,
+				providerId: "acme-cloud",
+				marginPercent: "0.9",
+			});
+			await db
+				.insert(tables.routingScoreMultiplier)
+				.values({ provider: "acme-cloud", scoreMultiplier });
+			await clearCache();
+
+			const res = await carrierRequest(token, "sky-large");
+			expect(res.status, await res.text()).toBe(200);
+			const log = await waitForLogByRequestId(`${token}-request`);
+			expect(log?.usedProvider).toBe("acme-cloud");
+			// Developers still pay the filed price.
+			expect(Number(log?.inputCost)).toBeCloseTo(0.006, 6);
+		},
+	);
+
 	test("bare-id routing skips a listing far below the model's context window", async () => {
 		const token = "airside-context-tier";
 		await setupCustomCarrier(token);
