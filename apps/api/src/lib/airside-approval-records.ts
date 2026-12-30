@@ -7,6 +7,7 @@ import { and, eq, tables, sql } from "@llmgateway/db";
 import {
 	legacyListingEventId,
 	staleApprovalHistory,
+	legacyBrandingEventId,
 } from "./airside-approval-state.js";
 import { listingMetadataSnapshot } from "./airside-metadata.js";
 
@@ -79,6 +80,22 @@ export async function settleApprovalHistory(
 	`);
 }
 
+export async function settleLinkedKeyHistory(
+	tx: HistoryWrite,
+	claim: Pick<
+		typeof tables.providerClaim.$inferSelect,
+		"providerCompanyId" | "providerKeyId"
+	>,
+) {
+	if (claim.providerKeyId) {
+		await settleApprovalHistory(tx, {
+			providerCompanyId: claim.providerCompanyId,
+			type: "provider_key",
+			subjectId: claim.providerKeyId,
+		});
+	}
+}
+
 export async function finishApproval(
 	tx: HistoryWrite,
 	subject: Subject,
@@ -117,8 +134,12 @@ export async function finishApproval(
 				? legacyListingEventId("relist", subject.subjectId, prior.requestedAt)
 				: subject.type === "provider_key"
 					? `key:${subject.subjectId}`
-					: subject.type === "branding"
-						? `branding:${subject.subjectId}`
+					: subject.type === "branding" && prior.newValue
+						? (
+								await tx.execute<{ id: string }>(
+									sql`SELECT ${legacyBrandingEventId(sql`${subject.providerCompanyId}::text`, sql`${subject.subjectId}::text`, sql`${JSON.stringify(prior.newValue)}::jsonb`)} AS id`,
+								)
+							).rows[0]?.id
 						: undefined;
 		const entry = { ...subject, ...decision, ...prior, requestedBy: null };
 		const inserted = await recordApproval(tx, { ...entry, id }, Boolean(id));

@@ -6,6 +6,7 @@ import { z } from "zod";
 import {
 	recordApproval,
 	recordAdminChange,
+	settleLinkedKeyHistory,
 } from "@/lib/airside-approval-records.js";
 import { finishProviderKeyApproval } from "@/lib/airside-carrier-keys.js";
 import {
@@ -2794,10 +2795,20 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		await lockCheckCoverage(tx, body.provider);
 		// Read under the lock, and the kinds again: another save may have linked
 		// or changed a credential since.
-		const carrier =
+		const [carrier] =
 			body.provider === "custom"
-				? undefined
-				: await findActiveCustomCarrier(body.provider, tx);
+				? []
+				: await tx
+						.select()
+						.from(tables.providerClaim)
+						.where(
+							and(
+								eq(tables.providerClaim.providerId, body.provider),
+								eq(tables.providerClaim.status, "active"),
+							),
+						)
+						.limit(1)
+						.for("update");
 		const replacedId = body.carrierKey ? carrier?.providerKeyId : null;
 		const next = await credentialToAdd(tx, ...(replacedId ? [replacedId] : []));
 		const risk = await findRiskBeforeWrite(
@@ -2843,6 +2854,7 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		// A custom carrier is served by the key its claim points at: an admin
 		// can set that key here, or override the one the carrier filed.
 		if (carrier && (body.carrierKey || !carrier.providerKeyId)) {
+			await settleLinkedKeyHistory(tx, carrier);
 			await tx
 				.update(tables.providerClaim)
 				.set({ providerKeyId: id })
@@ -3857,8 +3869,11 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 	const status = deletedProviderKeyStatus(existing);
 	const result = await writeCredential(async (tx) => {
 		await lockCheckCoverage(tx, existing.provider);
-		await tx
-			.select({ id: tables.providerClaim.id })
+		const linkedClaims = await tx
+			.select({
+				providerCompanyId: tables.providerClaim.providerCompanyId,
+				providerKeyId: tables.providerClaim.providerKeyId,
+			})
 			.from(tables.providerClaim)
 			.where(
 				or(
@@ -3870,6 +3885,9 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 		const risk = await findRiskBeforeWrite(tx, existing.provider, id, null);
 		if (risk && !confirmed) {
 			return { refused: risk };
+		}
+		for (const claim of linkedClaims) {
+			await settleLinkedKeyHistory(tx, claim);
 		}
 		const [row] = await tx
 			.update(tables.providerKey)

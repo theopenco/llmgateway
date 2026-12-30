@@ -60,3 +60,20 @@ export function legacyListingEventId(
 ) {
 	return `${type}:${modelId}:${time.getTime()}`;
 }
+
+export function legacyBrandingEventId(
+	companyId: SQL,
+	claimId: SQL,
+	snapshot: SQL,
+) {
+	const prefix = sql`('branding:' || ${claimId} || ':' || encode(sha256(convert_to((${snapshot})::text, 'UTF8')), 'hex') || ':')`;
+	return sql`${prefix} || (SELECT count(*) FROM provider_approval_history prior
+		WHERE prior.provider_company_id = ${companyId} AND prior.type = 'branding' AND prior.subject_id = ${claimId}
+			AND starts_with(prior.id, ${prefix}))`;
+}
+
+export const pendingLegacyBrandingId = legacyBrandingEventId(
+	sql`c.provider_company_id`,
+	sql`c.id`,
+	pendingBranding,
+);

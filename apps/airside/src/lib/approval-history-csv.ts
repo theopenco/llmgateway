@@ -21,3 +21,7 @@ function hasFormulaPrefix(text: string): boolean {
 	}
 	return false;
 }
+
+export function approvalHistoryCsv(rows: string[]) {
+	return new Blob(["\uFEFF", ...rows], { type: "text/csv;charset=utf-8" });
+}

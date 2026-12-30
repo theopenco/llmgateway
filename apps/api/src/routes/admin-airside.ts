@@ -12,6 +12,7 @@ import {
 	recordApproval,
 	relistHistory,
 	settleApprovalHistory,
+	settleLinkedKeyHistory,
 } from "@/lib/airside-approval-records.js";
 import {
 	adminAuditReportsByClaim,
@@ -1252,6 +1253,15 @@ async function promotePendingProviderKey(
 	pendingId: string,
 ) {
 	await lockCheckCoverage(tx, claim.providerId);
+	if (claim.providerKeyId) {
+		await tx
+			.select({ id: tables.providerClaim.id })
+			.from(tables.providerClaim)
+			.where(eq(tables.providerClaim.id, claim.id))
+			.for("update")
+			.$withCache(false);
+		await settleLinkedKeyHistory(tx, claim);
+	}
 	const updated = await tx
 		.update(tables.providerClaim)
 		.set({ providerKeyId: pendingId, pendingProviderKeyId: null })
@@ -1998,6 +2008,7 @@ adminAirside.openapi(revokeClaim, async (c) => {
 			type: "branding",
 			subjectId: before.id,
 		});
+		await settleLinkedKeyHistory(tx, before);
 		const decidedAt = new Date();
 		await tx
 			.update(tables.providerClaim)
@@ -2155,6 +2166,13 @@ adminAirside.openapi(revokeClaim, async (c) => {
 			.$withCache(false);
 		if (companyModels.length > 0) {
 			const modelIds = companyModels.map((m) => m.id);
+			for (const modelId of modelIds) {
+				await settleApprovalHistory(tx, {
+					providerCompanyId: claim.providerCompanyId,
+					type: "relisting",
+					subjectId: modelId,
+				});
+			}
 			await tx
 				.update(tables.providerPriceFiling)
 				.set({
@@ -3023,16 +3041,23 @@ adminAirside.openapi(updateClaimSettings, async (c) => {
 				message: "Only active claims can be edited.",
 			});
 		}
-		const [after] = await tx
-			.update(tables.providerClaim)
-			.set(changes)
-			.where(eq(tables.providerClaim.id, id))
-			.returning();
 		const subject = {
 			providerCompanyId: before.providerCompanyId,
 			providerId: before.providerId,
 			subjectId: id,
 		};
+		if (
+			"customName" in changes ||
+			"logoUrl" in changes ||
+			"iconUrl" in changes
+		) {
+			await settleApprovalHistory(tx, { ...subject, type: "branding" });
+		}
+		const [after] = await tx
+			.update(tables.providerClaim)
+			.set(changes)
+			.where(eq(tables.providerClaim.id, id))
+			.returning();
 		const branding = (row: typeof before) =>
 			brandingSnapshot({
 				name: row.customName ?? row.providerId,
@@ -3440,13 +3465,13 @@ adminAirside.openapi(setRoutingSettings, async (c) => {
 			)
 			.for("update")
 			.$withCache(false);
-		const current =
-			existing.find((row) => row.modelId === modelId) ??
-			existing.find((row) => row.modelId === null);
+		const exact = existing.find((row) => row.modelId === modelId);
+		const current = exact ?? existing.find((row) => row.modelId === null);
 		const previousMarginPercent =
 			current?.marginPercent ?? String(AIRSIDE_BASELINE_MARGIN);
 		const previousDiscountPercent = current?.discountPercent ?? "0";
 		if (
+			(exact || modelId === null) &&
 			Number(previousMarginPercent) === body.marginPercent &&
 			Number(previousDiscountPercent) === body.discountPercent
 		) {

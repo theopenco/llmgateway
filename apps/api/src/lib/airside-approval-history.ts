@@ -5,7 +5,10 @@ import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 
 import { db, sql } from "@llmgateway/db";
 
-import { staleApprovalHistory } from "./airside-approval-state.js";
+import {
+	staleApprovalHistory,
+	pendingLegacyBrandingId,
+} from "./airside-approval-state.js";
 
 export const approvalHistoryType = z.enum([
 	"claim",
@@ -134,9 +137,9 @@ export async function listAirsideApprovalHistory(
 				UNION ALL
 				SELECT 'price:' || p.id,
 					CASE p.kind WHEN 'initial' THEN 'listing' WHEN 'metadata' THEN 'metadata' ELSE 'price' END,
-					CASE WHEN p.status = 'rejected' AND (p.carrier_withdrawal IS NOT NULL OR p.review_note = 'Model delisted') THEN 'withdrawn' ELSE p.status END, m.provider_id, m.model_name, p.created_at, CASE WHEN p.requested_by_platform = false THEN p.requested_by END,
+					CASE WHEN p.status = 'rejected' AND (p.carrier_withdrawal IS NOT NULL OR (p.review_note = 'Model delisted' AND p.reviewed_by IS NULL)) THEN 'withdrawn' ELSE p.status END, m.provider_id, m.model_name, p.created_at, CASE WHEN p.requested_by_platform = false THEN p.requested_by END,
 					coalesce(p.requested_by_platform, p.auto_approved AND p.requested_by IS NULL), p.reviewed_at,
-					CASE WHEN p.status = 'rejected' AND (p.carrier_withdrawal IS NOT NULL OR p.review_note = 'Model delisted') THEN 'withdrawn'
+					CASE WHEN p.status = 'rejected' AND (p.carrier_withdrawal IS NOT NULL OR (p.review_note = 'Model delisted' AND p.reviewed_by IS NULL)) THEN 'withdrawn'
 						WHEN p.status = 'approved' AND (p.auto_approved OR p.review_note LIKE 'Auto-approved: region % removed by the carrier'
 						OR (p.kind = 'initial' AND p.review_note = 'Imported from the catalogue')) THEN 'automatic'
 						WHEN p.status <> 'pending' THEN 'manual' END,
@@ -144,7 +147,7 @@ export async function listAirsideApprovalHistory(
 					CASE WHEN p.kind = 'metadata' THEN p.metadata ELSE jsonb_build_object(
 						'inputPrice', p.input_price, 'outputPrice', p.output_price, 'cachedInputPrice', p.cached_input_price,
 						'requestPrice', p.request_price, 'regionPrices', p.region_prices) || coalesce(p.metadata, '{}'::jsonb) END,
-					CASE WHEN p.status = 'rejected' AND (p.carrier_withdrawal IS NOT NULL OR p.review_note = 'Model delisted') THEN NULL ELSE p.review_note END,
+					CASE WHEN p.status = 'rejected' AND (p.carrier_withdrawal IS NOT NULL OR (p.review_note = 'Model delisted' AND p.reviewed_by IS NULL)) THEN NULL ELSE p.review_note END,
 					p.created_at, p.carrier_withdrawal->>'userId', coalesce((p.carrier_withdrawal->>'platform')::boolean, false), p.note,
 					coalesce(p.from_models_endpoint, p.auto_approved AND p.requested_by IS NULL AND p.requested_by_platform IS NULL
 						AND p.note = ${"Price published on the carrier's /v1/models."}, false)
@@ -153,15 +156,15 @@ export async function listAirsideApprovalHistory(
 				WHERE p.provider_company_id = ${providerCompanyId}
 				UNION ALL
 				SELECT 'fare:' || id, 'landing_fee',
-					CASE WHEN status = 'rejected' AND (carrier_withdrawal IS NOT NULL OR review_note = 'Model delisted') THEN 'withdrawn' ELSE status END, provider_id, model_id, created_at,
+					CASE WHEN status = 'rejected' AND (carrier_withdrawal IS NOT NULL OR (review_note = 'Model delisted' AND reviewed_by IS NULL)) THEN 'withdrawn' ELSE status END, provider_id, model_id, created_at,
 					CASE WHEN initiated_by = 'carrier' AND requested_by_platform = false THEN requested_by END,
 					initiated_by = 'admin' OR coalesce(requested_by_platform, false), reviewed_at,
-					CASE WHEN status = 'rejected' AND (carrier_withdrawal IS NOT NULL OR review_note = 'Model delisted') THEN 'withdrawn'
+					CASE WHEN status = 'rejected' AND (carrier_withdrawal IS NOT NULL OR (review_note = 'Model delisted' AND reviewed_by IS NULL)) THEN 'withdrawn'
 						WHEN auto_approved THEN 'automatic' WHEN status <> 'pending' THEN 'manual' END,
 					CASE WHEN previous_margin_percent IS NOT NULL OR previous_discount_percent IS NOT NULL
 						THEN jsonb_strip_nulls(jsonb_build_object('landingFee', previous_margin_percent::text, 'trafficDiscount', previous_discount_percent::text)) END,
 					jsonb_build_object('landingFee', margin_percent::text, 'trafficDiscount', discount_percent::text, 'clearsOverride', clears_override),
-					CASE WHEN status = 'rejected' AND (carrier_withdrawal IS NOT NULL OR review_note = 'Model delisted') THEN NULL ELSE review_note END,
+					CASE WHEN status = 'rejected' AND (carrier_withdrawal IS NOT NULL OR (review_note = 'Model delisted' AND reviewed_by IS NULL)) THEN NULL ELSE review_note END,
 					created_at, carrier_withdrawal->>'userId', coalesce((carrier_withdrawal->>'platform')::boolean, false), NULL, false
 				FROM provider_routing_filing WHERE provider_company_id = ${providerCompanyId}
 				UNION ALL
@@ -213,7 +216,7 @@ export async function listAirsideApprovalHistory(
 						AND ((a.outcome = 'pending' AND date_trunc('milliseconds', a.requested_at) = date_trunc('milliseconds', m.relist_requested_at))
 						OR date_trunc('milliseconds', a.outcome_at) = date_trunc('milliseconds', m.relist_reviewed_at)))
 				UNION ALL
-				SELECT 'branding:' || c.id, 'branding', 'pending', c.provider_id, NULL, NULL, NULL, false, NULL, NULL,
+				SELECT ${pendingLegacyBrandingId}, 'branding', 'pending', c.provider_id, NULL, NULL, NULL, false, NULL, NULL,
 					NULL, jsonb_strip_nulls(jsonb_build_object('name', c.pending_branding->>'name',
 						'logo', CASE WHEN c.pending_branding ? 'logoUrl' THEN 'Changed' END,
 						'icon', CASE WHEN c.pending_branding ? 'iconUrl' THEN 'Changed' END)), NULL, c.created_at, NULL, false, NULL, false

@@ -3,7 +3,11 @@ import { HTTPException } from "hono/http-exception";
 import { dematerializeAirsideModel } from "@llmgateway/actions";
 import { and, eq, tables } from "@llmgateway/db";
 
-import { recordApproval, platformActor } from "./airside-approval-records.js";
+import {
+	recordApproval,
+	platformActor,
+	settleApprovalHistory,
+} from "./airside-approval-records.js";
 
 import type { CatalogueTransaction } from "@llmgateway/actions";
 
@@ -25,37 +29,36 @@ export async function delistAirsideListing(
 ): Promise<void> {
 	const reviewNote =
 		reason === "admin" ? "Model delisted by LLM Gateway" : "Model delisted";
+	const listing = tables.providerDraftModel;
+	const [current] = await tx
+		.select({ status: listing.status })
+		.from(listing)
+		.where(eq(listing.id, model.id))
+		.for("update")
+		.$withCache(false);
+	if (reason === "removed" && current?.status === "delisted") {
+		return;
+	}
+	if (current?.status !== "active") {
+		throw new HTTPException(409, {
+			message: "Only listings in service can be delisted.",
+		});
+	}
+	await settleApprovalHistory(tx, {
+		providerCompanyId: model.providerCompanyId,
+		type: "relisting",
+		subjectId: model.id,
+	});
 	const now = new Date();
-	const [delisted] = await tx
-		.update(tables.providerDraftModel)
+	await tx
+		.update(listing)
 		.set({
 			status: "delisted",
 			delistedAt: now,
 			delistReason: reason,
 			pausedAt: null,
 		})
-		.where(
-			and(
-				eq(tables.providerDraftModel.id, model.id),
-				eq(tables.providerDraftModel.status, "active"),
-			),
-		)
-		.returning({ id: tables.providerDraftModel.id });
-	if (!delisted) {
-		if (reason === "removed") {
-			const [current] = await tx
-				.select({ status: tables.providerDraftModel.status })
-				.from(tables.providerDraftModel)
-				.where(eq(tables.providerDraftModel.id, model.id))
-				.$withCache(false);
-			if (current?.status === "delisted") {
-				return;
-			}
-		}
-		throw new HTTPException(409, {
-			message: "Only listings in service can be delisted.",
-		});
-	}
+		.where(eq(listing.id, model.id));
 	const staff = reason === "admin" || (await platformActor(tx, reviewedBy));
 	const carrierWithdrawal =
 		reason === "removed" ? { userId: reviewedBy, platform: staff } : null;

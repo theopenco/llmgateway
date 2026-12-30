@@ -283,9 +283,10 @@ export default function OperationsPage() {
 										<div className="min-w-0">
 											<span className="font-mono text-sm">{filing.name}</span>
 											<p className="text-muted-foreground text-xs">
-												filed{" "}
 												{filing.createdAt ? (
-													<RelativeDate date={filing.createdAt} />
+													<>
+														filed <RelativeDate date={filing.createdAt} />
+													</>
 												) : (
 													"Date not recorded"
 												)}

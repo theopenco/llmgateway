@@ -2795,7 +2795,7 @@ describe("airside provider portal", () => {
 		).toHaveLength(1);
 		await db
 			.update(tables.providerRoutingFiling)
-			.set({ carrierWithdrawal: null })
+			.set({ carrierWithdrawal: null, reviewedBy: null })
 			.where(eq(tables.providerRoutingFiling.providerCompanyId, company.id));
 		expect(
 			await historyItems(
@@ -2805,6 +2805,99 @@ describe("airside provider portal", () => {
 			),
 		).toEqual([
 			expect.objectContaining({ decisionMode: "withdrawn", decidedBy: null }),
+		]);
+	});
+
+	it("keeps a reviewer-authored Model delisted note on rejections", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const { model } = await (await createModel(cookie, company.id)).json();
+		expect(
+			(
+				await app.request(
+					`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+					json(cookie),
+				)
+			).status,
+		).toBe(200);
+		const price = await app.request(
+			`/airside/models/${model.id}/price-filings`,
+			json(cookie, { inputPrice: "3e-6", outputPrice: "9e-6" }),
+		);
+		expect(price.status).toBe(201);
+		const fare = await app.request(
+			"/airside/routing-settings/mistral",
+			json(
+				cookie,
+				{
+					providerCompanyId: company.id,
+					discountPercent: 0.1,
+					marginPercent: 0.2,
+				},
+				"PUT",
+			),
+		);
+		expect(fare.status).toBe(201);
+		const priceId = (await price.json()).filing.id;
+		const fareId = (await fare.json()).filing.id;
+		for (const path of [`filings/${priceId}`, `routing-filings/${fareId}`]) {
+			expect(
+				(
+					await app.request(
+						`/admin/airside/${path}/reject`,
+						json(cookie, { reviewNote: "Model delisted" }),
+					)
+				).status,
+			).toBe(200);
+		}
+		expect(await historyItems(cookie, company.id, "&status=withdrawn")).toEqual(
+			[],
+		);
+		const rejected = await historyItems(cookie, company.id, "&status=rejected");
+		expect(rejected).toEqual(
+			expect.arrayContaining(
+				[`price:${priceId}`, `fare:${fareId}`].map((id) =>
+					expect.objectContaining({
+						id,
+						note: "Model delisted",
+						decisionMode: "manual",
+						decidedBy: "LLM Gateway",
+					}),
+				),
+			),
+		);
+	});
+
+	it("labels automatically synced prices as published by the carrier model endpoint", async () => {
+		const company = await createCompany(cookie);
+		const [model] = await db
+			.insert(tables.providerDraftModel)
+			.values({
+				providerCompanyId: company.id,
+				providerId: "mistral",
+				modelName: "synced-model",
+				externalId: "synced-model",
+				status: "active",
+			})
+			.returning();
+		await db.insert(tables.providerPriceFiling).values({
+			providerCompanyId: company.id,
+			draftModelId: model.id,
+			kind: "update",
+			inputPrice: "1e-6",
+			outputPrice: "2e-6",
+			status: "approved",
+			autoApproved: true,
+			fromModelsEndpoint: true,
+		});
+		expect(await historyItems(cookie, company.id, "&type=price")).toEqual([
+			expect.objectContaining({
+				requestedBy: "Carrier’s model endpoint",
+				decisionMode: "automatic",
+			}),
 		]);
 	});
 
@@ -5688,6 +5781,47 @@ describe("airside provider portal", () => {
 		});
 	});
 
+	it("pins a model override even when it matches the carrier default", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const modelId = "pinned-fare-model";
+		await db.insert(tables.providerDraftModel).values({
+			providerCompanyId: company.id,
+			providerId: "mistral",
+			modelName: modelId,
+			externalId: modelId,
+			status: "active",
+		});
+		const setFare = (marginPercent: number, modelId?: string) =>
+			app.request(
+				"/admin/airside/routing-settings/mistral",
+				json(cookie, { modelId, marginPercent, discountPercent: 0.1 }, "PUT"),
+			);
+		expect((await setFare(0.25)).status).toBe(200);
+		expect((await setFare(0.25, modelId)).status).toBe(200);
+		expect((await setFare(0.4)).status).toBe(200);
+		const response = await app.request(
+			`/airside/routing-settings?providerCompanyId=${company.id}`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect(response.status).toBe(200);
+		const { settings } = await response.json();
+		expect(settings[0]).toMatchObject({
+			marginPercent: 0.4,
+			modelOverrides: [
+				expect.objectContaining({
+					modelId,
+					overridden: true,
+					marginPercent: 0.25,
+					discountPercent: 0.1,
+				}),
+			],
+		});
+	});
+
 	it("records a discount-only request and does not record an identical admin fare twice", async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
 		await setUserEmail("ops@mistral.ai");
@@ -6768,6 +6902,7 @@ describe("airside provider portal", () => {
 	});
 
 	it("reconciles an approval written by an old branding reviewer before a new request", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
 		const claim = await claimProvider(cookie, company.id);
@@ -6798,12 +6933,26 @@ describe("airside provider portal", () => {
 		expect(
 			await historyItems(cookie, company.id, "&type=branding&status=approved"),
 		).toEqual([expect.objectContaining({ id: pending.id, decidedAt: null })]);
+		const renamed = await app.request(
+			`/admin/airside/claims/${claim.id}/settings`,
+			json(cookie, { name: "Admin rename" }, "PATCH"),
+		);
+		expect(renamed.status).toBe(200);
+		expect(
+			await historyItems(cookie, company.id, "&type=branding&status=approved"),
+		).toContainEqual(
+			expect.objectContaining({
+				id: pending.id,
+				decidedAt: null,
+				newValue: { name: "Initial request" },
+			}),
+		);
 		expect((await file("Second request")).status).toBe(200);
 		expect(
 			await historyItems(cookie, company.id, "&type=branding&status=pending"),
 		).toEqual([
 			expect.objectContaining({
-				oldValue: { name: "Initial request" },
+				oldValue: { name: "Admin rename" },
 				newValue: { name: "Second request" },
 			}),
 		]);
@@ -6830,6 +6979,119 @@ describe("airside provider portal", () => {
 				decidedBy: null,
 			}),
 		]);
+	});
+
+	it.each(["carrier delist", "claim revocation"])(
+		"keeps a relist approved by an old pod after %s",
+		async (action) => {
+			process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+			await setUserEmail("ops@mistral.ai");
+			const company = await createCompany(cookie);
+			const claim = await claimProvider(cookie, company.id);
+			await activateClaim();
+			const { model } = await (await createModel(cookie, company.id)).json();
+			expect(
+				(
+					await app.request(
+						`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+						json(cookie),
+					)
+				).status,
+			).toBe(200);
+			const delist = () =>
+				app.request(`/airside/models/${model.id}`, {
+					method: "DELETE",
+					headers: { Cookie: cookie },
+				});
+			expect((await delist()).status).toBe(200);
+			await passPreflight(model.id);
+			expect(
+				(await app.request(`/airside/models/${model.id}/relist`, json(cookie)))
+					.status,
+			).toBe(200);
+			const [pending] = await historyItems(
+				cookie,
+				company.id,
+				"&type=relisting&status=pending",
+			);
+			// The previous release reactivates the listing but does not write history.
+			await db
+				.update(tables.providerDraftModel)
+				.set({
+					status: "active",
+					delistedAt: null,
+					delistReason: null,
+					relistRequestedAt: null,
+					relistRequestedBy: null,
+				})
+				.where(eq(tables.providerDraftModel.id, model.id));
+			const response =
+				action === "carrier delist"
+					? await delist()
+					: await app.request(
+							`/admin/airside/claims/${claim.id}/revoke`,
+							json(cookie, {}),
+						);
+			expect(response.status).toBe(200);
+			expect(await historyItems(cookie, company.id, "&type=relisting")).toEqual(
+				[
+					expect.objectContaining({
+						id: pending.id,
+						status: "approved",
+						decidedAt: null,
+					}),
+				],
+			);
+		},
+	);
+
+	it("pages repeated legacy branding proposals one at a time without repeating an id", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const claim = await claimProvider(cookie, company.id);
+		await activateClaim();
+		const propose = () =>
+			db
+				.update(tables.providerClaim)
+				.set({ pendingBranding: { name: "Legacy proposal" } })
+				.where(eq(tables.providerClaim.id, claim.id));
+		const reject = () =>
+			app.request(
+				`/admin/airside/claims/${claim.id}/branding/reject`,
+				json(cookie),
+			);
+		const headers = { Cookie: cookie };
+		const url = `/airside/filings?providerCompanyId=${company.id}&type=branding&limit=1`;
+		await propose();
+		const [original] = await historyItems(
+			cookie,
+			company.id,
+			"&type=branding&status=pending",
+		);
+		expect((await reject()).status).toBe(200);
+		await propose();
+		const [pending] = await historyItems(
+			cookie,
+			company.id,
+			"&type=branding&status=pending",
+		);
+		expect(pending.id).not.toBe(original.id);
+		const first = await (await app.request(url, { headers })).json();
+		expect(first.nextCursor).toBeTruthy();
+		const second = await (
+			await app.request(`${url}&cursor=${first.nextCursor}`, { headers })
+		).json();
+		expect(second.nextCursor).toBeNull();
+		expect(
+			[...first.items, ...second.items]
+				.map(({ id }: { id: string }) => id)
+				.sort(),
+		).toEqual([original.id, pending.id].sort());
+		expect((await reject()).status).toBe(200);
+		expect(
+			await historyItems(cookie, company.id, "&type=branding&status=rejected"),
+		).toContainEqual(expect.objectContaining({ id: pending.id }));
 	});
 
 	it("reconciles legacy relist decisions made during a rollback on the next rollout", async () => {
@@ -8583,6 +8845,22 @@ describe("airside provider portal", () => {
 		expect(extra.carrierKey).toBe(false);
 		expect(await linkedKeyId()).toBe(set.id);
 
+		// A previous release approved the link without settling its recorded request.
+		const legacyKeyHistory = async (keyId: string) => {
+			const [row] = await db
+				.insert(tables.providerApprovalHistory)
+				.values({
+					providerCompanyId: company.id,
+					providerId: "acme-sky",
+					subjectId: keyId,
+					type: "provider_key",
+					status: "pending",
+					requestedAt: new Date(),
+				})
+				.returning();
+			return row.id;
+		};
+		const replacedHistoryId = await legacyKeyHistory(set.id);
 		// Overriding links the new key and retires the old one.
 		const override = await create("sk-admin-override", true);
 		expect(await linkedKeyId()).toBe(override.id);
@@ -8591,6 +8869,7 @@ describe("airside provider portal", () => {
 		});
 		expect(retired?.status).toBe("deleted");
 
+		const deletedHistoryId = await legacyKeyHistory(override.id);
 		// Deleting the linked credential unlinks it.
 		const deleted = await app.request(
 			`/admin/provider-credentials/${override.id}`,
@@ -8598,6 +8877,24 @@ describe("airside provider portal", () => {
 		);
 		expect(deleted.status).toBe(200);
 		expect(await linkedKeyId()).toBeNull();
+		expect(
+			await historyItems(
+				cookie,
+				company.id,
+				"&type=provider_key&status=approved",
+			),
+		).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					id: `history:${replacedHistoryId}`,
+					decidedAt: null,
+				}),
+				expect.objectContaining({
+					id: `history:${deletedHistoryId}`,
+					decidedAt: null,
+				}),
+			]),
+		);
 	});
 
 	it("does not repeat verification or accept a key override when submitting a listing", async () => {

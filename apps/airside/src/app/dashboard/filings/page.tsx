@@ -7,10 +7,10 @@ import { useState } from "react";
 import { useCompany } from "@/components/dashboard/company-context";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { csvRow } from "@/lib/approval-history-csv";
+import { csvRow, approvalHistoryCsv } from "@/lib/approval-history-csv";
 import { APPROVAL_TYPES } from "@/lib/approval-history-labels";
 import { useApi, useFetchClient } from "@/lib/fetch-client";
-import { formatPerMillion } from "@/lib/format";
+import { formatPerMillion, formatRegionalPrices } from "@/lib/format";
 
 import type { paths } from "@/lib/api/v1";
 
@@ -312,9 +312,7 @@ function CompanyHistory({ companyId }: { companyId: string }) {
 				}
 				cursor = data.nextCursor ?? undefined;
 			} while (cursor);
-			const url = URL.createObjectURL(
-				new Blob(["\uFEFF", ...rows], { type: "text/csv;charset=utf-8" }),
-			);
+			const url = URL.createObjectURL(approvalHistoryCsv(rows));
 			const link = document.createElement("a");
 			link.href = url;
 			link.download = "airside-approval-history.csv";
@@ -497,33 +495,7 @@ function CompanyHistory({ companyId }: { companyId: string }) {
 }
 
 function RegionalPrices({ entries }: { entries: unknown[] }) {
-	const prices = entries.flatMap((entry) => {
-		if (
-			!entry ||
-			typeof entry !== "object" ||
-			!("region" in entry) ||
-			typeof entry.region !== "string"
-		) {
-			return [];
-		}
-		const details = [
-			"inputPrice" in entry &&
-				typeof entry.inputPrice === "string" &&
-				`input ${formatPerMillion(entry.inputPrice)}`,
-			"outputPrice" in entry &&
-				typeof entry.outputPrice === "string" &&
-				`output ${formatPerMillion(entry.outputPrice)}`,
-			"cachedInputPrice" in entry &&
-				typeof entry.cachedInputPrice === "string" &&
-				`cached input ${formatPerMillion(entry.cachedInputPrice)}`,
-			"requestPrice" in entry &&
-				typeof entry.requestPrice === "string" &&
-				`$${entry.requestPrice} per request`,
-		]
-			.filter(Boolean)
-			.join(" · ");
-		return [{ region: entry.region, details }];
-	});
+	const prices = formatRegionalPrices(entries);
 	return prices.length ? (
 		<ul className="space-y-1">
 			{prices.map(({ region, details }) => (
