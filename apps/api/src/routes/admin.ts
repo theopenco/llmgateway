@@ -20,6 +20,7 @@ import {
 import { approveHighRiskUser } from "@/lib/account-risk.js";
 import {
 	modelBreakdownKey,
+	topMappingByCost,
 	modelBreakdownSql,
 } from "@/lib/admin-model-breakdown.js";
 import {
@@ -2188,6 +2189,9 @@ const globalStatsBreakdownItemSchema = globalStatsMetricsSchema
 	.extend({
 		key: z.string(),
 		label: z.string(),
+		// Canonical model behind a mapping row. Only the stored provider tells a
+		// custom model id with a colon from a region suffix.
+		canonicalKey: z.string().optional(),
 	})
 	.openapi({});
 
@@ -2503,16 +2507,17 @@ admin.openapi(getGlobalStats, async (c) => {
 	const breakdownColumn = byKeyGroup
 		? keyStats.providerKeyId
 		: groupBy === "model"
-			? modelView === "canonical"
-				? sql<string>`split_part(substring(${modelTable.usedModel} from position('/' in ${modelTable.usedModel}) + 1), ':', 1)`
-				: modelView === "provider"
-					? sql<string>`COALESCE(NULLIF(${modelTable.usedProvider}, ''), 'unknown')`
-					: modelTable.usedModel
+			? modelBreakdownSql(modelTable, modelView)
 			: groupBy === "mode"
 				? sourceTable.usedMode
 				: groupBy === "kind"
 					? sourceTable.orgKind
 					: sourceStats.source;
+
+	const canonicalKey =
+		groupBy === "model" && modelView === "mapping"
+			? sql<string | null>`min(${modelBreakdownSql(modelTable, "canonical")})`
+			: sql<string | null>`null`;
 
 	const compositionSums = {
 		requestCount: metricSums.requestCount,
@@ -2532,7 +2537,7 @@ admin.openapi(getGlobalStats, async (c) => {
 			.where(scopeFilter)
 			.groupBy(timestamp),
 		db
-			.select({ dimension: breakdownColumn, ...breakdownSums })
+			.select({ dimension: breakdownColumn, canonicalKey, ...breakdownSums })
 			.from(breakdownTable)
 			.where(breakdownFilter)
 			.groupBy(breakdownColumn),
@@ -2602,11 +2607,13 @@ admin.openapi(getGlobalStats, async (c) => {
 		}
 	}
 
-	const breakdown = breakdownRows.map((row) => ({
-		...toBreakdownMetrics(row),
-		key: row.dimension ?? "unknown",
-		label: globalStatsDimensionLabel(groupBy, row.dimension ?? "unknown"),
-	}));
+	const breakdown: z.infer<typeof globalStatsBreakdownItemSchema>[] =
+		breakdownRows.map((row) => ({
+			...toBreakdownMetrics(row),
+			key: row.dimension ?? "unknown",
+			label: globalStatsDimensionLabel(groupBy, row.dimension ?? "unknown"),
+			canonicalKey: row.canonicalKey ?? undefined,
+		}));
 	const timeseriesBreakdown = timeseriesBreakdownRows.map((row) => ({
 		date: row.date,
 		key: row.dimension ?? "unknown",
@@ -3635,13 +3642,11 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 			discountSavings = Number(totals.discountSavings) || 0;
 		}
 
-		for (const row of modelRows) {
-			const rowCost = Number(row.totalCost) || 0;
-			if (rowCost > mostUsedModelCost) {
-				mostUsedModelCost = rowCost;
-				mostUsedModel = row.usedModel;
-				mostUsedProvider = row.usedProvider;
-			}
+		const top = topMappingByCost(modelRows);
+		if (top) {
+			mostUsedModel = top.model;
+			mostUsedProvider = top.provider;
+			mostUsedModelCost = top.cost;
 		}
 	}
 
@@ -4435,13 +4440,11 @@ admin.openapi(getProjectMetrics, async (c) => {
 		discountSavings = Number(totals.discountSavings) || 0;
 	}
 
-	for (const row of modelRows) {
-		const rowCost = Number(row.totalCost) || 0;
-		if (rowCost > mostUsedModelCost) {
-			mostUsedModelCost = rowCost;
-			mostUsedModel = row.usedModel;
-			mostUsedProvider = row.usedProvider;
-		}
+	const top = topMappingByCost(modelRows);
+	if (top) {
+		mostUsedModel = top.model;
+		mostUsedProvider = top.provider;
+		mostUsedModelCost = top.cost;
 	}
 
 	return c.json({

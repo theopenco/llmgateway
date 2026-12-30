@@ -86,6 +86,7 @@ function makeMapping(
 		supportsVideoWithoutAudio: true,
 		perSecondPrice: null,
 		perImagePrice: null,
+		perImagePriceByPixels: null,
 		deprecatedAt: null,
 		deactivatedAt: null,
 		status: "active",

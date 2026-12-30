@@ -128,6 +128,7 @@ describe("model token breakdown", () => {
 					}),
 				]),
 				"openai/gpt-5.6",
+				"mapping",
 			),
 		).toMatchObject({
 			input: 300,
@@ -139,11 +140,11 @@ describe("model token breakdown", () => {
 		});
 	});
 
-	it("sums rows that share a display key, such as two regions", () => {
+	it("sums the mappings of one canonical model", () => {
 		expect(
 			modelTokenBreakdown(
 				day([
-					model("openai/gpt-5.6", "openai", {
+					model("azure/gpt-5.6:eu", "azure", {
 						inputTokens: 100,
 						cachedTokens: 10,
 						cacheWriteTokens: 1,
@@ -156,13 +157,16 @@ describe("model token breakdown", () => {
 						outputTokens: 30,
 					}),
 				]),
-				"openai/gpt-5.6",
+				"gpt-5.6",
+				"canonical",
 			),
 		).toMatchObject({ input: 267, cache: 30, output: 50, cacheWrites: 3 });
 	});
 
 	it("is empty on a day the model was not used", () => {
-		expect(modelTokenBreakdown(day([]), "openai/gpt-5.6")).toMatchObject({
+		expect(
+			modelTokenBreakdown(day([]), "openai/gpt-5.6", "mapping"),
+		).toMatchObject({
 			input: 0,
 			cache: 0,
 			output: 0,

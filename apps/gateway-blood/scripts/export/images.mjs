@@ -129,6 +129,11 @@ export async function describe(model, mapping) {
 			((api === "bytedance" || (api === "fal" && !byTier)) &&
 				optional?.seed === 7) ||
 			undefined,
+		forcesAlpha:
+			(api === "alibaba" &&
+				(await refuses(model, mapping, 0, { background: "transparent" }))[1]
+					?.parameters?.force_rgba) ||
+			undefined,
 	};
 }
 

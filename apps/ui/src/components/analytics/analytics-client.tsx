@@ -44,6 +44,7 @@ import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageModeToDaily } from "@/lib/usage-mode";
 
+import { ModelViewSelector } from "@llmgateway/shared/model-view-client";
 import { formatCompactNumber } from "@llmgateway/shared/number-format";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
@@ -255,6 +256,7 @@ export function AnalyticsClient({ projectId }: AnalyticsClientProps) {
 							path="analytics"
 						/>
 						<UsageModeSelector />
+						{groupBy === "model" && <ModelViewSelector />}
 					</div>
 				</div>
 

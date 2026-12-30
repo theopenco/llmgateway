@@ -34,6 +34,8 @@ pub struct Traits {
     pub caps_edits: bool = false,
     /// The body can name a background, a format and a seed (ByteDance), or a count, a format and a seed (fal).
     pub takes_options: bool = false,
+    /// Alibaba draws an alpha channel when it is told to, and the prompt has to say what is transparent.
+    pub forces_alpha: bool = false,
 }
 
 /// `image_config`, with `None` for what was not sent.
@@ -114,6 +116,7 @@ pub fn parse_traits(node: std.json.DocNode) -> Traits fails { gateway.catalogue.
         most_inputs: gateway.catalogue.optional_count(node, "mostInputs")?
         caps_edits: is_on(node, "capsEdits")
         takes_options: is_on(node, "takesOptions")
+        forces_alpha: is_on(node, "forcesAlpha")
     }
 }
 
@@ -458,7 +461,7 @@ pub fn push_json(mut out: std.bytes.Bytes, traits: Traits, ask: Ask, terms: Term
             raster_format(mut w, config)
             if terms.safety_identifier is .Some(id) { put(mut w, "safety_identifier", id) }
         },
-        .Alibaba => alibaba(mut w, ask),
+        .Alibaba => alibaba(mut w, traits, ask),
         .ByteDance => bytedance(mut w, traits, ask),
         .Tencent => tencent(mut w, ask),
         .Fal => fal(mut w, traits, ask),
@@ -548,8 +551,11 @@ priv fn minimax(mut w: Writer, ask: Ask) {
     put_number(mut w, "output_compression", config.compression)
 }
 
-priv fn alibaba(mut w: Writer, ask: Ask) {
+priv fn alibaba(mut w: Writer, traits: Traits, ask: Ask) {
     let config = ask.config
+    let forces_alpha = traits.forces_alpha && (config.background ?? "") == "transparent"
+    let prompt = prompt_of(ask)
+    if forces_alpha && !prompt.contains("Background: transparent.") { prompt.push("\n\nBackground: transparent.") }
     open(mut w, "input", "{\"messages\":[{\"role\":\"user\",\"content\":[")
     for part in ask.parts {
         if part is .Picture(url) {
@@ -559,11 +565,12 @@ priv fn alibaba(mut w: Writer, ask: Ask) {
         }
     }
     w.out.push_str("{\"text\":")
-    gateway.js.push_str(mut w.out, prompt_of(ask))
+    gateway.js.push_str(mut w.out, prompt)
     w.out.push_str("}]}]}")
     open(mut w, "parameters", "{\"watermark\":false")
     put_number(mut w, "n", counted(config.count))
     put_number(mut w, "seed", config.seed)
+    if forces_alpha { w.out.push_str(",\"force_rgba\":true") }
     if told(config.size) is .Some(size) {
         let at = std.bytes.find_byte(size, 0, size.len(), 'x')
         if at < size.len() { put(mut w, "size", "${size[..at]}*${size[(at + 1)..]}") } else { put(mut w, "size", size) }

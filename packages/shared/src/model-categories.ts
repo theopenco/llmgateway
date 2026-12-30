@@ -2,6 +2,8 @@ import { Decimal } from "decimal.js";
 
 import { models } from "@llmgateway/models";
 
+import { usedModelBaseId } from "./used-model.js";
+
 /**
  * Model category classification used for analytics, dashboard filtering,
  * and tier-aware features.
@@ -105,15 +107,4 @@ export function isPremiumUsedModel(
 	getDiscount?: PremiumDiscountLookup,
 ): boolean {
 	return isPremiumModel(usedModelBaseId(usedModel), getDiscount);
-}
-
-/** Bare catalog model id from a log `usedModel` value. */
-export function usedModelBaseId(usedModel: string): string {
-	const slashIndex = usedModel.indexOf("/");
-	const withoutProvider =
-		slashIndex === -1 ? usedModel : usedModel.slice(slashIndex + 1);
-	const colonIndex = withoutProvider.indexOf(":");
-	return colonIndex === -1
-		? withoutProvider
-		: withoutProvider.slice(0, colonIndex);
 }

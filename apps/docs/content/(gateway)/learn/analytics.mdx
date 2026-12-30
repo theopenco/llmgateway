@@ -39,6 +39,12 @@ Spend is attributed to whoever **created** the API key that made each request. T
 
 Every breakdown adds up to the total cost card: data storage, billed on top of inference, appears as a **Storage** entry, and the over-time charts collapse everything past the top 10 into **Other**.
 
+## Models and mappings
+
+Usage is grouped by **model** by default: every provider and region that served a model counts towards one row, so `openai/gpt-5.5` and `azure/gpt-5.5` are a single `gpt-5.5` entry. Use the **Models / Mappings** switch at the top of the page to see each provider mapping separately and compare specific routes.
+
+The switch changes the ranking, the over-time chart, and the token chart's model filter together; totals stay the same. Your choice is remembered and applies to every page with the switch: the dashboard, [Usage & Metrics](/learn/usage-metrics), [Model Usage](/learn/model-usage), [Organization Analytics](/learn/org-analytics), and the API key and member detail pages. It is hidden while you break usage down by API key, user, or project.
+
 ## Cost by Model
 
 A horizontal bar chart that ranks the models used in the selected range. Switch the metric with the tabs above the chart:
@@ -53,14 +59,7 @@ Use it to spot the one or two models responsible for most of your bill, or to co
 
 ## Cost by Model Over Time
 
-Choose **Line** to compare individual series or **Bar** to stack their values across the date range. Your chart-style choice is remembered across visits and also applies to the API key, user, and token charts. It has the same **Cost / Requests / Tokens** tabs, plus a **Mappings / Canonical** toggle:
-
-- **Mappings** — each model variant is shown separately, exactly as it was requested (for example a custom provider mapping is kept distinct from the built-in model).
-- **Canonical** — variants of the same underlying model are collapsed into one canonical model (the provider prefix and tag are dropped), so `openai/gpt-5.5` and a custom mapping of it count as a single line.
-
-Switch to **Canonical** when you care about the underlying model's total footprint; stay on **Mappings** when you need to compare specific routes.
-
-The **Mappings / Canonical** toggle is specific to models — the API key and user breakdowns rank named entities, so there is nothing to collapse.
+Choose **Line** to compare individual series or **Bar** to stack their values across the date range. Your chart-style choice is remembered across visits and also applies to the API key, user, and token charts. It has the same **Cost / Requests / Tokens** tabs.
 
 ## Token breakdown
 
@@ -78,7 +77,7 @@ For budget warnings, upcoming model retirements, and provider issues, enable [no
 
 ## Admin usage views
 
-In the admin console, organization and project detail pages share **Traffic**, **Window**, and **Breakdown by** controls in **Usage Metrics**. Choose mappings, canonical models, providers, or model families; the charts inherit that selection. Organization views also support project breakdowns, and project views support source breakdowns; both support API keys and users.
+In the admin console, organization and project detail pages share **Traffic**, **Window**, and **Breakdown by** controls in **Usage Metrics**. Choose canonical models (the default), mappings, providers, or model families; the charts inherit that selection, and the choice between models and mappings is remembered. Organization views also support project breakdowns, and project views support source breakdowns; both support API keys and users.
 
 On **Global Stats**, **Breakdown by** and **Measure** live in the top filter bar and apply to the share chart, daily time series, breakdown table, and exports. Card-level controls do not change the selected breakdown or measure. Enabling **Display: Breakdown** also changes the time-series CSV from one row per time bucket to one row per bucket and dimension.
 

@@ -7999,6 +7999,72 @@ describe("prepareRequestBody - Claude thinking budget fits maxOutput", () => {
 	});
 });
 
+describe("prepareRequestBody - Alibaba Qwen image background", () => {
+	async function prepareQwenImageRequest(
+		model: string,
+		prompt: string,
+		background: string,
+	) {
+		return (await prepareRequestBody(
+			"alibaba",
+			model,
+			null,
+			model,
+			[{ role: "user", content: prompt }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			false,
+			20,
+			null,
+			undefined,
+			{ background },
+			undefined,
+			true,
+		)) as any;
+	}
+
+	test("asks for alpha and says so in the prompt", async () => {
+		const body = await prepareQwenImageRequest(
+			"qwen-image-3.5",
+			"A fox icon",
+			"transparent",
+		);
+		expect(body.parameters.force_rgba).toBe(true);
+		expect(body.input.messages[0].content).toEqual([
+			{ text: "A fox icon\n\nBackground: transparent." },
+		]);
+	});
+
+	test("does not repeat the hint image edits add", async () => {
+		const prompt = "Cut out the fox\n\nBackground: transparent.";
+		const body = await prepareQwenImageRequest(
+			"qwen-image-3.5",
+			prompt,
+			"transparent",
+		);
+		expect(body.input.messages[0].content).toEqual([{ text: prompt }]);
+	});
+
+	test.each([
+		["qwen-image-3.5", "opaque"],
+		["qwen-image-3.5", "auto"],
+		["qwen-image-3.0", "transparent"],
+	])("leaves %s alone for %s", async (model, background) => {
+		const body = await prepareQwenImageRequest(model, "A fox", background);
+		expect(body.parameters).not.toHaveProperty("force_rgba");
+		expect(body.input.messages[0].content).toEqual([{ text: "A fox" }]);
+	});
+});
+
 describe("prepareRequestBody - Alibaba Wan 2.7 image size", () => {
 	async function prepareWanImageRequest(
 		content: BaseMessage["content"],

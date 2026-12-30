@@ -46,6 +46,7 @@ import {
 	shiftDayKey,
 	useDisplayTimeZone,
 } from "@llmgateway/shared";
+import { ModelViewSelector } from "@llmgateway/shared/model-view-client";
 
 import type { ActivitT } from "@/types/activity";
 
@@ -194,6 +195,7 @@ export function UsageClient({
 						</Select>
 						<TimeRangePicker value={timeRange} onChange={updateTimeRange} />
 						<UsageModeSelector />
+						<ModelViewSelector />
 					</div>
 				</div>
 				<Tabs defaultValue="requests" className="space-y-4">

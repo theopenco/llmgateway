@@ -2819,7 +2819,18 @@ export async function prepareRequestBody(
 		for (const url of imageUrls) {
 			alibabaContent.push({ image: url });
 		}
-		alibabaContent.push({ text: prompt });
+		// force_rgba only adds the alpha channel; the prompt has to say what is
+		// transparent. Image edits already carry the hint.
+		const forcesAlpha =
+			providerMappingForOptions?.supportsTransparentBackground === true &&
+			image_config?.background === "transparent";
+		const transparencyHint = "Background: transparent.";
+		alibabaContent.push({
+			text:
+				forcesAlpha && !prompt.includes(transparencyHint)
+					? `${prompt}\n\n${transparencyHint}`
+					: prompt,
+		});
 
 		// Alibaba DashScope multimodal generation format
 		const alibabaImageRequest: any = {
@@ -2836,6 +2847,7 @@ export async function prepareRequestBody(
 				watermark: false,
 				...(image_config?.n && { n: image_config.n }),
 				...(image_config?.seed !== undefined && { seed: image_config.seed }),
+				...(forcesAlpha && { force_rgba: true }),
 			},
 		};
 

@@ -6,27 +6,35 @@ import type {
 
 export type UsageBreakdownScope = "organization" | "project";
 export const MODEL_BREAKDOWNS = [
-	{ value: "mapping", label: "Mappings" },
 	{ value: "canonical", label: "Canonical" },
+	{ value: "mapping", label: "Mappings" },
 	{ value: "provider", label: "Providers" },
 	{ value: "family", label: "Families" },
 ] as const;
-export function parseModelView(value: string | null): ModelView {
-	return value === "canonical" || value === "provider" || value === "family"
-		? value
-		: "mapping";
+/** `preferred` is the remembered view, used when the URL names none. */
+export function parseModelView(
+	value: string | null,
+	preferred: ModelView,
+): ModelView {
+	return (
+		MODEL_BREAKDOWNS.find((option) => option.value === value)?.value ??
+		preferred
+	);
 }
 export function parseUsageBreakdown(
 	params: Pick<URLSearchParams, "get">,
 	scope: "organization",
+	preferred: ModelView,
 ): { groupBy: OrganizationCostGroupBy; modelView: ModelView };
 export function parseUsageBreakdown(
 	params: Pick<URLSearchParams, "get">,
 	scope: "project",
+	preferred: ModelView,
 ): { groupBy: ProjectCostTimeseriesGroupBy; modelView: ModelView };
 export function parseUsageBreakdown(
 	params: Pick<URLSearchParams, "get">,
 	scope: UsageBreakdownScope,
+	preferred: ModelView,
 ) {
 	const value = params.get("breakdown");
 	const groupBy =
@@ -36,17 +44,16 @@ export function parseUsageBreakdown(
 		(value === "source" && scope === "project")
 			? value
 			: "model";
-	return { groupBy, modelView: parseModelView(params.get("modelView")) };
+	return {
+		groupBy,
+		modelView: parseModelView(params.get("modelView"), preferred),
+	};
 }
 export function updateUsageBreakdown(params: URLSearchParams, value: string) {
 	const next = new URLSearchParams(params);
 	if (MODEL_BREAKDOWNS.some((option) => option.value === value)) {
 		next.delete("breakdown");
-		if (value === "mapping") {
-			next.delete("modelView");
-		} else {
-			next.set("modelView", value);
-		}
+		next.set("modelView", value);
 	} else {
 		next.set("breakdown", value);
 	}

@@ -13,8 +13,8 @@ describe("detail usage breakdown", () => {
 			for (const scope of ["organization", "project"] as const) {
 				const parsed =
 					scope === "organization"
-						? parseUsageBreakdown(params, scope)
-						: parseUsageBreakdown(params, scope);
+						? parseUsageBreakdown(params, scope, "canonical")
+						: parseUsageBreakdown(params, scope, "canonical");
 				expect(parsed).toEqual({ groupBy: "model", modelView: view });
 			}
 			expect(params.get("window")).toBe("7d");
@@ -26,29 +26,36 @@ describe("detail usage breakdown", () => {
 			parseUsageBreakdown(
 				new URLSearchParams("modelView=canonical"),
 				"organization",
+				"mapping",
 			),
 		).toEqual({ groupBy: "model", modelView: "canonical" });
 		expect(
 			parseUsageBreakdown(
 				new URLSearchParams("breakdown=source&modelView=bad"),
 				"organization",
+				"canonical",
+			),
+		).toEqual({ groupBy: "model", modelView: "canonical" });
+		expect(
+			parseUsageBreakdown(
+				new URLSearchParams("breakdown=project"),
+				"project",
+				"mapping",
 			),
 		).toEqual({ groupBy: "model", modelView: "mapping" });
-		expect(
-			parseUsageBreakdown(new URLSearchParams("breakdown=project"), "project")
-				.groupBy,
-		).toBe("model");
 	});
 	it("preserves model view and other filters while switching dimensions", () => {
 		const original = new URLSearchParams(
 			"window=30d&mode=credits&modelView=family",
 		);
 		const next = updateUsageBreakdown(original, "project");
-		expect(parseUsageBreakdown(next, "organization")).toEqual({
+		expect(parseUsageBreakdown(next, "organization", "canonical")).toEqual({
 			groupBy: "project",
 			modelView: "family",
 		});
 		expect(original.has("breakdown")).toBe(false);
-		expect(updateUsageBreakdown(next, "mapping").has("modelView")).toBe(false);
+		expect(updateUsageBreakdown(next, "mapping").get("modelView")).toBe(
+			"mapping",
+		);
 	});
 });

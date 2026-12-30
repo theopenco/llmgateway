@@ -514,6 +514,127 @@ describe("analytics endpoints", () => {
 			).toBeCloseTo(0.05, 5);
 		});
 
+		test("switches between canonical models and mappings with equal totals", async () => {
+			for (const [id, usedModel, usedProvider] of [
+				["log-azure", "azure/gpt-4", "azure"],
+				["log-azure-eu", "azure/gpt-4:eu", "azure"],
+				["log-openai", "openai/gpt-4", "openai"],
+			]) {
+				await insertLog({
+					id,
+					apiKeyId: "key-owner",
+					usedModel,
+					usedProvider,
+					cost: 0.1,
+					promptTokens: "5",
+					completionTokens: "5",
+					totalTokens: "10",
+				});
+			}
+			await aggregateLogsForTesting();
+			const load = async (modelView: string) => {
+				const res = await app.request(
+					`/analytics/activity?organizationId=${ORG_ID}${modelView}`,
+					{ headers: { Cookie: token } },
+				);
+				expect(res.status).toBe(200);
+				return activeRows((await res.json()).activity)[0];
+			};
+			const legacy = await load("");
+			const canonical = await load("&modelView=canonical");
+			const mapping = await load("&modelView=mapping");
+
+			// Callers that never send modelView keep the canonical response.
+			expect(legacy).toEqual(canonical);
+			const gpt4 = canonical.breakdown.filter((b) => b.key === "gpt-4");
+			expect(gpt4).toHaveLength(1);
+			expect(gpt4[0].cost).toBeCloseTo(0.6, 5);
+			expect(mapping.breakdown.map((b) => b.key)).toEqual(
+				expect.arrayContaining([
+					"azure/gpt-4",
+					"azure/gpt-4:eu",
+					"openai/gpt-4",
+				]),
+			);
+			expect({ ...mapping, breakdown: [] }).toEqual({
+				...canonical,
+				breakdown: [],
+			});
+			for (const metric of ["cost", "creditsCost", "apiKeysCost"] as const) {
+				const sum = (row: ActivitySeriesRow) =>
+					row.breakdown.reduce((total, b) => total + b[metric], 0);
+				expect(sum(mapping)).toBeCloseTo(sum(canonical), 6);
+			}
+		});
+
+		test.each(["canonical", "mapping"])(
+			"agrees with the chart and its filters on shared bare ids (%s)",
+			async (modelView) => {
+				for (const [id, usedModel, usedProvider] of [
+					["log-bare-azure", "gpt-4", "azure"],
+					["log-prefixed-openai", "openai/gpt-4", "openai"],
+					["log-no-model", "", "llmgateway"],
+				]) {
+					await insertLog({
+						id,
+						apiKeyId: "key-owner",
+						usedModel,
+						usedProvider,
+						cost: 0.1,
+						promptTokens: "5",
+						completionTokens: "5",
+						totalTokens: "10",
+					});
+				}
+				await aggregateLogsForTesting();
+				const load = async (query = "") => {
+					const res = await app.request(
+						`/analytics/activity?organizationId=${ORG_ID}&modelView=${modelView}${query}`,
+						{ headers: { Cookie: token } },
+					);
+					expect(res.status).toBe(200);
+					const data = await res.json();
+					return { ...data, day: activeRows(data.activity)[0] };
+				};
+				const ranking = await load();
+				const chart = await load("&includeTimeseries=true");
+				const costs = (day: ActivitySeriesRow) =>
+					Object.fromEntries(
+						day.breakdown.map((b) => [b.key, Number(b.cost.toFixed(5))]),
+					);
+				const expected =
+					modelView === "canonical"
+						? { "gpt-4": 0.5, "claude-3-5-sonnet": 0.05, unknown: 0.1 }
+						: {
+								"openai/gpt-4": 0.4,
+								"azure/gpt-4": 0.1,
+								"anthropic/claude-3-5-sonnet": 0.05,
+								unknown: 0.1,
+							};
+				expect(costs(ranking.day)).toEqual(expected);
+				expect(costs(chart.day)).toEqual(expected);
+				expect(chart.day.cost).toBeCloseTo(0.65, 5);
+
+				const options: { key: string }[] = chart.timeseries.filters.models;
+				expect(options.map((o) => o.key).sort()).toEqual(
+					Object.keys(expected).sort(),
+				);
+				for (const { key } of options) {
+					// An empty key would read as "All models" and filter nothing.
+					expect(key).not.toBe("");
+					const { day } = await load(
+						`&includeTimeseries=true&model=${encodeURIComponent(key)}`,
+					);
+					expect(day.breakdown).toHaveLength(1);
+					expect(day.breakdown[0].key).toBe(key);
+					expect(day.cost).toBeCloseTo(
+						expected[key as keyof typeof expected] ?? 0,
+						5,
+					);
+				}
+			},
+		);
+
 		test("groups by project", async () => {
 			const res = await app.request(
 				`/analytics/activity?organizationId=${ORG_ID}&groupBy=project`,
