@@ -2,7 +2,7 @@
 id: "blog-llm-routing-carriers-guide"
 slug: "llm-routing-carriers-guide"
 date: "2026-09-13"
-updatedAt: "2026-10-10"
+updatedAt: "2026-12-30"
 title: "How LLM Routing Picks a Provider: A Carrier's Guide"
 summary: "LLM routing on LLM Gateway is an election: every provider listing a model is scored on effective price, uptime, throughput, and latency, and the lowest score wins. This guide explains the scoring from the provider's side, with the fare formula, the uptime penalty, cache-aware pricing, and the levers a carrier controls from Airside."
 categories: ["Guides", "Engineering"]
@@ -54,7 +54,7 @@ Your filed price is what developers are billed. The election uses an **effective
 effective price = filed price × (1 − discount) × (1 + 0.20 − landing fee)
 ```
 
-The landing fee is the gateway margin you accept, from 5% to 50% with a 20% baseline. At the baseline with no discount the factor is 1. Every percentage point of landing fee above 20% is a point off your effective price; every point below adds one. A traffic discount lowers both the effective price and what developers pay, and it appears on your model cards once approved.
+The landing fee is the gateway margin you accept, from 5% to 90% with a 20% baseline. At the baseline with no discount the factor is 1. Every percentage point of landing fee above 20% is a point off your effective price; every point below adds one. A traffic discount lowers both the effective price and what developers pay, and it appears on your model cards once approved.
 
 Take two carriers serving the same model. Carrier A files $0.50 per million tokens, Carrier B files $0.40, both at the baseline landing fee. B is cheapest and scores 0 on price; A is 25% more expensive and scores 0.25. If A accepts a 30% landing fee, A competes at $0.45 and its price score drops to 0.125. If A also offers a 10% discount, it competes at $0.405 and the price gap nearly closes, with A still keeping 63 cents of every filed dollar. Whether A then wins comes down to uptime and speed.
 

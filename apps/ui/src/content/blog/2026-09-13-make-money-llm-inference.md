@@ -2,6 +2,7 @@
 id: "blog-make-money-llm-inference"
 slug: "make-money-llm-inference"
 date: "2026-09-13"
+updatedAt: "2026-12-30"
 title: "How to Make Money With LLM Inference Through Airside"
 summary: "A practical guide to making money with LLM inference: list your deployment on LLM Gateway through Airside, file the prices developers pay, choose the landing fee you accept, and keep the rest of the traffic you win. Includes the fare math, a worked example, and the mistakes that cost providers revenue."
 categories: ["Guides"]
@@ -9,7 +10,7 @@ faqs:
   - question: "Can I make money hosting open-weight LLMs?"
     answer: "Yes, if you can reach developers. Hosting an open-weight model is a commodity; distribution is the scarce part. Listing on LLM Gateway through Airside puts your deployment in the routing election for every request that names that model, and you are billed out at the price you filed."
   - question: "How do inference providers get paid through LLM Gateway?"
-    answer: "Developers are billed at your filed price, less any discount you chose to offer. You keep that billed traffic less the landing fee you accept, which is 20% by default and adjustable between 5% and 50%. The console reports traffic; the settlement schedule is set in a written agreement with LLM Gateway."
+    answer: "Developers are billed at your filed price, less any discount you chose to offer. You keep that billed traffic less the landing fee you accept, which is 20% by default and adjustable between 5% and 90%. The console reports traffic; the settlement schedule is set in a written agreement with LLM Gateway."
   - question: "What does it cost to sell inference through Airside?"
     answer: "A one-time, non-refundable $5,000 listing fee per provider company, paid through Stripe before your claim is approved. Providers LLM Gateway already works with receive an invite code that waives it. There is no subscription, no minimum volume, and no charge on traffic you do not serve. Self-hosted deployments with no fee configured list for free."
   - question: "Is a lower price the only way to win routed traffic?"
@@ -38,7 +39,7 @@ Airside describes the economics in three numbers you control from the console:
 | Number               | Range               | What it does                                                                                              |
 | -------------------- | ------------------- | --------------------------------------------------------------------------------------------------------- |
 | **Filed price**      | Your choice         | Input, output, optional cached-input, and optional per-request rates. This is what developers are billed. |
-| **Landing fee**      | 5–50%, baseline 20% | The gateway margin you accept on billed traffic. You keep the rest.                                       |
+| **Landing fee**      | 5–90%, baseline 20% | The gateway margin you accept on billed traffic. You keep the rest.                                       |
 | **Traffic discount** | 0–50%               | A cut developers actually receive. Lower price, better routing score, shown on your model cards.          |
 
 The routing election does not compare filed prices directly. It compares an **effective price** that folds in both knobs:
@@ -56,12 +57,15 @@ Here is what each setting does to one dollar of filed-price traffic:
 | 0%       | 20%         | $1.00       | $1.00          | $0.80    |
 | 0%       | 30%         | $0.90       | $1.00          | $0.70    |
 | 0%       | 50%         | $0.70       | $1.00          | $0.50    |
+| 0%       | 90%         | $0.30       | $1.00          | $0.10    |
 | 0%       | 5%          | $1.15       | $1.00          | $0.95    |
 | 10%      | 20%         | $0.90       | $0.90          | $0.72    |
 | 20%      | 20%         | $0.80       | $0.80          | $0.64    |
 | 10%      | 30%         | $0.81       | $0.90          | $0.63    |
 
 Two rows are worth comparing. A 10% discount and a 30% landing fee both make you compete at $0.90, and you keep almost the same amount either way ($0.72 against $0.70). The difference is who gets the other cents: with the discount, the developer does, and the saving is printed on your model card on llmgateway.io. With the landing fee, the gateway does. When you want to win traffic and build a reputation for being cheap at the same time, the discount is the better spend.
+
+The 90% row is the ceiling. You compete at $0.30 and keep $0.10, which can still beat an idle GPU while you win your first traffic. File it for one model or for a few weeks, then lower it once your uptime and speed win elections on their own.
 
 Settlement itself, meaning schedule, currency, and minimums, is governed by a written agreement with LLM Gateway rather than by the console. The Traffic page reports what you served; it is not an invoice.
 

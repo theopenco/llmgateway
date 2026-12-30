@@ -84,10 +84,12 @@ export default function PricingGuide() {
 			<section>
 				<h2>How do discount and gateway margin affect routing?</h2>
 				<p>
-					Airside lets a provider file a routing discount and the gateway margin
-					it accepts. Approved settings affect routing economics alongside
-					availability and performance. Changing a price or margin is not a
-					promise of traffic: competing routes, supported capabilities and
+					Airside lets a provider file a routing discount of up to 50% and the
+					gateway margin it accepts, from 5% to 90% with 20% as the standard. A
+					higher margin lowers the price you compete at and leaves you less of
+					each billed dollar. Approved settings affect routing economics
+					alongside availability and performance. Changing a price or margin is
+					not a promise of traffic: competing routes, supported capabilities and
 					request requirements also matter.
 				</p>
 			</section>
