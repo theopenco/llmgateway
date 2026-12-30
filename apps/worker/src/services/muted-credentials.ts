@@ -1,4 +1,13 @@
-import { and, db, eq, gte, inArray, log, sql } from "@llmgateway/db";
+import {
+	and,
+	db,
+	eq,
+	gte,
+	inArray,
+	log,
+	providerKey,
+	sql,
+} from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 import {
@@ -14,6 +23,51 @@ type AlertCounts = Omit<
 	"mappingId" | "modelId" | "providerId" | "region"
 >;
 
+export interface MutedCredential {
+	id: string;
+	provider: string;
+}
+
+// Separate from the time for counting, so neither can use up the other's.
+const MUTED_LOOKUP_TIMEOUT_MS = 2_000;
+
+let lastKnownMuted: MutedCredential[] = [];
+
+export function resetLastKnownMutedCredentials(): void {
+	lastKnownMuted = [];
+}
+
+/**
+ * The managed credentials excluded from error alerts, of any status: a key
+ * turned off since still has requests in the window. When they cannot be read in
+ * time, those this process read last stand in, so every mapping is still judged.
+ * A process that has read none yet excludes none.
+ */
+export async function readMutedCredentials(): Promise<MutedCredential[]> {
+	try {
+		lastKnownMuted = await readUntil(
+			Date.now() + MUTED_LOOKUP_TIMEOUT_MS,
+			async (tx) =>
+				await tx
+					.select({ id: providerKey.id, provider: providerKey.provider })
+					.from(providerKey)
+					.where(
+						and(
+							eq(providerKey.managed, true),
+							eq(providerKey.excludeFromErrorAlerts, true),
+						),
+					),
+		);
+	} catch (error) {
+		logger.error(
+			"Could not read which credentials are excluded from error alerts; using the last known ones",
+			error instanceof Error ? error : new Error(String(error)),
+			{ credentials: lastKnownMuted.length },
+		);
+	}
+	return lastKnownMuted;
+}
+
 const mappingOf = (usedModel: string) => usedModel.split(":")[0];
 
 /** One statement that Postgres cancels at `deadline` (epoch ms). */
@@ -21,11 +75,13 @@ async function readUntil<T>(
 	deadline: number,
 	read: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<T>,
 ): Promise<T> {
-	const left = deadline - Date.now();
-	if (left <= 0) {
-		throw new Error("No time left in this alert check");
-	}
 	return await db.transaction(async (tx) => {
+		// Taken here, as waiting for a connection uses up time as well. Postgres
+		// reads 0 as no timeout.
+		const left = Math.floor(deadline - Date.now());
+		if (left < 1) {
+			throw new Error("No time left in this alert check");
+		}
 		await tx.execute(
 			sql`select set_config('statement_timeout', ${String(left)}, true)`,
 		);
@@ -118,9 +174,8 @@ async function readCountsWithout(
 }
 
 /**
- * Leaves requests served by credentials excluded from error alerts out of
- * `rows`, the mapping counts since `start` read just before. The current setting
- * decides for the whole window: excluding a credential also hides what it did
+ * Leaves requests served by the `muted` credentials out of `rows`, the mapping
+ * counts since `start` read just before. That applies to the whole window: excluding a credential also hides what it did
  * before, and including it again counts everything still in the window.
  *
  * The history has no credential dimension, so the mappings such a credential
@@ -132,12 +187,8 @@ export async function withoutMutedCredentials(
 	rows: MappingErrorCounts[],
 	start: Date,
 	deadline: number,
+	muted: MutedCredential[],
 ): Promise<MappingErrorCounts[]> {
-	// Any status: a key turned off since still has requests in the window.
-	const muted = await db.query.providerKey.findMany({
-		where: { managed: { eq: true }, excludeFromErrorAlerts: { eq: true } },
-		columns: { id: true, provider: true },
-	});
 	if (muted.length === 0) {
 		return rows;
 	}

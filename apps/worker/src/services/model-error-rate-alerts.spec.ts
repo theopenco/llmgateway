@@ -11,6 +11,7 @@ import {
 	systemSetting,
 	tables,
 } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import {
 	DEFAULT_MODEL_ERROR_RATE_ALERT_RULES,
 	MODEL_ERROR_RATE_ALERTS_SETTING_ID,
@@ -24,6 +25,10 @@ import {
 	queryAdminAlertCounts,
 	queryMappingErrorCounts,
 } from "./model-error-rate-alerts.js";
+import {
+	readMutedCredentials,
+	resetLastKnownMutedCredentials,
+} from "./muted-credentials.js";
 import {
 	calculateCurrentMinuteHistory,
 	calculateMinutelyHistory,
@@ -357,8 +362,8 @@ describe("credentials excluded from error alerts", () => {
 		errorRatePercent: 20,
 		minRequests: 20,
 	};
-	const cooldowns = [mapping.id, other.id].map((id) =>
-		cooldownKey(rule.id, id),
+	const cooldowns = [rule.id, "muted-slow"].flatMap((ruleId) =>
+		[mapping.id, other.id].map((id) => cooldownKey(ruleId, id)),
 	);
 	let logs = 0;
 
@@ -381,6 +386,7 @@ describe("credentials excluded from error alerts", () => {
 				inArray(tables.providerKey.id, ["mer-muted-key", "mer-plain-key"]),
 			);
 		resetMinuteWriteCache();
+		resetLastKnownMutedCredentials();
 	}
 
 	beforeEach(async () => {
@@ -471,11 +477,16 @@ describe("credentials excluded from error alerts", () => {
 		const row = rows.find(({ mappingId }) => mappingId === id);
 		return row && [row.logsCount, row.upstreamErrorsCount];
 	};
-	const alertCounts = async () => countsOf(await queryAdminAlertCounts(5));
-	async function alerted() {
+	const adminCounts = async (leftMs = 20_000) =>
+		await queryAdminAlertCounts(5, await readMutedCredentials(), {
+			leftMs,
+			rulesLeft: 1,
+		});
+	const alertCounts = async () => countsOf(await adminCounts());
+	async function alerted(countBudgetMs?: number) {
 		fetchMock.mockClear();
 		await redisClient.del(...cooldowns);
-		await checkModelErrorRateAlerts();
+		await checkModelErrorRateAlerts(countBudgetMs);
 		const calls = fetchMock.mock.calls as unknown as [string, RequestInit][];
 		return calls.flatMap(([, init]) =>
 			JSON.parse(String(init.body)).embeds[0].fields.map(
@@ -489,13 +500,11 @@ describe("credentials excluded from error alerts", () => {
 		await serve("mer-plain-key", 17, 3);
 		await serve("mer-muted-key", 0, 10);
 		await rollUp();
-		const execute = vi.spyOn(db, "transaction");
-		expect(await queryAdminAlertCounts(5)).toEqual(
-			await queryMappingErrorCounts(5),
-		);
+		const transaction = vi.spyOn(db, "transaction");
+		expect(await adminCounts()).toEqual(await queryMappingErrorCounts(5));
 		// Nothing but the look at the setting is added.
-		expect(execute).not.toHaveBeenCalled();
-		execute.mockRestore();
+		expect(transaction).toHaveBeenCalledTimes(1);
+		transaction.mockRestore();
 		expect(await alerted()).toEqual([`${providerId} 13/30 requests`]);
 	});
 
@@ -601,20 +610,105 @@ describe("credentials excluded from error alerts", () => {
 		const startedAt = Date.now();
 		const rows = await db.transaction(async (tx) => {
 			await tx.execute(sql`lock table ${tables.log} in access exclusive mode`);
-			return await queryAdminAlertCounts(5, Date.now() + 500);
+			return await adminCounts(500);
 		});
 		expect(Date.now() - startedAt).toBeLessThan(5_000);
 		expect(countsOf(rows)).toBeUndefined();
 		expect(countsOf(rows, other.id)).toEqual([25, 25]);
 
-		// The same through the check, whose budget is used up.
-		const transaction = vi
-			.spyOn(db, "transaction")
-			.mockRejectedValue(new Error("canceling statement"));
-		expect(await alerted()).toEqual([`${otherProviderId} 25/25 requests`]);
-		transaction.mockRestore();
+		// The same through the check, whose time is used up.
+		expect(await alerted(0)).toEqual([`${otherProviderId} 25/25 requests`]);
 		expect((await alerted()).sort()).toEqual(both.sort());
 	});
+
+	it(
+		"judges every provider while the excluded credentials cannot be read",
+		{ timeout: 20_000 },
+		async () => {
+			await mute(true);
+			await serve("mer-plain-key", 17, 3);
+			await serve("mer-muted-key", 0, 10);
+			await serve(null, 0, 25, { usedProvider: otherProviderId });
+			await rollUp();
+			const unrelated = `${otherProviderId} 25/25 requests`;
+			const alertedWhileLocked = async () =>
+				await db.transaction(async (tx) => {
+					await tx.execute(
+						sql`lock table ${tables.providerKey} in access exclusive mode`,
+					);
+					const startedAt = Date.now();
+					const result = await alerted();
+					expect(Date.now() - startedAt).toBeLessThan(6_000);
+					return result;
+				});
+
+			// Nothing read yet: none is excluded.
+			expect((await alertedWhileLocked()).sort()).toEqual(
+				[`${providerId} 13/30 requests`, unrelated].sort(),
+			);
+			// The last known ones stay excluded.
+			expect(await alerted()).toEqual([unrelated]);
+			expect(await alertedWhileLocked()).toEqual([unrelated]);
+			// The current setting applies again once it can be read.
+			await mute(false);
+			expect((await alerted()).sort()).toEqual(
+				[`${providerId} 13/30 requests`, unrelated].sort(),
+			);
+		},
+	);
+
+	it(
+		"leaves later rules their time when an early one runs out of it",
+		{ timeout: 20_000 },
+		async () => {
+			await db.update(systemSetting).set({
+				value: JSON.stringify({
+					enabled: true,
+					rules: [{ ...rule, id: "muted-slow", windowMinutes: 1440 }, rule],
+				}),
+			});
+			await mute(true);
+			await serve("mer-plain-key", 0, 30);
+			await serve("mer-muted-key", 0, 1);
+			await serve(null, 0, 25, { usedProvider: otherProviderId });
+			await rollUp();
+
+			// The first rule cannot read `log` until its time is up.
+			let releaseLog = () => {};
+			const slowRuleDone = new Promise<void>((resolve) => {
+				releaseLog = resolve;
+			});
+			let lock: Promise<void> | undefined;
+			await new Promise<void>((resolve, reject) => {
+				lock = db.transaction(async (tx) => {
+					await tx.execute(
+						sql`lock table ${tables.log} in access exclusive mode`,
+					);
+					resolve();
+					await slowRuleDone;
+				});
+				lock.catch(reject);
+			});
+			const logged = vi
+				.spyOn(logger, "error")
+				.mockImplementation(() => releaseLog());
+			try {
+				const alerts = await alerted(4_000);
+				expect(logged).toHaveBeenCalledTimes(1);
+				expect(alerts[0]).toBe(`${otherProviderId} 25/25 requests`);
+				expect(alerts.slice(1).sort()).toEqual(
+					[
+						`${providerId} 30/30 requests`,
+						`${otherProviderId} 25/25 requests`,
+					].sort(),
+				);
+			} finally {
+				releaseLog();
+				logged.mockRestore();
+				await lock;
+			}
+		},
+	);
 });
 
 describe("queryMappingErrorCounts across the layout cutover", () => {
