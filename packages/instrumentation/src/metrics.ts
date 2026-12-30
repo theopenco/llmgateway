@@ -131,6 +131,13 @@ export const contentFilterModerationCacheTotal = new Counter({
 	registers: [metricsRegistry],
 });
 
+export const contentFilterModerationOutcomeTotal = new Counter({
+	name: "content_filter_moderation_outcome_total",
+	help: "OpenAI content filter outcomes per text batch or image",
+	labelNames: ["input_type", "outcome", "reason"] as const,
+	registers: [metricsRegistry],
+});
+
 // Content checks skipped because the classifier has no credential for the
 // organization: the request goes out unchecked. check is the part skipped: the
 // deciding classifier or the images delegated to OpenAI; organization_kind is

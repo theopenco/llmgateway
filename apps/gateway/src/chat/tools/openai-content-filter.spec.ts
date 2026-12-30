@@ -1,18 +1,24 @@
+import { once } from "node:events";
+import { createServer } from "node:http";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
 	findManagedProviderKey,
 	hasManagedProviderCredential,
 } from "@/lib/cached-queries.js";
+import { requestLogContext } from "@/lib/request-log-context.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
+import { contentFilterModerationOutcomeTotal } from "@llmgateway/instrumentation/metrics";
 import { logger } from "@llmgateway/logger";
 
 import { resetContentFilterCredentialCooldowns } from "./content-filter-credential.js";
 import {
 	MODERATION_CACHE_TTL_SECONDS,
 	moderationCacheKey,
+	imageModerationCacheKey,
 } from "./moderation-cache.js";
 import {
 	buildLatestTurnModerationText,
@@ -797,7 +803,13 @@ describe("checkOpenAIContentFilter", () => {
 				return new Response(
 					JSON.stringify({
 						model: "omni-moderation-latest",
-						results: [{ flagged: false, categories: {}, category_scores: {} }],
+						results: [
+							{
+								flagged: false,
+								categories: {},
+								category_scores: { hate: 0.01 },
+							},
+						],
 					}),
 					{ status: 200, headers: { "Content-Type": "application/json" } },
 				);
@@ -856,17 +868,8 @@ describe("checkOpenAIContentFilter", () => {
 		expect(errorSpy).not.toHaveBeenCalled();
 		expect(warnSpy).toHaveBeenCalledWith(
 			"gateway_content_filter_error",
-			expect.objectContaining({
-				mode: "openai",
-				inputType: "image",
-				status: 400,
-				upstreamRequestId: "req-image",
-				errorKind: "upstream_4xx",
-				errorCode: "invalid_image_format",
-				error: "Unsupported format: image/avif",
-			}),
+			expect.objectContaining({ reasons: ["upstream_4xx"] }),
 		);
-		expect(warnSpy.mock.calls[0]?.[1]).not.toHaveProperty("errorName");
 	});
 
 	it("logs an upstream 5xx error page by its title", async () => {
@@ -903,11 +906,7 @@ describe("checkOpenAIContentFilter", () => {
 		]);
 		expect(errorSpy).toHaveBeenCalledWith(
 			"gateway_content_filter_error",
-			expect.objectContaining({
-				status: 504,
-				errorKind: "upstream_5xx",
-				response: "api.openai.com | 504: Gateway time-out",
-			}),
+			expect.objectContaining({ reasons: ["upstream_5xx"] }),
 		);
 	});
 
@@ -924,7 +923,9 @@ describe("checkOpenAIContentFilter", () => {
 			new Response(
 				JSON.stringify({
 					model: "omni-moderation-latest",
-					results: [{ flagged: false, categories: {}, category_scores: {} }],
+					results: [
+						{ flagged: false, categories: {}, category_scores: { hate: 0.01 } },
+					],
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
 			);
@@ -934,7 +935,7 @@ describe("checkOpenAIContentFilter", () => {
 				headers: { "Content-Type": "text/plain" },
 			});
 
-		it("retries a 5xx connection reset once and only warns when it recovers", async () => {
+		it("retries a 5xx connection reset once without a warning when it recovers", async () => {
 			process.env.LLM_OPENAI_API_KEY = "sk-openai-test";
 			const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 			const errorSpy = vi.spyOn(logger, "error").mockImplementation(() => {});
@@ -952,16 +953,7 @@ describe("checkOpenAIContentFilter", () => {
 			expect(result.errors).toEqual([]);
 			expect(result.results).toHaveLength(1);
 			expect(errorSpy).not.toHaveBeenCalled();
-			expect(warnSpy).toHaveBeenCalledWith(
-				"gateway_content_filter_error",
-				expect.objectContaining({
-					status: 503,
-					errorKind: "upstream_5xx",
-					error: ENVOY_RESET,
-					attempt: 1,
-					retrying: true,
-				}),
-			);
+			expect(warnSpy).not.toHaveBeenCalled();
 		});
 
 		it("retries a thrown connection reset once", async () => {
@@ -1013,15 +1005,11 @@ describe("checkOpenAIContentFilter", () => {
 					message: ENVOY_RESET,
 				},
 			]);
-			expect(warnSpy).toHaveBeenCalledTimes(1);
+			expect(warnSpy).not.toHaveBeenCalled();
 			expect(errorSpy).toHaveBeenCalledTimes(1);
 			expect(errorSpy).toHaveBeenCalledWith(
 				"gateway_content_filter_error",
-				expect.objectContaining({
-					errorKind: "upstream_5xx",
-					attempt: 2,
-					retrying: false,
-				}),
+				expect.objectContaining({ reasons: ["upstream_5xx"] }),
 			);
 		});
 
@@ -1093,11 +1081,7 @@ describe("checkOpenAIContentFilter", () => {
 			expect(warnSpy).not.toHaveBeenCalled();
 			expect(errorSpy).toHaveBeenCalledWith(
 				"gateway_content_filter_error",
-				expect.objectContaining({
-					status: 401,
-					errorKind: "upstream_4xx",
-					errorCode: "invalid_api_key",
-				}),
+				expect.objectContaining({ reasons: ["upstream_4xx"] }),
 			);
 		});
 	});
@@ -1143,20 +1127,7 @@ describe("checkOpenAIContentFilter", () => {
 		});
 		expect(loggerErrorSpy).toHaveBeenCalledWith(
 			"gateway_content_filter_error",
-			expect.objectContaining({
-				mode: "openai",
-				requestId: "request-id",
-				organizationId: "org-id",
-				projectId: "project-id",
-				apiKeyId: "api-key-id",
-				inputType: "text",
-				timeout: false,
-				error: "fetch failed",
-				errorName: "TypeError",
-				errorCause: "Error: connect ETIMEDOUT 10.0.0.1:443 (code: ETIMEDOUT)",
-				errorCode: "ETIMEDOUT",
-			}),
-			expect.any(TypeError),
+			expect.objectContaining({ reasons: ["network"] }),
 		);
 	});
 
@@ -1194,17 +1165,7 @@ describe("checkOpenAIContentFilter", () => {
 		});
 		expect(loggerErrorSpy).toHaveBeenCalledWith(
 			"gateway_content_filter_error",
-			expect.objectContaining({
-				mode: "openai",
-				requestId: "request-id",
-				organizationId: "org-id",
-				projectId: "project-id",
-				apiKeyId: "api-key-id",
-				inputType: "text",
-				timeout: false,
-				error: "moderation exploded",
-				errorName: "string",
-			}),
+			expect.objectContaining({ reasons: ["unexpected"] }),
 		);
 	});
 
@@ -1236,17 +1197,10 @@ describe("checkOpenAIContentFilter", () => {
 			},
 		);
 
-		const [eventName, payload, loggedError] = loggerErrorSpy.mock.calls[0]!;
-		expect(eventName).toBe("gateway_content_filter_error");
-		expect(payload).toEqual(
-			expect.objectContaining({
-				mode: "openai",
-				error: "fetch failed",
-				errorName: "TypeError",
-			}),
+		expect(loggerErrorSpy).toHaveBeenCalledWith(
+			"gateway_content_filter_error",
+			expect.objectContaining({ reasons: ["network"] }),
 		);
-		expect(payload).not.toHaveProperty("errorCode");
-		expect(loggedError).toBe(error);
 	});
 
 	it("logs missing moderation credentials through the shared logger", async () => {
@@ -1281,17 +1235,7 @@ describe("checkOpenAIContentFilter", () => {
 		});
 		expect(loggerErrorSpy).toHaveBeenCalledWith(
 			"gateway_content_filter_error",
-			expect.objectContaining({
-				mode: "openai",
-				requestId: "request-id",
-				organizationId: "org-id",
-				projectId: "project-id",
-				apiKeyId: "api-key-id",
-				timeout: false,
-				error: expect.stringContaining("openai"),
-				errorName: "Error",
-			}),
-			expect.any(Error),
+			expect.objectContaining({ reasons: ["unexpected"] }),
 		);
 	});
 });
@@ -1411,15 +1355,7 @@ describe("moderation throughput", () => {
 			expect(result.errors).toEqual([]);
 			expect(result.results).toHaveLength(1);
 			expect(errorSpy).not.toHaveBeenCalled();
-			expect(warnSpy).toHaveBeenCalledWith(
-				"gateway_content_filter_error",
-				expect.objectContaining({
-					status: 429,
-					attempt: 1,
-					retrying: true,
-					switchingCredential: true,
-				}),
-			);
+			expect(warnSpy).not.toHaveBeenCalled();
 			expect(
 				vi
 					.mocked(findManagedProviderKey)
@@ -1482,19 +1418,11 @@ describe("moderation throughput", () => {
 				}),
 			]);
 			expect(errorSpy).not.toHaveBeenCalled();
-			expect(
-				warnSpy.mock.calls
-					.filter(([event]) => event === "gateway_content_filter_error")
-					.map(([, payload]) => {
-						const { attempt, retrying, switchingCredential } =
-							payload as Record<string, unknown>;
-						return { attempt, retrying, switchingCredential };
-					}),
-			).toEqual([
-				{ attempt: 1, retrying: true, switchingCredential: false },
-				{ attempt: 2, retrying: true, switchingCredential: false },
-				{ attempt: 3, retrying: false, switchingCredential: undefined },
-			]);
+			expect(warnSpy).toHaveBeenCalledTimes(1);
+			expect(warnSpy).toHaveBeenCalledWith(
+				"gateway_content_filter_error",
+				expect.objectContaining({ reasons: ["rate_limit"] }),
+			);
 		});
 
 		it("still retries a 5xx from the key it switched to", async () => {
@@ -1574,6 +1502,260 @@ describe("moderation throughput", () => {
 			expect(result.errors).toEqual([
 				expect.objectContaining({ kind: "upstream_4xx", status: 429 }),
 			]);
+		});
+	});
+
+	describe("picture verdict cache", () => {
+		const picture = (bytes: string) => ({
+			role: "user" as const,
+			content: [
+				{
+					type: "image_url" as const,
+					image_url: {
+						url:
+							"data:image/png;base64," + Buffer.from(bytes).toString("base64"),
+					},
+				},
+			],
+		});
+		const keys = () => redisClient.keys("content-filter-image-moderation:*");
+
+		it("shares complete verdicts for an hour and applies the current threshold", async () => {
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async () =>
+					moderationResponse([{ violence: 0.9 }]),
+				);
+			const first = picture("first picture");
+			const fresh = await checkOpenAIContentFilter([first], CONTEXT);
+			await vi.waitFor(async () => expect(await keys()).toHaveLength(1));
+			const [key] = await keys();
+			expect(await redisClient.ttl(key!)).toBeGreaterThan(
+				MODERATION_CACHE_TTL_SECONDS - 5,
+			);
+			expect(await redisClient.ttl(key!)).toBeLessThanOrEqual(
+				MODERATION_CACHE_TTL_SECONDS,
+			);
+			expect(await redisClient.get(key!)).toBe(
+				JSON.stringify({
+					flagged: false,
+					categories: {},
+					category_scores: { violence: 0.9 },
+				}),
+			);
+			expect(fresh.flagged).toBe(true);
+			expect((await checkOpenAIContentFilter([first], CONTEXT)).flagged).toBe(
+				true,
+			);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			vi.stubEnv("LLM_CONTENT_FILTER_OPENAI_SCORE_THRESHOLD", "0.95");
+			try {
+				const hit = await checkOpenAIContentFilter([first], CONTEXT);
+				expect(hit.flagged).toBe(false);
+				expect(hit.results).toEqual(fresh.results);
+				expect(hit.responses[0]?.cached).toBe(true);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			await checkOpenAIContentFilter([picture("another picture")], CONTEXT);
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			await redisClient.pexpireat(key!, Date.now() - 1);
+			await checkOpenAIContentFilter([first], CONTEXT);
+			expect(fetchSpy).toHaveBeenCalledTimes(3);
+		});
+
+		it("remembers a verdict from a retry endpoint without reusing it on the first endpoint", async () => {
+			vi.mocked(hasManagedProviderCredential).mockResolvedValue(true);
+			vi.mocked(findManagedProviderKey).mockImplementation(
+				async (_provider, options) => {
+					const id = options?.excludedKeyIds?.has("key-a") ? "key-b" : "key-a";
+					return {
+						...managedKey(id),
+						config: { baseUrl: "https://" + id + ".example.com" },
+					};
+				},
+			);
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (_input, init) =>
+					bearer(init) === "Bearer token-key-a"
+						? rateLimited({ "retry-after-ms": "30000" })
+						: moderationResponse([{ violence: 0.9 }]),
+				);
+			const first = picture("retry picture");
+			expect((await checkOpenAIContentFilter([first], CONTEXT)).flagged).toBe(
+				true,
+			);
+			await vi.waitFor(async () => expect(await keys()).toHaveLength(1));
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			resetContentFilterCredentialCooldowns();
+			const hit = await checkOpenAIContentFilter([first], CONTEXT);
+			expect(hit.responses[0]?.cached).toBe(true);
+			expect(hit.flagged).toBe(true);
+			expect(fetchSpy).toHaveBeenCalledTimes(3);
+		});
+
+		it("separates models, tenants and endpoints, and never keys mutable URLs", () => {
+			const url = picture("first picture").content[0]!.image_url.url;
+			const key = imageModerationCacheKey("org", "first", "endpoint", url);
+			vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", "test-only");
+			try {
+				expect(imageModerationCacheKey("org", "first", "endpoint", url)).toBe(
+					"content-filter-image-moderation:v1:f5c0ae9be1c894c93054abc013254e5d42b1c17a9c5ffd6d53d21733271084f9",
+				);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+			expect(
+				imageModerationCacheKey("org", "second", "endpoint", url),
+			).not.toBe(key);
+			expect(
+				imageModerationCacheKey("other", "first", "endpoint", url),
+			).not.toBe(key);
+			expect(imageModerationCacheKey("org", "first", "other", url)).not.toBe(
+				key,
+			);
+			expect(
+				imageModerationCacheKey(
+					"org",
+					"first",
+					"endpoint",
+					"https://example.com/p.png?signature=secret",
+				),
+			).toBeUndefined();
+			expect(
+				imageModerationCacheKey("org", "first", "endpoint", url + "!"),
+			).toBeUndefined();
+		});
+
+		it("does not remember partial responses and makes a normal request on Redis failure", async () => {
+			vi.spyOn(logger, "error").mockImplementation(() => {});
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementationOnce(async () => moderationResponse([]))
+				.mockImplementation(async () =>
+					moderationResponse([{ violence: 0.9 }]),
+				);
+			const first = picture("incomplete verdict");
+			await checkOpenAIContentFilter([first], CONTEXT);
+			expect(await keys()).toEqual([]);
+			expect((await checkOpenAIContentFilter([first], CONTEXT)).flagged).toBe(
+				true,
+			);
+			await vi.waitFor(async () => expect(await keys()).toHaveLength(1));
+			const originalMget = redisClient.mget.bind(redisClient);
+			const mget = vi
+				.spyOn(redisClient, "mget")
+				.mockImplementation((...args) =>
+					args.some(
+						(arg: unknown) =>
+							typeof arg === "string" &&
+							arg.startsWith("content-filter-image-moderation:"),
+					)
+						? Promise.reject(new Error("Redis unavailable"))
+						: originalMget(...args),
+				);
+			try {
+				expect((await checkOpenAIContentFilter([first], CONTEXT)).flagged).toBe(
+					true,
+				);
+			} finally {
+				mget.mockRestore();
+			}
+			expect(fetchSpy).toHaveBeenCalledTimes(3);
+		});
+
+		it("fails open after three real HTTP 429s, logs once and counts final outcomes", async () => {
+			let refuse = true;
+			let calls = 0;
+			const upstream = createServer((req, res) => {
+				req.resume();
+				calls++;
+				res.writeHead(refuse ? 429 : 200, {
+					"content-type": "application/json",
+					"retry-after-ms": "5",
+				});
+				res.end(
+					JSON.stringify(
+						refuse
+							? { error: { message: "must not be logged" } }
+							: {
+									results: [
+										{ flagged: false, category_scores: { violence: 0.1 } },
+									],
+								},
+					),
+				);
+			});
+			upstream.listen(0, "127.0.0.1");
+			await once(upstream, "listening");
+			const address = upstream.address();
+			if (!address || typeof address === "string") {
+				throw new Error("Missing mock port");
+			}
+			vi.stubEnv("LLM_OPENAI_BASE_URL", "http://127.0.0.1:" + address.port);
+			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			contentFilterModerationOutcomeTotal.reset();
+			try {
+				const first = picture("429 mock");
+				const failed = await requestLogContext.run({ logged: false }, () =>
+					checkOpenAIContentFilter([first], CONTEXT),
+				);
+				expect(failed.flagged).toBe(false);
+				expect(failed.results).toEqual([]);
+				expect(failed.errors[0]?.status).toBe(429);
+				expect(calls).toBe(3);
+				expect(await keys()).toEqual([]);
+				expect(
+					warn.mock.calls.filter(
+						([event]) => event === "gateway_content_filter_error",
+					),
+				).toEqual([
+					[
+						"gateway_content_filter_error",
+						{
+							provider: "openai",
+							mode: "openai",
+							requestId: CONTEXT.requestId,
+							reasons: ["rate_limit"],
+						},
+					],
+				]);
+				refuse = false;
+				await checkOpenAIContentFilter([first], CONTEXT);
+				await vi.waitFor(async () => expect(await keys()).toHaveLength(1));
+				await checkOpenAIContentFilter([first], CONTEXT);
+				expect(calls).toBe(4);
+				expect(
+					(await contentFilterModerationOutcomeTotal.get()).values,
+				).toEqual([
+					expect.objectContaining({
+						value: 1,
+						labels: {
+							input_type: "image",
+							outcome: "no_verdict",
+							reason: "rate_limit",
+						},
+					}),
+					expect.objectContaining({
+						value: 1,
+						labels: {
+							input_type: "image",
+							outcome: "screened",
+							reason: "none",
+						},
+					}),
+					expect.objectContaining({
+						value: 1,
+						labels: { input_type: "image", outcome: "cached", reason: "none" },
+					}),
+				]);
+			} finally {
+				vi.unstubAllEnvs();
+				upstream.closeAllConnections();
+				await new Promise<void>((resolve) => upstream.close(() => resolve()));
+			}
 		});
 	});
 

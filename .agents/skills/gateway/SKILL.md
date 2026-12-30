@@ -299,13 +299,13 @@ the verdict, and `applyLowTrustImageGate` marks the deciding evaluation blocked
 (`lowTrustImageBlock`). Callers with image inputs pass the `imageRequest` argument.
 
 Every classifier fails open. OpenAI moderation retries a network error or 5xx
-once, and a 429 twice on another key when one exists, logging retried attempts
-at `warn`; a rejected internal-only key is swapped once. Final failures log at `contentFilterErrorLogLevel`: `warn` for a 4xx
-other than 401/403, else `error`. Each moderation call rotates over every
-managed OpenAI key (`rotateEveryCall`), whatever its selection strategy; text
-verdicts are cached per chunk in Redis
-(`apps/gateway/src/chat/tools/moderation-cache.ts`),
-keyed by an org-scoped HMAC, never the text.
+once and a 429 up to twice, preferring another key and honoring its retry delay.
+A rejected internal-only key is swapped once. An incomplete OpenAI check logs
+once per request, with reasons only. `content_filter_moderation_outcome_total`
+counts outcomes per text batch or picture, not per attempt. Text chunks and
+complete inline picture verdicts live in Redis for an hour, keyed by org-scoped
+HMAC. Picture keys include the image bytes, MIME type, model and moderation
+endpoint. Cache hits apply current thresholds; mutable image URLs aren't cached.
 
 The env filter, the deciding check and the shadows of a request share one OpenAI
 call per image and its result (`chat/tools/shared-image-moderation.ts`), each on

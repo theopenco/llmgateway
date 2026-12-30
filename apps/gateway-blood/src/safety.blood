@@ -31,6 +31,7 @@ pub struct Ask {
     pub barred: Vec<gateway.safety_plan.Classifier> = [],
     /// What the operator's own filter made of the request before, and whether the row is marked for that alone.
     pub screened: Option<Screened> = .None,
+    pub failure_scope: Option<str> = .None,
     pub is_tagged: bool = false,
     pub clearance: Clearance = .Free,
     /// What the models of one chain have in common: each of them is judged, and the request is counted once.
@@ -48,6 +49,7 @@ pub enum Clearance {
 
 /// A request for the operator's own filter ([[gateway.safety_env]]), which asks one classifier about all of it.
 pub struct Screening {
+    pub failure_scope: str,
     pub classifier: gateway.safety_plan.Classifier,
     pub messages_json: str,
     pub request_id: str,
@@ -179,6 +181,7 @@ pub fn screen(mut d: gateway.desk.Desk, it: Screening) -> Screened needs { gatew
         origin: Origin { project_id: "", api_key_id: "", endpoint: "", model: "" },
         barred: it.barred.clone(),
         clearance: it.clearance,
+        failure_scope: .Some(it.failure_scope.clone()),
     }
     let round = begin(mut d, ask)
     let screened = Screened { check: check_of(mut d, ask.plan, mut round, 0)? }
@@ -222,7 +225,7 @@ priv fn begin(mut d: gateway.desk.Desk, ask: Ask) -> Round needs { gateway.desk.
         sees_pictures = is_openai_in || gateway.safety_openai.is_available(mut d, ask.organization_id)
         if !sees_pictures { gateway.safety_keys.note_skipped(mut d, .OpenAi, "images", ask.organization_id) }
     }
-    let about = gateway.safety_openai.About { request_id: ask.request_id.clone(), organization_id: ask.organization_id.clone(), trace: ask.trace.clone() }
+    let about = gateway.safety_openai.About { request_id: ask.request_id.clone(), organization_id: ask.organization_id.clone(), trace: ask.trace.clone(), failure_scope: ask.failure_scope.clone() ?? "case:${ask.case.from}:${ask.case.n}" }
     let tasks: Vec<gateway.tasks.Task> = []
     let read_by: Vec<u64> = [0]
     if !has_read(ask, plan.classifier) { tasks.push(.Read(reading_of(plan, about, plan.classifier, doc.root()))) }
@@ -415,25 +418,40 @@ pub fn read(mut d: gateway.desk.Desk, reading: Reading) -> Read needs { gateway.
             done.check.results = text.results.clone()
             done.check.responses = said.responses.clone()
             done.check.errors = said.errors.clone()
+            note_openai(d, reading.about, "text", said, text.scored == text.expected)
             done.check.text = .Some(text)
             done.ends = said.ends.clone()
         },
     }
     done.ended_ns = gateway.desk.now_ns(d)
     done.took_ms = milliseconds(began, done.ended_ns)
-    for error in done.check.errors { note_error(d, reading.about, error) }
-    if done.ends is .Some(error) { note_error(d, reading.about, error) }
+    if !(reading.classifier is .OpenAi) { for error in done.check.errors { note_error(d, reading.about, error) } }
     done
 }
 
 /// What OpenAI has to say about a picture.
 pub fn look(mut d: gateway.desk.Desk, url: str, about: gateway.safety_openai.About, until_ns: u64) -> Seen needs { gateway.desk.Host } fails { gateway.desk.Left } {
     let said = gateway.safety_openai.moderate(mut d, about, .Picture(url.clone()), until_ns)?
-    for error in said.errors { note_error(d, about, error) }
+    note_openai(d, about, "image", said, said.results.len() == 1 && !said.results[0].scored.scores.is_empty())
     Seen { said, ended_ns: gateway.desk.now_ns(d) }
 }
 
 /// `logContentFilterError`. What the classifier was asked and what it has answered stays out of it.
+priv fn note_openai(d: gateway.desk.Desk, about: gateway.safety_openai.About, input_type: str, said: gateway.safety_openai.Said, scored: bool) needs { gateway.desk.Host } {
+    let failure = if said.ends.is_some() { said.ends.clone() } else { said.errors.get_cloned(0) }
+    let complete = scored && failure.is_none()
+    let outcome = if !complete { "no_verdict" } else if said.cached { "cached" } else { "screened" }
+    let reason = if complete { "none" } else if failure is .Some(error) { if error.status == .Some(429) { "rate_limit" } else { error.kind.clone() } } else { "bad_response" }
+    gateway.desk.count(d, .More { name: .ModerationOutcome, values: gateway.metrics.all_of([input_type, outcome, reason]), by: 1.0 })
+    if complete { return }
+    let now_ms = gateway.desk.now_ms(d)
+    let first = d.world.state.cases.with { mut cases => cases.note_openai_failure(about.failure_scope, now_ms) }
+    if !first { return }
+    let warning = failure is .Some(error) && error.kind == "upstream_4xx" && error.status != .Some(401) && error.status != .Some(403)
+    let line = if warning { gateway.journal.warn("gateway_content_filter_error") } else { gateway.journal.error("gateway_content_filter_error") }
+    gateway.desk.tell(d, line.text("provider", "openai").text("mode", "openai").text("requestId", about.request_id).text("reason", reason))
+}
+
 priv fn note_error(d: gateway.desk.Desk, about: gateway.safety_openai.About, error: gateway.safety_verdict.Failed) needs { gateway.desk.Host } {
     let is_theirs = error.kind == "upstream_4xx" && error.status != .Some(401) && error.status != .Some(403)
     let line = if is_theirs { gateway.journal.warn("gateway_content_filter_error") } else { gateway.journal.error("gateway_content_filter_error") }

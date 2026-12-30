@@ -44,6 +44,7 @@ pub fn screen(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -
     }
     if c.media.is_blocked || (r.cfg.is_eu && !(classifier is .Internal)) { return false }
     let job = gateway.safety.Screening {
+        failure_scope: c.log_id.clone(),
         classifier,
         messages_json: c.request.messages_json.clone(),
         request_id: c.request_id.clone(),
@@ -175,6 +176,7 @@ priv fn start(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, m
     let waits = plan.holds()
     let asker: gateway.safety.Asker = if waits { .Flight(gateway.errands.Slip { reactor: r.id, flight: f, gen: r.flights[f].gen }) } else { .Nobody }
     let ask = gateway.safety.Ask {
+        failure_scope: .Some(c.log_id.clone()),
         case: number,
         asker,
         plan,

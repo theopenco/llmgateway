@@ -6,9 +6,11 @@ import {
 	isModerationKeySpreadEnabled,
 	markModerationKeyRateLimited,
 } from "@/lib/moderation-key-spread.js";
+import { requestLogContext } from "@/lib/request-log-context.js";
 import { isCancellationError, isTimeoutError } from "@/lib/timeout-config.js";
 
 import { getProviderHeaders } from "@llmgateway/actions";
+import { contentFilterModerationOutcomeTotal } from "@llmgateway/instrumentation/metrics";
 import { logger } from "@llmgateway/logger";
 import { randomFloatBetween } from "@llmgateway/shared/random";
 
@@ -21,13 +23,15 @@ import {
 } from "./content-filter-credential.js";
 import {
 	classifyContentFilterError,
-	logContentFilterError,
+	contentFilterErrorLogLevel,
 } from "./content-filter-error.js";
 import {
 	moderationCacheKey,
 	readModerationCache,
 	writeModerationCache,
 	type CachedModerationResult,
+	imageModerationCacheKey,
+	isCompleteImageModerationResult,
 } from "./moderation-cache.js";
 import { SharedImageModeration } from "./shared-image-moderation.js";
 
@@ -129,8 +133,6 @@ type OpenAIModerationAttempt =
 	| {
 			success: false;
 			error: ContentFilterModerationError;
-			payload: Record<string, unknown>;
-			thrown?: unknown;
 			upstreamRequestId: string | null;
 			/** From a 429's `retry-after-ms` / `retry-after` headers. */
 			retryAfterMs?: number;
@@ -486,20 +488,29 @@ function logModerationResult(
 
 function logModerationError(
 	context: GatewayContentFilterContext,
-	error: ContentFilterModerationError,
-	payload: Record<string, unknown>,
-	thrown?: unknown,
-	level?: "warn" | "error",
+	errors: ContentFilterModerationError[],
 ) {
-	logContentFilterError(
-		"openai",
-		"openai",
-		context,
-		error,
-		payload,
-		thrown,
-		level,
-	);
+	if (errors.length === 0) {
+		return;
+	}
+	const scope = requestLogContext.getStore();
+	if (scope?.openAIModerationFailureLogged) {
+		return;
+	}
+	if (scope) {
+		scope.openAIModerationFailureLogged = true;
+	}
+	const level = errors.some(
+		(error) => contentFilterErrorLogLevel(error) === "error",
+	)
+		? "error"
+		: "warn";
+	logger[level]("gateway_content_filter_error", {
+		provider: "openai",
+		mode: "openai",
+		requestId: context.requestId,
+		reasons: [...new Set(errors.map(moderationFailureReason))],
+	});
 }
 
 function isRateLimitedModerationError(
@@ -648,7 +659,39 @@ async function runOpenAIContentFilterRequest(
 		context.organizationId,
 		new Set(),
 	);
+	const imageCacheKeys = new Map<string, string | undefined>();
 	for (let attempt = 1; ; attempt++) {
+		if (request.kind === "image" && !imageCacheKeys.has(credential.url)) {
+			const key = imageModerationCacheKey(
+				context.organizationId,
+				OPENAI_MODERATION_MODEL,
+				credential.url,
+				request.input[0].image_url.url,
+			);
+			const cached = key ? await readModerationCache([key], true) : null;
+			const hit = cached?.[0];
+			if (hit) {
+				signal.throwIfAborted();
+				return {
+					success: true,
+					response: {
+						flagged: isOpenAIModerationResultFlagged(hit),
+						model: OPENAI_MODERATION_MODEL,
+						upstreamRequestId: null,
+						results: [hit],
+						responses: [
+							{
+								model: OPENAI_MODERATION_MODEL,
+								cached: true,
+								results: [{ ...hit }],
+							},
+						],
+						errors: [],
+					},
+				};
+			}
+			imageCacheKeys.set(credential.url, cached ? key : undefined);
+		}
 		const result = await attemptOpenAIContentFilterRequest(
 			request,
 			context,
@@ -656,6 +699,16 @@ async function runOpenAIContentFilterRequest(
 			signal,
 		);
 		if (result.success) {
+			const imageKey = imageCacheKeys.get(credential.url);
+			const [verdict] = result.response.results;
+			if (
+				imageKey &&
+				!signal.aborted &&
+				result.response.results.length === 1 &&
+				isCompleteImageModerationResult(verdict)
+			) {
+				writeModerationCache([{ key: imageKey, result: verdict }]);
+			}
 			return result;
 		}
 
@@ -709,22 +762,7 @@ async function runOpenAIContentFilterRequest(
 				});
 			}
 		}
-		const retrying = next !== undefined && delayMs !== null;
-		logModerationError(
-			context,
-			result.error,
-			{
-				...result.payload,
-				attempt,
-				retrying,
-				...(rateLimited && retrying
-					? { switchingCredential: next?.id !== credential.id }
-					: {}),
-			},
-			result.thrown,
-			retrying ? "warn" : undefined,
-		);
-		if (!retryKind || !retrying || !next || delayMs === null) {
+		if (!retryKind || !next || delayMs === null) {
 			return {
 				success: false,
 				response: createFailedOpenAIContentFilterResult(
@@ -837,12 +875,6 @@ async function runCachedTextModeration(
 						inputType: "text",
 						error,
 					});
-					logModerationError(
-						context,
-						moderationError,
-						{ inputType: "text", timeout: true, cacheHits: hitResults.length },
-						error,
-					);
 					return {
 						success: false,
 						response: createFailedOpenAIContentFilterResult(null, [
@@ -916,7 +948,6 @@ async function attemptOpenAIContentFilterRequest(
 	credential: ContentFilterCredential,
 	signal: AbortSignal,
 ): Promise<OpenAIModerationAttempt> {
-	const startTime = Date.now();
 	let upstreamResponse: Response;
 	let upstreamText: string;
 
@@ -956,12 +987,6 @@ async function attemptOpenAIContentFilterRequest(
 				inputType: request.kind,
 				error,
 			}),
-			payload: {
-				durationMs: Date.now() - startTime,
-				inputType: request.kind,
-				timeout: isTimeoutError(error),
-			},
-			thrown: error,
 			upstreamRequestId: null,
 		};
 	}
@@ -996,14 +1021,6 @@ async function attemptOpenAIContentFilterRequest(
 				response: responseJson,
 				badResponse: upstreamResponse.ok,
 			}),
-			payload: {
-				durationMs: Date.now() - startTime,
-				inputType: request.kind,
-				status: upstreamResponse.status,
-				statusText: upstreamResponse.statusText,
-				upstreamRequestId,
-				response: responseJson,
-			},
 			upstreamRequestId,
 			retryAfterMs: parseRetryAfterMs(upstreamResponse.headers),
 		};
@@ -1116,12 +1133,14 @@ export async function checkOpenAIContentFilter(
 					return await imageModeration
 						.moderate(
 							request.input[0].image_url.url,
-							async (callSignal, remainingMs) =>
-								await runOpenAIContentFilterRequest(
-									request,
-									context,
-									callSignal,
-									remainingMs,
+							(callSignal, remainingMs) =>
+								observeModeration("image", 1, callSignal, () =>
+									runOpenAIContentFilterRequest(
+										request,
+										context,
+										callSignal,
+										remainingMs,
+									),
 								),
 							{ signal, deadline },
 						)
@@ -1135,12 +1154,6 @@ export async function checkOpenAIContentFilter(
 								source: "openai",
 								error,
 							});
-							logModerationError(
-								context,
-								moderationError,
-								{ inputType: "image", timeout: true },
-								error,
-							);
 							return {
 								success: false,
 								response: createFailedOpenAIContentFilterResult(null, [
@@ -1149,12 +1162,18 @@ export async function checkOpenAIContentFilter(
 							};
 						});
 				}
-				const result = await runCachedTextModeration(
-					request.input,
-					context,
+				const result = await observeModeration(
+					"text",
+					expectedText,
 					signal,
-					requestSignal,
-					() => deadline - Date.now(),
+					() =>
+						runCachedTextModeration(
+							request.input,
+							context,
+							signal,
+							requestSignal,
+							() => deadline - Date.now(),
+						),
 				);
 				cacheHits = result.cacheHits;
 				cacheMisses = result.cacheMisses;
@@ -1173,6 +1192,22 @@ export async function checkOpenAIContentFilter(
 		const errors = moderationResults.flatMap(
 			(result) => result.response.errors,
 		);
+		const incomplete = moderationResults.flatMap(({ response }, index) => {
+			const request = moderationRequests[index]!;
+			const expected = request.input.length;
+			return response.errors.length === 0 &&
+				(countScoredResults(response.results) !== expected ||
+					(request.kind === "image" && response.results.length !== 1))
+				? [
+						classifyContentFilterError({
+							source: "openai",
+							inputType: request.kind,
+							badResponse: true,
+						}),
+					]
+				: [];
+		});
+		logModerationError(context, [...errors, ...incomplete]);
 		const successfulResults = moderationResults
 			.filter((result) => result.success)
 			.map((result) => result.response);
@@ -1233,15 +1268,7 @@ export async function checkOpenAIContentFilter(
 			source: "openai",
 			error,
 		});
-		logModerationError(
-			context,
-			moderationError,
-			{
-				durationMs: Date.now() - startTime,
-				timeout: isTimeoutError(error),
-			},
-			error,
-		);
+		logModerationError(context, [moderationError]);
 
 		// Out of budget: the check's results are dropped, the text's included.
 		// `textCheck` still tells a text that was scored from one that was not.
@@ -1257,5 +1284,57 @@ export async function checkOpenAIContentFilter(
 					}
 				: {}),
 		};
+	}
+}
+function moderationFailureReason(error: ContentFilterModerationError): string {
+	return error.status === 429 ? "rate_limit" : error.kind;
+}
+function countModerationOutcome(
+	kind: "text" | "image",
+	expected: number,
+	response: OpenAIContentFilterCheckResult,
+) {
+	const failure = response.errors[0];
+	const complete =
+		!failure &&
+		countScoredResults(response.results) === expected &&
+		(kind !== "image" || response.results.length === 1);
+	const cached =
+		complete &&
+		response.responses.length > 0 &&
+		response.responses.every((entry) => entry.cached);
+	contentFilterModerationOutcomeTotal.inc({
+		input_type: kind,
+		outcome: complete ? (cached ? "cached" : "screened") : "no_verdict",
+		reason: complete
+			? "none"
+			: failure
+				? moderationFailureReason(failure)
+				: "bad_response",
+	});
+}
+async function observeModeration<T extends OpenAIContentFilterRequestResult>(
+	kind: "text" | "image",
+	expected: number,
+	signal: AbortSignal,
+	run: () => Promise<T>,
+): Promise<T> {
+	try {
+		const result = await run();
+		countModerationOutcome(kind, expected, result.response);
+		return result;
+	} catch (error) {
+		if (
+			!isCancellationError(error) &&
+			(!signal.aborted || isTimeoutError(signal.reason))
+		) {
+			const failure = classifyContentFilterError({ source: "openai", error });
+			contentFilterModerationOutcomeTotal.inc({
+				input_type: kind,
+				outcome: "no_verdict",
+				reason: moderationFailureReason(failure),
+			});
+		}
+		throw error;
 	}
 }

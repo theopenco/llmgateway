@@ -6,6 +6,7 @@ import {
 
 import { app } from "@/app.js";
 import { resetContentFilterCredentialCooldowns } from "@/chat/tools/content-filter-credential.js";
+import { imageModerationCacheKey } from "@/chat/tools/moderation-cache.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { waitForLogByRequestId } from "@/test-utils/test-helpers.js";
@@ -607,6 +608,28 @@ describe("content filter image calls", () => {
 			);
 		});
 
+		test("a cached flagged image still blocks another request", async () => {
+			await configure(SETUPS[0][1]);
+			const repeat = image("repeat flagged image");
+			images[repeat] = scored(VIOLENT_IMAGE);
+			expect(await finishReason(await chat("image-cache-cold", [repeat]))).toBe(
+				"content_filter",
+			);
+			const key = imageModerationCacheKey(
+				"org-id",
+				"omni-moderation-latest",
+				MODERATION_URL,
+				repeat,
+			);
+			await vi.waitFor(async () =>
+				expect(await redisClient.exists(key!)).toBe(1),
+			);
+			expect(await finishReason(await chat("image-cache-warm", [repeat]))).toBe(
+				"content_filter",
+			);
+			expect(sent()).toEqual([repeat]);
+		});
+
 		test("one flagged image among several still blocks", async () => {
 			images[DOG] = scored(VIOLENT_IMAGE);
 			await configure(SETUPS[0][1]);
@@ -664,11 +687,14 @@ describe("content filter image calls", () => {
 		});
 
 		test("a hang-up cancels the call nobody else waits for", async () => {
-			images[CAT] = hanging;
+			const newImage = image("hang-up with a cold cache");
+			images[newImage] = hanging;
 			await configure({ classifier: "openai", shadowClassifiers: [] });
 			const client = new AbortController();
-			const pending = chat("same-hang-up", [CAT], client.signal);
-			await vi.waitFor(() => expect(imageCalls).toHaveLength(1));
+			const pending = chat("same-hang-up", [newImage], client.signal);
+			await vi.waitFor(() => expect(imageCalls).toHaveLength(1), {
+				timeout: 5_000,
+			});
 			client.abort();
 			await Promise.allSettled([pending]);
 			expect(imageCalls[0].signal?.aborted).toBe(true);

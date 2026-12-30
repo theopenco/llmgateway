@@ -118,9 +118,21 @@ pub struct Cases {
     priv open: Map<Number, Case> = Map.new<Number, Case>(),
     /// Chains of models that went into the statistics, and until when that has to be known.
     priv counted: Map<str, i64> = Map.new<str, i64>(),
+    priv openai_failures: Map<str, i64> = Map.new<str, i64>(),
+    priv next_failure_sweep_ms: i64 = 0,
 }
 
 pub fn Cases.new() -> Cases { Cases {} }
+
+pub fn Cases.note_openai_failure(mut c: Cases, scope: str, now_ms: i64) -> bool {
+    if now_ms >= c.next_failure_sweep_ms {
+        c.openai_failures.retain { _, until => until > now_ms }
+        c.next_failure_sweep_ms = now_ms.saturating_add(30_000)
+    }
+    if (c.openai_failures.lookup_str(scope) ?? 0) > now_ms { return false }
+    c.openai_failures.insert(scope.clone(), now_ms.saturating_add(300_000))
+    true
+}
 
 pub fn Cases.len(c: Cases) -> u64 { c.open.len() }
 

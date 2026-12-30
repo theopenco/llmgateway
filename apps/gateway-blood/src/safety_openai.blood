@@ -20,6 +20,7 @@ pub struct About {
     pub request_id: str,
     pub organization_id: str,
     pub trace: gateway.trace.Trace,
+    pub failure_scope: str,
 }
 
 pub enum Input {
@@ -42,6 +43,7 @@ pub struct Result {
 pub struct Said {
     /// There is a verdict, though maybe not on everything.
     pub is_ok: bool = false,
+    pub cached: bool = false,
     pub results: Vec<Result> = [],
     /// Whole answers, for the log.
     pub responses: Vec<str> = [],
@@ -69,6 +71,7 @@ pub fn moderate(mut d: gateway.desk.Desk, about: About, input: Input, until_ns: 
     let spreads = gateway.svc_keys.is_moderation_key_spread_enabled(mut d)
     let model = d.catalogue.moderation.openai_model.clone()
     let key = key_for(mut d, about, model, spreads, []) catch { gateway.safety_keys.Missing { message } => return ending(gateway.safety_calls.thrown(.OpenAi, .None, false, .None, message)) }
+    let cache_keys: Map<str, Option<str>> = Map.new<str, Option<str>>()
     // Keys that answered 429 and when they may be asked again, and keys of ours that were refused.
     let retry_at: Vec<(str, i64)> = []
     let refused: Vec<str> = []
@@ -76,8 +79,20 @@ pub fn moderate(mut d: gateway.desk.Desk, about: About, input: Input, until_ns: 
     let others_left: u64 = 1
     let attempt: u64 = 1
     loop {
+        if input is .Picture(url) && !cache_keys.contains(key.url) {
+            let name = picture_cache_key(d.cfg.hash_secrets.get_cloned(0) ?? "", about.organization_id, model, key.url, url)
+            let cached: Option<Vec<Option<Result>>> = if name is .Some(found) { read_cache(mut d, [found.clone()], true) } else { .None }
+            if gateway.desk.now_ns(d) >= until_ns { return ending(gateway.safety_calls.timed_out(.OpenAi, .None)) }
+            if cached is .Some(values) && values.get_cloned(0) is .Some(.Some(hit)) { return cached_picture(model, hit) }
+            cache_keys.insert(key.url.clone(), if cached.is_some() { name } else { .None })
+        }
         let (error, wait_ms): (gateway.safety_verdict.Failed, Option<i64>) = match move ask(mut d, about, model, input, key, until_ns)? {
-            .Answered(said) => return said,
+            .Answered(said) => {
+                if cache_keys.get_cloned(key.url) is .Some(.Some(name)) && said.results.len() == 1 && complete_picture(said.results[0].json) {
+                    gateway.desk.later(d, .Redis([["set", name, said.results[0].kept.clone(), "EX", CACHE_SECONDS.clone()]]))
+                }
+                return said
+            },
             .Late => return ending(gateway.safety_calls.timed_out(.OpenAi, .None)),
             .Failed { error, wait_ms } => (error, wait_ms),
         }
@@ -280,8 +295,73 @@ pub fn cache_key(secret: str, organization_id: str, model: str, text: str) -> st
     "$CACHE_PREFIX${std.enc.hex_32(mac.finish())}"
 }
 
+pub fn picture_cache_key(secret: str, organization_id: str, model: str, endpoint: str, url: str) -> Option<str> {
+    let .Some(picture) = gateway.picture.parse_data_url(url) else { return .None }
+    if !picture.is_base64 || !picture.mime.starts_with("image/") || picture.mime.len() <= 6 || !url.starts_with("data:${picture.mime};base64,") { return .None }
+    let mime: [u8] = picture.mime
+    for letter in mime[6..] {
+        if !((letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z') || (letter >= '0' && letter <= '9') || letter == '.' || letter == '-' || letter == '+') { return .None }
+    }
+    let bytes = std.enc.base64_decode_vec(picture.data, .Standard) catch { std.Malformed { .. } => return .None }
+    if bytes.is_empty() || std.enc.base64_str(bytes, .Standard) != picture.data { return .None }
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes))
+    let prefix = "content-filter-image-moderation:v1:"
+    let named = std.bytes.Bytes.new()
+    named.push_str(prefix)
+    named.push_byte('[')
+    let first = true
+    for value in [organization_id.clone(), model.clone(), endpoint.clone(), picture.mime.to_owned(), digest] {
+        if !first { named.push_byte(',') }
+        first = false
+        gateway.js.push_str(mut named, value)
+    }
+    named.push_byte(']')
+    if gateway.halves.has_stand_ins(named) { gateway.halves.unmark(mut named, 0) }
+    let mac = std.crypto.HmacSha256.new(secret)
+    mac.update(named)
+    .Some("$prefix${std.enc.hex_32(mac.finish())}")
+}
+
+priv fn complete_picture(json: str) -> bool {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return false }
+    let item = doc.root()
+    let .Some(flagged) = item.get("flagged") else { return false }
+    let .Some(scores) = item.get("category_scores") else { return false }
+    if !flagged.is_bool() || !scores.is_object() || scores.len() == 0 { return false }
+    let fields = scores.fields()
+    while fields.next(scores) is .Some(field) {
+        if !field.value.is_number() || field.value.as_f64() is .None { return false }
+        if field.value.as_f64() is .Some(number) && !number.is_finite() { return false }
+    }
+    if item.get("categories") is .Some(categories) {
+        if !categories.is_object() { return false }
+        let fields = categories.fields()
+        while fields.next(categories) is .Some(field) { if !field.value.is_bool() { return false } }
+    }
+    if item.get("category_applied_input_types") is .Some(applied) {
+        if !applied.is_object() { return false }
+        let fields = applied.fields()
+        while fields.next(applied) is .Some(field) {
+            if !field.value.is_array() { return false }
+            let kinds = field.value.elems()
+            while kinds.next(field.value) is .Some(kind) { if kind.as_str() != .Some("text") && kind.as_str() != .Some("image") { return false } }
+        }
+    }
+    true
+}
+
+priv fn cached_picture(model: str, hit: Result) -> Said {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    gateway.js.push_str(mut out, model)
+    out.push_str(",\"cached\":true,\"results\":[")
+    out.push_str(hit.json)
+    out.push_str("]}")
+    Said { is_ok: true, cached: true, results: [hit.clone()], responses: [out.into_str_lossy()] }
+}
+
 /// What the cache has for each piece, or nothing when it does not answer in time.
-priv fn read_cache(mut d: gateway.desk.Desk, keys: Vec<str>) -> Option<Vec<Option<Result>>> needs { gateway.desk.Host } {
+priv fn read_cache(mut d: gateway.desk.Desk, keys: Vec<str>, is_image: bool) -> Option<Vec<Option<Result>>> needs { gateway.desk.Host } {
     let command: Vec<str> = ["mget"]
     for key in keys { command.push(key.clone()) }
     let reply = gateway.desk.redis_within(mut d, command, CACHE_PATIENCE_MS) catch { gateway.desk.Unavailable {} => return .None }
@@ -290,16 +370,16 @@ priv fn read_cache(mut d: gateway.desk.Desk, keys: Vec<str>) -> Option<Vec<Optio
     let found: Vec<Option<Result>> = []
     for i in 0..keys.len() {
         let text: Option<str> = if values.get_view(i) is .Some(value) { value.text() } else { .None }
-        found.push(if text is .Some(json) { kept_result(json) } else { .None })
+        found.push(if text is .Some(json) && (!is_image || complete_picture(json)) { kept_result(json, is_image) } else { .None })
     }
     .Some(found)
 }
 
-priv fn kept_result(json: str) -> Option<Result> {
+priv fn kept_result(json: str, is_image: bool) -> Option<Result> {
     let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return .None }
     if !doc.root().is_object() { return .None }
     let scores = doc.root().get("category_scores")?
-    if scores.is_object() { .Some(result_of(doc.root(), false)) } else { .None }
+    if scores.is_object() { .Some(result_of(doc.root(), is_image)) } else { .None }
 }
 
 /// `runCachedTextModeration`: only the pieces the cache does not know go out, in one call.
@@ -308,7 +388,7 @@ pub fn read_text(mut d: gateway.desk.Desk, about: About, pieces: Vec<str>, until
     let secret: str = d.cfg.hash_secrets.get_cloned(0) ?? ""
     let keys: Vec<str> = []
     for piece in pieces { keys.push(cache_key(secret, about.organization_id, model, piece)) }
-    let cached = read_cache(mut d, keys)
+    let cached = read_cache(mut d, keys, false)
     let known: Vec<Option<Result>> = cached.clone() ?? Vec.filled<Option<Result>>(pieces.len(), .None)
     let missing: Vec<u64> = []
     for i in 0..pieces.len() { if known[i] is .None { missing.push(i) } }
@@ -335,7 +415,7 @@ pub fn read_text(mut d: gateway.desk.Desk, about: About, pieces: Vec<str>, until
         if !has_hits || said.ends is .Some(_) { return said }
         fresh = .Some(said)
     }
-    let whole = Said { is_ok: true }
+    let whole = Said { is_ok: true, cached: missing.is_empty() }
     let hits = std.bytes.Bytes.new()
     hits.push_str("{\"model\":")
     gateway.js.push_str(mut hits, model)

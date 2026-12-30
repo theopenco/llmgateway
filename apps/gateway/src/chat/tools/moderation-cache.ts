@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHmac, createHash } from "node:crypto";
 
 import { redisClient } from "@llmgateway/cache";
 import { contentFilterModerationCacheTotal } from "@llmgateway/instrumentation/metrics";
@@ -101,6 +101,7 @@ async function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
  */
 export async function readModerationCache(
 	keys: string[],
+	isImage = false,
 ): Promise<(CachedModerationResult | undefined)[] | null> {
 	if (keys.length === 0) {
 		return [];
@@ -123,6 +124,10 @@ export async function readModerationCache(
 			}
 			try {
 				const parsed = parseCachedResult(value);
+				if (isImage && !isCompleteImageModerationResult(parsed)) {
+					corrupt++;
+					return undefined;
+				}
 				corrupt += parsed ? 0 : 1;
 				return parsed;
 			} catch {
@@ -134,6 +139,9 @@ export async function readModerationCache(
 			logger.warn("Ignoring unreadable moderation cache entries", { corrupt });
 		}
 		const hits = results.filter((result) => result !== undefined).length;
+		if (isImage) {
+			return results;
+		}
 		contentFilterModerationCacheTotal.inc({ result: "hit" }, hits);
 		contentFilterModerationCacheTotal.inc(
 			{ result: "miss" },
@@ -141,6 +149,9 @@ export async function readModerationCache(
 		);
 		return results;
 	} catch (error) {
+		if (isImage) {
+			return null;
+		}
 		contentFilterModerationCacheTotal.inc({ result: "error" }, keys.length);
 		logger.warn("Moderation cache unavailable; moderating every chunk", {
 			error,
@@ -179,4 +190,62 @@ export function writeModerationCache(
 		.catch((error: unknown) => {
 			logger.warn("Failed to write moderation cache", { error });
 		});
+}
+export function imageModerationCacheKey(
+	organizationId: string,
+	model: string,
+	endpoint: string,
+	url: string,
+): string | undefined {
+	const header = /^data:(image\/[a-zA-Z0-9.+-]+);base64,/.exec(url);
+	if (!header) {
+		return undefined;
+	}
+	const encoded = url.slice(header[0].length);
+	const bytes = Buffer.from(encoded, "base64");
+	if (!bytes.length || bytes.toString("base64") !== encoded) {
+		return undefined;
+	}
+	const prefix = "content-filter-image-moderation:v1:";
+	const digest = createHmac("sha256", getApiKeyHashSecret())
+		.update(prefix)
+		.update(
+			JSON.stringify([
+				organizationId,
+				model,
+				endpoint,
+				header[1],
+				createHash("sha256").update(bytes).digest("hex"),
+			]),
+		)
+		.digest("hex");
+	return prefix + digest;
+}
+export function isCompleteImageModerationResult(
+	result: unknown,
+): result is CachedModerationResult {
+	if (
+		!isRecord(result) ||
+		typeof result.flagged !== "boolean" ||
+		!isRecord(result.category_scores)
+	) {
+		return false;
+	}
+	const scores = Object.values(result.category_scores);
+	return (
+		scores.length > 0 &&
+		scores.every(Number.isFinite) &&
+		(result.categories === undefined ||
+			(isRecord(result.categories) &&
+				Object.values(result.categories).every(
+					(value) => typeof value === "boolean",
+				))) &&
+		(result.category_applied_input_types === undefined ||
+			(isRecord(result.category_applied_input_types) &&
+				Object.values(result.category_applied_input_types).every(
+					(value) =>
+						Array.isArray(value) &&
+						value.every((kind: unknown) => kind === "text" || kind === "image"),
+				)))
+	);
 }
