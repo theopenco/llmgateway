@@ -79,9 +79,9 @@ curl -s https://api.llmgateway.io/v1/images/edits \
   -d '{
     "model": "qwen-image-3.5",
     "images": [
-      { "image_url": "https://example.com/person.png" },
-      { "image_url": "https://example.com/bottle.png" },
-      { "image_url": "https://example.com/terrace.png" }
+      { "image_url": "https://llmgateway.io/blog/qwen-image-3-5/ref-person.webp" },
+      { "image_url": "https://llmgateway.io/blog/qwen-image-3-5/ref-product.webp" },
+      { "image_url": "https://llmgateway.io/blog/qwen-image-3-5/ref-place.webp" }
     ],
     "prompt": "The woman from image 1 sits on the terrace from image 3 and holds the bottle from image 2.",
     "size": "1536x1024"
