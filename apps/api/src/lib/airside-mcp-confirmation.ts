@@ -8,7 +8,6 @@ const MAX_CONFIRMATION_AGE_MS = 5 * 60 * 1000;
 
 export const confirmationInput = z
 	.string()
-	.max(80)
 	.regex(/^\d{13}\.[a-f0-9]{64}$/)
 	.optional()
 	.describe(
@@ -22,15 +21,9 @@ export function confirmationFor(
 ) {
 	const now = Date.now();
 	function sign(issuedAt: number) {
+		const payload = ["airside-mcp-confirmation-v1", bearer, issuedAt, proposal];
 		const signature = createHmac("sha256", getAuthSecret())
-			.update(
-				JSON.stringify([
-					"airside-mcp-confirmation-v1",
-					bearer,
-					issuedAt,
-					proposal,
-				]),
-			)
+			.update(JSON.stringify(payload))
 			.digest("hex");
 		return `${issuedAt}.${signature}`;
 	}
@@ -38,7 +31,7 @@ export function confirmationFor(
 		const issuedAt = Number(supplied.split(".", 1)[0]);
 		const age = now - issuedAt;
 		if (
-			age >= 0 &&
+			age >= -5_000 &&
 			age < MAX_CONFIRMATION_AGE_MS &&
 			timingSafeEqual(Buffer.from(supplied), Buffer.from(sign(issuedAt)))
 		) {

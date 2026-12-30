@@ -241,7 +241,6 @@ const carrierText = new Set([
 	"decidedBy",
 	"requestedApiKey",
 	"decidedApiKey",
-	"profile",
 	"externalId",
 	"family",
 ]);
@@ -253,9 +252,6 @@ const withheld = new Set([
 	"optionalWarnings",
 	"summary",
 	"error",
-	"responseText",
-	"statusText",
-	"cause",
 ]);
 const historyValues = new Set([
 	"status",
@@ -307,8 +303,16 @@ const identifiers = new Set([
 	"listingId",
 	"modelId",
 	"providerId",
+	"providerIds",
 	"region",
 ]);
+const proposed = jsonBodyOf("airside_models_preflights_create").properties
+	?.proposed;
+const capabilityNames = new Set(
+	proposed && "properties" in proposed
+		? Object.keys(proposed.properties ?? {})
+		: [],
+);
 const httpPhrases = new Set(Object.values(STATUS_CODES));
 
 function structuredText(field: string, value: string, shape: unknown) {
@@ -324,7 +328,8 @@ function structuredText(field: string, value: string, shape: unknown) {
 			/^\d{4}-\d{2}-\d{2}(T[\d:.]+Z)?$/.test(value)) ||
 		(/Amount$|PerMillion$|^perRequest$/.test(field) &&
 			/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(value)) ||
-		(field === "statusPhrase" && httpPhrases.has(value)),
+		(field === "statusPhrase" && httpPhrases.has(value)) ||
+		(field === "demotedCapabilities" && capabilityNames.has(value)),
 	);
 }
 
@@ -405,13 +410,7 @@ function project(
 					[field, quoted("approval_record", scrubValues(safe, authorization))],
 				];
 			}
-			const clean = project(original, fieldShape, authorization, field);
-			return [
-				[
-					field,
-					field === "profile" && clean ? quoted("carrier", clean) : clean,
-				],
-			];
+			return [[field, project(original, fieldShape, authorization, field)]];
 		}),
 	);
 }

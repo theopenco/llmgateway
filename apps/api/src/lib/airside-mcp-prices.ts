@@ -37,15 +37,7 @@ export function priceImpact(currentPrices: unknown, proposedPrices: unknown) {
 		const before = current?.regions?.find((entry) => entry.region === region);
 		const after = proposed.regions?.find((entry) => entry.region === region);
 		if (before && !after) {
-			removedRegions.push({
-				region,
-				...Object.fromEntries(
-					fields.map((field) => [
-						field,
-						before[field] ?? current?.[field] ?? null,
-					]),
-				),
-			});
+			removedRegions.push({ region, ...effectiveRegion(current, before) });
 		}
 		for (const field of fields) {
 			const old = before?.[field] ?? current?.[field] ?? null;
@@ -60,5 +52,20 @@ export function priceImpact(currentPrices: unknown, proposedPrices: unknown) {
 			}
 		}
 	}
-	return { removedRegions, changes };
+	return { currentPricing: current ?? null, removedRegions, changes };
+}
+
+type Schedule = z.infer<typeof schedule>;
+const effectiveRegion = (
+	current: Schedule | null | undefined,
+	region: z.infer<typeof comparablePrice>,
+) =>
+	Object.fromEntries(
+		fields.map((field) => [field, region[field] ?? current?.[field] ?? null]),
+	);
+
+export function regionPricing(prices: unknown, region: string) {
+	const current = schedule.nullish().parse(prices);
+	const entry = current?.regions?.find((row) => row.region === region);
+	return entry ? effectiveRegion(current, entry) : null;
 }
