@@ -24,6 +24,7 @@ async function prepare(
 	provider: Parameters<typeof prepareRequestBody>[0],
 	model: string,
 	requested: Record<string, unknown> = schema,
+	strict?: boolean,
 ) {
 	return (await prepareRequestBody(
 		provider,
@@ -39,7 +40,7 @@ async function prepare(
 		undefined, // presence_penalty
 		{
 			type: "json_schema",
-			json_schema: { name: "rating", schema: requested },
+			json_schema: { name: "rating", schema: requested, strict },
 		},
 	)) as any;
 }
@@ -136,5 +137,58 @@ describe("prepareRequestBody - schema keywords the provider refuses", () => {
 	test("sends the schema unchanged to a provider that takes it", async () => {
 		const body = await prepare("deepinfra", "qwen4-35b-a3b");
 		expect(body.response_format.json_schema.schema).toEqual(schema);
+	});
+});
+
+describe("Bedrock Messages dictionary output", () => {
+	const requested = {
+		type: "object",
+		properties: {
+			results: {
+				type: "object",
+				additionalProperties: {
+					type: "object",
+					properties: {
+						params: {
+							type: "object",
+							additionalProperties: { type: "string" },
+						},
+					},
+					additionalProperties: false,
+				},
+			},
+		},
+		additionalProperties: false,
+	};
+	test("preserves dynamic keys as guidance for non-strict Sonnet schemas", async () => {
+		const body = await prepare(
+			"aws-bedrock",
+			"claude-sonnet-5-5",
+			requested,
+			false,
+		);
+		expect(body.output_config?.format).toBeUndefined();
+		expect(body.messages.at(-1)).toEqual({
+			role: "user",
+			content: expect.stringContaining(JSON.stringify(requested)),
+		});
+	});
+	test("does not silently downgrade strict schemas", async () => {
+		const body = await prepare(
+			"aws-bedrock",
+			"claude-sonnet-5-5",
+			requested,
+			true,
+		);
+		expect(body.output_config.format.schema).toEqual(requested);
+	});
+	test("keeps native structured output for fixed properties", async () => {
+		const body = await prepare(
+			"aws-bedrock",
+			"claude-sonnet-5-5",
+			schema,
+			false,
+		);
+		expect(body.output_config.format.type).toBe("json_schema");
 	});
 });
