@@ -158,10 +158,10 @@ Portkey is an AI gateway aimed at enterprises: deep request tracing, guardrails,
 **Weaknesses:**
 
 - Full platform still requires their cloud for log storage and compliance features
-- Usage-based pricing (from $49/month plus per-log fees) adds up at volume
+- No public price since it became part of Prisma AIRS
 - Now part of a large security vendor — a plus for some buyers, a lock-in concern for others
 
-**Pricing:** Free tier; Production from $49/month plus $9 per 100k logs; enterprise by quote.
+**Pricing:** By quote. The public pricing page was gone on December 30, 2026.
 
 **Best for:** Enterprises that want governance and observability first and are comfortable inside a large vendor's security portfolio.
 
