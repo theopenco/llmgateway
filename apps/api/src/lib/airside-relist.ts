@@ -5,6 +5,12 @@ import { and, desc, eq, ne, tables } from "@llmgateway/db";
 import { getVirtualModelTarget } from "@llmgateway/models";
 
 import {
+	finishApproval,
+	relistHistory,
+	preserveListingHistory,
+	settleApprovalHistory,
+} from "./airside-approval-records.js";
+import {
 	assertActivationKind,
 	assertListingKind,
 } from "./airside-decisions.js";
@@ -124,7 +130,7 @@ export async function relistAirsideListing(
 ): Promise<DraftModelRow> {
 	// Re-checked under the row lock: the carrier may have withdrawn the
 	// request since the caller read it.
-	const { fare } = await lockRelistableListing(
+	const { locked, fare } = await lockRelistableListing(
 		tx,
 		model,
 		async (locked) => {
@@ -136,6 +142,8 @@ export async function relistAirsideListing(
 		},
 		{ activate: true },
 	);
+	const { subject, prior } = relistHistory(locked);
+	await settleApprovalHistory(tx, subject);
 	try {
 		const [relisted] = await tx
 			.update(tables.providerDraftModel)
@@ -151,6 +159,13 @@ export async function relistAirsideListing(
 			})
 			.where(eq(tables.providerDraftModel.id, model.id))
 			.returning();
+		await preserveListingHistory(tx, locked, "delisting");
+		await finishApproval(
+			tx,
+			subject,
+			{ status: "approved", decidedAt: new Date(), decisionMode: "manual" },
+			prior,
+		);
 		await materializeAirsideModel(relisted, fare, tx);
 		return relisted;
 	} catch (err) {

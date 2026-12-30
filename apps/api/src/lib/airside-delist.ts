@@ -1,5 +1,13 @@
+import { HTTPException } from "hono/http-exception";
+
 import { dematerializeAirsideModel } from "@llmgateway/actions";
 import { and, eq, tables } from "@llmgateway/db";
+
+import {
+	recordApproval,
+	platformActor,
+	settleApprovalHistory,
+} from "./airside-approval-records.js";
 
 import type { CatalogueTransaction } from "@llmgateway/actions";
 
@@ -10,21 +18,65 @@ import type { CatalogueTransaction } from "@llmgateway/actions";
  */
 export async function delistAirsideListing(
 	tx: CatalogueTransaction,
-	model: { id: string; providerId: string; modelName: string },
+	model: {
+		id: string;
+		providerCompanyId: string;
+		providerId: string;
+		modelName: string;
+	},
 	reason: "removed" | "admin",
 	reviewedBy: string | null = null,
 ): Promise<void> {
 	const reviewNote =
 		reason === "admin" ? "Model delisted by LLM Gateway" : "Model delisted";
+	const listing = tables.providerDraftModel;
+	const [current] = await tx
+		.select({ status: listing.status })
+		.from(listing)
+		.where(eq(listing.id, model.id))
+		.for("update")
+		.$withCache(false);
+	if (reason === "removed" && current?.status === "delisted") {
+		return;
+	}
+	if (current?.status !== "active") {
+		throw new HTTPException(409, {
+			message: "Only listings in service can be delisted.",
+		});
+	}
+	await settleApprovalHistory(tx, {
+		providerCompanyId: model.providerCompanyId,
+		type: "relisting",
+		subjectId: model.id,
+	});
+	const now = new Date();
 	await tx
-		.update(tables.providerDraftModel)
+		.update(listing)
 		.set({
 			status: "delisted",
-			delistedAt: new Date(),
+			delistedAt: now,
 			delistReason: reason,
 			pausedAt: null,
 		})
-		.where(eq(tables.providerDraftModel.id, model.id));
+		.where(eq(listing.id, model.id));
+	const staff = reason === "admin" || (await platformActor(tx, reviewedBy));
+	const carrierWithdrawal =
+		reason === "removed" ? { userId: reviewedBy, platform: staff } : null;
+	await recordApproval(tx, {
+		providerCompanyId: model.providerCompanyId,
+		providerId: model.providerId,
+		modelName: model.modelName,
+		subjectId: model.id,
+		type: "delisting",
+		status: "approved",
+		requestedByPlatform: staff,
+		requestedBy: reason === "removed" ? reviewedBy : null,
+		requestedAt: reason === "removed" ? now : null,
+		decidedAt: now,
+		decisionMode: reason === "admin" ? "manual" : "automatic",
+		oldValue: { status: "active" },
+		newValue: { status: "delisted" },
+	});
 	// A delisted model's pending filing would otherwise linger in the admin
 	// queue and approve as a silent no-op.
 	await tx
@@ -33,7 +85,8 @@ export async function delistAirsideListing(
 			status: "rejected",
 			reviewedBy,
 			reviewNote,
-			reviewedAt: new Date(),
+			reviewedAt: now,
+			carrierWithdrawal,
 		})
 		.where(
 			and(
@@ -55,10 +108,15 @@ export async function delistAirsideListing(
 			status: "rejected",
 			reviewedBy,
 			reviewNote,
-			reviewedAt: new Date(),
+			reviewedAt: now,
+			carrierWithdrawal,
 		})
 		.where(
 			and(
+				eq(
+					tables.providerRoutingFiling.providerCompanyId,
+					model.providerCompanyId,
+				),
 				eq(tables.providerRoutingFiling.providerId, model.providerId),
 				eq(tables.providerRoutingFiling.modelId, model.modelName),
 				eq(tables.providerRoutingFiling.status, "pending"),

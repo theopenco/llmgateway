@@ -11,6 +11,7 @@ import {
 import { and, cdb, db, eq, isNull, shortid, tables } from "@llmgateway/db";
 import { maskToken } from "@llmgateway/shared/mask-token";
 
+import { finishApproval, recordApproval } from "./airside-approval-records.js";
 import { PROVIDER_KEY_VARIANTS } from "./internal-check-coverage.js";
 
 import type { ProviderModelVerificationTarget } from "@llmgateway/db";
@@ -32,6 +33,7 @@ export async function fileProviderKey(
 	tx: CacheTransaction,
 	claim: ProviderClaimRow,
 	apiKey: string,
+	requestedBy: string,
 	storedKey?: typeof tables.providerKey.$inferSelect,
 ) {
 	const key = storedKey ?? (await storeCarrierProviderKey(tx, claim, apiKey));
@@ -57,11 +59,26 @@ export async function fileProviderKey(
 		});
 	}
 	if (claim.pendingProviderKeyId) {
+		await finishProviderKeyApproval(
+			tx,
+			claim,
+			claim.pendingProviderKeyId,
+			"withdrawn",
+			requestedBy,
+		);
 		await tx
 			.update(tables.providerKey)
 			.set({ status: "deleted" })
 			.where(eq(tables.providerKey.id, claim.pendingProviderKeyId));
 	}
+	const { subject, values } = providerKeyHistory(claim, id);
+	await recordApproval(tx, {
+		...subject,
+		...values,
+		status: "pending",
+		requestedAt: new Date(),
+		requestedBy,
+	});
 	return {
 		masked: key.tokenMasked ?? "",
 		submittedAt: key.createdAt.toISOString(),
@@ -75,6 +92,8 @@ export async function fileProviderKey(
 export async function discardPendingProviderKey(
 	claim: ProviderClaimRow,
 	keyId: string,
+	status: "rejected" | "withdrawn" = "withdrawn",
+	withdrawnBy?: string,
 ): Promise<void> {
 	// A carrier's first key is reviewed with its first model; dropping it
 	// would let that model go live with nothing to serve it.
@@ -101,6 +120,7 @@ export async function discardPendingProviderKey(
 				message: "The provider key changed in the meantime — reload.",
 			});
 		}
+		await finishProviderKeyApproval(tx, claim, keyId, status, withdrawnBy);
 		await tx
 			.update(tables.providerKey)
 			.set({ status: "deleted" })
@@ -270,9 +290,52 @@ async function storeCarrierProviderKey(
 		.returning();
 	return key;
 }
+
+function providerKeyHistory(claim: ProviderClaimRow, keyId: string) {
+	return {
+		subject: {
+			providerCompanyId: claim.providerCompanyId,
+			providerId: claim.providerId,
+			subjectId: keyId,
+			type: "provider_key" as const,
+		},
+		values: {
+			oldValue: { key: claim.providerKeyId ? "Configured" : "Not configured" },
+			newValue: { key: "New credential" },
+		},
+	};
+}
+
+export async function finishProviderKeyApproval(
+	tx: CacheTransaction,
+	claim: ProviderClaimRow,
+	keyId: string,
+	status: "approved" | "rejected" | "withdrawn",
+	withdrawnBy?: string,
+) {
+	const [key] = await tx
+		.select({ createdAt: tables.providerKey.createdAt })
+		.from(tables.providerKey)
+		.where(eq(tables.providerKey.id, keyId))
+		.$withCache(false);
+	const { subject, values } = providerKeyHistory(claim, keyId);
+	await finishApproval(
+		tx,
+		subject,
+		{
+			status,
+			decidedAt: new Date(),
+			withdrawnBy,
+			decisionMode: status === "withdrawn" ? "withdrawn" : "manual",
+		},
+		{ ...values, requestedAt: key?.createdAt },
+	);
+}
+
 export async function fileVerifiedProviderKey(
 	claim: ProviderClaimRow,
 	apiKey: string,
+	requestedBy: string,
 	target: ProviderModelVerificationTarget,
 	incomingHeaders: HeadersInit,
 ) {
@@ -288,7 +351,7 @@ export async function fileVerifiedProviderKey(
 			key.id,
 		);
 		return await cdb.transaction(
-			async (tx) => await fileProviderKey(tx, claim, apiKey, key),
+			async (tx) => await fileProviderKey(tx, claim, apiKey, requestedBy, key),
 		);
 	} catch (error) {
 		await cdb

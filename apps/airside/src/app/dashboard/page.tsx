@@ -25,6 +25,7 @@ import {
 	CardTitle,
 } from "@/components/ui/card";
 import { useUser } from "@/hooks/useUser";
+import { APPROVAL_TYPES } from "@/lib/approval-history-labels";
 import { useApi } from "@/lib/fetch-client";
 import { formatCompact, formatUsd } from "@/lib/format";
 
@@ -110,27 +111,12 @@ export default function OperationsPage() {
 	}
 
 	const stats = statsQuery.data;
-	const pendingFilings = [
-		...(filingsQuery.data?.filings ?? []).map((filing) => ({
-			id: filing.id,
-			name: filing.modelName,
-			createdAt: filing.createdAt,
-			label:
-				filing.kind === "initial"
-					? "New listing"
-					: filing.kind === "metadata"
-						? "Metadata change"
-						: "Fare change",
-		})),
-		...(filingsQuery.data?.routingFilings ?? []).map((filing) => ({
-			id: filing.id,
-			name: filing.modelId ?? `${filing.providerId} · all models`,
-			createdAt: filing.createdAt,
-			label: "Routing fare change",
-		})),
-	].sort(
-		(a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-	);
+	const pendingFilings = (filingsQuery.data?.items ?? []).map((filing) => ({
+		id: filing.id,
+		name: filing.modelName ?? filing.providerId ?? "Company",
+		createdAt: filing.requestedAt,
+		label: APPROVAL_TYPES[filing.type],
+	}));
 
 	return (
 		<div className="space-y-6" data-testid="operations-page">
@@ -297,7 +283,13 @@ export default function OperationsPage() {
 										<div className="min-w-0">
 											<span className="font-mono text-sm">{filing.name}</span>
 											<p className="text-muted-foreground text-xs">
-												filed <RelativeDate date={filing.createdAt} />
+												{filing.createdAt ? (
+													<>
+														filed <RelativeDate date={filing.createdAt} />
+													</>
+												) : (
+													"Date not recorded"
+												)}
 											</p>
 										</div>
 										<Badge variant="pending">{filing.label}</Badge>

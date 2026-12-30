@@ -1,0 +1,811 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "b8e35645-1622-4157-8202-3c4351d8f8aa",
+  "prevIds": [
+    "0fcf9faa-4d15-4939-8b08-864a7cc0d33f"
+  ],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "provider_approval_history"
+      ],
+      "writes": [
+        "s|tbl|public.provider_approval_history",
+        "n|tbl|public.provider_approval_history",
+        "e|tbl|public.provider_approval_history",
+        "n|rel|public.provider_approval_history",
+        "n|type|public.provider_approval_history",
+        "n|rel|public.provider_approval_history_pkey"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_claim",
+        "requested_by_platform"
+      ],
+      "writes": [
+        "s|col|public.provider_claim.requested_by_platform",
+        "n|col|public.provider_claim.requested_by_platform",
+        "e|col|public.provider_claim.requested_by_platform"
+      ],
+      "reads": [
+        "n|tbl|public.provider_claim",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_price_filing",
+        "history_old_value"
+      ],
+      "writes": [
+        "s|col|public.provider_price_filing.history_old_value",
+        "n|col|public.provider_price_filing.history_old_value",
+        "e|col|public.provider_price_filing.history_old_value"
+      ],
+      "reads": [
+        "n|tbl|public.provider_price_filing",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_price_filing",
+        "requested_by_platform"
+      ],
+      "writes": [
+        "s|col|public.provider_price_filing.requested_by_platform",
+        "n|col|public.provider_price_filing.requested_by_platform",
+        "e|col|public.provider_price_filing.requested_by_platform"
+      ],
+      "reads": [
+        "n|tbl|public.provider_price_filing",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_price_filing",
+        "from_models_endpoint"
+      ],
+      "writes": [
+        "s|col|public.provider_price_filing.from_models_endpoint",
+        "n|col|public.provider_price_filing.from_models_endpoint",
+        "e|col|public.provider_price_filing.from_models_endpoint"
+      ],
+      "reads": [
+        "n|tbl|public.provider_price_filing",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_price_filing",
+        "carrier_withdrawal"
+      ],
+      "writes": [
+        "s|col|public.provider_price_filing.carrier_withdrawal",
+        "n|col|public.provider_price_filing.carrier_withdrawal",
+        "e|col|public.provider_price_filing.carrier_withdrawal"
+      ],
+      "reads": [
+        "n|tbl|public.provider_price_filing",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_routing_filing",
+        "previous_margin_percent"
+      ],
+      "writes": [
+        "s|col|public.provider_routing_filing.previous_margin_percent",
+        "n|col|public.provider_routing_filing.previous_margin_percent",
+        "e|col|public.provider_routing_filing.previous_margin_percent"
+      ],
+      "reads": [
+        "n|tbl|public.provider_routing_filing",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_routing_filing",
+        "previous_discount_percent"
+      ],
+      "writes": [
+        "s|col|public.provider_routing_filing.previous_discount_percent",
+        "n|col|public.provider_routing_filing.previous_discount_percent",
+        "e|col|public.provider_routing_filing.previous_discount_percent"
+      ],
+      "reads": [
+        "n|tbl|public.provider_routing_filing",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_routing_filing",
+        "requested_by_platform"
+      ],
+      "writes": [
+        "s|col|public.provider_routing_filing.requested_by_platform",
+        "n|col|public.provider_routing_filing.requested_by_platform",
+        "e|col|public.provider_routing_filing.requested_by_platform"
+      ],
+      "reads": [
+        "n|tbl|public.provider_routing_filing",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_routing_filing",
+        "carrier_withdrawal"
+      ],
+      "writes": [
+        "s|col|public.provider_routing_filing.carrier_withdrawal",
+        "n|col|public.provider_routing_filing.carrier_withdrawal",
+        "e|col|public.provider_routing_filing.carrier_withdrawal"
+      ],
+      "reads": [
+        "n|tbl|public.provider_routing_filing",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "provider_approval_history",
+        "provider_approval_history_company_idx"
+      ],
+      "writes": [
+        "s|idx|public.provider_approval_history_company_idx",
+        "n|idx|public.provider_approval_history_company_idx",
+        "e|idx|public.provider_approval_history_company_idx",
+        "n|rel|public.provider_approval_history_company_idx"
+      ],
+      "reads": [
+        "n|tbl|public.provider_approval_history",
+        "n|sch|public",
+        "n|col|public.provider_approval_history.provider_company_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "provider_approval_history",
+        "provider_approval_history_pending_subject_uidx"
+      ],
+      "writes": [
+        "s|idx|public.provider_approval_history_pending_subject_uidx",
+        "n|idx|public.provider_approval_history_pending_subject_uidx",
+        "e|idx|public.provider_approval_history_pending_subject_uidx",
+        "n|rel|public.provider_approval_history_pending_subject_uidx"
+      ],
+      "reads": [
+        "n|tbl|public.provider_approval_history",
+        "n|sch|public",
+        "n|col|public.provider_approval_history.provider_company_id",
+        "n|col|public.provider_approval_history.type",
+        "n|col|public.provider_approval_history.subject_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "provider_approval_history"
+      ],
+      "writes": [
+        "s|fk|public.provider_approval_history.provider_approval_history_19GlBFDf0SiO_fkey",
+        "n|fk|public.provider_approval_history.provider_approval_history_19GlBFDf0SiO_fkey",
+        "e|fk|public.provider_approval_history.provider_approval_history_19GlBFDf0SiO_fkey",
+        "n|con|public.provider_approval_history.provider_approval_history_19GlBFDf0SiO_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.provider_approval_history",
+        "n|sch|public",
+        "n|tbl|public.provider_company",
+        "n|sch|public",
+        "n|col|public.provider_approval_history.provider_company_id",
+        "n|col|public.provider_company.id",
+        "e|uniqueness|public.provider_company.id"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "provider_approval_history",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "created_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "provider_company_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "provider_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "model_name",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "subject_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "type",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "status",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "requested_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "requested_by",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "requested_by_platform",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "false",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "decided_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "withdrawn_by",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "withdrawn_by_platform",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "false",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "decision_mode",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "old_value",
+        "type": "jsonb",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "new_value",
+        "type": "jsonb",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "note",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "request_note",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_claim",
+        "name": "requested_by_platform",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_price_filing",
+        "name": "history_old_value",
+        "type": "jsonb",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_price_filing",
+        "name": "requested_by_platform",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_price_filing",
+        "name": "from_models_endpoint",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_price_filing",
+        "name": "carrier_withdrawal",
+        "type": "jsonb",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_routing_filing",
+        "name": "previous_margin_percent",
+        "type": "numeric",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_routing_filing",
+        "name": "previous_discount_percent",
+        "type": "numeric",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_routing_filing",
+        "name": "requested_by_platform",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_routing_filing",
+        "name": "carrier_withdrawal",
+        "type": "jsonb",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "provider_approval_history_company_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "provider_company_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "provider_approval_history_pending_subject_uidx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "provider_company_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "type",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "subject_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": "status = 'pending'",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "provider_approval_history_19GlBFDf0SiO_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "provider_company_id"
+        ],
+        "schemaTo": "public",
+        "tableTo": "provider_company",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_approval_history",
+        "name": "provider_approval_history_pkey",
+        "columns": [
+          "id"
+        ],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    }
+  ]
+}

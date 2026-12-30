@@ -7139,6 +7139,7 @@ export const providerClaim = snakeCase.table(
 		hipaa: boolean(),
 		profileUpdatedAt: timestamp(),
 		claimedBy: text().references(() => user.id, { onDelete: "set null" }),
+		requestedByPlatform: boolean(),
 		status: text({ enum: ["pending", "active", "rejected", "revoked"] })
 			.notNull()
 			.default("pending"),
@@ -7674,16 +7675,23 @@ export const providerPriceFiling = snakeCase.table(
 		// listing's regional pricing. Null/empty = default-region pricing only.
 		regionPrices: jsonb().$type<AirsideRegionPrice[]>(),
 		metadata: jsonb().$type<AirsideModelMetadataChanges>(),
+		historyOldValue: jsonb().$type<Record<string, unknown>>(),
 		status: text({ enum: ["pending", "approved", "rejected"] })
 			.notNull()
 			.default("pending"),
 		requestedBy: text().references(() => user.id, { onDelete: "set null" }),
+		requestedByPlatform: boolean(),
 		note: text(),
 		// Approved without review under the claim's `autoApproveFares`.
 		autoApproved: boolean().notNull().default(false),
+		fromModelsEndpoint: boolean(),
 		reviewedBy: text(),
 		reviewNote: text(),
 		reviewedAt: timestamp(),
+		carrierWithdrawal: jsonb().$type<{
+			userId: string | null;
+			platform: boolean;
+		}>(),
 	},
 	(table) => [
 		// One filing can be in flight per model at a time.
@@ -7747,6 +7755,8 @@ export const providerRoutingFiling = snakeCase.table(
 		modelId: text(),
 		discountPercent: decimal().notNull(),
 		marginPercent: decimal().notNull(),
+		previousMarginPercent: decimal(),
+		previousDiscountPercent: decimal(),
 		status: text({ enum: ["pending", "approved", "rejected"] })
 			.notNull()
 			.default("pending"),
@@ -7761,9 +7771,14 @@ export const providerRoutingFiling = snakeCase.table(
 		// Approved without review under the claim's `autoApproveFares`.
 		autoApproved: boolean().notNull().default(false),
 		requestedBy: text().references(() => user.id, { onDelete: "set null" }),
+		requestedByPlatform: boolean(),
 		reviewedBy: text(),
 		reviewNote: text(),
 		reviewedAt: timestamp(),
+		carrierWithdrawal: jsonb().$type<{
+			userId: string | null;
+			platform: boolean;
+		}>(),
 	},
 	(table) => [
 		uniqueIndex("provider_routing_filing_pending_default_uidx")
@@ -7774,6 +7789,63 @@ export const providerRoutingFiling = snakeCase.table(
 			.where(sql`model_id IS NOT NULL AND status = 'pending'`),
 		index("provider_routing_filing_company_idx").on(table.providerCompanyId),
 		index("provider_routing_filing_status_idx").on(table.status),
+	],
+);
+
+export const providerApprovalHistory = snakeCase.table(
+	"provider_approval_history",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		providerCompanyId: text()
+			.notNull()
+			.references(() => providerCompany.id, { onDelete: "cascade" }),
+		providerId: text(),
+		modelName: text(),
+		subjectId: text().notNull(),
+		type: text({
+			enum: [
+				"claim",
+				"claim_revocation",
+				"listing",
+				"price",
+				"metadata",
+				"branding",
+				"delisting",
+				"relisting",
+				"provider_key",
+				"carrier_settings",
+				"company_settings",
+				"ownership",
+			],
+		}).notNull(),
+		status: text({
+			enum: [
+				"pending",
+				"approved",
+				"rejected",
+				"withdrawn",
+				"revoked",
+				"closed",
+			],
+		}).notNull(),
+		requestedAt: timestamp(),
+		requestedBy: text(),
+		requestedByPlatform: boolean().notNull().default(false),
+		decidedAt: timestamp(),
+		withdrawnBy: text(),
+		withdrawnByPlatform: boolean().notNull().default(false),
+		decisionMode: text({ enum: ["manual", "automatic", "withdrawn"] }),
+		oldValue: jsonb().$type<Record<string, unknown>>(),
+		newValue: jsonb().$type<Record<string, unknown>>(),
+		note: text(),
+		requestNote: text(),
+	},
+	(table) => [
+		index("provider_approval_history_company_idx").on(table.providerCompanyId),
+		uniqueIndex("provider_approval_history_pending_subject_uidx")
+			.on(table.providerCompanyId, table.type, table.subjectId)
+			.where(sql`status = 'pending'`),
 	],
 );
 
