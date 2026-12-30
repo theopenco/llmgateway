@@ -3434,6 +3434,61 @@ export const alibabaModels = [
 		],
 	},
 	{
+		id: "qwen-image-3.5",
+		name: "Qwen Image 3.5",
+		description:
+			"Alibaba's unified Qwen image model for text-to-image generation and editing with up to 10 reference images, native transparent backgrounds and multilingual text rendering.",
+		family: "alibaba",
+		output: ["text", "image"],
+		releasedAt: new Date("2026-12-30"),
+		providers: [
+			{
+				test: "skip",
+				providerId: "alibaba",
+				externalId: "qwen-image-3.5",
+				supportsTransparentBackground: true,
+				supportedImageSizes: [
+					"1024x1024",
+					"1536x1024",
+					"1024x1536",
+					"1664x928",
+					"928x1664",
+					"2048x2048",
+					"2368x1728",
+					"1728x2368",
+					"2688x1536",
+					"1536x2688",
+				],
+				supportsCustomImageSize: true,
+				maxInputImages: 10,
+				maxImagesPerRequest: 6,
+				supportsImageEdit: true,
+				inputPrice: "0",
+				outputPrice: "0",
+				// The tier is billed on the served resolution DashScope reports in
+				// usage.output_image_type; "default" covers requests without a size,
+				// where the model auto-picks a resolution and can serve 2K.
+				perImagePrice: {
+					"1K": "0.012",
+					"2K": "0.024",
+					default: "0.024",
+				},
+				perImagePriceByPixels: [
+					{ upToPixels: 2250000, price: "0.012" },
+					{ upToPixels: 4200000, price: "0.024" },
+				],
+				perInputImagePrice: "0.008",
+				contextSize: 4500,
+				maxOutput: 4096,
+				streaming: false,
+				vision: true,
+				tools: false,
+				jsonOutput: false,
+				imageGenerations: true,
+			},
+		],
+	},
+	{
 		id: "qwen-image-3.0",
 		name: "Qwen Image 3.0",
 		description:

@@ -52,6 +52,16 @@ interface DimensionUsageCardProps {
 	description: string;
 }
 
+/** Mappings differ in their model and region, so those keep their tail. */
+function shortenLabel(label: string): string {
+	if (label.length <= 24) {
+		return label;
+	}
+	return label.includes("/")
+		? `${label.slice(0, 9)}…${label.slice(-14)}`
+		: `${label.slice(0, 22)}…`;
+}
+
 export function DimensionUsageCard({
 	rows,
 	loading = false,
@@ -146,9 +156,7 @@ export function DimensionUsageCard({
 								tickLine={false}
 								axisLine={false}
 								width={160}
-								tickFormatter={(value: string) =>
-									value.length > 24 ? `${value.slice(0, 22)}…` : value
-								}
+								tickFormatter={shortenLabel}
 								className="text-xs"
 							/>
 							<XAxis

@@ -459,6 +459,11 @@
 			"import": "./dist/working-days.js",
 			"default": "./dist/working-days.js"
 		},
+		"./ranking-period": {
+			"types": "./dist/ranking-period.d.ts",
+			"import": "./dist/ranking-period.js",
+			"default": "./dist/ranking-period.js"
+		},
 		"./number-format": {
 			"types": "./dist/number-format.d.ts",
 			"import": "./dist/number-format.js",
@@ -483,6 +488,16 @@
 			"types": "./dist/components/usage-timeseries.d.ts",
 			"import": "./dist/components/usage-timeseries.js",
 			"default": "./dist/components/usage-timeseries.js"
+		},
+		"./model-view": {
+			"types": "./dist/model-view.d.ts",
+			"import": "./dist/model-view.js",
+			"default": "./dist/model-view.js"
+		},
+		"./model-view-client": {
+			"types": "./dist/components/model-view.d.ts",
+			"import": "./dist/components/model-view.js",
+			"default": "./dist/components/model-view.js"
 		},
 		"./provider-cache-settings": {
 			"types": "./dist/provider-cache-settings.d.ts",

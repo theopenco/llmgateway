@@ -29,7 +29,7 @@ describe("agent model totals", () => {
 				cost: 0.2,
 			},
 		] as ApiLog[];
-		expect(computeModelBreakdown(attempts)).toEqual([
+		expect(computeModelBreakdown(attempts, "canonical")).toEqual([
 			expect.objectContaining({
 				requestCount: 1,
 				promptTokens: 30,
@@ -37,6 +37,28 @@ describe("agent model totals", () => {
 				totalTokens: 35,
 				cost: 0.1 + 0.2,
 			}),
+		]);
+	});
+});
+
+describe("agent model views", () => {
+	it("merges providers in the canonical view only", () => {
+		const logs = [
+			{ usedModel: "a/model", usedProvider: "a", totalTokens: "1", cost: 1 },
+			{ usedModel: "b/model:eu", usedProvider: "b", totalTokens: "2", cost: 2 },
+		] as ApiLog[];
+		expect(computeModelBreakdown(logs, "canonical")).toEqual([
+			expect.objectContaining({
+				id: "model",
+				provider: "a, b",
+				requestCount: 2,
+				totalTokens: 3,
+				cost: 3,
+			}),
+		]);
+		expect(computeModelBreakdown(logs, "mapping").map((m) => m.id)).toEqual([
+			"b/model:eu",
+			"a/model",
 		]);
 	});
 });

@@ -9,6 +9,7 @@ import { fetchPublicApps } from "@/lib/fetch-models";
 import { fetchServerData } from "@/lib/server-api";
 
 import {
+	modelFamilies,
 	models as modelDefinitions,
 	providers as providerDefinitions,
 	type ModelDefinition,
@@ -32,7 +33,7 @@ export const revalidate = 300;
 
 const title = "LLM Rankings — Top Models by Real Usage";
 const description =
-	"Live LLM rankings from real traffic routed through LLM Gateway: top models and apps by token volume, usage trends, and provider market share.";
+	"Live LLM rankings from real traffic routed through LLM Gateway: top models and apps by token volume, usage trends, and family market share.";
 
 export const metadata: Metadata = {
 	title,
@@ -55,10 +56,12 @@ export default async function RankingsPage() {
 	const knownProviderIds = new Set<string>(
 		providerDefinitions.map((p) => p.id),
 	);
-	const providerNames: Record<string, string> = {};
-	for (const provider of providerDefinitions) {
-		providerNames[provider.id] = provider.name;
-	}
+	const familyMeta = Object.fromEntries(
+		modelFamilies.map(({ id, label }) => [
+			id,
+			{ name: label, hasProviderPage: knownProviderIds.has(id) },
+		]),
+	);
 
 	// The client component receives a lean lookup instead of importing the full
 	// catalogue into the browser bundle.
@@ -106,7 +109,7 @@ export default async function RankingsPage() {
 		{
 			question: "Which time windows can I compare?",
 			answer:
-				"Rankings cover the last 24 hours, 7 days and 30 days. The change column compares each model's token volume with the previous window of the same length.",
+				"Choose 24 hours, 7, 30, 60 or 90 days, this year, or last year. Calendar years use UTC. Change is shown only when there is comparable history.",
 		},
 		{
 			question: "Can I rank only open-weight or proprietary models?",
@@ -191,7 +194,7 @@ export default async function RankingsPage() {
 						initialStats={stats}
 						initialStatsFetchedAt={statsFetchedAt}
 						modelMeta={modelMeta}
-						providerNames={providerNames}
+						familyMeta={familyMeta}
 						topApps={topApps}
 					/>
 					<section
@@ -220,9 +223,10 @@ export default async function RankingsPage() {
 							How to read the change column
 						</h3>
 						<p className="mt-2 text-muted-foreground">
-							The change compares a model's token volume with the previous
-							window of the same length, so a new release climbing fast stands
-							out even before it reaches the top.
+							Rolling periods compare with the preceding period of the same
+							length. This year compares with the same dates last year; last
+							year compares with the year before. If history is incomplete, the
+							change is left blank.
 						</p>
 						{leaders.length === 3 && (
 							<p className="mt-6 text-muted-foreground">

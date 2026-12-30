@@ -9,6 +9,12 @@ import { SidebarProvider } from "@/lib/components/sidebar";
 import { getLastUsedProjectId } from "@/lib/last-used-project-server";
 import { getOrganizations, getOrgProjects, getUserMe } from "@/lib/server-api";
 
+import {
+	MODEL_VIEW_COOKIE_NAME,
+	parseModelView,
+} from "@llmgateway/shared/model-view";
+import { ModelViewProvider } from "@llmgateway/shared/model-view-client";
+
 import type { Project } from "@/lib/types";
 import type { ReactNode } from "react";
 
@@ -89,15 +95,21 @@ export default async function OrgLayout({ children, params }: OrgLayoutProps) {
 							: "line"
 					}
 				>
-					<DashboardLayoutClient
-						initialOrganizationsData={initialOrganizationsData}
-						initialProjectsData={initialProjectsData}
-						selectedOrgId={orgId}
-						selectedProjectId={lastUsedProjectId}
-						announcementEntries={announcementEntries}
+					<ModelViewProvider
+						initialView={parseModelView(
+							cookieStore.get(MODEL_VIEW_COOKIE_NAME)?.value,
+						)}
 					>
-						{children}
-					</DashboardLayoutClient>
+						<DashboardLayoutClient
+							initialOrganizationsData={initialOrganizationsData}
+							initialProjectsData={initialProjectsData}
+							selectedOrgId={orgId}
+							selectedProjectId={lastUsedProjectId}
+							announcementEntries={announcementEntries}
+						>
+							{children}
+						</DashboardLayoutClient>
+					</ModelViewProvider>
 				</ChartStyleProvider>
 			</SidebarProvider>
 		</UserProvider>

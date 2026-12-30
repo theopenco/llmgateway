@@ -39,6 +39,7 @@ import {
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getLogRetentionCutoff } from "@llmgateway/shared/log-retention";
+import { HOURLY_USAGE_SETTLE_MS } from "@llmgateway/shared/ranking-period";
 
 import { calculateContentFilterErrorStatsForHour } from "./content-filter-error-stats-aggregator.js";
 import { calculateContentFilterStatsForHour } from "./content-filter-stats-aggregator.js";
@@ -2042,7 +2043,7 @@ async function refreshHour(
 	} = {},
 ) {
 	const finalized =
-		Date.now() >= targetHour.getTime() + ONE_HOUR_MS + HOURLY_SETTLE_MS;
+		Date.now() >= targetHour.getTime() + ONE_HOUR_MS + HOURLY_USAGE_SETTLE_MS;
 	const { mappingResult, modelResult } = await serializeBucket(
 		`usage:${targetHour.getTime()}`,
 		async () => {
@@ -2133,11 +2134,6 @@ function calculateHistoryForHour(
 	);
 }
 
-// A closed hour keeps being rolled up until this long after it ends, so logs
-// still being inserted from the queue are counted, then once more and never
-// again. Persisted progress also skips finalized work after a restart.
-const HOURLY_SETTLE_MS = 5 * 60 * 1000;
-
 /**
  * Calculate the hourly summary for the previous (now-complete) hour until it
  * settles, and refresh the current in-progress hour so dashboards see recent
@@ -2176,7 +2172,7 @@ export async function calculateHourlyHistory() {
 		// The closed hour's diagnostics rescan its `log` rows, so run them once,
 		// after the settle window, instead of every minute until then. Until then
 		// the hour keeps its last in-progress snapshot.
-		const settled = now >= currentHourStart.getTime() + HOURLY_SETTLE_MS;
+		const settled = now >= currentHourStart.getTime() + HOURLY_USAGE_SETTLE_MS;
 		await calculateHistoryForHour(previousHourStart, {
 			usage: !done("hourly-usage"),
 			routing: settled && !done("routing"),
@@ -2295,7 +2291,7 @@ export async function backfillHourlyHistoryIfNeeded(
 	const hours: number[] = [];
 	for (let ms = start.getTime(); ms <= end; ms += ONE_HOUR_MS) {
 		hours.push(ms);
-		const finalized = ms + ONE_HOUR_MS + HOURLY_SETTLE_MS <= Date.now();
+		const finalized = ms + ONE_HOUR_MS + HOURLY_USAGE_SETTLE_MS <= Date.now();
 		if (
 			finalized &&
 			!known.has(`hourly-usage:${ms}`) &&
@@ -2330,7 +2326,7 @@ export async function backfillHourlyHistoryIfNeeded(
 		// once, so a restart does not rescan it early.
 		const diagnostics =
 			ms >= getLogRetentionCutoff().getTime() &&
-			ms + ONE_HOUR_MS + HOURLY_SETTLE_MS <= Date.now();
+			ms + ONE_HOUR_MS + HOURLY_USAGE_SETTLE_MS <= Date.now();
 		const routing = diagnostics && !done.has(`routing:${ms}`);
 		const contentFilter = diagnostics && !done.has(`content-filter:${ms}`);
 		if (!usage && !routing && !contentFilter) {
@@ -2348,7 +2344,7 @@ export async function backfillHourlyHistoryIfNeeded(
 				row.bucketTimestamp.getTime() >= ms &&
 				row.bucketTimestamp.getTime() < ms + ONE_HOUR_MS,
 		);
-		if (pending && ms + ONE_HOUR_MS + HOURLY_SETTLE_MS <= Date.now()) {
+		if (pending && ms + ONE_HOUR_MS + HOURLY_USAGE_SETTLE_MS <= Date.now()) {
 			usageComplete = false;
 			continue;
 		}

@@ -130,7 +130,6 @@ export {
 	isPremiumUsedModel,
 	type ModelCategory,
 	type PremiumDiscountLookup,
-	usedModelBaseId,
 } from "./model-categories.js";
 
 export {
@@ -511,7 +510,11 @@ export {
 	RefusedUrlError,
 } from "./url-safety.js";
 
-export { parseUsedModel, regionFromUsedModel } from "./used-model.js";
+export {
+	parseUsedModel,
+	regionFromUsedModel,
+	usedModelBaseId,
+} from "./used-model.js";
 
 export {
 	PLAYGROUND_KEY_COOKIE_MAX_AGE,

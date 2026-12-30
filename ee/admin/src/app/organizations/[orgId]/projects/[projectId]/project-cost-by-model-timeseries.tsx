@@ -11,6 +11,7 @@ import { useHistoryClient } from "@/lib/history-client";
 import { parseTokenWindow, TOKEN_WINDOW_DAYS } from "@/lib/token-window";
 import { parseUsageBreakdown } from "@/lib/usage-breakdown";
 
+import { useModelView } from "@llmgateway/shared/model-view-client";
 import {
 	OrganizationUsageTimeseries,
 	useUsageTimeseriesControls,
@@ -41,7 +42,8 @@ export function ProjectCostByModelTimeseries({
 }) {
 	const params = useSearchParams();
 	const window = parseTokenWindow(params.get("window"));
-	const { groupBy, modelView } = parseUsageBreakdown(params, "project");
+	const { view } = useModelView();
+	const { groupBy, modelView } = parseUsageBreakdown(params, "project", view);
 	const props = { orgId, projectId, window, groupBy, modelView };
 	return groupBy === "source" ? (
 		<ProjectSourceTimeseries {...props} />

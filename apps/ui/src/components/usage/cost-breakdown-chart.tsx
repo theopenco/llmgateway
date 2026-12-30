@@ -5,6 +5,7 @@ import { useSearchParams } from "next/navigation";
 import { useCallback, useMemo, useState } from "react";
 import { Label, Pie, PieChart } from "recharts";
 
+import { modelKey } from "@/components/analytics/chart-helpers";
 import { getDateRangeFromParams } from "@/components/date-range-picker";
 import { useUsageMode } from "@/components/shared/usage-mode-selector";
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
@@ -24,6 +25,7 @@ import { applyUsageModeToDaily } from "@/lib/usage-mode";
 
 import { providers } from "@llmgateway/models";
 import { useDisplayTimeZone } from "@llmgateway/shared";
+import { useModelView } from "@llmgateway/shared/model-view-client";
 
 import type { ChartConfig } from "@/lib/components/chart";
 import type { ActivitT } from "@/types/activity";
@@ -94,6 +96,7 @@ export function CostBreakdownChart({
 	const searchParams = useSearchParams();
 	const { currentProject } = useDashboardNavigation();
 	const usageMode = useUsageMode();
+	const { view: modelView } = useModelView();
 
 	const { timeZone: displayTimeZone } = useDisplayTimeZone();
 	const { from, to } = getDateRangeFromParams(searchParams, displayTimeZone);
@@ -155,11 +158,12 @@ export function CostBreakdownChart({
 				apiKeysSum += rawDay.apiKeysCost;
 				const day = applyUsageModeToDaily(rawDay, usageMode);
 				for (const model of day.modelBreakdown) {
-					const existing = modelCosts.get(model.id);
+					const id = modelKey(model, modelView);
+					const existing = modelCosts.get(id);
 					if (existing) {
 						existing.cost += model.cost;
 					} else {
-						modelCosts.set(model.id, {
+						modelCosts.set(id, {
 							cost: model.cost,
 							provider: model.provider,
 						});
@@ -193,7 +197,9 @@ export function CostBreakdownChart({
 				const color =
 					item.model === "storage"
 						? "#6366f1"
-						: getProviderColor(item.provider, i);
+						: modelView === "mapping"
+							? getProviderColor(item.provider, i)
+							: MODEL_COLORS[i % MODEL_COLORS.length];
 
 				config[key] = {
 					label: item.model === "storage" ? "Storage" : item.model,
@@ -217,7 +223,7 @@ export function CostBreakdownChart({
 				creditsTotal: creditsSum,
 				apiKeysTotal: apiKeysSum,
 			};
-		}, [data, usageMode]);
+		}, [data, usageMode, modelView]);
 
 	const pieLabelContent = useCallback(
 		({ viewBox }: { viewBox?: ViewBox }) => {
@@ -335,7 +341,9 @@ export function CostBreakdownChart({
 								"#94a3b8",
 						}}
 					/>
-					<span className="truncate text-muted-foreground">{item.label}</span>
+					<span className="truncate text-muted-foreground" title={item.label}>
+						{item.label}
+					</span>
 				</div>
 				<div className="flex items-center gap-2 shrink-0 tabular-nums">
 					<span className="font-medium">{formatCompactCost(item.cost)}</span>

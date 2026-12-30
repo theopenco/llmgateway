@@ -2361,6 +2361,35 @@ describe("calculateCosts", () => {
 		expect(at2k.outputCost).toBeCloseTo(0.075);
 	});
 
+	it.each([
+		["1K", 1, 0, 0.012],
+		["2K", 1, 0, 0.024],
+		["1K", 1, 3, 0.036],
+		["2K", 2, 10, 0.128],
+		["1500x1500", 1, 0, 0.012],
+		["1504x1504", 1, 0, 0.024],
+		[undefined, 1, 1, 0.032],
+	])(
+		"bills qwen-image-3.5 at %s for %i images from %i references",
+		async (size, outputImages, inputImages, expected) => {
+			const result = await calculateCosts(
+				"qwen-image-3.5",
+				"alibaba",
+				null,
+				100,
+				0,
+				null,
+				undefined,
+				null,
+				outputImages,
+				size,
+				inputImages,
+			);
+			expect(result.imageInputCost ?? 0).toBeCloseTo(0.008 * inputImages, 10);
+			expect(result.totalCost).toBeCloseTo(expected, 10);
+		},
+	);
+
 	it("bills Seedream 5.5 per output image tier plus each reference image", async () => {
 		// $0.02 per image up to 2.61MP (1K, 1.5K), $0.035 above (2K);
 		// $0.008 per reference image.

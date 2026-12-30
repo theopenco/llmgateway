@@ -26,6 +26,12 @@ export function estimateImageCost(
 		(dimensions &&
 			Math.max(Number(dimensions[1]), Number(dimensions[2])) > 1536);
 	const resolution = large ? "2k" : "1k";
+	const areaRate = dimensions
+		? mapping.perImagePriceByPixels?.find(
+				({ upToPixels }) =>
+					Number(dimensions[1]) * Number(dimensions[2]) <= upToPixels,
+			)?.price
+		: undefined;
 	const requested = quality?.trim().toLowerCase();
 	const level =
 		requested === "low" || requested === "high" ? requested : "medium";
@@ -33,6 +39,7 @@ export function estimateImageCost(
 		(mapping.providerId === "xai"
 			? rates?.[`${level}/${resolution}`]
 			: undefined) ??
+		areaRate ??
 		rates?.[size] ??
 		rates?.[size.toUpperCase()] ??
 		rates?.default;

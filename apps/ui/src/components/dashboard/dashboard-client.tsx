@@ -27,6 +27,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect } from "react";
 
+import { topModelByCost } from "@/components/analytics/chart-helpers";
 import { CreateApiKeyDialog } from "@/components/api-keys/create-api-key-dialog";
 import { TopUpCreditsButton } from "@/components/credits/top-up-credits-dialog";
 import { CostBreakdownCard } from "@/components/dashboard/cost-breakdown-card";
@@ -71,6 +72,10 @@ import { applyUsageModeToDaily } from "@/lib/usage-mode";
 import { cn } from "@/lib/utils";
 
 import { useDisplayTimeZone } from "@llmgateway/shared";
+import {
+	ModelViewSelector,
+	useModelView,
+} from "@llmgateway/shared/model-view-client";
 import {
 	formatCompactNumber as formatTokens,
 	formatNumber,
@@ -526,30 +531,9 @@ export function DashboardClient() {
 		return { requestsTrend: requests, costTrend: costs };
 	})();
 
-	const { mostUsedModel, mostUsedProvider } = (() => {
-		const modelCostMap = new Map<string, { cost: number; provider: string }>();
-		for (const day of activityData) {
-			for (const m of day.modelBreakdown) {
-				const existing = modelCostMap.get(m.id);
-				if (existing) {
-					existing.cost += m.cost;
-				} else {
-					modelCostMap.set(m.id, { cost: m.cost, provider: m.provider });
-				}
-			}
-		}
-		let topModel = "";
-		let topProvider = "";
-		let topCost = 0;
-		for (const [model, { cost, provider }] of Array.from(modelCostMap)) {
-			if (cost > topCost) {
-				topCost = cost;
-				topModel = model;
-				topProvider = provider;
-			}
-		}
-		return { mostUsedModel: topModel, mostUsedProvider: topProvider };
-	})();
+	const { view: modelView } = useModelView();
+	const topByCost = topModelByCost(activityData, modelView);
+	const topModel = topByCost && topByCost.cost > 0 ? topByCost : undefined;
 
 	const isInitialLoading = !selectedOrganization;
 
@@ -643,6 +627,7 @@ export function DashboardClient() {
 				<div className="flex flex-wrap items-center gap-x-3 gap-y-2">
 					<DateRangePicker buildUrl={buildUrl} />
 					<UsageModeSelector />
+					<ModelViewSelector />
 					{rangeDays <= 366 && (
 						<p className="text-xs text-muted-foreground">
 							Trends compare to {format(prevFrom, "MMM d")} –{" "}
@@ -756,9 +741,11 @@ export function DashboardClient() {
 							<StatCell
 								icon={Crown}
 								label="Top model"
-								value={mostUsedModel || "—"}
+								value={topModel?.model ?? "—"}
 								sub={
-									mostUsedProvider ? `via ${mostUsedProvider}` : "No usage yet"
+									topModel
+										? `via ${topModel.providers[0]}${topModel.providers.length > 1 ? ` +${topModel.providers.length - 1}` : ""}`
+										: "No usage yet"
 								}
 								isLoading={isLoading}
 							/>

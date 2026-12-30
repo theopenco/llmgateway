@@ -63,6 +63,21 @@ const MUSE_IMAGE_2_SIZES = [
 	"1440x2560",
 ] as const;
 
+// Qwen Image 3.5 takes any WxH from 1:8 to 8:1 with at least 512x512 pixels;
+// these presets cover 1K and 2K at common aspect ratios.
+const QWEN_IMAGE_35_SIZES = [
+	"1024x1024",
+	"1536x1024",
+	"1024x1536",
+	"1664x928",
+	"928x1664",
+	"2048x2048",
+	"2368x1728",
+	"1728x2368",
+	"2688x1536",
+	"1536x2688",
+] as const;
+
 // fal bills these models by megapixel, so the catalogue prices each preset
 // and the gateway rejects any other size.
 export const FAL_IMAGE_SIZES = [
@@ -140,6 +155,7 @@ export function getModelImageConfig(model: string) {
 	const isMuseImage = lower.includes("muse-image");
 	const isMuseImage2 = lower.includes("muse-image-2");
 	const isHyImage = lower.includes("hy-image");
+	const isQwenImage35 = lower.includes("qwen-image-3.5");
 	const isWanImagePro = lower.includes("wan-2-7-image-pro");
 	const isWanImage = lower.includes("wan-2-7-image");
 	const isFalImage = isFalImageModel(lower);
@@ -186,33 +202,35 @@ export function getModelImageConfig(model: string) {
 						? (["1024x1024", "1024x1536", "1536x1024"] as const)
 						: isHyImage
 							? HY_IMAGE_SIZES
-							: isWanImagePro
-								? (["1K", "2K", "4K"] as const)
-								: isWanImage
-									? (["1K", "2K"] as const)
-									: usesPixelDimensions
-										? ([
-												"1024x1024",
-												"720x1280",
-												"1280x720",
-												"1024x1536",
-												"1536x1024",
-												"2048x1024",
-												"1024x2048",
-											] as const)
-										: isGrokImagine20
-											? (["1K", "2K"] as const)
-											: isSeedreamPro || isSeedreamFlash || isSeedream55
-												? (["1K", "1.5K", "2K"] as const)
-												: isSeedream
-													? (["2K", "4K"] as const)
-													: isGemini31FlashLiteImage || isGemini25FlashImage
-														? (["1K"] as const)
-														: isGemini31FlashImage
-															? (["0.5K", "1K", "2K", "4K"] as const)
-															: isNanoBanana3
-																? (["1K", "2K", "4K", "8K"] as const)
-																: (["1K", "2K", "4K"] as const);
+							: isQwenImage35
+								? QWEN_IMAGE_35_SIZES
+								: isWanImagePro
+									? (["1K", "2K", "4K"] as const)
+									: isWanImage
+										? (["1K", "2K"] as const)
+										: usesPixelDimensions
+											? ([
+													"1024x1024",
+													"720x1280",
+													"1280x720",
+													"1024x1536",
+													"1536x1024",
+													"2048x1024",
+													"1024x2048",
+												] as const)
+											: isGrokImagine20
+												? (["1K", "2K"] as const)
+												: isSeedreamPro || isSeedreamFlash || isSeedream55
+													? (["1K", "1.5K", "2K"] as const)
+													: isSeedream
+														? (["2K", "4K"] as const)
+														: isGemini31FlashLiteImage || isGemini25FlashImage
+															? (["1K"] as const)
+															: isGemini31FlashImage
+																? (["0.5K", "1K", "2K", "4K"] as const)
+																: isNanoBanana3
+																	? (["1K", "2K", "4K", "8K"] as const)
+																	: (["1K", "2K", "4K"] as const);
 
 	const defaultSize = usesPixelDimensions
 		? "1024x1024"

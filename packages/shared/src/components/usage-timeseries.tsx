@@ -116,7 +116,7 @@ export function OrganizationUsageTimeseries({
 	timeZone?: string;
 	mode?: "total" | "credits" | "api-keys";
 	modelViewControl?: ReactNode;
-	modelLabel?: "Model" | "Provider" | "Family";
+	modelLabel?: "Model" | "Model Mapping" | "Provider" | "Family";
 	lineStyle?: boolean;
 }) {
 	const { metric, setMetric } = controls;
