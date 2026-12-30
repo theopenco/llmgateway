@@ -703,6 +703,59 @@ describe("model verification worker", () => {
 		expect(run?.demotedCapabilities).toBeNull();
 	});
 
+	it("keeps an initial filing snapshot in step with verification of its draft", async () => {
+		const { draftModelId } = await seedActiveListing();
+		const [draft] = await db
+			.update(tables.providerDraftModel)
+			.set({
+				status: "draft",
+				reasoning: true,
+				reasoningEfforts: ["medium", "high"],
+			})
+			.where(eq(tables.providerDraftModel.id, draftModelId))
+			.returning();
+		await db.insert(tables.providerPriceFiling).values({
+			draftModelId,
+			providerCompanyId: draft.providerCompanyId,
+			kind: "initial",
+			inputPrice: "1e-6",
+			outputPrice: "2e-6",
+			metadata: {
+				supportedToolChoices: null,
+				requiresBase64Images: false,
+				reasoningEfforts: ["medium", "high"],
+			},
+		});
+		await processNextModelVerification(async () => ({
+			passed: true,
+			checks: [
+				{
+					id: "vision",
+					label: "Vision input",
+					status: "passed",
+					probes: [
+						{ label: INLINE_IMAGE_PROBE, status: "passed" },
+						{ label: IMAGE_URL_PROBE, status: "failed" },
+					],
+				},
+			],
+			summary: "Vision verified",
+			unsupportedToolChoices: ["required"],
+			unsupportedReasoningEfforts: ["high"],
+		}));
+		expect(
+			await db.query.providerPriceFiling.findFirst({
+				where: { draftModelId: { eq: draftModelId }, kind: { eq: "initial" } },
+			}),
+		).toMatchObject({
+			metadata: {
+				supportedToolChoices: ["auto", "none", "function"],
+				requiresBase64Images: true,
+				reasoningEfforts: ["medium"],
+			},
+		});
+	});
+
 	it("narrows tool_choice support without dropping tool calls", async () => {
 		const { draftModelId, modelName, providerId } = await seedActiveListing();
 		await processNextModelVerification(async () => ({

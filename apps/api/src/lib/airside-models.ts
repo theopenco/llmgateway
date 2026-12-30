@@ -1,7 +1,22 @@
+import { isDeepStrictEqual } from "node:util";
+
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import { isUniqueViolation } from "@/lib/airside-access.js";
+import {
+	type AirsideRequester,
+	archiveListingFilings,
+	archivePriceFiling,
+	finishApproval,
+	preserveListingHistory,
+	priceSnapshot,
+	recordRelistRequest,
+	relistHistory,
+	requesterFields,
+	settleApprovalHistory,
+	syncInitialFilingMetadata,
+} from "@/lib/airside-approval-records.js";
 import { fileProviderKey } from "@/lib/airside-carrier-keys.js";
 import {
 	assertListingContextSize,
@@ -29,7 +44,9 @@ import {
 } from "@/lib/airside-image-limit.js";
 import {
 	type AirsideModelMetadataInput,
+	currentMetadataFor,
 	diffMetadataChanges,
+	listingMetadataSnapshot,
 	pickMetadataChanges,
 	positiveInteger,
 	quantizationValue,
@@ -68,7 +85,7 @@ import {
 	syncAirsideModelMetadata,
 	updateAirsideMappingPrices,
 } from "@llmgateway/actions";
-import { and, cdb, db, desc, eq, isNotNull, sql, tables } from "@llmgateway/db";
+import { and, cdb, db, desc, eq, sql, tables } from "@llmgateway/db";
 import {
 	listingModelIdProblem,
 	PROVIDER_API_FORMATS,
@@ -592,7 +609,7 @@ export async function queueNewListingPreflight(
 			});
 		}
 		await cdb.transaction(async (tx) => {
-			await fileProviderKey(tx, claim, body.providerApiKey!);
+			await fileProviderKey(tx, claim, body.providerApiKey!, userId);
 		});
 		const refreshed = await db.query.providerClaim.findFirst({
 			where: { id: { eq: claim.id } },
@@ -705,7 +722,7 @@ export async function queueListingPreflight(
 
 /** Drafts a listing and files its launch prices for approval. */
 export async function createListing(
-	userId: string,
+	requester: AirsideRequester,
 	body: z.infer<typeof createListingSchema>,
 ) {
 	assertModelId(body.modelName);
@@ -835,7 +852,7 @@ export async function createListing(
 					maxRpd: body.maxRpd ?? null,
 					rateLimitScope: body.rateLimitScope ?? "global",
 					rateLimitMode: body.rateLimitMode ?? "strict",
-					createdBy: userId,
+					createdBy: requester.userId,
 					...(body.decisions
 						? {
 								decisions: true,
@@ -851,6 +868,7 @@ export async function createListing(
 					draftModelId: model.id,
 					providerCompanyId: body.providerCompanyId,
 					kind: "initial",
+					metadata: listingMetadataSnapshot(model),
 					inputPrice: body.pricing.inputPrice,
 					outputPrice: body.pricing.outputPrice,
 					cachedInputPrice: body.pricing.cachedInputPrice ?? null,
@@ -858,7 +876,7 @@ export async function createListing(
 					regionPrices: body.pricing.regionPrices?.length
 						? body.pricing.regionPrices
 						: null,
-					requestedBy: userId,
+					...(await requesterFields(tx, requester)),
 					note: body.note ?? null,
 				})
 				.returning();
@@ -914,7 +932,7 @@ export async function createListing(
  * filing that an admin approves.
  */
 export async function updateListing(
-	userId: string,
+	requester: AirsideRequester,
 	model: Listing,
 	body: AirsideModelMetadataInput,
 ) {
@@ -967,16 +985,22 @@ export async function updateListing(
 		// it; saving the live values back withdraws it.
 		if (Object.keys(updates).length === 0) {
 			if (pending && Object.keys(changes).length > 0) {
-				const withdrawn = await db
-					.delete(tables.providerPriceFiling)
-					.where(
-						and(
-							eq(tables.providerPriceFiling.id, pending.id),
-							eq(tables.providerPriceFiling.status, "pending"),
-						),
-					)
-					.returning({ id: tables.providerPriceFiling.id });
-				if (withdrawn.length === 0) {
+				const withdrawn = await cdb.transaction(async (tx) => {
+					const [deleted] = await tx
+						.delete(tables.providerPriceFiling)
+						.where(
+							and(
+								eq(tables.providerPriceFiling.id, pending.id),
+								eq(tables.providerPriceFiling.status, "pending"),
+							),
+						)
+						.returning();
+					if (deleted) {
+						await archivePriceFiling(tx, model, deleted, requester);
+					}
+					return deleted;
+				});
+				if (!withdrawn) {
 					throw new HTTPException(409, {
 						message:
 							"The pending change was reviewed in the meantime — reload and edit again.",
@@ -996,31 +1020,58 @@ export async function updateListing(
 			});
 		}
 		if (pending) {
-			const [replaced] = await db
-				.update(tables.providerPriceFiling)
-				.set({ metadata: updates, requestedBy: userId })
-				.where(
-					and(
-						eq(tables.providerPriceFiling.id, pending.id),
-						eq(tables.providerPriceFiling.status, "pending"),
-					),
-				)
-				.returning();
+			const [replaced] = await cdb.transaction(async (tx) => {
+				const [prior] = await tx
+					.select()
+					.from(tables.providerPriceFiling)
+					.where(
+						and(
+							eq(tables.providerPriceFiling.id, pending.id),
+							eq(tables.providerPriceFiling.status, "pending"),
+						),
+					)
+					.for("update")
+					.$withCache(false);
+				if (!prior) {
+					return [];
+				}
+				if (isDeepStrictEqual(prior.metadata, updates)) {
+					return [prior];
+				}
+				await tx
+					.delete(tables.providerPriceFiling)
+					.where(eq(tables.providerPriceFiling.id, prior.id));
+				await archivePriceFiling(tx, model, prior, requester);
+				return await tx
+					.insert(tables.providerPriceFiling)
+					.values({
+						...priceSnapshot(prior),
+						draftModelId: id,
+						providerCompanyId: model.providerCompanyId,
+						kind: "metadata",
+						metadata: updates,
+						historyOldValue: { ...currentMetadataFor(model, updates) },
+						...(await requesterFields(tx, requester)),
+					})
+					.returning();
+			});
 			if (!replaced) {
 				throw new HTTPException(409, {
 					message:
 						"The pending change was reviewed in the meantime — reload and edit again.",
 				});
 			}
-			await notifyAirsideFiling({
-				kind: "metadata",
-				id: replaced.id,
-				providerId: model.providerId,
-				modelName: model.modelName,
-			});
+			if (replaced.id !== pending.id) {
+				await notifyAirsideFiling({
+					kind: "metadata",
+					id: replaced.id,
+					providerId: model.providerId,
+					modelName: model.modelName,
+				});
+			}
 			return serializeModel({
 				...model,
-				priceFilings: filings.map((f) => (f.id === replaced.id ? replaced : f)),
+				priceFilings: filings.map((f) => (f.id === pending.id ? replaced : f)),
 			});
 		}
 		const filing = await db
@@ -1035,7 +1086,8 @@ export async function updateListing(
 				requestPrice: current.requestPrice,
 				regionPrices: current.regionPrices,
 				metadata: updates,
-				requestedBy: userId,
+				historyOldValue: { ...currentMetadataFor(model, updates) },
+				...(await requesterFields(cdb, requester)),
 			})
 			.returning()
 			.catch((err: unknown) => {
@@ -1073,6 +1125,7 @@ export async function updateListing(
 		if (!row) {
 			throw new HTTPException(404, { message: "Model not found" });
 		}
+		await syncInitialFilingMetadata(tx, row);
 		// Active listings mirror non-pricing edits straight into the catalogue.
 		await syncAirsideModelMetadata(row, tx);
 		return row;
@@ -1136,48 +1189,87 @@ export async function updateListingImageLimit(
 }
 
 /** Removes a draft; takes a live listing out of service. */
-export async function removeListing(model: DraftModelRow) {
+export async function removeListing(
+	requester: AirsideRequester,
+	model: DraftModelRow,
+) {
 	const { id } = model;
 	if (model.status === "draft" || model.status === "rejected") {
-		await cdb
-			.delete(tables.providerDraftModel)
-			.where(eq(tables.providerDraftModel.id, id));
+		await cdb.transaction(async (tx) => {
+			const [locked] = await tx
+				.select()
+				.from(tables.providerDraftModel)
+				.where(eq(tables.providerDraftModel.id, id))
+				.for("update")
+				.$withCache(false);
+			if (
+				!locked ||
+				(locked.status !== "draft" && locked.status !== "rejected")
+			) {
+				throw new HTTPException(409, {
+					message: "The listing changed in the meantime — reload.",
+				});
+			}
+			await archiveListingFilings(tx, locked, requester);
+			await tx
+				.delete(tables.providerDraftModel)
+				.where(eq(tables.providerDraftModel.id, id));
+		});
 		return "deleted" as const;
 	}
-	await cdb.transaction(
-		async (tx) => await delistAirsideListing(tx, model, "removed"),
-	);
+	if (model.status !== "delisted") {
+		await cdb.transaction(
+			async (tx) =>
+				await delistAirsideListing(
+					tx,
+					model,
+					"removed",
+					requester.userId,
+					requester.apiKeyId,
+				),
+		);
+	}
 	return "delisted" as const;
 }
 
 /** Files a request to return a delisted model to service. */
-export async function requestRelist(userId: string, model: DraftModelRow) {
+export async function requestRelist(
+	requester: AirsideRequester,
+	model: DraftModelRow,
+) {
 	const { id } = model;
 	const row = await cdb.transaction(async (tx) => {
-		await lockRelistableListing(tx, model, async (locked) => {
-			if (locked.relistRequestedAt) {
-				throw new HTTPException(409, {
-					message: "A relist request for this model is already under review.",
-				});
-			}
-			// The endpoint may have changed while the model was off the board.
-			await requirePassingPreflight(
-				locked,
-				draftVerificationTarget(locked),
-				locked.delistedAt,
-				"request a relist",
-			);
-		});
+		const { locked } = await lockRelistableListing(
+			tx,
+			model,
+			async (locked) => {
+				if (locked.relistRequestedAt) {
+					throw new HTTPException(409, {
+						message: "A relist request for this model is already under review.",
+					});
+				}
+				// The endpoint may have changed while the model was off the board.
+				await requirePassingPreflight(
+					locked,
+					draftVerificationTarget(locked),
+					locked.delistedAt,
+					"request a relist",
+				);
+			},
+		);
+		await settleApprovalHistory(tx, relistHistory(locked).subject);
+		await preserveListingHistory(tx, locked, "relisting");
 		const [requested] = await tx
 			.update(tables.providerDraftModel)
 			.set({
 				relistRequestedAt: new Date(),
-				relistRequestedBy: userId,
+				relistRequestedBy: requester.userId,
 				relistReviewedAt: null,
 				relistReviewNote: null,
 			})
 			.where(eq(tables.providerDraftModel.id, id))
 			.returning();
+		await recordRelistRequest(tx, requested, requester);
 		return requested;
 	});
 	await notifyAirsideFiling({
@@ -1189,23 +1281,43 @@ export async function requestRelist(userId: string, model: DraftModelRow) {
 	return await serializeModelById(row);
 }
 
-export async function withdrawRelistRequest(id: string) {
-	const [row] = await cdb
-		.update(tables.providerDraftModel)
-		.set({ relistRequestedAt: null, relistRequestedBy: null })
-		.where(
-			and(
-				eq(tables.providerDraftModel.id, id),
-				eq(tables.providerDraftModel.status, "delisted"),
-				isNotNull(tables.providerDraftModel.relistRequestedAt),
-			),
-		)
-		.returning();
-	if (!row) {
-		throw new HTTPException(409, {
-			message: "This model has no relist request under review.",
-		});
-	}
+export async function withdrawRelistRequest(
+	requester: AirsideRequester,
+	id: string,
+) {
+	const row = await cdb.transaction(async (tx) => {
+		const [locked] = await tx
+			.select()
+			.from(tables.providerDraftModel)
+			.where(eq(tables.providerDraftModel.id, id))
+			.for("update")
+			.$withCache(false);
+		if (!locked?.relistRequestedAt || locked.status !== "delisted") {
+			throw new HTTPException(409, {
+				message: "This model has no relist request under review.",
+			});
+		}
+		const { subject, prior } = relistHistory(locked);
+		await settleApprovalHistory(tx, subject);
+		const [updated] = await tx
+			.update(tables.providerDraftModel)
+			.set({ relistRequestedAt: null, relistRequestedBy: null })
+			.where(eq(tables.providerDraftModel.id, id))
+			.returning();
+		await finishApproval(
+			tx,
+			subject,
+			{
+				status: "withdrawn",
+				decidedAt: new Date(),
+				decisionMode: "withdrawn",
+				withdrawnBy: requester.userId,
+				withdrawnViaApiKeyId: requester.apiKeyId,
+			},
+			prior,
+		);
+		return updated;
+	});
 	return await serializeModelById(row);
 }
 
@@ -1245,7 +1357,7 @@ export async function setListingPaused(id: string, paused: boolean) {
 
 /** Drops an offered region at once, through a filing that is born approved. */
 export async function removeListingRegion(
-	userId: string,
+	requester: AirsideRequester,
 	model: DraftModelRow,
 	region: string,
 ) {
@@ -1299,7 +1411,9 @@ export async function removeListingRegion(
 				cachedInputPrice: current.cachedInputPrice,
 				requestPrice: current.requestPrice,
 				regionPrices: remaining.length > 0 ? remaining : null,
-				requestedBy: userId,
+				historyOldValue: priceSnapshot(current),
+				autoApproved: true,
+				...(await requesterFields(tx, requester)),
 				status: "approved",
 				reviewNote: `Auto-approved: region '${region}' removed by the carrier`,
 				reviewedAt: new Date(),

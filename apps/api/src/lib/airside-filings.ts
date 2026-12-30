@@ -1,11 +1,17 @@
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import {
+	type AirsideRequester,
+	priceSnapshot,
+	requesterFields,
+} from "@/lib/airside-approval-records.js";
 import { assertDecisionPricing } from "@/lib/airside-decisions.js";
 import { carrierAutoApprovesFares } from "@/lib/airside-fares.js";
 import {
 	airsideModelMetadataSchema,
 	type AirsideModelMetadataInput,
+	listingMetadataSnapshot,
 } from "@/lib/airside-metadata.js";
 import { notifyAirsideFiling } from "@/utils/discord.js";
 
@@ -13,19 +19,34 @@ import {
 	autoApprovedFilingFields,
 	updateAirsideMappingPrices,
 } from "@llmgateway/actions";
-import { and, cdb, computeAirsideAdjustment, eq, tables } from "@llmgateway/db";
+import {
+	and,
+	cdb,
+	computeAirsideAdjustment,
+	desc,
+	eq,
+	isNotNull,
+	isNull,
+	not,
+	or,
+	sql,
+	tables,
+} from "@llmgateway/db";
 
 // Plain decimal or scientific notation only — Number("") and Number("0x1F")
 // would otherwise slip through as 0 / 31. The exponent is short, so no price
-// takes long to write out in full.
+// takes long to write out in full. The worker's price sync has the same limits.
 const PRICE_PATTERN = /^\d+(\.\d+)?([eE][+-]?\d{1,2})?$/;
+const PRICE_MAX_LENGTH = 40;
 
+/** The one rule for a filed price: the console, the API and new listings. */
 export const priceValue = z
 	.string()
-	.max(40)
-	.refine((v) => PRICE_PATTERN.test(v) && Number.isFinite(Number(v)), {
-		message: "Price must be a non-negative decimal number string",
-	});
+	.max(PRICE_MAX_LENGTH, `Price must be at most ${PRICE_MAX_LENGTH} characters`)
+	.regex(
+		PRICE_PATTERN,
+		"Price must be a non-negative decimal number string with an exponent of at most two digits",
+	);
 
 // Region ids surface after ":" in "provider/model:region" requests and in the
 // mapping's region column — lowercase slugs only, none of the parser's
@@ -175,12 +196,55 @@ export function serializeFiling(row: PriceFilingRow) {
 	};
 }
 
+type Filings =
+	typeof tables.providerPriceFiling | typeof tables.providerRoutingFiling;
+
+export type FilingOutcome = "pending" | "approved" | "rejected" | "withdrawn";
+
+// Written by delisting before `carrierWithdrawal` existed.
+const DELISTED_NOTE = "Model delisted";
+
+/**
+ * What became of a filing. Taking a listing off the board stores its open
+ * filings as rejected, although the carrier withdrew them.
+ */
+export function filingOutcome(
+	row: Pick<
+		PriceFilingRow | RoutingFilingRow,
+		"status" | "carrierWithdrawal" | "reviewNote" | "reviewedBy"
+	>,
+): FilingOutcome {
+	return row.status === "rejected" &&
+		(row.carrierWithdrawal !== null ||
+			(row.reviewNote === DELISTED_NOTE && row.reviewedBy === null))
+		? "withdrawn"
+		: row.status;
+}
+
+/** The rows `filingOutcome` gives `outcome`. */
+export function hasFilingOutcome(filing: Filings, outcome: FilingOutcome) {
+	if (outcome === "pending" || outcome === "approved") {
+		return eq(filing.status, outcome);
+	}
+	const withdrawn = or(
+		isNotNull(filing.carrierWithdrawal),
+		and(
+			sql`${filing.reviewNote} IS NOT DISTINCT FROM ${DELISTED_NOTE}`,
+			isNull(filing.reviewedBy),
+		),
+	)!;
+	return and(
+		eq(filing.status, "rejected"),
+		outcome === "withdrawn" ? withdrawn : not(withdrawn),
+	);
+}
+
 /**
  * Files new prices for a listing. They apply once an admin approves them, or at
  * once on a live listing whose carrier has automatic fare approval.
  */
 export async function fileListingPrices(
-	userId: string,
+	requester: AirsideRequester,
 	model: Pick<
 		typeof tables.providerDraftModel.$inferSelect,
 		"id" | "providerId" | "modelName"
@@ -222,6 +286,24 @@ export async function fileListingPrices(
 			});
 		}
 		const kind = locked.status === "active" ? "update" : "initial";
+		const [current] =
+			kind === "update"
+				? await tx
+						.select()
+						.from(tables.providerPriceFiling)
+						.where(
+							and(
+								eq(tables.providerPriceFiling.draftModelId, id),
+								eq(tables.providerPriceFiling.status, "approved"),
+							),
+						)
+						.orderBy(
+							desc(tables.providerPriceFiling.createdAt),
+							desc(tables.providerPriceFiling.id),
+						)
+						.limit(1)
+						.$withCache(false)
+				: [];
 		// New listings always go through review; only price updates on a live
 		// listing can skip it.
 		const autoApprove =
@@ -243,12 +325,14 @@ export async function fileListingPrices(
 				draftModelId: id,
 				providerCompanyId: locked.providerCompanyId,
 				kind,
+				metadata: kind === "initial" ? listingMetadataSnapshot(locked) : null,
 				inputPrice: body.inputPrice,
 				outputPrice: body.outputPrice,
 				cachedInputPrice: body.cachedInputPrice ?? null,
 				requestPrice: body.requestPrice ?? null,
 				regionPrices: body.regionPrices?.length ? body.regionPrices : null,
-				requestedBy: userId,
+				historyOldValue: current ? priceSnapshot(current) : null,
+				...(await requesterFields(tx, requester)),
 				note: body.note ?? null,
 				...(autoApprove ? autoApprovedFilingFields() : {}),
 			})

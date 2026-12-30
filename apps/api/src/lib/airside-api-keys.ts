@@ -261,17 +261,16 @@ export async function revokeAirsideKey(
 /**
  * Revokes the keys of everyone but `ownerId` as ownership moves, so a former
  * owner's key does not work again if they ever own the company again. Call it
- * before the roles change: it holds back keys being created meanwhile.
+ * under the company's row lock, which holds back keys being created meanwhile.
  */
 export async function revokeFormerOwnersKeys(
-	tx: Pick<typeof db, "select" | "update">,
+	tx: Pick<typeof db, "update">,
 	{
 		providerCompanyId,
 		ownerId,
 		revokedBy,
 	}: { providerCompanyId: string; ownerId: string; revokedBy: string | null },
 ): Promise<void> {
-	await lockCompany(tx, providerCompanyId);
 	await tx
 		.update(tables.providerCompanyApiKey)
 		.set({ revokedAt: new Date(), revokedBy })

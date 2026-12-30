@@ -111,3 +111,14 @@ export function currentMetadataFor(
 	}
 	return current as AirsideModelMetadataChanges;
 }
+
+export function listingMetadataSnapshot(
+	row: DraftModelRow,
+): AirsideModelMetadataChanges {
+	return Object.fromEntries(
+		airsideModelMetadataSchema
+			.keyof()
+			.options.filter((key) => key !== "family" || row.family !== null)
+			.map((key) => [key, row[key]]),
+	) as AirsideModelMetadataChanges;
+}

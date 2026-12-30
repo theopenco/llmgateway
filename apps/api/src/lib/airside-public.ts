@@ -1,6 +1,7 @@
 import { z } from "@hono/zod-openapi";
 import { Decimal } from "decimal.js";
 
+import { approvalHistoryItem } from "@/lib/airside-approval-history.js";
 import { payoutStatementSchema } from "@/lib/airside-payouts.js";
 import {
 	carrierProfileSchema,
@@ -23,7 +24,7 @@ import {
 import { modelSchema } from "./airside-models.js";
 import { modelVerificationSchema } from "./model-verification.js";
 
-import type { routingFilingSchema } from "./airside-filings.js";
+import type { FilingOutcome, routingFilingSchema } from "./airside-filings.js";
 import type { PayoutStatement } from "@/lib/airside-payouts.js";
 import type { queryRoutingSettings } from "@/lib/airside-routing.js";
 import type { incidentErrorTypesSchema } from "@/lib/mapping-error-shapes.js";
@@ -37,22 +38,34 @@ import type { tables } from "@llmgateway/db";
 
 const PER_MILLION = "USD per 1 million tokens, as a decimal string.";
 
-const priceInput = (description: string) =>
-	priceValue.openapi({ description, example: "0.5" });
+const perRequestInput = priceValue.openapi({
+	description: "USD per request.",
+	example: "0.5",
+});
+
+/** Stored per token, so the converted price has to keep to the rule too. */
+const perMillionInput = priceValue
+	.refine(
+		(price) => priceValue.safeParse(perMillionToPerToken(price)).success,
+		{
+			message: "Price has too many digits or is too small",
+		},
+	)
+	.openapi({ description: PER_MILLION, example: "0.5" });
 
 const regionPriceInput = z.strictObject({
 	region: regionPriceSchema.shape.region.openapi({ example: "eu" }),
-	inputPerMillion: priceInput(PER_MILLION),
-	outputPerMillion: priceInput(PER_MILLION),
-	cachedInputPerMillion: priceInput(PER_MILLION).optional(),
-	perRequest: priceInput("USD per request.").optional(),
+	inputPerMillion: perMillionInput,
+	outputPerMillion: perMillionInput,
+	cachedInputPerMillion: perMillionInput.optional(),
+	perRequest: perRequestInput.optional(),
 });
 
 export const pricingInputSchema = z.strictObject({
-	inputPerMillion: priceInput(PER_MILLION),
-	outputPerMillion: priceInput(PER_MILLION),
-	cachedInputPerMillion: priceInput(PER_MILLION).optional(),
-	perRequest: priceInput("USD per request.").optional(),
+	inputPerMillion: perMillionInput,
+	outputPerMillion: perMillionInput,
+	cachedInputPerMillion: perMillionInput.optional(),
+	perRequest: perRequestInput.optional(),
 	regions: uniqueRegions(regionPriceInput).optional().openapi({
 		description:
 			"Prices per region. The list replaces the regional prices the model has now; leave it out to offer the default region only.",
@@ -205,7 +218,10 @@ export const publicFilingSchema = z.object({
 		description:
 			"The public model ID. Null for a landing fee that covers the whole provider.",
 	}),
-	status: z.enum(["pending", "approved", "rejected"]),
+	status: z.enum(["pending", "approved", "rejected", "withdrawn"]).openapi({
+		description:
+			"`withdrawn`: your company took it back, replaced it or removed the model first.",
+	}),
 	filedBy: z.enum(["carrier", "llm_gateway"]).openapi({
 		description: "`llm_gateway` is a landing fee that we set for you.",
 	}),
@@ -257,6 +273,137 @@ export function publicPriceFiling(
 		createdAt: filing.createdAt,
 		reviewedAt: filing.reviewedAt,
 	};
+}
+
+/** The stored types of archived filings behind the public ones. */
+export const ARCHIVED_FILING_TYPES = {
+	new_model: "listing",
+	prices: "price",
+	model_details: "metadata",
+} as const;
+
+/** A filing that left its table: replaced, withdrawn, or of a deleted draft. */
+export function publicArchivedFiling(
+	row: typeof tables.providerApprovalHistory.$inferSelect,
+): PublicFiling {
+	const details = row.type === "metadata";
+	const values = row.newValue;
+	return {
+		id: row.subjectId,
+		type: details
+			? "model_details"
+			: row.type === "listing"
+				? "new_model"
+				: "prices",
+		providerId: row.providerId ?? "",
+		listingId: row.listingId,
+		modelId: row.modelName,
+		status: row.status as FilingOutcome,
+		filedBy: "carrier",
+		autoApproved: row.decisionMode === "automatic",
+		pricing: details ? null : historyPricing(values),
+		changes: details ? values : null,
+		landingFee: null,
+		trafficDiscount: null,
+		note: row.requestNote,
+		reviewNote: row.status === "withdrawn" ? null : row.note,
+		createdAt: (row.requestedAt ?? row.createdAt).toISOString(),
+		reviewedAt: row.decidedAt?.toISOString() ?? null,
+	};
+}
+
+type HistoryValues = z.infer<typeof approvalHistoryItem>["newValue"];
+
+function historyPricing(values: HistoryValues) {
+	return typeof values?.inputPrice === "string" &&
+		typeof values.outputPrice === "string"
+		? publicPricing(values as Parameters<typeof publicPricing>[0])
+		: null;
+}
+
+/** Recorded values with prices per million tokens and fees as numbers. */
+function publicHistoryValues(values: HistoryValues): HistoryValues {
+	if (!values) {
+		return null;
+	}
+	const {
+		inputPrice: _input,
+		outputPrice: _output,
+		cachedInputPrice: _cached,
+		requestPrice: _request,
+		regionPrices: _regions,
+		landingFee,
+		trafficDiscount,
+		...rest
+	} = values;
+	const pricing = historyPricing(values);
+	return {
+		...(pricing ? { pricing } : {}),
+		...(landingFee === undefined ? {} : { landingFee: Number(landingFee) }),
+		...(trafficDiscount === undefined
+			? {}
+			: { trafficDiscount: Number(trafficDiscount) }),
+		...rest,
+	};
+}
+
+const recordedValues = approvalHistoryItem.shape.newValue;
+
+export const publicApprovalSchema = approvalHistoryItem
+	.pick({
+		id: true,
+		type: true,
+		providerId: true,
+		requestedAt: true,
+	})
+	.extend({
+		status: approvalHistoryItem.shape.status.openapi({
+			description: "`closed`: decided, but the outcome was not recorded.",
+		}),
+		modelId: z.string().nullable().openapi({
+			description: "The public model ID, if it is about one model.",
+		}),
+		requestedBy: z.string().nullable().openapi({
+			description:
+				"The name of the member who asked, or `LLM Gateway`. Null if it was not recorded.",
+		}),
+		requestedApiKey: z.string().nullable().openapi({
+			description:
+				"The name of the API key it was asked with. Null for the console.",
+		}),
+		decidedAt: approvalHistoryItem.shape.decidedAt,
+		decidedBy: z.string().nullable().openapi({
+			description: "`LLM Gateway`, or the member who withdrew it.",
+		}),
+		decidedApiKey: z.string().nullable().openapi({
+			description: "The name of the API key it was withdrawn with.",
+		}),
+		decisionMode: approvalHistoryItem.shape.decisionMode,
+		oldValue: recordedValues.openapi({
+			description:
+				"The values before, as far as recorded. Prices are under `pricing`, in USD per 1 million tokens.",
+		}),
+		newValue: recordedValues.openapi({
+			description: "The values asked for, in the same form.",
+		}),
+		requestNote: z.string().nullable().openapi({
+			description: "Your message to our reviewers.",
+		}),
+		note: z.string().nullable().openapi({
+			description: "Our note on the decision.",
+		}),
+	});
+
+export function publicApproval(
+	item: z.infer<typeof approvalHistoryItem>,
+): z.infer<typeof publicApprovalSchema> {
+	// Parsing drops every field that is not part of the public record.
+	return publicApprovalSchema.parse({
+		...item,
+		modelId: item.modelName,
+		oldValue: publicHistoryValues(item.oldValue),
+		newValue: publicHistoryValues(item.newValue),
+	});
 }
 
 export function publicRoutingFiling(
@@ -389,7 +536,8 @@ export function publicProvider(
 		name: claim.customName ?? names.get(claim.providerId) ?? claim.providerId,
 		kind: effectiveClaimKind(claim),
 		status: claim.status === "revoked" ? "rejected" : claim.status,
-		reviewNote: claim.reviewNote,
+		// Our note on a revocation is internal.
+		reviewNote: claim.status === "revoked" ? null : claim.reviewNote,
 		baseUrl: claim.customBaseUrl,
 		billingMode: claim.billingMode,
 		autoApprovesPrices: claim.autoApproveFares,

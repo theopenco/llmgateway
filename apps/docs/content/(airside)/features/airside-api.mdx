@@ -6,7 +6,7 @@ icon: Code
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-The Airside API does what your team does in the [Airside console](https://airside.llmgateway.io): add and change models, pause them, file prices and landing fees, and read filings, traffic, incidents and payout statements. The rules are the same. What needs our approval in the console needs it here too.
+The Airside API does what your team does in the [Airside console](https://airside.llmgateway.io): add and change models, pause them, file prices and landing fees, and read filings, the approval history, traffic, incidents and payout statements. The rules are the same. What needs our approval in the console needs it here too.
 
 ## Quick start
 
@@ -78,6 +78,7 @@ Send the key as `Authorization: Bearer <key>`. It belongs to one company, so no 
 | [`POST /providers/{providerId}/landing-fee-filings`](/airside_landing_fee_filings_create) | read and write | File a landing fee or discount                 |
 | [`GET /filings`](/airside_filings_list)                                                   | read           | Every filing with its status                   |
 | [`GET /filings/{id}`](/airside_filings_retrieve)                                          | read           | One filing                                     |
+| [`GET /approval-history`](/airside_approval_history_list)                                 | read           | Every request and decision, with who and when  |
 | [`GET /stats`](/airside_stats_retrieve)                                                   | read           | Traffic per model and day                      |
 | [`GET /incidents`](/airside_incidents_list)                                               | read           | Failing models                                 |
 | [`GET /incidents/errors`](/airside_incidents_errors_list)                                 | read           | The errors behind them                         |
@@ -98,6 +99,12 @@ Send the key as `Authorization: Bearer <key>`. It belongs to one company, so no 
 | Image limit                                 | Once its test passes                                                                                             |
 
 A model or price change under review shows as `pendingFiling` on the model. A landing fee under review shows in [`/landing-fees`](/airside_landing_fees_list). Both are in [`/filings`](/airside_filings_list), with our note once decided. A relist request sets `relistRequestedAt` on the model instead. A model can have one filing under review at a time.
+
+### Filings and approval history
+
+- [`/filings`](/airside_filings_list) lists what was filed for your models, prices and landing fees. A new change to a filing under review withdraws it and files another with a new `id`. The old `id` still works and shows `withdrawn`.
+- [`/approval-history`](/airside_approval_history_list) is the record on the console's **Filings** page: every request and decision, also on branding, relisting, certification and your provider itself. It names who asked, the API key they used, who decided, the old and new values, and both notes.
+- `closed` in the history means a request was decided, but the outcome was not recorded. `recordedSince` says when full recording started for your company.
 
 ## Add a model
 

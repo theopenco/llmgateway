@@ -5,7 +5,11 @@ import {
 	getActiveClaimedProviderIds,
 	isUniqueViolation,
 } from "@/lib/airside-access.js";
-import { applyRoutingFiling } from "@/lib/airside-fares.js";
+import {
+	type AirsideRequester,
+	requesterFields,
+} from "@/lib/airside-approval-records.js";
+import { applyRoutingFiling, lockAirsideFares } from "@/lib/airside-fares.js";
 import {
 	routingFilingSchema,
 	serializeRoutingFiling,
@@ -24,6 +28,7 @@ import {
 	db,
 	eq,
 	isNull,
+	or,
 	tables,
 } from "@llmgateway/db";
 
@@ -164,7 +169,7 @@ export async function queryRoutingSettings(providerCompanyId: string) {
  * it, or at once for a carrier with automatic fare approval.
  */
 export async function fileRoutingChange(
-	userId: string,
+	requester: AirsideRequester,
 	providerId: string,
 	body: z.infer<typeof routingChangeSchema> & { providerCompanyId: string },
 ) {
@@ -196,93 +201,111 @@ export async function fileRoutingChange(
 		}
 	}
 
-	const existing = await db.query.providerRoutingSettings.findFirst({
-		where: {
-			providerId: { eq: providerId },
-			modelId: modelId ? { eq: modelId } : { isNull: true },
-		},
-	});
-	const inherited = modelId
-		? await db.query.providerRoutingSettings.findFirst({
-				where: {
-					providerId: { eq: providerId },
-					modelId: { isNull: true },
-				},
-			})
-		: undefined;
-	const currentDiscount = Number(
-		existing?.discountPercent ?? inherited?.discountPercent ?? 0,
-	);
-	const currentMargin = Number(
-		existing?.marginPercent ??
-			inherited?.marginPercent ??
-			AIRSIDE_BASELINE_MARGIN,
-	);
-	if (
-		body.discountPercent === currentDiscount &&
-		body.marginPercent === currentMargin
-	) {
-		throw new HTTPException(400, {
-			message: "These are already your live fares.",
-		});
-	}
-	// Fare changes are filings: nothing reaches the routing election until an
-	// admin approves them, so a carrier cannot move its knobs invisibly. A
-	// carrier approved for automatic fare changes files one born approved.
-	const values = {
-		providerCompanyId: body.providerCompanyId,
-		providerId,
-		modelId,
-		discountPercent: String(body.discountPercent),
-		marginPercent: String(body.marginPercent),
-		requestedBy: userId,
-	};
 	try {
-		if (claim.autoApproveFares) {
-			// cdb: the gateway prices the routing election from provider_routing_settings.
-			const filing = await cdb.transaction(async (tx) => {
+		// Fare changes are filings: nothing reaches the routing election until an
+		// admin approves them, so a carrier cannot move its knobs invisibly. A
+		// carrier approved for automatic fare changes files one born approved.
+		// cdb: the gateway prices the routing election from provider_routing_settings.
+		const filing = await cdb.transaction(async (tx) => {
+			await lockAirsideFares(tx, providerId);
+			const [activeClaim] = await tx
+				.select({ autoApproveFares: tables.providerClaim.autoApproveFares })
+				.from(tables.providerClaim)
+				.where(
+					and(
+						eq(tables.providerClaim.id, claim.id),
+						eq(tables.providerClaim.status, "active"),
+					),
+				)
+				.limit(1)
+				.$withCache(false);
+			if (!activeClaim) {
+				throw new HTTPException(403, {
+					message: "This provider is not claimed by the company.",
+				});
+			}
+			const t = tables.providerRoutingSettings;
+			const settings = await tx
+				.select({
+					modelId: t.modelId,
+					marginPercent: t.marginPercent,
+					discountPercent: t.discountPercent,
+				})
+				.from(t)
+				.where(
+					and(
+						eq(t.providerCompanyId, body.providerCompanyId),
+						eq(t.providerId, providerId),
+						modelId
+							? or(eq(t.modelId, modelId), isNull(t.modelId))
+							: isNull(t.modelId),
+					),
+				)
+				.$withCache(false);
+			const current =
+				settings.find((row) => row.modelId === modelId) ??
+				settings.find((row) => row.modelId === null);
+			const currentMargin =
+				current?.marginPercent ?? String(AIRSIDE_BASELINE_MARGIN);
+			if (
+				body.discountPercent === Number(current?.discountPercent ?? 0) &&
+				body.marginPercent === Number(currentMargin)
+			) {
+				throw new HTTPException(400, {
+					message: "These are already your live fares.",
+				});
+			}
+			if (activeClaim.autoApproveFares) {
 				// A filing still awaiting review would overwrite this one once
 				// approved, so it has to be decided first.
-				const pending = await tx
-					.select({ id: tables.providerRoutingFiling.id })
-					.from(tables.providerRoutingFiling)
+				const f = tables.providerRoutingFiling;
+				const [pending] = await tx
+					.select({ id: f.id })
+					.from(f)
 					.where(
 						and(
-							eq(tables.providerRoutingFiling.providerId, providerId),
-							eq(tables.providerRoutingFiling.status, "pending"),
-							modelId
-								? eq(tables.providerRoutingFiling.modelId, modelId)
-								: isNull(tables.providerRoutingFiling.modelId),
+							eq(f.providerId, providerId),
+							eq(f.status, "pending"),
+							modelId ? eq(f.modelId, modelId) : isNull(f.modelId),
 						),
 					)
 					.limit(1)
 					.$withCache(false);
-				if (pending.length > 0) {
+				if (pending) {
 					throw new HTTPException(409, {
 						message: modelId
 							? "A fare change for this model is already awaiting approval."
 							: "A fare change for this carrier is already awaiting approval.",
 					});
 				}
-				const [created] = await tx
-					.insert(tables.providerRoutingFiling)
-					.values({ ...values, ...autoApprovedFilingFields() })
-					.returning();
+			}
+			const [created] = await tx
+				.insert(tables.providerRoutingFiling)
+				.values({
+					providerCompanyId: body.providerCompanyId,
+					providerId,
+					modelId,
+					discountPercent: String(body.discountPercent),
+					marginPercent: String(body.marginPercent),
+					previousMarginPercent: currentMargin,
+					previousDiscountPercent: current?.discountPercent ?? "0",
+					...(await requesterFields(tx, requester)),
+					...(activeClaim.autoApproveFares ? autoApprovedFilingFields() : {}),
+				})
+				.returning();
+			if (created.autoApproved) {
 				await applyRoutingFiling(tx, created);
-				return created;
-			});
-			return serializeRoutingFiling(filing);
-		}
-		const [filing] = await db
-			.insert(tables.providerRoutingFiling)
-			.values(values)
-			.returning();
-		await notifyAirsideFiling({
-			kind: "routing",
-			id: filing.id,
-			providerId,
-			modelName: modelId,
+			}
+			return created;
 		});
+		if (filing.status === "pending") {
+			await notifyAirsideFiling({
+				kind: "routing",
+				id: filing.id,
+				providerId,
+				modelName: modelId,
+			});
+		}
 		return serializeRoutingFiling(filing);
 	} catch (err) {
 		if (isUniqueViolation(err)) {

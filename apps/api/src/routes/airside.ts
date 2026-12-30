@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import { OpenAPIHono } from "@hono/zod-openapi";
 import { bodyLimit } from "hono/body-limit";
@@ -12,6 +13,12 @@ import {
 	requireUser,
 	requireVerifiedUser,
 } from "@/lib/airside-access.js";
+import {
+	approvalHistoryPage,
+	approvalHistoryQuery,
+	listAirsideApprovalHistory,
+} from "@/lib/airside-approval-history.js";
+import { recordBrandingRequest } from "@/lib/airside-approval-records.js";
 import {
 	assertNoAuditedCertifications,
 	AUDIT_REPORT_METADATA,
@@ -59,8 +66,6 @@ import {
 	filingSchema,
 	pricingSchema,
 	routingFilingSchema,
-	serializeFiling,
-	serializeRoutingFiling,
 } from "@/lib/airside-filings.js";
 import { carrierImageLimitValue } from "@/lib/airside-image-limit.js";
 import {
@@ -68,7 +73,10 @@ import {
 	queryCompanyIncidents,
 	resolveIncidentProviderIds,
 } from "@/lib/airside-incidents.js";
-import { airsideModelMetadataSchema } from "@/lib/airside-metadata.js";
+import {
+	airsideModelMetadataSchema,
+	listingMetadataSnapshot,
+} from "@/lib/airside-metadata.js";
 import {
 	createListing,
 	createListingSchema,
@@ -141,6 +149,7 @@ import {
 	verificationActors,
 	verificationHistoryEntrySchema,
 } from "@/lib/model-verification.js";
+import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 import {
 	notifyAirsideCrewInvite,
@@ -336,7 +345,7 @@ function serializeClaim(
 		matchedDomain: row.matchedDomain,
 		customBaseUrl: row.customBaseUrl,
 		status: row.status,
-		reviewNote: row.reviewNote,
+		reviewNote: row.status === "revoked" ? null : row.reviewNote,
 		logoUrl: row.logoUrl,
 		iconUrl: row.iconUrl,
 		pendingBranding: row.pendingBranding ?? null,
@@ -1805,6 +1814,7 @@ airside.openapi(createClaim, async (c) => {
 					: {}),
 				profileUpdatedAt: profile ? new Date() : null,
 				claimedBy: user.id,
+				requestedByPlatform: isAdminAllowlistedEmail(user.email),
 			})
 			.returning();
 	} catch (err) {
@@ -1995,6 +2005,7 @@ airside.openapi(registerCarrier, async (c) => {
 				...profileColumns(body.profile),
 				profileUpdatedAt: new Date(),
 				claimedBy: user.id,
+				requestedByPlatform: isAdminAllowlistedEmail(user.email),
 			})
 			.returning();
 	} catch (err) {
@@ -2076,33 +2087,53 @@ airside.openapi(updateClaimBranding, async (c) => {
 	}
 	// A pending claim is still under review, so its branding is part of what
 	// gets approved. Once live, the public pages only change after we approve.
-	const changes =
-		claim.status === "active"
-			? {
-					pendingBranding: {
-						...(claim.pendingBranding ?? {}),
-						...brandingUpdates,
-					},
-				}
-			: {
-					...(body.name !== undefined ? { customName: body.name } : {}),
-					...(body.logoUrl !== undefined ? { logoUrl: body.logoUrl } : {}),
-					...(body.iconUrl !== undefined ? { iconUrl: body.iconUrl } : {}),
-				};
-	// cdb: claim rows feed the gateway's custom-carrier resolution cache.
-	const [updated] = await cdb
-		.update(tables.providerClaim)
-		.set(changes)
-		.where(eq(tables.providerClaim.id, id))
-		.returning();
+	const { row: updated, notify } = await cdb.transaction(async (tx) => {
+		const [locked] = await tx
+			.select()
+			.from(tables.providerClaim)
+			.where(eq(tables.providerClaim.id, id))
+			.for("update")
+			.$withCache(false);
+		if (
+			!locked ||
+			(locked.status !== "pending" && locked.status !== "active")
+		) {
+			throw new HTTPException(409, {
+				message: "The claim is no longer pending or active.",
+			});
+		}
+		const pendingBranding = { ...locked.pendingBranding, ...brandingUpdates };
+		const changes =
+			locked.status === "active"
+				? { pendingBranding }
+				: {
+						...(body.name !== undefined ? { customName: body.name } : {}),
+						...(body.logoUrl !== undefined ? { logoUrl: body.logoUrl } : {}),
+						...(body.iconUrl !== undefined ? { iconUrl: body.iconUrl } : {}),
+					};
+		if (locked.status === "active") {
+			if (isDeepStrictEqual(locked.pendingBranding, pendingBranding)) {
+				return { row: locked, notify: false };
+			}
+			await recordBrandingRequest(tx, locked, pendingBranding, user.id);
+		}
+		const [row] = await tx
+			.update(tables.providerClaim)
+			.set(changes)
+			.where(eq(tables.providerClaim.id, id))
+			.returning();
+		return { row, notify: true };
+	});
 	if (!updated) {
 		throw new HTTPException(404, { message: "Claim not found" });
 	}
-	await notifyAirsideFiling({
-		kind: "branding",
-		id: claim.id,
-		providerId: claim.providerId,
-	});
+	if (notify) {
+		await notifyAirsideFiling({
+			kind: "branding",
+			id: claim.id,
+			providerId: claim.providerId,
+		});
+	}
 	return c.json({
 		claim: serializeClaim(
 			{ ...updated, auditReports: claim.auditReports },
@@ -2336,6 +2367,7 @@ airside.openapi(submitProviderKey, async (c) => {
 	const pendingProviderKey = await fileVerifiedProviderKey(
 		claim,
 		apiKey,
+		user.id,
 		buildVerificationTarget({
 			providerId: claim.providerId,
 			modelName: listing.modelName,
@@ -2373,7 +2405,12 @@ airside.openapi(withdrawProviderKey, async (c) => {
 	const { id } = c.req.valid("param");
 	const claim = await requireOwnedCustomClaim(user.id, id);
 	if (claim.pendingProviderKeyId) {
-		await discardPendingProviderKey(claim, claim.pendingProviderKeyId);
+		await discardPendingProviderKey(
+			claim,
+			claim.pendingProviderKeyId,
+			"withdrawn",
+			user.id,
+		);
 	}
 	return c.json({ pendingProviderKey: null });
 });
@@ -2664,7 +2701,7 @@ airside.openapi(createModel, async (c) => {
 	const user = requireVerifiedUser(c.get("user"));
 	const body = c.req.valid("json");
 	await requireCompanyMembership(user.id, body.providerCompanyId);
-	return c.json({ model: await createListing(user.id, body) }, 201);
+	return c.json({ model: await createListing({ userId: user.id }, body) }, 201);
 });
 
 // ---------------------------------------------------------------------------
@@ -2819,6 +2856,7 @@ airside.openapi(importCatalogueModels, async (c) => {
 					draftModelId: row.id,
 					providerCompanyId: body.providerCompanyId,
 					kind: "initial",
+					metadata: listingMetadataSnapshot(row),
 					inputPrice: String(mapping.inputPrice),
 					outputPrice: String(mapping.outputPrice),
 					cachedInputPrice: mapping.cachedInputPrice
@@ -2828,7 +2866,9 @@ airside.openapi(importCatalogueModels, async (c) => {
 						? String(mapping.requestPrice)
 						: null,
 					requestedBy: user.id,
+					requestedByPlatform: isAdminAllowlistedEmail(user.email),
 					status: "approved",
+					autoApproved: true,
 					reviewNote: "Imported from the catalogue",
 					reviewedAt: new Date(),
 				})
@@ -2872,7 +2912,9 @@ airside.openapi(updateModel, async (c) => {
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
 	const model = await findMemberListing(user.id, id);
-	return c.json({ model: await updateListing(user.id, model, body) });
+	return c.json({
+		model: await updateListing({ userId: user.id }, model, body),
+	});
 });
 
 const updateImageLimit = createRoute({
@@ -2938,7 +2980,7 @@ airside.openapi(deleteModel, async (c) => {
 	const user = requireVerifiedUser(c.get("user"));
 	const { id } = c.req.valid("param");
 	const model = await findMemberListing(user.id, id);
-	return c.json({ status: await removeListing(model) });
+	return c.json({ status: await removeListing({ userId: user.id }, model) });
 });
 
 const relistModel = createRoute({
@@ -2964,7 +3006,7 @@ airside.openapi(relistModel, async (c) => {
 	const user = requireVerifiedUser(c.get("user"));
 	const { id } = c.req.valid("param");
 	const model = await findMemberListing(user.id, id);
-	return c.json({ model: await requestRelist(user.id, model) });
+	return c.json({ model: await requestRelist({ userId: user.id }, model) });
 });
 
 const withdrawRelist = createRoute({
@@ -2989,7 +3031,9 @@ airside.openapi(withdrawRelist, async (c) => {
 	const user = requireVerifiedUser(c.get("user"));
 	const { id } = c.req.valid("param");
 	await findMemberListing(user.id, id);
-	return c.json({ model: await withdrawRelistRequest(id) });
+	return c.json({
+		model: await withdrawRelistRequest({ userId: user.id }, id),
+	});
 });
 
 const modelServiceRoute = (action: "pause" | "resume") =>
@@ -3051,7 +3095,9 @@ airside.openapi(deleteModelRegion, async (c) => {
 	const user = requireVerifiedUser(c.get("user"));
 	const { id, region } = c.req.valid("param");
 	const model = await findMemberListing(user.id, id);
-	return c.json({ model: await removeListingRegion(user.id, model, region) });
+	return c.json({
+		model: await removeListingRegion({ userId: user.id }, model, region),
+	});
 });
 
 const createPriceFiling = createRoute({
@@ -3086,76 +3132,31 @@ airside.openapi(createPriceFiling, async (c) => {
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
 	const model = await findMemberListing(user.id, id);
-	return c.json({ filing: await fileListingPrices(user.id, model, body) }, 201);
+	return c.json(
+		{ filing: await fileListingPrices({ userId: user.id }, model, body) },
+		201,
+	);
 });
 
 const listFilings = createRoute({
 	method: "get",
 	path: "/filings",
 	request: {
-		query: z.object({
-			providerCompanyId: z.string(),
-			status: z.enum(["pending", "approved", "rejected"]).optional(),
-		}),
+		query: approvalHistoryQuery.extend({ providerCompanyId: z.string() }),
 	},
 	responses: {
 		200: {
-			content: {
-				"application/json": {
-					schema: z.object({
-						filings: z.array(
-							filingSchema.extend({
-								modelName: z.string(),
-								providerId: z.string(),
-							}),
-						),
-						routingFilings: z.array(routingFilingSchema),
-					}),
-				},
-			},
-			description:
-				"Price and fare-change filings for the company, newest first.",
+			content: { "application/json": { schema: approvalHistoryPage } },
+			description: "Company approval history, newest first.",
 		},
 	},
 });
 
 airside.openapi(listFilings, async (c) => {
 	const user = requireUser(c.get("user"));
-	const { providerCompanyId, status } = c.req.valid("query");
+	const { providerCompanyId, ...query } = c.req.valid("query");
 	await requireCompanyMembership(user.id, providerCompanyId);
-	const [rows, routingRows] = await Promise.all([
-		db.query.providerPriceFiling.findMany({
-			where: {
-				providerCompanyId: { eq: providerCompanyId },
-				...(status ? { status: { eq: status } } : {}),
-			},
-			with: { draftModel: true },
-			orderBy: { createdAt: "desc" },
-			limit: 100,
-		}),
-		db.query.providerRoutingFiling.findMany({
-			where: {
-				providerCompanyId: { eq: providerCompanyId },
-				...(status ? { status: { eq: status } } : {}),
-			},
-			orderBy: { createdAt: "desc" },
-			limit: 100,
-		}),
-	]);
-	return c.json({
-		filings: rows.flatMap((row) =>
-			row.draftModel
-				? [
-						{
-							...serializeFiling(row),
-							modelName: row.draftModel.modelName,
-							providerId: row.draftModel.providerId,
-						},
-					]
-				: [],
-		),
-		routingFilings: routingRows.map(serializeRoutingFiling),
-	});
+	return c.json(await listAirsideApprovalHistory(providerCompanyId, query));
 });
 
 // ---------------------------------------------------------------------------
@@ -3524,7 +3525,7 @@ airside.openapi(updateRoutingSettings, async (c) => {
 	await requireCompanyMembership(user.id, body.providerCompanyId);
 
 	return c.json(
-		{ filing: await fileRoutingChange(user.id, providerId, body) },
+		{ filing: await fileRoutingChange({ userId: user.id }, providerId, body) },
 		201,
 	);
 });
