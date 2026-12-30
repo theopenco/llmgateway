@@ -84,6 +84,7 @@ interface Credential {
 	maskedToken: string;
 	tokenHash: string | null;
 	forwardSafetyIdentifier: boolean;
+	excludeFromErrorAlerts: boolean;
 	maxRpm: number | null;
 	maxRpd: number | null;
 	maxTpm: number | null;
@@ -1065,6 +1066,61 @@ describe("admin provider credentials", () => {
 			((await off.json()) as { credential: Credential }).credential
 				.forwardSafetyIdentifier,
 		).toBe(false);
+	});
+
+	test("counts toward error alerts by default and toggles the exclusion", async () => {
+		const res = await create({
+			provider: "openai",
+			token: "test-alerts-token",
+			skipValidation: true,
+		});
+		expect(res.status).toBe(201);
+		const { credential } = (await res.json()) as { credential: Credential };
+		expect(credential.excludeFromErrorAlerts).toBe(false);
+		const patch = async (body: Record<string, unknown>) =>
+			await app.request(`/admin/provider-credentials/${credential.id}`, {
+				method: "PATCH",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			});
+		const stored = async () =>
+			(
+				await db.query.providerKey.findFirst({
+					where: { id: { eq: credential.id } },
+				})
+			)?.excludeFromErrorAlerts;
+		expect((await patch({ excludeFromErrorAlerts: true })).status).toBe(200);
+		expect((await patch({ comment: "unrelated edit" })).status).toBe(200);
+		expect((await list())[0].excludeFromErrorAlerts).toBe(true);
+		expect(await stored()).toBe(true);
+		expect((await patch({ excludeFromErrorAlerts: "yes" })).status).toBe(400);
+
+		// Read-only roles see the setting but cannot change it, and others get nothing.
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "";
+		for (const role of ["ADMIN_VIEWER_EMAILS", "ADMIN_SUPPORT_EMAILS"]) {
+			vi.stubEnv(role, "admin@example.com");
+			expect((await list())[0].excludeFromErrorAlerts).toBe(true);
+			expect((await patch({ excludeFromErrorAlerts: false })).status).toBe(403);
+			vi.stubEnv(role, "");
+		}
+		expect((await patch({ excludeFromErrorAlerts: false })).status).toBe(403);
+		expect(await stored()).toBe(true);
+
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
+		expect((await patch({ excludeFromErrorAlerts: false })).status).toBe(200);
+		expect(await stored()).toBe(false);
+
+		const excluded = await create({
+			provider: "openai",
+			token: "test-alerts-token-off",
+			excludeFromErrorAlerts: true,
+			skipValidation: true,
+		});
+		expect(excluded.status).toBe(201);
+		expect(
+			((await excluded.json()) as { credential: Credential }).credential
+				.excludeFromErrorAlerts,
+		).toBe(true);
 	});
 
 	test("dedicates a credential to organizations found by name or email", async () => {
@@ -3649,6 +3705,38 @@ describe("managed credential reorder cache invalidation", () => {
 				},
 			]);
 			expect(body.credentials[0].maskedToken).not.toContain("sk-dead-token");
+		});
+
+		test("leaves out only credentials excluded from error alerts", async () => {
+			await seed([
+				{ id: "dead", requestCount: 12, upstreamErrorCount: 12 },
+				{ id: "muted", requestCount: 20, upstreamErrorCount: 20 },
+			]);
+			const ids = async () =>
+				(await listFailing()).credentials.map(({ id }) => id);
+			const exclude = async (excludeFromErrorAlerts: boolean) => {
+				const res = await app.request("/admin/provider-credentials/muted", {
+					method: "PATCH",
+					headers: { Cookie: cookie, "Content-Type": "application/json" },
+					body: JSON.stringify({ excludeFromErrorAlerts }),
+				});
+				expect(res.status).toBe(200);
+			};
+			expect(await ids()).toEqual(["muted", "dead"]);
+			await exclude(true);
+			expect(await ids()).toEqual(["dead"]);
+			// Its metrics stay.
+			const listed = await app.request("/admin/provider-credentials", {
+				headers: { Cookie: cookie },
+			});
+			const { credentials } = (await listed.json()) as {
+				credentials: { id: string; last24h: Record<string, number> }[];
+			};
+			expect(credentials.find(({ id }) => id === "muted")).toMatchObject({
+				last24h: { requestCount: 20, upstreamErrorCount: 20 },
+			});
+			await exclude(false);
+			expect(await ids()).toEqual(["muted", "dead"]);
 		});
 
 		test("returns nothing when every credential is healthy", async () => {
