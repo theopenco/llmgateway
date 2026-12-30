@@ -67,35 +67,36 @@ function extractJsonFromMixedContent(
 	const MAX_START_POSITIONS = 50;
 	let attempts = 0;
 	let triedRoot = false;
-	let labelEnd = 0;
-	// Keep lookahead linear and independent for each quote style.
+	// Only a standalone quoted token followed by a colon is a label.
+	// Keep lookahead linear even when a prose quote has no matching end.
 	const scannedUntil: Record<string, number> = { "'": 0, '"': 0 };
 	for (let i = 0; i < content.length && attempts < MAX_START_POSITIONS; i++) {
-		const quote = content[i];
-		if (startsJsonString(content, i) && i >= scannedUntil[quote]) {
-			const end = findStringEnd(content, i, quote);
-			scannedUntil[quote] = end === -1 ? content.length : end - 1;
+		const char = content[i];
+		if (char === '"' || char === "'") {
+			if (
+				i < scannedUntil[char] ||
+				(i > 0 && /[\p{L}\p{N}_'"]/u.test(content[i - 1]))
+			) {
+				continue;
+			}
+			const end = findStringEnd(content, i, char);
+			scannedUntil[char] = end === -1 ? content.length : end;
 			if (end !== -1) {
 				let after = end;
 				while (after < content.length && WHITESPACE.test(content[after])) {
 					after++;
 				}
 				if (content[after] === ":") {
-					labelEnd = Math.max(labelEnd, end);
+					i = after;
 				}
 			}
 			continue;
 		}
-		if (content[i] !== "{" && content[i] !== "[") {
+		if (char !== "{" && char !== "[") {
 			continue;
 		}
 		attempts++;
 		const extracted = extractBalancedJson(content, i);
-		// Ignore only candidates wholly inside a quoted label. A real object
-		// can span an apparent label boundary when its first key starts with ':'.
-		if (extracted && i + extracted.length < labelEnd) {
-			continue;
-		}
 		if (extracted && isValidJson(extracted)) {
 			return {
 				healed: true,

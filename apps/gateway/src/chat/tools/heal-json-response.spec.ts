@@ -85,6 +85,8 @@ describe("healJsonResponse", () => {
 		});
 
 		it.each([
+			'Brackets "[": "]" then {"a":1}',
+			`"${"[x]".repeat(50)}": {"a":1}`,
 			`From the '90s: "items[0]": {"a":1}`,
 			`From the '90s: "editor's items[0]": {"a":1}`,
 			`José's "items[0]": {"a":1}`,
