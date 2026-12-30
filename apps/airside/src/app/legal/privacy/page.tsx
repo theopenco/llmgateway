@@ -21,7 +21,7 @@ export default function PrivacyPage() {
 			<p>
 				<strong>Effective Date:</strong> August 27, 2026
 				<br />
-				<strong>Last Updated:</strong> December 29, 2026
+				<strong>Last Updated:</strong> December 30, 2026
 			</p>
 			<p>
 				This notice describes how <strong>LLM Gateway</strong>, a service of{" "}
@@ -116,6 +116,15 @@ export default function PrivacyPage() {
 				identifier, whether the fee is paid, and when — we never receive or
 				store your full card number.
 			</p>
+			<p>
+				So that we can pay you, an owner of your provider company can submit{" "}
+				<strong>billing details</strong>: the legal entity name and address, the
+				payment method (ACH or wire), the account holder name, the bank name,
+				its routing number or SWIFT/BIC, the account number or IBAN, and, where
+				the method needs them, the account type, the bank&rsquo;s address, and
+				an intermediary bank. We also record which account last changed them and
+				when. We encrypt the account number or IBAN before storing it.
+			</p>
 			<h3>Technical data</h3>
 			<p>
 				Standard server and security logs (IP address, user agent, timestamps)
@@ -169,6 +178,10 @@ export default function PrivacyPage() {
 					<strong>To collect the listing fee</strong> where one applies.
 				</li>
 				<li>
+					<strong>To pay you</strong> — your billing details tell us which legal
+					entity and bank account to send your earnings to.
+				</li>
+				<li>
 					<strong>To communicate with you</strong> about reviews, decisions,
 					listing issues, and service changes.
 				</li>
@@ -193,6 +206,15 @@ export default function PrivacyPage() {
 				documents you attach are <strong>not</strong> public. Only the members
 				of your company account and authorized LLM Gateway staff can open those
 				documents.
+			</p>
+			<p>
+				Your billing details are <strong>not</strong> public either. Owners of
+				your company account can view and change them, but see only the last 4
+				characters of the account number or IBAN. Other members see only whether
+				billing details are on file. Authorized LLM Gateway administrators can
+				view them, and those with full access can reveal the full account number
+				or IBAN. We log each reveal with the administrator, the company, and the
+				time.
 			</p>
 			<hr />
 
@@ -226,6 +248,15 @@ export default function PrivacyPage() {
 					<strong>Audit reports and certificates</strong> — until you replace
 					them or stop stating the certification, and otherwise for as long as
 					the claim they belong to.
+				</li>
+				<li>
+					<strong>Billing details</strong> — for as long as your provider
+					company exists in Airside. An owner can replace them at any time, and
+					the new details overwrite the old ones. They belong to the company, so
+					they stay when ownership passes to someone else, or when the person
+					who submitted them deletes their account; we then remove the link to
+					that account. Deleting the company deletes them. The log of reveals is
+					kept separately and never contains the account number or IBAN.
 				</li>
 				<li>
 					<strong>Payment records</strong> — as required by tax and accounting

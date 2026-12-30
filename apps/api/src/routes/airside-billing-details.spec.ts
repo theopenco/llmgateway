@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { app } from "@/index.js";
 import { createTestUser } from "@/testing.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { and, db, eq, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 const COMPANY_ID = "billing-spec-company";
@@ -45,6 +45,20 @@ const internationalWire = {
 	intermediaryBankName: "Example Correspondent",
 	intermediarySwiftBic: "ABCDUSFF",
 };
+
+/** Resolves once another session of this database waits for a lock. */
+async function waitForBlockedSession() {
+	await vi.waitFor(
+		async () => {
+			const blocked = await db
+				.select({ pid: sql<number>`pid` })
+				.from(sql`pg_stat_activity`)
+				.where(sql`datname = current_database() AND wait_event_type = 'Lock'`);
+			expect(blocked.length).toBeGreaterThan(0);
+		},
+		{ timeout: 15_000, interval: 20 },
+	);
+}
 
 async function createUser(name: string) {
 	const id = `billing-spec-${name}`;
@@ -199,6 +213,92 @@ describe("Airside billing details", () => {
 		expect((await revealed.json()).accountNumber).toBe(ACCOUNT_NUMBER);
 	});
 
+	const otherRouting = { routingNumber: "120000003" };
+	const otherSwift = { swiftBic: "ABCDFRPP" };
+	test.each([
+		["ACH", "a US wire of another bank", ach, { ...usWire, ...otherRouting }],
+		["a US wire", "ACH of another bank", usWire, { ...ach, ...otherRouting }],
+		["ACH", "a non-US wire", ach, internationalWire],
+		["a US wire", "a non-US wire", usWire, internationalWire],
+		["a non-US wire", "ACH", internationalWire, ach],
+		["a non-US wire", "a US wire", internationalWire, usWire],
+		["ACH", "ACH of another bank", ach, { ...ach, ...otherRouting }],
+		[
+			"a non-US wire",
+			"a non-US wire of another bank",
+			internationalWire,
+			{ ...internationalWire, ...otherSwift },
+		],
+	])(
+		"moving from %s to %s needs the new number",
+		async (_from, _to, before, after) => {
+			await save(owner.cookie, { ...before, accountNumber: ACCOUNT_NUMBER });
+			const stored = await storedRow();
+			const kept = await save(owner.cookie, after);
+			expect(kept.status).toBe(400);
+			expect(await storedRow()).toEqual(stored);
+
+			const typed = await save(owner.cookie, {
+				...after,
+				accountNumber: "000987654321",
+			});
+			expect(typed.status).toBe(200);
+			expect((await (await reveal(adminCookie)).json()).accountNumber).toBe(
+				"000987654321",
+			);
+		},
+	);
+
+	test("a save waiting while ownership moves away is refused", async () => {
+		await save(owner.cookie, { ...ach, accountNumber: ACCOUNT_NUMBER });
+		const stored = await storedRow();
+		// Wrapped: awaiting it inside the transaction would deadlock.
+		const late = await db.transaction(async (tx) => {
+			await tx.execute(
+				sql`SELECT pg_advisory_xact_lock(hashtext(${`airside-billing-details:${COMPANY_ID}`}))`,
+			);
+			const response = save(owner.cookie, {
+				...ach,
+				accountNumber: "000987654321",
+			});
+			await waitForBlockedSession();
+			const transfer = await call(
+				adminCookie,
+				`/admin/airside/companies/${COMPANY_ID}/owner`,
+				"PUT",
+				{ email: member.email },
+			);
+			expect(transfer.status).toBe(200);
+			return { response };
+		});
+		expect((await late.response).status).toBe(403);
+		expect(await storedRow()).toEqual(stored);
+	});
+
+	test("a save meeting an uncommitted transfer waits for it and is refused", async () => {
+		await save(owner.cookie, { ...ach, accountNumber: ACCOUNT_NUMBER });
+		const stored = await storedRow();
+		const late = await db.transaction(async (tx) => {
+			await tx
+				.update(tables.providerCompanyMember)
+				.set({ role: "member" })
+				.where(
+					and(
+						eq(tables.providerCompanyMember.providerCompanyId, COMPANY_ID),
+						eq(tables.providerCompanyMember.userId, owner.id),
+					),
+				);
+			const response = save(owner.cookie, {
+				...ach,
+				legalName: "Late Edit Inc.",
+			});
+			await waitForBlockedSession();
+			return { response };
+		});
+		expect((await late.response).status).toBe(403);
+		expect(await storedRow()).toEqual(stored);
+	});
+
 	test("an edit that started from an older record is refused", async () => {
 		await save(owner.cookie, { ...ach, accountNumber: ACCOUNT_NUMBER });
 		const opened = await storedVersion();
@@ -243,11 +343,15 @@ describe("Airside billing details", () => {
 
 	test("a masked value is never stored as the number", async () => {
 		await save(owner.cookie, { ...ach, accountNumber: ACCOUNT_NUMBER });
-		const masked = await save(owner.cookie, {
-			...ach,
-			accountNumber: "•••• 6789",
-		});
-		expect(masked.status).toBe(400);
+		for (const accountNumber of ["•••• 6789", "XXXX6789", "**** 56789"]) {
+			expect((await save(owner.cookie, { ...ach, accountNumber })).status).toBe(
+				400,
+			);
+			expect(
+				(await save(owner.cookie, { ...internationalWire, accountNumber }))
+					.status,
+			).toBe(400);
+		}
 		const revealed = await reveal(adminCookie);
 		expect((await revealed.json()).accountNumber).toBe(ACCOUNT_NUMBER);
 	});

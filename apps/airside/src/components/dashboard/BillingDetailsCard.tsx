@@ -25,6 +25,14 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/components/ui/select";
+import {
+	activeRoute,
+	checkBillingForm,
+	initialBillingForm,
+	switchPaymentRoute,
+	type BillingDetails,
+	type BillingTextFields,
+} from "@/lib/billing-details-form";
 import { useApi } from "@/lib/fetch-client";
 import { toastApiError } from "@/lib/toast-api-error";
 import { cn } from "@/lib/utils";
@@ -32,22 +40,12 @@ import { cn } from "@/lib/utils";
 import {
 	AIRSIDE_ACCOUNT_NUMBER_KIND_LABELS,
 	AIRSIDE_PAYMENT_METHOD_LABELS,
-	airsideBillingDetailsInputSchema,
 	COUNTRY_CODES,
 	countryName,
-	type AirsideAccountNumberKind,
-	type AirsideAccountType,
-	type AirsideBankLocation,
-	type AirsidePaymentMethod,
 } from "@llmgateway/shared/airside-billing-details";
 
 import type { AirsideCompany } from "@/components/dashboard/company-context";
-import type { paths } from "@/lib/api/v1";
 import type { ComponentProps, ReactNode } from "react";
-
-type BillingDetails = NonNullable<
-	paths["/airside/companies/{id}/billing-details"]["get"]["responses"]["200"]["content"]["application/json"]["billingDetails"]
->;
 
 const COUNTRIES = [...COUNTRY_CODES]
 	.map((code) => ({ code, name: countryName(code) }))
@@ -158,39 +156,6 @@ function Choice<T extends string>({
 	);
 }
 
-type TextField =
-	| "legalName"
-	| "addressLine1"
-	| "addressLine2"
-	| "city"
-	| "state"
-	| "postalCode"
-	| "accountHolderName"
-	| "bankName"
-	| "routingNumber"
-	| "swiftBic"
-	| "bankAddress"
-	| "intermediaryBankName"
-	| "intermediarySwiftBic";
-
-function initialText(saved: BillingDetails | null): Record<TextField, string> {
-	return {
-		legalName: saved?.legalName ?? "",
-		addressLine1: saved?.addressLine1 ?? "",
-		addressLine2: saved?.addressLine2 ?? "",
-		city: saved?.city ?? "",
-		state: saved?.state ?? "",
-		postalCode: saved?.postalCode ?? "",
-		accountHolderName: saved?.accountHolderName ?? "",
-		bankName: saved?.bankName ?? "",
-		routingNumber: saved?.routingNumber ?? "",
-		swiftBic: saved?.swiftBic ?? "",
-		bankAddress: saved?.bankAddress ?? "",
-		intermediaryBankName: saved?.intermediaryBankName ?? "",
-		intermediarySwiftBic: saved?.intermediarySwiftBic ?? "",
-	};
-}
-
 /** Someone saved other details while the form was open. */
 function isConflict(error: unknown): boolean {
 	return (
@@ -217,50 +182,16 @@ function BillingDetailsForm({
 	const countryId = useId();
 	// The record this edit starts from, whatever a refetch brings meanwhile.
 	const [saved] = useState(current);
-	const [text, setText] = useState(() => initialText(saved));
-	const [country, setCountry] = useState(saved?.country ?? "");
-	const [paymentMethod, setPaymentMethod] = useState<AirsidePaymentMethod>(
-		saved?.paymentMethod ?? "ach",
-	);
-	const [wireLocation, setWireLocation] = useState<AirsideBankLocation>(
-		saved?.bankLocation ?? "us",
-	);
-	const [accountType, setAccountType] = useState<AirsideAccountType | null>(
-		saved?.accountType ?? null,
-	);
-	const [numberKind, setNumberKind] = useState<AirsideAccountNumberKind>(
-		saved?.bankLocation === "international" ? saved.accountNumberKind : "iban",
-	);
-	const [accountNumber, setAccountNumber] = useState("");
+	const [form, setForm] = useState(() => initialBillingForm(saved));
 	const [showErrors, setShowErrors] = useState(false);
 
-	const bankLocation = paymentMethod === "ach" ? "us" : wireLocation;
-	const international = bankLocation === "international";
-	const activeKind = international ? numberKind : "account_number";
-	const numberField = activeKind === "iban" ? "iban" : "accountNumber";
-	// The number on file survives any edit that keeps its kind and bank country.
-	const numberOnFile =
-		saved?.bankLocation === bankLocation &&
-		saved.accountNumberKind === activeKind;
-
-	const parsed = airsideBillingDetailsInputSchema.safeParse({
-		...text,
-		expectedUpdatedAt: saved?.updatedAt ?? null,
-		country,
-		paymentMethod,
-		bankLocation,
-		accountType: paymentMethod === "ach" ? accountType : null,
-		...(accountNumber.trim() ? { [numberField]: accountNumber } : {}),
-	});
-	const errors: Record<string, string> = {};
-	if (showErrors) {
-		for (const issue of parsed.error?.issues ?? []) {
-			errors[String(issue.path[0])] ??= issue.message;
-		}
-		if (!accountNumber.trim() && !numberOnFile) {
-			errors[numberField] = "Required";
-		}
-	}
+	const { text, country, paymentMethod, accountType } = form;
+	const { international, numberKind, numberField, numberOnFile } = activeRoute(
+		form,
+		saved,
+	);
+	const checked = checkBillingForm(form, saved);
+	const errors = showErrors ? checked.errors : {};
 
 	const save = api.useMutation(
 		"put",
@@ -280,36 +211,37 @@ function BillingDetailsForm({
 		},
 	);
 
-	function field(name: TextField) {
+	function field(name: keyof BillingTextFields) {
 		return {
 			name,
 			value: text[name],
 			error: errors[name],
 			onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
 				const { value } = event.target;
-				setText((current) => ({ ...current, [name]: value }));
+				setForm((previous) => ({
+					...previous,
+					text: { ...previous.text, [name]: value },
+				}));
 			},
 		};
 	}
 
 	// The other payment route has its own fields: start those without errors.
-	function switchTo<T>(change: (value: T) => void) {
-		return (value: T) => {
-			change(value);
-			setShowErrors(false);
-		};
+	function switchRoute(route: Parameters<typeof switchPaymentRoute>[1]) {
+		setForm((previous) => switchPaymentRoute(previous, route));
+		setShowErrors(false);
 	}
 
 	function submit(event: React.FormEvent<HTMLFormElement>) {
 		event.preventDefault();
-		if (parsed.success && (accountNumber.trim() || numberOnFile)) {
-			save.mutate({ params: { path: { id: companyId } }, body: parsed.data });
+		if (checked.input) {
+			save.mutate({ params: { path: { id: companyId } }, body: checked.input });
 			return;
 		}
-		const form = event.currentTarget;
+		const element = event.currentTarget;
 		setShowErrors(true);
 		requestAnimationFrame(() =>
-			form.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus(),
+			element.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus(),
 		);
 	}
 
@@ -343,7 +275,12 @@ function BillingDetailsForm({
 				/>
 				<div className="space-y-1.5">
 					<Label htmlFor={countryId}>Country</Label>
-					<Select value={country} onValueChange={setCountry}>
+					<Select
+						value={country}
+						onValueChange={(value) =>
+							setForm((previous) => ({ ...previous, country: value }))
+						}
+					>
 						<SelectTrigger
 							id={countryId}
 							className="w-full"
@@ -372,7 +309,7 @@ function BillingDetailsForm({
 					<Choice
 						label="Method"
 						value={paymentMethod}
-						onChange={switchTo(setPaymentMethod)}
+						onChange={(value) => switchRoute({ paymentMethod: value })}
 						options={[
 							{ value: "ach", label: AIRSIDE_PAYMENT_METHOD_LABELS.ach },
 							{ value: "wire", label: AIRSIDE_PAYMENT_METHOD_LABELS.wire },
@@ -381,8 +318,8 @@ function BillingDetailsForm({
 					{paymentMethod === "wire" ? (
 						<Choice
 							label="Bank location"
-							value={wireLocation}
-							onChange={switchTo(setWireLocation)}
+							value={form.wireLocation}
+							onChange={(value) => switchRoute({ wireLocation: value })}
 							options={[
 								{ value: "us", label: "United States" },
 								{ value: "international", label: "Outside the US" },
@@ -392,7 +329,9 @@ function BillingDetailsForm({
 						<Choice
 							label="Account type"
 							value={accountType}
-							onChange={setAccountType}
+							onChange={(value) =>
+								setForm((previous) => ({ ...previous, accountType: value }))
+							}
 							error={errors.accountType}
 							options={[
 								{ value: "checking", label: "Checking" },
@@ -404,7 +343,7 @@ function BillingDetailsForm({
 						<Choice
 							label="Account identified by"
 							value={numberKind}
-							onChange={switchTo(setNumberKind)}
+							onChange={(value) => switchRoute({ numberKind: value })}
 							options={[
 								{ value: "iban", label: "IBAN" },
 								{ value: "account_number", label: "Account number" },
@@ -438,17 +377,24 @@ function BillingDetailsForm({
 						/>
 					)}
 					<Field
-						label={AIRSIDE_ACCOUNT_NUMBER_KIND_LABELS[activeKind]}
+						label={AIRSIDE_ACCOUNT_NUMBER_KIND_LABELS[numberKind]}
 						name={numberField}
-						value={accountNumber}
-						onChange={(event) => setAccountNumber(event.target.value)}
+						value={form.accountNumber}
+						onChange={(event) => {
+							const { value } = event.target;
+							setForm((previous) => ({ ...previous, accountNumber: value }));
+						}}
 						error={errors[numberField]}
 						inputMode={international ? "text" : "numeric"}
 						placeholder={
-							numberOnFile ? `•••• ${saved.accountNumberLast4}` : undefined
+							numberOnFile ? `•••• ${saved?.accountNumberLast4}` : undefined
 						}
 						hint={
-							numberOnFile ? "Leave empty to keep the one on file." : undefined
+							numberOnFile
+								? "Leave empty to keep the one on file."
+								: saved
+									? "Enter the number of the account at this bank."
+									: undefined
 						}
 					/>
 					{international ? (

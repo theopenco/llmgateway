@@ -55,6 +55,17 @@ export function countryName(code: string): string {
 }
 
 /**
+ * Bank codes are often pasted in groups split by spaces or single dashes. Other
+ * dashes stay and fail validation, since they can stand for hidden digits.
+ */
+function normalizeBankCode(value: string): string {
+	return value
+		.replace(/\s+/g, "")
+		.replace(/(?<=[a-z0-9])-(?=[a-z0-9])/gi, "")
+		.toUpperCase();
+}
+
+/**
  * ABA routing number: nine digits in a Federal Reserve range whose
  * 3-7-1 weighted sum is a multiple of ten.
  */
@@ -78,6 +89,40 @@ export function isValidSwiftBic(value: string): boolean {
 	);
 }
 
+function withoutBranch(swiftBic: string | null | undefined): string {
+	return normalizeBankCode(swiftBic ?? "").replace(/^(.{8})XXX$/, "$1");
+}
+
+/** The fields that say which bank an account number belongs to. */
+export interface AirsideBankIdentity {
+	bankLocation: AirsideBankLocation;
+	routingNumber?: string | null;
+	swiftBic?: string | null;
+}
+
+/** Whether an account number on file for `a` is still right for `b`. */
+export function isSameBank(
+	a: AirsideBankIdentity,
+	b: AirsideBankIdentity,
+): boolean {
+	if (a.bankLocation !== b.bankLocation) {
+		return false;
+	}
+	return a.bankLocation === "us"
+		? normalizeBankCode(a.routingNumber ?? "") ===
+				normalizeBankCode(b.routingNumber ?? "")
+		: withoutBranch(a.swiftBic) === withoutBranch(b.swiftBic);
+}
+
+/**
+ * An account number masked with X, such as XXXX6789 or 1234XX6789. Every other
+ * mask character already fails the letters-and-digits check.
+ */
+function isMaskedAccountNumber(value: string): boolean {
+	const visible = value.replaceAll("X", "").length;
+	return value.includes("XX") || (value.includes("X") && visible <= 4);
+}
+
 const IBAN_SHAPE = /^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/;
 
 // Total length per country, from the SWIFT IBAN registry. The check digits alone
@@ -93,11 +138,17 @@ const IBAN_LENGTHS = new Map(
 		.map((entry) => [entry.slice(0, 2), Number(entry.slice(2))]),
 );
 
-/** IBAN of its country's length with ISO 7064 mod-97 check digits. */
+/**
+ * IBAN of its country's length with ISO 7064 mod-97 check digits. Those run from
+ * 02 to 98: 00, 01 and 99 leave the same remainder as 97, 98 and 02.
+ */
 export function isValidIban(value: string): boolean {
+	const checkDigits = Number(value.slice(2, 4));
 	if (
 		!IBAN_SHAPE.test(value) ||
-		value.length !== IBAN_LENGTHS.get(value.slice(0, 2))
+		value.length !== IBAN_LENGTHS.get(value.slice(0, 2)) ||
+		checkDigits < 2 ||
+		checkDigits > 98
 	) {
 		return false;
 	}
@@ -114,13 +165,8 @@ export function isValidIban(value: string): boolean {
 const requiredText = (max: number) =>
 	z.string().trim().min(1, "Required").max(max);
 const optionalText = (max: number) => z.string().trim().max(max).nullish();
-// Bank codes are often pasted with spaces or dashes.
 const bankCode = () =>
-	z
-		.string()
-		.max(64)
-		.overwrite((value) => value.replace(/[\s-]+/g, "").toUpperCase())
-		.nullish();
+	z.string().max(64).overwrite(normalizeBankCode).nullish();
 
 /**
  * Billing details as an owner submits them. `accountNumber` and `iban` are
@@ -197,11 +243,15 @@ export const airsideBillingDetailsInputSchema = z
 		if (input.iban && input.accountNumber) {
 			fail("iban", "Enter an IBAN or an account number, not both");
 		}
-		if (input.iban && !isValidIban(input.iban)) {
+		if (input.iban && /X{4}/.test(input.iban)) {
+			fail("iban", "Enter the full IBAN, not a masked one");
+		} else if (input.iban && !isValidIban(input.iban)) {
 			fail("iban", "This IBAN is not valid. Check for a typo");
 		}
 		if (input.accountNumber) {
-			if (IBAN_SHAPE.test(input.accountNumber)) {
+			if (isMaskedAccountNumber(input.accountNumber)) {
+				fail("accountNumber", "Enter the full number, not a masked one");
+			} else if (IBAN_SHAPE.test(input.accountNumber)) {
 				fail("accountNumber", "This looks like an IBAN. Choose IBAN instead");
 			} else if (!/^[A-Z0-9]{5,34}$/.test(input.accountNumber)) {
 				fail("accountNumber", "Enter 5 to 34 letters or digits");

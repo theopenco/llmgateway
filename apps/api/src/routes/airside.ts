@@ -22,6 +22,7 @@ import {
 } from "@/lib/airside-audit-reports.js";
 import {
 	airsideBillingDetailsSchema,
+	BILLING_DETAILS_OWNERS_ONLY,
 	saveBillingDetails,
 	serializeBillingDetails,
 } from "@/lib/airside-billing-details.js";
@@ -4866,9 +4867,6 @@ airside.openapi(statsRoute, async (c) => {
 // ---------------------------------------------------------------------------
 // Billing details (where we pay the company)
 // ---------------------------------------------------------------------------
-
-const BILLING_DETAILS_OWNERS_ONLY =
-	"Only company owners can view or change the billing details.";
 
 const getBillingDetails = createRoute({
 	method: "get",

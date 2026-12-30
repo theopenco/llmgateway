@@ -1,18 +1,22 @@
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import { db, eq, sql, tables } from "@llmgateway/db";
+import { and, db, eq, sql, tables } from "@llmgateway/db";
 import {
 	AIRSIDE_ACCOUNT_NUMBER_KINDS,
 	AIRSIDE_ACCOUNT_TYPES,
 	AIRSIDE_BANK_LOCATIONS,
 	AIRSIDE_PAYMENT_METHODS,
+	isSameBank,
 	type AirsideBillingDetailsInput,
 } from "@llmgateway/shared/airside-billing-details";
 import {
 	decryptProviderKey,
 	encryptProviderKey,
 } from "@llmgateway/shared/provider-key-crypto";
+
+export const BILLING_DETAILS_OWNERS_ONLY =
+	"Only company owners can view or change the billing details.";
 
 type BillingDetailsRow =
 	typeof tables.providerCompanyBillingDetails.$inferSelect;
@@ -133,8 +137,9 @@ function accountNumberColumns(
 /**
  * Saves a company's billing details. Refuses an edit that started from an older
  * record: it could pair one bank's fields with another bank's account number.
- * Without a new account number the one on file stays, unless the bank moved
- * between US and non-US: a US account number cannot belong to a SWIFT bank.
+ * Without a new account number the one on file stays, but only at the same bank.
+ * The owner row stays locked until the commit, so an ownership transfer either
+ * lands first and refuses the save, or waits for it.
  */
 export async function saveBillingDetails(
 	providerCompanyId: string,
@@ -147,9 +152,29 @@ export async function saveBillingDetails(
 		await tx.execute(
 			sql`SELECT pg_advisory_xact_lock(hashtext(${`airside-billing-details:${providerCompanyId}`}))`,
 		);
+		const member = tables.providerCompanyMember;
+		const [owner] = await tx
+			.select({ id: member.id })
+			.from(member)
+			.where(
+				and(
+					eq(member.providerCompanyId, providerCompanyId),
+					eq(member.userId, userId),
+					eq(member.role, "owner"),
+				),
+			)
+			.for("share");
+		if (!owner) {
+			throw new HTTPException(403, { message: BILLING_DETAILS_OWNERS_ONLY });
+		}
 		const existing = await tx.query.providerCompanyBillingDetails.findFirst({
 			where: { providerCompanyId: { eq: providerCompanyId } },
-			columns: { bankLocation: true, updatedAt: true },
+			columns: {
+				bankLocation: true,
+				routingNumber: true,
+				swiftBic: true,
+				updatedAt: true,
+			},
 		});
 		if (
 			(existing?.updatedAt.toISOString() ?? null) !== input.expectedUpdatedAt
@@ -159,7 +184,7 @@ export async function saveBillingDetails(
 					"The billing details changed since you opened them. Check the current ones, then edit again.",
 			});
 		}
-		if (!accountNumber && existing?.bankLocation !== input.bankLocation) {
+		if (!accountNumber && !(existing && isSameBank(existing, input))) {
 			throw new HTTPException(400, {
 				message: "Enter the account number or IBAN of this bank account.",
 			});

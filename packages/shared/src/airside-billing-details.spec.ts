@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
 	airsideBillingDetailsInputSchema,
+	isSameBank,
 	isValidIban,
 	isValidRoutingNumber,
 	isValidSwiftBic,
@@ -64,6 +65,48 @@ describe("bank code checks", () => {
 		expect(isValidIban("DE890370400440532013000")).toBe(false);
 		expect(isValidIban("US89370400440532013000")).toBe(false);
 	});
+
+	it.each([
+		["DE97370400440532000052", "DE00370400440532000052"],
+		["DE98370400440532000034", "DE01370400440532000034"],
+		["DE02370400440532000016", "DE99370400440532000016"],
+	])(
+		"accepts %s but not %s, which leaves the same remainder",
+		(iban, alias) => {
+			expect(isValidIban(iban)).toBe(true);
+			expect(isValidIban(alias)).toBe(false);
+		},
+	);
+
+	it.each([
+		"AE070331234567890123456",
+		"BR1800360305000010009795493C1",
+		"CH9300762011623852957",
+		"FR1420041010050500013M02606",
+		"LC55HEMM000100010012001200023015",
+		"MT84MALT011000012345MTLCAST001S",
+		"NL91ABNA0417164300",
+		"NO9386011117947",
+		"PL61109010140000071219812874",
+		"SA0380000000608010167519",
+	])("accepts the registry example %s", (iban) => {
+		expect(failures({ ...internationalWire, iban })).toEqual([]);
+	});
+
+	it("tells banks apart by routing number or SWIFT/BIC", () => {
+		const us = { bankLocation: "us", routingNumber: "110000000" } as const;
+		const abroad = {
+			bankLocation: "international",
+			swiftBic: "ABCDDEFF",
+		} as const;
+		expect(isSameBank(us, { ...us, routingNumber: "1100-0000-0" })).toBe(true);
+		expect(isSameBank(us, { ...us, routingNumber: "120000003" })).toBe(false);
+		expect(isSameBank(us, abroad)).toBe(false);
+		expect(isSameBank(abroad, { ...abroad, swiftBic: "abcddeffxxx" })).toBe(
+			true,
+		);
+		expect(isSameBank(abroad, { ...abroad, swiftBic: "ABCDFRPP" })).toBe(false);
+	});
 });
 
 describe("airsideBillingDetailsInputSchema", () => {
@@ -112,6 +155,58 @@ describe("airsideBillingDetailsInputSchema", () => {
 	])("rejects a bad %s", (field, input) => {
 		expect(failures(input)).toContain(field);
 	});
+
+	const masks = [
+		"XXXX6789",
+		"xxxx-6789",
+		"X X X X 6 7 8 9",
+		"XX56789",
+		"X6789",
+		"1234XXXX6789",
+		"****6789",
+		"* * * * 6789",
+		"••••6789",
+		"•••• 56789",
+		"....6789",
+		". . . . 56789",
+		"…56789",
+		"####6789",
+		"____6789",
+		"----56789",
+		"- - - - 56789",
+		"1234----6789",
+	];
+
+	it.each(masks)("refuses the masked number %s on every route", (masked) => {
+		expect(failures({ ...ach, accountNumber: masked })).toContain(
+			"accountNumber",
+		);
+		expect(failures({ ...usWire, accountNumber: masked })).toContain(
+			"accountNumber",
+		);
+		expect(
+			failures({ ...internationalWire, iban: null, accountNumber: masked }),
+		).toContain("accountNumber");
+		expect(failures({ ...internationalWire, iban: masked })).toContain("iban");
+	});
+
+	it.each([
+		"DE89 XXXX XXXX XXXX XXXX 00",
+		"DE89 **** **** **** 0130 00",
+		"DE•• •••• •••• •••• •••• 00",
+		"MT84XXXX011000012345MTLCAST001S",
+	])("refuses the masked IBAN %s", (iban) => {
+		expect(failures({ ...internationalWire, iban })).toContain("iban");
+	});
+
+	it.each(["12-3456-7890", "AB12X34567", "X12345678", "0612 34 567890"])(
+		"accepts the account number %s abroad",
+		(accountNumber) => {
+			expect(
+				failures({ ...internationalWire, iban: null, accountNumber }),
+			).toEqual([]);
+		},
+	);
 
 	it("does not require a state or postal code outside the US", () => {
 		expect(
