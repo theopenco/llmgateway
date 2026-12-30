@@ -6,6 +6,22 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	approvalHistoryPage,
+	approvalHistoryQuery,
+	listAirsideApprovalHistory,
+} from "@/lib/airside-approval-history.js";
+import {
+	archivePriceFiling,
+	finishApproval,
+	priceSnapshot,
+	relistHistory,
+	preserveListingHistory,
+	archiveListingFilings,
+	recordBrandingRequest,
+	recordRelistRequest,
+	syncInitialFilingMetadata,
+} from "@/lib/airside-approval-records.js";
+import {
 	assertNoAuditedCertifications,
 	AUDIT_REPORT_METADATA,
 	AUDIT_REPORT_TOO_LARGE,
@@ -63,6 +79,7 @@ import {
 import {
 	applyRoutingFiling,
 	carrierAutoApprovesFares,
+	lockAirsideFares,
 } from "@/lib/airside-fares.js";
 import {
 	assertNoCatalogueImageLimit,
@@ -80,6 +97,8 @@ import {
 	REASONING_EFFORT_VALUES,
 	supportedToolChoicesValue,
 	webSearchFormatValue,
+	currentMetadataFor,
+	listingMetadataSnapshot,
 } from "@/lib/airside-metadata.js";
 import {
 	carrierNames,
@@ -141,6 +160,7 @@ import {
 	type ModelVerificationRow,
 	assertVerificationCredentialCurrent,
 } from "@/lib/model-verification.js";
+import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 import {
 	notifyAirsideCrewInvite,
@@ -178,11 +198,11 @@ import {
 	getTableName,
 	gte,
 	inArray,
-	isNotNull,
 	isNull,
 	REMOVED_PROVIDER_KEY_STATUSES,
 	sql,
 	tables,
+	or,
 } from "@llmgateway/db";
 import {
 	getReferenceContextSize,
@@ -2391,6 +2411,7 @@ airside.openapi(createClaim, async (c) => {
 					: {}),
 				profileUpdatedAt: profile ? new Date() : null,
 				claimedBy: user.id,
+				requestedByPlatform: isAdminAllowlistedEmail(user.email),
 			})
 			.returning();
 	} catch (err) {
@@ -2581,6 +2602,7 @@ airside.openapi(registerCarrier, async (c) => {
 				...profileColumns(body.profile),
 				profileUpdatedAt: new Date(),
 				claimedBy: user.id,
+				requestedByPlatform: isAdminAllowlistedEmail(user.email),
 			})
 			.returning();
 	} catch (err) {
@@ -2662,25 +2684,40 @@ airside.openapi(updateClaimBranding, async (c) => {
 	}
 	// A pending claim is still under review, so its branding is part of what
 	// gets approved. Once live, the public pages only change after we approve.
-	const changes =
-		claim.status === "active"
-			? {
-					pendingBranding: {
-						...(claim.pendingBranding ?? {}),
-						...brandingUpdates,
-					},
-				}
-			: {
-					...(body.name !== undefined ? { customName: body.name } : {}),
-					...(body.logoUrl !== undefined ? { logoUrl: body.logoUrl } : {}),
-					...(body.iconUrl !== undefined ? { iconUrl: body.iconUrl } : {}),
-				};
-	// cdb: claim rows feed the gateway's custom-carrier resolution cache.
-	const [updated] = await cdb
-		.update(tables.providerClaim)
-		.set(changes)
-		.where(eq(tables.providerClaim.id, id))
-		.returning();
+	const updated = await cdb.transaction(async (tx) => {
+		const [locked] = await tx
+			.select()
+			.from(tables.providerClaim)
+			.where(eq(tables.providerClaim.id, id))
+			.for("update")
+			.$withCache(false);
+		if (
+			!locked ||
+			(locked.status !== "pending" && locked.status !== "active")
+		) {
+			throw new HTTPException(409, {
+				message: "The claim is no longer pending or active.",
+			});
+		}
+		const pendingBranding = { ...locked.pendingBranding, ...brandingUpdates };
+		const changes =
+			locked.status === "active"
+				? { pendingBranding }
+				: {
+						...(body.name !== undefined ? { customName: body.name } : {}),
+						...(body.logoUrl !== undefined ? { logoUrl: body.logoUrl } : {}),
+						...(body.iconUrl !== undefined ? { iconUrl: body.iconUrl } : {}),
+					};
+		const [row] = await tx
+			.update(tables.providerClaim)
+			.set(changes)
+			.where(eq(tables.providerClaim.id, id))
+			.returning();
+		if (locked.status === "active") {
+			await recordBrandingRequest(tx, locked, pendingBranding, user.id);
+		}
+		return row;
+	});
 	if (!updated) {
 		throw new HTTPException(404, { message: "Claim not found" });
 	}
@@ -2922,6 +2959,7 @@ airside.openapi(submitProviderKey, async (c) => {
 	const pendingProviderKey = await fileVerifiedProviderKey(
 		claim,
 		apiKey,
+		user.id,
 		buildVerificationTarget({
 			providerId: claim.providerId,
 			modelName: listing.modelName,
@@ -2959,7 +2997,12 @@ airside.openapi(withdrawProviderKey, async (c) => {
 	const { id } = c.req.valid("param");
 	const claim = await requireOwnedCustomClaim(user.id, id);
 	if (claim.pendingProviderKeyId) {
-		await discardPendingProviderKey(claim, claim.pendingProviderKeyId);
+		await discardPendingProviderKey(
+			claim,
+			claim.pendingProviderKeyId,
+			"withdrawn",
+			user.id,
+		);
 	}
 	return c.json({ pendingProviderKey: null });
 });
@@ -3105,7 +3148,7 @@ airside.openapi(queueNewModelVerification, async (c) => {
 			});
 		}
 		await cdb.transaction(async (tx) => {
-			await fileProviderKey(tx, claim, body.providerApiKey!);
+			await fileProviderKey(tx, claim, body.providerApiKey!, user.id);
 		});
 		const refreshed = await db.query.providerClaim.findFirst({
 			where: { id: { eq: claim.id } },
@@ -3577,6 +3620,7 @@ airside.openapi(createModel, async (c) => {
 					draftModelId: model.id,
 					providerCompanyId: body.providerCompanyId,
 					kind: "initial",
+					metadata: listingMetadataSnapshot(model),
 					inputPrice: body.pricing.inputPrice,
 					outputPrice: body.pricing.outputPrice,
 					cachedInputPrice: body.pricing.cachedInputPrice ?? null,
@@ -3585,6 +3629,7 @@ airside.openapi(createModel, async (c) => {
 						? body.pricing.regionPrices
 						: null,
 					requestedBy: user.id,
+					requestedByPlatform: isAdminAllowlistedEmail(user.email),
 					note: body.note ?? null,
 				})
 				.returning();
@@ -3787,6 +3832,7 @@ airside.openapi(importCatalogueModels, async (c) => {
 					draftModelId: row.id,
 					providerCompanyId: body.providerCompanyId,
 					kind: "initial",
+					metadata: listingMetadataSnapshot(row),
 					inputPrice: String(mapping.inputPrice),
 					outputPrice: String(mapping.outputPrice),
 					cachedInputPrice: mapping.cachedInputPrice
@@ -3796,7 +3842,9 @@ airside.openapi(importCatalogueModels, async (c) => {
 						? String(mapping.requestPrice)
 						: null,
 					requestedBy: user.id,
+					requestedByPlatform: isAdminAllowlistedEmail(user.email),
 					status: "approved",
+					autoApproved: true,
 					reviewNote: "Imported from the catalogue",
 					reviewedAt: new Date(),
 				})
@@ -3895,15 +3943,21 @@ airside.openapi(updateModel, async (c) => {
 		// it; saving the live values back withdraws it.
 		if (Object.keys(updates).length === 0) {
 			if (pending && Object.keys(changes).length > 0) {
-				const withdrawn = await db
-					.delete(tables.providerPriceFiling)
-					.where(
-						and(
-							eq(tables.providerPriceFiling.id, pending.id),
-							eq(tables.providerPriceFiling.status, "pending"),
-						),
-					)
-					.returning({ id: tables.providerPriceFiling.id });
+				const withdrawn = await cdb.transaction(async (tx) => {
+					const deleted = await tx
+						.delete(tables.providerPriceFiling)
+						.where(
+							and(
+								eq(tables.providerPriceFiling.id, pending.id),
+								eq(tables.providerPriceFiling.status, "pending"),
+							),
+						)
+						.returning();
+					if (deleted[0]) {
+						await archivePriceFiling(tx, model, deleted[0], user.id);
+					}
+					return deleted;
+				});
 				if (withdrawn.length === 0) {
 					throw new HTTPException(409, {
 						message:
@@ -3928,16 +3982,34 @@ airside.openapi(updateModel, async (c) => {
 			});
 		}
 		if (pending) {
-			const [replaced] = await db
-				.update(tables.providerPriceFiling)
-				.set({ metadata: updates, requestedBy: user.id })
-				.where(
-					and(
-						eq(tables.providerPriceFiling.id, pending.id),
-						eq(tables.providerPriceFiling.status, "pending"),
-					),
-				)
-				.returning();
+			const [replaced] = await cdb.transaction(async (tx) => {
+				const [prior] = await tx
+					.delete(tables.providerPriceFiling)
+					.where(
+						and(
+							eq(tables.providerPriceFiling.id, pending.id),
+							eq(tables.providerPriceFiling.status, "pending"),
+						),
+					)
+					.returning();
+				if (!prior) {
+					return [];
+				}
+				await archivePriceFiling(tx, model, prior, user.id);
+				return await tx
+					.insert(tables.providerPriceFiling)
+					.values({
+						...priceSnapshot(prior),
+						draftModelId: id,
+						providerCompanyId: model.providerCompanyId,
+						kind: "metadata",
+						metadata: updates,
+						requestedBy: user.id,
+						requestedByPlatform: isAdminAllowlistedEmail(user.email),
+						historyOldValue: { ...currentMetadataFor(model, updates) },
+					})
+					.returning();
+			});
 			if (!replaced) {
 				throw new HTTPException(409, {
 					message:
@@ -3954,7 +4026,7 @@ airside.openapi(updateModel, async (c) => {
 				model: serializeModel({
 					...model,
 					priceFilings: filings.map((f) =>
-						f.id === replaced.id ? replaced : f,
+						f.id === pending.id ? replaced : f,
 					),
 				}),
 			});
@@ -3971,7 +4043,9 @@ airside.openapi(updateModel, async (c) => {
 				requestPrice: current.requestPrice,
 				regionPrices: current.regionPrices,
 				metadata: updates,
+				historyOldValue: { ...currentMetadataFor(model, updates) },
 				requestedBy: user.id,
+				requestedByPlatform: isAdminAllowlistedEmail(user.email),
 			})
 			.returning()
 			.catch((err: unknown) => {
@@ -4014,6 +4088,7 @@ airside.openapi(updateModel, async (c) => {
 			throw new HTTPException(404, { message: "Model not found" });
 		}
 		// Active listings mirror non-pricing edits straight into the catalogue.
+		await syncInitialFilingMetadata(tx, row);
 		await syncAirsideModelMetadata(row, tx);
 		return row;
 	});
@@ -4142,14 +4217,33 @@ airside.openapi(deleteModel, async (c) => {
 	}
 	await requireCompanyMembership(user.id, model.providerCompanyId);
 	if (model.status === "draft" || model.status === "rejected") {
-		await cdb
-			.delete(tables.providerDraftModel)
-			.where(eq(tables.providerDraftModel.id, id));
+		await cdb.transaction(async (tx) => {
+			const [locked] = await tx
+				.select()
+				.from(tables.providerDraftModel)
+				.where(eq(tables.providerDraftModel.id, id))
+				.for("update")
+				.$withCache(false);
+			if (
+				!locked ||
+				(locked.status !== "draft" && locked.status !== "rejected")
+			) {
+				throw new HTTPException(409, {
+					message: "The listing changed in the meantime — reload.",
+				});
+			}
+			await archiveListingFilings(tx, locked, user.id);
+			await tx
+				.delete(tables.providerDraftModel)
+				.where(eq(tables.providerDraftModel.id, id));
+		});
 		return c.json({ status: "deleted" as const });
 	}
-	await cdb.transaction(
-		async (tx) => await delistAirsideListing(tx, model, "removed"),
-	);
+	if (model.status !== "delisted") {
+		await cdb.transaction(
+			async (tx) => await delistAirsideListing(tx, model, "removed", user.id),
+		);
+	}
 	return c.json({ status: "delisted" as const });
 });
 
@@ -4245,20 +4339,25 @@ airside.openapi(relistModel, async (c) => {
 	}
 	await requireCompanyMembership(user.id, model.providerCompanyId);
 	const row = await cdb.transaction(async (tx) => {
-		await lockRelistableListing(tx, model, async (locked) => {
-			if (locked.relistRequestedAt) {
-				throw new HTTPException(409, {
-					message: "A relist request for this model is already under review.",
-				});
-			}
-			// The endpoint may have changed while the model was off the board.
-			await requirePassingPreflight(
-				locked,
-				draftVerificationTarget(locked),
-				locked.delistedAt,
-				"request a relist",
-			);
-		});
+		const { locked } = await lockRelistableListing(
+			tx,
+			model,
+			async (locked) => {
+				if (locked.relistRequestedAt) {
+					throw new HTTPException(409, {
+						message: "A relist request for this model is already under review.",
+					});
+				}
+				// The endpoint may have changed while the model was off the board.
+				await requirePassingPreflight(
+					locked,
+					draftVerificationTarget(locked),
+					locked.delistedAt,
+					"request a relist",
+				);
+			},
+		);
+		await preserveListingHistory(tx, locked, "relisting");
 		const [requested] = await tx
 			.update(tables.providerDraftModel)
 			.set({
@@ -4269,6 +4368,7 @@ airside.openapi(relistModel, async (c) => {
 			})
 			.where(eq(tables.providerDraftModel.id, id))
 			.returning();
+		await recordRelistRequest(tx, requested);
 		return requested;
 	});
 	await notifyAirsideFiling({
@@ -4308,22 +4408,37 @@ airside.openapi(withdrawRelist, async (c) => {
 		throw new HTTPException(404, { message: "Model not found" });
 	}
 	await requireCompanyMembership(user.id, model.providerCompanyId);
-	const [row] = await cdb
-		.update(tables.providerDraftModel)
-		.set({ relistRequestedAt: null, relistRequestedBy: null })
-		.where(
-			and(
-				eq(tables.providerDraftModel.id, id),
-				eq(tables.providerDraftModel.status, "delisted"),
-				isNotNull(tables.providerDraftModel.relistRequestedAt),
-			),
-		)
-		.returning();
-	if (!row) {
-		throw new HTTPException(409, {
-			message: "This model has no relist request under review.",
-		});
-	}
+	const row = await cdb.transaction(async (tx) => {
+		const [locked] = await tx
+			.select()
+			.from(tables.providerDraftModel)
+			.where(eq(tables.providerDraftModel.id, id))
+			.for("update")
+			.$withCache(false);
+		if (!locked?.relistRequestedAt || locked.status !== "delisted") {
+			throw new HTTPException(409, {
+				message: "This model has no relist request under review.",
+			});
+		}
+		const [updated] = await tx
+			.update(tables.providerDraftModel)
+			.set({ relistRequestedAt: null, relistRequestedBy: null })
+			.where(eq(tables.providerDraftModel.id, id))
+			.returning();
+		const { subject, prior } = relistHistory(locked);
+		await finishApproval(
+			tx,
+			subject,
+			{
+				status: "withdrawn",
+				decidedAt: new Date(),
+				decisionMode: "withdrawn",
+				withdrawnBy: user.id,
+			},
+			prior,
+		);
+		return updated;
+	});
 	return c.json({ model: await serializeModelById(row) });
 });
 
@@ -4493,7 +4608,10 @@ airside.openapi(deleteModelRegion, async (c) => {
 				cachedInputPrice: current.cachedInputPrice,
 				requestPrice: current.requestPrice,
 				regionPrices: remaining.length > 0 ? remaining : null,
+				historyOldValue: priceSnapshot(current),
+				autoApproved: true,
 				requestedBy: user.id,
+				requestedByPlatform: isAdminAllowlistedEmail(user.email),
 				status: "approved",
 				reviewNote: `Auto-approved: region '${region}' removed by the carrier`,
 				reviewedAt: new Date(),
@@ -4576,6 +4694,24 @@ airside.openapi(createPriceFiling, async (c) => {
 			});
 		}
 		const kind = locked.status === "active" ? "update" : "initial";
+		const [current] =
+			kind === "update"
+				? await tx
+						.select()
+						.from(tables.providerPriceFiling)
+						.where(
+							and(
+								eq(tables.providerPriceFiling.draftModelId, id),
+								eq(tables.providerPriceFiling.status, "approved"),
+							),
+						)
+						.orderBy(
+							desc(tables.providerPriceFiling.createdAt),
+							desc(tables.providerPriceFiling.id),
+						)
+						.limit(1)
+						.$withCache(false)
+				: [];
 		// New listings always go through review; only price updates on a live
 		// listing can skip it.
 		const autoApprove =
@@ -4597,12 +4733,15 @@ airside.openapi(createPriceFiling, async (c) => {
 				draftModelId: id,
 				providerCompanyId: locked.providerCompanyId,
 				kind,
+				metadata: kind === "initial" ? listingMetadataSnapshot(locked) : null,
 				inputPrice: body.inputPrice,
 				outputPrice: body.outputPrice,
 				cachedInputPrice: body.cachedInputPrice ?? null,
 				requestPrice: body.requestPrice ?? null,
 				regionPrices: body.regionPrices?.length ? body.regionPrices : null,
+				historyOldValue: current ? priceSnapshot(current) : null,
 				requestedBy: user.id,
+				requestedByPlatform: isAdminAllowlistedEmail(user.email),
 				note: body.note ?? null,
 				...(autoApprove ? autoApprovedFilingFields() : {}),
 			})
@@ -4627,69 +4766,21 @@ const listFilings = createRoute({
 	method: "get",
 	path: "/filings",
 	request: {
-		query: z.object({
-			providerCompanyId: z.string(),
-			status: z.enum(["pending", "approved", "rejected"]).optional(),
-		}),
+		query: approvalHistoryQuery.extend({ providerCompanyId: z.string() }),
 	},
 	responses: {
 		200: {
-			content: {
-				"application/json": {
-					schema: z.object({
-						filings: z.array(
-							filingSchema.extend({
-								modelName: z.string(),
-								providerId: z.string(),
-							}),
-						),
-						routingFilings: z.array(routingFilingSchema),
-					}),
-				},
-			},
-			description:
-				"Price and fare-change filings for the company, newest first.",
+			content: { "application/json": { schema: approvalHistoryPage } },
+			description: "Company approval history, newest first.",
 		},
 	},
 });
 
 airside.openapi(listFilings, async (c) => {
 	const user = requireUser(c.get("user"));
-	const { providerCompanyId, status } = c.req.valid("query");
+	const { providerCompanyId, ...query } = c.req.valid("query");
 	await requireCompanyMembership(user.id, providerCompanyId);
-	const [rows, routingRows] = await Promise.all([
-		db.query.providerPriceFiling.findMany({
-			where: {
-				providerCompanyId: { eq: providerCompanyId },
-				...(status ? { status: { eq: status } } : {}),
-			},
-			with: { draftModel: true },
-			orderBy: { createdAt: "desc" },
-			limit: 100,
-		}),
-		db.query.providerRoutingFiling.findMany({
-			where: {
-				providerCompanyId: { eq: providerCompanyId },
-				...(status ? { status: { eq: status } } : {}),
-			},
-			orderBy: { createdAt: "desc" },
-			limit: 100,
-		}),
-	]);
-	return c.json({
-		filings: rows.flatMap((row) =>
-			row.draftModel
-				? [
-						{
-							...serializeFiling(row),
-							modelName: row.draftModel.modelName,
-							providerId: row.draftModel.providerId,
-						},
-					]
-				: [],
-		),
-		routingFilings: routingRows.map(serializeRoutingFiling),
-	});
+	return c.json(await listAirsideApprovalHistory(providerCompanyId, query));
 });
 
 // ---------------------------------------------------------------------------
@@ -5445,93 +5536,105 @@ airside.openapi(updateRoutingSettings, async (c) => {
 		}
 	}
 
-	const existing = await db.query.providerRoutingSettings.findFirst({
-		where: {
-			providerId: { eq: providerId },
-			modelId: modelId ? { eq: modelId } : { isNull: true },
-		},
-	});
-	const inherited = modelId
-		? await db.query.providerRoutingSettings.findFirst({
-				where: {
-					providerId: { eq: providerId },
-					modelId: { isNull: true },
-				},
-			})
-		: undefined;
-	const currentDiscount = Number(
-		existing?.discountPercent ?? inherited?.discountPercent ?? 0,
-	);
-	const currentMargin = Number(
-		existing?.marginPercent ??
-			inherited?.marginPercent ??
-			AIRSIDE_BASELINE_MARGIN,
-	);
-	if (
-		body.discountPercent === currentDiscount &&
-		body.marginPercent === currentMargin
-	) {
-		throw new HTTPException(400, {
-			message: "These are already your live fares.",
-		});
-	}
-	// Fare changes are filings: nothing reaches the routing election until an
-	// admin approves them, so a carrier cannot move its knobs invisibly. A
-	// carrier approved for automatic fare changes files one born approved.
-	const values = {
-		providerCompanyId: body.providerCompanyId,
-		providerId,
-		modelId,
-		discountPercent: String(body.discountPercent),
-		marginPercent: String(body.marginPercent),
-		requestedBy: user.id,
-	};
 	try {
-		if (claim.autoApproveFares) {
-			// cdb: the gateway prices the routing election from provider_routing_settings.
-			const filing = await cdb.transaction(async (tx) => {
-				// A filing still awaiting review would overwrite this one once
-				// approved, so it has to be decided first.
-				const pending = await tx
-					.select({ id: tables.providerRoutingFiling.id })
-					.from(tables.providerRoutingFiling)
+		const filing = await cdb.transaction(async (tx) => {
+			await lockAirsideFares(tx, providerId);
+			const [activeClaim] = await tx
+				.select({ autoApproveFares: tables.providerClaim.autoApproveFares })
+				.from(tables.providerClaim)
+				.where(
+					and(
+						eq(tables.providerClaim.id, claim.id),
+						eq(tables.providerClaim.status, "active"),
+					),
+				)
+				.limit(1)
+				.$withCache(false);
+			if (!activeClaim) {
+				throw new HTTPException(403, {
+					message: "This provider is not claimed by the company.",
+				});
+			}
+			const t = tables.providerRoutingSettings;
+			const settings = await tx
+				.select({
+					modelId: t.modelId,
+					marginPercent: t.marginPercent,
+					discountPercent: t.discountPercent,
+				})
+				.from(t)
+				.where(
+					and(
+						eq(t.providerCompanyId, body.providerCompanyId),
+						eq(t.providerId, providerId),
+						modelId
+							? or(eq(t.modelId, modelId), isNull(t.modelId))
+							: isNull(t.modelId),
+					),
+				)
+				.$withCache(false);
+			const current =
+				settings.find((row) => row.modelId === modelId) ??
+				settings.find((row) => row.modelId === null);
+			const currentMargin =
+				current?.marginPercent ?? String(AIRSIDE_BASELINE_MARGIN);
+			if (
+				body.discountPercent === Number(current?.discountPercent ?? 0) &&
+				body.marginPercent === Number(currentMargin)
+			) {
+				throw new HTTPException(400, {
+					message: "These are already your live fares.",
+				});
+			}
+			if (activeClaim.autoApproveFares) {
+				const f = tables.providerRoutingFiling;
+				const [pending] = await tx
+					.select({ id: f.id })
+					.from(f)
 					.where(
 						and(
-							eq(tables.providerRoutingFiling.providerId, providerId),
-							eq(tables.providerRoutingFiling.status, "pending"),
-							modelId
-								? eq(tables.providerRoutingFiling.modelId, modelId)
-								: isNull(tables.providerRoutingFiling.modelId),
+							eq(f.providerId, providerId),
+							eq(f.status, "pending"),
+							modelId ? eq(f.modelId, modelId) : isNull(f.modelId),
 						),
 					)
 					.limit(1)
 					.$withCache(false);
-				if (pending.length > 0) {
+				if (pending) {
 					throw new HTTPException(409, {
 						message: modelId
 							? "A fare change for this model is already awaiting approval."
 							: "A fare change for this carrier is already awaiting approval.",
 					});
 				}
-				const [created] = await tx
-					.insert(tables.providerRoutingFiling)
-					.values({ ...values, ...autoApprovedFilingFields() })
-					.returning();
+			}
+			const [created] = await tx
+				.insert(tables.providerRoutingFiling)
+				.values({
+					providerCompanyId: body.providerCompanyId,
+					providerId,
+					modelId,
+					discountPercent: String(body.discountPercent),
+					marginPercent: String(body.marginPercent),
+					previousMarginPercent: currentMargin,
+					requestedBy: user.id,
+					requestedByPlatform: isAdminAllowlistedEmail(user.email),
+					...(activeClaim.autoApproveFares ? autoApprovedFilingFields() : {}),
+				})
+				.returning();
+			if (created.autoApproved) {
 				await applyRoutingFiling(tx, created);
-				return created;
-			});
-			return c.json({ filing: serializeRoutingFiling(filing) }, 201);
-		}
-		const [filing] = await db
-			.insert(tables.providerRoutingFiling)
-			.values(values)
-			.returning();
-		await notifyAirsideFiling({
-			kind: "routing",
-			id: filing.id,
-			providerId,
-			modelName: modelId,
+			}
+			return created;
 		});
+		if (filing.status === "pending") {
+			await notifyAirsideFiling({
+				kind: "routing",
+				id: filing.id,
+				providerId,
+				modelName: modelId,
+			});
+		}
 		return c.json({ filing: serializeRoutingFiling(filing) }, 201);
 	} catch (err) {
 		if (isUniqueViolation(err)) {

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { app } from "@/index.js";
+import { listAirsideApprovalHistory } from "@/lib/airside-approval-history.js";
 import { createTestUser } from "@/testing.js";
 
 import { db, eq, tables } from "@llmgateway/db";
@@ -194,6 +195,28 @@ describe("Airworthy certification", () => {
 			certificateNumber: carrier.certification?.certificateNumber,
 			attested: { headquarters: "NL", apiTraining: false, soc2: 2 },
 		});
+
+		expect((await revoke(carrier.certification!.id)).status).toBe(200);
+		const { items } = await listAirsideApprovalHistory(COMPANY_ID, {
+			type: "certification",
+		});
+		expect(items).toHaveLength(2);
+		expect(items).toEqual(
+			expect.arrayContaining(
+				["approved", "revoked"].map((status) =>
+					expect.objectContaining({
+						status,
+						decidedAt: expect.any(String),
+						decidedBy: "LLM Gateway",
+						requestedBy: "LLM Gateway",
+						note: null,
+					}),
+				),
+			),
+		);
+		expect(JSON.stringify(items)).not.toMatch(
+			/admin@example.com|registry extract|Retention claim withdrawn/,
+		);
 	});
 
 	test("refuses to certify values the reviewer never saw", async () => {

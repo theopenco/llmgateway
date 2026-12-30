@@ -1,5 +1,9 @@
+import { HTTPException } from "hono/http-exception";
+
 import { dematerializeAirsideModel } from "@llmgateway/actions";
 import { and, eq, tables } from "@llmgateway/db";
+
+import { recordApproval } from "./airside-approval-records.js";
 
 import type { CatalogueTransaction } from "@llmgateway/actions";
 
@@ -10,21 +14,53 @@ import type { CatalogueTransaction } from "@llmgateway/actions";
  */
 export async function delistAirsideListing(
 	tx: CatalogueTransaction,
-	model: { id: string; providerId: string; modelName: string },
+	model: {
+		id: string;
+		providerCompanyId: string;
+		providerId: string;
+		modelName: string;
+	},
 	reason: "removed" | "admin",
 	reviewedBy: string | null = null,
 ): Promise<void> {
 	const reviewNote =
 		reason === "admin" ? "Model delisted by LLM Gateway" : "Model delisted";
-	await tx
+	const now = new Date();
+	const [delisted] = await tx
 		.update(tables.providerDraftModel)
 		.set({
 			status: "delisted",
-			delistedAt: new Date(),
+			delistedAt: now,
 			delistReason: reason,
 			pausedAt: null,
 		})
-		.where(eq(tables.providerDraftModel.id, model.id));
+		.where(
+			and(
+				eq(tables.providerDraftModel.id, model.id),
+				eq(tables.providerDraftModel.status, "active"),
+			),
+		)
+		.returning({ id: tables.providerDraftModel.id });
+	if (!delisted) {
+		throw new HTTPException(409, {
+			message: "Only listings in service can be delisted.",
+		});
+	}
+	await recordApproval(tx, {
+		providerCompanyId: model.providerCompanyId,
+		providerId: model.providerId,
+		modelName: model.modelName,
+		subjectId: model.id,
+		type: "delisting",
+		status: "approved",
+		requestedByPlatform: reason === "admin" ? true : undefined,
+		requestedBy: reason === "removed" ? reviewedBy : null,
+		requestedAt: reason === "removed" ? now : null,
+		decidedAt: now,
+		decisionMode: reason === "admin" ? "manual" : "automatic",
+		oldValue: { status: "active" },
+		newValue: { status: "delisted" },
+	});
 	// A delisted model's pending filing would otherwise linger in the admin
 	// queue and approve as a silent no-op.
 	await tx

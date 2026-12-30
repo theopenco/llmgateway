@@ -5,6 +5,14 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	brandingHistory,
+	brandingSnapshot,
+	finishApproval,
+	recordAdminChange,
+	recordApproval,
+	relistHistory,
+} from "@/lib/airside-approval-records.js";
+import {
 	adminAuditReportsByClaim,
 	adminAuditReportSchema,
 	auditReportKindSchema,
@@ -15,11 +23,14 @@ import {
 	imageDataUrl,
 	LOGO_MAX_BYTES,
 } from "@/lib/airside-branding.js";
-import { discardPendingProviderKey } from "@/lib/airside-carrier-keys.js";
+import {
+	discardPendingProviderKey,
+	finishProviderKeyApproval,
+} from "@/lib/airside-carrier-keys.js";
 import { referenceContextSizes } from "@/lib/airside-context-size.js";
 import { assertActivationKind } from "@/lib/airside-decisions.js";
 import { delistAirsideListing } from "@/lib/airside-delist.js";
-import { applyRoutingFiling } from "@/lib/airside-fares.js";
+import { applyRoutingFiling, lockAirsideFares } from "@/lib/airside-fares.js";
 import { assertNoCatalogueImageLimit } from "@/lib/airside-image-limit.js";
 import {
 	airsideModelMetadataSchema,
@@ -65,7 +76,10 @@ import {
 	hourBucketStarts,
 	utcDayBucketStarts,
 } from "@/lib/series-buckets.js";
-import { adminMiddleware } from "@/middleware/admin.js";
+import {
+	adminMiddleware,
+	isAdminAllowlistedEmail,
+} from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import {
@@ -102,6 +116,7 @@ import {
 	REMOVED_PROVIDER_KEY_STATUSES,
 	sql,
 	tables,
+	or,
 } from "@llmgateway/db";
 import {
 	getContextSizeDeviation,
@@ -696,6 +711,9 @@ adminAirside.openapi(approveFiling, async (c) => {
 				and(
 					eq(tables.providerPriceFiling.id, id),
 					eq(tables.providerPriceFiling.status, "pending"),
+					filing.kind !== "update"
+						? sql`${tables.providerPriceFiling.metadata} IS NOT DISTINCT FROM ${filing.metadata ? JSON.stringify(filing.metadata) : null}::jsonb`
+						: undefined,
 				),
 			)
 			.returning({ id: tables.providerPriceFiling.id });
@@ -1114,18 +1132,42 @@ const approveBranding = createRoute({
 adminAirside.openapi(approveBranding, async (c) => {
 	const { id } = c.req.valid("param");
 	const claim = await getClaimWithPendingBranding(id);
-	const pending = claim.pendingBranding!;
-	// cdb: /internal/providers reads branding off cached claim rows.
-	const [updated] = await cdb
-		.update(tables.providerClaim)
-		.set({
-			...(pending.name !== undefined ? { customName: pending.name } : {}),
-			...(pending.logoUrl !== undefined ? { logoUrl: pending.logoUrl } : {}),
-			...(pending.iconUrl !== undefined ? { iconUrl: pending.iconUrl } : {}),
-			pendingBranding: null,
-		})
-		.where(eq(tables.providerClaim.id, id))
-		.returning();
+	const updated = await cdb.transaction(async (tx) => {
+		const [locked] = await tx
+			.select()
+			.from(tables.providerClaim)
+			.where(eq(tables.providerClaim.id, id))
+			.for("update")
+			.$withCache(false);
+		const pending = locked?.pendingBranding;
+		if (
+			!locked ||
+			!pending ||
+			JSON.stringify(pending) !== JSON.stringify(claim.pendingBranding)
+		) {
+			throw new HTTPException(409, {
+				message: "This branding change is no longer awaiting review.",
+			});
+		}
+		const [row] = await tx
+			.update(tables.providerClaim)
+			.set({
+				...(pending.name !== undefined ? { customName: pending.name } : {}),
+				...(pending.logoUrl !== undefined ? { logoUrl: pending.logoUrl } : {}),
+				...(pending.iconUrl !== undefined ? { iconUrl: pending.iconUrl } : {}),
+				pendingBranding: null,
+			})
+			.where(eq(tables.providerClaim.id, id))
+			.returning();
+		const { subject, oldValue, newValue } = brandingHistory(locked, pending);
+		await finishApproval(
+			tx,
+			subject,
+			{ status: "approved", decidedAt: new Date(), decisionMode: "manual" },
+			{ oldValue, newValue },
+		);
+		return row;
+	});
 	return c.json({
 		claim: await serializeAdminClaim({
 			...updated,
@@ -1151,11 +1193,39 @@ const rejectBranding = createRoute({
 adminAirside.openapi(rejectBranding, async (c) => {
 	const { id } = c.req.valid("param");
 	const claim = await getClaimWithPendingBranding(id);
-	const [updated] = await cdb
-		.update(tables.providerClaim)
-		.set({ pendingBranding: null })
-		.where(eq(tables.providerClaim.id, id))
-		.returning();
+	const updated = await cdb.transaction(async (tx) => {
+		const [locked] = await tx
+			.select()
+			.from(tables.providerClaim)
+			.where(eq(tables.providerClaim.id, id))
+			.for("update")
+			.$withCache(false);
+		const pending = locked?.pendingBranding;
+		if (
+			!locked ||
+			!pending ||
+			JSON.stringify(pending) !== JSON.stringify(claim.pendingBranding)
+		) {
+			throw new HTTPException(409, {
+				message: "This branding change is no longer awaiting review.",
+			});
+		}
+		const [row] = await tx
+			.update(tables.providerClaim)
+			.set({
+				pendingBranding: null,
+			})
+			.where(eq(tables.providerClaim.id, id))
+			.returning();
+		const { subject, oldValue, newValue } = brandingHistory(locked, pending);
+		await finishApproval(
+			tx,
+			subject,
+			{ status: "rejected", decidedAt: new Date(), decisionMode: "manual" },
+			{ oldValue, newValue },
+		);
+		return row;
+	});
 	return c.json({
 		claim: await serializeAdminClaim({
 			...updated,
@@ -1220,6 +1290,7 @@ async function promotePendingProviderKey(
 				: {}),
 		})
 		.where(eq(tables.providerKey.id, pendingId));
+	await finishProviderKeyApproval(tx, claim, pendingId, "approved");
 }
 
 const approveClaim = createRoute({
@@ -1384,7 +1455,11 @@ const rejectProviderKey = createRoute({
 adminAirside.openapi(rejectProviderKey, async (c) => {
 	const { id } = c.req.valid("param");
 	const claim = await getClaimWithPendingProviderKey(id);
-	await discardPendingProviderKey(claim, claim.pendingProviderKeyId);
+	await discardPendingProviderKey(
+		claim,
+		claim.pendingProviderKeyId,
+		"rejected",
+	);
 	const updated = await db.query.providerClaim.findFirst({
 		where: { id: { eq: id } },
 		with: { providerCompany: true },
@@ -1673,6 +1748,28 @@ adminAirside.openapi(updateListingLimits, async (c) => {
 			.where(eq(tables.providerDraftModel.id, id))
 			.returning();
 		await syncAirsideModelMetadata(updated, tx);
+		await recordAdminChange(
+			tx,
+			{
+				providerCompanyId: locked.providerCompanyId,
+				providerId: locked.providerId,
+				modelName: locked.modelName,
+				subjectId: id,
+				type: "metadata",
+			},
+			{
+				maxChatInputImages:
+					locked.catalogueMetadata?.maxChatInputImages ??
+					locked.carrierMaxChatInputImages ??
+					null,
+			},
+			{
+				maxChatInputImages:
+					updated.catalogueMetadata?.maxChatInputImages ??
+					updated.carrierMaxChatInputImages ??
+					null,
+			},
+		);
 	});
 	const [listing] = await adminListings({ listingId: id });
 	return c.json({ listing });
@@ -1793,27 +1890,37 @@ const rejectRelist = createRoute({
 adminAirside.openapi(rejectRelist, async (c) => {
 	const { id } = c.req.valid("param");
 	const { reviewNote } = c.req.valid("json");
-	const [row] = await db
-		.update(tables.providerDraftModel)
-		.set({
-			relistRequestedAt: null,
-			relistRequestedBy: null,
-			relistReviewedAt: new Date(),
-			relistReviewNote: reviewNote?.trim() || null,
-		})
-		.where(
-			and(
-				eq(tables.providerDraftModel.id, id),
-				eq(tables.providerDraftModel.status, "delisted"),
-				isNotNull(tables.providerDraftModel.relistRequestedAt),
-			),
-		)
-		.returning({ id: tables.providerDraftModel.id });
-	if (!row) {
-		throw new HTTPException(409, {
-			message: "This listing has no relist request under review.",
-		});
-	}
+	await cdb.transaction(async (tx) => {
+		const [locked] = await tx
+			.select()
+			.from(tables.providerDraftModel)
+			.where(eq(tables.providerDraftModel.id, id))
+			.for("update")
+			.$withCache(false);
+		if (!locked?.relistRequestedAt || locked.status !== "delisted") {
+			throw new HTTPException(409, {
+				message: "This listing has no relist request under review.",
+			});
+		}
+		const decidedAt = new Date();
+		const note = reviewNote?.trim() || null;
+		await tx
+			.update(tables.providerDraftModel)
+			.set({
+				relistRequestedAt: null,
+				relistRequestedBy: null,
+				relistReviewedAt: decidedAt,
+				relistReviewNote: note,
+			})
+			.where(eq(tables.providerDraftModel.id, id));
+		const { subject, prior } = relistHistory(locked);
+		await finishApproval(
+			tx,
+			subject,
+			{ status: "rejected", decidedAt, decisionMode: "manual", note },
+			prior,
+		);
+	});
 	const [listing] = await adminListings({ listingId: id });
 	return c.json({ listing });
 });
@@ -1864,29 +1971,78 @@ adminAirside.openapi(revokeClaim, async (c) => {
 	}
 	// cdb so the gateway's cached multiplier reads are invalidated.
 	await cdb.transaction(async (tx) => {
-		const updated = await tx
+		await lockAirsideFares(tx, claim.providerId);
+		const [before] = await tx
+			.select()
+			.from(tables.providerClaim)
+			.where(eq(tables.providerClaim.id, id))
+			.for("update")
+			.$withCache(false);
+		if (!before || before.status !== "active") {
+			throw new HTTPException(409, {
+				message: "Only active claims can be revoked.",
+			});
+		}
+		const decidedAt = new Date();
+		await tx
 			.update(tables.providerClaim)
 			.set({
 				status: "revoked",
 				reviewedBy: user?.id ?? null,
 				reviewNote: reviewNote ?? null,
-				reviewedAt: new Date(),
-				revokedAt: new Date(),
-				// A branding change filed before revocation must not linger in
-				// the review queue.
+				reviewedAt: decidedAt,
+				revokedAt: decidedAt,
 				pendingBranding: null,
 			})
-			.where(
-				and(
-					eq(tables.providerClaim.id, id),
-					eq(tables.providerClaim.status, "active"),
-				),
-			)
-			.returning({ id: tables.providerClaim.id });
-		if (updated.length === 0) {
-			throw new HTTPException(409, {
-				message: "Only active claims can be revoked.",
-			});
+			.where(eq(tables.providerClaim.id, id));
+		await recordApproval(tx, {
+			providerCompanyId: before.providerCompanyId,
+			providerId: before.providerId,
+			subjectId: id,
+			type: "claim",
+			status: "approved",
+			requestedAt: before.createdAt,
+			requestedBy:
+				before.requestedByPlatform === false ? before.claimedBy : null,
+			requestedByPlatform: before.requestedByPlatform ?? false,
+			decidedAt: before.reviewedAt,
+			decisionMode: before.reviewedAt ? "manual" : null,
+			newValue: { registration: before.kind },
+			note: before.reviewNote,
+		});
+		await recordApproval(tx, {
+			providerCompanyId: before.providerCompanyId,
+			providerId: before.providerId,
+			subjectId: id,
+			type: "claim_revocation",
+			status: "revoked",
+			requestedByPlatform: true,
+			decidedAt,
+			decisionMode: "manual",
+			oldValue: { status: "active" },
+			newValue: { status: "revoked" },
+			note: null,
+		});
+		const outcome = {
+			status: "rejected",
+			decidedAt,
+			decisionMode: "manual",
+			note: "Carrier claim revoked",
+		} as const;
+		if (before.pendingBranding) {
+			const { subject, oldValue, newValue } = brandingHistory(
+				before,
+				before.pendingBranding,
+			);
+			await finishApproval(tx, subject, outcome, { oldValue, newValue });
+		}
+		if (before.pendingProviderKeyId) {
+			await finishProviderKeyApproval(
+				tx,
+				before,
+				before.pendingProviderKeyId,
+				"rejected",
+			);
 		}
 		// Tear down what the carrier controlled: the settings row that prices
 		// the routing election (a future owner starts from defaults). Admin
@@ -1937,11 +2093,9 @@ adminAirside.openapi(revokeClaim, async (c) => {
 					eq(tables.providerRoutingFiling.status, "pending"),
 				),
 			);
-		// Relist requests on already-delisted listings can no longer be
-		// approved without the claim.
-		await tx
-			.update(tables.providerDraftModel)
-			.set({ relistRequestedAt: null, relistRequestedBy: null })
+		const relists = await tx
+			.select()
+			.from(tables.providerDraftModel)
 			.where(
 				and(
 					eq(
@@ -1951,13 +2105,24 @@ adminAirside.openapi(revokeClaim, async (c) => {
 					eq(tables.providerDraftModel.providerId, claim.providerId),
 					isNotNull(tables.providerDraftModel.relistRequestedAt),
 				),
-			);
+			)
+			.for("update")
+			.$withCache(false);
+		for (const model of relists) {
+			const { subject, prior } = relistHistory(model);
+			await finishApproval(tx, subject, outcome, prior);
+			await tx
+				.update(tables.providerDraftModel)
+				.set({ relistRequestedAt: null, relistRequestedBy: null })
+				.where(eq(tables.providerDraftModel.id, model.id));
+		}
 		// Revocation ends portal control entirely: the company's listings for
 		// this provider stop routing and stop accepting edits or filings.
 		const companyModels = await tx
 			.select({
 				id: tables.providerDraftModel.id,
 				modelName: tables.providerDraftModel.modelName,
+				status: tables.providerDraftModel.status,
 			})
 			.from(tables.providerDraftModel)
 			.where(
@@ -1970,6 +2135,7 @@ adminAirside.openapi(revokeClaim, async (c) => {
 					ne(tables.providerDraftModel.status, "delisted"),
 				),
 			)
+			.for("update")
 			.$withCache(false);
 		if (companyModels.length > 0) {
 			const modelIds = companyModels.map((m) => m.id);
@@ -1991,11 +2157,27 @@ adminAirside.openapi(revokeClaim, async (c) => {
 				.update(tables.providerDraftModel)
 				.set({
 					status: "delisted",
-					delistedAt: new Date(),
+					delistedAt: decidedAt,
 					delistReason: "claim_revoked",
 					pausedAt: null,
 				})
 				.where(inArray(tables.providerDraftModel.id, modelIds));
+			for (const model of companyModels) {
+				await recordApproval(tx, {
+					providerCompanyId: claim.providerCompanyId,
+					providerId: claim.providerId,
+					modelName: model.modelName,
+					subjectId: model.id,
+					type: "delisting",
+					status: "approved",
+					requestedByPlatform: true,
+					decidedAt,
+					decisionMode: "manual",
+					oldValue: { status: model.status },
+					newValue: { status: "delisted" },
+					note: "Carrier claim revoked",
+				});
+			}
 		}
 		// Hand every pair the carrier owned back to the static catalogue,
 		// including the ones it delisted itself.
@@ -2641,6 +2823,7 @@ adminAirside.openapi(approveRoutingFiling, async (c) => {
 	const filing = await getPendingRoutingFiling(id);
 	// cdb: the gateway prices the routing election from provider_routing_settings.
 	await cdb.transaction(async (tx) => {
+		await lockAirsideFares(tx, filing.providerId);
 		const updated = await tx
 			.update(tables.providerRoutingFiling)
 			.set({
@@ -2812,13 +2995,63 @@ adminAirside.openapi(updateClaimSettings, async (c) => {
 	if (Object.keys(changes).length === 0) {
 		return c.json({ claim: await serializeAdminClaim(claim) });
 	}
-	// cdb: the gateway resolves custom carriers (base URL, branding) from
-	// cached claim rows.
-	const [updated] = await cdb
-		.update(tables.providerClaim)
-		.set(changes)
-		.where(eq(tables.providerClaim.id, id))
-		.returning();
+	const updated = await cdb.transaction(async (tx) => {
+		const [before] = await tx
+			.select()
+			.from(tables.providerClaim)
+			.where(eq(tables.providerClaim.id, id))
+			.for("update")
+			.$withCache(false);
+		if (!before || before.status !== "active") {
+			throw new HTTPException(409, {
+				message: "Only active claims can be edited.",
+			});
+		}
+		const [after] = await tx
+			.update(tables.providerClaim)
+			.set(changes)
+			.where(eq(tables.providerClaim.id, id))
+			.returning();
+		const subject = {
+			providerCompanyId: before.providerCompanyId,
+			providerId: before.providerId,
+			subjectId: id,
+		};
+		const branding = (row: typeof before) =>
+			brandingSnapshot({
+				name: row.customName ?? row.providerId,
+				logoUrl: row.logoUrl,
+				iconUrl: row.iconUrl,
+			});
+		await recordAdminChange(
+			tx,
+			{ ...subject, type: "branding" },
+			branding(before),
+			branding(after),
+		);
+		const settings = (row: typeof before) => ({
+			description: row.customDescription,
+			billingMode: row.billingMode,
+			automaticFareApproval: row.autoApproveFares,
+		});
+		await recordAdminChange(
+			tx,
+			{ ...subject, type: "carrier_settings" },
+			{
+				...settings(before),
+				...(before.customBaseUrl !== after.customBaseUrl
+					? { endpoint: before.customBaseUrl ? "Configured" : null }
+					: {}),
+			},
+			{
+				...settings(after),
+				...(before.customBaseUrl !== after.customBaseUrl
+					? { endpoint: "Changed" }
+					: {}),
+			},
+		);
+		return after;
+	});
 	return c.json({
 		claim: await serializeAdminClaim({
 			...updated,
@@ -2860,17 +3093,32 @@ const updateCompanySettings = createRoute({
 adminAirside.openapi(updateCompanySettings, async (c) => {
 	const { id } = c.req.valid("param");
 	const { website } = c.req.valid("json");
-	const [updated] = await db
-		.update(tables.providerCompany)
-		.set({ website })
-		.where(eq(tables.providerCompany.id, id))
-		.returning({
-			id: tables.providerCompany.id,
-			website: tables.providerCompany.website,
-		});
-	if (!updated) {
-		throw new HTTPException(404, { message: "Company not found" });
-	}
+	const updated = await cdb.transaction(async (tx) => {
+		const [before] = await tx
+			.select({ website: tables.providerCompany.website })
+			.from(tables.providerCompany)
+			.where(eq(tables.providerCompany.id, id))
+			.for("update")
+			.$withCache(false);
+		if (!before) {
+			throw new HTTPException(404, { message: "Company not found" });
+		}
+		const [after] = await tx
+			.update(tables.providerCompany)
+			.set({ website })
+			.where(eq(tables.providerCompany.id, id))
+			.returning({
+				id: tables.providerCompany.id,
+				website: tables.providerCompany.website,
+			});
+		await recordAdminChange(
+			tx,
+			{ providerCompanyId: id, subjectId: id, type: "company_settings" },
+			{ website: before.website },
+			{ website: after.website },
+		);
+		return after;
+	});
 	return c.json(updated);
 });
 
@@ -2926,7 +3174,13 @@ adminAirside.openapi(transferCompanyOwnership, async (c) => {
 	}
 	const nextOwner = await db.query.user.findFirst({
 		where: { email: { eq: email } },
-		columns: { id: true, email: true, emailVerified: true, status: true },
+		columns: {
+			id: true,
+			name: true,
+			email: true,
+			emailVerified: true,
+			status: true,
+		},
 	});
 	if (!nextOwner) {
 		throw new HTTPException(404, {
@@ -2942,7 +3196,32 @@ adminAirside.openapi(transferCompanyOwnership, async (c) => {
 					: "The email address of that account is on an admin list and not verified. The operator must verify it first.",
 		});
 	}
-	await db.transaction(async (tx) => {
+	await cdb.transaction(async (tx) => {
+		await tx
+			.select({ id: tables.providerCompany.id })
+			.from(tables.providerCompany)
+			.where(eq(tables.providerCompany.id, id))
+			.for("update")
+			.$withCache(false);
+		const previous = await tx
+			.select({
+				id: tables.user.id,
+				name: tables.user.name,
+				email: tables.user.email,
+			})
+			.from(tables.providerCompanyMember)
+			.innerJoin(
+				tables.user,
+				eq(tables.user.id, tables.providerCompanyMember.userId),
+			)
+			.where(
+				and(
+					eq(tables.providerCompanyMember.providerCompanyId, id),
+					eq(tables.providerCompanyMember.role, "owner"),
+				),
+			)
+			.orderBy(tables.user.id)
+			.$withCache(false);
 		await tx
 			.update(tables.providerCompanyMember)
 			.set({ role: "member" })
@@ -2963,6 +3242,23 @@ adminAirside.openapi(transferCompanyOwnership, async (c) => {
 				],
 				set: { role: "owner" },
 			});
+		if (previous.length !== 1 || previous[0].id !== nextOwner.id) {
+			const label = (user: { email: string; name: string | null }) =>
+				isAdminAllowlistedEmail(user.email)
+					? "LLM Gateway"
+					: user.name || "Crew member";
+			await recordApproval(tx, {
+				providerCompanyId: id,
+				type: "ownership",
+				subjectId: id,
+				status: "approved",
+				requestedByPlatform: true,
+				decidedAt: new Date(),
+				decisionMode: "manual",
+				oldValue: { owners: previous.map(label) },
+				newValue: { owners: [label(nextOwner)] },
+			});
+		}
 	});
 	const members = await db.query.providerCompanyMember.findMany({
 		where: { providerCompanyId: { eq: id } },
@@ -3097,6 +3393,7 @@ adminAirside.openapi(setRoutingSettings, async (c) => {
 	const userId = c.get("user")?.id ?? null;
 	// cdb: the gateway prices the routing election from provider_routing_settings.
 	await cdb.transaction(async (tx) => {
+		await lockAirsideFares(tx, providerId);
 		await rejectPendingFilings(
 			tx,
 			providerId,
@@ -3104,6 +3401,32 @@ adminAirside.openapi(setRoutingSettings, async (c) => {
 			userId,
 			"Superseded by an admin fare change.",
 		);
+		const existing = await tx
+			.select({
+				marginPercent: tables.providerRoutingSettings.marginPercent,
+				modelId: tables.providerRoutingSettings.modelId,
+			})
+			.from(tables.providerRoutingSettings)
+			.where(
+				and(
+					eq(
+						tables.providerRoutingSettings.providerCompanyId,
+						claim.providerCompanyId,
+					),
+					modelId
+						? or(
+								routingScope(providerId, modelId),
+								routingScope(providerId, null),
+							)
+						: routingScope(providerId, null),
+				),
+			)
+			.for("update")
+			.$withCache(false);
+		const previousMarginPercent =
+			existing.find((row) => row.modelId === modelId)?.marginPercent ??
+			existing.find((row) => row.modelId === null)?.marginPercent ??
+			String(AIRSIDE_BASELINE_MARGIN);
 		const updated = await tx
 			.update(tables.providerRoutingSettings)
 			.set(values)
@@ -3117,6 +3440,7 @@ adminAirside.openapi(setRoutingSettings, async (c) => {
 		await tx.insert(tables.providerRoutingFiling).values({
 			...values,
 			...adminFilingFields(userId),
+			previousMarginPercent,
 			providerId,
 			modelId,
 		});
@@ -3146,6 +3470,7 @@ adminAirside.openapi(deleteRoutingOverride, async (c) => {
 	const { modelId } = c.req.valid("query");
 	const userId = c.get("user")?.id ?? null;
 	await cdb.transaction(async (tx) => {
+		await lockAirsideFares(tx, providerId);
 		const deleted = await tx
 			.delete(tables.providerRoutingSettings)
 			.where(routingScope(providerId, modelId))
@@ -3175,6 +3500,7 @@ adminAirside.openapi(deleteRoutingOverride, async (c) => {
 			discountPercent: fallback?.discountPercent ?? "0",
 			marginPercent: fallback?.marginPercent ?? String(AIRSIDE_BASELINE_MARGIN),
 			clearsOverride: true,
+			previousMarginPercent: deleted[0].marginPercent,
 		});
 	});
 	return c.json({ ok: true });

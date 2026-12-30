@@ -325,6 +325,13 @@ async function applyPublishedPrices(
 				...next,
 				// An approved filing's regional set replaces the listing's.
 				regionPrices: current.regionPrices,
+				historyOldValue: {
+					inputPrice: current.inputPrice,
+					outputPrice: current.outputPrice,
+					cachedInputPrice: current.cachedInputPrice,
+					requestPrice: current.requestPrice,
+					regionPrices: current.regionPrices,
+				},
 				note: MODELS_ENDPOINT_FILING_NOTE,
 				...autoApprovedFilingFields(),
 			})

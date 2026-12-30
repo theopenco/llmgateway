@@ -69,3 +69,12 @@ export async function applyRoutingFiling(
 		marginPercent: filing.marginPercent,
 	});
 }
+
+export async function lockAirsideFares(
+	tx: CatalogueTransaction,
+	providerId: string,
+): Promise<void> {
+	await tx.execute(
+		sql`SELECT pg_advisory_xact_lock(hashtext(${`airside-fares:${providerId}`}))`,
+	);
+}

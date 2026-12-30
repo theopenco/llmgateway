@@ -1,0 +1,278 @@
+import { HTTPException } from "hono/http-exception";
+import { z } from "zod";
+
+import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
+
+import { db, sql } from "@llmgateway/db";
+
+export const approvalHistoryType = z.enum([
+	"claim",
+	"claim_revocation",
+	"listing",
+	"price",
+	"landing_fee",
+	"metadata",
+	"branding",
+	"delisting",
+	"relisting",
+	"certification",
+	"provider_key",
+	"carrier_settings",
+	"company_settings",
+	"ownership",
+]);
+const status = z.enum([
+	"pending",
+	"approved",
+	"rejected",
+	"withdrawn",
+	"revoked",
+]);
+const dateTime = z.iso.datetime();
+const decisionMode = z.enum(["manual", "automatic", "withdrawn"]);
+const values = z.record(z.string(), z.unknown()).nullable();
+
+export const approvalHistoryQuery = z.object({
+	type: approvalHistoryType.optional(),
+	status: status.optional(),
+	from: dateTime.optional(),
+	to: dateTime.optional(),
+	limit: z.coerce.number().int().min(1).max(100).optional(),
+	cursor: z.string().max(512).optional(),
+});
+
+const approvalHistoryItem = z.object({
+	id: z.string(),
+	type: approvalHistoryType,
+	status,
+	providerId: z.string().nullable(),
+	modelName: z.string().nullable(),
+	requestedAt: dateTime.nullable(),
+	requestedBy: z.string().nullable(),
+	decidedAt: dateTime.nullable(),
+	decidedBy: z.string().nullable(),
+	decisionMode: decisionMode.nullable(),
+	oldValue: values,
+	newValue: values,
+	note: z.string().nullable(),
+});
+
+export const approvalHistoryPage = z.object({
+	items: z.array(approvalHistoryItem),
+	nextCursor: z.string().nullable(),
+	recordedSince: dateTime.nullable(),
+});
+
+type Item = z.infer<typeof approvalHistoryItem>;
+type HistoryRow = Omit<Item, "requestedBy" | "decidedBy"> & {
+	requestedName: string | null;
+	requestedEmail: string | null;
+	platformRequest: boolean;
+	withdrawnName: string | null;
+	withdrawnEmail: string | null;
+	platformWithdrawal: boolean;
+	sortAt: string;
+};
+
+const cursorSchema = z.tuple([dateTime, z.string().min(1).max(200)]);
+
+function parseCursor(cursor: string) {
+	try {
+		return cursorSchema.parse(
+			JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")),
+		);
+	} catch {
+		throw new HTTPException(400, { message: "Invalid filing history cursor." });
+	}
+}
+
+const utc = sql.raw(`'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'`);
+
+export async function listAirsideApprovalHistory(
+	providerCompanyId: string,
+	{
+		type,
+		status,
+		from,
+		to,
+		limit = 30,
+		cursor,
+	}: z.infer<typeof approvalHistoryQuery> = {},
+): Promise<z.infer<typeof approvalHistoryPage>> {
+	if (from && to && Date.parse(from) >= Date.parse(to)) {
+		throw new HTTPException(400, {
+			message: "The filing period must end after it starts.",
+		});
+	}
+	const after = cursor ? parseCursor(cursor) : null;
+	const [result, coverage] = await Promise.all([
+		db.execute<HistoryRow>(sql`
+			WITH added AS (
+				SELECT * FROM provider_approval_history WHERE provider_company_id = ${providerCompanyId}
+			), history (id, type, status, provider_id, model_name, requested_at, requested_by,
+				platform_request, decided_at, decision_mode, old_value, new_value, note, sort_at, withdrawn_by, platform_withdrawal) AS (
+				SELECT CASE WHEN type = 'claim' THEN 'claim:' || subject_id
+						WHEN split_part(id, ':', 1) IN ('price', 'relist', 'delist', 'key', 'branding') THEN id
+						ELSE 'history:' || id END,
+					type, status, provider_id, model_name, requested_at, requested_by,
+					requested_by_platform, decided_at, decision_mode, old_value, new_value, note,
+					coalesce(requested_at,
+						CASE WHEN id LIKE 'branding:%' THEN (SELECT created_at FROM provider_claim
+							WHERE provider_claim.id = added.subject_id AND provider_claim.provider_company_id = added.provider_company_id) END,
+						decided_at, created_at), withdrawn_by, withdrawn_by_platform FROM added
+				UNION ALL
+				SELECT 'price:' || p.id,
+					CASE p.kind WHEN 'initial' THEN 'listing' WHEN 'metadata' THEN 'metadata' ELSE 'price' END,
+					p.status, m.provider_id, m.model_name, p.created_at, CASE WHEN p.requested_by_platform = false THEN p.requested_by END,
+					coalesce(p.requested_by_platform, p.auto_approved AND p.requested_by IS NULL), p.reviewed_at,
+					CASE WHEN p.status = 'approved' AND (p.auto_approved OR p.review_note LIKE 'Auto-approved: region % removed by the carrier'
+						OR (p.kind = 'initial' AND p.review_note = 'Imported from the catalogue')) THEN 'automatic'
+						WHEN p.status <> 'pending' THEN 'manual' END,
+					p.history_old_value,
+					CASE WHEN p.kind = 'metadata' THEN p.metadata ELSE jsonb_build_object(
+						'inputPrice', p.input_price, 'outputPrice', p.output_price, 'cachedInputPrice', p.cached_input_price,
+						'requestPrice', p.request_price, 'regionPrices', p.region_prices) || coalesce(p.metadata, '{}'::jsonb) END,
+					p.review_note, p.created_at, NULL, false
+				FROM provider_price_filing p
+				JOIN provider_draft_model m ON m.id = p.draft_model_id AND m.provider_company_id = p.provider_company_id
+				WHERE p.provider_company_id = ${providerCompanyId}
+				UNION ALL
+				SELECT 'fare:' || id, 'landing_fee', status, provider_id, model_id, created_at,
+					CASE WHEN initiated_by = 'carrier' AND requested_by_platform = false THEN requested_by END,
+					initiated_by = 'admin' OR coalesce(requested_by_platform, false), reviewed_at,
+					CASE WHEN auto_approved THEN 'automatic' WHEN status <> 'pending' THEN 'manual' END,
+					CASE WHEN previous_margin_percent IS NOT NULL THEN jsonb_build_object('landingFee', previous_margin_percent::text) END,
+					jsonb_build_object('landingFee', margin_percent::text, 'clearsOverride', clears_override), review_note, created_at, NULL, false
+				FROM provider_routing_filing WHERE provider_company_id = ${providerCompanyId}
+				UNION ALL
+				SELECT 'claim:' || id, 'claim',
+					CASE WHEN status IN ('active', 'revoked') THEN 'approved' ELSE status END,
+					provider_id, NULL, created_at, CASE WHEN requested_by_platform = false THEN claimed_by END,
+					coalesce(requested_by_platform, false),
+					CASE WHEN status <> 'revoked' THEN reviewed_at END,
+					CASE WHEN status <> 'pending' THEN 'manual' END,
+					NULL, jsonb_build_object('registration', kind, 'status', 'active'),
+					CASE WHEN status <> 'revoked' THEN review_note END, created_at, NULL, false
+				FROM provider_claim
+				WHERE provider_company_id = ${providerCompanyId}
+					AND NOT EXISTS (SELECT 1 FROM added a WHERE a.type = 'claim' AND a.subject_id = provider_claim.id)
+				UNION ALL
+				SELECT 'claim-revoked:' || c.id, 'claim_revocation', 'revoked', c.provider_id, NULL, NULL, NULL, true,
+					c.revoked_at, 'manual', jsonb_build_object('status', 'active'), jsonb_build_object('status', 'revoked'),
+					NULL, c.revoked_at, NULL, false
+				FROM provider_claim c WHERE c.provider_company_id = ${providerCompanyId} AND c.revoked_at IS NOT NULL
+					AND NOT EXISTS (SELECT 1 FROM added a WHERE a.type = 'claim_revocation' AND a.subject_id = c.id)
+				UNION ALL
+				SELECT 'certificate:' || cert.id, 'certification', 'approved', cert.provider_id, NULL, NULL, NULL, true,
+					cert.issued_at, 'manual', NULL, jsonb_build_object('certificate', cert.certificate_number,
+						'expiresAt', to_char(cert.expires_at, ${utc})), NULL, cert.issued_at, NULL, false
+				FROM provider_certification cert JOIN provider_claim c ON c.id = cert.provider_claim_id
+				WHERE c.provider_company_id = ${providerCompanyId}
+				UNION ALL
+				SELECT 'certificate-revoked:' || cert.id, 'certification', 'revoked', cert.provider_id, NULL, NULL, NULL, true,
+					cert.revoked_at, 'manual', jsonb_build_object('certificate', cert.certificate_number),
+					jsonb_build_object('status', 'revoked'), NULL, cert.revoked_at, NULL, false
+				FROM provider_certification cert JOIN provider_claim c ON c.id = cert.provider_claim_id
+				WHERE c.provider_company_id = ${providerCompanyId} AND cert.revoked_at IS NOT NULL
+				UNION ALL
+				SELECT 'delist:' || m.id, 'delisting', 'approved', m.provider_id, m.model_name,
+					NULL, NULL, m.delist_reason IS DISTINCT FROM 'removed', m.delisted_at,
+					CASE WHEN m.delist_reason = 'removed' THEN 'automatic' ELSE 'manual' END,
+					NULL, jsonb_build_object('status', 'delisted'), NULL, m.delisted_at, NULL, false
+				FROM provider_draft_model m WHERE m.provider_company_id = ${providerCompanyId} AND m.delisted_at IS NOT NULL
+					AND NOT EXISTS (SELECT 1 FROM added a WHERE a.type = 'delisting' AND a.subject_id = m.id AND a.decided_at = m.delisted_at)
+				UNION ALL
+				SELECT 'relist:' || m.id, 'relisting', CASE WHEN m.relist_requested_at IS NULL THEN 'rejected' ELSE 'pending' END,
+					m.provider_id, m.model_name, m.relist_requested_at, NULL, false, m.relist_reviewed_at,
+					CASE WHEN m.relist_requested_at IS NULL THEN 'manual' END,
+					jsonb_build_object('status', 'delisted'), jsonb_build_object('status', 'active'), m.relist_review_note,
+					coalesce(m.relist_requested_at, m.relist_reviewed_at), NULL, false
+				FROM provider_draft_model m WHERE m.provider_company_id = ${providerCompanyId}
+					AND (m.relist_requested_at IS NOT NULL OR m.relist_reviewed_at IS NOT NULL)
+					AND NOT EXISTS (SELECT 1 FROM added a WHERE a.type = 'relisting' AND a.subject_id = m.id
+						AND (a.requested_at = m.relist_requested_at OR a.decided_at = m.relist_reviewed_at))
+				UNION ALL
+				SELECT 'branding:' || c.id, 'branding', 'pending', c.provider_id, NULL, NULL, NULL, false, NULL, NULL,
+					NULL, jsonb_strip_nulls(jsonb_build_object('name', c.pending_branding->>'name',
+						'logo', CASE WHEN c.pending_branding ? 'logoUrl' THEN 'Changed' END,
+						'icon', CASE WHEN c.pending_branding ? 'iconUrl' THEN 'Changed' END)), NULL, c.created_at, NULL, false
+				FROM provider_claim c WHERE c.provider_company_id = ${providerCompanyId} AND c.pending_branding IS NOT NULL
+					AND NOT EXISTS (SELECT 1 FROM added a WHERE a.type = 'branding' AND a.subject_id = c.id AND a.status = 'pending')
+				UNION ALL
+				SELECT 'key:' || k.id, 'provider_key', 'pending', c.provider_id, NULL, k.created_at, NULL, false, NULL, NULL,
+					jsonb_build_object('key', CASE WHEN c.provider_key_id IS NULL THEN 'Not configured' ELSE 'Configured' END),
+					jsonb_build_object('key', 'New credential'), NULL, k.created_at, NULL, false
+				FROM provider_claim c JOIN provider_key k ON k.id = c.pending_provider_key_id
+				WHERE c.provider_company_id = ${providerCompanyId}
+					AND NOT EXISTS (SELECT 1 FROM added a WHERE a.type = 'provider_key' AND a.subject_id = k.id AND a.status = 'pending')
+			)
+			SELECT h.id, h.type, h.status, h.provider_id AS "providerId", h.model_name AS "modelName",
+				to_char(h.requested_at, ${utc}) AS "requestedAt", u.name AS "requestedName", u.email AS "requestedEmail",
+				h.platform_request AS "platformRequest", to_char(h.decided_at, ${utc}) AS "decidedAt", h.decision_mode AS "decisionMode",
+				h.old_value AS "oldValue", h.new_value AS "newValue", h.note, to_char(date_trunc('milliseconds', h.sort_at), ${utc}) AS "sortAt",
+				h.platform_withdrawal AS "platformWithdrawal", w.name AS "withdrawnName", w.email AS "withdrawnEmail"
+			FROM history h LEFT JOIN "user" u ON u.id = h.requested_by LEFT JOIN "user" w ON w.id = h.withdrawn_by
+			WHERE true
+				${type ? sql`AND h.type = ${type}` : sql``}
+				${status ? sql`AND h.status = ${status}` : sql``}
+				${from ? sql`AND coalesce(h.requested_at, h.decided_at) >= ${from}::timestamp` : sql``}
+				${to ? sql`AND coalesce(h.requested_at, h.decided_at) < ${to}::timestamp` : sql``}
+				${after ? sql`AND (date_trunc('milliseconds', h.sort_at), h.id) < (${after[0]}::timestamp, ${after[1]})` : sql``}
+			ORDER BY date_trunc('milliseconds', h.sort_at) DESC, h.id DESC LIMIT ${limit + 1}
+		`),
+		db.execute<{ since: string | null }>(sql`
+			SELECT to_char(least(
+				(SELECT min(created_at) FROM provider_approval_history WHERE provider_company_id = ${providerCompanyId}),
+				(SELECT min(created_at) FROM provider_claim WHERE provider_company_id = ${providerCompanyId} AND requested_by_platform IS NOT NULL),
+				(SELECT min(created_at) FROM provider_price_filing WHERE provider_company_id = ${providerCompanyId} AND (history_old_value IS NOT NULL OR (kind = 'initial' AND metadata IS NOT NULL))),
+				(SELECT min(created_at) FROM provider_routing_filing WHERE provider_company_id = ${providerCompanyId} AND previous_margin_percent IS NOT NULL)
+			), ${utc}) AS since
+		`),
+	]);
+	const page = result.rows.slice(0, limit);
+	const last = page.at(-1);
+	return {
+		items: page.map(
+			({
+				requestedName,
+				requestedEmail,
+				platformRequest,
+				withdrawnName,
+				withdrawnEmail,
+				platformWithdrawal,
+				sortAt: _sortAt,
+				...item
+			}) => ({
+				...item,
+				requestedBy: displayActor(
+					requestedName,
+					requestedEmail,
+					platformRequest,
+				),
+				decidedBy:
+					item.decisionMode === "manual"
+						? "LLM Gateway"
+						: item.decisionMode === "withdrawn"
+							? displayActor(withdrawnName, withdrawnEmail, platformWithdrawal)
+							: null,
+			}),
+		),
+		nextCursor:
+			result.rows.length > limit && last
+				? Buffer.from(JSON.stringify([last.sortAt, last.id])).toString(
+						"base64url",
+					)
+				: null,
+		recordedSince: coverage.rows[0]?.since ?? null,
+	};
+}
+
+function displayActor(
+	name: string | null,
+	email: string | null,
+	platform: boolean,
+) {
+	return platform || (email && isAdminAllowlistedEmail(email))
+		? "LLM Gateway"
+		: name;
+}
