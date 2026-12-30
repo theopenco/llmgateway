@@ -119,8 +119,8 @@ describe("admin model breakdowns", () => {
 			})),
 		);
 		const base = "/admin/organizations/breakdown-org";
-		for (const scope of [base, base + "/projects/breakdown-project"]) {
-			const res = await app.request(scope + "/metrics?window=1d", {
+		for (const path of [base, base + "/projects/breakdown-project/metrics"]) {
+			const res = await app.request(path + "?window=1d", {
 				headers: { Cookie: cookie },
 			});
 			expect(res.status).toBe(200);
