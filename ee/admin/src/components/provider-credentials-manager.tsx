@@ -654,7 +654,7 @@ function ManagedCredentialCells({
 						<Badge
 							variant="outline"
 							className="font-sans text-[11px]"
-							title="Left out of failing-credential notices and model error-rate alerts."
+							title="Left out of the failing-credential warning and of error-rate alerts."
 						>
 							No error alerts
 						</Badge>
@@ -3163,10 +3163,13 @@ function CredentialDialog({
 								Exclude from error alerts
 							</Label>
 							<p className="text-xs text-muted-foreground">
-								Hides this credential from the failing-credential warning and
-								its Discord alert. After a few seconds, model error-rate alerts
-								count neither its new requests nor their errors. Metrics,
-								routing and billing do not change.
+								Leaves this credential out of the failing-credential warning and
+								its Discord alert, and its requests and errors out of model
+								error-rate alerts. Applies at once to everything still in an
+								alert&apos;s window: turned off again, recent failures count and
+								can alert right away. Logs that name no credential, like
+								rejected video submissions, always count. Metrics, routing and
+								billing do not change.
 							</p>
 						</div>
 					</div>

@@ -40,7 +40,6 @@ import type {
 	ProviderComplianceAttestation,
 	ProviderCompliancePolicy,
 } from "@llmgateway/models";
-import type { ErrorAlertExclusion } from "@llmgateway/shared";
 import type {
 	AbuseReportCategory,
 	AbuseReportStatus,
@@ -2808,15 +2807,10 @@ export const providerKey = snakeCase.table(
 		// several credentials and the token itself is masked, so this is the
 		// only way to tell them apart.
 		comment: text(),
-		// Managed only: when true, requests this credential serves count toward
-		// neither the failing-credential notices nor the model error-rate alerts.
-		// Metrics, routing and billing ignore it.
+		// Managed only: while true, requests this credential served count toward
+		// neither the failing-credential notices nor the model error-rate alerts,
+		// whenever they were made. Only the alert checks read it.
 		excludeFromErrorAlerts: boolean().notNull().default(false),
-		// When the flag above was on, oldest period first. The log consumer
-		// decides per row from these by when the gateway queued it, however late
-		// it stores the row. NULL = never on. Write both through
-		// `withErrorAlertExclusion`.
-		errorAlertExclusions: jsonb().$type<ErrorAlertExclusion[]>(),
 		// Managed only: filed by an Airside carrier itself rather than added by
 		// an admin. Carrier keys bill the carrier's own upstream account.
 		carrierSubmitted: boolean().notNull().default(false),
@@ -4530,22 +4524,6 @@ export const modelProviderMapping = snakeCase.table(
 			table.source,
 			table.status,
 		),
-	],
-);
-
-// Logs left out of the admin model error-rate alerts: the credential that served
-// them was excluded from error alerts when the gateway queued them. Written by
-// the log consumer just before the log row and read only by those alerts, so no
-// metric or rollup depends on it. Rows go once no alert window reaches them.
-export const errorAlertExcludedLog = snakeCase.table(
-	"error_alert_excluded_log",
-	{
-		logId: text().primaryKey().notNull(),
-		createdAt: timestamp().notNull().defaultNow(),
-		usedModel: text().notNull(),
-	},
-	(table) => [
-		index("error_alert_excluded_log_created_at_idx").on(table.createdAt),
 	],
 );
 

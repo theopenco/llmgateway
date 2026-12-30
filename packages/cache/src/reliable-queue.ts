@@ -11,13 +11,6 @@ import { redisClient } from "./redis.js";
 /** How long a consumer stays alive without refreshing its heartbeat. */
 export const QUEUE_HEARTBEAT_TTL_MS = 30_000;
 
-/**
- * What this release's consumers put in their heartbeat; earlier ones put "1".
- * "2": log consumers record error-alert exclusions. Raise it when a feature must
- * wait until every consumer handles something new.
- */
-export const QUEUE_CONSUMER_VERSION = "2";
-
 const STAGED_TTL_MS = 60 * 60 * 1000;
 
 export function queueProcessingKey(queue: string, consumerId: string): string {
@@ -64,12 +57,12 @@ export function queueConsumerId(loopIndex: number): string {
 }
 
 // KEYS: queue, processing, heartbeat, consumers.
-// ARGV: count, ttlMs, consumerId, maxBytes, version.
+// ARGV: count, ttlMs, consumerId, maxBytes.
 // Redelivers an unacknowledged batch before taking new items. What exceeds
 // maxBytes in it goes back to the queue.
 const CLAIM_SCRIPT = `
 redis.call('SADD', KEYS[4], ARGV[3])
-redis.call('SET', KEYS[3], ARGV[5], 'PX', ARGV[2])
+redis.call('SET', KEYS[3], '1', 'PX', ARGV[2])
 local maxBytes = tonumber(ARGV[4])
 local items, bytes = {}, 0
 local pending = redis.call('LLEN', KEYS[2])
@@ -155,7 +148,6 @@ export async function claimFromQueue(
 		heartbeatTtlMs,
 		consumerId,
 		maxBytes,
-		QUEUE_CONSUMER_VERSION,
 	)) as string[];
 	return result;
 }
@@ -241,24 +233,10 @@ export async function refreshConsumerHeartbeat(
 ): Promise<void> {
 	await redisClient.set(
 		queueHeartbeatKey(queue, consumerId),
-		QUEUE_CONSUMER_VERSION,
+		"1",
 		"PX",
 		heartbeatTtlMs,
 	);
-}
-
-/** Heartbeat versions of the queue's live consumers on this Redis. */
-export async function getLiveConsumerVersions(
-	queue: string,
-): Promise<string[]> {
-	const consumerIds = await redisClient.smembers(queueConsumersKey(queue));
-	if (consumerIds.length === 0) {
-		return [];
-	}
-	const heartbeats = await redisClient.mget(
-		consumerIds.map((id) => queueHeartbeatKey(queue, id)),
-	);
-	return heartbeats.filter((version) => version !== null);
 }
 
 /**

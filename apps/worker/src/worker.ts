@@ -118,11 +118,6 @@ import {
 	scheduleImageLimitReverifications,
 	modelVerificationConcurrency,
 } from "./services/daily-model-verifications.js";
-import {
-	cleanupAlertExcludedLogs,
-	drainPendingAlertLogs,
-	recordAlertExcludedLogs,
-} from "./services/error-alert-exclusions.js";
 import { checkFailingCredentialAlerts } from "./services/failing-credential-alerts.js";
 import { cleanupExpiredFlaggedPayloads } from "./services/flagged-payload-retention.js";
 import {
@@ -2777,14 +2772,6 @@ export async function recoverAbandonedLogBatches(
 		return 0;
 	}
 	nextLogQueueRecoveryAt = now + LOG_QUEUE_RECOVERY_INTERVAL_MS;
-	// Here because every log consumer drains its own Redis. Not awaited: nothing
-	// in this loop depends on it.
-	void drainPendingAlertLogs().catch((error: unknown) => {
-		logger.warn(
-			"Could not record pending error-alert exclusions",
-			error instanceof Error ? error : new Error(String(error)),
-		);
-	});
 	const recovered = await recoverAbandonedClaims(LOG_QUEUE);
 	if (recovered > 0) {
 		logger.warn(
@@ -2880,7 +2867,6 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		const enqueuedAts: number[] = [];
 		const preProcessedIds = new Set<string>();
 		const bytesByRow = new Map<LogInsertData, number>();
-		const queuedAtByRow = new Map<LogInsertData, number>();
 		const logData = queued.map((row, index): LogInsertData => {
 			const { enqueuedAt, ...queuedData } = row;
 			if (typeof enqueuedAt === "number") {
@@ -2891,9 +2877,6 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 				isTooLarge ? withoutLogPayload(queuedData) : queuedData,
 			);
 			bytesByRow.set(data, messageBytes[index]);
-			if (typeof enqueuedAt === "number") {
-				queuedAtByRow.set(data, enqueuedAt);
-			}
 			// Nothing to bill: skip the billing pass, whose processed_at update
 			// is the most expensive write on `log`.
 			if (data.id && isNonBillableLog(data)) {
@@ -3004,9 +2987,6 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			refused = [];
 			try {
 				const insertStart = Date.now();
-				if (attempt === 0) {
-					await recordAlertExcludedLogs(logData, queuedAtByRow);
-				}
 				// A retry or redelivery after a failed chunk skips the rows of the
 				// chunks before it, whose ids are stored.
 				let insertedCount = 0;
@@ -3795,13 +3775,6 @@ async function runModelHistoryRetentionLoop() {
 	try {
 		while (!isStopRequested()) {
 			try {
-				await cleanupAlertExcludedLogs().catch((error: unknown) => {
-					logger.error(
-						"Error cleaning up alert-excluded logs",
-						error instanceof Error ? error : new Error(String(error)),
-					);
-				});
-
 				// Retry capped recovery and diagnostics before allowing minute pruning.
 				hourlyBackfillComplete =
 					(await backfillHistoryIfNeeded()) &&

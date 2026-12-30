@@ -298,11 +298,6 @@ export {
 	FAILING_CREDENTIAL_WINDOW_HOURS,
 	failingCredentialWindowStart,
 	getFailingCredentialRate,
-	ERROR_ALERT_EXCLUSION_LEAD_MS,
-	isErrorAlertExcluded,
-	withErrorAlertExclusion,
-	type ErrorAlertExclusion,
-	type ErrorAlertExclusionState,
 } from "./failing-credentials.js";
 
 export {

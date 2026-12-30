@@ -9,7 +9,6 @@ import {
 	validateAirsideKey,
 } from "@/lib/airside-provider-key.js";
 import { getContentFilterSettings } from "@/lib/content-filter-settings.js";
-import { changeErrorAlertExclusion } from "@/lib/error-alert-exclusions.js";
 import {
 	buildIncidentErrorScopeClause,
 	type ErrorScope,
@@ -2814,10 +2813,6 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		if (risk && !body.allowUncheckedRequests) {
 			return { refused: risk };
 		}
-		const exclusion = await changeErrorAlertExclusion(
-			{ excludeFromErrorAlerts: false, errorAlertExclusions: null },
-			body.excludeFromErrorAlerts ?? false,
-		);
 		const [row] = await tx
 			.insert(tables.providerKey)
 			.values({
@@ -2845,7 +2840,7 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 				allowedModels,
 				modelSyncEnabled: body.modelSyncEnabled ?? true,
 				forwardSafetyIdentifier: body.forwardSafetyIdentifier ?? true,
-				...exclusion.columns,
+				excludeFromErrorAlerts: body.excludeFromErrorAlerts ?? false,
 				...providerKeyRateLimitUpdates(body),
 			})
 			.returning();
@@ -2864,7 +2859,6 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 			}
 		}
 		await auditAudienceChange(user, row, null, tx);
-		exclusion.assertInTime();
 		return { created: row, risk };
 	});
 	if (result.refused !== undefined) {
@@ -3166,7 +3160,6 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		updates.forwardSafetyIdentifier = body.forwardSafetyIdentifier;
 	}
 	if (body.excludeFromErrorAlerts !== undefined) {
-		// Its period is added on the locked row below.
 		updates.excludeFromErrorAlerts = body.excludeFromErrorAlerts;
 	}
 
@@ -3246,11 +3239,6 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		if (risk && !body.allowUncheckedRequests) {
 			return { refused: risk };
 		}
-		const exclusion =
-			body.excludeFromErrorAlerts === undefined
-				? null
-				: await changeErrorAlertExclusion(current, body.excludeFromErrorAlerts);
-		Object.assign(updates, exclusion?.columns);
 		const [row] = await tx
 			.update(tables.providerKey)
 			.set(updates)
@@ -3271,7 +3259,6 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		if (row) {
 			await auditAudienceChange(user, row, current.audience, tx);
 		}
-		exclusion?.assertInTime();
 		return { updated: row, previousAudience: current.audience, risk };
 	});
 	if (result.refused !== undefined) {

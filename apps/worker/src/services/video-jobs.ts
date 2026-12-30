@@ -17,7 +17,7 @@ import {
 	storedVideoEnvSources,
 	recordVideoJobSpend,
 } from "@llmgateway/actions";
-import { deferAlertExclusion, redisClient } from "@llmgateway/cache";
+import { redisClient } from "@llmgateway/cache";
 import {
 	and,
 	asc,
@@ -1885,16 +1885,6 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 
 			// Strip request/response payload fields for orgs that don't retain data,
 			// keeping the video log consistent with every other endpoint's policy.
-			if (logValues.providerKeyId) {
-				await deferAlertExclusion([
-					{
-						logId,
-						usedModel: logValues.usedModel,
-						providerKeyId: logValues.providerKeyId,
-						queuedAt: Date.now(),
-					},
-				]);
-			}
 			await tx
 				.insert(tables.log)
 				.values(

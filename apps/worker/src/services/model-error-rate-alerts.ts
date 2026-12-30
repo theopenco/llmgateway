@@ -24,7 +24,7 @@ import {
 } from "@llmgateway/shared";
 import { formatAlertWindow } from "@llmgateway/shared/provider-issue-alerts";
 
-import { queryCountsWithoutExcluded } from "./error-alert-exclusions.js";
+import { withoutMutedCredentials } from "./muted-credentials.js";
 
 import type {
 	DiscordWebhookPayload,
@@ -314,33 +314,35 @@ export function cooldownKey(ruleId: string, mappingId: string): string {
 	return `model_error_rate_alert:${ruleId}:${mappingId}`;
 }
 
+// Time one check may spend on counting without excluded credentials, all rules
+// together.
+const MUTED_COUNT_BUDGET_MS = 20_000;
+
 /**
  * The admin alerts' counts: without the requests of credentials excluded from
  * error alerts. Carriers and customers still hear about those.
  */
 export async function queryAdminAlertCounts(
 	windowMinutes: number,
-	now = new Date(),
+	deadline = Date.now() + MUTED_COUNT_BUDGET_MS,
 ): Promise<MappingErrorCounts[]> {
+	const now = new Date();
 	const rows = await queryMappingErrorCounts(windowMinutes, { now });
-	// Read second, so a mapping the history shows excluded logs of is known.
-	const withoutExcluded = await queryCountsWithoutExcluded(
+	return await withoutMutedCredentials(
+		rows,
 		alertWindowStart(windowMinutes, now),
-		now,
+		deadline,
 	);
-	return rows.map((row) => ({
-		...row,
-		...withoutExcluded.get(`${row.providerId}/${row.modelId}`),
-	}));
 }
 
 async function alertRule(
 	rule: ModelErrorRateAlertRule,
 	webhookUrl: string,
+	deadline: number,
 ): Promise<void> {
 	const hits = findMappingsOverThreshold(
 		rule,
-		await queryAdminAlertCounts(rule.windowMinutes),
+		await queryAdminAlertCounts(rule.windowMinutes, deadline),
 	);
 	if (hits.length === 0) {
 		return;
@@ -399,12 +401,13 @@ export async function checkModelErrorRateAlerts(): Promise<void> {
 	}
 
 	const settings = parseModelErrorRateAlertsSettings(setting.value);
+	const deadline = Date.now() + MUTED_COUNT_BUDGET_MS;
 	for (const rule of settings.rules) {
 		if (!rule.enabled) {
 			continue;
 		}
 		try {
-			await alertRule(rule, webhookUrl);
+			await alertRule(rule, webhookUrl, deadline);
 		} catch (error) {
 			logger.error(
 				`Model error-rate alert rule ${rule.id} failed`,

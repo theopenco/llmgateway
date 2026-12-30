@@ -4,8 +4,10 @@ import { redisClient } from "@llmgateway/cache";
 import {
 	db,
 	eq,
+	inArray,
 	MAPPING_HISTORY_CUTOVER_SETTING_ID,
 	modelProviderMappingHistory,
+	sql,
 	systemSetting,
 	tables,
 } from "@llmgateway/db";
@@ -19,8 +21,14 @@ import {
 	checkModelErrorRateAlerts,
 	cooldownKey,
 	findMappingsOverThreshold,
+	queryAdminAlertCounts,
 	queryMappingErrorCounts,
 } from "./model-error-rate-alerts.js";
+import {
+	calculateCurrentMinuteHistory,
+	calculateMinutelyHistory,
+	resetMinuteWriteCache,
+} from "./stats-calculator.js";
 
 import type { MappingErrorCounts } from "./model-error-rate-alerts.js";
 import type { ModelErrorRateAlertRule } from "@llmgateway/shared";
@@ -328,6 +336,284 @@ describe("checkModelErrorRateAlerts", () => {
 		]);
 		await checkModelErrorRateAlerts();
 		expect(fetchMock).not.toHaveBeenCalled();
+	});
+});
+
+describe("credentials excluded from error alerts", () => {
+	const fetchMock = vi.fn(async () => new Response(null, { status: 204 }));
+	const modelId = "mer-muted-model";
+	const providerId = "mer-muted-provider";
+	const otherProviderId = "mer-muted-other";
+	const mapping = { modelId, providerId, id: "mer-muted-root" };
+	const other = {
+		modelId,
+		providerId: otherProviderId,
+		id: "mer-muted-other-root",
+	};
+	const rule = {
+		...shortRule,
+		id: "muted",
+		windowMinutes: 5,
+		errorRatePercent: 20,
+		minRequests: 20,
+	};
+	const cooldowns = [mapping.id, other.id].map((id) =>
+		cooldownKey(rule.id, id),
+	);
+	let logs = 0;
+
+	async function cleanup() {
+		await redisClient.del(...cooldowns);
+		await db
+			.delete(tables.log)
+			.where(eq(tables.log.organizationId, "mer-muted"));
+		await db
+			.delete(modelProviderMappingHistory)
+			.where(eq(modelProviderMappingHistory.modelId, modelId));
+		await db.delete(systemSetting);
+		await db.delete(tables.model).where(eq(tables.model.id, modelId));
+		await db
+			.delete(tables.provider)
+			.where(inArray(tables.provider.id, [providerId, otherProviderId]));
+		await db
+			.delete(tables.providerKey)
+			.where(
+				inArray(tables.providerKey.id, ["mer-muted-key", "mer-plain-key"]),
+			);
+		resetMinuteWriteCache();
+	}
+
+	beforeEach(async () => {
+		await cleanup();
+		vi.stubGlobal("fetch", fetchMock);
+		vi.stubEnv("MODEL_ERROR_RATE_DISCORD_URL", "https://discord.test/webhook");
+		await db.insert(systemSetting).values({
+			id: MODEL_ERROR_RATE_ALERTS_SETTING_ID,
+			enabled: true,
+			value: JSON.stringify({ enabled: true, rules: [rule] }),
+		});
+		await db.insert(tables.provider).values(
+			[providerId, otherProviderId].map((id) => ({
+				id,
+				name: id,
+				description: "Test",
+			})),
+		);
+		await db
+			.insert(tables.model)
+			.values({ id: modelId, name: modelId, family: "test" });
+		await db.insert(tables.modelProviderMapping).values([
+			{ ...mapping, externalId: modelId },
+			{ ...mapping, id: "mer-muted-eu", externalId: modelId, region: "eu" },
+			{ ...other, externalId: modelId },
+		]);
+		await db.insert(tables.providerKey).values(
+			["mer-muted-key", "mer-plain-key"].map((id) => ({
+				id,
+				provider: providerId,
+				managed: true,
+				tokenCiphertext: "test",
+				tokenMasked: "test",
+				tokenHash: id,
+			})),
+		);
+	});
+
+	afterEach(async () => {
+		vi.unstubAllGlobals();
+		vi.unstubAllEnvs();
+		fetchMock.mockClear();
+		await cleanup();
+	});
+
+	async function mute(excludeFromErrorAlerts: boolean) {
+		await db
+			.update(tables.providerKey)
+			.set({ excludeFromErrorAlerts })
+			.where(eq(tables.providerKey.id, "mer-muted-key"));
+	}
+
+	async function serve(
+		providerKeyId: string | null,
+		successes: number,
+		errors: number,
+		fields: Partial<typeof tables.log.$inferInsert> = {},
+	) {
+		const usedProvider = fields.usedProvider ?? providerId;
+		await db.insert(tables.log).values(
+			Array.from({ length: successes + errors }, (_, index) => ({
+				id: `mer-muted-${logs++}`,
+				requestId: "mer-muted",
+				organizationId: "mer-muted",
+				projectId: "mer-muted",
+				apiKeyId: "mer-muted",
+				providerKeyId,
+				duration: 1,
+				requestedModel: modelId,
+				usedModel: `${usedProvider}/${modelId}`,
+				usedProvider,
+				responseSize: 0,
+				hasError: index >= successes,
+				unifiedFinishReason:
+					index >= successes ? "upstream_error" : "completed",
+				mode: "credits" as const,
+				usedMode: "credits" as const,
+				...fields,
+			})),
+		);
+	}
+	/** Both minutes the test can span. */
+	async function rollUp() {
+		await calculateMinutelyHistory();
+		await calculateCurrentMinuteHistory();
+	}
+	const countsOf = (rows: MappingErrorCounts[], id = mapping.id) => {
+		const row = rows.find(({ mappingId }) => mappingId === id);
+		return row && [row.logsCount, row.upstreamErrorsCount];
+	};
+	const alertCounts = async () => countsOf(await queryAdminAlertCounts(5));
+	async function alerted() {
+		fetchMock.mockClear();
+		await redisClient.del(...cooldowns);
+		await checkModelErrorRateAlerts();
+		const calls = fetchMock.mock.calls as unknown as [string, RequestInit][];
+		return calls.flatMap(([, init]) =>
+			JSON.parse(String(init.body)).embeds[0].fields.map(
+				(field: { name: string; value: string }) =>
+					`${field.name.split(" / ")[1]} ${field.value.split(" · ")[1]}`,
+			),
+		);
+	}
+
+	it("counts every credential until one is excluded", async () => {
+		await serve("mer-plain-key", 17, 3);
+		await serve("mer-muted-key", 0, 10);
+		await rollUp();
+		const execute = vi.spyOn(db, "transaction");
+		expect(await queryAdminAlertCounts(5)).toEqual(
+			await queryMappingErrorCounts(5),
+		);
+		// Nothing but the look at the setting is added.
+		expect(execute).not.toHaveBeenCalled();
+		execute.mockRestore();
+		expect(await alerted()).toEqual([`${providerId} 13/30 requests`]);
+	});
+
+	it("applies to the whole window at once, in both directions", async () => {
+		// 3 of 20 are left: below 20%.
+		await serve("mer-plain-key", 17, 3);
+		await serve("mer-muted-key", 0, 10);
+		await rollUp();
+		expect(await alerted()).toEqual([`${providerId} 13/30 requests`]);
+		await mute(true);
+		expect(await alerted()).toEqual([]);
+		expect(await alertCounts()).toEqual([20, 3]);
+
+		// Failures while excluded count as well once it is included again.
+		await serve("mer-muted-key", 0, 10);
+		await rollUp();
+		expect(await alerted()).toEqual([]);
+		await mute(false);
+		expect(await alerted()).toEqual([`${providerId} 23/40 requests`]);
+	});
+
+	it("does not let excluded successes hide failures at the threshold", async () => {
+		// Exactly the rate and the minimum: 4 of 20.
+		await serve("mer-plain-key", 16, 4);
+		await serve("mer-muted-key", 100, 0);
+		await rollUp();
+		expect(await alerted()).toEqual([]);
+		await mute(true);
+		expect(await alerted()).toEqual([`${providerId} 4/20 requests`]);
+	});
+
+	it("needs the minimum of requests that are left", async () => {
+		await mute(true);
+		await serve("mer-plain-key", 0, 19);
+		await serve("mer-muted-key", 0, 50);
+		await rollUp();
+		expect(await alerted()).toEqual([]);
+		await serve("mer-plain-key", 0, 1);
+		expect(await alerted()).toEqual([`${providerId} 20/20 requests`]);
+	});
+
+	it("stays exact while the rollup is behind", async () => {
+		await mute(true);
+		await serve("mer-plain-key", 17, 3);
+		await serve("mer-muted-key", 1, 0);
+		await rollUp();
+		await serve("mer-muted-key", 10, 0);
+		expect(await alertCounts()).toEqual([20, 3]);
+		await serve("mer-muted-key", 0, 10);
+		expect(await alertCounts()).toEqual([20, 3]);
+	});
+
+	it("leaves nothing of a mapping only excluded credentials served", async () => {
+		await mute(true);
+		await serve("mer-muted-key", 0, 50);
+		await rollUp();
+		expect(await alertCounts()).toBeUndefined();
+		expect(countsOf(await queryMappingErrorCounts(5))).toEqual([50, 50]);
+		expect(await alerted()).toEqual([]);
+	});
+
+	it("keeps regions, recovered retries and logs without a credential like the history", async () => {
+		await mute(true);
+		await serve("mer-muted-key", 0, 5);
+		await serve("mer-muted-key", 0, 2, { realtimeSessionId: "session" });
+		await serve(null, 1, 1);
+		await serve("mer-plain-key", 4, 0, {
+			usedModel: `${providerId}/${modelId}:eu`,
+		});
+		await serve("mer-plain-key", 1, 0, { id: "mer-muted-final" });
+		// Recovered on the same mapping: counts on neither side.
+		await serve("mer-plain-key", 0, 1, {
+			retried: true,
+			retriedByLogId: "mer-muted-final",
+		});
+		await serve("mer-plain-key", 0, 1, {
+			retried: true,
+			retriedByLogId: "elsewhere",
+		});
+		await rollUp();
+		expect(countsOf(await queryMappingErrorCounts(5))).toEqual([15, 9]);
+		expect(await alertCounts()).toEqual([8, 2]);
+		// A region dropped from the catalogue keeps its requests.
+		await db
+			.delete(tables.modelProviderMapping)
+			.where(eq(tables.modelProviderMapping.id, "mer-muted-eu"));
+		expect(await alertCounts()).toEqual([8, 2]);
+	});
+
+	it("holds back only affected mappings when they cannot be counted", async () => {
+		await mute(true);
+		await serve("mer-plain-key", 0, 30);
+		await serve("mer-muted-key", 0, 1);
+		await serve(null, 0, 25, { usedProvider: otherProviderId });
+		await rollUp();
+		const both = [
+			`${providerId} 30/30 requests`,
+			`${otherProviderId} 25/25 requests`,
+		];
+		expect((await alerted()).sort()).toEqual(both.sort());
+
+		// `log` cannot be read in time; the history can.
+		const startedAt = Date.now();
+		const rows = await db.transaction(async (tx) => {
+			await tx.execute(sql`lock table ${tables.log} in access exclusive mode`);
+			return await queryAdminAlertCounts(5, Date.now() + 500);
+		});
+		expect(Date.now() - startedAt).toBeLessThan(5_000);
+		expect(countsOf(rows)).toBeUndefined();
+		expect(countsOf(rows, other.id)).toEqual([25, 25]);
+
+		// The same through the check, whose budget is used up.
+		const transaction = vi
+			.spyOn(db, "transaction")
+			.mockRejectedValue(new Error("canceling statement"));
+		expect(await alerted()).toEqual([`${otherProviderId} 25/25 requests`]);
+		transaction.mockRestore();
+		expect((await alerted()).sort()).toEqual(both.sort());
 	});
 });
 

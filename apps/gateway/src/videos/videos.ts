@@ -159,7 +159,7 @@ import {
 	markOrgRequestActivity,
 	recordVideoJobSpend,
 } from "@llmgateway/actions";
-import { deferAlertExclusion, redisClient, swrWrap } from "@llmgateway/cache";
+import { redisClient, swrWrap } from "@llmgateway/cache";
 import {
 	and,
 	cdb,
@@ -6680,19 +6680,6 @@ async function insertVideoClientErrorLog(options: {
 		upstreamResponse: null,
 		dataStorageCost: "0",
 	};
-	// The row names no credential, so the worker could not tell from it.
-	const { managedProviderKeyId } = options.providerContext;
-	if (managedProviderKeyId) {
-		row.id = shortid();
-		await deferAlertExclusion([
-			{
-				logId: row.id,
-				usedModel: row.usedModel,
-				providerKeyId: managedProviderKeyId,
-				queuedAt: Date.now(),
-			},
-		]);
-	}
 	await db.insert(tables.log).values(fitLogColumns(row));
 	markRequestLogged();
 }

@@ -22,10 +22,6 @@ import {
 	publishProviderEnvInventory,
 } from "@llmgateway/actions";
 import {
-	LOG_QUEUE,
-	QUEUE_CONSUMER_VERSION,
-	queueConsumersKey,
-	queueHeartbeatKey,
 	redisClient,
 	swrWrap,
 	waitForSwrMirrorWrites,
@@ -40,7 +36,6 @@ import {
 } from "@llmgateway/models";
 import {
 	CONTENT_FILTER_SETTING_ID,
-	ERROR_ALERT_EXCLUSION_LEAD_MS,
 	REFUSED_URL_MESSAGE,
 } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
@@ -98,19 +93,6 @@ interface Credential {
 	modelRateLimits: Record<string, Record<string, number>> | null;
 }
 
-/** Registers live log consumers by heartbeat version; null has lapsed. */
-async function setLogConsumers(versions: (string | null)[]) {
-	await redisClient.del(queueConsumersKey(LOG_QUEUE));
-	for (const [index, version] of versions.entries()) {
-		const id = `credentials-spec:${index}`;
-		await redisClient.sadd(queueConsumersKey(LOG_QUEUE), id);
-		const heartbeat = queueHeartbeatKey(LOG_QUEUE, id);
-		await (version === null
-			? redisClient.del(heartbeat)
-			: redisClient.set(heartbeat, version, "PX", 60_000));
-	}
-}
-
 describe("admin provider credentials", () => {
 	let cookie: string;
 
@@ -120,8 +102,6 @@ describe("admin provider credentials", () => {
 		// The catalog prefers the gateway's published snapshot, so the tests that
 		// assert the env fallback must start without one.
 		await deleteProviderEnvInventory();
-		vi.stubEnv("ERROR_ALERT_EXCLUSIONS_ENABLED", "true");
-		await setLogConsumers([QUEUE_CONSUMER_VERSION]);
 	});
 
 	afterEach(async () => {
@@ -1103,21 +1083,13 @@ describe("admin provider credentials", () => {
 				headers: { Cookie: cookie, "Content-Type": "application/json" },
 				body: JSON.stringify(body),
 			});
-		const row = async () =>
-			await db.query.providerKey.findFirst({
-				where: { id: { eq: credential.id } },
-			});
-		const stored = async () => (await row())?.excludeFromErrorAlerts;
-		const from = expect.any(String);
-		expect((await row())?.errorAlertExclusions).toBeNull();
-		expect((await patch({ excludeFromErrorAlerts: false })).status).toBe(200);
-		expect((await row())?.errorAlertExclusions).toBeNull();
+		const stored = async () =>
+			(
+				await db.query.providerKey.findFirst({
+					where: { id: { eq: credential.id } },
+				})
+			)?.excludeFromErrorAlerts;
 		expect((await patch({ excludeFromErrorAlerts: true })).status).toBe(200);
-		const started = (await row())?.errorAlertExclusions;
-		expect(started).toEqual([{ from, until: null }]);
-		// The dialog sends the value with every save.
-		expect((await patch({ excludeFromErrorAlerts: true })).status).toBe(200);
-		expect((await row())?.errorAlertExclusions).toEqual(started);
 		expect((await patch({ comment: "unrelated edit" })).status).toBe(200);
 		expect((await list())[0].excludeFromErrorAlerts).toBe(true);
 		expect(await stored()).toBe(true);
@@ -1137,11 +1109,6 @@ describe("admin provider credentials", () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
 		expect((await patch({ excludeFromErrorAlerts: false })).status).toBe(200);
 		expect(await stored()).toBe(false);
-		// The closed period stays, for minutes replayed later.
-		expect((await row())?.errorAlertExclusions).toEqual([
-			{ from: started?.[0].from, until: expect.any(String) },
-		]);
-		expect((await list())[0]).not.toHaveProperty("errorAlertExclusions");
 
 		const excluded = await create({
 			provider: "openai",
@@ -1150,84 +1117,10 @@ describe("admin provider credentials", () => {
 			skipValidation: true,
 		});
 		expect(excluded.status).toBe(201);
-		const { credential: created } = (await excluded.json()) as {
-			credential: Credential;
-		};
-		expect(created.excludeFromErrorAlerts).toBe(true);
 		expect(
-			(
-				await db.query.providerKey.findFirst({
-					where: { id: { eq: created.id } },
-				})
-			)?.errorAlertExclusions,
-		).toEqual([{ from, until: null }]);
-	});
-
-	test("excludes from error alerts only once every worker records it", async () => {
-		const add = async (body: Record<string, unknown> = {}) =>
-			await create({
-				provider: "openai",
-				token: "test-alerts-gate-token",
-				skipValidation: true,
-				...body,
-			});
-		const { credential } = (await (await add()).json()) as {
-			credential: Credential;
-		};
-		const patch = async (body: Record<string, unknown>) =>
-			await app.request(`/admin/provider-credentials/${credential.id}`, {
-				method: "PATCH",
-				headers: { Cookie: cookie, "Content-Type": "application/json" },
-				body: JSON.stringify(body),
-			});
-		const expectRefused = async (reason: string) => {
-			for (const send of [patch, add]) {
-				const res = await send({ excludeFromErrorAlerts: true });
-				expect(res.status).toBe(409);
-				expect(await res.text()).toContain(reason);
-			}
-			const rows = await db.query.providerKey.findMany();
-			expect(rows).toHaveLength(1);
-			expect(rows[0]).toMatchObject({
-				excludeFromErrorAlerts: false,
-				errorAlertExclusions: null,
-			});
-		};
-
-		vi.stubEnv("ERROR_ALERT_EXCLUSIONS_ENABLED", "");
-		await expectRefused("ERROR_ALERT_EXCLUSIONS_ENABLED");
-		// Every other edit still saves.
-		expect(
-			(await patch({ comment: "x", excludeFromErrorAlerts: false })).status,
-		).toBe(200);
-
-		vi.stubEnv("ERROR_ALERT_EXCLUSIONS_ENABLED", "true");
-		await setLogConsumers([]);
-		await expectRefused("No worker is running");
-		// Rollout: an older worker still drains the queue.
-		await setLogConsumers([QUEUE_CONSUMER_VERSION, "1"]);
-		await expectRefused("another release");
-
-		// It stopped, and its heartbeat lapsed.
-		await setLogConsumers([QUEUE_CONSUMER_VERSION, null]);
-		const before = Date.now();
-		expect((await patch({ excludeFromErrorAlerts: true })).status).toBe(200);
-		const row = await db.query.providerKey.findFirst({
-			where: { id: { eq: credential.id } },
-		});
-		// Dated ahead, so every consumer knows before it applies.
-		expect(
-			Date.parse(row!.errorAlertExclusions![0].from),
-		).toBeGreaterThanOrEqual(before + ERROR_ALERT_EXCLUSION_LEAD_MS);
-
-		// Rollback: no further key can be excluded, but the excluded one can be
-		// edited and counted again.
-		await setLogConsumers(["1"]);
-		expect((await add({ excludeFromErrorAlerts: true })).status).toBe(409);
-		expect(
-			(await patch({ comment: "y", excludeFromErrorAlerts: true })).status,
-		).toBe(200);
-		expect((await patch({ excludeFromErrorAlerts: false })).status).toBe(200);
+			((await excluded.json()) as { credential: Credential }).credential
+				.excludeFromErrorAlerts,
+		).toBe(true);
 	});
 
 	test("dedicates a credential to organizations found by name or email", async () => {
@@ -3749,15 +3642,6 @@ describe("managed credential reorder cache invalidation", () => {
 				});
 			}
 		}
-
-		beforeEach(async () => {
-			vi.stubEnv("ERROR_ALERT_EXCLUSIONS_ENABLED", "true");
-			await setLogConsumers([QUEUE_CONSUMER_VERSION]);
-		});
-
-		afterEach(() => {
-			vi.unstubAllEnvs();
-		});
 
 		async function listFailing() {
 			const res = await app.request("/admin/provider-credentials/failing", {

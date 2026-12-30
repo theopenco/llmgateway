@@ -5,7 +5,7 @@ import { toStoredFinishReason } from "@/lib/logs.js";
 import { normalizeLogSource } from "@/lib/normalize-log-source.js";
 import { recordSpend } from "@/lib/spend-limit.js";
 
-import { deferAlertExclusion, swrWrap } from "@llmgateway/cache";
+import { swrWrap } from "@llmgateway/cache";
 import {
 	and,
 	cdb,
@@ -270,17 +270,6 @@ async function insertRealtimeUsageRow(
 	const { preflight, sessionId, usageKey } = input;
 	const values: LogInsert = { ...buildRealtimeLogBase(input), ...input.row };
 	const billingCost = input.totalCost.toString();
-	// Rows stored here never pass the log queue, where the worker does this.
-	if (values.id && values.providerKeyId && values.usedMode === "credits") {
-		await deferAlertExclusion([
-			{
-				logId: values.id,
-				usedModel: values.usedModel,
-				providerKeyId: values.providerKeyId,
-				queuedAt: Date.now(),
-			},
-		]);
-	}
 
 	const inserted = await db.transaction(async (tx) => {
 		const rows = await tx
