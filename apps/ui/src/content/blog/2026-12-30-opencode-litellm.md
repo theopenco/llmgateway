@@ -13,7 +13,7 @@ faqs:
   - question: "Why does OpenCode say 'Model unavailable' for a LiteLLM model?"
     answer: "Either the key didn't reach the proxy, or the proxy doesn't list that name for your key. OpenCode 2.7.0 shows the same message for both. Look for a 401 in the proxy log first. Without one, compare the name with what /v1/model/info and /v1/models return for the same key."
   - question: "Where does OpenCode store the LiteLLM key?"
-    answer: "Nowhere, if you reference an environment variable with {env:LITELLM_API_KEY}. OpenCode 2 reads that variable in its background server, so restart the server after you change it. If you enter the key through /connect, OpenCode saves it with your other credentials; opencode auth list shows them and opencode auth logout removes one."
+    answer: "Nowhere, if you reference an environment variable with `{env:LITELLM_API_KEY}`. OpenCode 2 reads that variable in its background server, so restart the server after you change it. If you enter the key through /connect, OpenCode saves it with your other credentials; opencode auth list shows them and opencode auth logout removes one."
 image:
   src: "/blog/opencode-litellm.png"
   alt: "How to connect OpenCode to LiteLLM, a guide by LLM Gateway"
