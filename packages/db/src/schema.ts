@@ -2807,6 +2807,10 @@ export const providerKey = snakeCase.table(
 		// several credentials and the token itself is masked, so this is the
 		// only way to tell them apart.
 		comment: text(),
+		// Managed only: while true, requests this credential served count toward
+		// neither the failing-credential notices nor the model error-rate alerts,
+		// whenever they were made. Only the alert checks read it.
+		excludeFromErrorAlerts: boolean().notNull().default(false),
 		// Managed only: filed by an Airside carrier itself rather than added by
 		// an admin. Carrier keys bill the carrier's own upstream account.
 		carrierSubmitted: boolean().notNull().default(false),
