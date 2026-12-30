@@ -137,7 +137,7 @@ priv const MOST_IDLE_NS: u64 = 300_000_000_000
 /// Runs queries until the queue closes, connecting on first use and again after a failure. Like the pool of
 /// node-postgres, all lanes but the first few let go of a connection nobody uses.
 pub fn work(w: gateway.desk.World, lane: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
-    // The TLS and the hashes of `pg`: Blood's own. One set for all connections of the lane, which only it knows.
+    // A TLS connection is only valid inside the `provide` that opened it, so this one spans the life of the lane.
     provide { tls.Unaudited, crypto.Unaudited } { run(w, lane, w.cfg, w.queries, w.boxes, w.steps, w.lanes) }
 }
 
