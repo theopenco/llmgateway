@@ -2189,6 +2189,9 @@ const globalStatsBreakdownItemSchema = globalStatsMetricsSchema
 	.extend({
 		key: z.string(),
 		label: z.string(),
+		// Canonical model behind a mapping row. Only the stored provider tells a
+		// custom model id with a colon from a region suffix.
+		canonicalKey: z.string().optional(),
 	})
 	.openapi({});
 
@@ -2511,6 +2514,11 @@ admin.openapi(getGlobalStats, async (c) => {
 					? sourceTable.orgKind
 					: sourceStats.source;
 
+	const canonicalKey =
+		groupBy === "model" && modelView === "mapping"
+			? sql<string | null>`min(${modelBreakdownSql(modelTable, "canonical")})`
+			: sql<string | null>`null`;
+
 	const compositionSums = {
 		requestCount: metricSums.requestCount,
 		cost: metricSums.cost,
@@ -2529,7 +2537,7 @@ admin.openapi(getGlobalStats, async (c) => {
 			.where(scopeFilter)
 			.groupBy(timestamp),
 		db
-			.select({ dimension: breakdownColumn, ...breakdownSums })
+			.select({ dimension: breakdownColumn, canonicalKey, ...breakdownSums })
 			.from(breakdownTable)
 			.where(breakdownFilter)
 			.groupBy(breakdownColumn),
@@ -2603,6 +2611,7 @@ admin.openapi(getGlobalStats, async (c) => {
 		...toBreakdownMetrics(row),
 		key: row.dimension ?? "unknown",
 		label: globalStatsDimensionLabel(groupBy, row.dimension ?? "unknown"),
+		canonicalKey: row.canonicalKey ?? undefined,
 	}));
 	const timeseriesBreakdown = timeseriesBreakdownRows.map((row) => ({
 		date: row.date,

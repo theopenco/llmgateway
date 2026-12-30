@@ -102,6 +102,7 @@ interface GlobalStatsResponse {
 	breakdown: {
 		key: string;
 		label: string;
+		canonicalKey?: string;
 		requestCount: number;
 		cost: number;
 	}[];
@@ -679,6 +680,50 @@ describe("admin — global stats mode/kind dimensions", () => {
 			).toMatchObject({ requestCount: 7, cost: 0.875 });
 			expect(mapping.totals).toEqual(canonical.totals);
 			expect(provider.totals).toEqual(canonical.totals);
+		} finally {
+			await db
+				.delete(tables.globalModelStats)
+				.where(inArray(tables.globalModelStats.usedModel, models));
+		}
+	});
+
+	test("mapping rows name their canonical model by the stored provider", async () => {
+		const models = [
+			"ollama/colon-model:8b",
+			"ollama/colon-model:70b",
+			"acme-carrier/colon-model:au",
+		];
+		try {
+			await db.insert(tables.globalModelStats).values(
+				models.map((usedModel) => ({
+					dayTimestamp: DAY,
+					usedModel,
+					usedProvider: usedModel.startsWith("ollama/")
+						? "custom"
+						: "acme-carrier",
+					usedMode: "credits" as const,
+					orgKind: "default" as const,
+					requestCount: 1,
+				})),
+			);
+			const load = async (modelView: string) =>
+				(await fetchStats(cookie, { modelView })).breakdown.filter((row) =>
+					row.key.includes("colon-model"),
+				);
+			const mapping = await load("mapping");
+			expect(
+				Object.fromEntries(mapping.map((row) => [row.key, row.canonicalKey])),
+			).toEqual({
+				"ollama/colon-model:8b": "colon-model:8b",
+				"ollama/colon-model:70b": "colon-model:70b",
+				"acme-carrier/colon-model:au": "colon-model",
+			});
+			// The same names the canonical view groups by, which needs no hint.
+			const canonical = await load("canonical");
+			expect(canonical.map((row) => row.key).sort()).toEqual(
+				mapping.map((row) => row.canonicalKey).sort(),
+			);
+			expect(canonical[0].canonicalKey).toBeUndefined();
 		} finally {
 			await db
 				.delete(tables.globalModelStats)

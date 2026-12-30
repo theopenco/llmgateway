@@ -175,17 +175,21 @@ describe("summarizeGlobalStatsByFamily", () => {
 	});
 
 	test("keeps a custom provider's colon ids apart but folds regions", () => {
-		const keys = [
-			`ollama/${gpt}:8b`,
-			`ollama/${gpt}:70b`,
-			`openai/${gpt}`,
-			`azure/${gpt}:eu`,
-		];
+		// The API resolves the canonical key: a carrier's region folds, a custom
+		// provider's colon id does not, and the mapping key looks the same.
+		const canonicalKeys = {
+			[`ollama/${gpt}:8b`]: `${gpt}:8b`,
+			[`ollama/${gpt}:70b`]: `${gpt}:70b`,
+			[`openai/${gpt}`]: gpt,
+			[`acme-carrier/${gpt}:au`]: gpt,
+		};
+		const keys = Object.keys(canonicalKeys);
 		const summary = summarizeGlobalStatsByFamily({
 			breakdown: keys.map((key) => ({
 				...metrics,
 				key,
 				label: key,
+				canonicalKey: canonicalKeys[key],
 				requestCount: 1,
 			})),
 			timeseries,
