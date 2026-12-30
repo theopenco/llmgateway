@@ -1,3 +1,6 @@
+// A closed hour is rolled up again after late logs have arrived.
+export const HOURLY_USAGE_SETTLE_MS = 5 * 60_000;
+
 export const rankingWindows = [
 	"24h",
 	"7d",

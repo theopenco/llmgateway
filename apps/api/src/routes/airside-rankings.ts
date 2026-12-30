@@ -5,7 +5,6 @@ import { z } from "zod";
 import { getPublicProviderIds } from "@/lib/public-providers.js";
 import { cachedPublicResponse } from "@/lib/public-response-cache.js";
 import {
-	firstRankingHour,
 	rankingBounds,
 	rankingCacheKey,
 	rankingCoverage,
@@ -92,9 +91,9 @@ const openModelIds = Array.from(openModelNames.keys());
 async function loadTraffic(window: RankingWindow, now: Date) {
 	const { start, end } = rankingBounds(window, now);
 	const mh = modelProviderMappingHistoryHourly;
-	const [modelStart, mappingStart, totals, mappings] = await Promise.all([
-		firstRankingHour(),
-		firstRankingHour(mh),
+	const [coverage, providerCoverage, totals, mappings] = await Promise.all([
+		rankingCoverage(start, end),
+		rankingCoverage(start, end, mh),
 		rankingModelTotals(start, end, openModelIds),
 		db
 			.select({
@@ -114,8 +113,8 @@ async function loadTraffic(window: RankingWindow, now: Date) {
 			.groupBy(mh.modelProviderMappingId),
 	]);
 	return {
-		coverage: rankingCoverage(modelStart, start),
-		providerCoverage: rankingCoverage(mappingStart, start),
+		coverage,
+		providerCoverage,
 		totals,
 		mappings,
 	};
@@ -243,7 +242,7 @@ airsideRankings.openapi(route, async (c) => {
 	const [traffic, listed] = await Promise.all([
 		cachedPublicResponse(
 			rankingCacheKey("airside-rankings:v2", window, now),
-			{ refreshAfterMs: rankingRefreshMs(window) },
+			{ refreshAfterMs: rankingRefreshMs(window, now) },
 			() => loadTraffic(window, now),
 		),
 		// Read visibility on every request, even when the historical totals are cached.

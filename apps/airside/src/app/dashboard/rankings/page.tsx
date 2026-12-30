@@ -160,11 +160,9 @@ export default function AirsideRankingsPage() {
 		.filter(({ model }) => !opportunitiesOnly || !model.offeredByCompany);
 	const visible = showAll ? models : models.slice(0, PREVIEW_SIZE);
 	const notice = data ? rankingCoverageNotice(data.coverage) : null;
-	const splitNotice =
-		data?.providerCoverage &&
-		data.providerCoverage.startsAt !== data.coverage.startsAt
-			? rankingCoverageNotice(data.providerCoverage)
-			: null;
+	const splitNotice = data?.providerCoverage?.partial
+		? rankingCoverageNotice(data.providerCoverage)
+		: null;
 	const appliedOpen = expanded ?? visible[0]?.model.modelId;
 
 	return (
@@ -248,8 +246,17 @@ export default function AirsideRankingsPage() {
 							className="space-y-1 rounded-lg border bg-muted/40 px-4 py-3 text-sm text-muted-foreground"
 							role="status"
 						>
-							{notice && <p>{notice}</p>}
-							{splitNotice && <p>Provider shares: {splitNotice}</p>}
+							{notice && (
+								<p>
+									{notice === splitNotice
+										? "Model totals and provider shares: "
+										: "Model totals: "}
+									{notice}
+								</p>
+							)}
+							{splitNotice && splitNotice !== notice && (
+								<p>Provider shares: {splitNotice}</p>
+							)}
 						</div>
 					)}
 					<Card className="gap-0 py-0">

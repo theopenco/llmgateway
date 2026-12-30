@@ -3,8 +3,6 @@ import { z } from "zod";
 
 import { cachedPublicResponse } from "@/lib/public-response-cache.js";
 import {
-	firstRankingHour,
-	hasCompleteRankingHistory,
 	rankingBounds,
 	rankingCacheKey,
 	rankingCoverage,
@@ -80,7 +78,7 @@ publicModelStats.openapi(listRoute, async (c) => {
 	return c.json(
 		await cachedPublicResponse(
 			rankingCacheKey("models-stats:v3", window, now),
-			{ refreshAfterMs: rankingRefreshMs(window) },
+			{ refreshAfterMs: rankingRefreshMs(window, now) },
 			() => loadModelStats(window, now),
 		),
 	);
@@ -88,22 +86,20 @@ publicModelStats.openapi(listRoute, async (c) => {
 
 async function loadModelStats(window: RankingWindow, now: Date) {
 	const { start, end, previousStart, previousEnd } = rankingBounds(window, now);
-	const firstHour = await firstRankingHour();
-	const [currentRows, currentComplete, previousComplete] = await Promise.all([
+	const [currentRows, coverage] = await Promise.all([
 		rankingModelTotals(start, end),
-		firstHour !== null &&
-			firstHour <= start &&
-			hasCompleteRankingHistory(start, end),
-		firstHour !== null &&
-			firstHour <= previousStart &&
-			previousEnd > previousStart &&
-			hasCompleteRankingHistory(previousStart, previousEnd),
+		rankingCoverage(start, end),
 	]);
-	const coverage = {
-		...rankingCoverage(firstHour, start),
-		partial: !currentComplete,
-	};
-	const canCompare = currentComplete && previousComplete;
+	const previousCoverage =
+		!coverage.partial && previousEnd > previousStart
+			? await rankingCoverage(
+					previousStart,
+					previousEnd,
+					modelHistoryHourly,
+					coverage.startsAt ? new Date(coverage.startsAt) : null,
+				)
+			: null;
+	const canCompare = previousCoverage?.partial === false;
 	const previousRows = canCompare
 		? await rankingModelTotals(previousStart, previousEnd)
 		: [];

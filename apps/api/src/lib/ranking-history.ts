@@ -5,9 +5,11 @@ import {
 	and,
 	asc,
 	db,
+	eq,
 	gt,
 	gte,
 	inArray,
+	isNotNull,
 	lt,
 	modelHistoryHourly,
 	sql,
@@ -15,6 +17,7 @@ import {
 } from "@llmgateway/db";
 import { models, type ModelDefinition } from "@llmgateway/models";
 import {
+	HOURLY_USAGE_SETTLE_MS,
 	rankingWindows,
 	type RankingWindow,
 } from "@llmgateway/shared/ranking-period";
@@ -34,9 +37,15 @@ export const rankingModels = new Map(
 const rollingDays = { "24h": 1, "7d": 7, "30d": 30, "60d": 60, "90d": 90 };
 const MINUTE_MS = 60_000;
 
-export function rankingRefreshMs(window: RankingWindow) {
+function isYearRolloverHour(now: Date) {
+	return (
+		now.getUTCMonth() === 0 && now.getUTCDate() === 1 && now.getUTCHours() === 0
+	);
+}
+
+export function rankingRefreshMs(window: RankingWindow, now: Date) {
 	const minutes =
-		window === "last-year"
+		window === "last-year" && !isYearRolloverHour(now)
 			? 360
 			: window === "this-year" || window === "60d" || window === "90d"
 				? 30
@@ -49,9 +58,12 @@ export function rankingCacheKey(
 	window: RankingWindow,
 	now: Date,
 ) {
-	return window === "this-year" || window === "last-year"
-		? `${prefix}:${window}:${now.getUTCFullYear()}`
-		: `${prefix}:${window}`;
+	if (window === "last-year" || window === "this-year") {
+		const phase =
+			window === "last-year" && isYearRolloverHour(now) ? ":rollover" : "";
+		return `${prefix}:${window}:${now.getUTCFullYear()}${phase}`;
+	}
+	return `${prefix}:${window}`;
 }
 
 function sameTimeLastYear(date: Date) {
@@ -69,15 +81,17 @@ function sameTimeLastYear(date: Date) {
 }
 
 export function rankingBounds(window: RankingWindow, now: Date) {
-	const end = new Date(now);
+	const year = now.getUTCFullYear();
+	const end = new Date(now.getTime() - HOURLY_USAGE_SETTLE_MS);
 	end.setUTCMinutes(0, 0, 0);
-	const year = end.getUTCFullYear();
 	if (window === "this-year") {
+		const start = new Date(Date.UTC(year, 0, 1));
+		const yearEnd = end < start ? start : end;
 		return {
-			start: new Date(Date.UTC(year, 0, 1)),
-			end,
+			start,
+			end: yearEnd,
 			previousStart: new Date(Date.UTC(year - 1, 0, 1)),
-			previousEnd: sameTimeLastYear(end),
+			previousEnd: sameTimeLastYear(yearEnd),
 		};
 	}
 	if (window === "last-year") {
@@ -96,23 +110,46 @@ export function rankingBounds(window: RankingWindow, now: Date) {
 	return { start, end, previousStart, previousEnd: start };
 }
 
-export async function firstRankingHour(
-	table:
-		| typeof modelHistoryHourly
-		| typeof modelProviderMappingHistoryHourly = modelHistoryHourly,
-) {
-	const [first] = await db
-		.select({ hour: table.hourTimestamp })
-		.from(table)
-		.orderBy(asc(table.hourTimestamp))
-		.limit(1);
-	return first?.hour ?? null;
+type RankingHistoryTable =
+	typeof modelHistoryHourly | typeof modelProviderMappingHistoryHourly;
+
+async function firstRankingHour(table: RankingHistoryTable) {
+	const progress = aggregationProgress;
+	const [[history], [finalized]] = await Promise.all([
+		db
+			.select({ hour: table.hourTimestamp })
+			.from(table)
+			.orderBy(asc(table.hourTimestamp))
+			.limit(1),
+		db
+			.select({ hour: progress.bucketTimestamp })
+			.from(progress)
+			.where(
+				and(eq(progress.job, "hourly-usage"), isNotNull(progress.finalizedAt)),
+			)
+			.orderBy(asc(progress.bucketTimestamp))
+			.limit(1),
+	]);
+	if (history && finalized) {
+		return history.hour < finalized.hour ? history.hour : finalized.hour;
+	}
+	return history?.hour ?? finalized?.hour ?? null;
 }
 
-export function rankingCoverage(firstHour: Date | null, start: Date) {
+export async function rankingCoverage(
+	start: Date,
+	end: Date,
+	table: RankingHistoryTable = modelHistoryHourly,
+	firstHour?: Date | null,
+) {
+	const first =
+		firstHour === undefined ? await firstRankingHour(table) : firstHour;
 	return {
-		startsAt: firstHour?.toISOString() ?? null,
-		partial: !firstHour || firstHour > start,
+		startsAt: first?.toISOString() ?? null,
+		partial:
+			!first ||
+			first > start ||
+			!(await hasCompleteRankingHistory(start, end, table)),
 	};
 }
 
@@ -146,7 +183,11 @@ export async function rankingModelTotals(
 		.groupBy(mh.modelId);
 }
 
-export async function hasCompleteRankingHistory(start: Date, end: Date) {
+async function hasCompleteRankingHistory(
+	start: Date,
+	end: Date,
+	table: RankingHistoryTable,
+) {
 	const progress = aggregationProgress;
 	const { rows } = await db.execute<{ incomplete: boolean }>(sql`
 		SELECT EXISTS (
@@ -156,7 +197,7 @@ export async function hasCompleteRankingHistory(start: Date, end: Date) {
 				ON ${progress.job} = 'hourly-usage' AND ${progress.bucketTimestamp} = hours.bucket
 			WHERE ${progress.finalizedAt} IS NULL
 				AND (${progress.bucketTimestamp} IS NOT NULL OR NOT EXISTS (
-					SELECT 1 FROM ${modelHistoryHourly} WHERE ${modelHistoryHourly.hourTimestamp} = hours.bucket
+					SELECT 1 FROM ${table} WHERE ${table.hourTimestamp} = hours.bucket
 				))
 		) AS incomplete
 	`);

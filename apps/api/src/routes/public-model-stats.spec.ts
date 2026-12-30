@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import { invalidatePublicResponse } from "@/lib/public-response-cache.js";
-import { rankingCacheKey } from "@/lib/ranking-history.js";
+import { rankingCacheKey, rankingRefreshMs } from "@/lib/ranking-history.js";
 
 import { db, eq, sql, tables } from "@llmgateway/db";
 import {
@@ -17,11 +17,21 @@ const keys = new Set(
 			rankingCacheKey(
 				"models-stats:v3",
 				window,
-				new Date(Date.UTC(year, 0, 1)),
+				new Date(Date.UTC(year, 0, 2)),
 			),
 		),
 	),
 );
+
+for (const year of [2024, 2026, 2027]) {
+	keys.add(
+		rankingCacheKey(
+			"models-stats:v3",
+			"last-year",
+			new Date(Date.UTC(year, 0, 1)),
+		),
+	);
+}
 
 async function clearHistory() {
 	await Promise.all(Array.from(keys, (key) => invalidatePublicResponse(key)));
@@ -48,11 +58,7 @@ async function seed(rows: Array<[string, number, string?]>, until?: string) {
 	);
 	if (until) {
 		const first = rows.map(([date]) => date).sort()[0];
-		await db.execute(sql`
-			INSERT INTO ${tables.aggregationProgress} (job, bucket_timestamp, finalized_at)
-			SELECT 'hourly-usage', hour, hour + interval '1 hour'
-			FROM generate_series(${first}::timestamp, ${until}::timestamp, interval '1 hour') hours(hour)
-		`);
+		await markHours(first, until);
 	}
 }
 
@@ -298,3 +304,39 @@ test.each(["missing", "unfinished"])(
 		});
 	},
 );
+
+async function markHours(first: string, until: string) {
+	await db.execute(sql`
+		INSERT INTO ${tables.aggregationProgress} (job, bucket_timestamp, finalized_at)
+		SELECT 'hourly-usage', hour, hour + interval '1 hour'
+		FROM generate_series(${first}::timestamp, ${until}::timestamp, interval '1 hour') hours(hour)
+	`);
+}
+
+test("uses finalized idle hours as coverage and waits for the latest closed hour to settle", async () => {
+	vi.setSystemTime(new Date("2026-12-30T12:04:00Z"));
+	const startsAt = "2026-12-28T11:00:00.000Z";
+	await seed([
+		["2026-12-29T00:00:00Z", 10],
+		["2026-12-30T10:00:00Z", 20],
+		["2026-12-30T11:00:00Z", 900],
+	]);
+	await markHours(startsAt, "2026-12-30T10:00:00Z");
+	const data = await stats("24h");
+	expect(data.coverage).toEqual({
+		startsAt,
+		partial: false,
+		comparisonAvailable: true,
+	});
+	expect(data.models[0]).toMatchObject({ totalTokens: 20, trendPercent: 100 });
+});
+
+test("does not reuse an unsettled last-year cache entry after the UTC rollover hour", () => {
+	const rollover = new Date("2027-01-01T00:01:00Z");
+	const settled = new Date("2027-01-01T01:00:00Z");
+	expect(rankingRefreshMs("last-year", rollover)).toBe(300_000);
+	expect(rankingRefreshMs("last-year", settled)).toBe(21_600_000);
+	expect(rankingCacheKey("models-stats:v3", "last-year", rollover)).not.toBe(
+		rankingCacheKey("models-stats:v3", "last-year", settled),
+	);
+});

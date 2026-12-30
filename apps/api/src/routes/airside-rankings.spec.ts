@@ -9,6 +9,7 @@ import {
 	db,
 	eq,
 	inArray,
+	sql,
 	MAPPING_HISTORY_CUTOVER_SETTING_ID,
 	tables,
 } from "@llmgateway/db";
@@ -35,9 +36,16 @@ const exactHour = new Date("2026-12-30T00:00:00Z");
 const path = `/airside/rankings?providerCompanyId=${companyId}&window=60d`;
 
 afterEach(async () => {
-	await invalidatePublicResponse(
-		rankingCacheKey("airside-rankings:v2", "60d", new Date()),
+	await Promise.all(
+		(["24h", "60d"] as const).map((window) =>
+			invalidatePublicResponse(
+				rankingCacheKey("airside-rankings:v2", window, new Date()),
+			),
+		),
 	);
+	await db
+		.delete(tables.aggregationProgress)
+		.where(eq(tables.aggregationProgress.job, "hourly-usage"));
 	await db
 		.delete(tables.modelProviderMappingHistoryHourly)
 		.where(
@@ -242,6 +250,33 @@ test("authorizes carrier members and returns only model totals and public provid
 			},
 		],
 	});
+	const start = new Date("2026-12-29T12:00:00Z");
+	const gap = new Date("2026-12-29T15:00:00Z");
+	await db.insert(tables.modelHistoryHourly).values([
+		{ modelId, hourTimestamp: start },
+		{ modelId, hourTimestamp: gap },
+	]);
+	await db.insert(tables.modelProviderMappingHistoryHourly).values({
+		modelId,
+		providerId: own,
+		modelProviderMappingId: rootId,
+		hourTimestamp: start,
+	});
+	await db.execute(sql`
+		INSERT INTO ${tables.aggregationProgress} (job, bucket_timestamp, finalized_at)
+		SELECT 'hourly-usage', hour, hour + interval '1 hour'
+		FROM generate_series(${start.toISOString()}::timestamp, '2026-12-30 11:00'::timestamp, interval '1 hour') hours(hour)
+		WHERE hour <> ${gap.toISOString()}::timestamp
+	`);
+	const split = await app.request(path.replace("60d", "24h"), {
+		headers: { cookie },
+	});
+	expect(split.status).toBe(200);
+	expect(await split.json()).toMatchObject({
+		coverage: { startsAt: start.toISOString(), partial: false },
+		providerCoverage: { startsAt: start.toISOString(), partial: true },
+	});
+
 	await db
 		.update(tables.modelProviderMapping)
 		.set({ status: "inactive" })
