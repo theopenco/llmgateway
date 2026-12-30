@@ -460,6 +460,23 @@ test("keeps an external image link when an earlier text block describes it", asy
 		await answerBotCommand("image A harbor", "test-token", userId, "slack"),
 	).toEqual({ result: "Image URL: " + url, file: { title: "A harbor", url } });
 });
+
+test("cuts a long media title at a word", async () => {
+	const url = "https://example.com/image.png";
+	vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+		Response.json({
+			result: { content: [{ type: "text", text: "Image URL: " + url }] },
+		}),
+	);
+	const { file } = await answerBotCommand(
+		"image " + "lighthouse ".repeat(20),
+		"test-token",
+		userId,
+		"slack",
+	);
+	expect(file?.title).toBe("lighthouse ".repeat(9).trim() + "…");
+});
+
 async function queueSavedReply(platform: "slack" | "discord" = "slack") {
 	const id = crypto.randomUUID();
 	const linkId = crypto.randomUUID();
@@ -631,7 +648,35 @@ test.each([
 	},
 );
 
+test("counts one request as one and groups large numbers", async () => {
+	const row = {
+		name: "Demo model",
+		requestCount: 1,
+		totalTokens: 1,
+		creditsCostUsd: 0.03,
+		byokCostUsd: 0,
+	};
+	const report = {
+		scope: { type: "project" },
+		from: "2026-12-29",
+		to: "2026-12-29",
+		rows: [row],
+		totals: { ...row, requestCount: 1204, totalTokens: 98765 },
+	};
+	vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+		Response.json({
+			result: { content: [{ type: "text", text: JSON.stringify(report) }] },
+		}),
+	);
+	expect(await ask("usage today by model")).toContain(
+		"Demo model: 1 request · $0.03 credits",
+	);
+	expect(await ask("usage today")).toContain("1,204 requests · 98,765 tokens");
+});
+
 test.each([
+	[0, 1, "0 of 1 request included"],
+	[0, 1204, "0 of 1,204 requests included"],
 	[0, 50, "0 of 50 requests"],
 	[12, 50, "12 of 50 requests"],
 	[12, 0, "counts disagree"],
@@ -714,7 +759,7 @@ test.each(["slack", "discord"])(
 				? "Select /llmgateway and enter status "
 				: "Use /llmgateway status ";
 		expect(answer).toContain(instruction + id);
-		expect(await ask("status " + id, platform)).toContain("queued");
+		expect(await ask("status " + id, platform)).toContain("rendering");
 		const calls = fetcher.mock.calls.map(
 			([, request]) => JSON.parse(String(request?.body)).params,
 		);

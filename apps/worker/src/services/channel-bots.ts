@@ -65,6 +65,16 @@ const costs = new Intl.NumberFormat("en-US", {
 	currency: "USD",
 	maximumFractionDigits: 6,
 });
+function shortTitle(text: string) {
+	return text.length > 100
+		? text.slice(0, 100).replace(/\s+\S*$/, "") + "…"
+		: text;
+}
+function countRequests(count: number) {
+	return (
+		count.toLocaleString("en-US") + (count === 1 ? " request" : " requests")
+	);
+}
 const totals = z.object({
 	requestCount: z.number(),
 	totalTokens: z.number(),
@@ -267,17 +277,16 @@ function videoAnswer(text: string, title: string): BotAnswer {
 	if (status === "failed" && error?.message) {
 		return { result: "Video failed: " + error.message };
 	}
-	const state = "Video " + id + " · " + status.replaceAll("_", " ");
 	return ["queued", "in_progress", "completed"].includes(status)
 		? {
-				result: state + "\nThis reply updates when the video is ready.",
+				result: `Your video is rendering. It will arrive here when it’s ready.\nVideo ID: ${id}`,
 				video: {
 					id,
 					title,
 					finishedAt: status === "completed" ? Date.now() : undefined,
 				},
 			}
-		: { result: state };
+		: { result: "Video " + id + " · " + status.replaceAll("_", " ") };
 }
 
 async function storeMedia(
@@ -419,7 +428,7 @@ async function runBotCommand(
 				);
 			} else if (!coverage.complete) {
 				lines.push(
-					`Partial coverage: ${coverage.requestCount} of ${coverage.totalRequestCount} requests included.`,
+					`Partial coverage: ${coverage.requestCount.toLocaleString("en-US")} of ${countRequests(coverage.totalRequestCount)} included.`,
 				);
 			}
 			if (!rows.length) {
@@ -435,7 +444,7 @@ async function runBotCommand(
 						? row.name.replace(/[\\`*_~|[\]<>]/g, "\\$&")
 						: row.name;
 				lines.push(
-					`${name}: ${row.requestCount} requests · ${costs.format(row.creditsCostUsd)} credits`,
+					`${name}: ${countRequests(row.requestCount)} · ${costs.format(row.creditsCostUsd)} credits`,
 				);
 			}
 			return lines.join("\n");
@@ -444,9 +453,9 @@ async function runBotCommand(
 		return (
 			label +
 			"\n" +
-			total.requestCount +
-			" requests · " +
-			total.totalTokens +
+			countRequests(total.requestCount) +
+			" · " +
+			total.totalTokens.toLocaleString("en-US") +
 			" tokens\n" +
 			costs.format(total.creditsCostUsd) +
 			" credits · " +
@@ -470,7 +479,7 @@ async function runBotCommand(
 	if (!prompt) {
 		return "Add a prompt after the command.";
 	}
-	const title = prompt.replace(/\s+/g, " ").slice(0, 100);
+	const title = shortTitle(prompt.replace(/\s+/g, " "));
 	if (mode === "video") {
 		const { text } = await call("generate-video", {
 			prompt,
