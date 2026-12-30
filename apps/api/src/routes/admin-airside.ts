@@ -812,6 +812,14 @@ adminAirside.openapi(rejectFiling, async (c) => {
 	const { reviewNote } = c.req.valid("json");
 	const filing = await getPendingFiling(id);
 	await cdb.transaction(async (tx) => {
+		if (filing.kind === "initial") {
+			await tx
+				.select({ id: tables.providerDraftModel.id })
+				.from(tables.providerDraftModel)
+				.where(eq(tables.providerDraftModel.id, filing.draftModelId))
+				.for("update")
+				.$withCache(false);
+		}
 		const updated = await tx
 			.update(tables.providerPriceFiling)
 			.set({

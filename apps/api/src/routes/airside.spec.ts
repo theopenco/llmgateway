@@ -5247,6 +5247,71 @@ describe("airside provider portal", () => {
 		).toEqual([expect.objectContaining({ status: "revoked", note: null })]);
 	});
 
+	it("serializes initial filing rejection and claim revocation listing-first", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const claim = await claimProvider(cookie, company.id);
+		await activateClaim();
+		const { model } = await (await createModel(cookie, company.id)).json();
+		const filingId = model.pendingFiling.id;
+		const running: (Response | Promise<Response>)[] = [];
+		const waiting = (count: number) =>
+			vi.waitUntil(
+				async () => {
+					const { rows } = await db.execute<{ count: number }>(
+						sql`SELECT count(*)::int AS count FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+					);
+					return rows[0].count >= count;
+				},
+				{ timeout: 5000, interval: 20 },
+			);
+		try {
+			await db.transaction(async (tx) => {
+				await tx
+					.select({ id: tables.providerDraftModel.id })
+					.from(tables.providerDraftModel)
+					.where(eq(tables.providerDraftModel.id, model.id))
+					.for("update");
+				running.push(
+					app.request(
+						`/admin/airside/filings/${filingId}/reject`,
+						json(cookie, { reviewNote: "Review decision" }),
+					),
+				);
+				await waiting(1);
+				running.push(
+					app.request(
+						`/admin/airside/claims/${claim.id}/revoke`,
+						json(cookie, {}),
+					),
+				);
+				await waiting(2);
+				// Neither route may hold a filing lock while it waits on the listing.
+				await tx
+					.select({ id: tables.providerPriceFiling.id })
+					.from(tables.providerPriceFiling)
+					.where(eq(tables.providerPriceFiling.id, filingId))
+					.for("update", { noWait: true });
+			});
+		} finally {
+			await Promise.all(running);
+		}
+		expect(
+			(await Promise.all(running)).map((response) => response.status),
+		).toEqual([200, 200]);
+		expect(
+			await db.query.providerDraftModel.findFirst({
+				where: { id: { eq: model.id } },
+			}),
+		).toMatchObject({ status: "delisted" });
+		expect(
+			await db.query.providerPriceFiling.findFirst({
+				where: { id: { eq: filingId } },
+			}),
+		).toMatchObject({ status: "rejected", reviewNote: "Review decision" });
+	});
+
 	it("revokes an active carrier and tears down its routing state", async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
 		await setUserEmail("ops@mistral.ai");
@@ -6943,51 +7008,62 @@ describe("airside provider portal", () => {
 		);
 	});
 
-	it("closes a tracked branding request when later old-pod decisions erase its outcome", async () => {
-		await setUserEmail("ops@mistral.ai");
-		const company = await createCompany(cookie);
-		const claim = await claimProvider(cookie, company.id);
-		await activateClaim();
-		const file = (name: string) =>
-			app.request(
-				`/airside/claims/${claim.id}`,
-				json(cookie, { name }, "PATCH"),
+	it.each([false, true])(
+		"closes an erased branding outcome even when the live values match: %s",
+		async (sameValues) => {
+			await setUserEmail("ops@mistral.ai");
+			const company = await createCompany(cookie);
+			const claim = await claimProvider(cookie, company.id);
+			await activateClaim();
+			const file = (name: string) =>
+				app.request(
+					`/airside/claims/${claim.id}`,
+					json(cookie, { name }, "PATCH"),
+				);
+			expect((await file("Tracked name")).status).toBe(200);
+			const [tracked] = await historyItems(
+				cookie,
+				company.id,
+				"&type=branding&status=pending",
 			);
-		expect((await file("Tracked name")).status).toBe(200);
-		const [tracked] = await historyItems(
-			cookie,
-			company.id,
-			"&type=branding&status=pending",
-		);
-		const claims = tables.providerClaim;
-		const oldApprove = (name: string) =>
-			db
+			const claims = tables.providerClaim;
+			const oldApprove = (name: string) =>
+				db
+					.update(claims)
+					.set({ customName: name, pendingBranding: null })
+					.where(eq(claims.id, claim.id));
+			if (sameValues) {
+				await db
+					.update(claims)
+					.set({ pendingBranding: null })
+					.where(eq(claims.id, claim.id));
+			} else {
+				await oldApprove("Tracked name");
+			}
+			const laterName = sameValues ? "Tracked name" : "Later legacy name";
+			await db
 				.update(claims)
-				.set({ customName: name, pendingBranding: null })
+				.set({ pendingBranding: { name: laterName } })
 				.where(eq(claims.id, claim.id));
-		await oldApprove("Tracked name");
-		await db
-			.update(claims)
-			.set({ pendingBranding: { name: "Later legacy name" } })
-			.where(eq(claims.id, claim.id));
-		await oldApprove("Later legacy name");
-		const closed = expect.objectContaining({
-			id: tracked.id,
-			status: "closed",
-			decidedAt: null,
-			decidedBy: null,
-			note: null,
-		});
-		expect(await historyItems(cookie, company.id, "&type=branding")).toEqual([
-			closed,
-		]);
-		expect((await file("Forward rollout name")).status).toBe(200);
-		expect(
-			await historyItems(cookie, company.id, "&type=branding&status=closed"),
-		).toEqual([closed]);
-	});
+			await oldApprove(laterName);
+			const closed = expect.objectContaining({
+				id: tracked.id,
+				status: "closed",
+				decidedAt: null,
+				decidedBy: null,
+				note: null,
+			});
+			expect(await historyItems(cookie, company.id, "&type=branding")).toEqual([
+				closed,
+			]);
+			expect((await file("Forward rollout name")).status).toBe(200);
+			expect(
+				await historyItems(cookie, company.id, "&type=branding&status=closed"),
+			).toEqual([closed]);
+		},
+	);
 
-	it("reconciles an approval written by an old branding reviewer before a new request", async () => {
+	it("closes an unverified old branding approval before a new request", async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
@@ -7017,15 +7093,21 @@ describe("airside provider portal", () => {
 			await historyItems(cookie, company.id, "&type=branding&status=pending"),
 		).toEqual([]);
 		expect(
-			await historyItems(cookie, company.id, "&type=branding&status=approved"),
-		).toEqual([expect.objectContaining({ id: pending.id, decidedAt: null })]);
+			await historyItems(cookie, company.id, "&type=branding&status=closed"),
+		).toEqual([
+			expect.objectContaining({
+				id: pending.id,
+				decidedAt: null,
+				decidedBy: null,
+			}),
+		]);
 		const renamed = await app.request(
 			`/admin/airside/claims/${claim.id}/settings`,
 			json(cookie, { name: "Admin rename" }, "PATCH"),
 		);
 		expect(renamed.status).toBe(200);
 		expect(
-			await historyItems(cookie, company.id, "&type=branding&status=approved"),
+			await historyItems(cookie, company.id, "&type=branding&status=closed"),
 		).toContainEqual(
 			expect.objectContaining({
 				id: pending.id,
@@ -7058,18 +7140,22 @@ describe("airside provider portal", () => {
 		expect(approval.status).toBe(200);
 		expect(
 			await historyItems(cookie, company.id, "&type=branding&status=closed"),
-		).toEqual([
+		).toContainEqual(
 			expect.objectContaining({
 				id: second.id,
 				decidedAt: null,
 				decidedBy: null,
 			}),
-		]);
+		);
 	});
 
-	it.each(["carrier delist", "claim revocation"])(
-		"keeps a relist approved by an old pod after %s",
-		async (action) => {
+	it.each([
+		{ action: "carrier delist", laterRequest: false },
+		{ action: "claim revocation", laterRequest: false },
+		{ action: "carrier delist", laterRequest: true },
+	])(
+		"keeps an unproven relist approval closed after $action (later request: $laterRequest)",
+		async ({ action, laterRequest }) => {
 			process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
 			await setUserEmail("ops@mistral.ai");
 			const company = await createCompany(cookie);
@@ -7100,6 +7186,27 @@ describe("airside provider portal", () => {
 				company.id,
 				"&type=relisting&status=pending",
 			);
+			if (laterRequest) {
+				const listing = tables.providerDraftModel;
+				await db
+					.update(listing)
+					.set({
+						relistRequestedAt: null,
+						relistRequestedBy: null,
+						relistReviewedAt: new Date(),
+						relistReviewNote: "Rejected first request",
+					})
+					.where(eq(listing.id, model.id));
+				await db
+					.update(listing)
+					.set({
+						relistRequestedAt: new Date(Date.now() + 1),
+						relistRequestedBy: "test-user-id",
+						relistReviewedAt: null,
+						relistReviewNote: null,
+					})
+					.where(eq(listing.id, model.id));
+			}
 			// The previous release reactivates the listing but does not write history.
 			await db
 				.update(tables.providerDraftModel)
@@ -7109,6 +7216,8 @@ describe("airside provider portal", () => {
 					delistReason: null,
 					relistRequestedAt: null,
 					relistRequestedBy: null,
+					relistReviewedAt: null,
+					relistReviewNote: null,
 				})
 				.where(eq(tables.providerDraftModel.id, model.id));
 			const response =
@@ -7123,8 +7232,10 @@ describe("airside provider portal", () => {
 				[
 					expect.objectContaining({
 						id: pending.id,
-						status: "approved",
+						status: "closed",
 						decidedAt: null,
+						note: null,
+						decidedBy: null,
 					}),
 				],
 			);

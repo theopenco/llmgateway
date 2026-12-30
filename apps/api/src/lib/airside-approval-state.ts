@@ -6,9 +6,6 @@ function imageReference(value: SQL) {
 	return sql`CASE WHEN ${value} IS NOT NULL THEN 'Image ' || left(encode(sha256(convert_to(${value}, 'UTF8')), 'hex'), 12) END`;
 }
 
-const liveBranding = sql`jsonb_build_object(
-	'name', coalesce(c.custom_name, c.provider_id), 'logo', ${imageReference(sql`c.logo_url`)}, 'icon', ${imageReference(sql`c.icon_url`)}
-)`;
 const pendingBranding = sql`(
 	CASE WHEN c.pending_branding ? 'name' THEN jsonb_build_object('name', c.pending_branding->'name') ELSE '{}'::jsonb END ||
 	CASE WHEN c.pending_branding ? 'logoUrl' THEN jsonb_build_object('logo', ${imageReference(sql`c.pending_branding->>'logoUrl'`)}) ELSE '{}'::jsonb END ||
@@ -23,8 +20,6 @@ export function staleApprovalHistory(
 	return sql`
 		SELECT h.id,
 			CASE
-				WHEN h.type = 'branding' AND ${liveBranding} @> h.new_value THEN 'approved'
-				WHEN h.type = 'relisting' AND m.status = 'active' THEN 'approved'
 				WHEN h.type = 'provider_key' AND EXISTS (
 					SELECT 1 FROM provider_claim key_claim WHERE key_claim.provider_company_id = h.provider_company_id
 						AND key_claim.provider_id = h.provider_id AND key_claim.provider_key_id = h.subject_id
