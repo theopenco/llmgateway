@@ -221,7 +221,7 @@ Reference images change the answer. A Qwen reference costs almost five times as 
 | 5          | $0.0520     | **$0.0420** | $0.0640     | **$0.0588** |
 | 10         | $0.0920     | **$0.0504** | $0.1040     | **$0.0672** |
 
-On list prices, **Nano Banana 3 is cheaper from 4 references at 1K and from 5 at 2K**. With the thinking tokens we were billed for, the switch came one reference later. Every response includes the exact cost in `usage.cost`.
+On list prices, **Nano Banana 3 is cheaper from 4 references at 1K and from 5 at 2K**. With the thinking tokens we were billed for, the switch came one reference later. The API reports what a request cost in `usage.cost`.
 
 ## How long you wait
 
