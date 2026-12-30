@@ -495,12 +495,7 @@ pub fn take(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, mov
 /// All pictures are there. The answer is billed and logged like any other.
 priv fn done(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, gateway.border.Border } {
     let pictures = std.mem.take(mut c.drawing.pictures)
-    let kept_count = delivered(pictures.len(), c.inner)
-    if kept_count < pictures.len() {
-        let route = r.routes[c.attempt.route]
-        let line = gateway.journal.warn("Provider returned more images than requested").text("usedProvider", route.provider_id).text("usedModel", route.model.id)
-        gateway.chat_journal.tell(mut r, c, line.count("returnedImages", pictures.len()).count("deliveredImages", kept_count))
-    }
+    tell_surplus(mut r, c, pictures.len())
     let lines: str = ""
     for url in pictures {
         if !url.starts_with("data:") { continue }
@@ -588,6 +583,15 @@ priv fn without_date(name: str) -> str {
 /// How many of the pictures in an answer are billed: not those that the endpoints for pictures drop because nobody asked for them.
 pub fn delivered(returned: u64, inner: Option<gateway.desk.Inner>) -> u64 {
     if inner is .Some(caller) && caller.most_images is .Some(most) && returned > most { most } else { returned }
+}
+
+/// Says that an answer has pictures nobody asked for.
+pub fn tell_surplus(mut r: gateway.server.Reactor, c: gateway.chat.Chat, returned: u64) {
+    let kept = delivered(returned, c.inner)
+    if kept == returned { return }
+    let route = r.routes[c.attempt.route]
+    let line = gateway.journal.warn("Provider returned more images than requested").text("usedProvider", route.provider_id).text("usedModel", route.model.id)
+    gateway.chat_journal.tell(mut r, c, line.count("returnedImages", returned).count("deliveredImages", kept))
 }
 
 /// What the pictures of a request are billed by. `None` for a model that is billed by tokens alone. `is_early` holds for
