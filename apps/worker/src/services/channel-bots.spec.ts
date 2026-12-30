@@ -658,6 +658,8 @@ test("counts one request as one and groups large numbers", async () => {
 });
 
 test.each([
+	[0, 1, "0 of 1 request included"],
+	[0, 1204, "0 of 1,204 requests included"],
 	[0, 50, "0 of 50 requests"],
 	[12, 50, "12 of 50 requests"],
 	[12, 0, "counts disagree"],

@@ -423,7 +423,7 @@ async function runBotCommand(
 				);
 			} else if (!coverage.complete) {
 				lines.push(
-					`Partial coverage: ${coverage.requestCount} of ${coverage.totalRequestCount} requests included.`,
+					`Partial coverage: ${coverage.requestCount.toLocaleString("en-US")} of ${countRequests(coverage.totalRequestCount)} included.`,
 				);
 			}
 			if (!rows.length) {
