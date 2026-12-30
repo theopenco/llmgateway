@@ -154,7 +154,7 @@ export function AirsideApiActivity({ companyId }: { companyId: string }) {
 							<Button
 								size="sm"
 								variant="outline"
-								disabled={cursors.length === 0}
+								disabled={cursors.length === 0 || isFetching}
 								onClick={() => setCursors((all) => all.slice(0, -1))}
 							>
 								Newer
@@ -162,7 +162,7 @@ export function AirsideApiActivity({ companyId }: { companyId: string }) {
 							<Button
 								size="sm"
 								variant="outline"
-								disabled={!data.pagination.nextCursor}
+								disabled={!data.pagination.nextCursor || isFetching}
 								onClick={() => {
 									const next = data.pagination.nextCursor;
 									if (next) {

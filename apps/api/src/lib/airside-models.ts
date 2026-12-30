@@ -1423,7 +1423,7 @@ export async function removeListingRegion(
 	// row is locked so a concurrent filing or second region removal serializes
 	// behind this write instead of resurrecting the removed region from a
 	// stale read of the approved filing.
-	await cdb.transaction(async (tx) => {
+	const filingId = await cdb.transaction(async (tx) => {
 		const [locked] = await tx
 			.select()
 			.from(tables.providerDraftModel)
@@ -1482,6 +1482,7 @@ export async function removeListingRegion(
 			})
 			.returning();
 		await updateAirsideMappingPrices(locked, filing, tx);
+		return filing.id;
 	});
-	return await serializeModelById(model);
+	return { model: await serializeModelById(model), filingId };
 }

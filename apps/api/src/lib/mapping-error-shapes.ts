@@ -439,6 +439,7 @@ export async function queryIncidentMappings({
 	mapping,
 	model,
 	models = model ? [model] : undefined,
+	region,
 	includeByok,
 	errorScope = "non_client",
 }: {
@@ -448,6 +449,7 @@ export async function queryIncidentMappings({
 	model?: string;
 	/** Several of `model`: `provider/model`, in every region. */
 	models?: string[];
+	region?: string;
 	includeByok: boolean;
 	errorScope?: ErrorScope;
 }): Promise<z.infer<typeof incidentsResponseSchema>["mappings"]> {
@@ -501,6 +503,9 @@ export async function queryIncidentMappings({
 				mapping !== null ? eq(mph.usedModel, mapping) : undefined,
 				models
 					? inArray(sql`split_part(${mph.usedModel}, ':', 1)`, models)
+					: undefined,
+				region
+					? eq(sql`split_part(${mph.usedModel}, ':', 2)`, region)
 					: undefined,
 			),
 		)
@@ -767,7 +772,7 @@ export async function queryIncidentErrorTypes({
 				) AS models
 			FROM shape_models
 			GROUP BY status_code, status_text, response_text, cause, classification
-			ORDER BY count DESC, status_code, response_text
+			ORDER BY count DESC, status_code, response_text, classification
 			LIMIT 50
 		),
 		shape_buckets AS (
@@ -806,7 +811,7 @@ export async function queryIncidentErrorTypes({
 		JOIN shape_buckets
 			ON (shapes.status_code, shapes.status_text, shapes.response_text, shapes.cause, shapes.classification)
 				IS NOT DISTINCT FROM (shape_buckets.status_code, shape_buckets.status_text, shape_buckets.response_text, shape_buckets.cause, shape_buckets.classification)
-		ORDER BY shapes.count DESC, shapes.status_code, shapes.response_text
+		ORDER BY shapes.count DESC, shapes.status_code, shapes.response_text, shapes.classification
 	`);
 
 	return {

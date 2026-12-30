@@ -14,6 +14,7 @@ import {
 
 import { db, eq, shortid, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { getClientIpFromContext } from "@llmgateway/shared/client-ip";
 import { getRateLimitHeaders } from "@llmgateway/shared/rate-limit-headers";
 
 import type { AirsideActor } from "@/lib/airside-api-keys.js";
@@ -46,11 +47,11 @@ export const AIRSIDE_API_LIMITS = {
 	errorDetailsPerMinute: 10,
 	/** Per company and day: a preflight sends real requests to the provider. */
 	preflightsPerDay: 100,
+	/** Per IP address and minute. Keys that work are not affected. */
+	wrongKeysPerMinute: 60,
 } as const;
 
 const IDEMPOTENCY_TTL_SECONDS = DAY_SECONDS;
-/** Longer than any write takes; frees the key if the process dies midway. */
-const IDEMPOTENCY_LOCK_SECONDS = 120;
 
 /** For refusals that name no reason of their own. */
 const STATUS_CODES: Partial<Record<number, AirsideErrorCode>> = {
@@ -174,6 +175,43 @@ export const airsideJsonBody = createMiddleware<ServerTypes>(
 	},
 );
 
+const WRONG_KEY_CODES = new Set<AirsideErrorCode>([
+	"invalid_api_key",
+	"api_key_expired",
+]);
+
+/**
+ * Limits unknown, revoked and expired keys per IP address. The key is looked up
+ * first: companies share an address behind a gateway, and a forgotten script
+ * with an old key must not lock out one that works.
+ */
+async function limitWrongKeys(
+	c: Context,
+	signIn: () => Promise<void>,
+): Promise<void> {
+	try {
+		await signIn();
+	} catch (error) {
+		const address = getClientIpFromContext(c);
+		if (
+			address &&
+			c.req.header("Authorization") &&
+			error instanceof AirsideError &&
+			WRONG_KEY_CODES.has(error.code)
+		) {
+			const { state, reset } = await consumeRateLimitWindow(
+				rateLimitKey(`wrong_key:${address}`),
+				AIRSIDE_API_LIMITS.wrongKeysPerMinute,
+				MINUTE_SECONDS,
+			);
+			if (state === "limited") {
+				throw new RateLimitedError(reset);
+			}
+		}
+		throw error;
+	}
+}
+
 /** Signs the key in; anything but a read needs a key with write access. */
 export const airsideKeyAuth = createMiddleware<ServerTypes>(async (c, next) => {
 	const signIn = async () => {
@@ -186,7 +224,7 @@ export const airsideKeyAuth = createMiddleware<ServerTypes>(async (c, next) => {
 		}
 		c.set("airsideActor", actor);
 	};
-	await signIn();
+	await limitWrongKeys(c, signIn);
 	// A slow body: the key may have been revoked while it arrived.
 	c.set("recheckSignIn", async () => {
 		await signIn();
@@ -314,7 +352,8 @@ export const airsideIdempotency = createMiddleware<ServerTypes>(
 				slot,
 				JSON.stringify(pending),
 				"EX",
-				IDEMPOTENCY_LOCK_SECONDS,
+				// As long as an answer: if ours is lost, a repeat must not run.
+				IDEMPOTENCY_TTL_SECONDS,
 				"NX",
 			);
 			if (!claimed) {
@@ -341,7 +380,7 @@ export const airsideIdempotency = createMiddleware<ServerTypes>(
 			if (!earlier.answer) {
 				throw new AirsideError(
 					"idempotency_in_progress",
-					"The first request with this Idempotency-Key is still running.",
+					"The first request with this Idempotency-Key is still running, or its answer was lost. If this lasts over two minutes, check if the change was made, and send it with a new value if not.",
 				);
 			}
 			c.header("Idempotency-Replayed", "true");

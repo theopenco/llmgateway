@@ -109,8 +109,26 @@ const checkStatus = z.enum([
 	"skipped",
 ]);
 
-const NAMES_CREDENTIAL =
-	/api[\s_-]?key|credential|bearer|unauthori[sz]ed|authenticat|(invalid|incorrect|wrong|unknown|expired)\b.{0,20}\b(key|token)\b/i;
+const NAMES_CREDENTIAL = new RegExp(
+	[
+		"api[\\s_-]?key|credential|bearer|unauthori[sz]ed|authenticat",
+		"\\b(?:access|auth|secret|security|private)[\\s_-](?:key|token)\\b",
+		// Alone or "provided", so an unknown JSON key is not taken for ours.
+		"\\b(?:invalid|incorrect|wrong|unknown|expired)\\s+(?:key|token)(?=\\s*(?:[.,;!)]|$)|\\s+(?:provided|supplied|given)\\b)",
+	].join("|"),
+	"i",
+);
+/** Common key prefixes, JWTs, keys masked with stars, and long random text. */
+const KEY_SHAPED = new RegExp(
+	[
+		"\\b(?:sk|pk|rk|key|gsk|xai|nvapi|hf)[-_](?=[\\w.…*-]*\\d)[\\w.…*-]{6,}",
+		"\\bAIza[\\w-]{8,}",
+		"\\beyJ[\\w-]{4,}(?:\\.[\\w-]+){1,2}",
+		"[\\w-]{2,}\\*{3,}[\\w-]*|\\*{3,}[\\w-]{2,}",
+		"\\b(?=[A-Za-z]*\\d)(?=\\d*[A-Za-z])[A-Za-z0-9]{24,}\\b",
+	].join("|"),
+	"g",
+);
 const CREDENTIAL_REFUSED =
 	"Your API refused our credential. Your own logs hold its answer.";
 
@@ -119,8 +137,14 @@ const CREDENTIAL_REFUSED =
  * request is ours, so it holds no customer content, but an answer about a
  * credential can quote that.
  */
-const testOutcome = <T extends string | null | undefined>(text: T) =>
-	text && NAMES_CREDENTIAL.test(text) ? CREDENTIAL_REFUSED : text;
+function testOutcome<T extends string | null | undefined>(text: T): T | string {
+	if (!text) {
+		return text;
+	}
+	return NAMES_CREDENTIAL.test(text)
+		? CREDENTIAL_REFUSED
+		: text.replace(KEY_SHAPED, "[hidden]");
+}
 
 export const publicPreflightSchema = z.object({
 	id: z.string(),
@@ -166,7 +190,10 @@ export function publicPreflight(
 		id: run.id,
 		status: run.status,
 		checks: run.checks.map((check) => ({
-			...pick(check, ["id", "label", "status", "optionalWarnings"]),
+			...pick(check, ["id", "label", "status"]),
+			...(check.optionalWarnings
+				? { optionalWarnings: check.optionalWarnings.map(testOutcome) }
+				: {}),
 			...("feedback" in check ? { feedback: testOutcome(check.feedback) } : {}),
 			...("warning" in check ? { warning: testOutcome(check.warning) } : {}),
 			...(check.probes
@@ -287,9 +314,10 @@ const pricingOutputSchema = z.object({
 });
 
 const TOKENS_PER_MILLION = 1_000_000;
-const PRICE_DECIMALS = 20;
 /** Longer than any price that can be filed; anything beyond loses precision. */
 const EXACT_PRICE_LENGTH = 64;
+/** As many as a filed price can have: its own digits and a two digit exponent. */
+const PRICE_DECIMALS = EXACT_PRICE_LENGTH + 99;
 const Price = Decimal.clone({ precision: EXACT_PRICE_LENGTH + 16 });
 
 /**

@@ -524,7 +524,10 @@ describe("model verification worker", () => {
 		expect(stored?.status).toBe("failed");
 		expect(stored?.credentialCiphertext).toBeNull();
 		expect(JSON.stringify(stored)).not.toContain("single-use-provider-key");
-		expect(stored?.checks[0]).toMatchObject({ status: "failed" });
+		const feedback =
+			"Verification stopped because of an error on our side. Run it again.";
+		expect(stored?.summary).toBe(feedback);
+		expect(stored?.checks[0]).toMatchObject({ status: "failed", feedback });
 	});
 
 	it("runs an admin job without a carrier from the managed credential", async () => {

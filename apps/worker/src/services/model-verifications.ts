@@ -9,6 +9,7 @@ import {
 	runProviderModelVerification,
 	modelVerificationEnvironmentToken,
 	createAirsideGatewayFetch,
+	ProviderConfigError,
 	providerVerificationCredentialFingerprint,
 	airsideInferencePricing,
 	environmentVerificationCredentialFingerprint,
@@ -44,6 +45,8 @@ type VerificationRunner = (
 const STALE_RUNNING_MS = 20 * 60 * 1000;
 const MAX_VERIFICATION_ATTEMPTS = 3;
 const STALE_ATTEMPT_FEEDBACK = "Verification timed out.";
+const INTERNAL_FAILURE_FEEDBACK =
+	"Verification stopped because of an error on our side. Run it again.";
 // A gateway refusal (an empty operator wallet, a rate limit) hits every run
 // alike, so the queue pauses instead of failing each run it would claim.
 // The pause lives in Redis so every worker replica honours it.
@@ -785,13 +788,15 @@ export async function processNextModelVerification(
 			});
 			return true;
 		}
-		const feedback = redactToken(
-			(error instanceof Error ? error.message : "Verification failed.").slice(
-				0,
-				500,
-			),
+		const reason = redactToken(
+			(error instanceof Error ? error.message : String(error)).slice(0, 500),
 			token,
 		);
+		// Carriers read this: any other error may tell about our systems.
+		const feedback =
+			infrastructureError || error instanceof ProviderConfigError
+				? reason
+				: INTERNAL_FAILURE_FEEDBACK;
 		checks =
 			infrastructureError || (isDailyModelVerification(job) && !token)
 				? checks.map((check) => ({
@@ -829,7 +834,7 @@ export async function processNextModelVerification(
 		logger.warn("Airside model verification failed", {
 			verificationId: job.id,
 			providerId: job.target.providerId,
-			error: feedback,
+			error: reason,
 		});
 	}
 	return true;

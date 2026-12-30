@@ -1072,8 +1072,12 @@ v1Airside.openapi(deleteRegion, async (c) => {
 	const { id, region } = c.req.valid("param");
 	noteWrite(c, { resourceId: id, changes: { region: { old: region } } });
 	const listing = await findListing(id, providerCompanyId);
-	const model = await removeListingRegion(requester(c), listing, region);
-	noteWrite(c, { filingId: model.currentPricing?.id });
+	const { model, filingId } = await removeListingRegion(
+		requester(c),
+		listing,
+		region,
+	);
+	noteWrite(c, { filingId });
 	return c.json({ model: publicModel(model) });
 });
 

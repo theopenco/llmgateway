@@ -4,7 +4,11 @@ import { redisClient } from "@/auth/config.js";
 import { app } from "@/index.js";
 import { AIRSIDE_ERRORS } from "@/lib/airside-errors.js";
 import { publicIncidents, publicStats } from "@/lib/airside-public-traffic.js";
-import { publicApproval, publicProvider } from "@/lib/airside-public.js";
+import {
+	publicApproval,
+	publicPreflight,
+	publicProvider,
+} from "@/lib/airside-public.js";
 import { resolveVerificationCredential } from "@/lib/model-verification.js";
 import { AIRSIDE_API_PATH, v1Airside } from "@/routes/v1-airside.js";
 import {
@@ -500,6 +504,40 @@ describe("Airside API keys at the door", () => {
 		expect((await call(second.token, "get", "/key")).status).toBe(200);
 	});
 
+	it("limits wrong keys per address and never a key that works", async () => {
+		const { token } = await seedAirsideKey(own);
+		const expired = await seedAirsideKey(
+			own,
+			"read",
+			new Date(Date.now() - 1000),
+		);
+		const from = (address: string, value?: string) =>
+			call(value, "get", "/key", undefined, { "X-Forwarded-For": address });
+		const counter = "airside_api:wrong_key:203.0.113.7";
+		await redisClient.del(counter);
+		await from("203.0.113.7");
+		await from("203.0.113.7", token);
+		expect(await redisClient.get(counter)).toBeNull();
+
+		for (let attempt = 0; attempt < 60; attempt++) {
+			const wrong = attempt % 2 ? expired.token : "llmgair_unknown";
+			expect((await from("203.0.113.7", wrong)).status).toBe(401);
+		}
+		expect((await from("203.0.113.7", token)).status).toBe(200);
+		for (const wrong of [expired.token, "llmgair_unknown"]) {
+			const limited = await from("203.0.113.7", wrong);
+			expect(limited.status).toBe(429);
+			expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+			expect(await limited.json()).toMatchObject({
+				code: "rate_limit_exceeded",
+			});
+		}
+		expect((await from("203.0.113.8", "llmgair_unknown")).status).toBe(401);
+		const created = await seedAirsideKey(own);
+		expect((await from("203.0.113.7", created.token)).status).toBe(200);
+		await redisClient.del(counter, "airside_api:wrong_key:203.0.113.8");
+	});
+
 	it("limits writes, error details and preflights apart", async () => {
 		const { id, token } = await seedAirsideKey(own);
 		await redisClient.set(`airside_api:write:${id}`, "30", "EX", 30);
@@ -626,7 +664,6 @@ describe("changes through the public Airside API", () => {
 	it.each([
 		{ console: true, api: false, inConsole: "approved", inApi: "pending" },
 		{ console: true, api: true, inConsole: "approved", inApi: "approved" },
-		{ console: false, api: true, inConsole: "pending", inApi: "pending" },
 		{ console: false, api: false, inConsole: "pending", inApi: "pending" },
 	])(
 		"with automatic approval $console and for the API $api: console $inConsole, API $inApi",
@@ -741,7 +778,33 @@ describe("changes through the public Airside API", () => {
 		});
 	});
 
+	it("does not take the API switch while the first one is off", async () => {
+		for (const body of [
+			{ autoApproveApiFares: true },
+			{ autoApproveFares: false, autoApproveApiFares: true },
+		]) {
+			const res = await app.request(
+				`/admin/airside/claims/${own.claimId}/settings`,
+				{
+					method: "PATCH",
+					headers: { Cookie: cookie, "Content-Type": "application/json" },
+					body: JSON.stringify(body),
+				},
+			);
+			expect(res.status).toBe(409);
+		}
+		expect(
+			await db.query.providerClaim.findFirst({
+				where: { id: { eq: own.claimId } },
+			}),
+		).toMatchObject({ autoApproveFares: false, autoApproveApiFares: false });
+	});
+
 	it("records who of us changed the switches, for our admins only", async () => {
+		await db
+			.update(tables.providerClaim)
+			.set({ autoApproveFares: true })
+			.where(eq(tables.providerClaim.id, own.claimId));
 		const res = await app.request(
 			`/admin/airside/claims/${own.claimId}/settings`,
 			{
@@ -831,6 +894,28 @@ describe("changes through the public Airside API", () => {
 				where: { draftModelId: { eq: own.listingId } },
 			}),
 		).toHaveLength(2);
+	});
+
+	it("does not run a request again when its answer was lost", async () => {
+		const path = `/models/${own.listingId}`;
+		const headers = { "Idempotency-Key": "lost-1" };
+		const { set } = redisClient;
+		vi.spyOn(redisClient, "set").mockImplementation(((
+			...args: Parameters<typeof set>
+		) =>
+			String(args[1]).includes('"answer"')
+				? Promise.reject(new Error("down"))
+				: set.apply(redisClient, args)) as typeof set);
+		const first = await call(token, "patch", path, { maxRpm: 60 }, headers);
+		expect(first.status).toBe(200);
+		const [slot] = await redisClient.keys(`airside_api:idempotency:${keyId}:*`);
+		expect(await redisClient.ttl(slot)).toBeGreaterThan(86_000);
+		await call(token, "patch", path, { maxRpm: null });
+		const late = await call(token, "patch", path, { maxRpm: 60 }, headers);
+		expect(late.status).toBe(409);
+		expect(await late.json()).toMatchObject({
+			code: "idempotency_in_progress",
+		});
 	});
 
 	it("lets a refused request be sent again with the same value", async () => {
@@ -1163,8 +1248,10 @@ describe("changes through the public Airside API", () => {
 		},
 	);
 
-	it("shows a filed price to its last digit", async () => {
-		const price = "0.12345678901234567891";
+	it.each([
+		["0.12345678901234567891", "0.12345678901234567891"],
+		["1.5e-30", `0.${"0".repeat(29)}15`],
+	])("shows a filed price of %s to its last digit", async (price, shown) => {
 		const res = await call(
 			token,
 			"post",
@@ -1172,7 +1259,7 @@ describe("changes through the public Airside API", () => {
 			{ ...PRICES, inputPerMillion: price },
 		);
 		expect(res.status).toBe(201);
-		expect((await res.json()).filing.pricing.inputPerMillion).toBe(price);
+		expect((await res.json()).filing.pricing.inputPerMillion).toBe(shown);
 	});
 
 	it("refuses numbers its columns cannot hold", async () => {
@@ -1452,6 +1539,21 @@ describe("changes through the public Airside API", () => {
 		expect(await models(`modelId=${own.modelId}&region=eu`)).toEqual([
 			[own.modelId, "eu"],
 		]);
+		// Worse mappings elsewhere must not push the region out of the list.
+		await db.insert(tables.projectHourlyModelStats).values(
+			Array.from({ length: 200 }, (_, index) => ({
+				projectId: "test-project-id",
+				hourTimestamp: hour,
+				usedModel: `mistral/busy-${index}:us`,
+				usedProvider: own.providerId,
+				requestCount: 1,
+				upstreamErrorCount: 1,
+			})),
+		);
+		expect(await models("region=eu")).toEqual([[own.modelId, "eu"]]);
+		await db
+			.delete(tables.projectHourlyModelStats)
+			.where(sql`${tables.projectHourlyModelStats.usedModel} LIKE '%:us'`);
 		expect((await call(token, "get", "/incidents?window=7h")).status).toBe(400);
 		const stats = await (await call(token, "get", "/stats?window=24h")).json();
 		expect(stats.window).toBe("24h");
@@ -1476,7 +1578,9 @@ describe("changes through the public Airside API", () => {
 				{ statusCode: 500, reason: "upstream_error" },
 				{ statusCode: 401, reason: "gateway_error" },
 				{ statusCode: 0, reason: "upstream_error" },
-			].map(({ statusCode, reason }, index) => ({
+				{ statusCode: 400, reason: "upstream_error", said: prompt },
+				{ statusCode: 400, reason: "gateway_error", said: prompt },
+			].map(({ statusCode, reason, said = quoted }, index) => ({
 				requestId: `failed-${index}`,
 				organizationId: "test-org-id",
 				projectId: "test-project-id",
@@ -1490,13 +1594,13 @@ describe("changes through the public Airside API", () => {
 				hasError: true,
 				mode: "credits" as const,
 				usedMode: "credits" as const,
-				finishReason: `${reason} ${quoted}`,
+				finishReason: `${reason} ${said}`,
 				unifiedFinishReason: reason,
 				errorDetails: {
 					statusCode,
-					statusText: `${quoted} ${index}`,
-					responseText: JSON.stringify({ error: `${quoted} ${index}` }),
-					cause: `${quoted} ${index}`,
+					statusText: `${said} ${index}`,
+					responseText: JSON.stringify({ error: `${said} ${index}` }),
+					cause: `${said} ${index}`,
 				},
 			})),
 		);
@@ -1512,6 +1616,7 @@ describe("changes through the public Airside API", () => {
 						status: "failed",
 						feedback: quoted,
 						warning: quoted,
+						optionalWarnings: [quoted],
 						probes: [{ label: "Once", status: "failed", feedback: quoted }],
 					},
 				],
@@ -1522,7 +1627,7 @@ describe("changes through the public Airside API", () => {
 		const res = await call(token, "get", "/incidents/errors?window=24h");
 		expect(res.status).toBe(200);
 		const { errors } = await res.json();
-		expect(errors).toHaveLength(3);
+		expect(errors).toHaveLength(5);
 		expect(errors[0]).toMatchObject({
 			statusCode: 500,
 			statusPhrase: "Internal Server Error",
@@ -1540,6 +1645,13 @@ describe("changes through the public Airside API", () => {
 				expect.objectContaining({ statusCode: null, statusPhrase: null }),
 			]),
 		);
+
+		// Groups that differ only in our classification keep one order.
+		expect(
+			errors
+				.filter((error: { statusCode: number }) => error.statusCode === 400)
+				.map((error: { classification: string }) => error.classification),
+		).toEqual(["gateway_error", "upstream_error"]);
 
 		const idOf = (operation: string) => {
 			if (operation.includes("payouts")) {
@@ -1579,6 +1691,54 @@ describe("changes through the public Airside API", () => {
 			feedback:
 				"Your API refused our credential. Your own logs hold its answer.",
 		});
+	});
+
+	it.each([
+		[
+			"Unknown JSON key 'answer' in the reply",
+			"Unknown JSON key 'answer' in the reply",
+		],
+		["Invalid token count: 12", "Invalid token count: 12"],
+		[
+			"qwen3-235b-a22b-thinking-2507 failed, see req_011CSHoEeqs5C35K2UUqR7Fy",
+			"qwen3-235b-a22b-thinking-2507 failed, see req_011CSHoEeqs5C35K2UUqR7Fy",
+		],
+		["Incorrect token provided: abc", null],
+		["Your auth token is not valid", null],
+		["Invalid key.", null],
+		[
+			"Model not enabled for account zq12***wv89",
+			"Model not enabled for account [hidden]",
+		],
+		["No access for sk-proj-Ab12Cd34Ef56", "No access for [hidden]"],
+		["Rejected 9fK2mQ7xT4bN8cV1zR6wL3pD", "Rejected [hidden]"],
+	])("shows a preflight outcome of %j without keys", (text, shown) => {
+		const { checks, summary } = publicPreflight({
+			id: "run",
+			status: "failed",
+			checks: [
+				{
+					id: "basic",
+					label: "Basic completion",
+					status: "failed",
+					feedback: text,
+					optionalWarnings: [text],
+				},
+			],
+			summary: text,
+			demotedCapabilities: null,
+			createdAt: "",
+			startedAt: null,
+			completedAt: null,
+		});
+		const expected =
+			shown ??
+			"Your API refused our credential. Your own logs hold its answer.";
+		expect([summary, checks[0].feedback, checks[0].optionalWarnings]).toEqual([
+			expected,
+			expected,
+			[expected],
+		]);
 	});
 
 	it("keeps keys, bank details and upstream credentials out of answers and logs", async () => {
