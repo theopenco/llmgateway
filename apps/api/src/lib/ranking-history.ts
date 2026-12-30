@@ -25,6 +25,7 @@ import {
 export const rankingWindowSchema = z.enum(rankingWindows);
 export const rankingCoverageSchema = z.object({
 	startsAt: z.string().nullable(),
+	startsLate: z.boolean(),
 	partial: z.boolean(),
 });
 
@@ -37,15 +38,26 @@ export const rankingModels = new Map(
 const rollingDays = { "24h": 1, "7d": 7, "30d": 30, "60d": 60, "90d": 90 };
 const MINUTE_MS = 60_000;
 
-function isYearRolloverHour(now: Date) {
+// Leave one worker settle interval for scheduling after an hour can finalize.
+const RANKING_SETTLE_DELAY_MS = 2 * HOURLY_USAGE_SETTLE_MS;
+
+export function settledRankingTime(now: Date) {
+	const settledAt = new Date(now.getTime() - RANKING_SETTLE_DELAY_MS);
+	settledAt.setUTCMinutes(0, 0, 0);
+	return settledAt;
+}
+
+function isYearRolloverHour(settledAt: Date) {
 	return (
-		now.getUTCMonth() === 0 && now.getUTCDate() === 1 && now.getUTCHours() === 0
+		settledAt.getUTCMonth() === 0 &&
+		settledAt.getUTCDate() === 1 &&
+		settledAt.getUTCHours() === 0
 	);
 }
 
-export function rankingRefreshMs(window: RankingWindow, now: Date) {
+export function rankingRefreshMs(window: RankingWindow, settledAt: Date) {
 	const minutes =
-		window === "last-year" && !isYearRolloverHour(now)
+		window === "last-year" && !isYearRolloverHour(settledAt)
 			? 360
 			: window === "this-year" || window === "60d" || window === "90d"
 				? 30
@@ -56,14 +68,13 @@ export function rankingRefreshMs(window: RankingWindow, now: Date) {
 export function rankingCacheKey(
 	prefix: string,
 	window: RankingWindow,
-	now: Date,
+	settledAt: Date,
 ) {
-	if (window === "last-year" || window === "this-year") {
-		const phase =
-			window === "last-year" && isYearRolloverHour(now) ? ":rollover" : "";
-		return `${prefix}:${window}:${now.getUTCFullYear()}${phase}`;
-	}
-	return `${prefix}:${window}`;
+	const snapshot =
+		window === "last-year" && !isYearRolloverHour(settledAt)
+			? String(settledAt.getUTCFullYear())
+			: settledAt.toISOString();
+	return `${prefix}:${window}:${snapshot}`;
 }
 
 function sameTimeLastYear(date: Date) {
@@ -80,18 +91,16 @@ function sameTimeLastYear(date: Date) {
 	return previous;
 }
 
-export function rankingBounds(window: RankingWindow, now: Date) {
-	const year = now.getUTCFullYear();
-	const end = new Date(now.getTime() - HOURLY_USAGE_SETTLE_MS);
-	end.setUTCMinutes(0, 0, 0);
+export function rankingBounds(window: RankingWindow, settledAt: Date) {
+	const year = settledAt.getUTCFullYear();
+	const end = settledAt;
 	if (window === "this-year") {
 		const start = new Date(Date.UTC(year, 0, 1));
-		const yearEnd = end < start ? start : end;
 		return {
 			start,
-			end: yearEnd,
+			end,
 			previousStart: new Date(Date.UTC(year - 1, 0, 1)),
-			previousEnd: sameTimeLastYear(yearEnd),
+			previousEnd: sameTimeLastYear(end),
 		};
 	}
 	if (window === "last-year") {
@@ -144,11 +153,13 @@ export async function rankingCoverage(
 ) {
 	const first =
 		firstHour === undefined ? await firstRankingHour(table) : firstHour;
+	const startsLate = first !== null && first > start;
 	return {
 		startsAt: first?.toISOString() ?? null,
+		startsLate,
 		partial:
 			!first ||
-			first > start ||
+			startsLate ||
 			!(await hasCompleteRankingHistory(start, end, table)),
 	};
 }

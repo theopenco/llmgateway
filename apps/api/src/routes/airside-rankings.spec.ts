@@ -2,7 +2,7 @@ import { afterEach, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import { invalidatePublicResponse } from "@/lib/public-response-cache.js";
-import { rankingCacheKey } from "@/lib/ranking-history.js";
+import { rankingCacheKey, settledRankingTime } from "@/lib/ranking-history.js";
 import { createTestUser } from "@/testing.js";
 
 import {
@@ -39,7 +39,11 @@ afterEach(async () => {
 	await Promise.all(
 		(["24h", "60d"] as const).map((window) =>
 			invalidatePublicResponse(
-				rankingCacheKey("airside-rankings:v2", window, new Date()),
+				rankingCacheKey(
+					"airside-rankings:v3",
+					window,
+					settledRankingTime(new Date()),
+				),
 			),
 		),
 	);
@@ -225,8 +229,12 @@ test("authorizes carrier members and returns only model totals and public provid
 	const data = await response.json();
 	expect(data).toEqual({
 		window: "60d",
-		coverage: { startsAt: hour.toISOString(), partial: true },
-		providerCoverage: { startsAt: hour.toISOString(), partial: true },
+		coverage: { startsAt: hour.toISOString(), startsLate: true, partial: true },
+		providerCoverage: {
+			startsAt: hour.toISOString(),
+			startsLate: true,
+			partial: true,
+		},
 		models: [
 			{
 				modelId,
@@ -273,8 +281,16 @@ test("authorizes carrier members and returns only model totals and public provid
 	});
 	expect(split.status).toBe(200);
 	expect(await split.json()).toMatchObject({
-		coverage: { startsAt: start.toISOString(), partial: false },
-		providerCoverage: { startsAt: start.toISOString(), partial: true },
+		coverage: {
+			startsAt: start.toISOString(),
+			startsLate: false,
+			partial: false,
+		},
+		providerCoverage: {
+			startsAt: start.toISOString(),
+			startsLate: false,
+			partial: true,
+		},
 	});
 
 	await db

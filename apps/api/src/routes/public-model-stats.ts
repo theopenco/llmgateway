@@ -12,6 +12,7 @@ import {
 	rankingModelTotals,
 	rankingRefreshMs,
 	rankingWindowSchema,
+	settledRankingTime,
 } from "@/lib/ranking-history.js";
 import { createRoute } from "@/utils/create-route.js";
 
@@ -74,18 +75,21 @@ const SERIES_MODEL_LIMIT = 10;
 
 publicModelStats.openapi(listRoute, async (c) => {
 	const { window } = c.req.valid("query");
-	const now = new Date();
+	const settledAt = settledRankingTime(new Date());
 	return c.json(
 		await cachedPublicResponse(
-			rankingCacheKey("models-stats:v3", window, now),
-			{ refreshAfterMs: rankingRefreshMs(window, now) },
-			() => loadModelStats(window, now),
+			rankingCacheKey("models-stats:v4", window, settledAt),
+			{ refreshAfterMs: rankingRefreshMs(window, settledAt) },
+			() => loadModelStats(window, settledAt),
 		),
 	);
 });
 
-async function loadModelStats(window: RankingWindow, now: Date) {
-	const { start, end, previousStart, previousEnd } = rankingBounds(window, now);
+async function loadModelStats(window: RankingWindow, settledAt: Date) {
+	const { start, end, previousStart, previousEnd } = rankingBounds(
+		window,
+		settledAt,
+	);
 	const [currentRows, coverage] = await Promise.all([
 		rankingModelTotals(start, end),
 		rankingCoverage(start, end),

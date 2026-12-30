@@ -264,7 +264,7 @@ export function RankingsContent({
 	const [hoveredModelId, setHoveredModelId] = useState<string | null>(null);
 	const [focusedModelId, setFocusedModelId] = useState<string | null>(null);
 
-	const { data, isLoading, isError } = api.useQuery(
+	const { data, isLoading, isError, isFetching, refetch } = api.useQuery(
 		"get",
 		"/public/models/stats",
 		{ params: { query: { window: statsWindow } } },
@@ -405,17 +405,6 @@ export function RankingsContent({
 	const otherFamilyTokens = families
 		.slice(FAMILY_SHARE_COUNT)
 		.reduce((sum, family) => sum + family.totalTokens, 0);
-	let shownFamilyTokens = 0;
-	let shownShareTenths = 0;
-	const topFamilyShares = topFamilies.map((family) => {
-		shownFamilyTokens += family.totalTokens;
-		const cumulativeTenths = Math.round(
-			(shownFamilyTokens / familyTotalTokens) * 1000,
-		);
-		const displayShare = (cumulativeTenths - shownShareTenths) / 10;
-		shownShareTenths = cumulativeTenths;
-		return { ...family, displayShare };
-	});
 	const topAppLeaderTokens = topApps[0]?.totalTokens ?? 0;
 
 	const selectStatsWindow = (window: RankingWindow) => {
@@ -436,71 +425,95 @@ export function RankingsContent({
 		).format(new Date(value));
 	const extraSelected = EXTRA_WINDOWS.includes(statsWindow);
 
+	const periodControls = (
+		<div className="flex flex-wrap items-center justify-between gap-4">
+			<div
+				className="inline-flex max-w-full items-center rounded-lg border border-border p-1"
+				role="group"
+				aria-label="Ranking period"
+			>
+				{QUICK_WINDOWS.map((window) => (
+					<button
+						key={window}
+						type="button"
+						aria-pressed={statsWindow === window}
+						onClick={() => selectStatsWindow(window)}
+						className={cn(
+							"min-h-10 whitespace-nowrap rounded-md px-2 text-sm focus-visible:outline-2 focus-visible:outline-ring sm:px-3",
+							statsWindow === window
+								? "bg-foreground font-medium text-background"
+								: "text-muted-foreground hover:text-foreground",
+						)}
+					>
+						{rankingWindowLabels[window]}
+					</button>
+				))}
+				<Select
+					value={extraSelected ? statsWindow : ""}
+					onValueChange={(value) => {
+						const window = EXTRA_WINDOWS.find((option) => option === value);
+						if (window) {
+							selectStatsWindow(window);
+						}
+					}}
+				>
+					<SelectTrigger
+						aria-label="More ranking periods"
+						className={cn(
+							"ml-1 h-10 w-27 border-none pr-2 shadow-none",
+							extraSelected
+								? "bg-foreground font-medium text-background dark:bg-foreground dark:text-background dark:hover:bg-foreground [&_svg:not([class*='text-'])]:text-current [&_svg]:opacity-100"
+								: "text-muted-foreground hover:text-foreground",
+						)}
+					>
+						<SelectValue placeholder="More" />
+					</SelectTrigger>
+					<SelectContent align="end">
+						{EXTRA_WINDOWS.map((window) => (
+							<SelectItem key={window} value={window}>
+								{rankingWindowLabels[window]}
+							</SelectItem>
+						))}
+					</SelectContent>
+				</Select>
+			</div>
+			<div className="flex items-center gap-2 text-xs text-muted-foreground">
+				<span className="relative flex h-2 w-2">
+					<span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-500 opacity-60" />
+					<span className="relative inline-flex h-2 w-2 rounded-full bg-green-500" />
+				</span>
+				Gateway traffic · completed UTC hours
+			</div>
+		</div>
+	);
+
+	if (isError && !data) {
+		return (
+			<div className="space-y-8">
+				{periodControls}
+				<div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-muted/40 p-4">
+					<p role="alert" className="text-sm text-muted-foreground">
+						Rankings could not be loaded for this period.
+					</p>
+					<Button
+						type="button"
+						variant="outline"
+						disabled={isFetching}
+						onClick={() => void refetch()}
+					>
+						{isFetching ? "Retrying…" : "Retry"}
+					</Button>
+				</div>
+			</div>
+		);
+	}
+
 	return (
 		// data-chart mirrors the ChartContainer id so the series color variables
 		// emitted by ChartStyle also reach the legend chips and leaderboard bars
 		// outside the chart itself.
 		<div className="space-y-8" data-chart="chart-rankings">
-			{/* Window selector + freshness note */}
-			<div className="flex flex-wrap items-center justify-between gap-4">
-				<div
-					className="inline-flex max-w-full items-center rounded-lg border border-border p-1"
-					role="group"
-					aria-label="Ranking period"
-				>
-					{QUICK_WINDOWS.map((window) => (
-						<button
-							key={window}
-							type="button"
-							aria-pressed={statsWindow === window}
-							onClick={() => selectStatsWindow(window)}
-							className={cn(
-								"min-h-10 whitespace-nowrap rounded-md px-2 text-sm focus-visible:outline-2 focus-visible:outline-ring sm:px-3",
-								statsWindow === window
-									? "bg-foreground font-medium text-background"
-									: "text-muted-foreground hover:text-foreground",
-							)}
-						>
-							{rankingWindowLabels[window]}
-						</button>
-					))}
-					<Select
-						value={extraSelected ? statsWindow : ""}
-						onValueChange={(value) => {
-							const window = EXTRA_WINDOWS.find((option) => option === value);
-							if (window) {
-								selectStatsWindow(window);
-							}
-						}}
-					>
-						<SelectTrigger
-							aria-label="More ranking periods"
-							className={cn(
-								"ml-1 h-10 w-27 border-none pr-2 shadow-none",
-								extraSelected
-									? "bg-foreground font-medium text-background dark:bg-foreground dark:text-background"
-									: "text-muted-foreground hover:text-foreground",
-							)}
-						>
-							<SelectValue placeholder="More" />
-						</SelectTrigger>
-						<SelectContent align="end">
-							{EXTRA_WINDOWS.map((window) => (
-								<SelectItem key={window} value={window}>
-									{rankingWindowLabels[window]}
-								</SelectItem>
-							))}
-						</SelectContent>
-					</Select>
-				</div>
-				<div className="flex items-center gap-2 text-xs text-muted-foreground">
-					<span className="relative flex h-2 w-2">
-						<span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-500 opacity-60" />
-						<span className="relative inline-flex h-2 w-2 rounded-full bg-green-500" />
-					</span>
-					Gateway traffic · completed UTC hours
-				</div>
-			</div>
+			{periodControls}
 
 			{(coverageNotice ||
 				(data && !coverage?.comparisonAvailable && models.length > 0)) && (
@@ -514,11 +527,6 @@ export function RankingsContent({
 						models.length > 0 &&
 						"Change is unavailable without comparable history."}
 				</div>
-			)}
-			{isError && !data && (
-				<p role="alert" className="text-sm text-muted-foreground">
-					Rankings could not be loaded for this period.
-				</p>
 			)}
 
 			{/* Totals */}
@@ -917,7 +925,7 @@ export function RankingsContent({
 								</p>
 							) : (
 								<ul className="space-y-4">
-									{topFamilyShares.map((family) => {
+									{topFamilies.map((family) => {
 										const share =
 											(family.totalTokens / familyTotalTokens) * 100;
 										const meta = familyMeta[family.family];
@@ -935,7 +943,7 @@ export function RankingsContent({
 														</span>
 													</span>
 													<span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
-														{family.displayShare.toFixed(1)}%
+														{share.toFixed(1)}%
 													</span>
 												</span>
 												<span className="mt-1.5 block h-1.5 overflow-hidden rounded-full bg-muted">
@@ -967,7 +975,11 @@ export function RankingsContent({
 												Other families ({families.length - FAMILY_SHARE_COUNT})
 											</span>
 											<span className="font-mono tabular-nums">
-												{((1000 - shownShareTenths) / 10).toFixed(1)}%
+												{(
+													(otherFamilyTokens / familyTotalTokens) *
+													100
+												).toFixed(1)}
+												%
 											</span>
 										</li>
 									)}

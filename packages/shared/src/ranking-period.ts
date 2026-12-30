@@ -42,13 +42,16 @@ const utcDate = new Intl.DateTimeFormat("en-US", {
 
 export function rankingCoverageNotice(coverage: {
 	startsAt: string | null;
+	startsLate: boolean;
 	partial: boolean;
 }) {
 	if (!coverage.startsAt) {
 		return "No hourly history is available yet.";
 	}
-	if (coverage.partial) {
-		return `This period has incomplete hourly data. Available history starts on ${utcDate.format(new Date(coverage.startsAt))} (UTC).`;
+	if (coverage.startsLate) {
+		return `Available hourly history starts on ${utcDate.format(new Date(coverage.startsAt))} (UTC), after this period began.`;
 	}
-	return null;
+	return coverage.partial
+		? "Some hours of data are missing in this period."
+		: null;
 }

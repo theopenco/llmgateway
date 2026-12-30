@@ -13,6 +13,7 @@ import {
 	rankingModelTotals,
 	rankingRefreshMs,
 	rankingWindowSchema,
+	settledRankingTime,
 } from "@/lib/ranking-history.js";
 import { createRoute } from "@/utils/create-route.js";
 
@@ -88,8 +89,8 @@ const openModelNames = new Map(
 );
 const openModelIds = Array.from(openModelNames.keys());
 
-async function loadTraffic(window: RankingWindow, now: Date) {
-	const { start, end } = rankingBounds(window, now);
+async function loadTraffic(window: RankingWindow, settledAt: Date) {
+	const { start, end } = rankingBounds(window, settledAt);
 	const mh = modelProviderMappingHistoryHourly;
 	const [coverage, providerCoverage, totals, mappings] = await Promise.all([
 		rankingCoverage(start, end),
@@ -238,12 +239,13 @@ airsideRankings.openapi(route, async (c) => {
 	}
 
 	const now = new Date();
+	const settledAt = settledRankingTime(now);
 	const ownProviderIds = new Set(claims.map((claim) => claim.providerId));
 	const [traffic, listed] = await Promise.all([
 		cachedPublicResponse(
-			rankingCacheKey("airside-rankings:v2", window, now),
-			{ refreshAfterMs: rankingRefreshMs(window, now) },
-			() => loadTraffic(window, now),
+			rankingCacheKey("airside-rankings:v3", window, settledAt),
+			{ refreshAfterMs: rankingRefreshMs(window, settledAt) },
+			() => loadTraffic(window, settledAt),
 		),
 		// Read visibility on every request, even when the historical totals are cached.
 		listedMappings(now),
