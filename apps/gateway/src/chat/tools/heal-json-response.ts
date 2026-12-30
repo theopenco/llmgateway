@@ -188,6 +188,7 @@ function leadingJsonEnd(content: string): number {
 	if (content[first] !== "{" && content[first] !== "[") {
 		return 0;
 	}
+	const trimmedEnd = content.trimEnd().length;
 	const closers: string[] = [];
 	let nextToken: "key" | "colon" | "value" | "delimiter" = "value";
 	for (let i = first; i < content.length; i++) {
@@ -226,12 +227,18 @@ function leadingJsonEnd(content: string): number {
 			nextToken = "value";
 		} else if (char === '"' || char === "'") {
 			const end = findStringEnd(content, i, char);
+			// An apostrophe can start prose inside brackets. If no array element
+			// precedes it and the apparent string consumes the closing brackets,
+			// use the normal mixed-content scan instead of inventing an array.
+			if (
+				char === "'" &&
+				(end === -1 || end === trimmedEnd) &&
+				/^[\s[]+$/.test(content.slice(first, i)) &&
+				extractBalancedJson(content, first)
+			) {
+				return 0;
+			}
 			if (end === -1) {
-				// An unmatched apostrophe before the first token may introduce prose.
-				// Once a member has started, keep protecting the truncated root.
-				if (char === "'" && !content.slice(first + 1, i).trim()) {
-					return 0;
-				}
 				return content.length;
 			}
 			i = end - 1;

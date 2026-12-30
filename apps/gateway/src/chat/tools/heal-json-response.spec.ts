@@ -90,6 +90,8 @@ describe("healJsonResponse", () => {
 		it.each([
 			'[Result: {"a":1}]',
 			`['Tis the answer: {"a":1}]`,
+			`['Tis the answer: {"a":1}] per users'`,
+			`[['Tis the answer: {"a":1}]]`,
 			`[Here's the answer: {"a":1}]`,
 			'[{"a":1} is the answer]',
 			'[{"a":1} is the answer',
@@ -136,6 +138,23 @@ describe("healJsonResponse", () => {
 				});
 			},
 		);
+
+		it("keeps JSON-looking text in a single-quoted array element", () => {
+			const result = healJsonResponse(
+				`[['Tis the answer: {"a":1}] per users', {"id":2}]]`,
+			);
+			expect(JSON.parse(result.content)).toEqual([
+				[`Tis the answer: {"a":1}] per users`, { id: 2 }],
+			]);
+		});
+
+		it("should not extract a child after a completed array element", () => {
+			const input = `[{"id":1}, 'Tis the answer: {"a":1}]`;
+			expect(healJsonResponse(input)).toMatchObject({
+				healed: false,
+				content: input,
+			});
+		});
 
 		it("should extract JSON from surrounding text", () => {
 			const input =
