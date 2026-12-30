@@ -21,7 +21,7 @@ interface CountryPageProps {
 	params: Promise<{ country: string }>;
 }
 
-/** Checked before uppercasing, which turns "ß" into "SS". The list holds the
+/** Checked before uppercasing, which turns "ß" into "SS" and "uſ" into "US". The list holds the
  * ISO 3166-1 codes plus XK, which Kosovo uses without an ISO code. */
 function isCountryCode(value: string) {
 	return /^[A-Za-z]{2}$/.test(value) && COUNTRY_CODES.has(value.toUpperCase());

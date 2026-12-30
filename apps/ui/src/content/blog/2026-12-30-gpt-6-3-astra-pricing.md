@@ -47,7 +47,7 @@ Caching can matter more than the mode. Take a coding agent that sends 100,000 in
 | 80,000 input tokens come from the cache | $0.27                              | $0.31                  | $0.51                |
 | Nothing comes from the cache            | $0.88                              | $1.08                  | $2.08                |
 
-A 12-hour write only pays off for instructions you reuse all day.
+A 12-hour write costs twice as much as a 30-minute one. It pays off once you reuse the same text at least twice after breaks of more than 30 minutes, because each break would otherwise mean a new write.
 
 ### What you can use where
 

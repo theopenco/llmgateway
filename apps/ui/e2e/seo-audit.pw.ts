@@ -348,7 +348,18 @@ test.describe("Search indexing", () => {
 		});
 		expect(empty.status()).toBe(307);
 		expect(empty.headers().location).toBe("/providers");
-		for (const code of ["uk", "su", "an", "ic", "zz", "eu", "qq", "ß", "ıe"]) {
+		for (const code of [
+			"uk",
+			"su",
+			"an",
+			"ic",
+			"zz",
+			"eu",
+			"qq",
+			"ß",
+			"ıe",
+			"uſ",
+		]) {
 			const unknown = await request.get(
 				`/providers/country/${encodeURIComponent(code)}`,
 			);
