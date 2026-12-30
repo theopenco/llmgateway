@@ -2,337 +2,216 @@
 id: "blog-best-ai-coding-plans"
 slug: "best-ai-coding-plans"
 date: "2026-06-22"
-updatedAt: "2026-12-25"
-title: "11 Best AI Coding Plans in 2026 (Compared)"
-summary: "The best AI coding plans in 2026 compared: Claude Code, Grok Build, Copilot, Codex, OpenCode Go and more, ranked on price, model access and lock-in."
+updatedAt: "2026-12-30"
+title: "14 Best AI Coding Plans: Prices and Limits Compared"
+summary: "Compare 14 AI coding plans on price, included usage, reset times and models: Claude, Codex, Copilot, Grok Build, GLM, Kimi, OpenCode Go, DevPass and more."
 categories: ["Guides"]
 image:
   src: "/blog/best-ai-coding-plans.png"
-  alt: "Comparison of the best AI coding plans in 2026 routing to many models through one subscription"
+  alt: "Comparison of the best AI coding plans routing to many models through one subscription"
   width: 1536
   height: 1024
 faqs:
-  - question: "What is the best AI coding plan in 2026?"
-    answer: "Choose DevPass for an allowance across compatible tools, Grok Build for its editor and Tab completion, or a terminal subscription if one agent handles most of your work. Compare the included usage for the models you actually run."
-  - question: "Can I use DevPass with Claude Code and Grok Build?"
-    answer: "Yes. Claude Code uses the Anthropic-compatible endpoint. In Grok Build desktop, use the OpenAI base URL override for supported chat models on a plan that accepts custom keys. Tab completion stays separate."
-  - question: "Is a flat-rate plan cheaper than paying per token?"
-    answer: "For daily, agent-heavy work, almost always. DevPass turns every $1 into $2 of model usage at provider rates, and the flat ceiling means a runaway agent loop can't produce a surprise invoice. For light or spiky use, raw pay-as-you-go (Cline or Aider on your own key) can still win."
-  - question: "How many models do I get with DevPass?"
-    answer: "Every plan includes 100+ coding models on LLM Gateway, from frontier flagships to open-weight coders like GLM-5.1, Qwen3 and Kimi K3. There's no per-model gating between tiers — the tiers differ only in monthly usage allowance."
+  - question: "What is the best AI subscription for coding?"
+    answer: "It depends on how many vendors you use. For one vendor's models with its own agent, take Claude Pro or Max, or ChatGPT Plus or Pro. For open models on a small budget, take OpenCode Go. For models from several vendors in tools you already use, take DevPass, which is our own plan. For completions inside your editor, take GitHub Copilot or Grok Build."
+  - question: "What is the cheapest AI coding plan?"
+    answer: "Vercel Token Pass starts at $5 a month, Alibaba's Token Plan at $6 and Grok Build with The X Subscription at $8. GitHub Copilot Pro and OpenCode Go cost $10. The cheapest plan that includes Claude or GPT flagships depends on how much you use them, so compare the limits as well. Prices were checked on December 30, 2026."
+  - question: "Which AI coding plans work in Claude Code?"
+    answer: "Claude Pro, Max and Ultra include it. DevPass, OpenCode Go, Vercel Token Pass, Kimi Code, MiniMax M Plan, the GLM Coding Plan and Alibaba's plans can also be used from Claude Code through an Anthropic-compatible endpoint."
+  - question: "Is a coding plan cheaper than paying per token?"
+    answer: "For daily agent work, usually. Among plans that publish a dollar allowance, usage ranges from about 0.7 times the monthly price at Augment, after its fee, to 20 times on single open models at OpenCode Go and Vercel Token Pass. If you only code with an agent a few days a month, an API key with a spending limit can cost less."
+  - question: "Do unused limits roll over?"
+    answer: "On most plans, no. GitHub Copilot credits and Augment usage expire at the end of the period, and rolling five-hour or weekly windows reset by themselves. DevPass carries unused allowance over at renewal, up to half of a month's allowance."
 ---
 
-AI coding agents have gone from novelty to daily driver. The problem is paying for them. Every tool wants its own subscription, every subscription locks you to one vendor's models, and the ones that meter by token leave you watching a runaway agent loop burn through your budget at 2am.
+Every AI coding plan now counts usage in its own unit. Claude sells multiples of Pro, Copilot sells credits, Codex estimates messages and OpenCode Go meters dollars. The monthly price tells you little until you know what's behind it and when it resets.
 
-So which AI coding plan is actually worth it in 2026? We compared the eleven that developers reach for most — on what really matters: how many models you get, whether you're locked to one vendor, how predictable the bill is, and which editors and CLI agents each one works with.
+This list puts 14 plans side by side with the numbers their vendors publish. We checked every price and limit on December 30, 2026, and multiples such as 5× compare a vendor's own tiers, because most vendors don't publish the base amount.
 
-**DevPass** covers model usage across compatible coding tools. Other plans include features like an editor, inline completions or hosted agents. Compare the tools and the model allowance separately.
+One of the plans, **DevPass**, is ours. It's listed first and labelled, and the notes say where another plan is the better buy.
+
+## AI coding plans compared
+
+| Plan                        | Monthly price             | Included usage                              | Resets                                   | Models                      |
+| --------------------------- | ------------------------- | ------------------------------------------- | ---------------------------------------- | --------------------------- |
+| DevPass (ours)              | $29 / $79 / $179          | $58 / $158 / $358 at provider rates         | Daily, weekly on premium models, monthly | Several vendors             |
+| Claude Pro / Max / Ultra    | $20 / $100 / $200         | 1× / 5× / 10× Pro per week                  | 5 hours and weekly                       | Anthropic                   |
+| Grok Build (X Subscription) | $8 / $30 / $100 / $200    | 1× / 4× / 15× / 50× Plus                    | Weekly                                   | Grok; others cost extra     |
+| GitHub Copilot              | $10 / $39 / $100          | 1,500 / 7,000 / 20,000 credits ($0.01 each) | Monthly                                  | Several vendors             |
+| Codex (ChatGPT)             | $20 / $100 / $200 / $500  | Estimates only                              | 5 hours and weekly on Plus               | OpenAI                      |
+| Devin Desktop               | $20 / $200                | Not published                               | Daily and weekly on Pro                  | Several vendors             |
+| Google AI Pro / Ultra       | $19.99 / $99.99 / $199.99 | 1× / 5× / 20× Pro                           | 5 hours and weekly                       | Gemini, some Claude         |
+| Augment Code                | $20 / $100 per team       | $20 / $100 of usage                         | Monthly                                  | Several vendors             |
+| OpenCode Go                 | $10 / $40                 | $15 to $200 / $60 to $400, by model         | 5 hours, weekly, monthly                 | Mostly open models          |
+| GLM Coding Plan             | From $18                  | From 10,000 credits a week                  | 5 hours and weekly                       | GLM                         |
+| Kimi Code                   | $19 / $39 / $99 / $199    | 1× / 2× / 5× / 10×                          | 5 hours and monthly                      | Kimi                        |
+| Alibaba Token Plan          | $6 / $10 / $18 / $43      | 20,000 / 45,000 / 80,000 / 200,000 credits  | Monthly                                  | Qwen, DeepSeek, GLM         |
+| MiniMax M Plan              | $22 / $55 / $132 / $200   | 1× / 3× / 7.5× / 11.5×                      | Weekly, 5 hours on some models           | MiniMax, DeepSeek           |
+| Vercel Token Pass           | $5 / $20                  | Up to $100 / $200 at list price, by model   | Monthly, 5 hours on $5                   | Kimi, GLM, DeepSeek, Amazon |
+
+Prices are for individuals, in US dollars and before tax. Free tiers, first-month offers and ChatGPT Go ($8, light Codex use with GPT-6 Luna only) are left out.
 
 ## 1. DevPass
 
-**Best overall. Flat rate. Every model. No token math.**
+[DevPass](https://devpass.llmgateway.io) is one key for coding models from many vendors, used in the agent you already have. Claude Opus, GPT Sol, Gemini, Kimi and GLM draw from the same allowance, and so does every other model in the [coding catalogue](https://devpass.llmgateway.io/coding-models).
 
-[DevPass](https://devpass.llmgateway.io) by LLM Gateway isn't an editor and it isn't a single-vendor plan — it's the **model layer** underneath whatever coding tool you already use. One API key unlocks **100+ models** — Claude Opus 5, GPT-5.6, Gemini 3.1 Pro, plus the open-weight coders like GLM-5.1, Qwen3 and [Kimi K3](/blog/kimi-k3) — for a flat monthly price.
+- **Price:** Lite $29, Pro $79, Max $179
+- **Usage:** twice the plan price, metered at provider rates
+- **Limits:** a daily cap on everything and a weekly cap on premium models such as Claude Opus
+- **At the limit:** wait, or opt in to pay-as-you-go
+- **Works with:** Claude Code, OpenCode, Codex CLI, Cline and other tools that accept a custom endpoint
 
-**What sets it apart:**
-
-- **One key, every model** — switch from Claude to GPT-5.6 to a cheap open-weight coder mid-session, no new subscription, no new key
-- **Flat, predictable pricing** — $29, $79, or $179 a month. You know the number on day one; a runaway agent can't run up a surprise invoice
-- **2× value at provider rates** — every $1 you pay turns into $2 of model usage metered at each provider's published per-token rate, shown in your dashboard in real time
-- **Works with the tools you already have** — Claude Code, OpenCode, Grok Build, Cline, Zed, and anything OpenAI- or Anthropic-compatible
-
-**Pricing:**
-
-| Plan    | Price      | Model usage included                       |
-| ------- | ---------- | ------------------------------------------ |
-| Lite    | $29/mo     | $58 at provider rates                      |
-| **Pro** | **$79/mo** | **$158** — where most developers ship from |
-| Max     | $179/mo    | $358 — built for all-day agent runs        |
-
-**Best for:** Developers who use more than one model, more than one tool, or just want a flat bill they can predict.
-
-```bash
-# Point any OpenAI- or Anthropic-compatible coding tool at your DevPass key
-export ANTHROPIC_BASE_URL="https://api.llmgateway.io"
-export ANTHROPIC_API_KEY="$LLM_GATEWAY_API_KEY"
-
-# Configure each client using its setup guide.
-```
+**Best for:** people who switch between vendors during the week. It has no editor and no tab completion of its own. If you only use Claude, compare Anthropic's own plans first. If you mostly use open models, look at OpenCode Go first.
 
 <BlogCta variant="devpass" location="after_ranking" />
 
----
-
 ## 2. Claude Code (Anthropic Max)
 
-**The strongest single-vendor coding agent — if you only ever want Claude.**
+Claude Code comes with every paid Claude plan. [Pro is $20, Max is $100 and Ultra is $200](https://claude.com/pricing). Ultra is the new name of the Max 20x plan.
 
-Anthropic's Claude Code is a terminal-native agent that many developers consider the best pure coding experience available. On the Max tiers it runs without per-token metering.
+- **Usage:** Max gives five times Pro's usage, both per five hours and per week. Ultra gives ten times Pro's weekly usage and drops the five-hour limit for verified accounts.
+- **Models:** Anthropic only. The Fable models can take up to half of the weekly limit on Max and Ultra.
+- **At the limit:** wait, or continue at API rates with usage credits
 
-**Strengths:**
-
-- Excellent agentic coding with Claude Opus and Sonnet
-- Deep terminal integration and a polished workflow
-- Flat-ish pricing on Max (no per-token bill)
-
-**Weaknesses:**
-
-- **Anthropic models only** — no GPT-5.6, no Gemini, no open-weight coders when a task needs them
-- Usage limits are famously opaque; heavy users hit caps without warning
-- The top tier is expensive at roughly $100–$200/mo for one vendor's models
-
-**Pricing:** Claude Pro around $20/mo (limited); Max tiers roughly $100–$200/mo.
-
-**Best for:** Developers who are happy living entirely inside Claude. (You can also run Claude Code on DevPass to keep Claude _and_ add every other model — see [our Claude Code setup guide](/blog/how-to-configure-claude-code-with-llmgateway).)
-
----
+**Best for:** developers who want Claude and nothing else. Anthropic doesn't publish token counts, so the first week tells you more than the pricing page. You can also [run Claude Code through a gateway](/guides/claude-code) if you want its interface with other models.
 
 <span id="3-cursor" class="block scroll-mt-20"></span>
 
 ## 3. Grok Build (formerly Cursor)
 
-[Cursor is now Grok Build](https://grok.com/news/cursor-is-now-grok-build). Choose it for the desktop editor, Tab completion and agents. There is also a separate terminal app, so you can keep the same agent workflow outside the editor.
+[Cursor is now Grok Build](https://grok.com/news/cursor-is-now-grok-build) and part of [The X Subscription](https://docs.grok.com/x-subscription/pricing): Plus $8, Premium $30, Super $100 and Ultra $200.
 
-**Pricing:** [The X Subscription](https://docs.grok.com/x-subscription/pricing) has a free tier and four paid monthly tiers: Plus ($8), Premium ($30), Super ($100) and Ultra ($200). Paid tiers share a weekly allowance across Grok products. Third-party models require Premium or higher and cost extra. [Legacy Cursor subscriptions](https://docs.grok.com/build/agents-window/help/models-and-usage/usage-limits) work differently.
+- **Usage:** Premium has 4 times the allowance of Plus, Super 15 times and Ultra 50 times. Grok chat uses the same weekly pool.
+- **Models:** Grok and Composer are included. Claude, GPT and Gemini need Premium or higher and are billed from the first request.
 
-**Best for:** Developers who want the editor and its built-in completions. A [custom key](/guides/grok-build) can route supported chat on eligible plans, but it doesn't replace Tab. [Compare DevPass vs Grok Build](https://devpass.llmgateway.io/compare/grok-build).
-
----
+**Best for:** people who want the editor and its tab completion. Budget separately if you plan to use Claude in it. [DevPass vs Grok Build](https://devpass.llmgateway.io/compare/grok-build) covers custom keys.
 
 ## 4. GitHub Copilot
 
-**The default, IDE-native autocomplete — now with an agent.**
+Copilot moved to [AI credits](https://docs.github.com/en/copilot/get-started/plans), where one credit is worth one cent. Pro costs $10, Pro+ $39 and Max $100.
 
-Copilot is the most widely deployed AI coding tool, built into VS Code, JetBrains, and GitHub itself. It has grown from autocomplete into an agent mode with a choice of a few models.
+- **Usage:** 1,500, 7,000 and 20,000 credits a month. Part of that is a flexible bonus that GitHub can change. Completions are unlimited on paid plans.
+- **Reset:** on the first of each month, without rollover
+- **Models:** OpenAI, Anthropic, Google, xAI and others
 
-**Strengths:**
-
-- Tightest IDE and GitHub integration
-- Cheap entry point and broad enterprise availability
-- Agent mode and a small menu of model choices
-
-**Weaknesses:**
-
-- Model selection is limited to a curated few, not the full frontier
-- Premium-request limits and add-on charges complicate the "simple" pricing
-- Less capable for long, autonomous agent runs than dedicated CLI agents
-
-**Pricing:** Pro $10/mo, Pro+ $39/mo, plus Business/Enterprise seats.
-
-**Best for:** Teams standardized on GitHub who want autocomplete first and agentic coding second.
-
----
+**Best for:** completions in VS Code or JetBrains, with some agent work. Long prompts cost extra credits on many models. Our guide to [Copilot's long-context prices](/blog/github-copilot-long-context-pricing) shows where.
 
 ## 5. OpenAI Codex (ChatGPT Pro)
 
-**OpenAI's agent, bundled into a ChatGPT subscription.**
+Codex is included in ChatGPT. Plus costs $20, and Pro now comes in [three sizes](https://help.openai.com/en/articles/9793128-what-is-chatgpt-pro): $100, $200 and $500.
 
-Codex is OpenAI's coding agent, available through ChatGPT plans and the Codex CLI. It's strong at planning and runs GPT-5-class models.
+- **Usage on Plus:** OpenAI [estimates](https://learn.chatgpt.com/docs/pricing) 17 to 180 local messages per five hours with GPT-6.2 Sol and 18 to 150 with GPT-6.3 Astra
+- **Limits:** five-hour and weekly on Plus, weekly only on Pro
+- **At the limit:** wait, buy credits or use an API key
 
-**Strengths:**
+**Best for:** anyone already paying for ChatGPT. [GPT-6.3 Astra's price](/blog/gpt-6-3-astra-pricing) explains what the credits mean per task.
 
-- Capable agentic coding on GPT-5.6 and o-series reasoning models
-- Cloud and CLI execution modes
-- Comes bundled if you already pay for ChatGPT
+<span id="6-windsurf" class="block scroll-mt-20"></span>
 
-**Weaknesses:**
+## 6. Devin Desktop (formerly Windsurf)
 
-- **OpenAI models only** — no Claude, no Gemini, no open-weight options
-- The unlimited experience effectively requires the $200/mo Pro tier
-- Usage allowances shift and aren't always transparent
+Windsurf has been called [Devin Desktop](https://docs.devin.ai/desktop/devin-desktop-faq) since June 2026. [Pro is $20 and Max is $200](https://devin.ai/pricing), and Teams is a flat $80.
 
-**Pricing:** ChatGPT Plus $20/mo, Pro $200/mo.
+- **Usage:** described as quotas, without numbers
+- **Models:** OpenAI, Claude, Gemini, Grok and Cognition's own
 
-**Best for:** Developers already committed to the OpenAI ecosystem.
+**Best for:** people who like its agent-first editor. Try the free tier before you pay, since you can't compare the quota on paper.
 
----
+## 7. Google AI Pro and Ultra
 
-## 6. Windsurf
+Google's coding agent is Antigravity. [AI Pro costs $19.99, and Ultra is $99.99 or $199.99](https://gemini.google/us/subscriptions/).
 
-**An agentic editor with credit-based pricing.**
+- **Usage:** Ultra has 5 or 20 times Pro's Gemini limits
+- **Models:** Gemini, plus some Claude models on the paid plans
+- **Watch out:** Google [doesn't allow](https://antigravity.google/docs/faq) Antigravity logins in third-party software. Ultra has a separate Google sign-in for participating apps such as OpenCode.
 
-Windsurf (formerly Codeium) is an AI-native editor built around its Cascade agent, with a credit system that meters heavier model calls.
-
-**Strengths:**
-
-- Purpose-built agentic editor experience
-- Reasonable entry pricing
-- Multi-file, context-aware edits
-
-**Weaknesses:**
-
-- Credit-based metering makes monthly cost hard to predict
-- Model choice is curated rather than open
-- Value is tied to staying inside the Windsurf editor
-
-**Pricing:** Free tier; paid plans start around $15/mo plus credit add-ons.
-
-**Best for:** Developers who want an agent-first editor and don't mind tracking credits.
-
----
-
-## 7. Cline (bring your own key)
-
-**The open-source VS Code agent — you supply the models.**
-
-Cline is a popular open-source agent that runs inside VS Code and connects to whatever API key you give it. There's no subscription — you pay the provider directly per token.
-
-**Strengths:**
-
-- Open source and transparent
-- Plugs into any provider key, including a gateway
-- No platform fee — pure pass-through
-
-**Weaknesses:**
-
-- You manage keys, billing, and rate limits yourself
-- Raw pay-as-you-go means no spend ceiling unless you add one
-- No bundled allowance — heavy days get expensive fast
-
-**Pricing:** Free tool; you pay per-token API costs.
-
-**Best for:** Developers who want an open agent and a single, predictable bill behind it — point Cline at a DevPass key and you get exactly that: every model, one flat rate, a spend ceiling built in.
-
----
+**Best for:** Gemini users who also want the storage and app features of a Google AI plan.
 
 ## 8. Augment Code
 
-**Built for large codebases and team context.**
+Augment charges [$20 or $100 for a whole team](https://www.augmentcode.com/pricing) of up to 50 people instead of per seat.
 
-Augment focuses on agentic coding across big repositories, with retrieval and context features aimed at professional teams.
+- **Usage:** $20 or $100 a month at list price plus a 40% fee, so $100 covers about $71 of model usage
+- **Models:** seven vendors, from Anthropic to Moonshot
 
-**Strengths:**
-
-- Strong performance on large, real-world codebases
-- Context and retrieval tuned for scale
-- Team-oriented features
-
-**Weaknesses:**
-
-- Seat- and usage-based pricing that climbs with the team
-- Curated model set rather than the full frontier
-- Heavier setup than a drop-in agent
-
-**Pricing:** Free tier; paid plans are seat- and usage-based.
-
-**Best for:** Teams whose main challenge is navigating a large codebase, not model choice.
-
----
+**Best for:** small teams with a large codebase that want its context engine. Among the plans here that publish a dollar allowance, it includes the least usage per dollar. The fee also pays for the context engine.
 
 ## 9. OpenCode Go
 
-**A $10 multi-model plan whose allowance depends on the model.**
+[Go](https://opencode.ai/docs/go/) is $10 a month and Go Plus is $40. The paid models share one allowance that is worth more on some models than on others.
 
-OpenCode Go, from the team behind the open-source OpenCode agent, [repriced in August 2026](/blog/opencode-go-pricing): $10/month now buys dollar-metered usage at published per-token rates instead of request counts. The catalog is more than 30 curated models — open-weight coders (GLM-5.3, Kimi K3, Qwen3.8 Max, DeepSeek V4.1 Flash, MiniMax M3) plus closed ones such as Grok 4.7, GPT-6 Luna, Claude Haiku 5.5 and Gemini 4 Argon. The figures here are from [Go’s model list](https://opencode.ai/inference/go/v1/models) and the [Go docs](https://opencode.ai/docs/go/) on December 25, 2026.
+- **Usage on Go:** up to $200 on GLM-5.3 or $100 on DeepSeek V4.1 Flash, but $15 on Kimi K3 or Grok 4.7
+- **Limits:** 20% of the allowance per five hours and 50% per week
+- **Models:** more than 25 chat models. Claude Opus, Claude Sonnet and GPT Sol aren't included.
 
-**Strengths:**
-
-- A high price-to-usage ratio on some open models — $10 covers up to $200 of usage if you use only GLM-5.3, or $100 on DeepSeek V4.1 Flash
-- Transparent per-token metering, and it works with other coding agents, not just OpenCode
-- Some closed models too: Grok 4.7, GPT-6 Luna, Claude Haiku 5.5 and Gemini 4 Argon
-
-**Weaknesses:**
-
-- **All paid models share one allowance**, with limits of 20% per 5 hours and 50% per week — past them you're on free models or your own opt-in balance
-- The allowance is worth much less on other models: $15/month if you use only Grok 4.7, Kimi K3 or Qwen3.8 Max
-- No Claude Opus or Sonnet, and no GPT Sol
-
-**Pricing:** $10/mo (Go), $40/mo (Go Plus) or $20 per member per month (Go Teams). Past the caps: free models only, or opt-in pay-as-you-go from a Zen balance.
-
-**Best for:** Coding mostly on open models such as GLM-5.3 and DeepSeek V4.1 Flash. ([Full comparison vs DevPass](https://devpass.llmgateway.io/compare/opencode-go).)
-
----
+**Best for:** coding on open models. On GLM-5.3 and DeepSeek V4.1 Flash, its $10 plan publishes 20 and 10 times its price in usage. The $5 Vercel Token Pass matches those ratios with half the total usage. See [every limit on Go and Go Plus](/blog/opencode-go-pricing).
 
 ## 10. Z.ai GLM Coding Plan
 
-**The cheapest way to live on one open-weight model.**
+The [GLM Coding Plan](https://docs.z.ai/devpack/overview) starts at $18 a month for Lite, with Pro and Max above it.
 
-Zhipu's GLM Coding Plan offers GLM models at a low flat price. It's a strong deal — as long as GLM is the only model you need.
+- **Usage:** 2,000 credits per five hours and 10,000 a week on Lite. Pro has six times as much and Max 14 times. Off-peak use costs half.
+- **Models:** GLM-5.4, GLM-5.3 and GLM-5.3-Flash
+- **Works with:** a list of supported tools, including Claude Code and OpenCode
 
-**Strengths:**
+**Best for:** people who have settled on GLM. [DevPass vs the GLM Coding Plan](https://devpass.llmgateway.io/compare/z-ai-glm-coding-plan) compares the two.
 
-- Very low monthly price
-- Generous request volume on GLM
-- Good agentic performance for the cost
+## 11. Kimi Code
 
-**Weaknesses:**
+Moonshot sells Kimi Code as part of a [Kimi membership](https://www.kimi.com/membership/pricing): Plus $19, Pro $39, Max $99 and Ultra $199.
 
-- **Single vendor** — every model comes from Zhipu, so you're blocked from Claude, GPT-5.6 and Gemini
-- No frontier Western flagships for the tasks that need them
-- One-model focus is a ceiling as much as a feature
+- **Usage:** Pro has 2 times the agent credits of Plus, Max 5 times and Ultra 10 times. The base amount isn't published.
+- **Limits:** a rolling five-hour window and a monthly total. The weekly limit was removed.
+- **Models:** Kimi only. The 1M context window needs Pro or higher.
 
-**Pricing:** Low flat monthly rate for GLM models only.
+**Best for:** Kimi K3 as your main model, in Kimi's own CLI or through its API-compatible endpoints.
 
-**Best for:** Developers who are happy on GLM and want the lowest possible bill. ([How it compares to DevPass](https://devpass.llmgateway.io/compare/z-ai-glm-coding-plan).)
+## 12. Alibaba Cloud plans
 
----
+Alibaba has two plans that are easy to mix up:
 
-## 11. Aider
+- The [Token Plan](https://www.alibabacloud.com/help/en/model-studio/token-plan-personal-overview) has four tiers from $6 to $43 with 20,000 to 200,000 credits a month. When they're gone, it pauses until the next month unless you buy more.
+- The older [Coding Plan](https://www.alibabacloud.com/help/en/model-studio/coding-plan) costs $50 for up to 90,000 requests a month. It has a limited number of sign-ups per day, an older model list, and its Lite tier is closed to new customers.
 
-**The open-source CLI for pay-as-you-go pair programming.**
+**Best for:** Qwen models on a small budget. New customers should start with the Token Plan.
 
-Aider is a beloved terminal-based coding assistant that works with any model API. Like Cline, there's no subscription — you bring your own key and pay per token.
+## 13. MiniMax M Plan
 
-**Strengths:**
+The [M Plan](https://www.minimax.io/m-plan) replaced MiniMax's Token Plan. Go is $22, Explore $55, Build $132 and Scale $200.
 
-- Open source, scriptable, git-native
-- Works with any provider, including a gateway
-- Lightweight and fast
+- **Usage:** 1, 3, 7.5 and 11.5 times the Go tier. M4 and DeepSeek V4.1 Flash count only toward the weekly limit; other models also have a five-hour limit below Scale.
+- **Models:** MiniMax M4, M3.1 Flash and DeepSeek V4.1 Flash
 
-**Weaknesses:**
+**Best for:** heavy use of MiniMax M4 in tools that accept an OpenAI- or Anthropic-compatible key.
 
-- Pure pay-as-you-go with no spend ceiling of its own
-- You handle keys and billing across providers
-- No bundled allowance or dashboard
+## 14. Vercel Token Pass
 
-**Pricing:** Free tool; you pay per-token API costs.
+[Token Pass](https://vercel.com/docs/ai-gateway/token-pass) is the cheapest entry on this page at $5, or $20 for Token Pass Plus. It runs on Vercel's AI Gateway.
 
-**Best for:** Terminal purists who want a thin, open agent — and, again, a flat-rate key behind it keeps the bill predictable.
+- **Usage on the $5 plan:** up to $100 at list price on GLM 5.3, $50 on DeepSeek off-peak and $25 on Kimi
+- **Models:** a handful of Kimi, GLM and DeepSeek models, plus Amazon's Ergo 1.0
 
----
+**Best for:** trying open models with a real agent for the price of a coffee.
 
-## Comparison Table
+## Bring your own key: Cline and Aider
 
-| Plan              | Flat price           | Every frontier model | Works across tools  | Predictable bill | Open agent |
-| ----------------- | -------------------- | -------------------- | ------------------- | ---------------- | ---------- |
-| **DevPass**       | **Yes**              | **Yes**              | **Yes**             | **Yes**          | **Yes**    |
-| Claude Code (Max) | Yes                  | No (Anthropic only)  | No                  | Partly           | No         |
-| Grok Build        | Subscription + usage | No                   | Desktop and TUI     | Partly           | No         |
-| GitHub Copilot    | Yes                  | No (curated)         | No (IDE)            | Partly           | No         |
-| OpenAI Codex      | Yes                  | No (OpenAI only)     | No                  | Partly           | No         |
-| Windsurf          | No (credits)         | No (curated)         | No (editor)         | No               | No         |
-| Cline             | N/A (BYOK)           | Depends on key       | Yes                 | No               | Yes        |
-| Augment           | No (seat/usage)      | No (curated)         | No                  | No               | No         |
-| OpenCode Go       | Yes                  | No (capped extras)   | Yes (coding agents) | Yes              | No         |
-| Z.ai GLM Plan     | Yes                  | No (GLM only)        | Yes                 | Yes              | No         |
-| Aider             | N/A (BYOK)           | Depends on key       | Yes                 | No               | Yes        |
+Cline and Aider aren't plans. They're free, open-source agents that use whatever API key you give them. Cline is [joining Replit](https://cline.bot/) and has closed new sign-ups for its own accounts, but the agent still works with your key. You pay per token, which suits light use, but nothing stops a runaway loop from spending. Use a key with a [spending limit](/blog/llm-budget-limits), or point them at one of the plans above that allows it.
 
-## How to Choose
+## How to choose
 
-**You use more than one model:** DevPass is the only plan here that gives you Claude Opus and Sonnet, GPT Sol, Gemini _and_ the open-weight coders under one key. Every other paid plan limits you to one vendor or a curated list.
+1. **Count your vendors.** If one is enough, its own subscription is usually the best value. If you switch between two or more, one plan for several vendors saves you a second subscription.
+2. **Check your tool.** Claude logins are meant for Anthropic's own apps, and Google allows third-party apps only on Ultra. Plans with an API key are more flexible, but the GLM Coding Plan and Alibaba's Coding Plan limit you to supported coding tools.
+3. **Look at the short window.** A five-hour cap hurts more than a monthly one if you work in long sessions.
+4. **Read what happens at the limit.** Some plans stop, some switch to paid usage. Decide which one you want before month's end.
 
-**You want a bill you can predict:** Flat-rate plans (DevPass, Claude Max, the Z.ai plan) beat credit metering when you code every day. DevPass adds a spend ceiling without giving up model choice.
+If you're not sure how much you use, start with a cheap plan for one month and read its usage page. The meter answers the question better than any comparison.
 
-**You love a specific tool:** Check whether it takes a custom endpoint. In Grok Build, this depends on your plan and covers compatible desktop chat, not Tab completion.
-
-**You only ever use one model:** A single-vendor plan like Claude Max or the Z.ai GLM Coding Plan can be the cheapest fit. The moment you need a second model, you're buying a second subscription.
-
-**You want the smallest possible bill:** OpenCode Go's $10 plan is one of the lowest-priced multi-model plans here, and it goes furthest on open models such as GLM-5.3 and DeepSeek V4.1 Flash. If you outgrow it, [compare Go Plus and DevPass](https://devpass.llmgateway.io/compare/opencode-go) for the models you use.
-
-**You're comparing the gateways underneath these plans:** see how LLM Gateway stacks up against [OpenRouter](/blog/llm-gateway-vs-openrouter) and [LiteLLM](/blog/llm-gateway-vs-litellm), or the full breakdown of [what every AI gateway actually charges](/blog/ai-gateway-fees-compared).
+New to the idea? [What is an AI coding plan?](/blog/what-is-an-ai-coding-plan) explains how they work.
 
 ---
 
-## Getting Started
-
-Switch to one flat rate for every model in under two minutes:
-
-1. **[Pick a DevPass plan](https://devpass.llmgateway.io/pricing)** — Lite, Pro, or Max
-2. Copy your key and point [Grok Build chat](/guides/grok-build), Cline or OpenCode at `https://api.llmgateway.io/v1` (Claude Code at `https://api.llmgateway.io`)
-3. Switch models freely — every request shows its real cost in your dashboard
-
-No per-token math. No vendor lock-in. Just every model under one key.
+- **[Compare DevPass plans](https://devpass.llmgateway.io/pricing)**
+- **[See DevPass next to OpenCode Go and Zen](/blog/devpass-vs-opencode-go-vs-zen)**
+- **[Read about GitHub Copilot alternatives](/blog/github-copilot-alternatives)**
 
 <BlogCta variant="devpass" location="bottom" />
-
-**[Compare DevPass vs Grok Build](https://devpass.llmgateway.io/compare/grok-build)** | **[Read the 8 best AI gateways](/blog/best-ai-gateways)** | **[GitHub Copilot alternatives](/blog/github-copilot-alternatives)**

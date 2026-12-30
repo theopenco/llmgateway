@@ -9,7 +9,7 @@ date: 2026-09-07
 
 [OpenCode](https://opencode.ai) is an open-source coding agent for your terminal, desktop, and editor. LLM Gateway is a built-in provider, with usage tracked in your gateway dashboard.
 
-This walkthrough was verified with OpenCode 1.18.27, including a file edit and a successful test run.
+This walkthrough was verified with OpenCode 1.18.27, including a file edit and a successful test run. The login commands were checked again on December 30, 2026 with OpenCode 2.7.0.
 
 ## Video walkthrough
 
@@ -30,7 +30,8 @@ This walkthrough was verified with OpenCode 1.18.27, including a file edit and a
 Use the&nbsp;[OpenCode download page](https://opencode.ai/download) for your platform, or install the CLI:
 
 ```bash
-pnpm add -g opencode-ai
+pnpm add -g opencode-ai      # OpenCode 1
+pnpm add -g @opencode/cli    # or OpenCode 2
 opencode --version
 ```
 
@@ -45,6 +46,18 @@ opencode
 Run `/connect`, search for **LLM Gateway**, and enter a key from your&nbsp;[LLM Gateway dashboard](https://llmgateway.io/dashboard). OpenCode saves credentials for later sessions.
 
 Open `/models` to choose a model. Browse the&nbsp;[live catalogue](https://llmgateway.io/models) for current capabilities and pricing.
+
+### Log in to OpenCode from the command line
+
+OpenCode has no account you need before you can use it. `opencode auth login` connects a model provider, and you can do that for as many providers as you like:
+
+```bash
+opencode auth login    # choose a provider, then enter its key
+opencode auth list     # see which providers are connected
+opencode auth logout   # remove a saved credential
+```
+
+A key in an environment variable works without logging in. If OpenCode finds `LLMGATEWAY_API_KEY`, `opencode auth list` shows LLM Gateway as connected through the environment.
 
 > **Using DevPass?** Select a canonical model ID without an upstream provider prefix. Provider-pinned routing is not available on coding plans.
 
@@ -97,7 +110,8 @@ opencode run --model llmgateway/deepseek-v4-flash "Explain this project"
 Use `/models` in the terminal, or list the provider's available IDs:
 
 ```bash
-opencode models llmgateway
+opencode models llmgateway   # OpenCode 1
+opencode models              # OpenCode 2 lists every provider
 ```
 
 Copy an exact ID from that output into the `model` field or the `--model` option. Canonical IDs let the gateway choose the upstream provider; provider-prefixed IDs select a specific deployment when your account supports pinned routing.
@@ -108,7 +122,11 @@ Copy an exact ID from that output into the `model` field or the `--model` option
 
 ### Provider not found
 
-Check `opencode --version` and run `opencode models llmgateway`. The verified version uses `llmgateway`; older instructions referring to `llmgateway-providers` may not match your installed release.
+Check `opencode --version`. OpenCode 1 filters the model list by provider with `opencode models llmgateway`; OpenCode 2 prints every model with `opencode models`. Two entries belong to LLM Gateway: `llmgateway` uses canonical model IDs and works with DevPass keys, and `llmgateway-providers` pins an upstream provider.
+
+### Using LiteLLM instead
+
+To point OpenCode at your own LiteLLM proxy, follow&nbsp;[how to connect OpenCode to LiteLLM](/blog/opencode-litellm). It has a tested config for both OpenCode versions.
 
 ### Authentication error
 
@@ -116,6 +134,6 @@ Check that the key is active and available in the shell that launches OpenCode. 
 
 ### Model missing
 
-Refresh the model picker or restart OpenCode. Copy the exact ID from `opencode models llmgateway` and compare it with the&nbsp;[gateway catalogue](https://llmgateway.io/models).
+Refresh the model picker or restart OpenCode. Copy the exact ID from the model list and compare it with the&nbsp;[gateway catalogue](https://llmgateway.io/models).
 
-See&nbsp;[OpenCode's provider documentation](https://opencode.ai/docs/providers/#llm-gateway) for additional configuration options.
+See&nbsp;[OpenCode's provider documentation](https://opencode.ai/v1/docs/providers/#llm-gateway) for additional configuration options.

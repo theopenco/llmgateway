@@ -47,16 +47,16 @@ If none of that bothers you, Portkey remains a mature product. If it does, here 
 
 ## Comparison Table
 
-| Alternative       | Open source  | Self-host | Managed cloud | BYOK fee            | Gateway fee            | Best for                |
-| ----------------- | ------------ | --------- | ------------- | ------------------- | ---------------------- | ----------------------- |
-| LLM Gateway       | Yes (AGPLv3) | Yes       | Yes           | 0%                  | 5% on credits          | Best overall            |
-| Kong AI Gateway   | Partial      | Yes       | Yes           | No billing          | OSS free; Konnect paid | Kong platform teams     |
-| TrueFoundry       | No           | Yes (VPC) | Yes           | 0%                  | Enterprise quote       | VPC-only enterprises    |
-| LiteLLM           | Yes          | Yes       | No            | 0%                  | Free (you run it)      | Python-first self-host  |
-| Bifrost           | Yes          | Yes       | No            | 0%                  | Free (you run it)      | High-throughput proxy   |
-| Vercel AI Gateway | No           | No        | Yes           | 0%                  | None on tokens         | AI SDK teams            |
-| Cloudflare AI GW  | No           | No        | Yes           | No billing          | Free core              | Cloudflare shops        |
-| OpenRouter        | No           | No        | Yes           | 1M free/mo, then 5% | 5.5% on credits        | Largest managed catalog |
+| Alternative       | Open source  | Self-host | Managed cloud | BYOK fee         | Gateway fee            | Best for                |
+| ----------------- | ------------ | --------- | ------------- | ---------------- | ---------------------- | ----------------------- |
+| LLM Gateway       | Yes (AGPLv3) | Yes       | Yes           | 0%               | 5% on credits          | Best overall            |
+| Kong AI Gateway   | Partial      | Yes       | Yes           | No billing       | OSS free; Konnect paid | Kong platform teams     |
+| TrueFoundry       | No           | Yes (VPC) | Yes           | 0%               | Enterprise quote       | VPC-only enterprises    |
+| LiteLLM           | Yes          | Yes       | No            | 0%               | Free (you run it)      | Python-first self-host  |
+| Bifrost           | Yes          | Yes       | No            | 0%               | Free (you run it)      | High-throughput proxy   |
+| Vercel AI Gateway | No           | No        | Yes           | 0%               | None on tokens         | AI SDK teams            |
+| Cloudflare AI GW  | No           | No        | Yes           | No billing       | Free core              | Cloudflare shops        |
+| OpenRouter        | No           | No        | Yes           | $25K/mo, then 5% | 5.5% on credits        | Largest managed catalog |
 
 ## 1. LLM Gateway
 
@@ -245,7 +245,7 @@ OpenRouter is the best-known managed router: one key, roughly 400+ models across
 
 - The largest model catalog in the space, zero deployment
 - Response caching and request-level analytics
-- BYOK supported (1M requests free per month, then 5%)
+- BYOK supported (free up to $25,000 of usage a month, then 5%)
 
 **Weaknesses:**
 

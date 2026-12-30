@@ -205,6 +205,6 @@ Envoy AI Gateway extends CNCF's Envoy Gateway with native LLM traffic support. T
 
 - **[Self-host LLM Gateway](https://docs.llmgateway.io)** — one Docker command, the full platform, AGPLv3
 - **[Try the managed cloud free](https://llmgateway.io/signup)** — same API, zero infrastructure, 0% BYOK fees
-- **[10 Best OpenRouter Alternatives in 2026](/blog/openrouter-alternatives)** — the full list including managed options
+- **[10 best OpenRouter alternatives](/blog/openrouter-alternatives)** — the full list including managed options
 
 <BlogCta variant="gateway" location="bottom" />

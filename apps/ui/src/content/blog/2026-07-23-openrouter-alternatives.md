@@ -2,17 +2,17 @@
 id: blog-openrouter-alternatives
 slug: openrouter-alternatives
 date: 2026-07-23
-updatedAt: "2026-09-20"
-title: "10 Best OpenRouter Alternatives in 2026 (Compared)"
-summary: "The 10 best OpenRouter alternatives in 2026, compared honestly — open-source gateways, managed routers, and enterprise platforms — with fees, self-hosting, and routing side by side."
+updatedAt: "2026-12-30"
+title: "10 Best OpenRouter Alternatives: Fees and Hosting"
+summary: "Compare 10 OpenRouter alternatives on gateway fees, self-hosting, your own keys and routing, with OpenRouter's current prices and advice on when to stay."
 categories: ["Guides"]
 faqs:
-  - question: "What is the best OpenRouter alternative in 2026?"
-    answer: "LLM Gateway is the strongest overall alternative: it's the only gateway that is open source (AGPLv3), self-hostable, and offered as a managed cloud with zero BYOK markup. Which option is best for you depends on the constraint driving the switch — fees, self-hosting, latency, or governance."
+  - question: "What is the best OpenRouter alternative?"
+    answer: "It depends on why you want to leave. LLM Gateway, which we make, is open source, can be self-hosted and has a hosted version with no fee on your own provider keys. Vercel AI Gateway fits teams on the AI SDK, LiteLLM and Bifrost fit teams that run their own proxy, and Portkey fits compliance teams."
   - question: "Is there an open-source alternative to OpenRouter?"
     answer: "Yes — several. LLM Gateway (AGPLv3) is the most complete, shipping the dashboard, caching, analytics, and routing, not just a proxy. LiteLLM and Bifrost are solid open-source proxies you operate yourself. See the full [open-source OpenRouter alternatives](/blog/open-source-openrouter-alternatives) list."
   - question: "Why do developers switch away from OpenRouter?"
-    answer: "Four reasons come up most: the 5.5% fee on credit purchases, the BYOK fee after the free monthly cap, the lack of any self-hosting option, and gateway latency in interactive apps. Teams with compliance requirements switch because a cloud-only gateway can't meet data-residency rules at any price."
+    answer: "Four reasons come up most: the 5.5% fee on card credit purchases, the 5% fee on your own keys above $25,000 of usage a month, no self-hosted version, and added latency in interactive apps."
   - question: "How hard is it to migrate from OpenRouter?"
     answer: "Usually minutes. OpenRouter and its alternatives expose OpenAI-compatible endpoints, so the change is a base URL and API key, plus model-name prefixes in some cases. The [migration guide](https://docs.llmgateway.io/migrations/openrouter) covers the details."
 image:
@@ -22,19 +22,21 @@ image:
   height: 1024
 ---
 
-OpenRouter made multi-model access easy: one API key, roughly 400+ models across 70+ providers, nothing to deploy. For prototyping, it's hard to beat.
+OpenRouter makes multi-model access easy: one API key, more than 800 models from over 100 providers and nothing to deploy. For prototyping, it's hard to beat.
 
-Then the invoice and the architecture review arrive. Every credit purchase carries a 5.5% fee. Bring-your-own-keys is free only up to a monthly cap, then costs 5%. Every request routes through a third-party cloud you can't self-host, which is a hard stop for data-residency and compliance teams. And the extra hop is measurable: in [our open-source TTFT benchmark](/blog/openrouter-vs-vercel-vs-llmgateway-performance), OpenRouter's median time to first token was roughly 50% higher on the same model.
+Three things send teams looking for something else. Card credit purchases carry [a 5.5% fee](https://openrouter.ai/pricing), with a minimum of $0.80, or 8% on the Business plan. Your own provider keys are free up to $25,000 of usage a month and cost 5% above that. And every request goes through a cloud you can't host yourself, which rules it out for some compliance teams.
 
-That's why "OpenRouter alternatives" is one of the most-searched gateway queries of 2026. We compared the 10 best OpenRouter alternatives in 2026 on the things that actually differ: what the gateway costs on top of provider prices, whether you can self-host, how routing and failover work, and who each option genuinely fits. We build one of them, so we're biased — but we'll tell you where each option wins.
+We compared ten alternatives on what differs between them: the cost on top of provider prices, self-hosting, routing and failover, and who each one suits. One of them, LLM Gateway, is ours. OpenRouter's numbers were checked on December 30, 2026.
 
-> **Update, August 19, 2026:** Stripe has agreed to acquire OpenRouter for a reported $7 billion-plus; both companies confirmed it on August 19, and OpenRouter says pricing, product, and roadmap stay the same. Nothing in this comparison changes today — the API, the fees and the model catalog are as described below. What changes is who sets them next. We wrote up what is verified and what to check before reacting in [Stripe's OpenRouter acquisition: what changes for you](/blog/stripe-openrouter-acquisition).
+If your question is about running a router on your own machine with accounts you already have, read [OmniRoute vs OpenRouter](/blog/omniroute-vs-openrouter) instead.
+
+> **Who owns OpenRouter:** Stripe announced in August 2026 that it was acquiring OpenRouter. [What the acquisition changes for you](/blog/stripe-openrouter-acquisition) covers what is confirmed.
 
 ## Why Teams Look for OpenRouter Alternatives
 
 The complaints are consistent:
 
-- **The fees compound at scale.** A 5.5% fee on every credit purchase is invisible at $50/month and very visible at $50,000/month. BYOK doesn't fully escape it either — it's free up to a monthly cap, then 5%.
+- **The fees grow with spend.** A 5.5% fee is $2.75 on $50 of credits and $2,750 on $50,000. With your own keys, the 5% fee starts above $25,000 of list-price usage a month.
 - **Cloud-only, forever.** There is no self-hosted OpenRouter. If your security team requires prompts to stay inside your boundary, the product can't comply, at any price.
 - **The extra hop costs latency.** Interactive apps and agent loops feel every added millisecond before the first token.
 - **Governance is thin until Enterprise.** Team management exists, but guardrails, audit depth, and spend controls arrive late and gated.
@@ -45,7 +47,7 @@ If none of that bothers you, keep OpenRouter — it's a good product with the la
 
 Four questions separate the options fast:
 
-1. **What does it cost on top of provider prices?** In 2026 the serious gateways don't mark up tokens — the competition is platform fees and BYOK terms. Watch for the exception below that still marks up per token.
+1. **What does it cost on top of provider prices?** Most gateways don't mark up tokens. They differ in platform fees and in what they charge on your own keys. Watch for the exception below that still marks up per token.
 2. **Managed, self-hosted, or both?** Cloud-only is exactly what you may be leaving. Some alternatives are open source; one offers both a managed cloud and self-hosting.
 3. **Is routing smart or just a fallback list?** Weighted routing on live uptime, latency, and price beats a static provider order.
 4. **What happens at production scale?** Caching, request-level analytics, guardrails, and audit logs are the features you'll want in month three.
@@ -57,7 +59,7 @@ Four questions separate the options fast:
 | LLM Gateway       | Yes (AGPLv3) | Yes       | Yes           | 0%         | 5% on credits          | Best overall           |
 | Vercel AI Gateway | No           | No        | Yes           | 0%         | None on tokens         | AI SDK teams           |
 | Requesty          | No           | No        | Yes           | —          | 5% token markup        | Simple managed routing |
-| LiteLLM           | Yes          | Yes       | No            | 0%         | Free (you run it)      | Python-first self-host |
+| LiteLLM           | Yes          | Yes       | No            | 0%         | Free (you run it)      | Self-hosting teams     |
 | Portkey           | Partial      | Partial   | Yes           | 0%         | From $49/mo + log fees | Compliance teams       |
 | Bifrost           | Yes          | Yes       | No            | 0%         | Free (you run it)      | High-throughput proxy  |
 | Cloudflare AI GW  | No           | No        | Yes           | No billing | Free core              | Cloudflare shops       |
@@ -69,7 +71,7 @@ Four questions separate the options fast:
 
 **Best overall. Open source, self-hostable, zero BYOK markup.**
 
-[LLM Gateway](https://llmgateway.io) is the closest thing to "OpenRouter you can own." It's an open-source (AGPLv3) gateway that routes to 200+ models across 40+ providers through one OpenAI-compatible endpoint — available as a managed cloud where routing, caching, analytics, and billing are already wired together, or self-hosted with a single Docker command.
+[LLM Gateway](https://llmgateway.io) is the closest thing to "OpenRouter you can own." It's an open-source (AGPLv3) gateway that routes to 300+ models across 40+ providers through one OpenAI-compatible endpoint — available as a managed cloud where routing, caching, analytics, and billing are already wired together, or self-hosted with a single Docker command.
 
 **What sets it apart:**
 
@@ -150,7 +152,7 @@ Requesty is a managed LLM router in the same mold as OpenRouter: one API key, 60
 
 **The best-known open-source proxy, if you'll run it yourself.**
 
-LiteLLM is an open-source Python proxy that speaks the OpenAI format to 100+ providers. It's the default answer to "OpenRouter but self-hosted" — with the operational bill that implies.
+LiteLLM is an open-source gateway and Python SDK that speaks the OpenAI format to more than 100 providers. It's the usual answer to "OpenRouter but self-hosted", with the upkeep that implies.
 
 **Strengths:**
 
@@ -161,8 +163,8 @@ LiteLLM is an open-source Python proxy that speaks the OpenAI format to 100+ pro
 **Weaknesses:**
 
 - You become the platform team: deploying, scaling, and patching the proxy plus its Redis and Postgres dependencies
-- SSO, audit logs, and admin controls sit behind the paid enterprise tier
-- Python runtime becomes the bottleneck at high request volumes
+- SSO is free for up to five users; more users and audit logs need the paid enterprise license
+- A [compromised release](/blog/litellm-compromised-again) reached PyPI and Docker in October 2026, so pin versions and check each upgrade
 
 **Pricing:** Free and open source; you run it. Paid enterprise tier for governance features.
 
@@ -314,7 +316,7 @@ TrueFoundry ships an AI gateway as part of its broader ML platform, deployed Kub
 
 ---
 
-## Two Names You Can Skip in 2026
+## Two Names You Can Skip
 
 Older "OpenRouter alternatives" lists still recommend two products you should no longer adopt:
 
@@ -325,7 +327,7 @@ If a comparison article lists either as an active gateway, check its publish dat
 
 ## How to Choose
 
-**You want OpenRouter's one-API model without the fees or the lock-in:** [LLM Gateway](https://llmgateway.io) is the only option that's open source, self-hostable, _and_ offered as a managed cloud with zero BYOK markup.
+**You want OpenRouter's one-API model with the option to host it yourself:** [LLM Gateway](https://llmgateway.io) is open source, runs hosted or on your own servers, and charges nothing on your own provider keys.
 
 **You're already deep in the Vercel AI SDK:** Vercel AI Gateway is the shortest path.
 

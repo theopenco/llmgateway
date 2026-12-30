@@ -7,7 +7,7 @@ summary: "A straightforward comparison of LLM Gateway and LiteLLM — features, 
 categories: ["Guides"]
 faqs:
   - question: "What is the difference between LLM Gateway and LiteLLM?"
-    answer: "Both give developers one API for many LLM providers. LiteLLM's proxy is a Python service you deploy, scale, and update yourself. LLM Gateway is available as a managed service, so there is no proxy to operate."
+    answer: "Both give developers one API for many LLM providers. LiteLLM's proxy is a service you deploy, scale, and update yourself. LLM Gateway is available as a managed service, so there is no proxy to operate."
   - question: "How does routing differ between LLM Gateway and LiteLLM?"
     answer: "LiteLLM fallback is a static list you write in configuration and update as providers change. LLM Gateway's router scores providers and adapts its choice."
 image:
@@ -25,9 +25,9 @@ We built LLM Gateway, so we're biased — but we'll tell you where LiteLLM is th
 
 | Feature               | LLM Gateway                                            | LiteLLM                             |
 | --------------------- | ------------------------------------------------------ | ----------------------------------- |
-| Models                | 200+ models, 40+ providers                             | 100+ providers via SDK              |
+| Models                | 300+ models, 40+ providers                             | 100+ providers via SDK              |
 | API compatibility     | OpenAI-compatible                                      | OpenAI-compatible                   |
-| Deployment            | Managed cloud or self-hosted (Docker)                  | Self-hosted (Python proxy)          |
+| Deployment            | Managed cloud or self-hosted (Docker)                  | Self-hosted proxy                   |
 | Infrastructure to run | None (managed) or 1 Docker command (self-host)         | Yes — you run and scale the proxy   |
 | Bring Your Own Keys   | Yes (zero gateway markup)                              | Yes                                 |
 | Smart routing         | Weighted scoring (uptime, throughput, price, latency)  | Manual fallback lists               |
@@ -45,7 +45,7 @@ We built LLM Gateway, so we're biased — but we'll tell you where LiteLLM is th
 
 ### No Infrastructure to Babysit
 
-LiteLLM's proxy is a Python service. You deploy it, you scale it, you monitor it, you update it. Add Redis for caching. Add a database for spend tracking. Add a second instance for high availability. Add a load balancer. Add CI to test config changes. It's not hard — but it's a project, and it never shrinks.
+You run LiteLLM's proxy yourself. You deploy it, you scale it, you monitor it, you update it. Add Redis for caching. Add a database for spend tracking. Add a second instance for high availability. Add a load balancer. Add CI to test config changes. It's not hard — but it's a project, and it never shrinks.
 
 LLM Gateway's managed tier takes that entire stack off your plate:
 
@@ -172,7 +172,7 @@ Full guide: [docs.llmgateway.io/migrations/litellm](https://docs.llmgateway.io/m
 
 **Choose LLM Gateway if:**
 
-- You want a managed gateway without standing up Python infrastructure
+- You want a managed gateway without standing up your own infrastructure
 - You need a dashboard, audit logs, and team management without assembling them
 - Caching, guardrails, and smart routing should be toggles, not projects
 - You work across Python, Node, Go, Rust — any language — over a single HTTP API

@@ -47,7 +47,7 @@ Set `ANTHROPIC_MODEL` before launch, or override it for one session:
 claude --model deepseek-v4-flash
 ```
 
-Claude Code's picker and model-discovery behavior vary by version. An explicit `--model` value is useful when your model is absent from the picker.
+An explicit `--model` value works for every compatible model, also when it's absent from the picker.
 
 To add a custom picker option, current Claude Code also supports:
 
@@ -56,7 +56,7 @@ export ANTHROPIC_CUSTOM_MODEL_OPTION=deepseek-v4-flash
 export ANTHROPIC_CUSTOM_MODEL_OPTION_NAME="DeepSeek V4 Flash"
 ```
 
-To discover the gateway models supported by Claude Code's picker, set `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` before launch. Discovery is subject to the client's model filtering; it does not guarantee that every gateway model appears.
+To add the gateway's Claude models to the `/model` picker, set `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` before launch (Claude Code 2.1.129 or later). Claude Code keeps only IDs that contain `claude` or `anthropic`; use `--model` for the rest. The [Claude Code guide](https://llmgateway.io/guides/claude-code#turn-on-gateway-model-discovery) lists what to check when a model is missing.
 
 ## Verify the connection
 

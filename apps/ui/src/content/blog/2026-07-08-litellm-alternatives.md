@@ -2,14 +2,15 @@
 id: blog-litellm-alternatives
 slug: litellm-alternatives
 date: 2026-07-08
-title: "8 Best LiteLLM Alternatives in 2026 (Compared)"
-summary: "The best LiteLLM alternatives in 2026, compared honestly — open-source gateways, managed routers, and enterprise platforms — and how to pick the right one."
+updatedAt: "2026-12-30"
+title: "8 Best LiteLLM Alternatives: Hosted and Self-Hosted"
+summary: "Compare 8 LiteLLM alternatives on hosting, fees, routing and upkeep: LLM Gateway, OpenRouter, Bifrost, Portkey and more, plus when to keep LiteLLM."
 categories: ["Guides"]
 faqs:
   - question: "What is the best open-source LiteLLM alternative?"
     answer: "LLM Gateway (AGPLv3) is the most complete open-source alternative — the self-hosted version includes the dashboard, caching, and analytics, not just the proxy. Bifrost is the best minimal option: a fast Go proxy you operate yourself."
   - question: "Why do teams switch away from LiteLLM?"
-    answer: "Operations and gating. LiteLLM makes you run, scale, and monitor a Python proxy plus its Redis and Postgres dependencies, and features like SSO and audit logs require its paid enterprise tier. Teams switch when the proxy starts consuming real engineering time."
+    answer: "Upkeep and gating. You run, scale and patch the LiteLLM proxy yourself, along with Redis for caching and Postgres for keys and spend. SSO is free for up to five users, and audit logs need the paid enterprise license."
   - question: "How hard is it to migrate from LiteLLM?"
     answer: "The API call is a two-line change, since both LiteLLM and its alternatives expose OpenAI-compatible endpoints. Budgets, virtual keys, and fallback configs need to be recreated in the new gateway — see the [migration guide](https://docs.llmgateway.io/migrations/litellm)."
   - question: "Is Helicone still a good LiteLLM alternative?"
@@ -21,11 +22,11 @@ image:
   height: 1024
 ---
 
-LiteLLM is a great way to start calling 100+ LLM providers through one API. It's also a Python proxy you have to deploy, scale, patch, and monitor yourself — plus Redis for caching, Postgres for spend tracking, a second instance for high availability, and a config file that grows every time someone adds a model.
+LiteLLM is a great way to start calling 100+ LLM providers through one API. If you run it as a proxy, you also deploy, scale, patch and monitor it: Redis for caching, Postgres for keys and spend, a second instance for high availability, and a config file that grows with every model.
 
 That operational bill is why most teams start searching for LiteLLM alternatives. The proxy works; owning it is the problem.
 
-We compared the eight LiteLLM alternatives teams actually switch to in 2026 — on the things that matter: whether you can self-host or must trust a cloud, what the gateway costs on top of provider prices, how routing and failover work, and how much infrastructure you're signing up to run. We build one of them, so we're biased — but we'll tell you where each option genuinely wins.
+We compared eight LiteLLM alternatives on what usually decides the switch: whether you can self-host, what the gateway costs on top of provider prices, how routing and failover work, and how much you have to run yourself. One of them, LLM Gateway, is ours. Facts about LiteLLM and OpenRouter were checked on December 30, 2026.
 
 ## Why Teams Look for LiteLLM Alternatives
 
@@ -33,8 +34,8 @@ The complaints are consistent:
 
 - **You become the platform team.** The proxy is yours to deploy, scale, upgrade, and page yourself about at 3 a.m. None of that work ships product.
 - **Config sprawl.** Model lists, fallback chains, budgets, and virtual keys all live in YAML that grows with every team that adopts it.
-- **Enterprise features are paywalled.** SSO, audit logs, and advanced admin controls sit behind LiteLLM Enterprise — so "free and open source" stops being free right when you need governance.
-- **Python overhead at scale.** At high request volumes, the Python runtime becomes the bottleneck, and you solve it with more replicas and more ops.
+- **Some governance is paid.** SSO is [free for up to five users](https://docs.litellm.ai/docs/proxy/admin_ui_sso). Beyond that, and for audit logs, you need a LiteLLM Enterprise license.
+- **Patching is on you.** Version 1.107.0 [shipped malware](/blog/litellm-compromised-again) on PyPI and in the official Docker image in October 2026. With your own proxy, noticing that and rolling back is your job.
 
 If none of that bothers you, keep LiteLLM — it's a solid library, especially in-process from Python. If it does, here are the alternatives.
 
@@ -43,7 +44,7 @@ If none of that bothers you, keep LiteLLM — it's a solid library, especially i
 Four questions separate the options fast:
 
 1. **Managed, self-hosted, or both?** The whole point of leaving LiteLLM is usually shedding ops — but some teams still need the option to run it themselves.
-2. **What does it cost on top of provider prices?** In 2026 no serious gateway marks up tokens. The competition is platform fees and BYOK terms.
+2. **What does it cost on top of provider prices?** Most gateways don't mark up tokens. They differ in platform fees and in what they charge on your own keys.
 3. **Is routing smart or manual?** Fallback lists you maintain by hand versus routing that weighs uptime, latency, and price for you.
 4. **Are governance features included or gated?** Audit logs, guardrails, and team management are exactly the features that get paywalled.
 
@@ -54,7 +55,7 @@ Four questions separate the options fast:
 | **Open source**       | Yes (AGPLv3)       | No         | Yes     | Partial | No           | Partial    | No          | No               |
 | **Self-hostable**     | Yes                | No         | Yes     | Partial | No           | Yes        | Yes (VPC)   | No               |
 | **Managed option**    | Yes                | Yes        | No      | Yes     | Yes          | Yes        | Yes         | Yes              |
-| **BYOK (no markup)**  | Yes                | After 1M   | Yes     | Yes     | Yes          | Yes        | Yes         | No               |
+| **BYOK (no markup)**  | Yes                | To $25K/mo | Yes     | Yes     | Yes          | Yes        | Yes         | No               |
 | **OpenAI-compatible** | Yes                | Yes        | Yes     | Yes     | Yes          | Yes        | Yes         | Yes              |
 | **Smart routing**     | Yes (weighted)     | Yes        | Basic   | Yes     | Yes          | Plugins    | Yes         | No               |
 | **Guardrails**        | Enterprise         | Enterprise | Basic   | Yes     | No           | Plugins    | Yes         | No               |
@@ -64,7 +65,7 @@ Four questions separate the options fast:
 
 **Best overall. Open source, self-hostable, zero BYOK markup.**
 
-[LLM Gateway](https://llmgateway.io) is the closest thing to "LiteLLM without the ops." It's an open-source (AGPLv3) gateway that routes to 200+ models across 40+ providers through one OpenAI-compatible endpoint — available as a managed cloud where the proxy, caching, analytics, and billing are already wired together, or self-hosted with a single Docker command.
+[LLM Gateway](https://llmgateway.io) is the closest thing to "LiteLLM without the ops." It's an open-source (AGPLv3) gateway that routes to 300+ models across 40+ providers through one OpenAI-compatible endpoint — available as a managed cloud where the proxy, caching, analytics, and billing are already wired together, or self-hosted with a single Docker command.
 
 **What sets it apart:**
 
@@ -72,7 +73,7 @@ Four questions separate the options fast:
 - **Zero markup on BYOK** — bring your own provider keys and pay nothing on top of provider costs
 - **Smart routing, not fallback lists** — providers are scored on uptime, throughput, price, and latency; failed requests retry and fail over transparently
 - **Guardrails on the Enterprise plan** — prompt-injection, PII, jailbreak, and secret detection built into the gateway, no external integration to wire up
-- **Team management built in** — roles, projects, audit logs, and per-key limits are part of the product
+- **Team management built in** — roles, projects, and per-key limits are part of the product; audit logs need the Enterprise plan, as with LiteLLM
 - **Built-in caching and analytics** — Redis-backed response caching plus per-request cost, latency, and cache-hit dashboards
 
 Because both sides speak the OpenAI API, [migrating from LiteLLM](https://docs.llmgateway.io/migrations/litellm) is a two-line change:
@@ -98,7 +99,7 @@ const client = new OpenAI({
 
 **Managed routing with the largest model catalog.**
 
-OpenRouter is the zero-infrastructure route: one API key, roughly 400+ models across 70+ providers, and no proxy to run. If your main LiteLLM complaint is ops, this is the simplest exit.
+OpenRouter is the zero-infrastructure route: one API key, more than 800 models from over 100 providers, and no proxy to run. If your main LiteLLM complaint is ops, this is the simplest exit.
 
 **Strengths:**
 
@@ -109,10 +110,10 @@ OpenRouter is the zero-infrastructure route: one API key, roughly 400+ models ac
 **Weaknesses:**
 
 - Not open source and no self-hosting — a hard stop for some LiteLLM users
-- 5.5% fee on credit purchases; BYOK is free only up to 1M requests/month, then 5%
+- 5.5% fee on card credit purchases (8% on Business); your own keys are free up to $25,000 of usage a month, then 5%
 - Response caching is still in beta
 
-**Pricing:** Pay-as-you-go with a 5.5% credit-purchase fee.
+**Pricing:** Pay-as-you-go with a 5.5% fee on card credit purchases.
 
 **Best for:** Developers who want maximum model variety with zero infrastructure and don't need to self-host.
 
@@ -122,23 +123,23 @@ OpenRouter is the zero-infrastructure route: one API key, roughly 400+ models ac
 
 **The fastest open-source proxy swap.**
 
-Bifrost (from Maxim AI) is a self-hosted, open-source gateway written in Go — the most direct like-for-like LiteLLM replacement on this list. Its pitch is raw efficiency: the project benchmarks its overhead in microseconds per request at thousands of requests per second, where Python proxies are measured in milliseconds.
+Bifrost (from Maxim AI) is a self-hosted, open-source gateway written in Go, and the most direct like-for-like LiteLLM replacement on this list. Its pitch is efficiency: the project publishes benchmarks with routing overhead in microseconds per request.
 
 **Strengths:**
 
-- Open source and self-hosted, like LiteLLM — but a single Go binary instead of a Python service
+- Open source and self-hosted, like LiteLLM, and shipped as a single Go binary
 - Very low routing overhead at high request volumes
 - Governance features (virtual keys, budgets) in the open-source core
 
 **Weaknesses:**
 
-- You still own the infrastructure — this solves LiteLLM's performance complaint, not the ops one
+- You still own the infrastructure — the upkeep stays with you
 - Younger project with a smaller community and integration ecosystem
 - No managed cloud; observability is thinner than platform gateways
 
 **Pricing:** Free and open source; you run it. Paid support via Maxim.
 
-**Best for:** Teams that want to keep self-hosting and mainly need more throughput per node than a Python proxy delivers.
+**Best for:** Teams that want to keep self-hosting and care most about overhead per request. Benchmark both with your own traffic: LiteLLM has been moving its core to Rust.
 
 ---
 
@@ -262,7 +263,7 @@ Cloudflare AI Gateway proxies LLM requests through Cloudflare's edge, adding cac
 
 ---
 
-## Two Names You Can Skip in 2026
+## Two Names You Can Skip
 
 Older "LiteLLM alternatives" lists still recommend two products you should no longer adopt:
 
