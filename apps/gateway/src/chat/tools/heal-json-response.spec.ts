@@ -68,6 +68,97 @@ describe("healJsonResponse", () => {
 	});
 
 	describe("mixed content extraction", () => {
+		it.each([
+			"[Note]",
+			"['Note']",
+			"{'note':'x'}",
+			"[1,2,]",
+			"[Editor's note]",
+			`{'note':'a}b',"user":{"name":"x"},"ok":True}`,
+			"  {Note}",
+			"[True]",
+			"[False]",
+			"[Null]",
+			'[{"id":1} {"id":2}]',
+			'{"user":{"name":"a"},"ok":True}',
+		])("should extract JSON after %s", (prefix) => {
+			const result = healJsonResponse(`${prefix} here is {"a":1}`);
+			expect(result.healingMethod).toBe("mixed_content_extraction");
+			expect(JSON.parse(result.content)).toEqual({ a: 1 });
+		});
+
+		it.each([
+			'[Result: {"a":1}]',
+			`['Tis the answer: {"a":1}]`,
+			`['Tis the answer: {"a":1}`,
+			`{'Tis the answer: {"a":1}}`,
+			`{'Tis the answer: {"a":1}`,
+			`['Tis the answer: {"a":1}] per users'`,
+			`[['Tis the answer: {"a":1}]]`,
+			`[Here's the answer: {"a":1}]`,
+			'[{"a":1} is the answer]',
+			'[{"a":1} is the answer',
+			'[{"a":1}, followed by prose]',
+			'[Result: {"a":1}',
+			'{Result: here is {"a":1}',
+			'{"label": prose before {"a":1}',
+			'[true, here is {"a":1}',
+			'[2026, report: {"a":1}',
+			'["Note", report: {"a":1}',
+			'[{not JSON} then {"a":1}',
+			' {Result is {"a":1}',
+			'[2026 report: {"a":1}',
+			'["label" says {"a":1}',
+			'{"note" says {"a":1}',
+		])("should extract JSON inside prose: %s", (input) => {
+			const result = healJsonResponse(input);
+			expect(result.healingMethod).toBe("mixed_content_extraction");
+			expect(JSON.parse(result.content)).toEqual({ a: 1 });
+		});
+
+		it("should consider the 50th candidate but not the 51st", () => {
+			const prefix = "{Result: prose " + "[Note]".repeat(48);
+			expect(healJsonResponse(prefix + '{"ok":true}').content).toBe(
+				'{"ok":true}',
+			);
+			expect(healJsonResponse(prefix + '[Note]{"ok":true}').healed).toBe(false);
+		});
+
+		it.each([
+			['The "emoji" map is {":smile:":"x"}', '{":smile:":"x"}'],
+			['The "result" is {":a":1}', '{":a":1}'],
+			['Use " before {":a":1}', '{":a":1}'],
+		])("should preserve a colon-prefixed key in %s", (input, expected) => {
+			expect(healJsonResponse(input).content).toBe(expected);
+		});
+
+		it.each(["\uFEFF{}", "\u00a0{}"])(
+			"keeps mixed extraction for %j",
+			(input) => {
+				expect(healJsonResponse(input)).toMatchObject({
+					healingMethod: "mixed_content_extraction",
+					content: "{}",
+				});
+			},
+		);
+
+		it("keeps JSON-looking text in a single-quoted array element", () => {
+			const result = healJsonResponse(
+				`[['Tis the answer: {"a":1}] per users', {"id":2}]]`,
+			);
+			expect(JSON.parse(result.content)).toEqual([
+				[`Tis the answer: {"a":1}] per users`, { id: 2 }],
+			]);
+		});
+
+		it("should not extract a child after a completed array element", () => {
+			const input = `[{"id":1}, 'Tis the answer: {"a":1}]`;
+			expect(healJsonResponse(input)).toMatchObject({
+				healed: false,
+				content: input,
+			});
+		});
+
 		it("should extract JSON from surrounding text", () => {
 			const input =
 				'The response is: {"status": "success", "code": 200} as expected.';
@@ -248,6 +339,103 @@ describe("healJsonResponse", () => {
 			expect(result.healed).toBe(true);
 			expect(result.healingMethod).toBe("truncation_completion");
 			expect(JSON.parse(result.content)).toEqual({ note: "a}b" });
+		});
+
+		it("should complete the outer object instead of returning a nested one", () => {
+			const input = '{"user": {"name": "a"}, "items": [1, 2';
+			const result = healJsonResponse(input);
+
+			expect(result.healed).toBe(true);
+			expect(result.healingMethod).toBe("truncation_completion");
+			expect(JSON.parse(result.content)).toEqual({
+				user: { name: "a" },
+				items: [1, 2],
+			});
+		});
+
+		it.each([
+			{ input: '  [true, {"a":1}', expected: [true, { a: 1 }] },
+			{ input: '[-1.2e3, {"a":1}', expected: [-1200, { a: 1 }] },
+			{ input: '["x,y", {"a":1}', expected: ["x,y", { a: 1 }] },
+			{ input: '["{}"', expected: ["{}"] },
+			{ input: "[null, {a:1}", expected: [null, { a: 1 }] },
+			{ input: "{items: [1, 2]", expected: { items: [1, 2] } },
+		])("should preserve the outer value of $input", ({ input, expected }) => {
+			const result = healJsonResponse(input);
+			expect(result.healingMethod).toBe("truncation_completion");
+			expect(JSON.parse(result.content)).toEqual(expected);
+		});
+
+		it.each([
+			'[{"id":1} {"id":2}]',
+			'{"items":[{"id":1} {"id":2}]}',
+			"[[1] [2]]",
+			`{'note':'a}b',"user":{"name":"x"},"ok":True}`,
+			String.raw`{'note':'it\'s } here',"user":{"name":"x"},"ok":True}`,
+			`['a]b',{"name":"x"},True]`,
+			'{user:{"name":"a"},items',
+			`{"user":{"name":"a"},'items':'ab`,
+			'{"user":{"name":"a"},"ok":True}',
+			'{"user":{"name":"a"} "items":[1,2]}',
+			'{"items[0]":"a","n":',
+			'{"user":{"name":"a"},"items":',
+			'{"user":{"name":"a"},"items":[1,2],"n',
+			'{"user":{"name":"a"},"ok":tru',
+			'[{"id":1},tru ',
+			'{"child":{"id":1},"count":1e+\n',
+			'{"user":{"name":"a"},"ok":}',
+			'[{"id":1},{"id":',
+		])("should leave an unrecoverable root intact: %s", (input) => {
+			expect(healJsonResponse(input)).toEqual({
+				healed: false,
+				content: input,
+				originalContent: input,
+			});
+		});
+
+		it.each([
+			String.raw`{"items[0]":"a","n":{"k\"[1]":"x\\[2]","flag":true},"count":-1.23e+4}`,
+			String.raw`[{"id":1},false,null,[{"{}":"\u0041"},-0.25E-3],"[3]"]`,
+		])("should preserve the root at every cut of %s", (json) => {
+			expect(healJsonResponse(json).content).toBe(json);
+			for (let end = 0; end < json.length; end++) {
+				const input = json.slice(0, end);
+				const result = healJsonResponse(input);
+				// A repair may drop a dangling comma and append closers, but never
+				// discard a prefix or replace it with a separately parseable child.
+				if (!result.healed) {
+					expect(result.content).toBe(input);
+					continue;
+				}
+				expect(result.content.startsWith(input.replace(/,$/, "")), input).toBe(
+					true,
+				);
+				expect(() => JSON.parse(result.content)).not.toThrow();
+			}
+		});
+
+		it("should keep all array elements when cut after a comma", () => {
+			const result = healJsonResponse('[{"id":1},{"id":2},');
+			expect(result.healingMethod).toBe("truncation_completion");
+			expect(JSON.parse(result.content)).toEqual([{ id: 1 }, { id: 2 }]);
+		});
+
+		it("should repair a closed root before extracting any child", () => {
+			const result = healJsonResponse('{"user":{"name":"a"},"items":[1,2],}');
+			expect(result.healingMethod).toBe("syntax_fix");
+			expect(JSON.parse(result.content)).toEqual({
+				user: { name: "a" },
+				items: [1, 2],
+			});
+		});
+
+		it("should complete a truncated array of objects", () => {
+			const input = '[{"id": 1}, {"id": 2}';
+			const result = healJsonResponse(input);
+
+			expect(result.healed).toBe(true);
+			expect(result.healingMethod).toBe("truncation_completion");
+			expect(JSON.parse(result.content)).toEqual([{ id: 1 }, { id: 2 }]);
 		});
 	});
 
