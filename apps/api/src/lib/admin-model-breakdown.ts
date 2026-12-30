@@ -1,3 +1,5 @@
+import { Decimal } from "decimal.js";
+
 import { sql } from "@llmgateway/db";
 import {
 	modelFamilyLabel,
@@ -33,25 +35,21 @@ export function modelBreakdownKey(
 export function topMappingByCost(
 	rows: { usedModel: string; usedProvider: string; totalCost: number }[],
 ): { model: string; provider: string; cost: number } | null {
-	const byMapping = new Map<
-		string,
-		{ model: string; provider: string; cost: number }
-	>();
-	let top: { model: string; provider: string; cost: number } | null = null;
+	const costs = new Map<string, { provider: string; cost: Decimal }>();
 	for (const { usedModel, usedProvider, totalCost } of rows) {
 		const model = modelBreakdownKey(usedModel, usedProvider, "mapping");
-		const entry = byMapping.get(model) ?? {
-			model,
-			provider: usedProvider,
-			cost: 0,
-		};
-		entry.cost += Number(totalCost) || 0;
-		byMapping.set(model, entry);
-		if (entry.cost > (top?.cost ?? 0)) {
-			top = entry;
-		}
+		const entry = costs.get(model);
+		costs.set(model, {
+			provider: entry?.provider ?? usedProvider,
+			cost: new Decimal(totalCost).plus(entry?.cost ?? 0),
+		});
 	}
-	return top;
+	const [top] = [...costs].sort(([, a], [, b]) => b.cost.cmp(a.cost));
+	if (!top?.[1].cost.gt(0)) {
+		return null;
+	}
+	const [model, { provider, cost }] = top;
+	return { model, provider, cost: cost.toNumber() };
 }
 
 /**

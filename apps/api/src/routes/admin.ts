@@ -2607,12 +2607,13 @@ admin.openapi(getGlobalStats, async (c) => {
 		}
 	}
 
-	const breakdown = breakdownRows.map((row) => ({
-		...toBreakdownMetrics(row),
-		key: row.dimension ?? "unknown",
-		label: globalStatsDimensionLabel(groupBy, row.dimension ?? "unknown"),
-		canonicalKey: row.canonicalKey ?? undefined,
-	}));
+	const breakdown: z.infer<typeof globalStatsBreakdownItemSchema>[] =
+		breakdownRows.map((row) => ({
+			...toBreakdownMetrics(row),
+			key: row.dimension ?? "unknown",
+			label: globalStatsDimensionLabel(groupBy, row.dimension ?? "unknown"),
+			canonicalKey: row.canonicalKey ?? undefined,
+		}));
 	const timeseriesBreakdown = timeseriesBreakdownRows.map((row) => ({
 		date: row.date,
 		key: row.dimension ?? "unknown",
