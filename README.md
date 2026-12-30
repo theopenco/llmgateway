@@ -131,7 +131,10 @@ STORAGE_REDIS_PASSWORD=
 # DEV_PLAN_CREDITS_MULTIPLIER=3
 ```
 
+The gateway loads `.env`, but the seed script does not. Pass it the same local key setting without exporting the database URL, so setup keeps the test and development databases separate.
+
 ```bash
+export GATEWAY_API_KEY_HASH_SECRET="$(node --env-file=.env -p 'process.env.GATEWAY_API_KEY_HASH_SECRET')"
 pnpm run setup  # first run only: build, reset services, apply schemas and seed the dev database
 pnpm dev
 ```

@@ -92,6 +92,8 @@ pnpm wait-for-services
 pnpm build:core
 pnpm push-test     # test database, for pnpm test:unit
 pnpm push-dev      # dev database, for dev servers
+# Match the gateway's local key setting without overwriting the stack URLs.
+export GATEWAY_API_KEY_HASH_SECRET="$(node --env-file=.env -p 'process.env.GATEWAY_API_KEY_HASH_SECRET')"
 pnpm seed          # dev database
 ```
 
