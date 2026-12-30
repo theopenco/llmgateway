@@ -18,6 +18,10 @@ const catalogue = new Map<string, ModelDefinition>(
 // Directories, for removed models without a close successor.
 const directories = new Set(["/models", "/models/text-to-image"]);
 
+// Older redirects that keep their target although no provider serves it: the
+// page still describes the model the removed one was built from.
+const informational = new Set(["deepseek-r1t2-chimera-free"]);
+
 describe("model redirects", () => {
 	it("send a renamed model to its current id", () => {
 		for (const [from, to] of Object.entries(renamedModelRedirects)) {
@@ -35,7 +39,9 @@ describe("model redirects", () => {
 			const id = target.replace("/models/", "");
 			const model = catalogue.get(id) ?? getVirtualModelTarget(id);
 			expect(model, `${from} -> ${target}`).toBeDefined();
-			if (from.endsWith("-free") && id.startsWith(from.replace(/-free$/, ""))) {
+			const sameModel =
+				from.endsWith("-free") && id.startsWith(from.replace(/-free$/, ""));
+			if (sameModel || informational.has(from)) {
 				continue;
 			}
 			expect(

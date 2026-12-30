@@ -23,7 +23,7 @@ export const removedModelRedirects: Record<string, string> = {
 	"llama-4-maverick-free": "/models/llama-4-maverick-17b-instruct",
 	"kimi-k2-0905-free": "/models/kimi-k2",
 	"kimi-k2-0905": "/models/kimi-k2",
-	"deepseek-r1t2-chimera-free": "/models",
+	"deepseek-r1t2-chimera-free": "/models/deepseek-r1-0528",
 	"mistral-7b-instruct-together": "/models",
 	"mixtral-8x7b-instruct-together": "/models",
 	"nemotron-nano-9b-v2": "/models",

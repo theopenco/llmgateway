@@ -303,6 +303,8 @@ test.describe("Search indexing", () => {
 			["/models/claude-opus-4-1", "/models/claude-opus-4-1-20250805"],
 			["/models/seedream-4.5", "/models/seedream-4-5"],
 			["/models/glm-4.7-flash", "/models/glm-4.7-flashx"],
+			["/models/qwen3-coder", "/models/qwen3-coder-flash"],
+			["/models/qwen3-coder-next", "/models/qwen3-coder-flash"],
 			["/models/qwen3-coder-next/uptime", "/models/qwen3-coder-flash"],
 			[
 				"/blog/claude-fable-5-access-suspended",
@@ -314,7 +316,8 @@ test.describe("Search indexing", () => {
 			expect(
 				new URL(redirect.headers().location, redirect.url()).pathname,
 			).toBe(to);
-			expect((await request.get(to)).status(), to).toBe(200);
+			const target = await request.get(to, { maxRedirects: 0 });
+			expect(target.status(), to).toBe(200);
 		}
 		for (const path of [
 			"/models/glm-4.7-flashx",
@@ -345,8 +348,10 @@ test.describe("Search indexing", () => {
 		});
 		expect(empty.status()).toBe(307);
 		expect(empty.headers().location).toBe("/providers");
-		for (const code of ["uk", "su", "an", "ic", "zz", "eu", "qq"]) {
-			const unknown = await request.get(`/providers/country/${code}`);
+		for (const code of ["uk", "su", "an", "ic", "zz", "eu", "qq", "ß", "ıe"]) {
+			const unknown = await request.get(
+				`/providers/country/${encodeURIComponent(code)}`,
+			);
 			expect(unknown.status(), code).toBe(404);
 		}
 	});

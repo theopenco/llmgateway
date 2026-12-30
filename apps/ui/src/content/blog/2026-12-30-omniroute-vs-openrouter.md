@@ -66,7 +66,7 @@ Give the container a few seconds to start before you send the request. Keep the 
 
 ## Account risk is the part people skip
 
-OmniRoute can log in with consumer subscriptions, and this is where the two products differ most. With OpenRouter there's no personal account to lose. With OmniRoute it depends on what you connect:
+OmniRoute can log in with consumer subscriptions, and this is where the two products differ most. If you use OpenRouter's shared capacity, you don't connect a personal account with a provider. With your own keys there, your provider account is involved too. With OmniRoute it depends on what you connect:
 
 - **Google:** the [Gemini CLI terms](https://geminicli.com/docs/resources/tos-privacy/) call using its login in third-party software a violation and name suspension as a possible result. The [Antigravity terms](https://antigravity.google/terms) prohibit it too. AI Ultra has a [separate sign-in](https://antigravity.google/docs/faq) for participating apps.
 - **Anthropic:** its [legal page for Claude Code](https://code.claude.com/docs/en/legal-and-compliance) does not permit third-party developers to route requests through Free, Pro, Max or Ultra credentials on behalf of their users.

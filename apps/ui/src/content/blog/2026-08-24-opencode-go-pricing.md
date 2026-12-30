@@ -51,6 +51,8 @@ The allowance is a share, and each model fills it at a different speed. $1.50 on
 
 On the $10 plan, you can use $3 of Kimi K3 in a five-hour window and $7.50 in a week. On GLM-5.3 it is $40 and $100.
 
+<span id="the-limits-exactly" class="block scroll-mt-20"></span><span id="the-august-2026-limits-exactly" class="block scroll-mt-20"></span>
+
 ## OpenCode Go limits by model
 
 OpenCode's Console lists the current [limit](https://opencode.ai/console/go#limits) and [token price](https://opencode.ai/console/go#pricing) of every model. Both can change without notice, so check there before you subscribe.
@@ -78,6 +80,8 @@ Four things move a model's price or access:
 - **Long prompts:** some models charge more. Claude Haiku 5.5 costs five times as much above 100,000 input tokens, and MiniMax M3 twice as much above 512,000.
 - **Region:** DeepSeek V4.1 Flash, DeepSeek V4 Pro and LongCat-2.5 can be blocked at first. If so, a workspace admin has to select **Global** under Settings › Privacy › Regions.
 
+<span id="the-math-per-dollar" class="block scroll-mt-20"></span>
+
 ## Go vs Go Plus
 
 Go Plus costs four times as much. Whether you get four times the usage depends on the model:
@@ -87,13 +91,15 @@ Go Plus costs four times as much. Whether you get four times the usage depends o
 
 So Go Plus buys room rather than a discount. Take it when you hit the five-hour or weekly cap most weeks. If you only run over now and then, turn on Use balance instead: the upgrade costs $30 a month, and a small overflow costs less than that.
 
+<span id="where-go-fits-now" class="block scroll-mt-20"></span><span id="where-go-fit-in-august-2026" class="block scroll-mt-20"></span>
+
 ## Go vs Console models vs DevPass
 
 **[Console models](https://opencode.ai/docs/console/models/)**, which used to be called OpenCode Zen, are the pay-as-you-go option from the same team. They include the models Go leaves out, including Claude Opus, Claude Sonnet and GPT Sol. There's no monthly fee, but each card top-up costs 4.6% plus $0.31. Our [Go vs Zen breakdown](/blog/devpass-vs-opencode-go-vs-zen) compares the two per model.
 
-**[DevPass](https://devpass.llmgateway.io)** is our own plan, so weigh this part accordingly. It turns every $1 into $2 of usage on every coding model: $58 on Lite ($29), $158 on Pro ($79) and $358 on Max ($179). Daily caps apply. Premium models such as Claude Opus and Kimi K3 also have a weekly cap, so if you use only those, a month covers at most about half of Lite's allowance, 60% of Pro's and 75% of Max's.
+**[DevPass](https://devpass.llmgateway.io)** is our own plan, so weigh this part accordingly. It turns every $1 into $2 of usage on every coding model: $58 on Lite ($29), $158 on Pro ($79) and $358 on Max ($179). Daily caps apply. Premium models such as Claude Opus and Kimi K3 are also [capped per seven-day window](https://docs.llmgateway.io/learn/model-categories): 10% of the current cycle's allowance on Lite, 12% on Pro and 15% on Max. A Reset Pass reopens that window.
 
-Go's $10 plan ranges from $1.50 to $20 of usage per $1, so the better deal depends on the model:
+For the paid chat models above, Go's $10 plan covers between $1.50 and $20 of usage per $1, so the better deal depends on the model. Decision and embedding models are billed at list price.
 
 - **Take Go** if you mostly use GLM-5.3, DeepSeek V4.1 Flash or GLM-5.3-Flash. Per dollar, no DevPass plan matches the $10 plan there.
 - **Take DevPass** if you need Claude Opus, Claude Sonnet or GPT Sol in a subscription, or if you mostly use Qwen3.8 Max, where it buys about 73% more tokens per dollar. That figure compares three uncached input tokens per output token at our cheapest provider, with prices from December 25, 2026.
@@ -101,6 +107,8 @@ Go's $10 plan ranges from $1.50 to $20 of usage per $1, so the better deal depen
 The [DevPass vs OpenCode Go comparison](https://devpass.llmgateway.io/compare/opencode-go) has the calculation behind that, and shows where Go wins.
 
 <BlogCta variant="devpass" location="mid_article" />
+
+<span id="what-changed" class="block scroll-mt-20"></span><span id="what-changed-in-august-2026" class="block scroll-mt-20"></span>
 
 ## What changed since August 2026
 

@@ -36,7 +36,7 @@ One of the plans, **DevPass**, is ours. It's listed first and labelled, and the 
 | Claude Pro / Max / Ultra    | $20 / $100 / $200         | 1× / 5× / 10× Pro per week                       | 5 hours and weekly                         | Anthropic                   |
 | Grok Build (X Subscription) | $8 / $30 / $100 / $200    | 1× / 4× / 15× / 50× Plus                         | Weekly                                     | Grok; others cost extra     |
 | GitHub Copilot              | $10 / $39 / $100          | 1,500 / 7,000 / 20,000 credits ($0.01 each)      | Monthly                                    | Several vendors             |
-| Codex (ChatGPT)             | $20 / $100 / $200 / $500  | Estimates only                                   | 5 hours on Plus; weekly limits may apply   | OpenAI                      |
+| Codex (ChatGPT)             | $20 / $100 / $200 / $500  | Estimates only                                   | Plus: 5 hours, maybe weekly. Pro: weekly   | OpenAI                      |
 | Devin Desktop               | $20 / $200                | Not published                                    | Daily and weekly on Pro, weekly on Max     | Several vendors             |
 | Google AI Pro / Ultra       | $19.99 / $99.99 / $199.99 | 1× / 5× / 20× Pro                                | 5 hours and weekly                         | Gemini, some Claude         |
 | Augment Code                | $20 / $100 per team       | $20 / $100 of models, context engine and compute | Monthly                                    | Several vendors             |
@@ -96,10 +96,10 @@ Copilot moved to [AI credits](https://docs.github.com/en/copilot/get-started/pla
 
 ## 5. OpenAI Codex (ChatGPT Pro)
 
-Codex is included in ChatGPT. Plus costs $20, and Pro now comes in [three sizes](https://help.openai.com/en/articles/9793128-what-is-chatgpt-pro): $100, $200 and $500.
+Codex is included in ChatGPT. Plus costs $20, and Pro now comes in [three sizes](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers): $100, $200 and $500.
 
 - **Usage on Plus:** OpenAI [estimates](https://learn.chatgpt.com/docs/pricing) 17 to 180 local messages per five hours with GPT-6.2 Sol and 18 to 150 with GPT-6.3 Astra
-- **Limits:** five hours on Plus. Pro has no five-hour limit at the moment. Weekly limits may apply on both.
+- **Limits:** Plus has a five-hour limit and may also have a weekly one. Pro has a weekly allowance shared with ChatGPT and no five-hour limit.
 - **At the limit:** wait, buy credits or use an API key
 
 **Best for:** anyone already paying for ChatGPT. [GPT-6.3 Astra's price](/blog/gpt-6-3-astra-pricing) explains what the credits mean per task.
@@ -142,7 +142,7 @@ Augment charges [$20 or $100 for a whole team](https://www.augmentcode.com/prici
 - **Limits:** 20% of the allowance per five hours and 50% per week
 - **Models:** more than 25 chat models. Claude Opus, Claude Sonnet and GPT Sol aren't included.
 
-**Best for:** coding on open models. On GLM-5.3 and DeepSeek V4.1 Flash, its $10 plan publishes 20 and 10 times its price in usage. The $5 Vercel Token Pass matches those ratios with half the total usage. See [every limit on Go and Go Plus](/blog/opencode-go-pricing).
+**Best for:** coding on open models. On GLM-5.3 and DeepSeek V4.1 Flash, its $10 plan publishes 20 and 10 times its price in usage. The $5 Vercel Token Pass matches those ratios with half the total usage. See [worked examples and current limits](/blog/opencode-go-pricing).
 
 ## 10. Z.ai GLM Coding Plan
 

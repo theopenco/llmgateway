@@ -133,17 +133,29 @@ Set all three limits for every model, with the numbers from the [provider's mode
 
 ## Fix the errors people run into
 
-| What you see                            | What it means                                                                                                         | Fix                                                                                                                                     |
-| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `Model unavailable: litellm/…`          | The key was refused, **or** the proxy doesn't list the model for it                                                   | A `401` in the proxy log means the key. Without one, check `/v1/model/info` and `/v1/models` with the same key before you fix the name. |
-| `Not Found: {"detail":"Not Found"}`     | The base URL has an extra path, such as `/api`                                                                        | Use the proxy's root, with or without `/v1`                                                                                             |
-| `Invalid model name passed in model=…`  | The proxy doesn't know that name                                                                                      | Copy the `model_name` exactly, including case                                                                                           |
-| `403` with `key_model_access_denied`    | The virtual key isn't allowed to use that model                                                                       | Add the model to the key                                                                                                                |
-| `No connected db.`                      | You used a virtual key on a proxy without a database                                                                  | Add Postgres, or use the master key                                                                                                     |
-| `Unknown parameter: 'reasoningSummary'` | LiteLLM forwards a field the upstream provider rejects                                                                | Set `additional_drop_params: ["reasoningSummary"]` on that model                                                                        |
-| Tools never run in OpenCode 2           | Neither LiteLLM nor models.dev says the model supports tools, for example because the key can't read `/v1/model/info` | Add `"capabilities": { "tools": true }` to the model in your config                                                                     |
+Start with `Model unavailable: litellm/…`. It's the most misleading one, because OpenCode 2.7.0 shows it for a refused key and for a missing model alike. We set a wrong key on purpose and got this message, without a word about the key.
 
-The first row is the misleading one. We set a wrong key on purpose, and OpenCode 2.7.0 answered `Model unavailable: litellm/gpt-6.2-sol` without mentioning the key. The proxy log had the real answer: `401 Unauthorized`. A background server that started before you exported the key gives the same message.
+**If the proxy log shows a `401`, the key is the problem:**
+
+1. Check that `LITELLM_API_KEY` holds the master key or a valid virtual key.
+2. Run `opencode service restart` in the terminal where the key is set. A background server that started earlier still has the old value.
+
+**If there is no `401`, the model is missing for that key:**
+
+1. Ask the proxy with the same key what it offers, at `/v1/model/info` and at `/v1/models`.
+2. If the model isn't there, add it to the LiteLLM config or to the virtual key.
+3. If it is there, copy the name exactly, including case.
+
+The other messages say more:
+
+| What you see                            | What it means                                                                                                         | Fix                                                                 |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `Not Found: {"detail":"Not Found"}`     | The base URL has an extra path, such as `/api`                                                                        | Use the proxy's root, with or without `/v1`                         |
+| `Invalid model name passed in model=…`  | The proxy doesn't know that name                                                                                      | Copy the `model_name` exactly, including case                       |
+| `403` with `key_model_access_denied`    | The virtual key isn't allowed to use that model                                                                       | Add the model to the key                                            |
+| `No connected db.`                      | You used a virtual key on a proxy without a database                                                                  | Add Postgres, or use the master key                                 |
+| `Unknown parameter: 'reasoningSummary'` | LiteLLM forwards a field the upstream provider rejects                                                                | Set `additional_drop_params: ["reasoningSummary"]` on that model    |
+| Tools never run in OpenCode 2           | Neither LiteLLM nor models.dev says the model supports tools, for example because the key can't read `/v1/model/info` | Add `"capabilities": { "tools": true }` to the model in your config |
 
 The last five rows come from the [LiteLLM error reference](https://docs.litellm.ai/docs/proxy/error_reference), its source code and OpenCode tutorial, and the [OpenCode docs](https://opencode.ai/docs/providers). We didn't reproduce those.
 

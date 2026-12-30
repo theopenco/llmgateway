@@ -21,6 +21,12 @@ interface CountryPageProps {
 	params: Promise<{ country: string }>;
 }
 
+/** Checked before uppercasing, which turns "ß" into "SS". The list holds the
+ * ISO 3166-1 codes plus XK, which Kosovo uses without an ISO code. */
+function isCountryCode(value: string) {
+	return /^[A-Za-z]{2}$/.test(value) && COUNTRY_CODES.has(value.toUpperCase());
+}
+
 async function loadCountry(param: string) {
 	const [apiProviders, apiModels] = await Promise.all([
 		fetchProviders(),
@@ -48,7 +54,7 @@ export default async function ProviderCountryPage({
 	if (!live) {
 		// A country's page leaves with its last provider and may come back, so
 		// send visitors to the directory without a permanent redirect.
-		if (COUNTRY_CODES.has(countryParam.toUpperCase())) {
+		if (isCountryCode(countryParam)) {
 			redirect("/providers");
 		}
 		notFound();
