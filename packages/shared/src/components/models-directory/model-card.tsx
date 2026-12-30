@@ -205,6 +205,7 @@ export function ModelCard({
 	shouldShowStabilityWarning,
 	getCapabilityIcons,
 	goToModel,
+	href,
 	formatPrice,
 	renderCta,
 }: {
@@ -221,6 +222,8 @@ export function ModelCard({
 		stability?: StabilityLevel | null,
 	) => boolean | undefined;
 	goToModel: () => void;
+	/** Renders the model name as a real link, so crawlers can follow the card. */
+	href?: string;
 	formatPrice: (
 		price: string | null | undefined,
 		discount?: string | null,
@@ -369,13 +372,17 @@ export function ModelCard({
 			<Card
 				className="group relative overflow-hidden border border-border/50 bg-background hover:border-border transition-all duration-200 cursor-pointer py-0"
 				onClick={goToModel}
-				role="link"
-				tabIndex={0}
-				onKeyDown={(e) => {
-					if (e.target === e.currentTarget && e.key === "Enter") {
-						goToModel();
-					}
-				}}
+				{...(href
+					? {}
+					: {
+							role: "link",
+							tabIndex: 0,
+							onKeyDown: (e: React.KeyboardEvent) => {
+								if (e.target === e.currentTarget && e.key === "Enter") {
+									goToModel();
+								}
+							},
+						})}
 			>
 				{/* Subtle top accent line */}
 				<div className="h-px bg-gradient-to-r from-transparent via-primary/30 to-transparent" />
@@ -386,7 +393,18 @@ export function ModelCard({
 						<div className="flex items-start justify-between gap-3 mb-2">
 							<div className="min-w-0 flex-1">
 								<h2 className="text-lg font-bold text-foreground tracking-tight truncate">
-									{model.name ?? model.id}
+									{href ? (
+										<Link
+											href={href}
+											prefetch={false}
+											onClick={(e) => e.stopPropagation()}
+											className="hover:underline"
+										>
+											{model.name ?? model.id}
+										</Link>
+									) : (
+										(model.name ?? model.id)
+									)}
 								</h2>
 							</div>
 							<div className="flex items-center gap-1.5 shrink-0">

@@ -50,7 +50,7 @@ Set `ANTHROPIC_MODEL` before launch, or override it for one session:
 claude --model deepseek-v4-flash
 ```
 
-Claude Code's picker and model-discovery behavior vary by version. An explicit `--model` value is useful when your model is absent from the picker.
+An explicit `--model` value works for every compatible model, also when it's absent from the picker.
 
 To add a custom picker option, current Claude Code also supports:
 
@@ -59,7 +59,33 @@ export ANTHROPIC_CUSTOM_MODEL_OPTION=deepseek-v4-flash
 export ANTHROPIC_CUSTOM_MODEL_OPTION_NAME="DeepSeek V4 Flash"
 ```
 
-To discover the gateway models supported by Claude Code's picker, set `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` before launch. Discovery is subject to the client's model filtering; it does not guarantee that every gateway model appears.
+## Turn on gateway model discovery
+
+Set `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` to add the gateway's Claude models to the `/model` picker. It's off by default and needs Claude Code 2.1.129 or later:
+
+```bash
+export ANTHROPIC_BASE_URL=https://api.llmgateway.io
+export ANTHROPIC_AUTH_TOKEN="your_api_key"
+export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
+claude
+```
+
+At startup, Claude Code then requests `/v1/models?limit=1000` from the base URL. According to&nbsp;[Anthropic's gateway documentation](https://code.claude.com/docs/en/llm-gateway-protocol):
+
+- It keeps a model only if its ID contains `claude` or `anthropic`. Versions 2.1.129 to 2.1.222 need the ID to start with one of them, so an ID like `aws-bedrock/claude-sonnet-5` stays hidden there. Other models, such as `deepseek-v4-flash`, never appear this way. Use `--model` or `ANTHROPIC_CUSTOM_MODEL_OPTION` for those.
+- It waits 3 seconds. Change that with `CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS` in version 2.1.269 or later.
+- It saves the list in `~/.claude/cache/gateway-models.json` and refreshes it on each start. If the request fails, you see the last saved list or only the built-in models, without an error.
+
+If a Claude model is missing, check these in order:
+
+1. `claude --version` is recent enough.
+2. The key is in `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` or an `apiKeyHelper`. A credential set only through `ANTHROPIC_CUSTOM_HEADERS` skips discovery.
+3. No `CLAUDE_CODE_USE_*` provider variable is set, because discovery doesn't run with one.
+4. `curl -s "https://api.llmgateway.io/v1/models?limit=1000" -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN"` returns the model. If Claude Code uses another credential, put that key in the command instead. The list follows your key, so project access and organization rules apply.
+5. An administrator hasn't limited the picker with the `availableModels` setting or hidden discovered models with `replaceBuiltInOptions`.
+6. It isn't hidden behind an alias. A model that `sonnet` or another alias already points to shows only as that alias.
+
+`claude --debug` writes lines that start with `[gatewayDiscovery]` and say what happened.
 
 ## Verify the connection
 
