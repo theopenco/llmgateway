@@ -299,7 +299,10 @@ test("pairs a Discord guild channel, accepts its threads and rejects other guild
 		"Linked",
 	);
 	expect((await interact("link " + code)).data.content).toContain("Linked");
-	expect((await interact("credits", "999")).type).toBe(4);
+	expect(await interact("credits", "999")).toMatchObject({
+		type: 4,
+		data: { flags: 68 },
+	});
 	expect((await interact("credits", "101", 0)).type).toBe(4);
 	expect(await interact("usage")).toMatchObject({
 		type: 5,

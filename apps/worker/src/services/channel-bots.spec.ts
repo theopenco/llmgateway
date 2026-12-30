@@ -81,6 +81,48 @@ test("sends questions, billing reads and generation only to the requested MCP to
 });
 
 test.each([
+	["seedream-4-5", "2048x2048"],
+	["bytedance/seedream-5-0-lite", "2048x2048"],
+	["gemini-nano-banana-3", undefined],
+	["unlisted-model", undefined],
+])("asks %s for an image of %s", async (model, size) => {
+	const fetcher = vi
+		.spyOn(globalThis, "fetch")
+		.mockResolvedValueOnce(
+			Response.json({ result: { content: [{ type: "text", text: "Hi" }] } }),
+		);
+	await ask(`image --model ${model} A wave`);
+	expect(
+		JSON.parse(String(fetcher.mock.calls[0][1]?.body)).params.arguments,
+	).toEqual({ model, prompt: "A wave", size });
+});
+
+test.each([
+	["veo-3.1-generate-preview", 4],
+	["google-vertex/veo-3.1-generate-preview", 4],
+	["minimax-hailuo-2-3", 6],
+	["seedance-2-6", 5],
+	["unlisted-model", 5],
+])("asks %s for a %i-second video", async (model, seconds) => {
+	const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+		Response.json({
+			result: {
+				content: [
+					{
+						type: "text",
+						text: JSON.stringify({ id: "job1", status: "queued" }),
+					},
+				],
+			},
+		}),
+	);
+	await ask(`video --model ${model} A wave`);
+	expect(
+		JSON.parse(String(fetcher.mock.calls[0][1]?.body)).params.arguments,
+	).toEqual({ model, prompt: "A wave", seconds });
+});
+
+test.each([
 	"Which model handled most of the requests this week?",
 	"Which model handled the most requests this week?",
 	"What was our most used model this week?",

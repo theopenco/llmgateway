@@ -7,7 +7,7 @@ summary: "Use the LLM Gateway Discord app to sketch a scene, record a voice line
 categories: ["Guides", "Integrations"]
 faqs:
   - question: "Which Discord commands let me choose a model?"
-    answer: "Use --model before the prompt with ask, image, audio or video. Choose a video model that supports five-second clips. Usage, credits and status do not call a model."
+    answer: "Use --model before the prompt with ask, image, audio or video. Videos last five seconds, or the closest length the model offers. Usage, credits and status do not call a model."
   - question: "Does the Discord app read my server history?"
     answer: "No. It receives the slash command, not the conversation. Include the context you want the model to use."
   - question: "Do I have to pay for a video again to check its status?"
